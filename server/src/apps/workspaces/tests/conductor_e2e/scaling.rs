@@ -10,6 +10,12 @@ use super::*;
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
 use std::collections::BTreeMap;
 
+#[path = "scaling/expansion.rs"]
+mod expansion;
+
+#[path = "scaling/publication.rs"]
+mod publication;
+
 const QUEUE: &str = "big";
 const MET: &str = r#"{"verdict":"met","reason":"The item is processed."}"#;
 const IMPOSSIBLE: &str = r#"{"verdict":"impossible","reason":"The item cannot be done."}"#;
@@ -253,6 +259,11 @@ async fn evaluate(s: &Scenario) {
 }
 
 async fn evaluate_at(s: &Scenario, now: chrono::DateTime<Utc>) {
+	refresh_due_runs(s, now).await;
+	work_queue_evaluation_pass(&s.runtime, now).await.unwrap();
+}
+
+async fn refresh_due_runs(s: &Scenario, now: chrono::DateTime<Utc>) {
 	exec(
 		s,
 		&format!(
@@ -262,7 +273,6 @@ async fn evaluate_at(s: &Scenario, now: chrono::DateTime<Utc>) {
 		),
 	)
 	.await;
-	work_queue_evaluation_pass(&s.runtime, now).await.unwrap();
 }
 
 async fn evaluate_without_refresh(s: &Scenario) {
@@ -1428,4 +1438,81 @@ async fn sweep_evaluation_revisits_a_busy_card_without_consuming_its_round(
 	let retry = now + Span::seconds(5);
 	evaluate_at(&s, retry).await;
 	assert_eq!(folded_queue(&s).await.last_evaluated_at, Some(retry));
+}
+
+/// Compare two revisions with the same scripted upstream and an independent
+/// Tenant on the same server and database. The fixed-size queue keeps at least
+/// 28 pending items at the initial four-slot limit. The first read is separate
+/// so lazy setup cannot dominate the unrelated Tenant's warm p99.
+#[rstest::rstest]
+#[tokio::test]
+#[ignore = "paired performance run on an idle host, see scripts/transaction_trials.py"]
+async fn measure_queue_and_unrelated_tenant(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use std::time::{Duration, Instant};
+
+	let (s, plan) = open_queue(&fixture, 32, Some(8)).await;
+	let initial = queue(&s).await;
+	assert_eq!((n(&initial, "running"), n(&initial, "pending")), (4, 28));
+	let token = common::tenant_token(&s.runtime.store, "observer").await;
+	let request = || async {
+		let start = Instant::now();
+		let (status, body) = common::get(&s.app, &token, "/api/human-requests").await;
+		let elapsed = start.elapsed().as_micros();
+		assert_eq!(status, 200, "{body}");
+		assert_eq!(body["items"], json!([]));
+		elapsed
+	};
+	let first_us = request().await;
+	let (finish, mut done) = tokio::sync::oneshot::channel();
+	let work = async {
+		let start = Instant::now();
+		grow_to_eight(&s).await;
+		let expanded = queue(&s).await;
+		assert_eq!(n(&expanded, "running"), 8);
+		let dispatch_us = start.elapsed().as_micros();
+		let result = settled(&s, 4).await;
+		let elapsed_us = start.elapsed().as_micros();
+		finish.send(()).unwrap();
+		assert_eq!(n(&result, "failed"), 0);
+		assert_eq!(n(&result, "cancelled"), 0);
+		let completed = items_in(&result, "completed");
+		assert_eq!(completed.len(), 4);
+		let state = plan.lock().unwrap();
+		for item in &completed {
+			assert_eq!(state.work_calls.get(item), Some(&1), "{item}");
+		}
+		(dispatch_us, elapsed_us, completed.len())
+	};
+	let observer = async {
+		let mut samples = Vec::new();
+		loop {
+			// Include an outstanding response even if the last completion
+			// arrives while that request is blocked.
+			samples.push(request().await);
+			tokio::select! {
+				result = &mut done => {
+					result.unwrap();
+					return samples;
+				}
+				_ = tokio::time::sleep(Duration::from_millis(5)) => {}
+			}
+		}
+	};
+	let ((dispatch_us, elapsed_us, completed), latencies) =
+		tokio::join!(Box::pin(work), Box::pin(observer));
+	println!(
+		"AIDASH_QUEUE_TRIAL {}",
+		json!({
+			"items": 32,
+			"completed": completed,
+			"elapsed_us": elapsed_us,
+			"dispatch_us": dispatch_us,
+			"observer_first_us": first_us,
+			"observer_us": latencies,
+		})
+	);
 }

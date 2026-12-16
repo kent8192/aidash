@@ -31,6 +31,60 @@ async fn new_tenant_gets_the_next_work_slot_when_the_previous_tenant_filled_the_
 	assert!(poll!(&mut first).is_ready());
 }
 
+#[tokio::test]
+async fn cancelling_a_batch_releases_its_last_borrow_and_skips_a_cancelled_waiter() {
+	let pool = Arc::new(FairShare::new(2));
+	let tenant = Some(TenantName::new("batch").unwrap());
+	let mut batch = Box::pin(pool.operation(tenant.clone(), async {
+		let owner = pool.borrow().await.unwrap();
+		let _sibling = pool.borrow().await.unwrap();
+		drop(owner);
+		// An issued sibling is still protected after its parent stops working.
+		std::future::pending::<()>().await;
+	}));
+	assert!(poll!(&mut batch).is_pending());
+	{
+		let state = pool.state.lock().unwrap();
+		assert_eq!(state.used, 1);
+		assert_eq!(state.holders.get(tenant.as_ref().unwrap()), Some(&1));
+	}
+	let _other = occupy(&pool, "other", 1).await;
+	let mut cancelled = Box::pin(pool.acquire(Some(TenantName::new("cancelled").unwrap()), None));
+	let mut waiting = Box::pin(pool.acquire(Some(TenantName::new("next").unwrap()), None));
+	assert!(poll!(&mut cancelled).is_pending());
+	assert!(poll!(&mut waiting).is_pending());
+	drop(cancelled);
+	drop(batch);
+	let std::task::Poll::Ready(Ok(_next)) = poll!(&mut waiting) else {
+		panic!("a dropped owner or waiter kept a free slot");
+	};
+	let state = pool.state.lock().unwrap();
+	assert!(state.lanes.is_empty());
+	assert!(!state.holders.contains_key(tenant.as_ref().unwrap()));
+	assert_eq!(state.used, 2);
+}
+
+#[tokio::test]
+async fn an_operation_between_transactions_must_rejoin_admission() {
+	let pool = Arc::new(FairShare::new(2));
+	pool.operation(Some(TenantName::new("returning").unwrap()), async {
+		drop(pool.borrow().await.unwrap());
+		let mut other = occupy(&pool, "other", 2).await;
+		let mut next = Box::pin(pool.borrow());
+		assert!(poll!(&mut next).is_pending());
+		assert_eq!(pool.state.lock().unwrap().used, 2);
+		drop(other.pop());
+		let std::task::Poll::Ready(Ok(_owner)) = poll!(&mut next) else {
+			panic!("the owner should use the newly free connection");
+		};
+		assert_eq!(pool.state.lock().unwrap().used, 2);
+	})
+	.await;
+	let state = pool.state.lock().unwrap();
+	assert_eq!(state.used, 0);
+	assert!(state.holders.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn fair_share_wait_returns_503_with_the_current_share() {
 	let pool = Arc::new(FairShare::new(10));
