@@ -1391,3 +1391,6 @@ pub(crate) async fn memory_text(
 		.ok()
 		.filter(|text| !text.contains('\0')))
 }
+
+#[cfg(test)]
+mod tests;

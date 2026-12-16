@@ -1218,7 +1218,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 			.await
 			.unwrap();
 	}
-	let admin = common::BrowserMapping::new(&f, "acme", "alice").await;
+	let mut admin = common::BrowserMapping::new(&f, "acme", "alice").await;
 	let path = "/api/tenants/acme/embedding-settings";
 	let old = json!({"id":"switch-model", "version":"1.0.0"});
 	let replacement = json!({"id":"switch-model", "version":"2.0.0"});
@@ -1247,6 +1247,7 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 	)
 	.await;
 	assert_eq!(status, 200, "{updated_policy}");
+	let policy_revision = revision + 1;
 	let viewer = common::BrowserMapping::new(&f, "acme", "viewer").await;
 	assert_eq!(viewer.send("GET", path, Value::Null).await.0, 403);
 	assert_eq!(
@@ -1341,6 +1342,29 @@ async fn tenant_embedding_switch_preserves_search_until_the_replacement_is_ready
 		let approval = json!({"embedding":replacement,"expected_revision":revision,
             "retry":{"attempt":held["retry"]["attempt"],"decision":"approve"}});
 		assert_eq!(viewer.send("PUT", path, approval.clone()).await.0, 403);
+		let mut mixed = approval.clone();
+		mixed["confirm"] = json!(true);
+		assert_eq!(admin.send("PUT", path, mixed).await.0, 400);
+		// The administrator who chose the switch has since lost tenant.update.
+		// The source authority for the active index stays intact.
+		policy["subjects"]["successor"] = json!({"kind":"user"});
+		policy["policies"].as_array_mut().unwrap().push(json!({
+			"id":"former-admin","effect":"deny","subjects":{"ids":["alice"]},
+			"actions":["tenant.update"],"resources":{"kinds":["tenant"]}
+		}));
+		let (status, changed) = common::post(
+			&app,
+			&common::administrator_token(&f.store.pool).await,
+			"/api/authorization/acme",
+			json!({"expected_revision":policy_revision,"bundle":policy}),
+		)
+		.await;
+		assert_eq!(status, 200, "{changed}");
+		assert_eq!(admin.send("PUT", path, approval.clone()).await.0, 403);
+		admin = common::BrowserMapping::new(&f, "acme", "successor").await;
+		let (status, still_held) = admin.send("GET", path, Value::Null).await;
+		assert_eq!(status, 200, "{still_held}");
+		assert_eq!(still_held["retry"], held["retry"]);
 		fault.clear();
 		let (status, accepted) = admin.send("PUT", path, approval.clone()).await;
 		assert_eq!(status, 200, "{accepted}");
