@@ -257,6 +257,15 @@ fn scripted_model_router(
 					})).unwrap()
 				}),
 			)
+			.route("/v1/models/fixture/endpoints", http::Method::GET, reply(|_: reinhardt::Request| async {
+				reinhardt::Response::ok().with_json(&json!({"data":{
+					"architecture":{"input_modalities":["text","image"]},
+					"endpoints":[{"tag":"fixture/verified","context_length":128000}]
+				}})).unwrap()
+			}))
+			.route("/v1/endpoints/zdr", http::Method::GET, reply(|_: reinhardt::Request| async {
+				reinhardt::Response::ok().with_json(&json!({"data":[{"model_id":"fixture","tag":"fixture/verified"}]})).unwrap()
+			}))
 			.into_server_router(),
 	)
 }
@@ -1814,11 +1823,16 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 			.await,
 		)
 		.await;
-	b.script(&[(
-		"recall-kestrel",
-		"memory_recall",
-		json!({"text":"Kestrel","time":null,"kinds":[],"max_tokens":8192}),
-	)]);
+	// The channel post may have started a successor Run. Only the
+	// designated reader should consume this scripted recall.
+	b.responses.lock().unwrap().push_back(json!({
+		"role":"assistant","content":null,
+		"when_request_contains":["Retrieve the calibration threshold in millivolts"],
+		"tool_calls":[{"id":"recall-kestrel","type":"function","function":{
+			"name":"memory_recall",
+			"arguments":json!({"text":"Kestrel","time":null,"kinds":[],"max_tokens":8192}).to_string()
+		}}]
+	}));
 	complete(&b.f, reader.id).await;
 	let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
 	assert_ne!(reader.thread_id, task.thread_id);
@@ -1894,6 +1908,7 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	});
 	b.responses.lock().unwrap().push_back(json!({
 		"role":"assistant",
+		"when_request_contains":["versioned_source mode",fact],
 		"content":extraction.to_string()
 	}));
 	// Use the Cell's worker certificate for the entire discovery and dispatch,
@@ -2177,7 +2192,7 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 			&b.app,
 			&b.token,
 			"/api/threads",
-			json!({"title":"Unrelated memory","node":home}),
+			json!({"title":"Unrelated memory","request":"Unrelated memory","target_kind":"node","target":{"id":home,"version":"1"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{opened}");
@@ -2215,7 +2230,7 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 			&b.app,
 			&bob,
 			"/api/threads",
-			json!({"title":title,"node":node}),
+			json!({"title":title,"request":title,"target_kind":"node","target":{"id":node,"version":"1"}}),
 		)
 		.await;
 		assert_eq!(status, 200, "{opened}");
@@ -2408,12 +2423,12 @@ async fn post_memory_source(b: &Batching, token: &str, thread: Uuid, content: &s
 	let (status, posted) = common::post(
 		&b.app,
 		token,
-		&format!("{path}/messages"),
+		&format!("{path}/channel-messages"),
 		json!({"content":content,"idempotency_key":nonce}),
 	)
 	.await;
 	assert_eq!(status, 200, "{posted}");
-	assert_eq!(posted["sent"], true, "{posted}");
+	assert_eq!(posted["message"]["content"], content, "{posted}");
 
 	let (status, snapshot) = common::get(&b.app, token, &path).await;
 	assert_eq!(status, 200, "{snapshot}");
@@ -2433,7 +2448,15 @@ async fn post_memory_source(b: &Batching, token: &str, thread: Uuid, content: &s
 	assert!(matches.next().is_none(), "the source send key is unique");
 	assert_eq!(source["content"], content);
 	assert_eq!(source["thread_id"], json!(thread));
+	assert_eq!(source["id"], posted["message"]["id"]);
 	serde_json::from_value(source["id"].clone()).unwrap()
+}
+
+/// Leave the Root Task active for subsequent recall Tasks in the same Thread.
+async fn learn_under_root(b: &Batching, root: Uuid) -> Run {
+	let task = b.f.store.task(&TEST_FIXTURE, root).await.unwrap();
+	let child = task_in_thread(b, task.thread_id, &task.title, &task.description).await;
+	b.delegate(child).await
 }
 
 /// Create a task in a fresh Thread and return its id.
@@ -2571,7 +2594,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 					let b = Batching::new(runtime, scripted_model, 1).await;
 					let pool = b.f.store.pool.fixture_driver().clone();
 					let gone = "The staging deploy key rotates every quarter.";
-					let source = b.delegate(b.task).await;
+					let source = learn_under_root(&b, b.task).await;
 					let retained = [
 						"The staging deploy key is held in the vault.",
 						"本番デプロイは金曜に禁止。",
@@ -2708,7 +2731,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 						"The printer uses the toner in the cabinet under the desk by the window. The manual is in the drawer. {}",
 						"Toner inventory updated. ".repeat(28)
 					);
-					let source = b.delegate(b.task).await;
+					let source = learn_under_root(&b, b.task).await;
 					let units = learn(
 						&b,
 						&source,
@@ -2727,9 +2750,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 					.await
 					.unwrap();
 					// Seed a weak local match and confirm it fits by itself.
-					let local = b
-						.delegate(task_in_new_thread(&b, title, description).await)
-						.await;
+					let local = learn_under_root(&b, task_in_new_thread(&b, title, description).await).await;
 					let local_units = learn(&b, &local, &[&printer], "staging deploy key").await;
 					let local_only = b
 						.delegate(task_in_thread(&b, local.thread_id, title, description).await)

@@ -255,7 +255,18 @@ async fn verify_audio_batches(
 			"the leading text must be deferred separately"
 		);
 	}
-	assert!(worker.worker_once().await.unwrap());
+	for _ in 0..4 {
+		if f.store
+			.run(&TEST_FIXTURE, audio_run.id)
+			.await
+			.unwrap()
+			.phase()
+			.as_str() == "COMPLETED"
+		{
+			break;
+		}
+		assert!(worker.worker_once().await.unwrap());
+	}
 	assert_eq!(
 		f.store
 			.run(&TEST_FIXTURE, audio_run.id)
@@ -1373,12 +1384,18 @@ async fn drive_model_input_reaches_inference(
 
 /// File operations issued by the real attachment-copy and message paths share
 /// this Pod filesystem. The server still owns staging, visibility and replay.
-async fn file_pod(f: &mut Federation) -> TestServerGuard {
+async fn file_pod(
+	f: &mut Federation,
+) -> (
+	TestServerGuard,
+	aidash_integrations::runner::fixture::Fixture,
+) {
 	use base64::engine::general_purpose::STANDARD;
 	use sha2::{Digest, Sha256};
 	let files =
 		std::sync::Mutex::new(std::collections::BTreeMap::<(String, String), Vec<u8>>::new());
 	let instance = Uuid::new_v4();
+	let pods = std::sync::Mutex::new(std::collections::BTreeMap::<String, Value>::new());
 	let staged = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
 	let handler = upstream_fixtures::any_handler(move |request: reinhardt::Request| {
 		let path = request.uri.path();
@@ -1413,10 +1430,20 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 					"instance":instance,"receipts":[],"next_after":"","pending_evidence":0,
 				}),
 				"/v3/task-pods/leases" => {
-					json!({"observed_at":chrono::Utc::now().timestamp(),"pods":[]})
+					let current: Vec<_> = pods.lock().unwrap().values().cloned().collect();
+					json!({"observed_at":chrono::Utc::now().timestamp(),"pods":current})
 				}
 				"/v3/task-pods/leases/confirm" => json!({"confirmed":true}),
 				_ if path.ends_with("/pods/ensure") => {
+					let body = request.json::<Value>().unwrap();
+					let placement = &body["placement"];
+					let id = placement["pod_id"].as_str().unwrap();
+					pods.lock().unwrap().insert(
+						id.to_owned(),
+						json!({
+							"pod_id":id,"generation":placement["pod_generation"],"ready":true
+						}),
+					);
 					json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"})
 				}
 				_ => {
@@ -1455,6 +1482,15 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 							assert_eq!(input["offset"], 0);
 							json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
 						}
+						Some("layer/quiesce") => {
+							pods.lock()
+								.unwrap()
+								.remove(input["placement"]["pod_id"].as_str().unwrap());
+							json!({"quiescent":true})
+						}
+						Some("layer/checkpoint") if input["inspect_only"] == true => {
+							json!({"claim":"original","data":null,"marker":null,"verified":false})
+						}
 						Some("layer/checkpoint") => json!({"local":input["snapshot"] == true}),
 						Some("layer/manifest") => json!({"entries":[],"next":null}),
 						Some("layer/release") => json!({"released":true}),
@@ -1476,8 +1512,9 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 		)
 		.unwrap(),
 	);
-	f.store.capabilities = aidash_server::capabilities::Runtime::new(profile).unwrap();
-	peer
+	let (runtime, fixture) = common::runner_stub(profile).await;
+	f.store.capabilities = runtime;
+	(peer, fixture)
 }
 
 async fn named_space(app: &common::TestApplication, token: &str) -> Value {
@@ -1566,6 +1603,13 @@ async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	// Child Tasks take snapshots of the parent's live Layer. Run the
+	// normal lease reconciliation throughout the multi-Agent exchange.
+	let (stop, stopping) = tokio::sync::watch::channel(false);
+	let operations = tokio::spawn(aidash_server::capabilities::operations::run(
+		f.store.clone(),
+		stopping,
+	));
 	let worker = Harness {
 		federation: f.clone(),
 	};
@@ -1842,6 +1886,8 @@ async fn visible_thread_attachment_is_replayed_at_its_tool_result(
 		listed["attachments"][0]["no_assigned_agent_can_read"], false,
 		"{listing}"
 	);
+	stop.send(true).unwrap();
+	operations.await.unwrap().unwrap();
 	drop(server);
 	cleanup(f, &url, &schema).await;
 }
@@ -2512,19 +2558,27 @@ async fn a_posted_image_is_found_by_its_description_and_queried_only_after_selec
 		&format!("/api/threads/{thread}/semantic/index"),
 	)
 	.await;
-	assert_eq!(status, 200, "{index}");
-	let revision = index["revision"].as_i64().unwrap_or(0);
+	assert_eq!(status, 404, "{index}");
+	assert_eq!(index["error"], "semantic index");
 	aidash_server::semantic::service::configure(
 		&f.store,
 		&actor,
 		thread.parse().unwrap(),
 		serde_json::from_value(
-			json!({"expected_revision":revision,"acknowledge_memory_embeddings":false,"spec":spec}),
+			json!({"expected_revision":0,"acknowledge_memory_embeddings":false,"spec":spec}),
 		)
 		.unwrap(),
 	)
 	.await
 	.unwrap();
+	let (status, index) = common::get(
+		&app,
+		&token,
+		&format!("/api/threads/{thread}/semantic/index"),
+	)
+	.await;
+	assert_eq!(status, 200, "{index}");
+	assert_eq!(index["revision"], 1);
 	let (status, photo) = upload_described(
 		&app,
 		&token,

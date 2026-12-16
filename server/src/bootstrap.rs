@@ -23,6 +23,7 @@ pub mod build;
 /// Assemble management adapters before any runtime settings are resolved.
 pub mod management;
 pub(crate) mod workload;
+pub use crate::database::cells::follow as follow_cell_policy;
 pub use workload::attachment::serve as serve_secret_attachment;
 
 pub fn management_commands() -> reinhardt::commands::CommandRegistry {
@@ -506,7 +507,7 @@ impl RuntimeTasks {
 			if federation.store.cells.multiple() {
 				tasks.spawn_service(
 					"Cell policy refresh",
-					runtime_task(crate::database::cells::follow(federation.store.clone())),
+					runtime_task(follow_cell_policy(federation.store.clone())),
 				);
 			}
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));

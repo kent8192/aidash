@@ -51,16 +51,21 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 	prepared: PreparedActivationFuture,
 	#[future(awt)]
 	#[from(initial_process)]
-	#[with(prepared.clone(), "serve", 0, true, false)]
+	#[with(prepared.clone(), "server", 0, true, false)]
+	server: Process,
+	#[future(awt)]
+	#[from(initial_process)]
+	#[with(prepared.clone(), "worker", 0, true, false)]
 	process: Process,
 ) {
+	let mut server = server;
 	let mut process = process;
 	let prepared = prepared.await;
 	let (f, url, schema) = prepared.runtime.parts();
 	let token = prepared.token.clone();
 	let broker = prepared.broker.clone();
 	let provider = prepared.provider.clone();
-	process.ready().await;
+	tokio::join!(server.ready(), process.ready());
 	for scenario in ["child", "input", "paused", "ceiling"] {
 		let task = if scenario == "child" {
 			prepared.task
@@ -142,6 +147,8 @@ async fn thread_wait_wakes_for_child_input_and_resume(
 	}
 	process.stop();
 	drop(process);
+	server.stop();
+	drop(server);
 	drop(provider);
 	broker
 		.context
@@ -220,48 +227,28 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	let mut agent = f.registry.get(&tenant, "research", "1.0.0").await.unwrap();
 	agent.version = "1.1.0".into();
 	agent.binding_normalization = None;
-	let offered = f
-		.registry
-		.list(
-			&tenant,
-			&aidash_server::registry::Search {
-				kind: Some("bundle".into()),
-				..Default::default()
-			},
-		)
-		.await
-		.unwrap()
-		.into_iter()
-		.filter(|bundle| bundle.tags.iter().any(|tag| tag == "sandboxed"))
-		.collect::<Vec<_>>();
+	// Registry history also contains superseded bundles that share poll and
+	// cancel declarations with the current packages.
+	let validation = aidash_server::bootstrap::registry_validation_for(&f.store);
+	let offered = aidash_application::registry::system::packages::offered(
+		&validation,
+		&validation,
+		f.config.deployment.as_str(),
+	)
+	.unwrap()
+	.into_iter()
+	.filter(|group| group.bundle.tags.iter().any(|tag| tag == "sandboxed"))
+	.collect::<Vec<_>>();
 	assert!(
 		offered
 			.iter()
-			.any(|bundle| bundle.config["members"].to_string().contains("shell_poll")),
-		"offered bundles: {:?}",
-		offered.iter().map(|bundle| &bundle.id).collect::<Vec<_>>()
+			.flat_map(|group| &group.operations)
+			.any(|entry| entry.id == "aidash.shell_poll")
 	);
 	let approvals = offered
 		.iter()
-		.flat_map(|bundle| {
-			std::iter::once(json!({"id":bundle.id,"version":bundle.version})).chain(
-				bundle.config["members"]
-					.as_array()
-					.unwrap()
-					.iter()
-					.map(|member| json!({"id":member["id"],"version":member["version"]})),
-			)
-		})
-		// A Skill shared by several bundles is listed once: a repeated entry is
-		// refused as CATALOG_APPROVAL_DUPLICATE.
-		.fold(Vec::<serde_json::Value>::new(), |mut unique, entry| {
-			if !unique.contains(&entry) {
-				unique.push(entry);
-			}
-			unique
-		})
-		.into_iter()
-		.map(|entry| json!({"entry":entry,"enabled":true,"expected_revision":0}))
+		.flat_map(|group| std::iter::once(&group.bundle).chain(&group.operations))
+		.map(|entry| json!({"entry":{"id":entry.id,"version":entry.version},"enabled":true,"expected_revision":0,"scope":"node"}))
 		.collect::<Vec<_>>();
 	let (status, body) = request(
 		&app,
@@ -272,7 +259,7 @@ async fn operation_completion_wakes_worker_without_intermediate_model_call(
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
-	agent.config["bindings"].as_array_mut().unwrap().extend(offered.iter().map(|bundle| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":bundle.id,"version":bundle.version},"narrow":{}})));
+	agent.config["bindings"].as_array_mut().unwrap().extend(offered.iter().map(|group| json!({"kind":"bundle","target":{"registry_deployment":f.config.deployment,"id":group.bundle.id,"version":group.bundle.version},"narrow":{}})));
 	let (status, body) = request(&app, &token, "POST", "/api/registry", json!(agent)).await;
 	assert_eq!(status, 200, "{body}");
 	let (status, body) = request(&app, &token, "POST", "/api/authorization/acme/catalog", json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":"research","version":"1.1.0"},"expected_revision":0,"enabled":true})).await;

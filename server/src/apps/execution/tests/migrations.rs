@@ -1821,8 +1821,15 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		"{}",
 		String::from_utf8_lossy(&renewal.stderr)
 	);
-	let host_token =
-		moved_channel::host_issue(&first_db.server_url, &second_db.server_url, &source_pool).await;
+	// The test server runs without the API supervisor. Keep its normal
+	// five-second policy lease alive while the host command starts. Stop
+	// polling before move-node takes the same receipt for renewal.
+	let host_token = tokio::select! {
+		token = moved_channel::host_issue(&first_db.server_url, &second_db.server_url, &source_pool) => token,
+		result = aidash_server::bootstrap::follow_cell_policy(runtime.store.clone()) => {
+			panic!("Cell policy follower stopped: {result:?}")
+		}
+	};
 	history(&host_token)
 		.send()
 		.await
@@ -1996,14 +2003,12 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			.any(|entry| entry["message"]["id"] == after),
 		"{page}"
 	);
+	let offline_history = history(&alice.token).send().await.unwrap();
+	assert_eq!(offline_history.status().as_u16(), 503);
+	assert_eq!(offline_history.headers()["retry-after"], "1");
 	assert_eq!(
-		history(&alice.token)
-			.send()
-			.await
-			.unwrap()
-			.status()
-			.as_u16(),
-		503
+		offline_history.json::<serde_json::Value>().await.unwrap(),
+		serde_json::json!({"error": "service temporarily unavailable; retry"})
 	);
 	assert_eq!(
 		post("blocked during outage")
@@ -3512,6 +3517,7 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 		.await
 		.unwrap();
 	assert_eq!(loaded.title, "After native migration");
+	assert_eq!(loaded.card_thread_id(), None);
 	assert_eq!(loaded.revision, 0);
 	assert_eq!(loaded.card_thread_id, None);
 }
@@ -9294,7 +9300,9 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 		.bind(current).bind(&digest).execute(&pool).await.unwrap();
 	sqlx::query("INSERT INTO channel_attachments (id,tenant,thread_id,uploaded_by,idempotency_key,filename,media_type,sha256,size_bytes,object_id) VALUES ($1,'acme',$2,'alice',$3,'new','text/plain',$4,1,$5)")
 		.bind(new_attachment).bind(workspace).bind(Uuid::new_v4()).bind(&digest).bind(current).execute(&pool).await.unwrap();
-	let mut reverse = deployment_command(&fixture.url, fixture.directory.path());
+	// Reverse precisely the history under test. Restaging the full release
+	// adds future descendants to the graph parsed by the rollback planner.
+	let mut reverse = deployment::staged_deployment_command(&fixture.url, fixture.directory.path());
 	reverse.args(["migrate", "execution", "0112_content_blobs"]);
 	let output = tokio::time::timeout(Duration::from_secs(60), reverse.output())
 		.await
@@ -9305,6 +9313,9 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 		"{}",
 		String::from_utf8_lossy(&output.stderr)
 	);
+	let applied = recorded_keys(&fixture.connection).await;
+	assert!(applied.contains(&("execution".into(), "0112_content_blobs".into())));
+	assert!(!applied.contains(&("execution".into(), "0113_content_object_references".into())));
 	let remaining: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
 		.fetch_all(&pool)
 		.await
