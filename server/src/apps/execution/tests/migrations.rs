@@ -4125,6 +4125,8 @@ async fn management_refuses_fake_baseline_rollback_without_changing_data_or_hist
 async fn embedding_downgrade_cannot_remove_unresolved_dispatches(
 	#[future] fresh_database: MigrationFixture,
 ) {
+	use aidash_server::apps::knowledge::models::EmbeddingAttempt;
+
 	let fixture = fresh_database.await;
 	fixture.migrate().await;
 	fixture.tenant_root("acme").await;
@@ -4176,11 +4178,7 @@ async fn embedding_downgrade_cannot_remove_unresolved_dispatches(
 		.to_string(PostgresQueryBuilder);
 	fixture.connection.execute(&insert, vec![]).await.unwrap();
 	let before = recorded_keys(&fixture.connection).await;
-	let stored = Query::select()
-		.column(Alias::new("state"))
-		.from(Alias::new("embedding_attempts"))
-		.and_where(Expr::col("id").eq(Expr::value(id)))
-		.to_string(PostgresQueryBuilder);
+	let lease = DatabaseConnectionLease::register(fixture.connection.clone()).unwrap();
 	// A decision settles permission to send again. It cannot establish the
 	// result of an earlier physical dispatch, even when the person declined.
 	for state in ["uncertain", "sending", "approved", "declined"] {
@@ -4206,8 +4204,17 @@ async fn embedding_downgrade_cannot_remove_unresolved_dispatches(
 			"{state}: {error}"
 		);
 		assert_eq!(recorded_keys(&fixture.connection).await, before);
-		let rows = fixture.connection.fetch_all(&stored, vec![]).await.unwrap();
-		assert_eq!(rows[0].get::<String>("state").unwrap(), state);
+		// Read the original physical row through the model used for paid sends.
+		let retained = EmbeddingAttempt::objects()
+			.filter(EmbeddingAttempt::field_id().eq(id))
+			.get_with_db(&mut lease.handle())
+			.await
+			.unwrap();
+		assert_eq!(retained.state, state);
+		assert_eq!(
+			serde_json::to_value(&retained).unwrap()["build"],
+			"switch/4"
+		);
 	}
 }
 

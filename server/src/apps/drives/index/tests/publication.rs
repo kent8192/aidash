@@ -2,6 +2,28 @@
 use super::*;
 
 #[test]
+fn pinned_input_foreign_key_matches_the_staging_columns() {
+	use crate::apps::drives::models::DriveIndexInput;
+	use reinhardt::db::orm::Model;
+
+	// Pinning and admission use physical columns. Resolve the ORM's logical
+	// constraint fields to the same composite key as migration 0077.
+	let fields = DriveIndexInput::field_metadata();
+	let columns = DriveIndexInput::constraint_fields("drive_index_inputs_build_id_fkey")
+		.expect("the input must reference its build")
+		.into_iter()
+		.map(|name| {
+			fields
+				.iter()
+				.find(|field| field.name == name)
+				.expect("each foreign key field must be persisted")
+				.db_column_name()
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(columns, ["tenant", "build_id"]);
+}
+
+#[test]
 fn identical_bytes_are_reusable_only_under_the_same_interpretation() {
 	let mut file = aidash_domain::drive::File {
 		path: "notes.txt".into(),

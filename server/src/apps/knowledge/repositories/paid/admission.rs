@@ -264,7 +264,7 @@ async fn insert(
 	let record = EmbeddingAttempt::build()
 		.id(send.id)
 		.tenant(send.tenant.clone())
-		.build(send.build.key())
+		.build_key(send.build.key())
 		.portion(portion.key.clone())
 		.source(portion.source.to_owned())
 		.source_id(portion.id)
