@@ -109,3 +109,139 @@ async fn committing_an_aborted_transaction_fails_with_the_remembered_error(
 	assert!(committed.has_database_code("40P01"), "{committed:?}");
 	assert!(committed.is_transient_database(), "{committed:?}");
 }
+
+#[rstest]
+#[case::atomic(false)]
+#[case::atomic_write(true)]
+#[tokio::test]
+async fn orm_commit_reports_the_first_swallowed_database_error(
+	#[future] database: DatabaseFixture,
+	#[case] write: bool,
+) {
+	let db = database.await;
+	let pool = db.pool().await;
+	let work = async |tx: &mut reinhardt::db::orm::AtomicTransaction| -> crate::Result<()> {
+		let first = native::query(DEADLOCK).execute(&mut *tx).await.unwrap_err();
+		assert!(first.has_database_code("40P01"));
+		Ok(())
+	};
+	let result = if write {
+		pool.atomic_write(&TEST_FIXTURE, work).await
+	} else {
+		pool.atomic(&TEST_FIXTURE, work).await
+	};
+	let error = result.expect_err("an aborted transaction cannot acknowledge a commit");
+	assert!(error.has_database_code("40P01"), "{error:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn erased_savepoint_rollback_invalidates_authority_locks(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let pool = db.pool().await;
+	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let epoch = owner.lock_epoch();
+	owner.savepoint("before_lock").await.unwrap();
+	owner.distribution().take();
+	let borrowed: &mut dyn TransactionExecutor = owner.as_mut();
+	borrowed.rollback_to_savepoint("before_lock").await.unwrap();
+	assert_ne!(epoch, owner.lock_epoch());
+	assert!(!owner.distribution().held());
+	owner.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: DatabaseFixture) {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let db = database.await;
+	db.tenant("locked").await;
+	let pool = db.pool().await;
+	let lock = Query::select()
+		.column("name")
+		.from("tenants")
+		.and_where(Expr::col("name").eq("locked"))
+		.lock(LockType::Update)
+		.to_string(PostgresQueryBuilder);
+	let mut blocker = pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(&lock).execute(&mut *blocker).await.unwrap();
+	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let write = Query::update()
+		.table(Alias::new("nodes"))
+		.value("label", "uncommitted")
+		.and_where(Expr::col("tenant").eq("locked"))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		native::query(&write)
+			.execute(&mut *owner)
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	{
+		let mut waiting = Box::pin(native::query(&lock).execute(&mut *owner));
+		assert!(futures_util::poll!(&mut waiting).is_pending());
+	}
+	blocker.rollback().await.unwrap();
+	let result = owner.commit().await;
+	let check = Query::select()
+		.column("label")
+		.from("nodes")
+		.and_where(Expr::col("tenant").eq("locked"))
+		.to_string(PostgresQueryBuilder);
+	let label: String = native::query_scalar(&check)
+		.scalar_one(pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(label, "Default");
+	assert!(result.is_err(), "cancellation cannot acknowledge a commit");
+}
+
+#[rstest]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // Exercise a bypass through a raw Reinhardt handle.
+async fn borrowed_work_rejects_another_pool_before_checkout(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let pool = db.pool().await;
+	let other = db.pool().await;
+	pool.scoped(&TEST_FIXTURE, async |tx| {
+		let error = other
+			.begin_serializable(&TEST_FIXTURE)
+			.await
+			.err()
+			.expect("nested checkout");
+		assert!(error.has_database_code("nested_transaction"), "{error:?}");
+		tx.savepoint("still_usable").await?;
+		tx.release_savepoint("still_usable").await?;
+		Ok(())
+	})
+	.await
+	.unwrap();
+	pool.atomic(&TEST_FIXTURE, async |_tx| {
+		let error = other
+			.connection()
+			.begin()
+			.await
+			.err()
+			.expect("raw checkout");
+		assert_eq!(
+			error.database_error().unwrap().code(),
+			Some("nested_transaction")
+		);
+		Ok(())
+	})
+	.await
+	.unwrap();
+	other
+		.begin(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.commit()
+		.await
+		.unwrap();
+}
