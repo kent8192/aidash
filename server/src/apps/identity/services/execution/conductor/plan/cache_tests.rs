@@ -115,6 +115,7 @@ struct PlanFixture {
 	conductor_thread: Uuid,
 	subnode_a: Uuid,
 	subnode_b: Uuid,
+	member_task_b: Uuid,
 	stream_a: Stream,
 	completion_msg_a: Uuid,
 	alice: SubjectIdentity,
@@ -213,6 +214,28 @@ fn simple_topology_doc() -> aidash_domain::topology::Topology {
 		"why_entry_exit": "Single worker"
 	}))
 	.unwrap()
+}
+
+async fn create_member_task(
+	store: &crate::store::Store,
+	scope: &TenancyScope,
+	thread: Uuid,
+	title: &str,
+) -> Uuid {
+	let input = aidash_domain::NewTask {
+		task_model: None,
+		title: title.into(),
+		description: "Process the assigned work".into(),
+		goal: None,
+		requirements: json!({}),
+		dependencies: vec![],
+		parent_id: None,
+	};
+	store
+		.create_task(scope, thread, &input, "alice", None)
+		.await
+		.unwrap()
+		.id
 }
 
 async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>) -> PlanFixture {
@@ -366,7 +389,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 		},
 	)
 	.await;
-	let member_task_a = Uuid::new_v4();
+	let member_task_a = create_member_task(&store, &scope, sub_a.id, "Boundary").await;
 	append_committed(
 		&store,
 		&scope,
@@ -408,7 +431,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 		})),
 	)
 	.await;
-	let member_task_b = Uuid::new_v4();
+	let member_task_b = create_member_task(&store, &scope, sub_b.id, "Worker").await;
 	append_committed(
 		&store,
 		&scope,
@@ -519,6 +542,7 @@ async fn setup_plan_fixture(database: DatabaseFixture, cache: Arc<JournalCache>)
 		conductor_thread: conductor.id,
 		subnode_a: sub_a.id,
 		subnode_b: sub_b.id,
+		member_task_b,
 		stream_a,
 		completion_msg_a,
 		alice,
@@ -593,7 +617,10 @@ async fn cold_and_warm_in_memory_read_matches_tasks_outcomes_completion_and_queu
 	assert_eq!(queue_progress_for(&cold, "task-a"), (1, 1, 1));
 	assert_eq!(cold["results"][0]["version"], json!(fx.completion_msg_a));
 	assert!(cold["plan"]["entries"].get("task-a").is_some());
-	assert!(cold["plan"]["entries"].get("task-b").is_some());
+	assert_eq!(
+		cold["plan"]["entries"]["task-b"]["members"][0]["task_id"],
+		json!(fx.member_task_b)
+	);
 
 	// Also verify participant and queue item outcomes via read_cached.
 	let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
@@ -785,6 +812,13 @@ async fn real_redis_bidirectional_api_worker_reuse_and_independent_authority_rec
 				"subjects": {"ids": ["bob"]},
 				"actions": ["thread.read", "message.read"],
 				"resources": {"kinds": ["thread", "message"], "ids": [fx.conductor_thread.to_string(), fx.subnode_b.to_string()]}
+			},
+			{
+				"id": "bob-worker-task",
+				"effect": "allow",
+				"subjects": {"ids": ["bob"]},
+				"actions": ["task.read"],
+				"resources": {"kinds": ["task"], "ids": [fx.member_task_b.to_string()]}
 			}
 		]
 	}))
