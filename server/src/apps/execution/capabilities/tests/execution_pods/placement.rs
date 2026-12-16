@@ -186,11 +186,14 @@ async fn placement_resume_rechecks_effective_scratch_membership(#[future] pod: P
 }
 
 #[rstest::rstest]
-#[case::release(false)]
-#[case::revoked(true)]
+#[case::release(false, false)]
+#[case::revoked(true, false)]
+#[case::release_after_startup(false, true)]
+#[case::revoked_during_startup(true, true)]
 #[tokio::test]
 async fn prepared_command_reuses_its_operation_after_release(
 	#[case] revoke: bool,
+	#[case] delay_start: bool,
 	#[future] pod: Pod,
 ) {
 	let mut p = pod.await;
@@ -234,10 +237,37 @@ async fn prepared_command_reuses_its_operation_after_release(
 		p.poll(run.id, id).await["waiting_reason"],
 		blocked["waiting_reason"]
 	);
-	if let Some((owner, members)) = membership {
-		// Stop sweeps before releasing, then restart from persisted state.
+	// Keep the live release case. In the restart cases a fresh reconciler
+	// has to rediscover the command from its committed ticket alone.
+	let live = if delay_start || revoke {
 		worker.stop().await;
-		holder.rollback().await.unwrap();
+		None
+	} else {
+		Some(worker)
+	};
+	p.runner.lock().delay_pod_start = delay_start;
+	holder.rollback().await.unwrap();
+	if delay_start {
+		let startup = CapabilityWorker::start(&p);
+		let waiting = timeout(Duration::from_secs(20), async {
+			loop {
+				let (state, result) = p.operation(id).await;
+				assert_eq!(state, "prepared", "{result}");
+				if result["waiting_reason"] == "Task Pod starting" {
+					break result;
+				}
+				sleep(Duration::from_millis(50)).await;
+			}
+		})
+		.await
+		.expect("a Runner ensure cannot stand in for a Running observation");
+		startup.stop().await;
+		assert!(waiting.get("placement_wait").is_none(), "{waiting}");
+		assert!(waiting["placement_recheck"].is_string(), "{waiting}");
+		assert_eq!(p.runner.calls("/v2/commands/submit"), 0);
+		p.runner.lock().delay_pod_start = false;
+	}
+	if let Some((owner, members)) = membership {
 		common::expect(
 			common::post(
 				&p.app,
@@ -254,6 +284,7 @@ async fn prepared_command_reuses_its_operation_after_release(
 				let (state, result) = p.operation(id).await;
 				if matches!(state.as_str(), "failed" | "cancelled") {
 					assert!(result.get("placement_wait").is_none());
+					assert!(result.get("placement_recheck").is_none());
 					break;
 				}
 				assert_eq!(state, "prepared");
@@ -267,13 +298,15 @@ async fn prepared_command_reuses_its_operation_after_release(
 		p.close().await;
 		return;
 	}
-	holder.rollback().await.unwrap();
+	let worker = live.unwrap_or_else(|| CapabilityWorker::start(&p));
 	let done = p.poll_until(run.id, id, &["completed"]).await;
 	assert_eq!(done["exit_code"], 0);
 	worker.stop().await;
 	let submits = p.runner.bodies("/v2/commands/submit");
 	assert_eq!(submits.len(), 1);
 	assert_eq!(&submits[0]["operation_id"], id);
-	assert!(p.operation(id).await.1.get("placement_wait").is_none());
+	let (_, completed) = p.operation(id).await;
+	assert!(completed.get("placement_wait").is_none());
+	assert!(completed.get("placement_recheck").is_none());
 	p.close().await;
 }

@@ -12620,8 +12620,11 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 /// Deployment fencing covers both kinds of pending owner. Check the actual
 /// reverse DDL, including what it sees without an active Tenant scope.
 #[rstest]
+#[case::contended(false)]
+#[case::awaiting_pod_start(true)]
 #[tokio::test]
 async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced(
+	#[case] starting: bool,
 	#[future] fresh_database: MigrationFixture,
 ) {
 	use aidash_domain::run_state::{PlacementWait, RecoveryState, RunState, encode};
@@ -12770,7 +12773,11 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 				Expr::value(1_i64),
 				Expr::value(json!([])),
 				Expr::value(json!({"runtime":"pod","scratch_space_id":space})),
-				Expr::value(json!({"placement_wait":wait})),
+				Expr::value(if starting {
+					json!({"waiting_reason":"Task Pod starting","placement_recheck":wait.ticket})
+				} else {
+					json!({"placement_wait":wait})
+				}),
 			])
 			.to_string(PostgresQueryBuilder),
 	] {
@@ -12785,6 +12792,18 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 		.and_where(Expr::col("id").eq(Expr::value(command)))
 		.to_string(PostgresQueryBuilder);
 	let error = sqlx::query(&submit).execute(&mut *stale).await.unwrap_err();
+	assert!(error.to_string().contains("placement ticket"), "{error}");
+	stale.rollback().await.unwrap();
+	let mut stale = begin_fixture_deployment(&pool).await.unwrap();
+	let forget = Query::update()
+		.table("core_operations")
+		.value(
+			Alias::new("result"),
+			json!({"waiting_reason":"Space Base staging"}),
+		)
+		.and_where(Expr::col("id").eq(Expr::value(command)))
+		.to_string(PostgresQueryBuilder);
+	let error = sqlx::query(&forget).execute(&mut *stale).await.unwrap_err();
 	assert!(error.to_string().contains("placement ticket"), "{error}");
 	stale.rollback().await.unwrap();
 	let reverse =

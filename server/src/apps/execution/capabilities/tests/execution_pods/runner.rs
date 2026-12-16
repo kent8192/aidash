@@ -35,6 +35,8 @@ pub struct State {
 	/// Task Pods accepted by ensure, keyed by Pod id. The observation poll
 	/// lists each one as started (#1731 contract).
 	pub pods: BTreeMap<String, Value>,
+	/// Accept ensure but withhold Running until the test releases startup.
+	pub delay_pod_start: bool,
 	/// The volume claim of each Task Layer, keyed by Layer id. The poll lists
 	/// them; `/v2/layer/release` deletes one.
 	pub claims: BTreeMap<String, String>,
@@ -409,7 +411,8 @@ impl FakeRunner {
 						"pod_id": row["pod_id"], "task_layer_id": row["task_layer_id"],
 						"pod_generation": row["generation"], "task_generation": row["task_generation"],
 						"uid": format!("uid-{}", row["pod_id"].as_str().unwrap_or_default()),
-						"node": "node-1", "ready": row["ready"], "claim_uid": row["claim_uid"],
+						"node": "node-1", "ready": !state.delay_pod_start && row["ready"] == true,
+						"claim_uid": row["claim_uid"],
 						"reservation": null, "capacity": null,
 					})
 				})
