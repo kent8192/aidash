@@ -694,6 +694,29 @@ struct Item {
         tree.write("enterprise/server/src/models.rs", model.replace("    price:", "    #[field]\n    price:"))
         self.assertEqual(static_checks.check_model_fields(tree.root), [])
 
+    def test_model_setters_cannot_shadow_the_builder(self):
+        path = "server/src/models.rs"
+        models = """#[model(app_label = "orders")]
+struct Order {
+    #[field]
+    pub build: String,
+}
+#[reinhardt::model(app_label = "orders")]
+struct Item {
+    #[rel(foreign_key, db_column = "build_id")]
+    pub(crate) r#build: ForeignKeyField<Build>,
+}
+struct Request {
+    build: String,
+}"""
+        tree = self.tree().write(path, models).commit()
+        errors = static_checks.check_model_fields(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        for error in errors:
+            self.assertIn("build()", error)
+        tree.write(path, models.replace("pub build:", "pub build_key:").replace("r#build:", "index_build:"))
+        self.assertEqual(static_checks.check_model_fields(tree.root), [])
+
     def test_mod_rs_is_rejected(self):
         tree = self.tree().write("src/store/mod.rs", "\n").commit()
         self.assertEqual(len(static_checks.check_mod_rs(tree.root)), 1)

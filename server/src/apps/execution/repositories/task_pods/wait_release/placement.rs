@@ -1,7 +1,7 @@
 //! Reclaim against a committed capacity request, outside Tool authorization.
 //! A pass can free resources. Only a newly authorized caller can place a Pod.
 use super::*;
-use reinhardt::query::{ExprTrait as _, LockBehavior, LockType, QueryStatementBuilder as _};
+use reinhardt::query::{LockBehavior, LockType};
 
 pub(super) struct Request<'a> {
 	pub tenant: &'a str,

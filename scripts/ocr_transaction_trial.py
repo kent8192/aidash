@@ -9,7 +9,9 @@ Supply the following arrays, with times relative to the same UTC origin.
 * submitted: one row per committed Item, with item, page and source_digest
   from the original request. Include pending and unsuccessful Items.
 * completions: seconds, page, item, task from committed successful settlements
-  joined to the original page request and the final completed projection.
+  joined to the original page request and the final completed projection. Include
+  the Journal receipt (Subnode and sequence) to distinguish repeated reads of
+  one settlement from two committed settlements for the same Task.
 * usage: seconds (attempt start), outcome, input_tokens and cache_read_tokens.
 * database: pg_stat_database counters at hours 0, 1, 2, 3. Include hour,
   database, postmaster_start, stats_reset, blks_hit, blks_read and deadlocks.
@@ -145,6 +147,7 @@ def summarize(trial):
     requested = submitted_pages(trial, failures, holds)
     completed = [0, 0, 0]
     pages, items, tasks = {}, {}, {}
+    receipts = {}
     for row in sorted(trial["completions"], key=lambda value: value["seconds"]):
         hour = window(row)
         if hour is None:
@@ -157,7 +160,15 @@ def summarize(trial):
             or not task
         ):
             raise ValueError("a completed item needs a valid source page and Task")
-        if pages.get(page) == (item, task):
+        receipt = row.get("receipt")
+        if receipt is not None:
+            if not isinstance(receipt, str) or not receipt.strip():
+                raise ValueError("expected a Journal receipt identifier")
+            owner = receipts.setdefault(receipt, (page, item, task))
+            if owner != (page, item, task):
+                failures.append(f"receipt reused across completions for page {page}")
+                continue
+        if pages.get(page) == (item, task, receipt):
             continue  # A repeated extraction of the same receipt.
         if page in requested and requested[page] != item:
             failures.append(f"wrong Item completed page {page}")
@@ -165,7 +176,7 @@ def summarize(trial):
         if page in pages or item in items or task in tasks:
             failures.append(f"conflicting completion for page {page}")
             continue
-        pages[page] = (item, task)
+        pages[page] = (item, task, receipt)
         items[item] = tasks[task] = page
         completed[hour] += 1
     if trial["exhausted"] or len(pages) == trial["page_count"]:
