@@ -30,6 +30,12 @@ fn cached(store: &Store) -> Option<Reading> {
 		.map(|(_, reading)| *reading)
 }
 
+/// Tool preparation may borrow an outer Access. Use the capacity poller's
+/// latest observation, with the same unknown-capacity policy as a failed GET.
+pub(crate) fn observed_free_bytes(store: &Store) -> Option<u64> {
+	cached(store).and_then(|reading| reading.free)
+}
+
 pub(super) fn profile(store: &Store) -> Option<super::storage::Profile> {
 	cached(store).map(|reading| reading.profile)
 }

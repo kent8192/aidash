@@ -118,9 +118,9 @@ async fn context(
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
-	// Read before the transaction: it may ask the Runner (#1384 decision 12).
+	// Tool callers still hold Access. Only consult the detached storage poll.
 	let cluster_free = if allocate {
-		crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(store).await
+		crate::apps::execution::repositories::task_pods::cluster::observed_free_bytes(store)
 	} else {
 		None
 	};
@@ -204,7 +204,8 @@ async fn context(
 		.await?;
 		live_blocked = release.live_blocked;
 		if release.released_any && cluster_wide {
-			let free = storage::refresh(store).await;
+			// Stowing is asynchronous. Retry from a later poll if room is still short.
+			let free = storage::observed_free_bytes(store);
 			binding = Err(storage::refusal(
 				free,
 				requested.task_capacity.unwrap_or_default().storage_bytes,
@@ -630,6 +631,12 @@ impl PodOperationRepository for Repository<'_> {
 				|| aidash_application::capabilities::pod::is_pre_dispatch_refused(operation));
 		if defer_for_storage {
 			require_writable_storage(self.store, &operation.tenant, task).await?;
+		}
+		if operation.state == "prepared" {
+			crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
+				self.store,
+			)
+			.await;
 		}
 		let result = context(
 			self.store,
