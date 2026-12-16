@@ -322,14 +322,20 @@ fn advisory(key: SimpleExpr, granted: bool) -> reinhardt::query::SelectStatement
 		.from("pg_locks")
 		.and_where(Expr::col("locktype").eq("advisory"))
 		.and_where(Expr::col("granted").eq(granted))
-		.and_where(Expr::cust("objsubid = 1"))
-		.and_where(Expr::cust("((classid::bigint << 32) | objid::bigint)").eq(key))
+		.and_where(Expr::col("objsubid").eq(1))
+		.and_where(
+			Expr::col("classid")
+				.cast_as("int8")
+				.left_shift(32)
+				.bit_or(Expr::col("objid").cast_as("int8"))
+				.eq(key),
+		)
 		.and_where(
 			Expr::col("pid").in_subquery(
 				Query::select()
 					.column("pid")
 					.from("pg_stat_activity")
-					.and_where(Expr::cust("datname = current_database()"))
+					.and_where(in_this_database())
 					.to_owned(),
 			),
 		)
@@ -351,10 +357,13 @@ async fn assert_released(observer: &Pool, pids: &[i32]) {
 	let sql = Query::select()
 		.column("pid")
 		.from("pg_stat_activity")
-		.and_where(Expr::cust("datname = current_database()"))
+		.and_where(in_this_database())
 		.and_where(Expr::col("pid").is_in(pids.iter().copied()))
 		.and_where(Expr::col("xact_start").is_not_null())
-		.and_where(Expr::cust("pid <> pg_backend_pid()"))
+		.and_where(Expr::col("pid").ne(SimpleExpr::FunctionCall(
+			"pg_backend_pid".into_iden(),
+			vec![],
+		)))
 		.to_string(PostgresQueryBuilder);
 	// Returning a cancelled statement to the pool can finish its rollback
 	// asynchronously. Do not leave a waiter alive even on the red path.
@@ -364,7 +373,7 @@ async fn assert_released(observer: &Pool, pids: &[i32]) {
 		.unwrap()
 		.is_some()
 	{
-		tokio::task::yield_now().await;
+		tokio::time::sleep(Duration::from_millis(10)).await;
 	}
 }
 

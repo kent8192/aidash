@@ -15,9 +15,12 @@ enum Placement {
 
 impl Queue {
 	async fn space_wait(&self, writer: i32) -> i32 {
-		let key = SimpleExpr::CustomWithExpr(
-			"hashtextextended(?, 0)".into(),
-			vec![Expr::value(format!("task-pods:acme:{}", self.rig.space)).into()],
+		let key = SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("task-pods:acme:{}", self.rig.space)).into(),
+				Expr::value(0_i64).into(),
+			],
 		);
 		let sql = advisory(key, false)
 			.and_where(blocked_by(writer))
@@ -40,7 +43,10 @@ impl Queue {
 		let store = &self.rig.store;
 		let limit = native::query_scalar::<String>(
 			&Query::select()
-				.expr(Expr::cust("current_setting('statement_timeout')"))
+				.expr(SimpleExpr::FunctionCall(
+					"current_setting".into_iden(),
+					vec![Expr::value("statement_timeout").into()],
+				))
 				.to_string(PostgresQueryBuilder),
 		)
 		.scalar_one(store.control_pool.in_scope(&self.rig.scope))
