@@ -204,6 +204,7 @@ struct State {
 	progress: Mutex<Vec<(InferenceAttemptId, Vec<InferenceProgress>)>>,
 	interruption: tokio::sync::watch::Sender<Option<InferenceInterruption>>,
 	deny_recheck: bool,
+	recheck_delay: Option<Duration>,
 	fail_append: bool,
 	/// Appends never complete, as when another transaction holds the Run row.
 	block_append: bool,
@@ -1358,6 +1359,10 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn recheck_inference(&self) -> Result<()> {
 		self.record("authority.recheck");
+		if let Some(delay) = self.0.recheck_delay {
+			tokio::time::sleep(delay).await;
+			self.record("authority.rechecked");
+		}
 		if self.0.deny_recheck {
 			Err(Error::Forbidden)
 		} else {
@@ -1813,6 +1818,9 @@ impl ModelProvider for Backend {
 		}
 		request.ensure_fits(self.0.summarizer_window).unwrap();
 		self.record("provider.infer");
+		if progress.cache_probe().is_some_and(|probe| probe.rebuild) {
+			self.record("provider.compatibility_rebuild");
+		}
 		self.0.requests.lock().unwrap().push(request);
 		if self.0.stall_provider.load(Ordering::SeqCst) {
 			std::future::pending::<()>().await;
@@ -2014,6 +2022,7 @@ fn fixture() -> Fixture {
 		progress: Mutex::new(vec![]),
 		interruption: tokio::sync::watch::channel(None).0,
 		deny_recheck: false,
+		recheck_delay: None,
 		fail_append: false,
 		block_append: false,
 		cancel_inference: false,
@@ -4869,6 +4878,48 @@ async fn new_input_mid_stream_discards_the_attempt_and_replans_with_it(
 		fixture.backend.outcomes(),
 		[[ProgressOutcome::Discarded], [ProgressOutcome::Accepted]]
 	);
+}
+
+#[rstest]
+#[case::permitted(false)]
+#[case::revoked(true)]
+#[tokio::test(start_paused = true)]
+async fn provider_finishing_during_a_recheck_preserves_usage_and_waits_for_authority(
+	fixture: Fixture,
+	#[case] revoked: bool,
+) {
+	let mut fixture = thinking(fixture);
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.recheck_delay = Some(Duration::from_secs(1));
+	state.deny_recheck = revoked;
+	fixture
+		.backend
+		.script(vec![Step::Sleep(Duration::from_millis(1500))]);
+
+	let result = advance_sources(&mut fixture).await;
+
+	let calls = fixture.backend.calls();
+	let reply = position(&calls, "provider.response");
+	assert!(position(&calls, "authority.recheck") < reply);
+	assert!(reply < position(&calls, "authority.rechecked"));
+	assert!(calls.contains(&"reservation.settle"));
+	let usage = fixture.backend.0.usage.lock().unwrap();
+	assert!(matches!(
+		usage.as_slice(),
+		[(_, Some(UsageOutcome::Completed(_)))]
+	));
+	if revoked {
+		assert!(matches!(result, Err(Error::Forbidden)));
+		assert_eq!(fixture.run.phase(), RunPhase::Thinking);
+		assert_eq!(
+			fixture.backend.outcomes(),
+			[[ProgressOutcome::Interrupted(InterruptionReason::Revoked)]]
+		);
+	} else {
+		result.unwrap();
+		assert_eq!(fixture.run.phase(), RunPhase::ToolCall);
+		assert_eq!(fixture.backend.outcomes(), [[ProgressOutcome::Accepted]]);
+	}
 }
 
 #[rstest]
@@ -8108,6 +8159,16 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 	assert_eq!(count(&canonical, "source.memory"), 1);
 	let requests = canonical.backend.0.requests.lock().unwrap();
 	assert!(requests[1].instructions.contains("Pinned Skills: changed"));
+	drop(requests);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
+
+	// A second load of the same Skill bumps the revision without
+	// changing the prompt. The prefix must remain fully protected.
+	*canonical.backend.0.skill_revision.lock().unwrap() = Some(3);
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	assert_eq!(count(&canonical, "provider.infer"), 3);
+	assert_eq!(count(&canonical, "provider.compatibility_rebuild"), 1);
 }
 
 /// Fixed content that leaves less headroom than the Run-stable quota must

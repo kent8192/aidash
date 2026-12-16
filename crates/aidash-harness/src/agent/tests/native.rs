@@ -200,6 +200,7 @@ async fn service_guidance_follows_discovery_without_changing_the_request_head(
 			on_demand_service_guidance: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 	for (step, name) in [None, Some("private-search"), Some("private-help"), None]
@@ -296,6 +297,7 @@ async fn first_journal_tools_follow_the_existing_head_after_offload(
 			rendering: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 	assert!(advance_sources(&mut canonical).await.is_err());
@@ -345,6 +347,7 @@ async fn pinned_cache_rendering_keeps_initial_context_on_summary_refresh(
 			rendering: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 	let mut rendered = Vec::new();
@@ -1125,6 +1128,7 @@ fn pin_summary_cache(fixture: &mut Fixture) {
 			model_calls: true,
 			..Default::default()
 		},
+		task_state: false,
 		salt_version: 1,
 	});
 }

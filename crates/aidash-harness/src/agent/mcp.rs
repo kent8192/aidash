@@ -744,12 +744,14 @@ impl Executor<'_> {
 				Some(aidash_domain::model_call::Purpose::McpSampling),
 			)
 			.await;
+			let mut recheck = InferenceRecheck::default();
 			let result = tokio::select! {
 				// Sampling has no turn in which the model could correct broken arguments (#1193).
 				result = timings::model(provider.infer_attempt(request, &progress, &mut plan_retry)) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
 				_ = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
-				error = wait_for_inference_refusal(call.guard) => Err(error),
+				error = recheck.wait(Some(call.guard)) => Err(error),
 			};
+			let checked = recheck.finish().await;
 			let outcome = match &result {
 				Ok(response) => UsageOutcome::Completed(response.reported.clone()),
 				Err(error) => match error.terminal_usage() {
@@ -806,6 +808,7 @@ impl Executor<'_> {
 					.resume()
 					.await
 					.map_err(|error| (InterruptionReason::StreamError, error))?;
+				checked.map_err(|error| (InterruptionReason::Revoked, error))?;
 				call.guard
 					.resume()
 					.await

@@ -337,7 +337,9 @@ impl<'de> Deserialize<'de> for Context {
 		let valid = match (stored.native_revision, stored.cache_pin) {
 			(Native | NativeV4, None) => true,
 			(NativeV5, Some(pin)) => pin.features.rendering,
-			(NativeV4, Some(pin)) => !pin.features.rendering && pin.features != Default::default(),
+			(NativeV4, Some(pin)) => {
+				!pin.task_state && !pin.features.rendering && pin.features != Default::default()
+			}
 			_ => false,
 		};
 		if !valid || stored.cache_pin.is_some_and(|pin| !pin.features.valid()) {

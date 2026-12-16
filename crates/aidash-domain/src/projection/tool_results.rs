@@ -264,6 +264,7 @@ mod tests {
 				tool_results: true,
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		});
 		let projection = native_context(&ctx, &json!({}));
@@ -303,6 +304,7 @@ mod tests {
 					tool_results: true,
 					..Default::default()
 				},
+				task_state: false,
 				salt_version: 1,
 			}),
 			..Default::default()
@@ -350,6 +352,7 @@ mod tests {
 					tool_results: true,
 					..Default::default()
 				},
+				task_state: false,
 				salt_version: 1,
 			}),
 			..Default::default()

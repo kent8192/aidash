@@ -386,9 +386,10 @@ impl Error {
 		}
 	}
 
-	/// Only the gate that precedes provider I/O can attest to this.
+	/// Admission and request encoding can both stop a call before provider I/O.
 	pub fn provider_dispatch_blocked(&self) -> bool {
-		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>())
+		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>()
+			|| source.is::<ports::cache::PrefixViolation>())
 	}
 
 	/// The provider's refusal to take the request now (#1403).

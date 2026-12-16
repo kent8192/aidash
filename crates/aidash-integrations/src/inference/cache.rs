@@ -793,11 +793,14 @@ pub(super) fn encode(
 			verified_position(&old.snapshot, &diagnostic, body, request, probe, &key, keys);
 	}
 	if diagnostic.evidence.violation || diagnostic.evidence.cause == Cause::UnexpectedRouting {
-		debug_assert!(
-			!probe.strict,
-			"pinned Native prefix contract violated in {:?}",
-			diagnostic.evidence.divergence
-		);
+		// Reject this attempt in development without unwinding the worker.
+		// The harness still needs the witness and the pre-dispatch outcome.
+		if cfg!(debug_assertions) && probe.strict {
+			let failure =
+				aidash_application::ports::cache::PrefixViolation(diagnostic.evidence.divergence);
+			probe.offer(diagnostic);
+			return Err(crate::Error::Port(Box::new(failure)));
+		}
 		tracing::warn!(section = ?diagnostic.evidence.divergence, "Native prefix changed unexpectedly");
 	}
 	probe.offer(diagnostic);
@@ -832,7 +835,7 @@ mod tests {
 		)
 	}
 
-	fn observe(probe: &CacheProbe, request: &ModelRequest, body: &Value) -> Diagnostic {
+	fn encode_fixture(probe: &CacheProbe, request: &ModelRequest, body: &Value) -> Result<Vec<u8>> {
 		let keys = CacheSaltKeys::new(
 			&[
 				CacheSaltKey {
@@ -847,7 +850,7 @@ mod tests {
 			2,
 		)
 		.unwrap();
-		let bytes = encode(
+		encode(
 			body,
 			request,
 			"fixture",
@@ -855,7 +858,10 @@ mod tests {
 			Some(&keys),
 			probe,
 		)
-		.unwrap();
+	}
+
+	fn observe(probe: &CacheProbe, request: &ModelRequest, body: &Value) -> Diagnostic {
+		let bytes = encode_fixture(probe, request, body).unwrap();
 		assert_eq!(bytes, serde_json::to_vec(body).unwrap());
 		let diagnostic = probe.take().unwrap();
 		let serialized = serde_json::to_string(&diagnostic).unwrap();
@@ -1086,6 +1092,7 @@ mod tests {
 		// Change exactly one input at a time. A reported cache miss by
 		// itself cannot tell which of these transformations occurred.
 		for section in [
+			Section::Instructions,
 			Section::CapabilityIndex,
 			Section::Skills,
 			Section::Tools,
@@ -1094,6 +1101,9 @@ mod tests {
 			let mut probe = third();
 			let mut changed = body.clone();
 			match section {
+				Section::Instructions => {
+					changed[array][0]["content"] = json!("rewritten\nindex A\nskill A")
+				}
 				Section::CapabilityIndex => {
 					probe.index = "index B".into();
 					changed[array][0]["content"] = json!("contract\nindex B\nskill A");
@@ -1110,6 +1120,28 @@ mod tests {
 			assert!(evidence.violation);
 			assert_eq!(evidence.divergence, Some(section));
 			assert_eq!(evidence.required_bytes, appended.evidence.required_bytes);
+
+			// Pinned routes fail the dispatch in development only. Both builds
+			// keep the same violation for settlement, including its denominator.
+			probe.strict = true;
+			let result = encode_fixture(&probe, &request, &changed);
+			if cfg!(debug_assertions) {
+				let error = result.unwrap_err();
+				assert!(error.provider_dispatch_blocked());
+				let crate::Error::Port(source) = error else {
+					panic!("expected a dispatch refusal")
+				};
+				let failure = source
+					.downcast_ref::<aidash_application::ports::cache::PrefixViolation>()
+					.unwrap();
+				assert_eq!(failure.0, Some(section));
+			} else {
+				assert_eq!(result.unwrap(), serde_json::to_vec(&changed).unwrap());
+			}
+			let pinned = probe.take().unwrap().evidence;
+			assert!(pinned.violation);
+			assert_eq!(pinned.divergence, Some(section));
+			assert_eq!(pinned.required_bytes, evidence.required_bytes);
 		}
 	}
 
@@ -1378,21 +1410,6 @@ mod tests {
 		assert!(!declared.evidence.violation);
 	}
 
-	#[cfg(debug_assertions)]
-	#[rstest]
-	#[should_panic(expected = "pinned Native prefix contract violated")]
-	fn a_pinned_unexpected_prefix_change_stops_a_development_dispatch() {
-		let request = ModelRequest {
-			instructions: "contract".into(),
-			..Default::default()
-		};
-		let mut body = request.input_body();
-		let first = observe(&probe("tenant-a", 1, None), &request, &body);
-		let mut next = probe("tenant-a", 1, Some(first.snapshot));
-		next.strict = true;
-		body["messages"][0]["content"] = json!("rewritten");
-		observe(&next, &request, &body);
-	}
 	#[rstest]
 	#[case(InputFormat::Chat, "messages", "system", "content", "image_url")]
 	#[case(InputFormat::Responses, "input", "developer", "content", "input_image")]
