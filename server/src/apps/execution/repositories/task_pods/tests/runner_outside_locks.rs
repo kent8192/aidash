@@ -2,6 +2,7 @@
 //! Scratch Space available. Placement and Stint start only queue Runner work.
 use super::machines::{Gate, Rig, observed, started};
 use super::*;
+use crate::{apps::execution::models::task_pods::TaskLayerCommand, database::sweep};
 use aidash_domain::scratch::lifecycle::{Command, Outcome};
 use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
@@ -390,4 +391,139 @@ async fn stint_start_when_space_base_moved_pins_and_records_idle_stop_and_take_s
 		),
 		"{commands:?}"
 	);
+}
+
+async fn pending_snapshots(rig: &Rig, count: usize, claim: &str) -> Uuid {
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, observed(&placed, started(claim), now), now)
+		.await;
+	// Remove the obsolete Ensure before measuring snapshot attempts.
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	assert!(rig.commands(layer).await.is_empty());
+	for _ in 0..count {
+		let stint_id = rig.stint(task).await;
+		rig.step(
+			layer,
+			Event::StintEnded { stint_id },
+			lifecycle::clock(Utc::now()),
+		)
+		.await;
+	}
+	layer
+}
+
+async fn due(rig: &Rig, layer: Uuid) -> Vec<TaskLayerCommand> {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let rows = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
+		.order_by(&["created_at", "id"])
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	rows
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_checkpoint_never_overtakes_a_locked_head_on_the_same_layer(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (rig, control, _server) = barrier_runner(&db, tar(&[]), false).await;
+	let first = pending_snapshots(&rig, 2, "claim-a").await;
+	let second = pending_snapshots(&rig, 1, "claim-b").await;
+	let commands = due(&rig, first).await;
+	assert_eq!(commands.len(), 2);
+	let pending = rig.rows(first).await.checkpoints;
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert_eq!(
+		TaskLayerCommand::objects()
+			.filter(TaskLayerCommand::field_id().eq(commands[0].id))
+			.select_for_update()
+			.all_with_executor(&mut *holder)
+			.await
+			.unwrap()
+			.len(),
+		1
+	);
+	timeout(CONCURRENT_TIMEOUT, outbox::run(&rig.store))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(rig.rows(second).await.checkpoints[0].state, "saved");
+	assert_eq!(rig.rows(first).await.checkpoints, pending);
+	let refusal = timeout(CONCURRENT_TIMEOUT, outbox::run_layer_now(&rig.store, first))
+		.await
+		.unwrap()
+		.unwrap_err();
+	assert!(sweep::busy(&refusal));
+	assert_eq!(due(&rig, first).await, commands);
+	assert_eq!(control.calls().len(), 1);
+	holder.rollback().await.unwrap();
+	outbox::run(&rig.store).await.unwrap();
+	let after = rig.rows(first).await.checkpoints;
+	assert_eq!(after[0].state, "saved");
+	assert_eq!(after[1], pending[1]);
+	outbox::run(&rig.store).await.unwrap();
+	assert!(
+		rig.rows(first)
+			.await
+			.checkpoints
+			.iter()
+			.all(|c| c.state == "saved")
+	);
+	assert_eq!(control.calls().len(), 3);
+	assert!(due(&rig, first).await.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_busy_snapshot_receipt_restores_the_due_command_without_a_failure(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (rig, control, _server) = barrier_runner(&db, tar(&[]), true).await;
+	let layer = pending_snapshots(&rig, 1, "claim-a").await;
+	let commands = due(&rig, layer).await;
+	let pending = rig.rows(layer).await.checkpoints;
+	let hold = async {
+		control.snapshot.entered.notified().await;
+		let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert_eq!(
+			TaskLayer::objects()
+				.filter(TaskLayer::field_id().eq(layer))
+				.select_for_update()
+				.all_with_executor(&mut *holder)
+				.await
+				.unwrap()
+				.len(),
+			1
+		);
+		control.snapshot.release.notify_one();
+		holder
+	};
+	let (holder, result) = timeout(CONCURRENT_TIMEOUT, async {
+		tokio::join!(hold, outbox::run_layer_now(&rig.store, layer))
+	})
+	.await
+	.unwrap();
+	assert!(sweep::busy(&result.unwrap_err()));
+	holder.rollback().await.unwrap();
+	assert_eq!(rig.rows(layer).await.checkpoints, pending);
+	assert_eq!(
+		due(&rig, layer).await,
+		commands,
+		"busy acknowledgement must not cost an hour or a retry"
+	);
+	control.snapshot.release.notify_one();
+	timeout(CONCURRENT_TIMEOUT, outbox::run_layer_now(&rig.store, layer))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
+	assert_eq!(control.calls().len(), 2);
+	assert!(due(&rig, layer).await.is_empty());
 }

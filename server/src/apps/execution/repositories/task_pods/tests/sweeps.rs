@@ -1,12 +1,24 @@
 //! Independent sweep attempts against the server-owned Task Layer machines.
-use super::{machines::Rig, *};
+use super::{
+	machines::{Rig, observation_runner, observed, started},
+	*,
+};
+use crate::{
+	apps::execution::models::task_pods::{LayerCheckpoint, LayerStintEnd},
+	database::sweep,
+};
+use std::{
+	sync::{Arc, Mutex},
+	time::Duration,
+};
+use tokio::time::timeout;
 
 #[rstest::rstest]
 #[tokio::test]
 async fn sweep_implicit_write_wait_is_bounded_and_does_not_change_foreground_transactions(
 	#[future] database: DatabaseFixture,
 ) {
-	use crate::database::{native, sweep};
+	use crate::database::native;
 	use reinhardt::query::{IntoIden as _, SimpleExpr};
 
 	let db = database.await;
@@ -66,4 +78,271 @@ async fn sweep_implicit_write_wait_is_bounded_and_does_not_change_foreground_tra
 	assert_eq!(restored, ordinary);
 	tx.commit().await.unwrap();
 	assert_eq!(rig.rows(layer).await.pod.unwrap(), pod);
+}
+
+async fn running_layer(rig: &Rig, claim: &str) -> (Uuid, Uuid) {
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, observed(&placed, started(claim), now), now)
+		.await;
+	(task, layer)
+}
+
+enum Required {
+	Task,
+	Pod,
+	LatestCheckpoint,
+}
+
+#[rstest::rstest]
+#[case::busy_task(Required::Task)]
+#[case::busy_pod(Required::Pod)]
+#[case::busy_newest_checkpoint(Required::LatestCheckpoint)]
+#[tokio::test]
+async fn sweep_release_passes_a_busy_layer_and_returns_after_unlock(
+	#[future] database: DatabaseFixture,
+	#[case] required: Required,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (a, first) = running_layer(&rig, "first").await;
+	let (b, second) = running_layer(&rig, "second").await;
+	for _ in 0..2 {
+		let stint_id = rig.stint(a).await;
+		rig.step(
+			first,
+			Event::StintEnded { stint_id },
+			lifecycle::clock(Utc::now()),
+		)
+		.await;
+	}
+	rig.end_task(a).await;
+	rig.end_task(b).await;
+	let before = rig.rows(first).await;
+	assert_eq!(before.checkpoints.len(), 2);
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	match required {
+		Required::Task => {
+			inspection::task_info(&mut *holder, a, true)
+				.await
+				.unwrap()
+				.unwrap();
+		}
+		Required::Pod => {
+			let id = before.pod.as_ref().unwrap().id;
+			assert_eq!(
+				TaskPod::objects()
+					.filter(TaskPod::field_id().eq(id))
+					.select_for_update()
+					.all_with_executor(&mut *holder)
+					.await
+					.unwrap()
+					.len(),
+				1
+			);
+		}
+		Required::LatestCheckpoint => {
+			let newest = before.checkpoints.last().unwrap();
+			assert_eq!(
+				LayerCheckpoint::objects()
+					.filter(LayerCheckpoint::field_id().eq(newest.id))
+					.select_for_update()
+					.all_with_executor(&mut *holder)
+					.await
+					.unwrap(),
+				vec![newest.clone()]
+			);
+		}
+	}
+	timeout(Duration::from_secs(5), events::deliver(&rig.store))
+		.await
+		.expect("one required row must not stall the feed")
+		.unwrap();
+	let peer = rig.slot(second).await;
+	assert!(peer.layer.task_ended);
+	assert_eq!(peer.pod.unwrap().state, PodState::Draining);
+	holder.rollback().await.unwrap();
+	let after = rig.rows(first).await;
+	assert_eq!(after.layer, before.layer);
+	assert_eq!(after.pod, before.pod);
+	assert_eq!(
+		after.checkpoints, before.checkpoints,
+		"no false failures, rescheduling or fallback"
+	);
+	events::deliver(&rig.store).await.unwrap();
+	let retried = rig.slot(first).await;
+	assert!(retried.layer.task_ended);
+	assert_eq!(retried.pod.unwrap().state, PodState::Draining);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_stint_feed_passes_a_full_page_but_never_overtakes_its_locked_head(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (a, first) = running_layer(&rig, "first").await;
+	let (b, second) = running_layer(&rig, "second").await;
+	// Simulate a backlog recorded by the Stint close trigger. Tied times
+	// must be delivered in stable id order, including across a page break.
+	let mut ids = Vec::new();
+	for _ in 0..33 {
+		ids.push(rig.stint(a).await);
+	}
+	ids.sort();
+	let other = rig.stint(b).await;
+	let at = lifecycle::clock(Utc::now());
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	for id in ids.iter().copied().chain([other]) {
+		let row = LayerStintEnd::build()
+			.id(id)
+			.tenant("acme".to_owned())
+			.scratch_space_id(rig.space)
+			.layer_id(if id == other { second } else { first })
+			.ended_at(if id == other {
+				at
+			} else {
+				at - chrono::Duration::seconds(1)
+			})
+			.build();
+		LayerStintEnd::objects()
+			.insert_with_executor(&mut *tx, &row)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert_eq!(
+		LayerStintEnd::objects()
+			.filter(LayerStintEnd::field_id().eq(ids[0]))
+			.select_for_update()
+			.all_with_executor(&mut *holder)
+			.await
+			.unwrap()
+			.len(),
+		1
+	);
+	timeout(Duration::from_secs(5), events::deliver(&rig.store))
+		.await
+		.expect("discovery must advance past a blocked page")
+		.unwrap();
+	assert!(rig.rows(first).await.checkpoints.is_empty());
+	assert_eq!(rig.rows(second).await.checkpoints[0].stint_id, Some(other));
+	holder.rollback().await.unwrap();
+	events::deliver(&rig.store).await.unwrap();
+	events::deliver(&rig.store).await.unwrap();
+	let delivered: Vec<_> = rig
+		.rows(first)
+		.await
+		.checkpoints
+		.iter()
+		.map(|c| c.stint_id.unwrap())
+		.collect();
+	assert_eq!(delivered, ids);
+	assert_eq!(rig.rows(second).await.checkpoints.len(), 1);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other_receipts(
+	#[future] database: DatabaseFixture,
+) {
+	use serde_json::json;
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(json!({})));
+	let url = observation_runner(reply.clone()).await;
+	let rig = Rig::new(&db, Some(&url)).await;
+	let now = lifecycle::clock(Utc::now());
+	let busy = Uuid::new_v4();
+	let free = Uuid::new_v4();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	for id in [busy, free] {
+		let row = lifecycle::pod_template(
+			id,
+			"acme",
+			rig.space,
+			None,
+			None,
+			&rig.settings.image,
+			PodCapacity::default(),
+			rig.settings.task_reservation,
+			now,
+		);
+		lifecycle::insert_warm(&mut tx, row, now).await.unwrap();
+		let pooled = lifecycle::apply_warm(
+			&mut tx,
+			id,
+			Some((Some(NonZeroU64::MIN), &started("claim"))),
+			now,
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(pooled.state, PodState::Pooled.as_str());
+	}
+	tx.commit().await.unwrap();
+	let lock_busy = || async {
+		let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert_eq!(
+			TaskPod::objects()
+				.filter(TaskPod::field_id().eq(busy))
+				.select_for_update()
+				.all_with_executor(&mut *holder)
+				.await
+				.unwrap()
+				.len(),
+			1
+		);
+		holder
+	};
+	let holder = lock_busy().await;
+	let drain = || sweep::bounded(pool::drain_unused(&rig.store, "acme", rig.space));
+	let error = timeout(Duration::from_secs(5), drain())
+		.await
+		.unwrap()
+		.unwrap_err();
+	assert!(sweep::busy(&error));
+	let before = rig.pods().await;
+	assert_eq!(before.len(), 2);
+	assert!(before.iter().all(|p| p.state == PodState::Pooled.as_str()));
+	holder.rollback().await.unwrap();
+	assert!(drain().await.unwrap());
+	let holder = lock_busy().await;
+	let receipt = |id, generation| Observation {
+		pod_id: Some(id),
+		task_layer_id: None,
+		pod_generation: NonZeroU64::new(generation),
+		task_generation: None,
+		observed_at: now,
+		kind: ObservationKind::TerminationConfirmed {
+			uid: "uid-1".into(),
+		},
+	};
+	let publish = |receipts: Vec<Observation>| {
+		*reply.lock().unwrap() = json!({"boot":Uuid::new_v4(),"next":1,"observed_at":now.timestamp(),"settled_at":now.timestamp(),"complete":false,"observations":receipts});
+	};
+	publish(vec![receipt(busy, 1), receipt(free, 1)]);
+	let error = timeout(Duration::from_secs(5), observations::poll(&rig.store))
+		.await
+		.unwrap()
+		.unwrap_err();
+	assert!(sweep::busy(&error));
+	let charged = rig.pods().await;
+	assert_eq!(charged.len(), 1);
+	assert_eq!(charged[0].id, busy);
+	assert_eq!(charged[0].state, PodState::Draining.as_str());
+	assert!(occupied(&charged).cpu_millis > 0);
+	holder.rollback().await.unwrap();
+	publish(vec![receipt(busy, 2)]);
+	observations::poll(&rig.store).await.unwrap();
+	assert_eq!(
+		rig.pods().await,
+		charged,
+		"a different generation cannot free the reservation"
+	);
+	publish(vec![receipt(busy, 1), receipt(free, 1)]);
+	observations::poll(&rig.store).await.unwrap();
+	assert!(rig.pods().await.is_empty());
 }

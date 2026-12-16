@@ -36,13 +36,8 @@ async fn capacity_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>) 
 			let state = state.clone();
 			connections.spawn(async move {
 				let mut header = Vec::new();
-				while !header.windows(4).any(|bytes| {
-					bytes
-						== b"
-
-"
-				}) {
-					let mut chunk = [0; 4096];
+				while !header.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let mut chunk = [0; 4096];
 					let read = stream.read(&mut chunk).await.unwrap_or(0);
 					if read == 0 {
 						return;
@@ -67,12 +62,7 @@ async fn capacity_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>) 
 					}
 				};
 				let response = format!(
-					"HTTP/1.1 {status}
-content-type: application/json
-content-length: {}
-connection: close
-
-{body}",
+					"HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
 					body.len()
 				);
 				let _ = stream.write_all(response.as_bytes()).await;
@@ -1318,4 +1308,57 @@ async fn reclaim_storage_skips_non_dependency_waits_paused_leases_and_live_proce
 	for task in [op_waiter.id, leased_paused.id, live_paused.id] {
 		assert!(active(&rig, task).await);
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_pressure_keeps_a_busy_reservation_and_stows_an_independent_holder(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let mut rig = Rig::new(&db).await;
+	rig.settings.cpu = 2;
+	rig.settings.memory_bytes = 4 << 30;
+	rig.settings.capacity_bytes = 200 << 30;
+	let requester = running(&rig.store, &rig.scope, rig.thread_id, None)
+		.await
+		.id;
+	let busy = running(&rig.store, &rig.scope, rig.thread_id, None)
+		.await
+		.id;
+	let free = running(&rig.store, &rig.scope, rig.thread_id, None)
+		.await
+		.id;
+	for task in [busy, free] {
+		rig.insert_run(task, "reader", "WAITING", None).await;
+		rig.start_pod(&rig.place_task(task).await.unwrap()).await;
+	}
+	let before = rig.layer(busy).await;
+	assert!(before.storage_bytes > 0);
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert_eq!(
+		TaskPod::objects()
+			.filter(TaskPod::field_task_id().eq(Some(busy)))
+			.select_for_update()
+			.all_with_executor(&mut *holder)
+			.await
+			.unwrap()
+			.len(),
+		1
+	);
+	let attempt = || {
+		tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, requester),
+		)
+	};
+	assert!(attempt().await.unwrap().unwrap());
+	rig.assert_stowing(free).await;
+	let refusal = attempt().await.unwrap().unwrap_err();
+	assert!(crate::database::sweep::busy(&refusal));
+	assert_eq!(rig.layer(busy).await, before);
+	assert!(rig.runner.lock().unwrap().calls.is_empty());
+	holder.rollback().await.unwrap();
+	assert!(attempt().await.unwrap().unwrap());
+	rig.assert_stowing(busy).await;
 }
