@@ -255,8 +255,7 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 	for event in poll.observations {
 		match serde_json::from_value::<Observation>(event) {
 			// A report that names the lost incarnation retires exactly the
-			// recorded nodes it proves stopped. One without identity keeps
-			// its bare name, which only a legacy record carries.
+			// recorded nodes it proves stopped.
 			Ok(Observation {
 				observed_at,
 				kind: ObservationKind::NodeGone { node, uid, boot_id },
@@ -270,6 +269,16 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 				},
 				observed_at,
 			)),
+			// A bare name cannot say which boot ended, and a replayed one may
+			// predate the boot a bare record's sandbox runs on. With a complete
+			// inventory, absence decides instead. Without one, the name still
+			// reaches only bare records.
+			Ok(observation)
+				if poll.complete
+					&& matches!(observation.kind, ObservationKind::NodeGone { .. }) =>
+			{
+				continue;
+			}
 			Ok(observation) => reports.push(Report::of(observation)),
 			Err(error) => {
 				metrics::counter!("aidash_task_layer_ignored_total", "why" => "unreadable", "event" => "observed")
