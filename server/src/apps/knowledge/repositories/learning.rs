@@ -438,7 +438,7 @@ pub(super) async fn drive_text(
 
 /// Resolve the same revision the job selected. Preserve successful empty
 /// sources without sending an empty request to a provider.
-pub(crate) async fn versioned_text(
+pub(super) async fn versioned_text(
 	prepared: Option<DriveText>,
 	lease: &mut Lease<'_>,
 	bank: &Bank,
