@@ -250,24 +250,10 @@ async fn borrowed_work_rejects_another_pool_before_checkout(#[future] database: 
 		.unwrap();
 }
 
-#[rstest]
-#[tokio::test]
-async fn only_the_committed_memory_revision_reaches_the_recovery_ledger(
-	#[future] database: DatabaseFixture,
-) {
-	use crate::apps::knowledge::repositories::recovery::FileRecovery;
+fn memory_unit(deployment: &str) -> aidash_domain::memory::Unit {
 	use aidash_domain::memory::{Bank, Content, Kind, Learning, Unit, Verification};
-	use std::sync::Arc;
 	use uuid::Uuid;
-
-	let db = database.await;
-	let dir = tempfile::tempdir().unwrap();
-	let deployment = "aidash://owner";
-	let recovery =
-		Arc::new(FileRecovery::new(dir.path().to_owned(), deployment.to_owned()).unwrap());
-	recovery.initialize(&[]).await.unwrap();
-	let pool = db.pool().await.with_memory_recovery(Some(recovery.clone()));
-	let unit = Unit {
+	Unit {
 		id: Uuid::now_v7(),
 		bank: Bank {
 			home: aidash_domain::nodes::NodeAddress::derived(deployment, "acme").to_string(),
@@ -292,7 +278,25 @@ async fn only_the_committed_memory_revision_reaches_the_recovery_ledger(
 		deleted: false,
 		stale: false,
 		deletion_marks: vec![],
-	};
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn only_the_committed_memory_revision_reaches_the_recovery_ledger(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::knowledge::repositories::recovery::FileRecovery;
+	use std::sync::Arc;
+
+	let db = database.await;
+	let dir = tempfile::tempdir().unwrap();
+	let deployment = "aidash://owner";
+	let recovery =
+		Arc::new(FileRecovery::new(dir.path().to_owned(), deployment.to_owned()).unwrap());
+	recovery.initialize(&[]).await.unwrap();
+	let pool = db.pool().await.with_memory_recovery(Some(recovery.clone()));
+	let unit = memory_unit(deployment);
 	let mut second = unit.clone();
 	second.revision = 2;
 	second.content.text = "second".into();
@@ -472,4 +476,148 @@ async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 	for owner in owners {
 		owner.rollback().await.unwrap();
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_busy_recovery_ledger_returns_the_database_owner_before_release(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::knowledge::repositories::recovery::FileRecovery;
+	use aidash_application::ports::memory::MemoryRecovery;
+	use reinhardt::query::{
+		Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	};
+	use std::{fs::OpenOptions, sync::Arc, time::Duration};
+
+	let db = database.await;
+	let dir = tempfile::tempdir().unwrap();
+	let home = "aidash://ledger";
+	let recovery = Arc::new(FileRecovery::new(dir.path().to_owned(), home.into()).unwrap());
+	recovery.initialize(&[]).await.unwrap();
+	let pool = db.pool().await.with_memory_recovery(Some(recovery.clone()));
+	let unit = memory_unit(home);
+	let marker = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"pg_try_advisory_xact_lock".into_iden(),
+			vec![Expr::value(2718281828_i64).into()],
+		))
+		.to_string(PostgresQueryBuilder);
+	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut observer = pool.begin(&TEST_FIXTURE).await.unwrap();
+	owner.observe_memory(&unit).unwrap();
+	assert!(
+		native::query_scalar::<bool>(&marker)
+			.scalar_one(&mut *owner)
+			.await
+			.unwrap()
+	);
+	assert!(
+		!native::query_scalar::<bool>(&marker)
+			.scalar_one(&mut *observer)
+			.await
+			.unwrap()
+	);
+
+	// A concurrent recovery process acquires the file after admission. Hold
+	// it until both the serving check and SQL rollback have answered.
+	let guard = OpenOptions::new()
+		.read(true)
+		.write(true)
+		.open(dir.path().join("ledger.lock"))
+		.unwrap();
+	guard.try_lock().unwrap();
+	let reader = recovery.clone();
+	let read = tokio::task::spawn_blocking(move || reader.require_serving());
+	let outcome = tokio::time::timeout(Duration::from_secs(3), async {
+		let result = owner.commit().await;
+		let available = native::query_scalar::<bool>(&marker)
+			.scalar_one(&mut *observer)
+			.await
+			.unwrap();
+		(result, available, read.await.unwrap())
+	})
+	.await;
+	drop(guard);
+	let (result, available, read) =
+		outcome.expect("waiting for the ledger kept a transaction or a serving check blocked");
+	assert!(
+		matches!(result, Err(crate::Error::MemoryClosed)),
+		"{result:?}"
+	);
+	assert!(
+		available,
+		"the business lock still belongs to the failed writer"
+	);
+	assert!(
+		matches!(read, Err(aidash_application::Error::MemoryClosed)),
+		"{read:?}"
+	);
+	observer.rollback().await.unwrap();
+	assert!(recovery.load().unwrap().units.is_empty());
+	let mut retry = pool.begin(&TEST_FIXTURE).await.unwrap();
+	retry.observe_memory(&unit).unwrap();
+	retry.commit().await.unwrap();
+	let reopened = FileRecovery::new(dir.path().to_owned(), home.into()).unwrap();
+	reopened.require_current(&unit).unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn restore_and_restart_fence_writers_admitted_before_a_new_floor(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::knowledge::repositories::recovery::FileRecovery;
+	use aidash_application::ports::memory::MemoryRecovery;
+	use std::sync::Arc;
+	let db = database.await;
+	let dir = tempfile::tempdir().unwrap();
+	let home = "aidash://ledger";
+	let open = || FileRecovery::new(dir.path().to_owned(), home.into()).unwrap();
+	let recovery = Arc::new(open());
+	let old = memory_unit(home);
+	recovery
+		.initialize(std::slice::from_ref(&old))
+		.await
+		.unwrap();
+	let pool = db.pool().await.with_memory_recovery(Some(recovery.clone()));
+	let mut during = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let mut late = pool.begin(&TEST_FIXTURE).await.unwrap();
+	during.observe_memory(&old).unwrap();
+	late.observe_memory(&old).unwrap();
+
+	let mut restored = old.clone();
+	restored.revision += 1;
+	restored.content.text = "restored".into();
+	let epoch = recovery.epoch().unwrap();
+	let manager = open();
+	manager.gate(true, epoch).unwrap();
+	assert!(matches!(
+		during.commit().await,
+		Err(crate::Error::MemoryClosed)
+	));
+	assert!(
+		manager
+			.advance_restore(uuid::Uuid::new_v4(), &restored)
+			.await
+			.is_err()
+	);
+	assert!(manager.load().unwrap().matches(&old).unwrap());
+	manager.advance_restore(epoch, &restored).await.unwrap();
+	drop(manager);
+
+	// A fresh process must see the closed gate and the full new revision.
+	let restarted = open();
+	assert!(matches!(
+		restarted.require_serving(),
+		Err(aidash_application::Error::MemoryClosed)
+	));
+	restarted.gate(false, epoch).unwrap();
+	assert!(matches!(
+		late.commit().await,
+		Err(crate::Error::Conflict(_))
+	));
+	restarted.require_current(&restored).unwrap();
+	assert!(restarted.require_current(&old).is_err());
+	assert_eq!(restarted.load().unwrap().epoch, epoch);
 }
