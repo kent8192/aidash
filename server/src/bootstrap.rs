@@ -621,7 +621,8 @@ impl RuntimeTasks {
 			let (jobs, stopping) = (store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.execution", async move {
 				let repository = operation_processing_repository(&jobs);
-				aidash_runtime::capabilities::execution_loop(&repository, stopping).await
+				let runner = runner_transport(&jobs);
+				aidash_runtime::capabilities::execution_loop(&repository, &runner, stopping).await
 			});
 			let (jobs, stopping) = (store.clone(), receiver.clone());
 			tasks.spawn_service("capabilities.read_recheck", async move {
@@ -2353,6 +2354,28 @@ pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::run
 		endpoint: runner.endpoint.clone(),
 		tls: store.capabilities.runner_tls(),
 	})
+}
+
+pub(crate) struct StoreRunner<'a> {
+	store: &'a Store,
+}
+
+#[async_trait::async_trait]
+impl aidash_application::ports::capabilities::runner::RunnerTransport for StoreRunner<'_> {
+	async fn request(
+		&self,
+		method: &str,
+		path: &str,
+		body: Option<&serde_json::Value>,
+	) -> aidash_application::Result<serde_json::Value> {
+		operation_runner(self.store)?
+			.request(method, path, body)
+			.await
+	}
+}
+
+pub(crate) fn runner_transport(store: &Store) -> StoreRunner<'_> {
+	StoreRunner { store }
 }
 pub(crate) fn runner_health_profile(
 	store: &Store,
