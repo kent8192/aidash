@@ -1208,6 +1208,14 @@ async fn filter_current_queues_inner(
 	card: Option<Uuid>,
 	queues: &mut [WorkQueueSummary],
 ) -> Result<()> {
+	// Redact placement together with other live reasons, including when
+	// task IDs remain visible but a source or cross-queue link was revoked.
+	crate::apps::execution::repositories::placement::annotate(
+		&mut **access.tx,
+		&access.identity.tenant,
+		queues,
+	)
+	.await?;
 	let mut cache = ReplayCache::default();
 	let now = Utc::now();
 	for queue in queues.iter_mut() {

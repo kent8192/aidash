@@ -19,6 +19,7 @@ import {
   itemJoinParticipants,
   itemJudgmentState,
   latestEvidenceCheck,
+  queueWaitReason,
   resolveSelectedItem,
   resolveSelectedQueue,
   sortedItemHistory,
@@ -680,6 +681,23 @@ test("Work Queue view helpers format waves, detect joins, sort history, and drop
   assert.equal(translateItemLabel(t, "wqOp_", "custom_step"), "custom_step");
 });
 
+test("Graph View distinguishes placement contention from capacity and human waits", () => {
+  const t = (key) => (key === "wqPlacementWait" ? "配置を再試行" : key);
+  assert.equal(
+    queueWaitReason(
+      t,
+      "Waiting for Task Pod placement while the Scratch Space is busy. Retrying automatically.",
+    ),
+    "配置を再試行",
+  );
+  for (const reason of [
+    "Waiting for Pod capacity",
+    "Waiting for answer from reviewer",
+  ]) {
+    assert.equal(queueWaitReason(t, reason), reason);
+  }
+});
+
 test("Work Queue item localization keys exist in both en-US and ja-JP", () => {
   const required = [
     "wqCapacityWaiting",
@@ -690,6 +708,7 @@ test("Work Queue item localization keys exist in both en-US and ja-JP", () => {
     "wqCancelled",
     "wqAttempts",
     "wqWaitReason",
+    "wqPlacementWait",
     "wqRevision",
     "wqPinnedRevision",
     "wqExpandItem",
