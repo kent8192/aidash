@@ -117,22 +117,36 @@ fn is_dependency_or_reply_wait(pending: Option<&serde_json::Value>) -> bool {
 	)
 }
 
-/// Inspect `task` and lock its latest Run (`FOR UPDATE SKIP LOCKED`) when it is
-/// non-terminal and idle in dependency/reply `WAITING` or `PAUSED` with no worker
-/// lease or other active Run.
-async fn idle_holder_tier(tx: &mut Transaction, task: Uuid) -> Result<Option<IdleHolderTier>> {
-	let Some(status) = query_scalar::<String>(
-		&Query::select()
-			.column("status")
-			.from("tasks")
-			.and_where(Expr::col("id").eq(Expr::value(task)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **tx)
-	.await?
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IdleHolder {
+	tier: IdleHolderTier,
+	task_revision: i64,
+	run: Uuid,
+	run_revision: i64,
+}
+
+/// Discovery takes no locks. On both sides of the Runner call acquire
+/// Task then the exact latest Run before acquiring the Space.
+async fn idle_holder(tx: &mut Transaction, task: Uuid, lock: bool) -> Result<Option<IdleHolder>> {
+	use reinhardt::query::{LockBehavior, LockType};
+	let mut task_query = Query::select();
+	task_query
+		.columns(["status", "revision"])
+		.from("tasks")
+		.and_where(Expr::col("id").eq(Expr::value(task)));
+	if lock {
+		task_query
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::SkipLocked);
+	}
+	let Some(task_row) = query(&task_query.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **tx)
+		.await?
 	else {
 		return Ok(None);
 	};
+	let status: String = task_row.try_get("status")?;
+	let task_revision = task_row.try_get("revision")?;
 	if matches!(
 		status.as_str(),
 		"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED"
@@ -141,28 +155,37 @@ async fn idle_holder_tier(tx: &mut Transaction, task: Uuid) -> Result<Option<Idl
 	}
 	// Pick the latest Run before attempting the lock. SKIP LOCKED on the
 	// ordered history itself would fall through to an older Run.
-	let row = query(
-		&Query::select()
-			.columns(["phase", "control", "lease_owner", "pending"])
-			.from("task_executions")
-			.and_where(
-				Expr::col("id").in_subquery(
-					Query::select()
-						.column("id")
-						.from("task_executions")
-						.and_where(Expr::col("task_id").eq(Expr::value(task)))
-						.order_by("created_at", Order::Desc)
-						.order_by("id", Order::Desc)
-						.limit(1)
-						.to_owned(),
-				),
-			)
-			.lock(reinhardt::query::LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **tx)
-	.await?;
+	let mut latest = Query::select();
+	latest
+		.columns([
+			"id",
+			"revision",
+			"phase",
+			"control",
+			"lease_owner",
+			"pending",
+		])
+		.from("task_executions")
+		.and_where(
+			Expr::col("id").in_subquery(
+				Query::select()
+					.column("id")
+					.from("task_executions")
+					.and_where(Expr::col("task_id").eq(Expr::value(task)))
+					.order_by("created_at", Order::Desc)
+					.order_by("id", Order::Desc)
+					.limit(1)
+					.to_owned(),
+			),
+		);
+	if lock {
+		latest
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::SkipLocked);
+	}
+	let row = query(&latest.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **tx)
+		.await?;
 	let Some(row) = row else {
 		return Ok(None);
 	};
@@ -202,7 +225,12 @@ async fn idle_holder_tier(tx: &mut Transaction, task: Uuid) -> Result<Option<Idl
 	)
 	.scalar_optional(&mut **tx)
 	.await?;
-	Ok(other_active.is_none().then_some(tier))
+	Ok(other_active.is_none().then_some(IdleHolder {
+		tier,
+		task_revision,
+		run: row.try_get("id")?,
+		run_revision: row.try_get("revision")?,
+	}))
 }
 
 async fn is_terminal_saved_ready(
@@ -353,7 +381,10 @@ async fn find_candidates(
 			}
 			continue;
 		}
-		match idle_holder_tier(&mut tx, task_id).await? {
+		match idle_holder(&mut tx, task_id, false)
+			.await?
+			.map(|idle| idle.tier)
+		{
 			Some(IdleHolderTier::Waiting) => waiting.push(HolderCandidate {
 				pod_id,
 				layer_id,
@@ -505,7 +536,12 @@ async fn quiesce_terminal_holder(store: &Store, holder: &HolderCandidate) -> Res
 		.control_pool
 		.begin(&TenancyScope::tenant(&holder.tenant)?)
 		.await?;
-	lock_space(&mut *tx, &holder.tenant, holder.space).await?;
+	if !is_terminal_task(&mut tx, holder.task_id).await? {
+		return Ok(ReleaseStep::Skipped);
+	}
+	locks::space(&mut *tx, &holder.tenant, holder.space).await?;
+	locks::before_delete(&mut *tx, holder.space, holder.task_id).await?;
+
 	let Some(mut pod) = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(holder.pod_id))
 		.select_for_update()
@@ -518,7 +554,9 @@ async fn quiesce_terminal_holder(store: &Store, holder: &HolderCandidate) -> Res
 	};
 	if pod.task_id != Some(holder.task_id)
 		|| matches!(pod.state.as_str(), "stopped" | "lost")
-		|| !is_terminal_task(&mut tx, holder.task_id).await?
+		|| pod.layer_id != Some(holder.layer_id)
+		|| pod.scratch_space_id != holder.space
+		|| pod.tenant != holder.tenant
 	{
 		return Ok(ReleaseStep::Skipped);
 	}
@@ -563,12 +601,23 @@ async fn release_waiting_or_paused_holder(
 ) -> Result<ReleaseStep> {
 	let tier_label = holder.tier.label();
 	// Phase 1: Under lock_space, verify idle waiting/paused state and quiesce any live Pod.
-	let (binding, expected_pod_gen, expected_task_gen, uninstalled_patch, recoverable_checkpoint) = {
+	let (
+		binding,
+		expected_pod_gen,
+		expected_task_gen,
+		uninstalled_patch,
+		recoverable_checkpoint,
+		idle,
+	) = {
 		let mut tx = store
 			.control_pool
 			.begin(&TenancyScope::tenant(&holder.tenant)?)
 			.await?;
-		lock_space(&mut *tx, &holder.tenant, holder.space).await?;
+		let Some(idle) = idle_holder(&mut tx, holder.task_id, true).await? else {
+			return Ok(ReleaseStep::Skipped);
+		};
+		locks::space(&mut *tx, &holder.tenant, holder.space).await?;
+		locks::before_delete(&mut *tx, holder.space, holder.task_id).await?;
 		let Some(mut pod) = TaskPod::objects()
 			.filter(TaskPod::field_id().eq(holder.pod_id))
 			.select_for_update()
@@ -599,7 +648,11 @@ async fn release_waiting_or_paused_holder(
 			|| layer.released_at.is_some()
 			|| layer.discarded_at.is_some()
 			|| layer.unsaved_at.is_some()
-			|| idle_holder_tier(&mut tx, holder.task_id).await? != Some(expected_tier)
+			|| idle.tier != expected_tier
+			|| layer.task_id != holder.task_id
+			|| layer.volume_status.is_some()
+			|| layer.tenant != holder.tenant
+			|| layer.scratch_space_id != holder.space
 		{
 			return Ok(ReleaseStep::Skipped);
 		}
@@ -672,6 +725,7 @@ async fn release_waiting_or_paused_holder(
 			layer.task_generation,
 			uninstalled,
 			recoverable,
+			idle,
 		);
 		tx.commit().await?;
 		result
@@ -787,7 +841,9 @@ async fn release_waiting_or_paused_holder(
 		.control_pool
 		.begin(&TenancyScope::tenant(&holder.tenant)?)
 		.await?;
-	lock_space(&mut *tx, &holder.tenant, holder.space).await?;
+	let still_idle = idle_holder(&mut tx, holder.task_id, true).await? == Some(idle);
+	locks::space(&mut *tx, &holder.tenant, holder.space).await?;
+	locks::before_delete(&mut *tx, holder.space, holder.task_id).await?;
 	let verified = if let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(holder.pod_id))
 		.select_for_update()
@@ -805,6 +861,10 @@ async fn release_waiting_or_paused_holder(
 		&& matches!(pod.state.as_str(), "stopped" | "lost")
 		&& pod.generation == expected_pod_gen
 		&& layer.task_generation == expected_task_gen
+		&& layer.task_id == holder.task_id
+		&& layer.volume_status.is_none()
+		&& layer.tenant == holder.tenant
+		&& layer.scratch_space_id == holder.space
 		&& layer.released_at.is_none()
 		&& layer.discarded_at.is_none()
 		&& layer.unsaved_at.is_none()
@@ -816,11 +876,6 @@ async fn release_waiting_or_paused_holder(
 	// A worker can wake up or hold the Run lock between capture and revalidation.
 	// The Runner drops a retained archive once a newer generation adopts
 	// the Pod or a delete is confirmed (layer_checkpoint.reclaim_waiting_release).
-	let still_idle = if verified.is_some() {
-		idle_holder_tier(&mut tx, holder.task_id).await?.is_some()
-	} else {
-		false
-	};
 	let retain_snapshot = verified.is_some() && !still_idle;
 	let Some((pod, mut layer)) = verified.filter(|_| !retain_snapshot) else {
 		bases::collect_version(&mut *tx, holder.space, captured_inherited_id).await?;

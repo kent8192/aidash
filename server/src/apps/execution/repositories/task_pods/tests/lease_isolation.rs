@@ -452,10 +452,16 @@ async fn healthy_pod_renews_while_space_verification_blocks_cleanup(
 		cleanup::release_layer(&store, "acme", space, dead_layer_id, dead_task_id).await
 	});
 
-	// Wait until cleanup holds lock_space and dead_pod's row lock inside verify_pruned_layer.
+	// Verification itself releases all locks. Contend the Space independently.
 	tokio::time::timeout(std::time::Duration::from_secs(15), entered.notified())
 		.await
 		.expect("cleanup must enter the verified object read");
+	let mut competing = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert!(
+		try_lock_space(&mut *competing, "acme", space)
+			.await
+			.unwrap()
+	);
 
 	tokio::time::timeout(std::time::Duration::from_secs(5), maintain(&rig.store))
 		.await
@@ -491,6 +497,7 @@ async fn healthy_pod_renews_while_space_verification_blocks_cleanup(
 		);
 	}
 
+	competing.rollback().await.unwrap();
 	release.notify_one();
 	assert!(cleanup_task.await.unwrap().unwrap());
 	assert!(rig.pod(dead_pod.id).await.is_none());
@@ -568,6 +575,12 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_space_verification_b
 	tokio::time::timeout(std::time::Duration::from_secs(15), entered.notified())
 		.await
 		.expect("cleanup must enter the verified object read");
+	let mut competing = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert!(
+		try_lock_space(&mut *competing, "acme", space)
+			.await
+			.unwrap()
+	);
 
 	tokio::time::timeout(std::time::Duration::from_secs(5), maintain(&rig.store))
 		.await
@@ -602,6 +615,7 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_space_verification_b
 		);
 	}
 
+	competing.rollback().await.unwrap();
 	release.notify_one();
 	assert!(cleanup_task.await.unwrap().unwrap());
 	assert!(rig.pod(dead_pod.id).await.is_none());
@@ -646,7 +660,7 @@ async fn replaced_or_corrupted_object_during_verification_retains_layer_without_
 		.await
 		.expect("cleanup must enter the verified object read");
 
-	// Replace the verified object's bytes while verification holds lock_space,
+	// Replace the verified object's bytes while verification is in progress,
 	// and confirm the healthy Pod still renews concurrently.
 	rig.blobs
 		.corrupt(verified_digest, b"tampered replacement".to_vec());

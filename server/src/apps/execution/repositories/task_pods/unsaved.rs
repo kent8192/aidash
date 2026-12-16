@@ -84,6 +84,9 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 	let candidate = query(
 		&Query::select()
 			.column(("execution_task_layers", "id"))
+			.column(("execution_task_layers", "task_id"))
+			.column(("execution_task_layers", "tenant"))
+			.column(("execution_task_layers", "scratch_space_id"))
 			.from("execution_task_layers")
 			.join(
 				JoinType::InnerJoin,
@@ -129,8 +132,20 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 		return Ok(());
 	};
 	let id: Uuid = row.try_get("id")?;
+	let task: Uuid = row.try_get("task_id")?;
+	let tenant: String = row.try_get("tenant")?;
+	let space: Uuid = row.try_get("scratch_space_id")?;
+	if !inspection::task_info(&mut *tx, task, true)
+		.await?
+		.is_some_and(|(_, s)| s.is_terminal())
+	{
+		return Ok(());
+	}
+	locks::space(&mut *tx, &tenant, space).await?;
+	locks::before_delete(&mut *tx, space, task).await?;
 	let Some(mut layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(id))
+		.filter(TaskLayer::field_task_id().eq(task))
 		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
@@ -141,6 +156,7 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 	};
 	let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(id)))
+		.filter(TaskPod::field_task_id().eq(Some(task)))
 		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await

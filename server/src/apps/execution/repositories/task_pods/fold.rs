@@ -1698,17 +1698,10 @@ pub(super) async fn verify_release_snapshot(
 	uncompressed_restore_bytes(&base_files, &layout, patch_paths.as_ref(), &verified)
 }
 
-/// A pruned Layer has a private archive and may also pin manifests which
-/// survive the Pod. Check both against the object store before freeing storage.
-pub(super) async fn verify_pruned_layer(
-	store: &Store,
+pub(super) async fn pruned_versions(
 	tx: &mut Transaction,
-	tenant: &str,
 	layer: &TaskLayer,
-	checkpoint: Option<&crate::apps::execution::models::task_pods::LayerCheckpoint>,
-) -> Result<i64> {
-	let blobs = store.capabilities.blob_store().await?;
-	let mut verified = std::collections::HashMap::new();
+) -> Result<Vec<SpaceBaseVersion>> {
 	let versions = [
 		Some(layer.base_version_id),
 		layer.space_ancestor_id,
@@ -1717,8 +1710,26 @@ pub(super) async fn verify_pruned_layer(
 		layer.retained_version_id,
 		layer.result_version_id,
 	];
+
+	let mut rows = Vec::new();
 	for id in versions.into_iter().flatten().collect::<BTreeSet<_>>() {
-		let row = stint::version(tx, id).await?;
+		rows.push(stint::version(tx, id).await?);
+	}
+	Ok(rows)
+}
+
+/// A pruned Layer has a private archive and may also pin manifests which
+/// survive the Pod. Check both against the object store before freeing storage.
+pub(super) async fn verify_pruned_layer(
+	store: &Store,
+
+	tenant: &str,
+	versions: &[SpaceBaseVersion],
+	checkpoint: Option<&crate::apps::execution::models::task_pods::LayerCheckpoint>,
+) -> Result<i64> {
+	let blobs = store.capabilities.blob_store().await?;
+	let mut verified = std::collections::HashMap::new();
+	for row in versions {
 		let digest = row
 			.digest
 			.parse()
