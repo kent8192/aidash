@@ -161,22 +161,22 @@ struct Owner {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("shared event sequence lock busy")]
-struct SequenceBusy;
+#[error("event publication lock busy")]
+struct PublicationBusy;
 
 pub(crate) fn yielded(error: &crate::Error) -> bool {
 	matches!(error, crate::Error::Framework(error)
         if error.database_error().and_then(std::error::Error::source)
-            .is_some_and(|source| source.is::<SequenceBusy>()))
+            .is_some_and(|source| source.is::<PublicationBusy>()))
 }
 
 fn busy() -> FrameworkError {
 	DatabaseError::new(
 		DatabaseErrorKind::Transaction,
-		"shared event sequence lock busy",
+		"event publication lock busy",
 	)
 	.with_code("55P03")
-	.with_source(SequenceBusy)
+	.with_source(PublicationBusy)
 	.into()
 }
 
@@ -224,12 +224,20 @@ async fn insert(
 		.values_expr(fields)
 		.expect("one value per column");
 	let (sql, values) = statement.build(PostgresQueryBuilder);
-	if tx
+	// Only the event buffer's own NOWAIT checks use this retry signal.
+	// Never classify an unrelated transaction lock or an unknown commit this way.
+	let staged = tx
 		.execute(&sql, convert_values(values))
-		.await?
-		.rows_affected
-		!= 1
-	{
+		.await
+		.map_err(|error| {
+			let error = crate::Error::from(error);
+			if error.has_database_code("55P03") {
+				crate::Error::from(busy())
+			} else {
+				error
+			}
+		})?;
+	if staged.rows_affected != 1 {
 		return Err(FrameworkError::from(DatabaseError::new(
 			DatabaseErrorKind::Transaction,
 			"event writer did not record exactly one row",

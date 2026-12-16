@@ -241,6 +241,15 @@ async fn publication_prelocks_the_tenant_fk_without_excluding_non_key_updates(
 		.expect("foreign key must fail during staging")
 		.unwrap_err();
 	assert!(error.has_database_code("55P03"), "{error:?}");
+	assert!(super::yielded(&error));
+	let response = error.http_response();
+	assert_eq!(response.status.as_u16(), 503);
+	assert_eq!(response.headers.get("retry-after").unwrap(), "1");
+	assert!(
+		!response
+			.headers
+			.contains_key("x-aidash-transaction-pending")
+	);
 	tx.rollback_to_savepoint("fk").await.unwrap();
 	blocker.rollback().await.unwrap();
 
@@ -373,6 +382,7 @@ async fn publication_checks_thread_and_node_keys_before_acquisition_and_preserve
 		.expect("staging must not wait on a parent")
 		.unwrap_err();
 		assert!(error.has_database_code("55P03"), "{table}: {error:?}");
+		assert!(super::yielded(&error));
 		tx.rollback_to_savepoint("key").await.unwrap();
 		tx.release_savepoint("key").await.unwrap();
 		blocker.rollback().await.unwrap();

@@ -1102,42 +1102,46 @@ impl Store {
 	) -> Result<Thread> {
 		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.as_str();
 		nonempty(title, "title")?;
-		let mut tx = self.pool.begin(scope).await?;
-		let node: String = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("name"))
-				.from(Alias::new("nodes"))
-				.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
-				.and_where(Expr::col("is_default"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut *tx)
-		.await?;
-		let node = aidash_domain::nodes::NodeName::parse(&node)?;
-		let scratch_space_id = crate::apps::workspaces::repositories::scratch::default_space_id(
-			&mut *tx,
-			tenant,
-			node.as_str(),
-		)
-		.await?;
-		let thread = self
-			.create_thread_in(
-				&mut tx,
-				ThreadInsert {
-					card_thread_id: None,
-					id: Uuid::new_v4(),
-					tenant,
-					node: &node,
-					title,
-					scratch_space_id,
-					created_by: owner,
-				},
+		retry_publication(|| async {
+			let mut tx = self.pool.begin(scope).await?;
+			let node: String = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("name"))
+					.from(Alias::new("nodes"))
+					.and_where(Expr::col("tenant").eq(Expr::value(tenant)))
+					.and_where(Expr::col("is_default"))
+					.to_string(PostgresQueryBuilder),
 			)
+			.scalar_one(&mut *tx)
 			.await?;
-		self.record_thread_tenant_in(&mut tx, thread.id, tenant, owner)
-			.await?;
-		tx.commit().await?;
-		Ok(thread)
+			let node = aidash_domain::nodes::NodeName::parse(&node)?;
+			let scratch_space_id =
+				crate::apps::workspaces::repositories::scratch::default_space_id(
+					&mut *tx,
+					tenant,
+					node.as_str(),
+				)
+				.await?;
+			let thread = self
+				.create_thread_in(
+					&mut tx,
+					ThreadInsert {
+						card_thread_id: None,
+						id: Uuid::new_v4(),
+						tenant,
+						node: &node,
+						title,
+						scratch_space_id,
+						created_by: owner,
+					},
+				)
+				.await?;
+			self.record_thread_tenant_in(&mut tx, thread.id, tenant, owner)
+				.await?;
+			tx.commit().await?;
+			Ok(thread)
+		})
+		.await
 	}
 	pub(crate) async fn record_thread_tenant_in(
 		&self,
@@ -1321,12 +1325,15 @@ impl Store {
 		creator: &str,
 		key: Option<&str>,
 	) -> Result<Task> {
-		let mut tx = self.pool.begin(scope).await?;
-		let task = self
-			.create_task_in(&mut tx, thread, input, creator, key)
-			.await?;
-		tx.commit().await?;
-		Ok(task)
+		retry_publication(|| async {
+			let mut tx = self.pool.begin(scope).await?;
+			let task = self
+				.create_task_in(&mut tx, thread, input, creator, key)
+				.await?;
+			tx.commit().await?;
+			Ok(task)
+		})
+		.await
 	}
 	pub(crate) async fn create_task_in(
 		&self,
