@@ -226,7 +226,7 @@ async fn advance_under_lock(
 		};
 
 		let mut chosen: Option<JudgeCandidate> = None;
-		let result: Result<()> = async {
+		let result: Result<()> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
 			let Some(mut state) =
 				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
@@ -320,7 +320,7 @@ async fn advance_under_lock(
 				persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 			}
 			Ok(())
-		}
+		})
 		.await;
 
 		let result = batch::finish(&mut **access.tx, result).await;
@@ -1086,7 +1086,7 @@ async fn apply_judgment_and_dispatch(
 			return Ok(());
 		};
 
-		let result: Result<()> = async {
+		let result: Result<()> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
 			let Some(mut state) =
 				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
@@ -1469,7 +1469,7 @@ async fn apply_judgment_and_dispatch(
 				}
 			}
 			Ok(())
-		}
+		})
 		.await;
 
 		let result = batch::finish(&mut **access.tx, result).await;
