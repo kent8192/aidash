@@ -627,6 +627,78 @@ async fn a_replaced_claim_cannot_dispatch_after_provider_preflight(
 
 #[rstest]
 #[tokio::test]
+async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	let other = database.tenant("other").await;
+	let registry =
+		crate::registry::Registry::new(f.store.pool.clone(), &f.store.deployment).unwrap();
+	let target = registry
+		.get(&TenantName::new(TENANT).unwrap(), "e", "1.0.0")
+		.await
+		.unwrap();
+	registry
+		.register(&TenantName::new("other").unwrap(), target)
+		.await
+		.unwrap();
+	// Reproduce a second due switch whose last indexed document was deleted.
+	// It needs only local activation. Its deadline follows the slow job's.
+	let pending = Query::insert()
+		.into_table(Alias::new("tenant_embedding_settings"))
+		.columns(["tenant", "active", "pending", "revision", "next_attempt"].map(Alias::new))
+		.values_panic([
+			Expr::value("other"),
+			Expr::value(serde_json::to_value(default_embedding()).unwrap()),
+			Expr::value(serde_json::to_value(reference("e")).unwrap()),
+			Expr::value(1_i64),
+			Expr::current_timestamp(),
+		])
+		.to_string(PostgresQueryBuilder);
+	native::query(&pending)
+		.execute(f.store.pool.in_scope(&other))
+		.await
+		.unwrap();
+	f.provider.delay.store(true, Ordering::SeqCst);
+
+	let observe = async {
+		f.provider.accepted.notified().await;
+		loop {
+			let current = f
+				.store
+				.pool
+				.atomic(&other, async |tx| {
+					embedding_settings::read(tx, "other").await
+				})
+				.await
+				.unwrap();
+			if current.pending.is_none() {
+				assert_eq!(current.active, reference("e"));
+				assert_eq!(current.revision, 2);
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(25)).await;
+		}
+		f.assert_pending().await;
+		f.provider.release.notify_one();
+	};
+	let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+		tokio::join!(Box::pin(sweep(&f.store)), observe)
+	})
+	.await
+	.expect("a second ready Tenant must activate before the first reply");
+	result.unwrap();
+	let current = service::get_index(&f.store, &f.actor, f.thread)
+		.await
+		.unwrap();
+	assert_eq!(current.revision, f.original.revision + 1);
+	assert_eq!(f.calls(), 1);
+}
+
+#[rstest]
+#[tokio::test]
 async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	#[future] database: DatabaseFixture,
 	bounds: Bounds,
