@@ -489,6 +489,11 @@ impl EventVisibilityScope for Reads<'_> {
 		id: Uuid,
 		thread: Option<Uuid>,
 	) -> Result<Option<Conversation>> {
+		if let Some(row) =
+			thread.and_then(|thread| self.access.state_source_conversation(id, thread))
+		{
+			return Ok(row);
+		}
 		let result: NativeResult<Option<Conversation>> = async {
 			let this = &mut *self.access;
 			let conversation: Option<Conversation> = {

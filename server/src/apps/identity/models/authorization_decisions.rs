@@ -283,8 +283,10 @@ impl AuthorizationDecision {
 			"coalesced",
 		];
 		// Bound statement size and parameter count for large disclosure responses.
-		// A full dashboard window normally fits in one batch, including its audit.
-		for rows in rows.chunks(256) {
+		// A full dashboard page with message and conversation disclosure
+		// exceeds 256 decisions. At 11 parameters per row this caps the
+		// statement at 5632 parameters and keeps the page in one batch.
+		for rows in rows.chunks(512) {
 			let mut selected = Query::select();
 			for (index, row) in rows.iter().enumerate() {
 				let mut one = Query::select();
