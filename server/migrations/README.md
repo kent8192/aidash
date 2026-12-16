@@ -1417,3 +1417,12 @@ wrapper delegates every operation it does not own to the validator it
 replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
+
+`identity/0182_run_inputs` (after `identity/0181_merge_topology_and_model_relations`
+and `execution/0191_authorization_read_model_state`) creates
+`authorization_run_inputs` and `authorization_publications` (ADR 0218). SQL
+assets add the `walk` and `audience_scope` checks and the forced Tenant row
+policies, which Reinhardt has no typed operations for. `identity/0183_run_inputs_keys`
+is database-only and adds the Tenant references and the lookup indexes that
+the models do not declare. Rows written before these migrations get no Run
+Inputs (ADR 0218, decision 8); recreate rig databases.
