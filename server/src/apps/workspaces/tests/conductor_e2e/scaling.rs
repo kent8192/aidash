@@ -745,7 +745,7 @@ async fn a_full_window_with_no_responses_grows_after_a_quiet_minute(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (s, _) = open_queue(&fixture, 8, None).await;
+	let (s, _) = open_queue(&fixture, 32, None).await;
 	// Four items run and nobody ticks them: a long command gives no responses.
 	evaluate(&s).await;
 	let q = queue(&s).await;
@@ -762,6 +762,22 @@ async fn a_full_window_with_no_responses_grows_after_a_quiet_minute(
 		"a quiet round completes: {q}"
 	);
 	assert_eq!(n(&q, "running"), 8, "{q}");
+	// Repeat with the 28-item initial backlog from #1673, retaining the
+	// simulated clock so that the second full round grows from 8 to 16.
+	let start = folded_queue(&s).await.last_evaluated_at.unwrap();
+	for tick in 1..=12 {
+		evaluate_at(&s, start + Span::seconds(5 * tick)).await;
+	}
+	let q = queue(&s).await;
+	assert_eq!(
+		(
+			n(&q, "current_concurrency"),
+			n(&q, "running"),
+			n(&q, "pending")
+		),
+		(16, 16, 16),
+		"{q}"
+	);
 	use aidash_domain::topology::journal::Change;
 	use std::collections::BTreeSet;
 	let events = committed_changes(&s, &[s.thread]).await;
@@ -778,7 +794,7 @@ async fn a_full_window_with_no_responses_grows_after_a_quiet_minute(
 			_ => {}
 		}
 	}
-	assert_eq!(starts.len(), 8);
+	assert_eq!(starts.len(), 16);
 	assert!(!observations.is_empty());
 	assert!(
 		observations.is_disjoint(&starts),
@@ -1063,7 +1079,8 @@ async fn an_item_waiting_for_pod_capacity_halves_the_queue_and_stops_new_starts(
 	assert_eq!((n(&q, "running"), n(&q, "pending")), (1, 8), "{q}");
 	// Capacity comes back: the next pass dispatches again.
 	exec(&s, "DELETE FROM execution_task_capacity_waits").await;
-	evaluate_at(&s, observed_at).await;
+	// A replay of the previous tick must not take a second observation.
+	evaluate_at(&s, observed_at + Span::seconds(5)).await;
 	let q = queue(&s).await;
 	assert_eq!(
 		(n(&q, "running"), n(&q, "pending")),
@@ -1384,7 +1401,7 @@ async fn committed_changes(
 		.expr_as(Expr::col("xmin").cast_as("text"), Alias::new("writer"))
 		.expr_as(Expr::col("event").cast_as("text"), Alias::new("payload"))
 		.from(Alias::new("subnode_journal_events"))
-		.and_where(Expr::col("subnode").is_in(streams.iter().copied()))
+		.and_where(Expr::col("subnode").is_in(streams.iter().copied().map(Expr::value)))
 		.order_by(Alias::new("subnode"), Order::Asc)
 		.order_by(Alias::new("sequence"), Order::Asc)
 		.to_string(PostgresQueryBuilder);
@@ -1511,6 +1528,46 @@ fn two_reader_document() -> Value {
 	})
 }
 
+async fn open_reader_queue(
+	fixture: &common::ApplicationFixture,
+	required: bool,
+) -> (Scenario, Run) {
+	let mut doc = two_reader_document();
+	if required {
+		doc["load_balancing"][0]["acceptance"] = json!({"recipients":["collector"]});
+	}
+	let (s, _) = open_queue_with(fixture, doc, None, Plan::default()).await;
+	let history = committed_changes(&s, &[s.thread])
+		.await
+		.into_iter()
+		.map(|(_, e)| e)
+		.collect::<Vec<_>>();
+	let feeder_id = aidash_domain::topology::journal::fold(&history)
+		.unwrap()
+		.members["feeder"]
+		.run
+		.unwrap();
+	let feeder = s.runtime.store.run(&TEST_FIXTURE, feeder_id).await.unwrap();
+	(s, feeder)
+}
+
+async fn hold_reader(s: &Scenario, reader: Uuid) -> aidash_server::database::native::Transaction {
+	use aidash_server::database::native::query;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let mut holder = s.runtime.store.pool.begin(&scope).await.unwrap();
+	let lock = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(reader)))
+		.lock(LockType::NoKeyUpdate)
+		.to_string(PostgresQueryBuilder);
+	query(&lock).fetch_one(&mut *holder).await.unwrap();
+	holder
+}
+
 #[rstest::rstest]
 #[case::resume_then_start(false)]
 #[case::lowered_ceiling(true)]
@@ -1521,24 +1578,17 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use aidash_domain::topology::journal::{Change, fold};
+	use aidash_domain::topology::journal::Change;
 	use aidash_server::authorization::services::execution::{
 		StepAuthority, testing::stage_queue_correction,
 	};
-	use aidash_server::database::native::{query, query_scalar};
+	use aidash_server::database::native::query_scalar;
 	use reinhardt::query::{
-		Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
-	let (s, _) = open_queue_with(&fixture, two_reader_document(), None, Plan::default()).await;
+	let (s, feeder) = open_reader_queue(&fixture, false).await;
 	let f = &s.runtime;
 	let store = &f.store;
-	let history = committed_changes(&s, &[s.thread])
-		.await
-		.into_iter()
-		.map(|(_, e)| e)
-		.collect::<Vec<_>>();
-	let feeder_id = fold(&history).unwrap().members["feeder"].run.unwrap();
-	let feeder = store.run(&TEST_FIXTURE, feeder_id).await.unwrap();
 	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
 	let wave = |id: &str, last: bool| json!({"queue":QUEUE,"wave":"same name","final":last,"items":[{"item_id":id,"instruction":format!("Read {id}")}]});
 	let first = authority
@@ -1568,15 +1618,7 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 		assert_eq!(code, 200, "{body}");
 	}
 	let before = committed_changes(&s, &[s.thread]).await;
-	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
-	let mut holder = store.pool.begin(&scope).await.unwrap();
-	let lock = Query::select()
-		.column(Alias::new("id"))
-		.from(Alias::new("task_executions"))
-		.and_where(Expr::col("id").eq(Expr::value(right)))
-		.lock(LockType::NoKeyUpdate)
-		.to_string(PostgresQueryBuilder);
-	query(&lock).fetch_one(&mut *holder).await.unwrap();
+	let holder = hold_reader(&s, right).await;
 	let input = wave("p2", true);
 	let submit = || authority.team_call(f, &feeder, "queue_enqueue", input.clone(), "second");
 	let error = tokio::time::timeout(std::time::Duration::from_secs(10), submit())
@@ -1659,4 +1701,152 @@ async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
 	let event: Value = serde_json::from_str(&rows[1]).unwrap();
 	assert_eq!(event["wave"], receipt["wave"]);
 	assert_eq!(event["dispatched"], 0);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn growth_survives_a_busy_first_reader_and_rechecks_the_limit_after_two_starts(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::Change;
+	use aidash_server::authorization::services::execution::{
+		StepAuthority, testing::stage_queue_correction,
+	};
+	let (s, feeder) = open_reader_queue(&fixture, true).await;
+	let f = &s.runtime;
+	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let wave = |ids: &[&str]| {
+		let items = ids
+			.iter()
+			.map(|id| json!({"item_id":id, "instruction":format!("Review {id}")}))
+			.collect::<Vec<_>>();
+		json!({"queue":QUEUE,"items":items})
+	};
+	let receipt = authority
+		.team_call(
+			f,
+			&feeder,
+			"queue_enqueue",
+			wave(&["p1", "p2", "p3", "p4", "p5"]),
+			"pages",
+		)
+		.await
+		.unwrap();
+	assert_eq!(receipt["dispatched"], 1, "{receipt}");
+	let initial = folded_queue(&s).await;
+	assert_eq!(initial.state.running_count(), 4);
+	// The active attempts retain their Reader Tasks. Three smaller IDs
+	// fill the freed slots ahead of these replies, leaving a full window.
+	for id in ["p1", "p2", "p3"] {
+		stage_queue_correction(f, s.thread, QUEUE, id)
+			.await
+			.unwrap();
+	}
+	let earlier = authority
+		.team_call(
+			f,
+			&feeder,
+			"queue_enqueue",
+			wave(&["a", "b", "c"]),
+			"earlier",
+		)
+		.await
+		.unwrap();
+	assert_eq!(earlier["dispatched"], 1, "{earlier}");
+	let start = Utc::now();
+	for tick in 0..12 {
+		evaluate_at(&s, start + Span::seconds(5 * tick)).await;
+	}
+	let full = folded_queue(&s).await;
+	assert_eq!(full.state.running_count(), 4);
+	assert_eq!(full.state.scaler.effective_limit(), 4);
+	for id in ["p1", "p2", "p3"] {
+		assert!(full.state.items[id].awaiting_correction);
+	}
+	let before = committed_changes(&s, &[s.thread]).await.len();
+	let reader = |id: &str| initial.executions[id].participants["right"].run.unwrap();
+	// Do not refresh Run timestamps while this row is held. The last
+	// refresh was five simulated seconds ago, within the scheduling grace.
+	let growth = start + Span::seconds(60);
+	let evaluate_growth = || async {
+		tokio::time::timeout(
+			std::time::Duration::from_secs(10),
+			work_queue_evaluation_pass(f, growth),
+		)
+		.await
+		.expect("the sweep waited on a Reader")
+		.unwrap();
+	};
+	let first = hold_reader(&s, reader("p1")).await;
+	evaluate_growth().await;
+	first.rollback().await.unwrap();
+	let scaled = folded_queue(&s).await;
+	assert_eq!(scaled.state.scaler.effective_limit(), 8);
+	assert_eq!(scaled.state.running_count(), 4);
+	assert!(scaled.state.items["p1"].awaiting_correction);
+
+	// Resume the same evaluation timestamp. The next interruption should
+	// roll back only p3, even though p1 and p2 ran in this activation.
+	let third = hold_reader(&s, reader("p3")).await;
+	evaluate_growth().await;
+	third.rollback().await.unwrap();
+	let resumed = folded_queue(&s).await;
+	assert_eq!(resumed.state.running_count(), 6);
+	let (code, body) = put_limit(
+		&s,
+		json!({
+			"expected_revision":0, "max_concurrency":6, "why_limit":"Six review pairs are available"
+		}),
+	)
+	.await;
+	assert_eq!(code, 200, "{body}");
+	evaluate_growth().await;
+	let limited = folded_queue(&s).await;
+	assert_eq!(limited.state.scaler.effective_limit(), 6);
+	assert_eq!(limited.state.running_count(), 6);
+	assert!(limited.state.items["p3"].awaiting_correction);
+	assert_eq!(limited.state.items["p5"].attempts, 0);
+	assert!(limited.state.items["p5"].child_task_id.is_none());
+	for (id, expected) in [("p1", 1), ("p2", 1), ("p3", 0)] {
+		assert_eq!(limited.state.items[id].attempts, 1);
+		assert_eq!(
+			limited.state.items[id].child_task_id,
+			initial.state.items[id].child_task_id
+		);
+		for recipient in ["left", "right"] {
+			let run = initial.executions[id].participants[recipient].run.unwrap();
+			let notice = format!("Correct {id} for {recipient}");
+			let inputs = f.store.run_inputs(&TEST_FIXTURE, run).await.unwrap();
+			assert_eq!(
+				inputs
+					.iter()
+					.filter(|i| i.content.contains(&notice))
+					.count(),
+				expected,
+				"{id} {recipient}"
+			);
+		}
+	}
+	let events = committed_changes(&s, &[s.thread]).await;
+	let mut evaluations = Vec::new();
+	let mut starts = Vec::new();
+	for (tx, event) in &events[before..] {
+		match &event.change {
+			Change::Evaluated { .. } => evaluations.push(tx),
+			Change::Readmitted { item, .. } => starts.push((tx, item.as_str())),
+			Change::ItemDispatched { .. } => panic!("a fresh Item skipped a pending reply"),
+			_ => {}
+		}
+	}
+	assert_eq!(
+		evaluations.len(),
+		1,
+		"the scale-up was observed more than once"
+	);
+	assert_eq!(starts.len(), 2);
+	assert_eq!((starts[0].1, starts[1].1), ("p1", "p2"));
+	assert_ne!(starts[0].0, starts[1].0);
+	assert!(starts.iter().all(|(tx, _)| *tx != evaluations[0]));
 }
