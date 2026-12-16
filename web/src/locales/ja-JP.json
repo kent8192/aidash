@@ -1611,6 +1611,8 @@
   "drivePreview": "プレビュー",
   "driveDownload": "ダウンロード",
   "driveTrash": "ゴミ箱",
+  "driveIndexPreparing": "検索インデックスを作成中 バージョン",
+  "driveIndexPrepared": "件の準備が完了しました。すべての準備が整うと検索に反映されます。",
   "driveIndexWaiting": "索引待ち",
   "driveIndexNotIndexed": "索引なし",
   "driveMore": "次のファイル",

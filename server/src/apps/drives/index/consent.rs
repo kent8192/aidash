@@ -63,25 +63,33 @@ fn own(drive: Uuid, grant: &db::Grant) -> reinhardt::query::SelectStatement {
 		.to_owned()
 }
 
-pub(crate) async fn prompts(
+pub(crate) async fn status(
 	access: &mut Access,
 	drive: Uuid,
 	grant: &db::Grant,
-) -> Result<Vec<Prompt>> {
+) -> Result<(Vec<Prompt>, Vec<Progress>)> {
+	let mut progress = vec![];
 	let mut prompts = vec![];
 	let requests = db::rows::<Pending>(access.tx.as_mut(), &own(drive, grant)).await?;
 	for request in requests {
+		if !permitted(access, grant, &request).await? {
+			continue;
+		}
+		if let Some(item) = staging::progress(access.tx.as_mut(), &request).await? {
+			progress.push(item);
+		}
 		if let Some(retry) = paid::pending(
 			access.tx.as_mut(),
 			&grant.tenant,
 			paid::Build::Drive(request.id),
 		)
-		.await? && permitted(access, grant, &request).await?
+		.await?
 		{
 			let mut query = db::select("drive_entries", &grant.tenant);
 			query
 				.and_where(db::col("drive_id").eq(Expr::value(drive)))
 				.and_where(db::col("id").eq(Expr::value(retry.source_id)))
+				.and_where(db::col("removed_in_version").is_null())
 				.and_where(db::col("indexed").eq(true))
 				.and_where(db::col("added_in_version").eq(request.version));
 			db::readable(&mut query, grant);
@@ -97,19 +105,18 @@ pub(crate) async fn prompts(
 			});
 		}
 	}
-	Ok(prompts)
+	Ok((prompts, progress))
 }
 
 pub(crate) async fn decide(
 	access: &mut Access,
-	drive: Uuid,
+	drive: &db::Drive,
 	grant: &db::Grant,
 	id: Uuid,
 	answer: &paid::Answer,
 ) -> Result<()> {
-	let query = own(drive, grant)
+	let query = own(drive.id, grant)
 		.and_where(db::col("id").eq(Expr::value(id)))
-		.lock(LockType::Update)
 		.to_owned();
 	let request = db::rows::<Pending>(access.tx.as_mut(), &query)
 		.await?
@@ -118,8 +125,13 @@ pub(crate) async fn decide(
 	if !permitted(access, grant, &request).await? {
 		return Err(Error::Forbidden);
 	}
+	let tx = access.tx.as_mut();
+	if !lock_request_in(tx, &request).await? {
+		return Err(Error::Conflict("Drive index request changed".into()));
+	}
+	lock_drive(tx, &request, &drive.node).await?;
 	paid::decide(
-		access.tx.as_mut(),
+		tx,
 		&grant.tenant,
 		paid::Build::Drive(id),
 		&grant.person,
@@ -131,7 +143,7 @@ pub(crate) async fn decide(
 		paid::Decision::Approve => &request.state,
 	};
 	db::update(
-		access.tx.as_mut(),
+		tx,
 		"drive_index_requests",
 		&grant.tenant,
 		id,
@@ -144,7 +156,7 @@ pub(crate) async fn decide(
 	.await
 }
 
-async fn check(access: &mut Access, request: &Pending) -> Result<bool> {
+async fn check(access: &mut Access, request: &Pending) -> Result<Option<String>> {
 	let query = db::select("drives", &request.tenant)
 		.and_where(db::col("id").eq(Expr::value(request.drive_id)))
 		.to_owned();
@@ -152,14 +164,16 @@ async fn check(access: &mut Access, request: &Pending) -> Result<bool> {
 		.await?
 		.pop()
 	else {
-		return Ok(false);
+		return Ok(None);
 	};
 	let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
 		// This lookup is local. A deleted Node cannot grant more work.
-		Err(Error::NotFound(_)) => return Ok(false),
+		Err(Error::NotFound(_)) => return Ok(None),
 		result => result?,
 	};
-	permitted(access, &grant, request).await
+	Ok(permitted(access, &grant, request)
+		.await?
+		.then_some(drive.node))
 }
 
 async fn end(tx: &mut dyn TransactionExecutor, request: &Pending) -> Result<()> {
@@ -177,7 +191,10 @@ async fn end(tx: &mut dyn TransactionExecutor, request: &Pending) -> Result<()> 
 
 /// Hold the current policy through provider I/O. A denied subject cannot open
 /// an Access, so record that definitive refusal with a separate short write.
-pub(super) async fn requester(store: &Store, request: &Pending) -> Result<Option<Access>> {
+pub(super) async fn requester(
+	store: &Store,
+	request: &Pending,
+) -> Result<Option<(Access, String)>> {
 	let mut access =
 		match Access::begin_subject(store, &request.tenant, &request.requester, false).await {
 			Ok(access) => access,
@@ -195,8 +212,8 @@ pub(super) async fn requester(store: &Store, request: &Pending) -> Result<Option
 	access.worker();
 	access.durable_audit = true;
 	match check(&mut access, request).await {
-		Ok(true) => Ok(Some(access)),
-		Ok(false) | Err(Error::Forbidden) => {
+		Ok(Some(node)) => Ok(Some((access, node))),
+		Ok(None) | Err(Error::Forbidden) => {
 			let result = end(access.tx.as_mut(), request).await;
 			access.finish(result).await?;
 			Ok(None)

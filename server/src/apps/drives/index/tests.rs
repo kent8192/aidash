@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::sync::{Arc, Mutex};
 
+mod publication;
+
 const TENANT: &str = "acme";
 const TARGET: &str = "fixture-embedding@1.0.0";
 
@@ -27,7 +29,7 @@ struct Fixture {
 	store: Store,
 	blobs: Arc<LocalBlobStore>,
 	_directory: tempfile::TempDir,
-	_database: test_database::DatabaseFixture,
+	database: test_database::DatabaseFixture,
 }
 
 fn policy(alice: bool) -> Value {
@@ -52,7 +54,6 @@ fn reference(version: &str) -> EmbeddingRef {
 
 impl Fixture {
 	async fn new(database: test_database::DatabaseFixture, endpoint: &str) -> Self {
-		database.tenant(TENANT).await;
 		let pool = database.pool().await;
 		let mut store = Store::from_pool(
 			pool.fixture_driver().clone(),
@@ -60,19 +61,51 @@ impl Fixture {
 		)
 		.await
 		.unwrap();
-		Authorization { pool }
-			.replace(
-				TENANT,
-				0,
-				serde_json::from_value(policy(true)).unwrap(),
-				"fixture",
-			)
-			.await
-			.unwrap();
 		let directory = tempfile::tempdir().unwrap();
 		let blobs = Arc::new(LocalBlobStore::new(directory.path()).unwrap());
 		store.capabilities = store.capabilities.clone().with_blob_store(blobs.clone());
 		store.keyless.permit_origin_of(endpoint).unwrap();
+		let fixture = Self {
+			store,
+			blobs,
+			_directory: directory,
+			database,
+		};
+		fixture.setup_tenant(TENANT, endpoint).await;
+		fixture
+	}
+
+	async fn restart(&self, endpoint: &str) -> Store {
+		let pool = self.database.pool().await;
+		let mut store = Store::from_pool(
+			pool.fixture_driver().clone(),
+			"aidash://drive-test".parse().unwrap(),
+		)
+		.await
+		.unwrap();
+		store.capabilities = store
+			.capabilities
+			.clone()
+			.with_blob_store(self.blobs.clone());
+		store.keyless.permit_origin_of(endpoint).unwrap();
+		store
+	}
+
+	async fn setup_tenant(&self, tenant: &str, endpoint: &str) {
+		self.database.tenant(tenant).await;
+		let store = &self.store;
+		let pool = self.database.pool().await;
+		let mut bundle = policy(true);
+		bundle["tenant"] = json!(tenant);
+		Authorization { pool }
+			.replace(
+				tenant,
+				0,
+				serde_json::from_value(bundle).unwrap(),
+				"fixture",
+			)
+			.await
+			.unwrap();
 		let registry = Registry::new(store.pool.clone(), &store.deployment)
 			.unwrap()
 			.with_keyless_origins(store.keyless.clone());
@@ -85,22 +118,16 @@ impl Fixture {
 			});
 			registry
 				.register(
-					&TenantName::new(TENANT).unwrap(),
+					&TenantName::new(tenant).unwrap(),
 					serde_json::from_value(definition).unwrap(),
 				)
 				.await
 				.unwrap();
 		}
-		let settings = embedding_settings_command::set(&store.pool, TENANT, reference("1.0.0"))
+		let settings = embedding_settings_command::set(&store.pool, tenant, reference("1.0.0"))
 			.await
 			.unwrap();
 		assert_eq!(embedding_key(&settings.active), TARGET);
-		Self {
-			store,
-			blobs,
-			_directory: directory,
-			_database: database,
-		}
 	}
 
 	async fn access(&self, who: &str) -> Access {
@@ -110,55 +137,91 @@ impl Fixture {
 	}
 
 	async fn publish(&self, prefix: &str, count: usize) -> Pending {
-		let mut access = self.access("alice").await;
-		let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), true)
+		self.publish_for(TENANT, prefix, count).await
+	}
+
+	async fn publish_for(&self, tenant: &str, prefix: &str, count: usize) -> Pending {
+		let mut access = Access::begin_subject(&self.store, tenant, "alice", false)
+			.await
+			.unwrap();
+		let (drive, grant) = db::drive(&mut access, &NodeName::derived(tenant), true)
 			.await
 			.unwrap();
 		let mut changes = Vec::new();
 		for n in 1..=count {
-			let bytes = format!("{prefix} input {n}").into_bytes();
-			let digest = Digest::from_bytes(sha2::Sha256::digest(&bytes).into());
-			let size = bytes.len() as i64;
-			self.blobs
-				.put_if_absent(
-					TENANT,
-					digest,
-					size as u64,
-					Box::pin(std::io::Cursor::new(bytes)),
+			changes.push(
+				self.put(
+					&mut access,
+					format!("{prefix}-{n}.txt"),
+					format!("{prefix} input {n}"),
 				)
-				.await
-				.unwrap();
-			db::insert(
-				access.tx.as_mut(),
-				"core_blobs",
-				["tenant", "digest", "size"],
-				[TENANT.into(), digest.to_string().into(), size.into()],
-			)
-			.await
-			.unwrap();
-			changes.push(Change::Put {
-				path: format!("{prefix}-{n}.txt"),
-				digest: digest.to_string(),
-				size,
-				media_type: "text/plain".into(),
-				index: true,
-			});
+				.await,
+			);
 		}
 		self.commit_files(access, drive, grant, changes).await
 	}
 
+	async fn put(&self, access: &mut Access, path: String, body: String) -> Change {
+		let tenant = access.identity.tenant.clone();
+		let bytes = body.into_bytes();
+		let digest = Digest::from_bytes(sha2::Sha256::digest(&bytes).into());
+		let size = bytes.len() as i64;
+		self.blobs
+			.put_if_absent(
+				&tenant,
+				digest,
+				size as u64,
+				Box::pin(std::io::Cursor::new(bytes)),
+			)
+			.await
+			.unwrap();
+		db::insert(
+			access.tx.as_mut(),
+			"core_blobs",
+			["tenant", "digest", "size"],
+			[tenant.into(), digest.to_string().into(), size.into()],
+		)
+		.await
+		.unwrap();
+		Change::Put {
+			path,
+			digest: digest.to_string(),
+			size,
+			media_type: "text/plain".into(),
+			index: true,
+		}
+	}
+
 	async fn commit_files(
+		&self,
+		access: Access,
+		drive: db::Drive,
+		grant: db::Grant,
+		changes: Vec<Change>,
+	) -> Pending {
+		self.commit_at(
+			access,
+			drive,
+			grant,
+			changes,
+			PublishBase::New(NewFile::New),
+		)
+		.await
+	}
+
+	async fn commit_at(
 		&self,
 		mut access: Access,
 		drive: db::Drive,
 		grant: db::Grant,
 		changes: Vec<Change>,
+		base: PublishBase,
 	) -> Pending {
 		let result = db::publish(
 			access.tx.as_mut(),
 			&drive,
 			&grant,
-			&PublishBase::New(NewFile::New),
+			&base,
 			changes,
 			db::Provenance {
 				author: "alice",
@@ -172,7 +235,42 @@ impl Fixture {
 		let db::Publication::Published { version } = access.finish(result).await.unwrap() else {
 			panic!("expected new files")
 		};
-		self.request(version.version).await
+		self.request_in(&grant.tenant, version.version).await
+	}
+
+	async fn request_in(&self, tenant: &str, version: i64) -> Pending {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(tenant).unwrap())
+			.await
+			.unwrap();
+		let request = db::rows::<Pending>(
+			tx.as_mut(),
+			db::select("drive_index_requests", tenant).and_where(db::col("version").eq(version)),
+		)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+		tx.commit().await.unwrap();
+		request
+	}
+
+	async fn hits(&self, who: &str) -> Vec<Hit> {
+		let mut access = self.access(who).await;
+		let (key, _) = config(access.tx.as_mut(), TENANT).await.unwrap();
+		// Use the provider fixture's unit vector to read the actual active
+		// passages without adding query traffic to its dispatch count.
+		let result = ranked_hits(
+			&mut access,
+			&db::select("drives", TENANT),
+			"semantic only",
+			Some((key, vec![1., 0., 0.])),
+			100,
+		)
+		.await;
+		access.finish(result).await.unwrap()
 	}
 
 	async fn rows<T: serde::de::DeserializeOwned>(
@@ -191,12 +289,24 @@ impl Fixture {
 	}
 
 	async fn request(&self, version: i64) -> Pending {
-		self.rows::<Pending>(
-			db::select("drive_index_requests", TENANT).and_where(db::col("version").eq(version)),
+		self.request_in(TENANT, version).await
+	}
+
+	async fn claim(&self, request: &Pending) -> staging::Plan {
+		let mut tx = lock_request(&self.store, request).await.unwrap().unwrap();
+		let settings = embedding_settings::read(tx.as_mut(), TENANT).await.unwrap();
+		let plan = staging::claim(
+			tx.as_mut(),
+			TENANT,
+			IndexWork::Personal(request),
+			TARGET.into(),
+			settings.revision,
 		)
 		.await
-		.pop()
 		.unwrap()
+		.unwrap();
+		tx.commit().await.unwrap();
+		plan
 	}
 
 	async fn entry(&self, request: &Pending) -> db::Entry {
@@ -214,11 +324,15 @@ impl Fixture {
 	}
 
 	async fn prompts(&self, who: &str) -> Vec<consent::Prompt> {
+		self.status(who).await.0
+	}
+
+	async fn status(&self, who: &str) -> (Vec<consent::Prompt>, Vec<Progress>) {
 		let mut access = self.access(who).await;
 		let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), false)
 			.await
 			.unwrap();
-		let result = consent::prompts(&mut access, drive.id, &grant).await;
+		let result = consent::status(&mut access, drive.id, &grant).await;
 		access.finish(result).await.unwrap()
 	}
 
@@ -233,7 +347,7 @@ impl Fixture {
 		let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), false).await?;
 		let result = consent::decide(
 			&mut access,
-			drive.id,
+			&drive,
 			&grant,
 			id,
 			&paid::Answer { attempt, decision },
@@ -267,6 +381,22 @@ async fn provider_losing_reply(
 	reinhardt::test::fixtures::server::TestServerGuard,
 	Arc<Mutex<Vec<String>>>,
 ) {
+	provider_with_pause(lose, None).await
+}
+
+#[derive(Default)]
+struct Pause {
+	received: tokio::sync::Notify,
+	resume: tokio::sync::Notify,
+}
+
+async fn provider_with_pause(
+	lose: usize,
+	pause: Option<Arc<Pause>>,
+) -> (
+	reinhardt::test::fixtures::server::TestServerGuard,
+	Arc<Mutex<Vec<String>>>,
+) {
 	let log = Arc::new(Mutex::new(Vec::new()));
 	let received = log.clone();
 	let router = StubRouter::new()
@@ -284,7 +414,14 @@ async fn provider_losing_reply(
 					"usage":{"prompt_tokens":1,"total_tokens":1}
 				})
 			};
-			async move { Ok(reinhardt::Response::ok().with_json(&response).unwrap()) }
+			let pause = pause.clone().filter(|_| input["input"] == "slow input 1");
+			async move {
+				if let Some(pause) = pause {
+					pause.received.notify_one();
+					pause.resume.notified().await;
+				}
+				Ok(reinhardt::Response::ok().with_json(&response).unwrap())
+			}
 		})
 		.into_server_router();
 	(test_server_guard(router).await, log)
@@ -320,7 +457,16 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	);
 	assert!(f.records("drive_passages").await.is_empty());
 	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 40);
-	let prompt = f.prompts("alice").await.pop().unwrap();
+	let (mut prompts, progress) = f.status("alice").await;
+	assert_eq!(progress.len(), 1);
+	assert_eq!(
+		(progress[0].version, progress[0].prepared, progress[0].total),
+		(first.version, 39, 100)
+	);
+	assert!(f.status("bob").await.1.is_empty());
+	assert_eq!(f.records("drive_index_parts").await.len(), 39);
+	assert!(f.hits("alice").await.is_empty());
+	let prompt = prompts.pop().unwrap();
 	assert_eq!(prompt.id, first.id);
 	let expected_path = format!("batch-{}.txt", calls[39].split_whitespace().last().unwrap());
 	assert_eq!(prompt.path, Some(expected_path));
@@ -363,6 +509,8 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	assert_eq!(f.request(first.version).await.state, "ready");
 	assert!(f.prompts("alice").await.is_empty());
 	assert_eq!(f.records("drive_passages").await.len(), 101);
+	assert!(f.records("drive_index_parts").await.is_empty());
+	assert!(f.status("alice").await.1.is_empty());
 	let all = log.lock().unwrap().clone();
 	assert_eq!(all.len(), 102);
 	assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), 101);
@@ -380,8 +528,15 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	);
 }
 
-fn part(entry: &db::Entry, ordinal: i64) -> paid::Portion {
-	paid::Portion::drive(TARGET, entry.id, &entry.file, ordinal, "same input")
+fn part(entry: &db::Entry, owner: &paid::DriveOwner, ordinal: i64) -> paid::Portion {
+	paid::Portion::drive(
+		TARGET,
+		entry.id,
+		&entry.file,
+		ordinal,
+		"same input",
+		owner.clone(),
+	)
 }
 
 #[rstest::rstest]
@@ -395,11 +550,16 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	let f = Fixture::new(database.await, "http://127.0.0.1:9").await;
 	let request = f.publish("crash", 1).await;
 	let entry = f.entry(&request).await;
+	let owner = f.claim(&request).await.claim.owner;
 	let build = paid::Build::Drive(request.id);
 	// A refusal in provider preflight precedes any possible charge.
-	let refused = paid::run(&f.store, TENANT, build, part(&entry, 0), |_| async {
-		Err(aidash_application::Error::Forbidden)
-	})
+	let refused = paid::run(
+		&f.store,
+		TENANT,
+		build,
+		part(&entry, &owner, 0),
+		|_| async { Err(aidash_application::Error::Forbidden) },
+	)
 	.await;
 	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
 	assert!(f.records("embedding_attempts").await.is_empty());
@@ -408,7 +568,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	// running its error path. A second process sees the committed intent.
 	let (sent, receipt) = tokio::sync::oneshot::channel();
 	let late = tokio::select! {
-		result=paid::run(&f.store,TENANT,build,part(&entry,0),|dispatch|async move {
+		result=paid::run(&f.store,TENANT,build,part(&entry,&owner,0),|dispatch|async move {
 			dispatch.begin().await?;
 			assert!(sent.send(dispatch).is_ok());
 			std::future::pending().await
@@ -447,9 +607,13 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	assert_eq!(f.prompts("alice").await[0].retry.attempt, id);
 	// Time alone must not let the remaining passages proceed.
 	assert!(
-		paid::run(&f.store, TENANT, build, part(&entry, 1), |_| async {
-			panic!("started another paid operation while paused")
-		})
+		paid::run(
+			&f.store,
+			TENANT,
+			build,
+			part(&entry, &owner, 1),
+			|_| async { panic!("started another paid operation while paused") }
+		)
 		.await
 		.is_err()
 	);
@@ -466,9 +630,13 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 			.await,
 		Err(Error::Conflict(_))
 	));
-	let reused = paid::run(&f.store, TENANT, build, part(&entry, 0), |_| async {
-		panic!("late result must be reused")
-	})
+	let reused = paid::run(
+		&f.store,
+		TENANT,
+		build,
+		part(&entry, &owner, 0),
+		|_| async { panic!("late result must be reused") },
+	)
 	.await
 	.unwrap();
 	assert_eq!(reused, expected);
@@ -484,6 +652,7 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	let f = Fixture::new(database.await, "http://127.0.0.1:9").await;
 	let request = f.publish("contended", 1).await;
 	let entry = f.entry(&request).await;
+	let owner = f.claim(&request).await.claim.owner;
 	let barrier = tokio::sync::Barrier::new(2);
 	let sent = std::sync::atomic::AtomicUsize::new(0);
 	let barrier = &barrier;
@@ -498,8 +667,8 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	let race = || async {
 		// Both preflights have passed when the barrier opens.
 		let (left, right) = tokio::join!(
-			paid::run(&f.store, TENANT, build, part(&entry, 0), invoke),
-			paid::run(&f.store, TENANT, build, part(&entry, 0), invoke)
+			paid::run(&f.store, TENANT, build, part(&entry, &owner, 0), invoke),
+			paid::run(&f.store, TENANT, build, part(&entry, &owner, 0), invoke)
 		);
 		assert!(left.is_err() && right.is_err());
 	};
@@ -796,4 +965,55 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 		records.iter().filter(|r| r["decided_by"] == "bob").count(),
 		2
 	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn switch_keeps_even_completed_drive_batches_private_until_activation(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use crate::apps::knowledge::repositories::reembedding;
+	let (provider, log) = provider_losing_reply(usize::MAX).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let request = f.publish("library", 17).await;
+	tick(&f.store).await.unwrap();
+	assert_eq!(f.request(request.version).await.state, "ready");
+	let target = reference("2.0.0");
+	let settings = embedding_settings_command::set(&f.store.pool, TENANT, target.clone())
+		.await
+		.unwrap();
+	assert_eq!(settings.pending.as_ref(), Some(&target));
+
+	// A switch processes at most 16 files a tick. Even an old reader that
+	// knows only the public cache must see no incomplete replacement.
+	tick(&f.store).await.unwrap();
+	assert_eq!(log.lock().unwrap().len(), 33);
+	let visible = f.records("drive_passages").await;
+	assert_eq!(visible.len(), 17);
+	assert!(visible.iter().all(|row| row["embedding_key"] == TARGET));
+	assert_eq!(f.records("drive_index_files").await.len(), 17);
+
+	tick(&f.store).await.unwrap();
+	assert_eq!(log.lock().unwrap().len(), 34);
+	assert_eq!(f.records("drive_passages").await.len(), 17);
+	assert_eq!(
+		f.records("tenant_embedding_settings").await[0]["active"]["version"],
+		"1.0.0"
+	);
+	reembedding::sweep(&f.store).await.unwrap();
+	assert_eq!(
+		f.records("tenant_embedding_settings").await[0]["active"]["version"],
+		"2.0.0"
+	);
+	let visible = f.records("drive_passages").await;
+	assert_eq!(visible.len(), 34);
+	assert_eq!(
+		visible
+			.iter()
+			.filter(|p| p["embedding_key"] == embedding_key(&target))
+			.count(),
+		17
+	);
+	tick(&f.store).await.unwrap();
+	assert_eq!(log.lock().unwrap().len(), 34);
 }

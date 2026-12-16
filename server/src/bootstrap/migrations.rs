@@ -529,8 +529,7 @@ mod tests {
 	async fn pre_consent_worker_rejects_the_embedding_attempt_ledger(
 		#[from(test_database::database)] database: test_database::DatabaseFuture,
 	) {
-		// The worker image owns its migration sources. Simulate the preceding
-		// image with exactly the two new ledger entries missing.
+		// Test each earlier worker with its own migration tree.
 		let database = database.await;
 		let community =
 			std::path::Path::new(crate::bootstrap::build::Build::COMMUNITY.manifest_dir);
@@ -543,6 +542,16 @@ mod tests {
 		let previous = tempfile::tempdir().unwrap();
 		super::copy_directory(&roots[0], previous.path()).unwrap();
 		roots[0] = previous.path().to_owned();
+		for name in [
+			"0077_drive_index_staging.rs",
+			"0078_drive_index_staging_state.rs",
+		] {
+			fs::remove_file(roots[0].join("knowledge").join(name)).unwrap();
+		}
+		let status = super::ledger_status(&database.url, &roots).await.unwrap();
+		assert!(matches!(status, super::LedgerStatus::UnknownHistory));
+		assert!(status.require_current().is_err());
+
 		for name in [
 			"0075_embedding_attempts.rs",
 			"0076_embedding_attempts_state.rs",

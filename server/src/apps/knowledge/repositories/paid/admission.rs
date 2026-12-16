@@ -126,6 +126,42 @@ async fn fence(
 		.await?;
 		return budgets::thread_charge(tx, tenant, thread).await;
 	}
+	// The physical portion deliberately excludes worker identity. Only a
+	// new dispatch requires a current owner and a pinned, unfinished input.
+	let owner = portion.owner.as_ref().ok_or_else(changed)?;
+	let mut build = Query::select();
+	build
+		.column(Alias::new("id"))
+		.from(Alias::new("drive_index_builds"))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("target").eq(portion.target.as_str()))
+		.and_where(Expr::col("owner").eq(Expr::value(owner.token)))
+		.and_where(Expr::col("revision").eq(settings.revision))
+		.and_where(Expr::col("lease_until").gt(Expr::cust("clock_timestamp()")))
+		.lock(LockType::Share);
+	match send.build {
+		Build::Drive(id) => {
+			build.and_where(Expr::col("request_id").eq(Expr::value(id)));
+		}
+		Build::Switch(_) => {
+			build.and_where(Expr::col("request_id").is_null());
+		}
+	}
+	let id: Uuid = required(tx, &mut build).await?.try_get("id")?;
+	required(
+		tx,
+		Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("drive_index_inputs"))
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("build_id").eq(Expr::value(id)))
+			.and_where(Expr::col("entry_id").eq(Expr::value(portion.id)))
+			.and_where(Expr::col("version").eq(portion.revision))
+			.and_where(Expr::col("digest").eq(portion.digest.as_str()))
+			.and_where(Expr::col("passage_count").is_null())
+			.lock(LockType::Share),
+	)
+	.await?;
 	let entry = required(
 		tx,
 		Query::select()
@@ -141,6 +177,7 @@ async fn fence(
 	)
 	.await?;
 	let drive: Uuid = entry.try_get("drive_id")?;
+	let personal = request.is_some();
 	let root_subject = if let Some(request) = request {
 		if request.try_get::<Uuid>("drive_id")? != drive {
 			return Err(changed());
@@ -171,9 +208,13 @@ async fn fence(
 			.lock(LockType::Share),
 	)
 	.await?;
+	let node: String = node.try_get("node")?;
+	if personal && owner.node.as_ref() != Some(&node) {
+		return Err(changed());
+	}
 	Ok(budgets::Charge {
 		tenant: tenant.into(),
-		node: node.try_get("node")?,
+		node,
 		root_subject,
 		duty: Uuid::nil(),
 	})

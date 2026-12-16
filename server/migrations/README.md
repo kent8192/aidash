@@ -256,6 +256,14 @@ because Reinhardt has no typed operations for them. Reversing the tool
 contract requires removing persisted Drive tool definitions and Agent
 configurations that remove the `drive_search` default.
 
+`knowledge/0077_drive_index_staging` and `0078_drive_index_staging_state`
+follow the paid embedding ledger. The private build owns pinned inputs
+and their passage batches through cascading Tenant-scoped foreign keys.
+The three pairs of SQL assets implement forced PostgreSQL row security,
+which Reinhardt cannot express. Existing published passages and requests
+stay in their original tables. Drain old workers before migration and
+keep the new ledger and staging tables together during recovery.
+
 `execution/0197_unorder_runs` through `0201_retire_area_holds` follow the Drive
 tool contract at `0196`. They retire the Working Area queue and file manifests
 while retaining the fileless execution scopes. `workspaces/0071_node_scratch_spaces`

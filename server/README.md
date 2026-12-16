@@ -37,14 +37,40 @@ cargo run --bin manage contract export --format json
 ### Rolling out embedding retry consent
 
 Drain all indexing workers, including combined server and worker processes,
-before applying knowledge migrations `0075_embedding_attempts` and
-`0076_embedding_attempts_state` on every Cell. Start the new workers with
+before applying knowledge migrations `0075_embedding_attempts` through
+`0078_drive_index_staging_state` on every Cell. Start the new workers with
 the migration tree packaged with their binary. Keep each image and its
 migration tree together. The startup ledger check rejects an older image
 once these migrations are applied. A process that already passed startup
 would miss that check. The reverse migration also refuses to drop the
 ledger while the latest dispatch for an input remains unresolved. Keep a
-consent-aware worker available for recovery.
+worker that understands both consent and private staging available for
+recovery. A rollback must preserve the distinction between prepared and
+published files. Never restart a worker that infers readiness from a passage.
+
+### Preparing and publishing Drive indexes
+
+The worker pins the current entries of a publication before extraction.
+It commits paid receipts by input, streams private passages in batches of
+up to 32, and marks a file complete only after the stream finishes. A new
+worker can take over after the 90-second lease expires. The owner renews
+every 30 seconds and releases its claim when the attempt ends. A retry
+skips completed files and reuses exact receipts in an interrupted file.
+
+The Drive response includes `index_progress` for the requester. Each row
+reports the Drive version and the number of prepared files out of the
+remaining live selection. A prepared file can still be private. Search
+continues to use ready publications and the active model, subject to
+current access. Replaced or trashed entries disappear from results.
+The replacement belongs to its own publication.
+
+A personal request publishes its complete set and becomes ready in one
+commit. A Tenant model switch prepares up to 16 Drive files per sweep
+and includes new ready publications in a subsequent set. The switch
+publishes Drive and Thread replacements and activates the model in one
+transaction. Neither documents nor providers are read during that commit.
+Retention removes temporary records for retired builds and expired
+sources. The paid ledger retains its independent spending evidence.
 
 The Drive view shows a separate retry decision to the requester. Declining
 ends that request. A current Tenant Administrator can make the decision for
