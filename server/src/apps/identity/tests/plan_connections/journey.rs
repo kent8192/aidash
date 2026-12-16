@@ -413,6 +413,158 @@ async fn http_claim_persists_owner_authority_for_native_streams_and_disconnect_s
 	fixture.cleanup().await;
 }
 
+async fn start_plan_worker(fixture: &Fixture, model_id: &str) -> aidash_server::harness::Harness {
+	let model: aidash_server::registry::Entry = serde_json::from_value(json!({
+		"id":"allowance-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Plan model"},"description":{"en":"Allowance journey"},
+		"config":{"provider":"chatgpt","model_id":model_id,"endpoint":"https://api.openai.com/v1",
+			"plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,
+			"modalities":["text"],"cost":{}}
+	}))
+	.unwrap();
+	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({
+		"id":"allowance-agent","version":"1.0.0","kind":"agent",
+		"name":{"en":"Plan agent"},"description":{"en":"Allowance journey"},
+		"config":{"model":{"id":"allowance-model","version":"1.0.0"},
+			"projection_version":"native","instructions":"Answer","bindings":[],
+			"remove_default":["file_search","file_read"]}
+	}))
+	.unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("alpha").unwrap();
+	for entry in [model, agent.clone()] {
+		fixture.f.registry.register(&tenant, entry).await.unwrap();
+	}
+	let authorization = Policies {
+		pool: fixture.f.store.pool.clone(),
+	};
+	let snapshot = authorization.snapshot("alpha").await.unwrap();
+	let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
+	policy["policies"] = json!([{"id":"allowance-work","effect":"allow","subjects":{"any":true},
+		"actions":["*"],"resources":{"kinds":["*"]}}]);
+	owner_request(
+		fixture,
+		&common::administrator_token(&fixture.f.store.pool).await,
+		"/api/authorization/alpha",
+		json!({"expected_revision":snapshot.revision,"bundle":policy}),
+	)
+	.await;
+	common::approve_agent(&fixture.f, "alpha", &agent).await;
+	let credential = common::issued_credential(&fixture.f.store, "alpha", "alice").await;
+	let token = credential["token"].as_str().unwrap();
+	common::start_agent_on_node(
+		&fixture.app,
+		token,
+		"alpha",
+		"Allowance",
+		"Answer once",
+		None,
+		"allowance-agent",
+	)
+	.await;
+	aidash_server::harness::Harness {
+		federation: fixture.f.for_workers().await.unwrap(),
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_plan_refresh_has_two_attempts_and_one_accepted_response(
+	#[from(parts)] parts: Parts,
+	#[future(awt)]
+	#[from(journey_application)]
+	#[with(parts.clone())]
+	application: common::ApplicationFixture,
+) {
+	use aidash_domain::{RunPhase, provider::cache::Diagnostic};
+	use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
+	let fixture = Fixture::new(application, parts);
+	let (status, dashboard_context) = map(&fixture, "browser-a", "alice").await;
+	assert_eq!(status, 200);
+	connect(&fixture, "browser-a", &dashboard_context).await;
+	let model_id = "gpt-journey-refresh";
+	let openai = MockServiceWorker::new();
+	openai.start().await;
+	aidash_integrations::inference::responses::plan_endpoint_for_test::redirect(
+		model_id,
+		&openai.url(),
+	);
+	openai.handle(rest::post("/responses").respond_with(move |request| {
+		if request.headers["authorization"] == "Bearer plan-access-1" {
+			return MockResponse::json(json!({"detail":"expired"})).with_status(401);
+		}
+		let completed = json!({"type":"response.completed","response":{"status":"completed",
+			"output":[{"type":"message","content":[{"type":"output_text","text":"Only once."}]}],
+			"usage":{"input_tokens":10,"output_tokens":3}}});
+		MockResponse::text(format!("data: {completed}\n\n"))
+			.with_header("content-type", "text/event-stream")
+	}));
+	let worker = start_plan_worker(&fixture, model_id).await;
+	let run_of = async || fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let mut run = run_of().await;
+	for _ in 0..10 {
+		if run.phase() == RunPhase::Completed {
+			break;
+		}
+		worker.worker_once().await.unwrap();
+		run = run_of().await;
+	}
+	assert_eq!(run.phase(), RunPhase::Completed, "{run:?}");
+	assert_eq!(fixture.openai.calls.lock().unwrap().refreshes, 1);
+	let posts = openai.calls_to("/responses").all();
+	assert_eq!(posts.len(), 2);
+	assert_eq!(posts[0].headers["authorization"], "Bearer plan-access-1");
+	assert_eq!(posts[1].headers["authorization"], "Bearer plan-access-101");
+	assert_eq!(
+		posts[0].headers["session-id"],
+		posts[1].headers["session-id"]
+	);
+	let first: Value = posts[0].body_json().unwrap();
+	let second: Value = posts[1].body_json().unwrap();
+	assert_eq!(first, second);
+
+	let pool = fixture.f.store.pool.fixture_driver();
+	let usage = Query::select()
+		.columns(["attempt_id", "outcome", "input_tokens", "output_tokens"])
+		.from("inference_usage")
+		.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("purpose").eq(Expr::value("main")))
+		.order_by("created_at", reinhardt::query::Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let rows = sqlx::query_as::<_, (uuid::Uuid, String, Option<i64>, Option<i64>)>(&usage)
+		.fetch_all(pool)
+		.await
+		.unwrap();
+	assert_eq!(
+		rows.len(),
+		posts.len(),
+		"each POST needs an Inference Attempt: {rows:?}"
+	);
+	assert_ne!(rows[0].0, rows[1].0);
+	assert_eq!(rows[0], (rows[0].0, "rejected".into(), None, None));
+	assert_eq!(rows[1], (rows[1].0, "completed".into(), Some(10), Some(3)));
+	let mut records = Vec::new();
+	for row in &rows {
+		let query = Query::select()
+			.column("body")
+			.from("cache_diagnostics")
+			.and_where(Expr::col("attempt_id").eq(Expr::value(row.0)))
+			.to_string(PostgresQueryBuilder);
+		let value: Value = sqlx::query_scalar(&query).fetch_one(pool).await.unwrap();
+		records.push(serde_json::from_value::<Diagnostic>(value).unwrap());
+	}
+	assert_eq!(records[0].snapshot, records[1].snapshot);
+	assert_eq!(records[1].evidence.previous, Some(rows[0].0));
+	assert!(records[1].evidence.identical_input);
+	assert_eq!(
+		run.context
+			.events()
+			.filter(|entry| matches!(entry, ContextEvent::Assistant { .. }))
+			.count(),
+		1
+	);
+	fixture.cleanup().await;
+}
+
 /// An exhausted plan allowance does not fail the Run (ADR 0129): the worker
 /// that meets OpenAI's `subscription_sharing_usage_limit_exceeded` puts the
 /// Run in an Outage Wait on the plan's usage limit that checks again in an
@@ -459,56 +611,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 		MockResponse::text(format!("data: {completed}\n\n"))
 			.with_header("content-type", "text/event-stream")
 	}));
-	let model: aidash_server::registry::Entry = serde_json::from_value(json!({
-		"id":"allowance-model","version":"1.0.0","kind":"model",
-		"name":{"en":"Plan model"},"description":{"en":"Allowance journey"},
-		"config":{"provider":"chatgpt","model_id":model_id,"endpoint":"https://api.openai.com/v1",
-			"plan_connection":"chatgpt","context_window":128000,"provider_max_output_tokens":1024,
-			"modalities":["text"],"cost":{}}
-	}))
-	.unwrap();
-	let agent: aidash_server::registry::Entry = serde_json::from_value(json!({
-		"id":"allowance-agent","version":"1.0.0","kind":"agent",
-		"name":{"en":"Plan agent"},"description":{"en":"Allowance journey"},
-		"config":{"model":{"id":"allowance-model","version":"1.0.0"},
-			"projection_version":"native","instructions":"Answer","bindings":[],
-			"remove_default":["file_search","file_read"]}
-	}))
-	.unwrap();
-	let tenant = aidash_domain::tenancy::TenantName::new("alpha").unwrap();
-	for entry in [model, agent.clone()] {
-		fixture.f.registry.register(&tenant, entry).await.unwrap();
-	}
-	let authorization = Policies {
-		pool: fixture.f.store.pool.clone(),
-	};
-	let snapshot = authorization.snapshot("alpha").await.unwrap();
-	let mut policy = serde_json::to_value(&snapshot.bundle).unwrap();
-	policy["policies"] = json!([{"id":"allowance-work","effect":"allow","subjects":{"any":true},
-		"actions":["*"],"resources":{"kinds":["*"]}}]);
-	owner_request(
-		&fixture,
-		&common::administrator_token(&fixture.f.store.pool).await,
-		"/api/authorization/alpha",
-		json!({"expected_revision":snapshot.revision,"bundle":policy}),
-	)
-	.await;
-	common::approve_agent(&fixture.f, "alpha", &agent).await;
-	let credential = common::issued_credential(&fixture.f.store, "alpha", "alice").await;
-	let token = credential["token"].as_str().unwrap();
-	common::start_agent_on_node(
-		&fixture.app,
-		token,
-		"alpha",
-		"Allowance",
-		"Answer once",
-		None,
-		"allowance-agent",
-	)
-	.await;
-	let worker = aidash_server::harness::Harness {
-		federation: fixture.f.for_workers().await.unwrap(),
-	};
+	let worker = start_plan_worker(&fixture, model_id).await;
 	let run_of = async || fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 
 	// The limit is reached: the Run waits on it for an hour, holding no worker.

@@ -3,8 +3,51 @@ use crate::{Error, Result};
 use aidash_domain::{
 	context::recovery::Failure,
 	model_call::Outcome,
-	provider::{ModelResponse, usage::UsageOutcome},
+	provider::{ModelRequest, ModelResponse, usage::UsageOutcome},
 };
+
+/// A single transport retry within the original call deadline. The request
+/// stays in memory and cannot be taken twice. Never log it or serialize it.
+#[derive(Default)]
+pub struct PlanRetry {
+	until: Option<std::time::Instant>,
+	request: Option<Box<ModelRequest>>,
+}
+
+impl PlanRetry {
+	pub fn deadline(&self) -> Option<std::time::Instant> {
+		self.until
+	}
+
+	pub fn refreshed(&mut self, request: ModelRequest, until: std::time::Instant) -> Error {
+		if self.until.is_none() {
+			self.until = Some(until);
+			self.request = Some(Box::new(request));
+		}
+		Error::ProviderRejected {
+			status: 401,
+			reason: "plan access token rejected".to_owned(),
+		}
+	}
+
+	pub fn take(&mut self) -> Option<ModelRequest> {
+		self.request.take().map(|request| *request)
+	}
+
+	/// Direct adapter probes have no Usage Record to settle between sends.
+	pub async fn unmetered(
+		provider: &dyn crate::ports::ModelProvider,
+		request: ModelRequest,
+		progress: &dyn crate::ports::InferenceProgressSink,
+	) -> Result<ModelResponse> {
+		let mut plan = Self::default();
+		let result = provider.infer_attempt(request, progress, &mut plan).await;
+		match plan.take() {
+			Some(request) => provider.infer_attempt(request, progress, &mut plan).await,
+			None => result,
+		}
+	}
+}
 
 /// Keep failing a model call whose tool-call arguments did not parse, for a caller that has
 /// no next turn in which the model could correct them. Only a Run step answers such a call

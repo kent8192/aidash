@@ -107,6 +107,18 @@ pub trait ModelProvider: Send + Sync {
 		request: aidash_domain::provider::ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<aidash_domain::provider::ModelResponse>;
+
+	/// Issue at most one provider request for an admitted Inference Attempt.
+	/// A refreshed Plan credential returns the unsatisfied request to the
+	/// caller for a fresh admission after settling the refused attempt.
+	async fn infer_attempt(
+		&self,
+		request: aidash_domain::provider::ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		_retry: &mut crate::model_calls::PlanRetry,
+	) -> Result<aidash_domain::provider::ModelResponse> {
+		self.infer(request, progress).await
+	}
 }
 
 /// Resolve a named credential at use time so rotation does not require a restart.

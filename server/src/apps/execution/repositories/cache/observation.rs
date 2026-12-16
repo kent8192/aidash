@@ -104,6 +104,27 @@ impl<'a> Observation<'a> {
 		observation
 	}
 
+	pub(crate) async fn infer(
+		&mut self,
+		store: &Store,
+		scope: &TenancyScope,
+		attempt: &mut Attempt,
+		provider: &dyn aidash_application::ports::ModelProvider,
+		mut request: ModelRequest,
+	) -> aidash_application::Result<aidash_domain::provider::ModelResponse> {
+		let mut retry = aidash_application::model_calls::PlanRetry::default();
+		loop {
+			let result = provider.infer_attempt(request, self, &mut retry).await;
+			let Some(again) = retry.take() else {
+				return result;
+			};
+			self.record(store, scope, None).await;
+			attempt.retry(store, scope).await?;
+			*self = Self::new(store, scope, self.inner, attempt, &again, self.memory_role).await;
+			request = again;
+		}
+	}
+
 	pub(crate) async fn record(
 		&self,
 		store: &Store,

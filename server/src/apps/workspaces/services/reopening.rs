@@ -307,7 +307,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		} else {
 			vec![Uuid::new_v5(&id, &[0])]
 		};
-		let receipt = model_calls::start_auxiliary(
+		let mut receipt = model_calls::start_auxiliary(
 			&mut **access.tx,
 			&owner,
 			model_calls::Auxiliary {
@@ -324,7 +324,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		)
 		.await?;
 		access.finish(Ok(())).await?;
-		let observation = cache::Observation::new(
+		let mut observation = cache::Observation::new(
 			&f.store,
 			&scope,
 			&aidash_application::ports::NoProgress,
@@ -335,7 +335,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		.await;
 		let response = tokio::time::timeout(
 			timeout,
-			provider.infer(request, &observation),
+			observation.infer(&f.store,&scope,&mut receipt,provider.as_ref(),request),
 		)
 		.await
 		.map_err(|_| aidash_application::Error::SemanticUnavailable)

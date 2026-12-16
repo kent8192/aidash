@@ -808,11 +808,20 @@ impl ModelProvider for RunProvider {
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> aidash_application::Result<ModelResponse> {
+		aidash_application::model_calls::PlanRetry::unmetered(self, request, progress).await
+	}
+
+	async fn infer_attempt(
+		&self,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> aidash_application::Result<ModelResponse> {
 		use aidash_application::Error;
 		let gate = self.gate().await?;
 		let deadline = Duration::seconds(self.config.request_timeout()?.as_secs() as i64);
 		let ticket = gate.admit(deadline).await?;
-		let result = self.inner.infer(request, progress).await;
+		let result = self.inner.infer_attempt(request, progress, retry).await;
 		// A Throttle of a Work Queue item's Run is no outage: the Run waits for its
 		// own `Retry-After` and the other Runs go on (#1403 decisions 7 and 10).
 		let throttle = match &result {

@@ -1226,150 +1226,176 @@ impl<'a> Executor<'a> {
 			Ok(false) => return unauthorized(run, Error::Forbidden).await,
 			Err(error) => return unauthorized(run, error).await,
 		}
-		let reservation = match guard {
-			Some(guard) => match guard
-				// Each physical summary call, a truncation retry included, is
-				// its own Usage Record: reserve it under its attempt, not the
-				// lease shared by every call of this step.
-				.admit_inference(attempt.id, &request)
-				.await
-			{
-				Ok(reservation) => reservation,
-				Err(error) => {
-					let outcome = if matches!(error, Error::Forbidden | Error::Unauthorized) {
-						Outcome::Unauthorized
-					} else {
-						Outcome::Unavailable
-					};
-					store
-						.settle_compaction(run, token, attempt.id, &settlement(outcome, None, None))
-						.await?;
-					record_stage("summary", outcome.label());
-					return Err(error);
-				}
-			},
-			None => None,
-		};
-		// A request to the summarizer cannot be recalled: every source the
-		// candidate depends on must still be readable once the reservation,
-		// which may itself wait on remote admission, holds. The request never
-		// leaves this node otherwise, so its reservation is released.
-		let current =
-			summary_dependencies_current(self.environment, guard, home, run, &dependencies).await;
-		if !matches!(current, Ok(true)) {
-			let blocked = unauthorized(run, current.err().unwrap_or(Error::Forbidden)).await;
-			if let Some(reservation) = reservation {
-				reservation.abort().await?;
-			}
-			return blocked;
-		}
-		let summary_cache_scope = if request.cache_scope.is_none() {
-			self.environment.cache_scope(run).await.ok()
-		} else {
-			None
-		};
-		// Release the authority transaction and pause visibility checks during provider I/O.
-		if let Some(guard) = guard {
-			guard.suspend().await?;
-		}
-		visibility.suspend().await?;
-		// The compaction journal tracks adoption, while this Usage Record tracks
-		// the physical provider call even when its result is never adopted.
-		store
-			.record_usage_dispatch(
-				run,
-				token,
-				&UsageDispatch {
-					attempt: attempt.id,
-					lease: token,
-					response_epoch: response_epoch(run.revision, run.step),
-					model_id: model_ref.id.clone(),
-					model_version: model_ref.version.clone(),
-					projection_version: request.context.projection_version().number(),
-					harness_contract: harness_contract.number(),
-					upstream_model: model_cfg.model_id.clone(),
-					purpose: UsagePurpose::Summary,
-					model_call: Some(model_call),
-					requested_route: model_cfg
-						.provider_route
-						.as_ref()
-						.map(|route| route.tag.clone()),
-					estimate: request.request_estimate(),
-					shadow_estimates: diagnostic_estimates(
-						&request,
-						&model_cfg,
-						request.context.projection_version(),
-						run.step,
-					),
-					calibration_sample: false,
-					cache_identity: request.cache_identity(),
+		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
+		let mut request = request;
+		let mut dispatch_id = attempt.id;
+		let result = loop {
+			let reservation = match guard {
+				Some(guard) => match guard
+					// Each physical summary call, a truncation retry included, is
+					// its own Usage Record: reserve it under its attempt, not the
+					// lease shared by every call of this step.
+					.admit_inference(dispatch_id, &request)
+					.await
+				{
+					Ok(reservation) => reservation,
+					Err(error) => {
+						let outcome = if matches!(error, Error::Forbidden | Error::Unauthorized) {
+							Outcome::Unauthorized
+						} else {
+							Outcome::Unavailable
+						};
+						store
+							.settle_compaction(
+								run,
+								token,
+								attempt.id,
+								&settlement(outcome, None, None),
+							)
+							.await?;
+						record_stage("summary", outcome.label());
+						return Err(error);
+					}
 				},
-			)
-			.await?;
-		let mut probe = cache::prepare(
-			store,
-			run,
-			attempt.id,
-			request.cache_scope.clone().or(summary_cache_scope),
-			UsagePurpose::Summary,
-			Some(aidash_domain::model_call::Purpose::CompactionSummary),
-		)
-		.await;
-		if let Some(probe) = &mut probe {
-			use aidash_domain::provider::cache::HistoryWindow;
-			probe.window = Some(if continued {
-				// The selected projection can already include folds that have
-				// not been adopted by the Run. A retry by itself changes none.
-				probe.compactions = plan.pruned.prefix_rewrites();
-				probe.generation = u64::from(plan.pruned.exposure.head_generation);
-				probe.fallback = plan.pruned.exposure.fallback;
-				HistoryWindow::ContinuedSummary { through: last.seq }
+				None => None,
+			};
+			// A request to the summarizer cannot be recalled: every source the
+			// candidate depends on must still be readable once the reservation,
+			// which may itself wait on remote admission, holds. The request never
+			// leaves this node otherwise, so its reservation is released.
+			let current =
+				summary_dependencies_current(self.environment, guard, home, run, &dependencies)
+					.await;
+			if !matches!(current, Ok(true)) {
+				let blocked = unauthorized(run, current.err().unwrap_or(Error::Forbidden)).await;
+				if let Some(reservation) = reservation {
+					reservation.abort().await?;
+				}
+				return blocked;
+			}
+			let summary_cache_scope = if request.cache_scope.is_none() {
+				self.environment.cache_scope(run).await.ok()
 			} else {
-				HistoryWindow::StandaloneSummary
-			});
-		}
-		let progress = cache::Silent(probe);
-		// Only cancellation interrupts a summary: no input sequence is newer
-		// than `i64::MAX`, and new input does not change the summarized range.
-		let result = tokio::select! {
-			biased;
-			interrupted = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => match interrupted {
-				Ok(_) => Err(Error::Conflict("run cancelled during context summary".into())),
-				Err(error) => Err(error),
-			},
-			// A summary has no turn in which the model could correct broken arguments (#1193).
-			result = provider.infer(request, &progress) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
-		};
-		// Persist provider facts before resuming authorization or validating the
-		// summary. Refusal, truncation and post-I/O revocation still incur work.
-		let recorded = store
-			.complete_model_call(
+				None
+			};
+			// Release the authority transaction and pause visibility checks during provider I/O.
+			if let Some(guard) = guard {
+				guard.suspend().await?;
+			}
+			visibility.suspend().await?;
+			// The compaction journal tracks adoption, while this Usage Record tracks
+			// the physical provider call even when its result is never adopted.
+			let dispatched = store
+				.record_usage_dispatch(
+					run,
+					token,
+					&UsageDispatch {
+						attempt: dispatch_id,
+						lease: token,
+						response_epoch: response_epoch(run.revision, run.step),
+						model_id: model_ref.id.clone(),
+						model_version: model_ref.version.clone(),
+						projection_version: request.context.projection_version().number(),
+						harness_contract: harness_contract.number(),
+						upstream_model: model_cfg.model_id.clone(),
+						purpose: UsagePurpose::Summary,
+						model_call: Some(model_call.clone()),
+						requested_route: model_cfg
+							.provider_route
+							.as_ref()
+							.map(|route| route.tag.clone()),
+						estimate: request.request_estimate(),
+						shadow_estimates: diagnostic_estimates(
+							&request,
+							&model_cfg,
+							request.context.projection_version(),
+							run.step,
+						),
+						calibration_sample: false,
+						cache_identity: request.cache_identity(),
+					},
+				)
+				.await;
+			if let Err(error) = dispatched {
+				if let Some(reservation) = reservation {
+					reservation.abort().await?;
+				}
+				visibility.resume().await?;
+				return Err(error);
+			}
+			let mut probe = cache::prepare(
+				store,
 				run,
-				attempt.id,
-				&usage_outcome(&result),
-				aidash_application::model_calls::outcome(&result),
+				dispatch_id,
+				request.cache_scope.clone().or(summary_cache_scope),
+				UsagePurpose::Summary,
+				Some(aidash_domain::model_call::Purpose::CompactionSummary),
 			)
 			.await;
-		cache::record(
-			store,
-			run,
-			attempt.id,
-			progress.0.as_ref(),
-			&usage_outcome(&result),
-		)
-		.await;
-		let resumed = visibility.resume().await;
-		if let Some(reservation) = reservation
-			&& let Some(response) = settled_usage(&result)
-		{
-			reservation.settle(response).await?;
-		}
-		let result = result.map_err(Error::settled);
-		resumed?;
-		recorded?;
-		if let Some(guard) = guard {
-			guard.resume().await?;
-		}
+			if let Some(probe) = &mut probe {
+				use aidash_domain::provider::cache::HistoryWindow;
+				probe.window = Some(if continued {
+					// The selected projection can already include folds that have
+					// not been adopted by the Run. A retry by itself changes none.
+					probe.compactions = plan.pruned.prefix_rewrites();
+					probe.generation = u64::from(plan.pruned.exposure.head_generation);
+					probe.fallback = plan.pruned.exposure.fallback;
+					HistoryWindow::ContinuedSummary { through: last.seq }
+				} else {
+					HistoryWindow::StandaloneSummary
+				});
+			}
+			let progress = cache::Silent(probe);
+			// Only cancellation interrupts a summary: no input sequence is newer
+			// than `i64::MAX`, and new input does not change the summarized range.
+			let result = tokio::select! {
+				biased;
+				interrupted = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => match interrupted {
+					Ok(_) => Err(Error::Conflict("run cancelled during context summary".into())),
+					Err(error) => Err(error),
+				},
+				// A summary has no turn in which the model could correct broken arguments (#1193).
+				result = provider.infer_attempt(request, &progress, &mut plan_retry) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
+			};
+			// Persist provider facts before resuming authorization or validating the
+			// summary. Refusal, truncation and post-I/O revocation still incur work.
+			let recorded = store
+				.complete_model_call(
+					run,
+					dispatch_id,
+					&usage_outcome(&result),
+					aidash_application::model_calls::outcome(&result),
+				)
+				.await;
+			cache::record(
+				store,
+				run,
+				dispatch_id,
+				progress.0.as_ref(),
+				&usage_outcome(&result),
+			)
+			.await;
+			let resumed = visibility.resume().await;
+			if let Some(reservation) = reservation {
+				if let Some(response) = settled_usage(&result) {
+					reservation.settle(response).await?;
+				} else if matches!(usage_outcome(&result), UsageOutcome::Rejected { .. }) {
+					reservation.abort().await?;
+				}
+			}
+			resumed?;
+			recorded?;
+			if let Some(guard) = guard {
+				guard.resume().await?;
+			}
+			let Some(again) = plan_retry.take() else {
+				break result.map_err(Error::settled);
+			};
+			// Only the Usage Record and reservation change. The logical
+			// Summary Stage, Stint and source range still belong to attempt.id.
+			dispatch_id = Uuid::new_v4();
+			request = again;
+		};
 		let response = match result {
 			Ok(response) => response,
 			// An overflowing, truncated or refused summary is never adopted, and
@@ -2806,149 +2832,203 @@ impl<'a> Executor<'a> {
 				let request_bytes = request.byte_estimate().total();
 				let media_inferred_seq_before_response = context.media_inferred_seq;
 				let observed_input_seq_before_response = run.observed_input_seq;
-				// Each provider call is a new Inference Attempt. Its Usage Record is
-				// durable before provider I/O and is keyed apart from the lease; its
-				// displayed progress shares the same identifier.
-				let attempt = InferenceAttemptId::new();
-				let reservation = if let Some(guard) = guard {
-					guard
-						.admit_inference(attempt.0, &request)
-						.await?
-				} else {
-					None
-				};
-				store
-					.record_usage_dispatch(
-						run,
-						token,
-						&UsageDispatch {
-							attempt: attempt.0,
-							lease: token,
-							response_epoch: response_epoch(run.revision, run.step),
-							model_id: agent.model.id.clone(),
-							model_version: agent.model.version.clone(),
-							projection_version: request.context.projection_version().number(),
-							harness_contract: agent.harness_contract.number(),
-							upstream_model: model_cfg.model_id.clone(),
-							purpose: UsagePurpose::Main,
-							model_call: None,
-							requested_route: model_cfg.provider_route.as_ref().map(|route| route.tag.clone()),
-							shadow_estimates: diagnostic_estimates(&request, &model_cfg, request.context.projection_version(), run.step),
-							estimate: request_estimate.clone(),
-							// Media allowances and provider-internal tool turns do not measure
-							// the tokenization of our initial text request.
-							calibration_sample: request.content_parts.is_empty() && !provider_tools_enabled,
-							cache_identity: request.cache_identity(),
-						},
-					)
-					.await?;
-				// Race only inference, not replay-unsafe tools or durable transitions.
-				// Release the authority transaction and pause visibility checks during inference.
-				// Recheck the Visibility Epoch and authority before accepting output.
-				if let Some(guard) = guard {
-					guard.suspend().await?;
-				}
-				visibility.suspend().await?;
-				// Recording the attempt locks the Run row, which the authority scope
-				// can hold until it is suspended.
-				if let Err(error) = store.start_inference(run, token, attempt).await {
-					visibility.resume().await?;
-					return Err(error);
-				}
-				let started = tokio::time::Instant::now();
-				let capture = store.closing_prefix_enabled(run).await.unwrap_or(false);
-				let mut progress = progress::ProgressBuffer::withholding_text(started, false)
-					.with_request_capture(capture);
-				progress.cache = cache::prepare(store, run, attempt.0, request.cache_scope.clone(), UsagePurpose::Main, None).await;
-				if let Some(probe) = &mut progress.cache {
-					probe.fixed_instruction_bytes = floor;
-					probe.index = index.clone();
-					probe.skills = instruction_fragments.iter()
-						.filter(|(slot,_)| slot.ends_with("skills"))
-						.map(|(_,text)| text.clone()).collect();
-					probe.compactions = context.prefix_rewrites();
-					probe.media_epoch = media_replay.state.left_out_through.map_or(0, |key|
-						key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
-					probe.omissions = media_replay.omissions;
-					probe.journal_tools = journal_tools;
-					probe.rebuild = compatibility_rebuild;
-					probe.strict = cache_features.rendering;
-				}
 				// Summary text may depend on a source revoked while the provider
 				// runs, and stored progress is served live and on replay. Such a
 				// Run's progress is held until the sources are rechecked after
 				// the response; every other Run streams it as it arrives.
 				let withhold_progress = context.execution_summary.is_some();
-				let provider = async {
-					let infer = async {
-						let result = model.infer(request, &progress).await;
-						progress.finish();
-						result
-					};
-					if withhold_progress {
-						infer.await
+				let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
+				let mut media_replay = media_replay;
+				let (inference, attempt, reservation, progress, started, resumed, recorded) = loop {
+					// Each provider call is a new Inference Attempt. Its Usage Record is
+					// durable before provider I/O and is keyed apart from the lease; its
+					// displayed progress shares the same identifier.
+					let attempt = InferenceAttemptId::new();
+					let reservation = if let Some(guard) = guard {
+						guard
+							.admit_inference(attempt.0, &request)
+							.await?
 					} else {
-						// The flusher stores the remainder before the outcome is recorded.
-						tokio::join!(infer, progress.flush(store, run, token, attempt)).0
-					}
-				};
-				let recheck = async {
-					let Some(guard) = guard else {
-						return std::future::pending().await;
+						None
 					};
-					wait_for_inference_refusal(guard).await
+					let dispatched = store
+						.record_usage_dispatch(
+							run,
+							token,
+							&UsageDispatch {
+								attempt: attempt.0,
+								lease: token,
+								response_epoch: response_epoch(run.revision, run.step),
+								model_id: agent.model.id.clone(),
+								model_version: agent.model.version.clone(),
+								projection_version: request.context.projection_version().number(),
+								harness_contract: agent.harness_contract.number(),
+								upstream_model: model_cfg.model_id.clone(),
+								purpose: UsagePurpose::Main,
+								model_call: None,
+								requested_route: model_cfg.provider_route.as_ref().map(|route| route.tag.clone()),
+								shadow_estimates: diagnostic_estimates(&request, &model_cfg, request.context.projection_version(), run.step),
+								estimate: request_estimate.clone(),
+								// Media allowances and provider-internal tool turns do not measure
+								// the tokenization of our initial text request.
+								calibration_sample: request.content_parts.is_empty() && !provider_tools_enabled,
+								cache_identity: request.cache_identity(),
+							},
+						)
+						.await;
+					if let Err(error) = dispatched {
+						if let Some(reservation) = reservation {
+							reservation.abort().await?;
+						}
+						return Err(error);
+					}
+					// Race only inference, not replay-unsafe tools or durable transitions.
+					// Release the authority transaction and pause visibility checks during inference.
+					// Recheck the Visibility Epoch and authority before accepting output.
+					if let Some(guard) = guard {
+						guard.suspend().await?;
+					}
+					visibility.suspend().await?;
+					// Recording the attempt locks the Run row, which the authority scope
+					// can hold until it is suspended.
+					if let Err(error) = store.start_inference(run, token, attempt).await {
+						visibility.resume().await?;
+						return Err(error);
+					}
+					let started = tokio::time::Instant::now();
+					let capture = store.closing_prefix_enabled(run).await.unwrap_or(false);
+					let mut progress = progress::ProgressBuffer::withholding_text(started, false)
+						.with_request_capture(capture);
+					progress.cache = cache::prepare(store, run, attempt.0, request.cache_scope.clone(), UsagePurpose::Main, None).await;
+					if let Some(probe) = &mut progress.cache {
+						probe.fixed_instruction_bytes = floor;
+						probe.index = index.clone();
+						probe.skills = instruction_fragments.iter()
+							.filter(|(slot,_)| slot.ends_with("skills"))
+							.map(|(_,text)| text.clone()).collect();
+						probe.compactions = context.prefix_rewrites();
+						probe.media_epoch = media_replay.state.left_out_through.map_or(0, |key|
+							key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
+						probe.omissions = std::mem::take(&mut media_replay.omissions);
+						probe.journal_tools = journal_tools;
+						probe.rebuild = compatibility_rebuild;
+						probe.strict = cache_features.rendering;
+					}
+					let provider = async {
+						let infer = async {
+							let result = model.infer_attempt(request, &progress, &mut plan_retry).await;
+							progress.finish();
+							result
+						};
+						if withhold_progress {
+							infer.await
+						} else {
+							// The flusher stores the remainder before the outcome is recorded.
+							tokio::join!(infer, progress.flush(store, run, token, attempt)).0
+						}
+					};
+					let recheck = async {
+						let Some(guard) = guard else {
+							return std::future::pending().await;
+						};
+						wait_for_inference_refusal(guard).await
+					};
+					let inference = tokio::select! {
+						biased;
+						interrupted = self.environment.wait_for_inference_interruption(run.id, input_seq) => match interrupted {
+							Ok(InferenceInterruption::Cancelled) => Inference::Interrupted(InterruptionReason::Cancelled, Error::Conflict("run cancelled during inference".into())),
+							Ok(InferenceInterruption::Superseded) => Inference::Superseded,
+							Err(error) => Inference::Interrupted(InterruptionReason::StreamError, error),
+						},
+						error = recheck => Inference::Interrupted(InterruptionReason::Revoked, error),
+						result = provider => match result {
+							Ok(response) => Inference::Response(Box::new(response)),
+							Err(error @ Error::InferenceStalled) => Inference::Interrupted(InterruptionReason::Stall, error),
+							Err(error) => Inference::Interrupted(InterruptionReason::StreamError, error),
+						},
+					};
+					// A recheck dropped by another branch can stop after reacquiring the
+					// authority scope; release it before outcome writes lock the Run row.
+					if let Some(guard) = guard
+						&& let Err(error) = guard.suspend().await
+					{
+						visibility.resume().await?;
+						return Err(error);
+					}
+					let resumed = visibility.resume().await;
+					// Cancellation, supersession, stalls and unreadable responses leave
+					// usage unknown. A truncated or refused completion still reports its
+					// billed usage, and a typed Context Overflow is a provider rejection.
+					let outcome = match &inference {
+						Inference::Response(response) => UsageOutcome::Completed(response.reported.clone()),
+						Inference::Interrupted(_, error) => match error.terminal_usage() {
+							Some(response) => UsageOutcome::Completed(response.reported.clone()),
+							None if matches!(error, Error::ContextOverflow) => UsageOutcome::Rejected {
+								class: "context_overflow".into(),
+							},
+							// The Usage Record of the refused attempt names the fallback to head
+							// rebuild (ADR 0188, decision 13).
+							None if matches!(error, Error::ProviderRejected { reason, .. } if reason.starts_with(exposure::EXPOSURE_ENTRIES_REJECTED)) => UsageOutcome::Rejected {
+								class: exposure::EXPOSURE_ENTRIES_REJECTED.into(),
+							},
+							None if error.provider_refused() => UsageOutcome::Rejected {
+								class: "provider_rejected".into(),
+							},
+							// A plan call OpenAI refused, or one no Plan Connection could serve.
+							None if matches!(error, Error::Plan(_)) => UsageOutcome::Rejected {
+								class: "plan_rejected".into(),
+							},
+							None => UsageOutcome::Unknown,
+						},
+						Inference::Superseded => UsageOutcome::Unknown,
+					};
+					let recorded = store.complete_usage_record(run, attempt.0, &outcome).await;
+					cache::record(store, run, attempt.0, progress.cache.as_ref(), &outcome).await;
+					let Some(mut again) = plan_retry.take().filter(|_| matches!(&inference,
+						Inference::Interrupted(_,Error::ProviderRejected {status:401,..}))) else {
+						break (inference, attempt, reservation, progress, started, resumed, recorded);
+					};
+					// The first POST was refused before generation. Close its
+					// progress and release its reservation before admitting a
+					// second physical request under the same response epoch.
+					if let Some(reservation) = reservation {
+						reservation.abort().await?;
+					}
+					self.close_inference(run, token, attempt,
+						ProgressOutcome::Interrupted(InterruptionReason::StreamError)).await?;
+					resumed?;
+					recorded?;
+					if let Some(guard) = guard {
+						guard.resume().await?;
+						guard.inference().await?;
+					}
+					if !isolated {
+						self.environment.recheck_source_observation(run, &pinned).await?;
+					}
+					self.pause_if_summary_revoked(run, token, guard, home.as_ref(), &mut context).await?;
+
+					// A previously resolved image never authorizes a second send.
+					// Resolve again without retaining a second copy. Reject changed
+					// sources, omissions or positions before the next reservation.
+					if !again.content_parts.is_empty() {
+						let original = again.inference_digest();
+						again.content_parts.clear();
+						again.media_anchors.clear();
+						let mut refreshed = Box::pin(resolve_model_input_media(
+							self.environment, guard, if run_message_catchup { &[] } else { &selected_media },
+							&new_messages, media_headroom, &model_cfg,
+						)).await?;
+						let anchors = media_history::bind_new(&mut context, &selected_media, &mut refreshed, &mut again);
+						media_replay = Box::pin(media_history::replay(
+							isolated_replay.as_ref().unwrap_or(&context), guard, &model_cfg,
+							&anchors, replay_headroom, &mut again,
+						)).await?;
+						if again.inference_digest() != original {
+							return Err(Error::Forbidden);
+						}
+					}
+					request = again;
 				};
-				let inference = tokio::select! {
-					biased;
-					interrupted = self.environment.wait_for_inference_interruption(run.id, input_seq) => match interrupted {
-						Ok(InferenceInterruption::Cancelled) => Inference::Interrupted(InterruptionReason::Cancelled, Error::Conflict("run cancelled during inference".into())),
-						Ok(InferenceInterruption::Superseded) => Inference::Superseded,
-						Err(error) => Inference::Interrupted(InterruptionReason::StreamError, error),
-					},
-					error = recheck => Inference::Interrupted(InterruptionReason::Revoked, error),
-					result = provider => match result {
-						Ok(response) => Inference::Response(Box::new(response)),
-						Err(error @ Error::InferenceStalled) => Inference::Interrupted(InterruptionReason::Stall, error),
-						Err(error) => Inference::Interrupted(InterruptionReason::StreamError, error),
-					},
-				};
-				// A recheck dropped by another branch can stop after reacquiring the
-				// authority scope; release it before outcome writes lock the Run row.
-				if let Some(guard) = guard
-					&& let Err(error) = guard.suspend().await
-				{
-					visibility.resume().await?;
-					return Err(error);
-				}
-				let resumed = visibility.resume().await;
-				// Cancellation, supersession, stalls and unreadable responses leave
-				// usage unknown. A truncated or refused completion still reports its
-				// billed usage, and a typed Context Overflow is a provider rejection.
-				let outcome = match &inference {
-					Inference::Response(response) => UsageOutcome::Completed(response.reported.clone()),
-					Inference::Interrupted(_, error) => match error.terminal_usage() {
-						Some(response) => UsageOutcome::Completed(response.reported.clone()),
-						None if matches!(error, Error::ContextOverflow) => UsageOutcome::Rejected {
-							class: "context_overflow".into(),
-						},
-						// The Usage Record of the refused attempt names the fallback to head
-						// rebuild (ADR 0188, decision 13).
-						None if matches!(error, Error::ProviderRejected { reason, .. } if reason.starts_with(exposure::EXPOSURE_ENTRIES_REJECTED)) => UsageOutcome::Rejected {
-							class: exposure::EXPOSURE_ENTRIES_REJECTED.into(),
-						},
-						None if error.provider_refused() => UsageOutcome::Rejected {
-							class: "provider_rejected".into(),
-						},
-						// A plan call OpenAI refused, or one no Plan Connection could serve.
-						None if matches!(error, Error::Plan(_)) => UsageOutcome::Rejected {
-							class: "plan_rejected".into(),
-						},
-						None => UsageOutcome::Unknown,
-					},
-					Inference::Superseded => UsageOutcome::Unknown,
-				};
-				let recorded = store.complete_usage_record(run, attempt.0, &outcome).await;
-				cache::record(store, run, attempt.0, progress.cache.as_ref(), &outcome).await;
 				let result = match inference {
 					Inference::Response(response) => {
 						let mut response = *response;

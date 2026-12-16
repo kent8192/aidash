@@ -1238,7 +1238,7 @@ impl Models {
 		};
 		let tenant = &self.bank.tenant;
 		let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-		let model_call = self
+		let mut model_call = self
 			.store
 			.control_pool
 			.atomic(&scope, async |tx| {
@@ -1262,7 +1262,7 @@ impl Models {
 				.await
 			})
 			.await?;
-		let observation = crate::apps::execution::repositories::cache::Observation::new(
+		let mut observation = crate::apps::execution::repositories::cache::Observation::new(
 			&self.store,
 			&scope,
 			progress,
@@ -1273,7 +1273,7 @@ impl Models {
 		.await;
 		let response = tokio::time::timeout(
 			std::time::Duration::from_secs(u64::from(self.policy.bounds.max_call_seconds)),
-			provider.infer(request, &observation),
+			observation.infer(&self.store,&scope,&mut model_call,provider.as_ref(),request),
 		)
 		.await
 		// Keep the application error until its terminal provider facts have
