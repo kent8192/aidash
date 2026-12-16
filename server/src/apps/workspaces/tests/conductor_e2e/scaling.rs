@@ -10,6 +10,9 @@ use super::*;
 use aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass;
 use std::collections::BTreeMap;
 
+#[path = "scaling/expansion.rs"]
+mod expansion;
+
 const QUEUE: &str = "big";
 const MET: &str = r#"{"verdict":"met","reason":"The item is processed."}"#;
 const IMPOSSIBLE: &str = r#"{"verdict":"impossible","reason":"The item cannot be done."}"#;
@@ -253,6 +256,11 @@ async fn evaluate(s: &Scenario) {
 }
 
 async fn evaluate_at(s: &Scenario, now: chrono::DateTime<Utc>) {
+	refresh_due_runs(s, now).await;
+	work_queue_evaluation_pass(&s.runtime, now).await.unwrap();
+}
+
+async fn refresh_due_runs(s: &Scenario, now: chrono::DateTime<Utc>) {
 	exec(
 		s,
 		&format!(
@@ -262,7 +270,6 @@ async fn evaluate_at(s: &Scenario, now: chrono::DateTime<Utc>) {
 		),
 	)
 	.await;
-	work_queue_evaluation_pass(&s.runtime, now).await.unwrap();
 }
 
 async fn evaluate_without_refresh(s: &Scenario) {
