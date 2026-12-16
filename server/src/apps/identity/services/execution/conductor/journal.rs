@@ -233,10 +233,11 @@ async fn try_delta_replay(
 			cache.record_anomaly();
 			return Ok(None);
 		}
-		if state.apply(event).is_err() {
+		let Ok(next) = state.appended(event) else {
 			cache.record_anomaly();
 			return Ok(None);
-		}
+		};
+		state = next;
 		if matches!(event.change, Change::TopologyApplied(_)) {
 			management_subnode = *mgmt;
 		}
@@ -290,13 +291,8 @@ async fn full_reconstruct_committed(
 			));
 		}
 	}
-	let events: Vec<&Event> = decoded.iter().map(|(event, _)| event).collect();
-	let mut state = State::default();
-	for event in events {
-		state
-			.apply(event)
-			.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why:?}")))?;
-	}
+	let state = journal::fold(decoded.iter().map(|(event, _)| event))
+		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why:?}")))?;
 	if state.sequence != target_seq {
 		return Err(Error::Internal(
 			"Corrupt Subnode Journal: sequence mismatch".into(),
@@ -334,8 +330,8 @@ fn apply_uncommitted_overlay(
 	}
 	let decoded = stream.decode_with_management(uncommitted)?;
 	for (event, mgmt) in decoded {
-		state
-			.apply(&event)
+		state = state
+			.appended(&event)
 			.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why:?}")))?;
 		if matches!(event.change, Change::TopologyApplied(_)) {
 			management_subnode = mgmt;
