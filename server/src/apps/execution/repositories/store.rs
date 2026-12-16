@@ -257,6 +257,13 @@ impl Publication {
 	}
 }
 
+/// Home-owned routing data for one remote post, including any staged files.
+#[derive(Clone, Copy)]
+pub(crate) struct RemotePost<'a> {
+	pub task: Uuid,
+	pub attachments: &'a [Uuid],
+}
+
 pub(crate) struct RunResponseMessage<'a> {
 	pub run: &'a Run,
 	pub worker: uuid::Uuid,
@@ -3035,10 +3042,20 @@ impl Store {
 		)
 		.scalar_one(&mut **tx)
 		.await?;
-		let message = self
-			.message_in(tx, thread, sender, content, Some(key))
-			.await?;
-		Ok(message)
+		nonempty(content, "message")?;
+		self.remote_message_in(
+			tx,
+			thread,
+			sender,
+			content,
+			key,
+			RemotePost {
+				task: task_id,
+				attachments: &[],
+			},
+		)
+		.await
+		.map(|(message, _)| message)
 	}
 	pub async fn accept_run_message(
 		&self,
@@ -3644,6 +3661,55 @@ impl Store {
 			.map(|(message, _)| message)
 	}
 
+	/// The Task's creator is the specific recipient. On a receiving Card
+	/// without an origin, use its admitted Run. A person-only grant has no
+	/// local Run recipient and must never fall back to a Thread audience.
+	pub(crate) async fn remote_message_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+		sender: &str,
+		content: &str,
+		key: &str,
+		post: RemotePost<'_>,
+	) -> Result<(Message, bool)> {
+		ThreadRecord::lock_live(&mut **tx, thread).await?;
+		let origin = crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column(Alias::new("source_run_id"))
+				.from(Alias::new("authorization_task_origins"))
+				.and_where(Expr::col("task_id").eq(Expr::value(post.task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		let recipient = match origin {
+			Some(run) => Some(run),
+			None => {
+				crate::database::native::query_scalar::<Uuid>(
+					&Query::select()
+						.column(Alias::new("incoming_admission"))
+						.from(Alias::new("threads"))
+						.and_where(Expr::col("id").eq(Expr::value(thread)))
+						.and_where(Expr::col("incoming_admission").is_not_null())
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+			}
+		};
+		MessageRecord::publish_remote(
+			&mut **tx,
+			thread,
+			sender,
+			content,
+			key,
+			recipient,
+			post.attachments,
+		)
+		.await
+	}
+
 	/// The channel may carry a media-only message. The caller must check that
 	/// at least one attachment belongs to this submission before calling it.
 	pub(crate) async fn message_in_with_attachments(
@@ -3657,19 +3723,7 @@ impl Store {
 		// No message commits into a Thread being deleted (#1008).
 		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
 		let audience = Self::resolve_thread_audience(&mut **tx, thread).await?;
-		MessageRecord::publish_message_keyed(
-			&mut **tx,
-			crate::apps::workspaces::models::NewMessage {
-				thread,
-				sender,
-				content,
-				key,
-				publisher: Publisher::Person,
-				cause: None,
-			},
-			audience,
-		)
-		.await
+		MessageRecord::publish_person(&mut **tx, thread, sender, content, key, audience).await
 	}
 }
 

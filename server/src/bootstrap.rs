@@ -1507,6 +1507,7 @@ pub(crate) fn channel_scope<'a>(
 		lease,
 		federation: None,
 		run_id: None,
+		remote_post: None,
 		inserted: false,
 		agent: None,
 	}

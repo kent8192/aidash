@@ -601,9 +601,12 @@ async fn a_list_holder_can_answer_a_real_remote_tool_ask(
 }
 
 #[rstest::rstest]
+#[case::person_only(false)]
+#[case::receiving_card(true)]
 #[tokio::test]
 async fn the_home_checks_its_request_before_staging_a_message_without_a_delegating_area(
 	#[future(awt)] scoped_pair: Pair,
+	#[case] receiving_card: bool,
 ) {
 	let p = scoped_pair;
 	let bytes = b"message attachment";
@@ -662,6 +665,24 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	.await;
 	assert_eq!(status, 200, "{chunked}");
 
+	// Only the Home's receiving Card can name a local recipient. The
+	// executing peer's admission is never a substitute for that Run.
+	let home = p.a.store.pool.fixture_driver();
+	let recipient = receiving_card.then(Uuid::new_v4);
+	if let Some(run) = recipient {
+		let thread =
+			p.a.store
+				.task(&TEST_FIXTURE, p.task)
+				.await
+				.unwrap()
+				.thread_id;
+		sqlx::query("UPDATE threads SET incoming_admission=$1 WHERE id=$2")
+			.bind(run)
+			.bind(thread)
+			.execute(home)
+			.await
+			.unwrap();
+	}
 	let path = "/federation/v0.1/scoped/execution/deliveries/commit";
 	let (status, committed) =
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", path, open.clone()).await;
@@ -675,6 +696,47 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", path, open).await;
 	assert_eq!(status, 200, "{replayed}");
 	assert_eq!(replayed, committed);
+	let receipt = &committed["receipt"];
+	let message: Uuid = serde_json::from_value(receipt["message_id"].clone()).unwrap();
+	let attachment: Uuid =
+		serde_json::from_value(receipt["files"][0]["attachment_id"].clone()).unwrap();
+	for (kind, id) in [("message", message), ("attachment", attachment)] {
+		let outputs: Vec<Uuid> = sqlx::query_scalar(
+			"SELECT grant_id FROM authorization_remote_outputs WHERE resource_kind=$1 AND resource_id=$2",
+		)
+		.bind(kind)
+		.bind(id)
+		.fetch_all(home)
+		.await
+		.unwrap();
+		assert_eq!(outputs, vec![p.grant]);
+		let addressed: Vec<(String, Uuid)> = sqlx::query_as(
+			"SELECT audience_scope, audience_id FROM authorization_publications
+			 WHERE resource_kind=$1 AND resource_id=$2",
+		)
+		.bind(kind)
+		.bind(id)
+		.fetch_all(home)
+		.await
+		.unwrap();
+		assert_eq!(
+			addressed,
+			recipient
+				.map(|run| ("run".to_string(), run))
+				.into_iter()
+				.collect::<Vec<_>>(),
+			"{kind} must not be replayed to future Thread members"
+		);
+		let inputs: Vec<Uuid> = sqlx::query_scalar(
+			"SELECT run_id FROM authorization_run_inputs WHERE resource_kind=$1 AND resource_id=$2",
+		)
+		.bind(kind)
+		.bind(id)
+		.fetch_all(home)
+		.await
+		.unwrap();
+		assert_eq!(inputs, recipient.into_iter().collect::<Vec<_>>(), "{kind}");
+	}
 	let (status, late) =
 		common::peer_request(&p.aa, (&p.b, "acme"), &destination, "", chunk_path, chunk).await;
 	assert_eq!(status, 409, "{late}");

@@ -381,9 +381,81 @@ impl Message {
 		let id = new
 			.key
 			.map_or_else(Uuid::new_v4, |key| Self::keyed_id(new.thread, key));
+		Self::publish(tx, id, new, Some(audience), &[]).await
+	}
+
+	/// Composer posts retain their random IDs, including posts with a replay key.
+	pub(crate) async fn publish_person(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		sender: &str,
+		content: &str,
+		key: Option<&str>,
+		audience: Audience,
+	) -> Result<(MessageContract, bool)> {
+		let new = NewMessage {
+			thread,
+			sender,
+			content,
+			key,
+			publisher: Publisher::Person,
+			cause: None,
+		};
+		Self::publish(tx, Uuid::new_v4(), new, Some(audience), &[]).await
+	}
+
+	/// The author is on another Node. The caller records grant ownership
+	/// even when only a person receives this post at Home.
+	pub(crate) async fn publish_remote(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		sender: &str,
+		content: &str,
+		key: &str,
+		recipient: Option<Uuid>,
+		attachments: &[Uuid],
+	) -> Result<(MessageContract, bool)> {
+		let new = NewMessage {
+			thread,
+			sender,
+			content,
+			key: Some(key),
+			publisher: Publisher::System,
+			cause: None,
+		};
+		Self::publish(
+			tx,
+			Uuid::new_v4(),
+			new,
+			recipient.map(Audience::Run),
+			attachments,
+		)
+		.await
+	}
+
+	async fn publish(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		new: NewMessage<'_>,
+		audience: Option<Audience>,
+		remote_attachments: &[Uuid],
+	) -> Result<(MessageContract, bool)> {
 		let (message, inserted) = Self::insert(tx, id, &new).await?;
-		if inserted {
+		if inserted && let Some(audience) = audience {
 			Self::publish_inputs(tx, &message, new.publisher, audience).await?;
+			for &id in remote_attachments {
+				crate::apps::identity::services::run_inputs::publish(
+					tx,
+					new.thread,
+					&Publication {
+						content: Content::new(ContentKind::Attachment, id),
+						producer: None,
+						audience,
+						subnode_handoff: false,
+					},
+				)
+				.await?;
+			}
 		}
 		Ok((message, inserted))
 	}

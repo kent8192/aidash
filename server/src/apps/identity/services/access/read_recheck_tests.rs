@@ -3160,6 +3160,75 @@ async fn run_message_replay_keeps_one_exact_publisher(
 
 #[rstest]
 #[tokio::test]
+async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::services::run_inputs;
+	use aidash_domain::provenance::Audience;
+
+	let fx = fixture(database.await, 0).await;
+	let origin = finished_run(&fx).await;
+	sqlx::query(
+		"INSERT INTO authorization_task_origins
+		(task_id, source_run_id, tenant, root_subject, subject_chain)
+		VALUES ($1,$2,'acme','reader',ARRAY['reader','helper'])",
+	)
+	.bind(fx.task)
+	.bind(origin)
+	.execute(fx.driver())
+	.await
+	.unwrap();
+	sqlx::query("UPDATE threads SET incoming_admission=$1 WHERE id=$2")
+		.bind(fx.run)
+		.bind(fx.thread)
+		.execute(fx.driver())
+		.await
+		.unwrap();
+
+	let mut tx = fx
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	let post = crate::store::RemotePost {
+		task: fx.task,
+		attachments: &[],
+	};
+	let (message, inserted) = fx
+		.store
+		.remote_message_in(
+			&mut tx,
+			fx.thread,
+			"peer",
+			"private reply",
+			"peer-reply",
+			post,
+		)
+		.await
+		.unwrap();
+	assert!(inserted);
+	run_inputs::admit(
+		&mut *tx,
+		fx.run,
+		&std::collections::BTreeSet::from([Audience::Thread(fx.thread)]),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let recipients: Vec<Uuid> = sqlx::query_scalar(
+		"SELECT run_id FROM authorization_run_inputs WHERE resource_kind='message' AND resource_id=$1",
+	)
+	.bind(message.id)
+	.fetch_all(fx.driver())
+	.await
+	.unwrap();
+	assert_eq!(recipients, vec![origin]);
+}
+
+#[rstest]
+#[tokio::test]
 async fn an_output_the_run_did_not_write_stays_one_of_its_reads(
 	#[future] database: DatabaseFixture,
 ) {
