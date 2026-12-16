@@ -4,7 +4,8 @@ Use [ADR 0203](../adr/0203-native-prompt-cache-goals.md) and the
 [comparison protocol](2026-12-15-native-prompt-cache.md) for the decision.
 The default configuration retains the existing renderer. A rollout affects
 admissions on the executing Node. It never changes a running Agent's prompt
-contract.
+contract. See the [local recovery, image and timing results](2026-12-16-native-cache-reuse.md)
+for the rollout trade-offs.
 
 ## Inspect the executing Node
 
@@ -313,8 +314,8 @@ The local PostgreSQL 17 sizing exercise used disposable tables with the
 same column types and indexes. For each history length, 1, 16 and 1,024
 items, it inserted 1,000 copies of a synthetic adapter witness with
 distinct attempt links. Detail and the two additional Usage Record indexes
-grew by 1,998,848 to 2,007,040 bytes. In a separate test, 1,000 daily
-groups of 1, 75 or 512 observations grew by 1,187,840 to 1,335,296 bytes
+grew by 2,007,040 bytes. In a separate test, 1,000 daily
+groups of 1, 75 or 512 observations grew by 1,531,904 to 1,540,096 bytes
 including indexes. The limits allow for variation in payloads and index
 occupancy. The tests also bound serialized witnesses and representative
 daily counters to 4 KiB each.
@@ -370,8 +371,10 @@ export AIDASH_NATIVE_CACHE_ROLLOUT='[{"model":{"id":"reader","version":"1.0.0"},
   options before choosing any production setting. A new selection keeps its
   own admission check.
 - With `images`, set `batch_image_eviction` to apply the
-  [ADR 0208](../adr/0208-images-the-model-was-shown-stay-in-the-runs-history.md) quarter rule on overflow. This
-  can leave fewer images than the cap. It never removes additional audio.
+  [ADR 0208](../adr/0208-images-the-model-was-shown-stay-in-the-runs-history.md) quarter rule on overflow.
+  When the image token budget overflows with at least four residents,
+  the batch covers at least two images to make room for the next page.
+  It never removes additional audio. This can leave fewer images than the cap.
   Compare page fidelity and later retrieval before adopting it.
 - With `rendering`, set `on_demand_service_guidance` to send the
   constant service guidance in trusted step requirements when a listing
