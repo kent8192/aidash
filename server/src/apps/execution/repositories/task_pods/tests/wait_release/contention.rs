@@ -23,7 +23,7 @@ use aidash_domain::{
 	subnodes::{Allowance, SubnodeId},
 };
 use reinhardt::query::{
-	Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use tokio::time::{Duration, timeout};
 use uuid::Uuid;
@@ -33,7 +33,10 @@ const WATCHDOG: Duration = Duration::from_secs(8);
 async fn pid(access: &mut Access) -> i32 {
 	native::query_scalar(
 		&Query::select()
-			.expr(Expr::cust("pg_backend_pid()"))
+			.expr(SimpleExpr::FunctionCall(
+				"pg_backend_pid".into_iden(),
+				vec![],
+			))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_one(&mut **access.tx)
@@ -52,22 +55,35 @@ async fn wait_for_pid(observer: &Pool, sql: String) -> i32 {
 		{
 			return pid;
 		}
-		tokio::task::yield_now().await;
+		// Avoid a busy loop on the shared database while a participant starts.
+		tokio::time::sleep(Duration::from_millis(10)).await;
 	}
 }
 
 fn blocked_by(holder: i32) -> SimpleExpr {
-	SimpleExpr::CustomWithExpr(
-		"? = ANY(pg_blocking_pids(pid))".into(),
-		vec![Expr::value(holder).into()],
+	let blockers = SimpleExpr::FunctionCall(
+		"pg_blocking_pids".into_iden(),
+		vec![Expr::col("pid").into()],
+	);
+	SimpleExpr::FunctionCall(
+		"array_position".into_iden(),
+		vec![blockers, Expr::value(holder).into()],
 	)
+	.is_not_null()
+}
+
+fn in_this_database() -> SimpleExpr {
+	Expr::col("datname").eq(SimpleExpr::FunctionCall(
+		"current_database".into_iden(),
+		vec![],
+	))
 }
 
 async fn row_wait(observer: &Pool, waiter: i32, holder: i32, table: &str) {
 	let sql = Query::select()
 		.column("pid")
 		.from("pg_stat_activity")
-		.and_where(Expr::cust("datname = current_database()"))
+		.and_where(in_this_database())
 		.and_where(Expr::col("pid").eq(waiter))
 		.and_where(Expr::col("wait_event_type").eq("Lock"))
 		.and_where(Expr::col("query").like(format!("%{table}%FOR%UPDATE%")))
