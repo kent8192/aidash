@@ -65,7 +65,7 @@ Replace a Model Call with code only when its result is fully deterministic and r
 
 ## Recent images
 
-Build on ADR 0208, which already supersedes ADR 0053’s single-use images. The new rendering adds a separate budget for retained history to ADR 0208’s existing route and request limits. A note alone cannot support a direct visual comparison with the previous page. Keep recent selected images in their original history positions within budget, preserving image identity and version. At compaction, replace older images with references and available notes. An Agent may retrieve the same version again while it remains available and authorized.
+Build on ADR 0208, which already supersedes ADR 0053’s single-use images. The current Native V5 candidate uses ordinary replay under ADR 0208’s route and request limits. A separate retained-history budget remains available for explicit comparisons and previously pinned Runs. A note alone cannot support a direct visual comparison with the previous page. Keep recent selected images in their original history positions within budget, preserving image identity and version. At compaction, replace older images with references and available notes. An Agent may retrieve the same version again while it remains available and authorized.
 
 Selection, retention, Media Route approval and revocation still govern every use. Keeping an image in context grants no right to extend its lifetime or send it after revocation. Measure OCR quality, total cost and cache reads on each route. Replaying an image consumes context even on a cache hit.
 
