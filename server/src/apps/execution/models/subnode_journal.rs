@@ -158,6 +158,15 @@ impl Stream {
 		if before.sequence != command.expected_sequence && prior.is_none() {
 			return Err(batch::conflict());
 		}
+		// During reader-first rollout we can still retrieve a receipt, but
+		// cannot produce lifecycle records or write legacy deltas over them.
+		if prior.is_none()
+			&& (before.requires_lifecycle_writer() || command.change.requires_lifecycle_writer())
+		{
+			return Err(Error::Conflict(
+				"Subnode Journal requires a lifecycle-capable writer".into(),
+			));
+		}
 		let (event, notices) = match journal::decide(&before, command)
 			.map_err(|reason| Error::Invalid(format!("Invalid Journal command: {reason:?}")))?
 		{
