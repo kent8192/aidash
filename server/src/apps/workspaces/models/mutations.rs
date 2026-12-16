@@ -154,7 +154,7 @@ impl Task {
 			task,
 			sender,
 			key,
-			None,
+			super::Publisher::System,
 			&completion,
 			&Default::default(),
 			audience,
