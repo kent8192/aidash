@@ -1067,6 +1067,19 @@ impl State {
 	}
 
 	pub fn has_unfinished_items(&self) -> bool {
+		// A source is populated after TopologyApplied. An empty queue
+		// between those events must not finish the Task Plan entry.
+		if self.topology.as_ref().is_some_and(|applied| {
+			applied.document.load_balancing.iter().any(|slot| {
+				slot.source.is_some()
+					&& self
+						.queues
+						.get(&slot.queue)
+						.is_none_or(|queue| !queue.state.stopped && queue.state.items.is_empty())
+			})
+		}) {
+			return true;
+		}
 		self.queues.values().any(|queue| {
 			queue
 				.state

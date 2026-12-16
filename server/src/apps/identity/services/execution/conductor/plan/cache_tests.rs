@@ -168,7 +168,7 @@ async fn append_committed(
 	let appended = stream.append(&mut *tx, cmd, None).await.unwrap();
 	tx.commit().await.unwrap();
 	match appended {
-		subnode_journal::Append::Written(ev, _) | subnode_journal::Append::Replay(ev) => {
+		subnode_journal::Append::Written(ev, _, _) | subnode_journal::Append::Replay(ev) => {
 			assert!(
 				!matches!(ev.change, Change::Refused(_)),
 				"journal command {key} refused: {:?}",

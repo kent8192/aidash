@@ -146,9 +146,13 @@ pub(crate) async fn ended(
 	}
 	// Queue item Participants settle inside their item (ADR 0209); only
 	// members and Node seats of the team itself are found here.
-	let holder = if let Some(seat) = team.runtime.node_tasks.get(&task.id) {
-		// A successful Node completion returns through the Home's answer_node path.
-		if !team.runtime.work.holds_node_work(task.id)
+	// Stop::Orphaned removes the Node binding before the wake below.
+	let node_holder = team.runtime.node_tasks.get(&task.id);
+	let holder = if let Some(seat) = node_holder {
+		// Requested stops belong to reconciliation. A successful Node
+		// completion returns through the Home's answer_node path.
+		if team.state.has_unconfirmed_node_stop(task.id)
+			|| !team.runtime.work.holds_node_work(task.id)
 			|| completion.is_some_and(|c| !c.failed() && !c.text.trim().is_empty())
 		{
 			return Ok(End::Completion);
@@ -157,13 +161,14 @@ pub(crate) async fn ended(
 	} else if let Some((seat, _)) = team.runtime.members.iter().find(|(seat, member)| {
 		member.task == task.id && member.run == run && team.runtime.work.unfinished(seat)
 	}) {
-		// #1557: A member Run ending while waiting on an open Ask stays alive
-		// on its seat for the reply; do not trigger Host Return or Orphaned Work.
-		if team
-			.state
-			.members
-			.get(seat)
-			.is_some_and(|member| member.waiting_for_reply)
+		// A Task completion can precede RunEnded. Consult the outstanding
+		// Ask itself in either order. A failed holder still orphans its work.
+		if failure.is_none()
+			&& completion.is_none_or(|c| !c.failed())
+			&& !matches!(
+				task.status,
+				TaskStatus::Cancelled | TaskStatus::Failed | TaskStatus::Abandoned
+			) && !team.state.work.waiting_for(seat).is_empty()
 		{
 			return Ok(End::Completion);
 		}
@@ -172,6 +177,7 @@ pub(crate) async fn ended(
 		return Ok(End::Completion);
 	};
 
+	let wake_for_node = node_holder.is_some();
 	if let Some(completion) = completion.filter(|c| !c.failed() && !c.text.trim().is_empty()) {
 		// A Node cannot read an unpinned attachment, so the files on the
 		// Completion Message travel with it (#1521 decision 9). The Message
@@ -241,9 +247,7 @@ pub(crate) async fn ended(
 	.await?;
 	// A Node may have been dispatched after the Conductor began waiting.
 	// Its Task is then absent from the wait's original list of Tasks.
-	if team.state.node_tasks.contains_key(&task.id)
-		|| team.runtime.node_tasks.contains_key(&task.id)
-	{
+	if wake_for_node {
 		let receiver = RunInput::queue_receiver(&mut **tx, conductor).await?;
 		if !closing(&receiver)
 			&& (!receiver.is_local(store.deployment.as_str())
@@ -498,6 +502,125 @@ mod tests {
 
 	#[rstest::rstest]
 	#[tokio::test]
+	async fn orphaned_node_wakes_the_conductor_after_its_binding_is_removed(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		database.tenant("acme").await;
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store = Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
+			.await
+			.unwrap()
+			.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let agent = seed_agent(&store).await;
+		let card = store
+			.create_thread(&scope, "alice", "Node orphan")
+			.await
+			.unwrap();
+		let new_task = |name: &str| crate::domain::NewTask {
+			task_model: None,
+			title: name.into(),
+			description: name.into(),
+			goal: None,
+			requirements: json!({}),
+			dependencies: vec![],
+			parent_id: None,
+		};
+		let root = store
+			.create_task(&scope, card.id, &new_task("root"), "alice", None)
+			.await
+			.unwrap();
+		let conductor = crate::tenant_roots::local_run(&store, &scope, &root, &agent).await;
+		let delegated = store
+			.create_task(&scope, card.id, &new_task("peer"), "alice", None)
+			.await
+			.unwrap();
+		let doc = topology::decode(
+			&json!({
+				"participants":[{"id":"peer","node":"aidash://peer/brave-otter-k3m9q2xa","why":"review"}],
+				"threads":[], "entry_points":["peer"], "exit_points":["peer"], "why_entry_exit":"review"
+			})
+			.to_string(),
+		)
+		.unwrap();
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let mut team = Saved {
+			document: doc.clone(),
+			revision: 1,
+			subnode: None,
+			stream: Some(journal::stream(&mut *tx, card.id).await.unwrap()),
+			state: Default::default(),
+			runtime: teams::Runtime::default(),
+		};
+		team.change(
+			&mut *tx,
+			JournalChange::TopologyApplied(Box::new(AppliedTopology {
+				document: doc,
+				conductor: conductor.id,
+				links: Default::default(),
+				limits: Default::default(),
+				bindings: Default::default(),
+			})),
+			"apply".into(),
+		)
+		.await
+		.unwrap();
+		team.change(
+			&mut *tx,
+			JournalChange::Routed(JournalRoute::HandedOff {
+				text: "Review".into(),
+			}),
+			"handoff".into(),
+		)
+		.await
+		.unwrap();
+		team.change(
+			&mut *tx,
+			JournalChange::Routed(JournalRoute::NodeBound {
+				participant: "peer".into(),
+				task: delegated.id,
+				queue_key: None,
+			}),
+			"bind".into(),
+		)
+		.await
+		.unwrap();
+		native::query(
+			&Query::update()
+				.table("tasks")
+				.value("node_handoff_card_id", card.id)
+				.and_where(Expr::col("id").eq(Expr::value(delegated.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		let locked = lock_card(&mut *tx, delegated.id).await.unwrap();
+		let end = ended(
+			&store,
+			&mut tx,
+			locked,
+			&delegated,
+			None,
+			None,
+			Some("peer failed"),
+		)
+		.await
+		.unwrap();
+		assert!(matches!(end, End::Orphaned(_)), "{end:?}");
+		let stopped = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
+		assert_eq!(stopped.state.orphaned_by, Some(delegated.id));
+		assert!(stopped.state.node_tasks.is_empty());
+		let notices = RunInput::for_run(&mut *tx, conductor.id).await.unwrap();
+		assert!(notices.iter().any(|notice| notice.wakes_team()
+			&& notice.content.contains("peer ended while holding work")
+			&& notice.content.contains(&delegated.id.to_string())));
+		tx.commit().await.unwrap();
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
 	async fn waiting_for_reply_run_end_skips_host_return_and_orphaned_work_for_peers(
 		#[future] database: DatabaseFixture,
 	) {
@@ -709,6 +832,25 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
+		// Task settlement normally precedes the terminal phase write.
+		let locked = lock_card(&mut *tx, holder_task.id).await.unwrap().unwrap();
+		assert!(!locked.team.state.members["holder"].run_ended);
+		let updated_holder = goals::task(&mut *tx, holder_task.id, false).await.unwrap();
+		let completion =
+			Completion::new(holder_task.id, "asked", "Waiting for review".into(), None);
+		let early = ended(
+			&store,
+			&mut tx,
+			Some(locked),
+			&updated_holder,
+			Some(holder_run.id),
+			Some(&completion),
+			None,
+		)
+		.await
+		.unwrap();
+		assert!(matches!(early, End::Completion), "{early:?}");
+
 		// End the child-thread Run with an open Ask, then read the Card
 		// through settlement's normal lock and replay path (#1557).
 		super::journal::record_run_ended_in(
@@ -727,8 +869,6 @@ mod tests {
 		assert!(holder.run_ended);
 		assert!(holder.waiting_for_reply);
 		assert_eq!(locked.team.state.work.waiting_for("holder"), ["peer"]);
-		let updated_holder = goals::task(&mut *tx, holder_task.id, false).await.unwrap();
-
 		let end = ended(
 			&store,
 			&mut tx,
@@ -816,6 +956,17 @@ mod tests {
 		let holder_run = crate::tenant_roots::local_run(&store, &scope, &holder_task, &agent).await;
 		let peer_run = crate::tenant_roots::local_run(&store, &scope, &peer_task, &agent).await;
 
+		let earlier = store
+			.create_task(
+				&scope,
+				child_thread.id,
+				&new_task("prior peer"),
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+		let prior_run = crate::tenant_roots::local_run(&store, &scope, &earlier, &agent).await;
 		let doc = two_worker_doc();
 		let stream = crate::apps::execution::models::subnode_journal::Stream {
 			tenant: "acme".into(),
@@ -875,7 +1026,7 @@ mod tests {
 				links: BTreeMap::from([
 					("lead".into(), lead_task.id),
 					("holder".into(), holder_task.id),
-					("peer".into(), peer_task.id),
+					("peer".into(), earlier.id),
 				]),
 				limits: BTreeMap::new(),
 				bindings: BTreeMap::from([
@@ -905,7 +1056,7 @@ mod tests {
 		for (name, task) in [
 			("lead", lead_task.id),
 			("holder", holder_task.id),
-			("peer", peer_task.id),
+			("peer", earlier.id),
 		] {
 			team.append_in(
 				&store,
@@ -931,7 +1082,7 @@ mod tests {
 			})
 			.unwrap();
 		}
-		for (name, run_id) in [("holder", holder_run.id), ("peer", peer_run.id)] {
+		for (name, run_id) in [("holder", holder_run.id), ("peer", prior_run.id)] {
 			team.append_in(
 				&store,
 				&mut *tx,
@@ -956,6 +1107,19 @@ mod tests {
 			})
 			.unwrap();
 		}
+		// This previous Run no longer appears in the current member map.
+		team.change(
+			&mut *tx,
+			JournalChange::MemberRestarted {
+				participant: "peer".into(),
+				previous: earlier.id,
+				task: peer_task.id,
+				run: peer_run.id,
+			},
+			"restart-peer".into(),
+		)
+		.await
+		.unwrap();
 		// The entry receives the Card's work before it can ask for help.
 		team.append_in(
 			&store,
@@ -1083,6 +1247,9 @@ mod tests {
 		assert!(reloaded.state.stopped.is_some());
 		assert_eq!(reloaded.state.orphaned_by, Some(holder_task.id));
 		assert!(reloaded.state.has_unconfirmed_run_end(peer_run.id));
+		let unended = stops::unended_runs(&mut *tx, &reloaded).await.unwrap();
+		assert!(unended.contains(&prior_run.id), "{unended:?}");
+		assert!(unended.contains(&peer_run.id), "{unended:?}");
 		assert!(!reloaded.state.is_stop_settled());
 		assert!(!reloaded.state.finished());
 		assert_eq!(
