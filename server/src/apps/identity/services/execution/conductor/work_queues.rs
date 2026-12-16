@@ -453,50 +453,6 @@ impl WorkQueueRuntime {
 		};
 	}
 
-	pub(super) fn set_judge_lease(
-		&mut self,
-		item_id: &str,
-		until: Option<DateTime<Utc>>,
-		bump_generation: bool,
-	) {
-		let next_executions = self
-			.executions
-			.iter()
-			.map(|(id, existing)| {
-				let mut copy = existing.clone();
-				if id == item_id {
-					copy.judge_until = until;
-					if bump_generation {
-						copy.judge_generation = copy.judge_generation.saturating_add(1);
-					}
-				}
-				(id.clone(), copy)
-			})
-			.collect();
-		self.replace_executions(next_executions);
-	}
-
-	pub(super) fn record_judge_not_yet_attempt(&mut self, item_id: &str) -> Option<u32> {
-		let current = self
-			.executions
-			.get(item_id)
-			.map(|e| e.judge_not_yet_attempts)?;
-		let next_count = current.saturating_add(1);
-		let next_executions = self
-			.executions
-			.iter()
-			.map(|(id, existing)| {
-				let mut copy = existing.clone();
-				if id == item_id {
-					copy.judge_not_yet_attempts = next_count;
-				}
-				(id.clone(), copy)
-			})
-			.collect();
-		self.replace_executions(next_executions);
-		Some(next_count)
-	}
-
 	#[cfg(test)]
 	pub(crate) fn on_item_settled(
 		&mut self,
@@ -783,9 +739,6 @@ fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueR
 		let mut exec = j_exec.clone();
 		if let Some(cached_exec) = cached.executions.get(id) {
 			ItemExecutionProgress::from_execution(cached_exec).apply_to(&mut exec);
-			exec.judge_until = cached_exec.judge_until;
-			exec.judge_generation = cached_exec.judge_generation;
-			exec.judge_not_yet_attempts = cached_exec.judge_not_yet_attempts;
 		}
 		next_executions.insert(id.clone(), exec);
 	}
@@ -3003,15 +2956,24 @@ fn missing_loop_choice_for_participant(
 	reason.contains("loop").then_some(reason)
 }
 
+// The Journal's finished predicate also becomes true after all Stop
+// acknowledgements. Only an unstopped Card can send a success notice.
+fn can_report_finished(state: &Saved) -> bool {
+	state.runtime.stopped.is_none()
+		&& state.state.stopped.is_none()
+		&& state.state.orphaned_by.is_none()
+		&& state.state.finished()
+		&& teams::is_settled(state)
+}
+
 async fn maybe_finish_card_in_tx(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	root_thread_id: Uuid,
 	state: &mut Saved,
 ) -> Result<()> {
-	if state.runtime.stopped.is_none()
-		&& !root_thread_id.is_nil()
-		&& teams::is_settled(state)
+	if !root_thread_id.is_nil()
+		&& can_report_finished(state)
 		&& let Some(conductor) = state.runtime.conductor
 		&& let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await?
 	{
@@ -3747,21 +3709,10 @@ async fn cancel_task_tree_in_tx(
 	let Some(root_thread_id) = card_thread else {
 		return Ok(false);
 	};
-	let open: bool = native::query_scalar(
-		&Query::select()
-			.expr(Expr::exists(
-				Query::select()
-					.expr(Expr::value(1))
-					.from(Alias::new("threads"))
-					.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-					.and_where(Expr::col("deleted_at").is_null())
-					.to_owned(),
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **tx)
-	.await?;
-	if !open {
+	if super::settlement::lock_card_thread(&mut **tx, root_thread_id)
+		.await?
+		.is_none()
+	{
 		return Ok(false);
 	}
 	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
@@ -5586,6 +5537,14 @@ async fn settle_in_tx_inner(
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
+	// Capacity return can enter without Store::complete_in's Card guard.
+	if super::settlement::lock_card_thread(&mut **tx, root_thread_id)
+		.await?
+		.is_none()
+	{
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
 	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -6976,7 +6935,7 @@ pub(super) async fn deliver_notice_in(
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::locked_run(&mut *tx, run_id).await?;
+	let receiver = RunInput::queue_receiver(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let (message, _) =
@@ -7123,7 +7082,7 @@ async fn dispatch_node(
 		// The peer call released the lease. Only acknowledge the same grant
 		// in a fresh Journal view, leaving concurrent deliveries intact.
 		let mut access = authority.access.write().await;
-		if teams::root_is_open(&mut access, card).await?
+		if teams::lock_open_root(&mut access, card).await?
 			&& let Some(mut state) = super::saved(&mut access, card).await?
 			&& let Some(PendingNode::Dispatch { task: id, .. }) =
 				state.runtime.pending_nodes.get(&key)
@@ -7198,10 +7157,18 @@ async fn dispatch_pending_for_thread_inner(
 	card_pass(f, scope, root_thread_id, creator_run_id, None).await
 }
 
-/// One pass over a Subnode's Work Queues. During evaluation,
-/// first read each queue's signals and scale it (#1403), then start the items
-/// the queue now admits.
-async fn card_pass(
+/// A wake is a hint. The Journal items projected as pending are the durable
+/// continuation, including after process death between commit and this call.
+async fn continue_pending(
+	f: &Federation,
+	scope: &aidash_application::tenancy::TenancyScope,
+	root_thread_id: Uuid,
+	creator_run_id: Uuid,
+) -> Result<()> {
+	admit_pending_at(f, scope, root_thread_id, creator_run_id, None).await
+}
+
+async fn admit_pending_at(
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
@@ -7210,10 +7177,120 @@ async fn card_pass(
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
 	batch::retry!(async {
-		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+		let creator_run = match f.store.run(scope, creator_run_id).await {
+			Ok(run) => run,
+			Err(Error::NotFound(_)) => return Ok(()),
+			Err(error) => return Err(error),
+		};
+		let Some(mut access) =
+			super::super::access_for_run(&f.store, &creator_run.metadata(), true).await?
+		else {
+			return Ok(());
+		};
+		let result = async {
+			batch::begin(&mut **access.tx).await?;
+			if !teams::lock_open_root(&mut access, root_thread_id).await? {
+				return Ok(());
+			}
+			let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
+				return Ok(());
+			};
+			if state.runtime.stopped.is_some()
+				|| state.state.stopped.is_some()
+				|| state.state.finished()
+			{
+				return Ok(());
+			}
+			let Some(subnode) = state.subnode else {
+				return Ok(());
+			};
+			let pending_queues: Vec<_> = state
+				.runtime
+				.queues
+				.iter()
+				.filter(|(_, q)| {
+					!q.state.stopped
+						&& !q.state.window_full()
+						&& q.runnable_snapshot().runnable_count() > 0
+				})
+				.map(|(name, _)| name.clone())
+				.collect();
+			if pending_queues.is_empty() {
+				return Ok(());
+			}
+			// Fence a late wake in creator -> Subnode order, exactly as on
+			// initial admission. The creator may have ended since settlement.
+			let creator_run = RunInput::queue_receiver(&mut **access.tx, creator_run_id).await?;
+			if crate::apps::execution::services::input_ledger::closing(&creator_run) {
+				return Ok(());
+			}
+			let active: Option<Uuid> = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("creator_run_id"))
+					.from("subnodes")
+					.and_where(Expr::col("id").eq(Expr::value(subnode.0)))
+					.and_where(Expr::col("state").eq("active"))
+					.lock(reinhardt::query::LockType::Update)
+					.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?;
+			if active != Some(creator_run_id) {
+				return Ok(());
+			}
+			for queue_name in pending_queues {
+				let key = format!("wq-next:{}:{queue_name}", creator_run.id);
+				dispatch_queue_batch_at(
+					&mut access,
+					f,
+					&mut state,
+					&creator_run,
+					&queue_name,
+					&key,
+					evaluate_at.unwrap_or_else(Utc::now),
+				)
+				.await?;
+			}
+			Ok(())
+		}
+		.await;
+		let result = batch::finish(&mut **access.tx, result).await;
+		access.finish(result).await
 	})
 	.await
 }
+
+/// Each owner retries only its own writes. A busy next start cannot undo an
+/// outbox repair, consume another scaling observation or replay a judgment.
+async fn card_pass(
+	f: &Federation,
+	scope: &aidash_application::tenancy::TenancyScope,
+	root_thread_id: Uuid,
+	creator_run_id: Uuid,
+	evaluate_at: Option<DateTime<Utc>>,
+) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
+	let prepared = batch::retry!(async {
+		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+	})
+	.await;
+	let admission = match prepared {
+		Ok(()) => admit_pending_at(f, scope, root_thread_id, creator_run_id, evaluate_at).await,
+		// A busy recipient in a previous delivery must not prevent a
+		// different ready item from committing. Do not retry the outbox.
+		Err(error) if error.has_database_code("55P03") => Err(error),
+		Err(error) => return Err(error),
+	};
+	match admission {
+		Ok(()) => judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await,
+		Err(error) => {
+			judge::drive_settlement(f, scope, root_thread_id, evaluate_at.is_some(), Some(error))
+				.await
+		}
+	}
+}
+
 async fn subnode_pass_once(
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
@@ -7236,12 +7313,15 @@ async fn subnode_pass_once(
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
 	let result: Result<BTreeMap<String, PendingNode>> = async {
 		batch::begin(&mut **access.tx).await?;
-		if !teams::root_is_open(&mut access, root_thread_id).await? {
+		if !teams::lock_open_root(&mut access, root_thread_id).await? {
 			return Ok(BTreeMap::new());
 		}
 		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
 			return Ok(BTreeMap::new());
 		};
+		if state.runtime.stopped.is_some() || state.state.stopped.is_some() {
+			return Ok(BTreeMap::new());
+		}
 		let outbox_changed =
 			outbox::reconcile(&mut access, &f.store, root_thread_id, &mut state).await?;
 		if let Some(now) = evaluate_at {
@@ -7270,28 +7350,12 @@ async fn subnode_pass_once(
 				}
 			}
 		}
-		let pending_queues: Vec<_> = state
-			.runtime
-			.queues
-			.iter()
-			.filter(|(_, q)| q.runnable_snapshot().runnable_count() > 0)
-			.map(|(name, _)| name.clone())
-			.collect();
-		for queue_name in pending_queues {
-			let key = format!("wq-next:{}:{queue_name}", creator_run.id);
-			dispatch_queue_batch_at(
-				&mut access,
-				f,
-				&mut state,
-				&creator_run,
-				&queue_name,
-				&key,
-				evaluate_at.unwrap_or_else(Utc::now),
-			)
-			.await?;
-		}
 		if outbox_changed || !state.runtime.queues.is_empty() {
 			expert::recheck(&mut access, f, &mut state, root_thread_id).await?;
+			// The final RunEnded or delivery can arrive after the last Fold.
+			// Reuse the same notice key on restart and after a late acknowledgement.
+			maybe_finish_card_in_tx(&f.store, access.tx.native_mut(), root_thread_id, &mut state)
+				.await?;
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 		}
 		prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state).await
@@ -7305,7 +7369,6 @@ async fn subnode_pass_once(
 	for (key, delivery) in dispatches {
 		dispatch_node(f, &creator_run, root_thread_id, key, delivery).await?;
 	}
-	judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await?;
 	Ok(())
 }
 
@@ -7592,7 +7655,10 @@ mod tests {
 				settled_trees: vec![],
 			},
 		);
+		saved.state.stopped = Some("Stopped".into());
 		sync_all_after_stop(&mut saved, "Stopped");
+		assert!(saved.state.is_stop_settled() && saved.state.finished());
+		assert!(!can_report_finished(&saved));
 		let rt = &saved.runtime.queues["pages"];
 		assert!(rt.state.stopped);
 		assert_eq!(rt.state.items["p1"].status, QueueItemStatus::Cancelled);

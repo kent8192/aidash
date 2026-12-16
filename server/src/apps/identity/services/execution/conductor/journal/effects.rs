@@ -26,7 +26,7 @@ pub(crate) async fn apply_effects(
 				transition_terminal(tx, store, *task, TaskStatus::Failed).await?;
 			}
 			Effect::CancelRun { run } => {
-				let current = RunInput::locked_run(tx, *run).await?;
+				let current = RunInput::queue_receiver(tx, *run).await?;
 				if !current.metadata().phase.is_terminal()
 					&& current.control != RunControl::Cancelled
 				{

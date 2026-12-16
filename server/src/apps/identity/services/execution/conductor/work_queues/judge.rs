@@ -10,13 +10,16 @@ mod storage;
 use super::super::{Access, Error, Federation, Result, Saved, teams};
 use super::{
 	ItemExecution, ItemParticipantStatus, ItemPhase, cancel_item_participants_before_fold_in_tx,
-	complete_item_participants_in_tx, deliver_pending_item_work, dispatch_queue_batch,
-	emit_queue_gauges, fail_item_in_tx, journal_item_participant_updated, journal_item_phase,
-	persist_state_in_tx, retry_participant_in_item, sync_queue,
+	complete_item_participants_in_tx, deliver_pending_item_work, emit_queue_gauges,
+	fail_item_in_tx, journal_item_participant_updated, journal_item_phase, persist_state_in_tx,
+	retry_participant_in_item, sync_queue,
 };
 use crate::{
 	apps::{
-		execution::{models::subnode_journal::batch, repositories::model_calls},
+		execution::{
+			models::{subnode_journal::batch, subnodes::SubnodeOperationReceipt},
+			repositories::model_calls,
+		},
 		identity::repositories::{budgets, goal_judge},
 		workspaces::repositories::goals,
 	},
@@ -32,7 +35,7 @@ use aidash_domain::{
 	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest},
 	registry::AgentConfig,
-	topology::Topology,
+	topology::{Topology, journal::JudgeAction},
 };
 use chrono::Utc;
 use reinhardt::query::{
@@ -70,6 +73,7 @@ fn unavailable(err: Error) -> Result<Decision> {
 
 #[derive(Clone)]
 struct JudgeCandidate {
+	receipt: Option<JudgeReceipt>,
 	queue_name: String,
 	item_id: String,
 	item_task_id: Uuid,
@@ -84,6 +88,132 @@ struct JudgeCandidate {
 	participants_summary: Vec<Value>,
 }
 
+/// A paid verdict can outlive an attempt to deliver it. Persist only the parsed
+/// result and the digest of the evidence, alongside the model usage receipt.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct JudgeReceipt {
+	fingerprint: String,
+	outcome: RecordedOutcome,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RecordedOutcome {
+	Verdict(Judgment),
+	ProviderFailure(String),
+	ContextOverflow,
+}
+
+const INVALID_JUDGMENT: &str = "The Goal judge returned invalid JSON after retry.";
+
+impl RecordedOutcome {
+	/// Only final responses enter the receipt. In particular, a database
+	/// conflict from an adapter must remain a typed error at the owner.
+	fn from_response(
+		response: &aidash_application::Result<aidash_domain::provider::ModelResponse>,
+		index: u8,
+	) -> Option<Self> {
+		use aidash_application::Error as AppError;
+		match response {
+			Ok(answer) => {
+				if answer.tool_calls.is_empty()
+					&& let Ok(judgment) = Judgment::parse(&answer.text)
+				{
+					Some(Self::Verdict(judgment))
+				} else {
+					(index == 1).then(|| Self::ProviderFailure(INVALID_JUDGMENT.into()))
+				}
+			}
+			Err(AppError::ContextOverflow) => Some(Self::ContextOverflow),
+			Err(error)
+				if error.provider_refused()
+					|| matches!(
+						error,
+						AppError::SemanticUnavailable
+							| AppError::InferenceStalled
+							| AppError::Upstream(_)
+					) =>
+			{
+				Some(Self::ProviderFailure(error.to_string()))
+			}
+			Err(_) => None,
+		}
+	}
+}
+
+impl JudgeReceipt {
+	fn replay(&self, fingerprint: &str) -> Result<Decision> {
+		if fingerprint != self.fingerprint {
+			return Ok(Decision::Changed);
+		}
+		match &self.outcome {
+			RecordedOutcome::Verdict(j) => Ok(Decision::Verdict(j.clone())),
+			RecordedOutcome::ProviderFailure(message) => Err(Error::Invalid(message.clone())),
+			RecordedOutcome::ContextOverflow => unavailable(Error::ContextOverflow),
+		}
+	}
+}
+
+impl JudgeCandidate {
+	fn receipt_key(&self) -> String {
+		format!(
+			"wq-judge-result:{}:a{}:g{}",
+			self.item_task_id, self.attempt, self.exec.judge_generation
+		)
+	}
+
+	fn receipt_identity(&self) -> String {
+		aidash_domain::registry::rules::digest(&json!([
+			"work_queue_judgment",
+			self.root,
+			self.queue_name,
+			self.item_id,
+			self.receipt_key()
+		]))
+	}
+
+	async fn lease(
+		&self,
+		tx: &mut native::Transaction,
+		state: &mut Saved,
+		action: JudgeAction,
+	) -> Result<()> {
+		let generation = if action == JudgeAction::Reserve {
+			self.exec
+				.judge_generation
+				.checked_add(1)
+				.ok_or_else(|| Error::Conflict("Judge generation exhausted".into()))?
+		} else {
+			self.exec.judge_generation
+		};
+		state
+			.change(
+				&mut **tx,
+				super::JournalChange::JudgeLease {
+					queue: self.queue_name.clone(),
+					item: self.item_id.clone(),
+					attempt: self.attempt,
+					task: self.item_task_id,
+					generation,
+					action,
+				},
+				format!(
+					"judge-lease:{}:a{}:g{generation}:{action:?}",
+					self.item_task_id, self.attempt
+				),
+			)
+			.await?;
+		sync_queue(state, &self.queue_name)?;
+		Ok(())
+	}
+
+	async fn reserve(&mut self, tx: &mut native::Transaction, state: &mut Saved) -> Result<()> {
+		self.lease(tx, state, JudgeAction::Reserve).await?;
+		self.exec = state.runtime.queues[&self.queue_name].executions[&self.item_id].clone();
+		Ok(())
+	}
+}
+
 struct PreparedJudgeCall {
 	tenant: String,
 	scope: TenancyScope,
@@ -93,6 +223,17 @@ struct PreparedJudgeCall {
 	timeout: std::time::Duration,
 	receipt: model_calls::Attempt,
 	attribution: Option<crate::generation::budget::Attribution>,
+}
+
+type ItemKey = (String, String);
+
+#[derive(Default)]
+struct SettlementPass {
+	judged: BTreeSet<Uuid>,
+	visited: BTreeSet<ItemKey>,
+	// One independent item or a single wait cycle, including on rollback.
+	selected: BTreeSet<ItemKey>,
+	wake: bool,
 }
 
 /// Drive ready Work Queue items through cross-queue forwarding, retries, cancellation cleanup,
@@ -105,88 +246,138 @@ pub(crate) async fn settle_ready_items(
 	root_thread_id: Uuid,
 	nonblocking_lock: bool,
 ) -> Result<()> {
-	let Some(creator_run_id) = active_subnode_creator(f, scope, root_thread_id).await? else {
-		return Ok(());
-	};
+	drive_settlement(f, scope, root_thread_id, nonblocking_lock, None).await
+}
 
-	let mut held = BTreeSet::new();
-	for _pass in 0..MAX_SETTLE_PASSES {
-		let candidate = advance_under_lock(
+pub(super) async fn drive_settlement(
+	f: &Federation,
+	scope: &TenancyScope,
+	root_thread_id: Uuid,
+	nonblocking_lock: bool,
+	mut deferred: Option<Error>,
+) -> Result<()> {
+	let creator_run_id = match active_subnode_creator(f, scope, root_thread_id).await {
+		Ok(Some(id)) => id,
+		Ok(None) => return deferred.map_or(Ok(()), Err),
+		Err(error) => {
+			defer_error(&mut deferred, error);
+			return deferred.map_or(Ok(()), Err);
+		}
+	};
+	let mut pass = SettlementPass::default();
+	let mut wake_failed = deferred.is_some();
+	for _ in 0..MAX_SETTLE_PASSES {
+		let advanced = advance_under_lock(
 			f,
 			scope,
 			root_thread_id,
 			creator_run_id,
 			nonblocking_lock,
-			&held,
+			&mut pass,
 		)
-		.await?;
-		let Some(candidate) = candidate else {
-			return Ok(());
-		};
-
-		let item_outcome: Result<(Decision, Option<evidence::Snapshot>)> =
-			match evidence::collect(f, scope, &candidate).await {
-				Err(err) => unavailable(err).map(|d| (d, None)),
-				Ok(snapshot) => {
-					let decision = if let Some(judgment) = snapshot.refusal() {
-						Ok(Decision::Verdict(judgment))
-					} else if let Some(goal) = &candidate.goal {
-						run_item_goal_judge(f, scope, &candidate, goal, &snapshot).await
-					} else {
-						Ok(Decision::Verdict(Judgment {
-							verdict: Verdict::Met,
-							reason: "No written criteria. All declared checks passed.".into(),
-						}))
-					};
-					decision.map(|d| (d, Some(snapshot)))
+		.await;
+		// Keep a busy recipient out of the rest of this activation without
+		// tying a sibling's commit to that recipient.
+		let selected = !pass.selected.is_empty();
+		pass.visited.append(&mut pass.selected);
+		match advanced {
+			Err(error) => {
+				defer_error(&mut deferred, error);
+				if !selected {
+					break;
 				}
-			};
-		// A held item gets one recheck per settlement, leaving the pass available to siblings.
-		held.insert(candidate.item_task_id);
-		match item_outcome {
-			Ok((decision, snapshot)) => {
-				if let Err(err) = apply_judgment_and_dispatch(
-					f,
-					scope,
-					root_thread_id,
-					creator_run_id,
-					&candidate,
-					&decision,
-					snapshot.as_ref(),
-				)
-				.await
-				{
-					tracing::warn!(
-						%err,
-						queue = %candidate.queue_name,
-						item = %candidate.item_id,
-						"Applying item judgment failed; continuing settlement pass for siblings"
-					);
-				}
+				continue;
 			}
-			Err(err) => {
-				if let Err(record_err) = record_judge_failure(
-					f,
-					scope,
-					root_thread_id,
-					creator_run_id,
-					&candidate,
-					&err.to_string(),
-				)
-				.await
+			Ok(None) if !selected => break,
+			Ok(None) => {}
+			Ok(Some(candidate)) => {
+				pass.judged.insert(candidate.item_task_id);
+				let outcome = judge_item(f, scope, &candidate).await;
+				if let Err(error) =
+					settle_candidate(f, scope, &candidate, outcome, nonblocking_lock).await
 				{
-					tracing::warn!(
-						%record_err,
-						%err,
-						queue = %candidate.queue_name,
-						item = %candidate.item_id,
-						"Recording JudgeFailed failed; continuing settlement pass for siblings"
-					);
+					defer_error(&mut deferred, error);
+					continue;
 				}
+				pass.wake = true;
 			}
 		}
+		// All effects, notices and pending work have committed. The prompt
+		// wake is optional. Periodic evaluation rediscovers the same rows.
+		if pass.wake
+			&& !wake_failed
+			&& let Err(error) =
+				super::continue_pending(f, scope, root_thread_id, creator_run_id).await
+		{
+			defer_error(&mut deferred, error);
+			wake_failed = true;
+		}
 	}
-	Ok(())
+	deferred.map_or(Ok(()), Err)
+}
+
+async fn judge_item(
+	f: &Federation,
+	scope: &TenancyScope,
+	candidate: &JudgeCandidate,
+) -> Result<(Decision, Option<evidence::Snapshot>)> {
+	match evidence::collect(f, scope, candidate).await {
+		Err(err) => unavailable(err).map(|d| (d, None)),
+		Ok(snapshot) => {
+			let decision = if let Some(receipt) = &candidate.receipt {
+				receipt.replay(&snapshot.fingerprint)
+			} else if let Some(judgment) = snapshot.refusal() {
+				Ok(Decision::Verdict(judgment))
+			} else if let Some(goal) = &candidate.goal {
+				run_item_goal_judge(f, scope, candidate, goal, &snapshot).await
+			} else {
+				Ok(Decision::Verdict(Judgment {
+					verdict: Verdict::Met,
+					reason: "No written criteria. All declared checks passed.".into(),
+				}))
+			};
+			decision.map(|d| (d, Some(snapshot)))
+		}
+	}
+}
+
+fn needs_owner(error: &Error) -> bool {
+	error.is_database() || batch::requires_rollback(error)
+}
+
+fn defer_error(deferred: &mut Option<Error>, error: Error) {
+	// A business error from another item must not hide a retryable SQLSTATE.
+	if deferred.as_ref().is_none_or(|previous| {
+		(!previous.is_transient_database() && error.is_transient_database())
+			|| (!needs_owner(previous) && needs_owner(&error))
+	}) {
+		*deferred = Some(error);
+	}
+}
+
+/// The caller owns retries. A genuine provider failure becomes one durable
+/// failure on this item, leaving the rest of the pass available to siblings.
+async fn settle_candidate(
+	f: &Federation,
+	scope: &TenancyScope,
+	candidate: &JudgeCandidate,
+	outcome: Result<(Decision, Option<evidence::Snapshot>)>,
+	nonblocking_lock: bool,
+) -> Result<()> {
+	match outcome {
+		Ok((decision, snapshot)) => {
+			apply_judgment(
+				f,
+				scope,
+				candidate,
+				&decision,
+				snapshot.as_ref(),
+				nonblocking_lock,
+			)
+			.await
+		}
+		Err(cause) => record_judge_failure(f, scope, candidate, cause, nonblocking_lock).await,
+	}
 }
 
 async fn active_subnode_creator(
@@ -222,7 +413,7 @@ async fn lock_and_load_state(
 	root_thread_id: Uuid,
 	_nonblocking_lock: bool,
 ) -> Result<Option<Saved>> {
-	if !teams::root_is_open(access, root_thread_id).await? {
+	if !teams::lock_open_root(access, root_thread_id).await? {
 		return Ok(None);
 	}
 	super::super::saved(access, root_thread_id).await
@@ -234,9 +425,11 @@ async fn advance_under_lock(
 	root_thread_id: Uuid,
 	creator_run_id: Uuid,
 	nonblocking_lock: bool,
-	held: &BTreeSet<Uuid>,
+	pass: &mut SettlementPass,
 ) -> Result<Option<JudgeCandidate>> {
 	batch::retry!(async {
+		pass.selected.clear();
+		pass.wake = false;
 		let creator_run = match f.store.run(scope, creator_run_id).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(None),
@@ -260,14 +453,20 @@ async fn advance_under_lock(
 			else {
 				return Ok(());
 			};
-			if state.runtime.stopped.is_some() {
+			if state.runtime.stopped.is_some()
+				|| state.state.stopped.is_some()
+				|| state.state.finished()
+			{
 				return Ok(());
 			}
 
-			// 1. Check runtime cross-boundary wait cycles and abort affected items cleanly.
 			let mut changed = false;
-			let cycles = super::deadlock::detect_runtime_cycles(&state);
-			for (path, items) in cycles {
+			// A wait cycle is one decision. Never commit a partial cycle cancellation.
+			if let Some((path, items)) = super::deadlock::detect_runtime_cycles(&state)
+				.into_iter()
+				.find(|(_, items)| !items.is_empty() && items.is_disjoint(&pass.visited))
+			{
+				pass.selected.clone_from(&items);
 				let reason = format!("Runtime deadlock detected across Work Queue items: {path}");
 				for (queue_name, item_id) in items {
 					let active = state
@@ -290,49 +489,26 @@ async fn advance_under_lock(
 						false,
 					)
 					.await?;
-					changed = true;
+					pass.wake = true;
 				}
-			}
-
-			// 2. Retry any transient Participant failures, deliver pending internal messages,
-			//    and promote settled items to ReadyForCrossQueue / ReadyToJudge.
-			if process_item_transitions(&mut access, f, &mut state, &creator_run, root_thread_id)
-				.await?
+			} else if let Some(target) = select_transition_targets(&state)
+				.into_iter()
+				.find(|k| !pass.visited.contains(k))
 			{
-				changed = true;
+				pass.selected.insert(target.clone());
+				changed =
+					process_item_transition(&mut access, f, &mut state, &creator_run, &target)
+						.await?;
+				pass.wake =
+					process_cross_queue_handoff(&mut access, f, &mut state, &creator_run, target)
+						.await?;
 			}
-
-			// 3. Process corrective Back Pass / early cross-queue handoffs before dispatching
-			//    so newly enqueued cross-queue items and freed slots start immediately.
-			if process_cross_queue_handoffs(&mut access, f, &mut state, &creator_run).await? {
-				changed = true;
-			}
-
-			// 4. Dispatch any Pending queue items freed by completions or cross-queue enqueues.
-			let pending_queues: Vec<String> = state
-				.runtime
-				.queues
-				.iter()
-				.filter(|(_, q)| q.state.runnable_count() > 0)
-				.map(|(name, _)| name.clone())
-				.collect();
-			for queue_name in pending_queues {
-				let key = format!("wq-next:{}:{queue_name}", creator_run.id);
-				if !dispatch_queue_batch(
-					&mut access,
-					f,
-					&mut state,
-					&creator_run,
-					&queue_name,
-					&key,
-				)
-				.await?
-				.is_empty()
-				{
-					changed = true;
+			if !pass.selected.is_empty() {
+				if changed || pass.wake {
+					persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 				}
+				return Ok(());
 			}
-
 			// Reserve a generation under the card lock. A crashed caller cannot keep the
 			// item forever, and a late reply cannot settle a subsequent generation.
 			chosen = next_judge_candidate(
@@ -340,10 +516,16 @@ async fn advance_under_lock(
 				&mut state,
 				creator_run.id,
 				root_thread_id,
-				held,
+				&pass.judged,
 			)
 			.await?;
-			if changed || chosen.is_some() {
+			if let Some(candidate) = &mut chosen
+				&& candidate.receipt.is_none()
+			{
+				candidate
+					.reserve(access.tx.native_mut(), &mut state)
+					.await?;
+
 				persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 			}
 			Ok(())
@@ -357,113 +539,119 @@ async fn advance_under_lock(
 	.await
 }
 
-fn select_transition_targets(state: &Saved) -> Vec<(String, String)> {
+fn ready_phase(exec: &ItemExecution) -> Option<ItemPhase> {
+	if exec.phase != ItemPhase::Running
+		|| !exec.work.is_empty()
+		|| !exec.open_requests.is_empty()
+		|| exec.participants.values().any(|p| {
+			matches!(
+				p.status,
+				ItemParticipantStatus::Working | ItemParticipantStatus::RetryPending
+			)
+		}) {
+		return None;
+	}
+	Some(if exec.pending_cross_queue.is_some() {
+		ItemPhase::ReadyForCrossQueue
+	} else {
+		ItemPhase::ReadyToJudge
+	})
+}
+
+fn select_transition_targets(state: &Saved) -> Vec<ItemKey> {
 	state
 		.runtime
 		.queues
 		.iter()
+		.filter(|(_, rt)| !rt.state.stopped)
 		.flat_map(|(q, rt)| {
 			rt.executions
 				.iter()
-				.filter(|(_, exec)| {
-					!exec.phase.is_terminal() && exec.phase != ItemPhase::AwaitingFold
+				.filter(|(_, exec)| match exec.phase {
+					ItemPhase::Running => {
+						!exec.pending_notices.is_empty()
+							|| ready_phase(exec).is_some()
+							|| exec
+								.participants
+								.values()
+								.any(|p| p.status == ItemParticipantStatus::RetryPending)
+					}
+					ItemPhase::ReadyForCrossQueue => exec.pending_cross_queue.is_some(),
+					_ => false,
 				})
 				.map(move |(id, _)| (q.clone(), id.clone()))
 		})
 		.collect()
 }
 
-async fn process_item_transitions(
+async fn process_item_transition(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
 	creator_run: &Run,
-	_root_thread_id: Uuid,
+	target: &ItemKey,
 ) -> Result<bool> {
 	let mut changed = false;
-	let targets = select_transition_targets(state);
-
-	for (queue_name, item_id) in targets {
-		let phase = state
+	let (queue_name, item_id) = target;
+	let phase = state
+		.runtime
+		.queues
+		.get(queue_name)
+		.and_then(|q| q.executions.get(item_id))
+		.map(|e| e.phase);
+	if phase == Some(ItemPhase::Running) {
+		// Retry any transient-failed Participant within this item without dropping sibling work.
+		let retry_names: Vec<String> = state
 			.runtime
 			.queues
-			.get(&queue_name)
-			.and_then(|q| q.executions.get(&item_id))
-			.map(|e| e.phase);
-		if phase == Some(ItemPhase::Running) {
-			// Retry any transient-failed Participant within this item without dropping sibling work.
-			let retry_names: Vec<String> = state
-				.runtime
-				.queues
-				.get(&queue_name)
-				.and_then(|q| q.executions.get(&item_id))
-				.map(|e| {
-					e.participants
-						.iter()
-						.filter(|(_, p)| p.status == ItemParticipantStatus::RetryPending)
-						.map(|(n, _)| n.clone())
-						.collect()
-				})
-				.unwrap_or_default();
-			for participant_name in retry_names {
-				retry_participant_in_item(
-					access,
-					f,
-					state,
-					creator_run,
-					&queue_name,
-					&item_id,
-					&participant_name,
-				)
-				.await?;
-				changed = true;
-			}
+			.get(queue_name)
+			.and_then(|q| q.executions.get(item_id))
+			.map(|e| {
+				e.participants
+					.iter()
+					.filter(|(_, p)| p.status == ItemParticipantStatus::RetryPending)
+					.map(|(n, _)| n.clone())
+					.collect()
+			})
+			.unwrap_or_default();
+		for participant_name in retry_names {
+			retry_participant_in_item(
+				access,
+				f,
+				state,
+				creator_run,
+				queue_name,
+				item_id,
+				&participant_name,
+			)
+			.await?;
+			changed = true;
+		}
 
-			// Wake / start any Participants holding newly delivered internal messages in `exec.work`.
-			if deliver_pending_item_work(access, f, state, creator_run, &queue_name, &item_id)
-				.await?
-			{
-				changed = true;
-			}
+		// Wake / start any Participants holding newly delivered internal messages in `exec.work`.
+		if deliver_pending_item_work(access, f, state, creator_run, queue_name, item_id).await? {
+			changed = true;
+		}
 
-			// Check if item became ready to judge or ready for cross-queue handoff.
-			let ready_phase = state
-				.runtime
-				.queues
-				.get(&queue_name)
-				.and_then(|q| q.executions.get(&item_id))
-				.and_then(|exec| {
-					(exec.phase == ItemPhase::Running
-						&& exec.work.is_empty()
-						&& exec.open_requests.is_empty()
-						&& !exec.participants.values().any(|p| {
-							matches!(
-								p.status,
-								ItemParticipantStatus::Working
-									| ItemParticipantStatus::RetryPending
-							)
-						}))
-					.then(|| {
-						if exec.pending_cross_queue.is_some() {
-							ItemPhase::ReadyForCrossQueue
-						} else {
-							ItemPhase::ReadyToJudge
-						}
-					})
-				});
-			if let Some(next_phase) = ready_phase {
-				journal_item_phase(
-					&f.store,
-					&mut **access.tx,
-					state,
-					&queue_name,
-					&item_id,
-					next_phase,
-					"ready",
-				)
-				.await?;
-				changed = true;
-			}
+		// Check if item became ready to judge or ready for cross-queue handoff.
+		let ready_phase = state
+			.runtime
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.executions.get(item_id))
+			.and_then(ready_phase);
+		if let Some(next_phase) = ready_phase {
+			journal_item_phase(
+				&f.store,
+				&mut **access.tx,
+				state,
+				queue_name,
+				item_id,
+				next_phase,
+				"ready",
+			)
+			.await?;
+			changed = true;
 		}
 	}
 	Ok(changed)
@@ -529,130 +717,113 @@ async fn abandon_terminal_children_in_tx(
 	Ok(())
 }
 
-async fn process_cross_queue_handoffs(
+async fn process_cross_queue_handoff(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
 	creator_run: &Run,
+	(queue_name, item_id): ItemKey,
 ) -> Result<bool> {
-	let ready: Vec<(String, String)> = state
+	if !state
 		.runtime
 		.queues
-		.iter()
-		.flat_map(|(q, rt)| {
-			rt.executions
-				.iter()
-				.filter(|(_, exec)| exec.phase == ItemPhase::ReadyForCrossQueue)
-				.map(move |(id, _)| (q.clone(), id.clone()))
-		})
-		.collect();
-	if ready.is_empty() {
+		.get(&queue_name)
+		.and_then(|q| q.executions.get(&item_id))
+		.is_some_and(|exec| {
+			exec.phase == ItemPhase::ReadyForCrossQueue && exec.pending_cross_queue.is_some()
+		}) {
 		return Ok(false);
 	}
-
-	let mut any_done = false;
-	for (queue_name, item_id) in ready {
-		let Some(item_task_id) = state
-			.runtime
-			.queues
-			.get(&queue_name)
-			.and_then(|q| q.state.items.get(&item_id))
-			.and_then(|r| r.child_task_id)
-		else {
-			continue;
-		};
-		let has_pending_cross = state
-			.runtime
-			.queues
-			.get(&queue_name)
-			.and_then(|q| q.executions.get(&item_id))
-			.is_some_and(|exec| exec.pending_cross_queue.is_some());
-		if !has_pending_cross {
-			continue;
-		}
-		let task = goals::task(&mut **access.tx, item_task_id, false).await?;
-		if task.status.is_terminal() {
-			continue;
-		}
-		let owner = task
-			.owner
-			.clone()
-			.unwrap_or_else(|| creator_run.executor_subject(f.config.deployment.as_str()));
-		abandon_terminal_children_in_tx(
-			&f.store,
-			access.tx.native_mut(),
-			item_task_id,
-			&owner,
-			"Abandoning terminal child task before cross-queue Work Queue handoff.",
-		)
-		.await?;
-		// No terminal judgment or completion is valid until corrected
-		// work returns. Keep the Item Task, its Goal and its bound parent work.
-		let cross = {
-			let runtime = state
-				.runtime
-				.queues
-				.get_mut(&queue_name)
-				.ok_or(Error::Forbidden)?;
-			runtime
-				.update_progress(&item_id, |prog| prog.pending_cross_queue.take())
-				.flatten()
-				.ok_or(Error::Forbidden)?
-		};
-		journal_item_phase(
-			&f.store,
-			&mut **access.tx,
-			state,
-			&queue_name,
-			&item_id,
-			ItemPhase::WaitingForCorrection,
-			"cross-queue",
-		)
-		.await?;
-		let source = state
-			.runtime
-			.queues
-			.get(&queue_name)
-			.and_then(|rt| rt.executions.get(&item_id))
-			.and_then(|exec| {
-				cross
-					.source_member
-					.as_ref()
-					.and_then(|id| exec.participants.get(id))
-					.map(|p| p.task)
-			})
-			.unwrap_or(item_task_id);
-		let notices = cross
-			.entries
-			.iter()
-			.map(|entry| super::Notice {
-				recipient: Some(entry.clone()),
-				messages: vec![cross.summary.clone()],
-			})
-			.collect::<Vec<_>>();
-		let targets = super::enqueue_pass_notices(
-			&f.store,
-			access.tx.native_mut(),
-			state,
-			&notices,
-			source,
-			Some(&cross.work),
-			Some(super::ItemSourceLink {
-				from_queue: Some(queue_name),
-				from_item_id: Some(item_id),
-				member: cross.source_member,
-				is_back: true,
-			}),
-		)
-		.await?;
-		if targets.is_empty() {
-			return Err(Error::Conflict(
-				"The correction has no active queue entry.".into(),
-			));
-		}
-		any_done = true;
+	let Some(item_task_id) = state
+		.runtime
+		.queues
+		.get(&queue_name)
+		.and_then(|q| q.state.items.get(&item_id))
+		.and_then(|r| r.child_task_id)
+	else {
+		return Ok(false);
+	};
+	let task = goals::task(&mut **access.tx, item_task_id, false).await?;
+	if task.status.is_terminal() {
+		return Ok(false);
 	}
-	Ok(any_done)
+	let owner = task
+		.owner
+		.clone()
+		.unwrap_or_else(|| creator_run.executor_subject(f.config.deployment.as_str()));
+	abandon_terminal_children_in_tx(
+		&f.store,
+		access.tx.native_mut(),
+		item_task_id,
+		&owner,
+		"Abandoning terminal child task before cross-queue Work Queue handoff.",
+	)
+	.await?;
+	// No terminal judgment or completion is valid until corrected
+	// work returns. Keep the Item Task, its Goal and its bound parent work.
+	let cross = {
+		let runtime = state
+			.runtime
+			.queues
+			.get_mut(&queue_name)
+			.ok_or(Error::Forbidden)?;
+		runtime
+			.update_progress(&item_id, |prog| prog.pending_cross_queue.take())
+			.flatten()
+			.ok_or(Error::Forbidden)?
+	};
+	journal_item_phase(
+		&f.store,
+		&mut **access.tx,
+		state,
+		&queue_name,
+		&item_id,
+		ItemPhase::WaitingForCorrection,
+		"cross-queue",
+	)
+	.await?;
+	let source = state
+		.runtime
+		.queues
+		.get(&queue_name)
+		.and_then(|rt| rt.executions.get(&item_id))
+		.and_then(|exec| {
+			cross
+				.source_member
+				.as_ref()
+				.and_then(|id| exec.participants.get(id))
+				.map(|p| p.task)
+		})
+		.unwrap_or(item_task_id);
+	let notices = cross
+		.entries
+		.iter()
+		.map(|entry| super::Notice {
+			recipient: Some(entry.clone()),
+			messages: vec![cross.summary.clone()],
+		})
+		.collect::<Vec<_>>();
+	let targets = super::enqueue_pass_notices(
+		&f.store,
+		access.tx.native_mut(),
+		state,
+		&notices,
+		source,
+		Some(&cross.work),
+		Some(super::ItemSourceLink {
+			from_queue: Some(queue_name),
+			from_item_id: Some(item_id),
+			member: cross.source_member,
+			is_back: true,
+		}),
+	)
+	.await?;
+	if targets.is_empty() {
+		return Err(Error::Conflict(
+			"The correction has no active queue entry.".into(),
+		));
+	}
+	Ok(true)
 }
 
 async fn next_judge_candidate(
@@ -673,11 +844,11 @@ async fn next_judge_candidate(
 				.executions
 				.iter()
 				.filter_map(move |(item_id, exec)| {
-					if !matches!(
-						exec.phase,
-						ItemPhase::ReadyToJudge | ItemPhase::JudgmentHold
-					) || exec.judge_until.is_some_and(|deadline| deadline > now)
-					{
+					if queue_rt.state.stopped
+						|| !matches!(
+							exec.phase,
+							ItemPhase::ReadyToJudge | ItemPhase::JudgmentHold
+						) {
 						return None;
 					}
 					let rec = queue_rt.state.items.get(item_id)?;
@@ -694,9 +865,9 @@ async fn next_judge_candidate(
 							return None;
 						}
 					}
-					if exec.phase == ItemPhase::JudgmentHold
-						&& (held.contains(&item_task_id)
-							|| queue_rt.state.running_count()
+					if held.contains(&item_task_id)
+						|| (exec.phase == ItemPhase::JudgmentHold
+							&& queue_rt.state.running_count()
 								>= queue_rt.state.scaler.effective_limit() as usize)
 					{
 						return None;
@@ -719,9 +890,8 @@ async fn next_judge_candidate(
 		let queue_rt = state
 			.runtime
 			.queues
-			.get_mut(&queue_name)
+			.get(&queue_name)
 			.ok_or(Error::Forbidden)?;
-		queue_rt.set_judge_lease(&item_id, Some(now + chrono::Duration::minutes(5)), true);
 		let rec = queue_rt.state.items.get(&item_id).ok_or(Error::Forbidden)?;
 		let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden)?;
 		let summary = collect_item_summary(exec, &item_id);
@@ -737,7 +907,8 @@ async fn next_judge_candidate(
 				})
 			})
 			.collect();
-		return Ok(Some(JudgeCandidate {
+		let mut candidate = JudgeCandidate {
+			receipt: None,
 			queue_name,
 			item_id,
 			item_task_id,
@@ -750,7 +921,24 @@ async fn next_judge_candidate(
 			creator_run_id,
 			summary,
 			participants_summary,
-		}));
+		};
+		if let Some(deadline) = exec.judge_until {
+			let stream = state.stream.as_ref().ok_or(Error::Forbidden)?;
+			candidate.receipt = SubnodeOperationReceipt::replay(
+				&mut **tx,
+				&stream.tenant,
+				creator_run_id,
+				&candidate.receipt_key(),
+				&candidate.receipt_identity(),
+			)
+			.await?
+			.map(serde_json::from_value)
+			.transpose()?;
+			if candidate.receipt.is_none() && deadline > now {
+				continue;
+			}
+		}
+		return Ok(Some(candidate));
 	}
 	Ok(None)
 }
@@ -785,12 +973,16 @@ fn matches_snapshot(state: &Saved, c: &JudgeCandidate) -> bool {
 		return false;
 	};
 	state.runtime.stopped.is_none()
+		&& state.state.stopped.is_none()
+		&& !queue.state.stopped
 		&& !rec.status.is_terminal()
 		&& rec.child_task_id == Some(c.item_task_id)
 		&& rec.attempts.max(1) == c.attempt
 		&& rec.output_dir == c.output_dir
 		&& exec.revision == c.exec.revision
 		&& exec.phase == c.exec.phase
+		&& exec.judge_until.is_some()
+		&& c.exec.judge_until.is_some()
 		&& exec.judge_generation == c.exec.judge_generation
 		&& exec.judge_not_yet_attempts == c.judge_round
 		&& exec.next_seq == c.exec.next_seq
@@ -833,9 +1025,7 @@ where
 			return Ok(decision);
 		}
 	}
-	Err(Error::Invalid(
-		"The Goal judge returned invalid JSON after retry.".into(),
-	))
+	Err(Error::Invalid(INVALID_JUDGMENT.into()))
 }
 
 async fn run_item_goal_judge(
@@ -882,6 +1072,21 @@ async fn run_item_goal_judge(
 							.as_ref()
 							.and_then(|r| r.reported.cost.map(|c| c.nanocredits)),
 						Utc::now(),
+					)
+					.await?;
+				}
+				if let Some(outcome) = RecordedOutcome::from_response(&response, index) {
+					let receipt = JudgeReceipt {
+						fingerprint: snapshot.fingerprint.clone(),
+						outcome,
+					};
+					SubnodeOperationReceipt::save(
+						tx,
+						&prepared.tenant,
+						candidate.creator_run_id,
+						&candidate.receipt_key(),
+						&candidate.receipt_identity(),
+						serde_json::to_value(receipt)?,
 					)
 					.await?;
 				}
@@ -1017,9 +1222,7 @@ async fn prepare_judge_call(
 		// Both attempts of this round already ran. Do not pay for two more
 		// on every evaluation.
 		if attempt_index == 0 && known.iter().all(|id| persisted.contains(id)) {
-			return Err(Error::Invalid(
-				"The Goal judge returned invalid JSON after retry.".into(),
-			));
+			return Err(Error::Invalid(INVALID_JUDGMENT.into()));
 		}
 		if persisted.contains(&attempt_id) {
 			attempt_id = Uuid::new_v4();
@@ -1165,11 +1368,17 @@ fn reopen_on_not_yet(
 async fn record_judge_failure(
 	f: &Federation,
 	scope: &TenancyScope,
-	root_thread_id: Uuid,
-	creator_run_id: Uuid,
 	candidate: &JudgeCandidate,
-	error: &str,
+	cause: Error,
+	nonblocking_lock: bool,
 ) -> Result<()> {
+	// Preserve the driver's original error before formatting or taking another lock.
+	if needs_owner(&cause) {
+		return Err(cause);
+	}
+	let error = cause.to_string();
+	let root_thread_id = candidate.root;
+	let creator_run_id = candidate.creator_run_id;
 	batch::retry!(async {
 		let creator_run = match f.store.run(scope, creator_run_id).await {
 			Ok(run) => run,
@@ -1188,7 +1397,8 @@ async fn record_judge_failure(
 
 		let result: Result<()> = async {
 			batch::begin(&mut **access.tx).await?;
-			let Some(mut state) = lock_and_load_state(&mut access, root_thread_id, false).await?
+			let Some(mut state) =
+				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
 			else {
 				return Ok(());
 			};
@@ -1199,8 +1409,10 @@ async fn record_judge_failure(
 			if item_task.status.is_terminal() {
 				return Ok(());
 			}
+			candidate
+				.lease(access.tx.native_mut(), &mut state, JudgeAction::Release)
+				.await?;
 			if let Some(queue_rt) = state.runtime.queues.get_mut(&candidate.queue_name) {
-				queue_rt.set_judge_lease(&candidate.item_id, None, false);
 				queue_rt.update_progress(&candidate.item_id, |prog| {
 					super::push_progress_event(
 						prog,
@@ -1269,15 +1481,16 @@ async fn record_judge_failure(
 	.await
 }
 
-async fn apply_judgment_and_dispatch(
+async fn apply_judgment(
 	f: &Federation,
 	scope: &TenancyScope,
-	root_thread_id: Uuid,
-	creator_run_id: Uuid,
 	candidate: &JudgeCandidate,
 	decision: &Decision,
 	snapshot: Option<&evidence::Snapshot>,
+	nonblocking_lock: bool,
 ) -> Result<()> {
+	let root_thread_id = candidate.root;
+	let creator_run_id = candidate.creator_run_id;
 	batch::retry!(async {
 		let creator_run = match f.store.run(scope, creator_run_id).await {
 			Ok(run) => run,
@@ -1296,7 +1509,8 @@ async fn apply_judgment_and_dispatch(
 
 		let result: Result<()> = async {
 			batch::begin(&mut **access.tx).await?;
-			let Some(mut state) = lock_and_load_state(&mut access, root_thread_id, false).await?
+			let Some(mut state) =
+				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
 			else {
 				return Ok(());
 			};
@@ -1346,6 +1560,15 @@ async fn apply_judgment_and_dispatch(
 			} else {
 				decision
 			};
+			let action = if matches!(decision, Decision::Verdict(j) if j.verdict == Verdict::NotYet)
+			{
+				JudgeAction::NotYet
+			} else {
+				JudgeAction::Release
+			};
+			candidate
+				.lease(access.tx.native_mut(), &mut state, action)
+				.await?;
 			let park = matches!(decision, Decision::Hold(_));
 			if !matches!(decision, Decision::Changed) && park != was_held {
 				state
@@ -1372,7 +1595,6 @@ async fn apply_judgment_and_dispatch(
 					.queues
 					.get_mut(&candidate.queue_name)
 					.ok_or(Error::Forbidden)?;
-				queue.set_judge_lease(&candidate.item_id, None, false);
 				if let Some(before) = snapshot {
 					let mut history = before.history.clone();
 					history["outcome"] = match decision {
@@ -1619,8 +1841,6 @@ async fn apply_judgment_and_dispatch(
 						.unwrap_or_default();
 					let outcome = if let Some(queue_rt) =
 						state.runtime.queues.get_mut(&candidate.queue_name)
-						&& let Some(not_yet_attempt) =
-							queue_rt.record_judge_not_yet_attempt(&candidate.item_id)
 						&& let Some(exec_ro) = queue_rt.executions.get(&candidate.item_id).cloned()
 					{
 						queue_rt
@@ -1628,7 +1848,7 @@ async fn apply_judgment_and_dispatch(
 								reopen_progress_on_not_yet(
 									&exec_ro,
 									prog,
-									not_yet_attempt,
+									exec_ro.judge_not_yet_attempts,
 									&fallback_doc,
 									&candidate.queue_name,
 									&candidate.item_id,
@@ -1724,39 +1944,8 @@ async fn apply_judgment_and_dispatch(
 						&abandon_children,
 					)
 					.await?;
-				// Reload `state` after `settle_in_tx` updated it inside `complete_in`, then dispatch
-				// any downstream queue items or freed concurrency slots.
-				if let Some(mut reloaded) = super::super::saved(&mut access, root_thread_id).await?
-				{
-					let pending_queues: Vec<String> = reloaded
-						.runtime
-						.queues
-						.iter()
-						.filter(|(_, q)| q.state.runnable_count() > 0)
-						.map(|(name, _)| name.clone())
-						.collect();
-					let mut dispatched_more = false;
-					for queue_name in pending_queues {
-						let key = format!("wq-next:{}:{queue_name}", creator_run.id);
-						if !dispatch_queue_batch(
-							&mut access,
-							f,
-							&mut reloaded,
-							&creator_run,
-							&queue_name,
-							&key,
-						)
-						.await?
-						.is_empty()
-						{
-							dispatched_more = true;
-						}
-					}
-					if dispatched_more {
-						persist_state_in_tx(&mut **access.tx, root_thread_id, &mut reloaded)
-							.await?;
-					}
-				}
+				// The Fold and its downstream Journal items are still private
+				// until batch::finish and access.finish both succeed.
 			}
 			Ok(())
 		}
@@ -1899,6 +2088,7 @@ mod tests {
 	fn judge_attempt_identity_separates_not_yet_rounds_and_links_parse_retry() {
 		let item_task_id = Uuid::new_v4();
 		let mut candidate = JudgeCandidate {
+			receipt: None,
 			queue_name: "pages".into(),
 			item_id: "page-1".into(),
 			item_task_id,
@@ -1948,6 +2138,37 @@ mod tests {
 			output_tokens: 0,
 			usage_complete: true,
 			reported: Default::default(),
+		}
+	}
+
+	#[test]
+	fn judgment_receipt_replays_only_a_final_response_for_the_same_evidence() {
+		use aidash_application::Error as AppError;
+		for conflict in [
+			AppError::TemporaryDatabase(Box::new(Error::TransactionPending)),
+			AppError::Port(Box::new(Error::StaleInference)),
+			AppError::PolicyBusy { retry_after: 1 },
+			AppError::RunLockContended,
+		] {
+			assert!(RecordedOutcome::from_response(&Err(conflict), 1).is_none());
+		}
+		let malformed = Ok(model_text_response("not json"));
+		assert!(RecordedOutcome::from_response(&malformed, 0).is_none());
+		for response in [
+			malformed,
+			Err(AppError::ProviderRejected {
+				status: 503,
+				reason: "provider busy".into(),
+			}),
+		] {
+			let receipt = JudgeReceipt {
+				fingerprint: "before".into(),
+				outcome: RecordedOutcome::from_response(&response, 1).unwrap(),
+			};
+			let stored: JudgeReceipt =
+				serde_json::from_value(serde_json::to_value(receipt).unwrap()).unwrap();
+			assert!(matches!(stored.replay("after"), Ok(Decision::Changed)));
+			assert!(matches!(stored.replay("before"), Err(Error::Invalid(_))));
 		}
 	}
 
@@ -2803,7 +3024,7 @@ mod tests {
 		}
 		sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
 		super::sync_queue(&mut saved, "pages").unwrap();
-		let candidate_p1 = next_judge_candidate(
+		let mut candidate_p1 = next_judge_candidate(
 			access.tx.native_mut(),
 			&mut saved,
 			creator_run.id,
@@ -2814,32 +3035,158 @@ mod tests {
 		.unwrap()
 		.unwrap();
 		assert_eq!(candidate_p1.item_id, "p1");
+		candidate_p1
+			.reserve(access.tx.native_mut(), &mut saved)
+			.await
+			.unwrap();
 		super::persist_state_in_tx(&mut **access.tx, card.id, &mut saved)
 			.await
 			.unwrap();
 		access.finish(Ok(())).await.unwrap();
 
-		// Failures 1, 2, 3 record backoff without entering JudgmentHold.
-		for failure in 1..=4 {
-			let mut tx = store.pool.begin(&scope).await.unwrap();
-			let loaded = super::super::super::journal::read(&mut *tx, card.id)
-				.await
-				.unwrap()
-				.unwrap();
-			tx.commit().await.unwrap();
-			let mut cand = candidate_p1.clone();
-			cand.exec = loaded.runtime.queues["pages"].executions["p1"].clone();
+		// The provider responds outside the transaction. A different
+		// connection must recover the reservation and skip the leased item.
+		let mut other = store.pool.begin(&scope).await.unwrap();
+		let mut loaded = super::super::super::journal::read(&mut *other, card.id)
+			.await
+			.unwrap()
+			.unwrap();
+		assert!(
+			matches_snapshot(&loaded, &candidate_p1),
+			"fresh verdict was fenced by its own reload"
+		);
+		let sibling = next_judge_candidate(
+			&mut other,
+			&mut loaded,
+			creator_run.id,
+			card.id,
+			&BTreeSet::new(),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(sibling.item_task_id, t2.id);
+		other.rollback().await.unwrap();
 
-			record_judge_failure(
-				&fed,
-				&scope,
-				card.id,
-				creator_run.id,
-				&cand,
-				&format!("provider timeout #{failure}"),
+		// Exercise both write paths under a real Card lock. Feeding the
+		// driver's original error through the evidence path after release
+		// distinguishes retry from a persisted provider failure.
+		let mut holder = store.pool.begin(&scope).await.unwrap();
+		super::super::super::settlement::lock_card_thread(&mut *holder, card.id)
+			.await
+			.unwrap()
+			.unwrap();
+		for nonblocking in [true, false] {
+			let applied = tokio::time::timeout(
+				std::time::Duration::from_secs(5),
+				settle_candidate(
+					&fed,
+					&scope,
+					&candidate_p1,
+					Ok((Decision::Changed, None)),
+					nonblocking,
+				),
 			)
 			.await
+			.expect("Apply waited for the Card")
+			.unwrap_err();
+			assert!(applied.has_database_code("55P03"), "{applied:?}");
+			let recorded = tokio::time::timeout(
+				std::time::Duration::from_secs(5),
+				settle_candidate(
+					&fed,
+					&scope,
+					&candidate_p1,
+					Err(Error::SemanticUnavailable),
+					nonblocking,
+				),
+			)
+			.await
+			.expect("JudgeFailed waited for the Card")
+			.unwrap_err();
+			assert!(recorded.has_database_code("55P03"), "{recorded:?}");
+		}
+		let busy = settle_candidate(
+			&fed,
+			&scope,
+			&candidate_p1,
+			Ok((Decision::Changed, None)),
+			true,
+		)
+		.await
+		.unwrap_err();
+		holder.rollback().await.unwrap();
+		let err = settle_candidate(&fed, &scope, &candidate_p1, Err(busy), true)
+			.await
+			.unwrap_err();
+		assert!(err.has_database_code("55P03"), "{err:?}");
+		let mut check = store.pool.begin(&scope).await.unwrap();
+		let after_busy = super::super::super::journal::read(&mut *check, card.id)
+			.await
+			.unwrap()
 			.unwrap();
+		assert_eq!(after_busy.state.sequence, loaded.state.sequence);
+		assert!(matches_snapshot(&after_busy, &candidate_p1));
+		let attempt = after_busy.state.current_attempt("pages", "p1").unwrap();
+		assert_eq!(attempt.judge_failures, 0);
+		assert!(attempt.judge_retry_at.is_none());
+		check.rollback().await.unwrap();
+
+		// Advance only the reservation command's clock to the recorded
+		// backoff boundary, with a distinct, fenced lease on every try.
+		let mut cand = candidate_p1.clone();
+		for failure in 1_u32..=4 {
+			if failure > 1 {
+				let mut tx = store.pool.begin(&scope).await.unwrap();
+				let mut loaded = super::super::super::journal::read(&mut *tx, card.id)
+					.await
+					.unwrap()
+					.unwrap();
+				let attempt = loaded.state.current_attempt("pages", "p1").unwrap();
+				let retry_at = attempt.judge_retry_at.unwrap();
+				assert_eq!(attempt.judge_failures, failure - 1);
+				let (event, _) = loaded
+					.append(
+						&mut *tx,
+						JournalChange::JudgeLease {
+							queue: "pages".into(),
+							item: "p1".into(),
+							task: t1.id,
+							attempt: 1,
+							generation: u64::from(failure),
+							action: JudgeAction::Reserve,
+						},
+						format!("test-lease-{failure}"),
+						None,
+						retry_at,
+					)
+					.await
+					.unwrap();
+				assert!(matches!(event.change, JournalChange::JudgeLease { .. }));
+				cand.exec = sync_queue(&mut loaded, "pages").unwrap().executions["p1"].clone();
+				tx.commit().await.unwrap();
+			}
+			// Concurrent recovery can observe a paid result before the first
+			// caller applies it. The second application cannot spend another retry.
+			for _ in 0..2 {
+				settle_candidate(&fed, &scope, &cand, Err(Error::SemanticUnavailable), false)
+					.await
+					.unwrap();
+			}
+			if failure == 1 {
+				// The first paid provider failure is cooling down. A fresh
+				// activation still takes and applies the sibling's own lease.
+				let mut pass = SettlementPass::default();
+				let sibling =
+					advance_under_lock(&fed, &scope, card.id, creator_run.id, true, &mut pass)
+						.await
+						.unwrap()
+						.expect("a provider outage on p1 blocked p2");
+				assert_eq!(sibling.item_task_id, t2.id);
+				settle_candidate(&fed, &scope, &sibling, Ok((Decision::Changed, None)), true)
+					.await
+					.unwrap();
+			}
 		}
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -2855,7 +3202,26 @@ mod tests {
 			ItemPhase::JudgmentHold
 		);
 		assert!(final_saved.runtime.queues["pages"].state.items["p1"].judgment_hold);
-		// Sibling p2 stays ReadyToJudge and unaffected by p1's failures.
+		// Sibling p2 applied its own recheck exactly once without consuming a failure.
+		assert_eq!(
+			final_saved
+				.state
+				.current_attempt("pages", "p2")
+				.unwrap()
+				.judge_failures,
+			0
+		);
+		let second = &final_saved.runtime.queues["pages"].executions["p2"];
+		assert_eq!(second.judge_generation, 1);
+		assert!(second.judge_until.is_none());
+		assert_eq!(
+			second
+				.history
+				.iter()
+				.filter(|e| e.operation == "judgment_discarded")
+				.count(),
+			1
+		);
 		assert_eq!(
 			final_saved.runtime.queues["pages"].executions["p2"].phase,
 			ItemPhase::ReadyToJudge

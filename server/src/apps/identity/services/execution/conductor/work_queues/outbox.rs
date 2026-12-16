@@ -639,7 +639,7 @@ async fn inspect_recipient(
 			notify_conductor: false,
 		});
 	};
-	let run = match RunInput::locked_run(&mut *tx, run_id).await {
+	let run = match RunInput::queue_receiver(&mut *tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => {
 			return Ok(RecipientCheck::Hold {
@@ -872,7 +872,7 @@ async fn notify_conductor_blocker(
 			tx.release_savepoint("wq_outbox_blocker").await?;
 			Ok(())
 		}
-		Err(err) if batch::conflicted(&err) => {
+		Err(err) if batch::requires_rollback(&err) => {
 			let _ = tx.rollback_to_savepoint("wq_outbox_blocker").await;
 			Err(err)
 		}
@@ -1002,7 +1002,7 @@ async fn try_deliver_conductor_notice(
 	let Some(conductor) = state.runtime.conductor else {
 		return Ok(Some(BLOCKER_MISSING));
 	};
-	let run = match RunInput::locked_run(&mut **tx, conductor).await {
+	let run = match RunInput::queue_receiver(&mut **tx, conductor).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(Some(BLOCKER_ENDED)),
 		Err(err) => return Err(err),
@@ -1031,7 +1031,7 @@ async fn try_deliver_conductor_notice(
 			tx.release_savepoint("wq_outbox_conductor").await?;
 			Ok(None)
 		}
-		Err(err) if batch::conflicted(&err) => {
+		Err(err) if batch::requires_rollback(&err) => {
 			let _ = tx.rollback_to_savepoint("wq_outbox_conductor").await;
 			state.state = prior;
 			Err(err)
@@ -1196,7 +1196,7 @@ async fn process_one_item_notice(
 					}
 					Ok(true)
 				}
-				Err(err) if batch::conflicted(&err) => Err(err),
+				Err(err) if batch::requires_rollback(&err) => Err(err),
 				Err(_) => {
 					let changed = hold_pending_notice(
 						state,
@@ -1421,7 +1421,7 @@ async fn deliver_or_defer_pass_notices_inner(
 				.await
 				{
 					Ok(_) => {}
-					Err(err) if batch::conflicted(&err) => return Err(err),
+					Err(err) if batch::requires_rollback(&err) => return Err(err),
 					Err(_) => {
 						notify_conductor_blocker(
 							store,
@@ -1804,7 +1804,7 @@ async fn reconcile_inner(
 	Ok(changed)
 }
 
-/// Finds active open Cards whose journal items currently read `'completed'` and
+/// Finds active open Cards with terminal journal items that
 /// have not yet been audited at their latest subnode journal sequence since
 /// server start so legacy completed items missing a `run_inputs` row recover on
 /// restart without scanning already-audited Cards on every tick.
@@ -1837,7 +1837,12 @@ pub(super) async fn legacy_recovery_cards(
 				.expr(Expr::value(1))
 				.from(Alias::new("subnode_journal_items"))
 				.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
-				.and_where(Expr::col("status").eq("completed"))
+				.and_where(Expr::col("status").is_in([
+					"completed",
+					"failed",
+					"cancelled",
+					"fold_conflict",
+				]))
 				.to_owned(),
 		))
 		.and_where(
@@ -2525,6 +2530,163 @@ mod tests {
 		.scalar_one(tx)
 		.await
 		.unwrap()
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn busy_second_receiver_rolls_back_both_notices_but_not_a_sibling(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let (task, first) = fx
+			.seed_member_run(
+				fx.create_thread("Collector").await,
+				"collector",
+				SeedState::Live,
+			)
+			.await;
+		let (_, second) = fx
+			.seed_member_run(
+				fx.create_thread("Conductor").await,
+				"conductor",
+				SeedState::Live,
+			)
+			.await;
+		let (item, _) = fx
+			.seed_member_run(
+				fx.create_thread("Item").await,
+				"item",
+				SeedState::TerminalFailed,
+			)
+			.await;
+		let snapshot = || {
+			let mut saved = empty_saved(collector_topology(), Some(second));
+			saved
+				.runtime
+				.members
+				.insert("collector".into(), test_member(task, Some(first)));
+			add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+			saved
+		};
+		let notices = || {
+			vec![
+				Notice {
+					recipient: Some("collector".into()),
+					messages: vec!["page one".into()],
+				},
+				Notice {
+					recipient: None,
+					messages: vec!["wave one".into()],
+				},
+			]
+		};
+		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
+		RunInput::locked_run(&mut *holder, second).await.unwrap();
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let mut saved = snapshot();
+		let error = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			deliver_or_defer_item_notices(
+				&fx.store,
+				&mut tx,
+				&mut saved,
+				fx.card_id,
+				"pages",
+				"p1",
+				notices(),
+			),
+		)
+		.await
+		.expect("settlement waited for a busy Conductor")
+		.unwrap_err();
+		assert!(
+			error.has_database_code("55P03") && error.is_transient_database(),
+			"{error:?}"
+		);
+		assert!(
+			saved.runtime.queues["pages"].executions["p1"]
+				.deliveries
+				.values()
+				.all(Delivery::delivered)
+		);
+		tx.rollback().await.unwrap();
+		for run in [first, second] {
+			assert!(
+				fx.store
+					.run_inputs(&fx.scope, run)
+					.await
+					.unwrap()
+					.is_empty()
+			);
+		}
+
+		// Even the inner savepoint for a blocker notice must preserve 55P03.
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let error = notify_conductor_blocker(
+			&fx.store,
+			&mut tx,
+			&saved,
+			"pages",
+			Some("p1"),
+			Some("collector"),
+			BLOCKER_DENIED,
+		)
+		.await
+		.unwrap_err();
+		assert!(
+			error.has_database_code("55P03") && error.is_transient_database(),
+			"{error:?}"
+		);
+		tx.rollback().await.unwrap();
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		notify_run_caused(
+			&fx.store,
+			&mut tx,
+			first,
+			"page two",
+			format!("{TEAM_NOTICE_PREFIX}queue:pages:p2:0"),
+			None,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		holder.rollback().await.unwrap();
+		for _ in 0..2 {
+			let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+			let mut saved = snapshot();
+			deliver_or_defer_item_notices(
+				&fx.store,
+				&mut tx,
+				&mut saved,
+				fx.card_id,
+				"pages",
+				"p1",
+				notices(),
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let inputs = fx.store.run_inputs(&fx.scope, first).await.unwrap();
+		assert_eq!(inputs.len(), 2);
+		assert_eq!(
+			inputs
+				.iter()
+				.filter(|input| input.content.contains("page one"))
+				.count(),
+			1
+		);
+		assert_eq!(
+			inputs
+				.iter()
+				.filter(|input| input.content == "page two")
+				.count(),
+			1
+		);
+		let inputs = fx.store.run_inputs(&fx.scope, second).await.unwrap();
+		assert_eq!(inputs.len(), 1);
+		assert!(inputs[0].content.contains("wave one"));
 	}
 
 	#[rstest::rstest]

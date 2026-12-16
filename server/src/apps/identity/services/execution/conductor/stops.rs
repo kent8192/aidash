@@ -216,6 +216,11 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
 			&& subnode.state.stopped.is_none()
 		{
+			// A parent cancellation can arrive after its own Run was locked.
+			// Do not wait for a simultaneous Participant completion.
+			settlement::lock_card_thread(tx, thread)
+				.await?
+				.ok_or_else(|| Error::NotFound("Card".into()))?;
 			subnode
 				.change_in(
 					store,
