@@ -315,7 +315,7 @@ impl TenantAdministrator {
 				)?;
 				let db = routes.control(owner).await?;
 				return db
-					.atomic(&self.scope()?, async |local| {
+					.atomic_in_cell(&self.scope()?, async |local| {
 						let waiting =
 							crate::database::authority_change::raise(local, self.tenant()).await?;
 						let held = async {

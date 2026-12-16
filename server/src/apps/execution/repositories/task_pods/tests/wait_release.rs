@@ -16,9 +16,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::Notify;
+use tokio::task::JoinSet;
+
+mod contention;
 
 #[derive(Default)]
 struct StubState {
+	largest_free_bytes: Option<u64>,
 	quiescent: bool,
 	defer_first_delete: bool,
 	archive_ids: Vec<Value>,
@@ -33,16 +37,21 @@ struct StubState {
 	manifest_release: Option<Arc<Notify>>,
 }
 
-async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
+async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>) {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let url = format!("http://{}", listener.local_addr().unwrap());
-	tokio::spawn(async move {
-		loop {
+	let mut server = JoinSet::new();
+	server.spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            while let Some(result) = connections.try_join_next() {
+                result.unwrap();
+            }
 			let Ok((mut stream, _)) = listener.accept().await else {
 				break;
 			};
 			let state = state.clone();
-			tokio::spawn(async move {
+			connections.spawn(async move {
 				let mut raw = Vec::new();
 				let (head, length) = loop {
 					let mut chunk = [0; 4096];
@@ -108,7 +117,7 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 				let reply = {
 					let mut s = state.lock().unwrap();
 					match route.as_str() {
-						"storage-capacity" => json!({"largest_free_bytes": null}),
+						"storage-capacity" => json!({"largest_free_bytes": s.largest_free_bytes}),
 						"layer/quiesce" => {
 							let pod_id = body["placement"]["pod_id"]
 								.as_str()
@@ -190,7 +199,7 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 			});
 		}
 	});
-	url
+	(url, server)
 }
 
 fn pending_for_phase(phase: &str) -> Value {
@@ -212,6 +221,7 @@ fn pending_for_phase(phase: &str) -> Value {
 }
 
 struct Rig {
+	_server: JoinSet<()>,
 	store: Store,
 	scope: TenancyScope,
 	thread_id: Uuid,
@@ -225,12 +235,20 @@ struct Rig {
 
 impl Rig {
 	async fn new(db: &DatabaseFixture, runner_state: StubState) -> Self {
+		Self::with_connection(db, runner_state, db.connection.clone()).await
+	}
+
+	async fn with_connection(
+		db: &DatabaseFixture,
+		runner_state: StubState,
+		connection: reinhardt::db::backends::DatabaseConnection,
+	) -> Self {
 		let runner = Arc::new(Mutex::new(runner_state));
-		let endpoint = start_stub_runner(runner.clone()).await;
+		let (endpoint, server) = start_stub_runner(runner.clone()).await;
 		let transport = aidash_integrations::runner::fixture::Fixture::new(&endpoint).await;
 		db.tenant("acme").await;
 		let mut store = Store::from_pool(
-			db.connection.clone().into_postgres().unwrap(),
+			connection.into_postgres().unwrap(),
 			DeploymentId::parse("aidash://wait-release").unwrap(),
 		)
 		.await
@@ -275,6 +293,7 @@ impl Rig {
 			tenant_id: Some("acme".into()),
 		};
 		Self {
+			_server: server,
 			store,
 			scope,
 			thread_id: thread.id,

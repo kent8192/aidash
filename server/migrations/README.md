@@ -1,5 +1,17 @@
 # Aidash native migration history
 
+For #1673, `execution/0305_event_publication` prepares the optional event
+buffer on the writing PostgreSQL connection. Reinhardt has no DDL for a
+session-local table with `ON COMMIT DELETE ROWS` or its trigger functions.
+The server role needs temporary table privileges. The shared event table,
+identity and foreign keys stay intact. Drain staged writers and close their
+pooled sessions before reversal so no temporary trigger depends on the
+function being removed. Legacy writers use the existing placement rule.
+The event-specific guard checks the same atomic gate for both tables with a
+fixed search path. It permits Egress to publish with its existing event grants
+while keeping the gate inaccessible. The key guard covers the Worker's
+read-only Node directory. Neither guard resolves caller-provided relations.
+
 For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
 validator after `registry/0125_playbook_definition_lock`. The registered
 `queue_wave_read` operation uses the Conductor provider and the existing
@@ -1417,3 +1429,10 @@ wrapper delegates every operation it does not own to the validator it
 replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
+
+`execution/0306_upload_transfer_leases` adds nullable fields to the physical
+reservation ledger from 0118. A transfer keeps its own UUID and deadline.
+The tus ID identifies the protected upload and survives termination until
+cleanup, so there is no cascading foreign key. Assemblies check the net
+charge when replacing their parts. Stop older writers and collectors before
+activation. Drain leased reservations before downgrading or reversing it.

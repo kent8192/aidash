@@ -171,6 +171,15 @@ async fn hints_are_scoped_untrusted_and_loss_recovers_from_postgres(
 		.unwrap();
 	// Unknown UUIDs, incorrect Thread hints and supplied data never become frames.
 	hint(&nats, &fixture.f, json!({"specversion":"1.0","id":Uuid::new_v4(),"source":fixture.f.config.deployment,"subject":ws,"sequence":i64::MAX,"data":{"secret":"forged"},"dataref":"http://127.0.0.1:1/must-not-fetch"})).await;
+	// Use a real Thread source and envelope. Only the untrusted hint claims
+	// a sequence. The writer receipt itself is just the pending event ID.
+	let mut pending_hint = fixture
+		.f
+		.store
+		.events(&TEST_FIXTURE, 0, Some(ws), 1)
+		.await
+		.unwrap()[0]
+		.cloud_event(fixture.f.config.deployment.as_str());
 	let mut tx = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let rolled_back = fixture
 		.f
@@ -183,12 +192,11 @@ async fn hints_are_scoped_untrusted_and_loss_recovers_from_postgres(
 		)
 		.await
 		.unwrap();
-	hint(
-		&nats,
-		&fixture.f,
-		rolled_back.cloud_event(fixture.f.config.deployment.as_str()),
-	)
-	.await;
+	pending_hint["id"] = json!(rolled_back);
+	pending_hint["type"] = json!("thread.updated");
+	pending_hint["sequence"] = json!(i64::MAX);
+	pending_hint["data"] = json!({"secret":"uncommitted"});
+	hint(&nats, &fixture.f, pending_hint).await;
 	assert!(
 		tokio::time::timeout(Duration::from_millis(150), selected.next())
 			.await
@@ -263,7 +271,7 @@ async fn bounded_pages_drain_denied_history_and_preserve_cursor_contract(
 	let fixture = root;
 	let ws = fixture.threads[0];
 	let mut tx = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let mut expected = Vec::new();
+	let mut expected_ids = Vec::new();
 	for n in 0..550 {
 		let kind = if n < 325 {
 			"unrecognized.private-event"
@@ -277,17 +285,25 @@ async fn bounded_pages_drain_denied_history_and_preserve_cursor_contract(
 			.await
 			.unwrap();
 		if n >= 325 {
-			expected.push(event);
+			expected_ids.push(event);
 		}
 	}
 	tx.commit().await.unwrap();
-	let created = fixture
+	let history = fixture
 		.f
 		.store
-		.events(&TEST_FIXTURE, 0, Some(ws), 1)
+		.events(&TEST_FIXTURE, 0, Some(ws), 1000)
 		.await
-		.unwrap()[0]
-		.sequence;
+		.unwrap();
+	let created = history[0].sequence;
+	let expected: Vec<_> = history
+		.into_iter()
+		.filter(|event| expected_ids.contains(&event.id))
+		.collect();
+	assert_eq!(
+		expected.iter().map(|event| event.id).collect::<Vec<_>>(),
+		expected_ids
+	);
 	let began = Instant::now();
 	let mut stream = fixture
 		.stream(0, Some(ws), Some(&created.to_string()))
