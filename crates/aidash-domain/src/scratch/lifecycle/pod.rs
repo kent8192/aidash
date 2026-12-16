@@ -230,7 +230,9 @@ impl Pod {
 				ObservationKind::PodStarted { uid, node, .. } => {
 					let old = &mut self.retiring[index];
 					old.uid = Some(uid.clone());
-					old.node = Some(node.clone());
+					if old.node.as_ref().is_none_or(String::is_empty) {
+						old.node = Some(node.clone());
+					}
 					effects.ignored = Some(Ignored::Stale);
 				}
 				_ => effects.ignored = Some(Ignored::Stale),
@@ -254,8 +256,24 @@ impl Pod {
 					effects.ignored = Some(Ignored::Unexpected);
 					return;
 				}
+				if let Some(deadline) = self.lease_expires_at {
+					// A delayed Tick must not give an expired writer another lease.
+					if now >= deadline {
+						self.end(PodState::Lost, false, effects);
+						effects.ignored = Some(Ignored::Stale);
+						return;
+					}
+					if now + LEASE_DURATION < deadline {
+						effects.ignored = Some(Ignored::Stale);
+						return;
+					}
+				}
 				self.uid = Some(uid.clone());
-				self.node = Some(node.clone());
+				// A sandbox cannot migrate to a new boot. Keep the identity
+				// it first ran on until termination has been established.
+				if self.node.as_ref().is_none_or(String::is_empty) {
+					self.node = Some(node.clone());
+				}
 				self.ready = *ready;
 				self.lease_expires_at = Some(now + LEASE_DURATION);
 				if self.state == PodState::Provisioning && *ready {

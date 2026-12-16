@@ -305,10 +305,10 @@ async fn task_end_drains_the_pod_at_its_stop_time_and_every_step_round_trips(
 		rig.slot(layer).await.layer.claim_uid.as_deref(),
 		Some("claim-1")
 	);
-	let stop_at = now + chrono::Duration::hours(1);
+	let stop_at = now + chrono::Duration::seconds(40);
 	rig.step(layer, Event::TaskEnded { stop_at }, now).await;
 	// The Runner keeps reporting the running Pod, which renews its lease.
-	let later = now + chrono::Duration::minutes(59);
+	let later = now + chrono::Duration::seconds(20);
 	rig.step(layer, observed(&placed, started("claim-1"), later), later)
 		.await;
 	let before = rig.step(layer, Event::Tick, later).await;

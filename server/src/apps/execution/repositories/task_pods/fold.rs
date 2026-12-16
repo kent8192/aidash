@@ -1279,6 +1279,32 @@ pub(super) async fn recovered_version(
 	layer: &TaskLayer,
 ) -> Result<Option<SpaceBaseVersion>> {
 	let blobs = store.capabilities.blob_store().await?;
+	// Stow keeps the upper in the selected checkpoint, without folding it
+	// into the base or installing a patch. Read exactly what resume restores.
+	if layer.state == LayerState::Stowed.as_str()
+		&& layer.restore.is_some()
+		&& let Some(snapshot) = Snapshot::saved_of(blobs.clone(), &mut **tx, layer).await?
+	{
+		let (work, _) = effective_work_with(
+			blobs.as_ref(),
+			tx,
+			tenant,
+			&snapshot,
+			snapshot.binding.patch.as_ref(),
+		)
+		.await?;
+		return Ok(Some(
+			bases::version_with(
+				blobs.as_ref(),
+				tx,
+				tenant,
+				space,
+				&SpaceBaseManifest::new(work)?,
+				false,
+			)
+			.await?,
+		));
+	}
 	recovered_version_with(blobs.as_ref(), tx, tenant, space, layer).await
 }
 

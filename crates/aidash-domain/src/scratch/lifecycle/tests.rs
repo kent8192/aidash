@@ -197,6 +197,17 @@ fn five_counted_failures_wait_for_a_person_who_may_discard() {
 		now + 86_402,
 	);
 	assert_eq!(script.slot.layer.outcome, Some(Outcome::Discarded));
+	script.run(
+		Event::HandedOver {
+			task_id: Uuid::from_u128(12),
+		},
+		now + 86_403,
+	);
+	assert!(!script.slot.layer.discarded);
+	assert_eq!(script.slot.layer.state, LayerState::Stowed);
+	assert!(script.commands.contains(&Command::NoticeFreshStart));
+	script.run(Event::Place { pod_id: POD }, now + 86_404);
+	assert_eq!(script.slot.layer.state, LayerState::Active);
 }
 
 #[test]
@@ -255,6 +266,15 @@ fn a_vanished_volume_recovers_from_its_newest_verified_copy() {
 		checkpoint: stint,
 		digest: "s9".into()
 	}));
+	for event in [Event::Discard, Event::ThreadDeleted] {
+		let discarded = next(&script.slot, &event, at(7)).unwrap();
+		assert_eq!(discarded.slot.layer.state, LayerState::Released);
+		assert_eq!(discarded.slot.layer.outcome, Some(Outcome::Discarded));
+		assert_eq!(
+			discarded.commands.contains(&Command::ForgetLayer),
+			matches!(event, Event::ThreadDeleted)
+		);
+	}
 	script.run(
 		Event::CopyChecked {
 			checkpoint: stint,
@@ -767,4 +787,107 @@ fn idle_stop_requests_idle_stop_only_when_pod_is_live() {
 	let ignored = next(&script.slot, &Event::IdleStop, at(4)).unwrap();
 	assert!(ignored.commands.is_empty());
 	assert_eq!(ignored.ignored, Some(Ignored::Unexpected));
+}
+
+#[test]
+fn a_successor_never_retries_its_predecessors_final_copy() {
+	for failed in [false, true] {
+		let mut script = Script::running();
+		script.run(Event::TaskEnded { stop_at: at(2) }, 2);
+		script.stopped(3);
+		let checkpoint = script.final_key();
+		if failed {
+			script.run(
+				Event::SaveFailed {
+					checkpoint,
+					task_generation: script.slot.layer.task_generation,
+					counted: true,
+				},
+				4,
+			);
+		}
+		script.run(
+			Event::HandedOver {
+				task_id: Uuid::from_u128(7),
+			},
+			5,
+		);
+		script.run(Event::Tick, 3605);
+		assert!(
+			!script
+				.commands
+				.iter()
+				.any(|cmd| matches!(cmd, Command::TakeSnapshot { .. }))
+		);
+		assert!(
+			!script
+				.slot
+				.checkpoints
+				.iter()
+				.any(|copy| copy.key == checkpoint && (copy.requested || copy.retry_at.is_some()))
+		);
+	}
+}
+
+#[test]
+fn a_delayed_resize_cannot_finish_growth_after_stow_and_restore() {
+	let mut script = Script::running();
+	let resized = ObservationKind::VolumeResized { bytes: 100 };
+	let old = observed(&script.slot, resized.clone());
+	script.run(Event::Wait, 2);
+	script.stopped(3);
+	script.see(
+		ObservationKind::SnapshotUploaded {
+			checkpoint: script.final_key(),
+			digest: "saved".into(),
+			bytes: 1,
+		},
+		4,
+	);
+	script.see(
+		ObservationKind::VolumeGone {
+			claim_uid: Some("c1".into()),
+		},
+		5,
+	);
+	script.run(Event::Place { pod_id: POD }, 6);
+	script.see(
+		ObservationKind::PodStarted {
+			uid: "u2".into(),
+			node: "n1".into(),
+			ready: true,
+			claim_uid: "c2".into(),
+		},
+		7,
+	);
+	script.run(
+		Event::GrowthWanted {
+			target: 100,
+			fits: true,
+		},
+		8,
+	);
+	assert_eq!(script.run(old, 9), Some(Ignored::Stale));
+	assert_eq!(script.slot.storage.state, StorageState::Growing);
+	script.see(resized, 10);
+	assert_eq!(script.slot.storage.state, StorageState::Steady);
+}
+
+#[test]
+fn renewal_at_the_deadline_has_the_same_fence_as_expiry_first() {
+	let mut script = Script::running();
+	let deadline = script.slot.pod.as_ref().unwrap().lease_expires_at.unwrap();
+	let expired = next(&script.slot, &Event::Tick, deadline).unwrap();
+	let renewal = ObservationKind::PodStarted {
+		uid: "u1".into(),
+		node: "n1".into(),
+		ready: true,
+		claim_uid: "c1".into(),
+	};
+	assert_eq!(
+		script.see(renewal, deadline.timestamp()),
+		Some(Ignored::Stale)
+	);
+	assert_eq!(script.slot, expired.slot);
+	assert_eq!(script.commands, expired.commands);
 }

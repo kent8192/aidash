@@ -760,7 +760,12 @@ async fn run_layer(
 			}
 		}
 		Command::DeleteVolume { claim_uid } => {
-			if !(slot.layer.has_volume && slot.layer.state == LayerState::Releasing) {
+			let issued = row.command.0["DeleteVolume"]["task_generation"].as_u64();
+			if !slot.layer.has_volume
+				|| slot.layer.state != LayerState::Releasing
+				|| *claim_uid != slot.layer.claim_uid
+				|| issued != Some(slot.layer.task_generation.get())
+			{
 				return Ok(Outcome::Obsolete);
 			}
 			let Some(placement) = placement(&current, None)? else {

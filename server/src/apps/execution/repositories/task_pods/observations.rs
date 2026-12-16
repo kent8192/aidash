@@ -23,14 +23,6 @@ static WAKE: LazyLock<Notify> = LazyLock::new(Notify::new);
 /// without one and the Runner returns everything it holds.
 static CURSOR: LazyLock<Mutex<Option<(Uuid, u64)>>> = LazyLock::new(|| Mutex::new(None));
 
-/// A node's uid and boot id.
-type NodeIdentity = (Option<String>, Option<String>);
-
-/// Each node's uid and boot id from the last complete snapshot, to notice a
-/// node that came back as another machine.
-static NODES: LazyLock<Mutex<HashMap<String, NodeIdentity>>> =
-	LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// The Warm Pod count the Runner asked for in its last poll reply. The
 /// contract has no field for it yet (it rode on the replaced leases report),
 /// so an absent field keeps the pool empty.
@@ -115,13 +107,33 @@ struct SnapshotVolume {
 	bytes: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 struct SnapshotNode {
 	name: String,
 	#[serde(default)]
 	uid: Option<String>,
 	#[serde(default)]
 	boot_id: Option<String>,
+}
+
+impl SnapshotNode {
+	// The node column and retiring records store this incarnation key.
+	// A plain Kubernetes name is a legacy record without boot evidence.
+	fn key(&self) -> Result<String> {
+		Ok(serde_json::to_string(self)?)
+	}
+
+	fn replaced_by(&self, current: &Self) -> bool {
+		self.uid
+			.as_ref()
+			.zip(current.uid.as_ref())
+			.is_some_and(|(a, b)| a != b)
+			|| self
+				.boot_id
+				.as_ref()
+				.zip(current.boot_id.as_ref())
+				.is_some_and(|(a, b)| a != b)
+	}
 }
 
 /// One observation with the Pod facts a snapshot adds to it.
@@ -151,6 +163,10 @@ fn scope() -> TenancyScope {
 pub(crate) async fn poll(store: &Store) -> Result<()> {
 	let _pass = sweep::Pass::start("pod_observations");
 	let (boot, after) = (*CURSOR.lock().expect("cursor")).unwrap_or((Uuid::nil(), 0));
+	// Capture candidates before asking the Runner. An overlapping poll can
+	// establish a claim while this request is in flight. Never infer absence
+	// for that new claim from this request's older inventory.
+	let (pods, layers) = candidates(store).await?;
 	let reply = crate::bootstrap::operation_runner(store)?
 		.request(
 			"GET",
@@ -173,6 +189,12 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 		return Ok(());
 	}
 	let mut reports = Vec::new();
+	let nodes: HashMap<_, _> = poll
+		.snapshot
+		.nodes
+		.iter()
+		.map(|n| (n.name.as_str(), n))
+		.collect();
 	for pod in &poll.snapshot.pods {
 		// `pod_started.claim_uid` is required (#1731 contract). Without it the
 		// entry does not renew the lease; the Pod still counts as listed, so
@@ -192,9 +214,16 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 				observed_at,
 				kind: ObservationKind::PodStarted {
 					uid: pod.uid.clone(),
-					// An unscheduled Pod has no node; the seam stores none for
-					// the empty name, so no `node_gone` can match it.
-					node: pod.node.clone().unwrap_or_default(),
+					// Until the node inventory catches up, leave the binding
+					// empty so the next observation can supply its boot identity.
+					node: pod
+						.node
+						.as_deref()
+						.and_then(|name| nodes.get(name))
+						.filter(|node| node.uid.is_some() || node.boot_id.is_some())
+						.map(|node| node.key())
+						.transpose()?
+						.unwrap_or_default(),
 					ready: pod.ready,
 					claim_uid: claim_uid.clone(),
 				},
@@ -205,6 +234,14 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 	}
 	for event in poll.observations {
 		match serde_json::from_value::<Observation>(event) {
+			// A watch event names only the node. A complete inventory below
+			// identifies which boot disappeared, even after a server restart.
+			Ok(observation)
+				if poll.complete
+					&& matches!(observation.kind, ObservationKind::NodeGone { .. }) =>
+			{
+				continue;
+			}
 			Ok(observation) => reports.push(Report::of(observation)),
 			Err(error) => {
 				metrics::counter!("aidash_task_layer_ignored_total", "why" => "unreadable", "event" => "observed")
@@ -214,7 +251,7 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 		}
 	}
 	if poll.complete {
-		reports.extend(absent(store, &poll.snapshot, settled_at).await?);
+		reports.extend(absent(&pods, &layers, &poll.snapshot, &nodes, settled_at)?);
 	}
 	let mut batch = Delivery::default();
 	for report in &reports {
@@ -223,33 +260,17 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 		}
 	}
 	// Independent work committed even if another slot was busy. Do not
-	// advance the cursor or replace the node evidence until all committed.
+	// advance the cursor until every delivery committed.
 	*WARM_POOL_SIZE.lock().expect("warm pool size") = Some(poll.warm_pool_size);
 	outbox::wake();
 	if let Some(error) = batch.error {
 		return Err(error);
 	}
-	if poll.complete {
-		*NODES.lock().expect("nodes") = poll
-			.snapshot
-			.nodes
-			.iter()
-			.map(|n| (n.name.clone(), (n.uid.clone(), n.boot_id.clone())))
-			.collect();
-	}
 	*CURSOR.lock().expect("cursor") = Some((poll.boot, poll.next));
 	Ok(())
 }
 
-/// What a complete snapshot proves by absence: a live Pod generation the
-/// Runner acknowledged before `settled_at` that it no longer lists, a known
-/// claim it no longer lists, and a node a Pod row names that is gone or came
-/// back as another machine.
-async fn absent(
-	store: &Store,
-	snapshot: &Snapshot,
-	settled_at: DateTime<Utc>,
-) -> Result<Vec<Report>> {
+async fn candidates(store: &Store) -> Result<(Vec<TaskPod>, Vec<TaskLayer>)> {
 	let mut tx = store.control_pool.begin(&scope()).await?;
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_id().is_not_null())
@@ -262,6 +283,20 @@ async fn absent(
 		.await
 		.map_err(DbError::from)?;
 	tx.commit().await?;
+	Ok((pods, layers))
+}
+
+/// What a complete snapshot proves by absence: a live Pod generation the
+/// Runner acknowledged before `settled_at` that it no longer lists, a known
+/// claim it no longer lists, and a node a Pod row names that is gone or came
+/// back as another machine.
+fn absent(
+	pods: &[TaskPod],
+	layers: &[TaskLayer],
+	snapshot: &Snapshot,
+	nodes: &HashMap<&str, &SnapshotNode>,
+	settled_at: DateTime<Utc>,
+) -> Result<Vec<Report>> {
 	let listed: HashSet<(Uuid, u64)> = snapshot
 		.pods
 		.iter()
@@ -271,10 +306,11 @@ async fn absent(
 		.volumes
 		.iter()
 		.map(|v| v.claim_uid.as_str())
+		.chain(snapshot.pods.iter().filter_map(|p| p.claim_uid.as_deref()))
 		.collect();
 	let mut reports = Vec::new();
 	let mut named = BTreeSet::new();
-	for pod in &pods {
+	for pod in pods {
 		if let Some(node) = &pod.node {
 			named.insert(node.clone());
 		}
@@ -298,11 +334,11 @@ async fn absent(
 			},
 		}));
 	}
-	for layer in &layers {
+	for layer in layers {
 		let Some(claim) = &layer.claim_uid else {
 			continue;
 		};
-		if claims.contains(claim.as_str()) {
+		if layer.last_active_at >= settled_at || claims.contains(claim.as_str()) {
 			continue;
 		}
 		reports.push(Report::of(Observation {
@@ -316,20 +352,16 @@ async fn absent(
 			},
 		}));
 	}
-	track_orphan_volumes(snapshot, &pods, &layers, settled_at);
-	let before = NODES.lock().expect("nodes").clone();
-	let nodes: HashMap<&str, &SnapshotNode> = snapshot
-		.nodes
-		.iter()
-		.map(|n| (n.name.as_str(), n))
-		.collect();
-	for name in named {
-		let gone = match nodes.get(name.as_str()) {
-			None => true,
-			Some(node) => before
-				.get(&name)
-				.is_some_and(|(uid, boot)| *uid != node.uid || *boot != node.boot_id),
-		};
+	track_orphan_volumes(snapshot, pods, layers, settled_at);
+	for key in named {
+		let old = serde_json::from_str::<SnapshotNode>(&key).unwrap_or_else(|_| SnapshotNode {
+			name: key.clone(),
+			uid: None,
+			boot_id: None,
+		});
+		let gone = nodes
+			.get(old.name.as_str())
+			.is_none_or(|current| old.replaced_by(current));
 		if gone {
 			reports.push(Report::of(Observation {
 				pod_id: None,
@@ -337,7 +369,7 @@ async fn absent(
 				pod_generation: None,
 				task_generation: None,
 				observed_at: settled_at,
-				kind: ObservationKind::NodeGone { node: name },
+				kind: ObservationKind::NodeGone { node: key },
 			}));
 		}
 	}
@@ -580,6 +612,25 @@ pub(super) async fn ingest(
 				);
 				return Ok(());
 			};
+			// Recheck the inventory cutoff under the same lock as the UID
+			// and generation checks in next(). A placement or a newer report
+			// may have committed since we collected the candidates.
+			if matches!(observation.kind, ObservationKind::VolumeGone { .. })
+				&& (rows.layer.last_active_at >= observation.observed_at
+					|| rows
+						.pod
+						.as_ref()
+						.and_then(|p| p.lease_expires_at)
+						.is_some_and(|end| end - LEASE_DURATION >= observation.observed_at))
+			{
+				lifecycle::count_ignored(
+					Ignored::Stale,
+					&Event::Observed(observation.clone()),
+					Some(layer),
+					pod,
+				);
+				return Ok(());
+			}
 			let current = rows.pod.as_ref().is_some_and(|p| {
 				Some(p.id) == observation.pod_id
 					&& observation
@@ -588,6 +639,9 @@ pub(super) async fn ingest(
 			});
 			if current
 				&& let (Some(reservation), Some(row)) = (report.reservation, rows.pod.as_mut())
+				&& row
+					.lease_expires_at
+					.is_none_or(|end| now < end && now + LEASE_DURATION >= end)
 			{
 				row.reservation_cpu_millis = i32::try_from(reservation.cpu_millis).ok();
 				row.reservation_memory_bytes = i64::try_from(reservation.memory_bytes).ok();
