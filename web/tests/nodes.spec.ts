@@ -1298,3 +1298,134 @@ test("an empty receiver Tool Ask page continues to Home asks", async ({
   ).toBeDisabled();
   expect(cursors).toEqual([null, "home"]);
 });
+
+async function restoreFromTrash(
+  page: Page,
+  outcome: "lost" | "revoked" | "conflict" | "refused" | "preflight",
+) {
+  const { errors } = await setup(page);
+  const requests: unknown[] = [];
+  const reads: string[] = [];
+  const path = "books/page.txt";
+  await page.route("**/api/nodes/first/drive/file?*", (route) => {
+    const url = new URL(route.request().url());
+    expect(url.searchParams.get("path")).toBe(path);
+    expect(url.searchParams.get("version")).toBe("3");
+    return outcome === "preflight"
+      ? route.fulfill({ status: 503, json: { error: "Cannot check the file" } })
+      : route.fulfill({ status: 404, json: { error: "No file" } });
+  });
+  await page.route(/\/api\/nodes\/first\/drive(\?.*)?$/, (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      requests.push(request.postDataJSON());
+      if (outcome === "refused")
+        return route.fulfill({ status: 409, json: { error: "Trash expired" } });
+      if (outcome === "conflict")
+        return route.fulfill({ json: { status: "conflict", paths: [path] } });
+      if (outcome === "revoked")
+        return route.fulfill({ status: 502, body: "Gateway error" });
+      return route.abort("connectionreset");
+    }
+    const query = new URL(request.url()).searchParams;
+    reads.push(query.toString());
+    if (requests.length && outcome === "revoked")
+      return route.fulfill({ status: 403, json: { error: "Revoked" } });
+    const published = requests.length > 0 && outcome === "lost";
+    const latest = !query.has("version") && !query.has("after");
+    return route.fulfill({
+      json: {
+        drive: { closed: false, head: published ? 4 : 3 },
+        files:
+          published && latest && query.get("prefix") === "books"
+            ? [{ path, size: 8, media_type: "text/plain", added_in_version: 4 }]
+            : [],
+        versions: [{ version: 2, author: "alice", created_at: created }],
+        trash: published
+          ? []
+          : [{ id: "trash-entry", path, expires_at: created }],
+        drive_bytes: 8,
+        scratch_capacity_bytes: null,
+        scratch_bytes: null,
+        can_write: true,
+        can_administer: false,
+        next_after: null,
+        index_confirmations: [],
+      },
+    });
+  });
+  await page.goto("/settings?view=nodes");
+  if (outcome === "lost") {
+    // A cached historical listing cannot confirm the current file.
+    await page
+      .locator("select")
+      .filter({ hasText: "2 · alice" })
+      .selectOption("2");
+    await expect.poll(() => reads.at(-1)).toBe("version=2");
+  }
+  await page
+    .locator("summary")
+    .filter({ hasText: /^Trash$/ })
+    .click();
+  await page.getByRole("button", { name: "Restore", exact: true }).click();
+  return { errors, requests, reads };
+}
+
+const unconfirmedRestore = "Could not confirm whether the file was restored.";
+const restoreRequest = {
+  action: "restore",
+  id: "trash-entry",
+  base_version: "new",
+};
+
+test("a lost Drive restore response opens the current folder without resending", async ({
+  page,
+}) => {
+  const { requests, reads, errors } = await restoreFromTrash(page, "lost");
+  await expect(
+    page.getByText(unconfirmedRestore, { exact: false }),
+  ).toBeVisible();
+  await expect(page.getByText("page.txt", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Restore", exact: true }),
+  ).toHaveCount(0);
+  expect(requests).toEqual([restoreRequest]);
+  expect(reads.at(-1)).toBe("prefix=books");
+  expect(errors).toEqual([]);
+});
+
+test("a revoked Drive read after an uncertain restore hides cached trash", async ({
+  page,
+}) => {
+  const { requests, errors } = await restoreFromTrash(page, "revoked");
+  await expect(
+    page.getByText(unconfirmedRestore, { exact: false }),
+  ).toBeVisible();
+  await expect(page.getByText("books/page.txt", { exact: true })).toHaveCount(
+    0,
+  );
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(
+    page.getByText(unconfirmedRestore, { exact: false }),
+  ).toBeVisible();
+  expect(requests).toEqual([restoreRequest]);
+  expect(errors).toEqual([]);
+});
+
+for (const [outcome, message] of [
+  ["conflict", "Files changed since the version you used."],
+  ["refused", "Trash expired"],
+  ["preflight", "Cannot check the file"],
+] as const) {
+  test(`a Drive restore with a known ${outcome} is not ambiguous`, async ({
+    page,
+  }) => {
+    const { requests, errors } = await restoreFromTrash(page, outcome);
+    await expect(page.getByText(message, { exact: false })).toBeVisible();
+    await expect(
+      page.getByText(unconfirmedRestore, { exact: false }),
+    ).toHaveCount(0);
+    expect(requests).toEqual(outcome === "preflight" ? [] : [restoreRequest]);
+    expect(errors).toEqual([]);
+  });
+}
