@@ -2242,13 +2242,20 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 		sources.push((thread, message, bank));
 	}
 	let pool = b.f.store.pool.fixture_driver();
-	sqlx::query("UPDATE memory_learning_enrollments SET next_scan = now() WHERE duty_id = ANY($1)")
-		.bind(&duties)
-		.execute(pool)
-		.await
-		.unwrap();
 	let learned = tokio::time::timeout(Duration::from_secs(15), async {
+		let mut discover = true;
 		loop {
+			// Initial Thread requests and the Duty put the home Node beyond one
+			// UUID-ordered page. Drive the next scan until all sources are learned.
+			if discover {
+				sqlx::query(
+					"UPDATE memory_learning_enrollments SET next_scan = now() WHERE duty_id = ANY($1)",
+				)
+				.bind(&duties)
+				.execute(pool)
+				.await
+				.unwrap();
+			}
 			aidash_server::semantic::worker::sweep(&b.f.store)
 				.await
 				.unwrap();
@@ -2275,7 +2282,8 @@ async fn explicit_memory_tools_apply_node_and_source_authority_to_another_person
 					));
 				}
 			}
-			if units.len() == sources.len() {
+			discover = units.len() != sources.len();
+			if !discover {
 				let ready: i64 = sqlx::query_scalar(
 					"SELECT count(*) FROM semantic_entries WHERE id = ANY($1) AND state = 'READY'",
 				)
