@@ -47,6 +47,101 @@ pub(crate) async fn lock_blob(
 	Ok(size)
 }
 
+async fn insert_blob(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	hash: &str,
+	size: i64,
+) -> Result<()> {
+	crate::database::native::query(
+		&Query::insert()
+			.into_table("core_blobs")
+			.columns(["tenant", "digest", "size"])
+			.values_panic([
+				reinhardt::query::Value::from(tenant),
+				hash.into(),
+				size.into(),
+			])
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
+impl Runtime {
+	/// Only a committed catalogue entry vouches for a pre-existing object.
+	/// A stopped writer may have left an unregistered copy, so verify it
+	/// without deleting or overwriting another publisher's bytes.
+	async fn store_verified(
+		&self,
+		tenant: &str,
+		digest: aidash_domain::capabilities::Digest,
+		size: u64,
+		existing: Option<i64>,
+		input: aidash_application::ports::blob_store::BlobReader,
+	) -> Result<()> {
+		use aidash_application::ports::blob_store::PutResult;
+		let integrity = || Error::Conflict("OBJECT_INTEGRITY".into());
+		if existing.is_some_and(|prior| prior != size as i64) {
+			return Err(integrity());
+		}
+		let store = self.blob_store().await?;
+		if existing.is_some() && store.exists(tenant, digest).await? {
+			return Ok(());
+		}
+		if store.put_if_absent(tenant, digest, size, input).await? == PutResult::AlreadyPresent
+			&& existing.is_none()
+		{
+			let mut reader = store
+				.get(tenant, digest, None)
+				.await?
+				.ok_or_else(integrity)?;
+			let mut hash = Sha256::new();
+			let mut count = 0;
+			let mut buf = vec![0; 64 * 1024];
+			loop {
+				let n = reader.read(&mut buf).await?;
+				if n == 0 {
+					break;
+				}
+				count += n as u64;
+				if count > size {
+					return Err(integrity());
+				}
+				hash.update(&buf[..n]);
+			}
+			if count != size || hash.finalize().as_slice() != digest.as_bytes() {
+				return Err(integrity());
+			}
+		}
+		Ok(())
+	}
+}
+
+/// The caller holds core-blob through deletion. A different reservation
+/// may already have finished its put without having published a row.
+async fn other_writer(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	hash: &str,
+	id: Uuid,
+) -> Result<bool> {
+	let owner: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("core_blob_uploads")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("digest").eq(hash))
+			.and_where(Expr::col("id").ne(Expr::value(id)))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?;
+	Ok(owner.is_some())
+}
+
 struct ObjectReservation<'a> {
 	id: Uuid,
 	area: Option<Uuid>,
@@ -163,77 +258,59 @@ impl PendingObject {
 		let digest: aidash_domain::capabilities::Digest = hash
 			.parse()
 			.map_err(|_| Error::Invalid("invalid object digest".into()))?;
-		// Publish the reservation's digest before uploading, so GC must wait
-		// until the caller's publication has committed or rolled back.
-		{
-			let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-			let changed = crate::database::native::query(
-				&Query::update()
-					.table(Alias::new("core_blob_uploads"))
-					.value(Alias::new("digest"), hash.clone())
-					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(self.id)))
-					.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(&tenant)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?
-			.rows_affected();
-			if changed != 1 {
-				return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
-			}
-			if !self.grandfather_existing {
-				self.runtime
-					.check_upload_quota(&mut tx, &tenant, 0, true, self.conversion_credit)
-					.await?;
-			}
-			tx.commit().await?;
+		// Establish the hold under the same lock as GC. An earlier delete
+		// must have finished before the conditional put starts.
+		let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
+		let existing = lock_blob(&mut tx, &tenant, &hash).await?;
+		let changed = crate::database::native::query(
+			&Query::update()
+				.table("core_blob_uploads")
+				.value("digest", hash.clone())
+				.and_where(Expr::col("id").eq(Expr::value(self.id)))
+				.and_where(Expr::col("tenant").eq(tenant.as_str()))
+				.and_where(Expr::col("digest").is_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?
+		.rows_affected();
+		if changed != 1 {
+			return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
 		}
-		// The digest lock serializes writers without holding a Tenant quota row
-		// while the object store receives bytes.
-		let mut blob_tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-		let existing = lock_blob(&mut blob_tx, &tenant, &hash).await?;
-		let store = self.runtime.blob_store().await?;
-		if let Some(size) = existing {
-			if size != self.size as i64 {
-				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-			}
-			if !store.exists(&tenant, digest).await? {
-				// A previous garbage collection may have unlinked an unreferenced
-				// blob before its transaction rolled back. Restore it on verified put.
-				self.file
-					.as_mut()
-					.expect("pending upload file")
-					.rewind()
-					.await?;
-				store
-					.put_if_absent(
-						&tenant,
-						digest,
-						self.size,
-						Box::pin(self.file.take().expect("pending upload file")),
-					)
-					.await?;
-			}
-		} else {
-			// An uncommitted prior writer may have left bytes without a DB
-			// owner. Under the digest lock, discard them before verified put.
-			store.delete(&tenant, digest).await?;
-			self.file
-				.as_mut()
-				.expect("pending upload file")
-				.rewind()
+		if !self.grandfather_existing {
+			self.runtime
+				.check_upload_quota(&mut tx, &tenant, 0, true, self.conversion_credit)
 				.await?;
-			store
-				.put_if_absent(
-					&tenant,
-					digest,
-					self.size,
-					Box::pin(self.file.take().expect("pending upload file")),
-				)
-				.await?;
+		}
+		tx.commit().await?;
+		let mut file = self.file.take().expect("pending upload file");
+		file.rewind().await?;
+		self.runtime
+			.store_verified(&tenant, digest, self.size, existing, Box::pin(file))
+			.await?;
+
+		let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
+		let prior = lock_blob(&mut tx, &tenant, &hash).await?;
+		// The original caller owns core-object until publication. A lost
+		// caller connection may already have allowed recovery to run.
+		let held: Option<Uuid> = crate::database::native::query_scalar(
+			&Query::select()
+				.column("id")
+				.from("core_blob_uploads")
+				.and_where(Expr::col("id").eq(Expr::value(self.id)))
+				.and_where(Expr::col("tenant").eq(tenant.as_str()))
+				.and_where(Expr::col("digest").eq(hash.as_str()))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		if held.is_none() {
+			return Err(Error::Conflict("UPLOAD_RESERVATION_CHANGED".into()));
+		}
+		if prior.is_none() {
 			self.runtime
 				.adjust_quota_tx(
-					&mut blob_tx,
+					&mut tx,
 					&tenant,
 					self.size as i64,
 					"used_bytes",
@@ -241,23 +318,11 @@ impl PendingObject {
 					self.conversion_credit,
 				)
 				.await?;
-			crate::database::native::query(
-				&Query::insert()
-					.into_table(Alias::new("core_blobs"))
-					.columns(["tenant", "digest", "size"].map(Alias::new))
-					.values(vec![
-						tenant.clone().into(),
-						hash.clone().into(),
-						(self.size as i64).into(),
-					])
-					.map_err(Error::Invalid)?
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *blob_tx)
-			.await?;
+			insert_blob(&mut tx, &tenant, &hash, self.size as i64).await?;
+		} else if prior != Some(self.size as i64) {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
-		blob_tx.commit().await?;
-		drop(self.file.take());
+		tx.commit().await?;
 		Ok(SealedObject { upload: self, hash })
 	}
 }
@@ -564,7 +629,7 @@ impl Runtime {
 			)
 			.scalar_optional(&mut *tx)
 			.await?;
-			if committed.is_none() {
+			if committed.is_none() && !other_writer(&mut tx, tenant, &hash, id).await? {
 				let digest = hash
 					.parse()
 					.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
@@ -787,7 +852,7 @@ impl Runtime {
 				)
 				.scalar_optional(&mut *tx)
 				.await?;
-				if exists.is_none() {
+				if exists.is_none() && !other_writer(&mut tx, tenant, hash, id).await? {
 					self.blob_store().await?.delete(tenant, digest).await?;
 				}
 			}
