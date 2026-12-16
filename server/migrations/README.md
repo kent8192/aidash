@@ -1473,7 +1473,6 @@ activation. Drain leased reservations before downgrading or reversing it.
 
 `workspaces/0145_drop_task_plan_node_stops` drops the `task_plan_node_stops` table (and its forced RLS policy in SQL forward/backward scripts), because remote Node stop tracking and 30-second reconciliation moved into the Subnode Journal (`EndKind::Node` in `ends_unconfirmed`, reconciled by `conductor/journal/reconcile.rs`) (#1732).
 
-
 `identity/0182_run_inputs` (after `identity/0181_merge_topology_and_model_relations`
 and `execution/0191_authorization_read_model_state`) creates
 `authorization_run_inputs` and `authorization_publications` (ADR 0221). SQL
@@ -1482,3 +1481,10 @@ policies, which Reinhardt has no typed operations for. `identity/0183_run_inputs
 is database-only and adds the Tenant references and the lookup indexes that
 the models do not declare. Rows written before these migrations get no Run
 Inputs (ADR 0221, decision 8); recreate rig databases.
+
+`identity/0184_merge_decisions_and_inputs` joins the decision count guards
+and Run Input keys. `execution/0309_merge_placement_and_cache` joins the
+placement wait fence and cache retention. Both are empty migrations. Keep
+the existing names on both sides so an upgrade from either branch can apply
+the missing dependencies once. Schedule a write pause for cache retention
+index creation on the usage ledger before restarting workers.
