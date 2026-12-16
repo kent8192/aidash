@@ -767,7 +767,7 @@ fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
 pub(super) async fn recheck(
 	access: &mut Access,
 	f: &Federation,
-	scope: &aidash_application::tenancy::TenancyScope,
+	retire: &mut BTreeSet<Uuid>,
 	state: &mut Saved,
 ) -> Result<()> {
 	let mut notices = BTreeMap::<Uuid, Vec<Value>>::new();
@@ -792,7 +792,7 @@ pub(super) async fn recheck(
 				let Some(run_id) = current_run(&state.runtime, d) else {
 					continue;
 				};
-				let run = f.store.run(scope, run_id).await?;
+				let run = RunInput::read_run(&mut **access.tx, run_id).await?;
 				let mut changed = d.clone();
 				let mut cause = None;
 				if run.phase().is_terminal() {
@@ -802,16 +802,19 @@ pub(super) async fn recheck(
 					changed.waiting_for_evidence = false;
 				} else if d.waiting_for_evidence && recipient(&state.runtime, &run, &d.recipient, d)
 				{
-					let mut reader =
-						match super::super::super::access_for_run(&f.store, &run.metadata(), false)
-							.await
-						{
-							Ok(Some(a)) => a,
-							Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => continue,
-							Err(e) => return Err(e),
-						};
-					let check = evidence(&mut reader, q, item, d).await;
-					let check = reader.finish(check).await?;
+					let mut reader = match super::recipient::Recipient::Recheck(access, retire)
+						.bind(&f.store, &run)
+						.await
+					{
+						Ok(Some(a)) => a,
+						Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => continue,
+						Err(e) => return Err(e),
+					};
+					let check = evidence(&mut reader, q, item, d)
+						.await
+						.map_err(|error| reader.named(error));
+					reader.finish_borrow().await?;
+					let check = check?;
 					if check.status == EvidenceStatus::Unverifiable {
 						continue;
 					}

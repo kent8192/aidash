@@ -291,6 +291,7 @@ pub(crate) struct BorrowedAccess<'a> {
 	access: Access,
 	finished: bool,
 	owner: &'a mut crate::database::native::Transaction,
+	audit_owner: Option<&'a mut Vec<(DecisionRow, SavepointMark)>>,
 }
 
 impl Deref for BorrowedAccess<'_> {
@@ -307,7 +308,13 @@ impl DerefMut for BorrowedAccess<'_> {
 impl BorrowedAccess<'_> {
 	/// Finish the loan only after its pending audit reaches the owner.
 	pub(crate) async fn finish_borrow(mut self) -> Result<()> {
-		self.access.flush_audit().await?;
+		if let Some(owner) = self.audit_owner.take() {
+			// Keep the original subject, Run and savepoint mark. The owner
+			// records denials even if it has to roll back a later delivery.
+			owner.append(&mut self.access.pending_decisions);
+		} else {
+			self.access.flush_audit().await?;
+		}
 		self.finished = true;
 		Ok(())
 	}
@@ -861,7 +868,29 @@ impl Access {
 			access,
 			owner,
 			finished: false,
+			audit_owner: None,
 		}
+	}
+
+	/// The recipient gets a fresh authority and caches. Only the transaction
+	/// and the final audit writer belong to the Queue pass.
+	pub(super) fn borrow_recipient(
+		&mut self,
+		identity: &SubjectIdentity,
+		snapshot: Snapshot,
+	) -> Result<BorrowedAccess<'_>> {
+		if identity.tenant != self.identity.tenant {
+			return Err(Error::Forbidden);
+		}
+		let mut reader = Self::borrow(
+			self.tx.try_native_mut()?,
+			&self.node_id,
+			self.wire.clone(),
+			identity,
+			snapshot,
+		);
+		reader.audit_owner = Some(&mut self.pending_decisions);
+		Ok(reader)
 	}
 	/// Scope publisher checks on this physical transaction, preserving the reader's context.
 	pub(crate) async fn enter_publisher(

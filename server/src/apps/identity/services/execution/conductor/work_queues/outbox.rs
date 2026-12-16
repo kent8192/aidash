@@ -500,7 +500,7 @@ async fn has_execution_grant(tx: &mut dyn TransactionExecutor, run_id: Uuid) -> 
 
 async fn verify_recipient_permissions(
 	store: &Store,
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut native::Transaction,
 	state: &Saved,
 	queue_name: &str,
 	item_id: &str,
@@ -510,96 +510,99 @@ async fn verify_recipient_permissions(
 	let Some(q) = state.runtime.queues.get(queue_name) else {
 		return Ok(Some(BLOCKER_DENIED));
 	};
-	let mut reader = match super::super::super::proof_for_run(store, &run.metadata()).await {
-		Ok(Some(access)) => access,
-		Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => {
-			if has_execution_grant(tx, run.id).await? {
-				return Ok(Some(BLOCKER_GRANT_PENDING));
-			}
-			return Ok(Some(BLOCKER_DENIED));
+	match super::recipient::Recipient::Proof(tx)
+		.bind(store, run)
+		.await
+	{
+		Ok(Some(mut reader)) => {
+			let check = check_recipient(&mut reader, state, q, item_id, who, run)
+				.await
+				.map_err(|error| reader.named(error));
+			reader.finish_borrow().await?;
+			return check;
 		}
+		Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => {}
 		Err(err) => return Err(err),
-	};
+	}
+	Ok(Some(if has_execution_grant(&mut **tx, run.id).await? {
+		BLOCKER_GRANT_PENDING
+	} else {
+		BLOCKER_DENIED
+	}))
+}
 
-	let check = async {
-		let ctx =
-			deliveries::proof_context(&mut reader, q, &[item_id], Some(&state.runtime)).await?;
-		let prev = std::mem::replace(&mut reader.context, ctx);
-		let item_ok = deliveries::visible(&mut reader, q, item_id).await;
-		reader.context = prev;
-		if !item_ok? {
+async fn check_recipient(
+	reader: &mut Access,
+	state: &Saved,
+	q: &super::WorkQueueRuntime,
+	item_id: &str,
+	who: &str,
+	run: &Run,
+) -> Result<Option<&'static str>> {
+	let ctx = deliveries::proof_context(reader, q, &[item_id], Some(&state.runtime)).await?;
+	let prev = std::mem::replace(&mut reader.context, ctx);
+	let item_ok = deliveries::visible(reader, q, item_id).await;
+	reader.context = prev;
+	if !item_ok? {
+		return Ok(Some(BLOCKER_DENIED));
+	}
+	let exchanges = q
+		.executions
+		.get(item_id)
+		.and_then(|e| e.files.get(who))
+		.map(Vec::as_slice)
+		.unwrap_or(&[]);
+	for exchange in exchanges {
+		let attached = ChannelAttachment::objects()
+			.filter(ChannelAttachment::field_thread_id().eq(exchange.thread))
+			.filter(ChannelAttachment::field_message_key().eq(Some(exchange.source)))
+			.all_with_executor(&mut **reader.tx)
+			.await
+			.map_err(FrameworkError::from)?;
+		if attached.is_empty() {
 			return Ok(Some(BLOCKER_DENIED));
 		}
-		let exchanges = q
-			.executions
-			.get(item_id)
-			.and_then(|e| e.files.get(who))
-			.map(Vec::as_slice)
-			.unwrap_or(&[]);
-		for exchange in exchanges {
-			let attached = ChannelAttachment::objects()
-				.filter(ChannelAttachment::field_thread_id().eq(exchange.thread))
-				.filter(ChannelAttachment::field_message_key().eq(Some(exchange.source)))
-				.all_with_executor(&mut *tx)
-				.await
-				.map_err(FrameworkError::from)?;
-			if attached.is_empty() {
-				return Ok(Some(BLOCKER_DENIED));
-			}
-			let msg = Message::objects()
-				.filter(Message::field_id().eq(exchange.source))
-				.all_with_executor(&mut **reader.tx)
-				.await
-				.map_err(FrameworkError::from)?
-				.pop();
-			let Some(msg) = msg else {
-				let on_tx = !Message::objects()
-					.filter(Message::field_id().eq(exchange.source))
-					.all_with_executor(&mut *tx)
-					.await
-					.map_err(FrameworkError::from)?
-					.is_empty();
-				return Ok(Some(if on_tx {
-					BLOCKER_GRANT_PENDING
-				} else {
-					BLOCKER_DENIED
-				}));
-			};
-			let contract: crate::apps::workspaces::serializers::entities::Message = msg.into();
-			let mut proof_threads =
-				teams::delivery_proof_threads(&mut reader, exchange.thread).await?;
-			if let Some(existing) = reader.context["subnode_read_threads"].as_array() {
-				for val in existing {
-					if let Some(id) = val.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
-						proof_threads.push(id);
-					}
+		let msg = Message::objects()
+			.filter(Message::field_id().eq(exchange.source))
+			.all_with_executor(&mut **reader.tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop();
+		let Some(msg) = msg else {
+			// The proof and the writer now see the same pending Messages.
+			return Ok(Some(BLOCKER_DENIED));
+		};
+		let contract: crate::apps::workspaces::serializers::entities::Message = msg.into();
+		let mut proof_threads = teams::delivery_proof_threads(reader, exchange.thread).await?;
+		if let Some(existing) = reader.context["subnode_read_threads"].as_array() {
+			for val in existing {
+				if let Some(id) = val.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+					proof_threads.push(id);
 				}
 			}
-			let saved_ctx = std::mem::replace(
-				&mut reader.context,
-				json!({
-					"thread_id": run.thread_id,
-					"task_id": run.task_id,
-					"subnode_read_threads": proof_threads,
-				}),
-			);
-			let src_thread = reader.thread(exchange.thread).await?;
-			let can_read = reader.decide(&src_thread, "thread.read").await?
-				&& reader.message_visible(&contract).await?;
-			reader.context = saved_ctx;
-			if !can_read {
-				return Ok(Some(BLOCKER_DENIED));
-			}
 		}
-		Ok(None)
+		let saved_ctx = std::mem::replace(
+			&mut reader.context,
+			json!({
+				"thread_id": run.thread_id,
+				"task_id": run.task_id,
+				"subnode_read_threads": proof_threads,
+			}),
+		);
+		let src_thread = reader.thread(exchange.thread).await?;
+		let can_read = reader.decide(&src_thread, "thread.read").await?
+			&& reader.message_visible(&contract).await?;
+		reader.context = saved_ctx;
+		if !can_read {
+			return Ok(Some(BLOCKER_DENIED));
+		}
 	}
-	.await;
-	reader.finish(check).await
+	Ok(None)
 }
 
 async fn inspect_recipient(
 	store: &Store,
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut native::Transaction,
 	state: &Saved,
 	queue_name: &str,
 	item_id: &str,
@@ -617,7 +620,7 @@ async fn inspect_recipient(
 			notify_conductor: true,
 		});
 	};
-	let task = match goals::task(&mut *tx, member.task, false).await {
+	let task = match goals::task(&mut **tx, member.task, false).await {
 		Ok(task) => task,
 		Err(Error::NotFound(_)) => {
 			return Ok(RecipientCheck::Hold {
@@ -639,7 +642,7 @@ async fn inspect_recipient(
 			notify_conductor: false,
 		});
 	};
-	let run = match RunInput::queue_receiver(&mut *tx, run_id).await {
+	let run = match RunInput::queue_receiver(&mut **tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => {
 			return Ok(RecipientCheck::Hold {
@@ -1165,7 +1168,7 @@ async fn process_one_item_notice(
 		return Ok(true);
 	}
 
-	match inspect_recipient(store, &mut **tx, state, queue_name, item_id, &who).await? {
+	match inspect_recipient(store, tx, state, queue_name, item_id, &who).await? {
 		RecipientCheck::Ready {
 			task_id,
 			thread_id,
@@ -1395,7 +1398,7 @@ async fn deliver_or_defer_pass_notices_inner(
 			}
 			continue;
 		}
-		match inspect_recipient(store, &mut **tx, state, queue_name, item_id, &who).await? {
+		match inspect_recipient(store, tx, state, queue_name, item_id, &who).await? {
 			RecipientCheck::Ready {
 				task_id,
 				thread_id,
@@ -2625,9 +2628,14 @@ mod tests {
 		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
 		let resource = owner.thread(thread).await.unwrap();
 		owner.require(&resource, "thread.read").await.unwrap();
-		native::borrowed(deliveries::recheck(&mut owner, &f, &fx.scope, &mut saved))
-			.await
-			.unwrap();
+		native::borrowed(deliveries::recheck(
+			&mut owner,
+			&f,
+			&mut BTreeSet::new(),
+			&mut saved,
+		))
+		.await
+		.unwrap();
 		assert!(
 			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
 		);
@@ -2664,9 +2672,14 @@ mod tests {
 		.unwrap();
 		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
 		for _ in 0..2 {
-			native::borrowed(deliveries::recheck(&mut owner, &f, &fx.scope, &mut saved))
-				.await
-				.unwrap();
+			native::borrowed(deliveries::recheck(
+				&mut owner,
+				&f,
+				&mut BTreeSet::new(),
+				&mut saved,
+			))
+			.await
+			.unwrap();
 		}
 		assert!(
 			!saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
@@ -2705,8 +2718,13 @@ mod tests {
 			.await
 			.unwrap();
 		let mut owner = Access::begin(&fx.store, &sender).await.unwrap();
-		let result =
-			native::borrowed(deliveries::recheck(&mut owner, &f, &fx.scope, &mut saved)).await;
+		let result = native::borrowed(deliveries::recheck(
+			&mut owner,
+			&f,
+			&mut BTreeSet::new(),
+			&mut saved,
+		))
+		.await;
 		let error = owner.finish(result).await.unwrap_err();
 		assert!(
 			matches!(
