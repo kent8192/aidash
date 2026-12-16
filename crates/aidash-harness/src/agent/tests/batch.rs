@@ -2544,3 +2544,36 @@ async fn a_newer_message_leaves_an_undeclined_response_to_be_discarded_alone() {
 	assert!(matches!(run.state, RunState::Thinking(_)));
 	assert!(adopted(&run).is_empty());
 }
+
+#[tokio::test]
+async fn placement_before_an_unsafe_send_preserves_the_key_without_spending_a_delivery_attempt() {
+	let lab = Lab::new(|_, call| {
+		async move {
+			if call.attempt == 1 {
+				Err(aidash_application::PlacementContention::new(
+					Uuid::nil(),
+					std::io::Error::from(std::io::ErrorKind::WouldBlock),
+				)
+				.into())
+			} else {
+				Ok(read(&call.path))
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
+	let first = advance(&bench, &mut run).await.unwrap_err();
+	assert_eq!(first.placement_contention().unwrap().space, Uuid::nil());
+	let id = key(&run, 0);
+	{
+		let journal = bench.0.journal.lock().unwrap();
+		assert!(
+			journal[&id].delivery_pending,
+			"an unsent call must not need reconciliation"
+		);
+		assert_eq!(journal[&id].delivery_failures, 0);
+	}
+	advance(&bench, &mut run).await.unwrap();
+	assert_eq!(lab.attempts(&id), 2);
+	assert_eq!(adopted(&run), expected(&[(0, read("p0"))]));
+}
