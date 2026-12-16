@@ -464,6 +464,25 @@ async fn stowed_layer_with_saved_copy_rebases_cleanly_and_restores_on_resume(
 	let saved_digest = stowed.layer.restore.clone().expect("stow saved a copy");
 	let before_rows = rig.rows(layer).await.layer;
 
+	// Reading the Stowed Task before resume must include the archive's upper.
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let tree = fold::recovered_version(&rig.store, &mut tx, "acme", rig.space, &before_rows)
+			.await
+			.unwrap()
+			.expect("the saved file is readable before resume");
+		let files = fold::load_base(&rig.store, "acme", &tree.digest, tree.manifest_bytes as u64)
+			.await
+			.unwrap();
+		assert_eq!(
+			fold::blob(&rig.store, "acme", files["holder.txt"], 1024)
+				.await
+				.unwrap(),
+			b"holder data"
+		);
+		tx.rollback().await.unwrap();
+	}
+
 	// Another Task advances the Space Base on a non-conflicting path.
 	let other = b"other change";
 	let other_digest = Digest::from_bytes(sha2::Sha256::digest(other).into());
@@ -625,4 +644,74 @@ async fn running_task_with_missing_volume_recovers_from_saved_stint_and_reads_sy
 			..
 		} if d == &saved_digest
 	)));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_late_unnamed_delete_cannot_substitute_the_successors_generation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let calls = Arc::new(Mutex::new(0));
+	let endpoint = stow_runner(
+		Arc::new(Mutex::new(ReleaseBehavior::AlwaysOk)),
+		calls.clone(),
+		Vec::new(),
+	)
+	.await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
+		.await;
+	rig.step(
+		layer,
+		observed(
+			&placed,
+			ObservationKind::TerminationConfirmed { uid: "old".into() },
+			now,
+		),
+		now,
+	)
+	.await;
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
+	let successor = rig.task().await;
+	rig.step(layer, Event::HandedOver { task_id: successor }, now)
+		.await;
+	let (_, next) = rig.place(successor).await;
+	// The successor also releases without ever obtaining a claim. Only its
+	// command is due later. The old command must not reach the Runner now.
+	let later = now + chrono::Duration::hours(1);
+	rig.step(layer, Event::TaskEnded { stop_at: later }, later)
+		.await;
+	rig.step(
+		layer,
+		observed(
+			&next,
+			ObservationKind::TerminationConfirmed { uid: "new".into() },
+			later,
+		),
+		later,
+	)
+	.await;
+	assert_eq!(
+		rig.commands(layer)
+			.await
+			.iter()
+			.filter(|c| matches!(c, Command::DeleteVolume { claim_uid: None }))
+			.count(),
+		2
+	);
+	outbox::run(&rig.store).await.unwrap();
+	assert_eq!(*calls.lock().unwrap(), 0);
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
+	assert_eq!(
+		rig.commands(layer)
+			.await
+			.iter()
+			.filter(|c| matches!(c, Command::DeleteVolume { claim_uid: None }))
+			.count(),
+		1
+	);
 }

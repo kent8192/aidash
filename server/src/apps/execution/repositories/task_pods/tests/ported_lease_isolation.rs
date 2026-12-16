@@ -581,3 +581,93 @@ async fn a_slow_ensure_holds_back_absence_but_not_the_lease(#[future] database: 
 		"an unlisted Pod asked for before settled_at is gone: {gone:?}"
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_in_flight_inventory_cannot_release_a_claim_learned_while_it_waited(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let gate = Arc::new(Gate::default());
+	let now = lifecycle::clock(Utc::now());
+	let reply = Arc::new(Mutex::new(complete_snapshot(
+		now.timestamp(),
+		vec![],
+		vec![],
+		vec![json!({"name":"node-1"})],
+	)));
+	let endpoint =
+		super::machines::gated_stub_runner("/v3/task-pods/observations", reply, Some(gate.clone()))
+			.await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let store = rig.store.clone();
+	let earlier = tokio::spawn(async move { observations::poll(&store).await });
+	tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+		.await
+		.unwrap();
+	rig.step(
+		layer,
+		observed(&placed, machine_started("new-pvc"), now),
+		now,
+	)
+	.await;
+	let charged = rig.rows(layer).await.pod.unwrap().storage_bytes;
+	assert!(charged > 0);
+	gate.release.notify_one();
+	earlier.await.unwrap().unwrap();
+	let rows = rig.rows(layer).await;
+	assert_eq!(rows.layer.claim_uid.as_deref(), Some("new-pvc"));
+	assert_eq!(rows.pod.unwrap().storage_bytes, charged);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_replayed_node_loss_only_retires_pods_on_the_previous_boot(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(Value::Null));
+	let endpoint = observation_runner(reply.clone()).await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let (old, first) = rig.place(rig.task().await).await;
+	let (new, second) = rig.place(rig.task().await).await;
+	let listed = |layer: Uuid, placement: &TaskPlacement, uid: &str| {
+		json!({
+			"pod_id":placement.fence.pod_id,"task_layer_id":layer,
+			"pod_generation":placement.fence.pod_generation,"task_generation":placement.fence.task_generation,
+			"uid":uid,"node":"worker","ready":true,"claim_uid":uid
+		})
+	};
+	let inventory = |pods, boot: &str| {
+		complete_snapshot(
+			Utc::now().timestamp(),
+			pods,
+			vec![json!({"claim_uid":"a"}), json!({"claim_uid":"b"})],
+			vec![json!({"name":"worker","uid":"same-node","boot_id":boot})],
+		)
+	};
+	*reply.lock().unwrap() = inventory(vec![listed(old, &first, "a")], "before");
+	observations::poll(&rig.store).await.unwrap();
+	assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Running);
+	let mut next = inventory(vec![listed(new, &second, "b")], "after");
+	next["observations"] = json!([Observation {
+		pod_id: None,
+		task_layer_id: None,
+		pod_generation: None,
+		task_generation: None,
+		observed_at: Utc::now(),
+		kind: ObservationKind::NodeGone {
+			node: "worker".into()
+		}
+	}]);
+	*reply.lock().unwrap() = next;
+	for _ in 0..2 {
+		observations::poll(&rig.store).await.unwrap();
+		assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Lost);
+		let current = rig.slot(new).await.pod.unwrap();
+		assert_eq!(current.state, PodState::Running);
+		assert_eq!(current.generation, second.fence.pod_generation);
+	}
+}

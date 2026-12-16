@@ -438,6 +438,10 @@ async fn store(
 	// The Pod names its Layer together with the Layer's Task, and that key is
 	// not deferrable: on a hand-over the Pod lets go of the Layer while the
 	// Layer changes Task (ADR 0194).
+	if handed_over {
+		rows.layer.discarded_at = None;
+		rows.layer.discarded_by = None;
+	}
 	if handed_over && let Some(row) = rows.pod.as_mut() {
 		if let Some(pod) = &slot.pod {
 			write_pod(row, pod, now)?;
@@ -448,6 +452,11 @@ async fn store(
 			.save_with_executor(&mut *tx, row)
 			.await
 			.map_err(DbError::from)?;
+	}
+	// A cached inventory must be strictly newer than the first observation
+	// of this claim before it can prove its absence.
+	if slot.layer.claim_uid.is_some() && rows.layer.claim_uid != slot.layer.claim_uid {
+		rows.layer.last_active_at = rows.layer.last_active_at.max(now);
 	}
 	write_layer(&mut rows.layer, slot)?;
 	TaskLayer::objects()
@@ -758,7 +767,7 @@ async fn carry_out(
 				tx,
 				&rows.layer.tenant,
 				rows.layer.scratch_space_id,
-				Some(rows.layer.id),
+				Some(&rows.layer),
 				rows.pod.as_ref().map(|p| p.id),
 				command,
 				now,
@@ -770,22 +779,29 @@ async fn carry_out(
 }
 
 /// Record a command for the outbox.
-pub(crate) async fn queue(
+async fn queue(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	space: Uuid,
-	layer: Option<Uuid>,
+	layer: Option<&TaskLayer>,
 	pod: Option<Uuid>,
 	command: &Command,
 	now: DateTime<Utc>,
 ) -> Result<()> {
+	// Bind a volume deletion to the slot that emitted it before persisting
+	// it. A retry must never take its generation from a new Layer owner.
+	let mut payload = serde_json::to_value(command)?;
+	if matches!(command, Command::DeleteVolume { .. }) {
+		let owner = layer.ok_or_else(|| invalid("volume deletion owner"))?;
+		payload["DeleteVolume"]["task_generation"] = owner.task_generation.into();
+	}
 	let row = TaskLayerCommand::build()
 		.id(Uuid::new_v4())
 		.tenant(tenant.to_owned())
 		.scratch_space_id(space)
-		.layer_id(layer)
+		.layer_id(layer.map(|owner| owner.id))
 		.pod_id(pod)
-		.command(Json(serde_json::to_value(command)?))
+		.command(Json(payload))
 		.attempts(0)
 		.next_attempt_at(now)
 		.created_at(now)

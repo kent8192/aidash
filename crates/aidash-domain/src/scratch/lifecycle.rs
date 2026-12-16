@@ -575,6 +575,12 @@ impl Run {
 			pod.task_id = Some(task_id);
 			pod.stop_at = None;
 		});
+		// A final copy belongs to exactly one Task generation. Preserve saved
+		// history, but retire pending requests and their retry timers.
+		self.slot.checkpoints.retain(|copy| {
+			!matches!(copy.key, CheckpointKey::Final(_))
+				|| !matches!(copy.state, CheckpointState::Pending | CheckpointState::Lost)
+		});
 		let newest = self.slot.newest_saved().and_then(|c| c.digest.clone());
 		let layer = &mut self.slot.layer;
 		layer.task_id = task_id;
@@ -607,6 +613,9 @@ impl Run {
 				self.commands.push(Command::NoticeFreshStart);
 			}
 		}
+		// Discard was the previous owner's decision. The notice above still
+		// needs that fact, but it must never release the successor's Layer.
+		self.slot.layer.discarded = false;
 	}
 
 	fn request_copy(&mut self, key: CheckpointKey) {
@@ -717,7 +726,6 @@ impl Run {
 		self.with_pod(|pod, effects| pod.tick(now, effects));
 		let has_volume = self.slot.layer.has_volume;
 		let task_generation = self.slot.layer.task_generation;
-		let final_key = self.slot.final_key();
 		let mut requests = Vec::new();
 		for checkpoint in &mut self.slot.checkpoints {
 			checkpoint.expire_request(now);
@@ -727,7 +735,7 @@ impl Run {
 					CheckpointState::Pending | CheckpointState::Lost
 				) && checkpoint.retry_at.is_some_and(|at| at <= now);
 			// A final copy waits for the Pod to be quiet; `settle` asks.
-			if !due || checkpoint.key == final_key {
+			if !due || matches!(checkpoint.key, CheckpointKey::Final(_)) {
 				continue;
 			}
 			if has_volume {
@@ -804,6 +812,12 @@ impl Run {
 				entry.retry_at = None;
 			}
 			ObservationKind::VolumeResized { bytes } => {
+				if observation.task_generation != Some(self.slot.layer.task_generation)
+					|| !self.slot.layer.has_volume
+				{
+					self.ignore(Ignored::Stale);
+					return;
+				}
 				let storage = &self.slot.storage;
 				if storage.state == StorageState::Growing
 					&& storage.target.is_some_and(|target| *bytes >= target)
@@ -925,6 +939,9 @@ impl Run {
 				}
 				_ => {}
 			}
+		}
+		if quiet && self.slot.layer.discarded && layer_state == LayerState::Recovering {
+			self.resolve_recovery(None);
 		}
 		let layer = &self.slot.layer;
 		if layer.discarded
