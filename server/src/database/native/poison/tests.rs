@@ -564,6 +564,15 @@ mod lost_reply {
 		let error = owner.finish().await.unwrap_err();
 		holder.rollback().await.unwrap();
 		assert!(!event_records::yielded(&error));
+		// The application uses TemporaryDatabase to authorize retry. Keep
+		// the reconciliation requirement across both adapter conversions.
+		assert!(!error.is_transient_database(), "{error:?}");
+		let port = aidash_application::Error::from(error);
+		assert!(
+			matches!(&port, aidash_application::Error::Port(_)),
+			"{port:?}"
+		);
+		let error = crate::Error::from(port);
 		if busy {
 			assert!(
 				error.has_database_code("event_rollback_unconfirmed"),
