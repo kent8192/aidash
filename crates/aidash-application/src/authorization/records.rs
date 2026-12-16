@@ -40,7 +40,7 @@ pub async fn record(
 			{
 				return Err(Error::Forbidden);
 			}
-			if !scope.person_visible_task(&task).await? {
+			if !scope.task_visible(&task).await? {
 				return Err(Error::Forbidden);
 			}
 			snapshot.tasks.push(task.clone());
@@ -55,7 +55,7 @@ pub async fn record(
 			{
 				return Err(Error::Forbidden);
 			}
-			if !scope.person_visible_message(&message).await? {
+			if !scope.message_visible(&message).await? {
 				return Err(Error::Forbidden);
 			}
 			let attachments = scope.message_attachments(thread_id, &[id]).await?;
@@ -88,7 +88,7 @@ pub async fn record(
 				.message_record(thread_id, attachment.message_id)
 				.await?
 				.ok_or(Error::Forbidden)?;
-			if !scope.person_visible_message(&message).await? {
+			if !scope.message_visible(&message).await? {
 				return Err(Error::Forbidden);
 			}
 			snapshot.messages.push(message);
@@ -140,7 +140,7 @@ pub async fn messages_readable(
 		let Some(message) = scope.message_record(thread_id, id).await? else {
 			return Ok(false);
 		};
-		if !scope.person_visible_message(&message).await? {
+		if !scope.message_visible(&message).await? {
 			return Ok(false);
 		}
 	}

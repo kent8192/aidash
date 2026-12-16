@@ -290,11 +290,8 @@ impl ThreadStateScope for StateReads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn person_visible_task(&mut self, row: &Task) -> Result<bool> {
-		self.access
-			.person_visible_task(row)
-			.await
-			.map_err(Into::into)
+	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
+		self.access.task_visible(row).await.map_err(Into::into)
 	}
 	async fn prepare_runs(&mut self, runs: &[RunMetadata]) -> Result<()> {
 		self.access
@@ -302,9 +299,9 @@ impl ThreadStateScope for StateReads<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn person_visible_run(&mut self, row: &RunMetadata) -> Result<bool> {
+	async fn run_visible(&mut self, row: &RunMetadata) -> Result<bool> {
 		self.access
-			.person_visible_run(row.clone())
+			.run_visible(row.clone())
 			.await
 			.map_err(Into::into)
 	}

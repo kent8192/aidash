@@ -164,6 +164,30 @@ impl Access {
 		.await
 		.map_err(Into::into)
 	}
+	/// A person also needs every producer's reads (output provenance); a Run's
+	/// own reads are filtered by its Run Inputs instead.
+	pub(crate) async fn task_summary_visible(
+		&mut self,
+		thread: &Resource,
+		thread_id: Uuid,
+		task_id: Uuid,
+		created_by: &str,
+	) -> Result<bool> {
+		if self.walking_run.or(self.read_run).is_some() {
+			return self
+				.person_visible_task_summary(thread, task_id, created_by)
+				.await;
+		}
+		aidash_application::authorization::visibility::resources::task_summary_visible(
+			&mut crate::bootstrap::run_visibility_scope(self),
+			thread,
+			thread_id,
+			task_id,
+			created_by,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	pub(crate) async fn person_visible_task_summary(
 		&mut self,
 		thread: &Resource,

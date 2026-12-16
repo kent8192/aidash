@@ -593,25 +593,19 @@ pub(crate) async fn audiences_of(
 }
 
 /// Ledger of one Run (Run Inputs + outputs) for `provenance::shows` and the `Recheck` journal.
-#[allow(dead_code, reason = "called by the reader lane")]
 pub(crate) async fn ledger(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<Ledger> {
-	let mut result = Ledger::default();
-
 	let (sql, values) = Query::select()
 		.columns(["resource_kind", "resource_id", "walk"].map(Alias::new))
 		.from(Alias::new(AuthorizationRunInput::table_name()))
 		.and_where(Expr::col("run_id").eq(Expr::value(run)))
 		.build(PostgresQueryBuilder);
+	let mut inputs: Vec<(String, Uuid, String)> = Vec::new();
 	for row in tx.fetch_all(&sql, convert_values(values)).await? {
-		let kind_str: String = row.get("resource_kind").map_err(FrameworkError::from)?;
-		let id: Uuid = row.get("resource_id").map_err(FrameworkError::from)?;
-		let walk_str: String = row.get("walk").map_err(FrameworkError::from)?;
-		let edge = InputEdge {
-			run,
-			content: Content::new(parse_content_kind(&kind_str)?, id),
-			walk: parse_walk(&walk_str)?,
-		};
-		result.receive(&edge);
+		inputs.push((
+			row.get("resource_kind").map_err(FrameworkError::from)?,
+			row.get("resource_id").map_err(FrameworkError::from)?,
+			row.get("walk").map_err(FrameworkError::from)?,
+		));
 	}
 
 	let (sql, values) = Query::select()
@@ -619,16 +613,40 @@ pub(crate) async fn ledger(tx: &mut dyn TransactionExecutor, run: Uuid) -> Resul
 		.from(Alias::new(AuthorizationRunOutput::table_name()))
 		.and_where(Expr::col("run_id").eq(Expr::value(run)))
 		.build(PostgresQueryBuilder);
+	let mut outputs: Vec<(String, Uuid)> = Vec::new();
 	for row in tx.fetch_all(&sql, convert_values(values)).await? {
-		let kind_str: String = row.get("resource_kind").map_err(FrameworkError::from)?;
-		let id: Uuid = row.get("resource_id").map_err(FrameworkError::from)?;
-		let kind = if kind_str == "delegated_task" {
+		outputs.push((
+			row.get("resource_kind").map_err(FrameworkError::from)?,
+			row.get("resource_id").map_err(FrameworkError::from)?,
+		));
+	}
+
+	ledger_from_rows(run, inputs, outputs)
+}
+
+/// One Run's ledger from its `authorization_run_inputs` rows (kind, id, walk)
+/// and `authorization_run_outputs` rows (kind, id). The state page loads these
+/// rows for a whole page at once and builds each ledger here.
+pub(crate) fn ledger_from_rows(
+	run: Uuid,
+	inputs: impl IntoIterator<Item = (String, Uuid, String)>,
+	outputs: impl IntoIterator<Item = (String, Uuid)>,
+) -> Result<Ledger> {
+	let mut result = Ledger::default();
+	for (kind, id, walk) in inputs {
+		result.receive(&InputEdge {
+			run,
+			content: Content::new(parse_content_kind(&kind)?, id),
+			walk: parse_walk(&walk)?,
+		});
+	}
+	for (kind, id) in outputs {
+		let kind = if kind == "delegated_task" {
 			ContentKind::Task
 		} else {
-			parse_content_kind(&kind_str)?
+			parse_content_kind(&kind)?
 		};
 		result.outputs.insert(Content::new(kind, id));
 	}
-
 	Ok(result)
 }

@@ -139,28 +139,52 @@ async fn build_scope_journal<S: JournalAccess>(scope: &mut S, run: Uuid) -> Resu
 	let opened = scope.open_run_reads(run).await?;
 	let outer = scope.enter_run(run);
 	let result = async {
-		let ledger =
-			crate::apps::identity::services::run_inputs::ledger(&mut **scope.access_mut().tx, run)
-				.await
-				.map_err(aidash_application::Error::from)?;
 		let gates = aidash_application::authorization::visibility::provenance::evaluate_run_gates(
 			scope, run,
 		)
 		.await?;
+		// A refused gate or a Run without reads needs no ledger: the walk
+		// consults the ledger only for reads.
 		if matches!(gates, Policy::Revoked { .. }) {
 			return Ok(Journal {
 				run,
 				gates,
 				reads: Vec::new(),
-				ledger,
+				ledger: Default::default(),
 			});
 		}
 		let sources = scope.sources(run).await?;
-		scope.prepare_sources(&sources).await?;
-		let tenant = scope.access_mut().identity.tenant.clone();
-		let producers_map = load_journal_producers(&mut **scope.access_mut().tx, &tenant, &sources)
+		if sources.is_empty() {
+			return Ok(Journal {
+				run,
+				gates,
+				reads: Vec::new(),
+				ledger: Default::default(),
+			});
+		}
+		// A state page loads its Runs' ledgers and producers with the page.
+		let ledger = match scope.access_mut().state_ledger(run) {
+			Some(ledger) => ledger,
+			None => crate::apps::identity::services::run_inputs::ledger(
+				&mut **scope.access_mut().tx,
+				run,
+			)
 			.await
-			.map_err(aidash_application::Error::from)?;
+			.map_err(aidash_application::Error::from)?,
+		};
+		scope.prepare_sources(&sources).await?;
+		let producers_map = match scope
+			.access_mut()
+			.state_publication_producers(run, &sources)
+		{
+			Some(map) => map,
+			None => {
+				let tenant = scope.access_mut().identity.tenant.clone();
+				load_journal_producers(&mut **scope.access_mut().tx, &tenant, &sources)
+					.await
+					.map_err(aidash_application::Error::from)?
+			}
+		};
 		let mut reads = Vec::with_capacity(sources.len());
 		for (thread, kind, id) in sources {
 			let Some(content_kind) = ContentKind::parse(&kind) else {

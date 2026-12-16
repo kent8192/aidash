@@ -173,7 +173,7 @@ impl ThreadProjection for Scope {
 	async fn ledger(&mut self) -> Result<Option<aidash_domain::provenance::Ledger>> {
 		Ok(self.ledger.clone())
 	}
-	async fn person_visible_task(&mut self, row: &Task) -> Result<bool> {
+	async fn task_visible(&mut self, row: &Task) -> Result<bool> {
 		self.touch("task_visible")?;
 		if self.silent.contains(&row.id) {
 			self.silence = Some(SILENT_NODE.into());
@@ -181,7 +181,7 @@ impl ThreadProjection for Scope {
 		}
 		Ok(row.created_by == "visible")
 	}
-	async fn person_visible_message(&mut self, row: &Message) -> Result<bool> {
+	async fn message_visible(&mut self, row: &Message) -> Result<bool> {
 		self.touch("message_visible")?;
 		if self.silent.contains(&row.id) {
 			self.silence = Some(SILENT_NODE.into());

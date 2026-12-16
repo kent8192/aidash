@@ -940,17 +940,3 @@ async fn a_memory_free_source_held_back_by_a_silent_task_counts_only_if_nothing_
 	);
 	assert_eq!(scope.take_row_silence().is_some(), counted);
 }
-
-#[rstest]
-#[tokio::test]
-async fn person_visible_run_checks_policy_without_run_reads_or_producer_walk(mut scope: Scope) {
-	scope.reads = false;
-	assert!(person_visible_run(&mut scope, &run()).await.unwrap());
-	assert!(scope.calls.contains(&"person_visible_task"));
-	assert!(!scope.calls.contains(&"task_visible"));
-	assert!(!scope.calls.contains(&"reads"));
-	scope.calls.clear();
-	assert!(person_visible_local_run(&mut scope, &run()).await.unwrap());
-	assert!(scope.calls.contains(&"person_visible_task"));
-	assert!(!scope.calls.contains(&"reads"));
-}

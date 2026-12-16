@@ -64,7 +64,10 @@ The cause was structural. More than ten places decided whether a Run may see a r
    - writes to `authorization_run_reads`, `authorization_run_outputs` or `run_inputs` elsewhere;
    - old visibility functions on Run paths.
 
-   Person views keep their policy checks through a separate typed entry point.
+   Person views keep their checks unchanged. A person sees a Run, Task or message only if policy allows it
+   and they may also see what its producing Run read, as before. Run Inputs do not apply to people. The
+   policy-only `person_visible_*` checks are for one read inside a walk, which follows the producers itself;
+   they never decide a person view alone.
 
 7. **Every kind.** Every kind of read needs a Run Input: message, task, run, memory, artifact, generation, conversation, workspace events, Drive file and attachment.
 8. **No repair.** Rows written under the old rules are not repaired. Rig databases are recreated.

@@ -20,30 +20,14 @@ pub fn memory_attributes(run: &RunMetadata, mut attributes: Value) -> Value {
 	attributes
 }
 
-/// Policy-only local Run visibility for Person views (no Read Recheck or producer walk).
-pub async fn person_visible_local_run(
-	scope: &mut dyn LocalRunVisibilityScope,
-	run: &RunMetadata,
-) -> Result<bool> {
-	local_base_with(scope, run, true).await
-}
-
 pub async fn local_base_visible(
 	scope: &mut dyn LocalRunVisibilityScope,
 	run: &RunMetadata,
 ) -> Result<bool> {
-	local_base_with(scope, run, false).await
-}
-
-async fn local_base_with(
-	scope: &mut dyn LocalRunVisibilityScope,
-	run: &RunMetadata,
-	policy_only_task: bool,
-) -> Result<bool> {
 	if !scope.core_area_visible(run.id).await? {
 		return Ok(false);
 	}
-	if !policy_only_task && let Some(allowed) = scope.cached(run) {
+	if let Some(allowed) = scope.cached(run) {
 		return if allowed {
 			scope.human_reads(run.thread_id, run.id).await
 		} else {
@@ -54,7 +38,6 @@ async fn local_base_with(
 	let resource = scope.resource("run", &run.id.to_string(), thread.attributes.clone());
 	let memory = scope.memory_resource(run, &thread).await?;
 	let task_visible = match scope.task(run).await? {
-		Some(task) if policy_only_task => scope.person_visible_task(&task).await?,
 		Some(task) => scope.task_visible(&task).await?,
 		None => false,
 	};
@@ -68,16 +51,14 @@ async fn local_base_with(
 				&& scope.decide(&memory, "memory.read").await?
 				&& scope.human_reads(run.thread_id, run.id).await?;
 			conclude_chain(scope, held, rest);
-		} else if !policy_only_task {
+		} else {
 			scope.remember(run, false);
 		}
 		return Ok(false);
 	}
 	let allowed =
 		scope.decide(&resource, "run.read").await? && scope.decide(&memory, "memory.read").await?;
-	if !policy_only_task {
-		scope.remember(run, allowed);
-	}
+	scope.remember(run, allowed);
 	Ok(allowed && scope.human_reads(run.thread_id, run.id).await?)
 }
 
@@ -127,22 +108,6 @@ pub async fn local_dependency_without_memory_visible(
 }
 
 pub async fn base_visible(scope: &mut dyn RunVisibilityScope, run: &RunMetadata) -> Result<bool> {
-	base_with(scope, run, false).await
-}
-
-/// Policy-only Run visibility for Person views (no Read Recheck or producer walk).
-pub async fn person_visible_run(
-	scope: &mut dyn RunVisibilityScope,
-	run: &RunMetadata,
-) -> Result<bool> {
-	base_with(scope, run, true).await
-}
-
-async fn base_with(
-	scope: &mut dyn RunVisibilityScope,
-	run: &RunMetadata,
-	policy_only_task: bool,
-) -> Result<bool> {
 	if !run.is_local(scope.node_id()) {
 		if scope.scoped_admission(run.id).await? {
 			if !scope.core_area_visible(run.id).await? {
@@ -164,7 +129,7 @@ async fn base_with(
 			return Ok(false);
 		}
 	}
-	local_base_with(scope, run, policy_only_task).await
+	local_base_visible(scope, run).await
 }
 
 /// Recheck the base policies without collapsing the owning Task's producer

@@ -14,9 +14,9 @@ pub trait ThreadProjection: Send + RowOutcome {
 	async fn ledger(&mut self) -> Result<Option<Ledger>> {
 		Ok(None)
 	}
-	async fn person_visible_task(&mut self, row: &Task) -> Result<bool>;
+	async fn task_visible(&mut self, row: &Task) -> Result<bool>;
 
-	async fn person_visible_message(&mut self, row: &Message) -> Result<bool>;
+	async fn message_visible(&mut self, row: &Message) -> Result<bool>;
 	/// Attachment metadata for already authorized messages, never bytes.
 	async fn message_attachments(
 		&mut self,
