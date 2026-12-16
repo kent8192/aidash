@@ -141,11 +141,15 @@ pub(in crate::apps::execution::repositories::task_pods) async fn poll(
 	config: &crate::config::ScratchOperatorPolicy,
 ) -> Result<()> {
 	let _pass = sweep::Pass::start("storage_pressure");
+	let started = std::time::Instant::now();
 	let reply = runner.request("GET", "/v2/storage-capacity", None).await;
 	let response = reply.as_ref().ok().cloned().unwrap_or_default();
-	cluster::observe(store, &response);
+	// Layer samples have their own timestamps. Even if another capacity
+	// request won the cache race, interpret these with their own profile.
+	let profile = cluster::observe(store, started, &response)
+		.map(|reading| reading.profile)
+		.unwrap_or_else(|| serde_json::from_value(response.clone()).unwrap_or_default());
 	let now = Utc::now().timestamp();
-	let profile = cluster::profile(store).unwrap_or_default();
 	let mut tx = store.pool.begin(&scope()).await?;
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_task_id().is_not_null())

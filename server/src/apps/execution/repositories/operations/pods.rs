@@ -137,12 +137,6 @@ async fn context(
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
-	// Tool callers still hold Access. Only consult the detached storage poll.
-	let cluster_free = if allocate {
-		task_pods::cluster::observed_free_bytes(store)
-	} else {
-		None
-	};
 	let mut placement_tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
@@ -165,7 +159,6 @@ async fn context(
 			space.id,
 			task,
 			&mut settings,
-			cluster_free,
 		)
 		.await;
 		match attempt {
@@ -631,10 +624,8 @@ impl PodOperationRepository for Repository<'_> {
 			require_writable_storage(self.store, &operation.tenant, task).await?;
 		}
 		if operation.state == "prepared" {
-			crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
-				self.store,
-			)
-			.await;
+			// This background attempt has released its read transaction.
+			task_pods::cluster::largest_free_bytes(self.store).await;
 		}
 		let result = context(
 			self.store,

@@ -400,7 +400,7 @@ pub(crate) enum PlacementWait {
 #[derive(Clone, Copy)]
 enum PlacementMode {
 	Maintenance,
-	Tool { cluster_free: Option<u64> },
+	Tool { capacity: Option<cluster::Reading> },
 }
 
 /// Called only in a dedicated placement transaction. Keep visibility checks,
@@ -412,7 +412,6 @@ pub(super) async fn place_for_tool(
 	space: Uuid,
 	task: Uuid,
 	settings: &mut ExecutionPodSettings,
-	cluster_free: Option<u64>,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
 	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 	// A foreign key, unique index or nested write can still acquire a lock
@@ -426,7 +425,11 @@ pub(super) async fn place_for_tool(
 		space,
 		task,
 		settings,
-		PlacementMode::Tool { cluster_free },
+		// The Tool may still hold Access. Read the detached poll once so
+		// adaptive sizing and the shortage decision use the same sample.
+		PlacementMode::Tool {
+			capacity: cluster::cached(store),
+		},
 	))
 	.await;
 	// Nonblocking advisory refusals have the same allocation semantics as NOWAIT.
@@ -482,7 +485,10 @@ async fn allocate(
 		.with_blobs(blobs)
 		.with_deployment(store.deployment.clone())
 		.with_storage(
-			cluster::profile(store),
+			match mode {
+				PlacementMode::Tool { capacity } => capacity.map(|reading| reading.profile),
+				PlacementMode::Maintenance => cluster::profile(store),
+			},
 			store
 				.in_process
 				.get()
@@ -641,8 +647,10 @@ async fn place_locked(
 	// A warm claim reuses a volume already included in the Runner budget.
 	if !has_volume
 		&& pooled.is_none()
-		&& let PlacementMode::Tool { cluster_free } = mode
-		&& let Some(reason) = cluster::refusal(cluster_free, size.storage_bytes)
+		&& let PlacementMode::Tool {
+			capacity: Some(reading),
+		} = mode
+		&& let Some(reason) = cluster::refusal(reading.free, size.storage_bytes)
 	{
 		return Ok(Err(PlacementWait::Cluster(reason)));
 	}

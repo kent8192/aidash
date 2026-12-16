@@ -121,6 +121,11 @@ impl Request<'_> {
 			return Ok(());
 		};
 		let reason = if cluster_wide {
+			// Recomputing the request may overlap another poll or a
+			// release. Never evict using a shortage that has disappeared.
+			if free != cluster::observed_free_bytes(store) {
+				return Ok(());
+			}
 			let Some(reason) = cluster::refusal(
 				free,
 				settings.task_capacity.unwrap_or_default().storage_bytes,

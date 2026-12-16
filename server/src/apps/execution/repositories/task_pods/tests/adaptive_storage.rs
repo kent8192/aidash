@@ -80,6 +80,7 @@ async fn start(
 	};
 	cluster::observe(
 		store,
+		std::time::Instant::now(),
 		&runner
 			.request("GET", "/v2/storage-capacity", None)
 			.await
