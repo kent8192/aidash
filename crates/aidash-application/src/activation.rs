@@ -165,7 +165,19 @@ pub async fn due(
 	} else {
 		due
 	};
-	Ok(due.map(|d| retry_at.map_or(d, |r| d.max(r))))
+	let mut due = due.map(|d| retry_at.map_or(d, |r| d.max(r)));
+	if let (Some(at), Some(wait)) = (due, recovery.placement) {
+		let at = at.max(wait.due());
+		due = Some(
+			if at <= now && !scope.placement_turn(m.id, wait.space, now).await? {
+				// Revisit a skipped candidate without resetting its original age.
+				now + chrono::Duration::seconds(1)
+			} else {
+				at
+			},
+		);
+	}
+	Ok(due)
 }
 
 /// Targeted notification and keyset recovery share exactly the same eligibility path.
