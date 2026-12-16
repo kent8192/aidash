@@ -124,7 +124,7 @@ pub(crate) async fn acknowledge_join(
 		let mut access = Access::under_lease(lease).await?;
 		batch::begin(&mut **access.tx).await?;
 		let result = crate::database::native::borrowed(async {
-			if teams::root_is_open(&mut access, card).await?
+			if teams::lock_open_root(&mut access, card).await?
 				&& let Some(mut state) = super::super::saved(&mut access, card).await?
 				&& acknowledge_node(&mut state.runtime, key, task)
 			{

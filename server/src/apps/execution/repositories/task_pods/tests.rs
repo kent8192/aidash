@@ -285,7 +285,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	report.capacity = Some(Some(PodCapacityReport::Unschedulable));
 	ingest(&mut tx, &resumed, &report).await;
 	assert!(
-		waits::blocks_placement(&mut tx, first_task, true)
+		waits::blocks_placement(&mut tx, first_task, true, PlacementMode::Maintenance)
 			.await
 			.unwrap()
 	);
@@ -359,7 +359,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	late.capacity = Some(Some(PodCapacityReport::Evicted));
 	ingest(&mut tx, &resumed, &late).await;
 	assert!(
-		!waits::blocks_placement(&mut tx, first_task, false)
+		!waits::blocks_placement(&mut tx, first_task, false, PlacementMode::Maintenance)
 			.await
 			.unwrap()
 	);
@@ -387,7 +387,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	evicted.capacity = Some(Some(PodCapacityReport::Evicted));
 	ingest(&mut tx, &replacement, &evicted).await;
 	assert!(
-		waits::blocks_placement(&mut tx, first_task, false)
+		waits::blocks_placement(&mut tx, first_task, false, PlacementMode::Maintenance)
 			.await
 			.unwrap()
 	);
@@ -401,7 +401,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 	assert_eq!(evicted.state, "lost");
 	assert_eq!(evicted.placement_backoff_ms, 20_000);
 	assert!(
-		!waits::blocks_placement(&mut tx, first_task, false)
+		!waits::blocks_placement(&mut tx, first_task, false, PlacementMode::Maintenance)
 			.await
 			.unwrap()
 	);
@@ -1202,6 +1202,7 @@ mod sweeps;
 
 mod stint_rebase;
 mod wait_release;
+mod wipe;
 
 /// A Pod row with a reservation the budget and the backoff read (#1503).
 fn reservation_pod(state: &str, start_cpu_millis: i32, start_memory_bytes: i64) -> TaskPod {
@@ -1705,7 +1706,7 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 		.unwrap();
 	assert_eq!(wait.reason, "node storage pressure");
 	assert!(
-		!waits::blocks_placement(&mut tx, worker.id, true)
+		!waits::blocks_placement(&mut tx, worker.id, true, PlacementMode::Maintenance)
 			.await
 			.unwrap()
 	);

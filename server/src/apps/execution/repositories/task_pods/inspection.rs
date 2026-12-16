@@ -303,14 +303,9 @@ pub(super) async fn task_info(
 		.from("tasks")
 		.and_where(Expr::col("id").eq(Expr::value(task)));
 	if lock {
-		if crate::database::sweep::active() {
-			query
-				.lock(LockType::Update)
-				.lock_behavior(reinhardt::query::LockBehavior::Nowait);
-		} else {
-			// lock-wait: interactive edits serialize this required row through commit.
-			query.lock(LockType::Update);
-		}
+		query
+			.lock(LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
 	}
 	let row = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(tx)
@@ -325,7 +320,7 @@ pub(super) async fn task_info(
 }
 
 pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Result<()> {
-	let (thread, status) = task_info(&mut **access.tx, task, false)
+	let (thread, status) = task_info(&mut **access.tx, task, true)
 		.await?
 		.ok_or(Error::Forbidden)?;
 	access.require_thread(thread, "thread.read").await?;
@@ -335,6 +330,8 @@ pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Resul
 			"Only an ended Task Layer can be cleared".into(),
 		));
 	}
+	let tenant = access.identity.tenant.clone();
+
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
@@ -349,12 +346,13 @@ pub(crate) async fn clear(access: &mut Access, space: Uuid, task: Uuid) -> Resul
 	.await?
 	.flatten();
 	let preserve = if let Some(parent) = parent {
-		task_info(&mut **access.tx, parent, false)
+		task_info(&mut **access.tx, parent, true)
 			.await?
 			.is_some_and(|(_, status)| !status.is_terminal())
 	} else {
 		false
 	};
+	locks::space(&mut **access.tx, &tenant, space).await?;
 	purge(&mut access.tx, space, task, preserve).await
 }
 
@@ -368,6 +366,8 @@ pub(super) async fn purge(
 	task: Uuid,
 	preserve_result: bool,
 ) -> Result<()> {
+	locks::before_delete(&mut **tx, space, task).await?;
+	locks::versions(&mut **tx, space).await?;
 	let Some(found) = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_task_id().eq(task))

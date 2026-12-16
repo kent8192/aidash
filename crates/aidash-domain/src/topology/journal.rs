@@ -353,6 +353,16 @@ pub enum Change {
 		attempt: u32,
 		task: Uuid,
 	},
+	/// Fence a Goal Judge callback across the commit before provider I/O.
+	/// Only the current holder can consume a result or spend a correction.
+	JudgeLease {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		generation: u64,
+		action: JudgeAction,
+	},
 	/// Item Goal Judge error; retries at 1, 2, 4 min, then `JudgmentHold` (#1715).
 	JudgeFailed {
 		queue: String,
@@ -408,6 +418,14 @@ pub enum Change {
 		id: Uuid,
 	},
 	Refused(Refusal),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeAction {
+	Reserve,
+	Release,
+	NotYet,
 }
 
 /// Judge backoff delays in minutes across the three retries before `JudgmentHold` (#1715).

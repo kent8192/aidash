@@ -33,9 +33,11 @@ use std::sync::LazyLock;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+mod placement;
+
 static RELEASE_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
 
-/// Wake the maintenance loop when K8s Pod admission stalls.
+/// Wake the maintenance loop after recording pressure or stalled K8s admission.
 pub(crate) fn notify() {
 	RELEASE_NOTIFY.notify_one();
 }
@@ -70,7 +72,17 @@ impl CandidateTier {
 	}
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IdleHolder {
+	tier: IdleHolderTier,
+	task_revision: i64,
+	run: Uuid,
+	run_revision: i64,
+}
+
 struct HolderCandidate {
+	idle: IdleHolder,
+	task_generation: i64,
 	pod_id: Uuid,
 	pod_generation: i64,
 	layer_id: Uuid,
@@ -159,10 +171,10 @@ async fn idle_holder_tier(
 	tx: &mut Transaction,
 	task: Uuid,
 	claim: bool,
-) -> Result<Option<IdleHolderTier>> {
+) -> Result<Option<IdleHolder>> {
 	let mut task_row = Query::select();
 	task_row
-		.column("status")
+		.columns(["status", "revision"])
 		.from("tasks")
 		.and_where(Expr::col("id").eq(Expr::value(task)));
 	if claim {
@@ -170,12 +182,14 @@ async fn idle_holder_tier(
 			.lock(reinhardt::query::LockType::Update)
 			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
 	}
-	let Some(status) = query_scalar::<String>(&task_row.to_string(PostgresQueryBuilder))
-		.scalar_optional(&mut **tx)
+	let Some(task_row) = query(&task_row.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **tx)
 		.await?
 	else {
 		return Ok(None);
 	};
+	let status: String = task_row.try_get("status")?;
+	let task_revision = task_row.try_get("revision")?;
 	if matches!(
 		status.as_str(),
 		"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED"
@@ -186,7 +200,14 @@ async fn idle_holder_tier(
 	// ordered history itself would fall through to an older Run.
 	let mut latest = Query::select();
 	latest
-		.columns(["phase", "control", "lease_owner", "pending"])
+		.columns([
+			"id",
+			"revision",
+			"phase",
+			"control",
+			"lease_owner",
+			"pending",
+		])
 		.from("task_executions")
 		.and_where(
 			Expr::col("id").in_subquery(
@@ -247,7 +268,12 @@ async fn idle_holder_tier(
 	)
 	.scalar_optional(&mut **tx)
 	.await?;
-	Ok(other_active.is_none().then_some(tier))
+	Ok(other_active.is_none().then_some(IdleHolder {
+		tier,
+		task_revision,
+		run: row.try_get("id")?,
+		run_revision: row.try_get("revision")?,
+	}))
 }
 
 /// Idle holders in `space` (or in every Space), largest first: Active Layers
@@ -277,6 +303,7 @@ async fn find_candidates(
 		("execution_task_pods", "scratch_space_id"),
 	])
 	.column(("tasks", "status"))
+	.column(("execution_task_layers", "task_generation"))
 	.from("execution_task_pods")
 	.join(
 		JoinType::InnerJoin,
@@ -332,12 +359,16 @@ async fn find_candidates(
 			}
 			continue;
 		}
-		let tier = match idle_holder_tier(&mut tx, task_id, false).await? {
-			Some(IdleHolderTier::Waiting) => CandidateTier::Waiting,
-			Some(IdleHolderTier::Paused) => CandidateTier::Paused,
-			None => continue,
+		let Some(idle) = idle_holder_tier(&mut tx, task_id, false).await? else {
+			continue;
+		};
+		let tier = match idle.tier {
+			IdleHolderTier::Waiting => CandidateTier::Waiting,
+			IdleHolderTier::Paused => CandidateTier::Paused,
 		};
 		let holder = HolderCandidate {
+			idle,
+			task_generation: row.try_get("task_generation")?,
 			pod_id,
 			pod_generation: row.try_get("generation")?,
 			layer_id,
@@ -428,18 +459,16 @@ async fn can_fit_in_space(
 /// and the outbox saves and frees the volume, outside this transaction.
 async fn stow_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseStep> {
 	let tier_label = holder.tier.label();
-	let tx = store
+	let mut tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(&holder.tenant)?)
 		.await?;
-	let mut locked = Locked::space(tx, &holder.tenant, holder.space).await?;
-	let expected = match holder.tier {
-		CandidateTier::Waiting => IdleHolderTier::Waiting,
-		CandidateTier::Paused => IdleHolderTier::Paused,
-	};
-	if idle_holder_tier(locked.tx(), holder.task_id, true).await? != Some(expected) {
+	// A wake and a second wait can have the same tier. Recheck both revisions
+	// before taking the Space and committing the outbox command.
+	if idle_holder_tier(&mut tx, holder.task_id, true).await? != Some(holder.idle) {
 		return Ok(ReleaseStep::Skipped);
 	}
+	let mut locked = Locked::space(tx, &holder.tenant, holder.space).await?;
 	if live_process(locked.tx(), holder.task_id).await? {
 		metrics::counter!(
 			"aidash_task_layer_offloads_total",
@@ -458,6 +487,7 @@ async fn stow_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseS
 	if pod.id != holder.pod_id
 		|| pod.generation != holder.pod_generation
 		|| !live(pod)
+		|| rows.layer.task_generation != holder.task_generation
 		|| rows.layer.task_id != holder.task_id
 		|| rows.layer.task_ended
 		|| pod.task_id != Some(holder.task_id)
@@ -950,6 +980,8 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 			.column(("execution_task_capacity_waits", "task_id"))
 			.column(("execution_task_capacity_waits", "tenant"))
 			.column(("threads", "scratch_space_id"))
+			.column(("execution_task_capacity_waits", "kind"))
+			.column(("execution_task_capacity_waits", "since"))
 			.from("execution_task_capacity_waits")
 			.join(
 				JoinType::InnerJoin,
@@ -984,11 +1016,22 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 		.chain(waits.into_iter().map(|r| (r, false)))
 	{
 		let task_id: Uuid = row.try_get("task_id")?;
-		if !seen.insert((task_id, cluster_wide)) {
+		if !seen.insert(task_id) {
 			continue;
 		}
 		let tenant: String = row.try_get("tenant")?;
 		let space: Uuid = row.try_get("scratch_space_id")?;
+		// A submitted operation owns scheduler admission. A pre-placement
+		// wait has no command, and must recheck the requested size first.
+		let placement_kind = if cluster_wide {
+			None
+		} else {
+			match row.try_get::<String>("kind")?.as_str() {
+				"cluster" => Some(waits::WaitKind::Cluster),
+				"budget" if store.in_process.get().is_some() => Some(waits::WaitKind::Budget),
+				_ => None,
+			}
+		};
 		let result = sweep::attempt(
 			if cluster_wide {
 				"cluster_wait"
@@ -996,7 +1039,21 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 				"space_wait"
 			},
 			task_id,
-			maintain_wait(store, &tenant, space, task_id, cluster_wide),
+			async {
+				if let Some(kind) = placement_kind {
+					placement::Request {
+						tenant: &tenant,
+						space,
+						task: task_id,
+						since: row.try_get("since")?,
+						kind,
+					}
+					.maintain(store)
+					.await
+				} else {
+					maintain_wait(store, &tenant, space, task_id, cluster_wide).await
+				}
+			},
 		)
 		.await;
 		if let Err(error) = result

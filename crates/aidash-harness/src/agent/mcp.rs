@@ -298,6 +298,10 @@ impl Executor<'_> {
 							.await?;
 						return Err(Error::Port(source));
 					}
+					Err(error) if error.is_placement_contention() => {
+						store.invocation_unplaced(run, token, &round_key).await?;
+						return Err(error);
+					}
 					Err(error @ Error::TaskPodCapacityPending(_)) => {
 						store
 							.invocation_not_delivered(run, token, &round_key)

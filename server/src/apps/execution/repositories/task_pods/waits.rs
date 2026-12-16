@@ -486,10 +486,23 @@ pub(super) async fn blocks_placement(
 	tx: &mut Transaction,
 	task: Uuid,
 	has_live_pod: bool,
+	mode: super::PlacementMode,
 ) -> Result<bool> {
-	Ok(current(tx, task)
-		.await?
-		.is_some_and(|wait| kind_blocks_placement(wait.kind, has_live_pod)))
+	let mut query = Query::select();
+	query
+		.column("kind")
+		.from("execution_task_capacity_waits")
+		.and_where(Expr::col("task_id").eq(Expr::value(task)));
+	if matches!(mode, super::PlacementMode::Tool { .. }) {
+		query
+			.lock(reinhardt::query::LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+	}
+	let kind =
+		crate::database::native::query_scalar::<String>(&query.to_string(PostgresQueryBuilder))
+			.scalar_optional(&mut **tx)
+			.await?;
+	Ok(kind.is_some_and(|kind| kind_blocks_placement(WaitKind::parse(&kind), has_live_pod)))
 }
 
 /// What a Task holding room is doing, for the reason a waiting Task reads.

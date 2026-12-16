@@ -162,7 +162,7 @@ pub(super) fn submit(
 }
 
 pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
-	let mut run = RunInput::locked_run(&mut **access.tx, run_id).await?;
+	let mut run = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
 	if run.context.independent_pages.is_empty() {
 		return Ok(());
 	}

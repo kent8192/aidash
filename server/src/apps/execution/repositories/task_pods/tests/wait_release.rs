@@ -15,11 +15,15 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::JoinSet;
 
 mod contention;
+mod finalization;
+mod placement;
 
 #[derive(Default)]
 struct StubState {
 	largest_free_bytes: Option<u64>,
 	calls: Vec<String>,
+	refresh: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<u64>>>,
+	checkpoint_gate: Option<Arc<super::machines::Gate>>,
 }
 
 // A0 uses the normal TLS client, including the CSI probe before placement.
@@ -49,23 +53,74 @@ async fn capacity_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>) 
 					.nth(1)
 					.unwrap()
 					.to_owned();
-				let (status, body) = {
+				let split = header.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+				let length = String::from_utf8_lossy(&header[..split])
+					.lines()
+					.filter_map(|line| line.split_once(':'))
+					.find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+					.map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+				if header.len() < split + length {
+					let mut rest = vec![0; split + length - header.len()];
+					stream.read_exact(&mut rest).await.unwrap();
+				}
+				let (free, refresh, gate) = {
 					let mut stub = state.lock().unwrap();
 					stub.calls.push(path.clone());
-					if path == "/v2/storage-capacity" {
-						(
-							"200 OK",
-							json!({"largest_free_bytes":stub.largest_free_bytes}).to_string(),
-						)
-					} else {
-						("404 Not Found", json!({"code":"not_found"}).to_string())
-					}
+					(
+						stub.largest_free_bytes,
+						if path == "/v2/storage-capacity" {
+							stub.refresh.take()
+						} else {
+							None
+						},
+						stub.checkpoint_gate.clone(),
+					)
 				};
-				let response = format!(
-					"HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+				let (status, kind, body) = if path == "/v2/storage-capacity" {
+					let free = if let Some(sender) = refresh {
+						let (tx, rx) = tokio::sync::oneshot::channel();
+						sender.send(tx).unwrap();
+						let free = rx.await.unwrap();
+						state.lock().unwrap().largest_free_bytes = Some(free);
+						Some(free)
+					} else {
+						free
+					};
+					(
+						"200 OK",
+						"application/json",
+						json!({"largest_free_bytes":free}).to_string().into_bytes(),
+					)
+				} else if path.ends_with("/layer/checkpoint") {
+					if let Some(gate) = gate {
+						gate.entered.notify_one();
+						gate.release.notified().await;
+					}
+					(
+						"200 OK",
+						"application/x-tar",
+						tar(&[("work/shared/source.txt", b"preserved")]),
+					)
+				} else if path.ends_with("/layer/release") {
+					(
+						"200 OK",
+						"application/json",
+						json!({"released":true}).to_string().into_bytes(),
+					)
+				} else {
+					(
+						"404 Not Found",
+						"application/json",
+						json!({"code":"not_found"}).to_string().into_bytes(),
+					)
+				};
+				let mut response = format!(
+					"HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
 					body.len()
-				);
-				let _ = stream.write_all(response.as_bytes()).await;
+				)
+				.into_bytes();
+				response.extend(body);
+				let _ = stream.write_all(&response).await;
 			});
 		}
 	});
@@ -348,6 +403,47 @@ impl Rig {
 		.await
 		.unwrap();
 	}
+}
+
+/// Drive a stow through the real Pod observation and checkpoint request.
+/// The snapshot and volume release are still pending in the durable outbox.
+async fn pending_checkpoint(
+	rig: &Rig,
+	placed: &TaskPlacement,
+) -> crate::apps::execution::models::task_pods::LayerCheckpoint {
+	rig.start_pod(placed).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	lifecycle::apply(&mut tx, placed.layer_id, &Event::Wait, Utc::now())
+		.await
+		.unwrap()
+		.unwrap();
+	tx.commit().await.unwrap();
+	stopped(rig, placed).await
+}
+
+async fn stopped(
+	rig: &Rig,
+	placed: &TaskPlacement,
+) -> crate::apps::execution::models::task_pods::LayerCheckpoint {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let report = pod_report(
+		placed,
+		placed.fence.pod_generation.get(),
+		ObservationKind::PodGone {
+			uid: format!("uid-{}", placed.fence.pod_id),
+			reason: PodEndReason::Stopped,
+		},
+	);
+	ingest(&mut tx, placed, &report).await;
+	let rows = lifecycle::load(&mut tx, placed.layer_id)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(rows.layer.state, "saving");
+	let checkpoint = rows.checkpoints.last().unwrap().clone();
+	assert_eq!(checkpoint.state, "pending");
+	tx.commit().await.unwrap();
+	checkpoint
 }
 
 async fn release(

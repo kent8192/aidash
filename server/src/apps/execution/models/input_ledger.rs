@@ -210,6 +210,15 @@ impl RunInput {
 		tx.fetch_optional(&sql, convert_values(values))
 			.await?
 			.ok_or_else(|| Error::NotFound("run".into()))?;
+		Self::read_run(tx, run).await
+	}
+
+	/// Read on the caller's scoped transaction. This is a snapshot for
+	/// evidence checks. A delivery writer still needs the exact receiver lock.
+	pub(crate) async fn read_run(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
 		Run::objects()
 			.filter(Run::field_id().eq(run))
 			.all_with_executor(tx)
@@ -232,7 +241,12 @@ impl RunInput {
 		if !media {
 			nonempty(content, "message")?;
 		}
-		let run = Self::locked_run(tx, run_id).await?;
+		// Some team messages enter via a shared ledger helper without a
+		// prior receiver read. Keep ordinary message admission serialized.
+		let run = match publication {
+			Publication::Team(_) => Self::queue_receiver(tx, run_id).await?,
+			_ => Self::locked_run(tx, run_id).await?,
+		};
 		if let Some(previous) = Self::objects()
 			.filter(Self::field_run_id().eq(run_id))
 			.filter(Self::field_idempotency_key().eq(key))

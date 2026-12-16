@@ -858,11 +858,19 @@ async fn complete_space_wipe(store: &Store, wipe: &PendingSpaceWipe) -> Result<(
 	let (sql, values) = Query::update()
 		.table(Alias::new("scratch_spaces"))
 		.value(Alias::new("wipe_completed_generation"), wipe.generation)
+		.and_where(Expr::col("wipe_generation").eq(wipe.generation))
 		.and_where(Expr::col("tenant").eq(wipe.tenant.clone()))
 		.and_where(Expr::col("id").eq(Expr::value(wipe.id)))
 		.and_where(Expr::col("wipe_completed_generation").lt(wipe.generation))
 		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	if tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		!= 1
+	{
+		return Err(Error::TransactionPending);
+	}
 	tx.commit().await?;
 	Ok(())
 }
@@ -916,6 +924,7 @@ pub(crate) async fn request_thread_wipe(access: &mut Access, thread: Uuid) -> Re
 }
 
 struct PendingThreadWipe {
+	generation: i64,
 	thread: Uuid,
 	tenant: String,
 	space_id: Uuid,
@@ -981,15 +990,16 @@ async fn claim_pending_thread_wipe(
 		return Ok(None);
 	}
 	if space.state != ScratchState::Active {
-		let (sql, values) = Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("scratch_wipe_requested"), false)
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.and_where(Expr::col("xmin").cast_as("text").eq(ticket))
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
 		tx.commit().await?;
+		let wipe = crate::apps::execution::repositories::task_pods::ThreadWipe {
+			tenant: &tenant,
+			thread,
+			space: space_id,
+			ticket: &ticket,
+			deleted,
+			generation: space.wipe_generation,
+		};
+		crate::apps::execution::repositories::task_pods::wipe_thread(store, &wipe, None).await?;
 		wipe_done(thread);
 		return Ok(None);
 	}
@@ -1021,6 +1031,7 @@ async fn claim_pending_thread_wipe(
 	};
 	tx.commit().await?;
 	Ok(Some(PendingThreadWipe {
+		generation: space.wipe_generation,
 		thread,
 		tenant,
 		space_id,
@@ -1056,38 +1067,20 @@ async fn execute_thread_wipe(store: &Store, wipe: &PendingThreadWipe) -> Result<
 				})?;
 		}
 	}
+	let request = crate::apps::execution::repositories::task_pods::ThreadWipe {
+		tenant: &wipe.tenant,
+		thread: wipe.thread,
+		space: wipe.space_id,
+		ticket: &wipe.ticket,
+		deleted: wipe.deleted,
+		generation: wipe.generation,
+	};
 	crate::apps::execution::repositories::task_pods::wipe_thread(
 		store,
-		&wipe.tenant,
-		wipe.space_id,
-		wipe.thread,
-		&wipe.ticket,
-		wipe.deleted,
-		&wipe.settings,
+		&request,
+		Some(&wipe.settings),
 	)
 	.await
-}
-
-async fn complete_thread_wipe(store: &Store, wipe: &PendingThreadWipe) -> Result<()> {
-	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-
-	let mut tx = store
-		.pool
-		.begin(&TenancyScope::Deployment(
-			DeploymentScopeReason::CapabilityMaintenance,
-		))
-		.await?;
-	let (sql, values) = Query::update()
-		.table(Alias::new("threads"))
-		.value(Alias::new("scratch_wipe_requested"), false)
-		.and_where(Expr::col("tenant").eq(wipe.tenant.clone()))
-		.and_where(Expr::col("id").eq(Expr::value(wipe.thread)))
-		.and_where(Expr::col("scratch_wipe_requested").eq(true))
-		.and_where(Expr::col("xmin").cast_as("text").eq(wipe.ticket.clone()))
-		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
-	tx.commit().await?;
-	Ok(())
 }
 
 pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
@@ -1106,7 +1099,6 @@ pub(crate) async fn wipe_pending_thread(store: &Store) -> Result<()> {
 		wipe_failed(wipe.thread);
 		return Err(error);
 	}
-	complete_thread_wipe(store, &wipe).await?;
 	wipe_done(wipe.thread);
 	Ok(())
 }

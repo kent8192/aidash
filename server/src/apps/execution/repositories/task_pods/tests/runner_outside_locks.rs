@@ -614,3 +614,52 @@ async fn sweep_stale_stint_request_does_not_delay_the_current_final_snapshot(
 		[Command::DeleteVolume { .. }]
 	));
 }
+
+/// A successor can take the Space while a snapshot streams. A late receipt
+/// may settle the old command, but must never install its bytes on that Task.
+#[rstest::rstest]
+#[tokio::test]
+async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (rig, control, _server) =
+		barrier_runner(&db, tar(&[("work/shared/old", b"previous owner")]), true).await;
+	let layer = pending_snapshots(&rig, 1, "old").await;
+	let before = rig.rows(layer).await;
+	let next = rig.task().await;
+	let restart = async {
+		control.snapshot.entered.notified().await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(
+			hand_over(&mut tx, before.layer.task_id, next)
+				.await
+				.unwrap()
+		);
+		tx.commit().await.unwrap();
+		let committed = rig.rows(layer).await;
+		control.snapshot.release.notify_one();
+		committed
+	};
+	let (committed, delivery) = timeout(CONCURRENT_TIMEOUT, async {
+		tokio::join!(restart, outbox::run_layer_now(&rig.store, layer))
+	})
+	.await
+	.unwrap();
+	delivery.unwrap();
+	let after = rig.rows(layer).await;
+	assert_eq!(after.layer.task_id, next);
+	assert!(after.layer.task_generation > before.layer.task_generation);
+	assert_eq!(after.layer.base_version_id, before.layer.base_version_id);
+	assert!(after.layer.has_volume);
+	assert_eq!(after.pod.as_ref().unwrap().task_id, Some(next));
+	assert_eq!(after.checkpoints, committed.checkpoints);
+	assert!(after.checkpoints.iter().all(|c| c.digest.is_none()));
+	assert_eq!(after.layer.stint_delta, None);
+	assert!(
+		control
+			.calls()
+			.iter()
+			.all(|p| p.ends_with("/layer/checkpoint"))
+	);
+}

@@ -683,6 +683,11 @@ async fn finish_complete(
 		}
 		return Ok(());
 	}
+	if !had_pod && layer.is_some() {
+		// A logical parent can be collected during this Fold. Protect its
+		// checkpoint and capture cascades before publishing the result.
+		locks::before_delete(&mut **tx, space, task.id).await?;
+	}
 	if layer.is_none() {
 		// A parent may have delegated all work without ever provisioning a Pod.
 		let current = super::base_with(blobs.as_ref(), tx, tenant, space).await?;
@@ -850,14 +855,7 @@ pub(super) async fn child_base(
 		RetrySource::None => {}
 		RetrySource::Gone(predecessor) => {
 			// A released volume (#1384 decision 6) left its tree stored.
-			if let Some(layer) = TaskLayer::objects()
-				.filter(TaskLayer::field_scratch_space_id().eq(space))
-				.filter(TaskLayer::field_task_id().eq(predecessor))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.pop()
-			{
+			if let Some(layer) = locked_source(tx, space, predecessor, None).await? {
 				inspection::require_complete(&layer)?;
 				if let Some(version) =
 					recovered_version_with(blobs.as_ref(), tx, tenant, space, &layer).await?
@@ -938,14 +936,7 @@ pub(super) async fn child_base(
 	// materialize its base once, so later reviewers see the same input even
 	// if the submitter has changed files since the first Reader started.
 	if let Some(source) = super::layer_source(tx, parent).await? {
-		let existing = TaskLayer::objects()
-			.filter(TaskLayer::field_scratch_space_id().eq(space))
-			.filter(TaskLayer::field_task_id().eq(parent))
-			.all_with_executor(&mut **tx)
-			.await
-			.map_err(DbError::from)?
-			.pop();
-		if let Some(layer) = existing {
+		if let Some(layer) = locked_source(tx, space, parent, None).await? {
 			let version = stint::version(tx, layer.base_version_id).await?;
 			let inherited = match layer.inherited_version_id {
 				Some(id) => Some(stint::version(tx, id).await?),
@@ -979,6 +970,30 @@ pub(super) async fn child_base(
 	snapshot_of(locked, tenant, space, parent, base, false).await
 }
 
+/// Placement already owns the Space and the Pod ledger. A live source,
+/// a retained tree and a logical Item Layer are all required inputs. Yield
+/// before any Runner snapshot or blob read if the source is being updated.
+async fn locked_source(
+	tx: &mut Transaction,
+	space: Uuid,
+	owner: Uuid,
+	id: Option<Uuid>,
+) -> Result<Option<TaskLayer>> {
+	let mut rows = TaskLayer::objects()
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.filter(TaskLayer::field_task_id().eq(owner));
+	if let Some(id) = id {
+		rows = rows.filter(TaskLayer::field_id().eq(id));
+	}
+	Ok(rows
+		.select_for_update()
+		.nowait()
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop())
+}
+
 /// A detached version holding `source`'s Layer at this moment, over the Space
 /// ancestor that Layer started from. Without a Layer for `source` the new Layer
 /// starts from `base`. A Work Queue item (`announce`) says where its tree came
@@ -1001,18 +1016,13 @@ async fn snapshot_of(
 		.map_err(DbError::from)?
 		.pop()
 		.filter(|pod| pod.layer_id.is_some());
-	let source_layer = if let Some(ref pod) = pod {
-		TaskLayer::objects()
-			.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
-			.all_with_executor(&mut **tx)
-			.await
-			.map_err(DbError::from)?
-			.pop()
-			.filter(|layer| !layer.discarded)
-	} else {
-		None
-	};
-	if let Some(ref source_layer) = source_layer {
+	let id = pod.as_ref().and_then(|p| p.layer_id);
+	let layer = locked_source(tx, space, source, id).await?;
+	if id.is_some() && layer.is_none() {
+		return Err(Error::Conflict("Task Pod source Layer changed".into()));
+	}
+	let layer = layer.filter(|layer| !layer.discarded);
+	if let (Some(_), Some(source_layer)) = (id, layer.as_ref()) {
 		let unfolded_copy = !source_layer.has_volume
 			&& source_layer.result_version_id.is_none()
 			&& source_layer.retained_version_id.is_none();
@@ -1050,15 +1060,7 @@ async fn snapshot_of(
 	}
 	// A released Layer (#1384 decision 6) or a volume that has not claimed a
 	// mount yet is read from its stored tree.
-	if let Some(layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(TaskLayer::field_task_id().eq(source))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-		.filter(|layer| !layer.discarded)
-	{
+	if let Some(layer) = layer {
 		let recovered = recovered_version_with(blobs.as_ref(), tx, tenant, space, &layer).await?;
 		let version = match recovered {
 			Some(version) => Some(version),
@@ -1167,15 +1169,9 @@ async fn retry_source(
 	let Some(layer_id) = pod.layer_id else {
 		return Ok(RetrySource::Gone(predecessor));
 	};
-	let Some(layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(layer_id))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
-		return Ok(RetrySource::Gone(predecessor));
-	};
+	let layer = locked_source(tx, space, predecessor, Some(layer_id))
+		.await?
+		.ok_or_else(|| Error::Conflict("Task Pod source Layer changed".into()))?;
 	Ok(RetrySource::Layer(Box::new((pod, layer))))
 }
 

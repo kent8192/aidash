@@ -356,35 +356,6 @@ pub(super) async fn size(
 	})
 }
 
-pub(crate) async fn fresh_bytes(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	task: Uuid,
-	configured: u64,
-) -> Result<u64> {
-	let mut locked = Locked::borrow(tx, tenant, space).await?.with_storage(
-		cluster::profile(store),
-		store
-			.in_process
-			.get()
-			.map(|runtime| runtime.config.scratch_policy.task_pods.clone()),
-	);
-	let layer = TaskLayer::objects()
-		.filter(TaskLayer::field_task_id().eq(task))
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut **locked.tx())
-		.await
-		.map_err(DbError::from)?
-		.pop();
-	Ok(
-		size(&mut locked, tenant, space, task, configured, layer.as_ref())
-			.await?
-			.bytes,
-	)
-}
-
 pub(super) fn restoring(layer: &mut TaskLayer) -> Result<()> {
 	layer.storage_pool = None;
 	layer.pending_bytes = None;

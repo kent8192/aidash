@@ -1,6 +1,10 @@
 //! Server Work Queue & Conductor Runtime execution layer (ADR 0193, ADR 0209).
+#[path = "work_queues/admission.rs"]
+mod admission;
 #[path = "work_queues/deadlock.rs"]
 mod deadlock;
+pub(crate) use admission::PendingStarts;
+use admission::continue_pending;
 #[path = "work_queues/deliveries.rs"]
 pub(crate) mod deliveries;
 #[path = "work_queues/expert.rs"]
@@ -455,50 +459,6 @@ impl WorkQueueRuntime {
 		};
 	}
 
-	pub(super) fn set_judge_lease(
-		&mut self,
-		item_id: &str,
-		until: Option<DateTime<Utc>>,
-		bump_generation: bool,
-	) {
-		let next_executions = self
-			.executions
-			.iter()
-			.map(|(id, existing)| {
-				let mut copy = existing.clone();
-				if id == item_id {
-					copy.judge_until = until;
-					if bump_generation {
-						copy.judge_generation = copy.judge_generation.saturating_add(1);
-					}
-				}
-				(id.clone(), copy)
-			})
-			.collect();
-		self.replace_executions(next_executions);
-	}
-
-	pub(super) fn record_judge_not_yet_attempt(&mut self, item_id: &str) -> Option<u32> {
-		let current = self
-			.executions
-			.get(item_id)
-			.map(|e| e.judge_not_yet_attempts)?;
-		let next_count = current.saturating_add(1);
-		let next_executions = self
-			.executions
-			.iter()
-			.map(|(id, existing)| {
-				let mut copy = existing.clone();
-				if id == item_id {
-					copy.judge_not_yet_attempts = next_count;
-				}
-				(id.clone(), copy)
-			})
-			.collect();
-		self.replace_executions(next_executions);
-		Some(next_count)
-	}
-
 	#[cfg(test)]
 	pub(crate) fn on_item_settled(
 		&mut self,
@@ -785,9 +745,6 @@ fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueR
 		let mut exec = j_exec.clone();
 		if let Some(cached_exec) = cached.executions.get(id) {
 			ItemExecutionProgress::from_execution(cached_exec).apply_to(&mut exec);
-			exec.judge_until = cached_exec.judge_until;
-			exec.judge_generation = cached_exec.judge_generation;
-			exec.judge_not_yet_attempts = cached_exec.judge_not_yet_attempts;
 		}
 		next_executions.insert(id.clone(), exec);
 	}
@@ -1628,7 +1585,8 @@ pub(crate) async fn enqueue(
 		)
 		.await?;
 	}
-	let dispatched = dispatch_queue_batch(access, f, state, run, queue_name, key).await?;
+	let mut dispatched = dispatch_queue_batch(access, f, state, run, queue_name, key).await?;
+	retain_wave_tasks(state, queue_name, &wave_id, &mut dispatched);
 
 	f.store
 		.event(
@@ -1752,7 +1710,8 @@ pub(crate) async fn handoff_sources(
 		)
 		.increment(added.len() as u64);
 		emit_queue_gauges(&queue_rt.state);
-		let batch = dispatch_queue_batch(access, f, state, run, &queue_name, key).await?;
+		let mut batch = dispatch_queue_batch(access, f, state, run, &queue_name, key).await?;
+		retain_wave_tasks(state, &queue_name, &wave_id, &mut batch);
 		f.store
 			.event(
 				&mut access.tx,
@@ -1770,6 +1729,18 @@ pub(crate) async fn handoff_sources(
 		dispatched_tasks.extend(batch);
 	}
 	Ok(dispatched_tasks)
+}
+
+// Selection spans waves. Both the event and the durable operation receipt
+// report only tasks admitted with this particular wave, even on a later replay.
+fn retain_wave_tasks(state: &Saved, queue: &str, wave: &str, tasks: &mut Vec<Uuid>) {
+	tasks.retain(|task| {
+		state.state.queues[queue]
+			.state
+			.items
+			.values()
+			.any(|row| row.child_task_id == Some(*task) && row.wave == wave)
+	});
 }
 
 pub(super) fn dispatch_queue_batch<'a>(
@@ -1798,7 +1769,12 @@ async fn dispatch_queue_batch_inner(
 	queue_name: &str,
 	key: &str,
 ) -> Result<Vec<Uuid>> {
-	dispatch_queue_batch_at(access, f, state, creator_run, queue_name, key, Utc::now()).await
+	let started =
+		dispatch_queue_batch_at(access, f, state, creator_run, queue_name, key, Utc::now()).await?;
+	if !started.is_empty() || admission::already_started(access).await? {
+		PendingStarts::remember(access, f, state, queue_name)?;
+	}
+	Ok(started)
 }
 
 async fn dispatch_queue_batch_at(
@@ -1821,19 +1797,30 @@ async fn dispatch_queue_batch_at(
 		.runtime
 		.queues
 		.get(queue_name)
-		.is_some_and(|q| q.runnable_snapshot().runnable_count() > 0 && !q.state.window_full());
-	if !wants_items {
+		.is_some_and(admission::has_work);
+	if !wants_items
+		|| state.runtime.stopped.is_some()
+		|| state.state.stopped.is_some()
+		|| state.state.orphaned_by.is_some()
+		|| state.state.finished()
+		|| admission::already_started(access).await?
+	{
 		return Ok(Vec::new());
 	}
-	// The same gate the item Runs pass: they draw on their creator's person,
-	// Node and Duty Budgets (ADR 0143). A Soft Limit never closes it.
-	let budget_refused = !matches!(
-		budgets::gate(&mut **access.tx, creator_run.id, now)
-			.await?
-			.0,
-		Gate::Open
-	);
+	if !admission::can_start(
+		access,
+		&state.runtime.queues[queue_name],
+		creator_run.id,
+		now,
+	)
+	.await?
+	{
+		return Ok(Vec::new());
+	}
 	let subnode = lock_for_queue(&mut **access.tx, &access.identity.tenant, subnode_id).await?;
+	if subnode.state != aidash_domain::subnodes::State::Active {
+		return Err(Error::Conflict("The Work Queue team has ended.".into()));
+	}
 	let balancing = state
 		.document
 		.load_balancing
@@ -1841,175 +1828,144 @@ async fn dispatch_queue_batch_at(
 		.find(|lb| lb.queue == queue_name)
 		.ok_or(Error::Forbidden)?
 		.clone();
-	cancel_items_failing_evidence(
-		access,
-		f,
-		state,
-		queue_name,
-		&balancing,
-		budget_refused,
+	cancel_items_failing_evidence(access, f, state, queue_name, &balancing, now).await?;
+	let queue_rt = &state.runtime.queues[queue_name];
+	let mut proposed = queue_rt.runnable_snapshot();
+	let Some(item_id) = proposed.next_dispatch_item(DispatchAdmission {
+		budget_refused: false,
+		capacity_waiting: queue_rt.capacity_waiting,
 		now,
-	)
-	.await?;
-	let items_to_spawn: Vec<SpawnItem> = {
-		let queue_rt = state
-			.runtime
-			.queues
-			.get(queue_name)
-			.ok_or(Error::Forbidden)?;
-		let mut proposed = queue_rt.runnable_snapshot();
-		let ids = proposed.next_dispatch_batch(DispatchAdmission {
-			budget_refused,
-			capacity_waiting: queue_rt.capacity_waiting,
-			now,
-		});
-		ids.into_iter()
-			.filter_map(|id| {
-				proposed.items.get(&id).map(|rec| {
-					let entries = if rec.entries.is_empty() {
-						[rec.entry.clone()].into_iter().collect()
-					} else {
-						rec.entries.clone()
-					};
-					SpawnItem {
-						entries,
-						criteria: balancing.effective_criteria(&rec.spec).to_owned(),
-						id,
-						spec: rec.spec.clone(),
-						output_dir: rec.output_dir.clone(),
-						attempts: rec.attempts,
-						capacity_returns: rec.capacity_returns,
-						source_task: rec.source_task_id,
-						existing_item_task: rec.child_task_id,
-					}
-				})
-			})
-			.collect()
-	};
-	if items_to_spawn.is_empty() {
+	}) else {
 		return Ok(Vec::new());
-	}
-
+	};
+	// Reserve before creating Tasks or delivering to any recipient. All plan
+	// entries and queues, including a readmission, share this transaction.
+	admission::reserve_start(access).await?;
+	let rec = &proposed.items[&item_id];
+	let entries = if rec.entries.is_empty() {
+		[rec.entry.clone()].into_iter().collect()
+	} else {
+		rec.entries.clone()
+	};
+	let spec = &rec.spec;
+	let criteria = balancing.effective_criteria(spec);
+	let output_dir = &rec.output_dir;
+	let attempts = rec.attempts;
+	let capacity_returns = rec.capacity_returns;
+	let source_task = rec.source_task_id;
+	let existing_item_task = rec.child_task_id;
 	let mut pinned_doc = state.document.clone();
 	// Sources can contain sibling inputs. Only the host needs the whole batch.
 	for queue in &mut pinned_doc.load_balancing {
 		queue.source = None;
 	}
 	let doc_json = serde_json::to_string(&pinned_doc)?;
-	let mut spawned = Vec::with_capacity(items_to_spawn.len());
-	for SpawnItem {
-		entries,
-		id: item_id,
-		spec,
-		output_dir,
-		attempts,
-		capacity_returns,
-		source_task,
-		existing_item_task,
-		criteria,
-	} in items_to_spawn
-	{
-		let (resumed_task, journal_attempts, was_recovery, needs_runtime_init) = {
-			let attempt_alive = state.stream.is_none()
-				|| state
-					.state
-					.current_attempt(queue_name, &item_id)
-					.is_some_and(|a| !a.item_task_ended);
-			let resumed_task = existing_item_task.filter(|_| attempt_alive);
-			let journal_attempts = state
-				.state
-				.queues
-				.get(queue_name)
-				.and_then(|q| q.state.items.get(&item_id))
-				.map_or(attempts, |rec| rec.attempts);
-			let exec = state
-				.runtime
-				.queues
-				.get(queue_name)
-				.and_then(|q| q.executions.get(&item_id));
-			let was_recovery = exec.is_some_and(|e| e.phase == ItemPhase::WaitingForRecovery);
-			let needs_runtime_init = exec.is_none_or(|e| e.document.is_none());
-			(
-				resumed_task,
-				journal_attempts,
-				was_recovery,
-				needs_runtime_init,
-			)
-		};
+	let (resumed_task, journal_attempts, was_recovery, needs_runtime_init) = {
+		let attempt_alive = state
+			.state
+			.current_attempt(queue_name, &item_id)
+			.is_some_and(|a| !a.item_task_ended);
+		let resumed_task = existing_item_task.filter(|_| attempt_alive);
+		let journal_attempts = state
+			.state
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.state.items.get(&item_id))
+			.map_or(attempts, |rec| rec.attempts);
+		let exec = state
+			.runtime
+			.queues
+			.get(queue_name)
+			.and_then(|q| q.executions.get(&item_id));
+		let was_recovery = exec.is_some_and(|e| e.phase == ItemPhase::WaitingForRecovery);
+		let needs_runtime_init = exec.is_none_or(|e| e.document.is_none());
+		(
+			resumed_task,
+			journal_attempts,
+			was_recovery,
+			needs_runtime_init,
+		)
+	};
 
-		if let Some(existing_task) = resumed_task {
-			let seq = state.state.sequence;
-			let key =
-				format!("readmit:{queue_name}:{item_id}:a{journal_attempts}:{existing_task}:{seq}");
-			let (ev, _) = state
-				.append_in(
-					&f.store,
-					&mut **access.tx,
-					JournalChange::Readmitted {
-						queue: queue_name.into(),
-						item: item_id.clone(),
-						attempt: journal_attempts,
-						task: existing_task,
+	let started = if let Some(existing_task) = resumed_task {
+		let seq = state.state.sequence;
+		let key =
+			format!("readmit:{queue_name}:{item_id}:a{journal_attempts}:{existing_task}:{seq}");
+		let (ev, _) = state
+			.append_in(
+				&f.store,
+				&mut **access.tx,
+				JournalChange::Readmitted {
+					queue: queue_name.into(),
+					item: item_id.clone(),
+					attempt: journal_attempts,
+					task: existing_task,
+				},
+				key,
+				None,
+				now,
+			)
+			.await?;
+		if let JournalChange::Refused(reason) = ev.change {
+			return Err(Error::Conflict(format!("Readmission refused: {reason:?}")));
+		}
+		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
+		if !was_recovery && needs_runtime_init {
+			let revision = state.revision;
+			let playbook_instructions = &state.state.playbook_instructions;
+			let evidence_requirements = balancing.effective_evidence(spec);
+			if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+				let members = queue_rt.slot.members.clone();
+				queue_rt.ensure_execution_with_progress(
+					&item_id,
+					|| ItemExecution::new(item_id.clone(), revision, entries.clone()),
+					|prog| {
+						prog.revision = revision;
+						prog.document = Some(pinned_doc.clone());
+						prog.evidence_requirements = evidence_requirements;
+						prog.playbook_instructions = playbook_instructions
+							.iter()
+							.filter(|(id, _)| members.contains(*id))
+							.map(|(id, written)| (id.clone(), written.clone()))
+							.collect();
+						prog.entries = entries.clone();
 					},
-					key,
-					None,
-					now,
+				);
+			}
+		}
+		// A recovery can need a replacement Participant. Rebind it with
+		// the original Item Task and attempt before committing the slot.
+		if was_recovery {
+			let retry: Vec<_> = state.runtime.queues[queue_name].executions[&item_id]
+				.participants
+				.iter()
+				.filter(|(_, p)| p.status == ItemParticipantStatus::RetryPending)
+				.map(|(name, _)| name.clone())
+				.collect();
+			for name in retry {
+				retry_participant_in_item(
+					access,
+					f,
+					state,
+					creator_run,
+					queue_name,
+					&item_id,
+					&name,
 				)
 				.await?;
-			if let JournalChange::Refused(reason) = ev.change {
-				return Err(Error::Conflict(format!("Readmission refused: {reason:?}")));
 			}
-			emit_queue_gauges(&sync_queue(state, queue_name)?.state);
-			if !was_recovery && needs_runtime_init {
-				let primary_entry = entries.iter().next().cloned().unwrap_or_default();
-				let item_instruction = item_task_instruction(
-					queue_name,
-					&primary_entry,
-					&item_id,
-					&output_dir,
-					&spec,
-					&criteria,
-					&doc_json,
-				);
-				let revision = state.revision;
-				let playbook_instructions = &state.state.playbook_instructions;
-				let evidence_requirements = balancing.effective_evidence(&spec);
-				if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-					let members = queue_rt.slot.members.clone();
-					queue_rt.ensure_execution_with_progress(
-						&item_id,
-						|| ItemExecution::new(item_id.clone(), revision, entries.clone()),
-						|prog| {
-							prog.revision = revision;
-							prog.document = Some(pinned_doc.clone());
-							prog.evidence_requirements = evidence_requirements;
-							prog.playbook_instructions = playbook_instructions
-								.iter()
-								.filter(|(id, _)| members.contains(*id))
-								.map(|(id, written)| (id.clone(), written.clone()))
-								.collect();
-							prog.entries = entries.clone();
-						},
-					);
-				}
-				let _ = item_instruction;
-			}
-			if !was_recovery {
-				deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id)
-					.await?;
-			}
-			spawned.push(existing_task);
-			continue;
 		}
-
+		deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
+		existing_task
+	} else {
 		let primary_entry = entries.iter().next().cloned().unwrap_or_default();
 		let item_instruction = item_task_instruction(
 			queue_name,
 			&primary_entry,
 			&item_id,
-			&output_dir,
-			&spec,
-			&criteria,
+			output_dir,
+			spec,
+			criteria,
 			&doc_json,
 		);
 		let item_task_id = {
@@ -2030,7 +1986,7 @@ async fn dispatch_queue_batch_at(
 					&title,
 					&item_instruction,
 					None,
-					(!criteria.trim().is_empty()).then(|| criteria.clone()),
+					(!criteria.trim().is_empty()).then(|| criteria.to_owned()),
 					source_task,
 				)
 				.await?
@@ -2038,7 +1994,7 @@ async fn dispatch_queue_batch_at(
 		let revision = state.revision;
 		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
 		let playbook_instructions = &state.state.playbook_instructions;
-		let evidence_requirements = balancing.effective_evidence(&spec);
+		let evidence_requirements = balancing.effective_evidence(spec);
 		let entry_joined = entries.iter().cloned().collect::<Vec<_>>().join(",");
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let members = queue_rt.slot.members.clone();
@@ -2116,7 +2072,7 @@ async fn dispatch_queue_batch_at(
 					queue: queue_name.into(),
 					item: item_id.clone(),
 					task: item_task_id,
-					budget_refused,
+					budget_refused: false,
 				},
 				format!("dispatch:{queue_name}:{item_id}:{item_task_id}:{seq}"),
 				None,
@@ -2129,12 +2085,12 @@ async fn dispatch_queue_batch_at(
 		emit_queue_gauges(&sync_queue(state, queue_name)?.state);
 
 		deliver_pending_item_work(access, f, state, creator_run, queue_name, &item_id).await?;
-		spawned.push(item_task_id);
-	}
+		item_task_id
+	};
 	if let Some(stream) = &state.stream {
 		state.persist_in(&mut **access.tx, stream.subnode).await?;
 	}
-	Ok(spawned)
+	Ok(vec![started])
 }
 
 /// Only a participant with work ready to hand off needs Host Return.
@@ -2173,108 +2129,82 @@ fn item_task_key(key: &str, queue_name: &str, item_id: &str, capacity_returns: u
 	item_key
 }
 
-/// One item picked for dispatch, with its initial entry set and criteria Goal.
-struct SpawnItem {
-	entries: BTreeSet<String>,
-	id: String,
-	spec: QueueItemSpec,
-	output_dir: String,
-	attempts: u32,
-	capacity_returns: u32,
-	source_task: Option<Uuid>,
-	existing_item_task: Option<Uuid>,
-	criteria: String,
-}
-
-/// A revision reaches items that have not started (ADR 0211), so it can add an
-/// evidence requirement an enqueued item cannot meet. Cancel only those items, with
-/// the reason, and let the rest of the batch start. `Taken` replays the admission
-/// order from the journal, so they leave the queue before the batch is chosen.
+/// Reject newly invalid evidence only at the head of the queue. A revision
+/// between two commits can change the requirements of the next item.
 async fn cancel_items_failing_evidence(
 	access: &mut Access,
 	f: &Federation,
 	state: &mut Saved,
 	queue_name: &str,
 	balancing: &aidash_domain::topology::LoadBalancing,
-	budget_refused: bool,
 	now: DateTime<Utc>,
 ) -> Result<()> {
 	let mut attempted = BTreeSet::new();
 	loop {
-		let invalid: Vec<(String, BTreeSet<String>, String)> = {
-			let Some(queue_rt) = state.runtime.queues.get(queue_name) else {
-				return Ok(());
-			};
-			let mut proposed = queue_rt.runnable_snapshot();
-			let ids = proposed.next_dispatch_batch(DispatchAdmission {
-				budget_refused,
-				capacity_waiting: queue_rt.capacity_waiting,
-				now,
-			});
-			ids.into_iter()
-				.filter(|id| {
-					// A resumed attempt keeps the document it started under.
-					!queue_rt.executions.get(id).is_some_and(|exec| {
-						matches!(
-							exec.phase,
-							ItemPhase::WaitingForRecovery | ItemPhase::WaitingForCorrection
-						)
-					})
-				})
-				.filter_map(|id| {
-					let rec = proposed.items.get(&id)?;
-					let error = balancing
-						.validate_item_evidence(&state.document, &rec.spec)
-						.err()?;
-					let entries = if rec.entries.is_empty() {
-						[rec.entry.clone()].into_iter().collect()
-					} else {
-						rec.entries.clone()
-					};
-					Some((id, entries, error))
-				})
-				.collect()
+		let Some(queue_rt) = state.runtime.queues.get(queue_name) else {
+			return Ok(());
 		};
-		if invalid.is_empty() {
+		let mut proposed = queue_rt.runnable_snapshot();
+		let Some(item_id) = proposed.next_dispatch_item(DispatchAdmission {
+			budget_refused: false,
+			capacity_waiting: queue_rt.capacity_waiting,
+			now,
+		}) else {
+			return Ok(());
+		};
+		// A resumed attempt keeps the document it started under.
+		if queue_rt.executions.get(&item_id).is_some_and(|exec| {
+			matches!(
+				exec.phase,
+				ItemPhase::WaitingForRecovery | ItemPhase::WaitingForCorrection
+			)
+		}) {
 			return Ok(());
 		}
-		for (item_id, entries, error) in invalid {
-			if !attempted.insert(item_id.clone()) {
-				// Cancellation left the item runnable; refuse as before rather than loop.
-				return Err(Error::Invalid(error));
-			}
-			let reason = format!("The current Topology rejects this item's evidence: {error}");
-			let revision = state.revision;
-			if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-				queue_rt.ensure_execution_with_progress(
-					&item_id,
-					|| ItemExecution::new(item_id.clone(), revision, entries),
-					|_| {},
-				);
-			}
-			// The journal stream is read from the root Thread, so its subnode is that ID.
-			let root_thread_id = state.stream.as_ref().map_or(Uuid::nil(), |s| s.subnode);
-			cancel_item_in_tx(
+		let rec = &proposed.items[&item_id];
+		let Err(error) = balancing.validate_item_evidence(&state.document, &rec.spec) else {
+			return Ok(());
+		};
+		let entries = if rec.entries.is_empty() {
+			[rec.entry.clone()].into_iter().collect()
+		} else {
+			rec.entries.clone()
+		};
+		if !attempted.insert(item_id.clone()) {
+			// Cancellation left the item runnable; refuse as before rather than loop.
+			return Err(Error::Invalid(error));
+		}
+		let reason = format!("The current Topology rejects this item's evidence: {error}");
+		let revision = state.revision;
+		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
+			queue_rt.ensure_execution_with_progress(
+				&item_id,
+				|| ItemExecution::new(item_id.clone(), revision, entries),
+				|_| {},
+			);
+		}
+		// The journal stream is read from the root Thread, so its subnode is that ID.
+		let root_thread_id = state.stream.as_ref().map_or(Uuid::nil(), |s| s.subnode);
+		cancel_item_in_tx(
+			&f.store,
+			access.tx.native_mut(),
+			state,
+			root_thread_id,
+			queue_name,
+			&item_id,
+			&reason,
+		)
+		.await?;
+		if let Some(conductor) = state.runtime.conductor {
+			notify_run_caused(
 				&f.store,
 				access.tx.native_mut(),
-				state,
-				root_thread_id,
-				queue_name,
-				&item_id,
-				&reason,
+				conductor,
+				&format!("Work Queue {queue_name:?} item {item_id:?} was cancelled. {reason}"),
+				item_notice_key(root_thread_id, queue_name, &item_id, "wq-item-evidence", 0),
+				state.cause(),
 			)
 			.await?;
-			if let Some(conductor) = state.runtime.conductor {
-				notify_run_caused(
-					&f.store,
-					access.tx.native_mut(),
-					conductor,
-					&format!("Work Queue {queue_name:?} item {item_id:?} was cancelled. {reason}"),
-					item_notice_key(root_thread_id, queue_name, &item_id, "wq-item-evidence", 0),
-					state.cause(),
-				)
-				.await?;
-			}
 		}
 	}
 }
@@ -2313,6 +2243,10 @@ async fn deliver_pending_item_work_inner(
 		let Some(rec) = queue_rt.state.items.get(item_id) else {
 			return Ok(false);
 		};
+		if rec.status != QueueItemStatus::Running {
+			// In particular, a Back Pass reply cannot bypass readmission.
+			return Ok(false);
+		}
 		let Some(item_task_id) = rec.child_task_id else {
 			return Ok(false);
 		};
@@ -2987,15 +2921,24 @@ fn missing_loop_choice_for_participant(
 	reason.contains("loop").then_some(reason)
 }
 
+// The Journal's finished predicate also becomes true after all Stop
+// acknowledgements. Only an unstopped Card can send a success notice.
+fn can_report_finished(state: &Saved) -> bool {
+	state.runtime.stopped.is_none()
+		&& state.state.stopped.is_none()
+		&& state.state.orphaned_by.is_none()
+		&& state.state.finished()
+		&& teams::is_settled(state)
+}
+
 async fn maybe_finish_card_in_tx(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	root_thread_id: Uuid,
 	state: &mut Saved,
 ) -> Result<()> {
-	if state.runtime.stopped.is_none()
-		&& !root_thread_id.is_nil()
-		&& teams::is_settled(state)
+	if !root_thread_id.is_nil()
+		&& can_report_finished(state)
 		&& let Some(conductor) = state.runtime.conductor
 		&& let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await?
 	{
@@ -3731,21 +3674,10 @@ async fn cancel_task_tree_in_tx(
 	let Some(root_thread_id) = card_thread else {
 		return Ok(false);
 	};
-	let open: bool = native::query_scalar(
-		&Query::select()
-			.expr(Expr::exists(
-				Query::select()
-					.expr(Expr::value(1))
-					.from(Alias::new("threads"))
-					.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-					.and_where(Expr::col("deleted_at").is_null())
-					.to_owned(),
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **tx)
-	.await?;
-	if !open {
+	if super::settlement::lock_card_thread(&mut **tx, root_thread_id)
+		.await?
+		.is_none()
+	{
 		return Ok(false);
 	}
 	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
@@ -5570,6 +5502,14 @@ async fn settle_in_tx_inner(
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
+	// Capacity return can enter without Store::complete_in's Card guard.
+	if super::settlement::lock_card_thread(&mut **tx, root_thread_id)
+		.await?
+		.is_none()
+	{
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
 	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -6880,8 +6820,8 @@ async fn deliver_manifest_in(
 
 /// Put the notice into the receiver's Thread and admit it to the input ledger
 /// of `run_id`, which a team wait treats as a reason to wake.
-#[allow(dead_code)]
-pub(super) async fn notify_run(
+#[cfg(test)]
+pub(crate) async fn notify_run(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,
@@ -6960,7 +6900,7 @@ pub(super) async fn deliver_notice_in(
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::locked_run(&mut *tx, run_id).await?;
+	let receiver = RunInput::queue_receiver(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let (message, _) =
@@ -7110,7 +7050,7 @@ async fn dispatch_node(
 		// The peer call released the lease. Only acknowledge the same grant
 		// in a fresh Journal view, leaving concurrent deliveries intact.
 		let mut access = authority.access.write().await;
-		if teams::root_for_pass(&mut access, card, evaluating).await?
+		if teams::lock_open_root(&mut access, card).await?
 			&& let Some(mut state) = super::saved(&mut access, card).await?
 			&& let Some(PendingNode::Dispatch { task: id, .. }) =
 				state.runtime.pending_nodes.get(&key)
@@ -7203,9 +7143,9 @@ async fn pass_access(store: &Store, creator: &Run, evaluating: bool) -> Result<O
 	.await
 }
 
-/// One pass over a Subnode's Work Queues. During evaluation,
-/// first read each queue's signals and scale it (#1403), then start the items
-/// the queue now admits.
+/// Commit observations and outbox repair before any delivery or admission.
+/// An error after that commit belongs to its own transaction. Keep the first
+/// busy start out of this activation while independent siblings settle.
 async fn card_pass(
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
@@ -7214,37 +7154,76 @@ async fn card_pass(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
-	batch::retry!(async {
+	let prepared = batch::retry!(async {
 		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
 	})
-	.await
+	.await;
+	let admission = match prepared {
+		Ok(None) => return Ok(()),
+		Ok(Some((creator, dispatches, pending))) => {
+			async {
+				for (key, delivery) in dispatches {
+					dispatch_node(
+						f,
+						&creator,
+						root_thread_id,
+						key,
+						delivery,
+						evaluate_at.is_some(),
+					)
+					.await?;
+				}
+				if pending {
+					admission::fill(f, scope, root_thread_id, creator_run_id, evaluate_at).await?;
+				}
+				Ok(())
+			}
+			.await
+		}
+		// An earlier delivery may need a busy receiver. The Journal retains
+		// that intent even if another ready item can finish in the meantime.
+		Err(error) if error.has_database_code("55P03") => Err(error),
+		Err(error) => return Err(error),
+	};
+	match admission {
+		Ok(()) => judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await,
+		Err(error) => {
+			judge::drive_settlement(f, scope, root_thread_id, evaluate_at.is_some(), Some(error))
+				.await
+		}
+	}
 }
+
 async fn subnode_pass_once(
 	f: &Federation,
 	scope: &aidash_application::tenancy::TenancyScope,
 	root_thread_id: Uuid,
 	creator_run_id: Uuid,
 	evaluate_at: Option<DateTime<Utc>>,
-) -> Result<()> {
+) -> Result<Option<(Run, BTreeMap<String, PendingNode>, bool)>> {
 	use crate::apps::execution::models::subnode_journal::batch;
 	let creator_run = match f.store.run(scope, creator_run_id).await {
 		Ok(run) => run,
-		Err(Error::NotFound(_)) => return Ok(()),
+		Err(Error::NotFound(_)) => return Ok(None),
 		Err(e) => return Err(e),
 	};
 	let Some(mut access) = pass_access(&f.store, &creator_run, evaluate_at.is_some()).await? else {
-		return Ok(());
+		return Ok(None);
 	};
 	// Scaling changes are counted only once the pass commits (#1455).
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
+	let mut pending = false;
 	let work = crate::database::native::borrowed(async {
 		batch::begin(&mut **access.tx).await?;
-		if !teams::root_for_pass(&mut access, root_thread_id, evaluate_at.is_some()).await? {
+		if !teams::lock_open_root(&mut access, root_thread_id).await? {
 			return Ok(BTreeMap::new());
 		}
 		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
 			return Ok(BTreeMap::new());
 		};
+		if state.runtime.stopped.is_some() || state.state.stopped.is_some() {
+			return Ok(BTreeMap::new());
+		}
 		let outbox_changed =
 			outbox::reconcile(&mut access, &f.store, root_thread_id, &mut state).await?;
 		if let Some(now) = evaluate_at {
@@ -7273,30 +7252,15 @@ async fn subnode_pass_once(
 				}
 			}
 		}
-		let pending_queues: Vec<_> = state
-			.runtime
-			.queues
-			.iter()
-			.filter(|(_, q)| q.runnable_snapshot().runnable_count() > 0)
-			.map(|(name, _)| name.clone())
-			.collect();
-		for queue_name in pending_queues {
-			let key = format!("wq-next:{}:{queue_name}", creator_run.id);
-			dispatch_queue_batch_at(
-				&mut access,
-				f,
-				&mut state,
-				&creator_run,
-				&queue_name,
-				&key,
-				evaluate_at.unwrap_or_else(Utc::now),
-			)
-			.await?;
-		}
 		if outbox_changed || !state.runtime.queues.is_empty() {
 			expert::recheck(&mut access, f, &mut state, root_thread_id).await?;
+			// The final RunEnded or delivery can arrive after the last Fold.
+			// Reuse the same notice key on restart and after a late acknowledgement.
+			maybe_finish_card_in_tx(&f.store, access.tx.native_mut(), root_thread_id, &mut state)
+				.await?;
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 		}
+		pending = state.runtime.queues.values().any(admission::has_work);
 		prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state).await
 	});
 	let result: Result<BTreeMap<String, PendingNode>> =
@@ -7306,19 +7270,7 @@ async fn subnode_pass_once(
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
 	}
-	for (key, delivery) in dispatches {
-		dispatch_node(
-			f,
-			&creator_run,
-			root_thread_id,
-			key,
-			delivery,
-			evaluate_at.is_some(),
-		)
-		.await?;
-	}
-	judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await?;
-	Ok(())
+	Ok(Some((creator_run, dispatches, pending)))
 }
 
 /// How often the server evaluates the Work Queues that have items to scale or
@@ -7326,6 +7278,22 @@ async fn subnode_pass_once(
 pub(crate) const EVALUATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 /// The longest a pass reads back, however long a queue went unevaluated.
 const MAX_EVALUATION_LOOKBACK: chrono::Duration = chrono::Duration::seconds(60);
+
+fn active_trees(queue_rt: &WorkQueueRuntime) -> Vec<Uuid> {
+	let mut trees: Vec<Uuid> = queue_rt
+		.state
+		.items
+		.values()
+		.filter(|item| !item.status.is_terminal())
+		.filter_map(|item| item.child_task_id)
+		.collect();
+	for exec in queue_rt.executions.values() {
+		if !exec.phase.is_terminal() {
+			trees.extend(exec.participants.values().map(|p| p.task));
+		}
+	}
+	trees
+}
 
 /// Read what a queue's item Task trees did since the previous pass and move its
 /// concurrency window (#1403 decisions 1-9). Never cancels a running item.
@@ -7341,27 +7309,17 @@ async fn evaluate_queue(
 			QueueItemStatus::Pending | QueueItemStatus::Running
 		)
 	});
-	if queue_rt.state.stopped || !active {
+	if queue_rt.state.stopped || !active || queue_rt.last_evaluated_at.is_some_and(|at| at >= now) {
 		return Ok((ScalingChange::Unchanged, None));
 	}
 	let since = queue_rt.last_evaluated_at.map_or(
 		now - chrono::Duration::from_std(EVALUATION_INTERVAL).unwrap_or_default(),
 		|at| at.max(now - MAX_EVALUATION_LOOKBACK),
 	);
-	let mut trees: BTreeSet<Uuid> = queue_rt
-		.state
-		.items
-		.values()
-		.filter(|item| !item.status.is_terminal())
-		.filter_map(|item| item.child_task_id)
-		.collect();
-	for exec in queue_rt.executions.values() {
-		if !exec.phase.is_terminal() {
-			trees.extend(exec.participants.values().map(|p| p.task));
-		}
-	}
+	let mut trees = active_trees(queue_rt);
 	trees.extend(queue_rt.settled_trees.iter().map(|(task, _)| *task));
-	let trees: Vec<Uuid> = trees.into_iter().collect();
+	trees.sort_unstable();
+	trees.dedup();
 	let read = work_queue_signals::queue_signals(tx, tenant, &trees, since, now).await?;
 	// A Throttle outranks a capacity wait, which outranks a scheduling delay.
 	let congestion = if let Some(throttle) = &read.throttle {
@@ -7604,7 +7562,10 @@ mod tests {
 				settled_trees: vec![],
 			},
 		);
+		saved.state.stopped = Some("Stopped".into());
 		sync_all_after_stop(&mut saved, "Stopped");
+		assert!(saved.state.is_stop_settled() && saved.state.finished());
+		assert!(!can_report_finished(&saved));
 		let rt = &saved.runtime.queues["pages"];
 		assert!(rt.state.stopped);
 		assert_eq!(rt.state.items["p1"].status, QueueItemStatus::Cancelled);

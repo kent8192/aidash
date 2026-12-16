@@ -83,10 +83,40 @@ class EventWriterTests(unittest.TestCase):
             tree.write(f"server/src/a{i}.rs", source)
         tree.write("server/src/ok.rs", 'Query::select().from("events")')
         tree.write("server/src/tests/fixture.rs", "pg_advisory_xact_lock(71003201)")
-        tree.write(static_checks.EVENT_OWNER + ".rs", "const KEY: i64 = 71003201;")
+        tree.write(static_checks.EVENT_OWNER + ".rs", '.into_table(("pg_temp", publication::BUFFER))')
         tree.write(static_checks.EVENT_OWNER + "/publication.rs", '.into_table("events")')
         errors = static_checks.check_event_writers(tree.commit().root)
         self.assertEqual([e.split(":")[0] for e in errors], [f"server/src/a{i}.rs" for i in range(6)])
+
+    def test_no_early_insert_or_direct_completion_and_cursor_assignment(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        fixtures = {
+            static_checks.EVENT_OWNER + ".rs": 'Query::insert().into_table("events")',
+            "server/src/model.rs": 'Query::insert().into_table(EventRecord::table_name())',
+            "server/src/update.rs": 'Query::update().table("events").value("sequence", n)',
+            "server/src/raw.rs": 'UPDATE "public"."events" SET "sequence" = 1',
+            "server/src/merge.rs": 'MERGE INTO public.events AS stream USING planned',
+            "server/src/identity.rs": "nextval(pg_get_serial_sequence('public.events', 'sequence'))",
+            "server/src/cursor.rs": '[(EventRecord::field_sequence(), cursor)]',
+            "server/src/quoted.rs": 'SET "completion_sequence" = 2',
+            "server/src/literal.rs": 'TaskLayer { completion_sequence: Some(1), ..layer }',
+            "server/src/transfer.rs": 'layer.completion_sequence = Some(provisional);',
+            "server/src/set.rs": '.value_expr(\nAlias::new("completion_sequence"), guess)',
+            "server/src/builder.rs": '.completion_sequence(Some(0))',
+            "server/src/orm.rs": '[(Layer::field_completion_sequence(), Some(1))]',
+            "server/src/bypass.rs": 'set_config("aidash.event_publication", "publishing")',
+            "enterprise/other/src/writer.rs": 'COPY public.events FROM STDIN',
+        }
+        for path, source in fixtures.items():
+            tree.write(path, source)
+        tree.write("server/src/transfer_reset.rs", "layer.completion_sequence = None;")
+        tree.write("server/src/read.rs", 'layer.completion_sequence == Some(n)')
+        tree.write("server/src/order.rs", '.order_by(Event::field_sequence(), Order::Asc)')
+        tree.write("server/src/init.rs", '.completion_sequence(None)')
+        tree.write("server/src/other.rs", 'Query::update().table("audit").value("sequence", n)')
+        errors = static_checks.check_event_writers(tree.commit().root)
+        self.assertCountEqual([e.split(":")[0] for e in errors], fixtures)
 
 
 class TransactionOwnershipTests(unittest.TestCase):
@@ -116,6 +146,20 @@ class TransactionOwnershipTests(unittest.TestCase):
         self.assertEqual(len(errors), 3, errors)
         for number in (3, 9, 13):
             self.assertTrue(any(f"queue.rs:{number}:" in message for message in errors), errors)
+
+    def test_run_reads_must_reuse_the_current_owner(self):
+        errors = self.check("""\
+            async fn read(f: &Federation) {
+                let creator = f.store.run(scope, id).await?;
+            }
+            async fn assemble(f: &Federation, access: &mut Access) {
+                let run = f.store
+                    .run(scope, source).await?;
+                let next = RunInput::read_run(&mut **access.tx, source).await?;
+            }
+        """)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("queue.rs:5:", errors[0])
 
     def test_an_existing_owner_or_journal_cannot_hide_a_new_checkout(self):
         errors = self.check("""\
@@ -775,7 +819,7 @@ class LockWaitTests(unittest.TestCase):
         for path, functions in static_checks.SWEEP_FUNCTIONS.items():
             tree.write(path, "".join(f"async fn {name}() {{\n}}\n" for name in functions))
         for name in ("locked", "lifecycle", "events", "observations", "outbox", "pool",
-                     "wait_release", "storage/reconcile"):
+                     "wait_release", "storage/reconcile", "wait_release/placement", "locks", "wipe"):
             path = f"{static_checks.PODS}/{name}.rs"
             with self.subTest(module=name):
                 tree.write(path, "fn take() { row.select_for_update(); }")
@@ -794,11 +838,17 @@ class LockWaitTests(unittest.TestCase):
         self.assertEqual(check(tree.root), [])
         queue = f"{static_checks.CONDUCTOR}/work_queues/judge/next.rs"
         shared = f"{static_checks.PODS}/inspection.rs"
+        layers = f"{static_checks.PODS}/locks.rs"
+        tasks = f"{static_checks.APPS}/execution/repositories/store/finalization.rs"
+        tree.write(layers, "q.lock(LockType::Update);")
+        tree.write(tasks, "q.lock(LockType::KeyShare);")
         tree.write(queue, "query.select_for_update();")
         tree.write(shared, "fn edit() {\n row.for_update();\n}\n"
                    "async fn task_info() {\n row.for_update();\n}\n")
         errors = check(tree.root)
-        self.assertEqual(len(errors), 2, errors)
+        self.assertEqual(len(errors), 4, errors)
+        self.assertTrue(any(f"{layers}:1:" in error for error in errors))
+        self.assertTrue(any(f"{tasks}:1:" in error for error in errors))
         self.assertTrue(any(f"{shared}:5:" in error for error in errors))
         self.assertTrue(any(f"{queue}:1:" in error for error in errors))
         tree.write(shared, "")
@@ -845,6 +895,9 @@ class ConductorJournalTests(unittest.TestCase):
             'for (_, e) in &mut q.executions {}',
             'q.state.close("stopped");',
             'exec.phase = ItemPhase::Cancelled;',
+            'exec.judge_generation += 1;',
+            'copy.judge_until = None;',
+            'exec.judge_not_yet_attempts = n;',
             'rec.status = QueueItemStatus::Cancelled;',
             'part.status = ItemParticipantStatus::Cancelled;',
         ):
@@ -853,6 +906,27 @@ class ConductorJournalTests(unittest.TestCase):
                 errors = static_checks.check_conductor_queue_writes(tree.root)
                 self.assertEqual(len(errors), 1, errors)
                 self.assertIn("work_queues/sample.rs", errors[0])
+
+    def test_judge_dispatch_requires_a_fresh_owner(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/work_queues/judge.rs",
+            "async fn wake() { super::continue_pending(f, scope, card, creator).await }\n",
+        )
+        tree.write(
+            f"{self.BASE}/work_queues.rs",
+            "async fn admit() { dispatch_queue_batch(access, f, state).await }\n",
+        )
+        self.assertEqual(static_checks.check_conductor_queue_writes(tree.root), [])
+        for name in ("dispatch_queue_batch", "dispatch_queue_batch_at"):
+            with self.subTest(name=name):
+                tree.write(
+                    f"{self.BASE}/work_queues/judge/apply.rs",
+                    f"async fn apply() {{ super::{name}\n    (access, f, state).await }}\n",
+                )
+                [error] = static_checks.check_conductor_queue_writes(tree.root)
+                self.assertIn("judge/apply.rs:1:", error)
+                self.assertIn("continue_pending", error)
 
     def test_queue_writes_still_checks_production_code_after_a_cfg_test_helper(self):
         tree = self.tree()

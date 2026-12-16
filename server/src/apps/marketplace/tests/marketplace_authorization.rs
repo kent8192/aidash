@@ -2051,7 +2051,63 @@ async fn response_handoff_releases_locks_before_body_drain_and_rechecks_event_re
 	assert!(frame.contains("marketplace.published"), "{frame}");
 	assert!(frame.contains(key), "{frame}");
 	assert!(!frame.contains("marketplace.audit"), "{frame}");
+	let cursor: i64 = frame
+		.lines()
+		.find_map(|line| line.strip_prefix("id: "))
+		.unwrap()
+		.parse()
+		.unwrap();
 	drop(readable);
+
+	// Disconnect in the middle of the recipient batch. The browser cursor
+	// must identify the first copy, even when other Tenants interleave.
+	let copies = f
+		.store
+		.events(
+			&aidash_application::tenancy::TenancyScope::tenant("b").unwrap(),
+			0,
+			None,
+			1000,
+		)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|event| {
+			event.data["key"] == key
+				&& matches!(
+					event.kind.as_str(),
+					"marketplace.published" | "marketplace.distribution_changed"
+				)
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(copies.len(), 2);
+	assert_eq!(cursor, copies[0].sequence);
+	assert!(frame.contains(&copies[0].id.to_string()), "{frame}");
+	let mut reconnect = get("/api/events/stream?after=0");
+	reconnect
+		.headers_mut()
+		.insert("last-event-id", cursor.to_string().parse().unwrap());
+	let mut resumed = app.clone().native_oneshot(reconnect).await.unwrap();
+	assert_eq!(resumed.status, 200);
+	let mut resumed = resumed.take_stream_body().unwrap();
+	let chunk = tokio::time::timeout(std::time::Duration::from_secs(3), resumed.next())
+		.await
+		.expect("recipient cursor skipped the second copy")
+		.unwrap()
+		.unwrap();
+	let data = String::from_utf8_lossy(&chunk);
+	assert_eq!(
+		data.lines()
+			.find_map(|line| line.strip_prefix("id: "))
+			.unwrap()
+			.parse::<i64>()
+			.unwrap(),
+		copies[1].sequence
+	);
+	assert!(data.contains(&copies[1].id.to_string()), "{data}");
+	assert!(data.contains("marketplace.distribution_changed"), "{data}");
+	assert!(!data.contains("marketplace.audit"), "{data}");
+	drop(resumed);
 	// Do not poll either body until the distribution has been withdrawn.
 	let response = app
 		.clone()

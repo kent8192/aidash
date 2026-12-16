@@ -1020,3 +1020,142 @@ async fn conductor_replays_mixed_journal_read_only_and_fences_legacy_writes(
 	assert_eq!(stream.committed(&mut *tx).await.unwrap().len(), 10);
 	tx.commit().await.unwrap();
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::topology::{
+		journal::{ItemExecutionProgress, ItemProgress, QueueDeltas, QueueProgress},
+		work_queue::execution::PendingItemNotice,
+	};
+	database.tenant("acme").await;
+	let store = crate::store::Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let pool = database.pool().await;
+	let card = store
+		.create_thread(&scope, "alice", "Deferred collector notice")
+		.await
+		.unwrap();
+	let stream = Stream {
+		tenant: "acme".into(),
+		node: card.node.to_string(),
+		card: card.id,
+		subnode: card.id,
+	};
+	let task = Uuid::new_v4();
+	for (key, change) in [
+		("apply", queue_topology()),
+		(
+			"enqueue",
+			Change::Enqueued {
+				queue: "items".into(),
+				waiter: None,
+				wave: Some("pages".into()),
+				items: vec![
+					serde_json::from_value(json!({"item_id":"p1","instruction":"Read"})).unwrap(),
+				],
+			},
+		),
+		(
+			"dispatch",
+			Change::ItemDispatched {
+				queue: "items".into(),
+				item: "p1".into(),
+				task,
+				budget_refused: false,
+			},
+		),
+		(
+			"running",
+			Change::ItemPhaseChanged {
+				queue: "items".into(),
+				item: "p1".into(),
+				attempt: 1,
+				phase: aidash_domain::topology::work_queue::execution::ItemPhase::Running,
+			},
+		),
+		(
+			"settle",
+			Change::Settled {
+				queue: "items".into(),
+				item: "p1".into(),
+				task,
+				outcome: journal::Outcome::Failed("Unreadable".into()),
+			},
+		),
+	] {
+		let (Append::Written(event, _, _), _) =
+			submit(&pool, &scope, &stream, key, &change).await.unwrap()
+		else {
+			panic!("missing {key}");
+		};
+		assert!(!matches!(event.change, Change::Refused(_)), "{event:?}");
+	}
+	for (key, pending, expected) in [
+		("defer", true, "delivery_check"),
+		("delivered", false, "failed"),
+	] {
+		let mut tx = pool.begin(&scope).await.unwrap();
+		let events = stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap();
+		let state = journal::fold(&events).unwrap();
+		let queue = &state.queues["items"];
+		let mut item = ItemExecutionProgress::from_execution(&queue.executions["p1"]);
+		assert_eq!(item.pending_notices.is_empty(), pending);
+		item.pending_notices = if pending {
+			vec![PendingItemNotice {
+				recipient: Some("collector".into()),
+				messages: vec!["Unreadable".into()],
+			}]
+		} else {
+			Vec::new()
+		};
+		let change = Change::ItemsAdvanced(Box::new(ItemProgress {
+			revision: state.revision,
+			work: None,
+			draining: None,
+			queues: QueueDeltas::Progress(BTreeMap::from([(
+				"items".into(),
+				QueueProgress {
+					executions: BTreeMap::from([("p1".into(), item)]),
+					wave_waiters: queue.wave_waiters.clone(),
+					waiter: queue.waiter.clone(),
+					last_evaluated_at: queue.last_evaluated_at,
+					settled_trees: queue.settled_trees.clone(),
+				},
+			)])),
+		}));
+		tx.commit().await.unwrap();
+		assert!(matches!(
+			submit(&pool, &scope, &stream, key, &change)
+				.await
+				.unwrap()
+				.0,
+			Append::Written(_, _, _)
+		));
+		assert!(matches!(
+			submit(&pool, &scope, &stream, key, &change)
+				.await
+				.unwrap()
+				.0,
+			Append::Replay(_)
+		));
+		let mut fresh = pool.begin(&scope).await.unwrap();
+		let rows = JournalItem::objects()
+			.filter(JournalItem::field_subnode().eq(card.id))
+			.all_with_executor(&mut *fresh)
+			.await
+			.unwrap();
+		assert_eq!(rows.len(), 1);
+		assert_eq!(rows[0].status, expected);
+		assert_eq!(rows[0].record.0["status"], "failed");
+		assert_eq!(rows[0].record.0["attempts"], 1);
+		fresh.commit().await.unwrap();
+	}
+}

@@ -550,10 +550,10 @@ pub(crate) async fn changes(
 	// Resolve names after the page is fixed, so the cursor stays stable.
 	let mut resolved = BTreeMap::new();
 	if !names.is_empty() {
-		let tenancy = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+		use crate::apps::execution::models::RunInput;
 		let mut access = Access::begin(&f.store, &identity).await?;
 		for run in names {
-			if let Ok(record) = f.store.run(&tenancy, run).await
+			if let Ok(record) = RunInput::read_run(access.tx.as_mut(), run).await
 				&& let Ok(task) = access.task_read(record.task_id).await
 			{
 				let name = if task.title.trim().is_empty() {

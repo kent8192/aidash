@@ -550,11 +550,22 @@ def check_auxiliary_audit(root):
 
 EVENT_OWNER = "server/src/apps/execution/models/event_records"
 EVENT_WRITE = re.compile(
-    r'\.into_table\s*\(\s*(?:(?:\w+::)*Alias::new\s*\(\s*)?'
-    r'(?:\(\s*"public"\s*,\s*)?"(?:public\.)?events"'
-    r'|\binsert\s+into\s+(?:"?public"?\.)?"?events\b'
-    r'|\b(?:Event|EventRecord)::objects\s*\(\s*\)\s*\.\s*(?:bulk_)?(?:insert|create|save)\w*\s*\('
-    r'|\b7_?1_?0_?0_?3_?2_?0_?1(?:_?i(?:32|64))?\b|\bevents_sequence_seq\b',
+    r'\.\s*into_table\s*\(\s*(?:(?:\w+::)*Alias::new\s*\(\s*)?'
+    r'(?:(?:\(\s*"public"\s*,\s*)?"(?:public\.)?events"|(?:Event|EventRecord)::table_name\s*\()'
+    r'|\b(?:(?:insert|merge)\s+into|copy)\s+(?:"?public"?\.)?"?events\b'
+    r"""|\bpg_get_serial_sequence\s*\(\s*'(?:"?public"?\.)?"?events"?'\s*,\s*'sequence'"""
+    r'|\bupdate\s+(?:"?public"?\.)?"?events"?\s+set\s+"?sequence"?\s*='
+    r'|\.table\s*\(\s*(?:Alias::new\s*\(\s*)?"events"\s*\)[^;{}]{0,500}'
+    r'\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?"sequence"'
+    r'|\b(?:Event|EventRecord)::objects\s*\(\s*\)\s*\.\s*(?:bulk_)?(?:insert|create|save|upsert)\w*\s*\('
+    r'|\b7_?1_?0_?0_?3_?2_?0_?1(?:_?i(?:32|64))?\b|\bevents_sequence_seq\b'
+    r'|\baidash_pending_events\b|\baidash\.event_publication\b'
+    r'|\bcompletion_sequence"?\s*=\s*(?![=\s]|None\b)'
+    r'|\bcompletion_sequence\s*:\s*(?:Some|Option::Some)\s*\('
+    r'|\[\s*\(\s*(?:Event|EventRecord)::field_sequence\s*\(\s*\)\s*,'
+    r'|\.completion_sequence\s*\(\s*(?!None\b|\s)'
+    r'|\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?"completion_sequence"'
+    r'|\bfield_completion_sequence\s*\(\s*\)\s*,',
     re.IGNORECASE,
 )
 
@@ -563,7 +574,7 @@ def check_event_writers(root):
     """One physical owner orders all shared event writes, including activation (#1673)."""
     errors = []
     for name in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs", "crates/*/src/*.rs"):
-        if name in {EVENT_OWNER + ".rs", EVENT_OWNER + "/publication.rs"}:
+        if name == EVENT_OWNER + "/publication.rs":
             continue
         if "/tests/" in name or name.endswith("/tests.rs"):
             continue
@@ -577,7 +588,7 @@ def check_event_writers(root):
     return errors
 
 
-# Independent sweeps and the queries they call (#1734). Include complete
+# Independent sweeps and protected placement (#1734, #1746). Include complete
 # modules where possible. For shared adapters check only the named functions.
 APPS = "server/src/apps"
 PODS = f"{APPS}/execution/repositories/task_pods"
@@ -587,17 +598,19 @@ SWEEP_FILES = (
     *(f"{PODS}/{name}.rs" for name in (
         "events", "observations", "outbox", "lifecycle", "locked", "preservation",
         "unsaved", "pool", "wait_release", "waits", "storage/reconcile",
+        "locks", "wipe", "wait_release/placement",
     )),
     f"{APPS}/execution/repositories/work_queue_signals.rs",
+    f"{APPS}/execution/repositories/store/finalization.rs",
     f"{ACTIVATION}.rs", f"{ACTIVATION}/durable.rs", f"{ACTIVATION}/scheduling.rs",
     f"{CONDUCTOR}/work_queues.rs", f"{CONDUCTOR}/work_queues/judge.rs",
-    f"{CONDUCTOR}/work_queues/outbox.rs",
+    f"{CONDUCTOR}/work_queues/outbox.rs", f"{CONDUCTOR}/work_queues/admission.rs",
 )
 SWEEP_FUNCTIONS = {
-    f"{PODS}.rs": ("lock_generation", "retire_provisioning"),
+    f"{PODS}.rs": ("lock_generation", "place_locked", "retire_provisioning"),
     f"{PODS}/storage.rs": ("history",),
-    f"{PODS}/stint.rs": ("pending", "park_pending"),
-    f"{PODS}/fold.rs": ("complete_pending", "complete_locked"),
+    f"{PODS}/stint.rs": ("pending", "pending_for", "park_pending"),
+    f"{PODS}/fold.rs": ("complete_pending", "complete_locked", "locked_source"),
     f"{PODS}/bases.rs": ("lock_content", "register_content_with", "collect_versions"),
     f"{PODS}/inspection.rs": ("task_info",),
     f"{APPS}/execution/models/input_ledger.rs": ("locked_run", "queue_receiver", "locked_run_with"),
@@ -607,7 +620,7 @@ SWEEP_FUNCTIONS = {
     f"{APPS}/execution/repositories/store.rs": ("lease_run", "lease_run_in"),
     f"{APPS}/execution/capabilities/services/operations.rs": ("task_layer_checkpoints",),
     f"{APPS}/workspaces/repositories/scratch.rs": ("load_with_lock",),
-    f"{CONDUCTOR}/teams.rs": ("root_for_pass", "root_available"),
+    f"{CONDUCTOR}/teams.rs": ("lock_open_root", "root_available"),
 }
 
 # Keep offsets while separating SQL literals from Rust and comments. Match
@@ -700,6 +713,7 @@ CHECKOUT = re.compile(
     r"\.\s*(?:begin(?:_serializable)?|in_scope|connection(?=\s*\(\s*\))|driver|"
     r"scoped(?!\s*\(\s*\))|atomic(?:_write)?(?!\s*\(\s*async\b))\s*\("
     r"|\b(?:NativeAccess|Access|Pool|Lease)\s*::\s*begin\w*\s*\("
+    r"|\bstore\s*\.\s*run\s*\("
 )
 CALLBACK = re.compile(
     r"(?:\.\s*(?:scoped|atomic(?:_write|_in_cell)?)\s*\(|\btransaction!\s*\()"
@@ -812,8 +826,10 @@ QUEUE_WRITE = re.compile(
     r"|&\s*mut\s+[\w.()\[\]]*\.(?:state\.items|executions)\b"
     r"|\.(?:state\.(?:close|enqueue_entries|set_source_task)|on_item_settled)\s*\("
     r"|\.phase\s*=(?!=)"
+    r"|\.judge_(?:until|generation|not_yet_attempts)\s*(?:[+-]=|=(?!=))"
     r"|\.status\s*=\s*(?:[a-z_][a-z0-9_]*::)*(?:QueueItemStatus|ItemParticipantStatus)::"
 )
+JUDGE_INLINE_DISPATCH = re.compile(r"\bdispatch_queue_batch(?:_at|_inner)?\s*\(")
 TASK_SQL_BUILDER_UPDATE = re.compile(
     r"\.table\s*\(\s*(?:Alias::new\s*\(\s*)?\"tasks\"[^;]*?\.value(?:_expr)?\s*\(\s*(?:Alias::new\s*\(\s*)?\"status\"",
     re.DOTALL,
@@ -931,6 +947,13 @@ def check_conductor_queue_writes(root):
     """Queue items and executions are written only by domain decide(), never host code (#1732)."""
     errors = []
     for rel, cleaned in _conductor_production_sources(root):
+        if rel == "work_queues/judge.rs" or rel.startswith("work_queues/judge/"):
+            for match in JUDGE_INLINE_DISPATCH.finditer(cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{CONDUCTOR_DIR}/{rel}:{line}: commit settlement before admission. "
+                    "Use continue_pending after the transaction owner returns (#1673)"
+                )
         for match in QUEUE_WRITE.finditer(cleaned):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(

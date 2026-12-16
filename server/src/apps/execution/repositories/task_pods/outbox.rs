@@ -298,6 +298,7 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 	};
 	let mut fold_layer = None;
 	let mut poll = false;
+	let mut released = false;
 
 	let mut tx = store.control_pool.begin(&scope()).await?;
 	let Some(mut current) = owned(&mut *tx, row).await? else {
@@ -310,6 +311,16 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 				if let Answer::Snapshot { layer, .. } = &answer {
 					fold_layer = Some(*layer);
 				}
+				released = matches!(
+					&answer,
+					Answer::Layer(
+						_,
+						Event::Observed(Observation {
+							kind: ObservationKind::VolumeGone { .. },
+							..
+						})
+					)
+				);
 				poll = matches!(&answer, Answer::Ensured(..) | Answer::WarmEnsured(..));
 				answer_with(store, &mut tx, answer).await?;
 			}
@@ -325,6 +336,10 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 		}
 	}
 	tx.commit().await?;
+	if released {
+		cluster::invalidate(store);
+		wait_release::notify();
+	}
 	if poll {
 		super::observations::wake();
 	}

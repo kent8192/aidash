@@ -52,12 +52,15 @@ async fn decide(
 		access.require_thread(thread, "thread.read").await?;
 		access.require_thread(thread, "message.create").await?;
 	}
+	locks::space(&mut **access.tx, &access.identity.tenant, space).await?;
+	locks::before_delete(&mut **access.tx, space, layer.task_id).await?;
 	let rows = lifecycle::load(&mut *access.tx, layer_id)
 		.await?
 		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))?;
 	// Hand-over can change the Task while we obtain the Space. Never use
 	// the previous Thread's authorization for a new owner.
 	if rows.layer.task_id != layer.task_id
+		|| rows.layer.task_generation != layer.task_generation
 		|| rows.layer.scratch_space_id != space
 		|| rows.layer.tenant != access.identity.tenant
 	{

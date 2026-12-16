@@ -147,17 +147,8 @@ impl<'s> Locked<'s> {
 			Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
 		};
 		if crate::database::sweep::active() {
-			let acquired = crate::database::native::query_scalar::<bool>(
-				&Query::select()
-					.expr(SimpleExpr::CustomWithExpr(
-						"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
-						vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
-					))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_one(tx)
-			.await?;
-			return acquired
+			return Self::try_slot_in(tx, tenant, space)
+				.await?
 				.then_some(())
 				.ok_or(Error::SweepBusy("Space capacity ledger"));
 		}
@@ -173,6 +164,26 @@ impl<'s> Locked<'s> {
 		.execute(&mut *tx)
 		.await?;
 		Ok(())
+	}
+
+	pub(super) async fn try_slot_in(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		space: Uuid,
+	) -> Result<bool> {
+		use reinhardt::query::{
+			Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+		};
+		crate::database::native::query_scalar::<bool>(
+			&Query::select()
+				.expr(SimpleExpr::CustomWithExpr(
+					"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
+					vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await
 	}
 
 	pub(super) async fn thread_in(
@@ -193,7 +204,7 @@ impl<'s> Locked<'s> {
 		.await?;
 		let tenant: String = location.try_get("tenant")?;
 		let space: Uuid = location.try_get("scratch_space_id")?;
-		Self::slot_in(tx, &tenant, space).await?;
+		super::locks::space(tx, &tenant, space).await?;
 		Ok((tenant, space))
 	}
 }

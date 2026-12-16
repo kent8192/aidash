@@ -1,46 +1,77 @@
 //! The physical transaction owns its pending rows, including across erased
 //! executor borrows and nested ORM savepoints. The temporary relation survives
 //! connection reuse empty. No pending ordinal ever enters a public cursor.
-use super::sequence_request;
+
 use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 use reinhardt::db::backends::{TransactionExecutor, error::Result};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait as _, IntoIden, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use std::collections::BTreeMap;
 use std::time::Instant;
 use uuid::Uuid;
 
-/// Switch the whole Deployment only after the reader and settlement changes.
-pub(crate) const DEFAULT: bool = false;
+mod progress;
+
+/// No build or runtime flag can admit an immediate writer in production.
+#[derive(Clone, Copy)]
+pub(crate) enum Mode {
+	Commit,
+	#[cfg(test)]
+	Legacy,
+}
+
+impl Mode {
+	pub(crate) fn marker(self) -> &'static str {
+		match self {
+			Self::Commit => "staged",
+			#[cfg(test)]
+			Self::Legacy => "legacy-test",
+		}
+	}
+}
+
+pub(super) const SEQUENCE_LOCK: i64 = 71003201;
+fn sequence_request() -> (String, Vec<reinhardt::db::backends::QueryValue>) {
+	let (sql, values) = Query::select()
+		.expr_as(
+			SimpleExpr::FunctionCall(
+				"pg_try_advisory_xact_lock".into_iden(),
+				vec![Expr::value(SEQUENCE_LOCK).into()],
+			),
+			Alias::new("locked"),
+		)
+		.build(PostgresQueryBuilder);
+	(sql, convert_values(values))
+}
+
+#[cfg(test)]
+pub(super) async fn try_sequence(
+	tx: &mut dyn TransactionExecutor,
+) -> reinhardt::db::backends::error::Result<bool> {
+	let (sql, values) = sequence_request();
+	Ok(tx.fetch_one(&sql, values).await?.get("locked")?)
+}
+
 pub(crate) const SETTING: &str = "aidash.event_publication";
 pub(super) const BUFFER: &str = "aidash_pending_events";
 
 pub(super) async fn open(tx: &mut dyn TransactionExecutor) -> Result<bool> {
-	if !DEFAULT && !cfg!(test) {
-		return Ok(false);
-	}
 	let (sql, values) = Query::select()
 		.expr_as(
 			Expr::cust("public.aidash_open_event_buffer()"),
 			Alias::new("staged"),
 		)
 		.build(PostgresQueryBuilder);
-	let staged = tx
+	Ok(tx
 		.fetch_one(&sql, convert_values(values))
 		.await?
-		.get::<bool>("staged")?;
-	if DEFAULT && !staged {
-		return Err(invariant("event writer has no publication owner"));
-	}
-	Ok(staged)
+		.get::<bool>("staged")?)
 }
 
 pub(super) async fn pending(tx: &mut dyn TransactionExecutor) -> Result<bool> {
-	if !DEFAULT && !cfg!(test) {
-		return Ok(false);
-	}
 	let (sql, values) = Query::select()
 		.expr_as(
 			Expr::cust(
@@ -60,6 +91,9 @@ fn invariant(reason: &'static str) -> reinhardt::core::exception::Error {
 }
 
 struct Attempt {
+	started: Instant,
+	stream: i64,
+	subject: i64,
 	backend_pid: i32,
 	event_count: i64,
 	buffer_bytes: i64,
@@ -86,11 +120,12 @@ impl Attempt {
 	}
 
 	fn record(&self, committed: bool, confirmed: bool) {
+		let end = Instant::now();
 		let Sample {
 			wait_us,
 			hold_us,
 			end_known,
-		} = self.sample(confirmed, Instant::now());
+		} = self.sample(confirmed, end);
 		let outcome = if !end_known {
 			"unknown"
 		} else if self.acquired == Some(false) {
@@ -107,6 +142,15 @@ impl Attempt {
 			wait_us, hold_us, end_known, outcome,
 			"event sequence lock"
 		);
+		if end_known && self.acquired == Some(false) {
+			progress::observe(
+				self.stream,
+				self.subject,
+				Some(end.duration_since(self.started)),
+			);
+		} else if end_known && committed {
+			progress::observe(self.stream, self.subject, None);
+		}
 	}
 }
 
@@ -131,7 +175,43 @@ impl Drop for Publication {
 }
 
 impl Publication {
-	pub(crate) fn finished(mut self, committed: bool, confirmed: bool) {
+	/// A SQL rejection at COMMIT (for example a deferred constraint) differs
+	/// from a lost reply. Preserve the original driver cause in both cases.
+	pub(crate) fn committed(self, reply: Result<()>) -> Result<()> {
+		match reply {
+			Ok(()) => {
+				self.finished(true, true);
+				Ok(())
+			}
+			Err(cause) if self.0.is_none() => Err(cause),
+			Err(cause) => {
+				let rejected =
+					cause
+						.database_error()
+						.and_then(|db| db.code())
+						.is_some_and(|code| {
+							code.len() == 5
+								&& !code.starts_with("08")
+								&& !code.starts_with("57P0")
+								&& code != "40003"
+						});
+				self.finished(false, rejected);
+				if rejected {
+					Err(cause)
+				} else {
+					Err(DatabaseError::new(
+						DatabaseErrorKind::Transaction,
+						"event commit unconfirmed; reconcile the original operation",
+					)
+					.with_code("08007")
+					.with_source(cause)
+					.into())
+				}
+			}
+		}
+	}
+
+	fn finished(mut self, committed: bool, confirmed: bool) {
 		if let Some(attempt) = self.0.take() {
 			attempt.record(committed, confirmed);
 		}
@@ -151,12 +231,49 @@ impl Publication {
 
 	/// Called exactly once, after audit and memory preparation. The caller
 	/// owns termination even when a preflight or the final INSERT fails.
-	pub(crate) async fn flush(&mut self, tx: &mut dyn TransactionExecutor) -> Result<()> {
+	pub(crate) async fn flush(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		started: Instant,
+	) -> Result<()> {
 		if !pending(tx).await? {
 			return Ok(());
 		}
+		// A session-local reservation could expose a higher cursor before
+		// this backend uses the rest of its range. Check before acquisition.
+		let identity = Query::select()
+			.column("seqrelid")
+			.from(("pg_catalog", "pg_sequence"))
+			.and_where(
+				Expr::col("seqrelid").eq(Expr::cust("'public.events_sequence_seq'::regclass")),
+			)
+			.and_where(Expr::col("seqcache").eq(1_i64))
+			.and_where(Expr::col("seqincrement").eq(1_i64))
+			.and_where(Expr::col("seqcycle").eq(false))
+			.to_owned();
+		// This fingerprint is only for warning suppression. Prefer durable
+		// identities over newly generated message/event UUIDs. Never expose
+		// payloads or use this value for retry, authorization or deduplication.
+		let subject = Query::select()
+            .expr(Expr::cust(
+                "hashtextextended(jsonb_build_array(current_database(), tenant, node, thread_id, kind, \
+                 data->>'revision', coalesce(data->>'idempotency_key', data#>>'{task,id}', \
+                 data->>'run_id', data->>'task_id', data->>'key', data->>'id', data::text))::text, 0)"
+            ))
+            .from(("pg_temp", BUFFER))
+            .order_by_expr(Expr::cust("completion_task IS NULL"), Order::Asc)
+            .order_by("ordinal", Order::Asc).limit(1).to_owned();
 		let (sql, values) = Query::select()
 			.expr_as(Expr::cust("pg_backend_pid()"), Alias::new("backend_pid"))
+			.expr_as(Expr::exists(identity), Alias::new("ordered"))
+			.expr_as(
+				Expr::cust("hashtextextended(current_database()::text, 0)"),
+				Alias::new("stream"),
+			)
+			.expr_as(
+				SimpleExpr::SubQuery(None, Box::new(subject)),
+				Alias::new("subject"),
+			)
 			.expr_as(Expr::cust("count(*)"), Alias::new("event_count"))
 			.expr_as(Expr::cust("count(layer_id)"), Alias::new("layer_count"))
 			.expr_as(
@@ -175,6 +292,11 @@ impl Publication {
 		let event_count: i64 = stats.get("event_count")?;
 		if event_count == 0 {
 			return Ok(());
+		}
+		if !stats.get::<bool>("ordered")? {
+			return Err(invariant(
+				"event identity requires ascending CACHE 1 without cycling",
+			));
 		}
 		let mut layers = if stats.get::<i64>("layer_count")? > 0 {
 			surviving_layers(tx).await?
@@ -196,6 +318,9 @@ impl Publication {
 		let (sql, values) = insert.build(PostgresQueryBuilder);
 		let (lock, args) = sequence_request();
 		let attempt = self.0.insert(Attempt {
+			started,
+			stream: stats.get("stream")?,
+			subject: stats.get("subject")?,
 			backend_pid: stats.get("backend_pid")?,
 			event_count,
 			buffer_bytes: stats.get("buffer_bytes")?,
@@ -320,6 +445,9 @@ mod tests {
 		let reply = sent + Duration::from_micros(37);
 		let end = reply + Duration::from_micros(104);
 		let mut attempt = Attempt {
+			started: sent,
+			stream: 1,
+			subject: 1,
 			backend_pid: 1,
 			event_count: 2,
 			buffer_bytes: 300,

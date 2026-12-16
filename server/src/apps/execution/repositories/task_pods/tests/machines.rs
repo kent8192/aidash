@@ -802,19 +802,44 @@ async fn a_thread_wipe_waits_for_a_saving_volume_and_a_stowed_copy(
 	let reply = Arc::new(Mutex::new(json!({"wiped": false, "volume": "present"})));
 	let endpoint = stub_runner("/files/clear-status", reply.clone()).await;
 	let rig = Rig::new(&db, Some(&endpoint)).await;
+	use reinhardt::query::{
+		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	crate::database::native::query(
+		&Query::update()
+			.table("threads")
+			.value("scratch_wipe_requested", true)
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let ticket = crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.expr(Expr::col("xmin").cast_as("text"))
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let request = ThreadWipe {
+		tenant: "acme",
+		thread: rig.thread,
+		space: rig.space,
+		ticket: &ticket,
+		generation: 0,
+		deleted: false,
+	};
 	let wipe = async || {
-		wipe_thread(
-			&rig.store,
-			"acme",
-			rig.space,
-			Uuid::new_v4(),
-			"ticket-1",
-			false,
-			&rig.settings,
-		)
-		.await
-		.expect_err("the wipe must not complete")
-		.to_string()
+		wipe_thread(&rig.store, &request, Some(&rig.settings))
+			.await
+			.expect_err("the wipe must not complete")
+			.to_string()
 	};
 	let task = rig.task().await;
 	let (layer, placed) = rig.place(task).await;

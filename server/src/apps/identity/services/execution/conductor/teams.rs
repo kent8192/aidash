@@ -111,21 +111,17 @@ pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool
 	root_available(access, root, false, false).await
 }
 
-/// Never turn a busy Card into a closed or missing one. The error must
-/// reach the owner so journal changes and required deliveries roll back.
-pub(super) async fn root_for_pass(
-	access: &mut Access,
-	root: Uuid,
-	evaluating: bool,
-) -> Result<bool> {
-	root_available(access, root, false, evaluating).await
+/// A modifying pass may already hold a Run, including the original
+/// Conductor. Read-only history checks never acquire this lock.
+pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
+	root_available(access, root, false, true).await
 }
 
 async fn root_available(
 	access: &mut Access,
 	root: Uuid,
 	include_closed: bool,
-	evaluating: bool,
+	lock: bool,
 ) -> Result<bool> {
 	let mut query = Query::select();
 	query
@@ -137,7 +133,7 @@ async fn root_available(
 	if !include_closed {
 		query.and_where(Expr::col("closed_at").is_null());
 	}
-	if evaluating {
+	if lock {
 		query
 			.lock(reinhardt::query::LockType::NoKeyUpdate)
 			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
@@ -219,7 +215,7 @@ pub(crate) async fn node_input_admission(
 }
 
 pub(crate) async fn require_open_root(access: &mut Access, root: Uuid) -> Result<()> {
-	if !root_is_open(access, root).await? {
+	if !lock_open_root(access, root).await? {
 		return Err(Error::Conflict("The Card is closed or unavailable.".into()));
 	}
 	Ok(())
@@ -518,9 +514,13 @@ async fn conduct_inner(
 			persist(access, task.thread_id, &mut state).await?;
 		}
 		let mut team_tasks: Vec<Uuid> = state.runtime.members.values().map(|m| m.task).collect();
+		let mut wait_tasks = team_tasks.clone();
+		wait_tasks.extend(state.runtime.node_tasks.keys().copied());
+		// Report the committed start, but only wake on ordinary participants,
+		// Nodes and host notices (including the final source manifest).
 		team_tasks.extend(queue_tasks);
 		team_tasks.extend(state.runtime.node_tasks.keys().copied());
-		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":team_tasks,"wait_seconds":3600});
+		let result = json!({"team_wait":true,"dispatch":dispatch,"team_tasks":team_tasks,"team_wait_tasks":wait_tasks,"wait_seconds":3600});
 		record_work(access, f, &state, run, "Work handed to the Entry Points").await?;
 		return super::record_receipt(access, run, op, input, key, result).await;
 	}
@@ -651,8 +651,8 @@ async fn conduct_inner(
 							&& team.get(id).is_some_and(|new| {
 								new.agent == member.agent && new.model == member.model
 							}) {
-							let old =
-								RunInput::locked_run(&mut **management.access.tx, run_id).await?;
+							let old = RunInput::queue_receiver(&mut **management.access.tx, run_id)
+								.await?;
 							if matches!(
 								old.phase(),
 								aidash_domain::RunPhase::Failed
@@ -1229,7 +1229,7 @@ async fn park(
 		cursor: 0,
 		resume: ResumeState::Ready(ReadyState {}),
 	}));
-	let mut run = RunInput::locked_run(&mut **access.tx, id).await?;
+	let mut run = RunInput::queue_receiver(&mut **access.tx, id).await?;
 	run.state = waiting;
 	run.recovery.team_wait = true;
 	run.context.role_prompt = role_prompt;
@@ -1563,16 +1563,16 @@ async fn complete_member_tasks(
 			&[],
 		))
 		.await;
-		if result.is_err() {
-			tx.rollback_to_savepoint(savepoint).await?;
-		}
-		tx.release_savepoint(savepoint).await?;
 		if let Err(error) = result {
-			if crate::apps::execution::models::subnode_journal::batch::conflicted(&error) {
+			if crate::apps::execution::models::subnode_journal::batch::requires_rollback(&error) {
+				// The outer owner aborts. Savepoint cleanup cannot replace the SQLSTATE.
 				return Err(error);
 			}
+			tx.rollback_to_savepoint(savepoint).await?;
+			tx.release_savepoint(savepoint).await?;
 			continue;
 		}
+		tx.release_savepoint(savepoint).await?;
 		let mut unbound_run = run;
 		if let Some(name) = state
 			.runtime
@@ -1910,7 +1910,7 @@ async fn deliver_local(
 		}
 		None => {
 			let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
-			let run = RunInput::locked_run(&mut **access.tx, id).await?;
+			let run = RunInput::queue_receiver(&mut **access.tx, id).await?;
 			// An admitted Conductor uses its private receiving Card here.
 			let source = if run.is_local(f.config.deployment.as_str()) {
 				run.thread_id
@@ -2358,7 +2358,7 @@ async fn participate_external_item_reply(
 		let link_thread = target.link_thread.ok_or(Error::Forbidden)?;
 		let receiver_run = target.asker_run.ok_or(Error::Forbidden)?;
 		let receiver_task = goals::task(&mut **access.tx, target.asker_task, false).await?;
-		let receiver_run_row = RunInput::locked_run(&mut **access.tx, receiver_run).await?;
+		let receiver_run_row = RunInput::queue_receiver(&mut **access.tx, receiver_run).await?;
 		let receiver_live = !receiver_task.status.is_terminal()
 			&& !receiver_run_row.metadata().phase.is_terminal()
 			&& receiver_run_row.control != aidash_domain::RunControl::Cancelled;
@@ -2751,7 +2751,7 @@ async fn participate_inner(
 			require_open_root(access, card).await?;
 		}
 	}
-	let fresh = RunInput::locked_run(&mut **access.tx, run.id).await?;
+	let fresh = RunInput::queue_receiver(&mut **access.tx, run.id).await?;
 	if fresh.phase().is_terminal() || fresh.control != aidash_domain::RunControl::Active {
 		return Err(Error::Conflict(
 			"The Participant's Run no longer accepts work.".into(),
@@ -3905,7 +3905,7 @@ async fn admit_notice(
 	message: &aidash_domain::Message,
 	key: &str,
 ) -> Result<()> {
-	let receiver = RunInput::locked_run(&mut **access.tx, run).await?;
+	let receiver = RunInput::queue_receiver(&mut **access.tx, run).await?;
 	let limit = match f.run_message_limit(&receiver).await {
 		// Applying a saved team and handing it work can admit the receiver
 		// in this transaction, before other connections can read its Run.
@@ -4071,7 +4071,7 @@ pub(crate) async fn returned(
 			.await?
 			.unwrap_or(child.thread_id)
 	};
-	if !root_is_open(access, root).await? {
+	if !lock_open_root(access, root).await? {
 		return Ok(());
 	}
 	let Some(mut state) = saved(access, root).await? else {

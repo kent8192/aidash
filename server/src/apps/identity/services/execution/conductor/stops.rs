@@ -212,10 +212,32 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 	dedup_key: &str,
 ) -> Result<()> {
 	let threads = std::iter::once(thread).chain(plan::subnode_threads(&mut *tx, thread).await?);
-	for thread in threads.collect::<Vec<_>>() {
+	let mut threads = threads.collect::<Vec<_>>();
+	threads.sort_unstable();
+	threads.dedup();
+	// Do not close one queue and then wait for a sibling's Card while
+	// holding the Conductor's Run or a pending Journal change.
+	native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("threads")
+			.and_where(Expr::col("id").is_in(threads.iter().copied().map(Expr::value)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.lock(reinhardt::query::LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	for thread in threads {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
 			&& subnode.state.stopped.is_none()
 		{
+			// A parent cancellation can arrive after its own Run was locked.
+			// Do not wait for a simultaneous Participant completion.
+			settlement::lock_card_thread(tx, thread)
+				.await?
+				.ok_or_else(|| Error::NotFound("Card".into()))?;
 			subnode
 				.change_in(
 					store,

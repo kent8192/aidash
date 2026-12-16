@@ -362,7 +362,10 @@ fn a_temporary_database_error_defers_the_run(database_error: DatabaseError, #[ca
 	// Arrange
 	let error = Error::Framework(database_error.with_code(code).into());
 	// Act
-	let failure = crate::apps::execution::repositories::worker::classify_failure(&error);
+	let application = aidash_application::Error::from(error);
+	assert!(!application.is_placement_contention());
+	let failure =
+		crate::apps::execution::repositories::worker::classify_failure(&Error::from(application));
 	// Assert
 	assert!(matches!(
 		failure,
@@ -550,4 +553,28 @@ fn step_admission_refusals_pause_or_fail_by_whether_a_person_can_lift_them() {
 			"{check}: {failure:?}"
 		);
 	}
+}
+
+#[rstest]
+fn placement_contention_preserves_the_lock_source_without_signaling_an_atomic_gate(
+	database_error: DatabaseError,
+) {
+	let space = uuid::Uuid::new_v4();
+	let lock = Error::Framework(database_error.with_code("55P03").into());
+	let busy = aidash_application::PlacementContention::new(space, lock);
+	let error = aidash_application::Error::from(busy);
+	assert!(error.is_placement_contention());
+	let native = Error::from(error);
+	assert!(native.is_database() && native.has_database_code("55P03"));
+	let response = native.http_response();
+	assert_eq!(response.status.as_u16(), 503);
+	assert_eq!(response.headers["retry-after"], "1");
+	assert!(
+		!response
+			.headers
+			.contains_key("x-aidash-transaction-pending")
+	);
+	let body: Value = serde_json::from_slice(&response.body).unwrap();
+	assert!(!body.to_string().contains("private database diagnostic"));
+	assert!(!body.to_string().contains(&space.to_string()));
 }
