@@ -228,7 +228,19 @@ pub(crate) async fn embed_input(
 	input: aidash_domain::semantic::EmbeddingInput<'_>,
 	origin: crate::generation::embedding::Origin,
 ) -> Result<Vec<f32>> {
-	let transport = {
+	embed_index_input(store, lease, thread, config, input, origin, None).await
+}
+
+pub(crate) async fn embed_index_input(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+	config: &EmbeddingConfig,
+	input: aidash_domain::semantic::EmbeddingInput<'_>,
+	origin: crate::generation::embedding::Origin,
+	dispatch: Option<crate::apps::knowledge::repositories::paid::Dispatch>,
+) -> Result<Vec<f32>> {
+	let mut transport = {
 		use crate::generation::embedding::Origin;
 		use aidash_application::provider_access::MaintenancePurpose;
 		use reinhardt::query::{
@@ -266,6 +278,7 @@ pub(crate) async fn embed_input(
 		};
 		crate::bootstrap::admitted_semantic_transport(store, run, tenant, maintenance)
 	};
+	transport.embedding.dispatch = dispatch;
 	aidash_application::semantic::embedding::invoke_input(
 		&mut crate::bootstrap::semantic_embedding_scope(store, lease),
 		&transport,

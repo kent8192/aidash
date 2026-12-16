@@ -34,6 +34,7 @@ struct Visibility {
 #[async_trait]
 impl SemanticVisibility for Visibility {}
 struct Session {
+	dispatch: Option<super::paid::Dispatch>,
 	store: Store,
 	lease: Lease<'static>,
 	entry: Option<Entry>,
@@ -122,6 +123,7 @@ impl SemanticIndexingRepository for NativeIndexing {
 		authority: &Value,
 	) -> Result<Box<dyn SemanticIndexingSession>> {
 		Ok(Box::new(Session {
+			dispatch: None,
 			store: self.store.clone(),
 			lease: Lease::restore(&self.store, authority.clone(), thread).await?,
 			entry: None,
@@ -314,13 +316,14 @@ impl SemanticIndexingSession for Session {
 		image: &IndexImage,
 		entry: Uuid,
 	) -> Result<Vec<f32>> {
-		service::embed_input(
+		service::embed_index_input(
 			&self.store,
 			&mut self.lease,
 			thread,
 			config,
 			image.input(),
 			crate::generation::embedding::Origin::Index(entry),
+			self.dispatch.clone(),
 		)
 		.await
 		.map_err(Into::into)
@@ -636,13 +639,14 @@ impl SemanticIndexingSession for Session {
 						Ok(charge)
 					})
 					.await?;
-				let vector = service::embed(
+				let vector = service::embed_index_input(
 					&self.store,
 					&mut self.lease,
 					thread,
 					config,
-					text,
+					aidash_domain::semantic::EmbeddingInput::Text(text),
 					crate::generation::embedding::Origin::Index(entry),
+					self.dispatch.clone(),
 				)
 				.await?;
 				// Commit the unpriced call independently of vector publication.
@@ -695,6 +699,7 @@ impl SemanticIndexingSession for Session {
 					&origin.runs,
 				)
 				.await?;
+			models.embedding_dispatch = self.dispatch.clone();
 			models.embedding_origin = Some(crate::generation::embedding::Origin::Index(entry));
 			let produced = models
 				.embed(
@@ -708,13 +713,14 @@ impl SemanticIndexingSession for Session {
 			return Ok(produced.output);
 		}
 
-		service::embed(
+		service::embed_index_input(
 			&self.store,
 			&mut self.lease,
 			thread,
 			config,
-			text,
+			aidash_domain::semantic::EmbeddingInput::Text(text),
 			crate::generation::embedding::Origin::Index(entry),
+			self.dispatch.clone(),
 		)
 		.await
 		.map_err(Into::into)
@@ -768,8 +774,10 @@ pub(super) fn reembed<'a>(
 	tenant: &'a str,
 	entry: &'a Entry,
 	spec: &'a IndexingSpec,
+	revision: i64,
+	target: &'a str,
 ) -> futures_util::future::BoxFuture<'a, crate::Result<Option<ReplacementPoint>>> {
-	Box::pin(reembed_source(store, tenant, entry, spec))
+	Box::pin(reembed_source(store, tenant, entry, spec, revision, target))
 }
 
 async fn reembed_source(
@@ -777,6 +785,8 @@ async fn reembed_source(
 	tenant: &str,
 	entry: &Entry,
 	spec: &IndexingSpec,
+	revision: i64,
+	target: &str,
 ) -> crate::Result<Option<ReplacementPoint>> {
 	let sql = Query::select()
 		.column(Alias::new("authority"))
@@ -797,6 +807,7 @@ async fn reembed_source(
 		Err(error) => return Err(error),
 	};
 	let mut scope = Session {
+		dispatch: None,
 		store: store.clone(),
 		lease,
 		entry: Some(entry.clone()),
@@ -824,9 +835,18 @@ async fn reembed_source(
 				return Ok(None);
 			};
 			let digest = image.digest();
-			let data = scope
-				.embed_image(entry.thread_id, &spec.embedding, &image, entry.id)
-				.await?;
+			let portion = super::paid::Portion::thread(target, entry, &digest, false);
+			let data = super::paid::run(
+				store,
+				tenant,
+				super::paid::Build::Switch(revision),
+				portion,
+				|dispatch| {
+					scope.dispatch = Some(dispatch);
+					scope.embed_image(entry.thread_id, &spec.embedding, &image, entry.id)
+				},
+			)
+			.await?;
 			Ok(Some((data, digest)))
 		} else {
 			let Some(text) = scope.source(entry.thread_id, &source).await? else {
@@ -834,9 +854,23 @@ async fn reembed_source(
 			};
 			aidash_domain::semantic::indexing::validate_text(&text, spec.max_input_bytes)?;
 			let digest = aidash_domain::semantic::indexing::content_digest(&text);
-			let data = scope
-				.embed(entry.thread_id, &spec.embedding, &text, entry.id)
-				.await?;
+			let portion = super::paid::Portion::thread(
+				target,
+				entry,
+				&digest,
+				matches!(source, Source::Unit { .. }),
+			);
+			let data = super::paid::run(
+				store,
+				tenant,
+				super::paid::Build::Switch(revision),
+				portion,
+				|dispatch| {
+					scope.dispatch = Some(dispatch);
+					scope.embed(entry.thread_id, &spec.embedding, &text, entry.id)
+				},
+			)
+			.await?;
 			Ok(Some((data, digest)))
 		}
 	}

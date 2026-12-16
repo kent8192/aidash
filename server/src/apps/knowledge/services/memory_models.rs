@@ -31,6 +31,7 @@ use origins::{Authorities, OriginLease};
 
 pub(crate) struct Models {
 	pub(crate) remote: Option<super::remote_memory_models::Origin>,
+	pub(crate) embedding_dispatch: Option<crate::apps::knowledge::repositories::paid::Dispatch>,
 	pub(crate) embedding_origin: Option<crate::generation::embedding::Origin>,
 	pub store: Store,
 	pub provider: EntityRef,
@@ -484,6 +485,7 @@ impl Models {
 		}
 		Ok(Self {
 			remote: None,
+			embedding_dispatch: None,
 			embedding_origin: run.map(|id| crate::generation::embedding::Origin::Query(Some(id))),
 			store: store.clone(),
 			provider,
@@ -1453,19 +1455,20 @@ impl Models {
 		} else {
 			None
 		};
+		let mut transport = crate::bootstrap::admitted_semantic_transport(
+			&self.store,
+			self.run,
+			self.bank.tenant.clone(),
+			self.run.is_none().then_some(if self.indexing {
+				MaintenancePurpose::MemoryIndexing
+			} else {
+				MaintenancePurpose::MemoryRetrieval
+			}),
+		);
+		transport.embedding.dispatch = self.embedding_dispatch.clone();
 		let output = tokio::time::timeout(
 			std::time::Duration::from_secs(u64::from(self.policy.bounds.max_call_seconds)),
-			crate::bootstrap::admitted_semantic_transport(
-				&self.store,
-				self.run,
-				self.bank.tenant.clone(),
-				self.run.is_none().then_some(if self.indexing {
-					MaintenancePurpose::MemoryIndexing
-				} else {
-					MaintenancePurpose::MemoryRetrieval
-				}),
-			)
-			.embed(config, aidash_domain::semantic::EmbeddingInput::Text(text)),
+			transport.embed(config, aidash_domain::semantic::EmbeddingInput::Text(text)),
 		)
 		.await
 		// A provider deadline or transport failure is the outage a Run retries
