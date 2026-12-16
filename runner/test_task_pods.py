@@ -339,6 +339,24 @@ class TaskPodTests(TestCase):
         self.assertEqual(foreign.exception.code, 'unconfirmed_layer_volume')
         self.assertEqual(len(sent), 2)
 
+    def test_offline_prune_rejects_a_stopped_successors_claim_before_dispatch(self):
+        from execution_pod import ExecutionPodError
+        from unittest.mock import Mock
+
+        cluster = FakeKube(self.root)
+        manager = TaskPods(cluster)
+        row = binding()
+        claim = cluster.claim(row)
+        manager.watch.sync('volumes')
+        # The same PVC outlives both Pods. The watch still shows the old holder.
+        claim['metadata']['labels']['aidash.run/task-generation'] = '2'
+        cluster.put('claims', claim)
+        dispatch = Mock()
+        with self.assertRaises(ExecutionPodError) as stale:
+            manager.request(row['task_id'], '/v2/layer/prune', dict(placement=row, digest=sha(b'{}')), dispatch)
+        self.assertEqual(stale.exception.detail['reason'], 'claim_newer_task')
+        dispatch.assert_not_called()
+
     def test_quiesce_of_a_newer_placement_waits_until_the_server_stops_the_old_pod(self):
         from execution_pod import ExecutionPodError
 
@@ -795,6 +813,30 @@ class TaskPodTests(TestCase):
         dispatch.assert_not_called()
         self.assertFalse(any(call[0] == 'create' for call in cluster.calls))
         self.assertEqual(cluster.files(), [])
+
+    def test_checkpoint_close_before_first_chunk_releases_reader(self):
+        from handler_fixture import Handler
+        from unittest.mock import Mock
+
+        cluster = FakeKube(self.root, config=dict(runtime_class='gvisor', helper_image='trusted'))
+        manager = TaskPods(cluster)
+        row = binding()
+        cluster.claim(row)
+        with patch('layer_checkpoint.subprocess.Popen') as start, patch('threading.Timer') as timer:
+            process = start.return_value
+            process.stdout = io.BytesIO(b'archive')
+            stream = manager.request(row['task_id'], '/v2/layer/checkpoint',
+                                     dict(placement=row, checkpoint={'of': 'final', 'id': 1}), Mock())
+            self.assertEqual(len(cluster.pods), 1)
+            handler = Mock()
+            handler.end_headers.side_effect = BrokenPipeError()
+            Handler.send_stream(handler, '/v2/layer/checkpoint', stream, time.monotonic())
+            stream.close()
+            self.assertFalse(cluster.pods, "checkpoint reader still mounted")
+            timer.return_value.cancel.assert_called_once()
+            process.kill.assert_called_once()
+            process.wait.assert_called_once()
+            self.assertTrue(process.stdout.closed)
 
     def test_bound_checkpoint_streams_over_http_and_aborts_incomplete_stream(self):
         import http.client
@@ -1517,6 +1559,16 @@ class MissingTaskLayerTests(TestCase):
             ctrl.backend.kube.return_value = SimpleNamespace(returncode=0, stdout=b'')
             self.assertEqual(prune(ctrl), {'bytes': 0})
         self.assertFalse((manager.root / b['pod_id'] / 'claim.json').exists())
+
+        # The claim may have advanced by the time the writable reader checks it.
+        newer = self._pvc(b)
+        newer['metadata']['labels']['aidash.run/task-generation'] = '2'
+        successor = self._controller(manager, b, pvc=newer, pv=pv)
+        with patch('layer_checkpoint.subprocess.run', return_value=SimpleNamespace(stdout=b'{"bytes":0}')):
+            with self.assertRaises(ExecutionPodError) as stale:
+                prune(successor)
+        self.assertEqual(stale.exception.detail['reason'], 'claim_newer_task')
+        successor.backend.kube.assert_not_called()
 
         # A volume bound to another claim, or a claim of another Layer, is refused before any mount.
         for wrong in (

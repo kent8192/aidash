@@ -249,6 +249,11 @@ def archive_command(controller, name, stint, action="read-layer"):
         if controller._get('pod', reader):
             backend.kube(['delete', 'pod', reader, '--ignore-not-found', '--wait=false'])
         raise ExecutionPodError('layer_gone', 'Task Layer volume no longer exists')
+    if writable:
+        from task_pods import TaskPods
+
+        # Recheck the claim actually selected for the writable mount.
+        TaskPods._check_claim(binding, claim_obj)
     if writable or claim_obj.get('spec', {}).get('volumeName'):
         verify_claim(controller, claim_obj)
     spec = {
@@ -515,13 +520,19 @@ class ArchiveStream:
 
     content_type = 'application/x-tar'
 
-    def __init__(self, chunks):
+    def __init__(self, chunks, stack=None):
         self.chunks = chunks
+        self._stack = stack
 
     def close(self):
         close = getattr(self.chunks, 'close', None)
-        if close is not None:
-            close()
+        try:
+            if close is not None:
+                close()
+        finally:
+            # Closing an unstarted generator skips its finally block.
+            if self._stack is not None:
+                self._stack.close()
 
 
 def stream_archive(controller, name, ident):
@@ -546,6 +557,7 @@ def stream_archive(controller, name, ident):
         errors = stack.enter_context(tempfile.TemporaryFile())
         process = subprocess.Popen(backend.command + args, env=backend.environment,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        stack.callback(process.stdout.close)
         stack.callback(process.wait)
         stack.callback(process.kill)
         timer = threading.Timer(STREAM_SECONDS, process.kill)
@@ -593,7 +605,7 @@ def stream_archive(controller, name, ident):
         finally:
             stack.close()
 
-    return ArchiveStream(chunks())
+    return ArchiveStream(chunks(), stack)
 
 
 if __name__ == '__main__':

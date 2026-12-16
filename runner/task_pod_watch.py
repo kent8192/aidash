@@ -213,6 +213,8 @@ class TaskPodWatch:
         self.boot = str(uuid4())
         self.lock = threading.RLock()
         self.objects = {kind: {} for kind in KINDS}
+        # One list/watch loop per kind. Calls may refresh objects during the list.
+        self.listing = {}
         self.listed_at = {}
         self.live = {kind: False for kind in KINDS}
         self.events = deque(maxlen=EVENT_LIMIT)
@@ -269,12 +271,21 @@ class TaskPodWatch:
 
     # Cache --------------------------------------------------------------
 
-    def replace(self, kind, items, now=None):
+    def replace(self, kind, items, now=None, *, list_version=None):
         """A complete list of one kind: what disappeared since the last copy is gone."""
         now = time.time() if now is None else now
         with self.lock:
             current = {self._key(kind, item): item for item in items
                        if isinstance(item, dict) and self._key(kind, item)}
+            # Compare a concurrent refresh to the listed object, or to the
+            # list itself when absent. For opaque versions keep the refresh.
+            boundary = {'metadata': {'resourceVersion': list_version}}
+            for key in self.listing.get(kind, ()):
+                known = self.objects[kind].get(key)
+                if known is None:
+                    current.pop(key, None)
+                elif self._newer(known, current.get(key, boundary)):
+                    current[key] = known
             for key in set(self.objects[kind]) - set(current):
                 self._removed(kind, self.objects[kind][key], now)
             for item in current.values():
@@ -290,14 +301,16 @@ class TaskPodWatch:
             return
         with self.lock:
             known = self.objects[kind].get(key)
+            if event != 'DELETED' and known is not None and not self._newer(item, known):
+                return
+            if kind in self.listing:
+                self.listing[kind].add(key)
             if event == 'DELETED':
                 if known is not None:
                     self.objects[kind].pop(key)
                 # The event carries the object's last state, which says how it ended.
                 last = item if known is None or self._newer(item, known) else known
                 self._removed(kind, last, now)
-                return
-            if known is not None and not self._newer(item, known):
                 return
             self._updated(kind, item, now)
             self.objects[kind][key] = item
@@ -551,12 +564,18 @@ class TaskPodWatch:
 
     def sync(self, kind):
         """List one kind completely and return its resourceVersion."""
-        listing = self.runner.kube_json(self._list_arguments(kind))
-        meta = listing.get('metadata') or {}
-        if meta.get('continue') or meta.get('remainingItemCount'):
-            raise RuntimeError('incomplete %s list' % kind)
-        self.replace(kind, listing.get('items') or [])
-        return meta.get('resourceVersion')
+        with self.lock:
+            self.listing[kind] = set()
+        try:
+            listing = self.runner.kube_json(self._list_arguments(kind))
+            meta = listing.get('metadata') or {}
+            if meta.get('continue') or meta.get('remainingItemCount'):
+                raise RuntimeError('incomplete %s list' % kind)
+            self.replace(kind, listing.get('items') or [], list_version=meta.get('resourceVersion'))
+            return meta.get('resourceVersion')
+        finally:
+            with self.lock:
+                del self.listing[kind]
 
     def follow(self, kind, version, seconds):
         """Apply watch events until the stream ends or ``seconds`` pass."""
