@@ -459,4 +459,3 @@ class ObservationRouteTest(TestCase):
             conn.request('GET', removed, headers={'Authorization': 'Bearer ' + 't' * 32})
             self.assertEqual(conn.getresponse().status, 404)
             conn.close()
-

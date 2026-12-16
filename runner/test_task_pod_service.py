@@ -701,5 +701,3 @@ class TaskPodServiceTest(unittest.TestCase):
         manager.watch.apply('volumes', 'MODIFIED', stale)
         self.assertFalse(any(e['kind'] == 'volume_resized'
                              for e in manager.observations(manager.watch.boot, 0)['observations']))
-
-
