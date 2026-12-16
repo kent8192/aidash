@@ -68,6 +68,80 @@ class Tree:
         self._dir.cleanup()
 
 
+class TransactionOwnershipTests(unittest.TestCase):
+    def check(self, source, path="execution/repositories/queue.rs"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/" + path, textwrap.dedent(source)).commit()
+        return static_checks.check_transaction_ownership(tree.root)
+
+    def test_captured_store_and_direct_borrows_are_both_checked(self):
+        errors = self.check("""\
+            async fn apply<'a>(tx: &'a mut dyn TransactionExecutor, f: &Federation) {
+                f.store.pool
+                    .begin_serializable(&scope).await?;
+            }
+            async fn open(store: Store) {
+                store.pool.atomic_write(&scope, async move |tx| {
+                    if enabled { lookup(tx).await?; }
+                    let alias = store.control_pool.clone();
+                    alias.scoped(&other, async |inner| { work(inner).await }).await
+                }).await
+            }
+            async fn consume(access: &mut Access, store: &Store) {
+                query(&sql).fetch_all(store.pool.in_scope(&scope)).await?;
+            }
+        """)
+        self.assertEqual(len(errors), 3, errors)
+        for number in (3, 9, 13):
+            self.assertTrue(any(f"queue.rs:{number}:" in message for message in errors), errors)
+
+    def test_an_existing_owner_or_journal_cannot_hide_a_new_checkout(self):
+        errors = self.check("""\
+            async fn dispatch(store: &Store) {
+                let mut owner = store.pool.begin(&scope).await?;
+                other.begin(&scope).await?;
+                owner.commit().await?;
+            }
+            async fn notice(store: &Store) {
+                batch::transaction!(&store.pool, &scope, async |tx| {
+                    Access::begin(store, identity).await?;
+                    notify(tx).await
+                }).await
+            }
+        """)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any("finish owner" in message for message in errors))
+
+    def test_protocols_are_scoped_to_a_named_owner(self):
+        path = "identity/services/access.rs"
+        source = "async fn commit_durable(&mut self) { self.pool.begin_audit(&scope).await?; }"
+        self.assertFalse(self.check(source, path))
+        self.assertTrue(self.check(source))
+        self.assertTrue(self.check(source.replace("commit_durable", "elsewhere"), path))
+        self.assertTrue(self.check(source.replace("begin_audit", "begin_in_cell"), path))
+
+    def test_savepoints_sequential_owners_and_test_contention_are_permitted(self):
+        self.assertFalse(self.check("""
+            async fn apply(tx: &mut AtomicTransaction) {
+                // store.pool.begin(&scope).await?;
+                let example = r#"pool.begin( "}" )"#;
+                tx.atomic(async |inner| { update(inner).await }).await?;
+            }
+            async fn read(pool: Pool) {
+                let tx = pool.begin(&scope).await?;
+                tx.rollback().await?;
+                pool.atomic(&scope, async |tx| { update(tx).await }).await
+            }
+            #[cfg(test)]
+            mod tests {
+                async fn hold(tx: &mut Transaction) {
+                    pool.begin(&scope).await?;
+                }
+            }
+        """))
+
+
 class RunnerCodeTests(unittest.TestCase):
     def test_a_new_refusal_needs_a_typed_consumer(self):
         tree = Tree()
