@@ -7270,11 +7270,17 @@ async fn card_pass(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
-	batch::retry!(async {
+	let prepared = batch::retry!(async {
 		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
 	})
-	.await?;
-	let admission = admit_pending_at(f, scope, root_thread_id, creator_run_id, evaluate_at).await;
+	.await;
+	let admission = match prepared {
+		Ok(()) => admit_pending_at(f, scope, root_thread_id, creator_run_id, evaluate_at).await,
+		// A busy recipient in a previous delivery must not prevent a
+		// different ready item from committing. Do not retry the outbox.
+		Err(error) if error.has_database_code("55P03") => Err(error),
+		Err(error) => return Err(error),
+	};
 	match admission {
 		Ok(()) => judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await,
 		Err(error) => {

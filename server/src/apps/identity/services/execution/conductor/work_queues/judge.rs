@@ -347,10 +347,10 @@ fn needs_owner(error: &Error) -> bool {
 
 fn defer_error(deferred: &mut Option<Error>, error: Error) {
 	// A business error from another item must not hide a retryable SQLSTATE.
-	if deferred
-		.as_ref()
-		.is_none_or(|previous| !previous.is_transient_database() && error.is_transient_database())
-	{
+	if deferred.as_ref().is_none_or(|previous| {
+		(!previous.is_transient_database() && error.is_transient_database())
+			|| (!needs_owner(previous) && needs_owner(&error))
+	}) {
 		*deferred = Some(error);
 	}
 }
@@ -3173,6 +3173,20 @@ mod tests {
 					.await
 					.unwrap();
 			}
+			if failure == 1 {
+				// The first paid provider failure is cooling down. A fresh
+				// activation still takes and applies the sibling's own lease.
+				let mut pass = SettlementPass::default();
+				let sibling =
+					advance_under_lock(&fed, &scope, card.id, creator_run.id, true, &mut pass)
+						.await
+						.unwrap()
+						.expect("a provider outage on p1 blocked p2");
+				assert_eq!(sibling.item_task_id, t2.id);
+				settle_candidate(&fed, &scope, &sibling, Ok((Decision::Changed, None)), true)
+					.await
+					.unwrap();
+			}
 		}
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -3188,7 +3202,26 @@ mod tests {
 			ItemPhase::JudgmentHold
 		);
 		assert!(final_saved.runtime.queues["pages"].state.items["p1"].judgment_hold);
-		// Sibling p2 stays ReadyToJudge and unaffected by p1's failures.
+		// Sibling p2 applied its own recheck exactly once without consuming a failure.
+		assert_eq!(
+			final_saved
+				.state
+				.current_attempt("pages", "p2")
+				.unwrap()
+				.judge_failures,
+			0
+		);
+		let second = &final_saved.runtime.queues["pages"].executions["p2"];
+		assert_eq!(second.judge_generation, 1);
+		assert!(second.judge_until.is_none());
+		assert_eq!(
+			second
+				.history
+				.iter()
+				.filter(|e| e.operation == "judgment_discarded")
+				.count(),
+			1
+		);
 		assert_eq!(
 			final_saved.runtime.queues["pages"].executions["p2"].phase,
 			ItemPhase::ReadyToJudge
