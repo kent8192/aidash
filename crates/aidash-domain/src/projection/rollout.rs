@@ -144,6 +144,21 @@ mod tests {
 	}
 
 	#[rstest]
+	fn ordinary_image_replay_records_an_explicit_null_cap_in_the_witness() {
+		let features = Features {
+			rendering: true,
+			on_demand_service_guidance: true,
+			exposure: true,
+			model_calls: true,
+			tool_results: true,
+			..Features::default()
+		};
+		let witness = serde_json::to_value(features).unwrap();
+		assert_eq!(witness.get("images"), Some(&serde_json::Value::Null));
+		assert!(witness.get("batch_image_eviction").is_none());
+	}
+
+	#[rstest]
 	fn malformed_pins_cannot_change_a_recovered_run() {
 		let mut stored = serde_json::to_value(Context::default()).unwrap();
 		stored["native_revision"] = serde_json::json!("native_v5");
