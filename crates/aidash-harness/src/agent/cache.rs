@@ -2,7 +2,7 @@
 use super::*;
 use aidash_application::ports::{
 	InferenceProgressSink,
-	cache::{CacheProbe, previous_or_gap, write_diagnostic},
+	cache::{CacheProbe, previous_or_gap, settle_with_diagnostic},
 };
 use aidash_domain::{model_call::Purpose, projection::CacheScope};
 
@@ -61,15 +61,16 @@ pub(super) async fn prepare(
 	Some(probe)
 }
 
-pub(super) async fn record(
+pub(super) async fn settle(
 	store: &dyn ExecutionStore,
 	run: &Run,
 	attempt: Uuid,
 	probe: Option<&CacheProbe>,
 	usage: &UsageOutcome,
-) {
+	settlement: impl Future<Output = Result<()>>,
+) -> Result<()> {
 	let Some(mut diagnostic) = probe.and_then(CacheProbe::take) else {
-		return;
+		return settlement.await;
 	};
 	diagnostic.evidence.features = run.context.cache_pin.map(|pin| pin.features);
 	if let UsageOutcome::Completed(report) = usage {
@@ -77,9 +78,10 @@ pub(super) async fn record(
 			.evidence
 			.with_usage(report.input_tokens, report.cache_read_tokens);
 	}
-	write_diagnostic(
+	settle_with_diagnostic(
 		attempt,
+		settlement,
 		store.record_cache_diagnostic(run, attempt, &diagnostic),
 	)
-	.await;
+	.await
 }

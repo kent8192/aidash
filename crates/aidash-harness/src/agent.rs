@@ -1359,20 +1359,19 @@ impl<'a> Executor<'a> {
 			};
 			// Persist provider facts before resuming authorization or validating the
 			// summary. Refusal, truncation and post-I/O revocation still incur work.
-			let recorded = store
-				.complete_model_call(
-					run,
-					dispatch_id,
-					&usage_outcome(&result),
-					aidash_application::model_calls::outcome(&result),
-				)
-				.await;
-			cache::record(
+			let usage = usage_outcome(&result);
+			let recorded = cache::settle(
 				store,
 				run,
 				dispatch_id,
 				progress.0.as_ref(),
-				&usage_outcome(&result),
+				&usage,
+				store.complete_model_call(
+					run,
+					dispatch_id,
+					&usage,
+					aidash_application::model_calls::outcome(&result),
+				),
 			)
 			.await;
 			let resumed = visibility.resume().await;
@@ -2990,8 +2989,10 @@ impl<'a> Executor<'a> {
 						},
 						Inference::Superseded => UsageOutcome::Unknown,
 					};
-					let recorded = store.complete_usage_record(run, attempt.0, &outcome).await;
-					cache::record(store, run, attempt.0, progress.cache.as_ref(), &outcome).await;
+					let recorded = cache::settle(
+						store, run, attempt.0, progress.cache.as_ref(), &outcome,
+						store.complete_usage_record(run, attempt.0, &outcome),
+					).await;
 					let Some(mut again) = plan_retry.take().filter(|_| matches!(&inference,
 						Inference::Interrupted(_,Error::ProviderRejected {status:401,..}))) else {
 						break (inference, attempt, reservation, progress, started, resumed, recorded);

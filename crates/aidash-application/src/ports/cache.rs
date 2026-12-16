@@ -45,6 +45,18 @@ pub async fn write_diagnostic<E>(attempt: Uuid, write: impl Future<Output = Resu
 	}
 }
 
+/// Settle a dispatched attempt with an independent, bounded witness write.
+pub async fn settle_with_diagnostic<T, E>(
+	attempt: Uuid,
+	settlement: impl Future<Output = T>,
+	write: impl Future<Output = Result<(), E>>,
+) -> T {
+	// Give the ledger first access to a scarce pool slot. Only the witness
+	// has a deadline. Await both before admitting a retry or the next turn.
+	let (result, ()) = tokio::join!(biased; settlement, write_diagnostic(attempt, write));
+	result
+}
+
 /// Anchors omitted by this request's replay checks. Only their keyed
 /// digests survive the request, so a continuing denial is not a new rewrite.
 #[derive(Default)]
@@ -120,6 +132,42 @@ impl InferenceProgressSink for CacheProbe {
 mod tests {
 	use super::*;
 	use std::future::{pending, ready};
+
+	#[tokio::test(start_paused = true)]
+	async fn the_witness_overlaps_settlement_and_only_the_witness_times_out() {
+		use tokio::time::{Duration, Instant, sleep};
+		let start = Instant::now();
+		let receipt = settle_with_diagnostic(
+			Uuid::nil(),
+			async {
+				sleep(Duration::from_millis(300)).await;
+				Ok::<_, ()>(7)
+			},
+			pending::<Result<(), ()>>(),
+		)
+		.await;
+		assert_eq!(receipt, Ok(7));
+		assert_eq!(start.elapsed(), Duration::from_millis(300));
+
+		let mut events = Vec::new();
+		let result = settle_with_diagnostic(Uuid::nil(), ready(Ok::<_, ()>(8)), async {
+			sleep(Duration::from_millis(40)).await;
+			events.push("attempted");
+			Err::<(), _>("diagnostic")
+		})
+		.await;
+		assert_eq!(result, Ok(8));
+		assert_eq!(events, ["attempted"]);
+
+		let mut wrote = false;
+		let failure = settle_with_diagnostic(Uuid::nil(), ready(Err::<(), _>("ledger")), async {
+			wrote = true;
+			Err::<(), _>("diagnostic")
+		})
+		.await;
+		assert!(wrote);
+		assert_eq!(failure, Err("ledger"));
+	}
 
 	#[tokio::test(start_paused = true)]
 	async fn cache_io_distinguishes_late_storage_from_an_error_without_exposing_it() {

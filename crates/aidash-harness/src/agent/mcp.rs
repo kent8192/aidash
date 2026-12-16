@@ -762,8 +762,13 @@ impl Executor<'_> {
 					None => UsageOutcome::Unknown,
 				},
 			};
-			store
-				.complete_model_call(
+			cache::settle(
+				store,
+				run,
+				attempt.0,
+				progress.cache.as_ref(),
+				&outcome,
+				store.complete_model_call(
 					run,
 					attempt.0,
 					&outcome,
@@ -778,9 +783,9 @@ impl Executor<'_> {
 					} else {
 						aidash_application::model_calls::outcome(&result)
 					},
-				)
-				.await?;
-			cache::record(store, run, attempt.0, progress.cache.as_ref(), &outcome).await;
+				),
+			)
+			.await?;
 			if let Some(reservation) = reservation {
 				match &result {
 					Ok(response) => reservation.settle(response).await?,

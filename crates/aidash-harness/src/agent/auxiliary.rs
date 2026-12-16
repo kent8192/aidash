@@ -146,10 +146,15 @@ impl Executor<'_> {
 				break (result, attempt, progress, reservation);
 			};
 			let refused = usage_outcome(&result);
-			let recorded = store
-				.complete_model_call(run, attempt, &refused, Outcome::Refused)
-				.await;
-			cache::record(store, run, attempt, progress.0.as_ref(), &refused).await;
+			let recorded = cache::settle(
+				store,
+				run,
+				attempt,
+				progress.0.as_ref(),
+				&refused,
+				store.complete_model_call(run, attempt, &refused, Outcome::Refused),
+			)
+			.await;
 			let resumed = visibility.resume().await;
 			if let Some(reservation) = reservation {
 				reservation.abort().await?;
@@ -171,15 +176,14 @@ impl Executor<'_> {
 		} else {
 			aidash_application::model_calls::outcome(&result)
 		};
-		let recorded = store
-			.complete_model_call(run, attempt, &usage_outcome(&result), outcome)
-			.await;
-		cache::record(
+		let usage = usage_outcome(&result);
+		let recorded = cache::settle(
 			store,
 			run,
 			attempt,
 			progress.0.as_ref(),
-			&usage_outcome(&result),
+			&usage,
+			store.complete_model_call(run, attempt, &usage, outcome),
 		)
 		.await;
 		let resumed = visibility.resume().await;
