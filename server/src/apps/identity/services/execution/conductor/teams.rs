@@ -3828,9 +3828,9 @@ pub(crate) async fn request_message(
 		}
 	}
 	let exists: Option<Uuid> = native::query_scalar(
-		&Query::select()
+		&crate::apps::execution::models::event_records::readable(&mut **access.tx)
+			.await?
 			.column(Alias::new("id"))
-			.from(Alias::new("events"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(message.thread_id)))
 			.and_where(Expr::col("kind").eq("topology.requested"))
 			.and_where(Expr::cust("data ->> 'message_id'").eq(message_id.to_string()))

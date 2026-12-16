@@ -457,3 +457,69 @@ async fn a_worker_renews_its_own_expired_lease_until_another_takes_the_run(
 	assert!(!late);
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
 }
+
+/// A recovery used to allocate a sequence outside the shared lock. A reader
+/// resuming from that event could miss the lock holder's earlier insert.
+#[rstest]
+#[tokio::test]
+async fn a_busy_event_writer_rolls_back_the_entire_recovery_claim(
+	#[future] database: DatabaseFixture,
+	mut run: Run,
+) {
+	use aidash_server::apps::execution::models::Event;
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+
+	let database = database.await;
+	database.tenant("acme").await;
+	let store = Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://recovery-order").unwrap(),
+	)
+	.await
+	.unwrap();
+	let mut db = database.lease.handle();
+	run.lease_owner = Some(Uuid::new_v4());
+	run.lease_until = Some(Utc::now() - Duration::seconds(1));
+	Run::objects()
+		.create_with_conn(&mut db, &run)
+		.await
+		.unwrap();
+	let mut writer = database.begin_fixture().await;
+	let lock = Query::select()
+		.expr(Expr::cust("pg_advisory_xact_lock(71003201)"))
+		.to_string(PostgresQueryBuilder);
+	aidash_server::database::native::query(&lock)
+		.execute(&mut *writer)
+		.await
+		.unwrap();
+
+	let token = Uuid::new_v4();
+	let error = tokio::time::timeout(
+		std::time::Duration::from_secs(3),
+		store.lease_run(token, 30),
+	)
+	.await
+	.expect("the claimant must yield while the writer still holds the key")
+	.expect_err("an unordered recovery must not commit");
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	let saved = Run::objects()
+		.filter(Run::field_id().eq(run.id))
+		.get_with_db(&mut db)
+		.await
+		.unwrap();
+	assert_eq!(saved.lease_owner, run.lease_owner);
+	assert_eq!(saved.revision, run.revision);
+	assert_eq!(saved.pending, run.pending);
+	let evidence =
+		|| Event::objects().filter(Event::field_kind().eq("execution.lease_recovery_claimed"));
+	assert!(evidence().all_with_db(&mut db).await.unwrap().is_empty());
+
+	writer.commit().await.unwrap();
+	let claimed = store.lease_run(token, 30).await.unwrap().unwrap();
+	assert_eq!(claimed.id, run.id);
+	assert_eq!(claimed.lease_owner, Some(token));
+	assert_eq!(claimed.recovery.lease_recoveries, 1);
+	let rows = evidence().all_with_db(&mut db).await.unwrap();
+	assert_eq!(rows.len(), 1);
+	assert_eq!(rows[0].data.0["run_id"], run.id.to_string());
+}

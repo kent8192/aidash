@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|transaction-ownership|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|event-writers|transaction-ownership|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -411,6 +411,35 @@ def check_provenance_projection(root):
     return errors
 
 
+EVENT_OWNER = "server/src/apps/execution/models/event_records"
+EVENT_WRITE = re.compile(
+    r'\.into_table\s*\(\s*(?:(?:\w+::)*Alias::new\s*\(\s*)?'
+    r'(?:\(\s*"public"\s*,\s*)?"(?:public\.)?events"'
+    r'|\binsert\s+into\s+(?:"?public"?\.)?"?events\b'
+    r'|\b(?:Event|EventRecord)::objects\s*\(\s*\)\s*\.\s*(?:bulk_)?(?:insert|create|save)\w*\s*\('
+    r'|\b7_?1_?0_?0_?3_?2_?0_?1(?:_?i(?:32|64))?\b|\bevents_sequence_seq\b',
+    re.IGNORECASE,
+)
+
+
+def check_event_writers(root):
+    """One physical owner orders all shared event writes, including activation (#1673)."""
+    errors = []
+    for name in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs", "crates/*/src/*.rs"):
+        if name in {EVENT_OWNER + ".rs", EVENT_OWNER + "/publication.rs"}:
+            continue
+        if "/tests/" in name or name.endswith("/tests.rs"):
+            continue
+        source = (root / name).read_text()
+        for match in EVENT_WRITE.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{name}:{line}: publish through event_records on the caller's transaction "
+                "to preserve commit order (#1673)"
+            )
+    return errors
+
+
 # A lexical guard for application code. Indirect calls (including trait
 # implementations) are checked by Bounded::admit during borrowed callbacks.
 CHECKOUT = re.compile(
@@ -522,6 +551,7 @@ def check_transaction_ownership(root):
 
 
 CHECKS = {
+    "event-writers": check_event_writers,
     "transaction-ownership": check_transaction_ownership,
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,

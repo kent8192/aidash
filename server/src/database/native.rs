@@ -44,7 +44,12 @@ impl Pool {
 			))
 		});
 		Self {
-			backend: super::limits::pool_backend(driver.clone(), name, fair.clone()),
+			backend: super::limits::pool_backend(
+				driver.clone(),
+				name,
+				fair.clone(),
+				crate::apps::execution::models::event_records::publication::DEFAULT,
+			),
 			driver,
 			fair,
 			memory_recovery: None,
@@ -53,6 +58,14 @@ impl Pool {
 			#[cfg(debug_assertions)]
 			fixture_driver: Default::default(),
 		}
+	}
+	/// Give an isolated test pool the candidate writer without changing other
+	/// pools, even clones using the same physical PostgreSQL sessions.
+	#[cfg(test)]
+	pub(crate) fn with_staged_events(mut self) -> Self {
+		self.backend =
+			super::limits::pool_backend(self.driver.clone(), None, self.fair.clone(), true);
+		self
 	}
 	pub(crate) fn with_dashboard_policy(
 		mut self,
