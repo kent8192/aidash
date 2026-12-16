@@ -797,3 +797,54 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 		2
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn switch_keeps_even_completed_drive_batches_private_until_activation(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use crate::apps::knowledge::repositories::reembedding;
+	let (provider, log) = provider_losing_reply(usize::MAX).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let request = f.publish("library", 17).await;
+	tick(&f.store).await.unwrap();
+	assert_eq!(f.request(request.version).await.state, "ready");
+	let target = reference("2.0.0");
+	let settings = embedding_settings_command::set(&f.store.pool, TENANT, target.clone())
+		.await
+		.unwrap();
+	assert_eq!(settings.pending.as_ref(), Some(&target));
+
+	// A switch processes at most 16 files a tick. Even an old reader that
+	// knows only the public cache must see no incomplete replacement.
+	tick(&f.store).await.unwrap();
+	assert_eq!(log.lock().unwrap().len(), 33);
+	let visible = f.records("drive_passages").await;
+	assert_eq!(visible.len(), 17);
+	assert!(visible.iter().all(|row| row["embedding_key"] == TARGET));
+	assert_eq!(f.records("drive_index_files").await.len(), 17);
+
+	tick(&f.store).await.unwrap();
+	assert_eq!(log.lock().unwrap().len(), 34);
+	assert_eq!(f.records("drive_passages").await.len(), 17);
+	assert_eq!(
+		f.records("tenant_embedding_settings").await[0]["active"]["version"],
+		"1.0.0"
+	);
+	reembedding::sweep(&f.store).await.unwrap();
+	assert_eq!(
+		f.records("tenant_embedding_settings").await[0]["active"]["version"],
+		"2.0.0"
+	);
+	let visible = f.records("drive_passages").await;
+	assert_eq!(visible.len(), 34);
+	assert_eq!(
+		visible
+			.iter()
+			.filter(|p| p["embedding_key"] == embedding_key(&target))
+			.count(),
+		17
+	);
+	tick(&f.store).await.unwrap();
+	assert_eq!(log.lock().unwrap().len(), 34);
+}
