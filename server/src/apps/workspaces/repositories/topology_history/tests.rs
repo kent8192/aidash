@@ -211,8 +211,8 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 	let tenant = "replay-wq";
 	let (tenancy, mut store, authorization, alice, bob) =
 		setup_store_and_users(&database, tenant).await;
-	if staged {
-		store.pool = store.pool.clone().with_staged_events();
+	if !staged {
+		store.pool = store.pool.clone().with_legacy_events();
 	}
 	let node = NodeName::derived(tenant);
 

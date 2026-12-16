@@ -229,8 +229,8 @@ async fn publication_orders_pending_children_after_a_historical_result_before_sa
 	let db = database.await;
 	let mut f = Family::new(&db).await;
 	let (old, _) = f.child(b"old", &["shared/order"], 300).await;
-	if staged {
-		f.store.pool = f.store.pool.clone().with_staged_events();
+	if !staged {
+		f.store.pool = f.store.pool.clone().with_legacy_events();
 	}
 	let (a, _) = f.prepared_child(b"a", &["shared/order"], 200).await;
 	let (b, last) = f.prepared_child(b"b", &["shared/order"], 100).await;
@@ -296,8 +296,8 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 ) {
 	let db = database.await;
 	let mut f = Family::new(&db).await;
-	if staged {
-		f.store.pool = f.store.pool.clone().with_staged_events();
+	if !staged {
+		f.store.pool = f.store.pool.clone().with_legacy_events();
 	}
 	let conflict = format!("threads/{}/file", f.thread.id);
 	let (first, a) = f
@@ -441,8 +441,7 @@ async fn publication_rolls_back_both_children_on_an_incomplete_layer_update(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
-	let mut f = Family::new(&db).await;
-	f.store.pool = f.store.pool.clone().with_staged_events();
+	let f = Family::new(&db).await;
 	let (a, _) = f.prepared_child(b"a", &["shared/a"], 100).await;
 	let (b, _) = f.prepared_child(b"b", &["shared/b"], 200).await;
 	// Fixture DDL forces a short UPDATE after INSERT ... RETURNING. No row
@@ -493,4 +492,109 @@ async fn publication_rolls_back_both_children_on_an_incomplete_layer_update(
 			Some(sequence)
 		);
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn publication_marketplace_overtakes_retried_completion_without_reordering_fold(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::{execution::models::event_records, marketplace::repositories::announcements};
+	use aidash_domain::marketplace::{
+		Audience,
+		events::{DISTRIBUTION_CHANGED, PUBLISHED, audience_announcements},
+	};
+	use std::time::Duration;
+	let db = database.await;
+	let f = Family::new(&db).await;
+	let (a, _) = f.prepared_child(b"first", &["shared/order"], 200).await;
+	let (b, last) = f.prepared_child(b"last", &["shared/order"], 100).await;
+	let owner = db.tenant("publisher").await;
+	let mut request = f.store.pool.begin(&owner).await.unwrap();
+	let previous = Audience {
+		revision: 0,
+		tenants: Default::default(),
+	};
+	let next = Audience {
+		revision: 1,
+		tenants: ["acme".to_owned()].into(),
+	};
+	let ticket = announcements::stage(
+		&mut request,
+		"publisher",
+		"guide",
+		1,
+		audience_announcements("guide", "publisher", &previous, &next),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	request.commit().await.unwrap();
+
+	let mut failed = f.store.pool.begin(&f.scope).await.unwrap();
+	f.complete_in(&mut failed, a).await;
+	f.complete_in(&mut failed, b).await;
+	let mut holder = db.begin_fixture().await;
+	event_records::hold_sequence(&mut *holder).await;
+	let error = tokio::time::timeout(Duration::from_secs(3), failed.commit())
+		.await
+		.expect("completion must yield")
+		.unwrap_err();
+	assert!(event_records::yielded(&error), "{error:?}");
+	holder.rollback().await.unwrap();
+	assert!(f.completions().await.is_empty());
+	for task in [a, b] {
+		assert_eq!(f.layer(task).await.unwrap().completion_sequence, None);
+	}
+
+	let mut retry = f.store.pool.begin(&f.scope).await.unwrap();
+	f.complete_in(&mut retry, a).await;
+	f.complete_in(&mut retry, b).await;
+	assert!(
+		tokio::time::timeout(
+			Duration::from_secs(3),
+			crate::marketplace::deliver(&f.store, &ticket)
+		)
+		.await
+		.expect("pending completions must not block Marketplace")
+		.unwrap()
+	);
+	assert!(f.completions().await.is_empty());
+	let copies = f
+		.store
+		.events(&f.scope, 0, None, 1000)
+		.await
+		.unwrap()
+		.into_iter()
+		.filter(|event| event.kind.starts_with("marketplace."))
+		.collect::<Vec<_>>();
+	assert_eq!(
+		copies
+			.iter()
+			.map(|event| event.kind.as_str())
+			.collect::<Vec<_>>(),
+		[PUBLISHED, DISTRIBUTION_CHANGED]
+	);
+	assert!(copies[0].sequence < copies[1].sequence);
+	retry.commit().await.unwrap();
+	let completions = f.completions().await;
+	assert_eq!(completions.len(), 2);
+	let mut cursor = copies[1].sequence;
+	for ((id, sequence), task) in completions.into_iter().zip([a, b]) {
+		assert_eq!(id, task.to_string());
+		assert!(sequence > cursor);
+		assert_eq!(
+			f.layer(task).await.unwrap().completion_sequence,
+			Some(sequence)
+		);
+		cursor = sequence;
+	}
+	f.complete(f.parent.id).await;
+	assert_eq!(f.current_files().await["shared/order"], last);
+	assert_eq!(f.completions().await.len(), 3);
+	assert!(
+		!crate::marketplace::deliver(&f.store, &ticket)
+			.await
+			.unwrap()
+	);
 }

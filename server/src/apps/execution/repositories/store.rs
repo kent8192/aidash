@@ -56,6 +56,21 @@ pub(crate) enum DutyTaskStart {
 	Manual(Uuid),
 }
 
+/// Only standalone database operations with no external effects use this
+/// budget. A worker step or a Queue activation has its own retry owner.
+/// The attempt has already released its transaction before jitter starts.
+async fn retry_publication<T>(mut attempt: impl AsyncFnMut() -> Result<T>) -> Result<T> {
+	for base_ms in [8_u64, 16] {
+		let result = attempt().await;
+		if !result.as_ref().is_err_and(event_records::yielded) {
+			return result;
+		}
+		let jitter = u64::from(Uuid::new_v4().as_bytes()[0]) % base_ms;
+		tokio::time::sleep(std::time::Duration::from_millis(base_ms + jitter)).await;
+	}
+	attempt().await
+}
+
 #[derive(Clone)]
 pub struct Store {
 	pub(crate) cells: std::sync::Arc<crate::database::cells::Cells>,
@@ -1013,13 +1028,36 @@ impl Store {
 		kind: &str,
 		data: Value,
 	) -> Result<Event> {
-		let id = self
-			.pool
-			.atomic(scope, async |tx| {
-				event_records::record(tx, thread, kind, data, None).await
-			})
-			.await?;
-		self.committed_event(scope, id).await
+		use reinhardt::core::exception::{
+			DatabaseError, DatabaseErrorKind, Error as FrameworkError,
+		};
+		let id = Uuid::new_v4();
+		let result = retry_publication(async || {
+			self.pool
+				.atomic(scope, async |tx| {
+					event_records::record_id(tx, id, thread, kind, data.clone(), None).await
+				})
+				.await
+		})
+		.await;
+		match result {
+			Ok(_) => self.committed_event(scope, id).await.map_err(|cause| {
+				Error::from(FrameworkError::from(
+					DatabaseError::new(
+						DatabaseErrorKind::Transaction,
+						format!("committed event {id} could not be read"),
+					)
+					.with_code("event_committed")
+					.with_source(cause),
+				))
+			}),
+			// The event is its own receipt. An unavailable or missing receipt
+			// never authorizes a second insert.
+			Err(cause) if cause.has_database_code("08007") => {
+				self.committed_event(scope, id).await.or(Err(cause))
+			}
+			Err(cause) => Err(cause),
+		}
 	}
 	/// Resolve a writer receipt under the reader's current Tenant scope.
 	pub async fn committed_event(&self, scope: &TenancyScope, id: Uuid) -> Result<Event> {
@@ -2842,12 +2880,15 @@ impl Store {
 		content: &str,
 		key: Option<&str>,
 	) -> Result<Message> {
-		let mut tx = self.pool.begin(scope).await?;
-		let message = self
-			.message_in(&mut tx, thread, sender, content, key)
-			.await?;
-		tx.commit().await?;
-		Ok(message)
+		retry_publication(async || {
+			let mut tx = self.pool.begin(scope).await?;
+			let message = self
+				.message_in(&mut tx, thread, sender, content, key)
+				.await?;
+			tx.commit().await?;
+			Ok(message)
+		})
+		.await
 	}
 	/// Reserve home-task lifetime before the executor admits a remote input.
 	/// The task lock orders this operation with every terminal transition.
@@ -3003,20 +3044,23 @@ impl Store {
 		key: &str,
 		max_input_tokens: usize,
 	) -> Result<()> {
-		self.pool
-			.atomic(scope, async |tx| {
-				InputRecord::admit(
-					tx,
-					self.deployment.as_str(),
-					run_id,
-					sender,
-					content,
-					key,
-					max_input_tokens,
-				)
+		retry_publication(async || {
+			self.pool
+				.atomic(scope, async |tx| {
+					InputRecord::admit(
+						tx,
+						self.deployment.as_str(),
+						run_id,
+						sender,
+						content,
+						key,
+						max_input_tokens,
+					)
+					.await
+				})
 				.await
-			})
-			.await
+		})
+		.await
 	}
 	pub(crate) async fn accept_run_message_in(
 		&self,

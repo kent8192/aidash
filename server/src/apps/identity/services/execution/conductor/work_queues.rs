@@ -6839,8 +6839,8 @@ async fn deliver_manifest_in(
 
 /// Put the notice into the receiver's Thread and admit it to the input ledger
 /// of `run_id`, which a team wait treats as a reason to wake.
-#[allow(dead_code)]
-pub(super) async fn notify_run(
+#[cfg(test)]
+pub(crate) async fn notify_run(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,

@@ -242,8 +242,13 @@ impl From<FrameworkError> for Error {
 
 impl Error {
 	pub fn http_response(self) -> HttpResponse {
+		let yielded = crate::apps::execution::models::event_records::yielded(&self);
+		let unknown = self.has_database_code("08007");
+		let committed = self.has_database_code("event_committed");
 		let transaction_pending = matches!(&self, Self::TransactionPending)
-			|| (!matches!(&self, Self::PlacementContention(_)) && self.has_database_code("55P03"));
+			|| (!yielded
+				&& !matches!(&self, Self::PlacementContention(_))
+				&& self.has_database_code("55P03"));
 		let pool_refusal = [
 			crate::database::fair_share::FAIR_SHARE_CODE,
 			crate::database::fair_share::POOL_BUSY_CODE,
@@ -404,6 +409,18 @@ impl Error {
 			_ if run_message_pending => {
 				(StatusCode::CONFLICT, "run messages await inference".into())
 			}
+            _ if unknown => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Commit outcome unknown. Reload the current state before submitting another change.".into(),
+            ),
+            _ if committed => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The event committed but its receipt could not be read. Reload the current state.".into(),
+            ),
+            _ if yielded => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Event publication busy. The change rolled back.".into(),
+            ),
 			_ if transaction_pending => (
 				StatusCode::SERVICE_UNAVAILABLE,
 				"atomic transaction visibility pending; retry after recovery".into(),
@@ -524,6 +541,9 @@ impl Error {
 			Self::InvalidDocument(violations) => {
 				json!({"error": message, "violations": violations})
 			}
+			_ if unknown => json!({"error":message,"code":"commit_outcome_unknown"}),
+			_ if committed => json!({"error":message,"code":"event_committed"}),
+			_ if yielded => json!({"error":message,"code":"event_publication_busy"}),
 			_ if pool_refusal.is_some() => json!({"error": message, "code": pool_refusal}),
 			_ => json!({"error": message}),
 		};
@@ -643,6 +663,11 @@ impl Error {
 	}
 
 	pub(crate) fn is_transient_database(&self) -> bool {
+		// Transaction resolution unknown is in the connection class, but
+		// the application must reconcile the original receipt before retry.
+		if self.has_database_code("08007") {
+			return false;
+		}
 		fn retryable_code(code: &str) -> bool {
 			code.starts_with("08")
 				|| matches!(

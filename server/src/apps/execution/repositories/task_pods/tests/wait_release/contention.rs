@@ -98,6 +98,7 @@ struct Queue {
 	federation: Federation,
 	observer: Pool,
 	subnode: SubnodeId,
+	creator: Uuid,
 	reader: RunMetadata,
 	sibling: Uuid,
 }
@@ -110,7 +111,9 @@ impl Queue {
 		let rig = Rig::with_connection(db, stub, connection).await;
 		let federation = db.federation(rig.store.clone()).bind_in_process();
 		let root = running(&rig.store, &rig.scope, rig.thread_id, None).await;
-		let creator = rig.insert_run(root.id, "conductor", "WAITING", None).await;
+		let creator = rig
+			.insert_run(root.id, aidash_domain::tool::conductor::ID, "WAITING", None)
+			.await;
 		let creator = rig.store.run(&rig.scope, creator).await.unwrap().metadata();
 		let mut access = Access::begin_subject(&rig.store, "acme", "alice", false)
 			.await
@@ -156,6 +159,7 @@ impl Queue {
 			federation,
 			observer: db.pool().await,
 			subnode: subnode.id,
+			creator: creator.id,
 			reader,
 			sibling,
 		}
@@ -187,7 +191,7 @@ impl Queue {
 				"alice",
 				key,
 				&Completion::new(self.sibling, key, "done".into(), None),
-				Default::default(),
+				crate::store::Publication::by(self.creator, false),
 				None,
 				&[],
 			)
@@ -377,4 +381,5 @@ async fn assert_released(observer: &Pool, pids: &[i32]) {
 	}
 }
 
+mod events;
 mod placement;
