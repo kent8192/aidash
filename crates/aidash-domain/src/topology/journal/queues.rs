@@ -1017,7 +1017,7 @@ impl State {
 				.chain(delta.executions.keys())
 				.collect::<BTreeSet<_>>()
 			{
-				next.restore_legacy_binding(id);
+				self.restore_legacy_binding(&mut next, id);
 			}
 			self.queues.insert(name.clone(), next);
 		}
