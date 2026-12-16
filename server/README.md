@@ -90,8 +90,10 @@ another lost response requires another decision. A null cost is unknown.
 
 ### Recovering a pending embedding switch
 
-The Thread worker claims a pending settings revision for five minutes using
-the database clock. It commits that retry deadline before reading inputs
+The Thread worker handles up to two Tenants concurrently. A queued Tenant
+has no claim until a slot is available. At that point the worker claims the
+pending settings revision for five minutes using the database clock.
+It commits that retry deadline before reading inputs
 and renews it between inputs on longer builds. A stopped worker needs no
 manual reset. The next sweep after expiry can resume from exact saved
 receipts. An unanswered charge decision still blocks dispatch after expiry.
