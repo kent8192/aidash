@@ -536,6 +536,19 @@ async fn a_queue_starts_with_four_items_in_flight_and_the_rest_pending(
 	assert_eq!(runs.len(), 4, "only running items have a Run");
 	assert!(runs.values().all(|run| !tasks.contains(&run.task_id)));
 	assert_eq!(in_flight(&runs), 4);
+	let conductor = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	assert_eq!(
+		conductor.recovery.team_tasks.len(),
+		1,
+		"only the boundary participant wakes the Conductor"
+	);
+	assert!(
+		conductor
+			.recovery
+			.team_tasks
+			.iter()
+			.all(|t| !tasks.contains(t))
+	);
 	for item in q["items"].as_array().unwrap() {
 		assert_eq!(
 			item["child_task_id"].is_string(),
@@ -749,6 +762,28 @@ async fn a_full_window_with_no_responses_grows_after_a_quiet_minute(
 		"a quiet round completes: {q}"
 	);
 	assert_eq!(n(&q, "running"), 8, "{q}");
+	use aidash_domain::topology::journal::Change;
+	use std::collections::BTreeSet;
+	let events = committed_changes(&s, &[s.thread]).await;
+	let mut starts = BTreeSet::new();
+	let mut observations = BTreeSet::new();
+	for (tx, event) in events {
+		match event.change {
+			Change::Evaluated { .. } => {
+				observations.insert(tx);
+			}
+			Change::ItemDispatched { .. } => {
+				assert!(starts.insert(tx), "two Items started together");
+			}
+			_ => {}
+		}
+	}
+	assert_eq!(starts.len(), 8);
+	assert!(!observations.is_empty());
+	assert!(
+		observations.is_disjoint(&starts),
+		"a rolled-back start would lose scaling observations"
+	);
 }
 
 #[rstest::rstest]
@@ -1333,4 +1368,126 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 			.as_array()
 			.is_none_or(Vec::is_empty)
 	);
+}
+
+// Compare PostgreSQL inserting transactions, not just adjacent one-item
+// events. The Journal is append-only, so later progress cannot rewrite xmin.
+async fn committed_changes(
+	s: &Scenario,
+	streams: &[Uuid],
+) -> Vec<(String, aidash_domain::topology::journal::Event)> {
+	use aidash_server::database::native::query;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let sql = Query::select()
+		.expr_as(Expr::col("xmin").cast_as("text"), Alias::new("writer"))
+		.expr_as(Expr::col("event").cast_as("text"), Alias::new("payload"))
+		.from(Alias::new("subnode_journal_events"))
+		.and_where(Expr::col("subnode").is_in(streams.iter().copied()))
+		.order_by(Alias::new("subnode"), Order::Asc)
+		.order_by(Alias::new("sequence"), Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	query(&sql)
+		.fetch_all(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|row| {
+			let payload: String = row.try_get("payload").unwrap();
+			(
+				row.try_get("writer").unwrap(),
+				serde_json::from_str(&payload).unwrap(),
+			)
+		})
+		.collect()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn two_plan_queues_share_one_start_then_fill_without_an_evaluation(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::Change;
+	use aidash_server::authorization::services::execution::StepAuthority;
+	use std::collections::BTreeSet;
+	let s = Scenario::open(
+		&fixture,
+		false,
+		vec![call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Which batches?"}),
+		)],
+	)
+	.await;
+	let run = s.until(RunPhase::Waiting).await;
+	let f = &s.runtime;
+	let authority = StepAuthority::begin(f, &run).await.unwrap();
+	authority
+		.team_call(
+			f,
+			&run,
+			"goal_propose",
+			json!({"goal":"Process both batches."}),
+			"goal",
+		)
+		.await
+		.unwrap();
+	let append = |id: &str| {
+		json!({"operation":"append","task":{
+			"id":id,"deliverable":format!("Processed {id} batch"),"completion_criteria":"Every item is processed.",
+			"topology":queue_document(2),"dependencies":[]
+		}})
+	};
+	let plan = json!({"revision":0,"operations":[append("north"), append("south")]});
+	let input = json!({"document":plan.to_string()});
+	let first = authority
+		.task_plan_call(f, &run, "task_plan_apply", input.clone(), "both")
+		.await
+		.unwrap();
+	assert_eq!(first["violations"], json!([]), "{first}");
+	let card = s.card().await;
+	let streams = ["north", "south"]
+		.map(|id| serde_json::from_value::<Uuid>(card["task_plan"]["cards"][id].clone()).unwrap());
+	assert_ne!(streams[0], streams[1]);
+	let events = committed_changes(&s, &streams).await;
+	let mut waves = Vec::new();
+	let mut starts = Vec::new();
+	let mut bindings = Vec::new();
+	for (tx, event) in &events {
+		match &event.change {
+			Change::Enqueued { items, .. } => {
+				assert_eq!(items.len(), 2);
+				waves.push(tx);
+			}
+			Change::ItemDispatched { .. } | Change::Readmitted { .. } => starts.push(tx),
+			Change::ItemParticipantBound { .. } => bindings.push(tx),
+			Change::Evaluated { .. } => panic!("continuation consumed a scaling round"),
+			_ => {}
+		}
+	}
+	assert_eq!(waves.len(), 2);
+	assert_eq!(
+		waves[0], waves[1],
+		"the whole plan must be accepted together"
+	);
+	assert_eq!(starts.len(), 4, "fill both queues before the first sweep");
+	assert_eq!(
+		starts.iter().copied().collect::<BTreeSet<_>>().len(),
+		4,
+		"one Item per transaction across all plan entries"
+	);
+	assert!(
+		starts.contains(&waves[0]),
+		"acceptance includes the first eligible start"
+	);
+	assert_eq!(bindings, starts, "each Reader commits with its Item");
+	let replay = authority
+		.task_plan_call(f, &run, "task_plan_apply", input, "both")
+		.await
+		.unwrap();
+	assert_eq!(replay, first);
+	assert_eq!(committed_changes(&s, &streams).await.len(), events.len());
 }
