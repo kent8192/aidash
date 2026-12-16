@@ -8,7 +8,7 @@ use super::*;
 /// fits and a second does not.
 const LAYER_BYTES: u64 = 30 << 30;
 
-async fn space_capacity(c: &CoreFixture, bytes: u64) {
+pub(super) async fn space_capacity(c: &CoreFixture, bytes: u64) {
 	let id = c.runtime_space.unwrap();
 	let (status, space) = request(
 		&c.app,
