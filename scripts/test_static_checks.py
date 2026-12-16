@@ -397,6 +397,68 @@ class RouteGuardTests(unittest.TestCase):
         self.assertIn("first has no .with_route_middleware", error)
 
 
+class LockWaitTests(unittest.TestCase):
+    def test_nonblocking_queries_and_intentional_foreground_locks(self):
+        clean = """
+        pod.select_for_update()
+            .nowait().all_with_executor(tx);
+        queue.select_for_update().skip_locked();
+        run.lock(reinhardt::query::LockType::Update)
+            .lock_tables(["task_executions"])
+            .lock_behavior(reinhardt::query::LockBehavior::SkipLocked);
+        card.lock(LockType::NoKeyUpdate).lock_behavior(LockBehavior::Nowait);
+        "SELECT * FROM layers FOR UPDATE OF layer SKIP LOCKED";
+        r#"SELECT * FROM pods FOR KEY SHARE NOWAIT"#;
+        "pg_try_advisory_xact_lock(1)";
+        // lock-wait: an operator holds the ledger through commit.
+        lock_space(tx, tenant, space).await?;
+        // code.select_for_update()
+        /* blocking.lock(LockType::Share) */
+        tracing::info!("x.select_for_update()");
+        let guard = mutex.lock().await;
+        """
+        self.assertEqual(static_checks.lock_wait_errors("pool.rs", clean), [])
+
+    def test_a_neighbour_comment_or_other_builder_cannot_hide_a_wait(self):
+        for violation in (
+            "pod.select_for_update() /* .nowait() */.all_with_executor(tx)",
+            "run.for_update()", "row.lock_exclusive()", "row.lock_shared()",
+            "q.lock(\nLockType::KeyShare,\n)",
+            "root.lock(reinhardt::query::LockType::NoKeyUpdate)",
+            'r#"select * from x for no key update of x"#',
+            '"SELECT id FROM queue FOR SHARE"',
+            'Expr::cust("pg_advisory_xact_lock(?)")', "lock_space(tx, tenant, id)",
+        ):
+            with self.subTest(violation=violation):
+                code = ("// lock-wait: manual edit holds this row until commit.\n"
+                        "another.for_update();\n// lock-wait: \n"
+                        f"run({violation}, other.lock_behavior(LockBehavior::Nowait));\n"
+                        "free.select_for_update().skip_locked();")
+                [error] = static_checks.lock_wait_errors("cleanup.rs", code, 15)
+                self.assertIn("cleanup.rs:18:", error)
+
+    def test_inventory_includes_new_queue_modules_and_shared_helpers(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        for path in static_checks.SWEEP_FILES:
+            tree.write(path, "")
+        for path, functions in static_checks.SWEEP_FUNCTIONS.items():
+            tree.write(path, "".join(f"async fn {name}() {{\n}}\n" for name in functions))
+        check = static_checks.CHECKS["lock-waits"]
+        self.assertEqual(check(tree.root), [])
+        queue = f"{static_checks.CONDUCTOR}/work_queues/judge/next.rs"
+        shared = f"{static_checks.PODS}/inspection.rs"
+        tree.write(queue, "query.select_for_update();")
+        tree.write(shared, "fn edit() {\n row.for_update();\n}\n"
+                   "async fn task_info() {\n row.for_update();\n}\n")
+        errors = check(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertTrue(any(f"{shared}:5:" in error for error in errors))
+        self.assertTrue(any(f"{queue}:1:" in error for error in errors))
+        tree.write(shared, "")
+        self.assertIn("missing task_info", "\n".join(check(tree.root)))
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)
