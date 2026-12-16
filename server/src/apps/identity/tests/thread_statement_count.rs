@@ -83,6 +83,10 @@ async fn measured_read(
 	let ((status, body), recorded) =
 		statements::recorded(common::request(app, token, "GET", &path, Value::Null)).await;
 	assert_eq!(status, 200, "{body}");
+	assert!(
+		!recorded.is_empty(),
+		"the recorder must observe the Thread read"
+	);
 	eprintln!("THREAD_STATEMENTS {label} count={}", recorded.len());
 	let mut by_type = BTreeMap::new();
 	for statement in &recorded {
@@ -95,11 +99,13 @@ async fn measured_read(
 	(body, recorded.len())
 }
 
+// The SQL recorder follows the request future. Dispatch through the
+// production router directly so its queries run under that subscriber.
 #[rstest::rstest]
 #[tokio::test]
 async fn thread_read_statement_count_does_not_grow_with_rows(
 	#[future(awt)]
-	#[from(common::native_application)]
+	#[from(common::direct_application)]
 	#[with(aidash_server::http::Settings { actor_burst: 100_000, ..Default::default() })]
 	fixture: common::ApplicationFixture,
 ) {
@@ -143,7 +149,7 @@ async fn thread_read_statement_count_does_not_grow_with_rows(
 #[tokio::test]
 async fn thread_read_denied_task_and_message_stay_hidden(
 	#[future(awt)]
-	#[from(common::native_application)]
+	#[from(common::direct_application)]
 	#[with(aidash_server::http::Settings { actor_burst: 100_000, ..Default::default() })]
 	fixture: common::ApplicationFixture,
 ) {
