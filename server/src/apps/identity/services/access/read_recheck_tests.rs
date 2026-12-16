@@ -3109,6 +3109,76 @@ async fn a_read_the_policy_denies_pauses_the_step_naming_its_check(
 	);
 }
 
+#[rstest]
+#[tokio::test]
+async fn an_output_the_run_did_not_write_stays_one_of_its_reads(
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange: the member read a publication another Run wrote and never delivered to it. The
+	// member then publishes the same record again, as a Task handed into a Subnode is.
+	let fixture = fixture(database.await, 1).await;
+	let (member, _) = conductor_that_read_a_members_notice(&fixture).await;
+	let writer = finished_run(&fixture).await;
+	let foreign = Uuid::new_v4();
+	sqlx::query("INSERT INTO messages (id,tenant,thread_id,sender,content,idempotency_key,run_id) VALUES ($1,'acme',$2,'reader','Files',$3,$4)")
+		.bind(foreign)
+		.bind(fixture.thread)
+		.bind(format!("team-file-source:{writer}"))
+		.bind(writer)
+		.execute(fixture.driver())
+		.await
+		.unwrap();
+	let mut tx = fixture
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	deliver(
+		&mut *tx,
+		fixture.thread,
+		"message",
+		foreign,
+		Some(writer),
+		writer,
+	)
+	.await;
+	deliver(
+		&mut *tx,
+		fixture.thread,
+		"message",
+		foreign,
+		Some(member),
+		fixture.run,
+	)
+	.await;
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut *tx,
+		member,
+		fixture.thread,
+		&[("message".to_owned(), foreign)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let outputs: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM authorization_run_outputs WHERE run_id=$1 AND resource_id=$2",
+	)
+	.bind(member)
+	.bind(foreign)
+	.fetch_one(fixture.driver())
+	.await
+	.unwrap();
+	assert_eq!(outputs, 0, "a second publisher never owns the record");
+
+	// Act
+	let (visible, access) = walk_as(&fixture, fixture.run, fixture.run).await;
+
+	// Assert: only what the member wrote itself is skipped.
+	assert!(!visible);
+	access.finish(Ok(())).await.unwrap();
+}
+
 /// Member A read a file publication that sibling B published, and the lead read A's notice. While
 /// the lead's step walks A's reads, the question is whether B's publication reached A (#1430).
 #[rstest]

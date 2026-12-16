@@ -232,7 +232,11 @@ pub(crate) async fn publish(
 		edges.iter().copied().map(|edge| (edge, thread)).collect();
 	insert_edges(tx, &tenant, edge_rows).await?;
 
-	if let Some(producer) = publication.producer {
+	// The first publication names the producer. A later publication of the same record by
+	// another Run delivers it but never makes it that Run's own output (ADR 0218).
+	if let Some(producer) = publication.producer
+		&& stored_producer(tx, publication.content).await? == Some(producer)
+	{
 		insert_output_row(
 			tx,
 			&tenant,
@@ -244,6 +248,22 @@ pub(crate) async fn publish(
 		.await?;
 	}
 	Ok(edges)
+}
+
+async fn stored_producer(
+	tx: &mut dyn TransactionExecutor,
+	content: Content,
+) -> Result<Option<Uuid>> {
+	let (sql, values) = Query::select()
+		.column(Alias::new("producer_run_id"))
+		.from(Alias::new(AuthorizationPublication::table_name()))
+		.and_where(Expr::col("resource_kind").eq(Expr::value(content.kind.as_str())))
+		.and_where(Expr::col("resource_id").eq(Expr::value(content.id)))
+		.build(PostgresQueryBuilder);
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		return Ok(None);
+	};
+	Ok(row.get("producer_run_id").map_err(FrameworkError::from)?)
 }
 
 /// At Run admission and whenever a Run joins an Audience. Reads `authorization_publications`
