@@ -25,17 +25,13 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 	let location = native::query(
 		&Query::select()
 			.columns([("threads", "id"), ("threads", "conducted")])
+			// The worker may not UPDATE Directory rows. Use the same scoped
+			// NOWAIT key locks as event staging, before acquiring the Task.
+			.expr_as(
+				Expr::cust("public.aidash_lock_event_keys(threads.tenant, threads.node, threads.id) IS NOT NULL"),
+				"keys_locked",
+			)
 			.from("threads")
-			.inner_join(
-				"tenants",
-				Expr::col(("tenants", "name")).equals(("threads", "tenant")),
-			)
-			.inner_join(
-				"node_names",
-				Expr::col(("node_names", "tenant"))
-					.equals(("threads", "tenant"))
-					.and(Expr::col(("node_names", "name")).equals(("threads", "node"))),
-			)
 			.and_where(
 				Expr::col(("threads", "id")).in_subquery(
 					Query::select()
@@ -45,8 +41,6 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 						.to_owned(),
 				),
 			)
-			.lock(LockType::KeyShare)
-			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut *tx)

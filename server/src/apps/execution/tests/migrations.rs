@@ -672,6 +672,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0182_run_inputs"),
 	("identity", "0183_run_inputs_keys"),
 	("identity", "0184_merge_decisions_and_inputs"),
+	("identity", "0185_cache_placement"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -1065,7 +1066,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("registry"),
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
-	assert_eq!(head("identity"), ["0184_merge_decisions_and_inputs"]);
+	assert_eq!(head("identity"), ["0185_cache_placement"]);
 	assert_eq!(head("execution"), ["0309_merge_placement_and_cache"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0145_drop_task_plan_node_stops"]);

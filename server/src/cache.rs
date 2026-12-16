@@ -20,9 +20,9 @@ use std::sync::{
 use std::time::Duration;
 use uuid::Uuid;
 
-// Rebuild pre-v2 snapshots from events to recover confirmed migration stops.
-pub const SUBNODE_JOURNAL_FORMAT_VERSION: u32 = 2;
-pub const BINDING_SNAPSHOT_FORMAT_VERSION: u32 = 1;
+// Placement digests replace raw Cell and generation fields in both cache identities.
+pub const SUBNODE_JOURNAL_FORMAT_VERSION: u32 = 3;
+pub const BINDING_SNAPSHOT_FORMAT_VERSION: u32 = 2;
 
 const KEY_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC
 	.remove(b'-')
@@ -122,8 +122,8 @@ fn is_redis_url(url: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JournalIdentity {
 	pub deployment: String,
-	pub cell: String,
-	pub placement_generation: i64,
+	/// Tenant, Node, Cell and generation digest from PostgreSQL.
+	pub placement: String,
 	pub tenant: String,
 	pub node: String,
 	pub card_trace: Uuid,
@@ -156,8 +156,8 @@ pub struct LatestJournalPointer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindingIdentity {
 	pub deployment: String,
-	pub cell: String,
-	pub placement_generation: i64,
+	/// Tenant, Node, Cell and generation digest from PostgreSQL.
+	pub placement: String,
 	pub tenant: String,
 	pub node: String,
 	pub thread_id: Uuid,
@@ -187,11 +187,10 @@ pub fn journal_versioned_key(
 	sequence: u64,
 ) -> String {
 	format!(
-		"aidash:sj:v{}:d={}:c={}:pg={}:t={}:n={}:card={}:sub={}:hg={}:seq={}",
+		"aidash:sj:v{}:d={}:placement={}:t={}:n={}:card={}:sub={}:hg={}:seq={}",
 		format_version,
 		encode_part(&identity.deployment),
-		encode_part(&identity.cell),
-		identity.placement_generation,
+		encode_part(&identity.placement),
 		encode_part(&identity.tenant),
 		encode_part(&identity.node),
 		identity.card_trace,
@@ -208,11 +207,10 @@ pub fn journal_latest_key(
 	format_version: u32,
 ) -> String {
 	format!(
-		"aidash:sj:v{}:d={}:c={}:pg={}:t={}:n={}:card={}:sub={}:hg={}:latest",
+		"aidash:sj:v{}:d={}:placement={}:t={}:n={}:card={}:sub={}:hg={}:latest",
 		format_version,
 		encode_part(&identity.deployment),
-		encode_part(&identity.cell),
-		identity.placement_generation,
+		encode_part(&identity.placement),
 		encode_part(&identity.tenant),
 		encode_part(&identity.node),
 		identity.card_trace,
@@ -228,11 +226,10 @@ pub fn binding_snapshot_key(
 	format_version: u32,
 ) -> String {
 	format!(
-		"aidash:bs:v{}:d={}:c={}:pg={}:t={}:n={}:th={}:run={}:hg={}",
+		"aidash:bs:v{}:d={}:placement={}:t={}:n={}:th={}:run={}:hg={}",
 		format_version,
 		encode_part(&identity.deployment),
-		encode_part(&identity.cell),
-		identity.placement_generation,
+		encode_part(&identity.placement),
 		encode_part(&identity.tenant),
 		encode_part(&identity.node),
 		identity.thread_id,
@@ -816,8 +813,7 @@ mod tests {
 	fn sample_identity(subnode: Uuid) -> JournalIdentity {
 		JournalIdentity {
 			deployment: "aidash://node-a".into(),
-			cell: "default".into(),
-			placement_generation: 0,
+			placement: "placement-a".into(),
 			tenant: "acme".into(),
 			node: "node-1".into(),
 			card_trace: Uuid::from_u128(10),
@@ -963,8 +959,7 @@ mod tests {
 		);
 		let key = journal_versioned_key(&a, 2, SUBNODE_JOURNAL_FORMAT_VERSION, 99);
 		assert!(key.contains("d=aidash%3A%2F%2Fnode-a"));
-		assert!(key.contains("c=default"));
-		assert!(key.contains("pg=0"));
+		assert!(key.contains("placement=placement-a"));
 		assert!(key.contains("t=acme"));
 		assert!(key.contains("n=node-1"));
 		assert!(key.contains(&format!("card={}", a.card_trace)));
