@@ -1,5 +1,6 @@
 //! Reconcile mounted filesystems independently of Pod lease renewal.
 use super::*;
+use crate::database::sweep;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Deserialize)]
@@ -156,6 +157,7 @@ pub(in crate::apps::execution::repositories::task_pods) async fn poll(
 	runner: &impl RunnerTransport,
 	config: &crate::config::ScratchOperatorPolicy,
 ) -> Result<()> {
+	let _pass = sweep::Pass::start("storage_pressure");
 	let reply = runner.request("GET", "/v2/storage-capacity", None).await;
 	let response = reply.as_ref().ok().cloned().unwrap_or_default();
 	cluster::observe(store, &response);
@@ -226,17 +228,21 @@ pub(in crate::apps::execution::repositories::task_pods) async fn poll(
 	work.sort_by_key(|(priority, pod, _)| (*priority, pod.id));
 	let mut reclaimed = HashSet::new();
 	for (_, pod, reading) in work {
-		if let Err(error) = reconcile(
-			store,
-			runner,
-			&pod,
-			reading.as_ref(),
-			profile,
-			now,
-			&mut reclaimed,
-			config,
+		if let Err(error) = sweep::attempt(
+			"storage_pressure",
+			pod.id,
+			reconcile(
+				store,
+				runner,
+				&pod,
+				reading.as_ref(),
+				profile,
+				now,
+				&mut reclaimed,
+				config,
+			),
 		)
-		.await
+		.await && !sweep::busy(&error)
 		{
 			tracing::warn!(%error,pod=%pod.id,"Task Layer storage deferred");
 		}
@@ -252,7 +258,13 @@ async fn pool_room(
 	pool: &str,
 	free: u64,
 ) -> Result<(usize, u64)> {
-	lock_space(tx, &format!("storage-pool:{pool}"), Uuid::nil()).await?;
+	let ledger = format!("storage-pool:{pool}");
+	if sweep::active() {
+		require_space_nowait(tx, &ledger, Uuid::nil()).await?;
+	} else {
+		// lock-wait: operator expansion serializes pool reservations until commit.
+		lock_space(tx, &ledger, Uuid::nil()).await?;
+	}
 	let reservations = TaskLayer::objects()
 		.filter(TaskLayer::field_storage_pool().eq(Some(pool.to_owned())))
 		.filter(TaskLayer::field_pending_bytes().is_not_null())
@@ -322,10 +334,11 @@ async fn reconcile(
 	else {
 		return Ok(());
 	};
-	lock_space(&mut *tx, tenant, space).await?;
+	require_space_nowait(&mut *tx, tenant, space).await?;
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;
@@ -348,6 +361,7 @@ async fn reconcile(
 		.filter(TaskLayer::field_tenant().eq(tenant.clone()))
 		.filter(TaskLayer::field_released_at().is_null())
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
@@ -545,11 +559,12 @@ async fn release_failed(
 	answer: &serde_json::Value,
 ) -> Result<()> {
 	let mut tx = store.pool.begin(&scope()).await?;
-	lock_space(&mut *tx, &found.tenant, found.scratch_space_id).await?;
+	require_space_nowait(&mut *tx, &found.tenant, found.scratch_space_id).await?;
 	let Some(mut pod) = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(found.id))
 		.filter(TaskPod::field_generation().eq(found.generation))
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
@@ -561,6 +576,7 @@ async fn release_failed(
 		.filter(TaskLayer::field_id().eq(r.layer_id))
 		.filter(TaskLayer::field_released_at().is_null())
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?

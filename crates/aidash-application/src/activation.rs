@@ -436,7 +436,7 @@ pub async fn publish(
 	let rows = repository.publish_batch(token, position).await?;
 	// Record broker acknowledgements outside the Visibility Epoch.
 	drop(visibility);
-	let count = rows.len();
+	let mut count = 0;
 	let stream = position.map(|p| p.created);
 	let mut sends = futures_util::stream::iter(rows.into_iter().map(|row| async move {
 		let Publish::Stored { sequence } = transport
@@ -453,7 +453,14 @@ pub async fn publish(
 	.buffer_unordered((repository.publication_pool_size() / 2).max(1));
 	let mut backpressured = false;
 	while let Some(result) = sends.next().await {
-		backpressured |= !result?;
+		match result {
+			Ok(true) => count += 1,
+			Ok(false) => backpressured = true,
+			// The broker stored this exact epoch. Leave the unconfirmed
+			// receipt for its token expiry and drain all sibling sends.
+			Err(crate::Error::ActivationObligationBusy) => continue,
+			Err(error) => return Err(error),
+		}
 	}
 	Ok(if backpressured {
 		Publication::Backpressured

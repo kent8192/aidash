@@ -722,3 +722,185 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 		&vec![json!({"pod_id": placed.fence.pod_id, "generation": 1})]
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_release_passes_a_locked_task_and_returns_after_unlock(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let (first, first_pod, _) = rig.pruned_dead_layer(b"held").await;
+	let (other, other_pod, _) = rig.pruned_dead_layer(b"free").await;
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert!(
+		inspection::task_info(&mut *holder, first.task_id, true)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		cleanup::release(&rig.store),
+	)
+	.await
+	.expect("a busy Task must not stop the release sweep")
+	.unwrap();
+	assert!(rig.pod(first_pod.id).await.is_some());
+	assert!(rig.layer(first.id).await.released_at.is_none());
+	assert!(rig.pod(other_pod.id).await.is_none());
+	assert!(rig.layer(other.id).await.released_at.is_some());
+	holder.rollback().await.unwrap();
+	cleanup::release(&rig.store).await.unwrap();
+	assert!(rig.pod(first_pod.id).await.is_none());
+	assert!(rig.layer(first.id).await.released_at.is_some());
+	assert_eq!(rig.runner.lock().unwrap().deleted_spaces.len(), 2);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other_receipts(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let (_, template, _) = rig.pruned_dead_layer(b"reserved").await;
+	let (busy, free, replaced) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	for id in [busy, free, replaced] {
+		let mut pod = template.clone();
+		pod.id = id;
+		pod.task_id = None;
+		pod.layer_id = None;
+		pod.state = "pooled".into();
+		pod.lease_expires_at = Some(Utc::now() + LEASE_DURATION);
+		pod.generation = if id == replaced { 2 } else { 1 };
+		TaskPod::objects()
+			.insert_with_executor(&mut *tx, &pod)
+			.await
+			.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let locked = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(busy))
+		.select_for_update()
+		.all_with_executor(&mut *holder)
+		.await
+		.unwrap();
+	assert_eq!(locked.len(), 1);
+	// The capacity decision requires the complete ledger. It must not
+	// drain or reuse a partial set of spare Pods.
+	let refusal = tokio::time::timeout(
+		std::time::Duration::from_secs(3),
+		pool::drain_unused(&rig.store, "acme", rig.space),
+	)
+	.await
+	.expect("warm capacity inspection must yield")
+	.unwrap_err();
+	assert!(refusal.has_database_code("55P03"), "{refusal}");
+	assert_eq!(rig.pod(free).await.unwrap().state, "pooled");
+	holder.rollback().await.unwrap();
+	assert!(
+		pool::drain_unused(&rig.store, "acme", rig.space)
+			.await
+			.unwrap()
+	);
+	assert_eq!(rig.pod(free).await.unwrap().state, "draining");
+
+	// Once retired by the Runner, each fenced receipt is independent.
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let locked = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(busy))
+		.select_for_update()
+		.all_with_executor(&mut *holder)
+		.await
+		.unwrap();
+	assert_eq!(locked.len(), 1);
+	let apply = || {
+		pool::finish_retirements(
+			&rig.store,
+			"acme",
+			rig.space,
+			vec![(busy, 1), (free, 1), (replaced, 1)],
+		)
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(3), apply())
+		.await
+		.expect("one locked Pod must not delay other retirement receipts")
+		.unwrap();
+	assert_eq!(rig.pod(busy).await.unwrap().state, "draining");
+	assert!(rig.pod(free).await.is_none());
+	assert_eq!(rig.pod(replaced).await.unwrap().generation, 2);
+	holder.rollback().await.unwrap();
+	apply().await.unwrap();
+	assert!(rig.pod(busy).await.is_none());
+	assert_eq!(rig.pod(replaced).await.unwrap().generation, 2);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_implicit_write_wait_is_bounded_and_does_not_change_foreground_transactions(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::database::{native, sweep};
+	use reinhardt::query::{IntoIden as _, SimpleExpr};
+
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let (_, pod, _) = rig.pruned_dead_layer(b"held").await;
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let rows = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(pod.id))
+		.select_for_update()
+		.all_with_executor(&mut *holder)
+		.await
+		.unwrap();
+	assert_eq!(rows.len(), 1);
+	let setting = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"current_setting".into_iden(),
+			vec![Expr::value("lock_timeout").into()],
+		))
+		.to_string(PostgresQueryBuilder);
+	let ordinary: String = native::query_scalar(&setting)
+		.scalar_one(&mut *holder)
+		.await
+		.unwrap();
+
+	let mut bounded = sweep::bounded(rig.store.control_pool.begin(&rig.scope))
+		.await
+		.unwrap();
+	let budget: String = native::query_scalar(&setting)
+		.scalar_one(&mut *bounded)
+		.await
+		.unwrap();
+	assert_eq!(budget, "1ms");
+	let update = Query::update()
+		.table("execution_task_pods")
+		.value("state", "lost")
+		.and_where(Expr::col("id").eq(Expr::value(pod.id)))
+		.to_string(PostgresQueryBuilder);
+	let result = tokio::time::timeout(
+		std::time::Duration::from_secs(3),
+		native::query(&update).execute(&mut *bounded),
+	)
+	.await
+	.expect("implicit UPDATE must yield");
+	let Err(error) = result else {
+		panic!("updated a locked Pod")
+	};
+	assert!(sweep::busy(&error), "{error}");
+	assert!(error.is_transient_database());
+	bounded.rollback().await.unwrap();
+	holder.rollback().await.unwrap();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let restored: String = native::query_scalar(&setting)
+		.scalar_one(&mut *tx)
+		.await
+		.unwrap();
+	assert_eq!(restored, ordinary);
+	tx.commit().await.unwrap();
+	assert_eq!(rig.pod(pod.id).await.unwrap().state, pod.state);
+}

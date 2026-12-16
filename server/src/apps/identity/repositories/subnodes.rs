@@ -379,16 +379,22 @@ pub(crate) async fn lock_for_queue(
 	tenant: &str,
 	id: SubnodeId,
 ) -> crate::Result<Subnode> {
-	lock_pair(tx, tenant, id, Some(LockBehavior::Nowait))
+	lock_pair(tx, tenant, id, PairUse::Queue)
 		.await?
 		.ok_or(crate::Error::Forbidden)
+}
+
+/// Both records are mandatory. Skipping either would change the identity of the pair.
+enum PairUse {
+	Management,
+	Queue,
 }
 
 async fn lock_pair(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	tenant: &str,
 	id: SubnodeId,
-	behavior: Option<LockBehavior>,
+	usage: PairUse,
 ) -> crate::Result<Option<Subnode>> {
 	// A participant can dispatch a queue owned by another Run. Discover
 	// the actual creator and take its lock before locking the Subnode.
@@ -409,20 +415,26 @@ async fn lock_pair(
 	run.column("id")
 		.from("task_executions")
 		.and_where(Expr::col("tenant").eq(tenant))
-		.and_where(Expr::col("id").eq(Expr::value(creator)))
-		.lock(LockType::NoKeyUpdate);
+		.and_where(Expr::col("id").eq(Expr::value(creator)));
 	let mut subnode = Query::select();
 	subnode
 		.column(ColumnRef::Asterisk)
 		.from("subnodes")
 		.and_where(Expr::col("tenant").eq(tenant))
-		.and_where(Expr::col("id").eq(Expr::value(id.0)))
-		.lock(LockType::Update);
-	// Dispatch can already own Task Pod and event locks. Neither required
-	// row may wait behind the Tool holding a Thread for use (#1746).
-	if let Some(behavior) = behavior {
-		run.lock_behavior(behavior);
-		subnode.lock_behavior(behavior);
+		.and_where(Expr::col("id").eq(Expr::value(id.0)));
+	// Dispatch can already own Task Pod and event locks. A sweep also needs to
+	// reach other candidates while either record is unavailable (#1746, #1734).
+	if matches!(usage, PairUse::Queue) || crate::database::sweep::active() {
+		run.lock(LockType::NoKeyUpdate)
+			.lock_behavior(LockBehavior::Nowait);
+		subnode
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait);
+	} else {
+		// lock-wait: foreground management serializes the creator through commit.
+		run.lock(LockType::NoKeyUpdate);
+		// lock-wait: after the creator, serialize foreground edits of this Subnode.
+		subnode.lock(LockType::Update);
 	}
 	let (sql, values) = run.build(PostgresQueryBuilder);
 	tx.fetch_optional(&sql, convert_values(values))
@@ -472,7 +484,7 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 			&mut **self.access.tx,
 			&self.access.identity.tenant,
 			id,
-			None,
+			PairUse::Management,
 		)
 		.await
 		.map_err(Into::into)

@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|auxiliary-audit|event-writers|transaction-ownership|provenance-projection|runner-codes|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|auxiliary-audit|event-writers|lock-waits|transaction-ownership|provenance-projection|runner-codes|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -462,6 +462,120 @@ def check_event_writers(root):
     return errors
 
 
+# Independent sweeps and the queries they call (#1734). Include complete
+# modules where possible. For shared adapters check only the named functions.
+APPS = "server/src/apps"
+PODS = f"{APPS}/execution/repositories/task_pods"
+ACTIVATION = f"{APPS}/execution/activation/repositories"
+CONDUCTOR = f"{APPS}/identity/services/execution/conductor"
+SWEEP_FILES = (
+    *(f"{PODS}/{name}.rs" for name in (
+        "cleanup", "unsaved", "pool", "checkpoints", "preservation",
+        "wait_release", "storage/reconcile",
+    )),
+    f"{APPS}/execution/repositories/work_queue_signals.rs",
+    f"{ACTIVATION}.rs", f"{ACTIVATION}/durable.rs", f"{ACTIVATION}/scheduling.rs",
+    f"{CONDUCTOR}/work_queues.rs", f"{CONDUCTOR}/work_queues/judge.rs",
+    f"{CONDUCTOR}/work_queues/outbox.rs",
+)
+SWEEP_FUNCTIONS = {
+    f"{PODS}.rs": ("lock_generation", "end_incarnation", "require_space_nowait", "try_lock_space"),
+    f"{PODS}/bases.rs": ("lock_content", "collect_version", "collect_versions"),
+    f"{PODS}/inspection.rs": ("task_info",),
+    f"{APPS}/execution/models/input_ledger.rs": ("locked_run", "queue_receiver", "locked_run_with"),
+    f"{APPS}/identity/repositories/subnodes.rs": ("lock", "lock_for_queue", "lock_pair"),
+    f"{APPS}/execution/repositories/operations/pods.rs": ("context",),
+    f"{APPS}/execution/repositories/store/run_state.rs": ("claim_failure_delivery",),
+    f"{APPS}/execution/repositories/store.rs": ("lease_run", "lease_run_in"),
+    f"{APPS}/execution/capabilities/services/operations.rs": ("task_layer_checkpoints",),
+    f"{APPS}/workspaces/repositories/scratch.rs": ("load_with_lock",),
+    f"{CONDUCTOR}/teams.rs": ("root_for_pass", "root_available"),
+}
+
+# Keep offsets while separating SQL literals from Rust and comments. Match
+# the behavior on this very builder, never another lock in the same statement.
+RUST_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|r(#+)".*?"\1|"(?:\\.|[^"\\])*"', re.S)
+ROW_LOCK = re.compile(
+    r"\.\s*(?P<orm>(?:select_)?for_update|lock_exclusive|lock_shared)\s*\(\s*\)"
+    r"|\.\s*lock\s*\(\s*(?P<query>(?:[\w:]+::)?LockType\s*::\s*\w+|lock)\s*,?\s*\)"
+    r"|\block_space\s*\("
+)
+BEHAVIOR = re.compile(
+    r"\s*(?:\.\s*lock_tables\s*\([^;]*?\)\s*)?"
+    r"\.\s*lock_behavior\s*\(\s*(?:[\w:]+::)?LockBehavior\s*::\s*(?:SkipLocked|Nowait)\s*,?\s*\)"
+)
+SQL_LOCK = re.compile(
+    r"\bpg_advisory_(?:xact_)?lock(?:_shared)?\s*\("
+    r"|\bFOR\s+(?:NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b", re.I,
+)
+SQL_BEHAVIOR = re.compile(
+    r'(?:\s+OF\s+[\w."]+(?:\s*,\s*[\w."]+)*)?\s+(?:NOWAIT|SKIP\s+LOCKED)\b', re.I,
+)
+
+
+def lock_wait_errors(path, source, first_line=1):
+    skipped = []
+    notes = set()
+
+    def mask(token):
+        text = token.group()
+        if re.fullmatch(r"// lock-wait: \S.*", text):
+            notes.add(source.count("\n", 0, token.start()) + 2)
+        if not text.startswith("/"):
+            for match in SQL_LOCK.finditer(text):
+                if not SQL_BEHAVIOR.match(text, match.end()):
+                    skipped.append(token.start() + match.start())
+        return re.sub(r"[^\n]", " ", text)
+
+    rust = RUST_TOKEN.sub(mask, source)
+    for match in ROW_LOCK.finditer(rust):
+        if match["orm"] and re.match(r"\s*\.\s*(nowait|skip_locked)\s*\(\s*\)", rust[match.end():]):
+            continue
+        if match["query"] and BEHAVIOR.match(rust, match.end()):
+            continue
+        skipped.append(match.start())
+    errors = []
+    for offset in sorted(skipped):
+        line = source.count("\n", 0, offset) + 1
+        if line in notes:
+            notes.remove(line)
+            continue
+        errors.append(
+            f"{path}:{first_line + line - 1}: unclassified blocking lock in a sweep. "
+            "Use NOWAIT for required rows, SKIP LOCKED for independent claims, "
+            "or explain an intentional wait immediately above with // lock-wait: <reason>."
+        )
+    return errors
+
+
+def check_lock_waits(root):
+    paths = set(SWEEP_FILES)
+    for path in (root / CONDUCTOR / "work_queues").rglob("*.rs"):
+        if path.name != "receiver_contention.rs":  # test fixture that deliberately holds a lock
+            paths.add(str(path.relative_to(root)))
+    errors = []
+    for path in sorted(paths | SWEEP_FUNCTIONS.keys()):
+        if not (root / path).is_file():
+            errors.append(f"{path}: update the lock-waits inventory after moving a sweep")
+            continue
+        source = (root / path).read_text()
+        if path in paths:
+            errors.extend(lock_wait_errors(path, source))
+            continue
+        for name in SWEEP_FUNCTIONS[path]:
+            # Rustfmt aligns a function's closing brace with its declaration.
+            function = re.search(
+                rf"^([ \t]*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn {name}\b.*?^\1}}",
+                source, re.M | re.S,
+            )
+            if function is None:
+                errors.append(f"{path}: update lock-waits for missing {name}()")
+                continue
+            line = source.count("\n", 0, function.start()) + 1
+            errors.extend(lock_wait_errors(path, function.group(), line))
+    return errors
+
+
 # A lexical guard for application code. Indirect calls (including trait
 # implementations) are checked by Bounded::admit during borrowed callbacks.
 CHECKOUT = re.compile(
@@ -575,6 +689,7 @@ def check_transaction_ownership(root):
 CHECKS = {
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
+    "lock-waits": check_lock_waits,
     "transaction-ownership": check_transaction_ownership,
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,

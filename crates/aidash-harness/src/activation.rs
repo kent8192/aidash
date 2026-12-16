@@ -335,17 +335,25 @@ impl Runtime {
 				Err(error) => Err(error),
 			};
 			match result {
+				Err(aidash_application::Error::ActivationObligationBusy) => {
+					// receive() already deferred the message. The repository
+					// groups these refusals by obligation, independently of Runs.
+					contention = Contention::default();
+					tokio::time::sleep(Duration::from_millis(100)).await;
+				}
 				Err(aidash_application::Error::RunLockContended) => {
 					metrics::counter!("aidash_activation_run_lock_contention_total").increment(1);
 					if contention.contended(Instant::now()) {
 						tracing::warn!(
-							"activation Run row lock contention has lasted at least 30 seconds"
+							consecutive_skips = contention.skips,
+							elapsed_seconds = contention.elapsed().as_secs(),
+							"activation delivery continues to encounter busy Runs"
 						);
 					}
 					tokio::time::sleep(Duration::from_millis(100)).await;
 				}
 				Err(error) => {
-					contention.clear();
+					contention = Contention::default();
 					if error.is_external() {
 						self.failed.store(true, Ordering::Release);
 					}
@@ -394,15 +402,16 @@ impl Runtime {
 /// contention are normal while it lasts; only a silence this long ends it.
 const CONTENTION_GAP: Duration = Duration::from_secs(5);
 /// How long contention lasts before the worker warns once.
-const CONTENTION_WARNING: Duration = Duration::from_secs(30);
+const CONTENTION_WARNING: Duration = Duration::from_secs(60);
 
 /// Run row lock contention that a worker keeps meeting (#715). Without the gap,
-/// two contentions far apart would add up to one that "lasted 30 seconds".
+/// two contentions far apart would look like sustained contention.
 #[derive(Default)]
 struct Contention {
 	since: Option<Instant>,
 	last: Option<Instant>,
 	warned: bool,
+	skips: u64,
 }
 impl Contention {
 	/// Records a contended pass and says whether to warn: true once per
@@ -414,15 +423,29 @@ impl Contention {
 		{
 			self.since = Some(now);
 			self.warned = false;
+			self.skips = 0;
 		}
 		self.last = Some(now);
+		self.skips += 1;
 		let lasted = now.duration_since(*self.since.get_or_insert(now));
 		let warn = !self.warned && lasted >= CONTENTION_WARNING;
 		self.warned |= warn;
 		warn
 	}
-	/// A delivery went through or failed another way: the contention is over.
+	fn elapsed(&self) -> Duration {
+		self.last
+			.zip(self.since)
+			.map_or(Duration::ZERO, |(last, first)| last.duration_since(first))
+	}
+	/// This is a worker-level signal. A different delivery may have succeeded.
 	fn clear(&mut self) {
+		if self.warned {
+			tracing::info!(
+				consecutive_skips = self.skips,
+				elapsed_seconds = self.elapsed().as_secs(),
+				"activation delivery resumed after contention"
+			);
+		}
 		*self = Self::default();
 	}
 }

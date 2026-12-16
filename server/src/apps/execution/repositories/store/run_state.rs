@@ -72,7 +72,9 @@ impl Store {
 		seconds: i32,
 	) -> Result<Option<FailureDelivery>> {
 		let scope = &TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
-		let mut tx = self.pool.begin(scope).await?;
+		let _pass = crate::database::sweep::Pass::start("activation_failure_delivery");
+		let mut cursor = self.recovery_cursors.delivery.lock().await;
+		let mut tx = crate::database::sweep::bounded(self.pool.begin(scope)).await?;
 		let now: DateTime<Utc> = crate::database::native::query_scalar(
 			&Query::select()
 				.expr(Expr::cust("CURRENT_TIMESTAMP"))
@@ -80,7 +82,6 @@ impl Store {
 		)
 		.scalar_one(&mut *tx)
 		.await?;
-		let mut cursor = self.recovery_cursors.delivery.lock().await;
 		let mut query = Query::select()
 			.column(reinhardt::query::ColumnRef::Asterisk)
 			.from(a("task_executions"))

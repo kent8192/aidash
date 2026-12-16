@@ -442,3 +442,57 @@ async fn candidates_put_the_oldest_run_of_every_card_before_any_second_run(
 	assert_eq!(first, [runs[0].id, runs[2].id, runs[1].id]);
 	assert_eq!(after, [runs[2].id, runs[1].id]);
 }
+
+#[rstest]
+#[tokio::test]
+async fn sweep_recovery_leases_beyond_a_locked_page_then_revisits_it(
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	let database = database.await;
+	let store = Store::from_pool(
+		database.connection.into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://recovery-page").unwrap(),
+	)
+	.await
+	.unwrap();
+	database.tenant("acme").await;
+	let mut db = database.lease.handle();
+	let mut ids = Vec::new();
+	for age in (1..=129).rev() {
+		let record = Record {
+			id: Uuid::new_v4(),
+			task_id: Uuid::new_v4(),
+			updated_at: Utc::now() - Duration::minutes(age),
+			..run.clone()
+		};
+		Record::objects()
+			.create_with_conn(&mut db, &record)
+			.await
+			.unwrap();
+		ids.push(record.id);
+	}
+	let mut holder = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let locked = Record::objects()
+		.filter(Record::field_id().is_in(ids[..128].to_vec()))
+		.select_for_update()
+		.all_with_executor(&mut *holder)
+		.await
+		.unwrap();
+	assert_eq!(locked.len(), 128);
+	let worker = Uuid::new_v4();
+	let claimed = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		store.lease_run(worker, 30),
+	)
+	.await
+	.expect("a recovery scan must not wait for other claims")
+	.unwrap()
+	.expect("the first free Run is on the second page");
+	assert_eq!(claimed.id, ids[128]);
+	assert_eq!(claimed.lease_owner, Some(worker));
+	holder.rollback().await.unwrap();
+	let next = store.lease_run(worker, 30).await.unwrap().unwrap();
+	assert_eq!(next.id, ids[0]);
+	assert_eq!(next.revision, 1);
+}

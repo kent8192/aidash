@@ -108,10 +108,25 @@ pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &mut Saved) 
 }
 
 pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false).await
+	root_available(access, root, false, false).await
 }
 
-async fn root_available(access: &mut Access, root: Uuid, include_closed: bool) -> Result<bool> {
+/// Never turn a busy Card into a closed or missing one. The error must
+/// reach the owner so journal changes and required deliveries roll back.
+pub(super) async fn root_for_pass(
+	access: &mut Access,
+	root: Uuid,
+	evaluating: bool,
+) -> Result<bool> {
+	root_available(access, root, false, evaluating).await
+}
+
+async fn root_available(
+	access: &mut Access,
+	root: Uuid,
+	include_closed: bool,
+	evaluating: bool,
+) -> Result<bool> {
 	let mut query = Query::select();
 	query
 		.column(Alias::new("id"))
@@ -122,6 +137,11 @@ async fn root_available(access: &mut Access, root: Uuid, include_closed: bool) -
 	if !include_closed {
 		query.and_where(Expr::col("closed_at").is_null());
 	}
+	if evaluating {
+		query
+			.lock(reinhardt::query::LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+	}
 	Ok(native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut **access.tx)
 		.await?
@@ -131,7 +151,7 @@ async fn root_available(access: &mut Access, root: Uuid, include_closed: bool) -
 /// The last return can close the Card while the submitter is still
 /// inspecting its manifest. Only existing, authorized Runs can read history.
 pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) -> Result<()> {
-	if !root_available(access, root, true).await? {
+	if !root_available(access, root, true, false).await? {
 		return Err(Error::Forbidden);
 	}
 	let context = access.context.clone();
