@@ -677,6 +677,29 @@ pub(crate) async fn uploaded(store: &Store, access: &mut Access, id: Uuid) -> Re
 	})
 }
 
+/// Re-lock the same unexpired upload for publication after private PNG
+/// decoding. A competing claim supersedes the calculation. No second blob
+/// fetch is needed because the assembled bytes are content-addressed.
+pub(crate) async fn recheck_attachment(
+	access: &mut Access,
+	file: &UploadedFile,
+) -> Result<Option<Value>> {
+	let row = load(access, file.id).await?;
+	if let Some(claim) = row.claim {
+		return Ok(Some(serde_json::from_str(&claim)?));
+	}
+	if row.digest.as_deref() != Some(file.digest.as_str())
+		|| row.sha256 != file.digest
+		|| row.received != row.length
+		|| row.length as u64 != file.size
+		|| row.media_type != file.media_type
+		|| row.filename != file.filename
+	{
+		return Err(Error::Conflict("attachment upload changed".into()));
+	}
+	Ok(None)
+}
+
 /// Records that a consumer took the upload. A second consumer is refused.
 /// The row stops naming its blob, so the blob lives exactly as long as what
 /// took it does; the row stays until it expires to answer replays.
