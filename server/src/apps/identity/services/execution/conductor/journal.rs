@@ -1101,19 +1101,45 @@ mod tests {
 		// Saved::change without a Store refuses to silently drop effects.
 		// `record_run_ended_in` appended outside `saved`, so read it again.
 		let mut saved = read(&mut *tx, card.id).await.unwrap().unwrap();
+		let sequence = saved.state.sequence;
+		let stop = Change::Stopped {
+			scope: Stop::Parent,
+			reason: "parent cancelled".into(),
+		};
+		let key = "stop-without-store";
 		let err = saved
-			.change(
-				&mut *tx,
-				Change::Stopped {
-					scope: Stop::Parent,
-					reason: "parent cancelled".into(),
-				},
-				"stop-without-store".into(),
-			)
+			.change(&mut *tx, stop.clone(), key.into())
 			.await
 			.unwrap_err();
 		assert!(err.to_string().contains("Store"), "{err}");
+		assert_eq!(saved.state.sequence, sequence);
+		assert!(saved.runtime.stopped.is_none());
+		assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), events.len());
+		tx.commit().await.unwrap();
 
+		// An error handled by the caller must not consume the receipt. Retry
+		// after commit with a Store, then redeliver the same command.
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let mut saved = read(&mut *tx, card.id).await.unwrap().unwrap();
+		saved
+			.change_in(&store, &mut *tx, stop.clone(), key.into())
+			.await
+			.unwrap();
+		let cancelled = goals::task(&mut *tx, worker_task.id, false).await.unwrap();
+		assert_eq!(cancelled.status, aidash_domain::TaskStatus::Cancelled);
+		assert_eq!(saved.state.sequence, sequence + 1);
+		saved
+			.change_in(&store, &mut *tx, stop, key.into())
+			.await
+			.unwrap();
+		assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), events.len() + 1);
+		assert_eq!(
+			goals::task(&mut *tx, worker_task.id, false)
+				.await
+				.unwrap()
+				.revision,
+			cancelled.revision
+		);
 		tx.commit().await.unwrap();
 	}
 }
