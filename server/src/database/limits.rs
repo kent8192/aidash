@@ -22,7 +22,14 @@ use reinhardt::query::{
 	Alias, Expr, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, Values,
 };
 use sqlx::postgres::PgConnectOptions;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+	future::Future,
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
+	time::Duration,
+};
 
 const SETTING: &str = "statement_timeout";
 const LIMIT_ENV: &str = "AIDASH_DATABASE_STATEMENT_TIMEOUT_SECONDS";
@@ -90,6 +97,7 @@ pub(super) fn pool_backend(
 	// check (ADR 0153) lives here.
 	Arc::new(Bounded {
 		inner: PostgresBackend::new(pool),
+		active: Arc::default(),
 		deadline,
 		name,
 		size,
@@ -211,6 +219,7 @@ macro_rules! checked {
 
 pub(super) struct Bounded {
 	inner: PostgresBackend,
+	active: Arc<AtomicUsize>,
 	deadline: Option<Duration>,
 	name: Option<&'static str>,
 	size: usize,
@@ -254,12 +263,36 @@ fn connections_exhausted() -> reinhardt::core::exception::Error {
 	.into()
 }
 
+// Control and fixture pools have no fair-share gate. Track their owners
+// too, so an independent child never queues behind a saturated parent.
+struct Admission {
+	active: Arc<AtomicUsize>,
+	_permit: Option<Permit>,
+}
+
+impl Drop for Admission {
+	fn drop(&mut self) {
+		self.active.fetch_sub(1, Ordering::Relaxed);
+	}
+}
+
 impl Bounded {
-	async fn admit(&self) -> DriverResult<Option<Permit>> {
-		match &self.fair {
-			Some(fair) => Ok(Some(fair.borrow().await?)),
-			None => Ok(None),
+	async fn admit(&self) -> DriverResult<Admission> {
+		let independent = super::native::ownership::independent()?;
+		let permit = match &self.fair {
+			Some(fair) if independent => Some(fair.continuation()?),
+			Some(fair) => Some(fair.borrow().await?),
+			None => None,
+		};
+		let previous = self.active.fetch_add(1, Ordering::Relaxed);
+		let admission = Admission {
+			active: self.active.clone(),
+			_permit: permit,
+		};
+		if independent && previous >= self.size {
+			return Err(pool_busy(self.name.unwrap_or("unnamed"), self.size));
 		}
+		Ok(admission)
 	}
 
 	async fn run<T>(&self, work: impl Future<Output = DriverResult<T>>) -> DriverResult<T> {
@@ -521,7 +554,7 @@ struct BoundedTransaction {
 	/// Once the deadline passed, the connection is gone in all but name: nothing
 	/// more is sent on it, and dropping it returns its pool slot.
 	unanswered: bool,
-	_permit: Option<Permit>,
+	_permit: Admission,
 }
 
 impl BoundedTransaction {

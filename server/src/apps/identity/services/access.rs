@@ -954,7 +954,12 @@ impl Access {
 		Self::under_lease_on(lease, &lease.pool).await
 	}
 	pub(crate) async fn under_lease_on(lease: &Self, pool: &Pool) -> Result<Self> {
-		let mut tx = pool.begin(&lease.identity.tenancy()?).await?;
+		if !lease.tx.is_active() {
+			return Err(Error::Conflict(
+				"authorization transaction is suspended".into(),
+			));
+		}
+		let mut tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
 		// The lease retains its distribution lock until this authority is done with it.
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		Ok(Self {
@@ -1496,12 +1501,14 @@ impl Access {
 		if rows.is_empty() {
 			return Ok(());
 		}
-		let mut audit: Box<dyn TransactionExecutor> = self
-			.pool
-			.begin(&self.identity.tenancy()?)
-			.await?
-			.into_executor()
-			.await?;
+		let mut audit = self.pool.begin_audit(&self.identity.tenancy()?).await?;
+		// This connection must not wait for an audit cursor or FK lock
+		// held by the worker awaiting this decision. Abort before any effect.
+		crate::database::authority_change::limit_locks(
+			&mut *audit,
+			std::time::Duration::from_secs(1),
+		)
+		.await?;
 		AuthorizationDecision::append_rows(audit.as_mut(), &self.identity.tenant, &rows).await?;
 		audit.commit().await?;
 		Ok(())
@@ -1814,12 +1821,7 @@ impl Access {
 						| Error::RunHidden(_))
 				) {
 				// Denials survive rollback with the evaluated policy revision.
-				let mut audit: Box<dyn TransactionExecutor> = self
-					.pool
-					.begin(&self.identity.tenancy()?)
-					.await?
-					.into_executor()
-					.await?;
+				let mut audit = self.pool.begin_audit(&self.identity.tenancy()?).await?;
 				let rows = std::mem::take(&mut self.pending_decisions);
 				AuthorizationDecision::append_unrecorded(
 					audit.as_mut(),

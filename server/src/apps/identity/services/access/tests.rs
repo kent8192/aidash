@@ -828,9 +828,12 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 	let transport = RoundTrips::default();
 	// Act
 	access
-		.complete(Some(Box::new(transport.clone())), Ok(()))
-		.await
-		.unwrap();
+		.tx
+		.install(crate::database::native::probe::transaction(
+			access.pool.clone(),
+			transport.clone(),
+		));
+	access.finish(Ok(())).await.unwrap();
 	// Assert: per-decision SQL would make a large response spend its time on I/O.
 	let round_trips = transport.0.load(Ordering::Relaxed);
 	assert_eq!(
@@ -973,4 +976,76 @@ async fn thread_owner_cache_respects_lock_strength_and_savepoint_rollback() {
 	tx.rollback_to_savepoint("owner").await.unwrap();
 	assert_eq!(tx.thread_owner(locked, false), None);
 	assert_eq!(tx.thread_owner(unlocked, false), None);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_independent_audit_survives_rollback_without_releasing_the_lease(
+	#[from(native_database::database)] database: native_database::DatabaseFuture,
+) {
+	use crate::database::native;
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let pool = db.pool().await;
+	let store = Store::from_pool(
+		pool.fixture_driver().clone(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://lease").unwrap(),
+	)
+	.await
+	.unwrap();
+	let auth = Authorization { pool: pool.clone() };
+	let policy = serde_json::from_value(json!({
+		"tenant":"acme", "subjects":{"alice":{"kind":"user"}},
+		"policies":[{"id":"read","effect":"allow","subjects":{"any":true},
+			"actions":["thread.read"],"resources":{"kinds":["thread"]}}]
+	}))
+	.unwrap();
+	auth.replace("acme", 0, policy, "fixture").await.unwrap();
+	let credential = auth
+		.issue_credential("acme", "alice", 3600, "fixture")
+		.await
+		.unwrap();
+	let identity = SubjectIdentity {
+		http_session: None,
+		tenant: "acme".into(),
+		subject: "alice".into(),
+		credential_id: credential.credential.id,
+	};
+	let mut owner = Access::begin(&store, &identity).await.unwrap();
+	let resource = owner.resource("thread", "independent-audit", json!({}));
+	owner.durable_audit = true;
+	owner.tx.distribution().take();
+	native::borrowed(async {
+		assert!(owner.decide(&resource, "thread.read").await.unwrap());
+		let mut child = Access::under_lease(&owner).await.unwrap();
+		assert!(child.tx.distribution().held());
+		assert!(!child.decide(&resource, "thread.update").await.unwrap());
+		let denied = child.finish::<()>(Err(Error::Forbidden)).await;
+		assert!(matches!(denied, Err(Error::Forbidden)));
+		assert!(owner.tx.distribution().held());
+	})
+	.await;
+	let hold = owner.tx.distribution_hold();
+	let abandoned = owner
+		.finish::<()>(Err(Error::Conflict("abandoned".into())))
+		.await;
+	assert!(matches!(abandoned, Err(Error::Conflict(_))));
+	assert!(!hold.held());
+	let rows = pool
+		.atomic(&scope, async |tx| {
+			AuthorizationDecision::page(tx, "acme", 0, 200).await
+		})
+		.await
+		.unwrap();
+	let decisions: Vec<_> = rows
+		.iter()
+		.filter(|row| row["resource_id"] == "independent-audit")
+		.map(|row| {
+			(
+				row["action"].as_str().unwrap(),
+				row["decision"]["allowed"].as_bool().unwrap(),
+			)
+		})
+		.collect();
+	assert_eq!(decisions, [("thread.read", true), ("thread.update", false)]);
 }

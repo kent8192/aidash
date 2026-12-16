@@ -342,3 +342,71 @@ async fn only_the_committed_memory_revision_reaches_the_recovery_ledger(
 		.unwrap();
 	assert!(recovery.load().unwrap().matches(&unit).unwrap());
 }
+
+#[rstest]
+#[case::native(false)]
+#[case::orm(true)]
+#[tokio::test]
+async fn losing_the_backend_rolls_back_the_owner(
+	#[future] database: DatabaseFixture,
+	#[case] orm: bool,
+) {
+	use reinhardt::query::{
+		Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	};
+	let db = database.await;
+	let scope = db.tenant("disconnect").await;
+	let pool = db.pool().await;
+	let mut killer = pool.begin(&scope).await.unwrap();
+	let write = Query::update()
+		.table("nodes")
+		.value("label", "lost")
+		.and_where(Expr::col("tenant").eq("disconnect"))
+		.to_string(PostgresQueryBuilder);
+	let pid = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"pg_backend_pid".into_iden(),
+			vec![],
+		))
+		.to_string(PostgresQueryBuilder);
+	let mut interrupt = async |tx: &mut dyn TransactionExecutor| -> crate::Result<()> {
+		assert_eq!(
+			native::query(&write)
+				.execute(&mut *tx)
+				.await?
+				.rows_affected(),
+			1
+		);
+		let victim: i32 = native::query_scalar(&pid).scalar_one(&mut *tx).await?;
+		// Wait for this backend's exit before trying to commit its mutation.
+		let terminate = Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_terminate_backend".into_iden(),
+				vec![Expr::value(victim).into(), Expr::value(5000_i64).into()],
+			))
+			.to_string(PostgresQueryBuilder);
+		let exited: bool = native::query_scalar(&terminate)
+			.scalar_one(&mut *killer)
+			.await?;
+		assert!(exited);
+		Ok(())
+	};
+	let result = if orm {
+		pool.atomic(&scope, async |tx| interrupt(tx).await).await
+	} else {
+		pool.scoped(&scope, async |tx| interrupt(&mut **tx).await)
+			.await
+	};
+	assert!(result.is_err(), "backend loss cannot acknowledge a commit");
+	killer.rollback().await.unwrap();
+	let read = Query::select()
+		.column("label")
+		.from("nodes")
+		.and_where(Expr::col("tenant").eq("disconnect"))
+		.to_string(PostgresQueryBuilder);
+	let label: String = native::query_scalar(&read)
+		.scalar_one(pool.in_scope(&scope))
+		.await
+		.unwrap();
+	assert_eq!(label, "Default");
+}

@@ -5,6 +5,17 @@ use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::{QueryResult, QueryValue, Row, TransactionExecutor, error::Result};
 use std::sync::{Arc, Mutex};
 
+pub(crate) fn transaction(
+	pool: Pool,
+	transport: impl TransactionExecutor + 'static,
+) -> Transaction {
+	Transaction::new(
+		Box::new(super::poison::Remembering::new(Box::new(transport))),
+		pool,
+		None,
+	)
+}
+
 /// Logs the savepoint statements that reach the wire, in order.
 #[derive(Clone, Default)]
 pub(crate) struct SavepointProbe(Arc<Mutex<Vec<&'static str>>>);
@@ -12,11 +23,7 @@ pub(crate) struct SavepointProbe(Arc<Mutex<Vec<&'static str>>>);
 impl SavepointProbe {
 	/// A transaction whose statements reach this probe instead of a connection.
 	pub(crate) fn transaction(&self, pool: Pool) -> Transaction {
-		Transaction::new(
-			Box::new(super::poison::Remembering::new(Box::new(self.clone()))),
-			pool,
-			None,
-		)
+		transaction(pool, self.clone())
 	}
 	pub(crate) fn statements(&self) -> Vec<&'static str> {
 		self.0.lock().unwrap().clone()

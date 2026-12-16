@@ -170,7 +170,15 @@ impl Pool {
 	) -> Result<T> {
 		self.operation(scope, || async {
 			let mut tx = self.begin(scope).await?;
-			let value = work(&mut tx).await?;
+			let value = match borrowed(work(&mut tx)).await {
+				Ok(value) => value,
+				Err(cause) => {
+					if let Err(error) = tx.rollback().await {
+						tracing::warn!(%error, "rolling back a failed operation failed");
+					}
+					return Err(cause);
+				}
+			};
 			tx.commit().await?;
 			Ok(value)
 		})
@@ -189,7 +197,7 @@ impl Pool {
 				.handle()
 				.atomic(async |tx| {
 					super::scope::enter(tx, scope).await?;
-					work(tx).await
+					borrowed(work(tx)).await
 				})
 				.await
 		})
@@ -208,7 +216,7 @@ impl Pool {
 				.handle()
 				.atomic_write(async |tx| {
 					super::scope::enter(tx, scope).await?;
-					work(tx).await
+					borrowed(work(tx)).await
 				})
 				.await
 		})
@@ -769,6 +777,8 @@ impl TransactionExecutor for Transaction {
 }
 
 pub(crate) mod distribution;
+pub(super) mod ownership;
+pub(crate) use ownership::{borrowed, in_other_cell};
 pub(super) mod poison;
 #[cfg(test)]
 pub(crate) mod probe;
