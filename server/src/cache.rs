@@ -398,10 +398,21 @@ fn build_in_memory(ttl: Option<Duration>) -> InMemoryCache {
 	}
 }
 
+// Reinhardt's cleanup task owns a clone of L1. Stop it with the last
+// generation sharing the backend, even if the cache outlives its creator.
+struct Cleanup(InMemoryCache);
+
+impl Drop for Cleanup {
+	fn drop(&mut self) {
+		self.0.stop_auto_cleanup();
+	}
+}
+
 /// Process-wide cache handle backed by Reinhardt `InMemoryCache` or
 /// `HybridCache<InMemoryCache, RedisCache>`.
 pub struct JournalCache {
 	backend: Backend,
+	cleanup: Arc<std::sync::OnceLock<Cleanup>>,
 	ttl: Option<Duration>,
 	history_generation: u64,
 	stats: Arc<CacheStats>,
@@ -427,6 +438,7 @@ impl JournalCache {
 			ttl,
 			history_generation,
 			stats: Arc::new(CacheStats::default()),
+			cleanup: Arc::default(),
 		}
 	}
 
@@ -446,6 +458,7 @@ impl JournalCache {
 			ttl,
 			history_generation,
 			stats: Arc::new(CacheStats::default()),
+			cleanup: Arc::default(),
 		})
 	}
 
@@ -481,6 +494,7 @@ impl JournalCache {
 			ttl,
 			history_generation,
 			stats: Arc::new(CacheStats::default()),
+			cleanup: Arc::default(),
 		}
 	}
 
@@ -488,6 +502,7 @@ impl JournalCache {
 	pub fn with_history_generation(&self, history_generation: u64) -> Self {
 		Self {
 			backend: self.backend.clone(),
+			cleanup: self.cleanup.clone(),
 			ttl: self.ttl,
 			history_generation,
 			stats: self.stats.clone(),
@@ -529,10 +544,24 @@ impl JournalCache {
 			.fetch_add(1, Ordering::Relaxed);
 	}
 
+	// Cache handles may be constructed outside a Tokio runtime.
+	fn ensure_cleanup(&self) {
+		if let Some(ttl) = self.ttl {
+			self.cleanup.get_or_init(|| {
+				let l1 = self.l1().clone();
+				l1.start_auto_cleanup(
+					ttl.clamp(Duration::from_millis(50), Duration::from_secs(30)),
+				);
+				Cleanup(l1)
+			});
+		}
+	}
+
 	async fn safe_get<T>(&self, key: &str) -> Option<T>
 	where
 		T: for<'de> Deserialize<'de> + Serialize + Send + Sync,
 	{
+		self.ensure_cleanup();
 		match self.backend.get::<T>(key).await {
 			Ok(value) => value,
 			Err(error) => {
@@ -549,6 +578,7 @@ impl JournalCache {
 	where
 		T: Serialize + Send + Sync,
 	{
+		self.ensure_cleanup();
 		if let Err(error) = self.backend.set(key, value, self.ttl).await {
 			self.stats
 				.cache_errors_fallback
@@ -842,6 +872,22 @@ mod tests {
 				"simulated redis outage".into(),
 			))
 		}
+	}
+
+	#[tokio::test]
+	async fn expired_versions_are_reclaimed_without_reading_the_old_key() {
+		let cache = JournalCache::in_memory(Some(Duration::from_millis(50)), 1);
+		cache.safe_set("old", &1_u64).await;
+		assert_eq!(cache.l1().get_statistics().await.entry_count, 1);
+		let next = cache.with_history_generation(2);
+		drop(cache);
+		tokio::time::timeout(Duration::from_secs(3), async {
+			while next.l1().get_statistics().await.entry_count != 0 {
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		})
+		.await
+		.expect("unread expired keys must be reclaimed");
 	}
 
 	#[rstest::rstest]
