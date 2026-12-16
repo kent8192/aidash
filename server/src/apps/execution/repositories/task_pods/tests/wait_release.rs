@@ -26,7 +26,7 @@ struct StubState {
 	checkpoint_gate: Option<Arc<super::machines::Gate>>,
 }
 
-// A0 uses the normal TLS client, including the CSI probe before placement.
+// A0 uses the normal TLS client, including detached CSI observations.
 async fn capacity_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>) {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let url = format!("http://{}", listener.local_addr().unwrap());

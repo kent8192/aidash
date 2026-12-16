@@ -295,6 +295,8 @@ async fn confirmed_cluster_shortage_records_a_wait_without_allocating(
 	)
 	.await;
 	timeout(WATCHDOG, async {
+		// This is a detached poll. Tool placement can only use its result.
+		assert_eq!(task_pods::cluster::refresh(&queue.rig.store).await, Some(0));
 		let mut tool = queue.tool().await;
 		let result = pods::tool_context(&queue.rig.store, &mut tool, &queue.reader)
 			.await

@@ -4,8 +4,6 @@ use super::*;
 use aidash_domain::scratch::execution_pod::ExecutionFence;
 use tokio::sync::oneshot;
 
-type CapacityRefresh = oneshot::Receiver<oneshot::Sender<u64>>;
-
 #[derive(Debug, Clone, Copy)]
 enum Placement {
 	Fresh,
@@ -39,7 +37,7 @@ impl Queue {
 		}
 	}
 
-	async fn contend(&self, refresh: Option<(Uuid, CapacityRefresh)>) {
+	async fn contend(&self) {
 		let store = &self.rig.store;
 		let limit = native::query_scalar::<String>(
 			&Query::select()
@@ -54,21 +52,8 @@ impl Queue {
 		.unwrap();
 		let mut tool = self.tool().await;
 		let parent = pid(&mut tool).await;
-		let mut placement = Box::pin(pods::tool_context(store, &mut tool, &self.reader));
-
-		let reply = if let Some((holder, refresh)) = refresh {
-			let reply = tokio::select! {
-				early = &mut placement => panic!("placement ended before capacity refresh: {:?}", early.err()),
-				reply = refresh => reply.expect("Runner did not refresh after reclaim"),
-			};
-			// This must be an independently committed reclaim, not just a
-			// request sent to the Runner or a speculative release.
-			assert_eq!(self.fence(holder).await, None);
-			assert_eq!(self.rig.layer(holder).await.state, "stowed");
-			Some(reply)
-		} else {
-			None
-		};
+		let calls = self.rig.runner.lock().unwrap().calls.clone();
+		let placement = Box::pin(pods::tool_context(store, &mut tool, &self.reader));
 
 		let mut dispatch = self.complete().await;
 		let writer = pid(&mut dispatch).await;
@@ -83,9 +68,6 @@ impl Queue {
 			let event = holds_event_lock(&self.observer, writer).await;
 			eprintln!("dispatch={writer} holds_event={event} control_statement_timeout={limit}");
 			let start = std::time::Instant::now();
-			if let Some(reply) = reply {
-				reply.send(64 << 30).unwrap();
-			}
 			let outcome = tokio::select! {
 				result = &mut placement => Some(result.map_err(Error::from)),
 				child = self.space_wait(writer) => {
@@ -122,6 +104,11 @@ impl Queue {
 			panic!("placement must yield the busy Space")
 		};
 		self.assert_placement_contention(error);
+		assert_eq!(
+			self.rig.runner.lock().unwrap().calls,
+			calls,
+			"a protected Tool contacted the Runner"
+		);
 	}
 
 	fn assert_placement_contention(&self, error: Error) {
@@ -154,7 +141,6 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
-	let (trigger, refresh) = oneshot::channel();
 	let reclaim = matches!(path, Placement::AfterReclaim);
 	let queue = Queue::new(
 		&db,
@@ -172,18 +158,18 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 	} else {
 		None
 	};
-	let barrier = if reclaim {
+	let holder = if reclaim {
 		let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 		rig.insert_run(idle.id, "waiting", "WAITING", None).await;
 		let placed = rig.place_task(idle.id).await.unwrap();
 		rig.start_pod(&placed).await;
-		Some((placed, refresh))
+		Some(placed)
 	} else {
 		None
 	};
 	assert_eq!(queue.fence(task).await, existing);
 	timeout(WATCHDOG, async {
-		if let Some((placed, _)) = &barrier {
+		if let Some(placed) = &holder {
 			// Only the committed release receipt invalidates the old CSI
 			// reading. Do not clear the cache from the test.
 			let holder = placed.fence.task_id;
@@ -200,7 +186,8 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 			assert_eq!(saved.state, "stowed");
 			assert!(saved.restore.is_some());
 			assert!(!saved.has_volume);
-			let mut runner = rig.runner.lock().unwrap();
+			assert_eq!(queue.fence(holder).await, None);
+			let runner = rig.runner.lock().unwrap();
 			for route in ["/layer/checkpoint", "/layer/release"] {
 				assert_eq!(
 					runner
@@ -211,17 +198,30 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 					1
 				);
 			}
-			runner.refresh = Some(trigger);
 		}
 		let prior_wait = queue.capacity_wait().await;
 		assert_eq!(prior_wait.as_deref(), reclaim.then_some("cluster"));
-		queue
-			.contend(barrier.map(|(placed, refresh)| (placed.fence.task_id, refresh)))
-			.await;
+		if reclaim {
+			// Invalidation must force an actual GET. Stall that independent
+			// request across the entire protected attempt and dispatch.
+			let (trigger, refresh) = oneshot::channel();
+			rig.runner.lock().unwrap().refresh = Some(trigger);
+			let mut poll = std::pin::pin!(task_pods::cluster::largest_free_bytes(&rig.store));
+			let reply = tokio::select! {
+				early = &mut poll => panic!("reused pre-release capacity: {early:?}"),
+				reply = refresh => reply.expect("missing detached capacity request"),
+			};
+			queue.contend().await;
+			reply.send(64 << 30).unwrap();
+			assert_eq!(poll.await, Some(64 << 30));
+		} else {
+			queue.contend().await;
+		}
 		assert_eq!(queue.capacity_wait().await, prior_wait);
 		assert_eq!(queue.fence(task).await, existing);
 		// Retry only after releasing the parent. Both a retry and a later
 		// call must reach the same committed Pod generation.
+		let calls = rig.runner.lock().unwrap().calls.clone();
 		let mut expected = existing;
 		for _ in 0..2 {
 			let mut tool = queue.tool().await;
@@ -234,6 +234,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 			assert_eq!(fence.task_id, task);
 			assert_eq!(*expected.get_or_insert(fence), fence);
 			assert_eq!(queue.fence(task).await, Some(fence));
+			assert_eq!(rig.runner.lock().unwrap().calls, calls);
 			assert_eq!(queue.capacity_wait().await, None);
 		}
 	})
@@ -341,6 +342,10 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 
 impl Queue {
 	async fn request_reclaim(&self, holder: Uuid, kind: &str) {
+		if kind == "cluster" {
+			assert_eq!(task_pods::cluster::refresh(&self.rig.store).await, Some(0));
+		}
+		let before = self.rig.runner.lock().unwrap().calls.clone();
 		let mut tool = self.tool().await;
 		let parent = pid(&mut tool).await;
 		let result = pods::tool_context(&self.rig.store, &mut tool, &self.reader)
@@ -354,6 +359,7 @@ impl Queue {
 		);
 		assert_released(&self.observer, &[parent]).await;
 		assert_eq!(self.capacity_wait().await.as_deref(), Some(kind));
+		assert_eq!(self.rig.runner.lock().unwrap().calls, before);
 		assert_eq!(self.fence(self.reader.task_id).await, None);
 		assert!(self.fence(holder).await.is_some());
 		assert!(
