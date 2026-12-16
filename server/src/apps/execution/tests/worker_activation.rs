@@ -865,6 +865,8 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	cleanup(f, &url, &schema).await;
 }
 
+// rstest injects each fixture as an argument.
+#[allow(clippy::too_many_arguments)]
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(

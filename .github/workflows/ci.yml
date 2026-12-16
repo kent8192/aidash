@@ -235,8 +235,10 @@ jobs:
     if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
     # Identity reached 57/87 serial scoped_remote_execution cases at 180 min
-    # in run 49480695102. Allow for the remaining cases and six binaries.
-    timeout-minutes: ${{ matrix.partition == 'identity' && 270 || 180 }}
+    # in run 49480695102. Collaboration shards hit 180 min in run 49699160027
+    # with every reported case passing, after #1789 serialized the two-node
+    # conducted_scenarios fixtures. Allow both the same budget.
+    timeout-minutes: ${{ (matrix.partition == 'identity' || matrix.partition == 'collaboration') && 270 || 180 }}
     strategy:
       fail-fast: false
       matrix:
