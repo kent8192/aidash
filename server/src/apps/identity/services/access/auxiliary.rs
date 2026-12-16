@@ -50,8 +50,21 @@ pub(super) async fn commit_rows(pool: &Pool, tenant: &str, rows: &[DecisionRow])
 	{
 		return writer.flush(false, rows).await;
 	}
+	commit_batch(pool, tenant, &[], rows).await
+}
+
+/// The authority owner may itself hold a conflicting lock. Abort before
+/// releasing an effect if the independent writer cannot reach its cursor.
+async fn commit_batch(
+	pool: &Pool,
+	tenant: &str,
+	updates: &[(&DecisionRow, CountIncrement)],
+	rows: &[DecisionRow],
+) -> Result<()> {
 	let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
-	super::AuthorizationDecision::append_rows(&mut *tx, tenant, rows).await?;
+	crate::database::authority_change::limit_locks(&mut *tx, std::time::Duration::from_secs(1))
+		.await?;
+	AuthorizationDecisionCount::append(&mut *tx, tenant, updates, rows).await?;
 	tx.commit().await
 }
 
@@ -119,12 +132,7 @@ impl Writer {
 		if updates.is_empty() && rows.is_empty() {
 			return Ok(());
 		}
-		let mut tx = self
-			.pool
-			.begin(&TenancyScope::tenant(&self.tenant)?)
-			.await?;
-		AuthorizationDecisionCount::append(&mut *tx, &self.tenant, &updates, rows).await?;
-		tx.commit().await?;
+		commit_batch(&self.pool, &self.tenant, &updates, rows).await?;
 		for group in self.groups.values_mut().filter(|group| group.sending) {
 			group.sending = false;
 			group.next.increment += 1;

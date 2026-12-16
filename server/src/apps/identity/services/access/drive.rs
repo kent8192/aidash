@@ -42,6 +42,7 @@ impl Access {
 				self.inherited_lease,
 				self.read_run,
 				self.read_grant,
+				self.audit_class(NODE_ADMINISTER).0,
 				self.audit,
 				self.durable_audit
 			])

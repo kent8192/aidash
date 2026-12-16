@@ -1453,12 +1453,13 @@ impl Access {
 		if started {
 			self.walk_root = None;
 			// A cancelled or failed flush must leave no successful pass behind.
-			let passes = self.read_lookups.lend_passes(String::new());
-			self.read_lookups.end_walk(false);
+			let passes = self.read_lookups.take_walk_passes();
+			let verdicts = std::mem::take(&mut self.read_verdicts);
 			if self.durable_audit && result.is_ok() {
 				self.commit_durable(vec![]).await?;
 			}
 			auxiliary::before_effect().await?;
+			self.read_verdicts = verdicts;
 			if matches!(result, Ok(true)) {
 				self.read_lookups.restore_passes(passes);
 			}
@@ -1470,7 +1471,9 @@ impl Access {
 	/// already recorded are found in the transaction this authority already
 	/// holds, so a repeat opens no connection and takes no audit lock.
 	async fn commit_durable(&mut self, immediate: Vec<DecisionRow>) -> Result<()> {
-		let mut rows = std::mem::take(&mut self.pending_decisions);
+		// Keep queued allows until the independent commit is confirmed. A
+		// cancelled write can be retried under the existing unique indexes.
+		let mut rows = self.pending_decisions.clone();
 		rows.extend(immediate);
 		if rows.is_empty() {
 			return Ok(());
@@ -1480,10 +1483,11 @@ impl Access {
 		} else {
 			rows
 		};
-		if rows.is_empty() {
-			return Ok(());
+		if !rows.is_empty() {
+			auxiliary::commit_rows(&self.pool, &self.identity.tenant, &rows).await?;
 		}
-		auxiliary::commit_rows(&self.pool, &self.identity.tenant, &rows).await
+		self.pending_decisions.clear();
+		Ok(())
 	}
 
 	pub(crate) fn evaluation(

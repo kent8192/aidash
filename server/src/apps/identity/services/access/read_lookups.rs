@@ -187,6 +187,11 @@ impl ReadLookups {
 			self.passes = Passes::default();
 		}
 	}
+	pub(super) fn take_walk_passes(&mut self) -> Passes {
+		let passes = std::mem::take(&mut self.passes);
+		self.end_walk(false);
+		passes
+	}
 	pub(super) fn end_walk(&mut self, passed: bool) {
 		self.forget_rows();
 		if !passed {

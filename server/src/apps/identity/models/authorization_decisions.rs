@@ -39,7 +39,7 @@ pub struct AuthorizationDecision {
 }
 
 /// Who a check was made for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(crate) enum DecisionOwner {
 	Run(Uuid),
 	RemoteGrant(Uuid),
@@ -533,10 +533,13 @@ impl AuthorizationDecisionCount {
 			if row.input.resource.tenant != tenant || row.decision.allowed || row.owner.is_none() {
 				return Err(Error::Conflict("invalid auxiliary denial".into()));
 			}
+			// A delayed replay can arrive after another increment or the
+			// final marker. Find its original receipt in either case.
 			let previous = Self::objects()
 				.filter(Self::field_tenant().eq(tenant.to_owned()))
 				.filter(Self::field_step_id().eq(delta.step_id))
 				.filter(Self::field_group_id().eq(delta.group_id))
+				.filter(Self::field_increment().lte(delta.increment))
 				.order_by(&["-increment"])
 				.limit(1)
 				.all_with_executor(tx)

@@ -3718,6 +3718,8 @@ async fn auxiliary_receipts_survive_a_lost_reply_and_reject_changed_or_skipped_d
 	};
 	write(end).await.unwrap();
 	write(end).await.unwrap();
+	write(first).await.unwrap();
+	write(delta).await.unwrap();
 	assert!(matches!(
 		write(CountIncrement {
 			increment: 3,
@@ -3838,6 +3840,202 @@ async fn scheduled_operation_rechecks_isolate_steps_and_recheck_a_revoked_drive(
 	assert_eq!(
 		fixture
 			.rows("action = 'node.use' AND revision = 3 AND NOT coalesced")
+			.await,
+		1
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_blocked_audit_prevents_the_effect_and_retries_the_frozen_delta(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	let files = drive_history(&fixture, 2).await;
+	audit_worker_step(async {
+		let mut access = fixture.worker_access().await;
+		let key = (
+			access.node_id.clone(),
+			fixture.run,
+			access.authority_context(),
+		);
+		let visit = access.checking_reads.enter(key.clone()).unwrap();
+		assert!(access.begin_read_walk(DecisionOwner::Run(fixture.run), true));
+		for file in files {
+			assert!(crate::apps::drives::repository::source_visible(&mut access, file).await?);
+		}
+		access.read_verdicts.record(key.clone(), true, false);
+		let barrier = fixture.hold_audit_lock("acme").await;
+		let result = tokio::time::timeout(
+			Duration::from_secs(10),
+			access.end_read_walk(true, Ok(true)),
+		)
+		.await
+		.expect("independent audit must fail closed on a conflicting lock");
+		assert!(result.is_err());
+		assert_eq!(access.read_verdicts.get(&key), None);
+		drop(visit);
+		barrier.rollback().await.unwrap();
+		let saved = fixture.counted(0).await;
+		assert_eq!(saved.len(), 1);
+		assert_eq!(saved[0]["counts"]["total_reuses"], 0);
+		assert_eq!(fixture.rows("action = 'node.use'").await, 0);
+		let tool = access.resource("tool", "search", json!({}));
+		access.require(&tool, "tool.invoke").await?;
+		assert_eq!(fixture.rows("action = 'node.use' AND coalesced").await, 1);
+		let checkpoint = fixture.counted(0).await;
+		assert_eq!(checkpoint.len(), 2);
+		assert_eq!(checkpoint[1]["counts"]["total_reuses"], 1);
+		access.finish(Ok(())).await
+	})
+	.await
+	.unwrap();
+	let final_counts = fixture.counted(0).await;
+	assert_eq!(final_counts.len(), 3);
+	assert_eq!(final_counts[2]["counts"]["total_reuses"], 1);
+	assert_eq!(final_counts[2]["counts"]["complete"], true);
+}
+
+#[rstest]
+#[tokio::test]
+async fn reused_drive_authority_still_checks_each_publications_own_producer(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::database::native::{query, query_scalar};
+	use reinhardt::query::Value as Bind;
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	let files = drive_history(&fixture, 2).await;
+	let producer = finished_run(&fixture).await;
+	let mut access = fixture.worker_access().await;
+	// Only the second publication depends on a Run that read a missing Message.
+	crate::apps::identity::models::AuthorizationRunRead::record_sources(
+		&mut **access.tx,
+		producer,
+		fixture.thread,
+		&[("message".into(), Uuid::new_v4())],
+	)
+	.await
+	.unwrap();
+	let drive = query_scalar::<Uuid>(
+		&Query::select()
+			.column("drive_id")
+			.from("drive_entries")
+			.and_where(Expr::col("id").eq(Expr::value(files[1])))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	for sql in [
+		Query::update()
+			.table("drives")
+			.value("head", 2_i64)
+			.and_where(Expr::col("id").eq(Expr::value(drive)))
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("drive_versions")
+			.columns([
+				"id",
+				"tenant",
+				"drive_id",
+				"version",
+				"author",
+				"created_at",
+				"change_count",
+				"run_id",
+			])
+			.values_panic::<_, Bind>([
+				Uuid::new_v4().into(),
+				"acme".into(),
+				drive.into(),
+				2_i64.into(),
+				"reader".into(),
+				chrono::Utc::now().into(),
+				1_i64.into(),
+				producer.into(),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::update()
+			.table("drive_entries")
+			.value("added_in_version", 2_i64)
+			.and_where(Expr::col("id").eq(Expr::value(files[1])))
+			.to_string(PostgresQueryBuilder),
+	] {
+		query(&sql).execute(&mut **access.tx).await.unwrap();
+	}
+	let key = (
+		access.node_id.clone(),
+		fixture.run,
+		access.authority_context(),
+	);
+	let _visit = access.checking_reads.enter(key).unwrap();
+	let walk = access.begin_read_walk(DecisionOwner::Run(fixture.run), true);
+	let sources: Vec<_> = files
+		.iter()
+		.map(|id| (fixture.thread, "drive_file".to_owned(), *id))
+		.collect();
+	access.prepare_walk_sources(&sources).await.unwrap();
+	assert!(
+		crate::apps::drives::repository::source_visible(&mut access, files[0])
+			.await
+			.unwrap()
+	);
+	assert!(
+		!crate::apps::drives::repository::source_visible(&mut access, files[1])
+			.await
+			.unwrap()
+	);
+	assert!(!access.end_read_walk(walk, Ok(false)).await.unwrap());
+	access.finish(Ok(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_drive_walk_rechecks_a_changed_subject_chain_and_environment(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	let mut bundle = policy(Some(("reader", "node.administer")));
+	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"no_work","effect":"deny","subjects":{"ids":["helper"]},
+		"actions":["node.use"],"resources":{"kinds":["*"]}
+	}));
+	fixture.replace_policy(1, bundle).await;
+	let files = drive_history(&fixture, 4).await;
+	audit_worker_step(async {
+		let mut access = fixture.worker_access().await;
+		let key = (
+			access.node_id.clone(),
+			fixture.run,
+			access.authority_context(),
+		);
+		let _visit = access.checking_reads.enter(key).unwrap();
+		let walk = access.begin_read_walk(DecisionOwner::Run(fixture.run), true);
+		for file in &files[..2] {
+			assert!(crate::apps::drives::repository::source_visible(&mut access, *file).await?);
+		}
+		access.environment_mut()["request"] = json!("delegated");
+		assert!(crate::apps::drives::repository::source_visible(&mut access, files[2]).await?);
+		access.subjects.push("helper".into());
+		assert!(!crate::apps::drives::repository::source_visible(&mut access, files[3]).await?);
+		assert!(!access.end_read_walk(walk, Ok(false)).await?);
+		access.finish(Ok(())).await
+	})
+	.await
+	.unwrap();
+	let history = fixture.counted(0).await;
+	let totals = &history.last().unwrap()["counts"];
+	assert_eq!(totals["total_evaluations"], 2);
+	assert_eq!(totals["total_reuses"], 1);
+	assert_eq!(
+		fixture
+			.rows("action = 'node.use' AND subject = 'helper' AND NOT coalesced")
 			.await,
 		1
 	);
