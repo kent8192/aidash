@@ -1794,7 +1794,9 @@ async fn apply_next_group(
 	if !dispatch.is_empty() {
 		result["dispatch"] = json!(dispatch);
 	}
-	if wait_for_team && !team_tasks.is_empty() {
+	if wait_for_team
+		&& (!team_tasks.is_empty() || unsettled_queues(&mut **access.tx, &state).await?)
+	{
 		result["team_wait"] = json!(true);
 		result["wait_seconds"] = json!(3600);
 	}

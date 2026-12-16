@@ -116,8 +116,13 @@ pub async fn start_conducted_handoff(
 		.map_err(|error| Error::Invalid(format!("handoff: {error:?}")))?;
 		// Every Topology runs as a team (#1384), so the hand-over names the
 		// member Tasks the Conductor waits on.
-		let team_tasks: Vec<Uuid> = serde_json::from_value(handoff["team_tasks"].clone())
-			.map_err(|error| Error::Invalid(format!("handoff: {error}")))?;
+		let team_tasks: Vec<Uuid> = serde_json::from_value(
+			handoff
+				.get("team_wait_tasks")
+				.unwrap_or(&handoff["team_tasks"])
+				.clone(),
+		)
+		.map_err(|error| Error::Invalid(format!("handoff: {error}")))?;
 		let agent_task = *team_tasks
 			.first()
 			.ok_or_else(|| Error::Refused("The hand-over created no Agent Task.".into()))?;
