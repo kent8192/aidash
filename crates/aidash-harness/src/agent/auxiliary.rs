@@ -102,7 +102,7 @@ impl Executor<'_> {
 			error = recheck => Err(error),
 			// An auxiliary call has no turn in which the model could correct broken
 			// arguments (#1193).
-			result = provider.infer(request, &aidash_application::ports::NoProgress) => {
+			result = timings::model(provider.infer(request, &aidash_application::ports::NoProgress)) => {
 				result.and_then(aidash_application::model_calls::require_parsed_arguments)
 			}
 		};

@@ -30,6 +30,7 @@ impl Harness {
 		let _admitted = self.federation.store.step_admission.admit().await;
 		let visibility = VisibilityEpoch::begin_for(&self.federation.store, "step").await?;
 		let token = Uuid::new_v4();
+		let started = tokio::time::Instant::now();
 		let Some(run) = self
 			.federation
 			.store
@@ -38,7 +39,11 @@ impl Harness {
 		else {
 			return Ok(false);
 		};
-		self.advance_leased(run, token, visibility).await
+		aidash_harness::execution::timings::with_lease(
+			started.elapsed(),
+			self.advance_leased(run, token, visibility),
+		)
+		.await
 	}
 
 	/// The caller has committed the lease and, for notifications, its disposition.

@@ -390,8 +390,8 @@ impl SubjectIdentity {
 			return Ok((self.lock_holder(tx, local, policy.as_ref()).await?, None));
 		}
 		let pool = directory.cells.pool(&directory.pool, home).await?;
-		self.check_binding(&pool).await?;
-		let mut authority = pool.begin(&self.tenancy()?).await?;
+		crate::database::native::in_other_cell(self.check_binding(&pool)).await?;
+		let mut authority = pool.begin_in_cell(&self.tenancy()?).await?;
 		let snapshot = if local_bearer {
 			let current =
 				AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await?;

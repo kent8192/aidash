@@ -61,9 +61,7 @@ async fn commit_batch(
 	updates: &[(&DecisionRow, CountIncrement)],
 	rows: &[DecisionRow],
 ) -> Result<()> {
-	let mut tx = pool.begin(&TenancyScope::tenant(tenant)?).await?;
-	crate::database::authority_change::limit_locks(&mut *tx, std::time::Duration::from_secs(1))
-		.await?;
+	let mut tx = pool.begin_audit(&TenancyScope::tenant(tenant)?).await?;
 	AuthorizationDecisionCount::append(&mut *tx, tenant, updates, rows).await?;
 	tx.commit().await
 }
@@ -245,7 +243,7 @@ impl Access {
 				}
 			};
 			if writer.groups.values().any(|group| group.sending) {
-				writer.send(&[]).await?;
+				self.tx.audit_dependency(writer.send(&[])).await?;
 			}
 			for (input, decision) in records.into_iter().flatten().filter(|(_, d)| !d.allowed) {
 				// Even a repeated subject in one chain must start with exactly
@@ -256,11 +254,11 @@ impl Access {
 						.get(&Key::new(owner, input, decision))
 						.is_some_and(|group| group.sending)
 				{
-					writer.send(&[]).await?;
+					self.tx.audit_dependency(writer.send(&[])).await?;
 				}
 				writer.observe(id, owner, input, decision, reused)?;
 			}
-			writer.send(&[]).await?;
+			self.tx.audit_dependency(writer.send(&[])).await?;
 		}
 		if !reused {
 			let allowed: Vec<_> = records

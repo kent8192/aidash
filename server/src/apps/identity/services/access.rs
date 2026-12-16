@@ -5,7 +5,7 @@ use super::{
 	policy::{Decision, Effect, Evaluation, PolicyBundle, Resource},
 };
 use crate::apps::identity::models::{AuthorizationDecision, DecisionOwner, DecisionRow};
-use crate::database::native::Pool;
+use crate::database::native::{Pool, SavepointMark};
 use crate::{Error, Result, store::Store};
 use aidash_application::authorization::refusal_note;
 use aidash_domain::tool::RefusalCheck;
@@ -153,6 +153,15 @@ impl AccessTransaction {
 		self.transaction.is_some()
 	}
 
+	/// Independent evidence is a prerequisite of any effect on a live owner.
+	/// A suspended authority has no business transaction left to invalidate.
+	async fn audit_dependency(&mut self, write: impl Future<Output = Result<()>>) -> Result<()> {
+		match self.transaction.as_mut() {
+			Some(tx) => tx.require_audit(write).await,
+			None => write.await,
+		}
+	}
+
 	/// A lease boundary may hand us a suspended transaction.
 	pub(crate) fn try_native_mut(&mut self) -> Result<&mut crate::database::native::Transaction> {
 		self.transaction
@@ -276,6 +285,45 @@ impl AccessTransaction {
 	}
 }
 
+/// Scoped transfer to an authority adapter. Dropping a cancelled lookup
+/// also returns the executor, including any interrupted statement status.
+pub(crate) struct BorrowedAccess<'a> {
+	access: Access,
+	finished: bool,
+	owner: &'a mut crate::database::native::Transaction,
+}
+
+impl Deref for BorrowedAccess<'_> {
+	type Target = Access;
+	fn deref(&self) -> &Access {
+		&self.access
+	}
+}
+impl DerefMut for BorrowedAccess<'_> {
+	fn deref_mut(&mut self) -> &mut Access {
+		&mut self.access
+	}
+}
+impl BorrowedAccess<'_> {
+	/// Finish the loan only after its pending audit reaches the owner.
+	pub(crate) async fn finish_borrow(mut self) -> Result<()> {
+		self.access.flush_audit().await?;
+		self.finished = true;
+		Ok(())
+	}
+}
+
+impl Drop for BorrowedAccess<'_> {
+	fn drop(&mut self) {
+		if let Some(mut lent) = self.access.tx.take() {
+			if !self.finished {
+				lent.cancel_borrow();
+			}
+			self.owner.restore(lent);
+		}
+	}
+}
+
 impl Deref for AccessTransaction {
 	type Target = crate::database::native::Transaction;
 
@@ -382,9 +430,9 @@ pub(crate) struct Access {
 	pub approved_catalog: std::collections::BTreeSet<(String, String)>,
 	pub cached_runs: std::collections::BTreeMap<(Uuid, Uuid), bool>,
 	pub cached_humans: std::collections::BTreeMap<Uuid, bool>,
-	pending_decisions: Vec<DecisionRow>,
+	pending_decisions: Vec<(DecisionRow, SavepointMark)>,
 	/// Rows this Access has queued or written, so a repeat adds none.
-	recorded_decisions: std::collections::BTreeSet<RecordedKey>,
+	recorded_decisions: std::collections::BTreeMap<RecordedKey, SavepointMark>,
 	/// The Run a Continuation Check or the loop's Read Recheck is made for, while
 	/// it is being made (`rechecking`). Every allow under it is a repeat of the same
 	/// question (ADR 0116).
@@ -529,8 +577,20 @@ impl Access {
 	}
 
 	/// Read membership uses a durable commit separate from the live authority lease.
-	pub(crate) fn journal_pool(&self) -> &Pool {
-		&self.pool
+	pub(crate) async fn commit_read_membership(
+		&mut self,
+		write: impl for<'t> AsyncFnOnce(&'t mut dyn TransactionExecutor) -> Result<()>,
+	) -> Result<()> {
+		let scope = self.tenancy()?;
+		let pool = &self.pool;
+		self.tx
+			.try_native_mut()?
+			.require_audit(async {
+				let mut journal = pool.begin_audit(&scope).await?;
+				crate::database::native::borrowed(write(&mut *journal)).await?;
+				journal.commit().await
+			})
+			.await
 	}
 	// The same compound operation can narrow its subject chain or change the
 	// thread context. Never reuse a read decision from its earlier authority.
@@ -775,14 +835,33 @@ impl Access {
 			environment: json!({"node_id":node,"transport":"api"}),
 		}
 	}
-	pub(crate) async fn flush_audit(&mut self) -> Result<()> {
-		let rows = std::mem::take(&mut self.pending_decisions);
+	fn take_decisions(pending: &mut Vec<(DecisionRow, SavepointMark)>) -> Vec<DecisionRow> {
+		std::mem::take(pending)
+			.into_iter()
+			.filter_map(|(row, mark)| mark.valid().then_some(row))
+			.collect()
+	}
+
+	async fn flush_audit(&mut self) -> Result<()> {
+		let rows = Self::take_decisions(&mut self.pending_decisions);
 		Authorization::record_rows(&mut self.tx, &self.identity.tenant, rows).await?;
 		self.written_decisions();
 		Ok(())
 	}
-	pub(crate) fn return_transaction(&mut self) -> crate::database::native::Transaction {
-		self.tx.take().expect("active publication transaction")
+	pub(crate) fn borrow<'a>(
+		owner: &'a mut crate::database::native::Transaction,
+		node: &str,
+		wire: Option<crate::apps::federation::remote::services::wire::Wire>,
+		identity: &SubjectIdentity,
+		snapshot: Snapshot,
+	) -> BorrowedAccess<'a> {
+		let access =
+			Self::from_transaction(owner.lend(), owner.pool(), node, wire, identity, snapshot);
+		BorrowedAccess {
+			access,
+			owner,
+			finished: false,
+		}
 	}
 	/// Scope publisher checks on this physical transaction, preserving the reader's context.
 	pub(crate) async fn enter_publisher(
@@ -929,7 +1008,13 @@ impl Access {
 		Self::under_lease_on(lease, &lease.pool).await
 	}
 	pub(crate) async fn under_lease_on(lease: &Self, pool: &Pool) -> Result<Self> {
-		let mut tx = pool.begin(&lease.identity.tenancy()?).await?;
+		if !lease.tx.is_active() {
+			return Err(Error::Conflict(
+				"authorization transaction is suspended".into(),
+			));
+		}
+		lease.tx.ensure_usable()?;
+		let mut tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
 		// The lease retains its distribution lock until this authority is done with it.
 		tx.inherit_distribution(lease.tx.distribution_hold());
 		Ok(Self {
@@ -1004,7 +1089,7 @@ impl Access {
 	/// while the worker waits on an external provider.
 	pub async fn suspend(&mut self) -> Result<()> {
 		let tx = self.tx.try_native_mut()?;
-		let rows = std::mem::take(&mut self.pending_decisions);
+		let rows = Self::take_decisions(&mut self.pending_decisions);
 		Authorization::record_rows(tx, &self.identity.tenant, rows).await?;
 		let previous = self
 			.tx
@@ -1428,7 +1513,8 @@ impl Access {
 
 	/// Non-coalesced rows may be written again after a write, as an SSE frame does.
 	fn written_decisions(&mut self) {
-		self.recorded_decisions.retain(|key| key.coalesced);
+		self.recorded_decisions
+			.retain(|key, mark| key.coalesced && mark.valid());
 	}
 
 	/// Mark the start of a walk over a reader's dependencies. Returns whether
@@ -1458,7 +1544,13 @@ impl Access {
 			if self.durable_audit && result.is_ok() {
 				self.commit_durable(vec![]).await?;
 			}
-			auxiliary::before_effect().await?;
+			if result.is_ok() {
+				self.tx.audit_dependency(auxiliary::before_effect()).await?;
+			} else {
+				// A failed business statement may already have poisoned the owner.
+				// The refusal must still be eligible for its own durable record.
+				auxiliary::before_effect().await?;
+			}
 			self.read_verdicts = verdicts;
 			if matches!(result, Ok(true)) {
 				self.read_lookups.restore_passes(passes);
@@ -1473,9 +1565,15 @@ impl Access {
 	async fn commit_durable(&mut self, immediate: Vec<DecisionRow>) -> Result<()> {
 		// Keep queued allows until the independent commit is confirmed. A
 		// cancelled write can be retried under the existing unique indexes.
-		let mut rows = self.pending_decisions.clone();
-		rows.extend(immediate);
+		let rows: Vec<_> = self
+			.pending_decisions
+			.iter()
+			.filter(|(_, mark)| mark.valid())
+			.map(|(row, _)| row.clone())
+			.chain(immediate)
+			.collect();
 		if rows.is_empty() {
+			self.pending_decisions.clear();
 			return Ok(());
 		}
 		let rows = if self.tx.is_active() {
@@ -1484,7 +1582,13 @@ impl Access {
 			rows
 		};
 		if !rows.is_empty() {
-			auxiliary::commit_rows(&self.pool, &self.identity.tenant, &rows).await?;
+			self.tx
+				.audit_dependency(auxiliary::commit_rows(
+					&self.pool,
+					&self.identity.tenant,
+					&rows,
+				))
+				.await?;
 		}
 		self.pending_decisions.clear();
 		Ok(())
@@ -1538,12 +1642,24 @@ impl Access {
 			let coalesced = may_coalesce && decision.allowed;
 			// A durable worker check stands on its own. Otherwise one request
 			// writes one row per subject, action, resource and outcome.
-			if (coalesced || !self.durable_audit)
-				&& !self
+			// Savepoint rollback discards pending allows and their repeat
+			// keys. Denials and independent commits survive business rollback.
+			let mark =
+				if decision.allowed && (coalesced || !self.durable_audit) && self.tx.is_active() {
+					self.tx.savepoint_mark()
+				} else {
+					SavepointMark::default()
+				};
+			if coalesced || !self.durable_audit {
+				let key = RecordedKey::new(owner, coalesced, input, decision);
+				if self
 					.recorded_decisions
-					.insert(RecordedKey::new(owner, coalesced, input, decision))
-			{
-				continue;
+					.get(&key)
+					.is_some_and(SavepointMark::valid)
+				{
+					continue;
+				}
+				self.recorded_decisions.insert(key, mark.clone());
 			}
 			let row = DecisionRow {
 				input: input.clone(),
@@ -1554,7 +1670,7 @@ impl Access {
 			if self.durable_audit && !coalesced {
 				immediate.push(row);
 			} else {
-				self.pending_decisions.push(row);
+				self.pending_decisions.push((row, mark));
 			}
 		}
 		// A worker step spans the existing invocation-start/effect/result
@@ -1730,8 +1846,8 @@ impl Access {
 		let mut decisions: Vec<_> = self
 			.pending_decisions
 			.iter()
-			.filter(|row| !row.decision.allowed)
-			.map(|row| {
+			.filter(|(row, _)| !row.decision.allowed)
+			.map(|(row, _)| {
 				let matched_denies: Vec<_> = row
 					.decision
 					.matched_policies
@@ -1758,13 +1874,7 @@ impl Access {
 	}
 
 	pub async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
-		if result.is_err() && self.tx.is_active() {
-			self.tx.discard_memory_fences();
-		}
-		let tx = match self.tx.take() {
-			Some(tx) => Some(tx.into_executor().await?),
-			None => None,
-		};
+		let tx = self.tx.take();
 		self.complete(tx, result).await
 	}
 
@@ -1781,26 +1891,29 @@ impl Access {
 
 	async fn complete<T>(
 		mut self,
-		tx: Option<Box<dyn TransactionExecutor>>,
+		tx: Option<crate::database::native::Transaction>,
 		result: Result<T>,
 	) -> Result<T> {
 		if result.is_ok() {
 			let mut tx =
 				tx.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?;
-			let rows = std::mem::take(&mut self.pending_decisions);
+			let rows = Self::take_decisions(&mut self.pending_decisions);
 			AuthorizationDecision::append_unrecorded(tx.as_mut(), &self.identity.tenant, rows)
 				.await?;
 			tx.commit().await?;
 		} else {
-			if let Some(tx) = tx {
-				tx.rollback().await?;
+			if let Some(tx) = tx
+				&& let Err(error) = tx.rollback().await
+			{
+				// Keep the operation's cause and still attempt a durable denial.
+				tracing::warn!(%error, "rolling back a failed authority operation failed");
 			}
 			// A denied decision survives whatever error the caller ends with, so a refusal that
 			// reached the caller as another error can still be explained afterwards.
 			let denied = self
 				.pending_decisions
 				.iter()
-				.any(|row| !row.decision.allowed);
+				.any(|(row, _)| !row.decision.allowed);
 			if denied
 				|| matches!(
 					result,
@@ -1811,13 +1924,8 @@ impl Access {
 						| Error::RunHidden(_))
 				) {
 				// Denials survive rollback with the evaluated policy revision.
-				let mut audit: Box<dyn TransactionExecutor> = self
-					.pool
-					.begin(&self.identity.tenancy()?)
-					.await?
-					.into_executor()
-					.await?;
-				let rows = std::mem::take(&mut self.pending_decisions);
+				let mut audit = self.pool.begin_audit(&self.identity.tenancy()?).await?;
+				let rows = Self::take_decisions(&mut self.pending_decisions);
 				AuthorizationDecision::append_unrecorded(
 					audit.as_mut(),
 					&self.identity.tenant,
