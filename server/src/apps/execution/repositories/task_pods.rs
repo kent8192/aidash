@@ -852,7 +852,7 @@ async fn try_place(
 		let sizing = sizing.ok_or(Error::Forbidden)?;
 		l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
 		l.history_key = sizing.history_key;
-		stint::first(store, tx, &mut l, &version).await?;
+		stint::first(store, tx, &mut l, &version, mode).await?;
 		if let Some(notice) = retry_notice {
 			let mut notices: Vec<String> = l
 				.stint_notices

@@ -12,6 +12,77 @@ enum Required {
 	CapacityWait,
 	Eviction,
 	ExpiredLayer,
+	ChildResult,
+}
+
+impl Queue {
+	// A detached child with an empty diff still contributes a result that the
+	// first Stint consumes. Use normal completion to assign its sequence.
+	async fn complete_child(&self) -> Uuid {
+		use crate::apps::execution::models::task_pods::TaskLayer;
+		use reinhardt::db::orm::Model as _;
+
+		let rig = &self.rig;
+		let child = running(
+			&rig.store,
+			&rig.scope,
+			self.reader.thread_id,
+			Some(self.reader.task_id),
+		)
+		.await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		task_pods::lock_space(&mut *tx, "acme", rig.space)
+			.await
+			.unwrap();
+		let lower = task_pods::base(&rig.store, &mut tx, "acme", rig.space)
+			.await
+			.unwrap();
+		let mut layer = task_pods::new_layer(
+			Uuid::new_v4(),
+			"acme",
+			rig.space,
+			child.id,
+			lower.id,
+			&lower,
+			None,
+			0,
+		);
+		layer.result_version_id = Some(lower.id);
+		TaskLayer::objects()
+			.insert_with_executor(&mut *tx, &layer)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let key = format!("complete-{}", child.id);
+		rig.store
+			.complete_from_run(
+				&rig.scope,
+				child.id,
+				"alice",
+				&key,
+				&Completion::new(child.id, &key, "done".into(), None),
+				Default::default(),
+				None,
+				&[],
+			)
+			.await
+			.unwrap();
+		layer.id
+	}
+
+	async fn has_child_result(&self, id: Uuid) -> bool {
+		let sql = Query::select()
+			.column("id")
+			.from("execution_task_layers")
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("result_version_id").is_not_null())
+			.to_string(PostgresQueryBuilder);
+		native::query_scalar::<Uuid>(&sql)
+			.scalar_optional(self.observer.in_scope(&self.rig.scope))
+			.await
+			.unwrap()
+			.is_some()
+	}
 }
 
 #[rstest::rstest]
@@ -21,6 +92,7 @@ enum Required {
 #[case::capacity_wait(Required::CapacityWait)]
 #[case::eviction(Required::Eviction)]
 #[case::expired_layer(Required::ExpiredLayer)]
+#[case::child_result(Required::ChildResult)]
 #[tokio::test]
 async fn busy_placement_row_releases_the_whole_attempt(
 	#[case] row: Required,
@@ -30,7 +102,13 @@ async fn busy_placement_row_releases_the_whole_attempt(
 	let queue = Queue::new(&db, StubState::default()).await;
 	let rig = &queue.rig;
 	let task = queue.reader.task_id;
+	let first_child = if matches!(row, Required::ChildResult) {
+		Some(queue.complete_child().await)
+	} else {
+		None
+	};
 	let (table, key, id) = match row {
+		Required::ChildResult => ("execution_task_layers", "id", queue.complete_child().await),
 		Required::OtherPod => {
 			let other = rig.place_task(queue.sibling).await.unwrap();
 			("execution_task_pods", "id", other.fence.pod_id)
@@ -119,6 +197,10 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		assert_eq!(queue.capacity_wait().await, wait);
 		// Expiration writes the sibling Pod generation before locking its Layer.
 		assert_eq!(queue.fence(queue.sibling).await, sibling);
+		if let Some(first) = first_child {
+			assert!(queue.has_child_result(first).await);
+			assert!(queue.has_child_result(id).await);
+		}
 		if matches!(row, Required::CapacityWait | Required::Eviction) {
 			let layers = Query::select()
 				.column("id")
@@ -155,6 +237,10 @@ async fn busy_placement_row_releases_the_whole_attempt(
 				assert_eq!(fence, prior);
 			}
 			assert_eq!(queue.capacity_wait().await, None);
+			if let Some(first) = first_child {
+				assert!(!queue.has_child_result(first).await);
+				assert!(!queue.has_child_result(id).await);
+			}
 			if matches!(row, Required::ExpiredLayer) {
 				let retired = queue.fence(queue.sibling).await.unwrap();
 				let before = sibling.unwrap();
