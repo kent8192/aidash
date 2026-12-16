@@ -1173,6 +1173,7 @@ async fn record_judge_failure(
 			return Ok(());
 		};
 
+		let mut wake = false;
 		let result: Result<()> = async {
 			batch::begin(&mut **access.tx).await?;
 			let Some(mut state) = lock_and_load_state(&mut access, root_thread_id, false).await?
@@ -1228,7 +1229,16 @@ async fn record_judge_failure(
 				if let super::JournalChange::Refused(reason) = event.change {
 					return Err(Error::Conflict(format!("JudgeFailed refused: {reason:?}")));
 				}
-				emit_queue_gauges(&sync_queue(&mut state, &candidate.queue_name)?.state);
+				let queue = sync_queue(&mut state, &candidate.queue_name)?;
+				emit_queue_gauges(&queue.state);
+				// The last failed judgment can park the item and free its slot.
+				wake = candidate.exec.phase != ItemPhase::JudgmentHold
+					&& queue
+						.state
+						.items
+						.get(&candidate.item_id)
+						.is_some_and(|row| row.judgment_hold)
+					&& super::admission::has_work(queue);
 				if let Some(conductor) = state.runtime.conductor {
 					for (idx, notice) in notices.into_iter().enumerate() {
 						super::notify_run_caused(
@@ -1251,7 +1261,11 @@ async fn record_judge_failure(
 		.await;
 
 		let result = batch::finish(&mut **access.tx, result).await;
-		access.finish(result).await
+		access.finish(result).await?;
+		if wake {
+			wake_after_settlement(f, scope, root_thread_id, creator_run_id).await;
+		}
+		Ok(())
 	})
 	.await
 }
@@ -1402,6 +1416,7 @@ async fn apply_judgment_and_dispatch(
 				Decision::Hold(reason) => {
 					if !was_held {
 						if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
+							wake = super::admission::has_work(queue);
 							queue.update_progress(&candidate.item_id, |prog| {
 								super::push_progress_event(
 									prog,
