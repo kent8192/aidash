@@ -205,6 +205,9 @@ impl ResourceEventScope for Reads<'_> {
 		result.map_err(Into::into)
 	}
 	async fn messages_id(&mut self, id: Uuid, thread: Option<Uuid>) -> Result<Vec<Message>> {
+		if let Some(row) = thread.and_then(|thread| self.access.state_source_message(id, thread)) {
+			return Ok(row.into_iter().collect());
+		}
 		let result: NativeResult<Vec<Message>> = async {
 			let this = &mut *self.access;
 			let messages: Vec<Message> = {
