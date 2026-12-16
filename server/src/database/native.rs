@@ -22,7 +22,7 @@ pub struct PoolUsage {
 /// configuration and infrastructure fixtures, never repository execution.
 #[derive(Clone)]
 pub struct Pool {
-	connection: DatabaseConnection,
+	backend: Arc<super::limits::Bounded>,
 	driver: sqlx::PgPool,
 	fair: Option<Arc<super::fair_share::FairShare>>,
 	memory_recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
@@ -44,11 +44,7 @@ impl Pool {
 			))
 		});
 		Self {
-			connection: DatabaseConnection::new(super::limits::pool_backend(
-				driver.clone(),
-				name,
-				fair.clone(),
-			)),
+			backend: super::limits::pool_backend(driver.clone(), name, fair.clone()),
 			driver,
 			fair,
 			memory_recovery: None,
@@ -97,7 +93,7 @@ impl Pool {
 		}
 	}
 	pub fn connection(&self) -> DatabaseConnection {
-		self.connection.clone()
+		DatabaseConnection::new(self.backend.clone())
 	}
 	pub fn driver(&self) -> &sqlx::PgPool {
 		&self.driver
@@ -146,36 +142,23 @@ impl Pool {
 
 	/// Open a transaction in `scope`. The scope is fixed for the transaction's
 	/// lifetime; savepoints inherit it.
-	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
 	pub async fn begin(&self, scope: &TenancyScope) -> Result<Transaction> {
-		let mut executor = self.operation(scope, || self.connection.begin()).await?;
-		super::scope::enter(executor.as_mut(), scope).await?;
-		Ok(Transaction(
-			Some(Box::new(poison::Remembering::new(executor))),
-			self.clone(),
-			Default::default(),
-			0,
-			Some(Box::new(scope.clone())),
-			Default::default(),
-		))
+		self.open(scope, false).await
 	}
 	/// Like [`Self::begin`], at the serializable isolation level.
-	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
 	pub async fn begin_serializable(&self, scope: &TenancyScope) -> Result<Transaction> {
+		self.open(scope, true).await
+	}
+	async fn open(&self, scope: &TenancyScope, serializable: bool) -> Result<Transaction> {
 		let mut executor = self
-			.operation(scope, || {
-				self.connection
-					.begin_with_isolation(reinhardt::db::backends::IsolationLevel::Serializable)
-			})
+			.operation(scope, || self.backend.open(serializable))
 			.await?;
 		super::scope::enter(executor.as_mut(), scope).await?;
-		Ok(Transaction(
-			Some(Box::new(poison::Remembering::new(executor))),
+		executor.recovery = self.memory_recovery();
+		Ok(Transaction::new(
+			executor,
 			self.clone(),
-			Default::default(),
-			0,
-			Some(Box::new(scope.clone())),
-			Default::default(),
+			Some(scope.clone()),
 		))
 	}
 	/// Run `work` in a transaction opened in `scope`, committing when it
@@ -187,7 +170,18 @@ impl Pool {
 	) -> Result<T> {
 		self.operation(scope, || async {
 			let mut tx = self.begin(scope).await?;
-			let value = work(&mut tx).await?;
+			// Invoke the higher-ranked callback inside the task-local scope.
+			// Keeping its future inside the async block also preserves Send for
+			// callbacks that capture short-lived request data.
+			let value = match borrowed(async { work(&mut tx).await }).await {
+				Ok(value) => value,
+				Err(cause) => {
+					if let Err(error) = tx.rollback().await {
+						tracing::warn!(%error, "rolling back a failed operation failed");
+					}
+					return Err(cause);
+				}
+			};
 			tx.commit().await?;
 			Ok(value)
 		})
@@ -201,12 +195,15 @@ impl Pool {
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
 		self.operation(scope, || async {
-			let lease = DatabaseConnectionLease::register(self.connection.clone())?;
+			let lease = DatabaseConnectionLease::register(self.connection())?;
 			lease
 				.handle()
 				.atomic(async |tx| {
-					super::scope::enter(tx, scope).await?;
-					work(tx).await
+					borrowed(async {
+						super::scope::enter(tx, scope).await?;
+						work(tx).await
+					})
+					.await
 				})
 				.await
 		})
@@ -220,12 +217,15 @@ impl Pool {
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
 		self.operation(scope, || async {
-			let lease = DatabaseConnectionLease::register(self.connection.clone())?;
+			let lease = DatabaseConnectionLease::register(self.connection())?;
 			lease
 				.handle()
 				.atomic_write(async |tx| {
-					super::scope::enter(tx, scope).await?;
-					work(tx).await
+					borrowed(async {
+						super::scope::enter(tx, scope).await?;
+						work(tx).await
+					})
+					.await
 				})
 				.await
 		})
@@ -251,175 +251,164 @@ impl Pool {
 	}
 }
 
-pub struct Transaction(
-	Option<Box<dyn TransactionExecutor>>,
-	Pool,
-	std::collections::BTreeMap<uuid::Uuid, aidash_domain::memory::Unit>,
-	/// Savepoint rollbacks so far: each may release locks taken after its savepoint.
-	u64,
-	/// The tenancy scope the transaction was opened in, boxed so the scope
-	/// does not grow every value that holds a transaction.
-	Option<Box<TenancyScope>>,
-	/// Whether the transaction holds the Deployment's distribution lock, which an
-	/// in-process peer that serves it then does not request again (#751).
-	distribution::Hold,
-);
-// A savepoint rollback issued on the deref'd executor bypasses the lock epoch.
+/// Only the original owner may terminate a local transaction. Authority
+/// adapters temporarily move the same executor out and return it unchanged.
+pub struct Transaction {
+	executor: Option<Box<poison::Remembering>>,
+	pool: Pool,
+	scope: Option<Box<TenancyScope>>,
+	borrowed: Option<Arc<()>>,
+	outstanding: Option<Arc<()>>,
+}
+
 impl std::ops::Deref for Transaction {
 	type Target = dyn TransactionExecutor;
 	fn deref(&self) -> &Self::Target {
-		self.0
-			.as_ref()
-			.expect("transaction is lent to an authority scope")
-			.as_ref()
+		self.active()
 	}
 }
 impl std::ops::DerefMut for Transaction {
 	fn deref_mut(&mut self) -> &mut Self::Target {
-		self.0
-			.as_mut()
-			.expect("transaction is lent to an authority scope")
-			.as_mut()
+		self.active_mut()
 	}
 }
+
 impl Transaction {
-	pub(crate) fn lend(&mut self) -> Self {
-		Self(
-			Some(self.0.take().expect("active transaction")),
-			self.1.clone(),
-			std::mem::take(&mut self.2),
-			self.3,
-			self.4.clone(),
-			self.5.clone(),
-		)
+	fn new(executor: Box<poison::Remembering>, pool: Pool, scope: Option<TenancyScope>) -> Self {
+		Self {
+			executor: Some(executor),
+			pool,
+			scope: scope.map(Box::new),
+			borrowed: None,
+			outstanding: None,
+		}
 	}
-	/// The tenancy scope the transaction was opened in, if it was opened with one.
-	pub(crate) fn scope(&self) -> Option<&TenancyScope> {
-		self.4.as_deref()
+	fn active(&self) -> &poison::Remembering {
+		self.executor
+			.as_deref()
+			.expect("transaction is lent to an authority scope")
+	}
+	fn active_mut(&mut self) -> &mut poison::Remembering {
+		self.executor
+			.as_deref_mut()
+			.expect("transaction is lent to an authority scope")
+	}
+	fn into_owner(self) -> reinhardt::db::backends::error::Result<Box<poison::Remembering>> {
+		if self.borrowed.is_none()
+			&& let Some(owner) = self.executor
+		{
+			return Ok(owner);
+		}
+		Err(reinhardt::core::exception::DatabaseError::new(
+			reinhardt::core::exception::DatabaseErrorKind::Transaction,
+			"only the owner of a returned transaction may finish it",
+		)
+		.into())
+	}
+	pub(crate) fn lend(&mut self) -> Self {
+		let token = Arc::new(());
+		let executor = self.executor.take().expect("active transaction");
+		self.outstanding = Some(token.clone());
+		Self {
+			executor: Some(executor),
+			pool: self.pool.clone(),
+			scope: self.scope.clone(),
+			borrowed: Some(token),
+			outstanding: None,
+		}
 	}
 	pub(crate) fn restore(&mut self, lent: Self) {
-		assert!(self.0.is_none());
-		self.0 = lent.0;
-		assert!(self.2.is_empty());
-		self.2 = lent.2;
-		self.3 = lent.3;
+		assert!(self.executor.is_none() && lent.executor.is_some());
+		assert!(Arc::ptr_eq(
+			&self.outstanding.take().expect("outstanding loan"),
+			lent.borrowed.as_ref().expect("borrowed transaction")
+		));
+		self.executor = lent.executor;
 	}
-	/// Changes whenever a savepoint rollback may have released locks held so far.
+	pub(crate) fn scope(&self) -> Option<&TenancyScope> {
+		self.scope.as_deref()
+	}
+	pub(crate) fn savepoint_mark(&mut self) -> SavepointMark {
+		self.active_mut().mark()
+	}
+	pub(crate) fn cancel_borrow(&mut self) {
+		self.active_mut().cancel();
+	}
+	pub(crate) fn ensure_usable(&self) -> Result<()> {
+		self.active().ensure_usable()
+	}
+	pub(crate) async fn require_audit(
+		&mut self,
+		audit: impl Future<Output = Result<()>>,
+	) -> Result<()> {
+		self.active_mut().require_audit(audit).await
+	}
 	pub(crate) fn lock_epoch(&self) -> u64 {
-		self.3
+		self.active().epoch
 	}
-	/// Whether this transaction holds the distribution lock, shared with every
-	/// holder of the returned value so that it stays current as the lock is taken.
 	pub(crate) fn distribution(&self) -> &distribution::Hold {
-		&self.5
+		&self.active().locks.distribution
 	}
-	/// Count the lock that `parent` holds as this transaction's own, for as long as
-	/// `parent`'s authority outlives it.
 	pub(crate) fn inherit_distribution(&mut self, parent: distribution::Hold) {
-		self.5.inherit(parent);
+		self.active_mut().locks.distribution.inherit(parent);
 	}
-	// Savepoint statements are inherent so that method calls bind here before `Deref`
-	// reaches the executor, whether or not the caller imports `TransactionExecutor`.
 	pub async fn savepoint(&mut self, name: &str) -> reinhardt::db::backends::error::Result<()> {
-		self.0
-			.as_mut()
-			.expect("active transaction")
-			.savepoint(name)
-			.await
+		self.active_mut().savepoint(name).await
 	}
 	pub async fn release_savepoint(
 		&mut self,
 		name: &str,
 	) -> reinhardt::db::backends::error::Result<()> {
-		self.0
-			.as_mut()
-			.expect("active transaction")
-			.release_savepoint(name)
-			.await
+		self.active_mut().release_savepoint(name).await
 	}
 	pub async fn rollback_to_savepoint(
 		&mut self,
 		name: &str,
 	) -> reinhardt::db::backends::error::Result<()> {
-		self.3 += 1;
-		// The rollback may have released the lock, so none is claimed until it is taken again.
-		self.5.release();
-		self.0
-			.as_mut()
-			.expect("active transaction")
-			.rollback_to_savepoint(name)
-			.await
+		self.active_mut().rollback_to_savepoint(name).await
 	}
-
 	pub(crate) fn pool(&self) -> &Pool {
-		&self.1
+		&self.pool
 	}
 	pub async fn commit(self) -> Result<()> {
-		self.prepare_memory_commit().await?;
-		match self.0 {
-			Some(tx) => Ok(tx.commit().await?),
-			None => Err(Error::Conflict(
-				"transaction is lent to an authority scope".into(),
-			)),
-		}
+		self.into_owner()?.finish().await
 	}
 	pub async fn rollback(self) -> Result<()> {
-		match self.0 {
-			Some(tx) => Ok(tx.rollback().await?),
-			None => Err(Error::Conflict(
-				"transaction is lent to an authority scope".into(),
-			)),
-		}
+		Ok(self.into_owner()?.rollback().await?)
 	}
 	pub(crate) fn observe_memory(&mut self, unit: &aidash_domain::memory::Unit) -> Result<()> {
-		self.1.require_memory_serving()?;
-		self.2.insert(unit.id, unit.clone());
+		self.pool.require_memory_serving()?;
+		Arc::make_mut(&mut self.active_mut().memory).insert(unit.id, unit.clone());
 		Ok(())
 	}
-	pub(crate) fn discard_memory_fences(&mut self) {
-		self.2.clear();
-	}
 	pub(crate) fn require_memory_current(&self, unit: &aidash_domain::memory::Unit) -> Result<()> {
-		self.1.require_memory_serving()?;
-		if let Some(pending) = self.2.get(&unit.id) {
+		self.pool.require_memory_serving()?;
+		if let Some(pending) = self.active().memory.get(&unit.id) {
 			if aidash_domain::memory::recovery::digest(pending)?
 				!= aidash_domain::memory::recovery::digest(unit)?
 			{
 				return Err(crate::Error::SemanticUnavailable);
 			}
-		} else if let Some(recovery) = self.1.memory_recovery() {
+		} else if let Some(recovery) = self.pool.memory_recovery() {
 			recovery.require_current(unit)?;
 		}
 		Ok(())
 	}
-	async fn prepare_memory_commit(&self) -> Result<()> {
-		if !self.2.is_empty()
-			&& let Some(recovery) = self.1.memory_recovery()
-		{
-			recovery
-				.observe_many(&self.2.values().cloned().collect::<Vec<_>>())
-				.await?;
-		}
-		Ok(())
-	}
+	/// Erasing the type transfers the entire owner, including uncommitted
+	/// memory fences. Conversion itself performs no durability work.
 	pub async fn into_executor(self) -> Result<Box<dyn TransactionExecutor>> {
-		self.prepare_memory_commit().await?;
-		Ok(self.0.expect("transaction is lent to an authority scope"))
+		Ok(self.into_owner()?)
 	}
 }
 #[cfg(test)]
 impl Transaction {
-	/// A connectionless transaction shell for adapter state tests.
 	pub(crate) fn detached(pool: Pool) -> Self {
-		Self(None, pool, Default::default(), 0, None, Default::default())
+		probe::SavepointProbe::default().transaction(pool)
 	}
 }
 impl AsMut<dyn TransactionExecutor> for Transaction {
 	fn as_mut(&mut self) -> &mut (dyn TransactionExecutor + 'static) {
-		self.0
-			.as_mut()
-			.expect("transaction is lent to an authority scope")
-			.as_mut()
+		self.active_mut()
 	}
 }
 
@@ -764,50 +753,34 @@ impl TransactionExecutor for Transaction {
 		sql: &str,
 		params: Vec<QueryValue>,
 	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::QueryResult> {
-		self.0
-			.as_mut()
-			.expect("active transaction")
-			.execute(sql, params)
-			.await
+		TransactionExecutor::execute(self.active_mut(), sql, params).await
 	}
 	async fn fetch_one(
 		&mut self,
 		sql: &str,
 		params: Vec<QueryValue>,
 	) -> reinhardt::db::backends::error::Result<reinhardt::db::backends::Row> {
-		self.0
-			.as_mut()
-			.expect("active transaction")
-			.fetch_one(sql, params)
-			.await
+		self.active_mut().fetch_one(sql, params).await
 	}
 	async fn fetch_all(
 		&mut self,
 		sql: &str,
 		params: Vec<QueryValue>,
 	) -> reinhardt::db::backends::error::Result<Vec<reinhardt::db::backends::Row>> {
-		self.0
-			.as_mut()
-			.expect("active transaction")
-			.fetch_all(sql, params)
-			.await
+		self.active_mut().fetch_all(sql, params).await
 	}
 	async fn fetch_optional(
 		&mut self,
 		sql: &str,
 		params: Vec<QueryValue>,
 	) -> reinhardt::db::backends::error::Result<Option<reinhardt::db::backends::Row>> {
-		self.0
-			.as_mut()
-			.expect("active transaction")
-			.fetch_optional(sql, params)
-			.await
+		self.active_mut().fetch_optional(sql, params).await
 	}
 	async fn commit(self: Box<Self>) -> reinhardt::db::backends::error::Result<()> {
-		self.0.expect("active transaction").commit().await
+		self.into_owner()?.commit().await
 	}
 	async fn rollback(self: Box<Self>) -> reinhardt::db::backends::error::Result<()> {
-		self.0.expect("active transaction").rollback().await
+		self.into_owner()?.rollback().await
 	}
 	// `Transaction::…` paths resolve to the inherent methods above, not to these.
 	async fn savepoint(&mut self, name: &str) -> reinhardt::db::backends::error::Result<()> {
@@ -828,7 +801,10 @@ impl TransactionExecutor for Transaction {
 }
 
 pub(crate) mod distribution;
-mod poison;
+pub(super) mod ownership;
+pub(crate) use ownership::{borrowed, in_other_cell};
+pub(super) mod poison;
+pub(crate) use poison::SavepointMark;
 #[cfg(test)]
 pub(crate) mod probe;
 #[cfg(test)]
