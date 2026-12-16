@@ -572,6 +572,49 @@ pub(crate) async fn download(
 mod tests {
 	use super::*;
 
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn uncommitted_read_cannot_start_png_validation() {
+		let bytes = include_bytes!("../../execution/tests/support/media/pixel.png");
+		let input = || PngInput {
+			authority: PngAuthority {
+				tenant: "acme".into(),
+				subject: "alice".into(),
+				credential: Uuid::new_v4(),
+				session: None,
+				thread: Uuid::new_v4(),
+				node: aidash_domain::nodes::NodeName::derived("acme"),
+				revision: 1,
+			},
+			file: UploadedFile {
+				id: Uuid::new_v4(),
+				filename: "pixel.png".into(),
+				media_type: "image/png".into(),
+				size: bytes.len() as u64,
+				digest: crate::capabilities::objects::digest(bytes),
+				prefix: bytes.to_vec(),
+				claim: None,
+			},
+		};
+		let mut corrupt = bytes.to_vec();
+		corrupt[0] ^= 1;
+		assert!(matches!(
+			PngRead::start(input(), corrupt).await,
+			Err(Error::Conflict(reason)) if reason == "OBJECT_INTEGRITY"
+		));
+		let job = DECODE_PAUSE
+			.scope(
+				std::cell::Cell::new(Some(Box::new(|| {
+					panic!("uncommitted input reached validation")
+				}))),
+				PngRead::start(input(), bytes.to_vec()),
+			)
+			.await
+			.unwrap();
+		drop(job.committed);
+		assert_eq!(job.decoder.worker.await.unwrap(), Err(Refusal::Undecodable));
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn slot_wait_times_out_as_decoder_busy_without_starting_work() {
 		let result = decode_bounded::<()>(Arc::new(Semaphore::new(0)), DECODE_DEADLINE, || {
