@@ -15,7 +15,7 @@ use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 
 mod contention;
@@ -23,6 +23,9 @@ mod contention;
 #[derive(Default)]
 struct StubState {
 	largest_free_bytes: Option<u64>,
+	// The first capacity refresh after a confirmed purge. The test supplies
+	// the new reading only once the competing transaction has the Space.
+	after_delete: Option<oneshot::Sender<oneshot::Sender<u64>>>,
 	quiescent: bool,
 	defer_first_delete: bool,
 	archive_ids: Vec<Value>,
@@ -42,11 +45,11 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 	let url = format!("http://{}", listener.local_addr().unwrap());
 	let mut server = JoinSet::new();
 	server.spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            while let Some(result) = connections.try_join_next() {
-                result.unwrap();
-            }
+		let mut connections = JoinSet::new();
+		loop {
+			while let Some(result) = connections.try_join_next() {
+				result.unwrap();
+			}
 			let Ok((mut stream, _)) = listener.accept().await else {
 				break;
 			};
@@ -111,6 +114,23 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 					if let Some(n) = release {
 						n.notified().await;
 					}
+				}
+
+				let refresh = {
+					let mut s = state.lock().unwrap();
+					if route == "storage-capacity" && !s.deleted_spaces.is_empty() {
+						s.after_delete.take()
+					} else {
+						None
+					}
+				};
+				if let Some(refresh) = refresh {
+					let (reply, reading) = oneshot::channel();
+					if refresh.send(reply).is_err() {
+						return;
+					}
+					let Ok(free) = reading.await else { return };
+					state.lock().unwrap().largest_free_bytes = Some(free);
 				}
 
 				let mut status = "200 OK";

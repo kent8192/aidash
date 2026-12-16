@@ -30,9 +30,11 @@ use std::sync::LazyLock;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+mod placement;
+
 static RELEASE_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
 
-/// Wake the maintenance loop when K8s Pod admission stalls.
+/// Wake the maintenance loop after recording pressure or stalled K8s admission.
 pub(crate) fn notify() {
 	RELEASE_NOTIFY.notify_one();
 }
@@ -1432,6 +1434,8 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 			.column(("execution_task_capacity_waits", "task_id"))
 			.column(("execution_task_capacity_waits", "tenant"))
 			.column(("threads", "scratch_space_id"))
+			.column(("execution_task_capacity_waits", "kind"))
+			.column(("execution_task_capacity_waits", "since"))
 			.from("execution_task_capacity_waits")
 			.join(
 				JoinType::InnerJoin,
@@ -1465,11 +1469,22 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 		.chain(waits.into_iter().map(|r| (r, false)))
 	{
 		let task_id: Uuid = row.try_get("task_id")?;
-		if !seen.insert((task_id, cluster_wide)) {
+		if !seen.insert(task_id) {
 			continue;
 		}
 		let tenant: String = row.try_get("tenant")?;
 		let space: Uuid = row.try_get("scratch_space_id")?;
+		// A submitted operation owns scheduler admission. A pre-placement
+		// wait has no command, and must recheck the requested size first.
+		let placement_kind = if cluster_wide {
+			None
+		} else {
+			match row.try_get::<String>("kind")?.as_str() {
+				"cluster" => Some(waits::WaitKind::Cluster),
+				"budget" if store.in_process.get().is_some() => Some(waits::WaitKind::Budget),
+				_ => None,
+			}
+		};
 		let result = sweep::attempt(
 			if cluster_wide {
 				"cluster_wait"
@@ -1477,7 +1492,21 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 				"space_wait"
 			},
 			task_id,
-			maintain_wait(store, &tenant, space, task_id, cluster_wide),
+			async {
+				if let Some(kind) = placement_kind {
+					placement::Request {
+						tenant: &tenant,
+						space,
+						task: task_id,
+						since: row.try_get("since")?,
+						kind,
+					}
+					.maintain(store)
+					.await
+				} else {
+					maintain_wait(store, &tenant, space, task_id, cluster_wide).await
+				}
+			},
 		)
 		.await;
 		if let Err(error) = result

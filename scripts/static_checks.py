@@ -471,7 +471,7 @@ CONDUCTOR = f"{APPS}/identity/services/execution/conductor"
 SWEEP_FILES = (
     *(f"{PODS}/{name}.rs" for name in (
         "cleanup", "unsaved", "pool", "checkpoints", "preservation",
-        "wait_release", "storage/reconcile",
+        "wait_release", "wait_release/placement", "storage/reconcile",
     )),
     f"{APPS}/execution/repositories/work_queue_signals.rs",
     f"{ACTIVATION}.rs", f"{ACTIVATION}/durable.rs", f"{ACTIVATION}/scheduling.rs",
