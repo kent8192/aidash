@@ -662,6 +662,89 @@ async fn a_new_runner_boot_with_a_complete_snapshot_reaches_the_same_slot(
 	assert_eq!(a, b);
 }
 
+/// The current Pod can be unschedulable while the old generation still
+/// counts against capacity. Confirming its retirement frees only that Pod.
+#[rstest::rstest]
+#[tokio::test]
+async fn retiring_pod_confirmation_preserves_the_successors_capacity_wait(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let task = rig.task().await;
+	let next = rig.task().await;
+	let (layer, first) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, observed(&first, started("claim-1"), now), now)
+		.await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert!(hand_over(&mut tx, task, next).await.unwrap());
+	tx.commit().await.unwrap();
+	let replacement = rig
+		.step(
+			layer,
+			Event::Place {
+				pod_id: first.fence.pod_id,
+			},
+			now,
+		)
+		.await;
+	let pod = replacement.step.slot.pod.as_ref().unwrap();
+	assert_eq!(pod.retiring.len(), 1);
+	assert!(pod.generation > first.fence.pod_generation);
+
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let current = existing(&mut *tx, rig.space, next).await.unwrap();
+	let mut waiting = pod_report(
+		&current,
+		pod.generation.get(),
+		ObservationKind::PodStarted {
+			uid: "uid-2".into(),
+			node: String::new(),
+			ready: false,
+			claim_uid: "claim-1".into(),
+		},
+	);
+	waiting.capacity = Some(Some(PodCapacityReport::Unschedulable));
+	ingest(&mut tx, &current, &waiting).await;
+	let sql = Query::select()
+		.column("kind")
+		.from("execution_task_capacity_waits")
+		.and_where(Expr::col("task_id").eq(Expr::value(next)))
+		.to_string(PostgresQueryBuilder);
+	let reason = || crate::database::native::query_scalar::<String>(&sql);
+	assert_eq!(
+		reason().scalar_one(&mut *tx).await.unwrap(),
+		"unschedulable"
+	);
+	let ended = pod_report(
+		&first,
+		first.fence.pod_generation.get(),
+		ObservationKind::TerminationConfirmed {
+			uid: "uid-1".into(),
+		},
+	);
+	ingest(&mut tx, &first, &ended).await;
+	let rows = lifecycle::load(&mut tx, layer).await.unwrap().unwrap();
+	let slot = lifecycle::slot_of(&rows).unwrap();
+	assert!(slot.pod.unwrap().retiring.is_empty());
+	assert_eq!(
+		reason().scalar_one(&mut *tx).await.unwrap(),
+		"unschedulable"
+	);
+
+	let gone = pod_report(
+		&current,
+		pod.generation.get(),
+		ObservationKind::TerminationConfirmed {
+			uid: "uid-2".into(),
+		},
+	);
+	ingest(&mut tx, &current, &gone).await;
+	assert_eq!(reason().scalar_optional(&mut *tx).await.unwrap(), None);
+	tx.commit().await.unwrap();
+}
+
 /// #1716b: verifying a copy holds no Space lock, so a placement in the same
 /// Space goes on meanwhile.
 #[rstest::rstest]

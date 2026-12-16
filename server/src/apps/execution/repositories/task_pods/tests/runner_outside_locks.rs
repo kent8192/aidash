@@ -690,6 +690,9 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 			.iter()
 			.any(|command| matches!(command, Command::TakeSnapshot { .. }))
 	);
+	// Handover alone issues no new snapshot. Keep the old request's
+	// provenance until the actual retry gets a command of its own.
+	assert_eq!(committed.checkpoints, before.checkpoints);
 	assert_eq!(after.checkpoints, committed.checkpoints);
 	assert!(after.checkpoints.iter().all(|c| c.digest.is_none()));
 	assert_eq!(after.layer.stint_delta, None);
@@ -698,5 +701,21 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 			.calls()
 			.iter()
 			.all(|p| p.ends_with("/layer/checkpoint"))
+	);
+	let deadline = after.checkpoints[0].retry_at.unwrap();
+	let retake = rig.step(layer, Event::Tick, deadline).await;
+	assert!(retake.step.commands.iter().any(|command| matches!(
+		command,
+		Command::TakeSnapshot { task_generation, .. }
+			if *task_generation == retake.step.slot.layer.task_generation
+	)));
+	let retaken = rig.rows(layer).await;
+	assert_eq!(
+		retaken.checkpoints[0].task_generation,
+		retaken.layer.task_generation
+	);
+	assert_eq!(
+		retaken.checkpoints[0].pod_generation,
+		Some(retaken.pod.unwrap().generation)
 	);
 }
