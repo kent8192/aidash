@@ -551,6 +551,17 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 					);
 				}
 				assert_eq!(stream.committed(&mut *tx).await.unwrap().len(), i);
+				if i == 0 {
+					// Rolling the projection back must recover the proposal that
+					// was already pending at the savepoint, even after a flush.
+					tx.savepoint("before_flush").await.unwrap();
+					batch::flush(&mut *tx).await.unwrap();
+					assert_eq!(stream.committed(&mut *tx).await.unwrap().len(), 1);
+					tx.rollback_to_savepoint("before_flush").await.unwrap();
+					assert!(stream.committed(&mut *tx).await.unwrap().is_empty());
+					assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), 1);
+					tx.release_savepoint("before_flush").await.unwrap();
+				}
 				batch::flush(&mut *tx).await.unwrap();
 				tx.commit().await.unwrap();
 			})
