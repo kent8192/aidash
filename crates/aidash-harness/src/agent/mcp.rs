@@ -720,9 +720,7 @@ impl Executor<'_> {
 					.complete_model_call(
 						run,
 						attempt.0,
-						&UsageOutcome::Rejected {
-							class: "not_dispatched".into(),
-						},
+						&UsageOutcome::not_dispatched(),
 						aidash_domain::model_call::Outcome::Refused,
 					)
 					.await?;
@@ -752,6 +750,7 @@ impl Executor<'_> {
 				Ok(response) => UsageOutcome::Completed(response.reported.clone()),
 				Err(error) => match error.terminal_usage() {
 					Some(response) => UsageOutcome::Completed(response.reported.clone()),
+					None if error.provider_dispatch_blocked() => UsageOutcome::not_dispatched(),
 					None if error.provider_refused()
 						|| matches!(error, Error::ContextOverflow | Error::Plan(_)) =>
 					{

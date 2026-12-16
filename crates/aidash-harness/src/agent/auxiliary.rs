@@ -187,10 +187,12 @@ impl Executor<'_> {
 		)
 		.await;
 		let resumed = visibility.resume().await;
-		if let Some(reservation) = reservation
-			&& let Some(response) = settled_usage(&result)
-		{
-			reservation.settle(response).await?;
+		if let Some(reservation) = reservation {
+			if let Some(response) = settled_usage(&result) {
+				reservation.settle(response).await?;
+			} else if matches!(&result, Err(error) if error.provider_dispatch_blocked()) {
+				reservation.abort().await?;
+			}
 		}
 		resumed?;
 		recorded?;

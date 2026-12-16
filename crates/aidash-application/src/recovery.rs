@@ -87,6 +87,12 @@ pub struct DependencyWait {
 	pub next_try: chrono::DateTime<chrono::Utc>,
 }
 
+/// The shared provider gate parked this attempt before entering the adapter.
+/// A wait returned after an HTTP failure has no such guarantee.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct ProviderAdmissionWait(pub DependencyWait);
+
 /// Adapter classification retains transport details outside the use case.
 #[derive(Debug)]
 pub enum ExecutionFailure {

@@ -2970,6 +2970,7 @@ impl<'a> Executor<'a> {
 						Inference::Response(response) => UsageOutcome::Completed(response.reported.clone()),
 						Inference::Interrupted(_, error) => match error.terminal_usage() {
 							Some(response) => UsageOutcome::Completed(response.reported.clone()),
+							None if error.provider_dispatch_blocked() => UsageOutcome::not_dispatched(),
 							None if matches!(error, Error::ContextOverflow) => UsageOutcome::Rejected {
 								class: "context_overflow".into(),
 							},
@@ -3103,10 +3104,11 @@ impl<'a> Executor<'a> {
 						// output is never dispatched. A provider-proven Context
 						// Overflow was rejected before any usage: release its whole
 						// charge, so the reduced retry does not reserve on top of it.
+						// The shared gate can also prove no request left the Node.
 						if let Some(reservation) = reservation {
 							match error.terminal_usage() {
 								Some(response) => reservation.settle(response).await?,
-								None if matches!(error, Error::ContextOverflow) => {
+								None if error.provider_dispatch_blocked() || matches!(error, Error::ContextOverflow) => {
 									reservation.abort().await?
 								}
 								None => {}
@@ -5908,6 +5910,7 @@ fn usage_outcome(result: &Result<provider::ModelResponse>) -> UsageOutcome {
 		Ok(response) => UsageOutcome::Completed(response.reported.clone()),
 		Err(error) => match error.terminal_usage() {
 			Some(response) => UsageOutcome::Completed(response.reported.clone()),
+			None if error.provider_dispatch_blocked() => UsageOutcome::not_dispatched(),
 			None if matches!(error, Error::ContextOverflow) => UsageOutcome::Rejected {
 				class: "context_overflow".into(),
 			},

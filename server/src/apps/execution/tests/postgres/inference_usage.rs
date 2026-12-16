@@ -295,6 +295,27 @@ async fn usage_records_complete_once_and_stale_dispatches_become_unknown(
 	);
 	assert_eq!(usage_row(&store, completed.attempt).await, expected);
 
+	// An outage can park a Run more than once without reaching the
+	// adapter. Keep these attempts on the ledger but look past both
+	// when linking the next real request to the last 120 input tokens.
+	for _ in 0..2 {
+		let parked = dispatch(token);
+		store
+			.record_usage_dispatch(&ACME, &run, token, &parked)
+			.await
+			.unwrap();
+		assert!(
+			store
+				.complete_usage_record(&ACME, &run, parked.attempt, &UsageOutcome::not_dispatched())
+				.await
+				.unwrap()
+		);
+		assert_eq!(
+			usage_row(&store, parked.attempt).await,
+			unreported("rejected", Some("not_dispatched"), true)
+		);
+	}
+
 	// An attempt left dispatched by a crash becomes unknown at the next dispatch.
 	let interrupted = dispatch(token);
 	store

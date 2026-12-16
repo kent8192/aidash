@@ -61,7 +61,8 @@ async fn provider(answer: Arc<Mutex<Answer>>) -> MockServiceWorker {
 }
 
 struct Scenario {
-	_fixture: common::ApplicationFixture,
+	fixture: common::ApplicationFixture,
+	token: String,
 	f: Federation,
 	url: String,
 	schema: String,
@@ -91,7 +92,8 @@ impl Scenario {
 			federation: f.for_workers().await.unwrap(),
 		};
 		Self {
-			_fixture: fixture,
+			fixture,
+			token,
 			f,
 			url,
 			schema,
@@ -378,6 +380,77 @@ async fn a_shared_provider_outage_retries_until_the_bound(
 	assert_eq!(s.sent(), 7);
 	assert_eq!(run.control.as_str(), "PAUSED", "{run:?}");
 	assert!(run.lease_owner.is_none());
+	s.cleanup().await;
+}
+
+/// The first Run reaches the provider. The second waits behind the same
+/// Retry-After and must not contribute a fictitious cache miss or unknown.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_local_provider_wait_does_not_count_as_a_dispatch(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let s = Scenario::new(fixture, Answer::Limited).await;
+	let first = s.step_to(1).await;
+	assert!(matches!(first.state, RunState::Waiting(_)));
+	let task = common::start_agent_on_node(
+		&s.fixture.application,
+		&s.token,
+		"acme",
+		"Wait for the same provider",
+		"Reply",
+		None,
+		"research",
+	)
+	.await;
+	let mut parked = None;
+	for _ in 0..5 {
+		s.worker.worker_once().await.unwrap();
+		let runs = s.f.store.runs(&TEST_FIXTURE).await.unwrap();
+		if let Some(run) = runs.iter().find(|run| run.task_id == task)
+			&& let RunState::Waiting(wait) = &run.state
+			&& matches!(wait.as_ref(), WaitingState::Outage { service, .. } if service == "Provider")
+		{
+			parked = Some(run.id);
+			break;
+		}
+	}
+	let second = parked.expect("a second Run waited behind the closed gate");
+	assert_eq!(s.sent(), 1);
+	let query = Query::select()
+		.columns(
+			[
+				"run_id",
+				"outcome",
+				"rejection_class",
+				"input_tokens",
+				"cache_read_tokens",
+			]
+			.map(Alias::new),
+		)
+		.from("inference_usage")
+		.and_where(Expr::col("purpose").eq(Expr::value("main")))
+		.to_string(PostgresQueryBuilder);
+	type Attempt = (uuid::Uuid, String, Option<String>, Option<i64>, Option<i64>);
+	let attempts = sqlx::query_as::<_, Attempt>(&query)
+		.fetch_all(s.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(attempts.len(), 2);
+	let sent = attempts.iter().find(|a| a.0 == first.id).unwrap();
+	assert_ne!(sent.2.as_deref(), Some("not_dispatched"));
+	assert!(
+		attempts.contains(&(
+			second,
+			"rejected".into(),
+			Some("not_dispatched".into()),
+			None,
+			None
+		)),
+		"{attempts:?}"
+	);
 	s.cleanup().await;
 }
 

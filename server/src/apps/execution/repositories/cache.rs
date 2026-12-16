@@ -119,12 +119,14 @@ impl Store {
 				UsagePurpose::Summary => lane,
 				UsagePurpose::Auxiliary => cache_purpose().eq(Expr::value(purpose.as_str())),
 			})
+			// Skip only a proven local rejection. As in the report, any
+			// contradictory ledger evidence must keep the attempt in view.
 			.and_where(
-				Expr::col(("u", "rejection_class")).is_null().or(Expr::col((
-					"u",
-					"rejection_class",
-				))
-				.ne(Expr::value("not_dispatched"))),
+				Expr::col(("u", "rejection_class")).is_null()
+					.or(Expr::col(("u", "rejection_class")).ne(Expr::value("not_dispatched")))
+					.or(Expr::col(("u", "outcome")).ne(Expr::value("rejected")))
+					.or(Expr::col(("u", "input_tokens")).is_not_null())
+					.or(Expr::col(("u", "cache_read_tokens")).is_not_null()),
 			)
 			.and_where(Expr::col(("u", "attempt_id")).ne(Expr::value(attempt)))
 			.and_where(Expr::col(("u", "created_at")).lte(Expr::col(("a", "created_at"))))
