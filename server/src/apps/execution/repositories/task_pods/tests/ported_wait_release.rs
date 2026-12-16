@@ -5,6 +5,7 @@
 //! Tasks with vanished volumes recover from a verified Stint copy.
 use super::machines::{Rig, observed, started as machine_started};
 use super::*;
+use crate::apps::execution::models::task_pods::TaskLayerCommand;
 use crate::apps::execution::repositories::{
 	operations::pods::capacity_wait_with_live,
 	work_queue_signals::{mark_work_queue_item, queue_signals},
@@ -714,4 +715,150 @@ async fn a_late_unnamed_delete_cannot_substitute_the_successors_generation(
 			.count(),
 		1
 	);
+}
+
+/// The volume deletions queued for `layer`, as stored.
+async fn deletions(rig: &Rig, layer: Uuid) -> Vec<TaskLayerCommand> {
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let rows = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	rows.into_iter()
+		.filter(|row| row.command.0.get("DeleteVolume").is_some())
+		.collect()
+}
+
+/// Make `row` look like a deletion queued before deletions named their
+/// issuing Task generation.
+async fn unbind(rig: &Rig, mut row: TaskLayerCommand) {
+	row.command.0["DeleteVolume"]
+		.as_object_mut()
+		.unwrap()
+		.remove("task_generation");
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	TaskLayerCommand::objects()
+		.save_with_executor(&mut *tx, &row)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unbound_delete_from_before_a_hand_over_never_reaches_the_successor(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let calls = Arc::new(Mutex::new(0));
+	let endpoint = stow_runner(
+		Arc::new(Mutex::new(ReleaseBehavior::AlwaysOk)),
+		calls.clone(),
+		Vec::new(),
+	)
+	.await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
+		.await;
+	rig.step(
+		layer,
+		observed(
+			&placed,
+			ObservationKind::TerminationConfirmed { uid: "old".into() },
+			now,
+		),
+		now,
+	)
+	.await;
+	let mut queued = deletions(&rig, layer).await;
+	assert_eq!(queued.len(), 1);
+	let old = queued.pop().unwrap();
+	unbind(&rig, old).await;
+	let successor = rig.task().await;
+	rig.step(layer, Event::HandedOver { task_id: successor }, now)
+		.await;
+	let (_, next) = rig.place(successor).await;
+	// The successor releases its own unclaimed volume too, so the old row
+	// matches its state and claim. Only the issuing generation tells them
+	// apart, and the old row has lost it.
+	let later = now + chrono::Duration::hours(1);
+	rig.step(layer, Event::TaskEnded { stop_at: later }, later)
+		.await;
+	rig.step(
+		layer,
+		observed(
+			&next,
+			ObservationKind::TerminationConfirmed { uid: "new".into() },
+			later,
+		),
+		later,
+	)
+	.await;
+	assert_eq!(deletions(&rig, layer).await.len(), 2);
+	outbox::run(&rig.store).await.unwrap();
+	outbox::run(&rig.store).await.unwrap();
+	assert_eq!(*calls.lock().unwrap(), 0);
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Releasing);
+	let generation = rig.slot(layer).await.layer.task_generation.get();
+	let left = deletions(&rig, layer).await;
+	assert_eq!(
+		left.len(),
+		1,
+		"no second deletion is issued for the successor"
+	);
+	assert_eq!(lifecycle::deletion_generation(&left[0]), Some(generation));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_unbound_delete_is_reissued_for_the_owner_still_releasing(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let calls = Arc::new(Mutex::new(0));
+	let endpoint = stow_runner(
+		Arc::new(Mutex::new(ReleaseBehavior::AlwaysOk)),
+		calls.clone(),
+		Vec::new(),
+	)
+	.await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
+		.await;
+	rig.step(
+		layer,
+		observed(
+			&placed,
+			ObservationKind::TerminationConfirmed { uid: "old".into() },
+			now,
+		),
+		now,
+	)
+	.await;
+	let mut queued = deletions(&rig, layer).await;
+	assert_eq!(queued.len(), 1);
+	let old = queued.pop().unwrap();
+	let old_id = old.id;
+	unbind(&rig, old).await;
+	// The first pass retires the unbound row and queues a bound one; the
+	// unbound row itself never reaches the Runner.
+	outbox::run(&rig.store).await.unwrap();
+	let generation = rig.slot(layer).await.layer.task_generation.get();
+	let reissued = deletions(&rig, layer).await;
+	assert!(reissued.iter().all(|row| row.id != old_id));
+	if let [row] = reissued.as_slice() {
+		assert_eq!(lifecycle::deletion_generation(row), Some(generation));
+	}
+	outbox::run(&rig.store).await.unwrap();
+	assert_eq!(*calls.lock().unwrap(), 1);
+	assert_eq!(rig.slot(layer).await.layer.state, LayerState::Released);
+	assert!(deletions(&rig, layer).await.is_empty());
 }

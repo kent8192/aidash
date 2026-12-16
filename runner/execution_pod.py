@@ -2355,6 +2355,13 @@ print(json.dumps(r))'''
             return failed or (allow_evicted and status.get('reason') == 'Evicted' and not started(helpers))
         return status.get('phase') == 'Pending' and 'terminated' not in helpers.get('state', {})
 
+    def _expected_node_uid(self, pod, guard=None):
+        """The UID of the Node object this Pod's sandbox ran on, when recorded."""
+        pod_uid = ((pod or {}).get('metadata') or {}).get('uid')
+        if guard and pod_uid and guard.get('pod_uid') != pod_uid:
+            guard = None
+        return (guard or {}).get('node_uid') or self._recorded_node_uid(pod)
+
     def _node_gone_for_pod(self, pod, guard=None):
         """Return the missing/replaced Node name if a Task Pod's Node is gone, else None."""
         pod_uid = ((pod or {}).get('metadata') or {}).get('uid')
@@ -2365,7 +2372,7 @@ print(json.dumps(r))'''
             return None
         node = self._get('node', node_name)
         node_uid = (node or {}).get('metadata', {}).get('uid')
-        expected_uid = (guard or {}).get('node_uid') or self._recorded_node_uid(pod)
+        expected_uid = self._expected_node_uid(pod, guard)
         if not node_uid or (expected_uid and node_uid != expected_uid):
             return node_name
         return None
@@ -2376,7 +2383,7 @@ print(json.dumps(r))'''
         if not gone_node:
             return False
         if hasattr(type(self.backend), 'node_gone'):
-            self.backend.node_gone(gone_node)
+            self.backend.node_gone(gone_node, self._expected_node_uid(pod, guard))
         uid = (guard or {}).get('pod_uid') or pod_uid or ((pod or {}).get('metadata') or {}).get('uid')
         if guard is not None:
             guard['terminated'] = True

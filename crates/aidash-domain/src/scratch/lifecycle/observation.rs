@@ -69,8 +69,21 @@ pub enum ObservationKind {
 	},
 	/// The volume and its filesystem now hold `bytes`.
 	VolumeResized { bytes: u64 },
-	/// A node is gone; every sandbox on it counts as stopped.
-	NodeGone { node: String },
+	/// A node is gone; every sandbox on it counts as stopped. The reducer
+	/// matches `node` against the node a Pod recorded.
+	///
+	/// The Runner names the Node and the incarnation that went away: `uid`
+	/// alone when the Node object was deleted or replaced, so every boot of
+	/// it ended, and `boot_id` too when only that boot ended. The server
+	/// resolves these to the recorded nodes they prove stopped and never to
+	/// a later boot. A report without them is about a bare node name.
+	NodeGone {
+		node: String,
+		#[serde(default)]
+		uid: Option<String>,
+		#[serde(default)]
+		boot_id: Option<String>,
+	},
 	/// A labelled object without a server row.
 	OrphanObserved { orphan: OrphanKind, name: String },
 }
@@ -156,7 +169,11 @@ mod tests {
 				bytes: 1,
 			},
 			ObservationKind::VolumeResized { bytes: 1 },
-			ObservationKind::NodeGone { node: "n".into() },
+			ObservationKind::NodeGone {
+				node: "n".into(),
+				uid: Some("u".into()),
+				boot_id: None,
+			},
 			ObservationKind::OrphanObserved {
 				orphan: OrphanKind::Volume,
 				name: "x".into(),

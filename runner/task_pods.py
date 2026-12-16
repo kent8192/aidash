@@ -193,13 +193,18 @@ class TaskBackend:
             watch.termination_confirmed(self.binding, guard['pod_uid'])
         return result
 
-    def node_gone(self, node):
-        """Report a missing or replaced Node discovered while retiring a Task Pod."""
+    def node_gone(self, node, uid=None):
+        """Report a missing or replaced Node discovered while retiring a Task Pod.
+
+        ``uid`` is the Node object the sandbox ran on. That object is gone, so
+        every boot of it ended; without it the report names only the Node.
+        """
         from task_pod_watch import node_gone
 
         watch = self._watch()
         if watch is not None and isinstance(node, str) and node:
-            watch.emit(node_gone(time.time(), node))
+            uid = uid if isinstance(uid, str) and uid else None
+            watch.emit(node_gone(time.time(), node, uid))
 
     def prepare_helper_exec(self, arguments):
         from execution_pod import base_command, helper_command, stale_generation

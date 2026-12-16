@@ -490,7 +490,14 @@ fn a_lapsed_lease_waits_for_proof_before_the_final_copy() {
 			.iter()
 			.any(|c| matches!(c, Command::TakeSnapshot { .. }))
 	);
-	script.see(ObservationKind::NodeGone { node: "n1".into() }, 41);
+	script.see(
+		ObservationKind::NodeGone {
+			node: "n1".into(),
+			uid: None,
+			boot_id: None,
+		},
+		41,
+	);
 	assert!(
 		script
 			.commands

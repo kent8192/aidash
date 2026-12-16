@@ -659,7 +659,9 @@ async fn a_replayed_node_loss_only_retires_pods_on_the_previous_boot(
 		task_generation: None,
 		observed_at: Utc::now(),
 		kind: ObservationKind::NodeGone {
-			node: "worker".into()
+			node: "worker".into(),
+			uid: Some("same-node".into()),
+			boot_id: Some("before".into()),
 		}
 	}]);
 	*reply.lock().unwrap() = next;
@@ -670,4 +672,140 @@ async fn a_replayed_node_loss_only_retires_pods_on_the_previous_boot(
 		assert_eq!(current.state, PodState::Running);
 		assert_eq!(current.generation, second.fence.pod_generation);
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_watched_node_loss_retires_only_the_boot_it_names_without_an_inventory(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(Value::Null));
+	let endpoint = observation_runner(reply.clone()).await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let (old, first) = rig.place(rig.task().await).await;
+	let (new, second) = rig.place(rig.task().await).await;
+	let listed = |layer: Uuid, placement: &TaskPlacement, uid: &str| {
+		json!({
+			"pod_id":placement.fence.pod_id,"task_layer_id":layer,
+			"pod_generation":placement.fence.pod_generation,"task_generation":placement.fence.task_generation,
+			"uid":uid,"node":"worker","ready":true,"claim_uid":uid
+		})
+	};
+	// Only the first reply is a complete inventory. Later ones cannot prove
+	// absence, so only the watch reports below can retire anything.
+	let snapshot = |pods, boot: &str, complete: bool| {
+		let mut reply = complete_snapshot(
+			Utc::now().timestamp(),
+			pods,
+			vec![json!({"claim_uid":"a"}), json!({"claim_uid":"b"})],
+			vec![json!({"name":"worker","uid":"same-node","boot_id":boot})],
+		);
+		reply["complete"] = json!(complete);
+		reply
+	};
+	let gone = |uid: Option<&str>, boot_id: Option<&str>| Observation {
+		pod_id: None,
+		task_layer_id: None,
+		pod_generation: None,
+		task_generation: None,
+		observed_at: Utc::now(),
+		kind: ObservationKind::NodeGone {
+			node: "worker".into(),
+			uid: uid.map(Into::into),
+			boot_id: boot_id.map(Into::into),
+		},
+	};
+	*reply.lock().unwrap() = snapshot(vec![listed(old, &first, "a")], "before", true);
+	observations::poll(&rig.store).await.unwrap();
+	*reply.lock().unwrap() = snapshot(vec![listed(new, &second, "b")], "after", false);
+	observations::poll(&rig.store).await.unwrap();
+	assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Running);
+	assert_eq!(rig.slot(new).await.pod.unwrap().state, PodState::Running);
+	// A bare name proves nothing about a recorded boot, and another Node
+	// object's loss is not this one's. Only the old boot's end retires.
+	let mut next = snapshot(vec![listed(new, &second, "b")], "after", false);
+	next["observations"] = json!([
+		gone(None, None),
+		gone(Some("replaced-node"), None),
+		gone(Some("same-node"), Some("before")),
+	]);
+	*reply.lock().unwrap() = next;
+	observations::poll(&rig.store).await.unwrap();
+	assert_eq!(rig.slot(old).await.pod.unwrap().state, PodState::Lost);
+	let current = rig.slot(new).await.pod.unwrap();
+	assert_eq!(current.state, PodState::Running);
+	assert_eq!(current.generation, second.fence.pod_generation);
+}
+
+/// The node a Pod row records: an incarnation key as JSON, a bare name as
+/// a string.
+async fn recorded_node(rig: &Rig, pod_id: Uuid) -> Value {
+	let pods = rig.pods().await;
+	let node = pods
+		.iter()
+		.find(|p| p.id == pod_id)
+		.and_then(|p| p.node.clone())
+		.unwrap();
+	serde_json::from_str(&node).unwrap_or(Value::String(node))
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_bare_node_record_learns_its_node_object_but_never_a_boot(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(Value::Null));
+	let endpoint = observation_runner(reply.clone()).await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let (layer, placed) = rig.place(rig.task().await).await;
+	let inventory = |uid: &str, boot: &str| {
+		complete_snapshot(
+			Utc::now().timestamp(),
+			vec![json!({
+				"pod_id":placed.fence.pod_id,"task_layer_id":layer,
+				"pod_generation":placed.fence.pod_generation,"task_generation":placed.fence.task_generation,
+				"uid":"a","node":"worker","ready":true,"claim_uid":"a"
+			})],
+			vec![json!({"claim_uid":"a"})],
+			vec![json!({"name":"worker","uid":uid,"boot_id":boot})],
+		)
+	};
+	*reply.lock().unwrap() = inventory("node-object", "boot-1");
+	observations::poll(&rig.store).await.unwrap();
+	// Rewrite the record the way a server before boot identities stored it.
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut row = rig
+		.pods()
+		.await
+		.into_iter()
+		.find(|p| p.id == placed.fence.pod_id)
+		.unwrap();
+	row.node = Some("worker".into());
+	TaskPod::objects()
+		.save_with_executor(&mut *tx, &row)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(
+		recorded_node(&rig, placed.fence.pod_id).await,
+		json!("worker")
+	);
+	// The same Pod reports again: it learns the Node object, not the boot
+	// the node runs now, which may be later than the one it started on.
+	*reply.lock().unwrap() = inventory("node-object", "boot-2");
+	observations::poll(&rig.store).await.unwrap();
+	assert_eq!(
+		recorded_node(&rig, placed.fence.pod_id).await,
+		json!({"name":"worker","uid":"node-object","boot_id":null})
+	);
+	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
+	// A reboot cannot be attributed to it, but a replaced Node object can.
+	*reply.lock().unwrap() = inventory("node-object", "boot-3");
+	observations::poll(&rig.store).await.unwrap();
+	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
+	*reply.lock().unwrap() = inventory("replacement", "boot-4");
+	observations::poll(&rig.store).await.unwrap();
+	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Lost);
 }

@@ -123,6 +123,25 @@ impl SnapshotNode {
 		Ok(serde_json::to_string(self)?)
 	}
 
+	/// The incarnation a recorded key names; `None` for a bare legacy name.
+	fn recorded(key: &str) -> Option<Self> {
+		serde_json::from_str(key).ok()
+	}
+
+	/// Whether the Runner's report that `gone` went away proves that this
+	/// recorded incarnation stopped. A report with a boot ID ends only that
+	/// boot. A report with only a UID ends every boot of that Node object,
+	/// which never returns. Neither reaches a boot the record cannot name.
+	fn retired_by(&self, gone: &Self) -> bool {
+		self.name == gone.name
+			&& match (&gone.uid, &gone.boot_id) {
+				(None, None) => false,
+				(uid, None) => self.uid == *uid,
+				(None, boot) => self.boot_id == *boot,
+				(uid, boot) => self.uid == *uid && self.boot_id == *boot,
+			}
+	}
+
 	fn replaced_by(&self, current: &Self) -> bool {
 		self.uid
 			.as_ref()
@@ -232,16 +251,25 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 			capacity: Some(pod.capacity),
 		});
 	}
+	let recorded = recorded_nodes(&pods)?;
 	for event in poll.observations {
 		match serde_json::from_value::<Observation>(event) {
-			// A watch event names only the node. A complete inventory below
-			// identifies which boot disappeared, even after a server restart.
-			Ok(observation)
-				if poll.complete
-					&& matches!(observation.kind, ObservationKind::NodeGone { .. }) =>
-			{
-				continue;
-			}
+			// A report that names the lost incarnation retires exactly the
+			// recorded nodes it proves stopped. One without identity keeps
+			// its bare name, which only a legacy record carries.
+			Ok(Observation {
+				observed_at,
+				kind: ObservationKind::NodeGone { node, uid, boot_id },
+				..
+			}) if uid.is_some() || boot_id.is_some() => reports.extend(retired_nodes(
+				&recorded,
+				&SnapshotNode {
+					name: node,
+					uid,
+					boot_id,
+				},
+				observed_at,
+			)),
 			Ok(observation) => reports.push(Report::of(observation)),
 			Err(error) => {
 				metrics::counter!("aidash_task_layer_ignored_total", "why" => "unreadable", "event" => "observed")
@@ -309,15 +337,7 @@ fn absent(
 		.chain(snapshot.pods.iter().filter_map(|p| p.claim_uid.as_deref()))
 		.collect();
 	let mut reports = Vec::new();
-	let mut named = BTreeSet::new();
 	for pod in pods {
-		if let Some(node) = &pod.node {
-			named.insert(node.clone());
-		}
-		let retiring: Vec<Incarnation> = serde_json::from_value(pod.retiring.0.clone())?;
-		named.extend(retiring.into_iter().filter_map(|old| old.node));
-		// An unscheduled Pod names no node.
-		named.remove("");
 		let requested = pod.ensured_at.is_some_and(|at| at < settled_at);
 		if !(live(pod) && requested && !listed.contains(&(pod.id, pod.generation as u64))) {
 			continue;
@@ -353,8 +373,8 @@ fn absent(
 		}));
 	}
 	track_orphan_volumes(snapshot, pods, layers, settled_at);
-	for key in named {
-		let old = serde_json::from_str::<SnapshotNode>(&key).unwrap_or_else(|_| SnapshotNode {
+	for key in recorded_nodes(pods)? {
+		let old = SnapshotNode::recorded(&key).unwrap_or_else(|| SnapshotNode {
 			name: key.clone(),
 			uid: None,
 			boot_id: None,
@@ -363,17 +383,52 @@ fn absent(
 			.get(old.name.as_str())
 			.is_none_or(|current| old.replaced_by(current));
 		if gone {
-			reports.push(Report::of(Observation {
-				pod_id: None,
-				task_layer_id: None,
-				pod_generation: None,
-				task_generation: None,
-				observed_at: settled_at,
-				kind: ObservationKind::NodeGone { node: key },
-			}));
+			reports.push(node_gone(key, settled_at));
 		}
 	}
 	Ok(reports)
+}
+
+/// Every node a Pod row or one of its retiring incarnations recorded.
+fn recorded_nodes(pods: &[TaskPod]) -> Result<BTreeSet<String>> {
+	let mut named = BTreeSet::new();
+	for pod in pods {
+		named.extend(pod.node.clone());
+		let retiring: Vec<Incarnation> = serde_json::from_value(pod.retiring.0.clone())?;
+		named.extend(retiring.into_iter().filter_map(|old| old.node));
+	}
+	// An unscheduled Pod names no node.
+	named.remove("");
+	Ok(named)
+}
+
+/// The recorded nodes a Runner report that `gone` went away proves stopped.
+/// A bare legacy name has no incarnation to compare, so it is never matched.
+fn retired_nodes(
+	recorded: &BTreeSet<String>,
+	gone: &SnapshotNode,
+	observed_at: DateTime<Utc>,
+) -> Vec<Report> {
+	recorded
+		.iter()
+		.filter(|key| SnapshotNode::recorded(key).is_some_and(|node| node.retired_by(gone)))
+		.map(|key| node_gone(key.clone(), observed_at))
+		.collect()
+}
+
+fn node_gone(node: String, observed_at: DateTime<Utc>) -> Report {
+	Report::of(Observation {
+		pod_id: None,
+		task_layer_id: None,
+		pod_generation: None,
+		task_generation: None,
+		observed_at,
+		kind: ObservationKind::NodeGone {
+			node,
+			uid: None,
+			boot_id: None,
+		},
+	})
 }
 
 /// Labelled claims a complete snapshot lists that no Layer with a volume
@@ -497,7 +552,7 @@ impl Delivery {
 async fn route(store: &Store, batch: &mut Delivery, report: &Report) -> Result<()> {
 	let observation = &report.observation;
 	match &observation.kind {
-		ObservationKind::NodeGone { node } => {
+		ObservationKind::NodeGone { node, .. } => {
 			let mut tx = store.control_pool.begin(&scope()).await?;
 			let pods = TaskPod::objects()
 				.filter(TaskPod::field_id().is_not_null())
@@ -638,6 +693,12 @@ pub(super) async fn ingest(
 						.is_some_and(|g| g.get() == p.generation as u64)
 			});
 			if current
+				&& let (ObservationKind::PodStarted { uid, node, .. }, Some(row)) =
+					(&observation.kind, rows.pod.as_mut())
+			{
+				identify_bare_node(row, uid, node);
+			}
+			if current
 				&& let (Some(reservation), Some(row)) = (report.reservation, rows.pod.as_mut())
 				&& row
 					.lease_expires_at
@@ -673,6 +734,35 @@ pub(super) async fn ingest(
 		},
 	}
 	Ok(())
+}
+
+/// A Pod row recorded before nodes carried their identity names only a
+/// bare node, so a boot change on that node could never retire it. Nothing
+/// proves which boot its sandbox started on, so none is recorded. When the
+/// same Kubernetes Pod reports again on that node, record the Node object it
+/// runs on: losing that object, unlike a later reboot, proves it stopped.
+fn identify_bare_node(row: &mut TaskPod, uid: &str, seen: &str) {
+	let Some(bare) = row
+		.node
+		.as_deref()
+		.filter(|node| !node.is_empty() && SnapshotNode::recorded(node).is_none())
+	else {
+		return;
+	};
+	let Some(node) = SnapshotNode::recorded(seen) else {
+		return;
+	};
+	if node.name != bare || node.uid.is_none() || row.uid.as_deref() != Some(uid) {
+		return;
+	}
+	let object = SnapshotNode {
+		name: node.name,
+		uid: node.uid,
+		boot_id: None,
+	};
+	if let Ok(key) = object.key() {
+		row.node = Some(key);
+	}
 }
 
 /// A listed Pod carries the scheduler's reason (#1503). The lifecycle

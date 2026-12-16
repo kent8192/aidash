@@ -647,6 +647,8 @@ impl Harness {
 					None,
 					ObservationKind::NodeGone {
 						node: format!("n{node}"),
+						uid: None,
+						boot_id: None,
 					},
 				);
 				self.queue.push_back(reaction);
