@@ -21,6 +21,73 @@ use std::sync::Arc;
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
+/// Anonymous disk staging keeps large outputs out of memory and lets
+/// publication hold its object and quota locks only after download.
+pub(crate) struct StagedText {
+	file: tokio::fs::File,
+	digest: sha2::Sha256,
+	size: u64,
+}
+
+impl StagedText {
+	pub(crate) fn new() -> Result<Self> {
+		Ok(Self {
+			file: tokio::fs::File::from_std(tempfile::tempfile()?),
+			digest: Default::default(),
+			size: 0,
+		})
+	}
+}
+
+fn staging_error(error: std::io::Error) -> aidash_application::Error {
+	aidash_application::Error::Internal(error.to_string())
+}
+
+#[async_trait::async_trait]
+impl OutputSink for StagedText {
+	async fn begin(&mut self, size: u64) -> aidash_application::Result<()> {
+		self.size = size;
+		Ok(())
+	}
+	async fn write(&mut self, bytes: &[u8]) -> aidash_application::Result<()> {
+		use sha2::Digest as _;
+		use tokio::io::AsyncWriteExt as _;
+		self.file.write_all(bytes).await.map_err(staging_error)?;
+		self.digest.update(bytes);
+		Ok(())
+	}
+	async fn finish(&mut self, digest: &str) -> aidash_application::Result<()> {
+		use sha2::Digest as _;
+		use tokio::io::AsyncWriteExt as _;
+		self.file.flush().await.map_err(staging_error)?;
+		if format!("{:x}", self.digest.finalize_reset()) != digest
+			|| self.file.metadata().await.map_err(staging_error)?.len() != self.size
+		{
+			return Err(aidash_application::Error::Conflict(
+				"EXTRACTION_OUTPUT_CHANGED".into(),
+			));
+		}
+		Ok(())
+	}
+}
+
+#[async_trait::async_trait]
+impl OriginalSource for StagedText {
+	async fn read_part(&mut self, offset: u64) -> aidash_application::Result<Vec<u8>> {
+		use tokio::io::AsyncSeekExt as _;
+		let mut bytes = vec![0; self.size.saturating_sub(offset).min(OUTPUT_PART_BYTES) as usize];
+		self.file
+			.seek(std::io::SeekFrom::Start(offset))
+			.await
+			.map_err(staging_error)?;
+		self.file
+			.read_exact(&mut bytes)
+			.await
+			.map_err(staging_error)?;
+		Ok(bytes)
+	}
+}
+
 /// One document in the Tenant's blob store, read in parts.
 pub(crate) struct BlobSource {
 	legacy_content: Option<Vec<u8>>,
