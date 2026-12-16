@@ -1622,6 +1622,8 @@
   "driveIndexNotIndexed": "索引なし",
   "driveMore": "次のファイル",
   "driveRestore": "復元",
+  "driveRestoreUnconfirmed": "復元できたか確認できませんでした。再度復元する前に、現在のドライブを確認してください。",
+  "driveUploadUnconfirmed": "ファイルを保存できたか確認できませんでした。再度アップロードする前に、現在のドライブを確認してください。",
   "driveRestoreReplace": "このパスには現在ファイルがあります。上書きして復元しますか?",
   "driveIndexEstimate": "インデックス作成の概算費用。対象バージョン",
   "driveIndexConfirm": "インデックス作成を承認する",
