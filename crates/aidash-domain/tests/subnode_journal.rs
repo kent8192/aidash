@@ -1,3 +1,5 @@
+#[path = "subnode_journal/compatibility.rs"]
+mod compatibility;
 #[path = "subnode_journal/model.rs"]
 mod model;
 
@@ -1053,7 +1055,7 @@ fn replay_keeps_distinct_waves_and_item_work_across_interleaved_updates() {
 		delta.executions = BTreeMap::from([(id.to_string(), exec)]);
 		let change = Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision: state.revision,
-			queues: BTreeMap::from([("q".into(), delta)]),
+			queues: QueueDeltas::Legacy(BTreeMap::from([("q".into(), delta)])),
 			work: None,
 			draining: None,
 		}));

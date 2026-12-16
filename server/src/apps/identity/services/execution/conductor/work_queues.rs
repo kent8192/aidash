@@ -8217,6 +8217,7 @@ mod tests {
 		saved.state.queues.insert(
 			"pages".into(),
 			aidash_domain::topology::journal::Queue {
+				attempts: BTreeMap::new(),
 				state: journal_queue_state,
 				executions: Default::default(),
 				wave_waiters: Default::default(),

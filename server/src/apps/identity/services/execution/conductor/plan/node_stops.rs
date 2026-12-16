@@ -266,7 +266,7 @@ async fn settle(
 				if confirmed.rows_affected() == 1 {
 					if let Some(mut subnode) =
 						super::super::journal::read(&mut **tx, subnode).await?
-						&& subnode.state.pending_node_stops.contains(&task_id)
+						&& subnode.state.has_unconfirmed_node_stop(task_id)
 					{
 						subnode
 							.change(

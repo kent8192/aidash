@@ -167,6 +167,7 @@ impl Saved {
 				Error::Conflict("Work Queue is no longer in this Topology".into())
 			})?;
 			let mut current = journal::Queue {
+				attempts: BTreeMap::new(),
 				state: q.state.clone(),
 				waiter: q.waiter.clone(),
 				capacity_waiting: q.capacity_waiting,
@@ -190,6 +191,8 @@ impl Saved {
 					id.clone(),
 					(
 						journal::Member {
+							run_ended: false,
+							waiting_for_reply: false,
 							task: m.task,
 							run: m.run,
 							returned: m.returned,
@@ -215,7 +218,7 @@ impl Saved {
 		}
 		Ok(Some(journal::ItemProgress {
 			revision: self.state.revision,
-			queues,
+			queues: journal::QueueDeltas::Legacy(queues),
 			draining,
 			work,
 		}))

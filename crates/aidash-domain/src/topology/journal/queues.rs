@@ -29,7 +29,13 @@ impl State {
 			| Settled { queue, .. }
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
-			| HoldReleased { queue, .. } => queue,
+			| HoldReleased { queue, .. }
+			| Readmitted { queue, .. }
+			| JudgeFailed { queue, .. }
+			| ItemParticipantBound { queue, .. }
+			| ItemRunBound { queue, .. }
+			| ItemParticipantUpdated { queue, .. }
+			| ItemPhaseChanged { queue, .. } => queue,
 			_ => return Err(Refusal::UnknownQueue),
 		};
 		let doc = &self.topology.as_ref().ok_or(Refusal::Unlinked)?.document;
@@ -191,6 +197,26 @@ impl State {
 				} else {
 					QueueItemStatus::Running
 				};
+				if !self.lifecycle_records {
+					return Ok(vec![]);
+				}
+				let attempt_num = i.attempts;
+				if !held
+					&& let Some(attempt_rec) = q
+						.attempts
+						.get_mut(item)
+						.and_then(|m| m.get_mut(&attempt_num))
+				{
+					attempt_rec.judge_failures = 0;
+					attempt_rec.judge_retry_at = None;
+				}
+				if let Some(exec) = q.executions.get_mut(item) {
+					exec.phase = if *held {
+						execution::ItemPhase::JudgmentHold
+					} else {
+						execution::ItemPhase::ReadyToJudge
+					};
+				}
 			}
 			ItemDispatched {
 				item,
@@ -198,6 +224,9 @@ impl State {
 				budget_refused,
 				..
 			} => {
+				if q.has_earlier_runnable_item(item) {
+					return Err(Refusal::Invalid("Dispatch skipped an eligible item".into()));
+				}
 				let first = q.state.next_dispatch_item(DispatchAdmission {
 					budget_refused: *budget_refused,
 					capacity_waiting: q.capacity_waiting,
@@ -212,6 +241,7 @@ impl State {
 					return Err(Refusal::DuplicateTask);
 				}
 				q.state.bind_child_task(item, *task);
+				start_attempt(q, item, *task);
 				q.last_evaluated_at.get_or_insert(now);
 			}
 			Taken {
@@ -234,8 +264,319 @@ impl State {
 						return Err(Refusal::DuplicateTask);
 					}
 					q.state.bind_child_task(item, *task);
+					if self.lifecycle_records {
+						start_attempt(q, item, *task);
+					}
 				}
 				q.last_evaluated_at.get_or_insert(now);
+			}
+			Readmitted {
+				item,
+				attempt,
+				task,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.status != QueueItemStatus::Pending
+					|| row.judgment_hold
+					|| row.attempts != *attempt
+					|| row.child_task_id != Some(*task)
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				// Readmission uses the same recorded window as a fresh start.
+				// The record itself identifies the correction being resumed.
+				if q.state.available_slots(DispatchAdmission {
+					budget_refused: false,
+					capacity_waiting: q.capacity_waiting,
+					now,
+				}) == 0 || q.has_earlier_runnable_item(item)
+				{
+					return Err(Refusal::Invalid(
+						"Readmission must take the first eligible slot".into(),
+					));
+				}
+				let attempt_rec = q
+					.attempts
+					.get(item)
+					.and_then(|m| m.get(attempt))
+					.ok_or(Refusal::StaleHolder)?;
+				if attempt_rec.item_task != *task {
+					return Err(Refusal::StaleHolder);
+				}
+				if attempt_rec.item_task_ended {
+					return Err(Refusal::Ended);
+				}
+				let row = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
+				row.status = QueueItemStatus::Running;
+				row.awaiting_correction = false;
+				if let Some(exec) = q.executions.get_mut(item) {
+					exec.phase = execution::ItemPhase::Running;
+				}
+				q.last_evaluated_at.get_or_insert(now);
+			}
+			JudgeFailed {
+				item,
+				attempt,
+				error,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt {
+					return Err(Refusal::StaleHolder);
+				}
+				let attempt_rec = q
+					.attempts
+					.get_mut(item)
+					.and_then(|m| m.get_mut(attempt))
+					.ok_or(Refusal::StaleHolder)?;
+				attempt_rec.judge_failures = attempt_rec.judge_failures.saturating_add(1);
+				attempt_rec.last_judge_error = Some(error.clone());
+				if let Some(delay) = judge_retry_delay(attempt_rec.judge_failures) {
+					attempt_rec.judge_retry_at =
+						Some(now.checked_add_signed(delay).ok_or_else(|| {
+							Refusal::Invalid("Judge retry time out of range".into())
+						})?);
+				} else {
+					attempt_rec.judge_retry_at = None;
+					let row = q.state.items.get_mut(item).ok_or(Refusal::UnknownItem)?;
+					row.judgment_hold = true;
+					row.status = QueueItemStatus::Pending;
+					row.error = Some(error.clone());
+					if let Some(exec) = q.executions.get_mut(item) {
+						exec.phase = execution::ItemPhase::JudgmentHold;
+						exec.last_error = Some(error.clone());
+					}
+					return Ok(vec![Notice {
+						recipient: None,
+						messages: vec![format!("Judgment Hold for {name}/{item}. {error}")],
+					}]);
+				}
+			}
+			ItemParticipantBound {
+				item,
+				attempt,
+				participant,
+				task,
+				run,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt {
+					return Err(Refusal::StaleHolder);
+				}
+				let slot = queued_slots(doc)
+					.into_iter()
+					.find(|s| s.queue == *name)
+					.ok_or(Refusal::UnknownQueue)?;
+				if !slot.members.contains(participant) {
+					return Err(Refusal::Unlinked);
+				}
+				let needs_reserve = q
+					.attempts
+					.get(item)
+					.and_then(|m| m.get(attempt))
+					.and_then(|a| a.participants.get(participant))
+					.is_none_or(|p| p.task != *task);
+				if needs_reserve && !self.used_tasks.insert(*task) {
+					return Err(Refusal::DuplicateTask);
+				}
+				let attempt_rec = q
+					.attempts
+					.get_mut(item)
+					.and_then(|m| m.get_mut(attempt))
+					.ok_or(Refusal::StaleHolder)?;
+				if let Some(run_id) = run {
+					if attempt_rec
+						.runs
+						.get(run_id)
+						.is_some_and(|r| r.task != *task)
+					{
+						return Err(Refusal::StaleHolder);
+					}
+					attempt_rec.runs.entry(*run_id).or_insert(RunRecord {
+						run: *run_id,
+						task: *task,
+						ended_phase: None,
+					});
+				}
+				attempt_rec.participants.insert(
+					participant.clone(),
+					AttemptParticipant {
+						task: *task,
+						run: *run,
+						status: execution::ItemParticipantStatus::Working,
+						wait_reason: None,
+						ended: false,
+						waiting_for_reply: false,
+					},
+				);
+				let exec = q
+					.executions
+					.entry(item.clone())
+					.or_insert_with(|| initial_execution(row, self.revision as i64));
+				let kind = if doc.participants.iter().any(|p| {
+					p.id() == participant
+						&& matches!(p, crate::topology::Participant::ExternalAgent { .. })
+				}) {
+					execution::ItemParticipantKind::ExternalAgent
+				} else {
+					execution::ItemParticipantKind::Agent
+				};
+				exec.participants
+					.entry(participant.clone())
+					.and_modify(|p| {
+						if p.task != *task {
+							p.attempts = p.attempts.saturating_add(1);
+						}
+						p.task = *task;
+						p.run = *run;
+						p.status = execution::ItemParticipantStatus::Working;
+						p.wait_reason = None;
+					})
+					.or_insert(execution::ItemParticipant {
+						name: participant.clone(),
+						kind,
+						task: *task,
+						run: *run,
+						status: execution::ItemParticipantStatus::Working,
+						attempts: 1,
+						wait_reason: None,
+						role_prompt: None,
+					});
+			}
+			ItemRunBound {
+				item,
+				attempt,
+				task,
+				run,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt {
+					return Err(Refusal::StaleHolder);
+				}
+				let attempt_rec = q
+					.attempts
+					.get_mut(item)
+					.and_then(|m| m.get_mut(attempt))
+					.ok_or(Refusal::StaleHolder)?;
+				let is_item_task = attempt_rec.item_task == *task && !attempt_rec.item_task_ended;
+				let matches_part = attempt_rec.participants.values().any(|p| p.task == *task);
+				if !is_item_task && !matches_part {
+					return Err(Refusal::StaleHolder);
+				}
+				if attempt_rec.runs.get(run).is_some_and(|r| r.task != *task) {
+					return Err(Refusal::StaleHolder);
+				}
+				attempt_rec.runs.entry(*run).or_insert(RunRecord {
+					run: *run,
+					task: *task,
+					ended_phase: None,
+				});
+				for (seat, part) in &mut attempt_rec.participants {
+					if part.task == *task {
+						part.run = Some(*run);
+						part.ended = false;
+						part.waiting_for_reply = false;
+						part.status = execution::ItemParticipantStatus::Working;
+						part.wait_reason = None;
+						if let Some(exec_part) = q
+							.executions
+							.get_mut(item)
+							.and_then(|e| e.participants.get_mut(seat))
+							&& exec_part.task == *task
+						{
+							exec_part.run = Some(*run);
+							exec_part.status = execution::ItemParticipantStatus::Working;
+							exec_part.wait_reason = None;
+						}
+					}
+				}
+			}
+			ItemParticipantUpdated {
+				item,
+				attempt,
+				participant,
+				status,
+				wait_reason,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt {
+					return Err(Refusal::StaleHolder);
+				}
+				let attempt_rec = q
+					.attempts
+					.get_mut(item)
+					.and_then(|m| m.get_mut(attempt))
+					.ok_or(Refusal::StaleHolder)?;
+				let part = attempt_rec
+					.participants
+					.get_mut(participant)
+					.ok_or(Refusal::UnknownParticipant)?;
+				part.status = *status;
+				part.wait_reason.clone_from(wait_reason);
+				part.ended = status.is_terminal();
+				if !matches!(status, execution::ItemParticipantStatus::Waiting) {
+					part.waiting_for_reply = false;
+				}
+				if let Some(exec_part) = q
+					.executions
+					.get_mut(item)
+					.and_then(|e| e.participants.get_mut(participant))
+				{
+					exec_part.status = *status;
+					exec_part.wait_reason.clone_from(wait_reason);
+				}
+			}
+			ItemPhaseChanged {
+				item,
+				attempt,
+				phase,
+				..
+			} => {
+				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+				if row.status.is_terminal() {
+					return Err(Refusal::Ended);
+				}
+				if row.attempts != *attempt {
+					return Err(Refusal::StaleHolder);
+				}
+				let entries = row.entries.clone();
+				let rev = self.revision as i64;
+				let exec = q
+					.executions
+					.entry(item.clone())
+					.or_insert_with(|| execution::ItemExecution::new(item.clone(), rev, entries));
+				exec.phase = *phase;
+				if *phase == execution::ItemPhase::WaitingForCorrection {
+					if let Some(row) = q.state.items.get_mut(item) {
+						row.status = QueueItemStatus::Pending;
+						row.awaiting_correction = true;
+					}
+					if let Some(attempt_rec) =
+						q.attempts.get_mut(item).and_then(|m| m.get_mut(attempt))
+					{
+						attempt_rec.judge_failures = 0;
+						attempt_rec.judge_retry_at = None;
+					}
+				}
 			}
 			Settled {
 				item,
@@ -243,18 +584,7 @@ impl State {
 				outcome,
 				..
 			} => {
-				let i = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
-				if i.status.is_terminal() {
-					return Err(Refusal::Ended);
-				}
-				if i.status != QueueItemStatus::Running || i.child_task_id != Some(*task) {
-					return Err(Refusal::StaleHolder);
-				}
-				outcome.settle_item(&mut q.state, item)?;
-				if !matches!(outcome, Outcome::CapacityReturned) {
-					q.settled_trees.push((*task, now));
-				}
-				self.last_change_at = Some(now);
+				self.settle_queue_item(name, item, *task, outcome, now)?;
 			}
 			LimitChanged { limit, .. } => q.state.scaler.set_max_concurrency(*limit),
 			Evaluated {
@@ -284,54 +614,257 @@ impl State {
 		}
 		Ok(vec![])
 	}
-}
 
-impl Outcome {
-	/// Apply the classified outcome after the Journal has checked the running child Task.
-	pub fn settle_item(&self, state: &mut WorkQueueState, item: &str) -> Result<(), Refusal> {
-		let attempts = state.items.get(item).ok_or(Refusal::UnknownItem)?.attempts;
-		match self {
-			Outcome::CapacityReturned => state.record_capacity_return(item),
-			Outcome::Completed { summary, acp } => {
-				state.record_success(item, summary.clone(), acp.clone())
+	fn settle_queue_item(
+		&mut self,
+		queue_name: &str,
+		item: &str,
+		task: Uuid,
+		outcome: &Outcome,
+		now: DateTime<Utc>,
+	) -> Result<(), Refusal> {
+		let q = self
+			.queues
+			.get_mut(queue_name)
+			.ok_or(Refusal::UnknownQueue)?;
+		let attempt_num = {
+			let i = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
+			if i.status.is_terminal() {
+				return Err(Refusal::Ended);
 			}
-			Outcome::Conflict(error) => state.record_fold_conflict(item, error.clone()),
-			Outcome::Failed(error) => {
-				state.record_logical_failure(item, error.clone());
+			if i.status != QueueItemStatus::Running || i.child_task_id != Some(task) {
+				return Err(Refusal::StaleHolder);
 			}
-			Outcome::Retry(error) if attempts >= 3 => {
-				let reason = format!(
-					"Failed {} times for infrastructure reasons: {error}",
-					attempts
-				);
-				state.record_logical_failure(item, reason);
+			i.attempts
+		};
+		let circuit_cancelled = outcome.settle_item_with_cancelled(&mut q.state, item)?;
+		if !matches!(outcome, Outcome::CapacityReturned) {
+			q.settled_trees.push((task, now));
+		}
+		self.last_change_at = Some(now);
+		if !self.lifecycle_records {
+			return Ok(());
+		}
+		let mut runs_to_cancel = Vec::new();
+		let is_logical_failure = matches!(outcome, Outcome::Failed(_) | Outcome::Conflict(_))
+			|| matches!(outcome, Outcome::Retry(_) if attempt_num >= 3);
+		let is_completed = matches!(outcome, Outcome::Completed { .. });
+		let is_capacity = matches!(outcome, Outcome::CapacityReturned);
+		let is_transient_retry = matches!(outcome, Outcome::Retry(_) if attempt_num < 3);
+
+		if let Some(attempt_rec) = q
+			.attempts
+			.get_mut(item)
+			.and_then(|m| m.get_mut(&attempt_num))
+		{
+			for (run, run_rec) in &attempt_rec.runs {
+				if run_rec.is_live() {
+					runs_to_cancel.push((*run, run_rec.task));
+				}
 			}
-			Outcome::Retry(error) => state.record_transient_failure(item, error.clone()),
-			Outcome::SignIn {
-				profile,
-				request_id,
-			} => {
-				state.record_acp_sign_in_required(item, profile.clone(), request_id.clone());
+			if is_logical_failure || is_capacity || is_completed {
+				attempt_rec.item_task_ended = true;
 			}
-			Outcome::Outage {
-				profile,
-				reset_at,
-				reason,
-			} => state.record_acp_allowance_exhausted(
-				item,
-				profile,
-				reset_at.clone(),
-				reason.clone(),
-			),
-			Outcome::Reconcile(reason) => state.record_acp_unknown_disconnect(item, reason.clone()),
+			if is_completed {
+				attempt_rec.judge_failures = 0;
+			}
+			attempt_rec.judge_retry_at = None;
+			for part in attempt_rec.participants.values_mut() {
+				if is_logical_failure || is_capacity || is_transient_retry {
+					if !part.status.is_terminal() {
+						part.status = execution::ItemParticipantStatus::Cancelled;
+						part.wait_reason = None;
+					}
+					part.ended = true;
+					part.waiting_for_reply = false;
+				} else if is_completed {
+					part.waiting_for_reply = false;
+					if !part.status.is_terminal() {
+						part.status = execution::ItemParticipantStatus::Completed;
+						part.wait_reason = None;
+					}
+					part.ended = true;
+				} else {
+					part.waiting_for_reply = false;
+				}
+			}
+		}
+		if let Some(exec) = q.executions.get_mut(item) {
+			match outcome {
+				Outcome::Completed { .. } => {
+					exec.phase = execution::ItemPhase::Completed;
+					exec.last_error = None;
+				}
+				Outcome::Conflict(err) | Outcome::Failed(err) => {
+					exec.phase = execution::ItemPhase::Failed;
+					exec.last_error = Some(err.clone());
+				}
+				Outcome::Retry(err) if attempt_num >= 3 => {
+					exec.phase = execution::ItemPhase::Failed;
+					exec.last_error = Some(err.clone());
+				}
+				Outcome::Retry(err) => {
+					exec.phase = execution::ItemPhase::Pending;
+					exec.last_error = Some(err.clone());
+				}
+				Outcome::CapacityReturned => {
+					exec.phase = execution::ItemPhase::Pending;
+					exec.last_error = Some("capacity".into());
+				}
+				Outcome::SignIn { .. } | Outcome::Outage { .. } | Outcome::Reconcile(_) => {
+					exec.phase = execution::ItemPhase::WaitingForRecovery;
+				}
+			}
+			for part in exec.participants.values_mut() {
+				if (is_logical_failure || is_capacity || is_transient_retry)
+					&& !part.status.is_terminal()
+				{
+					part.status = execution::ItemParticipantStatus::Cancelled;
+					part.wait_reason = None;
+				} else if is_completed && !part.status.is_terminal() {
+					part.status = execution::ItemParticipantStatus::Completed;
+					part.wait_reason = None;
+				}
+			}
+		}
+		if !circuit_cancelled.is_empty() {
+			self.cancel_closed_attempts(now);
+		}
+		for (run, task) in runs_to_cancel {
+			self.request_run_end(run, task, now);
 		}
 		Ok(())
 	}
 }
 
+impl Queue {
+	/// Corrections become runnable when the pending delivery reaches the
+	/// Journal. They compete with fresh items in the same item ID order.
+	fn has_earlier_runnable_item(&self, item: &str) -> bool {
+		self.state
+			.items
+			.values()
+			.take_while(|i| i.item_id.as_str() < item)
+			.any(|i| {
+				i.status == QueueItemStatus::Pending
+					&& !i.judgment_hold
+					&& (!i.awaiting_correction
+						|| self.executions.get(&i.item_id).is_some_and(|e| {
+							e.phase == execution::ItemPhase::WaitingForCorrection
+								&& !e.pending_notices.is_empty()
+						}))
+			})
+	}
+}
+
+// A participant binding may precede the first progress delta. Materialize
+// its execution from the journaled item so later metadata keeps the binding.
+fn initial_execution(row: &QueueItemRecord, revision: i64) -> execution::ItemExecution {
+	let mut exec =
+		execution::ItemExecution::new(row.item_id.clone(), revision, row.entries.clone());
+	exec.phase = match row.status {
+		QueueItemStatus::Pending if row.judgment_hold => execution::ItemPhase::JudgmentHold,
+		QueueItemStatus::Pending if row.awaiting_correction => {
+			execution::ItemPhase::WaitingForCorrection
+		}
+		QueueItemStatus::Pending => execution::ItemPhase::Pending,
+		QueueItemStatus::Running => execution::ItemPhase::Running,
+		QueueItemStatus::WaitingOutage | QueueItemStatus::NeedsReconciliation => {
+			execution::ItemPhase::WaitingForRecovery
+		}
+		QueueItemStatus::Completed => execution::ItemPhase::Completed,
+		QueueItemStatus::Failed | QueueItemStatus::FoldConflict => execution::ItemPhase::Failed,
+		QueueItemStatus::Cancelled => execution::ItemPhase::Cancelled,
+	};
+
+	exec
+}
+
+fn start_attempt(q: &mut Queue, item: &str, task: Uuid) {
+	let attempt_num = q.state.items[item].attempts;
+	let attempts = q.attempts.entry(item.to_owned()).or_default();
+	for prior in attempts.values_mut() {
+		prior.item_task_ended = true;
+	}
+	let mut record = AttemptRecord::new(attempt_num, task);
+	if let Some(prev) = attempts.get(&attempt_num) {
+		record.runs.clone_from(&prev.runs);
+	}
+	attempts.insert(attempt_num, record);
+	if let Some(exec) = q.executions.get_mut(item) {
+		exec.phase = execution::ItemPhase::Running;
+	}
+}
+
+impl Outcome {
+	/// Apply the classified outcome after the Journal has checked the running child Task.
+	pub fn settle_item(&self, state: &mut WorkQueueState, item: &str) -> Result<(), Refusal> {
+		let _ = self.settle_item_with_cancelled(state, item)?;
+		Ok(())
+	}
+
+	/// Apply the classified outcome and return any sibling item IDs cancelled by the circuit breaker.
+	pub fn settle_item_with_cancelled(
+		&self,
+		state: &mut WorkQueueState,
+		item: &str,
+	) -> Result<Vec<String>, Refusal> {
+		let attempts = state.items.get(item).ok_or(Refusal::UnknownItem)?.attempts;
+		let cancelled = match self {
+			Outcome::CapacityReturned => {
+				state.record_capacity_return(item);
+				Vec::new()
+			}
+			Outcome::Completed { summary, acp } => {
+				state.record_success(item, summary.clone(), acp.clone());
+				Vec::new()
+			}
+			Outcome::Conflict(error) => {
+				state.record_fold_conflict(item, error.clone());
+				Vec::new()
+			}
+			Outcome::Failed(error) => state.record_logical_failure(item, error.clone()),
+			Outcome::Retry(error) if attempts >= 3 => {
+				let reason = format!(
+					"Failed {} times for infrastructure reasons: {error}",
+					attempts
+				);
+				state.record_logical_failure(item, reason)
+			}
+			Outcome::Retry(error) => {
+				state.record_transient_failure(item, error.clone());
+				Vec::new()
+			}
+			Outcome::SignIn {
+				profile,
+				request_id,
+			} => {
+				state.record_acp_sign_in_required(item, profile.clone(), request_id.clone());
+				Vec::new()
+			}
+			Outcome::Outage {
+				profile,
+				reset_at,
+				reason,
+			} => {
+				state.record_acp_allowance_exhausted(
+					item,
+					profile,
+					reset_at.clone(),
+					reason.clone(),
+				);
+				Vec::new()
+			}
+			Outcome::Reconcile(reason) => {
+				state.record_acp_unknown_disconnect(item, reason.clone());
+				Vec::new()
+			}
+		};
+		Ok(cancelled)
+	}
+}
+
 impl State {
-	/// Rebuild the admitted item delta without repeating dispatch, allocating
-	/// identifiers, or replacing unaffected work in other queues.
 	pub(super) fn advance_items(
 		&mut self,
 		progress: &ItemProgress,
@@ -340,8 +873,50 @@ impl State {
 		if progress.revision != self.revision {
 			return Err(Refusal::StaleHolder);
 		}
+		if self.stopped.is_some() && progress.work.as_ref().is_some_and(|work| !work.is_empty()) {
+			return Err(Refusal::Stopped);
+		}
+		match &progress.queues {
+			QueueDeltas::Legacy(queues) if !queues.is_empty() => {
+				if self.stopped.is_some() {
+					return Err(Refusal::Stopped);
+				}
+				if self.lifecycle_records {
+					return Err(Refusal::Invalid(
+						"Legacy item state after lifecycle records".into(),
+					));
+				}
+				self.advance_legacy(queues, now)?;
+			}
+			QueueDeltas::Legacy(_) => {}
+			QueueDeltas::Progress(queues) => self.advance_progress(queues)?,
+		}
+		if let Some(work) = &progress.work {
+			self.work.clone_from(work);
+		}
+		if let Some(draining) = &progress.draining {
+			for (member, binding) in draining.values() {
+				if !self.used_tasks.contains(&member.task) {
+					return Err(Refusal::StaleHolder);
+				}
+				check_pinned_binding(&binding.agent, binding.model.as_ref())?;
+			}
+			self.draining.clone_from(draining);
+		}
+		Ok(())
+	}
+
+	/// A legacy delta can introduce items and replace executions.
+	fn advance_legacy(
+		&mut self,
+		queues: &BTreeMap<String, Queue>,
+		now: DateTime<Utc>,
+	) -> Result<(), Refusal> {
 		let mut settled = false;
-		for (name, delta) in &progress.queues {
+		for (name, delta) in queues {
+			if !delta.attempts.is_empty() {
+				return Err(Refusal::StaleHolder);
+			}
 			let prior = self.queues.get(name).ok_or(Refusal::UnknownQueue)?;
 			if &delta.state.queue != name || delta.state.wave_counter < prior.state.wave_counter {
 				return Err(Refusal::StaleHolder);
@@ -416,20 +991,51 @@ impl State {
 			next.executions = executions;
 			self.queues.insert(name.clone(), next);
 		}
-		if let Some(work) = &progress.work {
-			self.work.clone_from(work);
-		}
-		if let Some(draining) = &progress.draining {
-			for (member, binding) in draining.values() {
-				if !self.used_tasks.contains(&member.task) {
-					return Err(Refusal::StaleHolder);
-				}
-				check_pinned_binding(&binding.agent, binding.model.as_ref())?;
-			}
-			self.draining.clone_from(draining);
-		}
 		if settled {
 			self.last_change_at = Some(now);
+		}
+		Ok(())
+	}
+
+	/// Only metadata can follow a stop. Keep the lifecycle fields already
+	/// established by dispatch, Run bindings, settlement and stop records.
+	fn advance_progress(
+		&mut self,
+		queues: &BTreeMap<String, QueueProgress>,
+	) -> Result<(), Refusal> {
+		for (name, delta) in queues {
+			let prior = self.queues.get_mut(name).ok_or(Refusal::UnknownQueue)?;
+			for (id, exec_delta) in &delta.executions {
+				if exec_delta.item_id != *id
+					|| exec_delta.revision < 0
+					|| exec_delta.revision as u64 > self.revision
+				{
+					return Err(Refusal::StaleHolder);
+				}
+				let row = prior.state.items.get(id).ok_or(Refusal::UnknownItem)?;
+				let doc = exec_delta
+					.document
+					.as_ref()
+					.or_else(|| self.topology.as_ref().map(|t| &t.document));
+				if let Some(doc) = doc {
+					let slot = queued_slots(doc)
+						.into_iter()
+						.find(|s| s.queue == *name)
+						.ok_or(Refusal::UnknownQueue)?;
+					if !exec_delta.entries.is_subset(&slot.entries) {
+						return Err(Refusal::Unlinked);
+					}
+				}
+				let target = prior
+					.executions
+					.entry(id.clone())
+					.or_insert_with(|| initial_execution(row, exec_delta.revision));
+				exec_delta.apply_to(target);
+			}
+			prior.wave_waiters.clone_from(&delta.wave_waiters);
+			prior.waiter.clone_from(&delta.waiter);
+			prior.last_evaluated_at = delta.last_evaluated_at;
+			prior.settled_trees.clone_from(&delta.settled_trees);
 		}
 		Ok(())
 	}

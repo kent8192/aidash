@@ -782,7 +782,7 @@ impl WorkQueueState {
 		self.take_pending(admission, 1).pop()
 	}
 
-	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {
+	pub(super) fn available_slots(&self, admission: DispatchAdmission) -> usize {
 		if self.stopped
 			|| self.circuit_breaker.tripped
 			|| self.sign_in_hold.is_some()
@@ -794,11 +794,15 @@ impl WorkQueueState {
 				.dispatch_hold_until
 				.is_some_and(|until| admission.now < until)
 		{
-			return Vec::new();
+			return 0;
 		}
 		let limit = self.scaler.effective_limit() as usize;
 		let running = self.running_count();
-		let slots = limit.saturating_sub(running);
+		limit.saturating_sub(running)
+	}
+
+	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {
+		let slots = self.available_slots(admission);
 		if slots == 0 {
 			return Vec::new();
 		}

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Event {
 	/// Authenticated local Task on Participant writes.
 	#[serde(default)]
@@ -46,10 +47,16 @@ pub struct ParticipantBinding {
 pub struct Member {
 	pub task: Uuid,
 	pub run: Option<Uuid>,
+	/// True once `RunEnded` has been observed for `run`.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub run_ended: bool,
 	pub returned: bool,
 	pub pending: Vec<(Uuid, String)>,
 	pub receives_node_inputs: bool,
 	pub stopped: bool,
+	/// True if this member's Run completed while waiting on an open Ask (#1557).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub waiting_for_reply: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -191,7 +198,7 @@ pub enum Stop {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
 	/// A host transaction can advance several items together (fan-out, cancellation,
 	/// or transfer between queues). All affected rows share one sequence.
@@ -333,7 +340,181 @@ pub enum Change {
 	NodeStopConfirmed {
 		task: Uuid,
 	},
+	/// A recorded terminal Run phase, keyed by both Run and Task.
+	RunEnded {
+		run: Uuid,
+		task: Uuid,
+		phase: crate::RunPhase,
+	},
+	/// Re-admit an existing non-terminal Item Task for the same attempt (#1714).
+	Readmitted {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+	},
+	/// Item Goal Judge error with retries at 1, 2 and 4 minutes before `JudgmentHold`.
+	JudgeFailed {
+		queue: String,
+		item: String,
+		attempt: u32,
+		error: String,
+	},
+	/// Bind a Participant Task (and optional initial Run) inside an item attempt.
+	ItemParticipantBound {
+		queue: String,
+		item: String,
+		attempt: u32,
+		participant: String,
+		task: Uuid,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		run: Option<Uuid>,
+	},
+	/// Bind a new Run to an already-bound Item or Participant Task inside an attempt.
+	ItemRunBound {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		run: Uuid,
+	},
+	/// Record that an Item Task reached a terminal `TaskStatus` independently.
+	ItemTaskEnded {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+	},
+	/// Update a Participant's non-terminal execution status inside an item attempt.
+	ItemParticipantUpdated {
+		queue: String,
+		item: String,
+		attempt: u32,
+		participant: String,
+		status: execution::ItemParticipantStatus,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		wait_reason: Option<String>,
+	},
+	/// Advance `ItemExecution.phase` through the Journal instead of `ItemsAdvanced`.
+	ItemPhaseChanged {
+		queue: String,
+		item: String,
+		attempt: u32,
+		phase: execution::ItemPhase,
+	},
+	/// Mark an unconfirmed end as having emitted its 10-minute warning once.
+	EndWarningRecorded {
+		kind: EndKind,
+		id: Uuid,
+	},
 	Refused(Refusal),
+}
+
+/// Judge backoff delays in minutes across the three retries before `JudgmentHold` (#1715).
+pub const JUDGE_RETRY_DELAYS_MINUTES: [i64; 3] = [1, 2, 4];
+
+/// Returns the backoff delay for `failures` (1-indexed after incrementing), or `None` once
+/// all three retries are exhausted and the item enters `JudgmentHold`.
+pub fn judge_retry_delay(failures: u32) -> Option<chrono::Duration> {
+	failures
+		.checked_sub(1)
+		.and_then(|idx| JUDGE_RETRY_DELAYS_MINUTES.get(idx as usize).copied())
+		.map(chrono::Duration::minutes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndKind {
+	Node,
+	Run,
+}
+
+/// An unconfirmed remote Node stop or local Run cancellation awaiting confirmation.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UnconfirmedEnd {
+	pub kind: EndKind,
+	/// Task ID for [`EndKind::Node`] or Run ID for [`EndKind::Run`].
+	pub id: Uuid,
+	/// Associated Task ID (`id` for Node stops, `task_id` for Run ends).
+	pub task: Uuid,
+	pub requested_at: DateTime<Utc>,
+	#[serde(default)]
+	pub warned: bool,
+}
+
+/// Lifecycle state of a Run observed by this Subnode Journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecord {
+	pub run: Uuid,
+	pub task: Uuid,
+	/// `RunEnded` supplies the terminal phase. Live Runs have no terminal phase.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ended_phase: Option<crate::RunPhase>,
+}
+
+impl RunRecord {
+	pub fn is_live(&self) -> bool {
+		self.ended_phase.is_none()
+	}
+}
+
+/// Participant seat state inside a single Work Queue item attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptParticipant {
+	pub task: Uuid,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub run: Option<Uuid>,
+	pub status: execution::ItemParticipantStatus,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_reason: Option<String>,
+	#[serde(default)]
+	pub ended: bool,
+	/// True when this participant's Run completed with an open Ask (#1557).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub waiting_for_reply: bool,
+}
+
+/// Per-attempt execution record inside a Work Queue item.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptRecord {
+	pub attempt: u32,
+	pub item_task: Uuid,
+	#[serde(default)]
+	pub item_task_ended: bool,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub participants: BTreeMap<String, AttemptParticipant>,
+	/// All Runs bound to this attempt (Item Task or Participant Tasks), keyed by Run ID.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub runs: BTreeMap<Uuid, RunRecord>,
+	#[serde(default)]
+	pub judge_failures: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub judge_retry_at: Option<DateTime<Utc>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_judge_error: Option<String>,
+}
+
+impl AttemptRecord {
+	pub fn new(attempt: u32, item_task: Uuid) -> Self {
+		Self {
+			attempt,
+			item_task,
+			item_task_ended: false,
+			participants: BTreeMap::new(),
+			runs: BTreeMap::new(),
+			judge_failures: 0,
+			judge_retry_at: None,
+			last_judge_error: None,
+		}
+	}
+
+	pub fn has_live_runs(&self) -> bool {
+		self.runs.values().any(RunRecord::is_live)
+	}
+
+	pub fn has_waiting_for_reply(&self) -> bool {
+		self.participants.values().any(|p| p.waiting_for_reply)
+	}
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -355,18 +536,148 @@ pub enum Refusal {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ItemProgress {
 	pub revision: u64,
-	/// Queue metadata with just the changed rows and executions.
-	pub queues: BTreeMap<String, Queue>,
+	pub queues: QueueDeltas,
 	pub work: Option<Work>,
 	pub draining: Option<BTreeMap<String, (Member, ParticipantBinding)>>,
 }
 
+/// The wire tag stayed `items_advanced`. A legacy delta has a required
+/// `state` and `capacity_waiting` in every queue. Do not discard those fields
+/// when reading progress, or accept a mixture of both shapes in one record.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QueueDeltas {
+	Legacy(BTreeMap<String, Queue>),
+	Progress(BTreeMap<String, QueueProgress>),
+}
+
+/// Non-lifecycle queue fields carried by `Change::ItemsAdvanced`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueProgress {
+	#[serde(default)]
+	pub executions: BTreeMap<String, ItemExecutionProgress>,
+	#[serde(default)]
+	pub wave_waiters: BTreeMap<String, Option<String>>,
+	pub waiter: Option<String>,
+	pub last_evaluated_at: Option<DateTime<Utc>>,
+	pub settled_trees: Vec<(Uuid, DateTime<Utc>)>,
+}
+
+/// Non-lifecycle routing, delivery, and evidence fields for an item execution.
+///
+/// Lifecycle fields (`phase`, `participants`, `judge_*`, `last_error`) and queue
+/// item status/attempts are excluded so `ItemsAdvanced` cannot mutate lifecycle state.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemExecutionProgress {
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub deliveries: BTreeMap<Uuid, super::work_queue::delivery::Delivery>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub submitter_task: Option<Uuid>,
+	pub item_id: String,
+	pub revision: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub document: Option<Topology>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub playbook_instructions: BTreeMap<String, String>,
+	#[serde(default)]
+	pub entries: BTreeSet<String>,
+	#[serde(default)]
+	pub links: BTreeMap<String, Uuid>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub files: BTreeMap<String, Vec<execution::Exchange>>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub delivered_files: BTreeMap<String, Vec<execution::Exchange>>,
+	#[serde(default)]
+	pub work: Work,
+	#[serde(default)]
+	pub held_outside: Work,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub initial_work: Option<Work>,
+	#[serde(default)]
+	pub participant_outputs: BTreeMap<String, String>,
+	#[serde(default)]
+	pub evidence_requirements: Vec<crate::topology::EvidenceRequirement>,
+	#[serde(default)]
+	pub output_sources: BTreeMap<String, execution::ItemSource>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub routed_replies: BTreeMap<String, execution::RoutedReply>,
+	#[serde(default)]
+	pub participant_start: BTreeMap<String, u64>,
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub correction_links: BTreeMap<String, String>,
+	#[serde(default)]
+	pub readings: Vec<execution::FirstReading>,
+	#[serde(default)]
+	pub evidence_history: Vec<serde_json::Value>,
+	#[serde(default)]
+	pub deferred_notices: Vec<execution::PendingItemNotice>,
+	#[serde(default)]
+	pub open_requests: Vec<execution::OpenRequest>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pending_cross_queue: Option<execution::PendingCrossQueue>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub last_exit_participant: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub source_link: Option<execution::ItemSourceLink>,
+	#[serde(default)]
+	pub history: Vec<QueueEvent>,
+	#[serde(default)]
+	pub next_seq: u64,
+	#[serde(default)]
+	pub pending_notices: Vec<execution::PendingItemNotice>,
+}
+
+impl ItemExecutionProgress {
+	fn apply_to(&self, exec: &mut execution::ItemExecution) {
+		exec.deliveries.clone_from(&self.deliveries);
+		exec.submitter_task = self.submitter_task;
+		exec.revision = self.revision;
+		exec.document.clone_from(&self.document);
+		exec.playbook_instructions
+			.clone_from(&self.playbook_instructions);
+		exec.entries.clone_from(&self.entries);
+		exec.links.clone_from(&self.links);
+		exec.files.clone_from(&self.files);
+		exec.delivered_files.clone_from(&self.delivered_files);
+		exec.work.clone_from(&self.work);
+		exec.held_outside.clone_from(&self.held_outside);
+		exec.initial_work.clone_from(&self.initial_work);
+		exec.participant_outputs
+			.clone_from(&self.participant_outputs);
+		exec.evidence_requirements
+			.clone_from(&self.evidence_requirements);
+		exec.output_sources.clone_from(&self.output_sources);
+		exec.routed_replies.clone_from(&self.routed_replies);
+		exec.participant_start.clone_from(&self.participant_start);
+		exec.correction_links.clone_from(&self.correction_links);
+		exec.readings.clone_from(&self.readings);
+		exec.evidence_history.clone_from(&self.evidence_history);
+		exec.deferred_notices.clone_from(&self.deferred_notices);
+		exec.open_requests.clone_from(&self.open_requests);
+		exec.pending_cross_queue
+			.clone_from(&self.pending_cross_queue);
+		exec.last_exit_participant
+			.clone_from(&self.last_exit_participant);
+		exec.source_link.clone_from(&self.source_link);
+		exec.history.clone_from(&self.history);
+		exec.next_seq = self.next_seq;
+		exec.pending_notices.clone_from(&self.pending_notices);
+	}
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Queue {
 	#[serde(default)]
 	pub executions: BTreeMap<String, execution::ItemExecution>,
+	/// Per-item attempt records keyed by `item_id -> attempt -> AttemptRecord`.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub attempts: BTreeMap<String, BTreeMap<u32, AttemptRecord>>,
 	#[serde(default)]
 	pub wave_waiters: BTreeMap<String, Option<String>>,
 	pub state: WorkQueueState,
@@ -378,6 +689,8 @@ pub struct Queue {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	lifecycle_records: bool,
 	pub sequence: u64,
 	pub revision: u64,
 	pub topology: Option<Box<AppliedTopology>>,
@@ -400,7 +713,12 @@ pub struct State {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub orphaned_by: Option<Uuid>,
 	pub inactive_participants: BTreeSet<String>,
-	pub pending_node_stops: BTreeSet<Uuid>,
+	/// Unconfirmed remote Node stops and Run cancellations awaiting confirmation.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub ends_unconfirmed: Vec<UnconfirmedEnd>,
+	/// Live and ended Runs for team members and draining members, keyed by Run ID.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub member_runs: BTreeMap<Uuid, RunRecord>,
 	#[serde(default)]
 	pub pending_nodes: BTreeMap<String, PendingNode>,
 	pub node_tasks: BTreeMap<Uuid, String>,
@@ -429,6 +747,7 @@ pub struct CostAttribution {
 	pub model: crate::registry::EntityRef,
 }
 
+mod lifecycle;
 mod queues;
 mod routing;
 mod send_hold;
@@ -573,7 +892,79 @@ impl State {
 	}
 
 	pub fn finished(&self) -> bool {
-		self.work.is_empty() && self.pending_nodes.is_empty() && !self.has_unfinished_items()
+		self.work.is_empty()
+			&& self.pending_nodes.is_empty()
+			&& !self.has_unfinished_items()
+			&& !self.has_live_item_runs()
+			&& self.ends_unconfirmed.is_empty()
+			&& !self.has_waiting_for_reply()
+	}
+
+	pub fn unconfirmed_ends(&self) -> &[UnconfirmedEnd] {
+		&self.ends_unconfirmed
+	}
+
+	pub fn has_unconfirmed_node_stop(&self, task: Uuid) -> bool {
+		self.ends_unconfirmed
+			.iter()
+			.any(|e| e.kind == EndKind::Node && e.id == task)
+	}
+
+	pub fn has_unconfirmed_run_end(&self, run: Uuid) -> bool {
+		self.ends_unconfirmed
+			.iter()
+			.any(|e| e.kind == EndKind::Run && e.id == run)
+	}
+
+	pub fn has_live_item_runs(&self) -> bool {
+		self.queues.values().any(|q| {
+			q.attempts
+				.values()
+				.flatten()
+				.any(|(_, a)| a.has_live_runs())
+		})
+	}
+
+	pub fn has_live_member_runs(&self) -> bool {
+		self.member_runs.values().any(RunRecord::is_live)
+	}
+
+	pub fn has_live_runs(&self) -> bool {
+		self.has_live_item_runs() || self.has_live_member_runs()
+	}
+
+	pub fn has_waiting_for_reply(&self) -> bool {
+		self.members.values().any(|m| m.waiting_for_reply)
+			|| self.queues.values().any(|q| {
+				q.attempts
+					.values()
+					.flatten()
+					.any(|(_, a)| a.has_waiting_for_reply())
+			})
+	}
+
+	pub fn is_stop_settled(&self) -> bool {
+		self.stopped.is_some() && !self.has_live_runs() && self.ends_unconfirmed.is_empty()
+	}
+
+	pub fn current_attempt(&self, queue: &str, item: &str) -> Option<&AttemptRecord> {
+		let q = self.queues.get(queue)?;
+		let rec = q.state.items.get(item)?;
+		q.attempts.get(item)?.get(&rec.attempts)
+	}
+
+	pub(super) fn record_unconfirmed_end(&mut self, entry: UnconfirmedEnd) {
+		if let Err(position) = self
+			.ends_unconfirmed
+			.binary_search_by_key(&(entry.kind, entry.id), |e| (e.kind, e.id))
+		{
+			self.ends_unconfirmed.insert(position, entry);
+		}
+	}
+
+	pub(super) fn confirm_end(&mut self, kind: EndKind, id: Uuid) {
+		self.ends_unconfirmed
+			.retain(|e| !(e.kind == kind && e.id == id));
 	}
 
 	pub fn has_unfinished_items(&self) -> bool {
@@ -610,6 +1001,9 @@ impl State {
 
 	fn transition(&mut self, change: &Change, now: DateTime<Utc>) -> Result<Vec<Notice>, Refusal> {
 		use Change::*;
+		if !self.lifecycle_records && change.requires_lifecycle_writer() {
+			self.begin_lifecycle_replay();
+		}
 		match change {
 			Refused(_) | CostRecorded { .. } | NodeQuestionAnswered { .. } => return Ok(vec![]),
 			SendHoldLifted { hold, by } => {
@@ -647,9 +1041,19 @@ impl State {
 				let m = self.member(participant)?;
 				m.task = *task;
 				m.run = Some(*run);
+				m.run_ended = false;
 				m.returned = false;
 				m.receives_node_inputs = false;
+				m.waiting_for_reply = false;
 				m.pending.clear();
+				self.member_runs.insert(
+					*run,
+					RunRecord {
+						run: *run,
+						task: *task,
+						ended_phase: None,
+					},
+				);
 			}
 			MemberTaskEnded { participant, task } => {
 				let m = self
@@ -660,31 +1064,73 @@ impl State {
 					return Err(Refusal::StaleHolder);
 				}
 				m.stopped = true;
+				m.waiting_for_reply = false;
 				m.pending.clear();
+				let live_run = m.run;
 				self.inactive_participants.insert(participant.clone());
 				self.work.withdraw(participant);
+				if self.lifecycle_records
+					&& let Some(run) = live_run
+				{
+					self.request_run_end(run, *task, now);
+				}
 			}
 			QueuesClosed { reason } => {
 				self.pending_nodes.clear();
 				for q in self.queues.values_mut() {
 					q.state.close(reason);
 				}
+				self.cancel_closed_attempts(now);
 			}
 			NodeStopRequested { task } | NodeStopConfirmed { task } => {
 				if !self.node_tasks.contains_key(task) {
 					return Err(Refusal::UnknownItem);
 				}
 				if matches!(change, NodeStopRequested { .. }) {
-					self.pending_node_stops.insert(*task);
+					self.request_node_end(*task, now);
 				} else {
-					self.pending_node_stops.remove(task);
+					self.confirm_end(EndKind::Node, *task);
 					self.node_tasks.remove(task);
 				}
+			}
+			RunEnded { run, task, phase } => {
+				self.apply_run_ended(*run, *task, *phase)?;
+			}
+			ItemTaskEnded {
+				queue,
+				item,
+				attempt,
+				task,
+			} => {
+				let q = self.queues.get_mut(queue).ok_or(Refusal::UnknownQueue)?;
+				if !q.state.items.contains_key(item) {
+					return Err(Refusal::UnknownItem);
+				}
+				let attempt_rec = q
+					.attempts
+					.get_mut(item)
+					.and_then(|map| map.get_mut(attempt))
+					.ok_or(Refusal::UnknownItem)?;
+				if attempt_rec.item_task != *task {
+					return Err(Refusal::StaleHolder);
+				}
+				attempt_rec.item_task_ended = true;
+			}
+			EndWarningRecorded { kind, id } => {
+				let entry = self
+					.ends_unconfirmed
+					.iter_mut()
+					.find(|e| e.kind == *kind && e.id == *id)
+					.ok_or(Refusal::UnknownItem)?;
+				entry.warned = true;
 			}
 			NodeMigration(event) => self
 				.node_migrations
 				.apply(event)
 				.map_err(Refusal::Invalid)?,
+			// A stop may be followed by metadata for cancelled items.
+			// advance_items validates the wire shape before applying it.
+			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
 			WorkMigrated { record, document } => {
 				if self.topology.is_none()
@@ -711,7 +1157,6 @@ impl State {
 				return Ok(notices);
 			}
 			TopologyApplied(applied) => self.replace(applied, now)?,
-			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
 			PlaybookInstructions { instructions } => {
 				let document = self.document()?;
 				if instructions
@@ -747,10 +1192,12 @@ impl State {
 					Member {
 						task: *task,
 						run: None,
+						run_ended: false,
 						returned: false,
 						pending: vec![],
 						receives_node_inputs: false,
 						stopped: false,
+						waiting_for_reply: false,
 					},
 				);
 			}
@@ -765,12 +1212,30 @@ impl State {
 					.ok_or(Refusal::UnknownParticipant)?;
 			}
 			RunBound { participant, run } => {
-				let m = self.member(participant)?;
-				if m.run.is_some() {
+				let task = {
+					let m = self.member(participant)?;
+					if m.run.is_some() && !m.run_ended {
+						return Err(Refusal::StaleHolder);
+					}
+					m.task
+				};
+				if self
+					.member_runs
+					.get(run)
+					.is_some_and(|existing| existing.task != task)
+				{
 					return Err(Refusal::StaleHolder);
 				}
+				let m = self.member(participant)?;
 				m.run = Some(*run);
+				m.run_ended = false;
+				m.waiting_for_reply = false;
 				m.pending.clear();
+				self.member_runs.entry(*run).or_insert(RunRecord {
+					run: *run,
+					task,
+					ended_phase: None,
+				});
 			}
 			Woken {
 				participant,
@@ -826,13 +1291,13 @@ impl State {
 				}
 			}
 			Routed(route) => return self.route(route, now),
-			Stopped { scope, reason } => self.stop(scope, reason)?,
+			Stopped { scope, reason } => self.stop(scope, reason, now)?,
 			_ => return self.queue_change(change, now),
 		}
 		Ok(vec![])
 	}
 
-	fn stop(&mut self, scope: &Stop, reason: &str) -> Result<(), Refusal> {
+	fn stop(&mut self, scope: &Stop, reason: &str, now: DateTime<Utc>) -> Result<(), Refusal> {
 		match scope {
 			Stop::Parent | Stop::Subnode | Stop::Orphaned(_) => {
 				if let Stop::Orphaned(task) = scope {
@@ -841,15 +1306,34 @@ impl State {
 				self.stopped = Some(reason.into());
 				self.work = Work::default();
 				self.pending_nodes.clear();
-				for m in self.members.values_mut() {
+				for m in self
+					.members
+					.values_mut()
+					.chain(self.draining.values_mut().map(|(m, _)| m))
+				{
 					m.stopped = true;
+					m.waiting_for_reply = false;
 					m.pending.clear();
 				}
 				for q in self.queues.values_mut() {
 					q.state.close(reason);
 				}
-				self.pending_node_stops
-					.extend(self.node_tasks.keys().copied());
+				let runs: Vec<_> = self
+					.member_runs
+					.values()
+					.filter(|r| r.is_live() && Some(r.task) != self.orphaned_by)
+					.map(|r| (r.run, r.task))
+					.collect();
+				for (run, task) in runs {
+					self.request_run_end(run, task, now);
+				}
+				for task in self.node_tasks.keys().copied().collect::<Vec<_>>() {
+					if self.lifecycle_records && self.orphaned_by == Some(task) {
+						self.node_tasks.remove(&task);
+					} else {
+						self.request_node_end(task, now);
+					}
+				}
 			}
 			Stop::Participant(id) => {
 				if !self.document()?.participants.iter().any(|p| p.id() == id) {
@@ -867,18 +1351,29 @@ impl State {
 						}
 					}
 					m.stopped = true;
+					m.waiting_for_reply = false;
 					m.pending.clear();
+					// Legacy participant stops have no RunEnded records.
+					if self.lifecycle_records
+						&& let Some(run) = m.run
+					{
+						let task = m.task;
+						self.request_run_end(run, task, now);
+					}
 				}
 				self.work.withdraw(id);
 				self.pending_nodes.retain(|_, delivery| match delivery {
 					PendingNode::Notice { seat, .. } => seat != id,
 					PendingNode::Dispatch { task, .. } => self.node_tasks.get(task) != Some(id),
 				});
-				self.pending_node_stops.extend(
-					self.node_tasks
-						.iter()
-						.filter_map(|(k, v)| (v == id).then_some(*k)),
-				);
+				let tasks: Vec<_> = self
+					.node_tasks
+					.iter()
+					.filter_map(|(k, v)| (v == id).then_some(*k))
+					.collect();
+				for task in tasks {
+					self.request_node_end(task, now);
+				}
 				let slots = super::team::queued_slots(self.document()?);
 				for slot in slots.into_iter().filter(|s| s.members.contains(id)) {
 					if let Some(q) = self.queues.get_mut(&slot.queue) {
@@ -902,6 +1397,7 @@ impl State {
 				i.error = Some(reason.into());
 			}
 		}
+		self.cancel_closed_attempts(now);
 		Ok(())
 	}
 }
