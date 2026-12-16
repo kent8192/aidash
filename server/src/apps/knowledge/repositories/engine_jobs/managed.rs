@@ -780,3 +780,85 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 		parts.len() == partition.as_ref().map_or(1, OffloadVersion::part_count)
 	}))
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn publication_incremental_learning_resumes_after_a_late_message_commit(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		db.tenant("acme").await;
+		let store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://learning-cursor").unwrap(),
+		)
+		.await
+		.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let first = store.create_thread(&scope, "alice", "First").await.unwrap();
+		let second = store
+			.create_thread(&scope, "alice", "Second")
+			.await
+			.unwrap();
+		assert_eq!(first.node, second.node);
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let early = store
+			.message_in(&mut tx, first.id, "alice", "Remember A", Some("key-a"))
+			.await
+			.unwrap();
+		let fast = tokio::time::timeout(
+			std::time::Duration::from_secs(3),
+			store.message_record(&scope, second.id, "alice", "Remember B", Some("key-b")),
+		)
+		.await
+		.expect("uncommitted message held the sequence")
+		.unwrap();
+
+		let read = async |cursor: Option<i64>, thread: Uuid, message: Uuid| {
+			let mut access = Access::begin_subject(&store, "acme", "alice", false)
+				.await
+				.unwrap();
+			let mut sources = Vec::new();
+			let next = changes(&mut access, &first.node, cursor, &mut sources)
+				.await
+				.unwrap();
+			access.finish(Ok(())).await.unwrap();
+			assert!(
+				matches!(sources.as_slice(), [(id, Candidate::Message(m))] if *id == thread && *m == message)
+			);
+			let rows = store
+				.events(&scope, cursor.unwrap(), Some(thread), 100)
+				.await
+				.unwrap();
+			let published = rows
+				.iter()
+				.find(|event| {
+					event.kind == "message.created" && event.data["id"] == message.to_string()
+				})
+				.unwrap();
+			assert_eq!(next, Some(published.sequence));
+			assert!(next > cursor);
+			next
+		};
+		let cursor = read(Some(0), second.id, fast.id).await;
+		tx.commit().await.unwrap();
+		let cursor = read(cursor, first.id, early.id).await;
+		let mut access = Access::begin_subject(&store, "acme", "alice", false)
+			.await
+			.unwrap();
+		let mut sources = Vec::new();
+		assert_eq!(
+			changes(&mut access, &first.node, cursor, &mut sources)
+				.await
+				.unwrap(),
+			cursor
+		);
+		assert!(sources.is_empty());
+		access.finish(Ok(())).await.unwrap();
+	}
+}

@@ -702,3 +702,53 @@ async fn sse_subscription(#[from(sse_fixture)] root: SseFuture) -> SseSubscripti
 	let (stop, task) = fixture.subscriber().await;
 	(stop, SubscriberTask(task))
 }
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publication_sse_resumes_after_overtaking_commit_without_a_hint(
+	#[future(awt)]
+	#[from(sse_fixture)]
+	#[with(Duration::from_secs(60), Duration::from_secs(30), 128)]
+	root: Arc<Fixture>,
+) {
+	let ws = root.threads[0];
+	let store = &root.f.store;
+	let deployment = root.f.config.deployment.as_str();
+	let start = root.emit(ws, 0).await;
+	let mut slow = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let pending = store
+		.event(
+			&mut slow,
+			Some(ws),
+			"thread.updated",
+			json!({"id":ws,"number":1}),
+		)
+		.await
+		.unwrap();
+	let fast = tokio::time::timeout(Duration::from_secs(3), root.emit(ws, 2))
+		.await
+		.expect("staging must not serialize other commits");
+	let mut stream = root.stream(start.sequence, Some(ws), None).await;
+	let (cursor, body) = frame(&mut stream).await;
+	assert_eq!(
+		(cursor, body),
+		(fast.sequence, fast.cloud_event(deployment))
+	);
+	drop(stream);
+
+	// The browser is disconnected when the earlier writer finally commits.
+	// No subscriber, wakeup, or fallback timer can repair a skipped cursor.
+	slow.commit().await.unwrap();
+	let late = store.committed_event(&TEST_FIXTURE, pending).await.unwrap();
+	assert!(late.sequence > cursor);
+	let tail = root.emit(ws, 3).await;
+	let mut resumed = root.stream(0, Some(ws), Some(&cursor.to_string())).await;
+	for expected in [late, tail] {
+		assert_eq!(
+			frame(&mut resumed).await,
+			(expected.sequence, expected.cloud_event(deployment))
+		);
+	}
+	drop(resumed);
+	root.finish().await;
+}

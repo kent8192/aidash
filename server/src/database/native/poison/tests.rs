@@ -473,3 +473,127 @@ async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
 		owner.rollback().await.unwrap();
 	}
 }
+
+// Lose the reply at the transport boundary only. The real PostgreSQL
+// transaction performs both the publication and the selected terminal action.
+mod lost_reply {
+	use super::*;
+	use crate::apps::execution::models::event_records;
+	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
+	use reinhardt::db::backends::{QueryResult, QueryValue, Row, error::Result};
+	use serde_json::json;
+
+	struct LostReply {
+		inner: Box<dyn TransactionExecutor>,
+		commit_reached_server: bool,
+	}
+
+	#[async_trait::async_trait]
+	impl TransactionExecutor for LostReply {
+		async fn execute(&mut self, sql: &str, args: Vec<QueryValue>) -> Result<QueryResult> {
+			self.inner.execute(sql, args).await
+		}
+		async fn fetch_one(&mut self, sql: &str, args: Vec<QueryValue>) -> Result<Row> {
+			self.inner.fetch_one(sql, args).await
+		}
+		async fn fetch_all(&mut self, sql: &str, args: Vec<QueryValue>) -> Result<Vec<Row>> {
+			self.inner.fetch_all(sql, args).await
+		}
+		async fn fetch_optional(
+			&mut self,
+			sql: &str,
+			args: Vec<QueryValue>,
+		) -> Result<Option<Row>> {
+			self.inner.fetch_optional(sql, args).await
+		}
+		async fn commit(self: Box<Self>) -> Result<()> {
+			if self.commit_reached_server {
+				self.inner.commit().await?;
+			} else {
+				self.inner.rollback().await?;
+			}
+			Err(DatabaseError::new(DatabaseErrorKind::Connection, "lost commit reply").into())
+		}
+		async fn rollback(self: Box<Self>) -> Result<()> {
+			self.inner.rollback().await?;
+			Err(DatabaseError::new(DatabaseErrorKind::Timeout, "lost rollback reply").into())
+		}
+		async fn savepoint(&mut self, name: &str) -> Result<()> {
+			self.inner.savepoint(name).await
+		}
+		async fn release_savepoint(&mut self, name: &str) -> Result<()> {
+			self.inner.release_savepoint(name).await
+		}
+		async fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+			self.inner.rollback_to_savepoint(name).await
+		}
+	}
+
+	#[rstest]
+	#[case::applied(true, false)]
+	#[case::absent(false, false)]
+	#[case::cleanup(false, true)]
+	#[tokio::test]
+	async fn publication_lost_reply_cannot_authorize_a_second_write(
+		#[future] database: DatabaseFixture,
+		#[case] commit_reached_server: bool,
+		#[case] busy: bool,
+	) {
+		let db = database.await;
+		let scope = db.tenant("reconcile").await;
+		let store = crate::store::Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://lost-publication").unwrap(),
+		)
+		.await
+		.unwrap();
+		let mut holder = db.begin_fixture().await;
+		if busy {
+			event_records::hold_sequence(&mut *holder).await;
+		}
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let id = store
+			.event(&mut tx, None, "test.receipt", json!({"key":"original"}))
+			.await
+			.unwrap();
+		let mut owner = tx.into_owner().unwrap();
+		owner.inner = Box::new(LostReply {
+			inner: owner.inner,
+			commit_reached_server,
+		});
+		let error = owner.finish().await.unwrap_err();
+		holder.rollback().await.unwrap();
+		assert!(!event_records::yielded(&error));
+		// The application uses TemporaryDatabase to authorize retry. Keep
+		// the reconciliation requirement across both adapter conversions.
+		assert!(!error.is_transient_database(), "{error:?}");
+		let port = aidash_application::Error::from(error);
+		assert!(
+			matches!(&port, aidash_application::Error::Port(_)),
+			"{port:?}"
+		);
+		let error = crate::Error::from(port);
+		if busy {
+			assert!(
+				error.has_database_code("event_rollback_unconfirmed"),
+				"{error:?}"
+			);
+		} else {
+			assert!(error.has_database_code("08007"), "{error:?}");
+			let response = error.http_response();
+			let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+			assert_eq!(body["code"], "commit_outcome_unknown");
+			assert!(!response.headers.contains_key("retry-after"));
+		}
+		let rows = store.events(&scope, 0, None, 10).await.unwrap();
+		if commit_reached_server {
+			let event = store.committed_event(&scope, id).await.unwrap();
+			assert_eq!(event.data, json!({"key":"original"}));
+			assert_eq!(rows.len(), 1);
+			assert_eq!(rows[0].id, id);
+			assert_eq!(rows[0].sequence, event.sequence);
+		} else {
+			assert!(rows.is_empty());
+		}
+	}
+}

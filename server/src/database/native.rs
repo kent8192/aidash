@@ -48,7 +48,7 @@ impl Pool {
 				driver.clone(),
 				name,
 				fair.clone(),
-				crate::apps::execution::models::event_records::publication::DEFAULT,
+				crate::apps::execution::models::event_records::publication::Mode::Commit,
 			),
 			driver,
 			fair,
@@ -59,12 +59,16 @@ impl Pool {
 			fixture_driver: Default::default(),
 		}
 	}
-	/// Give an isolated test pool the candidate writer without changing other
+	/// Simulate the D1 writer on an isolated test pool without changing other
 	/// pools, even clones using the same physical PostgreSQL sessions.
 	#[cfg(test)]
-	pub(crate) fn with_staged_events(mut self) -> Self {
-		self.backend =
-			super::limits::pool_backend(self.driver.clone(), None, self.fair.clone(), true);
+	pub(crate) fn with_legacy_events(mut self) -> Self {
+		self.backend = super::limits::pool_backend(
+			self.driver.clone(),
+			None,
+			self.fair.clone(),
+			crate::apps::execution::models::event_records::publication::Mode::Legacy,
+		);
 		self
 	}
 	pub(crate) fn with_dashboard_policy(

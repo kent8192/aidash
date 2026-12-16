@@ -90,7 +90,7 @@ pub(super) fn pool_backend(
 	pool: sqlx::PgPool,
 	name: Option<&'static str>,
 	fair: Option<Arc<FairShare>>,
-	staged_events: bool,
+	publication: crate::apps::execution::models::event_records::publication::Mode,
 ) -> Arc<Bounded> {
 	let deadline = deadline(pool.connect_options().as_ref());
 	let size = pool.options().get_max_connections() as usize;
@@ -103,7 +103,7 @@ pub(super) fn pool_backend(
 		name,
 		size,
 		fair,
-		staged_events,
+		publication,
 	})
 }
 
@@ -226,7 +226,7 @@ pub(super) struct Bounded {
 	name: Option<&'static str>,
 	size: usize,
 	fair: Option<Arc<FairShare>>,
-	staged_events: bool,
+	publication: crate::apps::execution::models::event_records::publication::Mode,
 }
 
 /// Name what ran out (ADR 0152, ADR 0153): a pool that could not hand out a
@@ -342,9 +342,7 @@ impl Bounded {
 			return Err(error);
 		}
 		let mut owner = Box::new(Remembering::new(Box::new(tx)));
-		if self.staged_events
-			&& let Err(error) = owner.stage_events().await
-		{
+		if let Err(error) = owner.stage_events(self.publication).await {
 			let _ = owner.rollback().await;
 			return Err(error);
 		}
