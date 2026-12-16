@@ -65,8 +65,6 @@ pub(crate) struct Portion {
 	ordinal: i64,
 	target: String,
 	thread: Option<Uuid>,
-	// Memory Units already settle their own Budget ledger.
-	memory: bool,
 }
 
 impl Portion {
@@ -99,7 +97,6 @@ impl Portion {
 			ordinal,
 			target: target.to_owned(),
 			thread: None,
-			memory: false,
 		}
 	}
 
@@ -107,7 +104,6 @@ impl Portion {
 		target: &str,
 		entry: &crate::apps::knowledge::serializers::contracts::Entry,
 		digest: &str,
-		memory: bool,
 	) -> Self {
 		let key = content_digest(
 			&serde_json::json!([
@@ -129,7 +125,6 @@ impl Portion {
 			ordinal: 0,
 			target: target.to_owned(),
 			thread: Some(entry.thread_id),
-			memory,
 		}
 	}
 }
@@ -317,19 +312,14 @@ impl DispatchAttempt {
 				tx.execute(&sql, convert_values(values)).await?;
 				if vector.is_some() {
 					// Resolve prompts and unused approvals in other builds, too.
-					// Leave a newer, already dispatched attempt to record its own result.
+					// A newer dispatch can still save its own receipt. Its loss no
+					// longer calls for a retry once any exact result has arrived.
 					let sql = Query::update()
 						.table(Alias::new(TABLE))
 						.value_expr(Alias::new("state"), Expr::value("reconciled"))
 						.and_where(Expr::col("tenant").eq(tenant.as_str()))
 						.and_where(Expr::col("portion").eq(key.as_str()))
-						.and_where(
-							Expr::col("state")
-								.is_in(["uncertain", "approved"])
-								.or(Expr::col("state")
-									.eq("sending")
-									.and(Expr::col("head").eq(false))),
-						)
+						.and_where(Expr::col("state").is_in(["uncertain", "approved", "sending"]))
 						.to_string(PostgresQueryBuilder);
 					native::query(&sql).execute(tx).await?;
 				}
@@ -357,6 +347,37 @@ impl EmbeddingDispatch for DispatchAttempt {
 	}
 	async fn received(&self, vector: &[f32]) -> aidash_application::Result<()> {
 		self.finish(Some(vector)).await.map_err(Into::into)
+	}
+}
+
+/// A Thread switch passes this through the existing source, Memory Unit and
+/// origin checks. Only then may it reuse a receipt or authorize a dispatch.
+pub(crate) struct Replacement {
+	pub tenant: String,
+	pub revision: i64,
+	pub portion: Portion,
+}
+
+pub(crate) async fn run_index<F>(
+	store: &Store,
+	replacement: Option<Replacement>,
+	invoke: impl FnOnce(Option<Dispatch>) -> F,
+) -> aidash_application::Result<Vec<f32>>
+where
+	F: Future<Output = aidash_application::Result<Vec<f32>>>,
+{
+	match replacement {
+		None => invoke(None).await,
+		Some(work) => {
+			run(
+				store,
+				&work.tenant,
+				Build::Switch(work.revision),
+				work.portion,
+				|dispatch| invoke(Some(dispatch)),
+			)
+			.await
+		}
 	}
 }
 

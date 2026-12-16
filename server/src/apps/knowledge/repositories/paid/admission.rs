@@ -187,6 +187,11 @@ async fn insert(
 ) -> Result<()> {
 	let portion = &send.portion;
 	let physical = origin == send.id;
+	let clock = Query::select()
+		.expr(Expr::cust("clock_timestamp()"))
+		.to_string(PostgresQueryBuilder);
+	let started_at: chrono::DateTime<Utc> =
+		native::query_scalar(&clock).scalar_one(&mut *tx).await?;
 	let record = EmbeddingAttempt::build()
 		.id(send.id)
 		.tenant(send.tenant.clone())
@@ -202,7 +207,7 @@ async fn insert(
 		.head(physical)
 		.approval(approval)
 		.state(if physical { "sending" } else { "uncertain" }.to_owned())
-		.started_at(Utc::now())
+		.started_at(started_at)
 		.decision(None)
 		.decided_by(None)
 		.decided_at(None)
@@ -283,9 +288,7 @@ pub(super) async fn admit(
 	let (gate, _) = budgets::gate_for(tx, &charge, now).await?;
 	budgets::admit(gate)?;
 	insert(tx, send, send.id, approval).await?;
-	if !portion.memory {
-		// Keep potentially charged calls unpriced, including a lost reply.
-		budgets::record_charge(tx, &charge, None, now).await?;
-	}
+	// Charge once here, including for Memory Units and lost replies.
+	budgets::record_charge(tx, &charge, None, now).await?;
 	Ok(true)
 }

@@ -1482,15 +1482,16 @@ impl Models {
 			}
 			error => error.into(),
 		})?;
-		// Embedding providers report no cost: the Budget ledger counts the
-		// call as unpriced.
-		self.store
-			.control_pool
-			.atomic(
-				&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
-				async |tx| budgets::record_charge(tx, &billing, None, Utc::now()).await,
-			)
-			.await?;
+		// A Tenant switch has already recorded its unpriced call at dispatch.
+		if self.embedding_dispatch.is_none() {
+			self.store
+				.control_pool
+				.atomic(
+					&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
+					async |tx| budgets::record_charge(tx, &billing, None, Utc::now()).await,
+				)
+				.await?;
+		}
 		if let Some(local) = local {
 			local.settle(output.tokens).await?;
 		}

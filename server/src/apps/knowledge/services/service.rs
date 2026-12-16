@@ -238,7 +238,7 @@ pub(crate) async fn embed_index_input(
 	config: &EmbeddingConfig,
 	input: aidash_domain::semantic::EmbeddingInput<'_>,
 	origin: crate::generation::embedding::Origin,
-	dispatch: Option<crate::apps::knowledge::repositories::paid::Dispatch>,
+	replacement: Option<crate::apps::knowledge::repositories::paid::Replacement>,
 ) -> Result<Vec<f32>> {
 	let mut transport = {
 		use crate::generation::embedding::Origin;
@@ -278,14 +278,21 @@ pub(crate) async fn embed_index_input(
 		};
 		crate::bootstrap::admitted_semantic_transport(store, run, tenant, maintenance)
 	};
-	transport.embedding.dispatch = dispatch;
-	aidash_application::semantic::embedding::invoke_input(
-		&mut crate::bootstrap::semantic_embedding_scope(store, lease),
-		&transport,
-		thread,
-		config,
-		input,
-		origin,
+	crate::apps::knowledge::repositories::paid::run_index(
+		store,
+		replacement,
+		|dispatch| async move {
+			transport.embedding.dispatch = dispatch;
+			aidash_application::semantic::embedding::invoke_input(
+				&mut crate::bootstrap::semantic_embedding_scope(store, lease),
+				&transport,
+				thread,
+				config,
+				input,
+				origin,
+			)
+			.await
+		},
 	)
 	.await
 	.map_err(Into::into)
