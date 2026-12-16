@@ -8,7 +8,7 @@ mod migration;
 pub(crate) mod node_stops;
 
 use super::*;
-use crate::authorization::access::read_lookups::PlanSources;
+use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
 use aidash_application::ports::execution::{PlanActivity, PlanTaskActivity, QueueProgress};
 use aidash_domain::threads::playbooks::{
 	FilledSeat, PendingTask, PendingTaskStatus, PlaybookItem, PlaybookUse, PlaybookView,
@@ -591,6 +591,17 @@ struct CheckedCards {
 	silent_node: Option<String>,
 }
 
+// A refusal on either dependency hides the whole participant, including
+// any evidence that a different dependency could not be reached.
+fn participant_visibility(task: &RowVisibility, run: &RowVisibility) -> RowVisibility {
+	use RowVisibility::*;
+	match (task, run) {
+		(Hidden, _) | (_, Hidden) => Hidden,
+		(Unconfirmed(node), _) | (_, Unconfirmed(node)) => Unconfirmed(node.clone()),
+		(Visible, Visible) => Visible,
+	}
+}
+
 type MemberCheckHook = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>;
 
 static MEMBER_CHECK_HOOKS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<Uuid, MemberCheckHook>>> =
@@ -660,7 +671,6 @@ async fn member_details(
 	sources: &mut Option<Box<PlanSources>>,
 	silent_node: &mut Option<String>,
 ) -> Result<Vec<Value>> {
-	use crate::authorization::access::RowVisibility;
 	let local = team.runtime.members.values().map(|member| {
 		(
 			member.task,
@@ -696,16 +706,28 @@ async fn member_details(
 		// to the caller. Cancellation or error drops them with the view.
 		reader.read_lookups.plan = sources.take();
 		reader.begin_row();
-		let outcome = async {
-			let mut ok = reader.allowed(task.thread_id, "thread.read").await?
-				&& reader.task_visible(task).await?;
-			if ok && let Some(run) = member_run {
-				ok = reader.run_visible(run).await?;
+		let visibility: Result<RowVisibility> = async {
+			let outcome = async {
+				Ok(reader.allowed(task.thread_id, "thread.read").await?
+					&& reader.task_visible(task).await?)
 			}
-			Ok(ok)
+			.await;
+			let task_status = reader.classify_row(outcome).await?;
+			if task_status == RowVisibility::Hidden {
+				return Ok(task_status);
+			}
+			let run_status = match member_run {
+				Some(run) => {
+					reader.begin_row();
+					let outcome = reader.run_visible(run).await;
+					reader.classify_row(outcome).await?
+				}
+				None if member_run_id.is_some() => RowVisibility::Hidden,
+				None => RowVisibility::Visible,
+			};
+			Ok(participant_visibility(&task_status, &run_status))
 		}
 		.await;
-		let visibility = reader.classify_row(outcome).await;
 		*sources = reader.read_lookups.plan.take();
 		drop(reader);
 		if index == 0 {
@@ -974,7 +996,6 @@ async fn project_with_status(
 	owner: bool,
 	sources: &mut Option<Box<PlanSources>>,
 ) -> Result<(TaskPlanSnapshot, Option<String>)> {
-	use crate::authorization::access::RowVisibility;
 	let mut silent_node = None;
 	if !owner {
 		let checked = Box::pin(visible_cards_checked(
@@ -1120,7 +1141,6 @@ async fn visible_cards_checked(
 	cards: &BTreeMap<String, Uuid>,
 	teams: Option<&Teams>,
 ) -> Result<CheckedCards> {
-	use crate::authorization::access::RowVisibility;
 	let mut visible = BTreeSet::new();
 	let mut silent_node = None;
 	let root_creators = if cards.is_empty() {
@@ -1205,69 +1225,51 @@ async fn visible_cards_checked(
 				.chain(runs.iter().map(|run| run.thread_id))
 				.chain(std::iter::once(*card)),
 		);
-		let checked_outcome: Result<(
-			std::collections::HashMap<Uuid, bool>,
-			std::collections::HashMap<Uuid, bool>,
-		)> = async {
+		let checked_outcome: Result<(_, _)> = async {
 			let mut task_status = std::collections::HashMap::with_capacity(tasks.len());
 			for task in &tasks {
 				access.begin_row();
 				let outcome = access.task_visible(task).await;
-				let is_visible = match access.classify_row(outcome).await? {
-					RowVisibility::Visible => true,
-					RowVisibility::Unconfirmed(node) => {
-						silent_node.get_or_insert(node);
-						false
-					}
-					RowVisibility::Hidden => false,
-				};
-				task_status.insert(task.id, is_visible);
+				task_status.insert(task.id, access.classify_row(outcome).await?);
 			}
 			let mut run_status = std::collections::HashMap::with_capacity(runs.len());
 			for run in &runs {
 				access.begin_row();
 				let outcome = access.run_visible(run).await;
-				let is_visible = match access.classify_row(outcome).await? {
-					RowVisibility::Visible => true,
-					RowVisibility::Unconfirmed(node) => {
-						silent_node.get_or_insert(node);
-						false
-					}
-					RowVisibility::Hidden => false,
-				};
-				run_status.insert(run.id, is_visible);
+				run_status.insert(run.id, access.classify_row(outcome).await?);
 			}
 			Ok((task_status, run_status))
 		}
 		.await;
 		access.context = previous_context;
 		let (task_status, run_status) = checked_outcome?;
-		let mut checked_participants = 0usize;
-		let mut confirmed_participants = 0usize;
-		for member in team.runtime.members.values() {
-			checked_participants += 1;
-			let task_ok = task_status.get(&member.task).copied().unwrap_or(false);
-			let run_ok = member
-				.run
-				.is_none_or(|rid| run_status.get(&rid).copied().unwrap_or(false));
-			if task_ok && run_ok {
-				confirmed_participants += 1;
+		let mut card_visible = false;
+		let mut record = |status: &RowVisibility| match status {
+			RowVisibility::Visible => card_visible = true,
+			RowVisibility::Unconfirmed(node) => {
+				silent_node.get_or_insert_with(|| node.clone());
 			}
-		}
-		for tid in &node_task_ids {
-			checked_participants += 1;
-			if task_status.get(tid).copied().unwrap_or(false) {
-				confirmed_participants += 1;
-			}
-		}
-		let card_visible = if checked_participants > 0 {
-			confirmed_participants > 0
-		} else {
-			let checked_direct = tasks.len() + runs.len();
-			let confirmed_direct = task_status.values().filter(|ok| **ok).count()
-				+ run_status.values().filter(|ok| **ok).count();
-			checked_direct == 0 || confirmed_direct > 0
+			RowVisibility::Hidden => {}
 		};
+		for member in team.runtime.members.values() {
+			let task = task_status
+				.get(&member.task)
+				.unwrap_or(&RowVisibility::Hidden);
+			let run = match member.run {
+				Some(id) => run_status.get(&id).unwrap_or(&RowVisibility::Hidden),
+				None => &RowVisibility::Visible,
+			};
+			record(&participant_visibility(task, run));
+		}
+		for id in &node_task_ids {
+			record(task_status.get(id).unwrap_or(&RowVisibility::Hidden));
+		}
+		if team.runtime.members.is_empty() && node_task_ids.is_empty() {
+			for direct in task_status.values().chain(run_status.values()) {
+				record(direct);
+			}
+			card_visible |= tasks.is_empty() && runs.is_empty();
+		}
 		if card_visible {
 			visible.insert(id.clone());
 		}
@@ -3002,6 +3004,16 @@ pub(crate) async fn release_waits(tx: &mut dyn TransactionExecutor, root: Uuid) 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn refusal_masks_silence_on_the_other_participant_dependency() {
+		use RowVisibility::*;
+		let silent = Unconfirmed("peer".into());
+		assert_eq!(participant_visibility(&silent, &Hidden), Hidden);
+		assert_eq!(participant_visibility(&Hidden, &silent), Hidden);
+		assert_eq!(participant_visibility(&silent, &Visible), silent);
+		assert_eq!(participant_visibility(&Visible, &silent), silent);
+	}
 
 	#[test]
 	fn a_draft_identifies_the_result_missing_from_a_finished_producer() {
