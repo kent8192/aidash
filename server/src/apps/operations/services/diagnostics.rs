@@ -1,6 +1,6 @@
 //! Read-only query documents consumed by deployment acceptance runners.
 mod acceptance;
-pub(crate) mod cache;
+mod cache;
 mod calibration;
 mod egress;
 mod evaluation;

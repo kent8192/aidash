@@ -56,7 +56,7 @@ pub async fn cache_diagnostics(
 	#[inject] actor: Actor,
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
-	Query(filters): Query<crate::apps::operations::services::diagnostics::cache::Filters>,
+	Query(filters): Query<crate::apps::execution::repositories::cache_report::Filters>,
 ) -> ViewResult<Response> {
 	response(
 		service

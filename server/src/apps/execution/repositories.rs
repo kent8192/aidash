@@ -138,6 +138,7 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 pub(crate) mod agent;
 pub(crate) mod bindings;
 pub(crate) mod cache;
+pub(crate) mod cache_report;
 pub(crate) mod context_journal;
 pub mod decisions;
 pub(crate) mod external_agent_history;

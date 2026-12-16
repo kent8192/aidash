@@ -575,7 +575,7 @@ impl TenantAdministrator {
 	pub(crate) async fn cache_diagnostics(
 		&self,
 		db: &Pool,
-		filters: &crate::apps::operations::services::diagnostics::cache::Filters,
+		filters: &crate::apps::execution::repositories::cache_report::Filters,
 	) -> Result<aidash_domain::provider::cache::report::Report> {
 		db.atomic(&self.scope()?, async |tx| {
 			let snapshot = self.lock(tx, false).await?;
@@ -591,7 +591,7 @@ impl TenantAdministrator {
 			{
 				return Err(Error::Forbidden);
 			}
-			crate::apps::operations::services::diagnostics::cache::read(tx, self.tenant(), filters)
+			crate::apps::execution::repositories::cache_report::read(tx, self.tenant(), filters)
 				.await
 		})
 		.await

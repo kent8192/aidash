@@ -4,89 +4,14 @@
 //! selects complete Run/attempt inventories after whoever runs the Deployment
 //! executes these parameterless queries inside the authorized Tenant's read-only RLS scope.
 //! Cache identities are digests; prompts, salts, leases and raw context are excluded.
+use crate::apps::execution::repositories::cache_report::evaluation_usage;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, IntoIden, JoinType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SelectStatement, SimpleExpr, TableRef,
+	Alias, Expr, IntoIden, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SelectStatement, SimpleExpr, TableRef,
 };
 
-/// Every prompt-free Usage Record column, excluding leases. Estimation error is
-/// `estimated_tokens - output_reservation - input_tokens`.
-const USAGE_COLUMNS: &[&str] = &[
-	"attempt_id",
-	"run_id",
-	"model_call_id",
-	"response_epoch",
-	"model_id",
-	"model_version",
-	"projection_version",
-	"harness_contract",
-	"purpose",
-	"requested_route",
-	"provider_identity",
-	"shadow_estimates",
-	"cache_identity",
-	"input_tokens",
-	"output_tokens",
-	"cache_read_tokens",
-	"cache_write_tokens",
-	"reasoning_tokens",
-	"cost_nanocredits",
-	"upstream_cost_nanocredits",
-	"estimated_tokens",
-	"estimator",
-	"estimator_version",
-	"estimate_confidence",
-	"upstream_model",
-	"byte_basis",
-	"output_reservation",
-	"estimate_ratio_ppm",
-	"calibration_sample",
-	"outcome",
-	"rejection_class",
-	"created_at",
-	"completed_at",
-];
-
 pub(super) fn inference_usage() -> String {
-	usage_query(false)
-}
-
-fn usage_query(single_run: bool) -> String {
-	let mut row = Query::select();
-	for name in USAGE_COLUMNS {
-		if *name == "purpose" {
-			row.expr_as(
-				crate::apps::execution::models::cache::cache_purpose(),
-				Alias::new("purpose"),
-			);
-		} else {
-			row.column((Alias::new("u"), Alias::new(*name)));
-		}
-	}
-	// Preserve the full attempt inventory, including gaps. Export only the
-	// measurement fields, never the HMAC witnesses used by the next request.
-	row.expr_as(
-		SimpleExpr::FunctionCall(
-			"jsonb_extract_path".into_iden(),
-			vec![
-				Expr::col(("d", "body")).into(),
-				Expr::value("evidence").into(),
-			],
-		),
-		Alias::new("cache_diagnostic"),
-	)
-	.from_as(Alias::new("inference_usage"), Alias::new("u"))
-	.join(
-		JoinType::LeftJoin,
-		TableRef::table_alias(Alias::new("cache_diagnostics"), Alias::new("d")),
-		Expr::col(("d", "attempt_id")).equals(("u", "attempt_id")),
-	)
-	.order_by(("u", "created_at"), Order::Asc)
-	.order_by(("u", "attempt_id"), Order::Asc);
-	if single_run {
-		row.and_where(Expr::col(("u", "run_id")).eq(Expr::value(uuid::Uuid::nil())));
-	}
-	json_rows(row.to_owned())
+	json_rows(evaluation_usage(false))
 }
 
 fn json_rows(row: SelectStatement) -> String {
@@ -241,7 +166,7 @@ fn run_recovery() -> String {
 pub(super) fn document() -> serde_json::Value {
 	serde_json::json!({
 		"inference_usage": inference_usage(),
-		"inference_usage_for_run": usage_query(true),
+		"inference_usage_for_run": json_rows(evaluation_usage(true)),
 		"decision_attempts": decision_attempts(),
 		"memory_model_attempts": memory_model_attempts(),
 		"generation_embedding_usage": generation_embedding_usage(),

@@ -57,7 +57,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		use super::{oidc, tenant_administration as a};
 		use views::tenant_administration as v;
 		contracts.path(document, v::cache_diagnostics, &["String"])?;
-		contracts.query::<_, crate::apps::operations::services::diagnostics::cache::Filters>(
+		contracts.query::<_, crate::apps::execution::repositories::cache_report::Filters>(
 			document,
 			v::cache_diagnostics,
 		)?;

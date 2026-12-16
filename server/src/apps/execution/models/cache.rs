@@ -56,7 +56,7 @@ pub struct CacheDaily {
 /// The Usage Record's physical lane also controls interrupted-attempt
 /// recovery. MCP sampling uses the worker lease (main lane) but is a Model
 /// Call for reporting. Do not change dispatch, settlement or lease recovery.
-pub(crate) fn cache_purpose() -> reinhardt::query::SimpleExpr {
+pub(in crate::apps::execution) fn cache_purpose() -> reinhardt::query::SimpleExpr {
 	use reinhardt::query::{Expr, ExprTrait};
 	Expr::case()
 		.when(
