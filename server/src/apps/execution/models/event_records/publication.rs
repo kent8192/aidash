@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 use uuid::Uuid;
 
+mod progress;
+
 /// No build or runtime flag can admit an immediate writer in production.
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {
@@ -89,6 +91,8 @@ fn invariant(reason: &'static str) -> reinhardt::core::exception::Error {
 }
 
 struct Attempt {
+	started: Instant,
+	subject: i64,
 	backend_pid: i32,
 	event_count: i64,
 	buffer_bytes: i64,
@@ -115,11 +119,12 @@ impl Attempt {
 	}
 
 	fn record(&self, committed: bool, confirmed: bool) {
+		let end = Instant::now();
 		let Sample {
 			wait_us,
 			hold_us,
 			end_known,
-		} = self.sample(confirmed, Instant::now());
+		} = self.sample(confirmed, end);
 		let outcome = if !end_known {
 			"unknown"
 		} else if self.acquired == Some(false) {
@@ -136,6 +141,11 @@ impl Attempt {
 			wait_us, hold_us, end_known, outcome,
 			"event sequence lock"
 		);
+		if end_known && self.acquired == Some(false) {
+			progress::observe(self.subject, Some(end.duration_since(self.started)));
+		} else if end_known && committed {
+			progress::observe(self.subject, None);
+		}
 	}
 }
 
@@ -160,7 +170,43 @@ impl Drop for Publication {
 }
 
 impl Publication {
-	pub(crate) fn finished(mut self, committed: bool, confirmed: bool) {
+	/// A SQL rejection at COMMIT (for example a deferred constraint) differs
+	/// from a lost reply. Preserve the original driver cause in both cases.
+	pub(crate) fn committed(self, reply: Result<()>) -> Result<()> {
+		match reply {
+			Ok(()) => {
+				self.finished(true, true);
+				Ok(())
+			}
+			Err(cause) if self.0.is_none() => Err(cause),
+			Err(cause) => {
+				let rejected =
+					cause
+						.database_error()
+						.and_then(|db| db.code())
+						.is_some_and(|code| {
+							code.len() == 5
+								&& !code.starts_with("08")
+								&& !code.starts_with("57P0")
+								&& code != "40003"
+						});
+				self.finished(false, rejected);
+				if rejected {
+					Err(cause)
+				} else {
+					Err(DatabaseError::new(
+						DatabaseErrorKind::Transaction,
+						"event commit unconfirmed; reconcile the original operation",
+					)
+					.with_code("08007")
+					.with_source(cause)
+					.into())
+				}
+			}
+		}
+	}
+
+	fn finished(mut self, committed: bool, confirmed: bool) {
 		if let Some(attempt) = self.0.take() {
 			attempt.record(committed, confirmed);
 		}
@@ -180,15 +226,45 @@ impl Publication {
 
 	/// Called exactly once, after audit and memory preparation. The caller
 	/// owns termination even when a preflight or the final INSERT fails.
-	pub(crate) async fn flush(&mut self, tx: &mut dyn TransactionExecutor) -> Result<()> {
+	pub(crate) async fn flush(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		started: Instant,
+	) -> Result<()> {
 		if !pending(tx).await? {
 			return Ok(());
 		}
+		// A session-local reservation could expose a higher cursor before
+		// this backend uses the rest of its range. Check before acquisition.
+		let identity = Query::select()
+			.column("seqrelid")
+			.from(("pg_catalog", "pg_sequence"))
+			.and_where(
+				Expr::col("seqrelid").eq(Expr::cust("'public.events_sequence_seq'::regclass")),
+			)
+			.and_where(Expr::col("seqcache").eq(1_i64))
+			.and_where(Expr::col("seqincrement").eq(1_i64))
+			.and_where(Expr::col("seqcycle").eq(false))
+			.to_owned();
+		// This fingerprint is only for warning suppression. Prefer durable
+		// identities over newly generated message/event UUIDs. Never expose
+		// payloads or use this value for retry, authorization or deduplication.
+		let subject = Query::select()
+            .expr(Expr::cust(
+                "hashtextextended(jsonb_build_array(current_database(), tenant, node, thread_id, kind, \
+                 data->>'revision', coalesce(data->>'idempotency_key', data#>>'{task,id}', \
+                 data->>'run_id', data->>'task_id', data->>'key', data->>'id', data::text))::text, 0)"
+            ))
+            .from(("pg_temp", BUFFER))
+            .order_by_expr(Expr::cust("completion_task IS NULL"), Order::Asc)
+            .order_by("ordinal", Order::Asc).limit(1).to_owned();
 		let (sql, values) = Query::select()
 			.expr_as(Expr::cust("pg_backend_pid()"), Alias::new("backend_pid"))
-            // A session-local reservation would let the next session expose
-            // a higher cursor before this backend uses its remaining numbers.
-            .expr_as(Expr::cust("EXISTS (SELECT 1 FROM pg_catalog.pg_sequence WHERE seqrelid = 'public.events_sequence_seq'::regclass AND seqcache = 1 AND seqincrement = 1 AND NOT seqcycle)"), Alias::new("ordered"))
+			.expr_as(Expr::exists(identity), Alias::new("ordered"))
+			.expr_as(
+				SimpleExpr::SubQuery(None, Box::new(subject)),
+				Alias::new("subject"),
+			)
 			.expr_as(Expr::cust("count(*)"), Alias::new("event_count"))
 			.expr_as(Expr::cust("count(layer_id)"), Alias::new("layer_count"))
 			.expr_as(
@@ -233,6 +309,8 @@ impl Publication {
 		let (sql, values) = insert.build(PostgresQueryBuilder);
 		let (lock, args) = sequence_request();
 		let attempt = self.0.insert(Attempt {
+			started,
+			subject: stats.get("subject")?,
 			backend_pid: stats.get("backend_pid")?,
 			event_count,
 			buffer_bytes: stats.get("buffer_bytes")?,
@@ -357,6 +435,8 @@ mod tests {
 		let reply = sent + Duration::from_micros(37);
 		let end = reply + Duration::from_micros(104);
 		let mut attempt = Attempt {
+			started: sent,
+			subject: 1,
 			backend_pid: 1,
 			event_count: 2,
 			buffer_bytes: 300,

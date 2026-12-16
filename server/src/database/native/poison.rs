@@ -181,21 +181,28 @@ impl Remembering {
 	/// same borrowed connection through publication and the terminal reply.
 	async fn publish_and_commit(mut self: Box<Self>) -> Result<()> {
 		// Connectionless savepoint probes have no PostgreSQL session.
-		if self.publication_started.is_none() {
+		let Some(started) = self.publication_started else {
 			return self.inner.commit().await;
-		}
+		};
 		let mut publication = Publication::default();
-		if let Err(cause) = publication.flush(self.inner.as_mut()).await {
+		if let Err(cause) = publication.flush(self.inner.as_mut(), started).await {
 			let rollback = self.inner.rollback().await;
 			publication.aborted(&cause, rollback.is_ok());
 			if let Err(error) = rollback {
 				tracing::warn!(%error, "could not roll back event publication");
+				// Do not expose a confirmed-yield marker when cleanup itself
+				// failed. Keep the original cause for diagnostics.
+				return Err(DatabaseError::new(
+					DatabaseErrorKind::Transaction,
+					"event rollback unconfirmed",
+				)
+				.with_code("event_rollback_unconfirmed")
+				.with_source(cause)
+				.into());
 			}
 			return Err(cause);
 		}
-		let committed = self.inner.commit().await;
-		publication.finished(true, committed.is_ok());
-		committed
+		publication.committed(self.inner.commit().await)
 	}
 
 	pub(super) fn mark(&mut self) -> SavepointMark {

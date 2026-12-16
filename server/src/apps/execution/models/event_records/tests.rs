@@ -186,6 +186,16 @@ async fn publication_busy_on_71003201_rolls_back_business_writes_and_retries(
 			error.has_database_code("55P03") && error.is_transient_database(),
 			"{error:?}"
 		);
+		assert!(super::yielded(&error));
+		let response = error.http_response();
+		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+		assert_eq!(response.status.as_u16(), 503);
+		assert_eq!(body["code"], "event_publication_busy");
+		assert!(
+			!response
+				.headers
+				.contains_key("x-aidash-transaction-pending")
+		);
 		assert_eq!(label(&mut *holder).await, before);
 		assert!(page(&pool, &scope, 0).await.is_empty());
 	}
@@ -553,4 +563,32 @@ async fn publication_rejects_unowned_executors_and_cached_identity_ranges(
 	let cause = tx.commit().await.unwrap_err();
 	assert!(cause.to_string().contains("CACHE 1"), "{cause:?}");
 	assert!(page(&pool, &scope, 0).await.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn publication_commit_rejection_preserves_the_original_database_reason(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let pool = db.pool().await;
+	// A deferred constraint fails on COMMIT itself, after publication. Its
+	// SQLSTATE must not be converted to an unconfirmed outcome or a busy key.
+	for ddl in [
+		"CREATE FUNCTION reject_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'rejected receipt' USING ERRCODE='23514'; END; $$",
+		"CREATE CONSTRAINT TRIGGER reject_receipt AFTER INSERT ON public.events DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_receipt()",
+	] {
+		db.owner_connection.execute(ddl, vec![]).await.unwrap();
+	}
+	let error = pool
+		.atomic(&scope, async |tx| write(tx, "rolled back").await)
+		.await
+		.unwrap_err();
+	assert!(error.has_database_code("23514"), "{error:?}");
+	assert!(!super::yielded(&error));
+	assert!(page(&pool, &scope, 0).await.is_empty());
+	let mut next = pool.begin(&scope).await.unwrap();
+	assert!(try_sequence(&mut *next).await.unwrap());
+	next.rollback().await.unwrap();
 }

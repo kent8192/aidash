@@ -35,8 +35,21 @@ pub(crate) async fn record(
 	data: Value,
 	completion_task: Option<Uuid>,
 ) -> Result<Uuid> {
+	record_id(tx, Uuid::new_v4(), thread, kind, data, completion_task).await
+}
+
+// Standalone emit owns a receipt even when COMMIT loses its reply.
+pub(crate) async fn record_id(
+	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
+	thread: Option<Uuid>,
+	kind: &str,
+	data: Value,
+	completion_task: Option<Uuid>,
+) -> Result<Uuid> {
 	insert(
 		tx,
+		id,
 		Owner {
 			thread,
 			tenant: event_tenant(thread),
@@ -58,6 +71,7 @@ pub(crate) async fn append_for_tenant(
 ) -> Result<()> {
 	insert(
 		tx,
+		Uuid::new_v4(),
 		Owner {
 			thread: None,
 			tenant: Expr::value(tenant.to_owned()).into(),
@@ -85,6 +99,7 @@ pub(crate) async fn append_for_run(
 		.to_owned();
 	insert(
 		tx,
+		Uuid::new_v4(),
 		Owner {
 			thread: None,
 			tenant: tenant_of("task_executions", "id", run),
@@ -123,6 +138,7 @@ pub(crate) async fn activation(
 	let (thread, node) = local.unzip();
 	insert(
 		tx,
+		Uuid::new_v4(),
 		Owner {
 			thread,
 			tenant: tenant_of("task_executions", "id", run),
@@ -142,24 +158,34 @@ struct Owner {
 	node: SimpleExpr,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("shared event sequence lock busy")]
+struct SequenceBusy;
+
+pub(crate) fn yielded(error: &crate::Error) -> bool {
+	matches!(error, crate::Error::Framework(error)
+        if error.database_error().and_then(std::error::Error::source)
+            .is_some_and(|source| source.is::<SequenceBusy>()))
+}
+
 fn busy() -> FrameworkError {
 	DatabaseError::new(
 		DatabaseErrorKind::Transaction,
 		"shared event sequence lock busy",
 	)
 	.with_code("55P03")
+	.with_source(SequenceBusy)
 	.into()
 }
 
 async fn insert(
 	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
 	owner: Owner,
 	kind: &str,
 	data: Value,
 	completion_task: Option<Uuid>,
 ) -> Result<Uuid> {
-	let id = Uuid::new_v4();
-
 	let mut fields = vec![
 		IntoValue::into_value(id).into(),
 		owner.node,
