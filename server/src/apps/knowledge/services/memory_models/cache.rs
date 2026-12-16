@@ -29,5 +29,5 @@ pub(super) async fn pinned_scope(
 		.await?
 		.flatten();
 	let pin = value.map(serde_json::from_value::<Pin>).transpose()?;
-	Ok(crate::apps::execution::repositories::cache::model_call_scope(pin, tenant))
+	Ok(crate::apps::execution::repositories::cache::model_call_scope(store, pin, tenant)?)
 }

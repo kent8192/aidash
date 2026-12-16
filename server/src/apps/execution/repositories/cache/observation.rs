@@ -22,11 +22,29 @@ use aidash_domain::{
 };
 use uuid::Uuid;
 
-pub(crate) fn model_call_scope(pin: Option<Pin>, tenant: &str) -> Option<CacheScope> {
-	pin.filter(|p| p.features.model_calls).map(|p| CacheScope {
-		tenant: tenant.to_owned(),
-		key_version: p.salt_version,
-	})
+impl Store {
+	pub(crate) fn native_cache_scope(
+		&self,
+		pin: Option<Pin>,
+		tenant: String,
+	) -> aidash_application::Result<CacheScope> {
+		let keys = self.cache_salt.as_ref().ok_or_else(|| {
+			aidash_application::Error::Invalid(
+				"this node has no Cache Salt Key for Native Runs".into(),
+			)
+		})?;
+		keys.scope(tenant, pin.map(|p| p.salt_version))
+	}
+}
+
+pub(crate) fn model_call_scope(
+	store: &Store,
+	pin: Option<Pin>,
+	tenant: &str,
+) -> aidash_application::Result<Option<CacheScope>> {
+	pin.filter(|p| p.features.model_calls)
+		.map(|p| store.native_cache_scope(Some(p), tenant.to_owned()))
+		.transpose()
 }
 
 pub(crate) struct Observation<'a> {

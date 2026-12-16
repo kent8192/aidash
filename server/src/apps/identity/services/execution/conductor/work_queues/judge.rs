@@ -880,7 +880,7 @@ async fn prepare_judge_call(
 			response_format: None,
 			content_parts: vec![],
 			media_anchors: Default::default(),
-			cache_scope: cache::model_call_scope(judge_run.context.cache_pin, &tenant),
+			cache_scope: cache::model_call_scope(&f.store, judge_run.context.cache_pin, &tenant)?,
 			cache_breakpoints: false,
 			disable_provider_transforms: true,
 			tool_choice_none: false,

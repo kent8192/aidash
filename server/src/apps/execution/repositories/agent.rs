@@ -2039,11 +2039,6 @@ impl ExecutionEnvironment for Environment<'_> {
 		})
 	}
 	async fn cache_scope(&self, run: &Run) -> Result<aidash_domain::projection::CacheScope> {
-		let keys = self.federation.store.cache_salt.as_ref().ok_or_else(|| {
-			aidash_application::Error::Invalid(
-				"this node has no Cache Salt Key for Native Runs".into(),
-			)
-		})?;
 		// The executing node's local Tenant: the worker's Access for scoped and
 		// remote Runs (the receiver's mapped Tenant), otherwise the Tenant that
 		// owns the local thread.
@@ -2051,13 +2046,9 @@ impl ExecutionEnvironment for Environment<'_> {
 			Some(authority) => authority.guard.tenant().await,
 			None => self.federation.store.thread_tenant(run.thread_id).await?,
 		};
-		Ok(aidash_domain::projection::CacheScope {
-			tenant,
-			key_version: run
-				.context
-				.cache_pin
-				.map_or_else(|| keys.current(), |pin| pin.salt_version),
-		})
+		self.federation
+			.store
+			.native_cache_scope(run.context.cache_pin, tenant)
 	}
 
 	async fn run_message_limit(&self, run: &Run) -> Result<usize> {

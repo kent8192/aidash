@@ -263,7 +263,7 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 			response_format: None,
 			media_anchors: Default::default(),
 			content_parts: vec![],
-			cache_scope: cache::model_call_scope(run.context.cache_pin, tenant),
+			cache_scope: cache::model_call_scope(&f.store, run.context.cache_pin, tenant)?,
 			cache_breakpoints: false,
 			disable_provider_transforms: false,
 			tool_choice_none: false,

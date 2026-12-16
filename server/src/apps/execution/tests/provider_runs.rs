@@ -10,7 +10,7 @@ use aidash_server::{
 	harness::Harness,
 };
 use reinhardt::query::{
-	Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use reinhardt_test::msw::{MockResponse, MockServiceWorker, rest};
 use serde_json::{Value, json};
@@ -168,6 +168,85 @@ impl Scenario {
 	async fn cleanup(self) {
 		common::cleanup(self.f, &self.url, &self.schema).await;
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_worker_without_the_pinned_salt_cannot_start_an_attempt(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::projection::rollout::{Features, Route};
+	use aidash_integrations::inference::{CacheSaltKey, CacheSaltKeys};
+	let mut s = Scenario::new(fixture, Answer::Complete).await;
+	// Persist a real admission under v1, then let a worker with only v2
+	// recover it. No request can bear the admitted Tenant salt on that Node.
+	let store = &s.f.store;
+	let owner = uuid::Uuid::new_v4();
+	let mut admitted = store.lease_run(owner, 120).await.unwrap().unwrap();
+	let model = admitted
+		.context
+		.binding_snapshot
+		.as_ref()
+		.unwrap()
+		.inherited_model()
+		.unwrap()
+		.model
+		.clone();
+	admitted.context.pin_native_cache(
+		&[Route {
+			model,
+			features: Features {
+				rendering: true,
+				model_calls: true,
+				..Default::default()
+			},
+		}],
+		1,
+	);
+	assert_eq!(admitted.context.cache_pin.unwrap().salt_version, 1);
+	store
+		.save_run(&TEST_FIXTURE, &admitted, owner, "execution.fixture")
+		.await
+		.unwrap();
+	store
+		.release_lease(&TEST_FIXTURE, admitted.id, owner)
+		.await
+		.unwrap();
+	s.worker.federation.store.cache_salt = Some(
+		CacheSaltKeys::new(
+			&[CacheSaltKey {
+				version: 2,
+				secret: "replacement-key".into(),
+			}],
+			2,
+		)
+		.unwrap(),
+	);
+	let recovered = s.settle().await;
+	assert_eq!(recovered.id, admitted.id);
+	assert_eq!(recovered.context.cache_pin, admitted.context.cache_pin);
+	assert_eq!(s.sent(), 0);
+	let attempts = Query::select()
+		.column("attempt_id")
+		.from("inference_usage")
+		.and_where(Expr::col("run_id").eq(Expr::value(admitted.id)))
+		.to_string(PostgresQueryBuilder);
+	let attempts = sqlx::query_scalar::<_, uuid::Uuid>(&attempts)
+		.fetch_all(store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(attempts.is_empty(), "recorded unsent attempts {attempts:?}");
+	assert!(
+		recovered
+			.error
+			.as_deref()
+			.is_some_and(|reason| reason.contains("Cache Salt Key v1")),
+		"{:?}",
+		recovered.error
+	);
+	s.cleanup().await;
 }
 
 /// Failures outside a shared Provider outage retry the same step five times,
