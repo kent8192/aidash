@@ -586,7 +586,10 @@ impl PodOperationRepository for Repository<'_> {
 	}
 
 	async fn context(&self, operation: &PodOperation) -> Result<PodContext> {
-		if operation.state == "prepared" && operation.result.get("placement_wait").is_some() {
+		if operation.state == "prepared"
+			&& (operation.result.get("placement_wait").is_some()
+				|| operation.result.get("placement_recheck").is_some())
+		{
 			self.resume_command(operation, None).await?;
 		}
 		let policy = policy(self.store)?;
@@ -661,19 +664,19 @@ impl PodOperationRepository for Repository<'_> {
 		state: &str,
 		result: &Value,
 	) -> Result<bool> {
-		if operation.state == "prepared"
-			&& state == "submitted"
-			&& let Some(wait) = placement::command_wait(&operation.result)?
-		{
-			// The Runner ensure happened outside Access. Repeat the proof
-			// through publication of the exact send intent.
-			let saved = self
-				.resume_command(operation, Some((result, wait.ticket)))
-				.await?;
-			if saved {
-				placement::recovered(&wait);
+		if operation.state == "prepared" && state == "submitted" {
+			let wait = placement::command_wait(&operation.result)?;
+			if let Some(ticket) = placement::command_ticket(&operation.result, wait.as_ref())? {
+				// Ensure and Running observations happen outside Access. Repeat
+				// the proof through publication of the exact send intent.
+				let saved = self
+					.resume_command(operation, Some((result, ticket)))
+					.await?;
+				if saved && let Some(wait) = &wait {
+					placement::recovered(wait);
+				}
+				return Ok(saved);
 			}
-			return Ok(saved);
 		}
 		self.save_pod(
 			operation.id,
@@ -850,12 +853,13 @@ impl Repository<'_> {
 		}
 		let mut result = result.clone();
 		let prior_wait = placement::command_wait(&prior)?;
-		if prior_wait.is_some() && observed.is_none() {
+		let prior_ticket = placement::command_ticket(&prior, prior_wait.as_ref())?;
+		if prior_ticket.is_some() && observed.is_none() {
 			// The caller cannot attest to this generation or ticket.
 			tx.rollback().await?;
 			return Ok(false);
 		}
-		if let Some(wait) = prior_wait.as_ref() {
+		if let Some(prior_ticket) = prior_ticket {
 			if let Some(ticket) = result.get("placement_wait")
 				&& ticket != &prior["placement_wait"]
 			{
@@ -866,17 +870,24 @@ impl Repository<'_> {
 				&Query::select()
 					.expr(crate::database::scope::set_config(
 						"aidash.placement_ticket",
-						wait.ticket.to_string(),
+						prior_ticket.to_string(),
 					))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut *tx)
 			.await?;
-		}
-		if prior_wait.is_some()
-			&& let Some(fields) = result.as_object_mut()
-		{
+			let fields = result.as_object_mut().ok_or_else(|| {
+				NativeError::Conflict("prepared command result must be an object".into())
+			})?;
 			fields.remove("placement_wait");
+			if state == "prepared" {
+				fields.insert(
+					"placement_recheck".into(),
+					Value::String(prior_ticket.to_string()),
+				);
+			} else {
+				fields.remove("placement_recheck");
+			}
 			if fields.get("waiting_reason").and_then(Value::as_str) == Some(placement::REASON) {
 				fields.remove("waiting_reason");
 			}

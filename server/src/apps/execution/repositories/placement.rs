@@ -166,12 +166,27 @@ pub(crate) fn command_wait(result: &Value) -> Result<Option<PlacementWait>> {
 		.map_err(Into::into)
 }
 
+/// A genuine wait (for example, Pod startup) ends contention and must
+/// leave the scheduling queue. Keep the original ticket until send intent
+/// or terminal refusal so a later pass still has to prove current authority.
+pub(crate) fn command_ticket(result: &Value, wait: Option<&PlacementWait>) -> Result<Option<Uuid>> {
+	match (wait, result.get("placement_recheck")) {
+		(Some(wait), None) => Ok(Some(wait.ticket)),
+		(None, Some(ticket)) => Ok(Some(serde_json::from_value(ticket.clone())?)),
+		(None, None) => Ok(None),
+		(Some(_), Some(_)) => Err(Error::Conflict(
+			"ambiguous prepared placement ticket".into(),
+		)),
+	}
+}
+
 pub(crate) fn command_identity(op: &PodOperation) -> Condition {
 	Condition::all()
 		.add(Expr::col("id").eq(Expr::value(op.id)))
 		.add(Expr::col("tenant").eq(op.tenant.clone()))
 		.add(Expr::col("run_id").eq(Expr::value(op.run_id)))
 		.add(Expr::col("generation").eq(Expr::value(op.generation)))
+		.add(Expr::col("kind").eq(op.kind.clone()))
 		.add(Expr::col("input").eq(Expr::value(op.input.clone())))
 		.add(Expr::col("state").eq("prepared"))
 		.add(Expr::col("result").eq(Expr::value(op.result.clone())))
@@ -196,7 +211,12 @@ pub(crate) async fn defer_command(store: &Store, op: &PodOperation, space: Uuid)
 				Uuid::new_v4(),
 				clock(tx.as_mut()).await?,
 			);
-			let mut result = Value::Object(op.result.as_object().cloned().unwrap_or_default());
+			let mut fields = op.result.as_object().cloned().unwrap_or_default();
+			// A new collision has its own ticket and clock. Do not report
+			// startup or a past capacity wait as the cause of this retry.
+			fields.remove("placement_recheck");
+			fields.remove("waiting_reason");
+			let mut result = Value::Object(fields);
 			result["placement_wait"] = serde_json::to_value(&wait)?;
 			if wait.parked() {
 				result["waiting_reason"] = Value::String(REASON.into());

@@ -507,7 +507,7 @@ async fn stale_placement(
 			)
 			.await
 			.map(|_| ()),
-		Some(_) if operation.state == "prepared" => Ok(()),
+		Some(_) if operation.state == "prepared" && operation.result.get("placement_wait").is_none() => Ok(()),
 		_ => {
 			let mut result = operation.result.as_object().cloned().unwrap_or_default();
 			result
@@ -934,14 +934,10 @@ pub async fn drive(repository: &dyn PodOperationRepository, id: Uuid) -> Result<
 			if let Some(fence) = context.runtime.execution_fence() {
 				pending["execution_fence"] = json!(fence);
 			}
-			pending
-				.as_object_mut()
-				.expect("object")
-				.remove("waiting_reason");
-			pending
-				.as_object_mut()
-				.expect("object")
-				.remove("placement_wait");
+			let fields = pending.as_object_mut().expect("object");
+			fields.remove("waiting_reason");
+			fields.remove("placement_wait");
+			fields.remove("placement_recheck");
 			pending["dispatch_pending"] = json!(true);
 			pending["runner_acknowledged"] = json!(true);
 			if !repository
