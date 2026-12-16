@@ -1116,6 +1116,7 @@ pub fn semantic_transport(
 	crate::apps::knowledge::repositories::postgres_vector::Transport {
 		pool: store.pool.clone(),
 		embedding: aidash_integrations::semantic::SemanticClient {
+			dispatch: None,
 			clients: store.provider_clients.clone(),
 			access: keyless_provider_access(store),
 			context: Default::default(),
