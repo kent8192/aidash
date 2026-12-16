@@ -10,9 +10,9 @@ mod storage;
 use super::super::{Access, Error, Federation, Result, Saved, teams};
 use super::{
 	ItemExecution, ItemParticipantStatus, ItemPhase, cancel_item_participants_before_fold_in_tx,
-	complete_item_participants_in_tx, deliver_pending_item_work, dispatch_queue_batch,
-	emit_queue_gauges, fail_item_in_tx, journal_item_participant_updated, journal_item_phase,
-	persist_state_in_tx, retry_participant_in_item, sync_queue,
+	complete_item_participants_in_tx, deliver_pending_item_work, emit_queue_gauges,
+	fail_item_in_tx, journal_item_participant_updated, journal_item_phase, persist_state_in_tx,
+	retry_participant_in_item, sync_queue,
 };
 use crate::{
 	apps::{
@@ -253,6 +253,7 @@ async fn advance_under_lock(
 		};
 
 		let mut chosen: Option<JudgeCandidate> = None;
+		let mut wake = false;
 		let result: Result<()> = async {
 			batch::begin(&mut **access.tx).await?;
 			let Some(mut state) =
@@ -308,30 +309,13 @@ async fn advance_under_lock(
 				changed = true;
 			}
 
-			// 4. Dispatch any Pending queue items freed by completions or cross-queue enqueues.
-			let pending_queues: Vec<String> = state
-				.runtime
-				.queues
-				.iter()
-				.filter(|(_, q)| q.state.runnable_count() > 0)
-				.map(|(name, _)| name.clone())
-				.collect();
-			for queue_name in pending_queues {
-				let key = format!("wq-next:{}:{queue_name}", creator_run.id);
-				if !dispatch_queue_batch(
-					&mut access,
-					f,
-					&mut state,
-					&creator_run,
-					&queue_name,
-					&key,
-				)
-				.await?
-				.is_empty()
-				{
-					changed = true;
-				}
-			}
+			// Completions and transfers survive even if the next start fails.
+			wake = changed
+				&& state
+					.runtime
+					.queues
+					.values()
+					.any(super::admission::has_work);
 
 			// Reserve a generation under the card lock. A crashed caller cannot keep the
 			// item forever, and a late reply cannot settle a subsequent generation.
@@ -352,6 +336,9 @@ async fn advance_under_lock(
 
 		let result = batch::finish(&mut **access.tx, result).await;
 		access.finish(result).await?;
+		if wake {
+			wake_after_settlement(f, scope, root_thread_id, creator_run_id).await;
+		}
 		Ok(chosen)
 	})
 	.await
@@ -1294,6 +1281,7 @@ async fn apply_judgment_and_dispatch(
 			return Ok(());
 		};
 
+		let mut wake = false;
 		let result: Result<()> = async {
 			batch::begin(&mut **access.tx).await?;
 			let Some(mut state) = lock_and_load_state(&mut access, root_thread_id, false).await?
@@ -1728,48 +1716,38 @@ async fn apply_judgment_and_dispatch(
 						&abandon_children,
 					)
 					.await?;
-				// Reload `state` after `settle_in_tx` updated it inside `complete_in`, then dispatch
-				// any downstream queue items or freed concurrency slots.
-				if let Some(mut reloaded) = super::super::saved(&mut access, root_thread_id).await?
-				{
-					let pending_queues: Vec<String> = reloaded
-						.runtime
-						.queues
-						.iter()
-						.filter(|(_, q)| q.state.runnable_count() > 0)
-						.map(|(name, _)| name.clone())
-						.collect();
-					let mut dispatched_more = false;
-					for queue_name in pending_queues {
-						let key = format!("wq-next:{}:{queue_name}", creator_run.id);
-						if !dispatch_queue_batch(
-							&mut access,
-							f,
-							&mut reloaded,
-							&creator_run,
-							&queue_name,
-							&key,
-						)
-						.await?
-						.is_empty()
-						{
-							dispatched_more = true;
-						}
-					}
-					if dispatched_more {
-						persist_state_in_tx(&mut **access.tx, root_thread_id, &mut reloaded)
-							.await?;
-					}
-				}
+				// Downstream registrations may have been added by complete_in.
+				wake = true;
+			} else {
+				wake = state
+					.runtime
+					.queues
+					.values()
+					.any(super::admission::has_work);
 			}
 			Ok(())
 		}
 		.await;
 
 		let result = batch::finish(&mut **access.tx, result).await;
-		access.finish(result).await
+		access.finish(result).await?;
+		if wake {
+			wake_after_settlement(f, scope, root_thread_id, creator_run_id).await;
+		}
+		Ok(())
 	})
 	.await
+}
+
+async fn wake_after_settlement(
+	f: &Federation,
+	scope: &TenancyScope,
+	root_thread_id: Uuid,
+	creator_run_id: Uuid,
+) {
+	if let Err(error) = super::continue_pending(f, scope, root_thread_id, creator_run_id).await {
+		tracing::warn!(card = %root_thread_id, %error, "Work Queue start deferred after settlement");
+	}
 }
 
 #[cfg(test)]
