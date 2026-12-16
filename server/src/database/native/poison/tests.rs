@@ -43,7 +43,11 @@ async fn aborted_transaction_without_a_remembered_error_is_not_transient(
 	// Arrange: abort the transaction on the raw executor, behind the guard.
 	let database = database.await;
 	let pool = database.pool().await;
-	let mut raw = pool.connection.begin().await.unwrap();
+	use reinhardt::db::backends::{DatabaseBackend, PostgresBackend};
+	let mut raw = PostgresBackend::new(pool.driver.clone())
+		.begin()
+		.await
+		.unwrap();
 	raw.execute("SELEC 1", vec![]).await.unwrap_err();
 	let mut guarded = Remembering::new(raw);
 
@@ -244,4 +248,97 @@ async fn borrowed_work_rejects_another_pool_before_checkout(#[future] database: 
 		.commit()
 		.await
 		.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn only_the_committed_memory_revision_reaches_the_recovery_ledger(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::knowledge::repositories::recovery::FileRecovery;
+	use aidash_domain::memory::{Bank, Content, Kind, Learning, Unit, Verification};
+	use std::sync::Arc;
+	use uuid::Uuid;
+
+	let db = database.await;
+	let dir = tempfile::tempdir().unwrap();
+	let deployment = "aidash://owner";
+	let recovery =
+		Arc::new(FileRecovery::new(dir.path().to_owned(), deployment.to_owned()).unwrap());
+	recovery.initialize(&[]).await.unwrap();
+	let pool = db.pool().await.with_memory_recovery(Some(recovery.clone()));
+	let unit = Unit {
+		id: Uuid::now_v7(),
+		bank: Bank {
+			home: aidash_domain::nodes::NodeAddress::derived(deployment, "acme").to_string(),
+			tenant: "acme".into(),
+			thread: Uuid::now_v7(),
+			participant: None,
+		},
+		revision: 1,
+		content: Content {
+			mental_model: None,
+			text: "first".into(),
+			kind: Kind::World,
+			learning: Learning::Fact,
+			verification: Verification::Recorded,
+			occurred: None,
+			entities: vec![],
+			evidence: vec![],
+			links: vec![],
+		},
+		learned_at: chrono::Utc::now(),
+		updated_at: chrono::Utc::now(),
+		deleted: false,
+		stale: false,
+		deletion_marks: vec![],
+	};
+	let mut second = unit.clone();
+	second.revision = 2;
+	second.content.text = "second".into();
+
+	let mut failed = pool.begin(&TEST_FIXTURE).await.unwrap();
+	failed.observe_memory(&second).unwrap();
+	native::query(DEADLOCK)
+		.execute(&mut *failed)
+		.await
+		.unwrap_err();
+	assert!(
+		failed
+			.commit()
+			.await
+			.unwrap_err()
+			.has_database_code("40P01")
+	);
+	assert!(recovery.load().unwrap().units.is_empty());
+
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	tx.observe_memory(&unit).unwrap();
+	tx.savepoint("shadow").await.unwrap();
+	let mut lent = tx.lend();
+	lent.observe_memory(&second).unwrap();
+	lent.savepoint("shadow").await.unwrap();
+	lent.as_mut().rollback_to_savepoint("shadow").await.unwrap();
+	lent.require_memory_current(&second).unwrap();
+	lent.release_savepoint("shadow").await.unwrap();
+	tx.restore(lent);
+	tx.as_mut().rollback_to_savepoint("shadow").await.unwrap();
+	tx.require_memory_current(&unit).unwrap();
+	let erased = tx.into_executor().await.unwrap();
+	assert!(recovery.load().unwrap().units.is_empty());
+	erased.commit().await.unwrap();
+	let ledger = recovery.load().unwrap();
+	assert!(ledger.matches(&unit).unwrap());
+	assert!(!ledger.matches(&second).unwrap());
+
+	let mut rolled_back = pool.begin(&TEST_FIXTURE).await.unwrap();
+	rolled_back.observe_memory(&second).unwrap();
+	rolled_back
+		.into_executor()
+		.await
+		.unwrap()
+		.rollback()
+		.await
+		.unwrap();
+	assert!(recovery.load().unwrap().matches(&unit).unwrap());
 }

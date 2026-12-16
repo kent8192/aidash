@@ -4,48 +4,154 @@
 //! transaction with `25P02`. A caller that swallowed the first error (a deadlock,
 //! say) would otherwise see only `25P02`, which is not transient, and lose the
 //! cause. This executor wraps the connection's own, so every statement on the
-//! transaction passes through it, whichever API issued the statement. Streams are
-//! the one exception: their per-row errors are not observed. A `COMMIT` of an
-//! aborted transaction would silently roll back, so it fails with the cause.
+//! transaction passes through it, whichever API issued the statement.
+//! A dropped statement future or unfinished stream leaves the outcome of
+//! the statement unknown. Only a rollback may follow.
+use futures_util::StreamExt;
+use reinhardt::core::exception::{DatabaseErrorKind, Error as FrameworkError};
 use reinhardt::db::backends::error::{DatabaseError, PgvectorOperationKind, Result};
 use reinhardt::db::backends::types::{RowLockCapabilities, RowStream};
 use reinhardt::db::backends::{DatabaseType, QueryResult, QueryValue, Row, TransactionExecutor};
+use std::{collections::BTreeMap, sync::Arc};
 
-const IN_FAILED_TRANSACTION: &str = "25P02";
+type Fences = BTreeMap<uuid::Uuid, aidash_domain::memory::Unit>;
 
-pub(super) struct Remembering {
+#[derive(Default)]
+pub(super) struct Locks {
+	pub(super) distribution: super::distribution::Hold,
+}
+
+impl Drop for Locks {
+	fn drop(&mut self) {
+		// Inherited holds must stop authorizing peers even on cancellation.
+		self.distribution.release();
+	}
+}
+
+pub(in crate::database) struct Remembering {
 	inner: Box<dyn TransactionExecutor>,
-	/// The database error that most recently aborted the transaction. A statement
-	/// that succeeds proves the transaction is not aborted, so it clears this.
+	status: Status,
+	pub(super) locks: Locks,
+	pub(super) epoch: u64,
+	pub(super) recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
+	pub(super) memory: Arc<Fences>,
+	checkpoints: Vec<(String, Arc<Fences>)>,
+}
+
+#[derive(Default)]
+struct Status {
+	in_flight: bool,
 	aborted_by: Option<DatabaseError>,
 }
 
-impl Remembering {
-	pub(super) fn new(inner: Box<dyn TransactionExecutor>) -> Self {
-		Self {
-			inner,
-			aborted_by: None,
+impl Status {
+	fn interrupted(&self) -> Result<()> {
+		if self.in_flight {
+			return Err(DatabaseError::new(
+				DatabaseErrorKind::Transaction,
+				"A database operation was cancelled before completion",
+			)
+			.into());
 		}
+		Ok(())
+	}
+
+	// Set this before polling the driver and clear it only on a reply.
+	fn start(&mut self) -> Result<()> {
+		self.interrupted()?;
+		self.in_flight = true;
+		Ok(())
 	}
 
 	fn observe<T>(&mut self, result: Result<T>) -> Result<T> {
-		match result {
-			Ok(value) => {
-				self.aborted_by = None;
-				Ok(value)
+		self.in_flight = false;
+		if let Err(error) = &result
+			&& let Some(database) = error.database_error()
+		{
+			if database.code() == Some("25P02")
+				&& let Some(first) = &self.aborted_by
+			{
+				return Err(first.clone().into());
 			}
-			Err(error) => match error.database_error() {
-				Some(database) if database.code() == Some(IN_FAILED_TRANSACTION) => {
-					Err(self.aborted_by.clone().map_or(error, Into::into))
-				}
-				// Only an error the server raised aborts the transaction.
-				Some(database) if database.code().is_some() => {
-					self.aborted_by = Some(database.clone());
-					Err(error)
-				}
-				_ => Err(error),
-			},
+			if database.code().is_some()
+				|| matches!(
+					database.kind(),
+					DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
+				) {
+				self.aborted_by.get_or_insert_with(|| database.clone());
+			}
 		}
+		result
+	}
+
+	fn stream<'a>(&'a mut self, source: Result<RowStream<'a>>) -> Result<RowStream<'a>> {
+		let stream = self.observe(source)?;
+		Ok(Box::pin(futures_util::stream::unfold(
+			(stream, self),
+			|(mut stream, status)| async move {
+				status.in_flight = true;
+				match stream.next().await {
+					Some(Ok(row)) => Some((Ok(row), (stream, status))),
+					Some(Err(error)) => {
+						let row = status.observe(Err(error));
+						Some((row, (stream, status)))
+					}
+					None => {
+						status.in_flight = false;
+						None
+					}
+				}
+			},
+		)))
+	}
+}
+
+fn framework(error: crate::Error) -> FrameworkError {
+	match error {
+		crate::Error::Framework(error) => error,
+		other => DatabaseError::new(DatabaseErrorKind::Transaction, other.to_string()).into(),
+	}
+}
+
+impl Remembering {
+	pub(in crate::database) fn new(inner: Box<dyn TransactionExecutor>) -> Self {
+		Self {
+			inner,
+			status: Default::default(),
+			locks: Default::default(),
+			epoch: 0,
+			memory: Default::default(),
+			checkpoints: Vec::new(),
+			recovery: None,
+		}
+	}
+
+	// Native, erased and both ORM entry points terminate here. No durable
+	// pre-commit work is safe once a statement has failed or been cancelled.
+	pub(super) async fn finish(self: Box<Self>) -> crate::Result<()> {
+		let prepared = self.prepare().await;
+		if let Err(cause) = prepared {
+			if let Err(error) = self.inner.rollback().await {
+				tracing::warn!(%error, "rolling back an aborted transaction failed");
+			}
+			return Err(cause);
+		}
+		Ok(self.inner.commit().await?)
+	}
+
+	async fn prepare(&self) -> crate::Result<()> {
+		if let Some(first) = &self.status.aborted_by {
+			return Err(crate::Error::from(FrameworkError::from(first.clone())));
+		}
+		self.status.interrupted()?;
+		if !self.memory.is_empty()
+			&& let Some(recovery) = &self.recovery
+		{
+			recovery
+				.observe_many(&self.memory.values().cloned().collect::<Vec<_>>())
+				.await?;
+		}
+		Ok(())
 	}
 }
 
@@ -57,40 +163,47 @@ impl TransactionExecutor for Remembering {
 		chunk_size: usize,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<RowStream<'a>> {
-		self.inner
-			.fetch_stream_generated(built, chunk_size, context)
+		self.status.start()?;
+		self.status.stream(
+			self.inner
+				.fetch_stream_generated(built, chunk_size, context),
+		)
 	}
 	async fn execute_generated(
 		&mut self,
 		built: (String, reinhardt::query::Values),
 		context: Option<PgvectorOperationKind>,
 	) -> Result<QueryResult> {
+		self.status.start()?;
 		let result = self.inner.execute_generated(built, context).await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn fetch_one_generated(
 		&mut self,
 		built: (String, reinhardt::query::Values),
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Row> {
+		self.status.start()?;
 		let result = self.inner.fetch_one_generated(built, context).await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn fetch_all_generated(
 		&mut self,
 		built: (String, reinhardt::query::Values),
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Vec<Row>> {
+		self.status.start()?;
 		let result = self.inner.fetch_all_generated(built, context).await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn fetch_optional_generated(
 		&mut self,
 		built: (String, reinhardt::query::Values),
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Option<Row>> {
+		self.status.start()?;
 		let result = self.inner.fetch_optional_generated(built, context).await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn __fetch_one_generated(
 		&mut self,
@@ -99,11 +212,12 @@ impl TransactionExecutor for Remembering {
 		backend: DatabaseType,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Row> {
+		self.status.start()?;
 		let result = self
 			.inner
 			.__fetch_one_generated(sql, values, backend, context)
 			.await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn __fetch_all_generated(
 		&mut self,
@@ -112,11 +226,12 @@ impl TransactionExecutor for Remembering {
 		backend: DatabaseType,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Vec<Row>> {
+		self.status.start()?;
 		let result = self
 			.inner
 			.__fetch_all_generated(sql, values, backend, context)
 			.await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn execute_generated_with_context(
 		&mut self,
@@ -124,11 +239,12 @@ impl TransactionExecutor for Remembering {
 		values: reinhardt::query::Values,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<QueryResult> {
+		self.status.start()?;
 		let result = self
 			.inner
 			.execute_generated_with_context(sql, values, context)
 			.await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn fetch_one_generated_with_context(
 		&mut self,
@@ -136,11 +252,12 @@ impl TransactionExecutor for Remembering {
 		values: reinhardt::query::Values,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Row> {
+		self.status.start()?;
 		let result = self
 			.inner
 			.fetch_one_generated_with_context(sql, values, context)
 			.await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn fetch_all_generated_with_context(
 		&mut self,
@@ -148,11 +265,12 @@ impl TransactionExecutor for Remembering {
 		values: reinhardt::query::Values,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Vec<Row>> {
+		self.status.start()?;
 		let result = self
 			.inner
 			.fetch_all_generated_with_context(sql, values, context)
 			.await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	fn backend(&self) -> DatabaseType {
 		self.inner.backend()
@@ -173,15 +291,17 @@ impl TransactionExecutor for Remembering {
 		backend: DatabaseType,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<QueryResult> {
+		self.status.start()?;
 		let result = self
 			.inner
 			.__execute_generated(sql, values, backend, context)
 			.await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn execute(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<QueryResult> {
+		self.status.start()?;
 		let result = self.inner.execute(sql, params).await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn execute_with_context(
 		&mut self,
@@ -189,12 +309,14 @@ impl TransactionExecutor for Remembering {
 		params: Vec<QueryValue>,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<QueryResult> {
+		self.status.start()?;
 		let result = self.inner.execute_with_context(sql, params, context).await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn fetch_one(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Row> {
+		self.status.start()?;
 		let result = self.inner.fetch_one(sql, params).await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn fetch_one_with_context(
 		&mut self,
@@ -202,15 +324,17 @@ impl TransactionExecutor for Remembering {
 		params: Vec<QueryValue>,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Row> {
+		self.status.start()?;
 		let result = self
 			.inner
 			.fetch_one_with_context(sql, params, context)
 			.await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn fetch_all(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Vec<Row>> {
+		self.status.start()?;
 		let result = self.inner.fetch_all(sql, params).await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn fetch_all_with_context(
 		&mut self,
@@ -218,11 +342,12 @@ impl TransactionExecutor for Remembering {
 		params: Vec<QueryValue>,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Vec<Row>> {
+		self.status.start()?;
 		let result = self
 			.inner
 			.fetch_all_with_context(sql, params, context)
 			.await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	fn fetch_stream<'a>(
 		&'a mut self,
@@ -230,7 +355,9 @@ impl TransactionExecutor for Remembering {
 		params: Vec<QueryValue>,
 		chunk_size: usize,
 	) -> Result<RowStream<'a>> {
-		self.inner.fetch_stream(sql, params, chunk_size)
+		self.status.start()?;
+		self.status
+			.stream(self.inner.fetch_stream(sql, params, chunk_size))
 	}
 	fn fetch_stream_with_context<'a>(
 		&'a mut self,
@@ -239,12 +366,16 @@ impl TransactionExecutor for Remembering {
 		chunk_size: usize,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<RowStream<'a>> {
-		self.inner
-			.fetch_stream_with_context(sql, params, chunk_size, context)
+		self.status.start()?;
+		self.status.stream(
+			self.inner
+				.fetch_stream_with_context(sql, params, chunk_size, context),
+		)
 	}
 	async fn fetch_optional(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Option<Row>> {
+		self.status.start()?;
 		let result = self.inner.fetch_optional(sql, params).await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn fetch_optional_with_context(
 		&mut self,
@@ -252,39 +383,48 @@ impl TransactionExecutor for Remembering {
 		params: Vec<QueryValue>,
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Option<Row>> {
+		self.status.start()?;
 		let result = self
 			.inner
 			.fetch_optional_with_context(sql, params, context)
 			.await;
-		self.observe(result)
+		self.status.observe(result)
 	}
 	async fn commit(self: Box<Self>) -> Result<()> {
-		// PostgreSQL answers COMMIT on an aborted transaction with a silent
-		// rollback, so a swallowed error must fail the commit instead.
-		match self.aborted_by {
-			Some(aborted_by) => {
-				if let Err(error) = self.inner.rollback().await {
-					tracing::warn!(%error, "rolling back an aborted transaction failed");
-				}
-				Err(aborted_by.into())
-			}
-			None => self.inner.commit().await,
-		}
+		self.finish().await.map_err(framework)
 	}
 	async fn rollback(self: Box<Self>) -> Result<()> {
 		self.inner.rollback().await
 	}
 	async fn savepoint(&mut self, name: &str) -> Result<()> {
+		self.status.start()?;
 		let result = self.inner.savepoint(name).await;
-		self.observe(result)
+		self.status.observe(result)?;
+		self.checkpoints.push((name.into(), self.memory.clone()));
+		Ok(())
 	}
 	async fn release_savepoint(&mut self, name: &str) -> Result<()> {
+		self.status.start()?;
 		let result = self.inner.release_savepoint(name).await;
-		self.observe(result)
+		self.status.observe(result)?;
+		// PostgreSQL resolves the newest matching name and drops its children.
+		if let Some(index) = self.checkpoints.iter().rposition(|(key, _)| key == name) {
+			self.checkpoints.truncate(index);
+		}
+		Ok(())
 	}
 	async fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+		self.epoch += 1;
+		self.locks.distribution.release();
+		self.status.start()?;
 		let result = self.inner.rollback_to_savepoint(name).await;
-		self.observe(result)
+		self.status.observe(result)?;
+		self.status.aborted_by = None;
+		if let Some(index) = self.checkpoints.iter().rposition(|(key, _)| key == name) {
+			self.memory = self.checkpoints[index].1.clone();
+			self.checkpoints.truncate(index + 1);
+		}
+		Ok(())
 	}
 }
 

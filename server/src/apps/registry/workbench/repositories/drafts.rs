@@ -120,9 +120,8 @@ impl DefinitionLookup for Scope {
 		};
 		let snapshot = identity.lock_with_mode(&mut self.tx, false).await?;
 		let store = &self.runtime.store;
-		let mut access = crate::authorization::access::Access::from_transaction(
-			self.tx.lend(),
-			&store.pool,
+		let mut access = crate::authorization::access::Access::borrow(
+			&mut self.tx,
 			store.deployment.as_str(),
 			Some(crate::apps::federation::remote::services::wire::Wire::without_peers(store)),
 			identity,
@@ -132,7 +131,7 @@ impl DefinitionLookup for Scope {
 			crate::authorization::catalog::resolve(&mut access, reference, kind, "registry.read")
 				.await;
 		let audit = access.flush_audit().await;
-		self.tx.restore(access.return_transaction());
+		drop(access);
 		audit?;
 		Ok(result?.version)
 	}
@@ -312,9 +311,8 @@ impl PublicationScope for Scope {
 		};
 		let snapshot = identity.lock_with_mode(&mut self.tx, false).await?;
 		let store = &self.runtime.store;
-		let mut access = crate::authorization::access::Access::from_transaction(
-			self.tx.lend(),
-			&store.pool,
+		let mut access = crate::authorization::access::Access::borrow(
+			&mut self.tx,
 			store.deployment.as_str(),
 			// `flush_audit` below holds the global audit lock through commit, so no
 			// peer is asked meanwhile (#751).
@@ -345,7 +343,7 @@ impl PublicationScope for Scope {
 		}
 		.await;
 		let audit = access.flush_audit().await;
-		self.tx.restore(access.return_transaction());
+		drop(access);
 		audit?;
 		result.map_err(Into::into)
 	}

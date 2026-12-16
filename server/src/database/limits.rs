@@ -6,6 +6,7 @@
 //! ever. The deadline is read from the pool's own connect options, so derived
 //! pools inherit it and a pool without a limit has no deadline either.
 use super::fair_share::{FairShare, Permit, pool_busy};
+use super::native::poison::Remembering;
 use crate::{Error, Result};
 use async_trait::async_trait;
 use futures_util::{StreamExt, TryStreamExt};
@@ -82,7 +83,7 @@ pub(super) fn pool_backend(
 	pool: sqlx::PgPool,
 	name: Option<&'static str>,
 	fair: Option<Arc<FairShare>>,
-) -> Arc<dyn DatabaseBackend> {
+) -> Arc<Bounded> {
 	let deadline = deadline(pool.connect_options().as_ref());
 	let size = pool.options().get_max_connections() as usize;
 	// Always wrapped, even with no deadline or name: the Visibility Epoch
@@ -208,7 +209,7 @@ macro_rules! checked {
 	};
 }
 
-struct Bounded {
+pub(super) struct Bounded {
 	inner: PostgresBackend,
 	deadline: Option<Duration>,
 	name: Option<&'static str>,
@@ -268,10 +269,24 @@ impl Bounded {
 			.map_err(|error| named_acquire_error(self.name, self.size, error))
 	}
 
+	/// Keep the concrete owner for native callers. ORM entry points erase it
+	/// only after the same visibility check and cancellation guard are installed.
+	pub(super) async fn open(&self, serializable: bool) -> DriverResult<Box<Remembering>> {
+		if serializable {
+			self.start(
+				self.inner
+					.begin_with_isolation(IsolationLevel::Serializable),
+			)
+			.await
+		} else {
+			self.start(self.inner.begin()).await
+		}
+	}
+
 	async fn start(
 		&self,
 		work: impl Future<Output = DriverResult<Box<dyn TransactionExecutor>>>,
-	) -> DriverResult<Box<dyn TransactionExecutor>> {
+	) -> DriverResult<Box<Remembering>> {
 		let permit = self.admit().await?;
 		let inner = bounded(self.deadline, work)
 			.await
@@ -290,7 +305,7 @@ impl Bounded {
 			let _ = Box::new(tx).rollback().await;
 			return Err(error);
 		}
-		Ok(Box::new(tx))
+		Ok(Box::new(Remembering::new(Box::new(tx))))
 	}
 
 	fn stream<'a>(&'a self, stream: RowStream<'a>) -> RowStream<'a> {
@@ -481,17 +496,18 @@ impl DatabaseBackend for Bounded {
 			.await
 	}
 	async fn begin(&self) -> DriverResult<Box<dyn TransactionExecutor>> {
-		self.start(self.inner.begin()).await
+		Ok(self.start(self.inner.begin()).await?)
 	}
 	async fn begin_write(&self) -> DriverResult<Box<dyn TransactionExecutor>> {
-		self.start(self.inner.begin_write()).await
+		Ok(self.start(self.inner.begin_write()).await?)
 	}
 	async fn begin_with_isolation(
 		&self,
 		isolation_level: IsolationLevel,
 	) -> DriverResult<Box<dyn TransactionExecutor>> {
-		self.start(self.inner.begin_with_isolation(isolation_level))
-			.await
+		Ok(self
+			.start(self.inner.begin_with_isolation(isolation_level))
+			.await?)
 	}
 	/// `DatabaseConnection::into_postgres` finds the pool through this.
 	fn as_any(&self) -> &dyn std::any::Any {

@@ -269,6 +269,32 @@ impl AccessTransaction {
 	}
 }
 
+/// Scoped transfer to an authority adapter. Dropping a cancelled lookup
+/// also returns the executor, including any interrupted statement status.
+pub(crate) struct BorrowedAccess<'a> {
+	access: Access,
+	owner: &'a mut crate::database::native::Transaction,
+}
+
+impl Deref for BorrowedAccess<'_> {
+	type Target = Access;
+	fn deref(&self) -> &Access {
+		&self.access
+	}
+}
+impl DerefMut for BorrowedAccess<'_> {
+	fn deref_mut(&mut self) -> &mut Access {
+		&mut self.access
+	}
+}
+impl Drop for BorrowedAccess<'_> {
+	fn drop(&mut self) {
+		if let Some(lent) = self.access.tx.take() {
+			self.owner.restore(lent);
+		}
+	}
+}
+
 impl Deref for AccessTransaction {
 	type Target = crate::database::native::Transaction;
 
@@ -772,8 +798,16 @@ impl Access {
 		self.written_decisions();
 		Ok(())
 	}
-	pub(crate) fn return_transaction(&mut self) -> crate::database::native::Transaction {
-		self.tx.take().expect("active publication transaction")
+	pub(crate) fn borrow<'a>(
+		owner: &'a mut crate::database::native::Transaction,
+		node: &str,
+		wire: Option<crate::apps::federation::remote::services::wire::Wire>,
+		identity: &SubjectIdentity,
+		snapshot: Snapshot,
+	) -> BorrowedAccess<'a> {
+		let access =
+			Self::from_transaction(owner.lend(), owner.pool(), node, wire, identity, snapshot);
+		BorrowedAccess { access, owner }
 	}
 	/// Scope publisher checks on this physical transaction, preserving the reader's context.
 	pub(crate) async fn enter_publisher(
@@ -1733,13 +1767,7 @@ impl Access {
 	}
 
 	pub async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
-		if result.is_err() && self.tx.is_active() {
-			self.tx.discard_memory_fences();
-		}
-		let tx = match self.tx.take() {
-			Some(tx) => Some(tx.into_executor().await?),
-			None => None,
-		};
+		let tx = self.tx.take();
 		self.complete(tx, result).await
 	}
 
@@ -1756,7 +1784,7 @@ impl Access {
 
 	async fn complete<T>(
 		mut self,
-		tx: Option<Box<dyn TransactionExecutor>>,
+		tx: Option<crate::database::native::Transaction>,
 		result: Result<T>,
 	) -> Result<T> {
 		if result.is_ok() {

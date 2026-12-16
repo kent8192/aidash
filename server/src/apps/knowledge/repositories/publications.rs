@@ -151,10 +151,8 @@ pub(crate) async fn check(
 			return Err(Error::Forbidden);
 		}
 		let proof = lease.proof();
-		let pool = lease.tx().pool().clone();
-		let mut access = crate::authorization::access::Access::from_transaction(
-			lease.tx().lend(),
-			&pool,
+		let mut access = crate::authorization::access::Access::borrow(
+			lease.tx(),
 			aidash_domain::nodes::deployment_of(&destination.home),
 			None,
 			&identity,
@@ -163,12 +161,8 @@ pub(crate) async fn check(
 		access.audit = !proof;
 		access.subjects = saved.subjects;
 		access.worker();
-		let mut publisher = PublisherTransaction {
-			access,
-			target: lease.tx(),
-		};
 		let result = Box::pin(check_source(
-			&mut Lease::Inherited(&mut publisher.access),
+			&mut Lease::Inherited(&mut access),
 			&destination,
 			source_id,
 			source_revision,
@@ -177,8 +171,8 @@ pub(crate) async fn check(
 			reader,
 		))
 		.await;
-		let audit = publisher.access.flush_audit().await;
-		drop(publisher);
+		let audit = access.flush_audit().await;
+		drop(access);
 		audit?;
 		result
 	} else {
@@ -205,16 +199,6 @@ pub(crate) async fn check(
 		.await
 	}
 }
-struct PublisherTransaction<'a> {
-	access: crate::authorization::access::Access,
-	target: &'a mut native::Transaction,
-}
-impl Drop for PublisherTransaction<'_> {
-	fn drop(&mut self) {
-		self.target.restore(self.access.return_transaction());
-	}
-}
-
 async fn check_source(
 	lease: &mut Lease<'_>,
 	destination: &Bank,
