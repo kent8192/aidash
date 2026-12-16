@@ -92,6 +92,7 @@ fn invariant(reason: &'static str) -> reinhardt::core::exception::Error {
 
 struct Attempt {
 	started: Instant,
+	stream: i64,
 	subject: i64,
 	backend_pid: i32,
 	event_count: i64,
@@ -142,9 +143,13 @@ impl Attempt {
 			"event sequence lock"
 		);
 		if end_known && self.acquired == Some(false) {
-			progress::observe(self.subject, Some(end.duration_since(self.started)));
+			progress::observe(
+				self.stream,
+				self.subject,
+				Some(end.duration_since(self.started)),
+			);
 		} else if end_known && committed {
-			progress::observe(self.subject, None);
+			progress::observe(self.stream, self.subject, None);
 		}
 	}
 }
@@ -262,6 +267,10 @@ impl Publication {
 			.expr_as(Expr::cust("pg_backend_pid()"), Alias::new("backend_pid"))
 			.expr_as(Expr::exists(identity), Alias::new("ordered"))
 			.expr_as(
+				Expr::cust("hashtextextended(current_database()::text, 0)"),
+				Alias::new("stream"),
+			)
+			.expr_as(
 				SimpleExpr::SubQuery(None, Box::new(subject)),
 				Alias::new("subject"),
 			)
@@ -310,6 +319,7 @@ impl Publication {
 		let (lock, args) = sequence_request();
 		let attempt = self.0.insert(Attempt {
 			started,
+			stream: stats.get("stream")?,
 			subject: stats.get("subject")?,
 			backend_pid: stats.get("backend_pid")?,
 			event_count,
@@ -436,6 +446,7 @@ mod tests {
 		let end = reply + Duration::from_micros(104);
 		let mut attempt = Attempt {
 			started: sent,
+			stream: 1,
 			subject: 1,
 			backend_pid: 1,
 			event_count: 2,
