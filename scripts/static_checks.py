@@ -1353,6 +1353,8 @@ def check_runner_outside_locks(root, known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN
                 continue
             errors.append(
                 f"{rel_port}: {trait_name} must not declare `{bad.group(1)}` on lock/reconciliation port"
+            )
+    return errors
 
 
 def strip_rust_comments(source):
@@ -1668,6 +1670,7 @@ def check_work_queue_audiences(root):
             errors.append(
                 f"{path.relative_to(root).as_posix()}:{line}: an Item Audience never falls back; return an error when the item has no child Task (ADR 0221)"
             )
+    return errors
 
 
 JOURNAL = "server/src/apps/identity/services/execution/conductor/journal.rs"
