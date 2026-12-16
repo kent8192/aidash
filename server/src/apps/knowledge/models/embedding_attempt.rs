@@ -12,8 +12,10 @@ pub struct EmbeddingAttempt {
 	pub id: Uuid,
 	#[field(field_type = "text")]
 	pub tenant: String,
-	#[field(field_type = "text")]
-	pub build: String,
+	// Reinhardt reserves build() and hydrates rows by Rust field name.
+	#[field(field_type = "text", db_column = "build")]
+	#[serde(rename = "build", alias = "build_key")]
+	pub build_key: String,
 	#[field(field_type = "text")]
 	pub portion: String,
 	#[field(field_type = "text")]
