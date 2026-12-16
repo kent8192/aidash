@@ -311,18 +311,8 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 				if let Answer::Snapshot { layer, .. } = &answer {
 					fold_layer = Some(*layer);
 				}
-				released = matches!(
-					&answer,
-					Answer::Layer(
-						_,
-						Event::Observed(Observation {
-							kind: ObservationKind::VolumeGone { .. },
-							..
-						})
-					)
-				);
 				poll = matches!(&answer, Answer::Ensured(..) | Answer::WarmEnsured(..));
-				answer_with(store, &mut tx, answer).await?;
+				released = answer_with(store, &mut tx, answer).await?;
 			}
 			forget(&mut tx, row.id).await?;
 		}
@@ -360,11 +350,13 @@ async fn forget(tx: &mut crate::database::native::Transaction, id: Uuid) -> Resu
 /// Apply an answer through the seam. A committed snapshot is registered as a
 /// Tenant blob, with its capture provenance, in the transaction that records
 /// `snapshot_uploaded`.
+/// Wake capacity waiters only after the reducer actually returned the
+/// reservation and its transaction committed.
 async fn answer_with(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	answer: Answer,
-) -> Result<()> {
+) -> Result<bool> {
 	let now = Utc::now();
 	match answer {
 		Answer::Ensured(layer, generation) => {
@@ -374,7 +366,11 @@ async fn answer_with(
 			lifecycle::record_warm_ensured(tx, pod, generation, now).await?
 		}
 		Answer::Layer(layer, event) => {
-			lifecycle::apply(tx, layer, &event, now).await?;
+			return Ok(lifecycle::apply(tx, layer, &event, now)
+				.await?
+				.is_some_and(|applied| {
+					applied.step.commands.contains(&Command::ReturnReservation)
+				}));
 		}
 		Answer::Warm(pod, generation, kind) => {
 			lifecycle::apply_warm(tx, pod, Some((generation, &kind)), now).await?;
@@ -387,7 +383,7 @@ async fn answer_with(
 			bytes,
 		} => {
 			let Some(rows) = lifecycle::load(tx, layer).await? else {
-				return Ok(());
+				return Ok(false);
 			};
 			let hash = digest.to_string();
 			let observation = Observation {
@@ -419,7 +415,7 @@ async fn answer_with(
 			}
 		}
 	}
-	Ok(())
+	Ok(false)
 }
 
 /// What a command needs from the database, read without the Space lock.

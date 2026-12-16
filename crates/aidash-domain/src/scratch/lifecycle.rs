@@ -824,12 +824,15 @@ impl Run {
 			self.ignore(Ignored::Duplicate);
 			return;
 		}
-		// A report naming a claim counts only for the claim this Layer knows;
-		// one the server never saw may be an earlier volume. A report with no
-		// claim answers the server's own request, made in this Task
-		// generation; an older one may be about a volume a hand-over left.
+		// Hand-over can keep the same volume. A reply about the old
+		// Task cannot release its successor's reservation even when the
+		// UID matches. A claim-only inventory report still identifies
+		// the volume. Without a UID the current generation is mandatory.
 		let stale = match claim {
-			Some(_) => layer.claim_uid.as_deref() != claim,
+			Some(_) => {
+				layer.claim_uid.as_deref() != claim
+					|| task_generation.is_some_and(|generation| generation != layer.task_generation)
+			}
 			None => task_generation != Some(layer.task_generation),
 		};
 		if stale {
