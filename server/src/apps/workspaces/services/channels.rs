@@ -19,6 +19,7 @@ pub struct Channels {
 struct ChannelGuard<'a> {
 	_authority: Option<crate::database::native::Transaction>,
 	upload_source: Option<&'a crate::store::Store>,
+	original_home: bool,
 }
 
 #[injectable(scope = "request")]
@@ -84,6 +85,11 @@ impl Channels {
 			return Err(Error::Unavailable("Thread placement changed".into()));
 		}
 		let guard = ChannelGuard {
+			original_home: !directory.cells.multiple()
+				&& !location.placement.moved
+				&& location.placement.home.is_none()
+				&& location.placement.cell == "default"
+				&& authority.is_none(),
 			_authority: authority,
 			upload_source: (location.placement.cell != "default").then_some(directory),
 		};
@@ -231,9 +237,43 @@ impl Channels {
 		} else {
 			None
 		};
-		let result =
-			attachments::from_upload(&runtime.store, &mut lease, source.as_mut(), thread, input)
-				.await;
+		let result = match attachments::from_upload(
+			&runtime.store,
+			&mut lease,
+			source.as_mut(),
+			thread,
+			&input,
+			guard.original_home,
+		)
+		.await
+		{
+			Ok(attachments::UploadStep::Attached(attachment)) => Ok(attachment),
+			Ok(attachments::UploadStep::Decoding(job)) => {
+				// Only a single local owner can hand off private work. Reopen
+				// from the same immutable request actor, including its session.
+				let decoded = job.measure(lease).await?;
+				let (current, mut lease, guard) = self.open(thread, "message.create", true).await?;
+				let result = if guard.original_home {
+					decoded
+						.attach(&current.store, &mut lease, thread, &input)
+						.await
+				} else {
+					Err(Error::Conflict("attachment authority changed".into()))
+				};
+				return Self::finish_attachment(&current, lease, None, thread, result).await;
+			}
+			Err(error) => Err(error),
+		};
+		Self::finish_attachment(&runtime, lease, source, thread, result).await
+	}
+
+	async fn finish_attachment(
+		runtime: &Federation,
+		mut lease: Lease,
+		source: Option<Access>,
+		thread: Uuid,
+		result: Result<ChannelAttachment>,
+	) -> Result<ChannelAttachment> {
 		let result = match result {
 			Ok(mut attachment) => super::readability::annotate(
 				&mut lease,
