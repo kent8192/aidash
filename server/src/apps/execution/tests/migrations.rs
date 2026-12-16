@@ -4100,6 +4100,85 @@ async fn management_refuses_fake_baseline_rollback_without_changing_data_or_hist
 
 #[rstest]
 #[tokio::test]
+async fn embedding_downgrade_cannot_remove_unresolved_dispatches(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("knowledge", "0075_embedding_attempts")
+			.await
+			.unwrap();
+	let id = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("embedding_attempts"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"build",
+				"portion",
+				"source",
+				"source_id",
+				"source_revision",
+				"digest",
+				"ordinal",
+				"target",
+				"origin",
+				"head",
+				"state",
+				"started_at",
+			]
+			.map(Alias::new),
+		)
+		.from_subquery(
+			Query::select()
+				.expr(Expr::value(id))
+				.expr(Expr::value("acme"))
+				.expr(Expr::value("switch/4"))
+				.expr(Expr::value("portion"))
+				.expr(Expr::value("drive"))
+				.expr(Expr::value(Uuid::new_v4()))
+				.expr(Expr::value(1_i64))
+				.expr(Expr::value("digest"))
+				.expr(Expr::value(0_i64))
+				.expr(Expr::value("fixture@1.0.0"))
+				.expr(Expr::value(id))
+				.expr(Expr::value(true))
+				.expr(Expr::value("uncertain"))
+				.expr(Expr::cust("clock_timestamp()"))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+
+	let error = executor
+		.rollback_migrations(&[migration])
+		.await
+		.unwrap_err();
+
+	assert!(
+		error
+			.to_string()
+			.contains("embedding_no_unresolved_downgrade"),
+		"{error}"
+	);
+	assert_eq!(recorded_keys(&fixture.connection).await, before);
+	let stored = Query::select()
+		.column(Alias::new("state"))
+		.from(Alias::new("embedding_attempts"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	let rows = fixture.connection.fetch_all(&stored, vec![]).await.unwrap();
+	assert_eq!(rows[0].get::<String>("state").unwrap(), "uncertain");
+}
+
+#[rstest]
+#[tokio::test]
 async fn out_of_order_physical_reversal_keeps_the_native_ledger(
 	#[future] fresh_database: MigrationFixture,
 ) {
