@@ -6,7 +6,7 @@ use aidash_application::ports::blob_store::BlobStore;
 use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 use aidash_domain::capabilities::Digest;
 use aidash_server::database::native::{Pool, query_as};
-use reinhardt::query::{Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query};
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -255,7 +255,10 @@ async fn wait_layer_released(pool: &Pool, task_id: Uuid) -> (LayerRow, Vec<Check
 			.unwrap();
 			let task: (String,) = query_as(
 				&Query::select()
-					.column("status")
+					.expr_as(
+						Expr::col("status").cast_as(Alias::new("text")),
+						Alias::new("status"),
+					)
 					.from("tasks")
 					.and_where(Expr::col("id").eq(Expr::value(task_id)))
 					.to_string(PostgresQueryBuilder),

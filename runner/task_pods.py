@@ -1027,7 +1027,7 @@ class TaskPods:
             local.pop('placement')
             if path in ('/v2/files/usage', '/v2/layer/prune'):
                 if pod is None:
-                    if path == '/v2/layer/prune' and not body.get('confirm_missing'):
+                    if path == '/v2/layer/prune' and body.get('confirm_missing') is not True:
                         # A stopped successor leaves only its claim. The watch
                         # may still show the previous holder.
                         claim = self._get('pvc', claim_name)

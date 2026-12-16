@@ -167,7 +167,7 @@ pub(crate) async fn pending(
 		return Ok(Vec::new());
 	};
 	proposals(count, |row| {
-		row.tenant == stream.tenant && row.subnode == stream.subnode
+		row.tenant == tenant && subnodes.contains(&row.subnode)
 	})
 }
 pub(super) async fn stage(tx: &mut dyn TransactionExecutor, row: &JournalEvent) -> Result<bool> {

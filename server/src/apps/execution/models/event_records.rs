@@ -224,7 +224,7 @@ async fn insert(
 		.values_expr(fields)
 		.expect("one value per column");
 	let (sql, values) = statement.build(PostgresQueryBuilder);
-	// Only the event buffer's own NOWAIT checks use this retry signal.
+	// Classify lock refusals from staging, including parent key checks.
 	// Never classify an unrelated transaction lock or an unknown commit this way.
 	let staged = tx
 		.execute(&sql, convert_values(values))
