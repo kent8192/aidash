@@ -159,7 +159,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 		None
 	};
 	let holder = if reclaim {
-		let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+		let idle = running(&rig.store, &rig.scope, rig.thread_id, Some(queue.root_task)).await;
 		rig.insert_run(idle.id, "waiting", "WAITING", None).await;
 		let placed = rig.place_task(idle.id).await.unwrap();
 		rig.start_pod(&placed).await;
@@ -285,7 +285,7 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 	)
 	.await;
 	let rig = &queue.rig;
-	let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let idle = running(&rig.store, &rig.scope, rig.thread_id, Some(queue.root_task)).await;
 	let run = rig.insert_run(idle.id, "waiting", "WAITING", None).await;
 	let placed = rig.place_task(idle.id).await.unwrap();
 	rig.start_pod(&placed).await;
@@ -408,7 +408,7 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(
 	)
 	.await;
 	let rig = &queue.rig;
-	let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let idle = running(&rig.store, &rig.scope, rig.thread_id, Some(queue.root_task)).await;
 	rig.insert_run(idle.id, "waiting", "WAITING", None).await;
 	let placed = if kind == "budget" {
 		let mut settings = rig.settings.clone();
@@ -489,7 +489,7 @@ async fn recovered_cluster_capacity_spares_the_idle_holder(
 	)
 	.await;
 	let rig = &queue.rig;
-	let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let idle = running(&rig.store, &rig.scope, rig.thread_id, Some(queue.root_task)).await;
 	rig.insert_run(idle.id, "waiting", "WAITING", None).await;
 	let holder = rig.place_task(idle.id).await.unwrap().fence;
 	timeout(WATCHDOG, async {
