@@ -520,6 +520,7 @@ fn resolve_page(selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
 #[case::two("2", 512_000, 2, 22)]
 #[case::four("4", 512_000, 4, 10)]
 #[case::eight("8", 512_000, 8, 6)]
+#[case::three_fit_under_the_token_budget("4", 160_000, 3, 11)]
 #[case::token_limited("8", 128_000, 2, 22)]
 #[tokio::test]
 async fn sequential_pages_limit_prefix_rewrites_without_exceeding_the_image_budget(

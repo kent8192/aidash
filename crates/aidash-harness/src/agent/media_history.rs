@@ -263,7 +263,13 @@ pub(super) async fn replay(
 			// Amortize a genuine overflow the same way as the route limit.
 			// Never evict extra audio to make room in an image-only budget.
 			// Old pins still replace only the images beyond their limit.
-			let start = eviction_start(residents.len(), index);
+			let mut start = eviction_start(residents.len(), index);
+			// One eviction buys no room for the next page. When the token
+			// budget fits three prior images, leave two and free a second
+			// slot. Smaller histories still keep every image that fits.
+			if residents.len() >= 4 {
+				start = start.min(residents.len() - 2);
+			}
 			let batch = context.cache_features().batch_image_eviction
 				&& residents[start..index]
 					.iter()
