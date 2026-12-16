@@ -3441,6 +3441,214 @@ async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
 	assert_eq!(recipients, vec![origin]);
 }
 
+/// A Run admitted from a peer: its Task and Thread IDs are the Home's.
+async fn peer_admission(fixture: &Fixture, home_thread: Uuid) -> Uuid {
+	let pending = aidash_domain::run_state::encode(
+		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
+		&aidash_domain::run_state::RecoveryState::default(),
+	)
+	.unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let run = Uuid::new_v4();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(Uuid::new_v4()).bind(home_thread).bind(&node).bind(DEPLOYMENT).bind(pending).execute(fixture.driver()).await.unwrap();
+	run
+}
+
+async fn run_inputs_of(fixture: &Fixture, run: Uuid, kind: &str) -> Vec<Uuid> {
+	sqlx::query_scalar(
+		"SELECT resource_id FROM authorization_run_inputs
+		 WHERE run_id=$1 AND resource_kind=$2 ORDER BY resource_id",
+	)
+	.bind(run)
+	.bind(kind)
+	.fetch_all(fixture.driver())
+	.await
+	.unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_peer_task_id_published_elsewhere_refuses_the_admission(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::services::run_inputs;
+	use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+
+	let fx = fixture(database.await, 0).await;
+	let home = Uuid::new_v4();
+	let admission = peer_admission(&fx, home).await;
+	let scope = TenancyScope::tenant("acme").unwrap();
+	// A local Task of the same Tenant on a local Thread.
+	let local = Uuid::new_v4();
+	let mut tx = fx.store.pool.begin(&scope).await.unwrap();
+	run_inputs::publish(
+		&mut *tx,
+		fx.thread,
+		&Publication {
+			content: Content::new(ContentKind::Task, local),
+			producer: None,
+			audience: Audience::Run(fx.run),
+			subnode_handoff: false,
+		},
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	// A Task of another Tenant, which this Tenant cannot see.
+	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('other',false,clock_timestamp(),'deployment_administrator')").execute(fx.driver()).await.unwrap();
+	let foreign = Uuid::new_v4();
+	sqlx::query(
+		"INSERT INTO authorization_publications
+		(resource_kind,resource_id,tenant,thread_id,producer_run_id,audience_scope,audience_id,subnode_handoff,created_at)
+		VALUES ('task',$1,'other',$2,NULL,'run',$3,false,clock_timestamp())",
+	)
+	.bind(foreign)
+	.bind(Uuid::new_v4())
+	.bind(Uuid::new_v4())
+	.execute(fx.driver())
+	.await
+	.unwrap();
+
+	for task in [local, foreign] {
+		let mut tx = fx.store.pool.begin(&scope).await.unwrap();
+		let refused = run_inputs::publish_peer_task(&mut *tx, "acme", admission, home, task).await;
+		drop(tx);
+		if task == local {
+			assert!(
+				matches!(refused, Err(crate::Error::Conflict(_))),
+				"{refused:?}"
+			);
+		} else {
+			assert!(refused.is_err(), "a hidden row must not be ignored");
+		}
+	}
+	assert!(run_inputs_of(&fx, admission, "task").await.is_empty());
+
+	// A retry or a later admission of the same Home Task still delivers it.
+	let task = Uuid::new_v4();
+	let again = peer_admission(&fx, home).await;
+	for run in [admission, admission, again] {
+		let mut tx = fx.store.pool.begin(&scope).await.unwrap();
+		run_inputs::publish_peer_task(&mut *tx, "acme", run, home, task)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	}
+	assert_eq!(run_inputs_of(&fx, admission, "task").await, vec![task]);
+	assert_eq!(run_inputs_of(&fx, again, "task").await, vec![task]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_peer_admission_replays_no_workspace_events_for_its_home_thread(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::services::run_inputs;
+
+	let fx = fixture(database.await, 0).await;
+	// The Home Thread's UUID happens to name a local Thread.
+	let admission = peer_admission(&fx, fx.thread).await;
+	let task = Uuid::new_v4();
+	let mut tx = fx
+		.store
+		.pool
+		.begin(&TenancyScope::tenant("acme").unwrap())
+		.await
+		.unwrap();
+	run_inputs::publish_peer_task(&mut *tx, "acme", admission, fx.thread, task)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	assert_eq!(run_inputs_of(&fx, admission, "task").await, vec![task]);
+	assert!(
+		run_inputs_of(&fx, admission, "workspace_events")
+			.await
+			.is_empty(),
+		"a peer admission must not receive the local Thread's event stream"
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_remote_post_without_a_local_recipient_reaches_no_run_and_replays_nothing(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::identity::services::run_inputs;
+	use aidash_domain::provenance::Audience;
+
+	let fx = fixture(database.await, 0).await;
+	let scope = TenancyScope::tenant("acme").unwrap();
+	let post = crate::store::RemotePost {
+		task: fx.task,
+		attachments: &[],
+	};
+	let mut tx = fx.store.pool.begin(&scope).await.unwrap();
+	let (message, inserted) = fx
+		.store
+		.remote_message_in(
+			&mut tx,
+			fx.thread,
+			"peer",
+			"person only",
+			"peer-person",
+			post,
+		)
+		.await
+		.unwrap();
+	assert!(inserted);
+	run_inputs::admit(
+		&mut *tx,
+		fx.run,
+		&std::collections::BTreeSet::from([Audience::Thread(fx.thread)]),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	// The Card is admitted only after the post. Its replay must not
+	// address the post to that Run.
+	sqlx::query("UPDATE threads SET incoming_admission=$1 WHERE id=$2")
+		.bind(fx.run)
+		.bind(fx.thread)
+		.execute(fx.driver())
+		.await
+		.unwrap();
+	let mut tx = fx.store.pool.begin(&scope).await.unwrap();
+	let (replayed, inserted) = fx
+		.store
+		.remote_message_in(
+			&mut tx,
+			fx.thread,
+			"peer",
+			"person only",
+			"peer-person",
+			post,
+		)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	assert!(!inserted);
+	assert_eq!(replayed.id, message.id);
+
+	let recipients: Vec<Uuid> = sqlx::query_scalar(
+		"SELECT run_id FROM authorization_run_inputs WHERE resource_kind='message' AND resource_id=$1",
+	)
+	.bind(message.id)
+	.fetch_all(fx.driver())
+	.await
+	.unwrap();
+	assert!(recipients.is_empty(), "{recipients:?}");
+	let published: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM authorization_publications WHERE resource_kind='message' AND resource_id=$1",
+	)
+	.bind(message.id)
+	.fetch_one(fx.driver())
+	.await
+	.unwrap();
+	assert_eq!(published, 0);
+}
+
 #[rstest]
 #[tokio::test]
 async fn an_output_the_run_did_not_write_stays_one_of_its_reads(

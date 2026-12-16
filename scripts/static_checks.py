@@ -1512,6 +1512,23 @@ MESSAGE_CREATE = re.compile(
     r"\bMessage(?:Record)?\s*::\s*objects\s*\(\s*\)\s*\.\s*(?:bulk_)?create(?:_with_executor)?\s*\("
 )
 MESSAGES_WRITER = "server/src/apps/workspaces/models/messages.rs"
+# `use ...::models::Message as M;`, `use ...::models::{Message as M}` and
+# `type M = ...::Message;` would otherwise hide the model from the checks.
+MESSAGE_ALIAS = re.compile(
+    r"\bMessage(?:Record)?\s+as\s+(\w+)|\btype\s+(\w+)\s*=\s*(?:[\w:]*::)?Message(?:Record)?\s*;"
+)
+# Wire types share the model's name but cannot write rows.
+MESSAGE_CONTRACT_ALIASES = {"MessageContract"}
+
+
+def message_aliases(cleaned):
+    """Local names that may stand for the Message model in one file."""
+    names = {"Message", "MessageRecord"}
+    for match in MESSAGE_ALIAS.finditer(cleaned):
+        name = match.group(1) or match.group(2)
+        if name not in MESSAGE_CONTRACT_ALIASES:
+            names.add(name)
+    return names
 
 
 def check_message_publish(root):
@@ -1530,6 +1547,23 @@ def check_message_publish(root):
         for match in MESSAGE_CREATE.finditer(cleaned):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(f"{rel}:{line}: use Message::publish_message (ADR 0221)")
+        aliases = sorted(message_aliases(cleaned) - {"Message", "MessageRecord"})
+        if aliases:
+            names = "|".join(map(re.escape, aliases))
+            alias_create = re.compile(
+                r"\b(?:" + names + r")\s*::\s*objects\s*\(\s*\)\s*\.\s*(?:bulk_)?create(?:_with_executor)?\s*\("
+            )
+            for match in alias_create.finditer(cleaned):
+                line = cleaned.count("\n", 0, match.start()) + 1
+                errors.append(f"{rel}:{line}: use Message::publish_message (ADR 0221)")
+            alias_table = re.compile(r"\b(?:" + names + r")\s*::\s*table_name\s*\(")
+            for match in INTO_TABLE_CALL.finditer(cleaned):
+                arg = balanced_paren_arg(cleaned, match.end() - 1)
+                if alias_table.search(arg):
+                    line = cleaned.count("\n", 0, match.start()) + 1
+                    errors.append(
+                        f"{rel}:{line}: do not insert into messages outside {MESSAGES_WRITER} (ADR 0221)"
+                    )
         for line, table in protected_inserts(cleaned):
             if table == "messages":
                 errors.append(
