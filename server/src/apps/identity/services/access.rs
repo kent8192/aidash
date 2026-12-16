@@ -561,8 +561,13 @@ impl Access {
 	}
 
 	/// Read membership uses a durable commit separate from the live authority lease.
-	pub(crate) fn journal_pool(&self) -> &Pool {
-		&self.pool
+	pub(crate) async fn commit_read_membership(
+		&self,
+		write: impl for<'t> AsyncFnOnce(&'t mut dyn TransactionExecutor) -> Result<()>,
+	) -> Result<()> {
+		let mut journal = self.pool.begin_audit(&self.tenancy()?).await?;
+		crate::database::native::borrowed(write(&mut *journal)).await?;
+		journal.commit().await
 	}
 	// The same compound operation can narrow its subject chain or change the
 	// thread context. Never reuse a read decision from its earlier authority.
@@ -1527,13 +1532,6 @@ impl Access {
 			return Ok(());
 		}
 		let mut audit = self.pool.begin_audit(&self.identity.tenancy()?).await?;
-		// This connection must not wait for an audit cursor or FK lock
-		// held by the worker awaiting this decision. Abort before any effect.
-		crate::database::authority_change::limit_locks(
-			&mut *audit,
-			std::time::Duration::from_secs(1),
-		)
-		.await?;
 		AuthorizationDecision::append_rows(audit.as_mut(), &self.identity.tenant, &rows).await?;
 		audit.commit().await?;
 		Ok(())

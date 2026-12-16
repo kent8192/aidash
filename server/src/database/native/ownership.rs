@@ -40,7 +40,15 @@ pub(crate) async fn in_other_cell<F: Future>(work: F) -> F::Output {
 
 impl Pool {
 	pub(crate) async fn begin_audit(&self, scope: &TenancyScope) -> Result<Transaction> {
-		USE.scope(Use::Audit, self.begin(scope)).await
+		let mut audit = USE.scope(Use::Audit, self.begin(scope)).await?;
+		// An audit cursor, a unique key or a reference can be held by the
+		// caller. Fail before disclosure or dispatch if evidence cannot commit.
+		crate::database::authority_change::limit_locks(
+			&mut *audit,
+			std::time::Duration::from_secs(1),
+		)
+		.await?;
+		Ok(audit)
 	}
 
 	pub(crate) async fn begin_under_lease(&self, scope: &TenancyScope) -> Result<Transaction> {

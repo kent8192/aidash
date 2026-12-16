@@ -429,7 +429,7 @@ BORROW = re.compile(
     r"(?:TransactionExecutor|Transaction|AccessTransaction|AtomicTransaction|NativeAccess|Access|Lease)\b"
 )
 INDEPENDENT = re.compile(
-    r"\b(begin_under_lease|begin_audit|begin_in_cell|atomic_in_cell|serializable_in_cell|in_other_cell)\s*\("
+    r"\b(begin_under_lease|begin_audit|begin_in_cell|atomic_in_cell|serializable_in_cell|in_other_cell|commit_read_membership)\s*\("
 )
 # One protocol per owner. Keep independently committed audit and lease
 # checkouts out of arbitrary application repositories.
@@ -437,8 +437,14 @@ PROTOCOLS = {
     "identity/services/access.rs": {
         "under_lease_on": {"begin_under_lease"},
         "commit_durable": {"begin_audit"},
+        "commit_read_membership": {"begin_audit"},
         "complete": {"begin_audit"},
     },
+    "identity/repositories/visibility/journals.rs": {
+        "record_sources": {"commit_read_membership"},
+        "record_registry_reads": {"commit_read_membership"},
+    },
+    "execution/repositories/context_journal.rs": {"export": {"commit_read_membership"}},
     "identity/services/identity.rs": {"lock_on_copy": {"begin_in_cell", "in_other_cell"}},
     "identity/services/credential_cells.rs": {
         "on_owner": {"atomic_in_cell"},
