@@ -268,11 +268,21 @@ pub enum Change {
 		wave: Option<String>,
 		items: Vec<QueueItemSpec>,
 	},
+	/// Legacy single-holder event. Existing streams supply execution metadata separately.
 	QueuePassEnqueued {
 		queue: String,
 		holder: String,
 		item: QueueItemSpec,
 		source: Uuid,
+	},
+	/// Admit one pass per destination queue, including its isolated work when
+	/// crossing queues. Only shared work needs a binding in the parent.
+	QueuePassAdmitted {
+		queue: String,
+		entries: BTreeSet<String>,
+		item: QueueItemSpec,
+		source: Uuid,
+		initial_work: Option<Box<Work>>,
 	},
 	QueuePassRecorded {
 		queue: String,
@@ -1756,6 +1766,11 @@ impl State {
 			.unwrap_or_default();
 		for (seat, part) in &mut attempt_rec.participants {
 			if part.task == task && part.run == Some(run) {
+				// Failure delivery can classify the seat before acknowledging its Run.
+				// The Run has ended, but the replacement is still due.
+				if part.status == execution::ItemParticipantStatus::RetryPending {
+					continue;
+				}
 				let has_open_ask = open_requests
 					.iter()
 					.any(|req| req.asker == *seat && req.asker_task == task);

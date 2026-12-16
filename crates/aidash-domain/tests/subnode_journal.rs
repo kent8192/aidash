@@ -75,14 +75,14 @@ fn setup(count: usize) -> (State, Vec<Event>) {
 	setup_members(count, &["a", "b", "c", "d"])
 }
 
-fn setup_members(count: usize, members: &[&str]) -> (State, Vec<Event>) {
+fn queue_topology(members: &[&str], worker: &str) -> Value {
 	let agents = members
 		.iter()
 		.map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"review"}))
 		.collect::<Vec<_>>();
 	let mut links = members[1..]
 		.iter()
-		.filter(|id| **id != "d")
+		.filter(|id| **id != worker)
 		.map(|id| {
 			json!({
 				"id":format!("a-{id}"), "participants":["a",id], "writers":["a",id],
@@ -90,18 +90,21 @@ fn setup_members(count: usize, members: &[&str]) -> (State, Vec<Event>) {
 			})
 		})
 		.collect::<Vec<_>>();
-	for (from, to) in [("a", "d"), ("d", "c")] {
+	for (from, to) in [("a", worker), (worker, "c")] {
 		links.push(json!({
 			"id":format!("{from}-{to}"), "participants":[from, to], "writers":[from,to],
 			"ask":[], "pass":[[from,to]], "why":"review"
 		}));
 	}
-	let topology = json!({
+	json!({
 		"participants":agents,
 		"threads":links, "entry_points":["a"], "exit_points":["a","c"], "why_entry_exit":"review",
-		"load_balancing":[{"queue":"q","members":["d"],"completion_criteria":"reviewed","why":"review"}]
-	});
-	let (mut state, mut events) = start_team(topology, members);
+		"load_balancing":[{"queue":"q","members":[worker],"completion_criteria":"reviewed","why":"review"}]
+	})
+}
+
+fn setup_members(count: usize, members: &[&str]) -> (State, Vec<Event>) {
+	let (mut state, mut events) = start_team(queue_topology(members, "d"), members);
 	if count != 0 {
 		events.push(accept(&mut state, enqueue(0, count)));
 	}
@@ -1374,6 +1377,179 @@ fn mixed_batch_readmits_existing_and_dispatches_fresh_with_concurrency_two() {
 	assert_eq!(s.queues["q"].state.running_count(), 2);
 	assert_eq!(s.queues["q"].state.items["0"].attempts, 1);
 	assert_eq!(s.queues["q"].state.items["1"].attempts, 1);
+}
+
+fn bind_seat(name: &str, task: Uuid, run: Uuid) -> Change {
+	Change::ItemParticipantBound {
+		queue: "q".into(),
+		item: "0".into(),
+		attempt: 1,
+		participant: name.into(),
+		task,
+		run: Some(run),
+	}
+}
+
+#[test]
+fn failed_run_acknowledgement_preserves_retry_until_replacement() {
+	use topology::work_queue::execution::ItemParticipantStatus;
+	let (mut s, mut events) = setup(1);
+	let task = Uuid::from_u128(9201);
+	let run = Uuid::from_u128(9202);
+	events.push(accept(&mut s, dispatch(0)));
+	events.push(accept(&mut s, bind_seat("d", task, run)));
+	events.push(accept(
+		&mut s,
+		Change::ItemParticipantUpdated {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			participant: "d".into(),
+			status: ItemParticipantStatus::RetryPending,
+			wait_reason: Some("pod lost".into()),
+		},
+	));
+	events.push(accept(
+		&mut s,
+		Change::RunEnded {
+			task,
+			run,
+			phase: aidash_domain::RunPhase::Failed,
+		},
+	));
+	let mut replay = fold(&events).unwrap();
+	let attempt = replay.current_attempt("q", "0").unwrap();
+	assert_eq!(
+		attempt.runs[&run].ended_phase,
+		Some(aidash_domain::RunPhase::Failed)
+	);
+	assert!(!attempt.has_live_runs());
+	assert!(!attempt.participants["d"].ended);
+	assert_eq!(
+		attempt.participants["d"].status,
+		ItemParticipantStatus::RetryPending
+	);
+	let seat = &replay.queues["q"].executions["0"].participants["d"];
+	assert_eq!(seat.status, ItemParticipantStatus::RetryPending);
+	assert_eq!(seat.wait_reason.as_deref(), Some("pod lost"));
+	let next = Uuid::from_u128(9203);
+	accept(&mut replay, bind_seat("d", next, Uuid::from_u128(9204)));
+	let seat = &replay.queues["q"].executions["0"].participants["d"];
+	assert_eq!(
+		(seat.task, seat.attempts, seat.status),
+		(next, 2, ItemParticipantStatus::Working)
+	);
+	assert!(seat.wait_reason.is_none());
+}
+
+#[test]
+fn participant_binding_uses_the_running_items_pinned_queue() {
+	let (mut s, mut events) = setup(1);
+	events.push(accept(&mut s, dispatch(0)));
+	let mut next = s.topology.clone().unwrap();
+	let mut exec = topology::work_queue::execution::ItemExecution::new(
+		"0",
+		s.revision as i64,
+		s.queues["q"].state.items["0"].entries.clone(),
+	);
+	exec.document = Some(next.document.clone());
+	let progress = ItemProgress {
+		revision: s.revision,
+		queues: QueueDeltas::Progress(BTreeMap::from([(
+			"q".into(),
+			QueueProgress {
+				executions: BTreeMap::from([(
+					"0".into(),
+					ItemExecutionProgress::from_execution(&exec),
+				)]),
+				..Default::default()
+			},
+		)])),
+		work: None,
+		draining: None,
+	};
+	events.push(accept(&mut s, Change::ItemsAdvanced(Box::new(progress))));
+	next.document = topology::parse(
+		&queue_topology(&["a", "b", "c", "d"], "b").to_string(),
+		&topology::ALL_PARTICIPANTS,
+	)
+	.unwrap();
+	events.push(accept(&mut s, Change::TopologyApplied(next)));
+	let task = Uuid::from_u128(9301);
+	let run = Uuid::from_u128(9302);
+	events.push(accept(&mut s, bind_seat("d", task, run)));
+	let mut replay = fold(&events).unwrap();
+	assert_eq!(
+		replay.queues["q"].executions["0"].participants["d"].task,
+		task
+	);
+	assert_eq!(
+		step(
+			&mut replay,
+			bind_seat("b", Uuid::from_u128(9303), Uuid::from_u128(9304))
+		)
+		.1,
+		Some(Refusal::Unlinked)
+	);
+}
+
+#[test]
+fn ended_task_restarts_a_ready_correction_with_fresh_seats() {
+	use topology::work_queue::execution::{ItemPhase, PendingItemNotice};
+	let (mut s, mut events) = setup(1);
+	events.push(accept(&mut s, dispatch(0)));
+	events.push(accept(
+		&mut s,
+		bind_seat("d", Uuid::from_u128(9401), Uuid::from_u128(9402)),
+	));
+	events.push(accept(
+		&mut s,
+		Change::ItemPhaseChanged {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			phase: ItemPhase::WaitingForCorrection,
+		},
+	));
+	events.push(accept(
+		&mut s,
+		Change::ItemTaskEnded {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			task: task(0, 1),
+		},
+	));
+	let fresh = dispatch_with(0, task(0, 2), false);
+	let (refused, why) = step(&mut s, fresh.clone());
+	assert!(matches!(why, Some(Refusal::Invalid(_))));
+	events.push(refused);
+	let mut exec = ItemExecutionProgress::from_execution(&s.queues["q"].executions["0"]);
+	exec.pending_notices.push(PendingItemNotice {
+		recipient: Some("d".into()),
+		messages: vec!["corrected".into()],
+	});
+	let progress = ItemProgress {
+		revision: s.revision,
+		queues: QueueDeltas::Progress(BTreeMap::from([(
+			"q".into(),
+			QueueProgress {
+				executions: BTreeMap::from([("0".into(), exec)]),
+				..Default::default()
+			},
+		)])),
+		work: None,
+		draining: None,
+	};
+	events.push(accept(&mut s, Change::ItemsAdvanced(Box::new(progress))));
+	events.push(accept(&mut s, fresh));
+	let replay = fold(&events).unwrap();
+	let q = &replay.queues["q"];
+	assert!(q.attempts["0"][&1].item_task_ended);
+	assert_eq!(q.attempts["0"][&2].item_task, task(0, 2));
+	assert!(q.executions["0"].participants.is_empty());
+	assert!(!q.state.items["0"].awaiting_correction);
+	assert_eq!(q.executions["0"].pending_notices[0].messages, ["corrected"]);
 }
 
 #[test]
