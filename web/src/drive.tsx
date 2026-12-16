@@ -34,6 +34,11 @@ type DriveView = {
   can_write: boolean;
   can_administer: boolean;
   next_after: string | null;
+  index_progress?: {
+    version: number;
+    prepared: number;
+    total: number;
+  }[];
   index_retries?: {
     id: string;
     version: number;
@@ -400,6 +405,13 @@ export function NodeDrive({ node }: { node: string }) {
               </RowList>
             </details>
           )}
+          {data.index_progress?.map((progress) => (
+            <div key={progress.version} role="status">
+              {t("driveIndexPreparing")} {progress.version} ·{" "}
+              {number.format(progress.prepared)} /{" "}
+              {number.format(progress.total)} {t("driveIndexPrepared")}
+            </div>
+          ))}
           {data.index_retries?.map((request) => (
             <EmbeddingRetryNotice
               key={request.retry.attempt}

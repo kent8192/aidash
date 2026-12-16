@@ -1611,6 +1611,8 @@
   "drivePreview": "Preview",
   "driveDownload": "Download",
   "driveTrash": "Trash",
+  "driveIndexPreparing": "Preparing the search index for version",
+  "driveIndexPrepared": "files prepared. Search updates when the index is complete.",
   "driveIndexWaiting": "Not indexed yet",
   "driveIndexNotIndexed": "Not indexed",
   "driveMore": "Next files",
