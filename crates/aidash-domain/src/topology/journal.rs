@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Event {
 	/// Authenticated local Task on Participant writes.
 	#[serde(default)]
@@ -47,14 +48,14 @@ pub struct Member {
 	pub task: Uuid,
 	pub run: Option<Uuid>,
 	/// True once `RunEnded` has been observed for `run`.
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub run_ended: bool,
 	pub returned: bool,
 	pub pending: Vec<(Uuid, String)>,
 	pub receives_node_inputs: bool,
 	pub stopped: bool,
 	/// True if this member's Run completed while waiting on an open Ask (#1557).
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub waiting_for_reply: bool,
 }
 
@@ -197,7 +198,7 @@ pub enum Stop {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
 	/// A host transaction can advance several items together (fan-out, cancellation,
 	/// or transfer between queues). All affected rows share one sequence.
@@ -352,6 +353,16 @@ pub enum Change {
 		attempt: u32,
 		task: Uuid,
 	},
+	/// Fence a Goal Judge callback across the commit before provider I/O.
+	/// Only the current holder can consume a result or spend a correction.
+	JudgeLease {
+		queue: String,
+		item: String,
+		attempt: u32,
+		task: Uuid,
+		generation: u64,
+		action: JudgeAction,
+	},
 	/// Item Goal Judge error; retries at 1, 2, 4 min, then `JudgmentHold` (#1715).
 	JudgeFailed {
 		queue: String,
@@ -407,6 +418,14 @@ pub enum Change {
 		id: Uuid,
 	},
 	Refused(Refusal),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JudgeAction {
+	Reserve,
+	Release,
+	NotYet,
 }
 
 /// Judge backoff delays in minutes across the three retries before `JudgmentHold` (#1715).
@@ -469,7 +488,7 @@ pub struct AttemptParticipant {
 	#[serde(default)]
 	pub ended: bool,
 	/// True when this participant's Run completed with an open Ask (#1557).
-	#[serde(default)]
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub waiting_for_reply: bool,
 }
 
@@ -535,16 +554,27 @@ pub enum Refusal {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ItemProgress {
 	pub revision: u64,
-	/// Non-lifecycle queue metadata and non-lifecycle item execution fields.
-	pub queues: BTreeMap<String, QueueProgress>,
+	pub queues: QueueDeltas,
 	pub work: Option<Work>,
 	pub draining: Option<BTreeMap<String, (Member, ParticipantBinding)>>,
 }
 
+/// The wire tag stayed `items_advanced`. A legacy delta has a required
+/// `state` and `capacity_waiting` in every queue. Do not discard those fields
+/// when reading progress, or accept a mixture of both shapes in one record.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum QueueDeltas {
+	Legacy(BTreeMap<String, Queue>),
+	Progress(BTreeMap<String, QueueProgress>),
+}
+
 /// Non-lifecycle queue fields carried by `Change::ItemsAdvanced`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueueProgress {
 	#[serde(default)]
 	pub executions: BTreeMap<String, ItemExecutionProgress>,
@@ -560,6 +590,7 @@ pub struct QueueProgress {
 /// Lifecycle fields (`phase`, `participants`, `judge_*`, `last_error`) and queue
 /// item status/attempts are excluded so `ItemsAdvanced` cannot mutate lifecycle state.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ItemExecutionProgress {
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub deliveries: BTreeMap<Uuid, super::work_queue::delivery::Delivery>,
@@ -692,6 +723,7 @@ impl ItemExecutionProgress {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Queue {
 	#[serde(default)]
 	pub executions: BTreeMap<String, execution::ItemExecution>,
@@ -709,6 +741,8 @@ pub struct Queue {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct State {
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	lifecycle_records: bool,
 	pub sequence: u64,
 	pub revision: u64,
 	pub topology: Option<Box<AppliedTopology>>,
@@ -767,6 +801,7 @@ pub struct CostAttribution {
 }
 
 mod effects;
+mod lifecycle;
 mod queues;
 mod routing;
 mod send_hold;
@@ -999,15 +1034,12 @@ impl State {
 	}
 
 	pub(super) fn record_unconfirmed_end(&mut self, entry: UnconfirmedEnd) {
-		if self
+		if let Err(position) = self
 			.ends_unconfirmed
-			.iter()
-			.any(|e| e.kind == entry.kind && e.id == entry.id)
+			.binary_search_by_key(&(entry.kind, entry.id), |e| (e.kind, e.id))
 		{
-			return;
+			self.ends_unconfirmed.insert(position, entry);
 		}
-		self.ends_unconfirmed.push(entry);
-		self.ends_unconfirmed.sort_by_key(|e| (e.kind, e.id));
 	}
 
 	pub(super) fn confirm_end(&mut self, kind: EndKind, id: Uuid) {
@@ -1053,6 +1085,7 @@ impl State {
 		now: DateTime<Utc>,
 	) -> Result<(Vec<Notice>, Vec<Effect>), Refusal> {
 		use Change::*;
+		self.lifecycle_records |= change.requires_lifecycle_writer();
 		match change {
 			Refused(_) | CostRecorded { .. } | NodeQuestionAnswered { .. } => {
 				return Ok((vec![], vec![]));
@@ -1123,13 +1156,7 @@ impl State {
 				self.inactive_participants.insert(participant.clone());
 				self.work.withdraw(participant);
 				if let Some(run) = live_run {
-					self.record_unconfirmed_end(UnconfirmedEnd {
-						kind: EndKind::Run,
-						id: run,
-						task: *task,
-						requested_at: now,
-						warned: false,
-					});
+					self.track_partial_stop(run, *task, now);
 					return Ok((vec![], vec![Effect::CancelRun { run }]));
 				}
 			}
@@ -1196,8 +1223,7 @@ impl State {
 				.node_migrations
 				.apply(event)
 				.map_err(Refusal::Invalid)?,
-			// Progress carries no lifecycle fields (ADR 0218), so a stop still
-			// records the wait reasons and history it writes for stopped items.
+			// Only progress can carry metadata past a stop (ADR 0218).
 			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),
 			WorkMigrated { record, document } => {
@@ -1459,13 +1485,7 @@ impl State {
 					m.pending.clear();
 				}
 				if let Some((run, task)) = live_run {
-					self.record_unconfirmed_end(UnconfirmedEnd {
-						kind: EndKind::Run,
-						id: run,
-						task,
-						requested_at: now,
-						warned: false,
-					});
+					self.track_partial_stop(run, task, now);
 					effects.push(Effect::CancelRun { run });
 				}
 				if let Some(source_task) = source_task {

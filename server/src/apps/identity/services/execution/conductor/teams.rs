@@ -610,7 +610,9 @@ async fn conduct_inner(
 				&& old.leader.is_none()
 				&& ((same_document
 					&& runtime.queues.is_empty()
-					&& handoff.record.is_none()
+					// A fresh restart records an implicit migration, but has
+					// no explicit handoff that would retain the old members.
+					&& input["migration"].is_null()
 					&& ended_member(management.access, &runtime).await?.is_some())
 					|| old.creator_run_id != run.id)
 			{
@@ -1036,7 +1038,8 @@ async fn conduct_inner(
 		}
 		if state.state.work.unfinished(&id) {
 			state
-				.change(
+				.change_in(
+					&f.store,
 					&mut **management.access.tx,
 					JournalChange::MemberTaskEnded {
 						participant: id.clone(),
@@ -1550,14 +1553,19 @@ async fn complete_member_tasks(
 			}
 			continue;
 		}
+		let mut unbound_run = run;
 		if let Some(name) = state
 			.runtime
 			.members
 			.iter()
 			.find_map(|(name, m)| (m.task == id).then(|| name.clone()))
 		{
+			// MemberTaskEnded owns cancellation of the Run bound to this seat.
+			unbound_run =
+				run.filter(|run| state.state.members.get(&name).and_then(|m| m.run) != Some(*run));
 			state
-				.change(
+				.change_in(
+					store,
 					&mut **tx,
 					JournalChange::MemberTaskEnded {
 						participant: name,
@@ -1568,15 +1576,14 @@ async fn complete_member_tasks(
 				.await?;
 		}
 		ended.push(id);
-		if let Some(run) = run {
-			let current = RunInput::locked_run(&mut **tx, run).await?;
-			if !current.metadata().phase.is_terminal()
-				&& current.control != aidash_domain::RunControl::Cancelled
-			{
-				store
-					.control_in(tx, run, aidash_domain::RunControlAction::Cancel)
-					.await?;
-			}
+		if let Some(run) = unbound_run {
+			// Draining members may no longer have an active Journal seat.
+			journal::effects::apply_effects(
+				&mut **tx,
+				store,
+				&[aidash_domain::topology::journal::Effect::CancelRun { run }],
+			)
+			.await?;
 		}
 	}
 	Ok(ended)

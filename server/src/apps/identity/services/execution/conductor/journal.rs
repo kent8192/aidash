@@ -6,7 +6,7 @@ pub(crate) mod effects;
 pub(crate) mod reconcile;
 
 use super::*;
-use crate::apps::execution::models::subnode_journal::{Append, Stream};
+use crate::apps::execution::models::subnode_journal::{Append, EffectPolicy, Stream};
 use aidash_domain::topology::{
 	journal::{self, Change, Command, Effect, Event},
 	team::Notice,
@@ -244,7 +244,7 @@ impl Saved {
 		}
 		Ok(Some(journal::ItemProgress {
 			revision: self.state.revision,
-			queues,
+			queues: journal::QueueDeltas::Progress(queues),
 			draining,
 			work,
 		}))
@@ -305,6 +305,7 @@ impl Saved {
 		key: String,
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
+		policy: EffectPolicy,
 	) -> Result<(Event, Vec<Notice>, Vec<Effect>)> {
 		let stream = self
 			.stream
@@ -321,7 +322,7 @@ impl Saved {
 			change,
 		};
 		match stream
-			.append(tx, command, self.subnode.map(|s| s.0))
+			.append_checked(tx, command, self.subnode.map(|s| s.0), policy)
 			.await?
 		{
 			Append::Written(event, notices, effects) => {
@@ -378,13 +379,9 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
-		let (event, notices, effects) = self.append_raw(tx, change, key, sender_task, at).await?;
-		if !effects.is_empty() {
-			return Err(Error::Internal(format!(
-				"Subnode Journal change emitted {} effects without Store applier",
-				effects.len()
-			)));
-		}
+		let (event, notices, _) = self
+			.append_raw(tx, change, key, sender_task, at, EffectPolicy::RequireNone)
+			.await?;
 		Ok((event, notices))
 	}
 
@@ -397,7 +394,9 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
-		let (event, notices, effects) = self.append_raw(tx, change, key, sender_task, at).await?;
+		let (event, notices, effects) = self
+			.append_raw(tx, change, key, sender_task, at, EffectPolicy::Return)
+			.await?;
 		if !effects.is_empty() {
 			effects::apply_effects(tx, store, &effects).await?;
 		}
@@ -883,8 +882,11 @@ mod tests {
 			.item_progress()
 			.unwrap()
 			.expect("progress change must emit ItemProgress");
-		assert_eq!(progress.queues["pages"].waiter.as_deref(), Some("feeder"));
-		assert_eq!(progress.queues["pages"].executions["p1"].history.len(), 1);
+		let journal::QueueDeltas::Progress(queues) = progress.queues else {
+			panic!("Conductor produced legacy queue state");
+		};
+		assert_eq!(queues["pages"].waiter.as_deref(), Some("feeder"));
+		assert_eq!(queues["pages"].executions["p1"].history.len(), 1);
 	}
 
 	#[rstest::rstest]
@@ -1098,19 +1100,45 @@ mod tests {
 		// Saved::change without a Store refuses to silently drop effects.
 		// `record_run_ended_in` appended outside `saved`, so read it again.
 		let mut saved = read(&mut *tx, card.id).await.unwrap().unwrap();
+		let sequence = saved.state.sequence;
+		let stop = Change::Stopped {
+			scope: Stop::Parent,
+			reason: "parent cancelled".into(),
+		};
+		let key = "stop-without-store";
 		let err = saved
-			.change(
-				&mut *tx,
-				Change::Stopped {
-					scope: Stop::Parent,
-					reason: "parent cancelled".into(),
-				},
-				"stop-without-store".into(),
-			)
+			.change(&mut *tx, stop.clone(), key.into())
 			.await
 			.unwrap_err();
 		assert!(err.to_string().contains("Store"), "{err}");
+		assert_eq!(saved.state.sequence, sequence);
+		assert!(saved.runtime.stopped.is_none());
+		assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), events.len());
+		tx.commit().await.unwrap();
 
+		// An error handled by the caller must not consume the receipt. Retry
+		// after commit with a Store, then redeliver the same command.
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let mut saved = read(&mut *tx, card.id).await.unwrap().unwrap();
+		saved
+			.change_in(&store, &mut *tx, stop.clone(), key.into())
+			.await
+			.unwrap();
+		let cancelled = goals::task(&mut *tx, worker_task.id, false).await.unwrap();
+		assert_eq!(cancelled.status, aidash_domain::TaskStatus::Cancelled);
+		assert_eq!(saved.state.sequence, sequence + 1);
+		saved
+			.change_in(&store, &mut *tx, stop, key.into())
+			.await
+			.unwrap();
+		assert_eq!(stream.rows(&mut *tx).await.unwrap().len(), events.len() + 1);
+		assert_eq!(
+			goals::task(&mut *tx, worker_task.id, false)
+				.await
+				.unwrap()
+				.revision,
+			cancelled.revision
+		);
 		tx.commit().await.unwrap();
 	}
 }

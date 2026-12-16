@@ -1,3 +1,5 @@
+#[path = "subnode_journal/compatibility.rs"]
+mod compatibility;
 #[path = "subnode_journal/model.rs"]
 mod model;
 
@@ -1048,6 +1050,12 @@ proptest! {
 
 #[test]
 fn replay_keeps_distinct_waves_and_item_work_across_interleaved_updates() {
+	for legacy in [true, false] {
+		replay_interleaved_updates(legacy);
+	}
+}
+
+fn replay_interleaved_updates(legacy: bool) {
 	use topology::work_queue::execution::ItemExecution;
 	let (mut state, mut events) = setup_members(0, &["a", "b", "c", "d"]);
 	for idx in 0..2 {
@@ -1071,19 +1079,28 @@ fn replay_keeps_distinct_waves_and_item_work_across_interleaved_updates() {
 			Some(format!("request-{id}")),
 			None,
 		);
-		let progress = QueueProgress {
-			executions: BTreeMap::from([(
-				id.to_string(),
-				ItemExecutionProgress::from_execution(&exec),
-			)]),
-			wave_waiters: prior.wave_waiters.clone(),
-			waiter: prior.waiter.clone(),
-			last_evaluated_at: prior.last_evaluated_at,
-			settled_trees: prior.settled_trees.clone(),
+		let queues = if legacy {
+			let mut delta = prior.clone();
+			delta.state.items.clear();
+			delta.attempts.clear();
+			delta.executions = BTreeMap::from([(id.to_string(), exec)]);
+			QueueDeltas::Legacy(BTreeMap::from([("q".into(), delta)]))
+		} else {
+			let progress = QueueProgress {
+				executions: BTreeMap::from([(
+					id.to_string(),
+					ItemExecutionProgress::from_execution(&exec),
+				)]),
+				wave_waiters: prior.wave_waiters.clone(),
+				waiter: prior.waiter.clone(),
+				last_evaluated_at: prior.last_evaluated_at,
+				settled_trees: prior.settled_trees.clone(),
+			};
+			QueueDeltas::Progress(BTreeMap::from([("q".into(), progress)]))
 		};
 		let change = Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision: state.revision,
-			queues: BTreeMap::from([("q".into(), progress)]),
+			queues,
 			work: None,
 			draining: None,
 		}));
@@ -1490,7 +1507,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 		&mut qs,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision: qs_rev,
-			queues: BTreeMap::from([(
+			queues: QueueDeltas::Progress(BTreeMap::from([(
 				"q".into(),
 				QueueProgress {
 					executions: BTreeMap::from([(
@@ -1499,7 +1516,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 					)]),
 					..Default::default()
 				},
-			)]),
+			)])),
 			work: None,
 			draining: None,
 		})),
@@ -1611,7 +1628,7 @@ fn progress_after_a_parent_stop_is_recorded_without_changing_lifecycle() {
 		&mut state,
 		Change::ItemsAdvanced(Box::new(ItemProgress {
 			revision,
-			queues: BTreeMap::from([("q".into(), progress)]),
+			queues: QueueDeltas::Progress(BTreeMap::from([("q".into(), progress)])),
 			work: None,
 			draining: None,
 		})),

@@ -1528,7 +1528,7 @@ pub async fn bootstrap_conducted(
 }
 
 #[path = "process_authority.rs"]
-mod process_authority;
+pub mod process_authority;
 
 /// Explicit native process settings for the fixture's isolated database.
 #[allow(dead_code)]

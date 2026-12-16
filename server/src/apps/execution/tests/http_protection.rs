@@ -236,11 +236,11 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 	assert_eq!(invalid_conversation.status_code(), 400);
 	assert_eq!(
 		invalid_conversation.json_value().unwrap()["error"],
-		"invalid request fields: title"
+		"Thread title is required"
 	);
 	for (body, content_type, status) in [
 		("{", "application/json", 400),
-		("{}", "application/json", 422),
+		(r#"{"title":42}"#, "application/json", 422),
 		("{}", "text/plain", 415),
 	] {
 		let response = member
@@ -253,15 +253,16 @@ async fn production_router_enforces_auth_validation_rate_and_sse_resume(
 			"invalid JSON request"
 		);
 	}
-	let invalid = member
-		.post("/api/threads", &json!({"title":"   "}), "json")
-		.await
-		.unwrap();
-	assert_eq!(invalid.status_code(), 400);
-	assert_eq!(
-		invalid.json_value().unwrap()["error"],
-		"invalid request fields: title"
-	);
+	// A conducted request can supply its own title (#1272). An empty
+	// object now parses, then fails the same check as a blank title.
+	for input in [json!({}), json!({"title":"   "})] {
+		let invalid = member.post("/api/threads", &input, "json").await.unwrap();
+		assert_eq!(invalid.status_code(), 400);
+		assert_eq!(
+			invalid.json_value().unwrap()["error"],
+			"Thread title is required"
+		);
+	}
 	let scope = common::tenant_scope(&federation.store, "acme").await;
 	federation
 		.store
