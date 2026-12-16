@@ -3449,6 +3449,42 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
+	let home_thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let receiver = p.b.store.pool.fixture_driver();
+	let local_thread: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM threads WHERE id=$1)")
+		.bind(home_thread)
+		.fetch_one(receiver)
+		.await
+		.unwrap();
+	assert!(
+		!local_thread,
+		"the receiver must not need a copy of the Home Thread"
+	);
+	let inputs: Vec<(String, Uuid, Uuid, String, Uuid)> = sqlx::query_as(
+		"SELECT i.tenant, i.thread_id, i.run_id, p.audience_scope, p.audience_id
+		 FROM authorization_run_inputs i JOIN authorization_publications p
+		 USING (tenant, thread_id, resource_kind, resource_id)
+		 WHERE i.resource_kind='task' AND i.resource_id=$1",
+	)
+	.bind(p.task)
+	.fetch_all(receiver)
+	.await
+	.unwrap();
+	assert_eq!(
+		inputs,
+		vec![(
+			"acme".into(),
+			home_thread,
+			p.admission,
+			"run".into(),
+			p.admission
+		)]
+	);
 	let exchange = p.peers.exchange.get_or_init(Default::default);
 	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replay}");
