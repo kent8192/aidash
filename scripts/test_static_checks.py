@@ -522,11 +522,17 @@ class LockWaitTests(unittest.TestCase):
         self.assertEqual(check(tree.root), [])
         queue = f"{static_checks.CONDUCTOR}/work_queues/judge/next.rs"
         shared = f"{static_checks.PODS}/inspection.rs"
+        layers = f"{static_checks.PODS}/locks.rs"
+        tasks = f"{static_checks.APPS}/execution/repositories/store/finalization.rs"
+        tree.write(layers, "q.lock(LockType::Update);")
+        tree.write(tasks, "q.lock(LockType::KeyShare);")
         tree.write(queue, "query.select_for_update();")
         tree.write(shared, "fn edit() {\n row.for_update();\n}\n"
                    "async fn task_info() {\n row.for_update();\n}\n")
         errors = check(tree.root)
-        self.assertEqual(len(errors), 2, errors)
+        self.assertEqual(len(errors), 4, errors)
+        self.assertTrue(any(f"{layers}:1:" in error for error in errors))
+        self.assertTrue(any(f"{tasks}:1:" in error for error in errors))
         self.assertTrue(any(f"{shared}:5:" in error for error in errors))
         self.assertTrue(any(f"{queue}:1:" in error for error in errors))
         tree.write(shared, "")

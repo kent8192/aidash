@@ -13,12 +13,14 @@ enum Required {
 	Eviction,
 	ExpiredLayer,
 	ChildResult,
+	ChildNotice,
+	SourceLayer,
 }
 
 impl Queue {
 	// A detached child with an empty diff still contributes a result that the
 	// first Stint consumes. Use normal completion to assign its sequence.
-	async fn complete_child(&self) -> Uuid {
+	async fn complete_child(&self) -> (Uuid, Uuid) {
 		use crate::apps::execution::models::task_pods::TaskLayer;
 		use reinhardt::db::orm::Model as _;
 
@@ -54,7 +56,8 @@ impl Queue {
 			.unwrap();
 		tx.commit().await.unwrap();
 		let key = format!("complete-{}", child.id);
-		rig.store
+		let (_, completion) = rig
+			.store
 			.complete_from_run(
 				&rig.scope,
 				child.id,
@@ -67,7 +70,7 @@ impl Queue {
 			)
 			.await
 			.unwrap();
-		layer.id
+		(layer.id, completion.message_id)
 	}
 
 	async fn has_child_result(&self, id: Uuid) -> bool {
@@ -93,6 +96,8 @@ impl Queue {
 #[case::eviction(Required::Eviction)]
 #[case::expired_layer(Required::ExpiredLayer)]
 #[case::child_result(Required::ChildResult)]
+#[case::child_notice(Required::ChildNotice)]
+#[case::source_layer(Required::SourceLayer)]
 #[tokio::test]
 async fn busy_placement_row_releases_the_whole_attempt(
 	#[case] row: Required,
@@ -102,13 +107,28 @@ async fn busy_placement_row_releases_the_whole_attempt(
 	let queue = Queue::new(&db, StubState::default()).await;
 	let rig = &queue.rig;
 	let task = queue.reader.task_id;
-	let first_child = if matches!(row, Required::ChildResult) {
-		Some(queue.complete_child().await)
-	} else {
-		None
-	};
+	let mut children = Vec::new();
 	let (table, key, id) = match row {
-		Required::ChildResult => ("execution_task_layers", "id", queue.complete_child().await),
+		Required::ChildResult | Required::ChildNotice => {
+			children.push(queue.complete_child().await.0);
+			let (layer, message) = queue.complete_child().await;
+			children.push(layer);
+			if matches!(row, Required::ChildNotice) {
+				("messages", "id", message)
+			} else {
+				("execution_task_layers", "id", layer)
+			}
+		}
+		Required::SourceLayer => {
+			// A Queue Item can start from another participant's live tree.
+			let source = rig.place_task(queue.sibling).await.unwrap();
+			let mut tx = queue.observer.begin(&rig.scope).await.unwrap();
+			task_pods::record_layer_source(&mut tx, "acme", task, queue.sibling)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			("execution_task_layers", "id", source.layer_id)
+		}
 		Required::OtherPod => {
 			let other = rig.place_task(queue.sibling).await.unwrap();
 			("execution_task_pods", "id", other.fence.pod_id)
@@ -186,6 +206,13 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		};
 		queue.assert_placement_contention(error);
 		assert_released(&queue.observer, &[parent]).await;
+		if matches!(row, Required::SourceLayer) {
+			let runner = rig.runner.lock().unwrap();
+			assert!(
+				!runner.calls.iter().any(|route| route.starts_with("layer/")),
+				"the Tool contacted the Runner before owning its source Layer"
+			);
+		}
 		// The first lock must be free even before the conflicting row is released.
 		assert!(
 			task_pods::try_lock_space(&mut *blocker, "acme", rig.space)
@@ -197,9 +224,8 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		assert_eq!(queue.capacity_wait().await, wait);
 		// Expiration writes the sibling Pod generation before locking its Layer.
 		assert_eq!(queue.fence(queue.sibling).await, sibling);
-		if let Some(first) = first_child {
-			assert!(queue.has_child_result(first).await);
-			assert!(queue.has_child_result(id).await);
+		for &child in &children {
+			assert!(queue.has_child_result(child).await);
 		}
 		if matches!(row, Required::CapacityWait | Required::Eviction) {
 			let layers = Query::select()
@@ -237,9 +263,13 @@ async fn busy_placement_row_releases_the_whole_attempt(
 				assert_eq!(fence, prior);
 			}
 			assert_eq!(queue.capacity_wait().await, None);
-			if let Some(first) = first_child {
-				assert!(!queue.has_child_result(first).await);
-				assert!(!queue.has_child_result(id).await);
+			for child in children {
+				assert!(!queue.has_child_result(child).await);
+			}
+			if matches!(row, Required::SourceLayer) {
+				let runner = rig.runner.lock().unwrap();
+				assert_eq!(runner.archive_ids.len(), 1);
+				assert!(runner.calls.iter().any(|route| route == "layer/release"));
 			}
 			if matches!(row, Required::ExpiredLayer) {
 				let retired = queue.fence(queue.sibling).await.unwrap();

@@ -6803,6 +6803,7 @@ fn cancel_item_tasks_sql(item_parent_tasks: Vec<Uuid>) -> String {
 		.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
 		.and_where(Expr::col("id").is_in(item_parent_tasks.into_iter().map(Expr::value)))
 		.and_where(Expr::col("status").is_in(["OPEN", "CLAIMED", "RUNNING"]))
+		.returning_all()
 		.to_string(PostgresQueryBuilder)
 }
 
@@ -6887,9 +6888,42 @@ pub(super) async fn close_loaded_queues(
 		running_tasks.push(draining.task);
 	}
 	if !item_parent_tasks.is_empty() {
-		native::query(&cancel_item_tasks_sql(item_parent_tasks))
-			.execute(&mut *tx)
-			.await?;
+		use crate::apps::execution::repositories::{store::finalization, task_pods};
+		// This bulk cancellation bypasses Store::transition_in to avoid
+		// re-entering the queue. It must reserve the same trigger and Layer
+		// dependencies, including for an Item with no Participant Run.
+		let tasks = finalization::active(
+			&mut *tx,
+			Expr::col("id").is_in(item_parent_tasks.into_iter().map(Expr::value)),
+		)
+		.await?;
+		let tasks: Vec<_> = tasks
+			.into_iter()
+			.filter(|task| {
+				matches!(
+					task.status,
+					TaskStatus::Open | TaskStatus::Claimed | TaskStatus::Running
+				)
+			})
+			.collect();
+		for task in &tasks {
+			finalization::runs(&mut *tx, task.id).await?;
+		}
+		for task in &tasks {
+			finalization::after_runs(&mut *tx, task).await?;
+		}
+		if !tasks.is_empty() {
+			let ids = tasks.iter().map(|task| task.id).collect();
+			let ended: Vec<Task> = crate::database::query_as(&cancel_item_tasks_sql(ids))
+				.fetch_all(&mut *tx)
+				.await?;
+			if ended.len() != tasks.len() {
+				return Err(Error::TransactionPending);
+			}
+			for task in ended {
+				task_pods::stint::park_pending(&mut *tx, &task).await?;
+			}
+		}
 	}
 	running_tasks.sort_unstable();
 	running_tasks.dedup();

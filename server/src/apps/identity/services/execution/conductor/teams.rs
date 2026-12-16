@@ -1559,7 +1559,10 @@ async fn complete_member_tasks(
 		}
 		tx.release_savepoint(savepoint).await?;
 		if let Err(error) = result {
-			if crate::apps::execution::models::subnode_journal::batch::conflicted(&error) {
+			if crate::apps::execution::models::subnode_journal::batch::conflicted(&error)
+				|| error.is_transient_database()
+				|| matches!(error, Error::TransactionPending | Error::RunLockContended)
+			{
 				return Err(error);
 			}
 			continue;

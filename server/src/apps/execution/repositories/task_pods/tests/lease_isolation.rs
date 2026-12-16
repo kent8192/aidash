@@ -136,6 +136,21 @@ impl BlockingBlobStore {
 		(entered, release)
 	}
 
+	async fn wait_if_armed(&self, digest: Digest) {
+		let gate = {
+			let mut guard = self.gate.lock().unwrap();
+			if guard.as_ref().is_some_and(|g| g.digest == digest) {
+				guard.take()
+			} else {
+				None
+			}
+		};
+		if let Some(gate) = gate {
+			gate.entered.notify_one();
+			gate.release.notified().await;
+		}
+	}
+
 	fn corrupt(&self, digest: Digest, bytes: Vec<u8>) {
 		*self.corrupted.lock().unwrap() = Some((digest, bytes));
 	}
@@ -150,6 +165,7 @@ impl BlobStore for BlockingBlobStore {
 		size: u64,
 		input: BlobReader,
 	) -> aidash_application::Result<PutResult> {
+		self.wait_if_armed(digest).await;
 		self.inner.put_if_absent(tenant, digest, size, input).await
 	}
 
@@ -159,18 +175,7 @@ impl BlobStore for BlockingBlobStore {
 		digest: Digest,
 		range: Option<Range<u64>>,
 	) -> aidash_application::Result<Option<BlobReader>> {
-		let gate = {
-			let mut guard = self.gate.lock().unwrap();
-			if guard.as_ref().is_some_and(|g| g.digest == digest) {
-				guard.take()
-			} else {
-				None
-			}
-		};
-		if let Some(gate) = gate {
-			gate.entered.notify_one();
-			gate.release.notified().await;
-		}
+		self.wait_if_armed(digest).await;
 		let corrupted = self.corrupted.lock().unwrap().clone();
 		if let Some((target, bytes)) = corrupted
 			&& target == digest
@@ -452,10 +457,16 @@ async fn healthy_pod_renews_while_space_verification_blocks_cleanup(
 		cleanup::release_layer(&store, "acme", space, dead_layer_id, dead_task_id).await
 	});
 
-	// Wait until cleanup holds lock_space and dead_pod's row lock inside verify_pruned_layer.
+	// Verification itself releases all locks. Contend the Space independently.
 	tokio::time::timeout(std::time::Duration::from_secs(15), entered.notified())
 		.await
 		.expect("cleanup must enter the verified object read");
+	let mut competing = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert!(
+		try_lock_space(&mut *competing, "acme", space)
+			.await
+			.unwrap()
+	);
 
 	tokio::time::timeout(std::time::Duration::from_secs(5), maintain(&rig.store))
 		.await
@@ -491,6 +502,7 @@ async fn healthy_pod_renews_while_space_verification_blocks_cleanup(
 		);
 	}
 
+	competing.rollback().await.unwrap();
 	release.notify_one();
 	assert!(cleanup_task.await.unwrap().unwrap());
 	assert!(rig.pod(dead_pod.id).await.is_none());
@@ -568,6 +580,12 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_space_verification_b
 	tokio::time::timeout(std::time::Duration::from_secs(15), entered.notified())
 		.await
 		.expect("cleanup must enter the verified object read");
+	let mut competing = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert!(
+		try_lock_space(&mut *competing, "acme", space)
+			.await
+			.unwrap()
+	);
 
 	tokio::time::timeout(std::time::Duration::from_secs(5), maintain(&rig.store))
 		.await
@@ -602,6 +620,7 @@ async fn stale_generation_and_lapsed_lease_are_fenced_while_space_verification_b
 		);
 	}
 
+	competing.rollback().await.unwrap();
 	release.notify_one();
 	assert!(cleanup_task.await.unwrap().unwrap());
 	assert!(rig.pod(dead_pod.id).await.is_none());
@@ -646,7 +665,7 @@ async fn replaced_or_corrupted_object_during_verification_retains_layer_without_
 		.await
 		.expect("cleanup must enter the verified object read");
 
-	// Replace the verified object's bytes while verification holds lock_space,
+	// Replace the verified object's bytes while verification is in progress,
 	// and confirm the healthy Pod still renews concurrently.
 	rig.blobs
 		.corrupt(verified_digest, b"tampered replacement".to_vec());
@@ -725,6 +744,196 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 
 #[rstest::rstest]
 #[tokio::test]
+async fn restart_during_storage_verification_keeps_the_new_owners_volume(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let (layer, pod, digest) = rig.pruned_dead_layer(b"restart with my work").await;
+	let next = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let (entered, resume) = rig.blobs.arm(digest);
+	let restart = async {
+		entered.notified().await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(hand_over(&mut tx, layer.task_id, next.id).await.unwrap());
+		tx.commit().await.unwrap();
+		resume.notify_one();
+	};
+	let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(
+			cleanup::release_layer(&rig.store, "acme", rig.space, layer.id, layer.task_id),
+			restart
+		)
+	})
+	.await
+	.expect("verification must release both the Task and the Space");
+	assert!(!result.unwrap());
+	let retained = rig.layer(layer.id).await;
+	assert_eq!(retained.task_id, next.id);
+	assert_eq!(retained.task_generation, layer.task_generation + 1);
+	assert_eq!(retained.base_version_id, layer.base_version_id);
+	assert!(retained.released_at.is_none());
+	assert_eq!(rig.pod(pod.id).await.unwrap().task_id, Some(next.id));
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let content = b"shared";
+	let digest = Digest::from_bytes(Sha256::digest(content).into());
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	bases::store_content(
+		&rig.store,
+		&mut tx,
+		"acme",
+		digest,
+		content.len() as u64,
+		Box::pin(std::io::Cursor::new(content.to_vec())),
+	)
+	.await
+	.unwrap();
+	crate::database::native::query(
+		&Query::update()
+			.table("threads")
+			.value("scratch_wipe_requested", true)
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let ticket = crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.expr(Expr::col("xmin").cast_as("text"))
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let kept = "shared/keep".to_owned();
+	let original = SpaceBaseManifest::new(
+		[
+			(format!("threads/{}/remove", rig.thread_id), digest),
+			(kept.clone(), digest),
+		]
+		.into(),
+	)
+	.unwrap();
+	let before = rig
+		.store
+		.publish("acme", rig.space, None, &original)
+		.await
+		.unwrap();
+	let (entered, resume) = rig.blobs.arm(before);
+	let advance = async {
+		entered.notified().await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
+		crate::database::native::query(
+			&Query::update()
+				.table("scratch_spaces")
+				.value("wipe_generation", 1_i64)
+				.value("wipe_completed_generation", 1_i64)
+				.and_where(Expr::col("id").eq(Expr::value(rig.space)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		resume.notify_one();
+	};
+	let mut wipe = ThreadWipe {
+		tenant: "acme",
+		space: rig.space,
+		thread: rig.thread_id,
+		ticket: &ticket,
+		generation: 0,
+		deleted: false,
+	};
+	let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(wipe_thread(&rig.store, &wipe, Some(&rig.settings)), advance)
+	})
+	.await
+	.unwrap();
+	assert!(matches!(result, Err(Error::TransactionPending)));
+	let current = || async {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let version = base(&rig.store, &mut tx, "acme", rig.space).await.unwrap();
+		let pending = crate::database::native::query_scalar::<bool>(
+			&Query::select()
+				.column("scratch_wipe_requested")
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		(version.digest, pending)
+	};
+	assert_eq!(current().await, (before.to_string(), true));
+	// Retry against the new Scratch generation. This time supersede only
+	// the Thread ticket while the replacement manifest is being uploaded.
+	wipe.generation = 1;
+	let retained = SpaceBaseManifest::new([(kept, digest)].into()).unwrap();
+	let expected = Digest::from_bytes(Sha256::digest(retained.canonical_bytes()).into());
+	let (uploading, resume) = rig.blobs.arm(expected);
+	let reissue = async {
+		uploading.notified().await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
+		crate::database::native::query(
+			&Query::update()
+				.table("threads")
+				.value("scratch_wipe_requested", true)
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		let ticket = crate::database::native::query_scalar::<String>(
+			&Query::select()
+				.expr(Expr::col("xmin").cast_as("text"))
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		resume.notify_one();
+		ticket
+	};
+	let (result, next) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(wipe_thread(&rig.store, &wipe, Some(&rig.settings)), reissue)
+	})
+	.await
+	.unwrap();
+	assert_ne!(ticket, next);
+	assert!(matches!(result, Err(Error::TransactionPending)));
+	assert_eq!(current().await, (before.to_string(), true));
+
+	wipe.ticket = &next;
+	wipe_thread(&rig.store, &wipe, Some(&rig.settings))
+		.await
+		.unwrap();
+	assert_eq!(current().await, (expected.to_string(), false));
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn sweep_release_passes_a_locked_task_and_returns_after_unlock(
 	#[future] database: DatabaseFixture,
 ) {
@@ -753,6 +962,49 @@ async fn sweep_release_passes_a_locked_task_and_returns_after_unlock(
 	holder.rollback().await.unwrap();
 	cleanup::release(&rig.store).await.unwrap();
 	assert!(rig.pod(first_pod.id).await.is_none());
+	assert!(rig.layer(first.id).await.released_at.is_some());
+	assert_eq!(rig.runner.lock().unwrap().deleted_spaces.len(), 2);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_rechecks_the_pod_after_storage_and_passes_a_late_blocker(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let (first, busy, digest) = rig.pruned_dead_layer(b"checked first").await;
+	let (second, free, _) = rig.pruned_dead_layer(b"still eligible").await;
+	let before = rig.layer(first.id).await;
+	let (entered, resume) = rig.blobs.arm(digest);
+	let block = async {
+		entered.notified().await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let rows = TaskPod::objects()
+			.filter(TaskPod::field_id().eq(busy.id))
+			.select_for_update()
+			.nowait()
+			.all_with_executor(&mut *tx)
+			.await
+			.expect("the verification read must not own the Pod");
+		assert_eq!(rows.len(), 1);
+		resume.notify_one();
+		tx
+	};
+	let (attempt, blocker) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(cleanup::release(&rig.store), block)
+	})
+	.await
+	.expect("a late conflict must leave the rest of the page runnable");
+	attempt.unwrap();
+	assert_eq!(rig.layer(first.id).await, before);
+	assert!(rig.pod(busy.id).await.is_some());
+	assert!(rig.layer(second.id).await.released_at.is_some());
+	assert!(rig.pod(free.id).await.is_none());
+	assert_eq!(rig.runner.lock().unwrap().deleted_spaces.len(), 1);
+	blocker.rollback().await.unwrap();
+	cleanup::release(&rig.store).await.unwrap();
+	assert!(rig.pod(busy.id).await.is_none());
 	assert!(rig.layer(first.id).await.released_at.is_some());
 	assert_eq!(rig.runner.lock().unwrap().deleted_spaces.len(), 2);
 }

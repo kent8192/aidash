@@ -411,7 +411,7 @@ def check_provenance_projection(root):
     return errors
 
 
-# Independent sweeps and the queries they call (#1734). Include complete
+# Independent sweeps and protected placement (#1734, #1746). Include complete
 # modules where possible. For shared adapters check only the named functions.
 APPS = "server/src/apps"
 PODS = f"{APPS}/execution/repositories/task_pods"
@@ -419,10 +419,11 @@ ACTIVATION = f"{APPS}/execution/activation/repositories"
 CONDUCTOR = f"{APPS}/identity/services/execution/conductor"
 SWEEP_FILES = (
     *(f"{PODS}/{name}.rs" for name in (
-        "cleanup", "unsaved", "pool", "checkpoints", "preservation",
+        "cleanup", "unsaved", "pool", "checkpoints", "preservation", "locks",
         "wait_release", "wait_release/placement", "storage/reconcile",
     )),
     f"{APPS}/execution/repositories/work_queue_signals.rs",
+    f"{APPS}/execution/repositories/store/finalization.rs",
     f"{ACTIVATION}.rs", f"{ACTIVATION}/durable.rs", f"{ACTIVATION}/scheduling.rs",
     f"{CONDUCTOR}/work_queues.rs", f"{CONDUCTOR}/work_queues/judge.rs",
     f"{CONDUCTOR}/work_queues/outbox.rs",
@@ -431,6 +432,8 @@ SWEEP_FUNCTIONS = {
     f"{PODS}.rs": ("lock_generation", "end_incarnation", "require_space_nowait", "try_lock_space"),
     f"{PODS}/bases.rs": ("lock_content", "collect_version", "collect_versions"),
     f"{PODS}/inspection.rs": ("task_info",),
+    f"{PODS}/fold.rs": ("locked_source",),
+    f"{PODS}/stint.rs": ("pending", "pending_for"),
     f"{APPS}/execution/models/input_ledger.rs": ("locked_run", "queue_receiver", "locked_run_with"),
     f"{APPS}/identity/repositories/subnodes.rs": ("lock", "lock_for_queue", "lock_pair"),
     f"{APPS}/execution/repositories/operations/pods.rs": ("context",),
