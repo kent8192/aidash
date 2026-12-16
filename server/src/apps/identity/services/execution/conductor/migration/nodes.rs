@@ -1042,12 +1042,7 @@ async fn resolve_affected_node_targets(
 		// Node seats bind delegated Tasks through NodeBound. They do
 		// not own an Agent member Run in the coordinator's journal.
 		let addr = NodeAddress::parse(node)?;
-		let tasks: Vec<Uuid> = state
-			.node_tasks
-			.iter()
-			.filter_map(|(task, seat)| (seat == id).then_some(*task))
-			.collect();
-		for task in tasks {
+		for task in state.migration_tasks(id) {
 			let grant: Option<(Uuid, bool)> = native::query_as(
 				&Query::select()
 					.columns(["id", "revoked"].map(Alias::new))
@@ -1088,9 +1083,7 @@ async fn resolve_affected_node_targets(
 				task_status.as_deref(),
 				Some("COMPLETED" | "CANCELLED" | "ABANDONED" | "FAILED")
 			);
-			let stop_confirmed = state
-				.seen
-				.contains_key(&format!("node-stop-confirmed:{task}"));
+			let stop_confirmed = !state.node_tasks.contains_key(&task);
 			if !stop_confirmed && !task_terminal && !revoked {
 				stop_tasks.push(task);
 			}
@@ -1776,6 +1769,240 @@ mod tests {
 		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
 			.await
 			.unwrap();
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn migration_retry_keeps_the_confirmed_delegation_until_commit(
+		#[future] database: DatabaseFixture,
+	) {
+		use domain_journal::{AppliedTopology, Route};
+		let database = database.await;
+		database.tenant("acme").await;
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store =
+			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
+				.await
+				.unwrap();
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let card = store
+			.create_thread(&scope, "alice", "Coordinator")
+			.await
+			.unwrap();
+		let local = card.node.as_str();
+		let remote = addr("remote");
+		let task = store
+			.create_task(
+				&scope,
+				card.id,
+				&aidash_domain::NewTask {
+					task_model: None,
+					title: "Delegate".into(),
+					description: "Review".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: None,
+				},
+				"alice",
+				None,
+			)
+			.await
+			.unwrap();
+		let grant = Uuid::new_v4();
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		Authorization::load_with_mode(&mut tx, "acme", true)
+			.await
+			.unwrap();
+		crate::transactions::gate::read_in(&mut tx).await.unwrap();
+		let (sql, values) = Query::insert()
+			.into_table("authorization_remote_grants")
+			.columns([
+				"id",
+				"task_id",
+				"task_revision",
+				"thread_id",
+				"node",
+				"node_id",
+				"tenant",
+				"credential_id",
+				"root_subject",
+				"subject_chain",
+				"inspection",
+				"expires_at",
+			])
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(grant))
+					.expr(Expr::value(task.id))
+					.expr(Expr::value(task.revision))
+					.expr(Expr::value(card.id))
+					.expr(Expr::value(local))
+					.expr(Expr::value(remote.to_string()))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(Uuid::new_v4()))
+					.expr(Expr::value("alice"))
+					.expr(crate::database::text_array(vec!["alice".to_owned()]))
+					.expr(Expr::value(json!({})))
+					.expr(Expr::value(Utc::now() + chrono::Duration::hours(1)))
+					.to_owned(),
+			)
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await
+			.unwrap();
+		let doc = topology::decode(
+			&json!({
+				"participants":[{"id":"peer","node":remote,"why":"review"}],
+				"threads":[], "entry_points":["peer"], "exit_points":["peer"], "why_entry_exit":"review"
+			})
+			.to_string(),
+		)
+		.unwrap();
+		let stream = journal::stream(&mut *tx, card.id).await.unwrap();
+		for (index, change) in [
+			Change::TopologyApplied(Box::new(AppliedTopology {
+				document: doc.clone(),
+				conductor: Uuid::new_v4(),
+				links: BTreeMap::new(),
+				limits: BTreeMap::new(),
+				bindings: BTreeMap::new(),
+			})),
+			Change::Routed(Route::HandedOff {
+				text: "Review".into(),
+			}),
+			Change::Routed(Route::NodeBound {
+				participant: "peer".into(),
+				task: task.id,
+				queue_key: None,
+			}),
+		]
+		.into_iter()
+		.enumerate()
+		{
+			let command = Command {
+				expected_sequence: index as u64,
+				sender_task: None,
+				cause: None,
+				trace_id: stream.card,
+				dedup_key: format!("setup-{index}"),
+				at: Utc::now(),
+				change,
+			};
+			let receipt = stream.append(&mut *tx, command, None).await.unwrap();
+			assert!(
+				matches!(receipt, Append::Written(event, _, _) if !matches!(event.change, Change::Refused(_)))
+			);
+		}
+		let input = json!({
+			"from":"fresh",
+			"migration":{"id":"retry","reason":"refresh","evidence":"changed"}
+		});
+		let mut saved = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
+		let (initial, stops) = resolve_affected_node_targets(
+			&mut *tx,
+			None,
+			"acme",
+			local,
+			&saved.state,
+			&doc,
+			&input,
+		)
+		.await
+		.unwrap();
+		assert_eq!(stops, [task.id]);
+		saved
+			.change_in(
+				&store,
+				&mut *tx,
+				Change::NodeStopRequested { task: task.id },
+				format!("node-stop-req:{}", task.id),
+			)
+			.await
+			.unwrap();
+		assert!(matches!(
+			resolve_affected_node_targets(
+				&mut *tx,
+				None,
+				"acme",
+				local,
+				&saved.state,
+				&doc,
+				&input
+			)
+			.await,
+			Err(Error::Refused(_))
+		));
+		saved
+			.change(
+				&mut *tx,
+				Change::NodeStopConfirmed { task: task.id },
+				format!("node-stop-confirmed:{}", task.id),
+			)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		Authorization::load_with_mode(&mut tx, "acme", true)
+			.await
+			.unwrap();
+		crate::transactions::gate::read_in(&mut tx).await.unwrap();
+		let (_, retry) = load_journal_state(&mut *tx, card.id).await.unwrap();
+		assert!(retry.node_tasks.is_empty());
+		let (targets, stops) =
+			resolve_affected_node_targets(&mut *tx, None, "acme", local, &retry, &doc, &input)
+				.await
+				.unwrap();
+		assert!(stops.is_empty());
+		assert_eq!(targets.len(), 1);
+		let target = &targets[0];
+		assert_eq!(target.node, remote);
+		assert_eq!((target.task_id, target.grant_id), (task.id, grant));
+		assert_eq!(target.pieces, initial[0].pieces);
+		let (digest, id, _) =
+			coordination_metadata(card.id, retry.revision, &doc, &input, &targets);
+		start_coordination_in(
+			&mut *tx,
+			"acme",
+			local,
+			card.id,
+			domain::CoordinationStart {
+				migration_id: id.clone(),
+				coordinator: store.deployment.node(card.node.clone()),
+				from_revision: retry.revision,
+				plan_digest: digest.clone(),
+				shares: BTreeMap::from([(
+					target.node.clone(),
+					domain::NodeShare {
+						stop_tasks: BTreeSet::from([target.task_id]),
+						pieces: target.pieces.clone(),
+						..Default::default()
+					},
+				)]),
+			},
+		)
+		.await
+		.unwrap();
+		record_migration_readiness_in(
+			&mut *tx,
+			card.id,
+			&id,
+			&remote,
+			&digest,
+			domain::NodeReadiness::Ready {
+				prepared_digest: digest.clone(),
+				prepared_at: Utc::now(),
+			},
+		)
+		.await
+		.unwrap();
+		finalize_coordination_in(&mut *tx, card.id, &id, true, None)
+			.await
+			.unwrap();
+		let (_, committed) = load_journal_state(&mut *tx, card.id).await.unwrap();
+		assert!(committed.migration_tasks("peer").is_empty());
+		tx.commit().await.unwrap();
 	}
 
 	#[rstest::rstest]

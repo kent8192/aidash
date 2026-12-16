@@ -785,6 +785,10 @@ pub struct State {
 	#[serde(default)]
 	pub pending_nodes: BTreeMap<String, PendingNode>,
 	pub node_tasks: BTreeMap<Uuid, String>,
+	/// Explicit migration stops outlive the live routing binding. A retry
+	/// still owes these Nodes a decision, even after a failed prepare.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	migration_stops: BTreeMap<Uuid, String>,
 	pub used_tasks: BTreeSet<Uuid>,
 	pub started_at: Option<DateTime<Utc>>,
 	pub last_change_at: Option<DateTime<Utc>>,
@@ -999,6 +1003,16 @@ impl State {
 		&self.ends_unconfirmed
 	}
 
+	/// Delegations requiring coordination, including confirmed migration
+	/// stops. Team and participant stops are excluded after confirmation.
+	pub fn migration_tasks(&self, participant: &str) -> BTreeSet<Uuid> {
+		self.node_tasks
+			.iter()
+			.chain(&self.migration_stops)
+			.filter_map(|(task, seat)| (seat == participant).then_some(*task))
+			.collect()
+	}
+
 	pub fn has_unconfirmed_node_stop(&self, task: Uuid) -> bool {
 		self.ends_unconfirmed
 			.iter()
@@ -1186,10 +1200,9 @@ impl State {
 				return Ok((vec![], effects));
 			}
 			NodeStopRequested { task } | NodeStopConfirmed { task } => {
-				if !self.node_tasks.contains_key(task) {
-					return Err(Refusal::UnknownItem);
-				}
+				let seat = self.node_tasks.get(task).ok_or(Refusal::UnknownItem)?;
 				if matches!(change, NodeStopRequested { .. }) {
+					self.migration_stops.insert(*task, seat.clone());
 					self.record_unconfirmed_end(UnconfirmedEnd {
 						kind: EndKind::Node,
 						id: *task,
@@ -1234,10 +1247,27 @@ impl State {
 					.ok_or(Refusal::UnknownItem)?;
 				entry.warned = true;
 			}
-			NodeMigration(event) => self
-				.node_migrations
-				.apply(event)
-				.map_err(Refusal::Invalid)?,
+			NodeMigration(event) => {
+				use super::migration::nodes;
+				self.node_migrations
+					.apply(event)
+					.map_err(Refusal::Invalid)?;
+				if let nodes::Event::DecisionRecorded {
+					migration_id,
+					decision: nodes::CoordinatorDecision::Committed { .. },
+					..
+				} = event.as_ref()
+				{
+					for share in self.node_migrations.coordinator[migration_id]
+						.shares
+						.values()
+					{
+						for task in &share.stop_tasks {
+							self.migration_stops.remove(task);
+						}
+					}
+				}
+			}
 			// Only progress can carry metadata past a stop (ADR 0218).
 			ItemsAdvanced(progress) => self.advance_items(progress, now)?,
 			_ if self.stopped.is_some() => return Err(Refusal::Stopped),

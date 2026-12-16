@@ -20,7 +20,8 @@ use std::sync::{
 use std::time::Duration;
 use uuid::Uuid;
 
-pub const SUBNODE_JOURNAL_FORMAT_VERSION: u32 = 1;
+// Rebuild pre-v2 snapshots from events to recover confirmed migration stops.
+pub const SUBNODE_JOURNAL_FORMAT_VERSION: u32 = 2;
 pub const BINDING_SNAPSHOT_FORMAT_VERSION: u32 = 1;
 
 const KEY_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC
