@@ -24,6 +24,8 @@ mod duty_handoff;
 mod playbook_authoring;
 #[path = "conductor_e2e/playbooks.rs"]
 mod playbooks;
+#[path = "conductor_e2e/run_inputs.rs"]
+mod run_inputs;
 #[path = "conductor_e2e/scaling.rs"]
 mod scaling;
 #[path = "conductor_e2e/stop_recovery.rs"]
