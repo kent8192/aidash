@@ -2754,6 +2754,7 @@ mod tests {
 				.from(Alias::new("authorization_execution"))
 				.and_where(Expr::col("run_id").eq(Expr::value(run)))
 				.lock(reinhardt::query::LockType::Update)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_one(&mut *holder)
