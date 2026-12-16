@@ -43,7 +43,7 @@ pub(crate) struct SubnodeTarget {
 	pub identity: JournalIdentity,
 	pub committed_sequence: u64,
 	pub head_dedup_key: Option<String>,
-	pub has_active_xid: bool,
+	pub has_direct_appends: bool,
 }
 
 impl SubnodeTarget {
@@ -82,6 +82,14 @@ pub(crate) async fn fetch_targets(
 		.order_by(Alias::new("subnode"), Order::Asc)
 		.order_by(Alias::new("sequence"), Order::Desc);
 
+	// The transaction can have an XID for unrelated work. Probe beyond each
+	// committed head in this same snapshot before loading any private suffix.
+	let direct = Query::select()
+		.expr(Expr::value(1_i64))
+		.from_as(Alias::new("subnode_journal_events"), Alias::new("pending"))
+		.and_where(Expr::col(("pending", "subnode")).equals(("t", "id")))
+		.and_where(Expr::col(("pending", "sequence")).gt(Expr::cust("COALESCE(head.sequence, 0)")))
+		.to_owned();
 	let mut query = Query::select();
 	query
 		.with_cte("head", head)
@@ -109,10 +117,7 @@ pub(crate) async fn fetch_targets(
 			Alias::new("committed_sequence"),
 		)
 		.column((Alias::new("head"), Alias::new("dedup_key")))
-		.expr_as(
-			Expr::cust("pg_current_xact_id_if_assigned() IS NOT NULL"),
-			Alias::new("has_active_xid"),
-		)
+		.expr_as(Expr::exists(direct), Alias::new("has_direct_appends"))
 		.from_as(Alias::new("threads"), Alias::new("t"))
 		.join(
 			JoinType::LeftJoin,
@@ -160,7 +165,7 @@ pub(crate) async fn fetch_targets(
 		let committed_sequence = u64::try_from(committed_seq_raw)
 			.map_err(|_| Error::Internal("Negative Subnode Journal sequence".into()))?;
 		let head_dedup_key: Option<String> = row.try_get("dedup_key")?;
-		let has_active_xid: bool = row.try_get("has_active_xid")?;
+		let has_direct_appends: bool = row.try_get("has_direct_appends")?;
 		targets.insert(
 			subnode,
 			SubnodeTarget {
@@ -175,7 +180,7 @@ pub(crate) async fn fetch_targets(
 				},
 				committed_sequence,
 				head_dedup_key,
-				has_active_xid,
+				has_direct_appends,
 			},
 		);
 	}
@@ -381,21 +386,24 @@ pub(super) async fn load_batch(
 		let max = i64::try_from(target.committed_sequence)
 			.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
 		let suffix = stream
-			.uncommitted_rows(tx, max, target.has_active_xid)
+			.uncommitted_rows(tx, max, target.has_direct_appends)
 			.await?;
 		let (state, physical) = apply_uncommitted_overlay(&stream, suffix, state, physical)?;
 		result.insert(id, saved_from_state(stream, state, physical)?);
 	}
 	for (tenant, ids) in misses {
-		let mut rows = Stream::rows_for(tx, &tenant, &ids).await?;
+		let mut rows = Stream::stored_rows_for(tx, &tenant, &ids).await?;
 		for id in ids {
 			let target = &targets[&id];
 			let stream = target.stream();
 			let mut events = rows.remove(&id).unwrap_or_default();
 			// Only the prefix confirmed by fetch_targets may enter a shared cache.
-			let end =
-				events.partition_point(|row| row.sequence <= target.committed_sequence as i64);
-			let suffix = events.split_off(end);
+			let max = i64::try_from(target.committed_sequence)
+				.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
+			events.truncate(events.partition_point(|row| row.sequence <= max));
+			let suffix = stream
+				.uncommitted_rows(tx, max, target.has_direct_appends)
+				.await?;
 			if events.last().map(|row| row.dedup_key.as_str()) != target.head_dedup_key.as_deref() {
 				return Err(Error::Internal(
 					"Subnode Journal head changed during replay".into(),

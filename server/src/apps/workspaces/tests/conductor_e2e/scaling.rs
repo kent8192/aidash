@@ -1335,6 +1335,21 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 	);
 }
 
+// ADR 0116 requires PostgreSQL version checks even on a cache hit. Keep
+// independent bounds on those checks and the queries that fetch event data.
+fn journal_reads(sql: &[String]) -> (usize, usize) {
+	let mut heads = 0;
+	let mut events = 0;
+	for statement in sql.iter().filter(|q| q.contains("subnode_journal_events")) {
+		if statement.contains("committed_sequence") {
+			heads += 1;
+		} else {
+			events += 1;
+		}
+	}
+	(heads, events)
+}
+
 // Both entry points must reconstruct a cold plan without reading the same
 // Subnode history again for each field. Include the size reported in #1671.
 #[rstest::rstest]
@@ -1410,12 +1425,9 @@ async fn first_plan_read_fetches_the_journals_once(
 			let (mut card, statements) = recorded(scenario.card()).await;
 			(card["task_plan"].take(), statements)
 		};
-		let journals = statements
-			.iter()
-			.filter(|sql| sql.contains("subnode_journal_events"))
-			.count();
+		let (heads, journals) = journal_reads(&statements);
 		eprintln!(
-			"plan entries={entries} items={items} tool={tool} sql={} journals={journals} elapsed={:?}",
+			"plan entries={entries} items={items} tool={tool} sql={} heads={heads} journals={journals} elapsed={:?}",
 			statements.len(),
 			start.elapsed()
 		);
@@ -1432,13 +1444,17 @@ async fn first_plan_read_fetches_the_journals_once(
 			}
 		}
 		assert_eq!(total, items as u64);
-		counts.push((tool, journals, statements.len()));
+		counts.push((tool, heads, journals, statements.len()));
 	}
-	for (tool, journals, statements) in counts {
+	for (tool, heads, journals, statements) in counts {
 		// One batch plus the root team's independent Card read.
 		let journal_limit = if tool { 2 } else { 3 };
 		assert!(
-			(1..=journal_limit).contains(&journals),
+			(1..=journal_limit).contains(&heads),
+			"tool={tool} head checks={heads}"
+		);
+		assert!(
+			journals <= journal_limit && (tool != tool_first || journals > 0),
 			"tool={tool} journal reads={journals}"
 		);
 		// On this fixture the API issued 331 / 1379 statements and the
@@ -1821,6 +1837,7 @@ enum PlanShape {
 #[derive(Debug)]
 struct PathMetrics {
 	sql: usize,
+	heads: usize,
 	journals: usize,
 	drive_fetches: usize,
 	message_fetches: usize,
@@ -1903,19 +1920,20 @@ async fn measure_plan_shape(
 		participants
 	);
 
-	let summarize = |stmts: &[String], prep_elapsed, e2e_elapsed| PathMetrics {
-		sql: stmts.len(),
-		journals: stmts
-			.iter()
-			.filter(|s| s.contains("subnode_journal_events"))
-			.count(),
-		drive_fetches: stmts.iter().filter(|s| s.contains("drive_entries")).count(),
-		message_fetches: stmts
-			.iter()
-			.filter(|s| s.contains("FROM \"messages\""))
-			.count(),
-		prep_elapsed,
-		e2e_elapsed,
+	let summarize = |stmts: &[String], prep_elapsed, e2e_elapsed| {
+		let (heads, journals) = journal_reads(stmts);
+		PathMetrics {
+			sql: stmts.len(),
+			heads,
+			journals,
+			drive_fetches: stmts.iter().filter(|s| s.contains("drive_entries")).count(),
+			message_fetches: stmts
+				.iter()
+				.filter(|s| s.contains("FROM \"messages\""))
+				.count(),
+			prep_elapsed,
+			e2e_elapsed,
+		}
 	};
 	let prep_journals = prep_sql
 		.iter()
@@ -1967,6 +1985,7 @@ async fn plan_reads_compare_small_shared_upstream_and_distinct_sources(
 		("distinct_tool", &distinct_tool, 2000, 2),
 		("distinct_api", &distinct_api, 1850, 3),
 	] {
+		assert!((1..=max_journals).contains(&m.heads), "{label}: {m:?}");
 		assert!(m.journals <= max_journals, "{label}: {m:?}");
 		assert!(m.sql <= max_sql, "{label}: {m:?}");
 		eprintln!("{label}: prep={:?} e2e={:?}", m.prep_elapsed, m.e2e_elapsed);

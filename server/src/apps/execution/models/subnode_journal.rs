@@ -179,9 +179,9 @@ impl Stream {
 		&self,
 		tx: &mut dyn TransactionExecutor,
 		committed_max: i64,
-		has_active_xid: bool,
+		has_direct_appends: bool,
 	) -> Result<Vec<JournalEvent>> {
-		let mut rows = if has_active_xid {
+		let mut rows = if has_direct_appends {
 			let (sql, values) = Query::select()
 				.columns(
 					[
@@ -233,6 +233,21 @@ impl Stream {
 		tenant: &str,
 		subnodes: &BTreeSet<Uuid>,
 	) -> Result<BTreeMap<Uuid, Vec<JournalEvent>>> {
+		let mut by_stream = Self::stored_rows_for(tx, tenant, subnodes).await?;
+		for row in batch::pending(tx, tenant, subnodes).await? {
+			let rows = by_stream.entry(row.subnode).or_default();
+			if row.sequence != rows.last().map_or(1, |r| r.sequence + 1) {
+				return Err(batch::conflict());
+			}
+			rows.push(row);
+		}
+		Ok(by_stream)
+	}
+	pub(crate) async fn stored_rows_for(
+		tx: &mut dyn TransactionExecutor,
+		tenant: &str,
+		subnodes: &BTreeSet<Uuid>,
+	) -> Result<BTreeMap<Uuid, Vec<JournalEvent>>> {
 		let mut by_stream = BTreeMap::<Uuid, Vec<JournalEvent>>::new();
 		for row in JournalEvent::objects()
 			.filter(JournalEvent::field_tenant().eq(tenant.to_owned()))
@@ -243,13 +258,6 @@ impl Stream {
 			.map_err(framework)?
 		{
 			by_stream.entry(row.subnode).or_default().push(row);
-		}
-		for row in batch::pending(tx, tenant, subnodes).await? {
-			let rows = by_stream.entry(row.subnode).or_default();
-			if row.sequence != rows.last().map_or(1, |r| r.sequence + 1) {
-				return Err(batch::conflict());
-			}
-			rows.push(row);
 		}
 		Ok(by_stream)
 	}
