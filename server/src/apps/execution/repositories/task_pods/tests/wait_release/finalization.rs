@@ -246,3 +246,220 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 	assert_eq!(observed.digest, None);
 	tx.commit().await.unwrap();
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn prepared_cancellation_blocks_a_new_stint_and_retains_the_old_layer(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, StubState::default()).await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let binding = rig.place_task(task.id).await.unwrap();
+	let first = Uuid::new_v4();
+	stint::start_task(&rig.store, task.id, "acme", first)
+		.await
+		.unwrap();
+	let mut ending = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	rig.store
+		.transition_in(
+			&mut ending,
+			task.id,
+			task.revision,
+			"alice",
+			TaskStatus::Cancelled,
+		)
+		.await
+		.unwrap();
+	let next = Uuid::new_v4();
+	let start = || stint::start_task(&rig.store, task.id, "acme", next);
+	let busy = timeout(LIMIT, start()).await.unwrap().unwrap_err();
+	assert!(busy.has_database_code("55P03"), "{busy:?}");
+	ending.commit().await.unwrap();
+	assert!(start().await.unwrap().is_empty());
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let retained = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(binding.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(retained.last_stint_id, Some(first));
+	assert_eq!(retained.task_generation, 2);
+	assert!(retained.discarded_at.is_none());
+	tx.commit().await.unwrap();
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn purge_reserves_checkpoint_cascade_before_removing_the_volume(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db, StubState::default()).await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let run = rig.insert_run(task.id, "reader", "WAITING", None).await;
+	let binding = rig.place_task(task.id).await.unwrap();
+	let event = pending_checkpoint(&rig, run, &binding).await;
+	let other = hold(
+		&rig,
+		"execution_layer_checkpoints",
+		event.id,
+		LockType::Update,
+	)
+	.await;
+	let purge = || async {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await?;
+		lock_space(&mut *tx, "acme", rig.space).await?;
+		inspection::purge(&rig.store, &mut *tx, "acme", rig.space, task.id, false).await?;
+		tx.commit().await
+	};
+	let busy = timeout(LIMIT, purge()).await.unwrap().unwrap_err();
+	assert!(busy.has_database_code("55P03"), "{busy:?}");
+	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+	other.rollback().await.unwrap();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	lock_generation(&mut *tx, "acme", binding.fence)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	purge().await.unwrap();
+	assert_eq!(rig.runner.lock().unwrap().deleted_spaces.len(), 1);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert!(
+		LayerCheckpoint::objects()
+			.filter(LayerCheckpoint::field_id().eq(event.id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.is_empty()
+	);
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn delegated_task_yields_to_the_activation_trigger_and_wakes_once(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::database::native;
+	use reinhardt::query::SimpleExpr;
+
+	let db = database.await;
+	let rig = Rig::new(&db, StubState::default()).await;
+	let source = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let run = rig.insert_run(source.id, "reader", "WAITING", None).await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, Some(source.id)).await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	Store::insert_output_in(&mut tx, run, rig.thread_id, "delegated_task", task.id)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let mut other = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	native::query(
+		&Query::select()
+			.expr(SimpleExpr::CustomWithExpr(
+				"pg_advisory_xact_lock(hashtextextended(?, 71500644))".into(),
+				vec![Expr::value(format!("aidash:thread-wait:{run}")).into()],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *other)
+	.await
+	.unwrap();
+	let cancel = || {
+		rig.store.transition(
+			&rig.scope,
+			task.id,
+			task.revision,
+			"alice",
+			TaskStatus::Cancelled,
+		)
+	};
+	assert!(matches!(
+		timeout(LIMIT, cancel()).await.unwrap(),
+		Err(Error::TransactionPending)
+	));
+	other.rollback().await.unwrap();
+	assert_eq!(rig.store.task(&rig.scope, task.id).await.unwrap(), task);
+	let ended = cancel().await.unwrap();
+	assert_eq!(ended.status, TaskStatus::Cancelled);
+	assert_eq!(cancel().await.unwrap(), ended);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let wakes = native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("run_id")
+			.from("run_activations")
+			.and_where(Expr::col("reason").eq(format!("thread_task:{}:CANCELLED", task.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await
+	.unwrap();
+	assert_eq!(wakes, vec![run]);
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn thread_deletion_cannot_partially_cancel_a_busy_task_set(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::repositories::thread_lifecycle::Scope;
+	use crate::authorization::access::Access;
+	use aidash_application::ports::capabilities::thread_lifecycle::ThreadScope as _;
+
+	let db = database.await;
+	let rig = Rig::new(&db, StubState::default()).await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let run = rig.insert_run(task.id, "reader", "READY", None).await;
+	let sibling = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let erase = || async {
+		let mut access = Access::begin_subject(&rig.store, "acme", "alice", false)
+			.await
+			.unwrap();
+		let mut scope = Scope {
+			store: &rig.store,
+			access: &mut access,
+		};
+		scope.serialize().await.unwrap();
+		scope.lock_for_deletion(rig.thread_id).await.unwrap();
+		let result =
+			aidash_application::capabilities::thread_lifecycle::erase(&mut scope, rig.thread_id)
+				.await;
+		access.finish(result.map_err(Error::from)).await
+	};
+	for (table, id) in [("tasks", sibling.id), ("task_executions", run)] {
+		let other = hold(&rig, table, id, LockType::NoKeyUpdate).await;
+		let busy = timeout(LIMIT, erase()).await.unwrap().unwrap_err();
+		assert!(
+			busy.has_database_code("55P03")
+				|| busy.is_transient_database()
+				|| matches!(busy, Error::TransactionPending),
+			"{busy:?}"
+		);
+		other.rollback().await.unwrap();
+		assert_eq!(
+			rig.store.task(&rig.scope, task.id).await.unwrap().status,
+			TaskStatus::Running
+		);
+		assert_eq!(
+			rig.store.run(&rig.scope, run).await.unwrap().control,
+			aidash_domain::RunControl::Active
+		);
+	}
+	erase().await.unwrap();
+	for id in [task.id, sibling.id] {
+		assert_eq!(
+			rig.store.task(&rig.scope, id).await.unwrap().status,
+			TaskStatus::Cancelled
+		);
+	}
+	assert_eq!(
+		rig.store.run(&rig.scope, run).await.unwrap().control,
+		aidash_domain::RunControl::Cancelled
+	);
+}
