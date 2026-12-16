@@ -99,7 +99,12 @@ impl CacheConfig {
 				)));
 			}
 		};
-		let ttl = (cache.timeout > 0).then(|| Duration::from_secs(cache.timeout));
+		if cache.timeout == 0 {
+			return Err(Error::Invalid(
+				"cache.timeout must be positive to expire old Journal versions".into(),
+			));
+		}
+		let ttl = Some(Duration::from_secs(cache.timeout));
 		Ok(Self {
 			redis_url,
 			ttl,
@@ -919,6 +924,18 @@ mod tests {
 		assert_eq!(redis.redis_url.as_deref(), Some("redis://127.0.0.1:6379"));
 		assert_eq!(redis.ttl, Some(Duration::from_secs(120)));
 		assert_eq!(redis.history_generation, 3);
+
+		let no_expiry: CacheSettings =
+			serde_json::from_value(serde_json::json!({"backend":"memory","timeout":0})).unwrap();
+		assert!(
+			CacheConfig::from_settings(
+				&no_expiry,
+				&crate::config::settings::JournalCacheSettings {
+					history_generation: 1
+				}
+			)
+			.is_err()
+		);
 
 		let missing_location: CacheSettings =
 			serde_json::from_value(serde_json::json!({"backend": "redis"})).unwrap();
