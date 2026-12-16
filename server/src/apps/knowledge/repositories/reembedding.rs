@@ -44,11 +44,16 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 		.columns(&["tenant", "revision"])
 		.fetch_all(store.pool.in_scope(&scope))
 		.await?;
-	for (tenant, revision) in tenants {
-		if let Err(error) = rebuild(store, &tenant, revision).await {
-			tracing::warn!(%tenant, revision, %error, "tenant re-embedding is pending");
-		}
-	}
+	// Claim inside each slot. A slow provider must not reserve the other
+	// Tenants' deadlines or block all local activations behind its reply.
+	use futures_util::StreamExt as _;
+	futures_util::stream::iter(tenants)
+		.for_each_concurrent(2, |(tenant, revision)| async move {
+			if let Err(error) = rebuild(store, &tenant, revision).await {
+				tracing::warn!(%tenant, revision, %error, "tenant re-embedding is pending");
+			}
+		})
+		.await;
 	Ok(())
 }
 
