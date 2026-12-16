@@ -20,7 +20,7 @@ use chrono::Utc;
 use reinhardt::{
 	db::orm::{Model, execution::convert_values},
 	query::{
-		Alias, ColumnRef, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query,
+		Alias, ColumnRef, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
 		QueryStatementBuilder,
 	},
 };
@@ -373,6 +373,75 @@ impl CreateScope for Creation<'_> {
 	}
 }
 
+/// Keep the database cause intact up to the Work Queue transaction owner.
+pub(crate) async fn lock_for_queue(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	id: SubnodeId,
+) -> crate::Result<Subnode> {
+	lock_pair(tx, tenant, id, Some(LockBehavior::Nowait))
+		.await?
+		.ok_or(crate::Error::Forbidden)
+}
+
+async fn lock_pair(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	id: SubnodeId,
+	behavior: Option<LockBehavior>,
+) -> crate::Result<Option<Subnode>> {
+	// A participant can dispatch a queue owned by another Run. Discover
+	// the actual creator and take its lock before locking the Subnode.
+	let creator: Option<Uuid> = crate::database::native::query_scalar(
+		&Query::select()
+			.column("creator_run_id")
+			.from("subnodes")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("id").eq(Expr::value(id.0)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let Some(creator) = creator else {
+		return Ok(None);
+	};
+	let mut run = Query::select();
+	run.column("id")
+		.from("task_executions")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").eq(Expr::value(creator)))
+		.lock(LockType::NoKeyUpdate);
+	let mut subnode = Query::select();
+	subnode
+		.column(ColumnRef::Asterisk)
+		.from("subnodes")
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("id").eq(Expr::value(id.0)))
+		.lock(LockType::Update);
+	// Dispatch can already own Task Pod and event locks. Neither required
+	// row may wait behind the Tool holding a Thread for use (#1746).
+	if let Some(behavior) = behavior {
+		run.lock_behavior(behavior);
+		subnode.lock_behavior(behavior);
+	}
+	let (sql, values) = run.build(PostgresQueryBuilder);
+	tx.fetch_optional(&sql, convert_values(values))
+		.await?
+		.ok_or(crate::Error::Forbidden)?;
+	let (sql, values) = subnode.build(PostgresQueryBuilder);
+	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
+		return Ok(None);
+	};
+	let record: SubnodeRecord =
+		serde_json::from_value(reinhardt::db::orm::QueryRow::from_backend_row(row).data)?;
+	if record.creator_run_id != creator {
+		return Err(crate::Error::Conflict(
+			"Subnode creator changed during acquisition".into(),
+		));
+	}
+	Ok(Some(record.domain(tx).await?))
+}
+
 /// All management mutations lock creator Run first, then Subnode, matching the
 /// terminal and cancellation cascade's lock order.
 pub(crate) struct Management<'a> {
@@ -399,55 +468,14 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		.await
 	}
 	async fn lock(&mut self, id: SubnodeId) -> Result<Option<Subnode>> {
-		let tenant = self.access.identity.tenant.clone();
-		let record = SubnodeRecord::objects()
-			.filter(SubnodeRecord::field_tenant().eq(tenant.clone()))
-			.filter(SubnodeRecord::field_id().eq(id.0))
-			.all_with_executor(self.access.tx.native_mut())
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(crate::Error::from)?
-			.pop();
-		let Some(record) = record else {
-			return Ok(None);
-		};
-		let (sql, values) = Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(record.creator_run_id)))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
-		if self
-			.access
-			.tx
-			.native_mut()
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-			.is_none()
-		{
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let (sql, values) = Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("id").eq(Expr::value(id.0)))
-			.lock(LockType::Update)
-			.build(PostgresQueryBuilder);
-		let Some(row) = self
-			.access
-			.tx
-			.native_mut()
-			.fetch_optional(&sql, convert_values(values))
-			.await
-			.map_err(crate::Error::from)?
-		else {
-			return Ok(None);
-		};
-		let record: SubnodeRecord =
-			serde_json::from_value(reinhardt::db::orm::QueryRow::from_backend_row(row).data)?;
-		Ok(Some(record.domain(self.access.tx.native_mut()).await?))
+		lock_pair(
+			&mut **self.access.tx,
+			&self.access.identity.tenant,
+			id,
+			None,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn creator_authority(&mut self, _: &Subnode) -> Result<Allowance> {
 		Ok(self.creator_authority.clone())

@@ -433,9 +433,9 @@ pub(crate) async fn record_plan_connection(store: &Store, context: &Context) -> 
 		.get("node")
 		.map_err(reinhardt::core::exception::Error::from)?;
 	let local = aidash_domain::nodes::is_home(&home, store.deployment.as_str(), &node);
-	let (sql, values) = Query::select()
+	let (sql, values) = crate::apps::execution::models::event_records::readable(tx.as_mut())
+		.await?
 		.column(Alias::new("id"))
-		.from(Alias::new("events"))
 		.and_where(Expr::col("kind").eq(Expr::value("execution.plan_connection_used")))
 		.and_where(
 			Expr::col("data")

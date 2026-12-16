@@ -1315,9 +1315,9 @@ async fn takeover_block(
 		.and_where(Expr::col("deleted_at").is_null())
 		.to_owned();
 	let request: Option<Uuid> = native::query_scalar(
-		&Query::select()
+		&crate::apps::execution::models::event_records::readable(&mut **access.tx)
+			.await?
 			.column("id")
-			.from("events")
 			.and_where(Expr::col("kind").eq("topology.requested"))
 			.and_where(
 				Expr::col("thread_id")

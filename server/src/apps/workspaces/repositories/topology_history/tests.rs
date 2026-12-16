@@ -200,14 +200,20 @@ async fn create_conducted_card(
 }
 
 #[rstest]
+#[case::legacy(false)]
+#[case::staged(true)]
 #[tokio::test]
 async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_access(
+	#[case] staged: bool,
 	#[from(database)] database: DatabaseFuture,
 ) {
 	let database = database.await;
 	let tenant = "replay-wq";
-	let (tenancy, store, authorization, alice, bob) =
+	let (tenancy, mut store, authorization, alice, bob) =
 		setup_store_and_users(&database, tenant).await;
+	if staged {
+		store.pool = store.pool.clone().with_staged_events();
+	}
 	let node = NodeName::derived(tenant);
 
 	let mut tx = store.pool.begin(&tenancy).await.unwrap();
@@ -453,6 +459,8 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		.await
 		.unwrap();
 
+	tx.commit().await.unwrap();
+	let mut tx = store.pool.begin(&tenancy).await.unwrap();
 	let stored_events: Vec<Event> = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -771,6 +779,8 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 	// Step 2: remove the queue (e.g. topology edit removed it).
 	record_queues(&mut *tx, card.id, vec![]).await.unwrap();
 
+	tx.commit().await.unwrap();
+	let mut tx = store.pool.begin(&tenancy).await.unwrap();
 	let stored_events: Vec<Event> = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -1475,6 +1485,8 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	record_queues(&mut *tx, card.id, vec![summary.clone()])
 		.await
 		.unwrap();
+	tx.commit().await.unwrap();
+	let mut tx = store.pool.begin(&tenancy).await.unwrap();
 	let stored_events: Vec<Event> = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -2027,6 +2039,8 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 		.await
 		.unwrap();
 
+	tx.commit().await.unwrap();
+	let mut tx = store.pool.begin(&tenancy).await.unwrap();
 	let stored_events: Vec<Event> = crate::database::query_as(
 		&Query::select()
 			.column(ColumnRef::Asterisk)

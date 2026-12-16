@@ -4,8 +4,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0319_upload_transfer_leases", "execution")
-		.add_dependency("execution", "0302_egress_credential_relations")
+	Migration::new("0306_upload_transfer_leases", "execution")
+		.add_dependency("execution", "0305_event_publication")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {

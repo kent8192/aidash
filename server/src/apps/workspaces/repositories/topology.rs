@@ -967,6 +967,11 @@ mod tests {
 			.unwrap();
 		tx.commit().await.unwrap();
 
+		let first = env
+			.store
+			.committed_event(&env.tenancy, first)
+			.await
+			.unwrap();
 		let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 		let at_first = migrations_up_to(&mut access, card_id, Some(first.sequence))
 			.await

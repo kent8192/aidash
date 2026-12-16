@@ -968,13 +968,14 @@ impl Store {
 			role_prompts: self.role_prompts.clone(),
 		})
 	}
+	/// The UUID is stable before publication. Read its cursor after commit.
 	pub async fn event(
 		&self,
 		tx: &mut crate::database::native::Transaction,
 		thread: Option<Uuid>,
 		kind: &str,
 		data: Value,
-	) -> Result<Event> {
+	) -> Result<Uuid> {
 		self.event_in_executor(&mut **tx, thread, kind, data).await
 	}
 	/// The Thread an event of `run` belongs to: none for a Run executing here for another
@@ -991,59 +992,8 @@ impl Store {
 		thread: Option<Uuid>,
 		kind: &str,
 		data: Value,
-	) -> Result<Event> {
-		// Sequence allocation and commit order must agree for Last-Event-ID replay.
-		crate::database::native::query(
-			&Query::select()
-				.expr(Expr::cust("PG_ADVISORY_XACT_LOCK(71003201)"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await?;
-		Ok({
-			let query_bind_1 = Uuid::new_v4();
-			let query_bind_3 = thread;
-			let query_bind_4 = kind;
-			let query_bind_5 = data;
-			aidash_server::database::query_as(
-				&Query::insert()
-					.into_table(Alias::new("events"))
-					.columns([
-						Alias::new("id"),
-						Alias::new("node"),
-						Alias::new("thread_id"),
-						Alias::new("kind"),
-						Alias::new("data"),
-						Alias::new("tenant"),
-					])
-					.from_subquery(
-						Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.expr(event_records::event_node(thread))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()],
-							))
-							.expr(crate::database::scope::event_tenant(thread))
-							.to_owned(),
-					)
-					.returning_all()
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_one(&mut *tx)
-			.await?
-		})
+	) -> Result<Uuid> {
+		event_records::record(tx, thread, kind, data, None).await
 	}
 	/// An event of the Run `run`; see [`event_records::append_run`].
 	pub(crate) async fn run_event(
@@ -1063,9 +1013,24 @@ impl Store {
 		kind: &str,
 		data: Value,
 	) -> Result<Event> {
+		let id = self
+			.pool
+			.atomic(scope, async |tx| {
+				event_records::record(tx, thread, kind, data, None).await
+			})
+			.await?;
+		self.committed_event(scope, id).await
+	}
+	/// Resolve a writer receipt under the reader's current Tenant scope.
+	pub async fn committed_event(&self, scope: &TenancyScope, id: Uuid) -> Result<Event> {
+		use reinhardt::db::orm::Model;
 		self.pool
 			.atomic(scope, async |tx| {
-				Ok(event_records::create(tx, thread, kind, data).await?.into())
+				Ok(EventRecord::objects()
+					.filter(EventRecord::field_id().eq(id))
+					.get_with_db(tx)
+					.await?
+					.into())
 			})
 			.await
 	}
@@ -2721,32 +2686,19 @@ impl Store {
 			.fetch_one(&mut **tx)
 			.await?
 		};
-		let event = self
-			.event(
-				tx,
-				Some(t.thread_id),
-				if impossible {
-					"task.failed"
-				} else {
-					"task.completed"
-				},
-				// The dashboard reads the Task row from completion events, as it
-				// does from `task.updated` (notifications, Duty provenance).
-				json!({"task":t,"message_id":completion.message_id}),
-			)
-			.await?;
-		if !impossible && t.parent_id.is_some() {
-			crate::database::native::query(
-				&Query::update()
-					.table("execution_task_layers")
-					.value("completion_sequence", event.sequence)
-					.and_where(Expr::col("task_id").eq(Expr::value(t.id)))
-					.and_where(Expr::col("result_version_id").is_not_null())
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut **tx)
-			.await?;
-		}
+		event_records::record(
+			&mut **tx,
+			Some(t.thread_id),
+			if impossible {
+				"task.failed"
+			} else {
+				"task.completed"
+			},
+			// Dashboard notifications and Duty provenance read the Task here.
+			json!({"task":t,"message_id":completion.message_id}),
+			(!impossible && t.parent_id.is_some()).then_some(t.id),
+		)
+		.await?;
 		crate::authorization::execution::conductor::work_queues::settle_in_tx(
 			self,
 			tx,
