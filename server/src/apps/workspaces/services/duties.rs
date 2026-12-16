@@ -2,6 +2,7 @@
 //! authorized operations for people and Agents, the pass every replica runs
 //! for Duties whose time trigger is due, and the notices the bell shows.
 use super::access::Lease;
+use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::repositories::{
 	duties::{self as repository, Filter, Stop},
 	scratch::{NativeScratchServices, ScratchAdapter},
@@ -169,13 +170,11 @@ impl Adapter<'_> {
 				thread: thread.id,
 				sender: &requester,
 				content: &first,
-				key: &format!("duty-mission:{}", thread.id),
-				run: None,
+				key: Some(&format!("duty-mission:{}", thread.id)),
+				publisher: Publisher::Person,
 				cause: None,
 			},
-			None,
 			aidash_domain::provenance::Audience::Thread(thread.id),
-			false,
 		)
 		.await?;
 		Ok(thread.id)

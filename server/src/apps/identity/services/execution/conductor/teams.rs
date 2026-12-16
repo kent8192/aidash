@@ -2,6 +2,7 @@
 use super::*;
 use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::subnodes::SubnodeOperationReceipt;
+use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::models::{ChannelAttachment, Message};
 use aidash_domain::topology::journal::{
 	AppliedTopology, Change as JournalChange, ParticipantBinding, Route,
@@ -1852,13 +1853,11 @@ pub(super) async fn deliver_queue_notice(
 				thread,
 				sender: "system",
 				content: &content,
-				key: &key,
-				run: None,
+				key: Some(&key),
+				publisher: producer.map_or(Publisher::System, Publisher::SystemRelay),
 				cause: state.cause(),
 			},
-			producer,
 			aidash_domain::provenance::Audience::Thread(thread),
-			false,
 		)
 		.await?;
 		Some((message.id, key.clone()))
@@ -1975,8 +1974,9 @@ async fn deliver_local(
 	}
 
 	let publisher = match origin {
-		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => Some(run),
-		_ => None,
+		NoticeOrigin::Run(run) | NoticeOrigin::Exchange(run, ..) => Publisher::Run(run),
+		NoticeOrigin::Requester(_) => Publisher::Person,
+		NoticeOrigin::System => Publisher::System,
 	};
 	let audience = id
 		.map(aidash_domain::provenance::Audience::Run)
@@ -1987,13 +1987,11 @@ async fn deliver_local(
 			thread: source,
 			sender,
 			content: &content,
-			key: &key,
-			run: publisher,
+			key: Some(&key),
+			publisher,
 			cause: state.cause_at(causing_sequence),
 		},
-		publisher,
 		audience,
-		false,
 	)
 	.await?;
 	if inserted && let NoticeOrigin::Requester(original) = origin {
@@ -2043,17 +2041,6 @@ async fn deliver_local(
 				)
 				.await?;
 		}
-	}
-	if let Some(id) = publisher {
-		crate::store::Store::insert_output_in_to(
-			&mut access.tx,
-			id,
-			source,
-			"message",
-			message.id,
-			audience,
-		)
-		.await?;
 	}
 	Ok(())
 }
@@ -2206,21 +2193,10 @@ async fn stage_and_archive_exchange(
 			thread: run.thread_id,
 			sender: &sender,
 			content: text,
-			key: &publication_key,
-			run: Some(run.id),
+			key: Some(&publication_key),
+			publisher: Publisher::Run(run.id),
 			cause,
 		},
-		Some(run.id),
-		audience,
-		false,
-	)
-	.await?;
-	crate::store::Store::insert_output_in_to(
-		&mut access.tx,
-		run.id,
-		run.thread_id,
-		"message",
-		message.id,
 		audience,
 	)
 	.await?;
@@ -2268,21 +2244,10 @@ pub(super) async fn post_to_thread(
 			thread,
 			sender,
 			content: text,
-			key: post_key,
-			run: Some(run.id),
+			key: Some(post_key),
+			publisher: Publisher::Run(run.id),
 			cause,
 		},
-		Some(run.id),
-		audience,
-		false,
-	)
-	.await?;
-	crate::store::Store::insert_output_in_to(
-		&mut access.tx,
-		run.id,
-		thread,
-		"message",
-		message.id,
 		audience,
 	)
 	.await?;
@@ -2535,13 +2500,11 @@ async fn participate_external_item_reply(
 					thread: link_thread,
 					sender: &sender_subject,
 					content: &exchange_content,
-					key: &exchange_key,
-					run: Some(run.id),
+					key: Some(&exchange_key),
+					publisher: Publisher::Run(run.id),
 					cause: state.cause(),
 				},
-				Some(run.id),
 				exchange_audience,
-				false,
 			)
 			.await?;
 			if inserted {
@@ -2553,15 +2516,6 @@ async fn participate_external_item_reply(
 				)
 				.await?;
 			}
-			crate::store::Store::insert_output_in_to(
-				&mut access.tx,
-				run.id,
-				link_thread,
-				"message",
-				exchange_msg.id,
-				exchange_audience,
-			)
-			.await?;
 			admit_notice(access, f, receiver_run, &exchange_msg, &exchange_key).await?;
 			let mut deliver_other = false;
 			if let Some(q) = state.runtime.queues.get_mut(&target.queue) {
@@ -3444,27 +3398,16 @@ async fn participate_inner(
 			let audience = aidash_domain::provenance::Audience::Thread(thread);
 			let sender = run.executor_subject(f.config.deployment.as_str());
 			let stop_key = format!("team-round-ceiling:{key}:{i}");
-			let message = Message::publish_message(
+			Message::publish_message(
 				&mut **access.tx,
 				crate::apps::workspaces::models::NewMessage {
 					thread,
 					sender: &sender,
 					content: &notice,
-					key: &stop_key,
-					run: Some(run.id),
+					key: Some(&stop_key),
+					publisher: Publisher::Run(run.id),
 					cause: state.cause(),
 				},
-				Some(run.id),
-				audience,
-				false,
-			)
-			.await?;
-			crate::store::Store::insert_output_in_to(
-				&mut access.tx,
-				run.id,
-				thread,
-				"message",
-				message.id,
 				audience,
 			)
 			.await?;
@@ -3485,13 +3428,11 @@ async fn participate_inner(
 				thread: run.thread_id,
 				sender: &sender,
 				content: text,
-				key: &request_key,
-				run: Some(run.id),
+				key: Some(&request_key),
+				publisher: Publisher::Run(run.id),
 				cause: state.cause(),
 			},
-			Some(run.id),
 			audience,
-			false,
 		)
 		.await?;
 		f.store
@@ -3681,13 +3622,11 @@ async fn participate_inner(
 					thread,
 					sender: "system",
 					content: &answer,
-					key: &post_key,
-					run: None,
+					key: Some(&post_key),
+					publisher: Publisher::System,
 					cause: state.cause(),
 				},
-				None,
 				aidash_domain::provenance::Audience::Thread(thread),
-				false,
 			)
 			.await?;
 			continue;

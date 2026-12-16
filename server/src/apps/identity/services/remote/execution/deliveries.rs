@@ -430,6 +430,10 @@ async fn post_message(
 		let message = {
 			let mut scope = crate::bootstrap::channel_scope(&f.store, &mut lease);
 			scope.agent = Some(admission.owner.clone());
+			scope.remote_post = Some(crate::store::RemotePost {
+				task: admission.task_id,
+				attachments: &attachments,
+			});
 			aidash_application::threads::channels::post(
 				&mut scope,
 				thread,
@@ -453,90 +457,6 @@ async fn post_message(
 			outputs
 				.record_output(input.grant_id, thread, "attachment", *attachment)
 				.await?;
-		}
-		{
-			use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
-			use reinhardt::query::{
-				Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
-				QueryStatementBuilder as _,
-			};
-			let tx = lease.access_mut().tx.as_mut();
-			let thread_audience = crate::store::Store::resolve_thread_audience(tx, thread).await?;
-			for attachment in &attachments {
-				crate::apps::identity::services::run_inputs::publish(
-					tx,
-					thread,
-					&Publication {
-						content: Content {
-							kind: ContentKind::Attachment,
-							id: *attachment,
-						},
-						producer: None,
-						audience: thread_audience,
-						subnode_handoff: false,
-					},
-				)
-				.await?;
-			}
-			let mut target_runs: Vec<Uuid> = Vec::new();
-			if let Some(admitted_run) = crate::database::native::query_scalar::<Uuid>(
-				&Query::select()
-					.column(Alias::new("incoming_admission"))
-					.from(Alias::new("threads"))
-					.and_where(Expr::col("id").eq(Expr::value(thread)))
-					.and_where(Expr::col("incoming_admission").is_not_null())
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *tx)
-			.await?
-			{
-				target_runs.push(admitted_run);
-			}
-			if let Some(origin_run) = crate::database::native::query_scalar::<Uuid>(
-				&Query::select()
-					.column(Alias::new("source_run_id"))
-					.from(Alias::new("authorization_task_origins"))
-					.and_where(Expr::col("task_id").eq(Expr::value(admission.task_id)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut *tx)
-			.await? && !target_runs.contains(&origin_run)
-			{
-				target_runs.push(origin_run);
-			}
-			for target_run in target_runs {
-				let audience = Audience::Run(target_run);
-				crate::apps::identity::services::run_inputs::publish(
-					tx,
-					thread,
-					&Publication {
-						content: Content {
-							kind: ContentKind::Message,
-							id: message,
-						},
-						producer: None,
-						audience,
-						subnode_handoff: false,
-					},
-				)
-				.await?;
-				for attachment in &attachments {
-					crate::apps::identity::services::run_inputs::publish(
-						tx,
-						thread,
-						&Publication {
-							content: Content {
-								kind: ContentKind::Attachment,
-								id: *attachment,
-							},
-							producer: None,
-							audience,
-							subnode_handoff: false,
-						},
-					)
-					.await?;
-				}
-			}
 		}
 		Ok(json!({
 			"id":id,

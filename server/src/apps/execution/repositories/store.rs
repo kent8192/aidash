@@ -5,6 +5,7 @@ use crate::apps::execution::models::{
 };
 use crate::apps::execution::services::human_interaction;
 use crate::apps::federation::remote::models::RemoteRunMessageFence;
+use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::models::{
 	Message as MessageRecord, Task as TaskRecord, Thread as ThreadRecord,
 };
@@ -256,6 +257,13 @@ impl Publication {
 	}
 }
 
+/// Home-owned routing data for one remote post, including any staged files.
+#[derive(Clone, Copy)]
+pub(crate) struct RemotePost<'a> {
+	pub task: Uuid,
+	pub attachments: &'a [Uuid],
+}
+
 pub(crate) struct RunResponseMessage<'a> {
 	pub run: &'a Run,
 	pub worker: uuid::Uuid,
@@ -263,7 +271,6 @@ pub(crate) struct RunResponseMessage<'a> {
 	pub sender: &'a str,
 	pub content: &'a str,
 	pub key: &'a str,
-	pub track_output: bool,
 }
 
 pub(crate) struct RunMessageDelivery<'a> {
@@ -316,7 +323,6 @@ impl Store {
 			sender,
 			content,
 			key,
-			track_output,
 		} = request;
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
 		super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
@@ -324,19 +330,17 @@ impl Store {
 		RunRecord::worker_context(tx.as_mut()).await?;
 		nonempty(content, "message")?;
 		let audience = Self::resolve_run_audience(tx.as_mut(), Some(run.id), run.thread_id).await?;
-		let _message = crate::apps::workspaces::models::Message::publish_message(
+		MessageRecord::publish_message(
 			tx.as_mut(),
 			crate::apps::workspaces::models::NewMessage {
 				thread: run.thread_id,
 				sender,
 				content,
-				key,
-				run: Some(run.id),
+				key: Some(key),
+				publisher: Publisher::Run(run.id),
 				cause: None,
 			},
-			track_output.then_some(run.id),
 			audience,
-			false,
 		)
 		.await?;
 		tx.commit().await?;
@@ -2685,7 +2689,7 @@ impl Store {
 			&t,
 			owner,
 			key,
-			publication.run,
+			publication.run.map_or(Publisher::System, Publisher::Run),
 			&completion,
 			&self.capacity,
 			audience,
@@ -3045,10 +3049,20 @@ impl Store {
 		)
 		.scalar_one(&mut **tx)
 		.await?;
-		let message = self
-			.message_in(tx, thread, sender, content, Some(key))
-			.await?;
-		Ok(message)
+		nonempty(content, "message")?;
+		self.remote_message_in(
+			tx,
+			thread,
+			sender,
+			content,
+			key,
+			RemotePost {
+				task: task_id,
+				attachments: &[],
+			},
+		)
+		.await
+		.map(|(message, _)| message)
 	}
 	pub async fn accept_run_message(
 		&self,
@@ -3384,8 +3398,7 @@ impl Store {
 		tx.commit().await?;
 		Ok(true)
 	}
-	/// A channel message a local Run publishes, attributed to that Run. Only
-	/// scoped authority tracks it as Run output.
+	/// Every local Run owns its message. Scoped authority also journals its read.
 	pub(crate) async fn message_from_run(
 		&self,
 		scope: &TenancyScope,
@@ -3393,28 +3406,26 @@ impl Store {
 		sender: &str,
 		content: &str,
 		key: &str,
-		track_output: bool,
+		track_read: bool,
 	) -> Result<()> {
 		nonempty(content, "message")?;
 		let mut tx = self.pool.begin(scope).await?;
 		super::subnodes::require_writable(tx.as_mut(), run.thread_id).await?;
 		let audience = Self::resolve_run_audience(tx.as_mut(), Some(run.id), run.thread_id).await?;
-		let message = crate::apps::workspaces::models::Message::publish_message(
+		let (message, inserted) = MessageRecord::publish_message_keyed(
 			tx.as_mut(),
 			crate::apps::workspaces::models::NewMessage {
 				thread: run.thread_id,
 				sender,
 				content,
-				key,
-				run: Some(run.id),
+				key: Some(key),
+				publisher: Publisher::Run(run.id),
 				cause: None,
 			},
-			track_output.then_some(run.id),
 			audience,
-			false,
 		)
 		.await?;
-		if track_output {
+		if inserted && track_read {
 			self.record_output_in_to(
 				&mut tx,
 				Some(run.id),
@@ -3657,6 +3668,55 @@ impl Store {
 			.map(|(message, _)| message)
 	}
 
+	/// The Task's creator is the specific recipient. On a receiving Card
+	/// without an origin, use its admitted Run. A person-only grant has no
+	/// local Run recipient and must never fall back to a Thread audience.
+	pub(crate) async fn remote_message_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		thread: Uuid,
+		sender: &str,
+		content: &str,
+		key: &str,
+		post: RemotePost<'_>,
+	) -> Result<(Message, bool)> {
+		ThreadRecord::lock_live(&mut **tx, thread).await?;
+		let origin = crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column(Alias::new("source_run_id"))
+				.from(Alias::new("authorization_task_origins"))
+				.and_where(Expr::col("task_id").eq(Expr::value(post.task)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		let recipient = match origin {
+			Some(run) => Some(run),
+			None => {
+				crate::database::native::query_scalar::<Uuid>(
+					&Query::select()
+						.column(Alias::new("incoming_admission"))
+						.from(Alias::new("threads"))
+						.and_where(Expr::col("id").eq(Expr::value(thread)))
+						.and_where(Expr::col("incoming_admission").is_not_null())
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+			}
+		};
+		MessageRecord::publish_remote(
+			&mut **tx,
+			thread,
+			sender,
+			content,
+			key,
+			recipient,
+			post.attachments,
+		)
+		.await
+	}
+
 	/// The channel may carry a media-only message. The caller must check that
 	/// at least one attachment belongs to this submission before calling it.
 	pub(crate) async fn message_in_with_attachments(
@@ -3669,108 +3729,8 @@ impl Store {
 	) -> Result<(Message, bool)> {
 		// No message commits into a Thread being deleted (#1008).
 		crate::apps::workspaces::models::Thread::lock_live(&mut **tx, thread).await?;
-		let inserted: Option<Message> = {
-			let query_bind_1 = Uuid::new_v4();
-			let query_bind_2 = thread;
-			let query_bind_3 = sender;
-			let query_bind_4 = content;
-			let query_bind_5 = key;
-			aidash_server::database::query_as(
-				&Query::insert()
-					.into_table(Alias::new("messages"))
-					.columns([
-						Alias::new("id"),
-						Alias::new("thread_id"),
-						Alias::new("sender"),
-						Alias::new("content"),
-						Alias::new("idempotency_key"),
-						Alias::new("tenant"),
-					])
-					.from_subquery(
-						Query::select()
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_1.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_2.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_3.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_4.to_owned()).into()],
-							))
-							.expr(SimpleExpr::CustomWithExpr(
-								"(?)".to_owned(),
-								vec![Expr::value(query_bind_5.to_owned()).into()],
-							))
-							.expr(crate::database::scope::tenant_of(
-								"threads",
-								"id",
-								query_bind_2,
-							))
-							.to_owned(),
-					)
-					.on_conflict(
-						OnConflict::columns([Alias::new("idempotency_key")])
-							.do_nothing()
-							.to_owned(),
-					)
-					.returning_all()
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut **tx)
-			.await?
-		};
-		if let Some(message) = inserted {
-			let audience = Self::resolve_thread_audience(&mut **tx, thread).await?;
-			crate::apps::identity::services::run_inputs::publish(
-				&mut **tx,
-				thread,
-				&aidash_domain::provenance::Publication {
-					content: aidash_domain::provenance::Content::new(
-						aidash_domain::provenance::ContentKind::Message,
-						message.id,
-					),
-					producer: None,
-					audience,
-					subnode_handoff: false,
-				},
-			)
-			.await?;
-			self.event(tx, Some(thread), "message.created", json!(message))
-				.await?;
-			Ok((message, true))
-		} else {
-			let message: Message = {
-				let query_bind_1 = key;
-				aidash_server::database::query_as(
-					&Query::select()
-						.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-						.from(Alias::new("messages"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(idempotency_key = ?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_one(&mut **tx)
-				.await?
-			};
-			// This path never publishes for a Run, so a Run's message is no replay.
-			if message.thread_id != thread
-				|| message.sender != sender
-				|| message.content != content
-				|| message.run_id.is_some()
-			{
-				return Err(Error::Conflict("message idempotency key reused".into()));
-			}
-			Ok((message, false))
-		}
+		let audience = Self::resolve_thread_audience(&mut **tx, thread).await?;
+		MessageRecord::publish_person(&mut **tx, thread, sender, content, key, audience).await
 	}
 }
 

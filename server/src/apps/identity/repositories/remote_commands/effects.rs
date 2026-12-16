@@ -478,15 +478,21 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							)
 							.await?
 					} else {
+						aidash_domain::nonempty(content, "message")?;
 						store
-							.message_in(
+							.remote_message_in(
 								&mut self.access.tx,
 								task.thread_id,
 								owner,
 								content,
-								Some(key),
+								key,
+								crate::store::RemotePost {
+									task: task.id,
+									attachments: &[],
+								},
 							)
 							.await?
+							.0
 					};
 					let id = value.id;
 					(json!(value), Some(id))

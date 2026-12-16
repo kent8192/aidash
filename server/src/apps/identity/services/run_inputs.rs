@@ -187,6 +187,41 @@ pub(crate) async fn publish(
 	publication: &Publication,
 ) -> Result<Vec<InputEdge>> {
 	let tenant = parent_tenant(tx, "threads", "id", thread).await?;
+	publish_in_tenant(tx, &tenant, thread, publication).await
+}
+
+/// A peer Task and Thread live at Home. Only the admitted Run and its Tenant
+/// are local, even if a local Thread happens to have the same UUID.
+pub(crate) async fn publish_peer_task(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	run: Uuid,
+	thread: Uuid,
+	task: Uuid,
+) -> Result<()> {
+	publish_in_tenant(
+		tx,
+		tenant,
+		thread,
+		&Publication {
+			content: Content::new(ContentKind::Task, task),
+			producer: None,
+			audience: Audience::Run(run),
+			subnode_handoff: false,
+		},
+	)
+	.await?;
+	// Only Run-addressed history can belong to a peer admission.
+	admit(tx, run, &BTreeSet::from([Audience::Run(run)])).await?;
+	Ok(())
+}
+
+async fn publish_in_tenant(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+	publication: &Publication,
+) -> Result<Vec<InputEdge>> {
 	let (audience_scope, audience_id) = audience_scope_and_id(publication.audience);
 	let now = Utc::now();
 
@@ -209,7 +244,7 @@ pub(crate) async fn publish(
 		.values_expr(vec![
 			Expr::value(publication.content.kind.as_str()).into(),
 			Expr::value(publication.content.id).into(),
-			Expr::value(tenant.as_str()).into(),
+			Expr::value(tenant).into(),
 			Expr::value(thread).into(),
 			Expr::value(publication.producer).into(),
 			Expr::value(audience_scope).into(),
@@ -230,7 +265,7 @@ pub(crate) async fn publish(
 	let edges = provenance::deliver(publication, &members);
 	let edge_rows: Vec<(InputEdge, Uuid)> =
 		edges.iter().copied().map(|edge| (edge, thread)).collect();
-	insert_edges(tx, &tenant, edge_rows).await?;
+	insert_edges(tx, tenant, edge_rows).await?;
 
 	// The first publication names the producer. A later publication of the same record by
 	// another Run delivers it but never makes it that Run's own output (ADR 0221).
@@ -239,7 +274,7 @@ pub(crate) async fn publish(
 	{
 		insert_output_row(
 			tx,
-			&tenant,
+			tenant,
 			producer,
 			thread,
 			publication.content.kind.as_str(),

@@ -643,7 +643,7 @@ pub(crate) async fn complete_pending(store: &Store, layer_id: Uuid) -> Result<()
 	let mut report = String::new();
 	complete_locked(&mut locked, &tenant, space, &task, &mut report).await?;
 	if !report.is_empty() {
-		crate::apps::workspaces::models::Message::append_fold_notice(
+		crate::apps::workspaces::models::Message::extend_completion(
 			&mut **locked.tx(),
 			task.thread_id,
 			task.id,

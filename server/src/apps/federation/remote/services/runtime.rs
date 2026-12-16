@@ -1671,15 +1671,19 @@ impl Home {
 	}
 	pub async fn message(&self, key: &str, content: &str) -> Result<()> {
 		if let Some((_, root)) = self.receiving_card().await? {
+			let mut local = self.execution_run()?.metadata();
+			local.thread_id = root.thread_id;
+			local.task_id = root.id;
 			return self
 				.federation
 				.store
-				.message(
+				.message_from_run(
 					&self.tenancy().await?,
-					root.thread_id,
+					&local,
 					&self.owner(),
 					content,
-					Some(key),
+					key,
+					false,
 				)
 				.await;
 		}
@@ -1729,7 +1733,6 @@ impl Home {
 						sender: &self.owner(),
 						content,
 						key,
-						track_output: false,
 					},
 				)
 				.await;
@@ -1747,7 +1750,6 @@ impl Home {
 						sender: &self.owner(),
 						content,
 						key,
-						track_output: self.authority.is_some(),
 					},
 				)
 				.await

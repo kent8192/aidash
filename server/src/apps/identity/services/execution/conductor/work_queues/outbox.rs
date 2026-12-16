@@ -3522,13 +3522,12 @@ mod tests {
 			};
 
 			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
-			let _ = Message::append_caused(
+			let _ = Message::insert_fixture(
 				&mut **access.tx,
 				item_thread,
 				"system",
 				"legacy completion payload",
 				&super::super::item_completion_key(item_task, 1),
-				None,
 				None,
 			)
 			.await

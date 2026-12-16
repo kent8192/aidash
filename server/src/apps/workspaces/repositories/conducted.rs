@@ -1,5 +1,6 @@
 //! Conducted admission and reference disclosure share the caller's transaction.
 use super::mutations::NativeMutations;
+use crate::apps::workspaces::models::Publisher;
 use crate::{Error, Result, authorization::access::Access};
 use aidash_domain::{
 	Message, Task, Thread,
@@ -253,13 +254,11 @@ pub(crate) async fn request_reopen(
 			thread,
 			sender,
 			content,
-			key,
-			run: None,
+			key: Some(key),
+			publisher: Publisher::Person,
 			cause: None,
 		},
-		None,
 		audience,
-		false,
 	)
 	.await?;
 	if !inserted {

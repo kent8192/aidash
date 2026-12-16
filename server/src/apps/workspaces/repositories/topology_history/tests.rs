@@ -343,7 +343,7 @@ async fn record_queues_writes_safe_deltas_and_replay_reconstructs_with_live_acce
 		.await
 		.unwrap();
 
-	let completion_msg = MessageRecord::append_completion(
+	let completion_msg = MessageRecord::insert_completion_fixture(
 		&mut *tx,
 		&child_1,
 		"reader",
@@ -712,7 +712,7 @@ async fn replay_reconstructs_congestion_holds_private_errors_and_paginates(
 	)
 	.await;
 
-	let err_msg = MessageRecord::append_completion(
+	let err_msg = MessageRecord::insert_completion_fixture(
 		&mut *tx,
 		&failed_task,
 		"reader",
@@ -1303,7 +1303,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	)
 	.await;
 
-	let child_msg = MessageRecord::append_completion(
+	let child_msg = MessageRecord::insert_completion_fixture(
 		&mut *tx,
 		&child_1,
 		"reader",
@@ -1323,7 +1323,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	)
 	.await
 	.unwrap();
-	let rev_msg_1 = MessageRecord::append_completion(
+	let rev_msg_1 = MessageRecord::insert_completion_fixture(
 		&mut *tx,
 		&reviewer_1,
 		"reviewer",
@@ -1343,7 +1343,7 @@ async fn replay_redacts_all_sensitive_item_data_on_participant_task_or_message_r
 	)
 	.await
 	.unwrap();
-	let rev_msg_2 = MessageRecord::append_completion(
+	let rev_msg_2 = MessageRecord::insert_completion_fixture(
 		&mut *tx,
 		&reviewer_2,
 		"reviewer",
@@ -1906,7 +1906,7 @@ async fn deliveries_capture_decision_only_deltas_and_enforce_current_task_source
 	)
 	.await;
 
-	let completion_msg = MessageRecord::append_completion(
+	let completion_msg = MessageRecord::insert_completion_fixture(
 		&mut *tx,
 		&child_1,
 		"reader",

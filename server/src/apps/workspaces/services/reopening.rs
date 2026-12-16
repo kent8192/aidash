@@ -1,6 +1,7 @@
 //! A closed Card stays ended while the host asks its pinned Conductor model.
 //! Each message has two deterministic attempt IDs. The Thread lock orders
 //! dispatch and settlement, but is released during provider I/O.
+use crate::apps::workspaces::models::Publisher;
 use crate::{
 	Error, Result,
 	apps::{
@@ -428,13 +429,11 @@ async fn settle(
 				thread: task.thread_id,
 				sender: &run.metadata().executor_subject(f.store.deployment.as_str()),
 				content: &text,
-				key: &format!("reopen-declined:{}", message.id),
-				run: None,
+				key: Some(&format!("reopen-declined:{}", message.id)),
+				publisher: Publisher::Run(run.id),
 				cause: None,
 			},
-			None,
 			aidash_domain::provenance::Audience::Thread(task.thread_id),
-			false,
 		)
 		.await?;
 		return Ok(());

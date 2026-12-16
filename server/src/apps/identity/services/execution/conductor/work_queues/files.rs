@@ -2,6 +2,7 @@
 //! receives its own attachment IDs in a ledger entry, including on first wake.
 use super::*;
 use crate::apps::workspaces::models::ChannelAttachment;
+use crate::apps::workspaces::models::Publisher;
 use reinhardt::core::exception::Error as FrameworkError;
 use std::fmt::Write as _;
 
@@ -35,21 +36,10 @@ pub(super) async fn archive(
 			thread: run.thread_id,
 			sender: &sender,
 			content: text,
-			key: &msg_key,
-			run: Some(run.id),
+			key: Some(&msg_key),
+			publisher: Publisher::Run(run.id),
 			cause,
 		},
-		Some(run.id),
-		audience,
-		false,
-	)
-	.await?;
-	crate::store::Store::insert_output_in_to(
-		&mut access.tx,
-		run.id,
-		run.thread_id,
-		"message",
-		message.id,
 		audience,
 	)
 	.await?;
@@ -124,13 +114,11 @@ pub(super) async fn deliver(
 			thread: run.thread_id,
 			sender: &exchange.sender,
 			content: &content,
-			key: &key,
-			run: Some(exchange.publisher),
+			key: Some(&key),
+			publisher: Publisher::Run(exchange.publisher),
 			cause,
 		},
-		Some(exchange.publisher),
 		aidash_domain::provenance::Audience::Run(receiver),
-		false,
 	)
 	.await?;
 	if inserted {

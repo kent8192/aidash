@@ -14,6 +14,7 @@ use crate::apps::execution::models::RunInput;
 use crate::apps::execution::models::task_pods::{TaskLayer, TaskPod};
 use crate::apps::execution::services::execution_pod_command::pod_settings;
 use crate::apps::execution::services::input_ledger::closing;
+use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::repositories::scratch;
 use crate::database::native::{Transaction, query, query_scalar};
 use crate::database::sweep;
@@ -904,13 +905,11 @@ pub(crate) async fn notify_unresolvable(
 			thread: conductor_thread_id,
 			sender: "system",
 			content: &content,
-			key: &key,
-			run: None,
+			key: Some(&key),
+			publisher: Publisher::System,
 			cause: None,
 		},
-		None,
 		aidash_domain::provenance::Audience::Run(run_id),
-		false,
 	)
 	.await?;
 	match RunInput::team_message(
