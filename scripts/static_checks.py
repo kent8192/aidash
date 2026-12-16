@@ -1028,6 +1028,7 @@ LOCK_PARAM_TYPES = re.compile(r"\b(?:Locked|Transaction|TransactionExecutor)\b")
 RUNNER_CALL_TOKENS = re.compile(
     r"\boperation_runner\b|\bbound_runner\b|\bRunnerHttp\b|\bSnapshot\s*::\s*(?:of_layer|archive)\b"
     r"|\bsnapshot_stream\b"
+    r"|\b(?:thread_wipe_probe|wipe_thread_layer)\s*\("
     r"|\bquiesce_layer\b|\.\s*request\s*\(|\bRunnerTransport\s*::\s*request\b"
 )
 RUNNER_FORBIDDEN_PORT_METHOD = re.compile(r"\bfn\s+(request|health)\b")
