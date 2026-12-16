@@ -117,6 +117,20 @@ class TransactionOwnershipTests(unittest.TestCase):
         for number in (3, 9, 13):
             self.assertTrue(any(f"queue.rs:{number}:" in message for message in errors), errors)
 
+    def test_run_reads_must_reuse_the_current_owner(self):
+        errors = self.check("""\
+            async fn read(f: &Federation) {
+                let creator = f.store.run(scope, id).await?;
+            }
+            async fn assemble(f: &Federation, access: &mut Access) {
+                let run = f.store
+                    .run(scope, source).await?;
+                let next = RunInput::read_run(&mut **access.tx, source).await?;
+            }
+        """)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("queue.rs:5:", errors[0])
+
     def test_an_existing_owner_or_journal_cannot_hide_a_new_checkout(self):
         errors = self.check("""\
             async fn dispatch(store: &Store) {
