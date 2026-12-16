@@ -506,6 +506,7 @@ async fn stop_run(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 					.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
 					.and_where(Expr::col("tenant").eq(Expr::value(job.tenant.clone())))
 					.lock(LockType::Update)
+					.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 					.to_string(PostgresQueryBuilder),
 			)
 			.fetch_optional(&mut **tx)
@@ -658,16 +659,8 @@ async fn stop_task(f: &Federation, job: &NodeCancellationJob) -> Result<bool> {
 	if pending.is_some() {
 		return Ok(false);
 	}
-	let task: aidash_domain::Task = crate::database::query_as(
-		&Query::select()
-			.column(reinhardt::query::ColumnRef::Asterisk)
-			.from(Alias::new("tasks"))
-			.and_where(Expr::col("id").eq(Expr::value(job.work_id)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *tx)
-	.await?;
+	let task = super::store::finalization::task(&mut tx, job.work_id).await?;
+	super::store::finalization::runs(&mut tx, task.id).await?;
 	// A local saved finalization/failure still owns this exact Home Task. Its
 	// Run job may be retrying transport, so this tick must leave the Task intact.
 	let thread: aidash_domain::Thread = crate::database::query_as(

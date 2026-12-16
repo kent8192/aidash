@@ -63,9 +63,42 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 	Ok(task)
 }
 
+/// The caller has frozen membership (Thread deletion or a locked team).
+/// Reserve the live Tasks in a stable order before touching any Run. A Task
+/// ending between discovery and acquisition no longer needs cancellation.
+pub(crate) async fn active(
+	tx: &mut dyn TransactionExecutor,
+	scope: SimpleExpr,
+) -> Result<Vec<Task>> {
+	let ids = native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("tasks")
+			.and_where(scope)
+			.and_where(Expr::col("status").is_not_in([
+				"COMPLETED",
+				"FAILED",
+				"CANCELLED",
+				"ABANDONED",
+			]))
+			.order_by("id", Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	let mut locked = Vec::with_capacity(ids.len());
+	for id in ids {
+		let task = task(&mut *tx, id).await?;
+		if !task.status.is_terminal() {
+			locked.push(task);
+		}
+	}
+	Ok(locked)
+}
+
 /// Local admission participates even when no Run exists yet. There is no
 /// task_id FK on task_executions (a peer's Home can live in another Cell).
-pub(super) async fn runs(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
+pub(crate) async fn runs(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
 	// gate_remote_task_terminal takes UPDATE, including for terminal Runs.
 	native::query_scalar::<Uuid>(
 		&Query::select()
@@ -139,6 +172,12 @@ pub(super) async fn wakes(tx: &mut dyn TransactionExecutor, task: Uuid) -> Resul
 
 pub(crate) async fn terminal(tx: &mut dyn TransactionExecutor, task: &Task) -> Result<()> {
 	runs(tx, task.id).await?;
+	after_runs(tx, task).await
+}
+
+/// Bulk stops acquire all affected Runs and their Subnodes before entering
+/// storage. The worker also needs to recheck its lease at that boundary.
+pub(crate) async fn after_runs(tx: &mut dyn TransactionExecutor, task: &Task) -> Result<()> {
 	// A remote completion consumes the exact input receipts while the Home
 	// Task is protected. Never wait behind an acknowledgement after Fold.
 	native::query_scalar::<Uuid>(

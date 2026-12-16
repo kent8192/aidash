@@ -3979,8 +3979,7 @@ impl Store {
 		if let Some((_, task)) = &local
 			&& !task.status.is_terminal()
 		{
-			finalization::wakes(&mut tx, task.id).await?;
-			super::task_pods::lock_for_finalization(&mut tx, task).await?;
+			finalization::after_runs(&mut tx, task).await?;
 		}
 		HumanRequestRecord::close_for_run(tx.as_mut(), run.id).await?;
 		let saved: crate::domain::run_state::RawRun = crate::database::query_as(

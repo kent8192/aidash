@@ -46,6 +46,33 @@ pub(super) async fn stop_locked(
 	reason: &str,
 	orphan: Option<Uuid>,
 ) -> Result<()> {
+	use crate::apps::execution::repositories::{store::finalization, subnodes};
+	// A seat can be admitted while a stop is being prepared. Freeze the
+	// membership snapshot before the first journal change or control event.
+	let mut ids = work_queues::collect_unended_item_tasks(&team.runtime);
+	ids.extend(
+		team.runtime
+			.members
+			.values()
+			.chain(team.runtime.draining_members.values())
+			.map(|member| member.task),
+	);
+	ids.retain(|id| Some(*id) != orphan);
+	ids.sort_unstable();
+	ids.dedup();
+	if !ids.is_empty() {
+		let tasks = finalization::active(
+			&mut **tx,
+			Expr::col("id").is_in(ids.iter().copied().map(Expr::value)),
+		)
+		.await?;
+		for task in &tasks {
+			finalization::runs(&mut **tx, task.id).await?;
+		}
+		for run in work_queues::live_runs(&mut **tx, &ids).await? {
+			subnodes::lock_for_end(&mut **tx, run).await?;
+		}
+	}
 	plan::node_stops::enqueue(
 		&mut **tx,
 		tenant,
