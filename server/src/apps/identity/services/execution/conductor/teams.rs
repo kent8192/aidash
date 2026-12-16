@@ -161,6 +161,13 @@ pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) ->
 }
 
 pub(crate) async fn parent_thread(access: &mut Access, thread: Uuid) -> Result<Option<Uuid>> {
+	parent_thread_in(&mut **access.tx, thread).await
+}
+
+async fn parent_thread_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	thread: Uuid,
+) -> Result<Option<Uuid>> {
 	native::query_scalar::<Option<Uuid>>(
 		&Query::select()
 			.column(Alias::new("card_thread_id"))
@@ -168,7 +175,7 @@ pub(crate) async fn parent_thread(access: &mut Access, thread: Uuid) -> Result<O
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(&mut **access.tx)
+	.scalar_optional(tx)
 	.await
 	.map(Option::flatten)
 }
@@ -193,10 +200,26 @@ pub(crate) async fn node_input_admission(
 	access: &mut Access,
 	run: &aidash_domain::RunMetadata,
 ) -> Result<Option<Uuid>> {
-	let Some(card) = parent_thread(access, run.thread_id).await? else {
+	let Some((card, admission)) = node_input_candidate(&mut **access.tx, run).await? else {
 		return Ok(None);
 	};
-	let Some(state) = saved(access, card).await? else {
+	let received =
+		crate::apps::workspaces::repositories::conducted::received_root(access, admission).await?;
+	Ok(received
+		.filter(|root| root.thread_id == card)
+		.map(|_| admission))
+}
+
+/// Locate a possible Home callback before taking a worker lease. Only
+/// node_input_admission establishes the actual parent for the worker.
+pub(crate) async fn node_input_candidate(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: &aidash_domain::RunMetadata,
+) -> Result<Option<(Uuid, Uuid)>> {
+	let Some(card) = parent_thread_in(tx, run.thread_id).await? else {
+		return Ok(None);
+	};
+	let Some(state) = journal::read(tx, card).await? else {
 		return Ok(None);
 	};
 	if !state.runtime.members.values().any(|member| {
@@ -207,11 +230,7 @@ pub(crate) async fn node_input_admission(
 	let Some(admission) = state.runtime.conductor else {
 		return Ok(None);
 	};
-	let received =
-		crate::apps::workspaces::repositories::conducted::received_root(access, admission).await?;
-	Ok(received
-		.filter(|root| root.thread_id == card)
-		.map(|_| admission))
+	Ok(Some((card, admission)))
 }
 
 pub(crate) async fn require_open_root(access: &mut Access, root: Uuid) -> Result<()> {

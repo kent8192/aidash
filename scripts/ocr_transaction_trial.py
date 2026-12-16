@@ -6,6 +6,8 @@ book SHA-256, physical page count, model, authentication method (no secrets),
 concurrency, covered seconds, interruptions, exhaustion and safety violations.
 Supply the following arrays, with times relative to the same UTC origin.
 
+* submitted: one row per committed Item, with item, page and source_digest
+  from the original request. Include pending and unsuccessful Items.
 * completions: seconds, page, item, task from committed successful settlements
   joined to the original page request and the final completed projection.
 * usage: seconds (attempt start), outcome, input_tokens and cache_read_tokens.
@@ -89,6 +91,35 @@ def provider_stats(usage):
     }
 
 
+def submitted_pages(trial, failures, holds):
+    """Require one independent request for every physical page in this book."""
+    requested = {}
+    seen = set()
+    for row in trial.get("submitted", []):
+        item = row["item"]
+        page, digest = row.get("page"), row.get("source_digest")
+        if not isinstance(item, str) or not item:
+            raise ValueError("expected a submitted Item identifier")
+        if item in seen:
+            failures.append(f"duplicate Item {item}")
+        seen.add(item)
+        if digest and digest != trial["book_sha256"]:
+            failures.append(f"wrong source for Item {item}")
+        if page is None or not digest:
+            holds.append(f"cannot verify request for Item {item}")
+        if page is None:
+            continue
+        if not nonnegative(page) or not 1 <= page <= trial["page_count"]:
+            failures.append(f"invalid page for Item {item}")
+        elif page in requested:
+            failures.append(f"duplicate request for page {page}")
+        else:
+            requested[page] = item
+    if len(requested) != trial["page_count"]:
+        holds.append("missing full-book enrollment")
+    return requested
+
+
 def summarize(trial):
     if not re.fullmatch(r"[0-9a-f]{40}", trial["sha"]):
         raise ValueError("expected the full commit SHA")
@@ -111,6 +142,7 @@ def summarize(trial):
         holds.append("requires concurrency eight")
     if trial["covered_seconds"] < END:
         holds.append("incomplete three-hour window")
+    requested = submitted_pages(trial, failures, holds)
     completed = [0, 0, 0]
     pages, items, tasks = {}, {}, {}
     for row in sorted(trial["completions"], key=lambda value: value["seconds"]):
@@ -127,6 +159,9 @@ def summarize(trial):
             raise ValueError("a completed item needs a valid source page and Task")
         if pages.get(page) == (item, task):
             continue  # A repeated extraction of the same receipt.
+        if page in requested and requested[page] != item:
+            failures.append(f"wrong Item completed page {page}")
+            continue
         if page in pages or item in items or task in tasks:
             failures.append(f"conflicting completion for page {page}")
             continue
@@ -166,6 +201,8 @@ def summarize(trial):
         status = "pass" if 10 * completed[2] >= 7 * completed[0] else "fail"
     return {
         "sha": trial["sha"],
+        "submitted_pages": len(requested),
+        "page_count": trial["page_count"],
         "hours": hours,
         "hour3_over_hour1": completed[2] / completed[0] if completed[0] else None,
         "status": status,
