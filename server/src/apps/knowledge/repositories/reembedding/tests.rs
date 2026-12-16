@@ -123,6 +123,30 @@ impl Fixture {
 		build
 	}
 
+	async fn add_index(&self) -> Index {
+		let thread = self
+			.store
+			.create_thread(
+				&TenancyScope::tenant(TENANT).unwrap(),
+				"alice",
+				"New handbook",
+			)
+			.await
+			.unwrap();
+		service::configure(
+			&self.store,
+			&self.actor,
+			thread.id,
+			semantic::ConfigureIndex {
+				expected_revision: 0,
+				acknowledge_memory_embeddings: false,
+				spec: self.original.configuration().unwrap(),
+			},
+		)
+		.await
+		.unwrap()
+	}
+
 	async fn assert_pending(&self) {
 		let scope = TenancyScope::tenant(TENANT).unwrap();
 		self.store
@@ -298,27 +322,7 @@ async fn stale_preparation_leaves_the_active_generation_and_retry_intact(
 			assert!(deleted.deleted);
 		}
 		Change::NewIndex => {
-			let thread = f
-				.store
-				.create_thread(
-					&TenancyScope::tenant(TENANT).unwrap(),
-					"alice",
-					"New handbook",
-				)
-				.await
-				.unwrap();
-			service::configure(
-				&f.store,
-				&f.actor,
-				thread.id,
-				semantic::ConfigureIndex {
-					expected_revision: 0,
-					acknowledge_memory_embeddings: false,
-					spec: f.original.configuration().unwrap(),
-				},
-			)
-			.await
-			.unwrap();
+			f.add_index().await;
 		}
 		Change::LoseReceipt => {
 			let sql = Query::update()
@@ -668,4 +672,91 @@ async fn an_edit_commits_during_provider_io_and_fences_the_old_result(
 	assert_eq!(entries[0].index_revision, f.original.revision + 1);
 	assert_eq!(entries[0].revision, updated.revision);
 	assert_eq!(entries[0].state, "READY");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	let sibling = f.add_index().await;
+	service::put(
+		&f.store,
+		&f.actor,
+		sibling.thread_id,
+		document("Travel allowance", 0),
+	)
+	.await
+	.unwrap();
+	semantic::worker::sweep(&f.store).await.unwrap();
+	assert_eq!(f.provider.count.swap(0, Ordering::SeqCst), 1);
+	let old = prepare(&f.store, TENANT, f.revision)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(old.generations.len(), 2);
+	assert_eq!(f.calls(), 2);
+
+	let mut spec = sibling.configuration().unwrap();
+	spec.max_results += 1;
+	let changed = service::configure(
+		&f.store,
+		&f.actor,
+		sibling.thread_id,
+		semantic::ConfigureIndex {
+			expected_revision: sibling.revision,
+			acknowledge_memory_embeddings: false,
+			spec,
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(changed.revision, sibling.revision + 1);
+	assert!(matches!(
+		old.activate(&f.store).await,
+		Err(Error::Conflict(_))
+	));
+	f.assert_pending().await;
+	let current = service::get_index(&f.store, &f.actor, sibling.thread_id)
+		.await
+		.unwrap();
+	assert_eq!(current.collection, changed.collection);
+	assert_eq!(current.revision, changed.revision);
+
+	semantic::worker::sweep(&f.store).await.unwrap();
+	f.expire().await;
+	rebuild(&f.store, TENANT, f.revision).await.unwrap();
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	f.store
+		.pool
+		.atomic(&scope, async |tx| {
+			let settings = embedding_settings::read(tx, TENANT).await?;
+			assert_eq!(settings.active, reference("e"));
+			assert_eq!(settings.revision, f.revision + 1);
+			assert!(settings.pending.is_none());
+			let indexes = tenant_indexes(tx, TENANT).await?;
+			assert_eq!(indexes.len(), 2);
+			for before in [&f.original, &changed] {
+				let index = indexes
+					.iter()
+					.find(|row| row.thread_id == before.thread_id)
+					.unwrap();
+				assert_ne!(index.collection, before.collection);
+				assert_eq!(index.revision, before.revision + 1);
+				assert_eq!(
+					index.configuration()?.max_results,
+					before.configuration()?.max_results
+				);
+				let live = sources(tx, index, false).await?;
+				assert_eq!(live.len(), 1);
+				assert_eq!(live[0].entry.state, "READY");
+				assert_eq!(live[0].entry.index_revision, index.revision);
+			}
+			Ok(())
+		})
+		.await
+		.unwrap();
 }
