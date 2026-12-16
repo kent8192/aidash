@@ -93,7 +93,65 @@ struct JudgeCandidate {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct JudgeReceipt {
 	fingerprint: String,
-	judgment: Judgment,
+	outcome: RecordedOutcome,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RecordedOutcome {
+	Verdict(Judgment),
+	ProviderFailure(String),
+	ContextOverflow,
+}
+
+const INVALID_JUDGMENT: &str = "The Goal judge returned invalid JSON after retry.";
+
+impl RecordedOutcome {
+	/// Only final responses enter the receipt. In particular, a database
+	/// conflict from an adapter must remain a typed error at the owner.
+	fn from_response(
+		response: &aidash_application::Result<aidash_domain::provider::ModelResponse>,
+		index: u8,
+	) -> Option<Self> {
+		use aidash_application::Error as AppError;
+		match response {
+			Ok(answer) => {
+				if answer.tool_calls.is_empty()
+					&& let Ok(judgment) = Judgment::parse(&answer.text)
+				{
+					Some(Self::Verdict(judgment))
+				} else {
+					(index == 1).then(|| Self::ProviderFailure(INVALID_JUDGMENT.into()))
+				}
+			}
+			Err(AppError::ContextOverflow) => Some(Self::ContextOverflow),
+			Err(error)
+				if error.provider_refused()
+					|| matches!(
+						error,
+						AppError::SemanticUnavailable
+							| AppError::InferenceStalled
+							| AppError::Upstream(_)
+					) =>
+			{
+				Some(Self::ProviderFailure(error.to_string()))
+			}
+			Err(_) => None,
+		}
+	}
+}
+
+impl JudgeReceipt {
+	fn replay(&self, fingerprint: &str) -> Result<Decision> {
+		if fingerprint != self.fingerprint {
+			return Ok(Decision::Changed);
+		}
+		match &self.outcome {
+			RecordedOutcome::Verdict(j) => Ok(Decision::Verdict(j.clone())),
+			RecordedOutcome::ProviderFailure(message) => Err(Error::Invalid(message.clone())),
+			RecordedOutcome::ContextOverflow => unavailable(Error::ContextOverflow),
+		}
+	}
 }
 
 impl JudgeCandidate {
@@ -201,7 +259,10 @@ pub(super) async fn drive_settlement(
 	let creator_run_id = match active_subnode_creator(f, scope, root_thread_id).await {
 		Ok(Some(id)) => id,
 		Ok(None) => return deferred.map_or(Ok(()), Err),
-		Err(e) => return Err(deferred.unwrap_or(e)),
+		Err(error) => {
+			defer_error(&mut deferred, error);
+			return deferred.map_or(Ok(()), Err);
+		}
 	};
 	let mut pass = SettlementPass::default();
 	let mut wake_failed = deferred.is_some();
@@ -221,7 +282,7 @@ pub(super) async fn drive_settlement(
 		pass.visited.append(&mut pass.selected);
 		match advanced {
 			Err(error) => {
-				deferred.get_or_insert(error);
+				defer_error(&mut deferred, error);
 				if !selected {
 					break;
 				}
@@ -235,7 +296,7 @@ pub(super) async fn drive_settlement(
 				if let Err(error) =
 					settle_candidate(f, scope, &candidate, outcome, nonblocking_lock).await
 				{
-					deferred.get_or_insert(error);
+					defer_error(&mut deferred, error);
 					continue;
 				}
 				pass.wake = true;
@@ -248,7 +309,7 @@ pub(super) async fn drive_settlement(
 			&& let Err(error) =
 				super::continue_pending(f, scope, root_thread_id, creator_run_id).await
 		{
-			deferred.get_or_insert(error);
+			defer_error(&mut deferred, error);
 			wake_failed = true;
 		}
 	}
@@ -264,11 +325,7 @@ async fn judge_item(
 		Err(err) => unavailable(err).map(|d| (d, None)),
 		Ok(snapshot) => {
 			let decision = if let Some(receipt) = &candidate.receipt {
-				Ok(if receipt.fingerprint == snapshot.fingerprint {
-					Decision::Verdict(receipt.judgment.clone())
-				} else {
-					Decision::Changed
-				})
+				receipt.replay(&snapshot.fingerprint)
 			} else if let Some(judgment) = snapshot.refusal() {
 				Ok(Decision::Verdict(judgment))
 			} else if let Some(goal) = &candidate.goal {
@@ -285,12 +342,17 @@ async fn judge_item(
 }
 
 fn needs_owner(error: &Error) -> bool {
-	error.is_database()
-		|| batch::requires_rollback(error)
-		|| matches!(
-			error,
-			Error::StaleInference | Error::TransactionPending | Error::PolicyBusy { .. }
-		)
+	error.is_database() || batch::requires_rollback(error)
+}
+
+fn defer_error(deferred: &mut Option<Error>, error: Error) {
+	// A business error from another item must not hide a retryable SQLSTATE.
+	if deferred
+		.as_ref()
+		.is_none_or(|previous| !previous.is_transient_database() && error.is_transient_database())
+	{
+		*deferred = Some(error);
+	}
 }
 
 /// The caller owns retries. A genuine provider failure becomes one durable
@@ -919,7 +981,8 @@ fn matches_snapshot(state: &Saved, c: &JudgeCandidate) -> bool {
 		&& rec.output_dir == c.output_dir
 		&& exec.revision == c.exec.revision
 		&& exec.phase == c.exec.phase
-		&& exec.judge_until.is_some() == c.exec.judge_until.is_some()
+		&& exec.judge_until.is_some()
+		&& c.exec.judge_until.is_some()
 		&& exec.judge_generation == c.exec.judge_generation
 		&& exec.judge_not_yet_attempts == c.judge_round
 		&& exec.next_seq == c.exec.next_seq
@@ -962,9 +1025,7 @@ where
 			return Ok(decision);
 		}
 	}
-	Err(Error::Invalid(
-		"The Goal judge returned invalid JSON after retry.".into(),
-	))
+	Err(Error::Invalid(INVALID_JUDGMENT.into()))
 }
 
 async fn run_item_goal_judge(
@@ -1014,13 +1075,10 @@ async fn run_item_goal_judge(
 					)
 					.await?;
 				}
-				if let Ok(answer) = &response
-					&& answer.tool_calls.is_empty()
-					&& let Ok(judgment) = Judgment::parse(&answer.text)
-				{
+				if let Some(outcome) = RecordedOutcome::from_response(&response, index) {
 					let receipt = JudgeReceipt {
 						fingerprint: snapshot.fingerprint.clone(),
-						judgment,
+						outcome,
 					};
 					SubnodeOperationReceipt::save(
 						tx,
@@ -1164,9 +1222,7 @@ async fn prepare_judge_call(
 		// Both attempts of this round already ran. Do not pay for two more
 		// on every evaluation.
 		if attempt_index == 0 && known.iter().all(|id| persisted.contains(id)) {
-			return Err(Error::Invalid(
-				"The Goal judge returned invalid JSON after retry.".into(),
-			));
+			return Err(Error::Invalid(INVALID_JUDGMENT.into()));
 		}
 		if persisted.contains(&attempt_id) {
 			attempt_id = Uuid::new_v4();
@@ -1353,11 +1409,9 @@ async fn record_judge_failure(
 			if item_task.status.is_terminal() {
 				return Ok(());
 			}
-			if candidate.exec.judge_until.is_some() {
-				candidate
-					.lease(access.tx.native_mut(), &mut state, JudgeAction::Release)
-					.await?;
-			}
+			candidate
+				.lease(access.tx.native_mut(), &mut state, JudgeAction::Release)
+				.await?;
 			if let Some(queue_rt) = state.runtime.queues.get_mut(&candidate.queue_name) {
 				queue_rt.update_progress(&candidate.item_id, |prog| {
 					super::push_progress_event(
@@ -2084,6 +2138,37 @@ mod tests {
 			output_tokens: 0,
 			usage_complete: true,
 			reported: Default::default(),
+		}
+	}
+
+	#[test]
+	fn judgment_receipt_replays_only_a_final_response_for_the_same_evidence() {
+		use aidash_application::Error as AppError;
+		for conflict in [
+			AppError::TemporaryDatabase(Box::new(Error::TransactionPending)),
+			AppError::Port(Box::new(Error::StaleInference)),
+			AppError::PolicyBusy { retry_after: 1 },
+			AppError::RunLockContended,
+		] {
+			assert!(RecordedOutcome::from_response(&Err(conflict), 1).is_none());
+		}
+		let malformed = Ok(model_text_response("not json"));
+		assert!(RecordedOutcome::from_response(&malformed, 0).is_none());
+		for response in [
+			malformed,
+			Err(AppError::ProviderRejected {
+				status: 503,
+				reason: "provider busy".into(),
+			}),
+		] {
+			let receipt = JudgeReceipt {
+				fingerprint: "before".into(),
+				outcome: RecordedOutcome::from_response(&response, 1).unwrap(),
+			};
+			let stored: JudgeReceipt =
+				serde_json::from_value(serde_json::to_value(receipt).unwrap()).unwrap();
+			assert!(matches!(stored.replay("after"), Ok(Decision::Changed)));
+			assert!(matches!(stored.replay("before"), Err(Error::Invalid(_))));
 		}
 	}
 
@@ -3047,20 +3132,47 @@ mod tests {
 		assert!(attempt.judge_retry_at.is_none());
 		check.rollback().await.unwrap();
 
-		// Failures 1, 2, 3 record backoff without entering JudgmentHold.
-		for _ in 1..=4 {
-			let mut tx = store.pool.begin(&scope).await.unwrap();
-			let loaded = super::super::super::journal::read(&mut *tx, card.id)
-				.await
-				.unwrap()
-				.unwrap();
-			tx.commit().await.unwrap();
-			let mut cand = candidate_p1.clone();
-			cand.exec = loaded.runtime.queues["pages"].executions["p1"].clone();
-
-			settle_candidate(&fed, &scope, &cand, Err(Error::SemanticUnavailable), false)
-				.await
-				.unwrap();
+		// Advance only the reservation command's clock to the recorded
+		// backoff boundary, with a distinct, fenced lease on every try.
+		let mut cand = candidate_p1.clone();
+		for failure in 1_u32..=4 {
+			if failure > 1 {
+				let mut tx = store.pool.begin(&scope).await.unwrap();
+				let mut loaded = super::super::super::journal::read(&mut *tx, card.id)
+					.await
+					.unwrap()
+					.unwrap();
+				let attempt = loaded.state.current_attempt("pages", "p1").unwrap();
+				let retry_at = attempt.judge_retry_at.unwrap();
+				assert_eq!(attempt.judge_failures, failure - 1);
+				let (event, _) = loaded
+					.append(
+						&mut *tx,
+						JournalChange::JudgeLease {
+							queue: "pages".into(),
+							item: "p1".into(),
+							task: t1.id,
+							attempt: 1,
+							generation: u64::from(failure),
+							action: JudgeAction::Reserve,
+						},
+						format!("test-lease-{failure}"),
+						None,
+						retry_at,
+					)
+					.await
+					.unwrap();
+				assert!(matches!(event.change, JournalChange::JudgeLease { .. }));
+				cand.exec = sync_queue(&mut loaded, "pages").unwrap().executions["p1"].clone();
+				tx.commit().await.unwrap();
+			}
+			// Concurrent recovery can observe a paid result before the first
+			// caller applies it. The second application cannot spend another retry.
+			for _ in 0..2 {
+				settle_candidate(&fed, &scope, &cand, Err(Error::SemanticUnavailable), false)
+					.await
+					.unwrap();
+			}
 		}
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();

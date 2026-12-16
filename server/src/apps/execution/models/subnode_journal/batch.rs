@@ -27,7 +27,15 @@ pub(crate) fn conflicted(error: &Error) -> bool {
 /// nor a transient database abort can be converted to a partial success.
 /// Only a sequence conflict is retried by the Journal loop.
 pub(crate) fn requires_rollback(error: &Error) -> bool {
-	conflicted(error) || error.is_transient_database()
+	conflicted(error)
+		|| error.is_transient_database()
+		|| matches!(
+			error,
+			Error::StaleInference
+				| Error::TransactionPending
+				| Error::PolicyBusy { .. }
+				| Error::RunLockContended
+		)
 }
 
 pub(crate) async fn scope<T>(future: impl Future<Output = T>) -> T {
