@@ -317,11 +317,8 @@ pub(super) async fn release_layer(
 		preservation::Claim::Legacy | preservation::Claim::Original => {}
 	}
 	use aidash_application::ports::capabilities::execution_pod::ExecutionPodRuntime as _;
-	bound_runner(store, tenant, binding)
-		.await?
-		.delete(&space.to_string())
-		.await
-		.map_err(Error::from)?;
+	// Exercise the write set before deleting the volume. The Runner
+	// validates the old fence on a separate connection until commit.
 	TaskPod::objects()
 		.delete_with_executor(&mut *tx, pod.id)
 		.await
@@ -331,6 +328,11 @@ pub(super) async fn release_layer(
 		.save_with_executor(&mut *tx, &layer)
 		.await
 		.map_err(DbError::from)?;
+	bound_runner(store, tenant, binding)
+		.await?
+		.delete(&space.to_string())
+		.await
+		.map_err(Error::from)?;
 	let freed_bytes = pod.storage_bytes.max(0) as u64;
 	let restore_bytes = layer.restore_bytes;
 	tx.commit().await?;

@@ -895,19 +895,15 @@ async fn release_waiting_or_paused_holder(
 	} else {
 		None
 	};
-	// A worker can wake up or hold the Run lock between capture and revalidation.
-	// The Runner drops a retained archive once a newer generation adopts
-	// the Pod or a delete is confirmed (layer_checkpoint.reclaim_waiting_release).
-	let retain_snapshot = verified.is_some() && !still_idle;
-	let Some((pod, mut layer)) = verified.filter(|_| !retain_snapshot) else {
+	// A wake or a metadata change invalidates this attempt. An earlier purge
+	// can still be waiting for confirmation, with this archive as its only
+	// copy. The Runner reclaims it on adoption of a newer incarnation or
+	// confirmed deletion (layer_checkpoint.reclaim_waiting_release).
+	let Some((pod, mut layer)) = verified.filter(|_| still_idle) else {
 		bases::collect_version(&mut *tx, holder.space, captured_inherited_id).await?;
 		tx.commit().await?;
-		if !retain_snapshot && !from_checkpoint {
-			let _ = snapshot.release().await;
-		}
 		return Ok(ReleaseStep::Skipped);
 	};
-	// Collection after deletion must not discover a busy FK cascade.
 	locks::versions(&mut *tx, holder.space).await?;
 	// Pin the incarnation we locked. Runner checks its fence on a separate
 	// connection, which cannot see the next Layer generation before commit.
@@ -995,24 +991,16 @@ async fn release_waiting_or_paused_holder(
 	)
 	.execute(&mut *tx)
 	.await?;
-	match bound_runner(store, &holder.tenant, delete_binding)
-		.await?
-		.delete(&holder.space.to_string())
-		.await
-		.map_err(Error::from)
-	{
-		Ok(()) => {}
-		Err(error) if is_layer_gone(&error) => {}
-		Err(error) => return Err(error),
-	}
+	// A confirmed purge can also remove the Runner's retained archive.
+	// Finish SQL writes, including FK cascades, before sending it. The
+	// directory still sees the original committed ownership until commit.
 	TaskPod::objects()
 		.delete_with_executor(&mut *tx, pod.id)
 		.await
 		.map_err(DbError::from)?;
 	bases::collect_versions(&mut *tx, holder.space).await?;
-	// The Runner directory reads the last committed placement on a separate
-	// connection. Freeze the cleanup request under its fence before commit.
-	// A rollback drops the unpolled request and keeps the archive for retry.
+	// Validate the release request now but send it only after commit.
+	// A refused purge drops this future and rolls back the staged writes.
 	let cleanup = if from_checkpoint {
 		None
 	} else {
@@ -1024,6 +1012,16 @@ async fn release_waiting_or_paused_holder(
 				.map_err(Error::from)?,
 		)
 	};
+	match bound_runner(store, &holder.tenant, delete_binding)
+		.await?
+		.delete(&holder.space.to_string())
+		.await
+		.map_err(Error::from)
+	{
+		Ok(()) => {}
+		Err(error) if is_layer_gone(&error) => {}
+		Err(error) => return Err(error),
+	}
 	tx.commit().await?;
 	if let Some(request) = cleanup
 		&& let Err(error) = request.await
