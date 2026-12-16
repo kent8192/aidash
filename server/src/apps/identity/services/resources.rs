@@ -441,6 +441,7 @@ impl Access {
 		let Some(_visit) = self.checking_reads.enter(key.clone()) else {
 			return Ok(true);
 		};
+		let _recheck = aidash_harness::execution::timings::read_recheck();
 		let walk = self.begin_read_walk(DecisionOwner::Run(run), outermost);
 		let coordinator = self.dependency_frontier.is_none();
 		if coordinator {
