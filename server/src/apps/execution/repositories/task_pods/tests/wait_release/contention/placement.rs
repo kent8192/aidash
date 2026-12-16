@@ -177,25 +177,47 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 		rig.insert_run(idle.id, "waiting", "WAITING", None).await;
 		let placed = rig.place_task(idle.id).await.unwrap();
 		rig.start_pod(&placed).await;
-		Some((idle.id, refresh))
+		Some((placed, refresh))
 	} else {
 		None
 	};
 	assert_eq!(queue.fence(task).await, existing);
 	timeout(WATCHDOG, async {
-		if let Some((holder, _)) = &barrier {
-			// The old owner must finish before reclaim. Gate the new owner's
-			// refresh at the same point, after the purge and before allocation.
-			queue.request_reclaim(*holder, "cluster").await;
+		if let Some((placed, _)) = &barrier {
+			// Only the committed release receipt invalidates the old CSI
+			// reading. Do not clear the cache from the test.
+			let holder = placed.fence.task_id;
+			queue.request_reclaim(holder, "cluster").await;
 			task_pods::wait_release::maintain(&rig.store).await.unwrap();
-			rig.assert_stowing(*holder).await;
-			rig.finish_stow(*holder).await;
-			task_pods::cluster::invalidate(&rig.store);
-			rig.runner.lock().unwrap().refresh = Some(trigger);
+			rig.assert_stowing(holder).await;
+			super::super::stopped(rig, placed).await;
+			for _ in 0..3 {
+				task_pods::outbox::run_layer_now(&rig.store, placed.layer_id)
+					.await
+					.unwrap();
+			}
+			let saved = rig.layer(holder).await;
+			assert_eq!(saved.state, "stowed");
+			assert!(saved.restore.is_some());
+			assert!(!saved.has_volume);
+			let mut runner = rig.runner.lock().unwrap();
+			for route in ["/layer/checkpoint", "/layer/release"] {
+				assert_eq!(
+					runner
+						.calls
+						.iter()
+						.filter(|path| path.ends_with(route))
+						.count(),
+					1
+				);
+			}
+			runner.refresh = Some(trigger);
 		}
 		let prior_wait = queue.capacity_wait().await;
 		assert_eq!(prior_wait.as_deref(), reclaim.then_some("cluster"));
-		queue.contend(barrier).await;
+		queue
+			.contend(barrier.map(|(placed, refresh)| (placed.fence.task_id, refresh)))
+			.await;
 		assert_eq!(queue.capacity_wait().await, prior_wait);
 		assert_eq!(queue.fence(task).await, existing);
 		// Retry only after releasing the parent. Both a retry and a later

@@ -254,6 +254,31 @@ async fn purge_reserves_checkpoint_cascade_before_removing_the_volume(
 	assert!(busy.has_database_code("55P03"), "{busy:?}");
 	assert!(rig.runner.lock().unwrap().calls.is_empty());
 	other.rollback().await.unwrap();
+	// Outbox acknowledgement locks the command before the slot. A
+	// concurrent purge must yield the slot instead of waiting in reverse.
+	let command = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("execution_task_layer_commands")
+			.and_where(Expr::col("layer_id").eq(Expr::value(binding.layer_id)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(rig.store.control_pool.in_scope(&rig.scope))
+	.await
+	.unwrap();
+	let other = hold(
+		&rig,
+		"execution_task_layer_commands",
+		command,
+		LockType::Update,
+	)
+	.await;
+	let busy = timeout(LIMIT, purge()).await.unwrap().unwrap_err();
+	assert!(busy.has_database_code("55P03"), "{busy:?}");
+	assert!(rig.runner.lock().unwrap().calls.is_empty());
+	other.rollback().await.unwrap();
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let rows = lifecycle::load(&mut tx, binding.layer_id)
 		.await
