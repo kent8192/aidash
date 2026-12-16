@@ -1301,7 +1301,14 @@ test("an empty receiver Tool Ask page continues to Home asks", async ({
 
 async function restoreFromTrash(
   page: Page,
-  outcome: "lost" | "revoked" | "conflict" | "refused" | "preflight",
+  outcome:
+    | "lost"
+    | "revoked"
+    | "conflict"
+    | "refused"
+    | "preflight"
+    | "malformed"
+    | "busy",
 ) {
   const { errors } = await setup(page);
   const requests: unknown[] = [];
@@ -1325,6 +1332,10 @@ async function restoreFromTrash(
         return route.fulfill({ json: { status: "conflict", paths: [path] } });
       if (outcome === "revoked")
         return route.fulfill({ status: 502, body: "Gateway error" });
+      if (outcome === "malformed")
+        return route.fulfill({ json: { status: "published" } });
+      if (outcome === "busy")
+        return route.fulfill({ status: 503, json: { error: "POLICY_BUSY" } });
       return route.abort("connectionreset");
     }
     const query = new URL(request.url()).searchParams;
@@ -1412,10 +1423,24 @@ test("a revoked Drive read after an uncertain restore hides cached trash", async
   expect(errors).toEqual([]);
 });
 
+test("a Drive restore with an incomplete receipt reads the current folder once", async ({
+  page,
+}) => {
+  const { requests, reads, errors } = await restoreFromTrash(page, "malformed");
+  await expect(
+    page.getByText(unconfirmedRestore, { exact: false }),
+  ).toBeVisible();
+  await expect.poll(() => reads.at(-1)).toBe("prefix=books");
+  expect(reads.filter((query) => query === "prefix=books")).toHaveLength(1);
+  expect(requests).toEqual([restoreRequest]);
+  expect(errors).toEqual([]);
+});
+
 for (const [outcome, message] of [
   ["conflict", "Files changed since the version you used."],
   ["refused", "Trash expired"],
   ["preflight", "Cannot check the file"],
+  ["busy", "The change was not applied"],
 ] as const) {
   test(`a Drive restore with a known ${outcome} is not ambiguous`, async ({
     page,
@@ -1429,3 +1454,90 @@ for (const [outcome, message] of [
     expect(errors).toEqual([]);
   });
 }
+
+test("an uncertain Drive upload receipt refreshes the open folder without another upload", async ({
+  page,
+}) => {
+  const { errors } = await setup(page);
+  const id = "11111111-1111-4111-8111-111111111111";
+  const transfers: string[] = [];
+  const publications: unknown[] = [];
+  await page.route("**/api/uploads**", (route) => {
+    const request = route.request();
+    transfers.push(request.method());
+    if (request.method() === "POST")
+      return route.fulfill({
+        status: 201,
+        headers: {
+          "Tus-Resumable": "1.0.0",
+          Location: `/api/uploads/${id}`,
+          "Upload-Offset": "0",
+        },
+      });
+    return route.fulfill({
+      status: 204,
+      headers: {
+        "Tus-Resumable": "1.0.0",
+        "Upload-Offset": String(request.postDataBuffer()?.length ?? 0),
+      },
+    });
+  });
+  await page.route("**/api/nodes/first/drive/file?*", (route) =>
+    route.fulfill({ status: 404, json: { error: "No file" } }),
+  );
+  await page.route("**/api/nodes/first/drive/uploads", (route) => {
+    publications.push(route.request().postDataJSON());
+    return route.fulfill({
+      status: 409,
+      json: { error: "DRIVE_PUBLICATION_UNCONFIRMED" },
+    });
+  });
+  await page.route(/\/api\/nodes\/first\/drive(\?.*)?$/, (route) => {
+    const published = publications.length > 0;
+    return route.fulfill({
+      json: {
+        drive: { closed: false, head: published ? 4 : 3 },
+        files: published
+          ? [
+              {
+                path: "page.txt",
+                size: 3,
+                media_type: "text/plain",
+                added_in_version: 4,
+              },
+            ]
+          : [],
+        versions: [],
+        trash: [],
+        drive_bytes: published ? 3 : 0,
+        scratch_capacity_bytes: null,
+        scratch_bytes: null,
+        can_write: true,
+        can_administer: false,
+        next_after: null,
+        index_confirmations: [],
+      },
+    });
+  });
+  await page.goto("/settings?view=nodes");
+  await page.getByRole("button", { name: "Upload", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Upload" });
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "page.txt",
+    mimeType: "text/plain",
+    buffer: Buffer.from("one"),
+  });
+  await dialog.getByRole("button", { name: "Upload", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByText("Could not confirm whether the file was saved.", {
+      exact: false,
+    }),
+  ).toBeVisible();
+  await expect(page.getByText("page.txt", { exact: true })).toBeVisible();
+  expect(transfers).toEqual(["POST", "PATCH"]);
+  expect(publications).toEqual([
+    { upload_id: id, path: "page.txt", base_version: "new", index: true },
+  ]);
+  expect(errors).toEqual([]);
+});
