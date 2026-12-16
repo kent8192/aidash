@@ -2532,6 +2532,195 @@ mod tests {
 		.unwrap()
 	}
 
+	/// Deliver through the real ledger before the Collector places the result on hold.
+	async fn held_result(fx: &OutboxFixture) -> (Saved, Uuid, Uuid, Uuid) {
+		use aidash_domain::topology::work_queue::delivery::{Action, Decision, Reason};
+		let thread = fx.create_thread("Collector").await;
+		let (task, run) = fx
+			.seed_member_run(thread, "collector", SeedState::Live)
+			.await;
+		let (item, _) = fx
+			.seed_member_run(
+				fx.create_thread("Item").await,
+				"item",
+				SeedState::TerminalFailed,
+			)
+			.await;
+		let mut saved = empty_saved(collector_topology(), None);
+		saved
+			.runtime
+			.members
+			.insert("collector".into(), test_member(task, Some(run)));
+		let id = add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		deliver_or_defer_item_notices(
+			&fx.store,
+			&mut tx,
+			&mut saved,
+			fx.card_id,
+			"pages",
+			"p1",
+			vec![Notice {
+				recipient: Some("collector".into()),
+				messages: vec![format!("delivery_ref: {id}\npage 1 done")],
+			}],
+		)
+		.await
+		.unwrap();
+		assert_eq!(run_input_count(&mut *tx, run).await, 1);
+		tx.commit().await.unwrap();
+		saved
+			.runtime
+			.queues
+			.get_mut("pages")
+			.unwrap()
+			.update_progress("p1", |progress| {
+				let delivery = progress.deliveries.get_mut(&id).unwrap();
+				delivery.requests = Some(BTreeSet::new());
+				delivery
+					.decide(
+						0,
+						Decision {
+							decision: Action::Hold,
+							reason: Some(Reason::Access),
+							explanation: None,
+						},
+					)
+					.unwrap();
+			})
+			.unwrap();
+		(saved, run, thread, id)
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn borrowed_recheck_audits_the_denied_recipient_and_retries_after_policy_change(
+		#[future] database: DatabaseFixture,
+	) {
+		use crate::apps::identity::models::AuthorizationDecision;
+
+		let fx = OutboxFixture::new(database.await).await;
+		let f = fx._database.federation(fx.store.clone());
+		let (mut saved, run, thread, id) = held_result(&fx).await;
+		let auth = crate::authorization::Authorization {
+			pool: fx.store.pool.clone(),
+		};
+		let prior = auth.snapshot("acme").await.unwrap();
+		let mut policy = serde_json::to_value(&prior.bundle).unwrap();
+		policy["policies"].as_array_mut().unwrap().push(json!({
+			"id": "collector-denied", "effect": "deny", "subjects": {"ids":[fx.agent_subject]},
+			"actions":["thread.read"], "resources":{"kinds":["thread"]}
+		}));
+		let denied = auth
+			.replace(
+				"acme",
+				prior.revision,
+				serde_json::from_value(policy).unwrap(),
+				"deployment_administrator",
+			)
+			.await
+			.unwrap();
+
+		// The pass owner can read this Thread. The recipient's agent cannot.
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let resource = owner.thread(thread).await.unwrap();
+		owner.require(&resource, "thread.read").await.unwrap();
+		native::borrowed(deliveries::recheck(&mut owner, &f, &fx.scope, &mut saved))
+			.await
+			.unwrap();
+		assert!(
+			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
+		);
+		assert_eq!(owner.subjects, [fx.identity.subject.clone()]);
+		assert_eq!(owner.read_run, None);
+		assert_eq!(run_input_count(&mut **owner.tx, run).await, 1);
+		let error = owner
+			.finish::<()>(Err(Error::Conflict("abort pass".into())))
+			.await
+			.unwrap_err();
+		assert!(matches!(error, Error::Conflict(_)));
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let decisions = AuthorizationDecision::objects()
+			.filter(AuthorizationDecision::field_run_id().eq(Some(run)))
+			.filter(AuthorizationDecision::field_revision().eq(denied.revision))
+			.filter(AuthorizationDecision::field_subject().eq(fx.agent_subject.clone()))
+			.filter(AuthorizationDecision::field_action().eq("thread.read".to_owned()))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap();
+		assert_eq!(decisions.len(), 1);
+		assert_eq!(decisions[0].resource_id, thread.to_string());
+		assert_eq!(decisions[0].decision.0["allowed"], false);
+		tx.commit().await.unwrap();
+
+		auth.replace(
+			"acme",
+			denied.revision,
+			prior.bundle,
+			"deployment_administrator",
+		)
+		.await
+		.unwrap();
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		for _ in 0..2 {
+			native::borrowed(deliveries::recheck(&mut owner, &f, &fx.scope, &mut saved))
+				.await
+				.unwrap();
+		}
+		assert!(
+			!saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
+		);
+		owner.finish(Ok(())).await.unwrap();
+		let inputs = fx.store.run_inputs(&fx.scope, run).await.unwrap();
+		assert_eq!(inputs.len(), 2);
+		let notice: Value = serde_json::from_str(&inputs.last().unwrap().content).unwrap();
+		assert_eq!(
+			notice["delivery_updates"],
+			json!([{
+				"delivery_ref": id, "status":"verification_available", "version":1
+			}])
+		);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn borrowed_recheck_rejects_a_revoked_recipient_credential(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let f = fx._database.federation(fx.store.clone());
+		let (mut saved, run, _, id) = held_result(&fx).await;
+		let auth = crate::authorization::Authorization {
+			pool: fx.store.pool.clone(),
+		};
+		let mut sender = fx.identity.clone();
+		sender.credential_id = auth
+			.issue_credential("acme", "alice", 3600, "deployment_administrator")
+			.await
+			.unwrap()
+			.credential
+			.id;
+		auth.revoke_credential("acme", fx.identity.credential_id)
+			.await
+			.unwrap();
+		let mut owner = Access::begin(&fx.store, &sender).await.unwrap();
+		let result =
+			native::borrowed(deliveries::recheck(&mut owner, &f, &fx.scope, &mut saved)).await;
+		let error = owner.finish(result).await.unwrap_err();
+		assert!(
+			matches!(
+				error,
+				Error::CredentialUnauthorized(crate::error::CredentialReason::Revoked)
+			),
+			"{error:?}"
+		);
+		assert!(
+			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
+		);
+		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 1);
+	}
+
 	#[rstest::rstest]
 	#[tokio::test]
 	async fn busy_second_receiver_rolls_back_both_notices_but_not_a_sibling(
@@ -2973,9 +3162,10 @@ mod tests {
 		//    and repeating `reconcile` is idempotent.
 		{
 			let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
-			let changed = reconcile(&mut access, &fx.store, fx.card_id, &mut saved)
-				.await
-				.unwrap();
+			let changed =
+				native::borrowed(reconcile(&mut access, &fx.store, fx.card_id, &mut saved))
+					.await
+					.unwrap();
 			assert!(changed);
 			assert_eq!(run_input_count(&mut **access.tx, live_run).await, 1);
 
