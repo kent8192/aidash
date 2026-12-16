@@ -2741,6 +2741,208 @@ mod tests {
 
 	#[rstest::rstest]
 	#[tokio::test]
+	async fn borrowed_recheck_yields_a_busy_grant_and_retries_after_release(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let f = fx._database.federation(fx.store.clone());
+		let (mut saved, run, _, id) = held_result(&fx).await;
+		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
+		native::query(
+			&Query::select()
+				.column(Alias::new("run_id"))
+				.from(Alias::new("authorization_execution"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.lock(reinhardt::query::LockType::Update)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *holder)
+		.await
+		.unwrap();
+
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let result = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			native::borrowed(deliveries::recheck(
+				&mut owner,
+				&f,
+				&mut BTreeSet::new(),
+				&mut saved,
+			)),
+		)
+		.await
+		.expect("the pass waited on the recipient grant");
+		let error = owner.finish(result).await.unwrap_err();
+		assert!(
+			error.has_database_code("55P03") && error.is_transient_database(),
+			"{error:?}"
+		);
+		assert!(
+			saved.runtime.queues["pages"].executions["p1"].deliveries[&id].waiting_for_evidence
+		);
+		assert_eq!(run_input_count(&mut *holder, run).await, 1);
+		holder.rollback().await.unwrap();
+
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let result = native::borrowed(deliveries::recheck(
+			&mut owner,
+			&f,
+			&mut BTreeSet::new(),
+			&mut saved,
+		))
+		.await;
+		owner.finish(result).await.unwrap();
+		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 2);
+	}
+
+	struct PendingOrigin {
+		source: Uuid,
+		entered: tokio::sync::Notify,
+	}
+
+	#[async_trait::async_trait]
+	impl aidash_application::ports::accounts::Authority for PendingOrigin {
+		async fn validate_interactive(&self, _: Uuid, _: Uuid) -> aidash_application::Result<()> {
+			panic!("a recipient has no interactive session")
+		}
+		async fn validate_origin(&self, source: Uuid) -> aidash_application::Result<()> {
+			assert_eq!(source, self.source);
+			Ok(())
+		}
+		async fn origin_binding(
+			&self,
+			_: Uuid,
+		) -> aidash_application::Result<aidash_domain::accounts::DurableOrigin> {
+			panic!("an automatic retry must keep the saved origin")
+		}
+		async fn validate_bound_origin_within_t(
+			&self,
+			_: &aidash_domain::accounts::DurableOrigin,
+		) -> aidash_application::Result<()> {
+			panic!("delivery needs an online check")
+		}
+		async fn validate_bound_origin(
+			&self,
+			origin: &aidash_domain::accounts::DurableOrigin,
+		) -> aidash_application::Result<()> {
+			assert_eq!(origin.identity_id, self.source);
+			assert_eq!(origin.account_id, Some(self.source));
+			assert_eq!(origin.suspension_epoch, Some(3));
+			assert_eq!(origin.source_disable_epoch, Some(2));
+			self.entered.notify_one();
+			std::future::pending().await
+		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn cancelling_the_online_recipient_check_rolls_back_the_pass_prefix(
+		#[future] database: DatabaseFixture,
+	) {
+		use aidash_application::ports::authorization::dashboard::{AccountPolicy, Issuer};
+		use std::sync::Arc;
+
+		let mut fx = OutboxFixture::new(database.await).await;
+		let (mut saved, run, _, _) = held_result(&fx).await;
+		let source = Uuid::new_v4();
+		let mapping = Uuid::new_v4();
+		let issuer = "https://issuer.example.test";
+		let mut tx = fx._database.begin_fixture().await;
+		for insert in [
+			Query::insert()
+				.into_table(Alias::new("dashboard_identities"))
+				.columns(["id", "issuer", "subject", "last_valid_at"].map(Alias::new))
+				.values_panic([
+					Expr::value(source),
+					Expr::value(issuer),
+					Expr::value("alice"),
+					Expr::value(chrono::Utc::now()),
+				])
+				.to_string(PostgresQueryBuilder),
+			Query::insert()
+				.into_table(Alias::new("dashboard_mappings"))
+				.columns(
+					["id", "identity_id", "tenant", "subject", "credential_id"].map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(mapping),
+					Expr::value(source),
+					Expr::value("acme"),
+					Expr::value("alice"),
+					Expr::value(fx.identity.credential_id),
+				])
+				.to_string(PostgresQueryBuilder),
+			Query::insert()
+				.into_table(Alias::new("dashboard_execution_origins"))
+				.columns(
+					[
+						"run_id",
+						"tenant",
+						"identity_id",
+						"mapping_id",
+						"account_id",
+						"suspension_epoch",
+						"source_disable_epoch",
+					]
+					.map(Alias::new),
+				)
+				.values_panic([
+					Expr::value(run),
+					Expr::value("acme"),
+					Expr::value(source),
+					Expr::value(mapping),
+					Expr::value(source),
+					Expr::value(3_i64),
+					Expr::value(2_i64),
+				])
+				.to_string(PostgresQueryBuilder),
+		] {
+			native::query(&insert).execute(&mut *tx).await.unwrap();
+		}
+		tx.commit().await.unwrap();
+		let authority = Arc::new(PendingOrigin {
+			source,
+			entered: tokio::sync::Notify::new(),
+		});
+		fx.store.pool = fx
+			.store
+			.pool
+			.clone()
+			.with_dashboard_policy(Some(AccountPolicy {
+				authority: Some(authority.clone()),
+				issuers: Arc::new(Issuer(issuer.into())),
+				personal_tenants: false,
+				demo_data: false,
+			}));
+		let f = fx._database.federation(fx.store.clone());
+		let mut owner = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		notify_run_caused(
+			&fx.store,
+			&mut owner.tx,
+			run,
+			"prefix",
+			format!("{TEAM_NOTICE_PREFIX}prefix:{run}"),
+			saved.cause(),
+		)
+		.await
+		.unwrap();
+		assert_eq!(run_input_count(&mut **owner.tx, run).await, 2);
+		let mut retire = BTreeSet::new();
+		tokio::select! {
+			result = native::borrowed(deliveries::recheck(&mut owner,&f,&mut retire,&mut saved)) => panic!("origin was bypassed: {result:?}"),
+			() = authority.entered.notified() => (),
+			() = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("the online check was never reached"),
+		}
+		let error = owner.finish(Ok(())).await.unwrap_err();
+		assert!(
+			format!("{error:?}").contains("cancelled before completion"),
+			"{error:?}"
+		);
+		assert_eq!(fx.store.run_inputs(&fx.scope, run).await.unwrap().len(), 1);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
 	async fn busy_second_receiver_rolls_back_both_notices_but_not_a_sibling(
 		#[future] database: DatabaseFixture,
 	) {
