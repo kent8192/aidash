@@ -55,6 +55,7 @@ pub struct Browse {
 	pub scratch_bytes: Option<u64>,
 	pub index_confirmations: Vec<index::Request>,
 	pub index_retries: Vec<index::consent::Prompt>,
+	pub index_progress: Vec<index::Progress>,
 	/// Why listed files are or are not indexed, such as waiting for a Runner.
 	pub index_states: Vec<index::FileIndexState>,
 }
@@ -202,8 +203,10 @@ async fn browse_inner(
 		}
 		let index_confirmations =
 			index::confirmations(access.tx.as_mut(), drive.id, &grant).await?;
-		let index_retries = index::consent::prompts(&mut access, drive.id, &grant).await?;
-		let index_states = index::file_states(access.tx.as_mut(), &grant.tenant, &files).await?;
+		let (index_retries, index_progress) =
+			index::consent::status(&mut access, drive.id, &grant).await?;
+		let index_states =
+			index::file_states(access.tx.as_mut(), &grant.tenant, drive.id, &files).await?;
 		let (scratch_capacity_bytes, scratch_spaces) =
 			scratch_capacity(&mut access, &drive, &grant).await?;
 		let mut retained_bytes = 0u64;
@@ -241,6 +244,7 @@ async fn browse_inner(
 				can_administer: grant.administrator,
 				index_confirmations,
 				index_retries,
+				index_progress,
 				index_states,
 			},
 			scratch_spaces,

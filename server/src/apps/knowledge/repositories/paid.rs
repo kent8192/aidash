@@ -56,7 +56,14 @@ impl Build {
 	}
 }
 
+#[derive(Clone)]
+pub(crate) struct DriveOwner {
+	pub token: Uuid,
+	pub node: Option<String>,
+}
+
 pub(crate) struct Portion {
+	owner: Option<DriveOwner>,
 	key: String,
 	source: &'static str,
 	id: Uuid,
@@ -74,6 +81,7 @@ impl Portion {
 		file: &aidash_domain::drive::File,
 		ordinal: i64,
 		input_digest: &str,
+		owner: DriveOwner,
 	) -> Self {
 		// A new publication can reuse identical work. Include both the raw file
 		// and exact passage (or image) to distinguish extraction/split changes.
@@ -97,6 +105,7 @@ impl Portion {
 			ordinal,
 			target: target.to_owned(),
 			thread: None,
+			owner: Some(owner),
 		}
 	}
 
@@ -125,6 +134,7 @@ impl Portion {
 			ordinal: 0,
 			target: target.to_owned(),
 			thread: Some(entry.thread_id),
+			owner: None,
 		}
 	}
 }
@@ -259,14 +269,6 @@ async fn saved(
 		.limit(1)
 		.to_string(PostgresQueryBuilder);
 	native::query_scalar(&sql).scalar_optional(tx).await
-}
-
-pub(crate) async fn receipt(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	portion: &Portion,
-) -> Result<Vec<f32>> {
-	saved(tx, tenant, &portion.key).await?.ok_or_else(changed)
 }
 
 /// Preserve a result independently of publication and never let a late

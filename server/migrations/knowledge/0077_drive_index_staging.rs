@@ -43,53 +43,53 @@ pub(super) fn migration() -> Migration {
 			partition: None,
 		})
 		.add_operation(Operation::CreateTable {
-		name: "drive_index_inputs".into(),
-		columns: vec![
-			ColumnDefinition::new("id", FieldType::Uuid)
-				.with_not_null(true)
-				.with_primary_key(true),
-			ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
-			ColumnDefinition::new("build_id", FieldType::Uuid).with_not_null(true),
-			ColumnDefinition::new("entry_id", FieldType::Uuid).with_not_null(true),
-			ColumnDefinition::new("version", FieldType::BigInteger).with_not_null(true),
-			ColumnDefinition::new("digest", FieldType::Text).with_not_null(true),
-			ColumnDefinition::new("embedding_key", FieldType::Text).with_not_null(true),
-			ColumnDefinition::new("state", FieldType::Text).with_not_null(true),
-			ColumnDefinition::new("reason", FieldType::Text).with_not_null(false),
-			ColumnDefinition::new("passage_count", FieldType::BigInteger).with_not_null(false),
-		],
-		constraints: vec![
-			Constraint::ForeignKey {
-				name: "drive_index_inputs_tenant_fkey".into(),
-				columns: vec!["tenant".into()],
-				referenced_table: "tenants".into(),
-				referenced_columns: vec!["name".into()],
-				on_delete: ForeignKeyAction::NoAction,
-				on_update: ForeignKeyAction::NoAction,
-				deferrable: None,
-			},
-			Constraint::ForeignKey {
-				name: "drive_index_inputs_build_id_fkey".into(),
-				columns: vec!["tenant".into(), "build_id".into()],
-				referenced_table: "drive_index_builds".into(),
-				referenced_columns: vec!["tenant".into(), "id".into()],
-				on_delete: ForeignKeyAction::Cascade,
-				on_update: ForeignKeyAction::NoAction,
-				deferrable: None,
-			},
-			Constraint::Unique {
-				name: "drive_index_inputs_tenant_id_key".into(),
-				columns: vec!["tenant".into(), "id".into()],
-			},
-			Constraint::Unique {
-				name: "drive_index_inputs_tenant_build_id_entry_id_key".into(),
-				columns: vec!["tenant".into(), "build_id".into(), "entry_id".into()],
-			},
-		],
-		without_rowid: None,
-		interleave_in_parent: None,
-		partition: None,
-	})
+			name: "drive_index_inputs".into(),
+			columns: vec![
+				ColumnDefinition::new("id", FieldType::Uuid)
+					.with_not_null(true)
+					.with_primary_key(true),
+				ColumnDefinition::new("tenant", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("build_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("entry_id", FieldType::Uuid).with_not_null(true),
+				ColumnDefinition::new("version", FieldType::BigInteger).with_not_null(true),
+				ColumnDefinition::new("digest", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("embedding_key", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("state", FieldType::Text).with_not_null(true),
+				ColumnDefinition::new("reason", FieldType::Text).with_not_null(false),
+				ColumnDefinition::new("passage_count", FieldType::BigInteger).with_not_null(false),
+			],
+			constraints: vec![
+				Constraint::ForeignKey {
+					name: "drive_index_inputs_tenant_fkey".into(),
+					columns: vec!["tenant".into()],
+					referenced_table: "tenants".into(),
+					referenced_columns: vec!["name".into()],
+					on_delete: ForeignKeyAction::NoAction,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::ForeignKey {
+					name: "drive_index_inputs_build_id_fkey".into(),
+					columns: vec!["tenant".into(), "build_id".into()],
+					referenced_table: "drive_index_builds".into(),
+					referenced_columns: vec!["tenant".into(), "id".into()],
+					on_delete: ForeignKeyAction::Cascade,
+					on_update: ForeignKeyAction::NoAction,
+					deferrable: None,
+				},
+				Constraint::Unique {
+					name: "drive_index_inputs_tenant_id_key".into(),
+					columns: vec!["tenant".into(), "id".into()],
+				},
+				Constraint::Unique {
+					name: "drive_index_inputs_tenant_build_id_entry_id_key".into(),
+					columns: vec!["tenant".into(), "build_id".into(), "entry_id".into()],
+				},
+			],
+			without_rowid: None,
+			interleave_in_parent: None,
+			partition: None,
+		})
 		.add_operation(Operation::CreateTable {
 			name: "drive_index_parts".into(),
 			columns: vec![

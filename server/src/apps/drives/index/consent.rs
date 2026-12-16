@@ -63,20 +63,27 @@ fn own(drive: Uuid, grant: &db::Grant) -> reinhardt::query::SelectStatement {
 		.to_owned()
 }
 
-pub(crate) async fn prompts(
+pub(crate) async fn status(
 	access: &mut Access,
 	drive: Uuid,
 	grant: &db::Grant,
-) -> Result<Vec<Prompt>> {
+) -> Result<(Vec<Prompt>, Vec<Progress>)> {
+	let mut progress = vec![];
 	let mut prompts = vec![];
 	let requests = db::rows::<Pending>(access.tx.as_mut(), &own(drive, grant)).await?;
 	for request in requests {
+		if !permitted(access, grant, &request).await? {
+			continue;
+		}
+		if let Some(item) = staging::progress(access.tx.as_mut(), &request).await? {
+			progress.push(item);
+		}
 		if let Some(retry) = paid::pending(
 			access.tx.as_mut(),
 			&grant.tenant,
 			paid::Build::Drive(request.id),
 		)
-		.await? && permitted(access, grant, &request).await?
+		.await?
 		{
 			let mut query = db::select("drive_entries", &grant.tenant);
 			query
@@ -97,7 +104,7 @@ pub(crate) async fn prompts(
 			});
 		}
 	}
-	Ok(prompts)
+	Ok((prompts, progress))
 }
 
 pub(crate) async fn decide(
@@ -144,7 +151,7 @@ pub(crate) async fn decide(
 	.await
 }
 
-async fn check(access: &mut Access, request: &Pending) -> Result<bool> {
+async fn check(access: &mut Access, request: &Pending) -> Result<Option<String>> {
 	let query = db::select("drives", &request.tenant)
 		.and_where(db::col("id").eq(Expr::value(request.drive_id)))
 		.to_owned();
@@ -152,14 +159,16 @@ async fn check(access: &mut Access, request: &Pending) -> Result<bool> {
 		.await?
 		.pop()
 	else {
-		return Ok(false);
+		return Ok(None);
 	};
 	let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
 		// This lookup is local. A deleted Node cannot grant more work.
-		Err(Error::NotFound(_)) => return Ok(false),
+		Err(Error::NotFound(_)) => return Ok(None),
 		result => result?,
 	};
-	permitted(access, &grant, request).await
+	Ok(permitted(access, &grant, request)
+		.await?
+		.then_some(drive.node))
 }
 
 async fn end(tx: &mut dyn TransactionExecutor, request: &Pending) -> Result<()> {
@@ -177,7 +186,10 @@ async fn end(tx: &mut dyn TransactionExecutor, request: &Pending) -> Result<()> 
 
 /// Hold the current policy through provider I/O. A denied subject cannot open
 /// an Access, so record that definitive refusal with a separate short write.
-pub(super) async fn requester(store: &Store, request: &Pending) -> Result<Option<Access>> {
+pub(super) async fn requester(
+	store: &Store,
+	request: &Pending,
+) -> Result<Option<(Access, String)>> {
 	let mut access =
 		match Access::begin_subject(store, &request.tenant, &request.requester, false).await {
 			Ok(access) => access,
@@ -195,8 +207,8 @@ pub(super) async fn requester(store: &Store, request: &Pending) -> Result<Option
 	access.worker();
 	access.durable_audit = true;
 	match check(&mut access, request).await {
-		Ok(true) => Ok(Some(access)),
-		Ok(false) | Err(Error::Forbidden) => {
+		Ok(Some(node)) => Ok(Some((access, node))),
+		Ok(None) | Err(Error::Forbidden) => {
 			let result = end(access.tx.as_mut(), request).await;
 			access.finish(result).await?;
 			Ok(None)

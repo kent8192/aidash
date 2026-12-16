@@ -199,6 +199,23 @@ impl Fixture {
 		.unwrap()
 	}
 
+	async fn claim(&self, request: &Pending) -> staging::Plan {
+		let mut tx = lock_request(&self.store, request).await.unwrap().unwrap();
+		let settings = embedding_settings::read(tx.as_mut(), TENANT).await.unwrap();
+		let plan = staging::claim(
+			tx.as_mut(),
+			TENANT,
+			IndexWork::Personal(request),
+			TARGET.into(),
+			settings.revision,
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		tx.commit().await.unwrap();
+		plan
+	}
+
 	async fn entry(&self, request: &Pending) -> db::Entry {
 		self.rows::<db::Entry>(
 			db::select("drive_entries", TENANT)
@@ -218,8 +235,8 @@ impl Fixture {
 		let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), false)
 			.await
 			.unwrap();
-		let result = consent::prompts(&mut access, drive.id, &grant).await;
-		access.finish(result).await.unwrap()
+		let result = consent::status(&mut access, drive.id, &grant).await;
+		access.finish(result).await.unwrap().0
 	}
 
 	async fn answer(
@@ -380,8 +397,15 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	);
 }
 
-fn part(entry: &db::Entry, ordinal: i64) -> paid::Portion {
-	paid::Portion::drive(TARGET, entry.id, &entry.file, ordinal, "same input")
+fn part(entry: &db::Entry, owner: &paid::DriveOwner, ordinal: i64) -> paid::Portion {
+	paid::Portion::drive(
+		TARGET,
+		entry.id,
+		&entry.file,
+		ordinal,
+		"same input",
+		owner.clone(),
+	)
 }
 
 #[rstest::rstest]
@@ -395,11 +419,16 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	let f = Fixture::new(database.await, "http://127.0.0.1:9").await;
 	let request = f.publish("crash", 1).await;
 	let entry = f.entry(&request).await;
+	let owner = f.claim(&request).await.claim.owner;
 	let build = paid::Build::Drive(request.id);
 	// A refusal in provider preflight precedes any possible charge.
-	let refused = paid::run(&f.store, TENANT, build, part(&entry, 0), |_| async {
-		Err(aidash_application::Error::Forbidden)
-	})
+	let refused = paid::run(
+		&f.store,
+		TENANT,
+		build,
+		part(&entry, &owner, 0),
+		|_| async { Err(aidash_application::Error::Forbidden) },
+	)
 	.await;
 	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
 	assert!(f.records("embedding_attempts").await.is_empty());
@@ -408,7 +437,7 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	// running its error path. A second process sees the committed intent.
 	let (sent, receipt) = tokio::sync::oneshot::channel();
 	let late = tokio::select! {
-		result=paid::run(&f.store,TENANT,build,part(&entry,0),|dispatch|async move {
+		result=paid::run(&f.store,TENANT,build,part(&entry,&owner,0),|dispatch|async move {
 			dispatch.begin().await?;
 			assert!(sent.send(dispatch).is_ok());
 			std::future::pending().await
@@ -447,9 +476,13 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 	assert_eq!(f.prompts("alice").await[0].retry.attempt, id);
 	// Time alone must not let the remaining passages proceed.
 	assert!(
-		paid::run(&f.store, TENANT, build, part(&entry, 1), |_| async {
-			panic!("started another paid operation while paused")
-		})
+		paid::run(
+			&f.store,
+			TENANT,
+			build,
+			part(&entry, &owner, 1),
+			|_| async { panic!("started another paid operation while paused") }
+		)
 		.await
 		.is_err()
 	);
@@ -466,9 +499,13 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 			.await,
 		Err(Error::Conflict(_))
 	));
-	let reused = paid::run(&f.store, TENANT, build, part(&entry, 0), |_| async {
-		panic!("late result must be reused")
-	})
+	let reused = paid::run(
+		&f.store,
+		TENANT,
+		build,
+		part(&entry, &owner, 0),
+		|_| async { panic!("late result must be reused") },
+	)
 	.await
 	.unwrap();
 	assert_eq!(reused, expected);
@@ -484,6 +521,7 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	let f = Fixture::new(database.await, "http://127.0.0.1:9").await;
 	let request = f.publish("contended", 1).await;
 	let entry = f.entry(&request).await;
+	let owner = f.claim(&request).await.claim.owner;
 	let barrier = tokio::sync::Barrier::new(2);
 	let sent = std::sync::atomic::AtomicUsize::new(0);
 	let barrier = &barrier;
@@ -498,8 +536,8 @@ async fn competing_senders_cannot_spend_the_same_approval_twice(
 	let race = || async {
 		// Both preflights have passed when the barrier opens.
 		let (left, right) = tokio::join!(
-			paid::run(&f.store, TENANT, build, part(&entry, 0), invoke),
-			paid::run(&f.store, TENANT, build, part(&entry, 0), invoke)
+			paid::run(&f.store, TENANT, build, part(&entry, &owner, 0), invoke),
+			paid::run(&f.store, TENANT, build, part(&entry, &owner, 0), invoke)
 		);
 		assert!(left.is_err() && right.is_err());
 	};

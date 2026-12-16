@@ -101,7 +101,13 @@ async fn rebuild_tenant(store: &Store, tenant: &str) -> Result<()> {
 	if current.revision != settings.revision
 		|| current.pending.as_ref() != Some(target)
 		|| paid::blocked(&mut *tx, tenant, build).await?
-		|| !embedding_settings::drive_reembedding_ready(&mut *tx, tenant, target).await?
+		|| !crate::apps::drives::index::publish_reembedding(
+			&mut *tx,
+			tenant,
+			target,
+			settings.revision,
+		)
+		.await?
 	{
 		return Ok(());
 	}
