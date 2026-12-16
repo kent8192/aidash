@@ -548,6 +548,33 @@ fn an_unnamed_report_from_an_earlier_task_generation_is_stale() {
 }
 
 #[test]
+fn a_delayed_volume_refusal_cannot_release_a_successors_retained_claim() {
+	let mut script = Script::running();
+	let old = script.slot.layer.task_generation;
+	script.run(
+		Event::HandedOver {
+			task_id: Uuid::from_u128(7),
+		},
+		2,
+	);
+	let missing = ObservationKind::VolumeGone {
+		claim_uid: Some("c1".into()),
+	};
+	let after_handover = script.slot.clone();
+	assert_eq!(
+		script.run(observed_about(None, old, missing.clone()), 3),
+		Some(Ignored::Stale)
+	);
+	assert_eq!(script.slot, after_handover);
+	assert!(script.commands.is_empty());
+
+	// A fresh inventory can still establish absence of the retained UID.
+	assert_eq!(script.see(missing, 4), None);
+	assert!(script.commands.contains(&Command::ReturnReservation));
+	assert!(!script.slot.layer.has_volume);
+}
+
+#[test]
 fn a_second_retiring_incarnation_keeps_the_first() {
 	let mut script = Script::running();
 	let first = script.slot.pod.as_ref().unwrap().generation;

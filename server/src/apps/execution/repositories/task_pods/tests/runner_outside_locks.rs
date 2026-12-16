@@ -26,6 +26,7 @@ const CONCURRENT_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct RunnerControl {
 	snapshot: Gate,
+	missing: std::sync::atomic::AtomicBool,
 	delete: Gate,
 	calls: Mutex<Vec<String>>,
 }
@@ -59,7 +60,25 @@ async fn barrier_runner(
 					body.collect().await.unwrap();
 					let path = parts.uri.path();
 					control.calls.lock().unwrap().push(path.to_owned());
-					let response = if path.ends_with("/layer/checkpoint") {
+					let response = if path.ends_with("/layer/checkpoint")
+						&& control.missing.load(std::sync::atomic::Ordering::Acquire)
+					{
+						control.snapshot.entered.notify_one();
+						control.snapshot.release.notified().await;
+						Response::builder()
+							.status(409)
+							.header("content-type", "application/json")
+							.body(
+								Full::new(Bytes::from(
+									json!({
+										"code":"layer_gone","message":"the old placement no longer has a volume"
+									})
+									.to_string(),
+								))
+								.boxed_unsync(),
+							)
+							.unwrap()
+					} else if path.ends_with("/layer/checkpoint") {
 						// Send the tar header before stalling the rest of the body.
 						let header = payload.slice(..512);
 						let frames = stream::once(async move { Ok(Frame::data(header)) }).chain(
@@ -618,13 +637,19 @@ async fn sweep_stale_stint_request_does_not_delay_the_current_final_snapshot(
 /// A successor can take the Space while a snapshot streams. A late receipt
 /// may settle the old command, but must never install its bytes on that Task.
 #[rstest::rstest]
+#[case::stream(false)]
+#[case::missing_claim(true)]
 #[tokio::test]
 async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
+	#[case] missing: bool,
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
 	let (rig, control, _server) =
 		barrier_runner(&db, tar(&[("work/shared/old", b"previous owner")]), true).await;
+	control
+		.missing
+		.store(missing, std::sync::atomic::Ordering::Release);
 	let layer = pending_snapshots(&rig, 1, "old").await;
 	let before = rig.rows(layer).await;
 	let next = rig.task().await;
@@ -653,6 +678,18 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 	assert_eq!(after.layer.base_version_id, before.layer.base_version_id);
 	assert!(after.layer.has_volume);
 	assert_eq!(after.pod.as_ref().unwrap().task_id, Some(next));
+	assert_eq!(after.layer.claim_uid.as_deref(), Some("old"));
+	assert_eq!(
+		after.pod.as_ref().unwrap().storage_bytes,
+		committed.pod.as_ref().unwrap().storage_bytes
+	);
+	assert_eq!(control.calls().len(), 1);
+	assert!(
+		!rig.commands(layer)
+			.await
+			.iter()
+			.any(|command| matches!(command, Command::TakeSnapshot { .. }))
+	);
 	assert_eq!(after.checkpoints, committed.checkpoints);
 	assert!(after.checkpoints.iter().all(|c| c.digest.is_none()));
 	assert_eq!(after.layer.stint_delta, None);
