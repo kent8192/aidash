@@ -643,6 +643,8 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0179_cell_node_copies"),
 	("identity", "0180_cell_generation"),
 	("identity", "0181_merge_topology_and_model_relations"),
+	("identity", "0182_decision_counts"),
+	("identity", "0183_decision_count_guards"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -1016,10 +1018,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("registry"),
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
-	assert_eq!(
-		head("identity"),
-		["0181_merge_topology_and_model_relations"]
-	);
+	assert_eq!(head("identity"), ["0183_decision_count_guards"]);
 	assert_eq!(head("execution"), ["0302_egress_credential_relations"]);
 	assert_eq!(
 		head("knowledge"),

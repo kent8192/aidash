@@ -131,6 +131,14 @@ The implementation follows the pinned framework's
 [unified router](https://github.com/kent8192/reinhardt-web/blob/6e12816090b3dd4db592bfc74d0d622de4cef3d7/crates/reinhardt-urls/src/routers/unified_router.rs)
 and [routing guide](https://github.com/kent8192/reinhardt-web/blob/6e12816090b3dd4db592bfc74d0d622de4cef3d7/crates/reinhardt-urls/README.md).
 
+## Decision history
+
+Apply the identity migrations before starting workers that record auxiliary
+denial counts. The decision history endpoint accepts `include_counts=true` for
+clients that can distinguish checks from count updates. The default response
+keeps the original decision-only cursor. See [Authorization](../docs/authorization.md#what-the-decision-history-records)
+for interruption and pagination semantics.
+
 ## Per-person MCP OAuth Connections
 
 Connections belong to a person within a Tenant. A browser session, desktop

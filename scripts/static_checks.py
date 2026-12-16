@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|transaction-ownership|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|auxiliary-audit|transaction-ownership|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -411,6 +411,28 @@ def check_provenance_projection(root):
     return errors
 
 
+DRIVE_AUTHORITY = "server/src/apps/identity/services/access/drive.rs"
+DECISION_WRITER = "server/src/apps/identity/models/authorization_decisions.rs"
+
+
+def check_auxiliary_audit(root):
+    """Raw lease evaluations need a typed audit path and increments share the Tenant cursor."""
+    errors = []
+    for name in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs", "crates/*/src/*.rs"):
+        source = (root / name).read_text()
+        if name != DRIVE_AUTHORITY and "evaluate" in source and re.search(
+            r"\blease\s*::\s*(?:\{[^}]*\b)?evaluate\b", source
+        ):
+            errors.append(
+                f"{name}: lease::evaluate bypasses decision recording. Use lease::decide "
+                "or the typed Drive check that records every refusal."
+            )
+        if (name != DECISION_WRITER and "authorization_decisions_sequence_seq" in source
+                and re.search(r'\b(?:nextval|setval)\s*[("]', source, re.IGNORECASE)):
+            errors.append(f"{name}: allocate audit positions only under the Tenant cursor lock in {DECISION_WRITER}")
+    return errors
+
+
 # A lexical guard for application code. Indirect calls (including trait
 # implementations) are checked by Bounded::admit during borrowed callbacks.
 CHECKOUT = re.compile(
@@ -434,9 +456,9 @@ INDEPENDENT = re.compile(
 # One protocol per owner. Keep independently committed audit and lease
 # checkouts out of arbitrary application repositories.
 PROTOCOLS = {
+    "identity/services/access/auxiliary.rs": {"commit_batch": {"begin_audit"}},
     "identity/services/access.rs": {
         "under_lease_on": {"begin_under_lease"},
-        "commit_durable": {"begin_audit"},
         "commit_read_membership": {"begin_audit"},
         "complete": {"begin_audit"},
     },
@@ -522,6 +544,7 @@ def check_transaction_ownership(root):
 
 
 CHECKS = {
+    "auxiliary-audit": check_auxiliary_audit,
     "transaction-ownership": check_transaction_ownership,
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,

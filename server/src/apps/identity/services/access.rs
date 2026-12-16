@@ -17,6 +17,13 @@ use serde_json::{Value, json};
 use std::ops::{Deref, DerefMut};
 use uuid::Uuid;
 
+#[path = "access/auxiliary.rs"]
+mod auxiliary;
+pub(crate) use auxiliary::{audit_worker_step, before_effect as before_worker_effect};
+
+#[path = "access/drive.rs"]
+mod drive;
+
 #[path = "visibility.rs"]
 mod visibility;
 
@@ -144,6 +151,15 @@ impl AccessTransaction {
 
 	pub(crate) fn is_active(&self) -> bool {
 		self.transaction.is_some()
+	}
+
+	/// Independent evidence is a prerequisite of any effect on a live owner.
+	/// A suspended authority has no business transaction left to invalidate.
+	async fn audit_dependency(&mut self, write: impl Future<Output = Result<()>>) -> Result<()> {
+		match self.transaction.as_mut() {
+			Some(tx) => tx.require_audit(write).await,
+			None => write.await,
+		}
 	}
 
 	/// A lease boundary may hand us a suspended transaction.
@@ -581,6 +597,8 @@ impl Access {
 	pub(crate) fn authority_context(&self) -> String {
 		crate::registry::digest(
 			&json!({"subjects":self.subjects,"context":self.context,"environment":self.environment,
+			"tenant":self.identity.tenant, "subject":self.identity.subject, "revision":self.snapshot.revision,
+			"epoch":self.tx.transaction.as_ref().map(|tx| tx.lock_epoch()),
 			"discovery_reader":self.discovery_reader().and_then(|owner| match owner {
 				DecisionOwner::Run(run) => Some(run),
 				DecisionOwner::RemoteGrant(_) => None,
@@ -1354,6 +1372,21 @@ impl Access {
 		self.audit = audit;
 		result
 	}
+
+	async fn require_live_subjects(&mut self) -> Result<()> {
+		for subject in &self.subjects {
+			// Unknown subjects reach evaluation so their denial is audited.
+			if self.snapshot.bundle.subjects.contains_key(subject) {
+				for node in super::identity::subject_nodes(&self.snapshot, subject)? {
+					self.tx
+						.require_live_node(&self.snapshot.bundle.tenant, node)
+						.await?;
+				}
+			}
+		}
+		Ok(())
+	}
+
 	/// [`Self::decide`], and whether a refusal comes from the Subnode read-only rule rather than
 	/// from the Tenant's policy. The rule is structural: no change of policy lifts it.
 	async fn decide_with_cause(&mut self, resource: &Resource, action: &str) -> Result<Verdict> {
@@ -1371,16 +1404,7 @@ impl Access {
 			self.last_policy_explicit_deny = false;
 			return Ok(Verdict::Allowed);
 		}
-		for subject in &self.subjects {
-			// Unknown subjects reach evaluation so their denial is audited.
-			if self.snapshot.bundle.subjects.contains_key(subject) {
-				for node in super::identity::subject_nodes(&self.snapshot, subject)? {
-					self.tx
-						.require_live_node(&self.snapshot.bundle.tenant, node)
-						.await?;
-				}
-			}
-		}
+		self.require_live_subjects().await?;
 		// A Subnode creator reads, but never writes, the Subnode's Thread.
 		if self.inherited_lease && subnode_thread_write(action) {
 			let thread = resource
@@ -1514,9 +1538,22 @@ impl Access {
 	) -> Result<bool> {
 		if started {
 			self.walk_root = None;
-			self.read_lookups.end_walk(matches!(result, Ok(true)));
+			// A cancelled or failed flush must leave no successful pass behind.
+			let passes = self.read_lookups.take_walk_passes();
+			let verdicts = std::mem::take(&mut self.read_verdicts);
 			if self.durable_audit && result.is_ok() {
 				self.commit_durable(vec![]).await?;
+			}
+			if result.is_ok() {
+				self.tx.audit_dependency(auxiliary::before_effect()).await?;
+			} else {
+				// A failed business statement may already have poisoned the owner.
+				// The refusal must still be eligible for its own durable record.
+				auxiliary::before_effect().await?;
+			}
+			self.read_verdicts = verdicts;
+			if matches!(result, Ok(true)) {
+				self.read_lookups.restore_passes(passes);
 			}
 		}
 		result
@@ -1526,9 +1563,17 @@ impl Access {
 	/// already recorded are found in the transaction this authority already
 	/// holds, so a repeat opens no connection and takes no audit lock.
 	async fn commit_durable(&mut self, immediate: Vec<DecisionRow>) -> Result<()> {
-		let mut rows = Self::take_decisions(&mut self.pending_decisions);
-		rows.extend(immediate);
+		// Keep queued allows until the independent commit is confirmed. A
+		// cancelled write can be retried under the existing unique indexes.
+		let rows: Vec<_> = self
+			.pending_decisions
+			.iter()
+			.filter(|(_, mark)| mark.valid())
+			.map(|(row, _)| row.clone())
+			.chain(immediate)
+			.collect();
 		if rows.is_empty() {
+			self.pending_decisions.clear();
 			return Ok(());
 		}
 		let rows = if self.tx.is_active() {
@@ -1536,19 +1581,17 @@ impl Access {
 		} else {
 			rows
 		};
-		if rows.is_empty() {
-			return Ok(());
+		if !rows.is_empty() {
+			self.tx
+				.audit_dependency(auxiliary::commit_rows(
+					&self.pool,
+					&self.identity.tenant,
+					&rows,
+				))
+				.await?;
 		}
-		let (pool, identity) = (&self.pool, &self.identity);
-		let write = async {
-			let mut audit = pool.begin_audit(&identity.tenancy()?).await?;
-			AuthorizationDecision::append_rows(audit.as_mut(), &identity.tenant, &rows).await?;
-			audit.commit().await
-		};
-		match self.tx.transaction.as_mut() {
-			Some(tx) => tx.require_audit(write).await,
-			None => write.await,
-		}
+		self.pending_decisions.clear();
+		Ok(())
 	}
 
 	pub(crate) fn evaluation(
@@ -1577,11 +1620,19 @@ impl Access {
 					})))
 	}
 
-	pub(crate) async fn record(&mut self, records: &[(Evaluation, Decision)]) -> Result<()> {
+	fn note_outcome(&mut self, records: &[(Evaluation, Decision)]) {
 		self.decision_serial = self.decision_serial.saturating_add(records.len() as u64);
 		self.last_policy_explicit_deny = records
 			.iter()
 			.any(|(_, decision)| Self::policy_explicit_deny(&self.snapshot.bundle, decision));
+	}
+
+	pub(crate) async fn record(&mut self, records: &[(Evaluation, Decision)]) -> Result<()> {
+		self.note_outcome(records);
+		self.record_rows(records).await
+	}
+
+	async fn record_rows(&mut self, records: &[(Evaluation, Decision)]) -> Result<()> {
 		if !self.audit {
 			return Ok(());
 		}

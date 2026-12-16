@@ -114,12 +114,13 @@ class TransactionOwnershipTests(unittest.TestCase):
         self.assertTrue(any("finish owner" in message for message in errors))
 
     def test_protocols_are_scoped_to_a_named_owner(self):
-        path = "identity/services/access.rs"
-        source = "async fn commit_durable(&mut self) { self.pool.begin_audit(&scope).await?; }"
+        path = "identity/services/access/auxiliary.rs"
+        source = "async fn commit_batch(&mut self) { self.pool.begin_audit(&scope).await?; }"
         self.assertFalse(self.check(source, path))
         self.assertTrue(self.check(source))
-        self.assertTrue(self.check(source.replace("commit_durable", "elsewhere"), path))
+        self.assertTrue(self.check(source.replace("commit_batch", "elsewhere"), path))
         self.assertTrue(self.check(source.replace("begin_audit", "begin_in_cell"), path))
+        self.assertTrue(self.check(source.replace("commit_batch", "commit_durable"), "identity/services/access.rs"))
 
     def test_savepoints_sequential_owners_and_test_contention_are_permitted(self):
         self.assertFalse(self.check("""
@@ -406,6 +407,27 @@ struct Item {
     def test_a_marker_inside_a_word_is_not_a_marker(self):
         tree = self.tree().write("src/todo.rs", "let todos = TODOLIST; // XXXL size\n").commit()
         self.assertEqual(static_checks.check_markers(tree.root), [])
+
+
+class AuxiliaryAuditTests(unittest.TestCase):
+    def test_unrecorded_evaluations_and_cursor_allocation_have_narrow_owners(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        other = "server/src/apps/identity/services/other.rs"
+        tree.write(static_checks.DRIVE_AUTHORITY, "lease::evaluate(&scope, node, NODE_USE)")
+        tree.write(static_checks.DECISION_WRITER, 'nextval("public.authorization_decisions_sequence_seq")')
+        tree.write("server/src/tests.rs", 'query.from("authorization_decisions_sequence_seq") // read before nextval')
+        tree.write(other, "lease::decide(scope, resource, action).await").commit()
+        self.assertEqual(static_checks.check_auxiliary_audit(tree.root), [])
+        for source in (
+            "lease::evaluate(scope, resource, action)",
+            "use authorization::lease::{decide, evaluate as check};",
+            'nextval("public.authorization_decisions_sequence_seq")',
+        ):
+            with self.subTest(source=source):
+                tree.write(other, source)
+                [error] = static_checks.check_auxiliary_audit(tree.root)
+                self.assertIn(other, error)
 
 
 class ProvenanceTests(unittest.TestCase):

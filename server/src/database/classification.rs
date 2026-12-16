@@ -277,6 +277,7 @@ pub const TABLES: &[Table] = &[
 	table("identity", "catalog_approval_requests", TenantOwned),
 	audit("identity", "authorization_catalog_history"),
 	table("identity", "authorization_credentials", TenantOwned),
+	audit("identity", "authorization_decision_counts"),
 	audit("identity", "authorization_decisions"),
 	table("identity", "authorization_execution", TenantOwned),
 	table("identity", "authorization_remote_commands", TenantOwned),
