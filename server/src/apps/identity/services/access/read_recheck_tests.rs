@@ -3263,3 +3263,149 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 		statements.len()
 	);
 }
+
+/// Publish a manifest on the Node's actual Drive and record the Run's file reads.
+async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
+	use crate::database::native::{query, query_scalar};
+	use reinhardt::query::Value as Bind;
+
+	let mut access = fixture.access().await;
+	let drive = query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("drives")
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	let digest = crate::capabilities::objects::digest(b"file");
+	let mut entries = Query::insert();
+	entries.into_table("drive_entries").columns([
+		"id",
+		"tenant",
+		"drive_id",
+		"path",
+		"digest",
+		"size",
+		"media_type",
+		"added_in_version",
+		"indexed",
+	]);
+	let ids: Vec<_> = (0..count)
+		.map(|index| {
+			let id = Uuid::new_v4();
+			entries.values_panic::<_, Bind>([
+				id.into(),
+				"acme".into(),
+				drive.into(),
+				format!("pages/{index}.txt").into(),
+				digest.clone().into(),
+				4_i64.into(),
+				"text/plain".into(),
+				1_i64.into(),
+				false.into(),
+			]);
+			id
+		})
+		.collect();
+	for statement in [
+		Query::update()
+			.table("drives")
+			.value("head", 1_i64)
+			.value("closed", true)
+			.and_where(Expr::col("id").eq(Expr::value(drive)))
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("core_blobs")
+			.columns(["tenant", "digest", "size"])
+			.values_panic::<_, Bind>(["acme".into(), digest.into(), 4_i64.into()])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("drive_versions")
+			.columns([
+				"id",
+				"tenant",
+				"drive_id",
+				"version",
+				"author",
+				"created_at",
+				"change_count",
+			])
+			.values_panic::<_, Bind>([
+				Uuid::new_v4().into(),
+				"acme".into(),
+				drive.into(),
+				1_i64.into(),
+				"reader".into(),
+				chrono::Utc::now().into(),
+				(count as i64).into(),
+			])
+			.to_string(PostgresQueryBuilder),
+		entries.to_string(PostgresQueryBuilder),
+	] {
+		query(&statement).execute(&mut **access.tx).await.unwrap();
+	}
+	let mut reads = Query::insert();
+	reads.into_table("drive_run_reads").columns([
+		"id",
+		"tenant",
+		"thread_id",
+		"run_id",
+		"entry_id",
+	]);
+	for id in &ids {
+		reads.values_panic::<_, Bind>([
+			Uuid::new_v4().into(),
+			"acme".into(),
+			fixture.thread.into(),
+			fixture.run.into(),
+			(*id).into(),
+		]);
+	}
+	query(&reads.to_string(PostgresQueryBuilder))
+		.execute(&mut **access.tx)
+		.await
+		.unwrap();
+	access.finish(Ok(())).await.unwrap();
+	ids
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_worker_rechecks_360_drive_entries_with_one_administrator_denial(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	drive_history(&fixture, 360).await;
+	let mut access = fixture.access().await;
+	access.worker();
+	access.read_run = Some(fixture.run);
+	access.durable_audit = true;
+	let (result, statements) = recorded(access.recheck_run_reads(fixture.run)).await;
+	result.unwrap();
+
+	// Inspect from another connection before the authority transaction ends.
+	assert_eq!(
+		fixture
+			.rows("action = 'node.administer' AND subject = 'reader'")
+			.await,
+		1
+	);
+	assert_eq!(
+		fixture
+			.rows("action = 'node.use' AND subject = 'reader' AND coalesced")
+			.await,
+		1
+	);
+	let fetches = statements
+		.iter()
+		.filter(|sql| sql.contains("drive_entries"))
+		.count();
+	assert_eq!(fetches, 1, "batch the manifest, including each file's path");
+	access.finish(Ok(())).await.unwrap();
+}
