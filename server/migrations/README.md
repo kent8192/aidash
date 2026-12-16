@@ -1417,3 +1417,10 @@ wrapper delegates every operation it does not own to the validator it
 replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
+
+`execution/0319_upload_transfer_leases` adds nullable fields to the physical
+reservation ledger from 0118. A transfer keeps its own UUID and deadline.
+The tus ID identifies the protected upload and survives termination until
+cleanup, so there is no cascading foreign key. Assemblies check the net
+charge when replacing their parts. Stop older writers and collectors before
+activation. Drain leased reservations before downgrading or reversing it.
