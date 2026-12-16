@@ -21,13 +21,15 @@ use crate::{
 			models::{RunInput, task_pods::SpaceBaseVersion},
 			repositories::work_queue_signals,
 		},
-		identity::repositories::{budgets, subnodes::Management},
+		identity::repositories::{
+			budgets,
+			subnodes::{Management, lock_for_queue},
+		},
 		workspaces::{models::Message, repositories::goals},
 	},
 	database::native,
 	store::Store,
 };
-use aidash_application::ports::subnodes::ManageScope;
 pub(super) use aidash_domain::topology::journal::PendingNode;
 use aidash_domain::topology::journal::{
 	Change as JournalChange, Outcome as JournalOutcome, Refusal as JournalRefusal, Route,
@@ -1469,16 +1471,7 @@ async fn dispatch_queue_batch_at(
 			.0,
 		Gate::Open
 	);
-	let subnode = {
-		let mut management = Management {
-			access,
-			federation: f,
-			creator_authority: Allowance::default(),
-			candidate_authority: Some(Allowance::default()),
-			message_limit: 0,
-		};
-		management.lock(subnode_id).await?.ok_or(Error::Forbidden)?
-	};
+	let subnode = lock_for_queue(&mut **access.tx, &access.identity.tenant, subnode_id).await?;
 	let balancing = state
 		.document
 		.load_balancing
@@ -1957,16 +1950,7 @@ async fn deliver_pending_item_work_inner(
 		(pending, item_task_id, doc, spec_info, criteria)
 	};
 
-	let subnode = {
-		let mut management = Management {
-			access,
-			federation: f,
-			creator_authority: Allowance::default(),
-			candidate_authority: Some(Allowance::default()),
-			message_limit: 0,
-		};
-		management.lock(subnode_id).await?.ok_or(Error::Forbidden)?
-	};
+	let subnode = lock_for_queue(&mut **access.tx, &access.identity.tenant, subnode_id).await?;
 	let doc_json = serde_json::to_string(&pinned_doc)?;
 	let creator_meta = creator_run.metadata();
 	let mut delivered_any = false;
