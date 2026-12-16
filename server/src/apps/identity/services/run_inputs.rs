@@ -263,7 +263,7 @@ async fn stored_producer(
 	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
 		return Ok(None);
 	};
-	Ok(row.get("producer_run_id").map_err(FrameworkError::from)?)
+	Ok(QueryRow::from_backend_row(row).get("producer_run_id"))
 }
 
 /// At Run admission and whenever a Run joins an Audience. Reads `authorization_publications`
