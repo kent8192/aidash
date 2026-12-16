@@ -412,12 +412,13 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 }
 
 /// Store `slot` over `rows`, returning the rows as stored.
-pub(crate) async fn store(
+async fn store(
 	tx: &mut dyn TransactionExecutor,
 	mut rows: Rows,
-	slot: &Slot,
+	step: &Step,
 	now: DateTime<Utc>,
 ) -> Result<Rows> {
+	let slot = &step.slot;
 	let handed_over = rows.layer.task_id != slot.layer.task_id;
 	// The reservation follows the volume: a Layer that gets a volume again
 	// counts its size once more (`ReturnReservation` gave it back).
@@ -489,7 +490,13 @@ pub(crate) async fn store(
 			Some(index) => {
 				let mut row = rows.checkpoints.swap_remove(index);
 				let before = row.clone();
-				if checkpoint.requested && !matches!(checkpoint.key, CheckpointKey::Final(_)) {
+				// A request may survive a hand-over until its answer deadline.
+				// Only the step issuing a new command changes its provenance.
+				if checkpoint.requested
+					&& step.commands.contains(&Command::TakeSnapshot {
+						checkpoint: checkpoint.key,
+						task_generation: slot.layer.task_generation,
+					}) {
 					row.task_generation = rows.layer.task_generation;
 					row.pod_generation = rows.pod.as_ref().map(|p| p.generation);
 					row.pod_id = rows.pod.as_ref().map(|p| p.id);
@@ -604,8 +611,23 @@ pub(crate) async fn apply_rows(
 			rows.pod.as_ref().map(|p| p.id),
 		);
 	}
+	// A stop receipt can arrive in the poll or from the outbox. A retiring
+	// incarnation ending beside a live successor must not clear that Pod's
+	// wait. The last confirmed stop also clears an expired Pod's hold.
+	if step.ignored.is_none()
+		&& let Event::Observed(observation) = event
+		&& matches!(
+			observation.kind,
+			ObservationKind::PodGone { .. }
+				| ObservationKind::TerminationConfirmed { .. }
+				| ObservationKind::NodeGone { .. }
+		) && let (Some(before), Some(after)) = (&slot.pod, &step.slot.pod)
+		&& (before.generation != after.generation || after.quiet())
+	{
+		waits::clear_reported(&mut *tx, slot.layer.task_id).await?;
+	}
 	// Always store: the caller may have changed attached data on the rows.
-	let mut rows = store(tx, rows, &step.slot, now).await?;
+	let mut rows = store(tx, rows, &step, now).await?;
 	for command in &step.commands {
 		rows = carry_out(tx, rows, command, now).await?;
 	}

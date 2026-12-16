@@ -7,7 +7,7 @@ use aidash_domain::scratch::{execution_pod::PodCapacity, lifecycle::LayerState};
 use chrono::{DateTime, Utc};
 use reinhardt::{
 	core::exception::Error as DbError,
-	db::orm::Model,
+	db::{backends::TransactionExecutor, orm::Model},
 	query::{
 		Alias, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
 		QueryStatementBuilder as _,
@@ -382,7 +382,7 @@ pub(crate) async fn clear(tx: &mut Transaction, task: Uuid) -> Result<()> {
 }
 
 /// A healthy renewal or a confirmed absence clears the Runner's wait.
-pub(super) async fn clear_reported(tx: &mut Transaction, task: Uuid) -> Result<()> {
+pub(super) async fn clear_reported(tx: &mut dyn TransactionExecutor, task: Uuid) -> Result<()> {
 	clear_kinds(
 		tx,
 		task,
@@ -410,7 +410,7 @@ pub(crate) async fn clear_placement_wait(tx: &mut Transaction, task: Uuid) -> Re
 }
 
 async fn clear_kinds(
-	tx: &mut Transaction,
+	tx: &mut dyn TransactionExecutor,
 	task: Uuid,
 	kinds: impl IntoIterator<Item = WaitKind>,
 ) -> Result<()> {
@@ -421,7 +421,7 @@ async fn clear_kinds(
 			.and_where(Expr::col("kind").is_in(kinds.into_iter().map(WaitKind::as_str)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **tx)
+	.execute(tx)
 	.await?;
 	Ok(())
 }

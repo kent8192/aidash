@@ -621,10 +621,8 @@ pub(super) async fn ingest(
 	Ok(())
 }
 
-/// Why the node cannot take, keep or grow the Task's Pod (#1503). A listed
-/// Pod carries the reason; an evicted Pod holds placement while it is still
-/// listed (decision 10), and its end clears the hold: `pod_gone` means the
-/// Pod object left, which the replaced lease report said with `gone`.
+/// A listed Pod carries the scheduler's reason (#1503). The lifecycle
+/// seam clears its hold on a confirmed end through either delivery path.
 async fn record_capacity(
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
@@ -637,9 +635,6 @@ async fn record_capacity(
 			waits::record_reported(tx, tenant, task, capacity.kind(), capacity.reason()).await
 		}
 		(ObservationKind::PodStarted { .. }, Some(None)) if current => {
-			waits::clear_reported(tx, task).await
-		}
-		(ObservationKind::PodGone { .. } | ObservationKind::TerminationConfirmed { .. }, _) => {
 			waits::clear_reported(tx, task).await
 		}
 		_ => Ok(()),
