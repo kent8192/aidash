@@ -1198,6 +1198,23 @@ class MessagePublishTests(unittest.TestCase):
             sorted(int(error.split(":")[1]) for error in errors), list(range(1, 8)), errors
         )
 
+    def test_message_model_aliases_cannot_bypass_the_writer(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/workspaces/services/duties.rs",
+            "use crate::apps::workspaces::models::{Message as Raw, Task};\n"
+            "type Row = crate::apps::workspaces::models::MessageRecord;\n"
+            "Raw::objects().create(&message).await?;\n"
+            "Query::insert().into_table(Alias::new(Row::table_name()));\n"
+            "use crate::apps::workspaces::serializers::entities::Message as MessageContract;\n"
+            "MessageContract::table_name();\n",
+        )
+        errors = static_checks.check_message_publish(tree.root)
+        self.assertEqual([int(error.split(":")[1]) for error in errors], [3, 4], errors)
+        for error in errors:
+            self.assertIn("ADR 0221", error)
+
     def test_messages_model_and_test_files_and_comments_pass(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)

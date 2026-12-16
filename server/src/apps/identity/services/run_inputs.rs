@@ -384,8 +384,9 @@ pub(crate) async fn publish_peer_task(
 		false,
 	)
 	.await?;
-	// Only Run-addressed history can belong to a peer admission.
-	admit(tx, run, &BTreeSet::from([Audience::Run(run)])).await?;
+	// Only Run-addressed history can belong to a peer admission. Its Thread is
+	// at Home, so no local workspace event stream is replayed for it.
+	admit_history(tx, run, &BTreeSet::from([Audience::Run(run)]), false).await?;
 	Ok(())
 }
 
@@ -406,6 +407,9 @@ async fn publish_in_tenant(
 		insert_publications(tx, tenant, thread, &[publication.clone(), events.clone()]).await?;
 	} else {
 		insert_publications(tx, tenant, thread, std::slice::from_ref(publication)).await?;
+	}
+	if !local_thread {
+		require_peer_publication(tx, tenant, thread, publication.content).await?;
 	}
 	let members = audience_members(tx, publication.audience).await?;
 	let edges = provenance::deliver(publication, &members);
@@ -439,6 +443,44 @@ async fn publish_in_tenant(
 	Ok(edges)
 }
 
+/// A peer names the Task ID, and `authorization_publications` keys it across
+/// Tenants. A conflicting row that this Tenant cannot see, or that belongs to
+/// another Tenant or Thread, refuses the admission instead of delivering
+/// another record's ID to the admitted Run.
+async fn require_peer_publication(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	thread: Uuid,
+	content: Content,
+) -> Result<()> {
+	let (sql, values) = Query::select()
+		.column(Alias::new("tenant"))
+		.column(Alias::new("thread_id"))
+		.from(Alias::new(AuthorizationPublication::table_name()))
+		.and_where(Expr::col("resource_kind").eq(Expr::value(content.kind.as_str())))
+		.and_where(Expr::col("resource_id").eq(Expr::value(content.id)))
+		.build(PostgresQueryBuilder);
+	let owner = tx
+		.fetch_optional(&sql, convert_values(values))
+		.await?
+		.map(|row| {
+			let row = QueryRow::from_backend_row(row);
+			(row.get::<String>("tenant"), row.get::<Uuid>("thread_id"))
+		});
+	match owner {
+		Some((Some(owner_tenant), Some(owner_thread)))
+			if owner_tenant == tenant && owner_thread == thread =>
+		{
+			Ok(())
+		}
+		_ => Err(Error::Conflict(format!(
+			"{} {} is published elsewhere",
+			content.kind.as_str(),
+			content.id
+		))),
+	}
+}
+
 async fn stored_producer(
 	tx: &mut dyn TransactionExecutor,
 	content: Content,
@@ -461,6 +503,17 @@ pub(crate) async fn admit(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
 	audiences: &BTreeSet<Audience>,
+) -> Result<Vec<InputEdge>> {
+	admit_history(tx, run, audiences, true).await
+}
+
+/// `local_threads` is false only for a peer admission, whose publications
+/// name Home Threads that this Node does not hold.
+async fn admit_history(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+	audiences: &BTreeSet<Audience>,
+	local_threads: bool,
 ) -> Result<Vec<InputEdge>> {
 	if audiences.is_empty() {
 		return Ok(Vec::new());
@@ -531,6 +584,7 @@ pub(crate) async fn admit(
 	// recipient did not join directly. Replay its stream as well.
 	let streams: BTreeSet<_> = edge_rows
 		.iter()
+		.filter(|_| local_threads)
 		.filter(|(edge, _)| matches!(edge.content.kind, ContentKind::Message | ContentKind::Task))
 		.map(|(_, thread)| *thread)
 		.collect();

@@ -3456,34 +3456,48 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 			.unwrap()
 			.thread_id;
 	let receiver = p.b.store.pool.fixture_driver();
-	let local_thread: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM threads WHERE id=$1)")
-		.bind(home_thread)
-		.fetch_one(receiver)
-		.await
-		.unwrap();
-	assert!(
-		!local_thread,
+	let local_threads: i64 = sqlx::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COUNT(*)"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(home_thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(receiver)
+	.await
+	.unwrap();
+	assert_eq!(
+		local_threads, 0,
 		"the receiver must not need a copy of the Home Thread"
 	);
-	let inputs: Vec<(String, Uuid, Uuid, String, Uuid)> = sqlx::query_as(
-		"SELECT i.tenant, i.thread_id, i.run_id, p.audience_scope, p.audience_id
-		 FROM authorization_run_inputs i JOIN authorization_publications p
-		 USING (tenant, thread_id, resource_kind, resource_id)
-		 WHERE i.resource_kind='task' AND i.resource_id=$1",
-	)
-	.bind(p.task)
+	// The Run Input and its publication agree on Tenant and Home Thread.
+	let task = p.task;
+	let peer_task = move |table: &str, columns: &[&str]| {
+		Query::select()
+			.columns(columns.iter().map(|column| Alias::new(*column)))
+			.from(Alias::new(table))
+			.and_where(Expr::col("resource_kind").eq(Expr::value("task")))
+			.and_where(Expr::col("resource_id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder)
+	};
+	let inputs: Vec<(String, Uuid, Uuid)> = sqlx::query_as(&peer_task(
+		"authorization_run_inputs",
+		&["tenant", "thread_id", "run_id"],
+	))
+	.fetch_all(receiver)
+	.await
+	.unwrap();
+	assert_eq!(inputs, vec![("acme".into(), home_thread, p.admission)]);
+	let publications: Vec<(String, Uuid, String, Uuid)> = sqlx::query_as(&peer_task(
+		"authorization_publications",
+		&["tenant", "thread_id", "audience_scope", "audience_id"],
+	))
 	.fetch_all(receiver)
 	.await
 	.unwrap();
 	assert_eq!(
-		inputs,
-		vec![(
-			"acme".into(),
-			home_thread,
-			p.admission,
-			"run".into(),
-			p.admission
-		)]
+		publications,
+		vec![("acme".into(), home_thread, "run".into(), p.admission)]
 	);
 	let exchange = p.peers.exchange.get_or_init(Default::default);
 	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
