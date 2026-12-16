@@ -684,9 +684,12 @@ async fn dashboard_partial_read_with_zero_visible_entries_shows_unconfirmed_flag
 		))
 		.await;
 	let full = Box::pin(wait_for_plan_results(&scenario, &worker, &["remote"])).await;
-	attach_remote_registry_read(&a, &full, &b, &b_node, "remote").await;
+	let remote = attach_remote_registry_read(&a, &full, &b, &b_node, "remote").await;
+	let (member_run, _) = latest_run_on_thread_or_child(&a, remote.parse().unwrap())
+		.await
+		.unwrap();
 	a_policy["subjects"]["bob"] = json!({"kind": "user"});
-	common::replace_policy(&a.store, "acme", a_policy).await;
+	common::replace_policy(&a.store, "acme", a_policy.clone()).await;
 	b_policy["subjects"]["bob"] = json!({"kind": "user"});
 	common::replace_policy(&b.store, "acme", b_policy).await;
 	let _ = common::subject_credential(&b.store, "acme", "bob").await;
@@ -743,6 +746,21 @@ async fn dashboard_partial_read_with_zero_visible_entries_shows_unconfirmed_flag
 		json!({}),
 		"{bob_partial}"
 	);
+
+	// A refusal on the Run wins even when the Task source remains silent.
+	let mut restricted = a_policy.clone();
+	restricted["policies"].as_array_mut().unwrap().push(json!({
+		"id": "deny-member-run",
+		"effect": "deny",
+		"subjects": {"ids": ["bob"]},
+		"actions": ["run.read"],
+		"resources": {"kinds": ["run"], "ids": [member_run.to_string()]}
+	}));
+	common::replace_policy(&a.store, "acme", restricted).await;
+	let denied = thread_card(&home.application, &bob_token, scenario.thread).await;
+	assert_eq!(denied["task_plan"]["plan"]["entries"], json!({}));
+	assert_eq!(denied["task_plan"]["unconfirmed"], json!(false), "{denied}");
+	common::replace_policy(&a.store, "acme", a_policy).await;
 
 	silent.store(false, Ordering::SeqCst);
 	let cleared = scenario.card().await;
