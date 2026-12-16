@@ -771,3 +771,117 @@ async fn restart_during_storage_verification_keeps_the_new_owners_volume(
 	assert_eq!(rig.pod(pod.id).await.unwrap().task_id, Some(next.id));
 	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let content = b"shared";
+	let digest = Digest::from_bytes(Sha256::digest(content).into());
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	bases::store_content(
+		&rig.store,
+		&mut tx,
+		"acme",
+		digest,
+		content.len() as u64,
+		Box::pin(std::io::Cursor::new(content.to_vec())),
+	)
+	.await
+	.unwrap();
+	crate::database::native::query(
+		&Query::update()
+			.table("threads")
+			.value("scratch_wipe_requested", true)
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let ticket = crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.expr(Expr::col("xmin").cast_as("text"))
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let kept = "shared/keep".to_owned();
+	let original = SpaceBaseManifest::new(
+		[
+			(format!("threads/{}/remove", rig.thread_id), digest),
+			(kept.clone(), digest),
+		]
+		.into(),
+	)
+	.unwrap();
+	let before = rig
+		.store
+		.publish("acme", rig.space, None, &original)
+		.await
+		.unwrap();
+	let (entered, resume) = rig.blobs.arm(before);
+	let advance = async {
+		entered.notified().await;
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		assert!(try_lock_space(&mut *tx, "acme", rig.space).await.unwrap());
+		crate::database::native::query(
+			&Query::update()
+				.table("scratch_spaces")
+				.value("wipe_generation", 1_i64)
+				.value("wipe_completed_generation", 1_i64)
+				.and_where(Expr::col("id").eq(Expr::value(rig.space)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		resume.notify_one();
+	};
+	let wipe = || {
+		wipe_thread(
+			&rig.store,
+			"acme",
+			rig.space,
+			rig.thread_id,
+			&ticket,
+			false,
+			&rig.settings,
+		)
+	};
+	let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(wipe(), advance)
+	})
+	.await
+	.unwrap();
+	assert!(matches!(result, Err(Error::TransactionPending)));
+	let current = || async {
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		let version = base(&rig.store, &mut tx, "acme", rig.space).await.unwrap();
+		let pending = crate::database::native::query_scalar::<bool>(
+			&Query::select()
+				.column("scratch_wipe_requested")
+				.from("threads")
+				.and_where(Expr::col("id").eq(Expr::value(rig.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut *tx)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		(version.digest, pending)
+	};
+	assert_eq!(current().await, (before.to_string(), true));
+	wipe().await.unwrap();
+	let retained = SpaceBaseManifest::new([(kept, digest)].into()).unwrap();
+	let expected = Digest::from_bytes(Sha256::digest(retained.canonical_bytes()).into());
+	assert_eq!(current().await.0, expected.to_string());
+}
