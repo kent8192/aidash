@@ -7,7 +7,7 @@
 //! transaction passes through it, whichever API issued the statement.
 //! A dropped statement future or unfinished stream leaves the outcome of
 //! the statement unknown. Only a rollback may follow.
-use crate::apps::execution::models::event_records::publication::{Publication, SETTING};
+use crate::apps::execution::models::event_records::publication::{Mode, Publication, SETTING};
 use futures_util::StreamExt;
 use reinhardt::core::exception::{DatabaseErrorKind, Error as FrameworkError};
 use reinhardt::db::backends::error::{DatabaseError, PgvectorOperationKind, Result};
@@ -57,7 +57,7 @@ impl Drop for Locks {
 
 pub(in crate::database) struct Remembering {
 	inner: Box<dyn TransactionExecutor>,
-	staged_events: bool,
+	publication_started: Option<std::time::Instant>,
 	status: Status,
 	pub(super) locks: Locks,
 	pub(super) epoch: u64,
@@ -149,7 +149,7 @@ impl Remembering {
 	pub(in crate::database) fn new(inner: Box<dyn TransactionExecutor>) -> Self {
 		Self {
 			inner,
-			staged_events: false,
+			publication_started: None,
 			status: Default::default(),
 			locks: Default::default(),
 			epoch: 0,
@@ -163,21 +163,25 @@ impl Remembering {
 	/// Bind the writer policy to this PostgreSQL transaction before lending
 	/// the executor. PostgreSQL restores the marker and buffered rows together
 	/// on ROLLBACK TO, including nested ORM and erased executor savepoints.
-	pub(in crate::database) async fn stage_events(&mut self) -> Result<()> {
+	pub(in crate::database) async fn stage_events(&mut self, mode: Mode) -> Result<()> {
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
 		let (sql, values) = Query::select()
-			.expr(crate::database::scope::set_config(SETTING, "staged".into()))
+			.expr(crate::database::scope::set_config(
+				SETTING,
+				mode.marker().into(),
+			))
 			.build(PostgresQueryBuilder);
 		self.inner.execute(&sql, convert_values(values)).await?;
-		self.staged_events = true;
+		self.publication_started = Some(std::time::Instant::now());
 		Ok(())
 	}
 
 	/// The only remaining owner action after successful preparation. Keep the
 	/// same borrowed connection through publication and the terminal reply.
 	async fn publish_and_commit(mut self: Box<Self>) -> Result<()> {
-		if !self.staged_events {
+		// Connectionless savepoint probes have no PostgreSQL session.
+		if self.publication_started.is_none() {
 			return self.inner.commit().await;
 		}
 		let mut publication = Publication::default();

@@ -46,7 +46,7 @@ async fn publication_follows_commit_order_across_owners_and_erased_savepoints(
 ) {
 	let db = database.await;
 	let scope = db.tenant("acme").await;
-	let pool = db.pool().await.with_staged_events();
+	let pool = db.pool().await;
 	// Two independent owners live in one Tokio task. The first creates and
 	// rolls back its entire buffer before lending the executor.
 	let mut first = pool.begin(&scope).await.unwrap();
@@ -99,9 +99,9 @@ async fn publication_respects_nested_orm_savepoints_and_outer_rollback(
 	let scope = db.tenant("acme").await;
 	let pool = db.pool().await;
 	let pool = if staged {
-		pool.with_staged_events()
-	} else {
 		pool
+	} else {
+		pool.with_legacy_events()
 	};
 	let ids = pool
 		.atomic_write(&scope, async |tx| {
@@ -159,13 +159,15 @@ async fn publication_busy_on_71003201_rolls_back_business_writes_and_retries(
 ) {
 	let db = database.await;
 	let scope = db.tenant("acme").await;
-	let legacy = db.pool().await;
-	let pool = legacy.clone().with_staged_events();
+	let pool = db.pool().await;
+	let legacy = pool.clone().with_legacy_events();
 	let mut holder = legacy.begin(&scope).await.unwrap();
 	let before = label(&mut *holder).await;
 	let earlier = write(&mut *holder, "legacy").await.unwrap();
-	// Deliberately hold the actual key, even when D2 enables staging by default.
-	assert!(try_sequence(&mut *holder).await.unwrap());
+	// The immediate writer itself must own the same key as the deferred one.
+	let mut observer = pool.begin(&scope).await.unwrap();
+	assert!(!try_sequence(&mut *observer).await.unwrap());
+	observer.rollback().await.unwrap();
 	for _ in 0..2 {
 		let mut tx = pool.begin(&scope).await.unwrap();
 		crate::apps::identity::repositories::tenants::relabel(&mut *tx, "acme", "new label")
@@ -208,7 +210,7 @@ async fn publication_prelocks_the_tenant_fk_without_excluding_non_key_updates(
 ) {
 	let db = database.await;
 	let scope = db.tenant("acme").await;
-	let pool = db.pool().await.with_staged_events();
+	let pool = db.pool().await;
 	let sql = |strength| {
 		Query::select()
 			.column("name")
@@ -263,7 +265,7 @@ async fn publication_rejects_a_short_insert_and_releases_the_sequence_lock(
 	] {
 		db.owner_connection.execute(ddl, vec![]).await.unwrap();
 	}
-	let pool = db.pool().await.with_staged_events();
+	let pool = db.pool().await;
 	let mut tx = pool.begin(&scope).await.unwrap();
 	let before = label(&mut *tx).await;
 	crate::apps::identity::repositories::tenants::relabel(&mut *tx, "acme", "changed")
@@ -294,7 +296,7 @@ async fn publication_checks_thread_and_node_keys_before_acquisition_and_preserve
 	use aidash_domain::nodes::DeploymentId;
 	let db = database.await;
 	db.tenant("acme").await;
-	let mut store = Store::from_pool(
+	let store = Store::from_pool(
 		db.connection.clone().into_postgres().unwrap(),
 		DeploymentId::parse("aidash://event-keys").unwrap(),
 	)
@@ -306,7 +308,6 @@ async fn publication_checks_thread_and_node_keys_before_acquisition_and_preserve
 		.await
 		.unwrap();
 	let run = crate::tenant_roots::egress_run(&store, "acme").await;
-	store.pool = store.pool.clone().with_staged_events();
 	let mut tx = store.pool.begin(&scope).await.unwrap();
 	for (table, key) in [
 		("threads", Expr::col("id").eq(Expr::value(thread.id))),
@@ -405,8 +406,7 @@ async fn publication_uses_one_reusable_session_for_worker_and_egress_writes(
 				.unwrap()
 				.into_postgres()
 				.unwrap(),
-		)
-		.with_staged_events();
+		);
 		for attempt in 0..2 {
 			timeout(
 				Duration::from_secs(5),
@@ -446,7 +446,7 @@ async fn publication_cannot_stage_another_tenants_event_in_tenant_scope(
 	let db = database.await;
 	let a = db.tenant("alpha").await;
 	let b = db.tenant("beta").await;
-	let pool = db.pool().await.with_staged_events();
+	let pool = db.pool().await;
 	let mut tx = pool.begin(&a).await.unwrap();
 	write(&mut *tx, "also aborted").await.unwrap();
 	let denied = append_for_tenant(&mut *tx, "beta", "marketplace.published", json!({}))
@@ -458,4 +458,99 @@ async fn publication_cannot_stage_another_tenants_event_in_tenant_scope(
 	for scope in [&a, &b] {
 		assert!(page(&pool, scope, 0).await.is_empty());
 	}
+}
+
+// Exercise the previous binary against the same schema and physical sessions.
+// Only an explicitly marked fixture may write immediately. A raw executor
+// without a publication owner must fail even in a test build.
+pub(super) async fn legacy_owner(tx: &mut dyn TransactionExecutor) -> Result<bool> {
+	native::query_scalar(
+		&Query::select()
+			.expr(Expr::cust(
+				"current_setting('aidash.event_publication', true) IS NOT DISTINCT FROM 'legacy-test'",
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(tx)
+	.await
+}
+
+pub(super) async fn immediate(
+	tx: &mut dyn TransactionExecutor,
+	fields: Vec<reinhardt::query::SimpleExpr>,
+	completion_task: Option<Uuid>,
+) -> Result<()> {
+	use reinhardt::db::orm::execution::convert_values;
+	let lock = Query::select()
+		.expr(Expr::cust_with_values(
+			"pg_advisory_xact_lock(?)",
+			[super::publication::SEQUENCE_LOCK],
+		))
+		.to_string(PostgresQueryBuilder);
+	native::query(&lock).execute(&mut *tx).await?;
+	let mut insert = Query::insert();
+	insert
+		.into_table("events")
+		.columns(["id", "node", "thread_id", "kind", "data", "tenant"])
+		.values_expr(fields)
+		.unwrap();
+	if let Some(task) = completion_task {
+		let (sql, args) = insert.returning_col("sequence").build(PostgresQueryBuilder);
+		let sequence: i64 = tx
+			.fetch_one(&sql, convert_values(args))
+			.await?
+			.get("sequence")
+			.unwrap();
+		let (sql, args) = Query::update()
+			.table("execution_task_layers")
+			.value("completion_sequence", sequence)
+			.and_where(Expr::col("task_id").eq(Expr::value(task)))
+			.and_where(Expr::col("result_version_id").is_not_null())
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(args)).await?;
+	} else {
+		let (sql, args) = insert.build(PostgresQueryBuilder);
+		assert_eq!(
+			tx.execute(&sql, convert_values(args)).await?.rows_affected,
+			1
+		);
+	}
+	Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn publication_rejects_unowned_executors_and_cached_identity_ranges(
+	#[future] database: DatabaseFixture,
+) {
+	use reinhardt::db::backends::{DatabaseBackend, PostgresBackend};
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let pool = db.pool().await;
+	let mut unowned = PostgresBackend::new(db.connection.clone().into_postgres().unwrap())
+		.begin()
+		.await
+		.unwrap();
+	crate::database::scope::enter(unowned.as_mut(), &scope)
+		.await
+		.unwrap();
+	let cause = write(unowned.as_mut(), "no owner").await.unwrap_err();
+	assert!(
+		cause.to_string().contains("no publication owner"),
+		"{cause:?}"
+	);
+	unowned.commit().await.unwrap();
+	assert!(page(&pool, &scope, 0).await.is_empty());
+
+	// Fixture-only DDL reproduces a database where nextval can go backwards
+	// across sessions even with a correctly serialized commit section.
+	db.owner_connection
+		.execute("ALTER SEQUENCE public.events_sequence_seq CACHE 8", vec![])
+		.await
+		.unwrap();
+	let mut tx = pool.begin_serializable(&scope).await.unwrap();
+	write(&mut *tx, "misconfigured").await.unwrap();
+	let cause = tx.commit().await.unwrap_err();
+	assert!(cause.to_string().contains("CACHE 1"), "{cause:?}");
+	assert!(page(&pool, &scope, 0).await.is_empty());
 }

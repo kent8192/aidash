@@ -1,46 +1,75 @@
 //! The physical transaction owns its pending rows, including across erased
 //! executor borrows and nested ORM savepoints. The temporary relation survives
 //! connection reuse empty. No pending ordinal ever enters a public cursor.
-use super::sequence_request;
+
 use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
 use reinhardt::db::backends::{TransactionExecutor, error::Result};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait as _, IntoIden, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SimpleExpr,
 };
 use std::collections::BTreeMap;
 use std::time::Instant;
 use uuid::Uuid;
 
-/// Switch the whole Deployment only after the reader and settlement changes.
-pub(crate) const DEFAULT: bool = false;
+/// No build or runtime flag can admit an immediate writer in production.
+#[derive(Clone, Copy)]
+pub(crate) enum Mode {
+	Commit,
+	#[cfg(test)]
+	Legacy,
+}
+
+impl Mode {
+	pub(crate) fn marker(self) -> &'static str {
+		match self {
+			Self::Commit => "staged",
+			#[cfg(test)]
+			Self::Legacy => "legacy-test",
+		}
+	}
+}
+
+pub(super) const SEQUENCE_LOCK: i64 = 71003201;
+fn sequence_request() -> (String, Vec<reinhardt::db::backends::QueryValue>) {
+	let (sql, values) = Query::select()
+		.expr_as(
+			SimpleExpr::FunctionCall(
+				"pg_try_advisory_xact_lock".into_iden(),
+				vec![Expr::value(SEQUENCE_LOCK).into()],
+			),
+			Alias::new("locked"),
+		)
+		.build(PostgresQueryBuilder);
+	(sql, convert_values(values))
+}
+
+#[cfg(test)]
+pub(super) async fn try_sequence(
+	tx: &mut dyn TransactionExecutor,
+) -> reinhardt::db::backends::error::Result<bool> {
+	let (sql, values) = sequence_request();
+	Ok(tx.fetch_one(&sql, values).await?.get("locked")?)
+}
+
 pub(crate) const SETTING: &str = "aidash.event_publication";
 pub(super) const BUFFER: &str = "aidash_pending_events";
 
 pub(super) async fn open(tx: &mut dyn TransactionExecutor) -> Result<bool> {
-	if !DEFAULT && !cfg!(test) {
-		return Ok(false);
-	}
 	let (sql, values) = Query::select()
 		.expr_as(
 			Expr::cust("public.aidash_open_event_buffer()"),
 			Alias::new("staged"),
 		)
 		.build(PostgresQueryBuilder);
-	let staged = tx
+	Ok(tx
 		.fetch_one(&sql, convert_values(values))
 		.await?
-		.get::<bool>("staged")?;
-	if DEFAULT && !staged {
-		return Err(invariant("event writer has no publication owner"));
-	}
-	Ok(staged)
+		.get::<bool>("staged")?)
 }
 
 pub(super) async fn pending(tx: &mut dyn TransactionExecutor) -> Result<bool> {
-	if !DEFAULT && !cfg!(test) {
-		return Ok(false);
-	}
 	let (sql, values) = Query::select()
 		.expr_as(
 			Expr::cust(
@@ -157,6 +186,9 @@ impl Publication {
 		}
 		let (sql, values) = Query::select()
 			.expr_as(Expr::cust("pg_backend_pid()"), Alias::new("backend_pid"))
+            // A session-local reservation would let the next session expose
+            // a higher cursor before this backend uses its remaining numbers.
+            .expr_as(Expr::cust("EXISTS (SELECT 1 FROM pg_catalog.pg_sequence WHERE seqrelid = 'public.events_sequence_seq'::regclass AND seqcache = 1 AND seqincrement = 1 AND NOT seqcycle)"), Alias::new("ordered"))
 			.expr_as(Expr::cust("count(*)"), Alias::new("event_count"))
 			.expr_as(Expr::cust("count(layer_id)"), Alias::new("layer_count"))
 			.expr_as(
@@ -175,6 +207,11 @@ impl Publication {
 		let event_count: i64 = stats.get("event_count")?;
 		if event_count == 0 {
 			return Ok(());
+		}
+		if !stats.get::<bool>("ordered")? {
+			return Err(invariant(
+				"event identity requires ascending CACHE 1 without cycling",
+			));
 		}
 		let mut layers = if stats.get::<i64>("layer_count")? > 0 {
 			surviving_layers(tx).await?

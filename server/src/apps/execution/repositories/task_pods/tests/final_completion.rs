@@ -229,8 +229,8 @@ async fn publication_orders_pending_children_after_a_historical_result_before_sa
 	let db = database.await;
 	let mut f = Family::new(&db).await;
 	let (old, _) = f.child(b"old", &["shared/order"], 300).await;
-	if staged {
-		f.store.pool = f.store.pool.clone().with_staged_events();
+	if !staged {
+		f.store.pool = f.store.pool.clone().with_legacy_events();
 	}
 	let (a, _) = f.prepared_child(b"a", &["shared/order"], 200).await;
 	let (b, last) = f.prepared_child(b"b", &["shared/order"], 100).await;
@@ -296,8 +296,8 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 ) {
 	let db = database.await;
 	let mut f = Family::new(&db).await;
-	if staged {
-		f.store.pool = f.store.pool.clone().with_staged_events();
+	if !staged {
+		f.store.pool = f.store.pool.clone().with_legacy_events();
 	}
 	let conflict = format!("threads/{}/file", f.thread.id);
 	let (first, a) = f
@@ -441,8 +441,7 @@ async fn publication_rolls_back_both_children_on_an_incomplete_layer_update(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
-	let mut f = Family::new(&db).await;
-	f.store.pool = f.store.pool.clone().with_staged_events();
+	let f = Family::new(&db).await;
 	let (a, _) = f.prepared_child(b"a", &["shared/a"], 100).await;
 	let (b, _) = f.prepared_child(b"b", &["shared/b"], 200).await;
 	// Fixture DDL forces a short UPDATE after INSERT ... RETURNING. No row

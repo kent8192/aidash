@@ -3,11 +3,10 @@
 use crate::Result;
 use crate::database::scope::{event_tenant, tenant_of, thread_node};
 use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind, Error as FrameworkError};
-use reinhardt::db::backends::{TransactionExecutor, error::Result as DriverResult};
+use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait as _, IntoIden, IntoValue, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Expr, ExprTrait as _, IntoValue, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -16,7 +15,8 @@ pub(crate) mod publication;
 mod reads;
 pub(crate) use reads::{completion_order, readable};
 
-const SEQUENCE_LOCK: i64 = 71003201;
+#[cfg(test)]
+use publication::try_sequence;
 
 pub(crate) async fn append(
 	tx: &mut dyn TransactionExecutor,
@@ -45,7 +45,6 @@ pub(crate) async fn record(
 		kind,
 		data,
 		completion_task,
-		Legacy::Ordered,
 	)
 	.await
 }
@@ -67,7 +66,6 @@ pub(crate) async fn append_for_tenant(
 		kind,
 		data,
 		None,
-		Legacy::Ordered,
 	)
 	.await?;
 	Ok(())
@@ -95,7 +93,6 @@ pub(crate) async fn append_for_run(
 		kind,
 		data,
 		None,
-		Legacy::Ordered,
 	)
 	.await?;
 	Ok(())
@@ -134,7 +131,6 @@ pub(crate) async fn activation(
 		kind,
 		data,
 		None,
-		Legacy::Claim,
 	)
 	.await?;
 	Ok(())
@@ -144,31 +140,6 @@ struct Owner {
 	thread: Option<Uuid>,
 	tenant: SimpleExpr,
 	node: SimpleExpr,
-}
-
-enum Legacy {
-	Ordered,
-	// Claim writers already own a Run. Closing the old ordering gap must
-	// never add a blocking Run -> sequence edge.
-	Claim,
-}
-
-fn sequence_request() -> (String, Vec<reinhardt::db::backends::QueryValue>) {
-	let (sql, values) = Query::select()
-		.expr_as(
-			SimpleExpr::FunctionCall(
-				"pg_try_advisory_xact_lock".into_iden(),
-				vec![Expr::value(SEQUENCE_LOCK).into()],
-			),
-			Alias::new("locked"),
-		)
-		.build(PostgresQueryBuilder);
-	(sql, convert_values(values))
-}
-
-async fn try_sequence(tx: &mut dyn TransactionExecutor) -> DriverResult<bool> {
-	let (sql, values) = sequence_request();
-	Ok(tx.fetch_one(&sql, values).await?.get("locked")?)
 }
 
 fn busy() -> FrameworkError {
@@ -186,12 +157,9 @@ async fn insert(
 	kind: &str,
 	data: Value,
 	completion_task: Option<Uuid>,
-	legacy: Legacy,
 ) -> Result<Uuid> {
 	let id = Uuid::new_v4();
-	let staged = publication::open(tx).await?;
-	let mut statement = Query::insert();
-	let mut columns = vec!["id", "node", "thread_id", "kind", "data", "tenant"];
+
 	let mut fields = vec![
 		IntoValue::into_value(id).into(),
 		owner.node,
@@ -200,60 +168,45 @@ async fn insert(
 		IntoValue::into_value(data).into(),
 		owner.tenant,
 	];
-	if staged {
-		statement.into_table(("pg_temp", publication::BUFFER));
-		columns.push("completion_task");
-		fields.push(IntoValue::into_value(completion_task).into());
-	} else {
-		match legacy {
-			Legacy::Ordered => {
-				let (sql, values) = Query::select()
-					.expr(SimpleExpr::FunctionCall(
-						"pg_advisory_xact_lock".into_iden(),
-						vec![Expr::value(SEQUENCE_LOCK).into()],
-					))
-					.build(PostgresQueryBuilder);
-				tx.execute(&sql, convert_values(values)).await?;
-			}
-			Legacy::Claim if !try_sequence(tx).await? => return Err(busy().into()),
-			Legacy::Claim => {}
+	if !publication::open(tx).await? {
+		#[cfg(test)]
+		if tests::legacy_owner(tx).await? {
+			tests::immediate(tx, fields, completion_task).await?;
+			return Ok(id);
 		}
-		statement.into_table("events");
+		return Err(FrameworkError::from(DatabaseError::new(
+			DatabaseErrorKind::Transaction,
+			"event writer has no publication owner",
+		))
+		.into());
 	}
+	fields.push(IntoValue::into_value(completion_task).into());
+	let mut statement = Query::insert();
 	statement
-		.columns(columns)
+		.into_table(("pg_temp", publication::BUFFER))
+		.columns([
+			"id",
+			"node",
+			"thread_id",
+			"kind",
+			"data",
+			"tenant",
+			"completion_task",
+		])
 		.values_expr(fields)
 		.expect("one value per column");
-	if !staged && let Some(task) = completion_task {
-		let (sql, values) = statement
-			.returning_col("sequence")
-			.build(PostgresQueryBuilder);
-		let sequence: i64 = tx
-			.fetch_one(&sql, convert_values(values))
-			.await?
-			.get("sequence")
-			.map_err(FrameworkError::from)?;
-		let (sql, values) = Query::update()
-			.table("execution_task_layers")
-			.value("completion_sequence", sequence)
-			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.and_where(Expr::col("result_version_id").is_not_null())
-			.build(PostgresQueryBuilder);
-		tx.execute(&sql, convert_values(values)).await?;
-	} else {
-		let (sql, values) = statement.build(PostgresQueryBuilder);
-		if tx
-			.execute(&sql, convert_values(values))
-			.await?
-			.rows_affected
-			!= 1
-		{
-			return Err(FrameworkError::from(DatabaseError::new(
-				DatabaseErrorKind::Transaction,
-				"event writer did not record exactly one row",
-			))
-			.into());
-		}
+	let (sql, values) = statement.build(PostgresQueryBuilder);
+	if tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		!= 1
+	{
+		return Err(FrameworkError::from(DatabaseError::new(
+			DatabaseErrorKind::Transaction,
+			"event writer did not record exactly one row",
+		))
+		.into());
 	}
 	Ok(id)
 }

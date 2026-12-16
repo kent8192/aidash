@@ -117,13 +117,12 @@ mod tests {
 		let db = database.await;
 		let a = db.tenant("alpha").await;
 		let b = db.tenant("beta").await;
-		let mut store = Store::from_pool(
+		let store = Store::from_pool(
 			db.connection.clone().into_postgres().unwrap(),
 			aidash_domain::nodes::DeploymentId::parse("aidash://marketplace-events").unwrap(),
 		)
 		.await
 		.unwrap();
-		store.pool = store.pool.clone().with_staged_events();
 		let announcements = [PUBLISHED, DISTRIBUTION_CHANGED]
 			.map(|kind| Announcement {
 				kind,
