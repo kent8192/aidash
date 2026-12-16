@@ -936,34 +936,91 @@ pub(crate) async fn memory_file(
 	Ok((origin, entry.file))
 }
 
-/// The current reader's authority is checked again for every recorded entry.
+/// The manifest and the exact publication that introduced a recorded file.
+/// A missing publication must not look like a publication with no producer.
+#[derive(Clone, Deserialize)]
+pub(crate) struct DriveSource {
+	pub(crate) id: Uuid,
+	path: String,
+	node: String,
+	closed: bool,
+	label: String,
+	is_default: bool,
+	run_id: Option<Uuid>,
+}
+
+pub(crate) async fn load_sources(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	files: &[Uuid],
+) -> Result<Vec<DriveSource>> {
+	let entry = |name: &str| (Alias::new("drive_entries"), Alias::new(name));
+	let drive = |name: &str| (Alias::new("drives"), Alias::new(name));
+	let version = |name: &str| (Alias::new("drive_versions"), Alias::new(name));
+	let node = |name: &str| (Alias::new("nodes"), Alias::new(name));
+	let query = Query::select()
+		.columns([
+			entry("id"),
+			entry("path"),
+			drive("node"),
+			drive("closed"),
+			node("label"),
+			node("is_default"),
+			version("run_id"),
+		])
+		.from(Alias::new("drive_entries"))
+		.inner_join(
+			Alias::new("drives"),
+			Condition::all()
+				.add(Expr::col(entry("tenant")).equals(drive("tenant")))
+				.add(Expr::col(entry("drive_id")).equals(drive("id"))),
+		)
+		.inner_join(
+			Alias::new("drive_versions"),
+			Condition::all()
+				.add(Expr::col(entry("tenant")).equals(version("tenant")))
+				.add(Expr::col(entry("drive_id")).equals(version("drive_id")))
+				.add(Expr::col(entry("added_in_version")).equals(version("version"))),
+		)
+		.inner_join(
+			Alias::new("nodes"),
+			Condition::all()
+				.add(Expr::col(drive("tenant")).equals(node("tenant")))
+				.add(Expr::col(drive("node")).equals(node("name"))),
+		)
+		.and_where(crate::apps::identity::repositories::nodes::live_condition())
+		.and_where(Expr::col(entry("tenant")).eq(tenant))
+		.and_where(Expr::col(entry("id")).is_in(files.iter().copied().map(Expr::value)))
+		.to_owned();
+	rows(tx, &query).await
+}
+
 pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bool> {
-	#[derive(Deserialize)]
-	struct Parent {
-		drive_id: Uuid,
-		path: String,
-		added_in_version: i64,
-	}
-	let tenant = access.identity.tenant.clone();
-	let query = select("drive_entries", &tenant)
-		.and_where(col("id").eq(Expr::value(file)))
-		.to_owned();
-	let Some(entry) = rows::<Parent>(access.tx.as_mut(), &query).await?.pop() else {
-		return Ok(false);
+	let entry = match access.walk_drive_source(file) {
+		Some(loaded) => loaded,
+		None => load_sources(access.tx.as_mut(), &access.identity.tenant, &[file])
+			.await?
+			.pop(),
 	};
-	let query = select("drives", &tenant)
-		.and_where(col("id").eq(Expr::value(entry.drive_id)))
-		.to_owned();
-	let Some(drive) = rows::<Drive>(access.tx.as_mut(), &query).await?.pop() else {
-		return Ok(false);
-	};
-	let node = NodeName::parse(&drive.node)?;
-	match grant(access, &node).await {
-		Ok(grant) if grant.authority().reads(drive.closed, &entry.path) => {
-			producer_readable(access, &tenant, drive.id, entry.added_in_version).await
-		}
-		Ok(_) => Ok(false),
-		Err(Error::NotFound(_) | Error::Forbidden) => Ok(false),
+	let Some(entry) = entry else { return Ok(false) };
+	let node = NodeName::parse(&entry.node)?;
+	let resource = access.resource(
+		"node",
+		node.as_str(),
+		crate::apps::identity::repositories::nodes::policy_attributes(
+			&entry.label,
+			entry.is_default,
+		),
+	);
+	match access
+		.drive_source_readable(&resource, entry.closed, &entry.path)
+		.await
+	{
+		Ok(true) => match entry.run_id {
+			Some(run) => Box::pin(access.run_reads_visible(run)).await,
+			None => Ok(true),
+		},
+		Ok(false) | Err(Error::NotFound(_) | Error::Forbidden) => Ok(false),
 		Err(error) => Err(error),
 	}
 }

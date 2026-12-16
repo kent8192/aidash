@@ -3409,3 +3409,53 @@ async fn a_worker_rechecks_360_drive_entries_with_one_administrator_denial(
 	assert_eq!(fetches, 1, "batch the manifest, including each file's path");
 	access.finish(Ok(())).await.unwrap();
 }
+
+#[rstest]
+#[tokio::test]
+async fn drive_rechecks_drop_access_after_a_policy_change_and_after_savepoint_rollback(
+	#[future] database: DatabaseFixture,
+) {
+	let fixture = fixture(database.await, 0).await;
+	fixture
+		.set_policy(1, Some(("reader", "node.administer")))
+		.await;
+	let ids = drive_history(&fixture, 2).await;
+	let mut access = fixture.access().await;
+	// A private file must still be checked after the public file passed.
+	let private = |path: &str| {
+		Query::update()
+			.table("drive_entries")
+			.value("path", path)
+			.and_where(Expr::col("id").eq(Expr::value(ids[1])))
+			.to_string(PostgresQueryBuilder)
+	};
+	crate::database::native::query(&private("private/viewer/secret"))
+		.execute(&mut **access.tx)
+		.await
+		.unwrap();
+	access.tx.savepoint("share_file").await.unwrap();
+	crate::database::native::query(&private("pages/public"))
+		.execute(&mut **access.tx)
+		.await
+		.unwrap();
+	assert!(access.run_reads_visible(fixture.run).await.unwrap());
+	access.tx.rollback_to_savepoint("share_file").await.unwrap();
+	assert!(!access.run_reads_visible(fixture.run).await.unwrap());
+	access
+		.finish::<()>(Err(Error::Forbidden))
+		.await
+		.unwrap_err();
+
+	// The rollback restored both public paths. Revoke ordinary use as well.
+	fixture.recheck().await.unwrap();
+	let mut revoked = policy(Some(("reader", "node.administer")));
+	revoked["policies"][1]["actions"] = json!(["node.administer", "node.use"]);
+	fixture.replace_policy(2, revoked).await;
+	assert!(matches!(fixture.recheck().await, Err(Error::Forbidden)));
+	assert_eq!(
+		fixture
+			.rows("action = 'node.use' AND revision = 3 AND NOT coalesced")
+			.await,
+		1
+	);
+}

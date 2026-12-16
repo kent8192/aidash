@@ -17,6 +17,9 @@ use serde_json::{Value, json};
 use std::ops::{Deref, DerefMut};
 use uuid::Uuid;
 
+#[path = "access/drive.rs"]
+mod drive;
+
 #[path = "visibility.rs"]
 mod visibility;
 
@@ -530,6 +533,8 @@ impl Access {
 	pub(crate) fn authority_context(&self) -> String {
 		crate::registry::digest(
 			&json!({"subjects":self.subjects,"context":self.context,"environment":self.environment,
+			"tenant":self.identity.tenant, "subject":self.identity.subject, "revision":self.snapshot.revision,
+			"epoch":self.tx.transaction.as_ref().map(|tx| tx.lock_epoch()),
 			"discovery_reader":self.discovery_reader().and_then(|owner| match owner {
 				DecisionOwner::Run(run) => Some(run),
 				DecisionOwner::RemoteGrant(_) => None,
@@ -1278,6 +1283,21 @@ impl Access {
 		self.audit = audit;
 		result
 	}
+
+	async fn require_live_subjects(&mut self) -> Result<()> {
+		for subject in &self.subjects {
+			// Unknown subjects reach evaluation so their denial is audited.
+			if self.snapshot.bundle.subjects.contains_key(subject) {
+				for node in super::identity::subject_nodes(&self.snapshot, subject)? {
+					self.tx
+						.require_live_node(&self.snapshot.bundle.tenant, node)
+						.await?;
+				}
+			}
+		}
+		Ok(())
+	}
+
 	/// [`Self::decide`], and whether a refusal comes from the Subnode read-only rule rather than
 	/// from the Tenant's policy. The rule is structural: no change of policy lifts it.
 	async fn decide_with_cause(&mut self, resource: &Resource, action: &str) -> Result<Verdict> {
@@ -1295,16 +1315,7 @@ impl Access {
 			self.last_policy_explicit_deny = false;
 			return Ok(Verdict::Allowed);
 		}
-		for subject in &self.subjects {
-			// Unknown subjects reach evaluation so their denial is audited.
-			if self.snapshot.bundle.subjects.contains_key(subject) {
-				for node in super::identity::subject_nodes(&self.snapshot, subject)? {
-					self.tx
-						.require_live_node(&self.snapshot.bundle.tenant, node)
-						.await?;
-				}
-			}
-		}
+		self.require_live_subjects().await?;
 		// A Subnode creator reads, but never writes, the Subnode's Thread.
 		if self.inherited_lease && subnode_thread_write(action) {
 			let thread = resource

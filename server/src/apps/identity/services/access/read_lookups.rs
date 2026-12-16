@@ -4,7 +4,8 @@
 //! authority is refreshed, as `read_verdicts` does. A scope that reads under
 //! another authority than the walk's, as a Remote Grant's producer does, lends
 //! its own passes for as long as it does.
-use super::Access;
+use super::{Access, drive::NodeChecks};
+use crate::apps::drives::repository::{DriveSource, load_sources};
 use crate::apps::workspaces::models::{Conversation, Message, Task};
 use crate::{Result, domain};
 use aidash_application::ports::authorization::visibility::provenance::RecordedRead;
@@ -62,6 +63,8 @@ struct WalkSources {
 	tenant: String,
 	epoch: u64,
 	runs: Loaded<Recorded, domain::RunMetadata>,
+	drive_files: Loaded<Uuid, DriveSource>,
+	drive_checks: BTreeMap<String, std::sync::Arc<NodeChecks>>,
 	undelivered: Loaded<(Uuid, Recorded), ()>,
 }
 
@@ -1459,6 +1462,35 @@ impl Access {
 		rows
 	}
 
+	pub(crate) fn walk_drive_source(&mut self, id: Uuid) -> Option<Option<DriveSource>> {
+		if self.checking_reads.is_idle() || !self.read_lookups.walking() {
+			return None;
+		}
+		self.walk_sources().drive_files.get(&id)
+	}
+
+	pub(super) fn drive_checks(&mut self) -> &mut BTreeMap<String, std::sync::Arc<NodeChecks>> {
+		&mut self.walk_sources().drive_checks
+	}
+
+	async fn prepare_drive_sources(&mut self, sources: &[RecordedRead]) -> Result<()> {
+		let files = &self.walk_sources().drive_files;
+		let wanted: BTreeSet<_> = sources
+			.iter()
+			.filter(|(_, kind, id)| kind == "drive_file" && !files.asked.contains(id))
+			.map(|(_, _, id)| *id)
+			.collect();
+		for chunk in wanted.into_iter().collect::<Vec<_>>().chunks(512) {
+			let loaded = load_sources(self.tx.as_mut(), &self.identity.tenant, chunk).await?;
+			let files = &mut self.walk_sources().drive_files;
+			files.asked.extend(chunk.iter().copied());
+			files
+				.found
+				.extend(loaded.into_iter().map(|entry| (entry.id, entry)));
+		}
+		Ok(())
+	}
+
 	pub(crate) fn walk_run(
 		&mut self,
 		id: Uuid,
@@ -1541,6 +1573,9 @@ impl Access {
 	/// Load what these recorded reads will ask for, in one statement per table.
 	/// Each row still goes through the same policy checks as a single read.
 	pub(crate) async fn prepare_walk_sources(&mut self, sources: &[RecordedRead]) -> Result<()> {
+		if self.read_lookups.walking() {
+			self.prepare_drive_sources(sources).await?;
+		}
 		// The state preload already includes each source and its outputs. A walk
 		// must still authorize them, but it need not load the same rows again.
 		if self.current_state_rows().is_some_and(|rows| {
