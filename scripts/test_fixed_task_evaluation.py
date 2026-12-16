@@ -827,6 +827,23 @@ def rederive(result, value):
 
 
 class ManifestTest(unittest.TestCase):
+    def test_archived_batched_image_manifest_cannot_be_relabeled_as_ordinary_replay(self):
+        result = full_result(corpus())
+        harness = result["experiment"]["harness"]
+        harness["native_cache_fixture"] = "adr0203-pilot/2"
+        features = dict(rendering=True, model_calls=True, tool_results=True, images="4", exposure=True,
+                        batch_image_eviction=True, on_demand_service_guidance=True)
+        for index, run in enumerate(result["runs"]):
+            record = dict(attempt_id=f"a{index}", run_id=f"r{index}", purpose="main", outcome="completed",
+                          projection_version=5, input_tokens=20000, cache_read_tokens=0,
+                          cache_diagnostic={"cause": "initial", "features": features})
+            run["usage"] = evaluation.summarize_usage([record])
+        rederive(result, corpus())
+        evaluation.validate_result(result)
+        harness["native_cache_fixture"] = "adr0203-pilot/3"
+        with self.assertRaisesRegex(evaluation.CorpusError, "lacks Native V5 cache evidence"):
+            evaluation.validate_result(result)
+
     def test_recomputed_summary_cannot_hide_an_inconsistent_preceding_input(self):
         result = full_result(corpus())
         first = dict(attempt_id="a", run_id="run", purpose="main", outcome="completed",

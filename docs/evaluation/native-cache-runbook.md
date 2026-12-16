@@ -369,11 +369,16 @@ export AIDASH_NATIVE_CACHE_ROLLOUT='[{"model":{"id":"reader","version":"1.0.0"},
   versioned reads. Every repeated read still executes under current authority.
 - Leave `images` null or omit it and omit `batch_image_eviction` for ordinary
   replay. This removes the pilot count cap and ten-percent history budget.
+  ADR 0208 can still evict older images when a route limit binds. A short
+  trial without compaction cannot establish long-document reuse.
   Model, context, memory and authorization limits still apply. For existing
   rollout entries remove both overrides before admitting new Runs. Running
   agents retain their pins.
-- For a separate constrained comparison only, setting `images` to 1, 2, 4
+- For the constrained comparison in #1761, setting `images` to 1, 2, 4
   or 8 enables both the count cap and the ten-percent history budget.
+  Start with at most four images. Compare all four caps under the same
+  budget for visual quality, cache reads and total cost before choosing a
+  product default. Record ordinary replay separately as a control.
 - With `images`, set `batch_image_eviction` to apply the
   [ADR 0208](../adr/0208-images-the-model-was-shown-stay-in-the-runs-history.md) quarter rule on overflow.
   When the image token budget overflows with at least four residents,
