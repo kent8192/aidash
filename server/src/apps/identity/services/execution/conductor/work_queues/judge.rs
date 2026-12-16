@@ -162,7 +162,7 @@ pub(crate) async fn settle_ready_items(
 				)
 				.await
 				{
-					if err.is_transient_database() {
+					if needs_owner(&err) {
 						return Err(err);
 					}
 					tracing::warn!(
@@ -175,20 +175,18 @@ pub(crate) async fn settle_ready_items(
 			}
 			// A busy database is not a failed judgment. Preserve its retry code
 			// and leave the item's attempt and paid receipt untouched.
-			Err(err) if err.is_transient_database() => return Err(err),
 			Err(err) => {
 				if let Err(record_err) = super::during_pass(
 					nonblocking_lock,
-					record_judge_failure(f, scope, &candidate, &err.to_string(), nonblocking_lock),
+					record_judge_failure(f, scope, &candidate, err, nonblocking_lock),
 				)
 				.await
 				{
-					if record_err.is_transient_database() {
+					if needs_owner(&record_err) {
 						return Err(record_err);
 					}
 					tracing::warn!(
 						%record_err,
-						%err,
 						queue = %candidate.queue_name,
 						item = %candidate.item_id,
 						"Recording JudgeFailed failed; continuing settlement pass for siblings"
@@ -1177,13 +1175,28 @@ fn reopen_on_not_yet(
 	outcome
 }
 
+fn needs_owner(error: &Error) -> bool {
+	error.is_database()
+		|| error.is_transient_database()
+		|| matches!(
+			error,
+			Error::StaleInference | Error::TransactionPending | Error::PolicyBusy { .. }
+		)
+}
+
 async fn record_judge_failure(
 	f: &Federation,
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
-	error: &str,
+	cause: Error,
 	nonblocking_lock: bool,
 ) -> Result<()> {
+	// Classification must happen before formatting or acquiring another
+	// lease. A rollback is not evidence that a judgment attempt failed.
+	if needs_owner(&cause) {
+		return Err(cause);
+	}
+	let error = cause.to_string();
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
 	batch::retry!(async {
@@ -2838,6 +2851,33 @@ mod tests {
 			.unwrap();
 		access.finish(Ok(())).await.unwrap();
 
+		// A failed lock attempt must reach the owner unchanged. The following
+		// four provider failures must still start with a zero failure count.
+		let busy = reinhardt::core::exception::DatabaseError::new(
+			reinhardt::core::exception::DatabaseErrorKind::Transaction,
+			"busy recipient",
+		)
+		.with_code("55P03");
+		let error = record_judge_failure(
+			&fed,
+			&scope,
+			&candidate_p1,
+			Error::Framework(busy.into()),
+			true,
+		)
+		.await
+		.unwrap_err();
+		assert!(error.has_database_code("55P03"));
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let after = super::super::super::journal::read(&mut *tx, card.id)
+			.await
+			.unwrap()
+			.unwrap();
+		tx.commit().await.unwrap();
+		let unchanged = after.state.current_attempt("pages", "p1").unwrap();
+		assert_eq!(unchanged.judge_failures, 0);
+		assert!(unchanged.judge_retry_at.is_none());
+
 		// Failures 1, 2, 3 record backoff without entering JudgmentHold.
 		for failure in 1..=4 {
 			let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -2853,7 +2893,7 @@ mod tests {
 				&fed,
 				&scope,
 				&cand,
-				&format!("provider timeout #{failure}"),
+				Error::Unavailable(format!("provider timeout #{failure}")),
 				false,
 			)
 			.await
