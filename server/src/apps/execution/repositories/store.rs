@@ -3623,8 +3623,11 @@ impl Store {
 	}
 	pub async fn lease_run(&self, worker: Uuid, seconds: i32) -> Result<Option<Run>> {
 		let scope = &TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
 		let mut cursor = self.recovery_cursors.execution.lock().await;
+		let mut tx = crate::database::sweep::bounded(self.pool.begin(scope))
+			.await?
+			.into_executor()
+			.await?;
 		let run = Self::lease_run_in(
 			tx.as_mut(),
 			worker,

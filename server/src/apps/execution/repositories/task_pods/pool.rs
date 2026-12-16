@@ -1,6 +1,7 @@
 //! Reserve capacity before asking the Runner to prepare a warm Pod. Reconciliation
 //! retries the same Pod identity if a reply is lost or two servers observe a claim.
 use super::*;
+use crate::database::sweep;
 use aidash_application::{
 	ports::capabilities::runner::RunnerTransport,
 	tenancy::{DeploymentScopeReason, TenancyScope},
@@ -9,6 +10,7 @@ use aidash_domain::scratch::execution_pod::ACTIVE_SPACE_WINDOW;
 use std::collections::BTreeSet;
 
 pub(crate) async fn reconcile(store: &Store) -> Result<()> {
+	let _pass = sweep::Pass::start("warm_pool");
 	let runner = crate::bootstrap::operation_runner(store)?;
 	let report: RenewalBatch =
 		serde_json::from_value(runner.request("GET", "/v3/task-pods/leases", None).await?)?;
@@ -43,14 +45,18 @@ pub(crate) async fn reconcile(store: &Store) -> Result<()> {
 	}
 	tx.commit().await?;
 	for (tenant, space) in spaces {
-		if let Err(error) = reconcile_space(
-			store,
-			&runner,
-			&tenant,
+		if let Err(error) = sweep::attempt(
+			"warm_pool",
 			space,
-			report.warm_pool_size.min(16),
+			reconcile_space(
+				store,
+				&runner,
+				&tenant,
+				space,
+				report.warm_pool_size.min(16),
+			),
 		)
-		.await
+		.await && !sweep::busy(&error)
 		{
 			tracing::warn!(%space,%error,"warm Task Pod reconciliation failed");
 		}
@@ -73,7 +79,7 @@ async fn reconcile_space(
 	else {
 		return Ok(());
 	};
-	lock_space(&mut *tx, tenant, space).await?;
+	require_space_nowait(&mut *tx, tenant, space).await?;
 	let policy = &store
 		.in_process
 		.get()
@@ -110,6 +116,7 @@ async fn reconcile_space(
 	let mut pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;
@@ -199,27 +206,51 @@ async fn reconcile_space(
 	}
 	tx.commit().await?;
 	let (retired, result) = submit_actions(runner, space, &request, work).await;
-	for (id, generation) in retired {
-		let mut tx = store.control_pool.begin(&scope).await?;
-		lock_space(&mut *tx, tenant, space).await?;
-		let row = TaskPod::objects()
-			.filter(TaskPod::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(&mut *tx)
-			.await
-			.map_err(DbError::from)?
-			.pop();
-		if row.is_some_and(|p| {
-			p.state == "draining" && p.generation == generation && p.task_id.is_none()
-		}) {
-			TaskPod::objects()
-				.delete_with_executor(&mut *tx, id)
-				.await
-				.map_err(DbError::from)?;
-		}
-		tx.commit().await?;
-	}
+	finish_retirements(store, tenant, space, retired).await?;
 	result.map_err(Into::into)
+}
+
+pub(super) async fn finish_retirements(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	retired: Vec<(Uuid, i64)>,
+) -> Result<()> {
+	let scope = TenancyScope::tenant(tenant)?;
+	for (id, generation) in retired {
+		// A drained generation remains charged until this acknowledgement
+		// commits. A busy one does not consume another retirement's turn.
+		let retired = sweep::attempt("warm_retirement", id, async {
+			let mut tx = store.control_pool.begin(&scope).await?;
+			require_space_nowait(&mut *tx, tenant, space).await?;
+			let row = TaskPod::objects()
+				.filter(TaskPod::field_id().eq(id))
+				.filter(TaskPod::field_scratch_space_id().eq(space))
+				.select_for_update()
+				.nowait()
+				.all_with_executor(&mut *tx)
+				.await
+				.map_err(DbError::from)?
+				.pop();
+			if row.is_some_and(|p| {
+				p.state == "draining" && p.generation == generation && p.task_id.is_none()
+			}) {
+				TaskPod::objects()
+					.delete_with_executor(&mut *tx, id)
+					.await
+					.map_err(DbError::from)?;
+			}
+			tx.commit().await?;
+			Ok(())
+		})
+		.await;
+		if let Err(error) = retired
+			&& !sweep::busy(&error)
+		{
+			return Err(error);
+		}
+	}
+	Ok(())
 }
 
 /// Actions belong to independent Pod generations. A refusal for one Pod must
@@ -259,11 +290,12 @@ pub(super) async fn drain_unused(store: &Store, tenant: &str, space: Uuid) -> Re
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
-	lock_space(&mut *tx, tenant, space).await?;
+	require_space_nowait(&mut *tx, tenant, space).await?;
 	let spares = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().is_null())
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;

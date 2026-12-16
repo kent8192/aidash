@@ -80,6 +80,8 @@ fn pending_layers(space: Uuid, parent: Uuid) -> reinhardt::query::SelectStatemen
 		.to_owned()
 }
 
+/// First placement under Tool protection and later Stints need the whole
+/// result set. Reserve it in order with NOWAIT before reading any snapshots.
 pub(super) async fn pending(
 	tx: &mut Transaction,
 	space: Uuid,
@@ -100,7 +102,6 @@ pub(super) async fn pending(
 	for id in ids {
 		if let Some(layer) = TaskLayer::objects()
 			.filter(TaskLayer::field_id().eq(id))
-			.select_for_update()
 			.all_with_executor(&mut **tx)
 			.await
 			.map_err(DbError::from)?
@@ -384,19 +385,29 @@ pub(super) async fn children(
 	Ok(folds)
 }
 
+/// Tool placement must acquire the child results and their dependents
+/// before preparing the first Stint's Base, which can read a Runner snapshot.
+pub(super) async fn pending_for(
+	tx: &mut Transaction,
+	space: Uuid,
+	task: Uuid,
+) -> Result<Vec<TaskLayer>> {
+	if inspection::task_info(&mut **tx, task, false)
+		.await?
+		.is_some_and(|(_, s)| s.is_terminal())
+	{
+		return Ok(Vec::new());
+	}
+	pending(tx, space, task).await
+}
+
 pub(super) async fn first(
 	store: &Store,
 	tx: &mut Transaction,
 	layer: &mut TaskLayer,
 	lower: &SpaceBaseVersion,
+	waiting: Vec<TaskLayer>,
 ) -> Result<()> {
-	if inspection::task_info(&mut **tx, layer.task_id, false)
-		.await?
-		.is_some_and(|(_, s)| s.is_terminal())
-	{
-		return Ok(());
-	}
-	let waiting = pending(tx, layer.scratch_space_id, layer.task_id).await?;
 	if waiting.is_empty() {
 		return Ok(());
 	}

@@ -110,45 +110,52 @@ pub(crate) async fn settle_ready_items(
 
 	let mut held = BTreeSet::new();
 	for _pass in 0..MAX_SETTLE_PASSES {
-		let candidate = advance_under_lock(
-			f,
-			scope,
-			root_thread_id,
-			creator_run_id,
+		let candidate = super::during_pass(
 			nonblocking_lock,
-			&held,
+			advance_under_lock(
+				f,
+				scope,
+				root_thread_id,
+				creator_run_id,
+				nonblocking_lock,
+				&held,
+			),
 		)
 		.await?;
 		let Some(candidate) = candidate else {
 			return Ok(());
 		};
 
-		let (decision, snapshot) = match evidence::collect(f, scope, &candidate).await {
-			Err(err) => (unavailable(err)?, None),
-			Ok(snapshot) => {
-				let decision = if let Some(judgment) = snapshot.refusal() {
-					Decision::Verdict(judgment)
-				} else if let Some(goal) = &candidate.goal {
-					run_item_goal_judge(f, scope, &candidate, goal, &snapshot).await?
-				} else {
-					Decision::Verdict(Judgment {
-						verdict: Verdict::Met,
-						reason: "No written criteria. All declared checks passed.".into(),
-					})
-				};
-				(decision, Some(snapshot))
-			}
-		};
+		let (decision, snapshot) =
+			match evidence::collect(f, scope, &candidate, nonblocking_lock).await {
+				Err(err) => (unavailable(err)?, None),
+				Ok(snapshot) => {
+					let decision = if let Some(judgment) = snapshot.refusal() {
+						Decision::Verdict(judgment)
+					} else if let Some(goal) = &candidate.goal {
+						run_item_goal_judge(f, scope, &candidate, goal, &snapshot, nonblocking_lock)
+							.await?
+					} else {
+						Decision::Verdict(Judgment {
+							verdict: Verdict::Met,
+							reason: "No written criteria. All declared checks passed.".into(),
+						})
+					};
+					(decision, Some(snapshot))
+				}
+			};
 		// A held item gets one recheck per settlement, leaving the pass available to siblings.
 		held.insert(candidate.item_task_id);
-		apply_judgment_and_dispatch(
-			f,
-			scope,
-			root_thread_id,
-			creator_run_id,
-			&candidate,
-			&decision,
-			snapshot.as_ref(),
+		super::during_pass(
+			nonblocking_lock,
+			apply_judgment_and_dispatch(
+				f,
+				scope,
+				&candidate,
+				&decision,
+				snapshot.as_ref(),
+				nonblocking_lock,
+			),
 		)
 		.await?;
 	}
@@ -186,9 +193,9 @@ async fn active_subnode_creator(
 async fn lock_and_load_state(
 	access: &mut Access,
 	root_thread_id: Uuid,
-	_nonblocking_lock: bool,
+	nonblocking_lock: bool,
 ) -> Result<Option<Saved>> {
-	if !teams::root_is_open(access, root_thread_id).await? {
+	if !teams::root_for_pass(access, root_thread_id, nonblocking_lock).await? {
 		return Ok(None);
 	}
 	super::super::saved(access, root_thread_id).await
@@ -762,13 +769,17 @@ async fn run_item_goal_judge(
 	candidate: &JudgeCandidate,
 	goal: &str,
 	snapshot: &evidence::Snapshot,
+	nonblocking_lock: bool,
 ) -> Result<Decision> {
 	run_judge_attempts(|index| async move {
-		let prepared = match prepare_judge_call(f, scope, candidate, goal, index, snapshot).await {
-			Ok(Some(prepared)) => prepared,
-			Ok(None) => return Ok(Some(Decision::Changed)),
-			Err(err) => return unavailable(err).map(Some),
-		};
+		let prepared =
+			match prepare_judge_call(f, scope, candidate, goal, index, snapshot, nonblocking_lock)
+				.await
+			{
+				Ok(Some(prepared)) => prepared,
+				Ok(None) => return Ok(Some(Decision::Changed)),
+				Err(err) => return unavailable(err).map(Some),
+			};
 		let provider = crate::bootstrap::admitted_model_provider(
 			&f.store,
 			prepared.config.clone(),
@@ -822,12 +833,12 @@ async fn prepare_judge_call(
 	goal: &str,
 	attempt_index: u8,
 	snapshot: &evidence::Snapshot,
+	nonblocking_lock: bool,
 ) -> Result<Option<PreparedJudgeCall>> {
 	let judge_run = f.store.run(scope, candidate.creator_run_id).await?;
-	let mut access =
-		crate::authorization::execution::access_for_run(&f.store, &judge_run.metadata(), true)
-			.await?
-			.ok_or(Error::Forbidden)?;
+	let mut access = super::pass_access(&f.store, &judge_run, nonblocking_lock)
+		.await?
+		.ok_or(Error::Forbidden)?;
 
 	let result: Result<Option<PreparedJudgeCall>> = async {
 		let tenant = access.identity.tenant.clone();
@@ -1052,12 +1063,13 @@ fn reopen_on_not_yet(
 async fn apply_judgment_and_dispatch(
 	f: &Federation,
 	scope: &TenancyScope,
-	root_thread_id: Uuid,
-	creator_run_id: Uuid,
 	candidate: &JudgeCandidate,
 	decision: &Decision,
 	snapshot: Option<&evidence::Snapshot>,
+	nonblocking_lock: bool,
 ) -> Result<()> {
+	let root_thread_id = candidate.root;
+	let creator_run_id = candidate.creator_run_id;
 	batch::retry!(async {
 		let creator_run = match f.store.run(scope, creator_run_id).await {
 			Ok(run) => run,
@@ -1076,7 +1088,8 @@ async fn apply_judgment_and_dispatch(
 
 		let result: Result<()> = crate::database::native::borrowed(async {
 			batch::begin(&mut **access.tx).await?;
-			let Some(mut state) = lock_and_load_state(&mut access, root_thread_id, false).await?
+			let Some(mut state) =
+				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
 			else {
 				return Ok(());
 			};

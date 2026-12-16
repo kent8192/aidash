@@ -13,9 +13,35 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 
 async fn lock_content(tx: &mut Transaction, tenant: &str, digest: Digest) -> Result<()> {
+	if crate::database::sweep::active() {
+		use reinhardt::query::IntoIden as _;
+		let key = SimpleExpr::FunctionCall(
+			"hashtextextended".into_iden(),
+			vec![
+				Expr::value(format!("core-blob:{tenant}:{digest}")).into(),
+				Expr::value(0_i64).into(),
+			],
+		);
+		let locked = crate::database::native::query_scalar::<bool>(
+			&Query::select()
+				.expr(SimpleExpr::FunctionCall(
+					"pg_try_advisory_xact_lock".into_iden(),
+					vec![key],
+				))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **tx)
+		.await?;
+		return if locked {
+			Ok(())
+		} else {
+			Err(Error::SweepBusy("Blob publication"))
+		};
+	}
 	crate::database::native::query(
 		&Query::select()
 			.expr(SimpleExpr::CustomWithExpr(
+				// lock-wait: foreground publication excludes blob collection through commit.
 				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
 				vec![Expr::value(format!("core-blob:{tenant}:{digest}")).into()],
 			))

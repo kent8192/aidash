@@ -2,6 +2,7 @@
 use super::preservation::{self, Claim};
 use super::*;
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
+use crate::database::sweep;
 use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode,
 };
@@ -20,9 +21,13 @@ enum DeliveryTarget {
 pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	// Preserve the global turn, including its error. A failed save has already
 	// recorded its retry and cannot consume the extra opportunity for a waiter.
-	let global = deliver_one(store, DeliveryTarget::Global, None).await;
-	let waiting = deliver_one(store, DeliveryTarget::CheckpointWaiter, None).await;
-	global.and(waiting).map(|_| ())
+	let _pass = sweep::Pass::start("checkpoint");
+	let global = sweep::bounded(deliver_one(store, DeliveryTarget::Global, None)).await;
+	let waiting = sweep::bounded(deliver_one(store, DeliveryTarget::CheckpointWaiter, None)).await;
+	match global {
+		Err(error) if !sweep::busy(&error) => Err(error),
+		_ => waiting.map(|_| ()),
+	}
 }
 
 /// Drive due checkpoints for `layer_id` so a freshly quiesced terminal Layer
@@ -66,7 +71,7 @@ pub(super) fn next_event() -> reinhardt::query::SelectStatement {
 }
 
 /// The checkpoint selection shared by every delivery turn.
-fn next_event_for(
+fn due_head(
 	target: DeliveryTarget,
 	layer_filter: Option<Uuid>,
 ) -> reinhardt::query::SelectStatement {
@@ -140,9 +145,25 @@ fn next_event_for(
 		stmt.and_where(Expr::exists(waiter));
 	}
 	stmt.order_by(("event", "retry_at"), Order::Asc)
-		.limit(1)
-		.lock(LockType::Update)
-		.lock_behavior(LockBehavior::SkipLocked);
+		.order_by(("event", "id"), Order::Asc)
+		.limit(1);
+	stmt
+}
+
+fn next_event_for(
+	target: DeliveryTarget,
+	layer_filter: Option<Uuid>,
+) -> reinhardt::query::SelectStatement {
+	let mut stmt = due_head(target, layer_filter);
+	if layer_filter.is_some() {
+		// A requested Layer has only one admissible head. Let the release
+		// owner distinguish a busy head from an empty delivery queue.
+		stmt.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait);
+	} else {
+		stmt.lock(LockType::Update)
+			.lock_behavior(LockBehavior::SkipLocked);
+	}
 	stmt
 }
 
@@ -155,11 +176,42 @@ async fn deliver_one(
 	// Phase 1: claim one due checkpoint and lease it for 30 seconds.
 	let claimed = {
 		let mut tx = store.control_pool.begin(&scope).await?;
-		let queued = crate::database::native::query_scalar::<Uuid>(
-			&next_event_for(target, layer_filter).to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
+		// Compare the first eligible head with the first lockable head in
+		// one statement snapshot. A different Layer can still be claimed.
+		let selection = next_event_for(target, layer_filter);
+		let queued = if layer_filter.is_some() {
+			crate::database::native::query_scalar::<Uuid>(
+				&selection.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+		} else {
+			let statement = Query::select()
+				.expr_as(
+					Expr::subquery(due_head(target, None)),
+					Alias::new("first_due"),
+				)
+				.expr_as(Expr::subquery(selection), Alias::new("picked"))
+				.to_string(PostgresQueryBuilder);
+			let row = crate::database::native::query(&statement)
+				.fetch_one(&mut *tx)
+				.await?;
+			let first: Option<Uuid> = row.try_get("first_due")?;
+			let picked: Option<Uuid> = row.try_get("picked")?;
+			let stage = match target {
+				DeliveryTarget::Global => "checkpoint_head",
+				DeliveryTarget::CheckpointWaiter => "checkpoint_waiter_head",
+			};
+			if let Some(id) = first
+				&& Some(id) != picked
+			{
+				sweep::observe(stage, id, true);
+			}
+			if let Some(id) = picked {
+				sweep::observe(stage, id, false);
+			}
+			picked
+		};
 		let Some(id) = queued else { return Ok(false) };
 
 		let mut event = LayerCheckpoint::objects()
@@ -232,19 +284,32 @@ async fn deliver_one(
 		}
 	};
 
+	sweep::attempt(
+		"checkpoint",
+		claimed.id,
+		finish_delivery(store, &scope, &claimed),
+	)
+	.await
+}
+
+async fn finish_delivery(
+	store: &Store,
+	scope: &TenancyScope,
+	claimed: &ClaimedCheckpoint,
+) -> Result<bool> {
 	let id = claimed.id;
-	if let Err(error) = deliver_claimed(store, &scope, &claimed).await {
+	if let Err(error) = deliver_claimed(store, scope, claimed).await {
 		// Database contention is not a failed retake. Leave the durable
 		// claim to expire if we cannot re-enter the ordered write section.
 		if error.is_transient_database() || matches!(error, Error::TransactionPending) {
 			return Err(error);
 		}
-		let mut retry = store.control_pool.begin(&scope).await?;
-		if current(&mut retry, &claimed).await?.is_none() {
+		let mut retry = store.control_pool.begin(scope).await?;
+		let Some((layer, event)) = current(&mut retry, claimed).await? else {
 			return Ok(true);
-		}
+		};
 		// A retake of a lost checkpoint counts its own failures (#1402).
-		if !super::unsaved::record_failure(&mut retry, id, &error).await? {
+		if !super::unsaved::record_failure(&mut retry, layer, event, &error).await? {
 			crate::database::native::query(
 				&Query::update()
 					.table("execution_layer_checkpoints")
@@ -320,7 +385,7 @@ async fn current(
 ) -> Result<Option<(TaskLayer, LayerCheckpoint)>> {
 	let prior = &claimed.layer;
 	let fence = &claimed.binding.fence;
-	locks::space(&mut **tx, &prior.tenant, prior.scratch_space_id).await?;
+	require_space_nowait(&mut **tx, &prior.tenant, prior.scratch_space_id).await?;
 	locks::layers(&mut **tx, prior.scratch_space_id, prior.task_id, false).await?;
 	let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(fence.pod_id))
@@ -349,6 +414,8 @@ async fn current(
 		return Ok(None);
 	};
 	if layer.task_id != prior.task_id
+		|| layer.tenant != prior.tenant
+		|| layer.scratch_space_id != prior.scratch_space_id
 		|| layer.task_generation != prior.task_generation
 		|| generation(layer.task_generation)? != fence.task_generation
 		|| layer.volume_status.is_some()

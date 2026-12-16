@@ -8,10 +8,12 @@ use reinhardt::query::{
 };
 
 pub(super) async fn space(tx: &mut dyn TransactionExecutor, tenant: &str, id: Uuid) -> Result<()> {
-	if !try_lock_space(tx, tenant, id).await? {
-		return Err(Error::TransactionPending);
+	match require_space_nowait(tx, tenant, id).await {
+		Err(Error::SweepBusy(_)) if !crate::database::sweep::active() => {
+			Err(Error::TransactionPending)
+		}
+		result => result,
 	}
-	Ok(())
 }
 
 /// Lock Pods before Layers and their dependents. A child without a published

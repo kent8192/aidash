@@ -15,7 +15,7 @@ use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 
 mod contention;
@@ -24,6 +24,9 @@ mod finalization;
 #[derive(Default)]
 struct StubState {
 	largest_free_bytes: Option<u64>,
+	// The first capacity refresh after a confirmed purge. The test supplies
+	// the new reading only once the competing transaction has the Space.
+	after_delete: Option<oneshot::Sender<oneshot::Sender<u64>>>,
 	quiescent: bool,
 	defer_first_delete: bool,
 	archive_ids: Vec<Value>,
@@ -44,11 +47,11 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 	let url = format!("http://{}", listener.local_addr().unwrap());
 	let mut server = JoinSet::new();
 	server.spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            while let Some(result) = connections.try_join_next() {
-                result.unwrap();
-            }
+		let mut connections = JoinSet::new();
+		loop {
+			while let Some(result) = connections.try_join_next() {
+				result.unwrap();
+			}
 			let Ok((mut stream, _)) = listener.accept().await else {
 				break;
 			};
@@ -99,9 +102,12 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 				let (pause, entered, release) = {
 					let mut s = state.lock().unwrap();
 					s.calls.push(route.clone());
-					if route == "layer/checkpoint" && body["inspect_only"] != true && let Some((entered, release)) = s.checkpoint_gate.take() {
-                        (true, Some(entered), Some(release))
-                    } else if route == "layer/manifest" && s.pause_manifest {
+					if route == "layer/checkpoint"
+						&& body["inspect_only"] != true
+						&& let Some((entered, release)) = s.checkpoint_gate.take()
+					{
+						(true, Some(entered), Some(release))
+					} else if route == "layer/manifest" && s.pause_manifest {
 						s.pause_manifest = false;
 						(true, s.manifest_entered.clone(), s.manifest_release.clone())
 					} else {
@@ -115,6 +121,23 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 					if let Some(n) = release {
 						n.notified().await;
 					}
+				}
+
+				let refresh = {
+					let mut s = state.lock().unwrap();
+					if route == "storage-capacity" && !s.deleted_spaces.is_empty() {
+						s.after_delete.take()
+					} else {
+						None
+					}
+				};
+				if let Some(refresh) = refresh {
+					let (reply, reading) = oneshot::channel();
+					if refresh.send(reply).is_err() {
+						return;
+					}
+					let Ok(free) = reading.await else { return };
+					state.lock().unwrap().largest_free_bytes = Some(free);
 				}
 
 				let mut status = "200 OK";
@@ -330,8 +353,27 @@ impl Rig {
 		phase: &str,
 		lease_owner: Option<Uuid>,
 	) -> Uuid {
+		self.insert_at_home(
+			thread_id,
+			task_id,
+			agent_id,
+			phase,
+			lease_owner,
+			format!("{}/{}", self.store.deployment, self.node),
+		)
+		.await
+	}
+
+	async fn insert_at_home(
+		&self,
+		thread_id: Uuid,
+		task_id: Uuid,
+		agent_id: &str,
+		phase: &str,
+		lease_owner: Option<Uuid>,
+		home_node: String,
+	) -> Uuid {
 		let run_id = Uuid::new_v4();
-		let home_node = format!("{}/{}", self.store.deployment, self.node);
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		crate::database::native::query(
 			&Query::insert()
@@ -877,6 +919,17 @@ async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: Data
 	.await;
 	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	// A different Home can have an older eligible Run for the same Task.
+	// Skipping inside the ordered history would wrongly quiesce the Pod.
+	rig.insert_at_home(
+		rig.thread_id,
+		reader.id,
+		"old-reader",
+		"WAITING",
+		None,
+		format!("aidash://previous/{}", rig.node),
+	)
+	.await;
 	let run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
 	let _reviewer = rig
 		.insert_run(reviewer.id, "reviewer", "THINKING", Some(Uuid::new_v4()))
@@ -909,7 +962,9 @@ async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: Data
 		.await
 		.expect("release must not wait for the worker lock")
 		.unwrap();
+	assert!(skipped.contended);
 	assert!(!skipped.released_any);
+	assert!(skipped.live_blocked.is_empty());
 	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
 	worker.commit().await.unwrap();
 	assert!(release().await.unwrap().released_any);
@@ -2169,6 +2224,36 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 	);
 	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
 	assert_eq!(store_blob_bytes(&rig, &saved_tar).await, saved_digest);
+
+	// Verification failure installed a real backoff. Replacing the object
+	// cannot bypass it. Move the deadline forward without sleeping.
+	assert!(
+		!super::super::cleanup::release_layer(
+			&rig.store,
+			"acme",
+			rig.space,
+			saved_pod.layer_id,
+			ended_saved.id,
+		)
+		.await
+		.unwrap()
+	);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut due = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(saved_pod.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert!(due.prune_retry_at.is_some());
+	assert!(due.released_at.is_none());
+	due.prune_retry_at = Some(Utc::now() - chrono::Duration::seconds(1));
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &due)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
 
 	// 1. First reclaim hits terminal saved.
 	assert!(

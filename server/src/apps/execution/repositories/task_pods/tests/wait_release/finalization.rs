@@ -174,7 +174,9 @@ async fn reclaim_does_not_quiesce_while_a_task_transition_is_pending(
 		super::super::super::wait_release::reclaim_storage(&rig.store, "acme", rig.space, waiter)
 	};
 	let other = hold(&rig, "tasks", task.id, LockType::Update).await;
-	assert!(!timeout(LIMIT, release()).await.unwrap().unwrap());
+	let busy = timeout(LIMIT, release()).await.unwrap().unwrap_err();
+	assert!(crate::database::sweep::busy(&busy), "{busy}");
+	assert!(busy.has_database_code("55P03"));
 	assert!(
 		!rig.runner
 			.lock()

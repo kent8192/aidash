@@ -177,7 +177,7 @@ impl RunInput {
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<RunContract> {
-		Self::locked_run_with(tx, run, None).await
+		Self::locked_run_with(tx, run, crate::database::sweep::active()).await
 	}
 
 	/// A Work Queue may already hold another Run or the global event lock.
@@ -187,21 +187,24 @@ impl RunInput {
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 	) -> Result<RunContract> {
-		Self::locked_run_with(tx, run, Some(LockBehavior::Nowait)).await
+		Self::locked_run_with(tx, run, true).await
 	}
 
 	async fn locked_run_with(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
-		behavior: Option<LockBehavior>,
+		nowait: bool,
 	) -> Result<RunContract> {
 		let mut row = Query::select();
 		row.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.lock(LockType::NoKeyUpdate);
-		if let Some(behavior) = behavior {
-			row.lock_behavior(behavior);
+			.and_where(Expr::col("id").eq(Expr::value(run)));
+		if nowait {
+			row.lock(LockType::NoKeyUpdate)
+				.lock_behavior(LockBehavior::Nowait);
+		} else {
+			// lock-wait: foreground ledger writers serialize the exact Run until commit.
+			row.lock(LockType::NoKeyUpdate);
 		}
 		let (sql, values) = row.build(PostgresQueryBuilder);
 		tx.fetch_optional(&sql, convert_values(values))

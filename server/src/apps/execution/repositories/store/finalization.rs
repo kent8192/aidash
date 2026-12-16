@@ -9,6 +9,16 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
+/// Only a refused advisory lock is evidence of sweep contention. Leave
+/// foreground retries and unrelated Atomic Transaction errors unchanged.
+fn advisory_busy(resource: &'static str) -> Error {
+	if crate::database::sweep::active() {
+		Error::SweepBusy(resource)
+	} else {
+		Error::TransactionPending
+	}
+}
+
 /// Reserve the event FK parents and the conducted Thread before locking the
 /// Task. The discovery read is only a hint until the Task confirms its Thread.
 pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<Task> {
@@ -164,7 +174,7 @@ pub(super) async fn wakes(tx: &mut dyn TransactionExecutor, task: Uuid) -> Resul
 		.scalar_one(&mut *tx)
 		.await?;
 		if !acquired {
-			return Err(Error::TransactionPending);
+			return Err(advisory_busy("Task wake"));
 		}
 	}
 	Ok(())
@@ -217,7 +227,7 @@ pub(super) async fn hierarchy(tx: &mut dyn TransactionExecutor, thread: Uuid) ->
 	.scalar_one(&mut *tx)
 	.await?;
 	if !acquired {
-		return Err(Error::TransactionPending);
+		return Err(advisory_busy("Task hierarchy"));
 	}
 	// The insert trigger locks conducted Threads even for child Tasks.
 	let conducted = native::query_scalar::<bool>(
