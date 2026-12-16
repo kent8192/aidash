@@ -256,6 +256,10 @@ class WatchTest(Cluster):
         watch.replace('nodes', [], NOW)
         events = manager.observations(watch.boot, 0)['observations']
         self.assertEqual([(item['kind'], item['node']) for item in events], [('node_gone', 'node-a')] * 3)
+        # A reboot ends only the old boot; a replaced or deleted Node object
+        # ends every boot of it. No report names the boot that replaced it.
+        self.assertEqual([(item['uid'], item['boot_id']) for item in events],
+                         [('u1', 'b1'), ('u1', None), ('u2', None)])
         self.assertTrue(all(item['pod_id'] is None and item['pod_generation'] is None for item in events))
 
     def test_a_grown_claim_is_volume_resized(self):

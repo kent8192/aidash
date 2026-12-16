@@ -226,7 +226,19 @@ async fn claim(store: &Store, item: events::Candidate) -> Result<Option<Claim>> 
 	}
 	let command: Command = serde_json::from_value(row.command.0.clone())?;
 	if let Some(layer) = row.layer_id {
-		if let Some(rows) = lifecycle::load(&mut tx, layer).await?
+		let rows = lifecycle::load(&mut tx, layer).await?;
+		if matches!(command, Command::DeleteVolume { .. })
+			&& lifecycle::deletion_generation(&row).is_none()
+		{
+			// Queued before deletions named their issuer: never send it, or
+			// a hand-over could let it delete the successor's volume.
+			let now = lifecycle::clock(Utc::now());
+			lifecycle::reissue_unbound_deletion(&mut *tx, rows.as_ref(), &row, now).await?;
+			tx.commit().await?;
+			wake();
+			return Ok(None);
+		}
+		if let Some(rows) = rows
 			&& let Command::TakeSnapshot {
 				checkpoint,
 				task_generation,
@@ -760,7 +772,7 @@ async fn run_layer(
 			}
 		}
 		Command::DeleteVolume { claim_uid } => {
-			let issued = row.command.0["DeleteVolume"]["task_generation"].as_u64();
+			let issued = lifecycle::deletion_generation(row);
 			if !slot.layer.has_volume
 				|| slot.layer.state != LayerState::Releasing
 				|| *claim_uid != slot.layer.claim_uid

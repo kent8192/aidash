@@ -199,7 +199,7 @@ impl Pod {
 		effects: &mut PodEffects,
 	) {
 		// A node loss is about whichever incarnation ran there.
-		if let ObservationKind::NodeGone { node } = kind {
+		if let ObservationKind::NodeGone { node, .. } = kind {
 			let before = self.retiring.len();
 			self.retiring.retain(|old| old.node.as_ref() != Some(node));
 			let mut touched = self.retiring.len() != before;
@@ -405,7 +405,11 @@ mod tests {
 		pod.tick(DateTime::UNIX_EPOCH + Duration::seconds(31), &mut effects);
 		pod.observe(
 			None,
-			&ObservationKind::NodeGone { node: "n1".into() },
+			&ObservationKind::NodeGone {
+				node: "n1".into(),
+				uid: None,
+				boot_id: None,
+			},
 			DateTime::UNIX_EPOCH,
 			&mut effects,
 		);

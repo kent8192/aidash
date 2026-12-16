@@ -386,6 +386,8 @@ async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
 		observed_at: now,
 		kind: ObservationKind::NodeGone {
 			node: "node-1".into(),
+			uid: None,
+			boot_id: None,
 		},
 	};
 	*reply.lock().unwrap() = json!({"boot":Uuid::new_v4(),"next":9,"observed_at":now.timestamp(),"settled_at":now.timestamp(),"complete":false,"observations":[lost]});

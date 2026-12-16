@@ -114,8 +114,11 @@ def volume_resized(now, task_layer_id, task_generation, size):
                         task_generation=task_generation, bytes=size)
 
 
-def node_gone(now, node):
-    return _observation('node_gone', now, node=node)
+def node_gone(now, node, uid=None, boot_id=None):
+    """A lost Node incarnation: ``uid`` alone ends every boot of that Node
+    object, ``boot_id`` too ends only that boot. The server never applies
+    either to a later boot."""
+    return _observation('node_gone', now, node=node, uid=uid, boot_id=boot_id)
 
 
 def orphan_observed(now, orphan, name):
@@ -346,7 +349,9 @@ class TaskPodWatch:
         if kind == 'pods':
             self._pod_removed(item, now)
         elif kind == 'nodes':
-            self.emit(node_gone(now, (item.get('metadata') or {}).get('name')))
+            # A deleted Node object never returns, so all its boots ended.
+            uid, _ = node_identity(item)
+            self.emit(node_gone(now, (item.get('metadata') or {}).get('name'), uid))
 
     def _pod_updated(self, pod, now):
         if self._excluded(pod):
@@ -402,8 +407,11 @@ class TaskPodWatch:
         old_uid, old_boot = node_identity(known)
         uid, boot = node_identity(node)
         # Same name, another machine or a reboot: every sandbox it ran is gone.
-        if old_uid != uid or (old_boot and boot and old_boot != boot):
-            self.emit(node_gone(now, name))
+        # Name what ended: the whole old object, or only its old boot.
+        if old_uid != uid:
+            self.emit(node_gone(now, name, old_uid))
+        elif old_boot and boot and old_boot != boot:
+            self.emit(node_gone(now, name, old_uid, old_boot))
 
     # Report -------------------------------------------------------------
 

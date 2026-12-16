@@ -822,6 +822,61 @@ async fn queue(
 	Ok(())
 }
 
+/// The Task generation that issued a queued volume deletion. A row queued
+/// before deletions were bound to their issuer has none.
+pub(crate) fn deletion_generation(row: &TaskLayerCommand) -> Option<u64> {
+	row.command.0["DeleteVolume"]["task_generation"].as_u64()
+}
+
+/// Retire a volume deletion that names no issuing generation. Nothing
+/// proves which Layer owner asked for it, so it is never sent. When the
+/// current slot is itself Releasing that volume and has no deletion of its
+/// own generation queued, the slot gets a new deletion bound to it: the
+/// command `next` queues on entering Releasing.
+pub(crate) async fn reissue_unbound_deletion(
+	tx: &mut dyn TransactionExecutor,
+	rows: Option<&Rows>,
+	unbound: &TaskLayerCommand,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	let command: Command = serde_json::from_value(unbound.command.0.clone())?;
+	TaskLayerCommand::objects()
+		.delete_with_executor(&mut *tx, unbound.id)
+		.await
+		.map_err(DbError::from)?;
+	let (Some(rows), Command::DeleteVolume { claim_uid }) = (rows, command) else {
+		return Ok(());
+	};
+	let slot = slot_of(rows)?;
+	if !slot.layer.has_volume
+		|| slot.layer.state != LayerState::Releasing
+		|| claim_uid != slot.layer.claim_uid
+	{
+		return Ok(());
+	}
+	let generation = slot.layer.task_generation.get();
+	let bound = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_layer_id().eq(Some(rows.layer.id)))
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.iter()
+		.any(|peer| peer.id != unbound.id && deletion_generation(peer) == Some(generation));
+	if bound {
+		return Ok(());
+	}
+	queue(
+		tx,
+		&rows.layer.tenant,
+		rows.layer.scratch_space_id,
+		Some(&rows.layer),
+		rows.pod.as_ref().map(|p| p.id),
+		&Command::DeleteVolume { claim_uid },
+		now,
+	)
+	.await
+}
+
 async fn discard_commands(
 	tx: &mut dyn TransactionExecutor,
 	layer: Option<Uuid>,

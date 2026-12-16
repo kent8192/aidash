@@ -905,9 +905,12 @@ class TaskPodServiceTest(unittest.TestCase):
         self.assertEqual(restarted.request(b['task_id'], '/v2/pods/stop', {'placement': b}, None), {'stopped': True})
         self.assertEqual(guard_calls, [])
         self.assertNotIn(name, cluster.pods)
+        # The recorded Node object is gone, so every boot of it ended; the
+        # report names that object and no boot of its replacement.
         self.assertEqual(
-            [(e['kind'], e['node']) for e in restarted.observations(restarted.watch.boot, 0)['observations']],
-            [('node_gone', 'node-a')],
+            [(e['kind'], e['node'], e['uid'], e['boot_id'])
+             for e in restarted.observations(restarted.watch.boot, 0)['observations']],
+            [('node_gone', 'node-a', 'node-uid', None)],
         )
 
     def test_mismatched_or_garbage_node_uid_annotation_never_triggers_node_gone(self):
