@@ -194,3 +194,77 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 }
 
 mod required;
+
+impl Queue {
+	async fn request_reclaim(&self, holder: Uuid) {
+		let mut tool = self.tool().await;
+		let parent = pid(&mut tool).await;
+		let result = pods::tool_context(&self.rig.store, &mut tool, &self.reader)
+			.await
+			.map_err(Error::from);
+		let result = tool.finish(result).await;
+		assert!(
+			matches!(result, Err(Error::TaskPodCapacityPending(_))),
+			"expected a confirmed shortage, got {:?}",
+			result.err()
+		);
+		assert_released(&self.observer, &[parent]).await;
+		assert_eq!(self.capacity_wait().await.as_deref(), Some("cluster"));
+		assert_eq!(self.fence(self.reader.task_id).await, None);
+		assert!(self.fence(holder).await.is_some());
+		assert!(self.rig.runner.lock().unwrap().deleted_spaces.is_empty());
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_slow_reclaim_does_not_hold_tool_authority(#[future] database: DatabaseFixture) {
+	use std::sync::Arc;
+	use tokio::sync::Notify;
+	let db = database.await;
+	let entered = Arc::new(Notify::new());
+	let resume = Arc::new(Notify::new());
+	let queue = Queue::new(
+		&db,
+		StubState {
+			largest_free_bytes: Some(0),
+			quiescent: true,
+			pause_manifest: true,
+			manifest_entered: Some(entered.clone()),
+			manifest_release: Some(resume.clone()),
+			..Default::default()
+		},
+	)
+	.await;
+	let rig = &queue.rig;
+	let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	rig.insert_run(idle.id, "waiting", "WAITING", None).await;
+	rig.place_task(idle.id).await.unwrap();
+
+	timeout(WATCHDOG, async {
+		tokio::select! {
+			() = queue.request_reclaim(idle.id) => {}
+			() = entered.notified() => panic!("the protected Tool attempted the reclaim inline"),
+		}
+		let mut maintenance = std::pin::pin!(task_pods::wait_release::maintain(&rig.store));
+		tokio::select! {
+			result = &mut maintenance => panic!("no independent reclaim: {result:?}"),
+			() = entered.notified() => {}
+		}
+		let mut dispatch = queue.access().await;
+		queue.dispatch_lock(&mut dispatch).await.unwrap();
+		dispatch.finish(Ok(())).await.unwrap();
+		// The background owner releases capacity. Only a new Tool can place.
+		rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
+		resume.notify_one();
+		maintenance.await.unwrap();
+		assert_eq!(queue.fence(idle.id).await, None);
+		assert_eq!(queue.fence(queue.reader.task_id).await, None);
+		assert_eq!(
+			rig.runner.lock().unwrap().deleted_spaces,
+			[rig.space.to_string()]
+		);
+	})
+	.await
+	.expect("reclaim blocked dispatch or did not complete");
+}
