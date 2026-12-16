@@ -93,6 +93,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"drive_job_blobs" => Link("job_id", DriveJob),
 		"drive_snapshot_pins" | "drive_read_dependencies" | "drive_run_reads" => Link("run_id", Run),
 		"drive_passages" | "drive_index_files" | "embedding_attempts" => Shared,
+		"drive_index_builds" | "drive_index_inputs" | "drive_index_parts" => Shared,
 		"nodes" => Audit,
 		"authorization_remote_terminal_receipts" | "cell_node_copies" | "cell_home_revisions" | "duty_webhook_secret_deletions" => Recovery,
 		"node_registrations" => Registrations,
