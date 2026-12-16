@@ -9284,7 +9284,9 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 		.bind(current).bind(&digest).execute(&pool).await.unwrap();
 	sqlx::query("INSERT INTO channel_attachments (id,tenant,thread_id,uploaded_by,idempotency_key,filename,media_type,sha256,size_bytes,object_id) VALUES ($1,'acme',$2,'alice',$3,'new','text/plain',$4,1,$5)")
 		.bind(new_attachment).bind(workspace).bind(Uuid::new_v4()).bind(&digest).bind(current).execute(&pool).await.unwrap();
-	let mut reverse = deployment_command(&fixture.url, fixture.directory.path());
+	// Reverse precisely the history under test. Restaging the full release
+	// adds future descendants to the graph parsed by the rollback planner.
+	let mut reverse = deployment::staged_deployment_command(&fixture.url, fixture.directory.path());
 	reverse.args(["migrate", "execution", "0112_content_blobs"]);
 	let output = tokio::time::timeout(Duration::from_secs(60), reverse.output())
 		.await
@@ -9295,6 +9297,9 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 		"{}",
 		String::from_utf8_lossy(&output.stderr)
 	);
+	let applied = recorded_keys(&fixture.connection).await;
+	assert!(applied.contains(&("execution".into(), "0112_content_blobs".into())));
+	assert!(!applied.contains(&("execution".into(), "0113_content_object_references".into())));
 	let remaining: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
 		.fetch_all(&pool)
 		.await
