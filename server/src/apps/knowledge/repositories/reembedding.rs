@@ -1,15 +1,17 @@
 //! Build replacement vectors under each source's saved authority. Publish a
 //! Tenant's new Thread generations and active model in one transaction.
-use super::{indexing::reembed, paid, postgres_vector::vector};
+use super::{
+	indexing::{SwitchSource, reembed},
+	mutations, paid,
+	postgres_vector::vector,
+};
 use crate::{
 	Error, Result,
 	apps::{
-		identity::repositories::embedding_settings,
+		identity::repositories::embedding_settings::{self, SwitchClaim},
 		knowledge::{
-			models::{
-				SemanticCollection, SemanticEntry, SemanticHistory, SemanticIndexe, SemanticPoint,
-			},
-			serializers::contracts::{Entry, Index},
+			models::{SemanticCollection, SemanticHistory, SemanticIndexe, SemanticPoint},
+			serializers::contracts::Index,
 		},
 		workspaces::models::Thread,
 	},
@@ -20,30 +22,31 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::semantic::indexing::IndexingSpec;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, IntoIden, LockType, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 use serde_json::json;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
-
-const JOB_LOCK: i64 = 1_019_022;
 
 pub(crate) async fn sweep(store: &Store) -> Result<()> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
 	let sql = Query::select()
-		.column(Alias::new("tenant"))
+		.columns(["tenant", "revision"].map(Alias::new))
 		.from(Alias::new("tenant_embedding_settings"))
 		.and_where(Expr::col("pending").is_not_null())
 		.and_where(Expr::col("next_attempt").lte(Expr::cust("clock_timestamp()")))
 		.order_by(Alias::new("next_attempt"), Order::Asc)
+		.order_by(Alias::new("tenant"), Order::Asc)
 		.limit(8)
 		.to_string(PostgresQueryBuilder);
-	let tenants: Vec<String> = native::query_scalar(&sql)
-		.scalar_all(store.pool.in_scope(&scope))
+	let tenants: Vec<(String, i64)> = native::query_as(&sql)
+		.columns(&["tenant", "revision"])
+		.fetch_all(store.pool.in_scope(&scope))
 		.await?;
-	for tenant in tenants {
-		if let Err(error) = rebuild(store, &tenant).await {
-			tracing::warn!(%tenant, %error, "tenant re-embedding is pending");
+	for (tenant, revision) in tenants {
+		if let Err(error) = rebuild(store, &tenant, revision).await {
+			tracing::warn!(%tenant, revision, %error, "tenant re-embedding is pending");
 		}
 	}
 	Ok(())
@@ -52,76 +55,133 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 fn rebuild<'a>(
 	store: &'a Store,
 	tenant: &'a str,
+	revision: i64,
 ) -> futures_util::future::BoxFuture<'a, Result<()>> {
-	Box::pin(rebuild_tenant(store, tenant))
+	Box::pin(async move {
+		if let Some(build) = prepare(store, tenant, revision).await? {
+			build.activate(store).await?;
+		}
+		Ok(())
+	})
 }
 
-async fn rebuild_tenant(store: &Store, tenant: &str) -> Result<()> {
+struct PreparedSwitch {
+	claim: SwitchClaim,
+	generations: Vec<Generation>,
+}
+
+impl PreparedSwitch {
+	async fn activate(self, store: &Store) -> Result<()> {
+		let scope = TenancyScope::tenant(&self.claim.tenant)?;
+		store
+			.pool
+			.scoped(&scope, async |tx| {
+				Box::pin(activate(store, tx, &self.claim, self.generations)).await
+			})
+			.await
+	}
+}
+
+async fn prepare(store: &Store, tenant: &str, revision: i64) -> Result<Option<PreparedSwitch>> {
 	let scope = TenancyScope::tenant(tenant)?;
-	let mut tx = store.pool.begin(&scope).await?;
-	let lock = SimpleExpr::FunctionCall(
-		"pg_try_advisory_xact_lock".into_iden(),
-		vec![SimpleExpr::FunctionCall(
-			"hashtextextended".into_iden(),
-			vec![Expr::value(tenant).into(), Expr::value(JOB_LOCK).into()],
-		)],
-	);
-	let sql = Query::select().expr(lock).to_string(PostgresQueryBuilder);
-	if !native::query_scalar::<bool>(&sql)
-		.scalar_one(&mut *tx)
+	// This commit must survive every later error, including an unavailable
+	// registry, a blocked build and cancellation while awaiting a provider.
+	let Some(mut claim) = store
+		.pool
+		.atomic(&scope, async |tx| {
+			embedding_settings::claim(tx, tenant, revision).await
+		})
 		.await?
-	{
-		return Ok(());
-	}
-	let settings = embedding_settings::read(&mut *tx, tenant).await?;
-	let Some(target) = &settings.pending else {
-		return Ok(());
+	else {
+		return Ok(None);
 	};
-	// Throttle repeated failure and leave a durable request after a worker crash.
-	embedding_settings::defer(store, tenant, settings.revision).await?;
-	let build = paid::Build::Switch(settings.revision);
-	if paid::blocked(&mut *tx, tenant, build).await?
-		|| !embedding_settings::drive_reembedding_ready(&mut *tx, tenant, target).await?
-	{
-		return Ok(());
-	}
-	let embedding = embedding_settings::embedding_config(&mut *tx, tenant, target).await?;
-	let key = format!("{}@{}", target.id, target.version);
-	let indexes = tenant_indexes(&mut *tx, tenant).await?;
+	let mut renewed = Instant::now();
+	let Some((embedding, indexes)) = store
+		.pool
+		.atomic(&scope, async |tx| {
+			claim.require(tx, false).await?;
+			if !ready(tx, &claim).await? {
+				return Ok(None);
+			}
+			let embedding = embedding_settings::embedding_config(tx, tenant, &claim.target).await?;
+			Ok(Some((embedding, tenant_indexes(tx, tenant).await?)))
+		})
+		.await?
+	else {
+		return Ok(None);
+	};
+
 	let mut prepared = Vec::with_capacity(indexes.len());
 	for index in indexes {
 		let mut spec: IndexingSpec = serde_json::from_value(index.spec.clone())?;
 		spec.embedding = embedding.clone();
-		crate::apps::knowledge::repositories::mutations::validate_index(store, &spec)?;
-		prepared.push(stage(store, &mut tx, index, spec, settings.revision, &key).await?);
+		mutations::validate_index(store, &spec)?;
+		let entries = store
+			.pool
+			.atomic(&scope, async |tx| {
+				mutations::check_memory_pins(tx, index.thread_id, &spec).await?;
+				sources(tx, &index, false).await
+			})
+			.await?;
+		let mut points = Vec::with_capacity(entries.len());
+		for source in entries {
+			// Local time decides only when to ask. The database decides
+			// whether this worker can still extend its five-minute lease.
+			if renewed.elapsed() >= Duration::from_secs(60) {
+				claim = store
+					.pool
+					.atomic(&scope, async |tx| claim.renew(tx).await)
+					.await?;
+				renewed = Instant::now();
+			}
+			let digest = if needs_vector(&spec, &source)? {
+				Some(Box::pin(reembed(store, &claim, &source, &spec)).await?)
+			} else {
+				None
+			};
+			points.push(Point {
+				source,
+				id: Uuid::new_v4(),
+				digest,
+			});
+		}
+		let revision = index
+			.revision
+			.checked_add(1)
+			.ok_or_else(|| Error::Conflict("Thread index revision exhausted".into()))?;
+		prepared.push(Generation {
+			index,
+			spec,
+			collection: format!("aidash_{}", Uuid::new_v4().simple()),
+			revision,
+			points,
+		});
 	}
+	Ok(Some(PreparedSwitch {
+		claim,
+		generations: prepared,
+	}))
+}
 
-	embedding_settings::lock_tenant(&mut *tx, tenant, LockType::Update).await?;
-	let current = embedding_settings::read(&mut *tx, tenant).await?;
-	if current.revision != settings.revision
-		|| current.pending.as_ref() != Some(target)
-		|| paid::blocked(&mut *tx, tenant, build).await?
-		|| !embedding_settings::drive_reembedding_ready(&mut *tx, tenant, target).await?
-	{
-		return Ok(());
+async fn ready(tx: &mut dyn TransactionExecutor, claim: &SwitchClaim) -> Result<bool> {
+	Ok(
+		!paid::blocked(tx, &claim.tenant, paid::Build::Switch(claim.revision)).await?
+			&& embedding_settings::drive_reembedding_ready(tx, &claim.tenant, &claim.target)
+				.await?,
+	)
+}
+
+fn needs_vector(spec: &IndexingSpec, source: &SwitchSource) -> Result<bool> {
+	if !spec.enabled || source.entry.state != "READY" {
+		return Ok(false);
 	}
-	let current_indexes = tenant_indexes(&mut *tx, tenant).await?;
-	if current_indexes.len() != prepared.len()
-		|| current_indexes
-			.iter()
-			.zip(&prepared)
-			.any(|(current, plan)| {
-				current.thread_id != plan.index.thread_id || current.revision != plan.index.revision
-			}) {
-		return Err(Error::Conflict(
-			"Tenant indexes changed during re-embedding".into(),
-		));
-	}
-	for plan in prepared {
-		publish(&mut *tx, plan).await?;
-	}
-	embedding_settings::activate(&mut *tx, tenant, settings.revision, target).await?;
-	tx.commit().await
+	let input: aidash_domain::semantic::Source =
+		serde_json::from_value(source.entry.source.clone())?;
+	Ok(!input.is_image()
+		|| spec
+			.embedding
+			.inputs
+			.contains(&aidash_domain::semantic::EmbeddingInputKind::Image))
 }
 
 async fn tenant_indexes(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Vec<Index>> {
@@ -136,10 +196,11 @@ async fn tenant_indexes(tx: &mut dyn TransactionExecutor, tenant: &str) -> Resul
 }
 
 struct Point {
-	entry: Entry,
+	source: SwitchSource,
 	id: Uuid,
 	digest: Option<String>,
 }
+
 struct Generation {
 	index: Index,
 	spec: IndexingSpec,
@@ -148,122 +209,186 @@ struct Generation {
 	points: Vec<Point>,
 }
 
-async fn stage(
-	store: &Store,
-	tx: &mut Transaction,
-	index: Index,
-	spec: IndexingSpec,
-	settings_revision: i64,
-	target: &str,
-) -> Result<Generation> {
-	let collection = format!("aidash_{}", Uuid::new_v4().simple());
-	let revision = index
-		.revision
-		.checked_add(1)
-		.ok_or_else(|| Error::Conflict("Thread index revision exhausted".into()))?;
-	let sql = Query::insert()
-		.into_table(Alias::new("semantic_vector_collections"))
-		.columns(["collection", "dimensions"].map(Alias::new))
-		.values_panic([
-			Expr::value(&collection),
-			Expr::value(spec.embedding.dimensions as i32),
-		])
-		.to_string(PostgresQueryBuilder);
-	native::query(&sql).execute(&mut **tx).await?;
-	let sql = Query::select()
+async fn sources(
+	tx: &mut dyn TransactionExecutor,
+	index: &Index,
+	lock: bool,
+) -> Result<Vec<SwitchSource>> {
+	let mut query = Query::select();
+	query
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("semantic_entries"))
 		.and_where(Expr::col("tenant").eq(index.tenant.as_str()))
 		.and_where(Expr::col("thread_id").eq(Expr::value(index.thread_id)))
 		.and_where(Expr::col("deleted").eq(false))
-		.order_by(Alias::new("id"), Order::Asc)
-		.to_string(PostgresQueryBuilder);
-	let entries: Vec<Entry> = native::query_as(&sql).fetch_all(&mut **tx).await?;
-	let mut points = Vec::with_capacity(entries.len());
-	for entry in entries {
-		let id = Uuid::new_v4();
-		let mut digest = None;
-		if spec.enabled
-			&& entry.state == "READY"
-			&& let Some((data, content_digest)) = reembed(
-				store,
-				&index.tenant,
-				&entry,
-				&spec,
-				settings_revision,
-				target,
-			)
-			.await?
-		{
-			if data.len() != spec.embedding.dimensions {
-				return Err(Error::Invalid(
-					"replacement embedding dimension mismatch".into(),
-				));
-			}
-			let payload = json!({
-				"entry_id": entry.id, "revision": entry.revision,
-				"index_revision": revision, "thread_id": entry.thread_id, "tenant": index.tenant,
-			});
-			let sql = Query::insert()
-				.into_table(Alias::new("semantic_vectors"))
-				.columns(
-					[
-						"id",
-						"collection",
-						"thread_id",
-						"tenant",
-						"embedding",
-						"payload",
-					]
-					.map(Alias::new),
-				)
-				.from_subquery(
-					Query::select()
-						.expr(Expr::value(id))
-						.expr(Expr::value(&collection))
-						.expr(Expr::value(entry.thread_id))
-						.expr(Expr::value(&index.tenant))
-						.expr(vector(&data)?)
-						.expr(Expr::value(payload))
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder);
-			native::query(&sql).execute(&mut **tx).await?;
-			digest = Some(content_digest);
-		}
-		points.push(Point { entry, id, digest });
+		.order_by(Alias::new("id"), Order::Asc);
+	if lock {
+		query
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait);
 	}
-	Ok(Generation {
-		index,
-		spec,
-		collection,
-		revision,
-		points,
-	})
+	native::query_as(&query.to_string(PostgresQueryBuilder))
+		.fetch_all(tx)
+		.await
+}
+
+/// Use the authority transaction itself for publication. Never keep a second
+/// connection per source, and never invoke a provider in this transaction.
+async fn activate(
+	store: &Store,
+	tx: &mut Transaction,
+	claim: &SwitchClaim,
+	prepared: Vec<Generation>,
+) -> Result<()> {
+	let tenant = claim.tenant.as_str();
+	crate::database::authority_change::limit_locks(&mut **tx, Duration::from_secs(1)).await?;
+	claim.require(&mut **tx, false).await?;
+	// Retain current policy, credential and content locks before acquiring
+	// business locks. A denial or an unconfirmed source aborts the switch.
+	for plan in &prepared {
+		for point in &plan.points {
+			if let Some(digest) = &point.digest {
+				Box::pin(point.source.recheck(store, tx, tenant, digest)).await?;
+			}
+		}
+	}
+	// Populate private collections from exact receipts before serializing
+	// publication with other Tenant work. Rollback removes them on any race.
+	for plan in &prepared {
+		write_vectors(&mut **tx, claim, plan).await?;
+	}
+	// Configuration also takes Thread before Tenant. Do not queue for an
+	// index with the Tenant locked: readers can need Tenant FK locks.
+	for plan in &prepared {
+		Thread::lock_existing(&mut **tx, plan.index.thread_id).await?;
+	}
+	embedding_settings::try_lock_switch(&mut **tx, tenant).await?;
+	claim.require(&mut **tx, true).await?;
+	let embedding = embedding_settings::embedding_config(&mut **tx, tenant, &claim.target).await?;
+	let indexes = tenant_indexes(&mut **tx, tenant).await?;
+	if indexes.len() != prepared.len() {
+		return Err(Error::Conflict(
+			"Tenant indexes changed during re-embedding".into(),
+		));
+	}
+	for (current, plan) in indexes.iter().zip(&prepared) {
+		if current.thread_id != plan.index.thread_id
+			|| current.revision != plan.index.revision
+			|| current.collection != plan.index.collection
+			|| current.spec != plan.index.spec
+			|| plan.spec.embedding != embedding
+		{
+			return Err(Error::Conflict(
+				"Thread index changed during re-embedding".into(),
+			));
+		}
+		lock_generation(&mut **tx, plan).await?;
+	}
+
+	// Both personal Drive publication and switch staging must be fenced
+	// before this last readiness check. Keep these locks through commit.
+	if !ready(&mut **tx, claim).await? {
+		return Err(Error::Conflict("Tenant replacement is incomplete".into()));
+	}
+	for plan in prepared {
+		publish(&mut **tx, plan).await?;
+	}
+	claim.activate(&mut **tx).await
+}
+
+async fn lock_generation(tx: &mut dyn TransactionExecutor, plan: &Generation) -> Result<()> {
+	let thread = plan.index.thread_id;
+	let sql = Query::select()
+		.column(Alias::new("thread_id"))
+		.from(Alias::new("semantic_indexes"))
+		.and_where(Expr::col("tenant").eq(plan.index.tenant.as_str()))
+		.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+		.and_where(Expr::col("revision").eq(plan.index.revision))
+		.and_where(Expr::col("collection").eq(plan.index.collection.as_str()))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	native::query(&sql).fetch_one(&mut *tx).await?;
+	mutations::check_memory_pins(tx, thread, &plan.spec).await?;
+	let entries = sources(tx, &plan.index, true).await?;
+	if entries.len() != plan.points.len() {
+		return Err(Error::Conflict("Thread source set changed".into()));
+	}
+	for (current, point) in entries.iter().zip(&plan.points) {
+		if !current.matches(&point.source)
+			|| current.entry.index_revision != plan.index.revision
+			|| needs_vector(&plan.spec, current)? != point.digest.is_some()
+		{
+			return Err(Error::Conflict(
+				"Thread sources changed during re-embedding".into(),
+			));
+		}
+	}
+	Ok(())
+}
+
+async fn write_vectors(
+	tx: &mut dyn TransactionExecutor,
+	claim: &SwitchClaim,
+	plan: &Generation,
+) -> Result<()> {
+	let thread = plan.index.thread_id;
+	let sql = Query::insert()
+		.into_table(Alias::new("semantic_vector_collections"))
+		.columns(["collection", "dimensions"].map(Alias::new))
+		.values_panic([
+			Expr::value(&plan.collection),
+			Expr::value(plan.spec.embedding.dimensions as i32),
+		])
+		.to_string(PostgresQueryBuilder);
+	native::query(&sql).execute(&mut *tx).await?;
+	for point in &plan.points {
+		let Some(digest) = &point.digest else {
+			continue;
+		};
+		let entry = &point.source.entry;
+		let portion = paid::Portion::thread(&claim.key(), entry, digest);
+		let data = paid::receipt(tx, &claim.tenant, &portion).await?;
+		if data.len() != plan.spec.embedding.dimensions {
+			return Err(Error::Invalid(
+				"replacement embedding dimension mismatch".into(),
+			));
+		}
+		let payload = json!({
+			"entry_id": entry.id, "revision": entry.revision,
+			"index_revision": plan.revision, "thread_id": thread, "tenant": claim.tenant,
+		});
+		let sql = Query::insert()
+			.into_table(Alias::new("semantic_vectors"))
+			.columns(
+				[
+					"id",
+					"collection",
+					"thread_id",
+					"tenant",
+					"embedding",
+					"payload",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(point.id))
+					.expr(Expr::value(&plan.collection))
+					.expr(Expr::value(thread))
+					.expr(Expr::value(&claim.tenant))
+					.expr(vector(&data)?)
+					.expr(Expr::value(payload))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		native::query(&sql).execute(&mut *tx).await?;
+	}
+	Ok(())
 }
 
 async fn publish(tx: &mut dyn TransactionExecutor, plan: Generation) -> Result<()> {
 	let thread = plan.index.thread_id;
-	Thread::lock_existing(tx, thread).await?;
-	let current = SemanticIndexe::locked(tx, thread, true).await?;
-	if current.is_none_or(|index| index.revision != plan.index.revision) {
-		return Err(Error::Conflict(
-			"Thread index changed during re-embedding".into(),
-		));
-	}
-	let entries = SemanticEntry::lock_active(tx, thread).await?;
-	if entries.len() != plan.points.len()
-		|| entries.iter().zip(&plan.points).any(|(current, staged)| {
-			let entry = &staged.entry;
-			current.id != entry.id
-				|| current.revision != entry.revision
-				|| current.point_id != entry.point_id
-				|| current.state != entry.state
-		}) {
-		return Err(Error::Conflict(
-			"Thread sources changed during re-embedding".into(),
-		));
-	}
 	SemanticCollection::retire_thread(tx, thread).await?;
 	SemanticIndexe::replace_generation(
 		tx,
@@ -281,12 +406,8 @@ async fn publish(tx: &mut dyn TransactionExecutor, plan: Generation) -> Result<(
 		serde_json::to_value(&plan.spec.vector)?,
 	)
 	.await?;
-	for Point {
-		mut entry,
-		id,
-		digest,
-	} in plan.points
-	{
+	for Point { source, id, digest } in plan.points {
+		let mut entry = source.entry;
 		entry.point_id = id;
 		let state = if digest.is_some() { "READY" } else { "PENDING" };
 		let sql = Query::update()

@@ -64,7 +64,15 @@ pub(crate) struct Portion {
 	digest: String,
 	ordinal: i64,
 	target: String,
-	thread: Option<Uuid>,
+	thread: Option<ThreadInput>,
+}
+
+struct ThreadInput {
+	id: Uuid,
+	point: Uuid,
+	index_revision: i64,
+	// A bare portion can look up a receipt but cannot authorize a send.
+	owner: Option<(embedding_settings::SwitchClaim, serde_json::Value)>,
 }
 
 impl Portion {
@@ -124,7 +132,12 @@ impl Portion {
 			digest: digest.to_owned(),
 			ordinal: 0,
 			target: target.to_owned(),
-			thread: Some(entry.thread_id),
+			thread: Some(ThreadInput {
+				id: entry.thread_id,
+				point: entry.point_id,
+				index_revision: entry.index_revision,
+				owner: None,
+			}),
 		}
 	}
 }
@@ -360,6 +373,25 @@ pub(crate) struct Replacement {
 	pub tenant: String,
 	pub revision: i64,
 	pub portion: Portion,
+}
+
+impl Replacement {
+	pub(super) fn claimed(
+		claim: &embedding_settings::SwitchClaim,
+		entry: &crate::apps::knowledge::serializers::contracts::Entry,
+		authority: &serde_json::Value,
+		digest: &str,
+	) -> Self {
+		let mut portion = Portion::thread(&claim.key(), entry, digest);
+		if let Some(thread) = &mut portion.thread {
+			thread.owner = Some((claim.clone(), authority.clone()));
+		}
+		Self {
+			tenant: claim.tenant.clone(),
+			revision: claim.revision,
+			portion,
+		}
+	}
 }
 
 pub(crate) async fn run_index<F>(
