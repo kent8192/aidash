@@ -1195,6 +1195,7 @@ async fn authorization_api_enforces_policy_revision_revocation_and_audit(
 	for path in [
 		"/api/authorization/acme/revisions?after=1&limit=1",
 		"/api/authorization/acme/decisions?limit=1",
+		"/api/authorization/acme/decisions?limit=1&include_counts=true",
 		"/api/authorization/unknown/decisions",
 	] {
 		let (status, refused) = get(&app, path).await;

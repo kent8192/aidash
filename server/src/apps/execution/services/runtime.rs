@@ -60,12 +60,16 @@ impl Harness {
 			.store
 			.pool
 			.operation(&tenancy, || {
-				aidash_harness::execution::advance(
-					scope,
-					&leases,
-					token,
-					self.federation.config.lease_seconds,
-				)
+				crate::authorization::access::audit_worker_step(async {
+					aidash_harness::execution::advance(
+						scope,
+						&leases,
+						token,
+						self.federation.config.lease_seconds,
+					)
+					.await
+					.map_err(Into::into)
+				})
 			})
 			.await?;
 		Ok(true)

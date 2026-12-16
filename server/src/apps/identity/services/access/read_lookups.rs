@@ -56,7 +56,7 @@ impl<K: Ord + Clone, V: Clone> Loaded<K, V> {
 	}
 }
 
-/// Raw records only. Discarded at both ends of a walk, including failed walks.
+/// Discard both the raw records and authority-keyed Node checks at walk boundaries.
 /// A delivery belongs to the Run being checked, which changes during traversal.
 #[derive(Default)]
 struct WalkSources {

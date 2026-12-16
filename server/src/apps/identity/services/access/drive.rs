@@ -14,6 +14,15 @@ pub(super) struct NodeChecks {
 	use_node: Vec<(Evaluation, Decision)>,
 }
 
+/// Only this module can attest that the requested file passed the Drive rules.
+pub(super) struct VisibleChecks<'a>(&'a NodeChecks);
+
+impl<'a> VisibleChecks<'a> {
+	pub(super) fn records(&self) -> [&'a [(Evaluation, Decision)]; 2] {
+		[&self.0.administer, &self.0.use_node]
+	}
+}
+
 impl Access {
 	pub(crate) async fn drive_source_readable(
 		&mut self,
@@ -59,11 +68,15 @@ impl Access {
 			may_request_work: checks.use_node.iter().all(|(_, d)| d.allowed),
 		};
 		let visible = authority.reads(closed, path);
-		if !reused || !visible {
+		if visible && key.is_some() {
+			self.record_auxiliary(VisibleChecks(&checks), reused)
+				.await?;
+		} else {
 			self.record(&checks.administer).await?;
 			self.record(&checks.use_node).await?;
 		}
 		if let Some(key) = key
+			&& visible
 			&& !reused
 		{
 			self.drive_checks().insert(key, checks);

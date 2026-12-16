@@ -17,6 +17,10 @@ use serde_json::{Value, json};
 use std::ops::{Deref, DerefMut};
 use uuid::Uuid;
 
+#[path = "access/auxiliary.rs"]
+mod auxiliary;
+pub(crate) use auxiliary::{audit_worker_step, before_effect as before_worker_effect};
+
 #[path = "access/drive.rs"]
 mod drive;
 
@@ -1448,9 +1452,15 @@ impl Access {
 	) -> Result<bool> {
 		if started {
 			self.walk_root = None;
-			self.read_lookups.end_walk(matches!(result, Ok(true)));
+			// A cancelled or failed flush must leave no successful pass behind.
+			let passes = self.read_lookups.lend_passes(String::new());
+			self.read_lookups.end_walk(false);
 			if self.durable_audit && result.is_ok() {
 				self.commit_durable(vec![]).await?;
+			}
+			auxiliary::before_effect().await?;
+			if matches!(result, Ok(true)) {
+				self.read_lookups.restore_passes(passes);
 			}
 		}
 		result
@@ -1473,15 +1483,7 @@ impl Access {
 		if rows.is_empty() {
 			return Ok(());
 		}
-		let mut audit: Box<dyn TransactionExecutor> = self
-			.pool
-			.begin(&self.identity.tenancy()?)
-			.await?
-			.into_executor()
-			.await?;
-		AuthorizationDecision::append_rows(audit.as_mut(), &self.identity.tenant, &rows).await?;
-		audit.commit().await?;
-		Ok(())
+		auxiliary::commit_rows(&self.pool, &self.identity.tenant, &rows).await
 	}
 
 	pub(crate) fn evaluation(
@@ -1510,11 +1512,19 @@ impl Access {
 					})))
 	}
 
-	pub(crate) async fn record(&mut self, records: &[(Evaluation, Decision)]) -> Result<()> {
+	fn note_outcome(&mut self, records: &[(Evaluation, Decision)]) {
 		self.decision_serial = self.decision_serial.saturating_add(records.len() as u64);
 		self.last_policy_explicit_deny = records
 			.iter()
 			.any(|(_, decision)| Self::policy_explicit_deny(&self.snapshot.bundle, decision));
+	}
+
+	pub(crate) async fn record(&mut self, records: &[(Evaluation, Decision)]) -> Result<()> {
+		self.note_outcome(records);
+		self.record_rows(records).await
+	}
+
+	async fn record_rows(&mut self, records: &[(Evaluation, Decision)]) -> Result<()> {
 		if !self.audit {
 			return Ok(());
 		}
