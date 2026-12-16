@@ -132,6 +132,7 @@ pub(crate) struct ExpertRecovery {
 pub(crate) struct PlanRecoveries {
 	pub entries: BTreeMap<String, Vec<ExpertRecovery>>,
 	pub all: Vec<ExpertRecovery>,
+	pub silent_node: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1400,11 +1401,20 @@ async fn recheck_inner(
 	Ok(mutated)
 }
 
-async fn thread_readable(access: &mut Access, thread_id: Uuid) -> Result<bool> {
-	match access.allowed(thread_id, "thread.read").await {
-		Ok(allowed) => Ok(allowed),
-		Err(Error::Forbidden | Error::NotFound(_)) => Ok(false),
-		Err(other) => Err(other),
+async fn thread_readable_checked(
+	access: &mut Access,
+	thread_id: Uuid,
+	silent_node: &mut Option<String>,
+) -> Result<bool> {
+	access.begin_row();
+	let outcome = access.allowed(thread_id, "thread.read").await;
+	match access.classify_row(outcome).await? {
+		crate::authorization::access::RowVisibility::Visible => Ok(true),
+		crate::authorization::access::RowVisibility::Unconfirmed(node) => {
+			silent_node.get_or_insert(node);
+			Ok(false)
+		}
+		crate::authorization::access::RowVisibility::Hidden => Ok(false),
 	}
 }
 
@@ -1429,7 +1439,7 @@ async fn plan_recoveries_inner(
 
 	for (entry_id, &card) in subnodes {
 		seen_cards.insert(card);
-		if !thread_readable(access, card).await? {
+		if !thread_readable_checked(access, card, &mut out.silent_node).await? {
 			continue;
 		}
 		let Some(saved_state) = teams.get(&card) else {
@@ -1451,7 +1461,7 @@ async fn plan_recoveries_inner(
 	}
 
 	if !seen_cards.contains(&root_thread)
-		&& thread_readable(access, root_thread).await?
+		&& thread_readable_checked(access, root_thread, &mut out.silent_node).await?
 		&& let Some(saved_state) = super::super::saved(access, root_thread).await?
 		&& !saved_state.runtime.queues.is_empty()
 	{

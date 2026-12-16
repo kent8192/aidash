@@ -390,10 +390,35 @@ impl Access {
 		thread: Uuid,
 		mut producers: Vec<Uuid>,
 	) -> Result<Vec<Uuid>> {
-		if producers.is_empty()
-			|| self.read_run.is_none()
-			|| self.context["thread_id"] != serde_json::json!(thread.to_string())
-		{
+		if producers.is_empty() {
+			return Ok(producers);
+		}
+		let thread_key = thread.to_string();
+		let isolated_creators = self
+			.context
+			.get("isolated_subnode_threads")
+			.and_then(serde_json::Value::as_array)
+			.is_some_and(|threads| {
+				threads
+					.iter()
+					.any(|id| id.as_str() == Some(thread_key.as_str()))
+			})
+			.then(|| {
+				self.context
+					.get("isolated_subnode_creators")
+					.and_then(serde_json::Value::as_array)
+					.map(|runs| {
+						runs.iter()
+							.filter_map(|id| id.as_str().and_then(|s| Uuid::parse_str(s).ok()))
+							.collect::<Vec<_>>()
+					})
+			})
+			.flatten();
+		if let Some(creators) = isolated_creators {
+			producers.retain(|producer| !creators.contains(producer));
+			return Ok(producers);
+		}
+		if self.read_run.is_none() || self.context["thread_id"] != serde_json::json!(thread_key) {
 			return Ok(producers);
 		}
 		let creator = self
