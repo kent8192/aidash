@@ -5,12 +5,8 @@
 use super::*;
 use crate::apps::execution::models::task_pods::LayerCheckpoint;
 use crate::authorization::access::Access;
-use crate::database::native::query;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use reinhardt::query::{
-	Expr, ExprTrait as _, JoinType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	SelectStatement,
-};
+use reinhardt::query::{Expr, ExprTrait as _, JoinType, Query, SelectStatement};
 
 /// Failed retakes after which the Layer "could not be saved".
 pub(crate) const ATTEMPTS: i64 = 5;
@@ -71,8 +67,6 @@ pub(super) fn newest() -> SelectStatement {
 /// its newest checkpoint was lost. The first pass only notes the Layer and
 /// waits a minute; each failure (see `record_failure`) waits twice as long.
 pub(crate) async fn retake(store: &Store) -> Result<()> {
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
-	let mut tx = store.control_pool.begin(&scope).await?;
 	let not_lost = newest()
 		.and_where(Expr::col(("newest", "state")).ne("lost"))
 		.to_owned();
@@ -81,9 +75,14 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 		.from("execution_layer_checkpoints")
 		.and_where(Expr::col("layer_id").equals(("execution_task_layers", "id")))
 		.to_owned();
-	let candidate = query(
-		&Query::select()
+	cleanup::visit(
+		store,
+		cleanup::Turn::Retake,
+		Query::select()
 			.column(("execution_task_layers", "id"))
+			.column(("execution_task_layers", "tenant"))
+			.column(("execution_task_layers", "task_id"))
+			.column(("execution_task_layers", "scratch_space_id"))
 			.from("execution_task_layers")
 			.join(
 				JoinType::InnerJoin,
@@ -119,29 +118,31 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 					.or(Expr::col("retake_at").lte(Expr::value(Utc::now()))),
 			)
 			.and_where(Expr::not_exists(not_lost))
-			.order_by(("execution_task_layers", "last_active_at"), Order::Asc)
-			.limit(1)
-			.to_string(PostgresQueryBuilder),
+			.to_owned(),
 	)
-	.fetch_optional(&mut *tx)
-	.await?;
-	let Some(row) = candidate else {
+	.await
+}
+
+pub(super) async fn retake_layer(
+	store: &Store,
+	id: Uuid,
+	task: Uuid,
+	tenant: &str,
+	space: Uuid,
+) -> Result<()> {
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+	let mut tx = store.control_pool.begin(&scope).await?;
+	if !inspection::task_info(&mut *tx, task, true)
+		.await?
+		.is_some_and(|(_, status)| status.is_terminal())
+	{
 		return Ok(());
-	};
-	let id: Uuid = row.try_get("id")?;
-	let Some(mut layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(id))
-		.select_for_update()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
-		return Ok(());
-	};
+	}
+	require_space_nowait(&mut *tx, tenant, space).await?;
 	let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(id)))
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
@@ -150,9 +151,30 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 	else {
 		return Ok(());
 	};
+	let Some(mut layer) = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(id))
+		.select_for_update()
+		.nowait()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(());
+	};
+	if pod.task_id != Some(task)
+		|| layer.task_id != task
+		|| pod.tenant != tenant
+		|| layer.tenant != tenant
+		|| pod.scratch_space_id != space
+		|| layer.scratch_space_id != space
+	{
+		return Ok(());
+	}
 	let mut events = LayerCheckpoint::objects()
 		.filter(LayerCheckpoint::field_layer_id().eq(id))
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?;
@@ -232,6 +254,7 @@ pub(super) async fn record_failure(
 	let Some(mut event) = LayerCheckpoint::objects()
 		.filter(LayerCheckpoint::field_id().eq(id))
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
@@ -242,6 +265,7 @@ pub(super) async fn record_failure(
 	let Some(mut layer) = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(event.layer_id))
 		.select_for_update()
+		.nowait()
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
@@ -316,10 +340,12 @@ pub(crate) async fn discard(
 		access.require_thread(thread, "message.create").await?;
 	}
 	let tenant = access.identity.tenant.clone();
+	// lock-wait: manual discard holds the Space through commit to serialize deletion.
 	lock_space(&mut **access.tx, &tenant, space).await?;
 	let mut layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(layer_id))
-		.select_for_update()
+		// lock-wait: manual discard requires this exact row until commit or rollback.
+.select_for_update()
 		.all_with_executor(&mut **access.tx)
 		.await
 		.map_err(DbError::from)?
@@ -342,7 +368,8 @@ pub(crate) async fn discard(
 		// already copied stays (#1710 decision 4).
 		if let Some(pod) = TaskPod::objects()
 			.filter(TaskPod::field_layer_id().eq(Some(layer_id)))
-			.select_for_update()
+			// lock-wait: manual discard requires this exact row until commit or rollback.
+.select_for_update()
 			.all_with_executor(&mut **access.tx)
 			.await
 			.map_err(DbError::from)?
@@ -372,7 +399,8 @@ pub(crate) async fn discard(
 		layer.preservation_blocked = None;
 	} else if let Some(pod) = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(layer_id)))
-		.select_for_update()
+		// lock-wait: manual discard requires this exact row until commit or rollback.
+.select_for_update()
 		.all_with_executor(&mut **access.tx)
 		.await
 		.map_err(DbError::from)?

@@ -183,6 +183,8 @@ pub enum Error {
 	/// Another transaction holds the Run row during an activation claim.
 	#[error("Run row lock contended")]
 	RunLockContended,
+	#[error("{0} is busy during maintenance")]
+	SweepBusy(&'static str),
 	/// A local dependency this process needs is not available.
 	#[error("{0}")]
 	Unavailable(String),
@@ -647,6 +649,7 @@ impl Error {
 				)
 		}
 		match self {
+			Self::SweepBusy(_) => true,
 			Self::Database(
 				sqlx::Error::PoolTimedOut
 				| sqlx::Error::Io(_)
@@ -828,6 +831,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::VisibilityChanged => Self::StaleInference,
 			ApplicationError::PolicyBusy { retry_after } => Self::PolicyBusy { retry_after },
 			ApplicationError::RunLockContended => Self::RunLockContended,
+			ApplicationError::ActivationObligationBusy => Self::SweepBusy("Activation obligation"),
 			// The broker fault keeps its generic Deployment Administrator message and correlation.
 			error @ (ApplicationError::BrokerUnavailable { .. }
 			| ApplicationError::BrokerRejected { .. }) => Self::upstream(

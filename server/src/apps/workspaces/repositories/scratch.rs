@@ -100,7 +100,14 @@ async fn load_with_lock(
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
 	if let Some(lock) = lock {
-		query.lock(lock);
+		if crate::database::sweep::active() {
+			query
+				.lock(lock)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+		} else {
+			// lock-wait: interactive edits serialize this required row through commit.
+			query.lock(lock);
+		}
 	}
 	let (sql, values) = query.build(PostgresQueryBuilder);
 	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {

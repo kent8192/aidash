@@ -184,6 +184,7 @@ async fn context(
 		.await?)
 	};
 	let mut live_blocked = std::collections::HashSet::new();
+	let mut release_contended = false;
 	if matches!(
 		binding,
 		Err(PlacementWait::Budget | PlacementWait::Cluster(_))
@@ -202,6 +203,7 @@ async fn context(
 			Some(&requested),
 		)
 		.await?;
+		release_contended = release.contended;
 		live_blocked = release.live_blocked;
 		if release.released_any && cluster_wide {
 			let free = storage::refresh(store).await;
@@ -236,15 +238,17 @@ async fn context(
 			)
 			.await?;
 			placement_tx.commit().await?;
-			crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
-				store,
-				tenant,
-				space.id,
-				task,
-				&live_blocked,
-				cluster_wide,
-			)
-			.await?;
+			if !release_contended {
+				crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
+					store,
+					tenant,
+					space.id,
+					task,
+					&live_blocked,
+					cluster_wide,
+				)
+				.await?;
+			}
 			return Err(error);
 		}
 	};
