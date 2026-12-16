@@ -1373,12 +1373,7 @@ async fn a_pinned_conductor_resumes_with_a_migrated_playbook(
 		Start::Conductor(document()),
 	)
 	.await;
-	sqlx::query("UPDATE task_executions SET agent_version = $1 WHERE id = $2")
-		.bind(version)
-		.bind(scenario.run)
-		.execute(scenario.runtime.store.pool.fixture_driver())
-		.await
-		.unwrap();
+	scenario.pin_conductor(version).await;
 	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let result = super::root_tool_result(&run, "topology_search").unwrap();
 	assert_eq!(result["topologies"][0]["id"], "report-team", "{result}");
@@ -1419,10 +1414,22 @@ async fn host_playbook_apply_accepts_a_group_larger_than_a_tool_document(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let mut book = two_task_playbook();
-	for task in book["tasks"].as_array_mut().unwrap() {
-		task["deliverable"] = json!("x".repeat(140 * 1024));
-	}
+	// Cross the tool document limit without exceeding the 64,000-byte
+	// description limit for any individual Task the host creates.
+	let mut book = one_task_playbook(agent_seat());
+	let mut task = book["tasks"][0].clone();
+	task["deliverable"] = json!("x".repeat(48 * 1024));
+	let tasks: Vec<_> = (0..6)
+		.map(|index| {
+			let mut entry = task.clone();
+			entry["id"] = json!(format!("review-{index}"));
+			entry
+		})
+		.collect();
+	assert!(
+		serde_json::to_vec(&tasks).unwrap().len() > aidash_domain::topology::MAX_DOCUMENT_BYTES
+	);
+	book["tasks"] = json!(tasks);
 	let scenario = Scenario::start(
 		&fixture,
 		false,
@@ -1433,13 +1440,14 @@ async fn host_playbook_apply_accepts_a_group_larger_than_a_tool_document(
 	let run = scenario.advance_until(|r| r.recovery.team_wait).await;
 	assert!(!used_tool(&run, "task_plan_apply"));
 	let card = scenario.card().await;
-	assert_eq!(
-		card["task_plan"]["plan"]["entries"]
-			.as_object()
-			.unwrap()
-			.len(),
-		2
-	);
+	let entries = card["task_plan"]["plan"]["entries"].as_object().unwrap();
+	assert_eq!(entries.len(), tasks.len());
+	for task in tasks {
+		assert_eq!(
+			entries[task["id"].as_str().unwrap()]["execution"],
+			"running"
+		);
+	}
 }
 
 #[rstest::rstest]

@@ -294,7 +294,8 @@ impl Cells {
 	}
 }
 
-pub(crate) async fn follow(store: crate::store::Store) -> Result<()> {
+/// Renew the verified policy leases of Nodes served outside their Tenant home.
+pub async fn follow(store: crate::store::Store) -> Result<()> {
 	loop {
 		if let Err(error) = store.cells.refresh(&store.pool).await {
 			tracing::warn!(%error,"Cell Directory refresh unavailable");
@@ -523,6 +524,23 @@ mod tests {
 		let scope = home.tenant("healthy").await;
 		home.tenant("blocked").await;
 		second.tenant("healthy").await;
+		// The matching receipt represents a policy already mirrored to the
+		// destination before Cell refresh began retaining audit revisions.
+		let policy = serde_json::json!({"tenant":"healthy","subjects":{},"policies":[]});
+		let bundle = Query::insert()
+			.into_table("authorization_bundles")
+			.columns(["tenant", "revision", "document"])
+			.values_panic([
+				Expr::value("healthy"),
+				Expr::value(1_i64),
+				Expr::value(policy.clone()),
+			])
+			.to_string(PostgresQueryBuilder);
+		for cell in [&home, &second] {
+			let mut tx = cell.begin_in(&scope).await;
+			native::query(&bundle).execute(&mut *tx).await.unwrap();
+			tx.commit().await.unwrap();
+		}
 		let node = NodeName::derived("healthy");
 		let directory = home.pool().await;
 		let revision = uuid::Uuid::new_v4();
@@ -595,5 +613,16 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert!(can_write().await);
+		let history = Query::select()
+			.column("document")
+			.from("authorization_revisions")
+			.and_where(Expr::col("tenant").eq("healthy"))
+			.and_where(Expr::col("revision").eq(1_i64))
+			.to_string(PostgresQueryBuilder);
+		let retained: serde_json::Value = native::query_scalar(&history)
+			.scalar_one(local.in_scope(&scope))
+			.await
+			.unwrap();
+		assert_eq!(retained, policy);
 	}
 }

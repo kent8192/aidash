@@ -309,8 +309,14 @@ pub struct LayerCapture {
 	pub tenant: String,
 	#[field]
 	pub scratch_space_id: Uuid,
-	#[field]
-	pub layer_id: Uuid,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "execution_layer_captures_layer_id_fk",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub layer: ForeignKeyField<TaskLayer>,
 	#[field]
 	pub stint_id: Uuid,
 	#[field]

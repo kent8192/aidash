@@ -419,6 +419,13 @@ impl Error {
 					"database temporarily unavailable; retry".into(),
 				)
 			}
+			Self::Unavailable(_) => {
+				tracing::warn!(error = %self, "request failed on an unavailable local dependency");
+				(
+					StatusCode::SERVICE_UNAVAILABLE,
+					"service temporarily unavailable; retry".into(),
+				)
+			}
 			Self::Framework(error) if error.database_error().is_some() => {
 				tracing::error!(error = %error, "request failed");
 				(

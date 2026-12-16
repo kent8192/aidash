@@ -155,7 +155,7 @@ impl ScopeAuthority for ScratchAuthority {
 	async fn authenticate(&self, credential: &str) -> aidash_application::Result<ScopeSettings> {
 		let record = credentials::lookup(&self.store, credential).await?;
 		let space = record
-			.space_id
+			.space_id()
 			.ok_or(aidash_application::Error::Unauthorized)?;
 		let tenant = record.tenant;
 		let run = record.owner_id;
