@@ -14,6 +14,7 @@ enum Required {
 	ExpiredLayer,
 	ChildResult,
 	ChildNotice,
+	SourceLayer,
 }
 
 impl Queue {
@@ -96,6 +97,7 @@ impl Queue {
 #[case::expired_layer(Required::ExpiredLayer)]
 #[case::child_result(Required::ChildResult)]
 #[case::child_notice(Required::ChildNotice)]
+#[case::source_layer(Required::SourceLayer)]
 #[tokio::test]
 async fn busy_placement_row_releases_the_whole_attempt(
 	#[case] row: Required,
@@ -116,6 +118,16 @@ async fn busy_placement_row_releases_the_whole_attempt(
 			} else {
 				("execution_task_layers", "id", layer)
 			}
+		}
+		Required::SourceLayer => {
+			// A Queue Item can start from another participant's live tree.
+			let source = rig.place_task(queue.sibling).await.unwrap();
+			let mut tx = queue.observer.begin(&rig.scope).await.unwrap();
+			task_pods::record_layer_source(&mut tx, "acme", task, queue.sibling)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			("execution_task_layers", "id", source.layer_id)
 		}
 		Required::OtherPod => {
 			let other = rig.place_task(queue.sibling).await.unwrap();
@@ -194,6 +206,13 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		};
 		queue.assert_placement_contention(error);
 		assert_released(&queue.observer, &[parent]).await;
+		if matches!(row, Required::SourceLayer) {
+			let runner = rig.runner.lock().unwrap();
+			assert!(
+				!runner.calls.iter().any(|route| route.starts_with("layer/")),
+				"the Tool contacted the Runner before owning its source Layer"
+			);
+		}
 		// The first lock must be free even before the conflicting row is released.
 		assert!(
 			task_pods::try_lock_space(&mut *blocker, "acme", rig.space)
@@ -246,6 +265,11 @@ async fn busy_placement_row_releases_the_whole_attempt(
 			assert_eq!(queue.capacity_wait().await, None);
 			for child in children {
 				assert!(!queue.has_child_result(child).await);
+			}
+			if matches!(row, Required::SourceLayer) {
+				let runner = rig.runner.lock().unwrap();
+				assert_eq!(runner.archive_ids.len(), 1);
+				assert!(runner.calls.iter().any(|route| route == "layer/release"));
 			}
 			if matches!(row, Required::ExpiredLayer) {
 				let retired = queue.fence(queue.sibling).await.unwrap();
