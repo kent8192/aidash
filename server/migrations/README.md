@@ -7,6 +7,10 @@ The server role needs temporary table privileges. The shared event table,
 identity and foreign keys stay intact. Drain staged writers and close their
 pooled sessions before reversal so no temporary trigger depends on the
 function being removed. Legacy writers use the existing placement rule.
+The event-specific guard checks the same atomic gate for both tables with a
+fixed search path. It permits Egress to publish with its existing event grants
+while keeping the gate inaccessible. The key guard covers the Worker's
+read-only Node directory. Neither guard resolves caller-provided relations.
 
 For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
 validator after `registry/0125_playbook_definition_lock`. The registered

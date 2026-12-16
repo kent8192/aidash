@@ -1,3 +1,22 @@
+-- Unlike the Worker, the Egress login cannot read or lock atomic_gate.
+-- Enforce the same gate as atomic_write_guard for event statements, without
+-- giving writers direct access to the gate or any caller-selected object.
+CREATE FUNCTION public.aidash_guard_event_batch() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $gate$
+DECLARE pending uuid;
+BEGIN
+    SELECT transaction_id INTO pending FROM public.atomic_gate WHERE singleton FOR SHARE NOWAIT;
+    IF pending IS NOT NULL AND current_setting('aidash.atomic_transaction', true) IS DISTINCT FROM pending::text THEN
+        RAISE EXCEPTION 'atomic transaction visibility pending' USING ERRCODE = '55P03';
+    END IF;
+    RETURN NULL;
+END;
+$gate$;
+REVOKE ALL ON FUNCTION public.aidash_guard_event_batch() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.aidash_guard_event_batch() TO aidash_dml, aidash_egress;
+CREATE OR REPLACE TRIGGER atomic_write_guard BEFORE INSERT OR DELETE OR UPDATE OR TRUNCATE ON public.events
+    FOR EACH STATEMENT EXECUTE FUNCTION public.aidash_guard_event_batch();
+
 -- Workers can read a Node name but cannot update Directory rows. PostgreSQL
 -- requires UPDATE privilege for locking SELECTs. Lock only the event's exact
 -- foreign keys. No caller-supplied relation is accessed under owner rights.
@@ -77,7 +96,7 @@ BEGIN
         CREATE TRIGGER prepare_event BEFORE INSERT ON pg_temp.aidash_pending_events
             FOR EACH ROW EXECUTE FUNCTION public.aidash_prepare_event();
         CREATE TRIGGER atomic_write_guard BEFORE INSERT ON pg_temp.aidash_pending_events
-            FOR EACH STATEMENT EXECUTE FUNCTION public.atomic_write_guard();
+            FOR EACH STATEMENT EXECUTE FUNCTION public.aidash_guard_event_batch();
     END IF;
     PERFORM set_config('aidash.event_publication', 'pending', true);
     RETURN true;
