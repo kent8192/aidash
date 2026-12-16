@@ -217,7 +217,7 @@ pub(super) async fn lock_space(
 	Ok(())
 }
 
-async fn try_lock_space(
+pub(super) async fn try_lock_space(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	space: Uuid,

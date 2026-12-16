@@ -19,6 +19,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 mod contention;
+mod placement;
 
 #[derive(Default)]
 struct StubState {

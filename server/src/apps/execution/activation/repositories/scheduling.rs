@@ -68,7 +68,7 @@ fn approval(row: Row) -> Result<Approval> {
 /// cover. Reads the envelope's `requires` only, so the state is not decoded. Only a
 /// well-formed list of names is filtered: a malformed one stays visible so decoding rejects
 /// it and the Run reaches invalid-state repair instead of waiting for a worker forever.
-fn requirements_covered(capabilities: &[PersistedCapability]) -> Condition {
+pub(crate) fn requirements_covered(capabilities: &[PersistedCapability]) -> Condition {
 	let requires = || {
 		Expr::col(Alias::new("pending")).binary(
 			BinOper::PgOperator(PgBinOper::JsonGetByIndex),
@@ -257,6 +257,20 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 	}
 	fn holds_recoveries(&self) -> bool {
 		self.holds_recoveries
+	}
+	async fn placement_turn(
+		&mut self,
+		run: Uuid,
+		space: Uuid,
+		now: DateTime<Utc>,
+	) -> aidash_application::Result<bool> {
+		Ok(crate::apps::execution::repositories::placement::turn(
+			self.tx.executor(),
+			run,
+			space,
+			now,
+		)
+		.await?)
 	}
 	async fn now(&mut self) -> aidash_application::Result<DateTime<Utc>> {
 		let (sql, values) = Query::select()
