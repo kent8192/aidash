@@ -300,6 +300,9 @@ impl ReadProvenanceScope for Reads<'_> {
 		result.map_err(Into::into)
 	}
 	async fn own_outputs(&mut self, run: Uuid) -> Result<std::collections::BTreeSet<RecordedRead>> {
+		if let Some(own) = self.access.state_own_read_outputs(run) {
+			return Ok(own);
+		}
 		crate::apps::identity::models::AuthorizationRunOutput::of_run(self.access.tx.as_mut(), run)
 			.await
 			.map(|rows| rows.into_iter().collect())
