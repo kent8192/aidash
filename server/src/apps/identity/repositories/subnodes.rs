@@ -411,12 +411,20 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		let Some(record) = record else {
 			return Ok(None);
 		};
-		let (sql, values) = Query::select()
+		let mut creator = Query::select();
+		creator
 			.column(Alias::new("id"))
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(record.creator_run_id)))
-			.lock(LockType::NoKeyUpdate)
-			.build(PostgresQueryBuilder);
+			.and_where(Expr::col("id").eq(Expr::value(record.creator_run_id)));
+		if crate::database::sweep::active() {
+			creator
+				.lock(LockType::NoKeyUpdate)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+		} else {
+			// lock-wait: foreground management serializes the creator through commit.
+			creator.lock(LockType::NoKeyUpdate);
+		}
+		let (sql, values) = creator.build(PostgresQueryBuilder);
 		if self
 			.access
 			.tx
@@ -428,13 +436,21 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 		{
 			return Err(aidash_application::Error::Forbidden);
 		}
-		let (sql, values) = Query::select()
+		let mut subnode = Query::select();
+		subnode
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new("subnodes"))
 			.and_where(Expr::col("tenant").eq(tenant))
-			.and_where(Expr::col("id").eq(Expr::value(id.0)))
-			.lock(LockType::Update)
-			.build(PostgresQueryBuilder);
+			.and_where(Expr::col("id").eq(Expr::value(id.0)));
+		if crate::database::sweep::active() {
+			subnode
+				.lock(LockType::Update)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+		} else {
+			// lock-wait: foreground management serializes the subnode through commit.
+			subnode.lock(LockType::Update);
+		}
+		let (sql, values) = subnode.build(PostgresQueryBuilder);
 		let Some(row) = self
 			.access
 			.tx

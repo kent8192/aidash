@@ -24,7 +24,7 @@ use crate::{
 		identity::repositories::{budgets, subnodes::Management},
 		workspaces::{models::Message, repositories::goals},
 	},
-	database::native,
+	database::{native, sweep},
 	store::Store,
 };
 use aidash_application::ports::subnodes::ManageScope;
@@ -6357,6 +6357,7 @@ async fn dispatch_node(
 	card: Uuid,
 	key: String,
 	delivery: PendingNode,
+	evaluating: bool,
 ) -> Result<()> {
 	let PendingNode::Dispatch {
 		task,
@@ -6367,7 +6368,9 @@ async fn dispatch_node(
 	else {
 		return Err(Error::Forbidden);
 	};
-	let guard = super::super::DeliveryGuard::begin(f, &creator.metadata()).await?;
+	let metadata = creator.metadata();
+	let open = super::super::DeliveryGuard::begin(f, &metadata);
+	let guard = during_pass(evaluating, open).await?;
 	let result = async {
 		let authority = guard.local_authority().ok_or(Error::Forbidden)?;
 		authority
@@ -6383,7 +6386,7 @@ async fn dispatch_node(
 		// The peer call released the lease. Only acknowledge the same grant
 		// in a fresh Journal view, leaving concurrent deliveries intact.
 		let mut access = authority.access.write().await;
-		if teams::root_is_open(&mut access, card).await?
+		if teams::root_for_pass(&mut access, card, evaluating).await?
 			&& let Some(mut state) = super::saved(&mut access, card).await?
 			&& let Some(PendingNode::Dispatch { task: id, .. }) =
 				state.runtime.pending_nodes.get(&key)
@@ -6458,6 +6461,24 @@ async fn dispatch_pending_for_thread_inner(
 	card_pass(f, scope, root_thread_id, creator_run_id, None).await
 }
 
+/// Limit only evaluator transactions. Keep external provider calls and
+/// receipt writes on their own durability and retry protocol.
+async fn during_pass<F: std::future::Future>(evaluating: bool, work: F) -> F::Output {
+	if evaluating {
+		sweep::bounded(work).await
+	} else {
+		work.await
+	}
+}
+
+async fn pass_access(store: &Store, creator: &Run, evaluating: bool) -> Result<Option<Access>> {
+	during_pass(
+		evaluating,
+		super::super::access_for_run(store, &creator.metadata(), true),
+	)
+	.await
+}
+
 /// One pass over a Subnode's Work Queues. During evaluation,
 /// first read each queue's signals and scale it (#1403), then start the items
 /// the queue now admits.
@@ -6487,16 +6508,14 @@ async fn subnode_pass_once(
 		Err(Error::NotFound(_)) => return Ok(()),
 		Err(e) => return Err(e),
 	};
-	let Some(mut access) =
-		super::super::access_for_run(&f.store, &creator_run.metadata(), true).await?
-	else {
+	let Some(mut access) = pass_access(&f.store, &creator_run, evaluate_at.is_some()).await? else {
 		return Ok(());
 	};
 	// Scaling changes are counted only once the pass commits (#1455).
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
-	let result: Result<BTreeMap<String, PendingNode>> = async {
+	let work = async {
 		batch::begin(&mut **access.tx).await?;
-		if !teams::root_is_open(&mut access, root_thread_id).await? {
+		if !teams::root_for_pass(&mut access, root_thread_id, evaluate_at.is_some()).await? {
 			return Ok(BTreeMap::new());
 		}
 		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
@@ -6555,15 +6574,24 @@ async fn subnode_pass_once(
 			persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 		}
 		prepare_node_deliveries(&mut access, f, &creator_run, root_thread_id, &mut state).await
-	}
-	.await;
+	};
+	let result: Result<BTreeMap<String, PendingNode>> =
+		during_pass(evaluate_at.is_some(), work).await;
 	let result = batch::finish(&mut **access.tx, result).await;
 	let dispatches = access.finish(result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
 	}
 	for (key, delivery) in dispatches {
-		dispatch_node(f, &creator_run, root_thread_id, key, delivery).await?;
+		dispatch_node(
+			f,
+			&creator_run,
+			root_thread_id,
+			key,
+			delivery,
+			evaluate_at.is_some(),
+		)
+		.await?;
 	}
 	judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await?;
 	Ok(())
@@ -6683,6 +6711,7 @@ pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
 pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Result<()> {
 	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 	const PAGE: u64 = 64;
+	let _pass = sweep::Pass::start("queue_evaluation");
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
 	let mut seen_cards = std::collections::HashSet::new();
 	let mut after: Option<Uuid> = None;
@@ -6716,35 +6745,34 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 			let tenant: String = row.try_get("tenant")?;
 			seen_cards.insert(id);
 			after = Some(id);
-			match evaluate_card(f, &tenant, id, now).await {
-				Ok(()) => {}
-				// A lock timeout or another transient failure: the next tick
-				// evaluates this Card again (#1455).
-				Err(error) if error.is_transient_database() => {
-					tracing::debug!(card = %id, %error, "Work Queue evaluation skipped this tick");
-				}
-				Err(error) => {
-					tracing::warn!(card = %id, %error, "Work Queue evaluation failed");
-				}
-			}
+			evaluate_one(f, &tenant, id, now).await;
 		}
 		if !more {
 			for (id, tenant, sequence) in
 				outbox::legacy_recovery_cards(&f.store, &scope, &seen_cards).await?
 			{
-				match evaluate_card(f, &tenant, id, now).await {
-					Ok(()) => outbox::mark_legacy_checked(id, sequence),
-					Err(error) if error.is_transient_database() => {
-						tracing::debug!(card = %id, %error, "Work Queue legacy recovery skipped this tick");
-					}
-					Err(error) => {
-						tracing::warn!(card = %id, %error, "Work Queue legacy recovery failed");
-					}
+				if evaluate_one(f, &tenant, id, now).await {
+					outbox::mark_legacy_checked(id, sequence);
 				}
 			}
 			return Ok(());
 		}
 	}
+}
+
+/// Current projections and legacy recovery both retry on the next tick.
+/// In particular, never advance the legacy cursor on a transient refusal.
+async fn evaluate_one(f: &Federation, tenant: &str, id: Uuid, now: DateTime<Utc>) -> bool {
+	let result = Box::pin(evaluate_card(f, tenant, id, now)).await;
+	sweep::record("queue_evaluation", id, &result);
+	match result {
+		Ok(()) => return true,
+		Err(error) if error.is_transient_database() => {
+			tracing::debug!(card = %id, %error, "Work Queue evaluation skipped this tick");
+		}
+		Err(error) => tracing::warn!(card = %id, %error, "Work Queue evaluation failed"),
+	}
+	false
 }
 
 /// Evaluate one Card's queues in the Card's Tenant scope.
