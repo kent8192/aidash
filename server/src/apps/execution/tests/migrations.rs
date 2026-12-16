@@ -326,6 +326,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
 	("execution", "0305_event_publication"),
+	("execution", "0306_upload_transfer_leases"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -571,6 +572,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
 	("execution", "0305_event_publication"),
+	("execution", "0306_upload_transfer_leases"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -828,6 +830,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
 	("execution", "0305_event_publication"),
+	("execution", "0306_upload_transfer_leases"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -1022,7 +1025,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(head("identity"), ["0183_decision_count_guards"]);
-	assert_eq!(head("execution"), ["0305_event_publication"]);
+	assert_eq!(head("execution"), ["0306_upload_transfer_leases"]);
 	assert_eq!(
 		head("knowledge"),
 		["0074_merge_topology_and_model_relations"]
@@ -2358,12 +2361,15 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0306_policy_probe")
+		.get_migration("execution", "0307_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0305_event_publication".to_owned())]
+		vec![(
+			"execution".to_owned(),
+			"0306_upload_transfer_leases".to_owned()
+		)]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -2587,6 +2593,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -4132,6 +4139,66 @@ async fn out_of_order_physical_reversal_keeps_the_native_ledger(
 
 #[rstest]
 #[tokio::test]
+async fn upload_downgrade_preserves_expired_transfers_until_reclamation(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("execution", "0306_upload_transfer_leases")
+			.await
+			.unwrap();
+	let id = Uuid::new_v4();
+	let upload = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("core_blob_uploads"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"size",
+				"tus_id",
+				"assembling",
+				"lease_until",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			Expr::value(id),
+			Expr::value("acme"),
+			Expr::value(3_i64),
+			Expr::value(upload),
+			Expr::value(true),
+			Expr::value(chrono::Utc::now() - chrono::Duration::seconds(2)),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let error = executor
+		.rollback_migrations(&[migration])
+		.await
+		.unwrap_err();
+
+	assert!(
+		error.to_string().contains("upload_transfers_require_drain"),
+		"{error}"
+	);
+	assert_eq!(recorded_keys(&fixture.connection).await, before);
+	let stored = Query::select()
+		.column(Alias::new("tus_id"))
+		.from(Alias::new("core_blob_uploads"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	let rows = fixture.connection.fetch_all(&stored, vec![]).await.unwrap();
+	assert_eq!(rows[0].get::<Uuid>("tus_id").unwrap(), upload);
+}
+
+#[rstest]
+#[tokio::test]
 async fn complete_baseline_reverses_and_reapplies_through_the_management_graph(
 	#[future] fresh_database: MigrationFixture,
 ) {
@@ -4672,6 +4739,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8047,6 +8115,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8291,6 +8360,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8543,6 +8613,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9256,6 +9327,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9417,6 +9489,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9555,6 +9628,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9693,6 +9767,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -9943,6 +10018,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 		])
 		.await;
 
@@ -10108,6 +10184,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10811,6 +10888,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0305_event_publication"),
+			("execution", "0306_upload_transfer_leases"),
 		])
 		.await;
 	let tenant = "call-owner";

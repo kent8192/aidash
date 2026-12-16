@@ -162,6 +162,23 @@ the `connection` outcome parameter. A noscript link reaches the same destination
 See [ADR 0100](../docs/adr/0100-mcp-servers-authenticate-with-each-persons-own-oauth-connection.md) for the shared
 contract.
 
+## Resuming an interrupted upload
+
+After a lost PATCH response, use HEAD on the same upload and continue at
+the returned offset. An empty PATCH at the final offset waits for assembly
+or restarts it. Retry after `UPLOAD_BUSY` or `UPLOAD_ASSEMBLING`. A stored
+part that fails verification leaves the upload intact for recovery. Only
+a mismatch between verified parts and the declared SHA-256 rejects the
+upload with `UPLOAD_DIGEST_MISMATCH`.
+
+Each transfer holds a database reservation for two minutes on the writer's
+clock. Assembly renews it every 30 seconds during copying and transfer.
+Maintenance checks expired reservations every minute and resumes complete
+uploads from the retained parts. It can take multiple sweeps to drain a
+backlog. The upload owner, offset, lease and digest are checked again
+before exposing the bytes. Debug logs for completed parts and assemblies
+include separate transport and publication durations.
+
 ## Generated with
 
 This project was created using `reinhardt-admin startproject`.
