@@ -619,3 +619,56 @@ async fn a_layer_stowed_without_a_copy_rebases_and_folds_from_its_lowers(
 	assert_eq!(rig.layer().await.id, before.id);
 	assert!(calls.lock().unwrap().is_empty());
 }
+
+#[rstest::rstest]
+#[case::legacy(false)]
+#[case::staged(true)]
+#[tokio::test]
+async fn publication_binds_child_completion_before_the_outbox_finishes_its_fold(
+	#[future] database: DatabaseFixture,
+	#[case] staged: bool,
+) {
+	let db = database.await;
+	let (url, calls) = runner(Arc::new(Mutex::new(Behavior::Answers))).await;
+	let mut rig = Rig::new(&db, &url).await;
+	let parent = rig.store.task(&rig.scope, rig.task).await.unwrap();
+	rig.task = running(&rig.store, &rig.scope, parent.thread_id, Some(parent.id))
+		.await
+		.id;
+	let placed = rig.place().await;
+	rig.run(&placed).await;
+	if staged {
+		rig.store.pool = rig.store.pool.clone().with_staged_events();
+	}
+	rig.complete().await;
+	let pending = rig.layer().await;
+	assert!(pending.fold_pending);
+	assert!(pending.result_version_id.is_none());
+	assert!(calls.lock().unwrap().is_empty());
+	let events = rig
+		.store
+		.events(&rig.scope, 0, Some(parent.thread_id), 1000)
+		.await
+		.unwrap();
+	let completions: Vec<_> = events
+		.iter()
+		.filter(|e| e.kind == "task.completed" && e.data["task"]["id"] == json!(rig.task))
+		.collect();
+	assert_eq!(completions.len(), 1);
+	assert_eq!(pending.completion_sequence, Some(completions[0].sequence));
+	rig.dispatch().await;
+	let saved = rig.layer().await;
+	assert!(!saved.fold_pending);
+	assert!(saved.result_version_id.is_some());
+	assert_eq!(saved.completion_sequence, pending.completion_sequence);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let waiting = stint::pending(&mut tx, rig.space, parent.id).await.unwrap();
+	assert_eq!(waiting.len(), 1);
+	assert_eq!(waiting[0].id, pending.id);
+	assert_eq!(
+		waiting[0].completion_sequence,
+		Some(completions[0].sequence)
+	);
+	tx.commit().await.unwrap();
+	assert_eq!(calls.lock().unwrap().len(), 1);
+}

@@ -346,3 +346,58 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 	observations::poll(&rig.store).await.unwrap();
 	assert!(rig.pods().await.is_empty());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
+	#[future] database: DatabaseFixture,
+) {
+	use serde_json::json;
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(json!({})));
+	let url = observation_runner(reply.clone()).await;
+	let rig = Rig::new(&db, Some(&url)).await;
+	running_layer(&rig, "a").await;
+	running_layer(&rig, "b").await;
+	let mut pods = rig.pods().await;
+	pods.sort_by_key(|pod| pod.id);
+	assert_eq!(pods.len(), 2);
+	let now = lifecycle::clock(Utc::now());
+	let lost = Observation {
+		pod_id: None,
+		task_layer_id: None,
+		pod_generation: None,
+		task_generation: None,
+		observed_at: now,
+		kind: ObservationKind::NodeGone {
+			node: "node-1".into(),
+		},
+	};
+	*reply.lock().unwrap() = json!({"boot":Uuid::new_v4(),"next":9,"observed_at":now.timestamp(),"settled_at":now.timestamp(),"complete":false,"observations":[lost]});
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert_eq!(
+		TaskPod::objects()
+			.filter(TaskPod::field_id().eq(pods[0].id))
+			.select_for_update()
+			.all_with_executor(&mut *holder)
+			.await
+			.unwrap()
+			.len(),
+		1
+	);
+	let error = timeout(Duration::from_secs(5), observations::poll(&rig.store))
+		.await
+		.unwrap()
+		.unwrap_err();
+	assert!(sweep::busy(&error));
+	let mut after = rig.pods().await;
+	after.sort_by_key(|pod| pod.id);
+	assert_eq!(after[0], pods[0]);
+	assert_eq!(after[1].state, PodState::Lost.as_str());
+	holder.rollback().await.unwrap();
+	observations::poll(&rig.store).await.unwrap();
+	let mut replay = rig.pods().await;
+	replay.sort_by_key(|pod| pod.id);
+	assert_eq!(replay[0].state, PodState::Lost.as_str());
+	assert_eq!(replay[1].generation, after[1].generation);
+}

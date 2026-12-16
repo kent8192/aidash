@@ -430,3 +430,67 @@ async fn startup_pins_legacy_layers_once_without_shrinking_them(
 		pinned.storage_ceiling_bytes
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_pressure_requires_the_complete_physical_pool_and_visits_other_pools(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (store, _root) = setup(&db).await;
+	let runner = Runner::default();
+	let policy = crate::config::ScratchOperatorPolicy::default();
+	let (_, _, reserved) = start(&db, &store, "acme", &runner).await;
+	let (_, _, peer) = start(&db, &store, "bravo", &runner).await;
+	let (_, _, other) = start(&db, &store, "cedar", &runner).await;
+	let reading = |p: &TaskPlacement, pool: &str| {
+		json!({
+			"pod_id":p.fence.pod_id,"generation":p.fence.pod_generation,"layer_id":p.layer_id,
+			"claim_uid":p.layer_id.to_string(),"pool_id":pool,"free_bytes":4_u64<<30,
+			"observed_at":Utc::now().timestamp(),"capacity_bytes":1950_u64<<20,
+			"used_bytes":1700_u64<<20,"available_bytes":200_u64<<20,
+			"requested_bytes":2_u64<<30,"provisioned_bytes":2_u64<<30
+		})
+	};
+	*runner.layers.lock().unwrap() = vec![reading(&reserved, "north")];
+	storage::reconcile::poll(&store, &runner, &policy)
+		.await
+		.unwrap();
+	let growth = 3_u64 << 30;
+	assert_eq!(expansions(&store).await, [(reserved.layer_id, growth)]);
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let mut holder = store.control_pool.begin(&scope).await.unwrap();
+	let held = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(reserved.layer_id))
+		.select_for_update()
+		.all_with_executor(&mut *holder)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert_eq!(held.pending_bytes, Some(1 << 30));
+	*runner.layers.lock().unwrap() = vec![reading(&peer, "north"), reading(&other, "south")];
+	tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		storage::reconcile::poll(&store, &runner, &policy),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(
+		expansions(&store).await,
+		[(reserved.layer_id, growth), (other.layer_id, growth)]
+	);
+	holder.rollback().await.unwrap();
+	storage::reconcile::poll(&store, &runner, &policy)
+		.await
+		.unwrap();
+	assert_eq!(
+		expansions(&store).await,
+		[
+			(reserved.layer_id, growth),
+			(other.layer_id, growth),
+			(peer.layer_id, growth)
+		]
+	);
+}
