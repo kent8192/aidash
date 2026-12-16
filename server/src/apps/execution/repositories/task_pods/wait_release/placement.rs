@@ -14,21 +14,23 @@ pub(super) struct Request<'a> {
 impl Request<'_> {
 	/// Discovery can race cancellation, successful placement and a new wait.
 	/// Neither a stale snapshot nor a missed wake is a reason to evict a Pod.
-	async fn current(&self, tx: &mut Transaction) -> Result<bool> {
+	pub(super) async fn current(&self, tx: &mut Transaction) -> Result<bool> {
 		let sql = Query::select()
 			.column(("tasks", "id"))
 			.from("execution_task_capacity_waits")
 			.inner_join("tasks", Expr::col(("tasks", "id")).equals(("execution_task_capacity_waits", "task_id")))
 			.inner_join("threads", Expr::col(("threads", "id")).equals(("tasks", "thread_id")))
 			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(self.task)))
+			.and_where(Expr::col(("tasks", "tenant")).eq(self.tenant.to_owned()))
+			.and_where(Expr::col(("execution_task_capacity_waits", "tenant")).eq(self.tenant.to_owned()))
 			.and_where(Expr::col(("threads", "scratch_space_id")).eq(Expr::value(self.space)))
 			.and_where(Expr::col(("tasks", "status")).is_not_in(ENDED_TASKS))
 			.and_where(Expr::col(("execution_task_capacity_waits", "kind")).eq(self.kind.as_str()))
 			.and_where(Expr::col(("execution_task_capacity_waits", "since")).eq(Expr::value(self.since)))
-			// This is a single optional maintenance candidate. Lock only that
-			// wait so a concurrent clear cannot be undone by a late update.
-			.lock(LockType::Update)
-			.lock_tables([Alias::new("execution_task_capacity_waits")])
+			// The Task transition and the wait are independent writers.
+			// Neither may cross a retirement or Stow decision.
+			.lock(LockType::NoKeyUpdate)
+			.lock_tables([Alias::new("tasks"), Alias::new("execution_task_capacity_waits")])
 			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder);
 		Ok(query_scalar::<Uuid>(&sql)
@@ -132,13 +134,14 @@ impl Request<'_> {
 			}
 			None
 		};
-		let outcome = release_for_capacity(
+		let outcome = release_for_request(
 			store,
 			self.tenant,
 			self.space,
 			self.task,
 			cluster_wide,
 			Some(&settings),
+			Some(self),
 		)
 		.await?;
 		if outcome.released_any {

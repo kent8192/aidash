@@ -198,11 +198,11 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 
 /// Drain unassigned Pods before choosing a Task for offload. The Pod machine
 /// retires them and returns their charges only after the Runner confirms.
-pub(super) async fn drain_unused(store: &Store, tenant: &str, space: Uuid) -> Result<bool> {
-	let tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(tenant)?)
-		.await?;
+pub(super) async fn drain_unused(
+	tx: crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+) -> Result<bool> {
 	let mut locked = Locked::space(tx, tenant, space).await?;
 	let spares = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))

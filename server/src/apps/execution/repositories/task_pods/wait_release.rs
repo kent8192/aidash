@@ -457,12 +457,25 @@ async fn can_fit_in_space(
 
 /// Stow an idle holder's Layer (`Wait`). The Layer machine drains its Pod
 /// and the outbox saves and frees the volume, outside this transaction.
-async fn stow_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseStep> {
+async fn stow_holder(
+	store: &Store,
+	holder: &HolderCandidate,
+	request: Option<&placement::Request<'_>>,
+) -> Result<ReleaseStep> {
 	let tier_label = holder.tier.label();
-	let mut tx = store
-		.control_pool
-		.begin(&TenancyScope::tenant(&holder.tenant)?)
-		.await?;
+	// Cluster-wide maintenance can select a holder outside the requester's
+	// Tenant. Only that case needs both Tenants in the same physical owner.
+	let scope = if request.is_some_and(|req| req.tenant != holder.tenant) {
+		TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance)
+	} else {
+		TenancyScope::tenant(&holder.tenant)?
+	};
+	let mut tx = store.control_pool.begin(&scope).await?;
+	if let Some(request) = request
+		&& !request.current(&mut tx).await?
+	{
+		return Ok(ReleaseStep::Skipped);
+	}
 	// A wake and a second wait can have the same tier. Recheck both revisions
 	// before taking the Space and committing the outbox command.
 	if idle_holder_tier(&mut tx, holder.task_id, true).await? != Some(holder.idle) {
@@ -484,7 +497,11 @@ async fn stow_holder(store: &Store, holder: &HolderCandidate) -> Result<ReleaseS
 	let Some(pod) = rows.pod.as_ref() else {
 		return Ok(ReleaseStep::Skipped);
 	};
-	if pod.id != holder.pod_id
+	if rows.layer.tenant != holder.tenant
+		|| rows.layer.scratch_space_id != holder.space
+		|| pod.tenant != holder.tenant
+		|| pod.scratch_space_id != holder.space
+		|| pod.id != holder.pod_id
 		|| pod.generation != holder.pod_generation
 		|| !live(pod)
 		|| rows.layer.task_generation != holder.task_generation
@@ -551,7 +568,7 @@ pub(crate) async fn reclaim_storage(
 		match sweep::attempt(
 			"storage_release",
 			holder.layer_id,
-			stow_holder(store, &holder),
+			stow_holder(store, &holder, None),
 		)
 		.await
 		{
@@ -585,23 +602,45 @@ pub(crate) async fn release_for_capacity(
 	cluster_wide: bool,
 	need: Option<&ExecutionPodSettings>,
 ) -> Result<ReleaseOutcome> {
+	release_for_request(store, tenant, space, waiting_task, cluster_wide, need, None).await
+}
+
+/// Discovery and CSI sampling are unlocked. If pressure came from an
+/// unsent Tool, each independent writer must still own that wait episode.
+async fn release_for_request(
+	store: &Store,
+	tenant: &str,
+	space: Uuid,
+	waiting_task: Uuid,
+	cluster_wide: bool,
+	need: Option<&ExecutionPodSettings>,
+	request: Option<&placement::Request<'_>>,
+) -> Result<ReleaseOutcome> {
 	let _pass = sweep::Pass::start("capacity_release");
 	let mut outcome = ReleaseOutcome::default();
 	// Do not evict a saved Task while an idle Warm Pod can still free room.
-	match sweep::attempt(
-		"drain_warm",
-		space,
-		pool::drain_unused(store, tenant, space),
-	)
+	match sweep::attempt("drain_warm", space, async {
+		let mut tx = store
+			.control_pool
+			.begin(&TenancyScope::tenant(tenant)?)
+			.await?;
+		if let Some(request) = request
+			&& !request.current(&mut tx).await?
+		{
+			return Ok(None);
+		}
+		pool::drain_unused(tx, tenant, space).await.map(Some)
+	})
 	.await
 	{
-		Ok(true) => {
+		Ok(None) => return Ok(outcome),
+		Ok(Some(true)) => {
 			// The reservation remains charged until the termination report.
 			// A retire command is already in progress, just like a stow.
 			outcome.released_any = true;
 			return Ok(outcome);
 		}
-		Ok(false) => {}
+		Ok(Some(false)) => {}
 		Err(error) if sweep::busy(&error) => {
 			outcome.contended = true;
 			return Ok(outcome);
@@ -643,7 +682,7 @@ pub(crate) async fn release_for_capacity(
 		let step = sweep::attempt(
 			"capacity_release",
 			holder.layer_id,
-			stow_holder(store, &holder),
+			stow_holder(store, &holder, request),
 		)
 		.await;
 		if step.as_ref().is_err_and(sweep::busy) {
