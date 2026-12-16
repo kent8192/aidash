@@ -182,6 +182,38 @@ async fn lock_command(
 		.pop())
 }
 
+/// A Pod stop advances the Task fence. A Stint can still be marked
+/// requested even though only a command for its old generation remains.
+/// Choose in checkpoint order among actual requests for this generation.
+/// Include leased and locked predecessors, regardless of their due time.
+async fn snapshot_head(tx: &mut dyn TransactionExecutor, slot: &Slot) -> Result<Option<Uuid>> {
+	let peers = TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_layer_id().eq(Some(slot.layer.id)))
+		.order_by(&["created_at", "id"])
+		.all_with_executor(tx)
+		.await
+		.map_err(DbError::from)?;
+	let mut outstanding = std::collections::HashMap::new();
+	for peer in peers {
+		if let Command::TakeSnapshot {
+			checkpoint,
+			task_generation,
+		} = serde_json::from_value::<Command>(peer.command.0)?
+			&& task_generation == slot.layer.task_generation
+		{
+			// A timed-out request can be queued twice for the same key.
+			outstanding.entry(checkpoint).or_insert(peer.id);
+		}
+	}
+	Ok(slot
+		.checkpoints
+		.iter()
+		.filter(|c| {
+			c.requested && c.state == aidash_domain::scratch::lifecycle::CheckpointState::Pending
+		})
+		.find_map(|c| outstanding.get(&c.key).copied()))
+}
+
 /// Inspect the complete slot before charging an attempt. Only snapshot
 /// requests are ordered. Stop and delete must still be able to make progress.
 async fn claim(store: &Store, item: events::Candidate) -> Result<Option<Claim>> {
@@ -201,31 +233,10 @@ async fn claim(store: &Store, item: events::Candidate) -> Result<Option<Claim>> 
 			} = &command
 		{
 			let slot = lifecycle::slot_of(&rows)?;
-			if slot.can_snapshot(*checkpoint, *task_generation) {
-				// The oldest requested checkpoint stays first even when
-				// another worker has claimed it or its row is locked.
-				let head = slot.checkpoints.iter().find(|c| {
-					c.requested
-						&& c.state == aidash_domain::scratch::lifecycle::CheckpointState::Pending
-				});
-				if head.is_none_or(|c| c.key != *checkpoint) {
-					return Ok(None);
-				}
-				// A retry can queue the same key twice. Only the first
-				// outstanding command for this generation owns delivery.
-				let peers = TaskLayerCommand::objects()
-					.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
-					.order_by(&["created_at", "id"])
-					.all_with_executor(&mut *tx)
-					.await
-					.map_err(DbError::from)?;
-				if peers
-					.iter()
-					.find(|c| c.command == row.command)
-					.is_some_and(|first| first.id != row.id)
-				{
-					return Ok(None);
-				}
+			if slot.can_snapshot(*checkpoint, *task_generation)
+				&& snapshot_head(&mut *tx, &slot).await? != Some(row.id)
+			{
+				return Ok(None);
 			}
 		}
 	} else if let Some(pod) = row.pod_id {
