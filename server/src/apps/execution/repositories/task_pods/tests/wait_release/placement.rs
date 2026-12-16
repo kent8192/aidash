@@ -4,7 +4,6 @@ use super::*;
 use crate::apps::execution::repositories::placement::monitor::Observer;
 use crate::{
 	apps::execution::{
-		activation::repositories::scheduling::Scope,
 		models::Run as RunRecord,
 		repositories::{placement as waits, work_queue_signals},
 	},
@@ -33,12 +32,10 @@ async fn current(rig: &Rig, id: Uuid) -> Run {
 
 async fn claim(rig: &Rig, id: Uuid, capabilities: &'static [PersistedCapability]) -> Option<Run> {
 	let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let mut scope = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false);
+	scope.capabilities = capabilities;
 	let run = aidash_application::activation::lease(
-		&mut Scope {
-			tx: tx.as_mut(),
-			capabilities,
-			holds_recoveries: false,
-		},
+		&mut scope,
 		Uuid::new_v4(),
 		60,
 		Some(id),
