@@ -160,6 +160,9 @@ impl PngAuthority {
 		let owner = access.tx.thread_owner(thread, true)?;
 		let subject = access.snapshot.bundle.subjects.get(&identity.subject)?;
 		if subject.kind != aidash_domain::policy::SubjectKind::User
+			|| subject.delegated_by.is_some()
+			|| access.delegated_subject.is_some()
+			|| access.snapshot.bundle.evaluation_chain.is_some()
 			|| access.inherited_lease
 			|| access.subjects.as_slice() != std::slice::from_ref(&identity.subject)
 			|| owner.owner != identity.subject

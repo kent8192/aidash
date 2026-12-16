@@ -133,17 +133,18 @@ and [routing guide](https://github.com/kent8192/reinhardt-web/blob/6e12816090b3d
 
 ## PNG attachment validation
 
-When a person attaches a finished PNG upload of at most 8 MiB to their own
-ordinary Thread on the original single Cell, the server verifies the bytes under
-the channel lease. It releases that lease while the local decoder checks
-the image. A credential or policy change can finish during this calculation.
+When a person acting directly attaches a finished PNG upload of at most
+8 MiB to their own ordinary Thread on the original single Cell, the server
+verifies the bytes under the channel lease. It releases that lease while
+the local decoder checks the image. A credential or policy change can
+finish during this calculation.
 
 The attachment request reopens the channel as the same user and checks
 the policy revision, Thread, placement and locked upload before using even
 a decoder refusal. A stale input or policy revision produces a conflict.
 A concurrent successful attachment can supply its existing receipt.
-Blob reads, cross-Cell transfers, Agent work and other decoders retain their
-existing protection.
+Blob reads, cross-Cell transfers, delegated access, Agent work and other
+decoders retain their existing protection.
 
 ## Per-person MCP OAuth Connections
 
