@@ -20,6 +20,7 @@ use aidash_domain::capabilities::Digest;
 use aidash_domain::scratch::lifecycle::{
 	CheckpointKey, Command, Observation, ObservationKind, PodEndReason, Slot, StorageState,
 };
+use reinhardt::query::{Expr, ExprTrait as _, Query};
 use serde_json::json;
 use std::sync::LazyLock;
 use tokio::sync::Notify;
@@ -34,9 +35,6 @@ pub(crate) fn wake() {
 pub(crate) fn woken() -> tokio::sync::futures::Notified<'static> {
 	WAKE.notified()
 }
-
-/// Commands run per pass.
-const BATCH: usize = 32;
 
 fn scope() -> TenancyScope {
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance)
@@ -68,6 +66,8 @@ enum Outcome {
 
 /// An answer for the seam.
 enum Answer {
+	Ensured(Uuid, NonZeroU64),
+	WarmEnsured(Uuid, NonZeroU64),
 	Layer(Uuid, Event),
 	Warm(Uuid, Option<NonZeroU64>, ObservationKind),
 	Snapshot {
@@ -92,60 +92,182 @@ pub(crate) async fn run_layer_now(store: &Store, layer: Uuid) -> Result<()> {
 	run_due(store, Some(layer)).await
 }
 
+struct Claim {
+	row: TaskLayerCommand,
+	previous_due: DateTime<Utc>,
+	previous_attempts: i32,
+}
+
 async fn run_due(store: &Store, layer: Option<Uuid>) -> Result<()> {
 	use futures_util::{StreamExt as _, stream};
 	let _pass = sweep::Pass::start("layer_outbox");
-	let mut rows = Vec::new();
-	for _ in 0..BATCH {
-		let Some(row) = claim(store, layer).await? else {
-			break;
-		};
-		rows.push(row);
+	let mut due = Query::select();
+	due.from_as("execution_task_layer_commands", "c")
+		.and_where(Expr::col("next_attempt_at").lte(Expr::value(Utc::now())));
+	if let Some(layer) = layer {
+		due.and_where(Expr::col("layer_id").eq(Expr::value(layer)));
 	}
-	let results: Vec<_> = stream::iter(rows)
-		.map(|row| async move {
-			let result = sweep::attempt("layer_command", row.id, execute(store, &row)).await;
-			if let Err(error) = &result {
-				tracing::debug!(%error, command = %row.id, "Task Layer command failed");
+	let mut after = None;
+	let mut claims = Vec::new();
+	let mut result = Ok(());
+	loop {
+		let candidates =
+			match events::page(store, due.clone(), "next_attempt_at", "id", after).await {
+				Ok(candidates) => candidates,
+				Err(error) => {
+					// Do not strand the leases already acquired in this pass.
+					result = Err(error);
+					break;
+				}
+			};
+		let full = candidates.len() == events::BATCH as usize;
+		for item in candidates {
+			after = Some(item);
+			match sweep::attempt("layer_claim", item.id, claim(store, item)).await {
+				Ok(Some(claim)) => claims.push(claim),
+				Ok(None) => {}
+				Err(error) if sweep::busy(&error) => {
+					if layer.is_some() && result.is_ok() {
+						result = Err(error);
+					}
+				}
+				Err(error) => {
+					result = Err(error);
+				}
 			}
-			result
+			if claims.len() == events::BATCH as usize {
+				break;
+			}
+		}
+		if !full || claims.len() == events::BATCH as usize {
+			break;
+		}
+	}
+	let results: Vec<_> = stream::iter(claims)
+		.map(|claim| async move {
+			let id = claim.row.id;
+			sweep::attempt("layer_command", id, async {
+				let result = execute(store, &claim.row).await;
+				if result.as_ref().is_err_and(sweep::busy) {
+					// The call is over. A live worker can release its own
+					// lease early; crash recovery still has the full lease.
+					restore_due(store, &claim).await?;
+				}
+				result
+			})
+			.await
 		})
 		.buffer_unordered(PARALLEL)
 		.collect()
 		.await;
-	results.into_iter().collect()
+	for error in results.into_iter().filter_map(Result::err) {
+		if !sweep::busy(&error) || (layer.is_some() && result.is_ok()) {
+			result = Err(error);
+		}
+	}
+	result
 }
 
-/// Take the next due command for a while.
-async fn claim(store: &Store, layer: Option<Uuid>) -> Result<Option<TaskLayerCommand>> {
-	let now = Utc::now();
-	let mut tx = store.control_pool.begin(&scope()).await?;
-	let mut due =
-		TaskLayerCommand::objects().filter(TaskLayerCommand::field_next_attempt_at().lte(now));
-	if let Some(layer) = layer {
-		due = due.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)));
-	}
-	let Some(mut row) = due
-		.order_by(&["next_attempt_at"])
-		.limit(1)
+async fn lock_command(
+	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
+) -> Result<Option<TaskLayerCommand>> {
+	Ok(TaskLayerCommand::objects()
+		.filter(TaskLayerCommand::field_id().eq(id))
 		.select_for_update()
-		.skip_locked()
-		.all_with_executor(&mut *tx)
+		.nowait()
+		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
-		.pop()
-	else {
+		.pop())
+}
+
+/// Inspect the complete slot before charging an attempt. Only snapshot
+/// requests are ordered. Stop and delete must still be able to make progress.
+async fn claim(store: &Store, item: events::Candidate) -> Result<Option<Claim>> {
+	let mut tx = store.control_pool.begin(&scope()).await?;
+	let Some(mut row) = lock_command(&mut *tx, item.id).await? else {
 		return Ok(None);
 	};
+	if row.next_attempt_at != item.at {
+		return Ok(None);
+	}
 	let command: Command = serde_json::from_value(row.command.0.clone())?;
+	if let Some(layer) = row.layer_id {
+		if let Some(rows) = lifecycle::load(&mut tx, layer).await?
+			&& let Command::TakeSnapshot {
+				checkpoint,
+				task_generation,
+			} = &command
+		{
+			let slot = lifecycle::slot_of(&rows)?;
+			if slot.can_snapshot(*checkpoint, *task_generation) {
+				// The oldest requested checkpoint stays first even when
+				// another worker has claimed it or its row is locked.
+				let head = slot.checkpoints.iter().find(|c| {
+					c.requested
+						&& c.state == aidash_domain::scratch::lifecycle::CheckpointState::Pending
+				});
+				if head.is_none_or(|c| c.key != *checkpoint) {
+					return Ok(None);
+				}
+				// A retry can queue the same key twice. Only the first
+				// outstanding command for this generation owns delivery.
+				let peers = TaskLayerCommand::objects()
+					.filter(TaskLayerCommand::field_layer_id().eq(Some(layer)))
+					.order_by(&["created_at", "id"])
+					.all_with_executor(&mut *tx)
+					.await
+					.map_err(DbError::from)?;
+				if peers
+					.iter()
+					.find(|c| c.command == row.command)
+					.is_some_and(|first| first.id != row.id)
+				{
+					return Ok(None);
+				}
+			}
+		}
+	} else if let Some(pod) = row.pod_id {
+		lifecycle::load_warm(&mut tx, pod).await?;
+	}
+	let previous_due = row.next_attempt_at;
+	let previous_attempts = row.attempts;
 	row.attempts = row.attempts.saturating_add(1);
-	row.next_attempt_at = now + claim_for(&command);
+	row.next_attempt_at = lifecycle::clock(Utc::now()) + claim_for(&command);
 	TaskLayerCommand::objects()
 		.save_with_executor(&mut *tx, &row)
 		.await
 		.map_err(DbError::from)?;
 	tx.commit().await?;
-	Ok(Some(row))
+	Ok(Some(Claim {
+		row,
+		previous_due,
+		previous_attempts,
+	}))
+}
+
+async fn owned(
+	tx: &mut dyn TransactionExecutor,
+	row: &TaskLayerCommand,
+) -> Result<Option<TaskLayerCommand>> {
+	Ok(lock_command(tx, row.id).await?.filter(|current| {
+		current.attempts == row.attempts && current.next_attempt_at == row.next_attempt_at
+	}))
+}
+
+async fn restore_due(store: &Store, claim: &Claim) -> Result<()> {
+	let mut tx = store.control_pool.begin(&scope()).await?;
+	if let Some(mut row) = owned(&mut *tx, &claim.row).await? {
+		row.next_attempt_at = claim.previous_due;
+		row.attempts = claim.previous_attempts;
+		TaskLayerCommand::objects()
+			.save_with_executor(&mut *tx, &row)
+			.await
+			.map_err(DbError::from)?;
+	}
+	tx.commit().await?;
+	Ok(())
 }
 
 async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
@@ -164,39 +286,37 @@ async fn execute(store: &Store, row: &TaskLayerCommand) -> Result<()> {
 		}
 	};
 	let mut fold_layer = None;
+	let mut poll = false;
 
 	let mut tx = store.control_pool.begin(&scope()).await?;
+	let Some(mut current) = owned(&mut *tx, row).await? else {
+		// A late answer must not complete another worker's delivery.
+		return Ok(());
+	};
 	match outcome {
 		Outcome::Answered(answer) => {
 			if let Some(answer) = answer {
 				if let Answer::Snapshot { layer, .. } = &answer {
 					fold_layer = Some(*layer);
 				}
+				poll = matches!(&answer, Answer::Ensured(..) | Answer::WarmEnsured(..));
 				answer_with(store, &mut tx, answer).await?;
 			}
 			forget(&mut tx, row.id).await?;
 		}
 		Outcome::Obsolete => forget(&mut tx, row.id).await?,
 		Outcome::Repeat(after) => {
-			if let Some(mut current) = TaskLayerCommand::objects()
-				.filter(TaskLayerCommand::field_id().eq(row.id))
-				.select_for_update()
-				.nowait()
-				.all_with_executor(&mut *tx)
+			current.next_attempt_at = Utc::now() + after;
+			TaskLayerCommand::objects()
+				.save_with_executor(&mut *tx, &current)
 				.await
-				.map_err(DbError::from)?
-				.pop()
-			{
-				current.next_attempt_at = Utc::now() + after;
-				TaskLayerCommand::objects()
-					.save_with_executor(&mut *tx, &current)
-					.await
-					.map_err(DbError::from)?;
-			}
+				.map_err(DbError::from)?;
 		}
 	}
 	tx.commit().await?;
-
+	if poll {
+		super::observations::wake();
+	}
 	if let Some(layer) = fold_layer {
 		super::fold::complete_pending(store, layer).await?;
 	}
@@ -221,6 +341,12 @@ async fn answer_with(
 ) -> Result<()> {
 	let now = Utc::now();
 	match answer {
+		Answer::Ensured(layer, generation) => {
+			lifecycle::record_ensured(tx, layer, generation, now).await?
+		}
+		Answer::WarmEnsured(pod, generation) => {
+			lifecycle::record_warm_ensured(tx, pod, generation, now).await?
+		}
 		Answer::Layer(layer, event) => {
 			lifecycle::apply(tx, layer, &event, now).await?;
 		}
@@ -413,14 +539,10 @@ async fn run_layer(
 			fields.insert("fresh".into(), json!(fresh));
 			let runner = bound_runner(store, &current.layer.tenant, placement).await?;
 			match runner.ensure_at_placement(&body).await {
-				Ok(_) => {
-					let mut tx = store.control_pool.begin(&scope()).await?;
-					lifecycle::record_ensured(&mut tx, layer_id, *pod_generation, Utc::now())
-						.await?;
-					tx.commit().await?;
-					super::observations::wake();
-					Ok(Outcome::Answered(None))
-				}
+				Ok(_) => Ok(Outcome::Answered(Some(Answer::Ensured(
+					layer_id,
+					*pod_generation,
+				)))),
 				Err(error)
 					if refused(&error, ExecutionPodErrorCode::LayerGone) && claim_uid.is_some() =>
 				{
@@ -834,13 +956,10 @@ async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> R
 				.request("POST", "/v3/task-pool/reconcile", Some(&body))
 				.await
 			{
-				Ok(_) => {
-					let mut tx = store.control_pool.begin(&scope()).await?;
-					lifecycle::record_warm_ensured(&mut tx, pod_id, *pod_generation, Utc::now())
-						.await?;
-					tx.commit().await?;
-					Ok(Outcome::Answered(None))
-				}
+				Ok(_) => Ok(Outcome::Answered(Some(Answer::WarmEnsured(
+					pod_id,
+					*pod_generation,
+				)))),
 				Err(_) => Ok(Outcome::Repeat(backoff(row.attempts))),
 			}
 		}

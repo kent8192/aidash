@@ -828,7 +828,7 @@ pub(crate) async fn insert_warm(
 }
 
 /// Lock a Warm Pod row under its Scratch Space lock.
-async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Option<TaskPod>> {
+pub(super) async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Option<TaskPod>> {
 	let Some(found) = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(pod_id))
 		.all_with_executor(&mut **tx)
@@ -842,7 +842,8 @@ async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Option<TaskPod>
 	let tx = locked.tx();
 	let required = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(pod_id))
-		.filter(TaskPod::field_layer_id().is_null());
+		.filter(TaskPod::field_layer_id().is_null())
+		.filter(TaskPod::field_task_id().is_null());
 	Ok(if crate::database::sweep::active() {
 		required.select_for_update().nowait()
 	} else {
