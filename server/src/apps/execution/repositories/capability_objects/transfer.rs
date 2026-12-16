@@ -354,9 +354,18 @@ impl Reservation {
 		})
 	}
 
+	/// A mismatch discards the source upload. It can only be reported
+	/// by an assembly that has not yet obtained a destination digest.
+	pub(crate) async fn reject_mismatch(&self, tx: &mut Transaction) -> Result<()> {
+		if !self.assembling || self.bound.is_some() {
+			return Err(changed());
+		}
+		self.consume(tx, None).await
+	}
+
 	/// Consume the exact live generation. If the transfer expired, the GC
 	/// sweep may have removed its bytes even if this writer saw a successful put.
-	pub(crate) async fn consume(&self, tx: &mut Transaction, hash: Option<&str>) -> Result<()> {
+	async fn consume(&self, tx: &mut Transaction, hash: Option<&str>) -> Result<()> {
 		let mut delete = Query::delete();
 		delete.from_table(TABLE).and_where(self.owns());
 		if let Some(hash) = hash {

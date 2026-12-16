@@ -265,20 +265,24 @@ pub async fn append(
 				// Sending user data requires a live issuer lease. Reopen the
 				// normal route for adoption, including when the issuer moved.
 				let started = std::time::Instant::now();
-				let stored = with_upload(&f, &actor, async |mut access| {
+				let (stored, transport) = with_upload(&f, &actor, async |mut access| {
 					let result = plan.transfer(&f.store, &mut access).await;
 					access.finish(result).await
 				})
 				.await?;
-				let transport = started.elapsed();
+				let authorized_transfer = started.elapsed();
 				let publication = std::time::Instant::now();
-				upload = with_upload(&f, &actor, async |mut access| {
+				let (committed, locked) = with_upload(&f, &actor, async |mut access| {
 					let result = plan.publish(&mut access, stored, expiry).await;
 					access.finish(result).await
 				})
 				.await?;
+				upload = committed;
 				plan.committed();
-				tracing::debug!(%id, ?transport, publication = ?publication.elapsed(), "upload part committed");
+				tracing::debug!(
+					%id, ?transport, ?authorized_transfer, publication = ?publication.elapsed(),
+					row_held = ?locked.elapsed(), "upload part committed"
+				);
 			}
 			// The final PATCH waits for assembly with no request transaction.
 			if upload.received == upload.length && !upload.assembled {

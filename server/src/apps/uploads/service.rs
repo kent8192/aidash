@@ -24,6 +24,7 @@ use chrono::{DateTime, Duration, Utc};
 use reinhardt::query::{Expr, ExprTrait};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
@@ -236,7 +237,11 @@ impl PartPlan {
 
 	/// Only the issuer's authority lease spans this I/O. No upload,
 	/// catalogue or quota lock and no pending publication cross it.
-	pub(super) async fn transfer(&self, store: &Store, access: &mut Access) -> Result<Stored> {
+	pub(super) async fn transfer(
+		&self,
+		store: &Store,
+		access: &mut Access,
+	) -> Result<(Stored, std::time::Duration)> {
 		if current(access, self.row.id).await? != self.row {
 			return Err(transfer::busy());
 		}
@@ -247,9 +252,12 @@ impl PartPlan {
 		self.hold.require_live(access.tx.as_mut()).await?;
 		// The bounded HTTP body is already immutable. A retry after process
 		// loss uses the previous offset until the part reference commits.
-		self.hold
+		let started = Instant::now();
+		let stored = self
+			.hold
 			.put(Box::pin(std::io::Cursor::new(self.body.clone())))
-			.await
+			.await?;
+		Ok((stored, started.elapsed()))
 	}
 
 	pub(super) async fn publish(
@@ -257,8 +265,9 @@ impl PartPlan {
 		access: &mut Access,
 		stored: Stored,
 		expiry_seconds: u64,
-	) -> Result<Upload> {
+	) -> Result<(Upload, Instant)> {
 		let row = lock_current(access, self.row.id).await?;
+		let locked = Instant::now();
 		if row != self.row {
 			return Err(transfer::busy());
 		}
@@ -289,11 +298,14 @@ impl PartPlan {
 			],
 		)
 		.await?;
-		Ok(Upload {
-			received: self.end,
-			expires_at,
-			..Upload::from(&row)
-		})
+		Ok((
+			Upload {
+				received: self.end,
+				expires_at,
+				..Upload::from(&row)
+			},
+			locked,
+		))
 	}
 }
 
@@ -560,30 +572,32 @@ async fn assemble_once(store: &Store, tenant: &str, id: Uuid) -> Result<Step> {
 		.await?;
 	tx.commit().await?;
 
-	let started = std::time::Instant::now();
-	let stored =
-		if let Some(mut file) = hold.during(copy_parts(store, tenant, &row, &parts)).await? {
-			let mut tx = assembly_transaction(store, tenant).await?;
-			hold.bind(&mut tx, &row.sha256).await?;
-			tx.commit().await?;
-			Some(
-				hold.during(async {
-					file.sync_all().await?;
-					file.rewind().await?;
-					hold.put(Box::pin(file)).await
-				})
-				.await?,
-			)
-		} else {
-			None
-		};
-	let transport = started.elapsed();
-	let publication = std::time::Instant::now();
+	let started = Instant::now();
+	let spool = hold.during(copy_parts(store, tenant, &row, &parts)).await?;
+	let copy = started.elapsed();
+	let (stored, transport) = if let Some(mut file) = spool {
+		let mut tx = assembly_transaction(store, tenant).await?;
+		hold.bind(&mut tx, &row.sha256).await?;
+		tx.commit().await?;
+		let started = Instant::now();
+		let stored = hold
+			.during(async {
+				file.sync_all().await?;
+				file.rewind().await?;
+				hold.put(Box::pin(file)).await
+			})
+			.await?;
+		(Some(stored), started.elapsed())
+	} else {
+		(None, std::time::Duration::ZERO)
+	};
+	let publication = Instant::now();
 	let mut tx = assembly_transaction(store, tenant).await?;
 	let Some(current) = db::assembling(tx.as_mut(), tenant, id).await? else {
 		tx.rollback().await?;
 		return Ok(Step::Busy);
 	};
+	let locked = Instant::now();
 	if current.expires_at <= Utc::now() {
 		tx.rollback().await?;
 		return Ok(Step::Gone);
@@ -618,13 +632,16 @@ async fn assemble_once(store: &Store, tenant: &str, id: Uuid) -> Result<Step> {
 	} else {
 		// Only a verified mismatch of this exact source can destroy parts.
 		// A failed put, corrupt part or expired attempt must leave them intact.
-		hold.consume(&mut tx, None).await?;
+		hold.reject_mismatch(&mut tx).await?;
 		db::delete(tx.as_mut(), UPLOADS, tenant, col("id").eq(Expr::value(id))).await?;
 		Step::DigestMismatch
 	};
 	tx.commit().await?;
 	hold.committed();
-	tracing::debug!(%id, ?transport, publication = ?publication.elapsed(), "upload assembly committed");
+	tracing::debug!(
+		%id, ?copy, ?transport, publication = ?publication.elapsed(),
+		row_held = ?locked.elapsed(), "upload assembly committed"
+	);
 	Ok(step)
 }
 

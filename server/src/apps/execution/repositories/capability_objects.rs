@@ -287,12 +287,16 @@ impl PendingObject {
 		tx.commit().await?;
 		let mut file = self.file.take().expect("pending upload file");
 		file.rewind().await?;
+		let started = std::time::Instant::now();
 		self.runtime
 			.store_verified(&tenant, digest, self.size, existing, Box::pin(file))
 			.await?;
 
+		let transport = started.elapsed();
+		let publication = std::time::Instant::now();
 		let mut tx = self.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
 		let prior = lock_blob(&mut tx, &tenant, &hash).await?;
+		let locked = std::time::Instant::now();
 		// The original caller owns core-object until publication. A lost
 		// caller connection may already have allowed recovery to run.
 		let held: Option<Uuid> = crate::database::native::query_scalar(
@@ -325,6 +329,10 @@ impl PendingObject {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
 		tx.commit().await?;
+		tracing::debug!(
+			id = %self.id, ?transport, publication = ?publication.elapsed(),
+			digest_held = ?locked.elapsed(), "object catalogue committed"
+		);
 		Ok(SealedObject { upload: self, hash })
 	}
 }
