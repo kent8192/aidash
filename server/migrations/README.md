@@ -1,6 +1,6 @@
 # Aidash native migration history
 
-For #1673, `execution/0303_event_publication` prepares the optional event
+For #1673, `execution/0305_event_publication` prepares the optional event
 buffer on the writing PostgreSQL connection. Reinhardt has no DDL for a
 session-local table with `ON COMMIT DELETE ROWS` or its trigger functions.
 The server role needs temporary table privileges. The shared event table,
