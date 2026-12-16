@@ -251,7 +251,14 @@ pub(super) async fn task_info(
 		.from("tasks")
 		.and_where(Expr::col("id").eq(Expr::value(task)));
 	if lock {
-		query.lock(LockType::Update);
+		if crate::database::sweep::active() {
+			query
+				.lock(LockType::Update)
+				.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+		} else {
+			// lock-wait: interactive edits serialize this required row through commit.
+			query.lock(LockType::Update);
+		}
 	}
 	let row = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(tx)

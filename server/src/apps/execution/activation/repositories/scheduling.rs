@@ -150,18 +150,16 @@ fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
 	ranked
 }
 
-/// One page of the fair claim order: the ids after the cursor, by `(rn, updated_at, id)`.
-/// The window function cannot share a statement with `FOR UPDATE`, so the page only names
-/// the Runs; `candidates` then locks exactly those. A cursor whose Run has left the queue
-/// restarts the page from the front.
+/// Rank first, but limit only *after* skipping busy Runs. Otherwise one
+/// locked page (even a single skip among 127 future waits) looks like EOF
+/// to the recovery cursor. Carry the unlocked head in the same snapshot for
+/// monitoring. Only the base Run rows, never the window query, are locked.
 fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> SelectStatement {
 	let mut page = Query::select();
-	page.column(Alias::new("id"))
-		.from_subquery(ranked(capabilities), Alias::new("fair"))
-		.order_by(Alias::new("rn"), Order::Asc)
-		.order_by(Alias::new("updated_at"), Order::Asc)
-		.order_by(Alias::new("id"), Order::Asc)
-		.limit(CANDIDATE_LIMIT);
+	page.expr_as(Expr::col("id"), Alias::new("candidate_id"))
+		.expr_as(Expr::col("updated_at"), Alias::new("queued_at"))
+		.column("rn")
+		.from_subquery(ranked(capabilities), Alias::new("fair"));
 	if let Some((at, id)) = cursor {
 		let cursor_rank = || {
 			let mut rank = Query::select();
@@ -190,7 +188,47 @@ fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> Se
 				),
 		);
 	}
-	page.to_owned()
+	let head = Query::select()
+		.column("candidate_id")
+		.from("offered")
+		.order_by("rn", Order::Asc)
+		.order_by("queued_at", Order::Asc)
+		.order_by("candidate_id", Order::Asc)
+		.limit(CANDIDATE_LIMIT)
+		.to_owned();
+	let mut locked = leasable();
+	locked
+		.column(ColumnRef::table_asterisk("task_executions"))
+		.column("rn")
+		.inner_join(
+			"offered",
+			Expr::col("candidate_id").equals(("task_executions", "id")),
+		)
+		.cond_where(selectable_by(capabilities))
+		.order_by("rn", Order::Asc)
+		.order_by("queued_at", Order::Asc)
+		.order_by("candidate_id", Order::Asc)
+		.limit(CANDIDATE_LIMIT)
+		.lock(LockType::Update)
+		.lock_tables(["task_executions"])
+		.lock_behavior(LockBehavior::SkipLocked);
+	// The full join retains both skipped head IDs and the replacements
+	// acquired beyond the head. Never send a skipped row to lease().
+	Query::select()
+		.with_cte("offered", page)
+		.with_cte("head", head)
+		.with_cte("acquired", locked)
+		.column(("head", "candidate_id"))
+		.column(ColumnRef::table_asterisk("acquired"))
+		.from("head")
+		.full_outer_join(
+			"acquired",
+			Expr::col(("head", "candidate_id")).equals(("acquired", "id")),
+		)
+		.order_by(("acquired", "rn"), Order::Asc)
+		.order_by(("acquired", "updated_at"), Order::Asc)
+		.order_by(("acquired", "id"), Order::Asc)
+		.to_owned()
 }
 
 impl<E: Executor> Scope<E> {
@@ -295,54 +333,45 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			let waiting = self.capability_waits().await?;
 			metrics::counter!("aidash_activation_capability_skips_total").increment(waiting);
 		}
-		let mut ready = leasable();
-		ready
-			.column(ColumnRef::Asterisk)
-			.cond_where(selectable_by(self.capabilities))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked);
-		let order = match target {
-			// A notification names its Run, so there is nothing to put in order.
-			Some(id) => {
-				ready.and_where(Expr::col("id").eq(Expr::value(id)));
-				Vec::new()
-			}
-			None => {
-				let (sql, values) =
-					fair_page(self.capabilities, cursor).build(PostgresQueryBuilder);
-				let mut ids = Vec::new();
-				for row in self
-					.tx
-					.executor()
-					.fetch_all(&sql, convert_values(values))
-					.await
-					.map_err(Error::from)?
-				{
-					ids.push(
-						row.get::<Uuid>("id")
-							.map_err(FrameworkError::from)
-							.map_err(Error::from)?,
-					);
-				}
-				if ids.is_empty() {
-					return Ok(Vec::new());
-				}
-				ready.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)));
-				ids
-			}
+		let query = if let Some(id) = target {
+			// A notification's exact Run is required. Propagate contention,
+			// never settle or defer the envelope as though the Run vanished.
+			let mut exact = leasable();
+			exact
+				.column(ColumnRef::Asterisk)
+				.cond_where(selectable_by(self.capabilities))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait);
+			exact
+		} else {
+			fair_page(self.capabilities, cursor)
 		};
-		let (sql, values) = ready.build(PostgresQueryBuilder);
-		let mut runs = self
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		let rows = self
 			.tx
 			.executor()
 			.fetch_all(&sql, convert_values(values))
 			.await
-			.map_err(Error::from)?
-			.into_iter()
-			.map(raw)
-			.collect::<Result<Vec<_>>>()?;
-		// Locking returns rows in any order; the page order is the fair claim order.
-		runs.sort_by_key(|run| order.iter().position(|id| *id == run.metadata.id));
+			.map_err(Error::from)?;
+		let mut runs = Vec::with_capacity(rows.len());
+		for row in rows {
+			// A row that moved or changed eligibility concurrently can
+			// also disappear. Count the skip, never infer a lock owner.
+			if target.is_none() && matches!(row.data.get("id"), Some(QueryValue::Null)) {
+				let id = row
+					.get::<Uuid>("candidate_id")
+					.map_err(FrameworkError::from)
+					.map_err(Error::from)?;
+				crate::database::sweep::observe("activation_candidates", id, true);
+				continue;
+			}
+			let run = raw(row)?;
+			if target.is_none() {
+				crate::database::sweep::observe("activation_candidates", run.metadata.id, false);
+			}
+			runs.push(run);
+		}
 		Ok(runs)
 	}
 	async fn lease_recovery_limit(&mut self, run: Uuid) -> aidash_application::Result<u32> {

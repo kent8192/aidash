@@ -64,6 +64,15 @@ pub(super) async fn pending(
 	space: Uuid,
 	parent: Uuid,
 ) -> Result<Vec<TaskLayer>> {
+	pending_for(tx, space, parent, PlacementMode::Maintenance).await
+}
+
+async fn pending_for(
+	tx: &mut Transaction,
+	space: Uuid,
+	parent: Uuid,
+	mode: PlacementMode,
+) -> Result<Vec<TaskLayer>> {
 	let children = Query::select()
 		.column("id")
 		.from("tasks")
@@ -85,14 +94,12 @@ pub(super) async fn pending(
 	.await?;
 	let mut result = Vec::new();
 	for id in ids {
-		if let Some(layer) = TaskLayer::objects()
+		// A first Stint must incorporate every completed child, even when
+		// a busy result is last in the completion order.
+		let rows = TaskLayer::objects()
 			.filter(TaskLayer::field_id().eq(id))
-			.select_for_update()
-			.all_with_executor(&mut **tx)
-			.await
-			.map_err(DbError::from)?
-			.pop()
-		{
+			.select_for_update();
+		if let Some(layer) = mode.required(&mut **tx, rows).await?.pop() {
 			if layer.result_version_id.is_none() || layer.result_parked == Some(true) {
 				continue;
 			}
@@ -376,6 +383,7 @@ pub(super) async fn first(
 	tx: &mut Transaction,
 	layer: &mut TaskLayer,
 	lower: &SpaceBaseVersion,
+	mode: PlacementMode,
 ) -> Result<()> {
 	if inspection::task_info(&mut **tx, layer.task_id, false)
 		.await?
@@ -383,7 +391,7 @@ pub(super) async fn first(
 	{
 		return Ok(());
 	}
-	let waiting = pending(tx, layer.scratch_space_id, layer.task_id).await?;
+	let waiting = pending_for(tx, layer.scratch_space_id, layer.task_id, mode).await?;
 	if waiting.is_empty() {
 		return Ok(());
 	}

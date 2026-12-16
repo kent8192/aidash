@@ -15,7 +15,7 @@ use sha2::Sha256;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 
 mod contention;
@@ -24,6 +24,9 @@ mod placement;
 #[derive(Default)]
 struct StubState {
 	largest_free_bytes: Option<u64>,
+	// The first capacity refresh after a confirmed purge. The test supplies
+	// the new reading only once the competing transaction has the Space.
+	after_delete: Option<oneshot::Sender<oneshot::Sender<u64>>>,
 	quiescent: bool,
 	defer_first_delete: bool,
 	archive_ids: Vec<Value>,
@@ -43,11 +46,11 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 	let url = format!("http://{}", listener.local_addr().unwrap());
 	let mut server = JoinSet::new();
 	server.spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            while let Some(result) = connections.try_join_next() {
-                result.unwrap();
-            }
+		let mut connections = JoinSet::new();
+		loop {
+			while let Some(result) = connections.try_join_next() {
+				result.unwrap();
+			}
 			let Ok((mut stream, _)) = listener.accept().await else {
 				break;
 			};
@@ -112,6 +115,23 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 					if let Some(n) = release {
 						n.notified().await;
 					}
+				}
+
+				let refresh = {
+					let mut s = state.lock().unwrap();
+					if route == "storage-capacity" && !s.deleted_spaces.is_empty() {
+						s.after_delete.take()
+					} else {
+						None
+					}
+				};
+				if let Some(refresh) = refresh {
+					let (reply, reading) = oneshot::channel();
+					if refresh.send(reply).is_err() {
+						return;
+					}
+					let Ok(free) = reading.await else { return };
+					state.lock().unwrap().largest_free_bytes = Some(free);
 				}
 
 				let mut status = "200 OK";
@@ -326,8 +346,27 @@ impl Rig {
 		phase: &str,
 		lease_owner: Option<Uuid>,
 	) -> Uuid {
+		self.insert_at_home(
+			thread_id,
+			task_id,
+			agent_id,
+			phase,
+			lease_owner,
+			format!("{}/{}", self.store.deployment, self.node),
+		)
+		.await
+	}
+
+	async fn insert_at_home(
+		&self,
+		thread_id: Uuid,
+		task_id: Uuid,
+		agent_id: &str,
+		phase: &str,
+		lease_owner: Option<Uuid>,
+		home_node: String,
+	) -> Uuid {
 		let run_id = Uuid::new_v4();
-		let home_node = format!("{}/{}", self.store.deployment, self.node);
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		crate::database::native::query(
 			&Query::insert()
@@ -873,6 +912,17 @@ async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: Data
 	.await;
 	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	// A different Home can have an older eligible Run for the same Task.
+	// Skipping inside the ordered history would wrongly quiesce the Pod.
+	rig.insert_at_home(
+		rig.thread_id,
+		reader.id,
+		"old-reader",
+		"WAITING",
+		None,
+		format!("aidash://previous/{}", rig.node),
+	)
+	.await;
 	let run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
 	let _reviewer = rig
 		.insert_run(reviewer.id, "reviewer", "THINKING", Some(Uuid::new_v4()))
@@ -905,7 +955,9 @@ async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: Data
 		.await
 		.expect("release must not wait for the worker lock")
 		.unwrap();
+	assert!(skipped.contended);
 	assert!(!skipped.released_any);
+	assert!(skipped.live_blocked.is_empty());
 	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
 	worker.commit().await.unwrap();
 	assert!(release().await.unwrap().released_any);
