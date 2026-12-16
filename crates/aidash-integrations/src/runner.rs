@@ -86,7 +86,9 @@ impl RunnerTransport for RunnerHttp {
 	}
 }
 mod execution_pod;
-pub use execution_pod::{ThreadWipeStatus, VolumePresence};
+pub use execution_pod::{
+	ThreadWipePrecondition, ThreadWipeProbe, ThreadWipeStatus, VolumePresence,
+};
 
 mod space_base_staging;
 #[cfg(test)]

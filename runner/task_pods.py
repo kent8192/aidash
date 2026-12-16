@@ -956,9 +956,18 @@ class TaskPods:
         pod_id, number = binding['pod_id'], binding['pod_generation']
         name = scratch_resource_name(allocation_key(binding))
         claim_name = 'task-layer-' + binding['layer_id']
-        ticket = thread = None
+        ticket = thread = guard = wipe_meta = None
         if path in ('/v2/files/clear-status', '/v2/files/clear-thread') and 'wipe_ticket' in body:
             ticket = body['wipe_ticket']
+            # An older Runner rejects a non-string ticket before dispatch.
+            # A sibling field would instead be ignored during a rolling upgrade.
+            if path == '/v2/files/clear-thread' and isinstance(ticket, dict):
+                guard = ticket
+                if (set(guard) != {'ticket', 'claim_uid', 'receipt'}
+                        or not isinstance(guard['claim_uid'], str) or not guard['claim_uid']
+                        or (guard['receipt'] is not None and not isinstance(guard['receipt'], str))):
+                    raise ValueError('invalid Thread wipe precondition')
+                ticket = guard['ticket']
             if not isinstance(ticket, str) or not ticket.isascii() or not ticket.isdigit():
                 raise ValueError('invalid Thread wipe ticket')
             thread = str(UUID(body['thread_id']))
@@ -984,8 +993,13 @@ class TaskPods:
                 claim = self._get('pvc', claim_name)
                 if claim is None:
                     return {'wiped': False, 'volume': 'absent'}
-                receipt = ((claim.get('metadata') or {}).get('annotations') or {}).get(THREAD_WIPE + thread)
-                return {'wiped': receipt == ticket, 'volume': 'present'}
+                meta = claim.get('metadata') or {}
+                receipt = (meta.get('annotations') or {}).get(THREAD_WIPE + thread)
+                status = {'wiped': receipt == ticket, 'volume': 'present'}
+                if body.get('include_precondition') is True:
+                    self._check_claim(binding, claim)
+                    status['precondition'] = {'claim_uid': meta['uid'], 'receipt': receipt}
+                return status
             # A generation that ended in this Runner life never reaches a Pod
             # again, even one the watch cache has not dropped yet.
             ended_here = (pod_id, number) in self.watch.ended
@@ -1023,13 +1037,47 @@ class TaskPods:
                 settings = local['settings']
                 if settings['scratch_space_id'] != binding['scratch_space_id']:
                     raise ValueError('thread cleanup Space mismatch')
+                if guard is not None:
+                    # Compare under the same Pod lock as the clear, using the
+                    # API directly. The watch can still show a replaced claim.
+                    claim = self._get('pvc', claim_name)
+                    wipe_meta = (claim or {}).get('metadata') or {}
+                    if wipe_meta.get('uid') != guard['claim_uid'] or not wipe_meta.get('resourceVersion'):
+                        raise stale_generation(
+                            'wipe_claim_changed', 'Thread wipe claim changed',
+                            **fence_detail(binding, None), path=path,
+                        )
+                    self._check_claim(binding, claim)
+                    current = (wipe_meta.get('annotations') or {}).get(THREAD_WIPE + thread)
+                    if current == ticket:
+                        return {'cleared': True}
+                    if current != guard['receipt']:
+                        raise stale_generation(
+                            'wipe_receipt_changed', 'Thread wipe receipt changed',
+                            **fence_detail(binding, None), path=path,
+                        )
+                    local['wipe_ticket'] = ticket
                 local['settings'] = dict(settings, placement=effective, scratch_space_id=allocation)
             if pod is not None:
                 self._renew_live_pod(pod, effective, deadline=deadline)
             result = dispatch(controller, path, local)
             if ticket is not None and isinstance(result, dict) and result.get('cleared') is True:
-                self.runner.kube(['annotate', 'pvc', claim_name, THREAD_WIPE + thread + '=' + ticket,
-                                  '--overwrite'], check=False)
+                if wipe_meta is None:
+                    self.runner.kube(['annotate', 'pvc', claim_name, THREAD_WIPE + thread + '=' + ticket,
+                                      '--overwrite'], check=False)
+                else:
+                    patch = {'metadata': {'uid': wipe_meta['uid'], 'resourceVersion': wipe_meta['resourceVersion'],
+                                          'annotations': {THREAD_WIPE + thread: ticket}}}
+                    written = self.runner.kube(['patch', 'pvc', claim_name, '--type=merge', '-p',
+                                                json.dumps(patch)], check=False)
+                    if written.returncode:
+                        if not any(code in (written.stderr or b'') for code in (b'(Conflict)', b'(NotFound)')):
+                            raise RuntimeError('Thread wipe receipt write failed: '
+                                               + bytes(written.stderr or b'').decode(errors='replace')[-2000:])
+                        raise stale_generation(
+                            'wipe_publication_failed', 'Thread wipe receipt could not be confirmed',
+                            **fence_detail(binding, None), path=path,
+                        )
             return result
 
     def pool(self, body):

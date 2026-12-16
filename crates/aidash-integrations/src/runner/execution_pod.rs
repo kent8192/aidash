@@ -805,17 +805,32 @@ pub enum VolumePresence {
 	Absent,
 }
 
+/// A conditional clear is valid only for this exact volume and prior
+/// receipt. A missing precondition on a present volume is a legacy reply.
+#[derive(serde::Deserialize)]
+pub struct ThreadWipeProbe {
+	#[serde(flatten)]
+	pub status: ThreadWipeStatus,
+	pub precondition: Option<ThreadWipePrecondition>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ThreadWipePrecondition {
+	pub claim_uid: String,
+	pub receipt: Option<String>,
+}
+
 impl RunnerHttp {
-	pub async fn thread_wipe_confirmed(
+	pub async fn thread_wipe_probe(
 		&self,
 		binding: &aidash_application::scratch::space_base::TaskPlacement,
 		thread: uuid::Uuid,
 		ticket: &str,
-	) -> Result<ThreadWipeStatus> {
+	) -> Result<ThreadWipeProbe> {
 		let reply = self
 			.at_placement(
 				"/v2/files/clear-status",
-				&json!({"thread_id": thread, "wipe_ticket": ticket}),
+				&json!({"thread_id": thread, "wipe_ticket": ticket, "include_precondition": true}),
 				binding,
 			)
 			.await?;
@@ -834,10 +849,16 @@ impl RunnerHttp {
 		settings: &ExecutionPodSettings,
 		thread: uuid::Uuid,
 		ticket: &str,
+		expected: &ThreadWipePrecondition,
 	) -> Result<()> {
 		self.pod_effect(
 			"/v2/files/clear-thread",
-			&json!({"settings":settings,"thread_id":thread,"wipe_ticket":ticket}),
+			&json!({
+				"settings": settings, "thread_id": thread,
+				"wipe_ticket": {
+					"ticket": ticket, "claim_uid": expected.claim_uid, "receipt": expected.receipt,
+				},
+			}),
 			"cleared",
 		)
 		.await

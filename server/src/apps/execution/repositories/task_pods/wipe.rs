@@ -204,10 +204,16 @@ pub(crate) async fn wipe_thread(
 	let mut blocked = None;
 	for candidate in wipe_candidates(store, tenant, space).await? {
 		let status = match &candidate.placement {
-			Some(placement) => reader
-				.thread_wipe_confirmed(placement, thread, ticket)
-				.await
-				.map_err(external)?,
+			Some(placement) => {
+				let probe = reader
+					.thread_wipe_probe(placement, thread, ticket)
+					.await
+					.map_err(external)?;
+				if probe.status.wiped {
+					candidate.confirm(&probe, ticket)?;
+				}
+				probe.status
+			}
 			// Nothing to ask: a volume without a Pod row counts as present
 			// and unwiped, and a Layer without one answers like an absent claim.
 			None => aidash_integrations::runner::ThreadWipeStatus {
@@ -307,22 +313,26 @@ pub(crate) async fn wipe_thread(
 			.map_err(external)?;
 		// Every remote phase runs without a database owner. A superseded
 		// ticket, generation or replacement volume cannot acknowledge this wipe.
-		let status = reader
-			.thread_wipe_confirmed(&binding, thread, ticket)
+		// Read the prior receipt before rechecking the database ticket.
+		// A later wipe between this check and dispatch changes the receipt,
+		// so the Runner must compare it again under its placement lock.
+		let probe = reader
+			.thread_wipe_probe(&binding, thread, ticket)
 			.await
 			.map_err(external)?;
 		let target = wipe.target(store, &binding).await?;
-		if !status.wiped {
+		let expected = target.confirm(&probe, ticket)?;
+		if !probe.status.wiped {
 			writer
-				.wipe_thread_layer(&settings, thread, ticket)
+				.wipe_thread_layer(&settings, thread, ticket, expected)
 				.await
 				.map_err(external)?;
-			if !reader
-				.thread_wipe_confirmed(&binding, thread, ticket)
+			let after = reader
+				.thread_wipe_probe(&binding, thread, ticket)
 				.await
-				.map_err(external)?
-				.wiped
-			{
+				.map_err(external)?;
+			target.confirm(&after, ticket)?;
+			if !after.status.wiped {
 				return Err(Error::TransactionPending);
 			}
 		}
@@ -376,6 +386,27 @@ struct WipeCandidate {
 	layer: Uuid,
 	volume: bool,
 	placement: Option<TaskPlacement>,
+}
+
+impl WipeCandidate {
+	fn confirm<'a>(
+		&self,
+		probe: &'a aidash_integrations::runner::ThreadWipeProbe,
+		ticket: &str,
+	) -> Result<&'a aidash_integrations::runner::ThreadWipePrecondition> {
+		let expected = probe
+			.precondition
+			.as_ref()
+			.ok_or(Error::TransactionPending)?;
+		if probe.status.volume != aidash_integrations::runner::VolumePresence::Present
+			|| expected.claim_uid.is_empty()
+			|| self.slot.layer.claim_uid.as_deref() != Some(expected.claim_uid.as_str())
+			|| probe.status.wiped != (expected.receipt.as_deref() == Some(ticket))
+		{
+			return Err(Error::TransactionPending);
+		}
+		Ok(expected)
+	}
 }
 
 /// Every Task Layer of the Space that holds a volume or a stored copy (a
