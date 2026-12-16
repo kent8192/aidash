@@ -375,6 +375,62 @@ async fn separate_process_notifications_and_negative_control(
 	first.stop();
 	drop(first);
 
+	// Exercise the two-slot batch before accumulating the 100 completed
+	// sample Runs. All six admissions still contend for the same Worker.
+	// A suspended replica cannot hoard prefetched work. The other replica must
+	// drain a batch larger than its two execution slots through notifications.
+	let mut busy = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (21, true), binary.clone());
+	let mut available = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (22, true), binary.clone());
+	busy.ready().await;
+	available.ready().await;
+	assert!(
+		std::process::Command::new("kill")
+			.args(["-STOP", &busy.child.id().to_string()])
+			.status()
+			.unwrap()
+			.success()
+	);
+	let batch_recovery = count(&f, "claim_source = 'recovery'").await;
+	let mut batch = Vec::new();
+	for _ in 0..6 {
+		batch.push(admit(&f, &token, fresh_task(&f, &token).await).await);
+	}
+	for id in &batch {
+		complete(&f, *id).await;
+	}
+	for id in &batch {
+		let owners: Vec<i64> = sqlx::query_scalar(
+			&Query::select()
+				.column(a("worker_pid"))
+				.from(a("run_activations"))
+				.and_where(Expr::col(a("run_id")).eq(Expr::value(*id)))
+				.and_where(Expr::col(a("claimed_at")).is_not_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		assert!(!owners.is_empty());
+		assert!(
+			owners
+				.iter()
+				.all(|pid| *pid == i64::from(available.child.id()))
+		);
+	}
+	assert_eq!(count(&f, "claim_source = 'recovery'").await, batch_recovery);
+	let busy_pid = busy.child.id();
+	let available_pid = available.child.id();
+	assert!(
+		std::process::Command::new("kill")
+			.args(["-CONT", &busy_pid.to_string()])
+			.status()
+			.unwrap()
+			.success()
+	);
+	busy.stop();
+	available.stop();
+	drop((busy, available));
+
 	let mut samples = Vec::new();
 	let mut pids = Vec::new();
 	// Stop starting samples after 30s, leaving time for an in-flight sample
@@ -431,56 +487,6 @@ async fn separate_process_notifications_and_negative_control(
 		two.stop();
 		window += 1;
 	}
-	// A suspended replica cannot hoard prefetched work. The other replica must
-	// drain a batch larger than its two execution slots through notifications.
-	let mut busy = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (21, true), binary.clone());
-	let mut available = /* Act: launch/relaunch tests worker lifecycle and negative controls. */ Process::start(&f, &url, &schema, "worker", &directory, (22, true), binary.clone());
-	busy.ready().await;
-	available.ready().await;
-	assert!(
-		std::process::Command::new("kill")
-			.args(["-STOP", &busy.child.id().to_string()])
-			.status()
-			.unwrap()
-			.success()
-	);
-	let mut batch = Vec::new();
-	for _ in 0..6 {
-		batch.push(admit(&f, &token, fresh_task(&f, &token).await).await);
-	}
-	for id in &batch {
-		complete(&f, *id).await;
-	}
-	for id in &batch {
-		let owners: Vec<i64> = sqlx::query_scalar(
-			&Query::select()
-				.column(a("worker_pid"))
-				.from(a("run_activations"))
-				.and_where(Expr::col(a("run_id")).eq(Expr::value(*id)))
-				.and_where(Expr::col(a("claimed_at")).is_not_null())
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		assert!(!owners.is_empty());
-		assert!(
-			owners
-				.iter()
-				.all(|pid| *pid == i64::from(available.child.id()))
-		);
-	}
-	let busy_pid = busy.child.id();
-	let available_pid = available.child.id();
-	assert!(
-		std::process::Command::new("kill")
-			.args(["-CONT", &busy_pid.to_string()])
-			.status()
-			.unwrap()
-			.success()
-	);
-	busy.stop();
-	available.stop();
 	let (p95, max) = sample_percentiles(&samples, "upper_bound_ms");
 	let (admission_p95, admission_max) = sample_percentiles(&samples, "admission_ms");
 	let (wake_p95, wake_max) = sample_percentiles(&samples, "wake_upper_bound_ms");
