@@ -507,6 +507,14 @@ mod attachment_copy_arguments {
 }
 
 impl WorkerAuthority {
+	#[cfg(test)]
+	pub(crate) fn with_local_lease(access: Arc<RwLock<Access>>) -> Self {
+		Self {
+			access,
+			remote: None,
+		}
+	}
+
 	pub(crate) async fn conductor_context(
 		&self,
 		thread: Uuid,
