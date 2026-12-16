@@ -288,7 +288,15 @@ async fn activate(
 
 	// Both personal Drive publication and switch staging must be fenced
 	// before this last readiness check. Keep these locks through commit.
-	if !ready(&mut **tx, claim).await? {
+	if paid::blocked(&mut **tx, tenant, paid::Build::Switch(claim.revision)).await?
+		|| !crate::apps::drives::index::publish_reembedding(
+			&mut **tx,
+			tenant,
+			&claim.target,
+			claim.revision,
+		)
+		.await?
+	{
 		return Err(Error::Conflict("Tenant replacement is incomplete".into()));
 	}
 	for plan in prepared {

@@ -1326,6 +1326,9 @@ test("Drive retry consent is separate from the publication estimate", async ({
         index_confirmations: [
           { id: "estimate", version: 5, estimated_micros: 12000000 },
         ],
+        index_progress: writes.length
+          ? []
+          : [{ version: 6, prepared: 39, total: 100 }],
         index_retries: writes.length
           ? []
           : [
@@ -1349,11 +1352,19 @@ test("Drive retry consent is separate from the publication estimate", async ({
   const notice = page.getByRole("region", {
     name: "Indexing paused for Drive version 6",
   });
+  const progress = page.getByRole("status").filter({
+    hasText: "Preparing the search index for version 6",
+  });
+  await expect(progress).toContainText("39 / 100 files prepared");
+  await expect(progress).toContainText(
+    "Search updates when the index is complete",
+  );
   await expect(notice).toContainText("reports/notes.txt");
   await expect(notice).toContainText("Drive input 40");
   await expect(notice).toContainText("second charge");
   await notice.getByRole("button", { name: /Allow one retry/ }).click();
   await expect(notice).toHaveCount(0);
+  await expect(progress).toHaveCount(0);
   expect(writes).toEqual([
     {
       action: "decide_index_retry",

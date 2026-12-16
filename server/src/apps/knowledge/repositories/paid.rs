@@ -56,7 +56,14 @@ impl Build {
 	}
 }
 
+#[derive(Clone)]
+pub(crate) struct DriveOwner {
+	pub token: Uuid,
+	pub node: Option<String>,
+}
+
 pub(crate) struct Portion {
+	owner: Option<DriveOwner>,
 	key: String,
 	source: &'static str,
 	id: Uuid,
@@ -82,6 +89,7 @@ impl Portion {
 		file: &aidash_domain::drive::File,
 		ordinal: i64,
 		input_digest: &str,
+		owner: DriveOwner,
 	) -> Self {
 		// A new publication can reuse identical work. Include both the raw file
 		// and exact passage (or image) to distinguish extraction/split changes.
@@ -105,6 +113,7 @@ impl Portion {
 			ordinal,
 			target: target.to_owned(),
 			thread: None,
+			owner: Some(owner),
 		}
 	}
 
@@ -138,6 +147,7 @@ impl Portion {
 				index_revision: entry.index_revision,
 				owner: None,
 			}),
+			owner: None,
 		}
 	}
 }
@@ -274,7 +284,9 @@ async fn saved(
 	native::query_scalar(&sql).scalar_optional(tx).await
 }
 
-pub(crate) async fn receipt(
+// Thread publication consumes only a saved result for this exact source.
+// Re-reading a receipt must never trigger a new provider dispatch.
+pub(super) async fn receipt(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	portion: &Portion,
