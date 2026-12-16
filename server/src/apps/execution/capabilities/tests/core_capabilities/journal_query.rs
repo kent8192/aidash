@@ -45,6 +45,8 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let executor = c.f.store.for_run(TEST_FIXTURE);
 	let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
 	let records = calls.clone();
+	let terminal_stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	let observed_stops = terminal_stops.clone();
 	let change_during_cell = Arc::new(AtomicBool::new(false));
 	let interrupt_ack = Arc::new(AtomicBool::new(false));
 	let stop_unconfirmed = Arc::new(AtomicBool::new(false));
@@ -87,6 +89,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		else { panic!("unexpected runner request: {path}") };
 		let change = path.ends_with("/start") && change.swap(false, Ordering::SeqCst);
 		let driver = driver.clone();
+		let terminal_stops = observed_stops.clone();
 		async move {
 			if response["status"] == "cancelling" && !path.ends_with("/start") && !path.ends_with("/cancel") {
 				// Step through the polling budget in increments below the HTTP timeout.
@@ -111,6 +114,19 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 						.to_string(PostgresQueryBuilder);
 					sqlx::query(&query).fetch_one(&driver).await
 						.unwrap_or_else(|error| panic!("{table} locked during {path}: {error}"));
+				}
+			}
+			if path.ends_with("/stop") {
+				let phase: String = sqlx::query_scalar(&Query::select()
+					.column(Alias::new("phase")).from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(run_id)))
+					.to_string(PostgresQueryBuilder)).fetch_one(&driver).await.unwrap();
+				if phase == "COMPLETED" && terminal_stops.fetch_add(1, Ordering::SeqCst) == 0 {
+					// A concurrent revision must survive this reply and force another pass.
+					sqlx::query(&Query::update().table(Alias::new("core_records"))
+						.value_expr(Alias::new("revision"), Expr::col("revision").add(Expr::value(1)))
+						.and_where(Expr::col("kind").eq("journal_session"))
+						.to_string(PostgresQueryBuilder)).execute(&driver).await.unwrap();
 				}
 			}
 			if change {
@@ -575,6 +591,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		);
 		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 	}
+	assert!(terminal_stops.load(Ordering::SeqCst) >= 2);
 	stop.send(true).unwrap();
 	cleanup.await.unwrap().unwrap();
 	assert!(
