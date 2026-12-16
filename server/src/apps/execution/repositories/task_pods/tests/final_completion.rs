@@ -598,3 +598,65 @@ async fn publication_marketplace_overtakes_retried_completion_without_reordering
 			.unwrap()
 	);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn busy_child_completion_message_defers_the_entire_parent_fold(
+	#[future] database: DatabaseFixture,
+) {
+	use reinhardt::query::LockType;
+	use tokio::time::{Duration, timeout};
+	let db = database.await;
+	let f = Family::new(&db).await;
+	let conflict = format!("threads/{}/file", f.thread.id);
+	let (first, digest) = f.child(b"first", &["shared/first", &conflict], 200).await;
+	let (last, _) = f.child(b"last", &[&conflict], 100).await;
+	let mut other = f.store.control_pool.begin(&f.scope).await.unwrap();
+	crate::database::native::query(
+		&Query::select()
+			.column("id")
+			.from("messages")
+			.and_where(Expr::col("thread_id").eq(Expr::value(f.thread.id)))
+			.and_where(Expr::col("idempotency_key").eq(format!("complete-{last}")))
+			.lock(LockType::NoKeyUpdate)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut *other)
+	.await
+	.unwrap();
+	let key = format!("complete-{}", f.parent.id);
+	let completion = Completion::new(f.parent.id, &key, "done".into(), None);
+	let complete = || {
+		f.store.complete_from_run(
+			&f.scope,
+			f.parent.id,
+			"alice",
+			&key,
+			&completion,
+			Default::default(),
+			None,
+			&[],
+		)
+	};
+	let error = timeout(Duration::from_secs(5), complete())
+		.await
+		.unwrap()
+		.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	other.rollback().await.unwrap();
+	assert_eq!(f.store.task(&f.scope, f.parent.id).await.unwrap(), f.parent);
+	assert!(f.current_files().await.is_empty());
+	for child in [first, last] {
+		assert!(f.layer(child).await.unwrap().result_version_id.is_some());
+	}
+	let (task, message) = complete().await.unwrap();
+	assert_eq!(task.status, TaskStatus::Completed);
+	assert!(
+		message
+			.text
+			.contains(&format!("Child Task {last} Fold conflicts:"))
+	);
+	assert_eq!(f.current_files().await["shared/first"], digest);
+	assert_eq!(complete().await.unwrap().1.text, message.text);
+	assert_eq!(f.complete(last).await.matches(&conflict).count(), 1);
+}

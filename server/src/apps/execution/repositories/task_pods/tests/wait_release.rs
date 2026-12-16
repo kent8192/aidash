@@ -19,6 +19,7 @@ use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinSet;
 
 mod contention;
+mod finalization;
 mod placement;
 
 #[derive(Default)]
@@ -37,6 +38,7 @@ struct StubState {
 	calls: Vec<String>,
 	files: BTreeMap<String, Vec<u8>>,
 	pause_manifest: bool,
+	checkpoint_gate: Option<(Arc<Notify>, Arc<Notify>)>,
 	manifest_entered: Option<Arc<Notify>>,
 	manifest_release: Option<Arc<Notify>>,
 }
@@ -101,7 +103,12 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 				let (pause, entered, release) = {
 					let mut s = state.lock().unwrap();
 					s.calls.push(route.clone());
-					if route == "layer/manifest" && s.pause_manifest {
+					if route == "layer/checkpoint"
+						&& body["inspect_only"] != true
+						&& let Some((entered, release)) = s.checkpoint_gate.take()
+					{
+						(true, Some(entered), Some(release))
+					} else if route == "layer/manifest" && s.pause_manifest {
 						s.pause_manifest = false;
 						(true, s.manifest_entered.clone(), s.manifest_release.clone())
 					} else {
@@ -153,6 +160,7 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>
 						"layer/checkpoint" if body["inspect_only"] == true => {
 							json!({"claim":"original","data":null,"marker":null,"verified":false})
 						}
+						"layer/checkpoint" if pause => json!({"local": false}),
 						"layer/checkpoint" => {
 							s.archive_ids.push(body["stint_id"].clone());
 							json!({"local": true, "digest": "a".repeat(64)})
@@ -2217,6 +2225,36 @@ async fn reclaim_storage_orders_terminal_saved_then_waiting_then_paused_excludin
 	);
 	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
 	assert_eq!(store_blob_bytes(&rig, &saved_tar).await, saved_digest);
+
+	// Verification failure installed a real backoff. Replacing the object
+	// cannot bypass it. Move the deadline forward without sleeping.
+	assert!(
+		!super::super::cleanup::release_layer(
+			&rig.store,
+			"acme",
+			rig.space,
+			saved_pod.layer_id,
+			ended_saved.id,
+		)
+		.await
+		.unwrap()
+	);
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	let mut due = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(saved_pod.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+	assert!(due.prune_retry_at.is_some());
+	assert!(due.released_at.is_none());
+	due.prune_retry_at = Some(Utc::now() - chrono::Duration::seconds(1));
+	TaskLayer::objects()
+		.save_with_executor(&mut *tx, &due)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
 
 	// 1. First reclaim hits terminal saved.
 	assert!(

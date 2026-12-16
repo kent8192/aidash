@@ -236,10 +236,29 @@ impl Fixture {
 		tx.commit().await.unwrap();
 	}
 
-	async fn fail(&self, checkpoint: Uuid, error: &Error) -> bool {
+	async fn fail(&self, layer_id: Uuid, checkpoint: Uuid, error: &Error) -> bool {
 		let scope = TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
 		let mut tx = self.store.control_pool.begin(&scope).await.unwrap();
-		let handled = unsaved::record_failure(&mut tx, checkpoint, error)
+		let layer = TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(layer_id))
+			.select_for_update()
+			.nowait()
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		let event = LayerCheckpoint::objects()
+			.filter(LayerCheckpoint::field_id().eq(checkpoint))
+			.filter(LayerCheckpoint::field_layer_id().eq(layer_id))
+			.select_for_update()
+			.nowait()
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		let handled = unsaved::record_failure(&mut tx, layer, event, error)
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();
@@ -378,7 +397,7 @@ async fn a_lost_checkpoint_is_taken_again_and_five_failures_leave_the_layer_unsa
 				call: None,
 			},
 		));
-		assert!(f.fail(lost, &unreachable).await);
+		assert!(f.fail(layer.id, lost, &unreachable).await);
 		assert_eq!(f.states(layer.id).await, ["pending"]);
 		assert_eq!(f.layer(layer.id).await.retake_attempts, Some(failure - 1));
 
@@ -389,7 +408,7 @@ async fn a_lost_checkpoint_is_taken_again_and_five_failures_leave_the_layer_unsa
 				call: None,
 			},
 		));
-		assert!(f.fail(lost, &broken).await);
+		assert!(f.fail(layer.id, lost, &broken).await);
 		assert_eq!(f.states(layer.id).await, ["lost"]);
 		let failed = f.layer(layer.id).await;
 		assert_eq!(failed.retake_attempts, Some(failure));

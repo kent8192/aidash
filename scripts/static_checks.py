@@ -481,10 +481,11 @@ ACTIVATION = f"{APPS}/execution/activation/repositories"
 CONDUCTOR = f"{APPS}/identity/services/execution/conductor"
 SWEEP_FILES = (
     *(f"{PODS}/{name}.rs" for name in (
-        "cleanup", "unsaved", "pool", "checkpoints", "preservation",
+        "cleanup", "unsaved", "pool", "checkpoints", "preservation", "locks",
         "wait_release", "wait_release/placement", "storage/reconcile",
     )),
     f"{APPS}/execution/repositories/work_queue_signals.rs",
+    f"{APPS}/execution/repositories/store/finalization.rs",
     f"{ACTIVATION}.rs", f"{ACTIVATION}/durable.rs", f"{ACTIVATION}/scheduling.rs",
     f"{CONDUCTOR}/work_queues.rs", f"{CONDUCTOR}/work_queues/judge.rs",
     f"{CONDUCTOR}/work_queues/outbox.rs", f"{CONDUCTOR}/work_queues/admission.rs",

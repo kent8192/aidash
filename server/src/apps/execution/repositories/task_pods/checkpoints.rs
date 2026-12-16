@@ -284,18 +284,32 @@ async fn deliver_one(
 		}
 	};
 
+	sweep::attempt(
+		"checkpoint",
+		claimed.id,
+		finish_delivery(store, &scope, &claimed),
+	)
+	.await
+}
+
+async fn finish_delivery(
+	store: &Store,
+	scope: &TenancyScope,
+	claimed: &ClaimedCheckpoint,
+) -> Result<bool> {
 	let id = claimed.id;
-	if let Err(error) =
-		sweep::attempt("checkpoint", id, deliver_claimed(store, &scope, claimed)).await
-	{
-		// Keep the committed delivery lease. Its expiry makes this exact head
-		// eligible again. Never charge a retake for a database refusal.
-		if error.is_transient_database() {
+	if let Err(error) = deliver_claimed(store, scope, claimed).await {
+		// Database contention is not a failed retake. Leave the durable
+		// claim to expire if we cannot re-enter the ordered write section.
+		if error.is_transient_database() || matches!(error, Error::TransactionPending) {
 			return Err(error);
 		}
-		let mut retry = store.control_pool.begin(&scope).await?;
+		let mut retry = store.control_pool.begin(scope).await?;
+		let Some((layer, event)) = current(&mut retry, claimed).await? else {
+			return Ok(true);
+		};
 		// A retake of a lost checkpoint counts its own failures (#1402).
-		if !super::unsaved::record_failure(&mut retry, id, &error).await? {
+		if !super::unsaved::record_failure(&mut retry, layer, event, &error).await? {
 			crate::database::native::query(
 				&Query::update()
 					.table("execution_layer_checkpoints")
@@ -362,60 +376,107 @@ async fn acquire(store: &Store, claimed: &ClaimedCheckpoint) -> Result<AcquiredC
 	}
 }
 
+/// A timeout can let another worker claim the very same checkpoint
+/// without changing its state. Compare the lease at PostgreSQL precision,
+/// as well as both generations. Retakes can reuse the Stint ID.
+async fn current(
+	tx: &mut crate::database::native::Transaction,
+	claimed: &ClaimedCheckpoint,
+) -> Result<Option<(TaskLayer, LayerCheckpoint)>> {
+	let prior = &claimed.layer;
+	let fence = &claimed.binding.fence;
+	require_space_nowait(&mut **tx, &prior.tenant, prior.scratch_space_id).await?;
+	locks::layers(&mut **tx, prior.scratch_space_id, prior.task_id, false).await?;
+	let Some(pod) = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(fence.pod_id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(None);
+	};
+	if pod.layer_id != Some(prior.id)
+		|| pod.task_id != Some(prior.task_id)
+		|| pod.tenant != prior.tenant
+		|| pod.scratch_space_id != prior.scratch_space_id
+		|| generation(pod.generation)? != fence.pod_generation
+	{
+		return Ok(None);
+	}
+	let Some(layer) = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(prior.id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(None);
+	};
+	if layer.task_id != prior.task_id
+		|| layer.tenant != prior.tenant
+		|| layer.scratch_space_id != prior.scratch_space_id
+		|| layer.task_generation != prior.task_generation
+		|| generation(layer.task_generation)? != fence.task_generation
+		|| layer.volume_status.is_some()
+		|| layer.released_at.is_some()
+		|| layer.discarded_at.is_some()
+		|| layer.base_version_id != prior.base_version_id
+		|| layer.inherited_version_id != prior.inherited_version_id
+	{
+		return Ok(None);
+	}
+	let Some(id) = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("execution_layer_checkpoints")
+			.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	else {
+		return Ok(None);
+	};
+	let Some(event) = LayerCheckpoint::objects()
+		.filter(LayerCheckpoint::field_id().eq(id))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+	else {
+		return Ok(None);
+	};
+	let mut expected = claimed.event.clone();
+	if event.retry_at.timestamp_micros() != expected.retry_at.timestamp_micros() {
+		return Ok(None);
+	}
+	expected.retry_at = event.retry_at;
+	if event != expected {
+		return Ok(None);
+	}
+	Ok(Some((layer, event)))
+}
+
 async fn deliver_claimed(
 	store: &Store,
 	scope: &TenancyScope,
-	claimed: ClaimedCheckpoint,
+	claimed: &ClaimedCheckpoint,
 ) -> Result<()> {
-	let acquired = acquire(store, &claimed).await?;
-	let ClaimedCheckpoint {
-		id,
-		layer: claimed_layer,
-		binding,
-		event: claimed_event,
-		..
-	} = claimed;
-
-	// Phase 3: Persist in canonical lock order (Space -> TaskLayer -> LayerCheckpoint).
+	let acquired = acquire(store, claimed).await?;
 	let mut tx = store.control_pool.begin(scope).await?;
-	require_space_nowait(
-		&mut *tx,
-		&claimed_layer.tenant,
-		claimed_layer.scratch_space_id,
-	)
-	.await?;
-	if let AcquiredCheckpoint::Defer(status) = acquired {
-		defer(&mut tx, &claimed_layer, &binding, status).await?;
-		tx.commit().await?;
-		return Ok(());
-	}
-	let Some(mut layer) = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(claimed_layer.id))
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
+	let Some((mut layer, mut event)) = current(&mut tx, claimed).await? else {
 		return Ok(());
 	};
-	let Some(mut event) = LayerCheckpoint::objects()
-		.filter(LayerCheckpoint::field_id().eq(id))
-		.select_for_update()
-		.nowait()
-		.all_with_executor(&mut *tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
-		return Ok(());
-	};
-	if event.state != claimed_event.state {
-		return Ok(());
-	}
+	let binding = &claimed.binding;
 	match acquired {
-		AcquiredCheckpoint::Defer(_) => unreachable!("deferred above"),
+		AcquiredCheckpoint::Defer(status) => {
+			defer(&mut tx, &layer, binding, status).await?;
+			tx.commit().await?;
+			return Ok(());
+		}
 		AcquiredCheckpoint::Saved => event.state = "saved".into(),
 		AcquiredCheckpoint::Network => event.state = "network".into(),
 		AcquiredCheckpoint::Lost => event.state = "lost".into(),

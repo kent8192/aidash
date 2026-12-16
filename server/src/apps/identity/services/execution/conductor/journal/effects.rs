@@ -10,13 +10,56 @@ use crate::{
 };
 use aidash_domain::topology::journal::Effect;
 use reinhardt::db::backends::TransactionExecutor;
+use std::collections::BTreeSet;
 use uuid::Uuid;
+
+/// The journal decision has already excluded ended and orphaned work. Reserve
+/// its remaining Tasks in order, then their Runs and any explicit control
+/// targets, before issuing a single state transition or cancellation.
+async fn reserve_effects(tx: &mut dyn TransactionExecutor, effects: &[Effect]) -> Result<()> {
+	use crate::apps::execution::repositories::{store::finalization, subnodes};
+	use reinhardt::query::{Expr, ExprTrait as _};
+
+	let mut tasks = BTreeSet::new();
+	let mut runs = BTreeSet::new();
+	for effect in effects {
+		match effect {
+			Effect::CancelItemTask { task }
+			| Effect::CancelParticipantTask { task }
+			| Effect::FailItemTask { task }
+			| Effect::RequestNodeStop { task } => {
+				tasks.insert(*task);
+			}
+			Effect::CancelRun { run } => {
+				runs.insert(*run);
+			}
+		}
+	}
+	if !tasks.is_empty() {
+		let active = finalization::active(
+			tx,
+			Expr::col("id").is_in(tasks.into_iter().map(Expr::value)),
+		)
+		.await?;
+		for task in active {
+			finalization::runs(tx, task.id).await?;
+		}
+	}
+	for run in runs {
+		let current = RunInput::queue_receiver(tx, run).await?;
+		if !current.metadata().phase.is_terminal() && current.control != RunControl::Cancelled {
+			subnodes::lock_for_end(tx, run).await?;
+		}
+	}
+	Ok(())
+}
 
 pub(crate) async fn apply_effects(
 	tx: &mut dyn TransactionExecutor,
 	store: &crate::store::Store,
 	effects: &[Effect],
 ) -> Result<()> {
+	reserve_effects(tx, effects).await?;
 	for effect in effects {
 		match effect {
 			Effect::CancelItemTask { task } | Effect::CancelParticipantTask { task } => {
