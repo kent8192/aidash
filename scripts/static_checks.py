@@ -487,7 +487,7 @@ SWEEP_FILES = (
     f"{APPS}/execution/repositories/work_queue_signals.rs",
     f"{ACTIVATION}.rs", f"{ACTIVATION}/durable.rs", f"{ACTIVATION}/scheduling.rs",
     f"{CONDUCTOR}/work_queues.rs", f"{CONDUCTOR}/work_queues/judge.rs",
-    f"{CONDUCTOR}/work_queues/outbox.rs",
+    f"{CONDUCTOR}/work_queues/outbox.rs", f"{CONDUCTOR}/work_queues/admission.rs",
 )
 SWEEP_FUNCTIONS = {
     f"{PODS}.rs": ("lock_generation", "end_incarnation", "require_space_nowait", "try_lock_space"),

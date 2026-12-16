@@ -1545,22 +1545,23 @@ async fn apply_judgment(
 				return Err(Error::Internal("Missing Subnode stream".into()));
 			}
 			let was_held = candidate.exec.phase == ItemPhase::JudgmentHold;
-			// The slot check for a held item ran under an earlier lock. A sibling may
-			// have taken the freed slot during inference; resuming would be refused as
-			// StaleHolder. Discard the verdict and recheck once a slot frees.
-			let decision = if was_held
-				&& matches!(decision, Decision::Verdict(_))
-				&& state
+			// Recheck after provider I/O. Slot pressure can change without
+			// invalidating evidence. Leave the lease and its paid receipt
+			// intact in that case so the next activation can replay it.
+			if was_held && matches!(decision, Decision::Verdict(_)) {
+				let queue = state
 					.runtime
 					.queues
 					.get(&candidate.queue_name)
-					.is_some_and(|q| {
-						q.state.running_count() >= q.state.scaler.effective_limit() as usize
-					}) {
-				&Decision::Changed
-			} else {
-				decision
-			};
+					.ok_or(Error::Forbidden)?;
+				if super::admission::already_started(&mut access).await?
+					|| !super::admission::can_start(&mut access, queue, creator_run.id, Utc::now())
+						.await?
+				{
+					return Ok(());
+				}
+				super::admission::reserve_start(&mut access).await?;
+			}
 			let action = if matches!(decision, Decision::Verdict(j) if j.verdict == Verdict::NotYet)
 			{
 				JudgeAction::NotYet
@@ -2661,12 +2662,18 @@ mod tests {
 		assert_eq!(picked.item_task_id, t_due);
 	}
 
-	#[rstest::rstest]
-	#[tokio::test]
-	async fn record_judge_failure_isolates_sibling_and_holds_on_fourth_failure(
-		#[future] database: DatabaseFixture,
-	) {
-		let database = database.await;
+	struct JudgePair {
+		fed: Federation,
+		scope: TenancyScope,
+		card: Uuid,
+		creator: Uuid,
+		first: Uuid,
+		second_task: Uuid,
+		access: Access,
+		saved: Saved,
+	}
+
+	async fn two_items_ready_for_judgment(database: &DatabaseFixture) -> JudgePair {
 		database.tenant("acme").await;
 		let pool = database.connection.clone().into_postgres().unwrap();
 		let store = crate::store::Store::from_pool(
@@ -3025,11 +3032,174 @@ mod tests {
 		}
 		sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
 		super::sync_queue(&mut saved, "pages").unwrap();
+		JudgePair {
+			fed,
+			scope,
+			card: card.id,
+			creator: creator_run.id,
+			first: t1.id,
+			second_task: t2.id,
+			access,
+			saved,
+		}
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_lower_limit_preserves_the_paid_verdict_until_the_held_item_can_resume(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let JudgePair {
+			fed,
+			scope,
+			card,
+			creator,
+			first,
+			second_task,
+			mut access,
+			mut saved,
+		} = two_items_ready_for_judgment(&database).await;
+		let store = &fed.store;
+		let hold = |item: &str, task| JournalChange::JudgmentHold {
+			queue: "pages".into(),
+			item: item.into(),
+			task,
+			held: true,
+		};
+		saved
+			.change_in(store, &mut **access.tx, hold("p1", first), "park-p1".into())
+			.await
+			.unwrap();
+		sync_queue(&mut saved, "pages").unwrap();
+		let mut candidate = next_judge_candidate(
+			access.tx.native_mut(),
+			&mut saved,
+			creator,
+			card,
+			&BTreeSet::new(),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		assert_eq!(candidate.item_task_id, first);
+		assert_eq!(candidate.exec.phase, ItemPhase::JudgmentHold);
+		candidate
+			.reserve(access.tx.native_mut(), &mut saved)
+			.await
+			.unwrap();
+		super::persist_state_in_tx(&mut **access.tx, card, &mut saved)
+			.await
+			.unwrap();
+		access.finish(Ok(())).await.unwrap();
+
+		// The provider finishes after a person lowered the window. Its receipt
+		// has committed independently of Apply, which now has no slot.
+		let verdict = Judgment {
+			verdict: Verdict::Met,
+			reason: "The review is complete.".into(),
+		};
+		let receipt = JudgeReceipt {
+			fingerprint: "unchanged".into(),
+			outcome: RecordedOutcome::Verdict(verdict.clone()),
+		};
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		saved
+			.change(
+				&mut *tx,
+				JournalChange::LimitChanged {
+					queue: "pages".into(),
+					limit: Some(1),
+				},
+				"cap-one".into(),
+			)
+			.await
+			.unwrap();
+		SubnodeOperationReceipt::save(
+			&mut *tx,
+			"acme",
+			creator,
+			&candidate.receipt_key(),
+			&candidate.receipt_identity(),
+			serde_json::to_value(receipt).unwrap(),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		apply_judgment(
+			&fed,
+			&scope,
+			&candidate,
+			&Decision::Verdict(verdict),
+			None,
+			true,
+		)
+		.await
+		.unwrap();
+
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		let mut blocked = super::super::super::journal::read(&mut *tx, card)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(blocked.state.sequence, saved.state.sequence);
+		assert!(matches_snapshot(&blocked, &candidate));
+		assert_eq!(blocked.runtime.queues["pages"].state.running_count(), 1);
+		assert_eq!(
+			blocked
+				.state
+				.current_attempt("pages", "p1")
+				.unwrap()
+				.judge_failures,
+			0
+		);
+		blocked
+			.change_in(store, &mut *tx, hold("p2", second_task), "park-p2".into())
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+
+		let mut pass = SettlementPass::default();
+		let recovered = advance_under_lock(&fed, &scope, card, creator, true, &mut pass)
+			.await
+			.unwrap()
+			.expect("a freed slot should resume the paid result");
+		assert_eq!(recovered.item_task_id, first);
+		assert_eq!(
+			recovered.exec.judge_generation,
+			candidate.exec.judge_generation
+		);
+		assert!(matches!(
+			recovered.receipt.unwrap().replay("unchanged").unwrap(),
+			Decision::Verdict(Judgment {
+				verdict: Verdict::Met,
+				..
+			})
+		));
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn record_judge_failure_isolates_sibling_and_holds_on_fourth_failure(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		let JudgePair {
+			fed,
+			scope,
+			card,
+			creator,
+			first,
+			second_task,
+			mut access,
+			mut saved,
+		} = two_items_ready_for_judgment(&database).await;
+		let store = &fed.store;
 		let mut candidate_p1 = next_judge_candidate(
 			access.tx.native_mut(),
 			&mut saved,
-			creator_run.id,
-			card.id,
+			creator,
+			card,
 			&BTreeSet::new(),
 		)
 		.await
@@ -3040,7 +3210,7 @@ mod tests {
 			.reserve(access.tx.native_mut(), &mut saved)
 			.await
 			.unwrap();
-		super::persist_state_in_tx(&mut **access.tx, card.id, &mut saved)
+		super::persist_state_in_tx(&mut **access.tx, card, &mut saved)
 			.await
 			.unwrap();
 		access.finish(Ok(())).await.unwrap();
@@ -3048,7 +3218,7 @@ mod tests {
 		// The provider responds outside the transaction. A different
 		// connection must recover the reservation and skip the leased item.
 		let mut other = store.pool.begin(&scope).await.unwrap();
-		let mut loaded = super::super::super::journal::read(&mut *other, card.id)
+		let mut loaded = super::super::super::journal::read(&mut *other, card)
 			.await
 			.unwrap()
 			.unwrap();
@@ -3056,24 +3226,19 @@ mod tests {
 			matches_snapshot(&loaded, &candidate_p1),
 			"fresh verdict was fenced by its own reload"
 		);
-		let sibling = next_judge_candidate(
-			&mut other,
-			&mut loaded,
-			creator_run.id,
-			card.id,
-			&BTreeSet::new(),
-		)
-		.await
-		.unwrap()
-		.unwrap();
-		assert_eq!(sibling.item_task_id, t2.id);
+		let sibling =
+			next_judge_candidate(&mut other, &mut loaded, creator, card, &BTreeSet::new())
+				.await
+				.unwrap()
+				.unwrap();
+		assert_eq!(sibling.item_task_id, second_task);
 		other.rollback().await.unwrap();
 
 		// Exercise both write paths under a real Card lock. Feeding the
 		// driver's original error through the evidence path after release
 		// distinguishes retry from a persisted provider failure.
 		let mut holder = store.pool.begin(&scope).await.unwrap();
-		super::super::super::settlement::lock_card_thread(&mut *holder, card.id)
+		super::super::super::settlement::lock_card_thread(&mut *holder, card)
 			.await
 			.unwrap()
 			.unwrap();
@@ -3122,7 +3287,7 @@ mod tests {
 			.unwrap_err();
 		assert!(err.has_database_code("55P03"), "{err:?}");
 		let mut check = store.pool.begin(&scope).await.unwrap();
-		let after_busy = super::super::super::journal::read(&mut *check, card.id)
+		let after_busy = super::super::super::journal::read(&mut *check, card)
 			.await
 			.unwrap()
 			.unwrap();
@@ -3139,7 +3304,7 @@ mod tests {
 		for failure in 1_u32..=4 {
 			if failure > 1 {
 				let mut tx = store.pool.begin(&scope).await.unwrap();
-				let mut loaded = super::super::super::journal::read(&mut *tx, card.id)
+				let mut loaded = super::super::super::journal::read(&mut *tx, card)
 					.await
 					.unwrap()
 					.unwrap();
@@ -3152,7 +3317,7 @@ mod tests {
 						JournalChange::JudgeLease {
 							queue: "pages".into(),
 							item: "p1".into(),
-							task: t1.id,
+							task: first,
 							attempt: 1,
 							generation: u64::from(failure),
 							action: JudgeAction::Reserve,
@@ -3178,12 +3343,11 @@ mod tests {
 				// The first paid provider failure is cooling down. A fresh
 				// activation still takes and applies the sibling's own lease.
 				let mut pass = SettlementPass::default();
-				let sibling =
-					advance_under_lock(&fed, &scope, card.id, creator_run.id, true, &mut pass)
-						.await
-						.unwrap()
-						.expect("a provider outage on p1 blocked p2");
-				assert_eq!(sibling.item_task_id, t2.id);
+				let sibling = advance_under_lock(&fed, &scope, card, creator, true, &mut pass)
+					.await
+					.unwrap()
+					.expect("a provider outage on p1 blocked p2");
+				assert_eq!(sibling.item_task_id, second_task);
 				settle_candidate(&fed, &scope, &sibling, Ok((Decision::Changed, None)), true)
 					.await
 					.unwrap();
@@ -3191,7 +3355,7 @@ mod tests {
 		}
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let final_saved = super::super::super::journal::read(&mut *tx, card.id)
+		let final_saved = super::super::super::journal::read(&mut *tx, card)
 			.await
 			.unwrap()
 			.unwrap();
@@ -3229,7 +3393,7 @@ mod tests {
 		);
 		tx.commit().await.unwrap();
 
-		let ledger = store.run_inputs(&scope, creator_run.id).await.unwrap();
+		let ledger = store.run_inputs(&scope, creator).await.unwrap();
 		assert!(
 			ledger
 				.iter()

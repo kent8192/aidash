@@ -113,6 +113,8 @@ fn read_action(action: &str) -> bool {
 
 #[derive(Default)]
 pub(crate) struct AccessTransaction {
+	pub(crate) queue_starts:
+		Option<Box<crate::authorization::execution::conductor::work_queues::PendingStarts>>,
 	transaction: Option<crate::database::native::Transaction>,
 	/// Admissions proven on this physical transaction. Their distribution, catalog and
 	/// policy locks last exactly as long, so the record ends with the transaction or
@@ -139,6 +141,7 @@ impl AccessTransaction {
 	fn new(transaction: crate::database::native::Transaction) -> Self {
 		Self {
 			transaction: Some(transaction),
+			queue_starts: None,
 			admissions: Default::default(),
 			admissions_epoch: 0,
 			live_nodes: Default::default(),
@@ -243,6 +246,7 @@ impl AccessTransaction {
 	}
 
 	fn take(&mut self) -> Option<crate::database::native::Transaction> {
+		self.queue_starts = None;
 		self.admissions.clear();
 		self.live_nodes.clear();
 		self.forget_threads();
@@ -1091,12 +1095,16 @@ impl Access {
 		let tx = self.tx.try_native_mut()?;
 		let rows = Self::take_decisions(&mut self.pending_decisions);
 		Authorization::record_rows(tx, &self.identity.tenant, rows).await?;
+		let starts = self.tx.queue_starts.take();
 		let previous = self
 			.tx
 			.take()
 			.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?;
 		previous.commit().await?;
 		self.written_decisions();
+		if let Some(starts) = starts {
+			starts.after_commit().await;
+		}
 		Ok(())
 	}
 
@@ -1874,8 +1882,13 @@ impl Access {
 	}
 
 	pub async fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+		let starts = self.tx.queue_starts.take();
 		let tx = self.tx.take();
-		self.complete(tx, result).await
+		let value = self.complete(tx, result).await?;
+		if let Some(starts) = starts {
+			starts.after_commit().await;
+		}
+		Ok(value)
 	}
 
 	/// Keep the policy and credential locks while transferring the same physical

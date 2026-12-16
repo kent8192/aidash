@@ -1098,7 +1098,12 @@ pub(crate) async fn start_with(
 		conductor::set_participant_mode(access, thread, mode).await?;
 	}
 	if handoff["team_wait"] == true {
-		run.recovery.team_tasks = serde_json::from_value(handoff["team_tasks"].clone())?;
+		run.recovery.team_tasks = serde_json::from_value(
+			handoff
+				.get("team_wait_tasks")
+				.unwrap_or(&handoff["team_tasks"])
+				.clone(),
+		)?;
 		run.recovery.team_wait = true;
 	} else {
 		run.recovery.handoff_task = Some(serde_json::from_value(handoff["task_id"].clone())?);
