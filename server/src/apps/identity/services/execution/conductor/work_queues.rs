@@ -453,50 +453,6 @@ impl WorkQueueRuntime {
 		};
 	}
 
-	pub(super) fn set_judge_lease(
-		&mut self,
-		item_id: &str,
-		until: Option<DateTime<Utc>>,
-		bump_generation: bool,
-	) {
-		let next_executions = self
-			.executions
-			.iter()
-			.map(|(id, existing)| {
-				let mut copy = existing.clone();
-				if id == item_id {
-					copy.judge_until = until;
-					if bump_generation {
-						copy.judge_generation = copy.judge_generation.saturating_add(1);
-					}
-				}
-				(id.clone(), copy)
-			})
-			.collect();
-		self.replace_executions(next_executions);
-	}
-
-	pub(super) fn record_judge_not_yet_attempt(&mut self, item_id: &str) -> Option<u32> {
-		let current = self
-			.executions
-			.get(item_id)
-			.map(|e| e.judge_not_yet_attempts)?;
-		let next_count = current.saturating_add(1);
-		let next_executions = self
-			.executions
-			.iter()
-			.map(|(id, existing)| {
-				let mut copy = existing.clone();
-				if id == item_id {
-					copy.judge_not_yet_attempts = next_count;
-				}
-				(id.clone(), copy)
-			})
-			.collect();
-		self.replace_executions(next_executions);
-		Some(next_count)
-	}
-
 	#[cfg(test)]
 	pub(crate) fn on_item_settled(
 		&mut self,
@@ -783,9 +739,6 @@ fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueR
 		let mut exec = j_exec.clone();
 		if let Some(cached_exec) = cached.executions.get(id) {
 			ItemExecutionProgress::from_execution(cached_exec).apply_to(&mut exec);
-			exec.judge_until = cached_exec.judge_until;
-			exec.judge_generation = cached_exec.judge_generation;
-			exec.judge_not_yet_attempts = cached_exec.judge_not_yet_attempts;
 		}
 		next_executions.insert(id.clone(), exec);
 	}

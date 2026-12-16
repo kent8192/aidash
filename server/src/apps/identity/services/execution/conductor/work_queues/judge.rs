@@ -16,7 +16,10 @@ use super::{
 };
 use crate::{
 	apps::{
-		execution::{models::subnode_journal::batch, repositories::model_calls},
+		execution::{
+			models::{subnode_journal::batch, subnodes::SubnodeOperationReceipt},
+			repositories::model_calls,
+		},
 		identity::repositories::{budgets, goal_judge},
 		workspaces::repositories::goals,
 	},
@@ -32,7 +35,7 @@ use aidash_domain::{
 	model_call::Purpose,
 	provider::{InputFormat, ModelContext, ModelRequest},
 	registry::AgentConfig,
-	topology::Topology,
+	topology::{Topology, journal::JudgeAction},
 };
 use chrono::Utc;
 use reinhardt::query::{
@@ -70,6 +73,7 @@ fn unavailable(err: Error) -> Result<Decision> {
 
 #[derive(Clone)]
 struct JudgeCandidate {
+	receipt: Option<JudgeReceipt>,
 	queue_name: String,
 	item_id: String,
 	item_task_id: Uuid,
@@ -82,6 +86,74 @@ struct JudgeCandidate {
 	creator_run_id: Uuid,
 	summary: String,
 	participants_summary: Vec<Value>,
+}
+
+/// A paid verdict can outlive an attempt to deliver it. Persist only the parsed
+/// result and the digest of the evidence, alongside the model usage receipt.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct JudgeReceipt {
+	fingerprint: String,
+	judgment: Judgment,
+}
+
+impl JudgeCandidate {
+	fn receipt_key(&self) -> String {
+		format!(
+			"wq-judge-result:{}:a{}:g{}",
+			self.item_task_id, self.attempt, self.exec.judge_generation
+		)
+	}
+
+	fn receipt_identity(&self) -> String {
+		aidash_domain::registry::rules::digest(&json!([
+			"work_queue_judgment",
+			self.root,
+			self.queue_name,
+			self.item_id,
+			self.receipt_key()
+		]))
+	}
+
+	async fn lease(
+		&self,
+		tx: &mut native::Transaction,
+		state: &mut Saved,
+		action: JudgeAction,
+	) -> Result<()> {
+		let generation = if action == JudgeAction::Reserve {
+			self.exec
+				.judge_generation
+				.checked_add(1)
+				.ok_or_else(|| Error::Conflict("Judge generation exhausted".into()))?
+		} else {
+			self.exec.judge_generation
+		};
+		state
+			.change(
+				&mut **tx,
+				super::JournalChange::JudgeLease {
+					queue: self.queue_name.clone(),
+					item: self.item_id.clone(),
+					attempt: self.attempt,
+					task: self.item_task_id,
+					generation,
+					action,
+				},
+				format!(
+					"judge-lease:{}:a{}:g{generation}:{action:?}",
+					self.item_task_id, self.attempt
+				),
+			)
+			.await?;
+		sync_queue(state, &self.queue_name)?;
+		Ok(())
+	}
+
+	async fn reserve(&mut self, tx: &mut native::Transaction, state: &mut Saved) -> Result<()> {
+		self.lease(tx, state, JudgeAction::Reserve).await?;
+		self.exec = state.runtime.queues[&self.queue_name].executions[&self.item_id].clone();
+		Ok(())
+	}
 }
 
 struct PreparedJudgeCall {
@@ -128,7 +200,13 @@ pub(crate) async fn settle_ready_items(
 			match evidence::collect(f, scope, &candidate).await {
 				Err(err) => unavailable(err).map(|d| (d, None)),
 				Ok(snapshot) => {
-					let decision = if let Some(judgment) = snapshot.refusal() {
+					let decision = if let Some(receipt) = &candidate.receipt {
+						Ok(if receipt.fingerprint == snapshot.fingerprint {
+							Decision::Verdict(receipt.judgment.clone())
+						} else {
+							Decision::Changed
+						})
+					} else if let Some(judgment) = snapshot.refusal() {
 						Ok(Decision::Verdict(judgment))
 					} else if let Some(goal) = &candidate.goal {
 						run_item_goal_judge(f, scope, &candidate, goal, &snapshot).await
@@ -343,7 +421,15 @@ async fn advance_under_lock(
 				held,
 			)
 			.await?;
-			if changed || chosen.is_some() {
+			if let Some(candidate) = &mut chosen
+				&& candidate.receipt.is_none()
+			{
+				candidate
+					.reserve(access.tx.native_mut(), &mut state)
+					.await?;
+				changed = true;
+			}
+			if changed {
 				persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
 			}
 			Ok(())
@@ -676,8 +762,7 @@ async fn next_judge_candidate(
 					if !matches!(
 						exec.phase,
 						ItemPhase::ReadyToJudge | ItemPhase::JudgmentHold
-					) || exec.judge_until.is_some_and(|deadline| deadline > now)
-					{
+					) {
 						return None;
 					}
 					let rec = queue_rt.state.items.get(item_id)?;
@@ -694,9 +779,9 @@ async fn next_judge_candidate(
 							return None;
 						}
 					}
-					if exec.phase == ItemPhase::JudgmentHold
-						&& (held.contains(&item_task_id)
-							|| queue_rt.state.running_count()
+					if held.contains(&item_task_id)
+						|| (exec.phase == ItemPhase::JudgmentHold
+							&& queue_rt.state.running_count()
 								>= queue_rt.state.scaler.effective_limit() as usize)
 					{
 						return None;
@@ -721,7 +806,6 @@ async fn next_judge_candidate(
 			.queues
 			.get_mut(&queue_name)
 			.ok_or(Error::Forbidden)?;
-		queue_rt.set_judge_lease(&item_id, Some(now + chrono::Duration::minutes(5)), true);
 		let rec = queue_rt.state.items.get(&item_id).ok_or(Error::Forbidden)?;
 		let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden)?;
 		let summary = collect_item_summary(exec, &item_id);
@@ -737,7 +821,8 @@ async fn next_judge_candidate(
 				})
 			})
 			.collect();
-		return Ok(Some(JudgeCandidate {
+		let mut candidate = JudgeCandidate {
+			receipt: None,
 			queue_name,
 			item_id,
 			item_task_id,
@@ -750,7 +835,24 @@ async fn next_judge_candidate(
 			creator_run_id,
 			summary,
 			participants_summary,
-		}));
+		};
+		if let Some(deadline) = exec.judge_until {
+			let stream = state.stream.as_ref().ok_or(Error::Forbidden)?;
+			candidate.receipt = SubnodeOperationReceipt::replay(
+				&mut **tx,
+				&stream.tenant,
+				creator_run_id,
+				&candidate.receipt_key(),
+				&candidate.receipt_identity(),
+			)
+			.await?
+			.map(serde_json::from_value)
+			.transpose()?;
+			if candidate.receipt.is_none() && deadline > now {
+				continue;
+			}
+		}
+		return Ok(Some(candidate));
 	}
 	Ok(None)
 }
@@ -785,12 +887,14 @@ fn matches_snapshot(state: &Saved, c: &JudgeCandidate) -> bool {
 		return false;
 	};
 	state.runtime.stopped.is_none()
+		&& state.state.stopped.is_none()
 		&& !rec.status.is_terminal()
 		&& rec.child_task_id == Some(c.item_task_id)
 		&& rec.attempts.max(1) == c.attempt
 		&& rec.output_dir == c.output_dir
 		&& exec.revision == c.exec.revision
 		&& exec.phase == c.exec.phase
+		&& exec.judge_until.is_some() == c.exec.judge_until.is_some()
 		&& exec.judge_generation == c.exec.judge_generation
 		&& exec.judge_not_yet_attempts == c.judge_round
 		&& exec.next_seq == c.exec.next_seq
@@ -882,6 +986,24 @@ async fn run_item_goal_judge(
 							.as_ref()
 							.and_then(|r| r.reported.cost.map(|c| c.nanocredits)),
 						Utc::now(),
+					)
+					.await?;
+				}
+				if let Ok(answer) = &response
+					&& answer.tool_calls.is_empty()
+					&& let Ok(judgment) = Judgment::parse(&answer.text)
+				{
+					let receipt = JudgeReceipt {
+						fingerprint: snapshot.fingerprint.clone(),
+						judgment,
+					};
+					SubnodeOperationReceipt::save(
+						tx,
+						&prepared.tenant,
+						candidate.creator_run_id,
+						&candidate.receipt_key(),
+						&candidate.receipt_identity(),
+						serde_json::to_value(receipt)?,
 					)
 					.await?;
 				}
@@ -1199,8 +1321,12 @@ async fn record_judge_failure(
 			if item_task.status.is_terminal() {
 				return Ok(());
 			}
+			if candidate.exec.judge_until.is_some() {
+				candidate
+					.lease(access.tx.native_mut(), &mut state, JudgeAction::Release)
+					.await?;
+			}
 			if let Some(queue_rt) = state.runtime.queues.get_mut(&candidate.queue_name) {
-				queue_rt.set_judge_lease(&candidate.item_id, None, false);
 				queue_rt.update_progress(&candidate.item_id, |prog| {
 					super::push_progress_event(
 						prog,
@@ -1346,6 +1472,15 @@ async fn apply_judgment_and_dispatch(
 			} else {
 				decision
 			};
+			let action = if matches!(decision, Decision::Verdict(j) if j.verdict == Verdict::NotYet)
+			{
+				JudgeAction::NotYet
+			} else {
+				JudgeAction::Release
+			};
+			candidate
+				.lease(access.tx.native_mut(), &mut state, action)
+				.await?;
 			let park = matches!(decision, Decision::Hold(_));
 			if !matches!(decision, Decision::Changed) && park != was_held {
 				state
@@ -1372,7 +1507,6 @@ async fn apply_judgment_and_dispatch(
 					.queues
 					.get_mut(&candidate.queue_name)
 					.ok_or(Error::Forbidden)?;
-				queue.set_judge_lease(&candidate.item_id, None, false);
 				if let Some(before) = snapshot {
 					let mut history = before.history.clone();
 					history["outcome"] = match decision {
@@ -1619,8 +1753,6 @@ async fn apply_judgment_and_dispatch(
 						.unwrap_or_default();
 					let outcome = if let Some(queue_rt) =
 						state.runtime.queues.get_mut(&candidate.queue_name)
-						&& let Some(not_yet_attempt) =
-							queue_rt.record_judge_not_yet_attempt(&candidate.item_id)
 						&& let Some(exec_ro) = queue_rt.executions.get(&candidate.item_id).cloned()
 					{
 						queue_rt
@@ -1628,7 +1760,7 @@ async fn apply_judgment_and_dispatch(
 								reopen_progress_on_not_yet(
 									&exec_ro,
 									prog,
-									not_yet_attempt,
+									exec_ro.judge_not_yet_attempts,
 									&fallback_doc,
 									&candidate.queue_name,
 									&candidate.item_id,
@@ -1899,6 +2031,7 @@ mod tests {
 	fn judge_attempt_identity_separates_not_yet_rounds_and_links_parse_retry() {
 		let item_task_id = Uuid::new_v4();
 		let mut candidate = JudgeCandidate {
+			receipt: None,
 			queue_name: "pages".into(),
 			item_id: "page-1".into(),
 			item_task_id,
@@ -2803,7 +2936,7 @@ mod tests {
 		}
 		sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
 		super::sync_queue(&mut saved, "pages").unwrap();
-		let candidate_p1 = next_judge_candidate(
+		let mut candidate_p1 = next_judge_candidate(
 			access.tx.native_mut(),
 			&mut saved,
 			creator_run.id,
@@ -2814,6 +2947,10 @@ mod tests {
 		.unwrap()
 		.unwrap();
 		assert_eq!(candidate_p1.item_id, "p1");
+		candidate_p1
+			.reserve(access.tx.native_mut(), &mut saved)
+			.await
+			.unwrap();
 		super::persist_state_in_tx(&mut **access.tx, card.id, &mut saved)
 			.await
 			.unwrap();
