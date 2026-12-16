@@ -194,11 +194,17 @@ jobs:
     needs: scope
     if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    # A serial cold build precedes the 140-minute capability run (run 49440555409).
+    timeout-minutes: 300
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
+      # Since #1289 the server crate exhausts hosted Runner memory when its
+      # library, binaries or test targets compile in parallel: the Runner
+      # receives a shutdown signal during the server build (run 49749208949).
+      # Backend Clippy hit the same limit and serializes the same way (0ab99ca745).
+      CARGO_BUILD_JOBS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -679,6 +685,9 @@ jobs:
     runs-on: ubuntu-latest
     # Cold builds and crash recovery precede the serial golden path scenarios.
     timeout-minutes: 360
+    env:
+      # Serialize the server build; see the isolated-runner job.
+      CARGO_BUILD_JOBS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -709,6 +718,9 @@ jobs:
     runs-on: ubuntu-latest
     # A golden path failure must not hide the browser suite, so it runs against the setup alone.
     timeout-minutes: 360
+    env:
+      # Serialize the server build; see the isolated-runner job.
+      CARGO_BUILD_JOBS: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -739,6 +751,8 @@ jobs:
     env:
       COMPOSE_FILE: tests/fixtures/compose.yaml
       COMPOSE_PROJECT_NAME: aidash-bruno
+      # Serialize the server build; see the isolated-runner job.
+      CARGO_BUILD_JOBS: "1"
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
