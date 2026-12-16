@@ -184,6 +184,103 @@ async fn native_request_bytes_match_the_multi_round_golden_fixture(mut canonical
 #[case::chat(false)]
 #[case::responses(true)]
 #[tokio::test]
+async fn service_guidance_follows_discovery_without_changing_the_request_head(
+	mut canonical: Fixture,
+	#[case] responses: bool,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	Arc::get_mut(&mut canonical.backend.0)
+		.unwrap()
+		.plan_connection = responses;
+	canonical.run.context = multi_round_journal();
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			on_demand_service_guidance: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+	for (step, name) in [None, Some("private-search"), Some("private-help"), None]
+		.into_iter()
+		.enumerate()
+	{
+		Arc::get_mut(&mut canonical.backend.0)
+			.unwrap()
+			.external_services = name
+			.map(|id| vec![service_line(id, &["GET"], "untrusted description")])
+			.unwrap_or_default();
+		assert!(advance_sources(&mut canonical).await.is_err());
+		keep_step_state(
+			&mut canonical.run,
+			&canonical.backend.0.requests.lock().unwrap()[step],
+		);
+		let id = format!("call-{}", step + 4);
+		canonical
+			.run
+			.context
+			.push(turn(4 + step as i64, "", &[&id]));
+		canonical.run.context.push(result(
+			&id,
+			"workspace_read",
+			json!({"kind":"task"}),
+			json!({"title":"Task"}),
+		));
+		canonical.run.step += 1;
+	}
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 4);
+	for (turn, request) in requests.iter().enumerate() {
+		assert_eq!(request.instructions, requests[0].instructions);
+		assert_eq!(request.tools, requests[0].tools);
+		assert!(!request.instructions.contains("current_services"));
+		let native = native_context(request);
+		if turn > 0 {
+			assert!(
+				native
+					.history
+					.starts_with(&native_context(&requests[turn - 1]).history)
+			);
+		}
+		let history = serde_json::to_string(&native.history).unwrap();
+		assert!(!history.contains("private-"));
+		assert!(!history.contains("untrusted description"));
+		// Earlier guidance is still visible. Only the latest state applies.
+		let current = native
+			.history
+			.iter()
+			.rev()
+			.find(|message| matches!(message, NativeMessage::StepState { .. }));
+		let guidance = match current {
+			Some(NativeMessage::StepState {
+				harness: Some(harness),
+				..
+			}) => {
+				assert_eq!(
+					harness.trust,
+					aidash_domain::projection::native::Trust::Aidash
+				);
+				harness.content["turn_instructions"]
+					.as_array()
+					.is_some_and(|paragraphs| {
+						paragraphs
+							.iter()
+							.any(|p| p.as_str() == Some(SERVICE_DISCOVERY))
+					})
+			}
+			_ => false,
+		};
+		assert_eq!(guidance, matches!(turn, 1 | 2));
+		assert_eq!(native.volatile.contains("private-search"), turn == 1);
+		assert_eq!(native.volatile.contains("private-help"), turn == 2);
+	}
+}
+
+#[rstest]
+#[case::chat(false)]
+#[case::responses(true)]
+#[tokio::test]
 async fn first_journal_tools_follow_the_existing_head_after_offload(
 	mut canonical: Fixture,
 	#[case] responses: bool,
@@ -222,6 +319,11 @@ async fn first_journal_tools_follow_the_existing_head_after_offload(
 	assert_eq!(requests[1].tools[3].name, "journal_search");
 	assert_eq!(requests[1].tools, requests[2].tools);
 	assert_eq!(requests[0].instructions, requests[1].instructions);
+	assert!(
+		requests[0]
+			.instructions
+			.contains("Use only the latest current_services")
+	);
 }
 
 #[rstest]

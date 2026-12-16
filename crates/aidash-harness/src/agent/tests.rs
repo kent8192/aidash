@@ -107,6 +107,7 @@ struct State {
 	start_memory: Option<Value>,
 	start_memory_error: Option<fn() -> Error>,
 	extra_context_sources: Vec<(ContextSourcePhase, String, Value)>,
+	external_services: Vec<ExternalServiceLine>,
 	conversation_memory: bool,
 	source_receipts: bool,
 	source_volatility: Option<context::source::Volatility>,
@@ -1370,6 +1371,10 @@ impl ExecutionAuthority for Backend {
 
 #[async_trait]
 impl ExecutionEnvironment for Backend {
+	async fn external_services(&self, _run: &Run) -> Result<Vec<ExternalServiceLine>> {
+		Ok(self.0.external_services.clone())
+	}
+
 	async fn run_start_memory(&self, run: &Run, _task: &Task) -> Result<Option<StartMemory>> {
 		if let Some(error) = self.0.start_memory_error {
 			return Err(error());
@@ -1921,6 +1926,7 @@ fn fixture() -> Fixture {
 		start_memory: None,
 		start_memory_error: None,
 		extra_context_sources: vec![],
+		external_services: vec![],
 		conversation_memory: false,
 		source_receipts: false,
 		source_volatility: None,

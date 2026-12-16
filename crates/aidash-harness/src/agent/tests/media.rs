@@ -110,6 +110,16 @@ async fn infer_with_backend(
 	selections: &[ModelMedia],
 	backend: Backend,
 ) -> Result<Value> {
+	let (request, _) = prepare_media(context, model, selections, backend).await?;
+	Ok(request.input_body())
+}
+
+async fn prepare_media(
+	context: &mut Context,
+	model: &ModelConfig,
+	selections: &[ModelMedia],
+	backend: Backend,
+) -> Result<(ModelRequest, media_history::Replay)> {
 	let mut batch = resolve_model_input_media(
 		&backend,
 		Some(&backend),
@@ -124,7 +134,7 @@ async fn infer_with_backend(
 		..Default::default()
 	};
 	let pending = media_history::bind_new(context, selections, &mut batch, &mut request);
-	media_history::replay(
+	let replay = media_history::replay(
 		context,
 		Some(&backend),
 		model,
@@ -133,7 +143,7 @@ async fn infer_with_backend(
 		&mut request,
 	)
 	.await?;
-	Ok(request.input_body())
+	Ok((request, replay))
 }
 
 fn after_read<'a>(body: &'a Value, id: &str) -> &'a [Value] {
@@ -501,6 +511,118 @@ fn resolve_page(selections: &[ModelMedia]) -> Result<Vec<ContentPart>> {
 		ContentPart::Text(format!("Page {} of {}", page.page, page.source_path)),
 		part,
 	])
+}
+
+// A sliding cap rewrites an early item on every subsequent page. Count
+// actual changes in the encoded message array, including a worker restart.
+#[rstest::rstest]
+#[case::one("1", 512_000, 1, 23)]
+#[case::two("2", 512_000, 2, 22)]
+#[case::four("4", 512_000, 4, 10)]
+#[case::eight("8", 512_000, 8, 6)]
+#[case::token_limited("8", 128_000, 2, 22)]
+#[tokio::test]
+async fn sequential_pages_limit_prefix_rewrites_without_exceeding_the_image_budget(
+	#[case] cap: &str,
+	#[case] window: usize,
+	#[case] limit: usize,
+	#[case] batched_rewrites: usize,
+) {
+	let mut route = model();
+	route.context_window = window;
+	for batched in [false, true] {
+		let mut features = json!({"images":cap, "rendering":true});
+		if batched {
+			features["batch_image_eviction"] = json!(true);
+		}
+		let mut context = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			cache_pin: Some(
+				serde_json::from_value(json!({
+					"features": features, "salt_version": 1,
+				}))
+				.unwrap(),
+			),
+			..Default::default()
+		};
+		let mut previous = vec![];
+		let mut rewrites = 0;
+		for page in 1..=25 {
+			if page == 13 {
+				context = serde_json::from_value(json!(context)).unwrap();
+			}
+			let (selection, _) = page_input(page);
+			read(&mut context, selection.clone());
+			let backend = fixture_with(|s| s.media_resolver = Some(resolve_page)).backend;
+			let (request, replay) = prepare_media(&mut context, &route, &[selection], backend)
+				.await
+				.unwrap();
+			let delivered = media_history::accepted_page_images(&request)
+				.into_iter()
+				.map(|value| value.page)
+				.collect::<Vec<_>>();
+			assert!(delivered.len() <= limit + 1);
+			assert!(delivered.len() >= if page > 1 { 2 } else { 1 });
+			assert_eq!(
+				delivered,
+				(page + 1 - delivered.len() as u32..=page).collect::<Vec<_>>()
+			);
+			let messages = request.input_body()["messages"].as_array().unwrap().clone();
+			let rewritten = !messages.starts_with(&previous);
+			assert_eq!(
+				rewritten,
+				context.media_replay.left_out_through != replay.state.left_out_through,
+				"page {page}"
+			);
+			rewrites += usize::from(rewritten);
+			previous = messages;
+			context.media_replay = replay.state;
+		}
+		assert_eq!(
+			rewrites,
+			if batched {
+				batched_rewrites
+			} else {
+				24 - limit
+			}
+		);
+		let revoked = inference(&mut context, &route, &[], |_| Err(Error::Forbidden))
+			.await
+			.unwrap();
+		assert!(!revoked.to_string().contains("base64,"));
+	}
+}
+
+#[tokio::test]
+async fn a_batch_at_the_image_cap_leaves_intervening_audio_in_place() {
+	use aidash_domain::projection::rollout::{Features, ImageCap, Pin};
+	let mut context = Context {
+		native_revision: ProjectionVersion::NativeV4,
+		cache_pin: Some(Pin {
+			features: Features {
+				images: Some(ImageCap::Four),
+				batch_image_eviction: true,
+				..Default::default()
+			},
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	let mut route = model();
+	route.context_window = 512_000;
+	for id in [10, 1, 11, 12, 13, 14] {
+		read(&mut context, attachment(id));
+	}
+	let body = inference(&mut context, &route, &[], resolve).await.unwrap();
+	assert_eq!(after_read(&body, "read-1").len(), 1);
+	assert_eq!(
+		after_read(&body, "read-3")[1]["input_audio"]["format"],
+		"wav"
+	);
+	assert_eq!(
+		body.to_string().matches("\"type\":\"image_url\"").count(),
+		4
+	);
 }
 
 #[tokio::test]

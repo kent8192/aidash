@@ -32,9 +32,16 @@ impl ImageCap {
 #[serde(default, deny_unknown_fields)]
 pub struct Features {
 	pub rendering: bool,
+	/// Keep the unchanging service instructions with turn requirements,
+	/// only on Runs that receive a discovery listing.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub on_demand_service_guidance: bool,
 	/// A request to use a probed route. This never bypasses ADR 0188.
 	pub exposure: bool,
 	pub images: Option<ImageCap>,
+	/// Apply the ADR 0208 eviction batch to the retained-image pilot too.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub batch_image_eviction: bool,
 	pub model_calls: bool,
 	pub tool_results: bool,
 	/// A threshold selected offline from frozen route comparisons. It may
@@ -44,6 +51,11 @@ pub struct Features {
 }
 
 impl Features {
+	pub(crate) fn valid(self) -> bool {
+		(!self.batch_image_eviction || self.images.is_some())
+			&& (!self.on_demand_service_guidance || self.rendering)
+	}
+
 	pub fn compaction_threshold(self, registered: usize) -> usize {
 		self.compaction_tokens
 			.map_or(registered, |target| registered.min(target.get() as usize))
@@ -91,7 +103,10 @@ impl Context {
 		let Some(route) = matched.next() else {
 			return;
 		};
-		if matched.next().is_some() || route.features == Features::default() {
+		if matched.next().is_some()
+			|| route.features == Features::default()
+			|| !route.features.valid()
+		{
 			return;
 		}
 		if route.features.rendering {
@@ -139,6 +154,16 @@ mod tests {
 		recovered.pin_native_cache(&[], 9);
 		assert_eq!(recovered.cache_pin.unwrap().salt_version, 7);
 		assert_eq!(recovered.cache_features().images, Some(ImageCap::Four));
+		assert!(!recovered.cache_features().batch_image_eviction);
+		assert!(
+			serde_json::to_value(&recovered).unwrap()["cache_pin"]["features"]
+				.get("batch_image_eviction")
+				.is_none()
+		);
+		let mut invalid = stored.clone();
+		invalid["cache_pin"]["features"] =
+			serde_json::json!({"rendering":true,"batch_image_eviction":true});
+		assert!(serde_json::from_value::<Context>(invalid).is_err());
 		stored["native_revision"] = serde_json::json!("native_v4");
 		assert!(serde_json::from_value::<Context>(stored).is_err());
 	}
@@ -175,9 +200,26 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case(Features{batch_image_eviction:true,..Features::default()})]
+	#[case(Features{on_demand_service_guidance:true,..Features::default()})]
+	fn dependent_settings_alone_cannot_activate_a_pilot(#[case] features: Features) {
+		let model = EntityRef {
+			id: "fixture".into(),
+			version: "1.0.0".into(),
+		};
+		let routes = [Route {
+			model: model.clone(),
+			features,
+		}];
+		assert_eq!(admit(model, &routes).cache_pin, None);
+	}
+
+	#[rstest]
 	#[case(Features{rendering:true,..Features::default()})]
+	#[case(Features{rendering:true,on_demand_service_guidance:true,..Features::default()})]
 	#[case(Features{exposure:true,..Features::default()})]
 	#[case(Features{images:Some(ImageCap::Four),..Features::default()})]
+	#[case(Features{images:Some(ImageCap::Four),batch_image_eviction:true,..Features::default()})]
 	#[case(Features{model_calls:true,..Features::default()})]
 	#[case(Features{tool_results:true,..Features::default()})]
 	fn rollback_only_changes_new_admissions_for_the_selected_model(#[case] features: Features) {

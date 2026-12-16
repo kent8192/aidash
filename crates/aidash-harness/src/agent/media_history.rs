@@ -260,9 +260,20 @@ pub(super) async fn replay(
 				.as_mut()
 				.is_some_and(|budget| !budget.admit(cost))
 		{
-			// Overflow rewrites precisely the older prefix. The pilot retains
-			// the full declared cap even when the legacy quarter is larger.
-			replay.omit_through(anchor.key, pending);
+			// Amortize a genuine overflow the same way as the route limit.
+			// Never evict extra audio to make room in an image-only budget.
+			// Old pins still replace only the images beyond their limit.
+			let start = eviction_start(residents.len(), index);
+			let batch = context.cache_features().batch_image_eviction
+				&& residents[start..index]
+					.iter()
+					.all(|(item, _)| !item.reference.audio);
+			let through = if batch {
+				residents[start].0.key
+			} else {
+				anchor.key
+			};
+			replay.omit_through(through, pending);
 			break;
 		}
 		if cost.bytes > 0 && !limits.admit(cost) {

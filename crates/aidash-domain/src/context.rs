@@ -340,7 +340,7 @@ impl<'de> Deserialize<'de> for Context {
 			(NativeV4, Some(pin)) => !pin.features.rendering && pin.features != Default::default(),
 			_ => false,
 		};
-		if !valid {
+		if !valid || stored.cache_pin.is_some_and(|pin| !pin.features.valid()) {
 			return Err(D::Error::custom(
 				"Native cache settings disagree with the pinned rendering",
 			));
