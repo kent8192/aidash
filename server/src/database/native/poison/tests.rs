@@ -43,7 +43,11 @@ async fn aborted_transaction_without_a_remembered_error_is_not_transient(
 	// Arrange: abort the transaction on the raw executor, behind the guard.
 	let database = database.await;
 	let pool = database.pool().await;
-	let mut raw = pool.connection.begin().await.unwrap();
+	use reinhardt::db::backends::{DatabaseBackend, PostgresBackend};
+	let mut raw = PostgresBackend::new(pool.driver().clone())
+		.begin()
+		.await
+		.unwrap();
 	raw.execute("SELEC 1", vec![]).await.unwrap_err();
 	let mut guarded = Remembering::new(raw);
 

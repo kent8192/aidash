@@ -165,9 +165,9 @@ async fn judge(f: &Federation, tenant: &str, thread: Uuid, id: Uuid) -> Result<(
 		// The verdict and its usage commit together. A replica taking over
 		// settlement reuses that verdict even if the provider process exited.
 		let recorded: Option<serde_json::Value> = native::query_scalar(
-			&Query::select()
+			&crate::apps::execution::models::event_records::readable(&mut **access.tx)
+				.await?
 				.column(Alias::new("data"))
-				.from(Alias::new("events"))
 				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 				.and_where(Expr::col("kind").eq("thread.reopen_judged"))
 				.and_where(Expr::cust("data ->> 'message_id'").eq(Expr::value(id.to_string())))

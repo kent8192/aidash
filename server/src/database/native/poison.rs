@@ -7,25 +7,62 @@
 //! transaction passes through it, whichever API issued the statement. Streams are
 //! the one exception: their per-row errors are not observed. A `COMMIT` of an
 //! aborted transaction would silently roll back, so it fails with the cause.
+use crate::apps::execution::models::event_records::publication::{Publication, SETTING};
 use reinhardt::db::backends::error::{DatabaseError, PgvectorOperationKind, Result};
 use reinhardt::db::backends::types::{RowLockCapabilities, RowStream};
 use reinhardt::db::backends::{DatabaseType, QueryResult, QueryValue, Row, TransactionExecutor};
 
 const IN_FAILED_TRANSACTION: &str = "25P02";
 
-pub(super) struct Remembering {
+pub(in crate::database) struct Remembering {
 	inner: Box<dyn TransactionExecutor>,
 	/// The database error that most recently aborted the transaction. A statement
 	/// that succeeds proves the transaction is not aborted, so it clears this.
 	aborted_by: Option<DatabaseError>,
+	staged_events: bool,
 }
 
 impl Remembering {
-	pub(super) fn new(inner: Box<dyn TransactionExecutor>) -> Self {
+	pub(in crate::database) fn new(inner: Box<dyn TransactionExecutor>) -> Self {
 		Self {
 			inner,
 			aborted_by: None,
+			staged_events: false,
 		}
+	}
+
+	/// Bind the writer policy to this PostgreSQL transaction before lending
+	/// the executor. PostgreSQL restores the marker and buffered rows together
+	/// on ROLLBACK TO, including nested ORM and erased executor savepoints.
+	pub(in crate::database) async fn stage_events(&mut self) -> Result<()> {
+		use reinhardt::db::orm::execution::convert_values;
+		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
+		let (sql, values) = Query::select()
+			.expr(crate::database::scope::set_config(SETTING, "staged".into()))
+			.build(PostgresQueryBuilder);
+		self.inner.execute(&sql, convert_values(values)).await?;
+		self.staged_events = true;
+		Ok(())
+	}
+
+	/// The only remaining owner action after successful preparation. Keep the
+	/// same borrowed connection through publication and the terminal reply.
+	async fn publish_and_commit(mut self: Box<Self>) -> Result<()> {
+		if !self.staged_events {
+			return self.inner.commit().await;
+		}
+		let mut publication = Publication::default();
+		if let Err(cause) = publication.flush(self.inner.as_mut()).await {
+			let rollback = self.inner.rollback().await;
+			publication.aborted(&cause, rollback.is_ok());
+			if let Err(error) = rollback {
+				tracing::warn!(%error, "could not roll back event publication");
+			}
+			return Err(cause);
+		}
+		let committed = self.inner.commit().await;
+		publication.finished(true, committed.is_ok());
+		committed
 	}
 
 	fn observe<T>(&mut self, result: Result<T>) -> Result<T> {
@@ -258,18 +295,14 @@ impl TransactionExecutor for Remembering {
 			.await;
 		self.observe(result)
 	}
-	async fn commit(self: Box<Self>) -> Result<()> {
-		// PostgreSQL answers COMMIT on an aborted transaction with a silent
-		// rollback, so a swallowed error must fail the commit instead.
-		match self.aborted_by {
-			Some(aborted_by) => {
-				if let Err(error) = self.inner.rollback().await {
-					tracing::warn!(%error, "rolling back an aborted transaction failed");
-				}
-				Err(aborted_by.into())
+	async fn commit(mut self: Box<Self>) -> Result<()> {
+		if let Some(cause) = self.aborted_by.take() {
+			if let Err(error) = self.inner.rollback().await {
+				tracing::warn!(%error, "rolling back an aborted transaction failed");
 			}
-			None => self.inner.commit().await,
+			return Err(cause.into());
 		}
+		self.publish_and_commit().await
 	}
 	async fn rollback(self: Box<Self>) -> Result<()> {
 		self.inner.rollback().await

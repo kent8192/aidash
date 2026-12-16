@@ -590,23 +590,20 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		InferenceUsage::abandon_superseded(self.tx.executor(), run.id, token).await?;
 		if run.recovery.lease_recoveries > 0 {
 			// Commit claim-time evidence before an Isolated Step can abort the process.
-			let (sql, values) = Query::insert()
-				.into_table(Alias::new("events"))
-				.columns([Alias::new("id"), Alias::new("node"), Alias::new("thread_id"), Alias::new("kind"), Alias::new("data"), Alias::new("tenant")])
-				.from_subquery(Query::select()
-					.expr(Expr::value(Uuid::new_v4()))
-					.expr(Expr::value(run.is_local(node).then(|| run.node.to_string())))
-					.expr(Expr::value(run.is_local(node).then_some(run.thread_id)))
-					.expr(Expr::value("execution.lease_recovery_claimed"))
-					.expr(Expr::value(json!({"run_id": run.id, "task_id": run.task_id, "lease_recoveries": run.recovery.lease_recoveries, "isolated": true})))
-					.expr(crate::database::scope::tenant_of("task_executions", "id", run.id))
-					.to_owned())
-				.build(PostgresQueryBuilder);
-			self.tx
-				.executor()
-				.execute(&sql, convert_values(values))
-				.await
-				.map_err(Error::from)?;
+			crate::apps::execution::models::event_records::activation(
+				self.tx.executor(),
+				run.id,
+				run.is_local(node)
+					.then(|| (run.thread_id, run.node.to_string())),
+				"execution.lease_recovery_claimed",
+				json!({
+					"run_id": run.id,
+					"task_id": run.task_id,
+					"lease_recoveries": run.recovery.lease_recoveries,
+					"isolated": true,
+				}),
+			)
+			.await?;
 			// The previous worker's unsettled Compaction Attempt can never settle.
 			let (sql, values) =
 				crate::apps::execution::repositories::context_journal::abandon_open(run.id)
@@ -672,40 +669,16 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		self.deliver_failure(owned, token, state, Some(reason))
 			.await?;
 		// Preserve the original trigger/event transaction; damaged Context is never read.
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("events"))
-			.columns([
-				Alias::new("id"),
-				Alias::new("node"),
-				Alias::new("thread_id"),
-				Alias::new("kind"),
-				Alias::new("data"),
-				Alias::new("tenant"),
-			])
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(Uuid::new_v4()))
-					.expr(Expr::value(
-						owned.is_local(node).then(|| owned.node.to_string()),
-					))
-					.expr(Expr::value(owned.is_local(node).then_some(owned.thread_id)))
-					.expr(Expr::value("execution.invalid_state"))
-					.expr(Expr::value(
-						json!({"run_id":owned.id,"task_id":owned.task_id,"category":reason}),
-					))
-					.expr(crate::database::scope::tenant_of(
-						"task_executions",
-						"id",
-						owned.id,
-					))
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		self.tx
-			.executor()
-			.execute(&sql, convert_values(values))
-			.await
-			.map_err(Error::from)?;
+		crate::apps::execution::models::event_records::activation(
+			self.tx.executor(),
+			owned.id,
+			owned
+				.is_local(node)
+				.then(|| (owned.thread_id, owned.node.to_string())),
+			"execution.invalid_state",
+			json!({"run_id":owned.id,"task_id":owned.task_id,"category":reason}),
+		)
+		.await?;
 		Ok(())
 	}
 	async fn crash_loop(
@@ -720,40 +693,16 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		self.deliver_failure(owned, token, state, Some(reason))
 			.await?;
 		// Record the Crash Loop Failure in the same transaction as failure delivery.
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("events"))
-			.columns([
-				Alias::new("id"),
-				Alias::new("node"),
-				Alias::new("thread_id"),
-				Alias::new("kind"),
-				Alias::new("data"),
-				Alias::new("tenant"),
-			])
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(Uuid::new_v4()))
-					.expr(Expr::value(
-						owned.is_local(node).then(|| owned.node.to_string()),
-					))
-					.expr(Expr::value(owned.is_local(node).then_some(owned.thread_id)))
-					.expr(Expr::value("execution.crash_loop"))
-					.expr(Expr::value(
-						json!({"run_id":owned.id,"task_id":owned.task_id,"lease_recoveries":lease_recoveries}),
-					))
-					.expr(crate::database::scope::tenant_of(
-						"task_executions",
-						"id",
-						owned.id,
-					))
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		self.tx
-			.executor()
-			.execute(&sql, convert_values(values))
-			.await
-			.map_err(Error::from)?;
+		crate::apps::execution::models::event_records::activation(
+			self.tx.executor(),
+			owned.id,
+			owned
+				.is_local(node)
+				.then(|| (owned.thread_id, owned.node.to_string())),
+			"execution.crash_loop",
+			json!({"run_id":owned.id,"task_id":owned.task_id,"lease_recoveries":lease_recoveries}),
+		)
+		.await?;
 		Ok(())
 	}
 	async fn cancel_unloadable(
