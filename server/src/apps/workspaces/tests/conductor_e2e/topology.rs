@@ -217,6 +217,18 @@ async fn graph_edit(
 	.await
 }
 
+fn participant_id(text: &str) -> Option<&str> {
+	// A request may quote other Participants' ids; its own comes first.
+	["Your Participant id is ", "Participant ID: "]
+		.into_iter()
+		.filter_map(|marker| text.split_once(marker))
+		.min_by_key(|(before, _)| before.len())
+		.and_then(|(_, tail)| {
+			tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
+				.next()
+		})
+}
+
 /// Answer Participant requests by the Participant they come from, leaving the
 /// Conductor on the FIFO script. A Participant is recognised by the id the host
 /// tells it in its first notice; a request with no such id and no
@@ -248,15 +260,12 @@ fn script_participants_then(
 			return None;
 		}
 		let text = request["messages"].to_string();
-		// A request may quote other Participants' ids; its own comes first.
-		let own = ["Your Participant id is ", "Participant ID: "]
-			.into_iter()
-			.filter_map(|marker| text.split_once(marker))
-			.min_by_key(|(before, _)| before.len())
-			.and_then(|(_, tail)| {
-				tail.split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '-'))
-					.next()
-			});
+		let own = participant_id(&text);
+		if run_message_catch_up(request) {
+			return Some(say(
+				"Check each outstanding team result before completing the task.",
+			));
+		}
 		if let Some(queue) = own.and_then(|id| queues.get_mut(id)) {
 			return Some(queue.pop_front().unwrap_or_else(|| idle.clone()));
 		}
@@ -1067,6 +1076,10 @@ async fn a_graph_edit_by_another_writer_waits_for_the_requesters_approval(
 	let (status, posted) = graph_edit(&scenario, &bob, 0, &team, "Use this team.").await;
 	assert_eq!(status, 200, "another writer may send an edit: {posted}");
 	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		call(
 			"topology_apply",
@@ -1109,6 +1122,10 @@ async fn the_conductor_can_decline_a_topology_request_and_say_why(
 	.await;
 	assert_eq!(status, 200, "{posted}");
 	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
 		call("goal_propose", json!({"goal":"Check the report."})),
 		ask_user(
 			"I did not build that team: one worker already covers the request. Keep a single worker?",
@@ -1195,7 +1212,9 @@ async fn a_changed_document_needs_its_request_and_a_new_why(
 		})
 		.await;
 	assert!(
-		result_of(&scenario, 2).contains("Name the Topology Request message behind this change."),
+		result_of(&scenario, 2).contains(
+			"Name the Topology Request message behind this change or supply a migration with new evidence."
+		),
 		"{}",
 		result_of(&scenario, 2)
 	);
@@ -1544,17 +1563,39 @@ async fn an_ask_that_would_deadlock_is_refused_and_the_conductor_is_told(
 /// A Participant with unfinished work cannot be removed, and the refusal names
 /// what is in the way: its Thread, or the Participant itself (decision 29).
 #[rstest::rstest]
+#[case::remove_holder(
+	"Drop b.",
+	|edit: &mut Value| *edit = star_team(&["c"], "Only c is needed."),
+	r#"The new Topology omits holder \"b\" of unfinished work."#
+)]
+#[case::replace_thread(
+	"Replace the review Thread.",
+	|edit: &mut Value| {
+		edit["threads"][0]["id"] = json!("new-link-ab");
+		edit["threads"][0]["why"] = json!("Use a separate review Thread.");
+	},
+	"A Thread with an outstanding ask cannot be removed."
+)]
+#[case::replace_agent(
+	"Swap b.",
+	|edit: &mut Value| {
+		edit["participants"][1]["agent"] = json!("alt@1.0.0");
+		edit["participants"][1]["why"] = json!("Another reviewer takes over this seat.");
+	},
+	"A Participant with unfinished work cannot be removed."
+)]
 #[tokio::test]
 async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
+	#[case] reason: &str,
+	#[case] change: fn(&mut Value),
+	#[case] refusal: &str,
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
 	let first = star_team(&["b", "c"], "Both spokes answer the hub.");
-	let dropped = star_team(&["c"], "Only c is needed.");
-	let mut swapped = star_team(&["b", "c"], "Both spokes answer the hub.");
-	swapped["participants"][1]["agent"] = json!("alt@1.0.0");
-	swapped["participants"][1]["why"] = json!("Another reviewer takes over this seat.");
+	let mut edit = first.clone();
+	change(&mut edit);
 	let scenario = Scenario::open(
 		&fixture,
 		false,
@@ -1581,17 +1622,21 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 		vec![],
 	);
 	tick_until(&scenario, |card| open_questions(card, "b") == 1).await;
-	let mut applies = Vec::new();
-	for (document, reason) in [(&dropped, "Drop b."), (&swapped, "Swap b.")] {
-		let (status, posted) = graph_edit(&scenario, &scenario.token, 1, document, reason).await;
-		assert_eq!(status, 200, "{posted}");
-		applies.push(call(
+	// Only the Conductor acts while the outstanding question parks both members.
+	scenario.respond_with(|_| None);
+	let (status, posted) = graph_edit(&scenario, &scenario.token, 1, &edit, reason).await;
+	assert_eq!(status, 200, "{posted}");
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"thread_read",
+			json!({"kind":"message","id":posted["message_id"]}),
+		),
+		call(
 			"topology_apply",
-			json!({"document":document.to_string(),"revision":1,"request":posted["message_id"]}),
-		));
-	}
-	applies.push(ask_user("Both changes were refused; what now?"));
-	scenario.responses.lock().unwrap().extend(applies);
+			json!({"document":edit.to_string(),"revision":1,"request":posted["message_id"]}),
+		),
+		ask_user("The change was refused. What now?"),
+	]);
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
@@ -1603,20 +1648,29 @@ async fn a_busy_participant_and_its_ask_thread_cannot_be_removed(
 	}
 	assert!(
 		script_is_consumed(&scenario),
-		"the Conductor never saw both refusals"
+		"the Conductor never saw the refusal"
 	);
-	assert!(
-		requests_mentioning(
-			&scenario,
-			"A Thread with an outstanding ask cannot be removed."
-		) >= 1
-	);
-	assert!(
-		requests_mentioning(
-			&scenario,
-			"A Participant with unfinished work cannot be removed."
-		) >= 1
-	);
+	let saw_refusal = scenario.requests.lock().unwrap().iter().any(|request| {
+		request["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|message| {
+				if message["role"] != "tool" {
+					return false;
+				}
+				let Ok(result) =
+					serde_json::from_str::<Value>(&message_text_content(&message["content"]))
+				else {
+					return false;
+				};
+				result["provenance"]["tool"] == "topology_apply"
+					&& result["content"]["error"]
+						.as_str()
+						.is_some_and(|error| error.contains(refusal))
+			})
+	});
+	assert!(saw_refusal, "{refusal}");
 	assert_eq!(scenario.card().await["topology"]["revision"], 1);
 }
 
@@ -2669,10 +2723,27 @@ async fn guide_break_dispatches_a_queue_item_then_collect_returns_to_the_conduct
 	})
 	.await;
 	assert_eq!(card["work_queues"][0]["completed"], 1, "{card}");
+	// A direct Pass carries a delivery reference. The source Card retains
+	// the wave, while the collector gets the checked draft itself.
+	let item = &card["work_queues"][0]["items"][0];
+	assert!(
+		item["wave"].as_str().is_some_and(|id| !id.is_empty()),
+		"{item}"
+	);
+	let inputs = member_inputs(&scenario, "collect").await;
+	let delivery = inputs
+		.iter()
+		.find(|text| text.contains("The draft was checked."))
+		.and_then(|text| {
+			text.lines()
+				.find_map(|line| line.strip_prefix("delivery_ref: "))
+		})
+		.expect("collector receives the checked draft and its delivery reference");
+	Uuid::parse_str(delivery).unwrap();
 	let requests = scenario.requests.lock().unwrap();
 	for (seat, text) in [
 		("Participant ID: finish", "Check the final draft."),
-		("Your Participant id is collect.", "wave"),
+		("Your Participant id is collect.", delivery),
 	] {
 		assert!(
 			requests.iter().any(|request| {
@@ -2812,14 +2883,32 @@ async fn source_queue_keeps_the_selected_entry_for_the_next_batch(
 				"work_handoff",
 				json!({"instruction":"Check the citations."}),
 			),
-			say("First checked."),
-			say(r#"{"verdict":"met","reason":"First checked."}"#),
-			say("Second checked."),
-			say(r#"{"verdict":"met","reason":"Second checked."}"#),
 			ask_user("Both chapters checked. Publish?"),
 		],
 	)
 	.await;
+	// The first result wakes x before the second item is done. Keep the
+	// downstream decision separate from both worker and judge responses.
+	scenario.respond_with(|request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(say(
+				r#"{"verdict":"met","reason":"The citations were checked."}"#,
+			));
+		}
+		if request["tools"].to_string().contains("goal_propose") {
+			return None;
+		}
+		match participant_id(&messages) {
+			Some("b") => Some(say(if messages.contains("Item ID: one") {
+				"First checked."
+			} else {
+				"Second checked."
+			})),
+			Some("x") => Some(ask_user("Which chapter should I forward?")),
+			_ => None,
+		}
+	});
 	register_agents(&scenario, &[("selected", json!({}))]).await;
 	tick_until(&scenario, |card| card["topology"]["revision"] == 1).await;
 	let (status, result) = common::request(
@@ -3103,13 +3192,24 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 		Some(aidash_domain::goal::TaskOutcome::CouldNot)
 	);
 	let inputs = store.run_inputs(&TEST_FIXTURE, scenario.run).await.unwrap();
-	assert_eq!(
-		inputs
-			.iter()
-			.filter(|input| input.content.contains(reason))
-			.count(),
-		1
-	);
+	// The failed item reports the reason directly and settles its bound
+	// work with a wave manifest. Require exactly one notice of each kind.
+	let failures: Vec<_> = inputs
+		.iter()
+		.filter(|input| input.content.contains(reason))
+		.collect();
+	assert_eq!(failures.len(), 2);
+	for event in ["wq-item-fail", "queue-fail"] {
+		let prefix = format!("team-notice:{event}:");
+		assert_eq!(
+			failures
+				.iter()
+				.filter(|input| input.idempotency_key.starts_with(&prefix))
+				.count(),
+			1,
+			"{event}"
+		);
+	}
 	for (link, expected) in [("draft-review", 1), ("review-finish", 0)] {
 		let thread = card["thread_ids"][link].as_str().unwrap();
 		let (status, history) = common::get(
@@ -3196,6 +3296,9 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 					)],
 				)
 			})
+			// The collector hears about missing results. It must not consume
+			// the next reviewer's failure script.
+			.chain(std::iter::once(("collect", vec![ask_user("Can you supply the missing reviews?")])))
 			.collect(),
 		failures.collect(),
 	);
@@ -3323,19 +3426,16 @@ async fn a_queued_reviewer_must_choose_before_the_wave_routes(
 		if request["tools"].to_string().contains("goal_propose") {
 			return None;
 		}
-		if messages.contains("Your Participant id is draft.") {
-			return drafts.pop_front();
+		match participant_id(&messages) {
+			Some("draft") => drafts.pop_front(),
+			Some("collect") => Some(call("work_return", json!({"content":"Collected."}))),
+			_ => children.pop_front(),
 		}
-		if messages.contains("Your Participant id is collect.") {
-			return Some(call("work_return", json!({"content":"Collected."})));
-		}
-		children.pop_front()
 	});
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
 			let messages = request["messages"].to_string();
-			messages.contains("Your Participant id is collect.")
-				&& messages.contains("Final checks done.")
+			participant_id(&messages) == Some("collect") && messages.contains("Final checks done.")
 		})
 	})
 	.await;
