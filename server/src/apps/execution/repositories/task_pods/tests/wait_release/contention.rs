@@ -94,6 +94,7 @@ async fn row_wait(observer: &Pool, waiter: i32, holder: i32, table: &str) {
 }
 
 struct Queue {
+	root_task: Uuid,
 	rig: Rig,
 	federation: Federation,
 	observer: Pool,
@@ -176,6 +177,7 @@ impl Queue {
 			observer: db.pool().await,
 			subnode: subnode.id,
 			creator: creator.id,
+			root_task: root.id,
 			reader,
 			sibling,
 		}
