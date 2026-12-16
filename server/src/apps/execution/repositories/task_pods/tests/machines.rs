@@ -552,6 +552,14 @@ pub(super) async fn observation_runner(reply: Arc<Mutex<Value>>) -> String {
 /// A Runner that answers only requests whose path contains `route`, with
 /// what the test put in `reply`; anything else is 404.
 pub(super) async fn stub_runner(route: &'static str, reply: Arc<Mutex<Value>>) -> String {
+	gated_stub_runner(route, reply, None).await
+}
+
+pub(super) async fn gated_stub_runner(
+	route: &'static str,
+	reply: Arc<Mutex<Value>>,
+	gate: Option<Arc<Gate>>,
+) -> String {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let url = format!("http://{}", listener.local_addr().unwrap());
 	tokio::spawn(async move {
@@ -559,6 +567,7 @@ pub(super) async fn stub_runner(route: &'static str, reply: Arc<Mutex<Value>>) -
 			let Ok((mut stream, _)) = listener.accept().await else {
 				break;
 			};
+			let gate = gate.clone();
 			let reply = reply.clone();
 			tokio::spawn(async move {
 				let mut raw = Vec::new();
@@ -575,6 +584,10 @@ pub(super) async fn stub_runner(route: &'static str, reply: Arc<Mutex<Value>>) -
 				}
 				let head = String::from_utf8_lossy(&raw);
 				let (status, body) = if head.contains(route) {
+					if let Some(gate) = gate {
+						gate.entered.notify_one();
+						gate.release.notified().await;
+					}
 					("200 OK", reply.lock().unwrap().to_string())
 				} else {
 					("404 Not Found", json!({"code": "not_found"}).to_string())

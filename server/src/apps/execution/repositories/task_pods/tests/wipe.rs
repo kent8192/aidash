@@ -253,3 +253,100 @@ async fn thread_wipe_cannot_publish_across_a_new_scratch_generation(
 		.unwrap();
 	assert_eq!(current().await, (expected.to_string(), false));
 }
+
+/// An unchanged volume can renew its lease many times while a multi-Layer
+/// wipe collects receipts. A change of owner must still force rediscovery.
+#[rstest::rstest]
+#[case::renew(false)]
+#[case::hand_over(true)]
+#[tokio::test]
+async fn thread_wipe_receipt_survives_renewal_but_not_a_change_of_owner(
+	#[case] replace: bool,
+	#[future] database: DatabaseFixture,
+) {
+	use super::machines::{Gate, Rig, gated_stub_runner, observed, started};
+	let db = database.await;
+	let gate = Arc::new(Gate::default());
+	let reply = Arc::new(Mutex::new(serde_json::Value::Null));
+	let endpoint =
+		gated_stub_runner("/files/clear-status", reply.clone(), Some(gate.clone())).await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let owner = rig.task().await;
+	let next = rig.task().await;
+	let (layer, placed) = rig.place(owner).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, observed(&placed, started("claim-1"), now), now)
+		.await;
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	crate::database::native::query(
+		&Query::update()
+			.table("threads")
+			.value("scratch_wipe_requested", true)
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let ticket = crate::database::native::query_scalar::<String>(
+		&Query::select()
+			.expr(Expr::col("xmin").cast_as("text"))
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	*reply.lock().unwrap() = serde_json::json!({
+		"volume": "present", "wiped": true,
+		"precondition": {"claim_uid":"claim-1", "receipt":ticket}
+	});
+	let wipe = ThreadWipe {
+		tenant: "acme",
+		thread: rig.thread,
+		space: rig.space,
+		ticket: &ticket,
+		generation: 0,
+		deleted: false,
+	};
+	let change = async {
+		gate.entered.notified().await;
+		if replace {
+			let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+			assert!(hand_over(&mut tx, owner, next).await.unwrap());
+			tx.commit().await.unwrap();
+		} else {
+			let before = rig.slot(layer).await.pod.unwrap().lease_expires_at;
+			let later = now + chrono::Duration::seconds(2);
+			let renewed = rig
+				.step(layer, observed(&placed, started("claim-1"), later), later)
+				.await;
+			assert!(renewed.step.slot.pod.unwrap().lease_expires_at > before);
+		}
+		gate.release.notify_one();
+	};
+	let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(wipe_thread(&rig.store, &wipe, Some(&rig.settings)), change)
+	})
+	.await
+	.expect("the status call must not own the Space or the Thread");
+	if replace {
+		assert!(matches!(result, Err(Error::TransactionPending)));
+	} else {
+		result.unwrap();
+	}
+	let pending = crate::database::native::query_scalar::<bool>(
+		&Query::select()
+			.column("scratch_wipe_requested")
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(rig.thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(rig.store.control_pool.in_scope(&rig.scope))
+	.await
+	.unwrap();
+	assert_eq!(pending, replace);
+}
