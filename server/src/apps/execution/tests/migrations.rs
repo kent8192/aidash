@@ -928,6 +928,10 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0073_merge_topology_and_memory_learning"),
 	("knowledge", "0073_model_relations"),
 	("knowledge", "0074_merge_topology_and_model_relations"),
+	("knowledge", "0075_embedding_attempts"),
+	("knowledge", "0076_embedding_attempts_state"),
+	("knowledge", "0077_drive_index_staging"),
+	("knowledge", "0078_drive_index_staging_state"),
 ];
 
 async fn history_size() -> usize {
@@ -1026,10 +1030,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	);
 	assert_eq!(head("identity"), ["0183_decision_count_guards"]);
 	assert_eq!(head("execution"), ["0306_upload_transfer_leases"]);
-	assert_eq!(
-		head("knowledge"),
-		["0074_merge_topology_and_model_relations"]
-	);
+	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
 	assert_eq!(
 		head("marketplace"),
@@ -1046,7 +1047,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		180
+		182
 	);
 	let tables = migrations
 		.iter()
@@ -3192,7 +3193,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		180
+		182
 	);
 }
 
@@ -4104,6 +4105,97 @@ async fn management_refuses_fake_baseline_rollback_without_changing_data_or_hist
 		.unwrap();
 	assert_eq!(retained.title, "Retained");
 	assert_eq!(retained.revision, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn embedding_downgrade_cannot_remove_unresolved_dispatches(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("knowledge", "0075_embedding_attempts")
+			.await
+			.unwrap();
+	let id = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("embedding_attempts"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"build",
+				"portion",
+				"source",
+				"source_id",
+				"source_revision",
+				"digest",
+				"ordinal",
+				"target",
+				"origin",
+				"head",
+				"state",
+				"started_at",
+			]
+			.map(Alias::new),
+		)
+		.from_subquery(
+			Query::select()
+				.expr(Expr::value(id))
+				.expr(Expr::value("acme"))
+				.expr(Expr::value("switch/4"))
+				.expr(Expr::value("portion"))
+				.expr(Expr::value("drive"))
+				.expr(Expr::value(Uuid::new_v4()))
+				.expr(Expr::value(1_i64))
+				.expr(Expr::value("digest"))
+				.expr(Expr::value(0_i64))
+				.expr(Expr::value("fixture@1.0.0"))
+				.expr(Expr::value(id))
+				.expr(Expr::value(true))
+				.expr(Expr::value("uncertain"))
+				.expr(Expr::cust("clock_timestamp()"))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+	let stored = Query::select()
+		.column(Alias::new("state"))
+		.from(Alias::new("embedding_attempts"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	// A decision settles permission to send again. It cannot establish the
+	// result of an earlier physical dispatch, even when the person declined.
+	for state in ["uncertain", "sending", "approved", "declined"] {
+		let transition = Query::update()
+			.table(Alias::new("embedding_attempts"))
+			.value_expr(Alias::new("state"), Expr::value(state))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder);
+		fixture
+			.connection
+			.execute(&transition, vec![])
+			.await
+			.unwrap();
+		let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+		let error = executor
+			.rollback_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err();
+		assert!(
+			error
+				.to_string()
+				.contains("embedding_no_unresolved_downgrade"),
+			"{state}: {error}"
+		);
+		assert_eq!(recorded_keys(&fixture.connection).await, before);
+		let rows = fixture.connection.fetch_all(&stored, vec![]).await.unwrap();
+		assert_eq!(rows[0].get::<String>("state").unwrap(), state);
+	}
 }
 
 #[rstest]
