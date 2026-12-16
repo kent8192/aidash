@@ -25,9 +25,8 @@ while (($#)); do
     *) echo 'Usage: scripts/test-rust.sh [--coverage] [--partition NAME] [--shard 1|2]' >&2; exit 2 ;;
   esac
 done
-# The instrumented semantic outage cases drive several nested worker turns.
-# Keep their larger stack allowance local to the coverage partition.
-if "$coverage" && [[ "$partition" == knowledge-marketplace ]]; then
+# Instrumented semantic outage and queued Node handoff cases nest worker turns.
+if "$coverage" && [[ "$partition" == knowledge-marketplace || "$partition" == collaboration ]]; then
   export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"
 else
   export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}"

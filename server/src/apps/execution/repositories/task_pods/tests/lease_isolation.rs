@@ -77,6 +77,11 @@ async fn start_stub_runner(state: Arc<Mutex<RunnerState>>) -> String {
 							s.confirmations.push(body);
 							json!({"confirmed": true})
 						}
+						_ if path.ends_with("/layer/checkpoint")
+							&& body["inspect_only"] == true =>
+						{
+							json!({"claim":"original","data":null,"marker":null,"verified":false})
+						}
 						_ if path.ends_with("/pods/delete") => {
 							if let Some(space) = body["scratch_space_id"].as_str() {
 								s.deleted_spaces.push(space.to_owned());

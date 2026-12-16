@@ -73,6 +73,8 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 			mirror(&mut *src, &mut *dst, table, filter).await?;
 		}
 	}
+	// Also repair a receipt issued before policy history was recorded locally.
+	ensure_policy_revision(&mut *dst, tenant).await?;
 	src.commit().await?;
 	let (sql, values) = Query::update()
 		.table(Alias::new("cell_node_copies"))
@@ -82,6 +84,51 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 		.build(PostgresQueryBuilder);
 	dst.execute(&sql, convert_values(values)).await?;
 	dst.commit().await
+}
+
+/// Local decisions reference the exact policy revision in this Cell. Keep
+/// prior audit history, and never attach a decision to a different document.
+async fn ensure_policy_revision(dst: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
+	let bundle = "authorization_bundles";
+	let revisions = "authorization_revisions";
+	let verified = Query::select()
+		.expr_as(
+			Expr::col((bundle, "document")).equals((revisions, "document")),
+			Alias::new("matches"),
+		)
+		.from(bundle)
+		.left_join(
+			revisions,
+			Expr::col((revisions, "tenant"))
+				.equals((bundle, "tenant"))
+				.and(Expr::col((revisions, "revision")).equals((bundle, "revision"))),
+		)
+		.and_where(Expr::col((bundle, "tenant")).eq(tenant))
+		.to_string(PostgresQueryBuilder);
+	let row = native::query(&verified).fetch_one(&mut *dst).await?;
+	match row.try_get::<Option<bool>>("matches")? {
+		Some(true) => return Ok(()),
+		Some(false) => {
+			return Err(Error::Conflict(
+				"Cell policy revision differs from home".into(),
+			));
+		}
+		None => {}
+	}
+	let (sql, values) = Query::insert()
+		.into_table(revisions)
+		.columns(["tenant", "revision", "document", "actor"])
+		.from_subquery(
+			Query::select()
+				.columns(["tenant", "revision", "document"])
+				.expr(Expr::value("cell:home-policy-refresh"))
+				.from(bundle)
+				.and_where(Expr::col("tenant").eq(tenant))
+				.to_owned(),
+		)
+		.build(PostgresQueryBuilder);
+	dst.execute(&sql, convert_values(values)).await?;
+	Ok(())
 }
 
 fn key(payload: &str, keys: &[String]) -> Result<Vec<String>> {

@@ -1254,7 +1254,7 @@ async fn revoked_requester_cannot_activate_and_failed_admission_leaves_no_agent(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn missing_usage_stops_before_another_model_call(
+async fn partial_usage_stays_unknown_and_only_the_next_complete_call_is_charged(
 	#[future(awt)]
 	#[from(provider_3)]
 	fixture: Provider3Fixture,
@@ -1280,40 +1280,51 @@ async fn missing_usage_stops_before_another_model_call(
 		200
 	);
 	let task = missing_task(&app, &token).await;
-	assert_eq!(
-		request(
-			&app,
-			&token,
-			"POST",
-			&format!("/api/generation/acme/tasks/{task}/assign"),
-			json!({"policy_id":"research","reason":"bounded work"})
-		)
-		.await
-		.0,
-		200
-	);
+	let (status, assignment) = request(
+		&app,
+		&token,
+		"POST",
+		&format!("/api/generation/acme/tasks/{task}/assign"),
+		json!({"policy_id":"research","reason":"bounded work"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{assignment}");
+	let request_id = assignment["generation"]["id"].as_str().unwrap();
+	let usage_path = format!("/api/generation/acme/requests/{request_id}/usage");
 	aidash_server::generation::provision::reconcile(&f)
 		.await
 		.unwrap();
 	let worker = aidash_server::harness::Harness {
 		federation: f.clone(),
 	};
-	// Failure delivery is scheduled by wake_at and compared with PostgreSQL's
-	// clock. Allow concurrent fixture I/O while waiting for the durable transition.
-	let run = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-		loop {
-			worker.worker_once().await.unwrap();
-			let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-			if run.phase().as_str() == "FAILED" {
-				break run;
-			}
-			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+	// ADR 0169 removed token reservations. Partial usage is unknown and
+	// does not prevent the model from finishing after the tool call.
+	for _ in 0..12 {
+		worker.worker_once().await.unwrap();
+		let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+		if run.phase().as_str() == "COMPLETED" {
+			break;
 		}
-	})
+	}
+	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	assert_eq!(run.phase().as_str(), "COMPLETED", "{:?}", run.error);
+	assert_eq!(calls.load(Ordering::SeqCst), 2);
+	let reported: Vec<Option<i64>> = sqlx::query_scalar(
+		&Query::select()
+			.column("reported_tokens")
+			.from("generation_usage")
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+			.order_by("created_at", reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(f.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	assert_eq!(run.phase().as_str(), "FAILED");
-	assert_eq!(calls.load(Ordering::SeqCst), 1);
+	assert_eq!(reported, [None, Some(12)]);
+	let (status, usage) = get(&app, &token, &usage_path).await;
+	assert_eq!(status, 200, "{usage}");
+	assert_eq!(usage["inference_attempts"], 2);
+	assert_eq!(usage["used_tokens"], 12);
 	aidash_server::generation::provision::reconcile(&f)
 		.await
 		.unwrap();
@@ -2763,8 +2774,21 @@ fn provider_3_router(
 			.route("/v1/chat/completions", http::Method::POST, reply(move |_request: reinhardt::Request| {
 				let count = count.clone();
 				async move {
-					count.fetch_add(1, Ordering::SeqCst);
-					reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"tool_calls":[{"id":"observe","type":"function","function":{"name":"thread_observe","arguments":"{}"}}]}}],"usage":{"completion_tokens":1}})).unwrap()
+					let response = match count.fetch_add(1, Ordering::SeqCst) {
+						0 => json!({
+							"choices":[{"index":0,"finish_reason":"tool_calls","message":{
+								"role":"assistant","content":null,"tool_calls":[{"id":"observe","type":"function",
+								"function":{"name":"thread_observe","arguments":"{}"}}]
+							}}],
+							"usage":{"completion_tokens":1}
+						}),
+						1 => json!({
+							"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"Observed"}}],
+							"usage":{"prompt_tokens":10,"completion_tokens":2}
+						}),
+						_ => panic!("unexpected extra inference"),
+					};
+					reinhardt::Response::ok().with_json(&response).unwrap()
 				}
 			}))
 			.into_server_router();

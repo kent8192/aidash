@@ -151,7 +151,13 @@ fn probe_context(
 ) -> ProbeContextFuture {
 	async move {
 		let application = application.await;
-		ProcessLifecycle::register(&application.application.context, shutdown.clone());
+		let directory = common::process_authority::certificate_directory(&application.runtime.url)
+			.expect("the probe uses its server Workload certificate");
+		ProcessLifecycle::register_with_workload(
+			&application.application.context,
+			shutdown.clone(),
+			directory,
+		);
 		(application, shutdown)
 	}
 	.boxed()
@@ -354,9 +360,13 @@ async fn e2e_knowledge_evaluation_queries_read_run_counters_inside_tenant_scope(
 #[case::nats_scheme(
 	"nats_url",
 	r#""https://127.0.0.1:9""#,
-	"deployment.nats_url must identify a NATS server"
+	"deployment.nats_url: NATS requires a verified TLS address without credentials"
 )]
-#[case::nats_unparsable("nats_url", r#""not a url""#, "deployment.nats_url must be a NATS URL")]
+#[case::nats_unparsable(
+	"nats_url",
+	r#""not a url""#,
+	"deployment.nats_url: NATS requires a verified TLS address without credentials"
+)]
 #[case::key_both(
 	"key",
 	r#"{ file = "key.pem", kms = "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1" }"#,
