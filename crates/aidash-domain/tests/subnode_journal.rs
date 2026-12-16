@@ -1,3 +1,5 @@
+#[path = "subnode_journal/compatibility.rs"]
+mod compatibility;
 #[path = "subnode_journal/model.rs"]
 mod model;
 
