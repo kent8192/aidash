@@ -580,19 +580,24 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	prepared: PreparedActivationFuture,
 	#[future(awt)]
 	#[from(initial_process)]
-	#[with(prepared.clone(), "serve", 0, true, false)]
-	combined: Process,
+	#[with(prepared.clone(), "server", 0, true, true)]
+	server: Process,
 	#[future(awt)]
 	#[from(initial_process)]
 	#[with(prepared.clone(), "worker", 0, true, false)]
 	worker: Process,
+	#[future(awt)]
+	#[from(initial_process)]
+	#[with(prepared.clone(), "worker", 1, true, false)]
+	peer: Process,
 ) {
+	let mut peer = peer;
 	let DeadlineState {
 		calls,
 		blocked,
 		permits,
 	} = _state;
-	let mut combined = combined;
+	let mut server = server;
 	let mut worker = worker;
 
 	let prepared = prepared.await;
@@ -603,8 +608,7 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 	let broker = prepared.broker.clone();
 	let provider = prepared.provider.clone();
 
-	combined.ready().await;
-	worker.ready().await;
+	tokio::join!(worker.ready(), peer.ready());
 	let pause = directory.join("pause-consumers");
 	std::fs::write(&pause, b"pause").unwrap();
 	tokio::time::sleep(Duration::from_millis(150)).await;
@@ -645,8 +649,15 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 			.as_str(),
 		"ACTIVE"
 	);
-	// Rollback preserved both state and scheduling; a committed future wait
-	// now has an independent deadline and must not be claimed early.
+	// Start the timer with the original notification already published and
+	// consumers still paused. Otherwise broker startup races the deferral.
+	wait_count(
+		&f,
+		&format!("run_id = '{run}' AND published_at IS NOT NULL"),
+		1,
+	)
+	.await;
+	let wake_at = chrono::Utc::now() + chrono::Duration::seconds(3);
 	sqlx::query(
 		&Query::update()
 			.table(a("task_executions"))
@@ -656,7 +667,7 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 				a("pending"),
 				Expr::value(common::pending(aidash_server::domain::RunState::Waiting(
 					Box::new(aidash_server::domain::WaitingState::Timer {
-						wake_at: chrono::Utc::now() + chrono::Duration::seconds(3),
+						wake_at,
 						resume: aidash_server::domain::ResumeState::Ready(Default::default()),
 					}),
 				))),
@@ -677,8 +688,28 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 			.lease_owner
 			.is_none()
 	);
-	assert!(count(&f, "state = 'deferred' AND due_at > CURRENT_TIMESTAMP").await > 0);
+	assert!(
+		count(
+			&f,
+			&format!("run_id = '{run}' AND state = 'deferred' AND due_at > CURRENT_TIMESTAMP")
+		)
+		.await > 0
+	);
 	complete(&f, run).await;
+	let first_claim: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+		&Query::select()
+			.column(a("claimed_at"))
+			.from(a("run_activations"))
+			.and_where(Expr::col(a("run_id")).eq(Expr::value(run)))
+			.and_where(Expr::col(a("claimed_at")).is_not_null())
+			.order_by(a("claimed_at"), reinhardt::query::Order::Asc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert!(first_claim.timestamp_micros() >= wake_at.timestamp_micros());
 	assert_eq!(count(&f, "claim_source = 'recovery'").await, 0);
 	let before = calls.load(Ordering::SeqCst);
 	let row: (Uuid, i64) = sqlx::query_as(
@@ -812,10 +843,12 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 		"stale first response must be re-inferred"
 	);
 	assert_eq!(count(&f, "claim_source = 'recovery'").await, 0);
-	std::fs::write(directory.join("result.json"),serde_json::to_vec_pretty(&json!({"result":"passed","combined_pid":combined.child.id(),"worker_pid":worker.child.id(),"atomic_rollback":true,"deadline_without_recovery":true,"database_duplicate_disposition":true,"quarantine_cases":4,"input_while_owned":true,"provider_calls":calls.load(Ordering::SeqCst)})).unwrap()).unwrap();
-	combined.stop();
+	std::fs::write(directory.join("result.json"),serde_json::to_vec_pretty(&json!({"result":"passed","server_pid":server.child.id(),"worker_pid":worker.child.id(),"peer_pid":peer.child.id(),"atomic_rollback":true,"deadline_without_recovery":true,"database_duplicate_disposition":true,"quarantine_cases":4,"input_while_owned":true,"provider_calls":calls.load(Ordering::SeqCst)})).unwrap()).unwrap();
+	server.stop();
 	worker.stop();
-	drop(combined);
+	peer.stop();
+	drop(peer);
+	drop(server);
 	drop(worker);
 	drop(provider);
 	broker
