@@ -30,3 +30,33 @@ These run with neither limit, because their length comes from the design:
 - A new default method on either Reinhardt trait bypasses the wrapper without a compile error, so check `server/src/database/limits.rs` on each Reinhardt update.
 - Enterprise auth and marketplace set the same limit and keepalives but have no client deadline, because they do not use the wrapper. Both limit `after_release` to 5 s.
 - A connection lost during `COMMIT` leaves the outcome unknown, as any lost connection does.
+
+## Amendment for independent background sweeps (#1734)
+
+A transaction opened in a bounded maintenance attempt uses a local
+`lock_timeout` of 1 ms, the shortest positive PostgreSQL interval. This
+covers implicit locks such as foreign keys and triggers and calls into
+shared writers. Use NOWAIT for required rows and try advisory locks or
+SKIP LOCKED for independent candidates. The owner yields a busy attempt
+to the next pass. A required row remains required.
+
+The scope covers Task Layer maintenance, warm Pod and pressure
+reconciliation, activation recovery and Work Queue evaluation. It follows
+the Rust future, without changing unrelated requests or spawning a timer
+that can interrupt Runner calls. Commit or rollback restores the connection
+setting. Statement and client deadlines still apply.
+
+The operator can compare `aidash_sweep_duration_seconds`,
+`aidash_sweep_skips_total`, `aidash_sweep_oldest_eligible_seconds` and
+`aidash_sweep_recoveries_total` by stage. Age starts when this process
+first observes an eligible candidate being passed over. It is a lower
+bound and resets on restart. The subject identifies the affected work.
+A missing candidate in a locking query can also mean its eligibility
+changed. Neither that observation nor SQLSTATE 55P03 identifies a holder.
+
+Warn on the first repeated observation at or beyond one minute and group
+subsequent warnings by stage and subject once per minute. A gap longer
+than a minute breaks the streak. A successful revisit records recovery.
+These observations never advance a retry deadline, consume an attempt or
+notify a Conductor. Provider result receipts and explicit foreground
+admission keep their existing transaction policy.

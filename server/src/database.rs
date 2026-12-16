@@ -13,6 +13,7 @@ mod records;
 pub mod runtime;
 pub mod scope;
 pub mod setup_roles;
+pub(crate) mod sweep;
 pub mod visibility;
 pub(crate) mod workload;
 pub use records::{RUN_METADATA_COLUMNS, Record};
