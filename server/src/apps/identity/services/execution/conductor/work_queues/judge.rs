@@ -221,50 +221,43 @@ pub(crate) async fn settle_ready_items(
 			};
 		// A held item gets one recheck per settlement, leaving the pass available to siblings.
 		held.insert(candidate.item_task_id);
-		match item_outcome {
-			Ok((decision, snapshot)) => {
-				if let Err(err) = apply_judgment_and_dispatch(
-					f,
-					scope,
-					root_thread_id,
-					creator_run_id,
-					&candidate,
-					&decision,
-					snapshot.as_ref(),
-				)
-				.await
-				{
-					tracing::warn!(
-						%err,
-						queue = %candidate.queue_name,
-						item = %candidate.item_id,
-						"Applying item judgment failed; continuing settlement pass for siblings"
-					);
-				}
-			}
-			Err(err) => {
-				if let Err(record_err) = record_judge_failure(
-					f,
-					scope,
-					root_thread_id,
-					creator_run_id,
-					&candidate,
-					&err.to_string(),
-				)
-				.await
-				{
-					tracing::warn!(
-						%record_err,
-						%err,
-						queue = %candidate.queue_name,
-						item = %candidate.item_id,
-						"Recording JudgeFailed failed; continuing settlement pass for siblings"
-					);
-				}
-			}
-		}
+		settle_candidate(f, scope, &candidate, item_outcome, nonblocking_lock).await?;
 	}
 	Ok(())
+}
+
+fn needs_owner(error: &Error) -> bool {
+	error.is_database()
+		|| batch::requires_rollback(error)
+		|| matches!(
+			error,
+			Error::StaleInference | Error::TransactionPending | Error::PolicyBusy { .. }
+		)
+}
+
+/// The caller owns retries. A genuine provider failure becomes one durable
+/// failure on this item, leaving the rest of the pass available to siblings.
+async fn settle_candidate(
+	f: &Federation,
+	scope: &TenancyScope,
+	candidate: &JudgeCandidate,
+	outcome: Result<(Decision, Option<evidence::Snapshot>)>,
+	nonblocking_lock: bool,
+) -> Result<()> {
+	match outcome {
+		Ok((decision, snapshot)) => {
+			apply_judgment_and_dispatch(
+				f,
+				scope,
+				candidate,
+				&decision,
+				snapshot.as_ref(),
+				nonblocking_lock,
+			)
+			.await
+		}
+		Err(cause) => record_judge_failure(f, scope, candidate, cause, nonblocking_lock).await,
+	}
 }
 
 async fn active_subnode_creator(
@@ -1287,11 +1280,17 @@ fn reopen_on_not_yet(
 async fn record_judge_failure(
 	f: &Federation,
 	scope: &TenancyScope,
-	root_thread_id: Uuid,
-	creator_run_id: Uuid,
 	candidate: &JudgeCandidate,
-	error: &str,
+	cause: Error,
+	nonblocking_lock: bool,
 ) -> Result<()> {
+	// Preserve the driver's original error before formatting or taking another lock.
+	if needs_owner(&cause) {
+		return Err(cause);
+	}
+	let error = cause.to_string();
+	let root_thread_id = candidate.root;
+	let creator_run_id = candidate.creator_run_id;
 	batch::retry!(async {
 		let creator_run = match f.store.run(scope, creator_run_id).await {
 			Ok(run) => run,
@@ -1310,7 +1309,8 @@ async fn record_judge_failure(
 
 		let result: Result<()> = async {
 			batch::begin(&mut **access.tx).await?;
-			let Some(mut state) = lock_and_load_state(&mut access, root_thread_id, false).await?
+			let Some(mut state) =
+				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
 			else {
 				return Ok(());
 			};
@@ -1398,12 +1398,13 @@ async fn record_judge_failure(
 async fn apply_judgment_and_dispatch(
 	f: &Federation,
 	scope: &TenancyScope,
-	root_thread_id: Uuid,
-	creator_run_id: Uuid,
 	candidate: &JudgeCandidate,
 	decision: &Decision,
 	snapshot: Option<&evidence::Snapshot>,
+	nonblocking_lock: bool,
 ) -> Result<()> {
+	let root_thread_id = candidate.root;
+	let creator_run_id = candidate.creator_run_id;
 	batch::retry!(async {
 		let creator_run = match f.store.run(scope, creator_run_id).await {
 			Ok(run) => run,
@@ -1422,7 +1423,8 @@ async fn apply_judgment_and_dispatch(
 
 		let result: Result<()> = async {
 			batch::begin(&mut **access.tx).await?;
-			let Some(mut state) = lock_and_load_state(&mut access, root_thread_id, false).await?
+			let Some(mut state) =
+				lock_and_load_state(&mut access, root_thread_id, nonblocking_lock).await?
 			else {
 				return Ok(());
 			};
@@ -2980,8 +2982,72 @@ mod tests {
 		assert_eq!(sibling.item_task_id, t2.id);
 		other.rollback().await.unwrap();
 
+		// Exercise both write paths under a real Card lock. Feeding the
+		// driver's original error through the evidence path after release
+		// distinguishes retry from a persisted provider failure.
+		let mut holder = store.pool.begin(&scope).await.unwrap();
+		super::super::super::settlement::lock_card_thread(&mut *holder, card.id)
+			.await
+			.unwrap()
+			.unwrap();
+		for nonblocking in [true, false] {
+			let applied = tokio::time::timeout(
+				std::time::Duration::from_secs(5),
+				settle_candidate(
+					&fed,
+					&scope,
+					&candidate_p1,
+					Ok((Decision::Changed, None)),
+					nonblocking,
+				),
+			)
+			.await
+			.expect("Apply waited for the Card")
+			.unwrap_err();
+			assert!(applied.has_database_code("55P03"), "{applied:?}");
+			let recorded = tokio::time::timeout(
+				std::time::Duration::from_secs(5),
+				settle_candidate(
+					&fed,
+					&scope,
+					&candidate_p1,
+					Err(Error::SemanticUnavailable),
+					nonblocking,
+				),
+			)
+			.await
+			.expect("JudgeFailed waited for the Card")
+			.unwrap_err();
+			assert!(recorded.has_database_code("55P03"), "{recorded:?}");
+		}
+		let busy = settle_candidate(
+			&fed,
+			&scope,
+			&candidate_p1,
+			Ok((Decision::Changed, None)),
+			true,
+		)
+		.await
+		.unwrap_err();
+		holder.rollback().await.unwrap();
+		let err = settle_candidate(&fed, &scope, &candidate_p1, Err(busy), true)
+			.await
+			.unwrap_err();
+		assert!(err.has_database_code("55P03"), "{err:?}");
+		let mut check = store.pool.begin(&scope).await.unwrap();
+		let after_busy = super::super::super::journal::read(&mut *check, card.id)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(after_busy.state.sequence, loaded.state.sequence);
+		assert!(matches_snapshot(&after_busy, &candidate_p1));
+		let attempt = after_busy.state.current_attempt("pages", "p1").unwrap();
+		assert_eq!(attempt.judge_failures, 0);
+		assert!(attempt.judge_retry_at.is_none());
+		check.rollback().await.unwrap();
+
 		// Failures 1, 2, 3 record backoff without entering JudgmentHold.
-		for failure in 1..=4 {
+		for _ in 1..=4 {
 			let mut tx = store.pool.begin(&scope).await.unwrap();
 			let loaded = super::super::super::journal::read(&mut *tx, card.id)
 				.await
@@ -2991,16 +3057,9 @@ mod tests {
 			let mut cand = candidate_p1.clone();
 			cand.exec = loaded.runtime.queues["pages"].executions["p1"].clone();
 
-			record_judge_failure(
-				&fed,
-				&scope,
-				card.id,
-				creator_run.id,
-				&cand,
-				&format!("provider timeout #{failure}"),
-			)
-			.await
-			.unwrap();
+			settle_candidate(&fed, &scope, &cand, Err(Error::SemanticUnavailable), false)
+				.await
+				.unwrap();
 		}
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
