@@ -37,7 +37,7 @@ async fn capacity_runner(state: Arc<Mutex<StubState>>) -> (String, JoinSet<()>) 
 			connections.spawn(async move {
 				let mut header = Vec::new();
 				while !header.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                    let mut chunk = [0; 4096];
+					let mut chunk = [0; 4096];
 					let read = stream.read(&mut chunk).await.unwrap_or(0);
 					if read == 0 {
 						return;

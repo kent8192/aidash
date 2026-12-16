@@ -184,7 +184,7 @@ async fn context(
 		.await?)
 	};
 	let mut live_blocked = std::collections::HashSet::new();
-	let mut release_contended = false;
+	let mut defer_notice = false;
 	if matches!(
 		binding,
 		Err(PlacementWait::Budget | PlacementWait::Cluster(_))
@@ -203,7 +203,9 @@ async fn context(
 			Some(&requested),
 		)
 		.await?;
-		release_contended = release.contended;
+		// A committed stow or warm retirement still needs its Runner receipt.
+		// Neither it nor a refused lock proves an unresolvable wait.
+		defer_notice = release.contended || release.released_any;
 		live_blocked = release.live_blocked;
 		if release.released_any && cluster_wide {
 			let free = storage::refresh(store).await;
@@ -239,7 +241,7 @@ async fn context(
 			.await?;
 			placement_tx.commit().await?;
 			crate::apps::execution::repositories::task_pods::outbox::wake();
-			if !release_contended {
+			if !defer_notice {
 				crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
 					store,
 					tenant,

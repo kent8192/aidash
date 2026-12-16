@@ -298,17 +298,32 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 		holder
 	};
 	let holder = lock_busy().await;
-	let drain = || sweep::bounded(pool::drain_unused(&rig.store, "acme", rig.space));
-	let error = timeout(Duration::from_secs(5), drain())
+	let waiter = rig.task().await;
+	let drain = || {
+		wait_release::release_for_capacity(
+			&rig.store,
+			"acme",
+			rig.space,
+			waiter,
+			false,
+			Some(&rig.settings),
+		)
+	};
+	let blocked = timeout(Duration::from_secs(5), drain())
 		.await
 		.unwrap()
-		.unwrap_err();
-	assert!(sweep::busy(&error));
+		.unwrap();
+	assert!(blocked.contended);
+	assert!(!blocked.released_any);
+	assert!(blocked.live_blocked.is_empty());
 	let before = rig.pods().await;
 	assert_eq!(before.len(), 2);
 	assert!(before.iter().all(|p| p.state == PodState::Pooled.as_str()));
 	holder.rollback().await.unwrap();
-	assert!(drain().await.unwrap());
+	let started = drain().await.unwrap();
+	assert!(started.released_any);
+	assert!(!started.contended);
+	assert_eq!(occupied(&rig.pods().await), occupied(&before));
 	let holder = lock_busy().await;
 	let receipt = |id, generation| Observation {
 		pod_id: Some(id),

@@ -209,7 +209,7 @@ pub(in crate::apps::execution::repositories::task_pods) async fn poll(
 		work.push((priority, pod, reading));
 	}
 	work.sort_by_key(|(priority, pod, _)| (*priority, pod.id));
-	let mut reclaimed = HashSet::new();
+	let mut reclaimed = HashMap::new();
 	for (_, pod, reading) in work {
 		if let Err(error) = sweep::attempt(
 			"storage_pressure",
@@ -241,13 +241,23 @@ async fn pool_room(
 	free: u64,
 ) -> Result<(usize, u64)> {
 	Locked::storage_pool(tx, pool).await?;
-	let reservations = TaskLayer::objects()
+	let ledger = TaskLayer::objects()
 		.filter(TaskLayer::field_storage_pool().eq(Some(pool.to_owned())))
 		.filter(TaskLayer::field_pending_bytes().is_not_null())
-		.filter(TaskLayer::field_has_volume().eq(true))
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?;
+		.filter(TaskLayer::field_has_volume().eq(true));
+	// A reservation in another Space still spends this physical pool.
+	// Retain the foreground operator's existing pool-lock contract.
+	let reservations = if sweep::active() {
+		ledger
+			.order_by(&["id"])
+			.select_for_update()
+			.nowait()
+			.all_with_executor(tx)
+			.await
+	} else {
+		ledger.all_with_executor(tx).await
+	}
+	.map_err(DbError::from)?;
 	let room = reservations.iter().fold(free, |n, row| {
 		n.saturating_sub(row.pending_bytes.unwrap_or(0) as u64)
 	});
@@ -287,6 +297,11 @@ async fn learn(
 	Ok(())
 }
 
+enum Relief {
+	Pending,
+	Exhausted,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile(
 	store: &Store,
@@ -294,7 +309,7 @@ async fn reconcile(
 	reading: Option<&Reading>,
 	profile: Profile,
 	now: i64,
-	reclaimed: &mut HashSet<Uuid>,
+	reclaimed: &mut HashMap<Uuid, Relief>,
 	config: &crate::config::ScratchOperatorPolicy,
 ) -> Result<()> {
 	let tenant = &found.tenant;
@@ -533,19 +548,17 @@ async fn reconcile(
 	if woke {
 		outbox::wake();
 	}
-	if reclaim && reclaimed.insert(space) {
-		wait_release::reclaim_storage(store, tenant, space, task).await?;
+	if reclaim && let std::collections::hash_map::Entry::Vacant(entry) = reclaimed.entry(space) {
+		// A stow is asynchronous. Neither a queued stow nor a refused
+		// attempt proves a shortage to the next Task in this Space.
+		let state = entry.insert(Relief::Pending);
+		if !wait_release::reclaim_storage(store, tenant, space, task).await? {
+			*state = Relief::Exhausted;
+		}
 	}
-	if overdue && held {
-		wait_release::notify_unresolvable(
-			store,
-			tenant,
-			space,
-			task,
-			&HashSet::from([task]),
-			false,
-		)
-		.await?;
+	if overdue && held && !matches!(reclaimed.get(&space), Some(Relief::Pending)) {
+		wait_release::notify_unresolvable(store, tenant, space, task, &HashSet::new(), false)
+			.await?;
 	}
 	Ok(())
 }

@@ -46,7 +46,7 @@ pub(crate) fn notified() -> tokio::sync::futures::Notified<'static> {
 
 #[derive(Default)]
 pub(crate) struct ReleaseOutcome {
-	/// A Stow began, so room is being freed.
+	/// A Stow or Warm Pod retirement is in progress. Capacity is still charged.
 	pub released_any: bool,
 	pub contended: bool,
 	/// Tasks whose live process keeps their Pod: an idle holder with a Live
@@ -252,7 +252,7 @@ async fn idle_holder_tier(
 
 /// Idle holders in `space` (or in every Space), largest first: Active Layers
 /// with a live Pod whose Task waits on a dependency or reply, then paused
-/// ones. Ended Tasks with a live Pod are named in `live_blocked`.
+/// ones. Only confirmed live work on an ended Task counts as a blocker.
 async fn find_candidates(
 	store: &Store,
 	tenant: &str,
@@ -525,7 +525,9 @@ pub(crate) async fn reclaim_storage(
 		)
 		.await
 		{
-			Err(error) if sweep::busy(&error) => blocked = Some(error),
+			Err(error) if sweep::busy(&error) => {
+				blocked.get_or_insert(error);
+			}
 			Ok(ReleaseStep::Released) => return Ok(true),
 			Ok(ReleaseStep::LiveBlocked | ReleaseStep::Skipped) => {}
 			Err(error) => {
@@ -536,6 +538,7 @@ pub(crate) async fn reclaim_storage(
 					error = %error,
 					"Pressure storage reclamation step failed; trying next candidate"
 				);
+				blocked = Some(error);
 			}
 		}
 	}
@@ -562,7 +565,12 @@ pub(crate) async fn release_for_capacity(
 	)
 	.await
 	{
-		Ok(true) => return Ok(outcome),
+		Ok(true) => {
+			// The reservation remains charged until the termination report.
+			// A retire command is already in progress, just like a stow.
+			outcome.released_any = true;
+			return Ok(outcome);
+		}
 		Ok(false) => {}
 		Err(error) if sweep::busy(&error) => {
 			outcome.contended = true;
@@ -969,6 +977,7 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 	tx.commit().await?;
 
 	let mut seen = HashSet::new();
+	let mut outcome = Ok(());
 	for (row, cluster_wide) in pending_ops
 		.into_iter()
 		.map(|r| (r, true))
@@ -992,11 +1001,12 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 		.await;
 		if let Err(error) = result
 			&& !sweep::busy(&error)
+			&& outcome.is_ok()
 		{
-			return Err(error);
+			outcome = Err(error);
 		}
 	}
-	Ok(())
+	outcome
 }
 
 async fn maintain_wait(

@@ -216,17 +216,19 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 	if poll.complete {
 		reports.extend(absent(store, &poll.snapshot, settled_at).await?);
 	}
-	let mut outcome = Ok(());
+	let mut batch = Delivery::default();
 	for report in &reports {
-		if let Err(error) = route(store, report).await
-			&& outcome.is_ok()
-		{
-			outcome = Err(error);
+		if let Err(error) = route(store, &mut batch, report).await {
+			batch.defer(error);
 		}
 	}
-	// Do not advance past an uncommitted observation. The next poll
-	// can safely repeat the generation-specific reports.
-	outcome?;
+	// Independent work committed even if another slot was busy. Do not
+	// advance the cursor or replace the node evidence until all committed.
+	*WARM_POOL_SIZE.lock().expect("warm pool size") = Some(poll.warm_pool_size);
+	outbox::wake();
+	if let Some(error) = batch.error {
+		return Err(error);
+	}
 	if poll.complete {
 		*NODES.lock().expect("nodes") = poll
 			.snapshot
@@ -236,8 +238,6 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 			.collect();
 	}
 	*CURSOR.lock().expect("cursor") = Some((poll.boot, poll.next));
-	*WARM_POOL_SIZE.lock().expect("warm pool size") = Some(poll.warm_pool_size);
-	outbox::wake();
 	Ok(())
 }
 
@@ -445,14 +445,31 @@ fn note_orphans<'a>(
 }
 
 /// Apply one report to the slot it is about: by Task Layer, else by Pod.
+/// A blocked slot retries its remaining reports in order on the next
+/// poll. A second refusal must not hide an unrelated delivery failure.
+#[derive(Default)]
+struct Delivery {
+	blocked: HashSet<Uuid>,
+	error: Option<Error>,
+}
+
+impl Delivery {
+	fn defer(&mut self, error: Error) {
+		if self.error.as_ref().is_none_or(sweep::busy) {
+			self.error = Some(error);
+		}
+	}
+}
+
 /// A node loss goes to every slot with a Pod on that node.
-async fn route(store: &Store, report: &Report) -> Result<()> {
+async fn route(store: &Store, batch: &mut Delivery, report: &Report) -> Result<()> {
 	let observation = &report.observation;
 	match &observation.kind {
 		ObservationKind::NodeGone { node } => {
 			let mut tx = store.control_pool.begin(&scope()).await?;
 			let pods = TaskPod::objects()
 				.filter(TaskPod::field_id().is_not_null())
+				.order_by(&["id"])
 				.all_with_executor(&mut *tx)
 				.await
 				.map_err(DbError::from)?;
@@ -462,7 +479,7 @@ async fn route(store: &Store, report: &Report) -> Result<()> {
 				let there = pod.node.as_ref() == Some(node)
 					|| retiring.iter().any(|old| old.node.as_ref() == Some(node));
 				if there {
-					apply_to(store, pod.layer_id, Some(pod.id), report).await?;
+					apply_to(store, batch, pod.layer_id, Some(pod.id), report).await;
 				}
 			}
 			Ok(())
@@ -512,28 +529,34 @@ async fn route(store: &Store, report: &Report) -> Result<()> {
 					None => None,
 				},
 			};
-			apply_to(store, layer, observation.pod_id, report).await
+			apply_to(store, batch, layer, observation.pod_id, report).await;
+			Ok(())
 		}
 	}
 }
 
 async fn apply_to(
 	store: &Store,
+	batch: &mut Delivery,
 	layer: Option<Uuid>,
 	pod: Option<Uuid>,
 	report: &Report,
-) -> Result<()> {
-	sweep::attempt(
-		"pod_observation",
-		layer.or(pod).unwrap_or_default(),
-		async {
-			let mut tx = store.control_pool.begin(&scope()).await?;
-			ingest(&mut tx, layer, pod, report).await?;
-			tx.commit().await?;
-			Ok(())
-		},
-	)
-	.await
+) {
+	let subject = layer.or(pod).unwrap_or_default();
+	if batch.blocked.contains(&subject) {
+		return;
+	}
+	let result = sweep::attempt("pod_observation", subject, async {
+		let mut tx = store.control_pool.begin(&scope()).await?;
+		ingest(&mut tx, layer, pod, report).await?;
+		tx.commit().await?;
+		Ok(())
+	})
+	.await;
+	if let Err(error) = result {
+		batch.blocked.insert(subject);
+		batch.defer(error);
+	}
 }
 
 /// Apply `report` to the slot of `layer`, or to the Warm Pod `pod`, in `tx`.
