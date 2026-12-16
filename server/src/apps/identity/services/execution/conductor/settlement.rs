@@ -703,18 +703,24 @@ mod tests {
 		tx.commit().await.unwrap();
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
-		let mut locked = lock_card(&mut *tx, holder_task.id)
+		// End the child-thread Run with an open Ask, then read the Card
+		// through settlement's normal lock and replay path (#1557).
+		super::journal::record_run_ended_in(
+			&mut *tx,
+			holder_run.id,
+			holder_task.id,
+			aidash_domain::RunPhase::Completed,
+		)
+		.await
+		.unwrap();
+		let locked = lock_card(&mut *tx, holder_task.id)
 			.await
 			.unwrap()
 			.expect("locked card");
-		// Holder's Run ended while waiting on the open Ask to peer (#1557).
-		locked
-			.team
-			.state
-			.members
-			.get_mut("holder")
-			.unwrap()
-			.waiting_for_reply = true;
+		let holder = &locked.team.state.members["holder"];
+		assert!(holder.run_ended);
+		assert!(holder.waiting_for_reply);
+		assert_eq!(locked.team.state.work.waiting_for("holder"), ["peer"]);
 		let updated_holder = goals::task(&mut *tx, holder_task.id, false).await.unwrap();
 
 		let end = ended(
@@ -735,6 +741,8 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert!(reloaded.state.stopped.is_none());
+		assert!(reloaded.state.members["holder"].waiting_for_reply);
+		assert!(!reloaded.state.finished());
 		assert_eq!(
 			goals::task(&mut *tx, peer_task.id, false)
 				.await

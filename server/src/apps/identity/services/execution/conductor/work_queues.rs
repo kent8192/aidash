@@ -6185,7 +6185,8 @@ async fn settle_in_tx_inner(
 		let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
 		let settled = JournalOutcome::from(outcome.clone());
 		state
-			.change(
+			.change_in(
+				store,
 				&mut **tx,
 				JournalChange::Settled {
 					queue: queue_name.clone(),

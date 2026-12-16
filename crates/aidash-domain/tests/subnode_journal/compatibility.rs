@@ -472,6 +472,57 @@ fn legacy_delta_keeps_taken_history_and_only_the_last_live_seat() {
 }
 
 #[test]
+fn legacy_terminal_snapshot_keeps_a_settled_run_confirmable() {
+	let (mut state, mut events) = setup(1);
+	let batch = take(&state);
+	events.push(accept(&mut state, batch));
+	let worker = Uuid::from_u128(901);
+	let run = Uuid::from_u128(902);
+	let mut delta = json!(state.queues["q"]);
+	delta.as_object_mut().unwrap().remove("attempts");
+	delta["state"]["items"] = json!({});
+	delta["executions"] = json!({"0":{
+		"item_id":"0","revision":1,"phase":"running","entries":["d"],
+		"participants":{"d":{
+			"name":"d","kind":"agent","task":worker,"run":run,"status":"working","attempts":1
+		}}
+	}});
+	push(
+		&mut events,
+		json!({"items_advanced":{"revision":1,"queues":{"q":delta}}}),
+	);
+	push(
+		&mut events,
+		json!({"settled":{
+			"queue":"q","item":"0","task":task(0,1),"outcome":{"completed":{"summary":"ok"}}
+		}}),
+	);
+	// The former host could persist an execution snapshot after settlement.
+	// A terminal seat is not proof that its Run has stopped.
+	delta["executions"]["0"]["phase"] = json!("completed");
+	delta["executions"]["0"]["participants"]["d"]["status"] = json!("completed");
+	push(
+		&mut events,
+		json!({"items_advanced":{"revision":1,"queues":{"q":delta}}}),
+	);
+	let waiting = fold(&events).unwrap();
+	assert!(waiting.has_unconfirmed_run_end(run));
+	assert!(!waiting.finished());
+	assert!(waiting.current_attempt("q", "0").unwrap().runs[&run].is_live());
+	push(
+		&mut events,
+		json!({"run_ended":{"task":worker,"run":run,"phase":"CANCELLED"}}),
+	);
+	let confirmed = fold(&events).unwrap();
+	assert!(confirmed.finished());
+	assert!(confirmed.unconfirmed_ends().is_empty());
+	assert_eq!(
+		confirmed.queues["q"].state.items["0"].status,
+		Status::Completed
+	);
+}
+
+#[test]
 fn empty_progress_has_the_same_lifecycle_boundary_before_and_after_storage() {
 	let (mut state, mut events) = setup(1);
 	let revision = state.revision;

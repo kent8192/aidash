@@ -6,7 +6,7 @@ pub(crate) mod effects;
 pub(crate) mod reconcile;
 
 use super::*;
-use crate::apps::execution::models::subnode_journal::{Append, Stream};
+use crate::apps::execution::models::subnode_journal::{Append, EffectPolicy, Stream};
 use aidash_domain::topology::{
 	journal::{self, Change, Command, Effect, Event},
 	team::Notice,
@@ -305,6 +305,7 @@ impl Saved {
 		key: String,
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
+		policy: EffectPolicy,
 	) -> Result<(Event, Vec<Notice>, Vec<Effect>)> {
 		let stream = self
 			.stream
@@ -321,7 +322,7 @@ impl Saved {
 			change,
 		};
 		match stream
-			.append(tx, command, self.subnode.map(|s| s.0))
+			.append_checked(tx, command, self.subnode.map(|s| s.0), policy)
 			.await?
 		{
 			Append::Written(event, notices, effects) => {
@@ -378,13 +379,9 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
-		let (event, notices, effects) = self.append_raw(tx, change, key, sender_task, at).await?;
-		if !effects.is_empty() {
-			return Err(Error::Internal(format!(
-				"Subnode Journal change emitted {} effects without Store applier",
-				effects.len()
-			)));
-		}
+		let (event, notices, _) = self
+			.append_raw(tx, change, key, sender_task, at, EffectPolicy::RequireNone)
+			.await?;
 		Ok((event, notices))
 	}
 
@@ -397,7 +394,9 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
-		let (event, notices, effects) = self.append_raw(tx, change, key, sender_task, at).await?;
+		let (event, notices, effects) = self
+			.append_raw(tx, change, key, sender_task, at, EffectPolicy::Return)
+			.await?;
 		if !effects.is_empty() {
 			effects::apply_effects(tx, store, &effects).await?;
 		}
