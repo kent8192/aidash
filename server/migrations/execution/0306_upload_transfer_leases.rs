@@ -35,4 +35,12 @@ pub(super) fn migration() -> Migration {
 			mysql_options: None,
 			operator_class: None,
 		})
+		// Run the reverse-only precondition before dropping any columns.
+		// Reinhardt has no typed reverse precondition or column comment.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0306_upload_transfer_downgrade.sql").into(),
+			reverse_sql: Some(
+				include_str!("sql/backward/0306_upload_transfer_downgrade.sql").into(),
+			),
+		})
 }

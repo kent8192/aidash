@@ -4140,6 +4140,66 @@ async fn out_of_order_physical_reversal_keeps_the_native_ledger(
 
 #[rstest]
 #[tokio::test]
+async fn upload_downgrade_preserves_expired_transfers_until_reclamation(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("execution", "0306_upload_transfer_leases")
+			.await
+			.unwrap();
+	let id = Uuid::new_v4();
+	let upload = Uuid::new_v4();
+	let insert = Query::insert()
+		.into_table(Alias::new("core_blob_uploads"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"size",
+				"tus_id",
+				"assembling",
+				"lease_until",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			Expr::value(id),
+			Expr::value("acme"),
+			Expr::value(3_i64),
+			Expr::value(upload),
+			Expr::value(true),
+			Expr::value(chrono::Utc::now() - chrono::Duration::seconds(2)),
+		])
+		.to_string(PostgresQueryBuilder);
+	fixture.connection.execute(&insert, vec![]).await.unwrap();
+	let before = recorded_keys(&fixture.connection).await;
+
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	let error = executor
+		.rollback_migrations(&[migration])
+		.await
+		.unwrap_err();
+
+	assert!(
+		error.to_string().contains("upload_transfers_require_drain"),
+		"{error}"
+	);
+	assert_eq!(recorded_keys(&fixture.connection).await, before);
+	let stored = Query::select()
+		.column(Alias::new("tus_id"))
+		.from(Alias::new("core_blob_uploads"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder);
+	let rows = fixture.connection.fetch_all(&stored, vec![]).await.unwrap();
+	assert_eq!(rows[0].get::<Uuid>("tus_id").unwrap(), upload);
+}
+
+#[rstest]
+#[tokio::test]
 async fn complete_baseline_reverses_and_reapplies_through_the_management_graph(
 	#[future] fresh_database: MigrationFixture,
 ) {
