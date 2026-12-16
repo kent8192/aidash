@@ -733,11 +733,14 @@ async fn retiring_pod_confirmation_preserves_the_successors_capacity_wait(
 		"unschedulable"
 	);
 
+	// TerminationConfirmed only applies to a Draining Pod. A current
+	// unscheduled Pod disappears through the Runner's PodGone report.
 	let gone = pod_report(
 		&current,
 		pod.generation.get(),
-		ObservationKind::TerminationConfirmed {
+		ObservationKind::PodGone {
 			uid: "uid-2".into(),
+			reason: PodEndReason::Lost,
 		},
 	);
 	ingest(&mut tx, &current, &gone).await;
