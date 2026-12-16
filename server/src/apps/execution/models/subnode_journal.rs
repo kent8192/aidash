@@ -285,7 +285,10 @@ impl Stream {
 						.queues
 						.get(name)
 						.and_then(|q| q.executions.get(id))
-						.is_some_and(|exec| exec.needs_follow_up(name))
+						.is_some_and(|exec| {
+							exec.needs_follow_up(name)
+								|| (exec.phase.is_terminal() && !exec.pending_notices.is_empty())
+						})
 				};
 				if previous == current && follow_up(before) == follow_up(after) {
 					continue;

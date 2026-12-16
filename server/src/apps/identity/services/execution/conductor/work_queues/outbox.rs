@@ -1804,7 +1804,7 @@ async fn reconcile_inner(
 	Ok(changed)
 }
 
-/// Finds active open Cards whose journal items currently read `'completed'` and
+/// Finds active open Cards with terminal journal items that
 /// have not yet been audited at their latest subnode journal sequence since
 /// server start so legacy completed items missing a `run_inputs` row recover on
 /// restart without scanning already-audited Cards on every tick.
@@ -1837,7 +1837,7 @@ pub(super) async fn legacy_recovery_cards(
 				.expr(Expr::value(1))
 				.from(Alias::new("subnode_journal_items"))
 				.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
-				.and_where(Expr::col("status").eq("completed"))
+				.and_where(Expr::col("status").is_in(["completed", "failed", "cancelled"]))
 				.to_owned(),
 		))
 		.and_where(
