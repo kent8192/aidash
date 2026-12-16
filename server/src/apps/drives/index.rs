@@ -603,7 +603,8 @@ enum TextSource {
 	/// A Drive text file in the Tenant's blob store.
 	Blob { digest: String, size: u64 },
 	/// Verified text downloaded before the indexing transaction.
-	Staged(tokio::sync::Mutex<StagedText>),
+	// Boxed: the staged buffer is much larger than a Blob reference.
+	Staged(Box<tokio::sync::Mutex<StagedText>>),
 }
 
 struct Prepared {
@@ -922,8 +923,8 @@ async fn prepare(
 			}
 			let mut text = StagedText::new()?;
 			extraction::stream_text(store, tenant, &held, &mut text).await?;
-			Ok(Body::Text(TextSource::Staged(tokio::sync::Mutex::new(
-				text,
+			Ok(Body::Text(TextSource::Staged(Box::new(
+				tokio::sync::Mutex::new(text),
 			))))
 		}
 		.await;
