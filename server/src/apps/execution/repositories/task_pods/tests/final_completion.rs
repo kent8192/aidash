@@ -47,6 +47,17 @@ impl Family {
 	// Seed the detached result a child would otherwise obtain by reading a Pod.
 	// The actual completion transaction assigns its ordering and persists its Message.
 	async fn child(&self, bytes: &'static [u8], paths: &[&str], activity: i64) -> (Uuid, Digest) {
+		let child = self.prepared_child(bytes, paths, activity).await;
+		self.complete(child.0).await;
+		child
+	}
+
+	async fn prepared_child(
+		&self,
+		bytes: &'static [u8],
+		paths: &[&str],
+		activity: i64,
+	) -> (Uuid, Digest) {
 		let child = running(
 			&self.store,
 			&self.scope,
@@ -96,8 +107,40 @@ impl Family {
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();
-		self.complete(child.id).await;
 		(child.id, d)
+	}
+
+	async fn complete_in(&self, tx: &mut crate::database::native::Transaction, task: Uuid) {
+		let key = format!("complete-{task}");
+		self.store
+			.complete_in(
+				tx,
+				task,
+				"alice",
+				&key,
+				&Completion::new(task, &key, "done".into(), None),
+				Default::default(),
+				None,
+				&[],
+			)
+			.await
+			.unwrap();
+	}
+
+	async fn completions(&self) -> Vec<(String, i64)> {
+		self.store
+			.events(&self.scope, 0, Some(self.thread.id), 1000)
+			.await
+			.unwrap()
+			.into_iter()
+			.filter(|event| event.kind == "task.completed")
+			.map(|event| {
+				(
+					event.data["task"]["id"].as_str().unwrap().to_owned(),
+					event.sequence,
+				)
+			})
+			.collect()
 	}
 
 	async fn complete(&self, task: Uuid) -> String {
@@ -176,12 +219,86 @@ pub(super) async fn running(
 }
 
 #[rstest::rstest]
+#[case::legacy(false)]
+#[case::staged(true)]
+#[tokio::test]
+async fn publication_orders_pending_children_after_a_historical_result_before_same_owner_fold(
+	#[future] database: DatabaseFixture,
+	#[case] staged: bool,
+) {
+	let db = database.await;
+	let mut f = Family::new(&db).await;
+	let (old, _) = f.child(b"old", &["shared/order"], 300).await;
+	if staged {
+		f.store.pool = f.store.pool.clone().with_staged_events();
+	}
+	let (a, _) = f.prepared_child(b"a", &["shared/order"], 200).await;
+	let (b, last) = f.prepared_child(b"b", &["shared/order"], 100).await;
+	let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+	// Exercise the pre-column fallback. The stored event for old still exists.
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_task_layers")
+			.value_expr("completion_sequence", Expr::cust("NULL"))
+			.and_where(Expr::col("task_id").eq(Expr::value(old)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.savepoint("retry").await.unwrap();
+	f.complete_in(&mut tx, b).await;
+	tx.rollback_to_savepoint("retry").await.unwrap();
+	f.complete_in(&mut tx, a).await;
+	f.complete_in(&mut tx, b).await;
+	tx.release_savepoint("retry").await.unwrap();
+	let waiting = stint::pending(&mut tx, f.thread.scratch_space_id, f.parent.id)
+		.await
+		.unwrap();
+	assert_eq!(
+		waiting
+			.iter()
+			.map(|child| child.task_id)
+			.collect::<Vec<_>>(),
+		[old, a, b]
+	);
+	if staged {
+		assert!(
+			waiting
+				.iter()
+				.all(|child| child.completion_sequence.is_none())
+		);
+	}
+	f.complete_in(&mut tx, f.parent.id).await;
+	// The Fold deletes the child Layers before the deferred INSERT.
+	tx.commit().await.unwrap();
+	for task in [old, a, b] {
+		assert!(f.layer(task).await.is_none());
+	}
+	assert_eq!(f.current_files().await["shared/order"], last);
+	assert_eq!(
+		f.completions()
+			.await
+			.into_iter()
+			.map(|(id, _)| id)
+			.collect::<Vec<_>>(),
+		[old, a, b, f.parent.id].map(|task| task.to_string())
+	);
+}
+
+#[rstest::rstest]
+#[case::legacy(false)]
+#[case::staged(true)]
 #[tokio::test]
 async fn parent_completion_consumes_children_in_completion_order_and_keeps_conflicts(
 	#[future] database: DatabaseFixture,
+	#[case] staged: bool,
 ) {
 	let db = database.await;
-	let f = Family::new(&db).await;
+	let mut f = Family::new(&db).await;
+	if staged {
+		f.store.pool = f.store.pool.clone().with_staged_events();
+	}
 	let conflict = format!("threads/{}/file", f.thread.id);
 	let (first, a) = f
 		.child(
@@ -191,9 +308,15 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 		)
 		.await;
 	let (last, b) = f.child(b"second", &["shared/order", &conflict], 100).await;
-	assert!(
-		f.layer(first).await.unwrap().completion_sequence.unwrap()
-			< f.layer(last).await.unwrap().completion_sequence.unwrap()
+	let first_sequence = f.layer(first).await.unwrap().completion_sequence.unwrap();
+	let last_sequence = f.layer(last).await.unwrap().completion_sequence.unwrap();
+	assert!(first_sequence < last_sequence);
+	assert_eq!(
+		f.completions().await,
+		[
+			(first.to_string(), first_sequence),
+			(last.to_string(), last_sequence)
+		]
 	);
 	assert!(f.current_files().await.is_empty());
 	let message = f.complete(f.parent.id).await;
@@ -310,4 +433,64 @@ async fn unsuccessful_parent_preserves_child_until_cleared(
 	);
 	tx.commit().await.unwrap();
 	assert!(f.layer(child).await.is_none());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn publication_rolls_back_both_children_on_an_incomplete_layer_update(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let mut f = Family::new(&db).await;
+	f.store.pool = f.store.pool.clone().with_staged_events();
+	let (a, _) = f.prepared_child(b"a", &["shared/a"], 100).await;
+	let (b, _) = f.prepared_child(b"b", &["shared/b"], 200).await;
+	// Fixture DDL forces a short UPDATE after INSERT ... RETURNING. No row
+	// or task change may escape even when PostgreSQL reports success.
+	for ddl in [
+		"CREATE FUNCTION suppress_layer_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END; $$".to_owned(),
+		format!("CREATE TRIGGER suppress_layer_write BEFORE UPDATE OF completion_sequence ON public.execution_task_layers FOR EACH ROW WHEN (NEW.task_id = '{b}'::uuid AND NEW.completion_sequence IS NOT NULL) EXECUTE FUNCTION suppress_layer_write()"),
+	] {
+		db.owner_connection.execute(&ddl, vec![]).await.unwrap();
+	}
+	let mut tx = f.store.pool.begin(&f.scope).await.unwrap();
+	f.complete_in(&mut tx, a).await;
+	f.complete_in(&mut tx, b).await;
+	let error = tx.commit().await.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("Task Layer completion was not published"),
+		"{error:?}"
+	);
+	assert!(f.completions().await.is_empty());
+	for id in [a, b] {
+		assert_eq!(
+			f.store.task(&f.scope, id).await.unwrap().status,
+			TaskStatus::Running
+		);
+		assert_eq!(f.layer(id).await.unwrap().completion_sequence, None);
+	}
+
+	db.owner_connection
+		.execute(
+			"DROP TRIGGER suppress_layer_write ON public.execution_task_layers",
+			vec![],
+		)
+		.await
+		.unwrap();
+	let mut retry = f.store.pool.begin(&f.scope).await.unwrap();
+	f.complete_in(&mut retry, a).await;
+	f.complete_in(&mut retry, b).await;
+	retry.commit().await.unwrap();
+	let events = f.completions().await;
+	assert_eq!(events.len(), 2);
+	assert!(events[0].1 < events[1].1);
+	for ((id, sequence), task) in events.into_iter().zip([a, b]) {
+		assert_eq!(id, task.to_string());
+		assert_eq!(
+			f.layer(task).await.unwrap().completion_sequence,
+			Some(sequence)
+		);
+	}
 }

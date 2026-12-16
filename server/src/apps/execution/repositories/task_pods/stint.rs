@@ -96,30 +96,17 @@ pub(super) async fn pending(
 			if layer.result_version_id.is_none() || layer.result_parked == Some(true) {
 				continue;
 			}
-			let sequence = if layer.completion_sequence.is_some() {
-				layer.completion_sequence
-			} else {
-				// Results created before the sequence column still have a completion event.
-				crate::database::native::query_scalar::<i64>(
-					&Query::select()
-						.column("sequence")
-						.from("events")
-						.and_where(Expr::col("kind").eq("task.completed"))
-						.and_where(Expr::cust_with_values(
-							"data -> 'task' ->> 'id' = ?",
-							[layer.task_id.to_string()],
-						))
-						.order_by("sequence", reinhardt::query::Order::Desc)
-						.limit(1)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_optional(&mut **tx)
-				.await?
-			};
+			let sequence = crate::apps::execution::models::event_records::completion_order(
+				&mut **tx,
+				layer.id,
+				layer.task_id,
+				layer.completion_sequence,
+			)
+			.await?;
 			result.push((sequence, layer));
 		}
 	}
-	result.sort_by_key(|(seq, _)| *seq);
+	result.sort_by_key(|(order, _)| *order);
 	Ok(result.into_iter().map(|(_, layer)| layer).collect())
 }
 

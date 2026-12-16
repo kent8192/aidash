@@ -68,6 +68,27 @@ class Tree:
         self._dir.cleanup()
 
 
+class EventWriterTests(unittest.TestCase):
+    def test_only_the_shared_writer_can_insert_or_reserve_public_sequences(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        for i, source in enumerate([
+            'Query::insert().into_table(\n reinhardt::query::Alias::new("events"))',
+            'Query::insert().into_table(("public", "events"))',
+            'INSERT INTO public.events(id)',
+            'EventRecord::objects()\n    .create_with_conn(db, record)',
+            'let key = 71_003_201_i64;',
+            'nextval(\'events_sequence_seq\')',
+        ]):
+            tree.write(f"server/src/a{i}.rs", source)
+        tree.write("server/src/ok.rs", 'Query::select().from("events")')
+        tree.write("server/src/tests/fixture.rs", "pg_advisory_xact_lock(71003201)")
+        tree.write(static_checks.EVENT_OWNER + ".rs", "const KEY: i64 = 71003201;")
+        tree.write(static_checks.EVENT_OWNER + "/publication.rs", '.into_table("events")')
+        errors = static_checks.check_event_writers(tree.commit().root)
+        self.assertEqual([e.split(":")[0] for e in errors], [f"server/src/a{i}.rs" for i in range(6)])
+
+
 class TransactionOwnershipTests(unittest.TestCase):
     def check(self, source, path="execution/repositories/queue.rs"):
         tree = Tree()

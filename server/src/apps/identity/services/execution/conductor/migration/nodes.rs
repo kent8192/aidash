@@ -389,9 +389,9 @@ async fn check_local_confirmation(
 	plan_digest: &str,
 ) -> Result<bool> {
 	let confirmed: Option<Uuid> = native::query_scalar(
-		&Query::select()
+		&crate::apps::execution::models::event_records::readable(tx)
+			.await?
 			.column(Alias::new("id"))
-			.from(Alias::new("events"))
 			.and_where(Expr::col("thread_id").eq(Expr::value(subnode)))
 			.and_where(Expr::col("kind").eq("topology.migration_confirmed"))
 			.and_where(Expr::cust("data ->> 'migration_id'").eq(migration_id))
