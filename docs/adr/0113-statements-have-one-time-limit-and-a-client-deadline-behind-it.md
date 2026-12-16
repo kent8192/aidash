@@ -30,3 +30,14 @@ These run with neither limit, because their length comes from the design:
 - A new default method on either Reinhardt trait bypasses the wrapper without a compile error, so check `server/src/database/limits.rs` on each Reinhardt update.
 - Enterprise auth and marketplace set the same limit and keepalives but have no client deadline, because they do not use the wrapper. Both limit `after_release` to 5 s.
 - A connection lost during `COMMIT` leaves the outcome unknown, as any lost connection does.
+
+## Tool placement under authorization (#1746)
+
+Tool placement on a separate Control connection tries the Space advisory
+lock and requests required rows with NOWAIT. PostgreSQL can also acquire
+locks inside an insert, a foreign key check or a nested write. For that
+allocation transaction only, set a transaction-local one millisecond
+`lock_timeout` as a backstop. Either commit or rollback restores the
+connection setting. Leave the statement and client deadlines unchanged.
+A busy placement returns the original lock error to the owner, which
+must release the protected attempt before reconsidering the request.

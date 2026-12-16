@@ -81,10 +81,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		let Err(error) = tool.finish(result).await else {
 			panic!("placement skipped a mandatory {row:?} row")
 		};
-		assert!(
-			error.has_database_code("55P03") && error.is_transient_database(),
-			"expected contention on {row:?}, got {error:?}"
-		);
+		queue.assert_placement_contention(error);
 		assert_released(&queue.observer, &[parent]).await;
 		// The first lock must be free even before the conflicting row is released.
 		assert!(

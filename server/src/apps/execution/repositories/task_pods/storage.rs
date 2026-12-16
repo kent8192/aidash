@@ -338,29 +338,6 @@ pub(super) async fn size(
 	})
 }
 
-pub(crate) async fn fresh_bytes(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	task: Uuid,
-	configured: u64,
-) -> Result<u64> {
-	lock_space(&mut **tx, tenant, space).await?;
-	let layer = TaskLayer::objects()
-		.filter(TaskLayer::field_task_id().eq(task))
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop();
-	Ok(
-		size(store, tx, tenant, space, task, configured, layer.as_ref())
-			.await?
-			.bytes,
-	)
-}
-
 pub(super) fn restoring(layer: &mut TaskLayer) -> Result<()> {
 	layer.storage_pool = None;
 	layer.pending_bytes = None;

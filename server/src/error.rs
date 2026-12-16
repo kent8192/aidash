@@ -61,6 +61,8 @@ pub enum Error {
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity")]
 	TaskPodCapacityPending(aidash_application::CapacityPending),
+	#[error(transparent)]
+	PlacementContention(aidash_application::PlacementContention),
 	/// Someone else decided the approval first (ADR 0135); 409 naming who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]
 	ApprovalDecided {
@@ -238,8 +240,8 @@ impl From<FrameworkError> for Error {
 
 impl Error {
 	pub fn http_response(self) -> HttpResponse {
-		let transaction_pending =
-			matches!(&self, Self::TransactionPending) || self.has_database_code("55P03");
+		let transaction_pending = matches!(&self, Self::TransactionPending)
+			|| (!matches!(&self, Self::PlacementContention(_)) && self.has_database_code("55P03"));
 		let pool_refusal = [
 			crate::database::fair_share::FAIR_SHARE_CODE,
 			crate::database::fair_share::POOL_BUSY_CODE,
@@ -329,7 +331,8 @@ impl Error {
 			Self::IdentityStatusUnavailable
 			| Self::OAuthClientSecretsUnavailable
 			| Self::MediaRouteUnavailable { .. } => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
-			Self::TransactionPending
+			Self::PlacementContention(_)
+			| Self::TransactionPending
 			| Self::ConnectionStoreUnavailable
 			| Self::SemanticUnavailable
 			| Self::MemoryClosed
@@ -614,6 +617,9 @@ impl Error {
 impl Error {
 	pub fn has_database_code(&self, expected: &str) -> bool {
 		match self {
+			Self::PlacementContention(busy) => std::error::Error::source(busy)
+				.and_then(|source| source.downcast_ref::<Self>())
+				.is_some_and(|source| source.has_database_code(expected)),
 			Self::Database(error) => error
 				.as_database_error()
 				.is_some_and(|error| error.code().as_deref() == Some(expected)),
@@ -628,7 +634,7 @@ impl Error {
 	/// that otherwise redact or flatten an error keep these typed (#787).
 	pub(crate) fn is_database(&self) -> bool {
 		match self {
-			Self::Database(_) => true,
+			Self::Database(_) | Self::PlacementContention(_) => true,
 			Self::Framework(error) => error.database_error().is_some(),
 			_ => false,
 		}
@@ -647,6 +653,7 @@ impl Error {
 				)
 		}
 		match self {
+			Self::PlacementContention(_) => true,
 			Self::Database(
 				sqlx::Error::PoolTimedOut
 				| sqlx::Error::Io(_)
@@ -889,6 +896,11 @@ impl From<aidash_application::Error> for Error {
 			{
 				Self::McpListing(*error.downcast().expect("checked ListFailure type"))
 			}
+			ApplicationError::TemporaryDatabase(error)
+				if error.is::<aidash_application::PlacementContention>() =>
+			{
+				Self::PlacementContention(*error.downcast().expect("checked placement contention"))
+			}
 			ApplicationError::Port(error) | ApplicationError::TemporaryDatabase(error) => {
 				match error.downcast::<Self>() {
 					Ok(error) => *error,
@@ -966,6 +978,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Conflict(message) => Self::Conflict(message),
 			Error::QueueLimit => Self::QueueLimit,
 			Error::TaskPodCapacityPending(pending) => Self::TaskPodCapacityPending(pending),
+			Error::PlacementContention(busy) => busy.into(),
 			Error::ApprovalDecided {
 				decided_by,
 				outcome,

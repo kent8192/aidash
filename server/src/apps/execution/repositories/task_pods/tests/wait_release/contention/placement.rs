@@ -124,10 +124,26 @@ impl Queue {
 		let Err(error) = result else {
 			panic!("placement must yield the busy Space")
 		};
+		self.assert_placement_contention(error);
+	}
+
+	fn assert_placement_contention(&self, error: Error) {
 		assert!(
 			error.has_database_code("55P03") && error.is_transient_database(),
 			"expected retryable placement contention without a statement timeout: {error:?}"
 		);
+		assert!(!error.is_database_unreachable());
+		let application = aidash_application::Error::from(error);
+		let busy = application
+			.placement_contention()
+			.expect("Tool placement lost its marker");
+		assert_eq!(busy.space, self.rig.space);
+		let original = std::error::Error::source(busy)
+			.unwrap()
+			.downcast_ref::<Error>()
+			.unwrap();
+		assert!(original.has_database_code("55P03"));
+		assert!(!application.answer_may_be_lost());
 	}
 }
 

@@ -5,7 +5,10 @@ use crate::{
 	Error as NativeError, Result as NativeResult,
 	apps::{
 		execution::{
-			repositories::{scope_egress::ScratchAuthority, task_pods::PlacementWait},
+			repositories::{
+				scope_egress::ScratchAuthority,
+				task_pods::{self, PlacementWait},
+			},
 			services::execution_pod_command::pod_settings,
 		},
 		workspaces::repositories::scratch,
@@ -101,6 +104,21 @@ async fn run_revoked(
 		.is_some())
 }
 
+/// Classify only a lock acquisition in allocation itself. Pool admission and
+/// the Atomic Transaction gate can report the same code for other reasons.
+async fn abort_placement(
+	tx: crate::database::native::Transaction,
+	space: Uuid,
+	error: NativeError,
+) -> NativeResult<PodContext> {
+	tx.rollback().await?;
+	Err(if error.has_database_code("55P03") {
+		NativeError::PlacementContention(aidash_application::PlacementContention::new(space, error))
+	} else {
+		error
+	})
+}
+
 async fn context(
 	store: &Store,
 	policy: &ScratchOperatorPolicy,
@@ -128,8 +146,6 @@ async fn context(
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
-	let mut cluster = None;
-	let mut requested = settings.clone();
 	// The Runner sizes the Pod's requests from this; an existing Pod gets the
 	// current policy even though only a new placement stores the capacity.
 	let effective = crate::apps::identity::repositories::execution_settings::task_pod_capacity(
@@ -139,41 +155,22 @@ async fn context(
 	)
 	.await?;
 	settings.task_reservation = effective.reservation;
+	let mut requested = settings.clone();
 	let mut binding = if allocate {
-		settings.task_capacity = Some(effective.capacity);
-		// A new Task Layer or released Layer needs a new volume: refuse it while
-		// the cluster cannot provision one (#1384 decision 12).
-		use crate::apps::execution::{
-			models::task_pods::TaskPod,
-			repositories::task_pods::{cluster as storage, try_place},
-		};
-		use reinhardt::db::orm::Model as _;
-		let has_pod = !TaskPod::objects()
-			.filter(TaskPod::field_task_id().eq(Some(task)))
-			.limit(1)
-			.all_with_executor(&mut *placement_tx)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)?
-			.is_empty();
-		let mut target = effective.capacity;
-		if !has_pod {
-			target.storage_bytes =
-				crate::apps::execution::repositories::task_pods::storage::fresh_bytes(
-					store,
-					&mut placement_tx,
-					tenant,
-					space.id,
-					task,
-					target.storage_bytes,
-				)
-				.await?;
-			cluster = storage::refusal(cluster_free, target.storage_bytes);
-		}
-		requested.task_capacity = Some(target);
-		if let Some(reason) = cluster {
-			Err(PlacementWait::Cluster(reason))
-		} else {
-			try_place(store, &mut placement_tx, tenant, space.id, task, &settings).await?
+		requested.task_capacity = Some(effective.capacity);
+		match task_pods::place_for_tool(
+			store,
+			&mut placement_tx,
+			tenant,
+			space.id,
+			task,
+			&mut requested,
+			cluster_free,
+		)
+		.await
+		{
+			Ok(outcome) => outcome,
+			Err(error) => return abort_placement(placement_tx, space.id, error).await,
 		}
 	} else {
 		Ok(crate::apps::execution::repositories::task_pods::existing(
@@ -188,9 +185,7 @@ async fn context(
 		binding,
 		Err(PlacementWait::Budget | PlacementWait::Cluster(_))
 	) {
-		use crate::apps::execution::repositories::task_pods::{
-			cluster as storage, try_place, wait_release,
-		};
+		use crate::apps::execution::repositories::task_pods::{cluster as storage, wait_release};
 		let cluster_wide = matches!(binding, Err(PlacementWait::Cluster(_)));
 		placement_tx.rollback().await?;
 		let release = wait_release::release_for_capacity(
@@ -203,21 +198,31 @@ async fn context(
 		)
 		.await?;
 		live_blocked = release.live_blocked;
-		if release.released_any && cluster_wide {
-			let free = storage::refresh(store).await;
-			binding = Err(storage::refusal(
-				free,
-				requested.task_capacity.unwrap_or_default().storage_bytes,
-			)
-			.map_or(PlacementWait::Budget, PlacementWait::Cluster));
-		}
+		let free = if release.released_any && cluster_wide {
+			storage::refresh(store).await
+		} else {
+			cluster_free
+		};
 		placement_tx = store
 			.control_pool
 			.begin(&TenancyScope::tenant(tenant)?)
 			.await?;
-		if release.released_any && matches!(binding, Err(PlacementWait::Budget)) {
-			binding =
-				try_place(store, &mut placement_tx, tenant, space.id, task, &settings).await?;
+		if release.released_any {
+			requested.task_capacity = Some(effective.capacity);
+			binding = match task_pods::place_for_tool(
+				store,
+				&mut placement_tx,
+				tenant,
+				space.id,
+				task,
+				&mut requested,
+				free,
+			)
+			.await
+			{
+				Ok(outcome) => outcome,
+				Err(error) => return abort_placement(placement_tx, space.id, error).await,
+			};
 		}
 	}
 	let binding = match binding {
