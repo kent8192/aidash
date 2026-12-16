@@ -4156,27 +4156,39 @@ async fn embedding_downgrade_cannot_remove_unresolved_dispatches(
 		.to_string(PostgresQueryBuilder);
 	fixture.connection.execute(&insert, vec![]).await.unwrap();
 	let before = recorded_keys(&fixture.connection).await;
-	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
-
-	let error = executor
-		.rollback_migrations(&[migration])
-		.await
-		.unwrap_err();
-
-	assert!(
-		error
-			.to_string()
-			.contains("embedding_no_unresolved_downgrade"),
-		"{error}"
-	);
-	assert_eq!(recorded_keys(&fixture.connection).await, before);
 	let stored = Query::select()
 		.column(Alias::new("state"))
 		.from(Alias::new("embedding_attempts"))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.to_string(PostgresQueryBuilder);
-	let rows = fixture.connection.fetch_all(&stored, vec![]).await.unwrap();
-	assert_eq!(rows[0].get::<String>("state").unwrap(), "uncertain");
+	// A decision settles permission to send again. It cannot establish the
+	// result of an earlier physical dispatch, even when the person declined.
+	for state in ["uncertain", "sending", "approved", "declined"] {
+		let transition = Query::update()
+			.table(Alias::new("embedding_attempts"))
+			.value_expr(Alias::new("state"), Expr::value(state))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder);
+		fixture
+			.connection
+			.execute(&transition, vec![])
+			.await
+			.unwrap();
+		let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+		let error = executor
+			.rollback_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err();
+		assert!(
+			error
+				.to_string()
+				.contains("embedding_no_unresolved_downgrade"),
+			"{state}: {error}"
+		);
+		assert_eq!(recorded_keys(&fixture.connection).await, before);
+		let rows = fixture.connection.fetch_all(&stored, vec![]).await.unwrap();
+		assert_eq!(rows[0].get::<String>("state").unwrap(), state);
+	}
 }
 
 #[rstest]
