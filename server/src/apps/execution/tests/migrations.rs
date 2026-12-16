@@ -867,9 +867,10 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0309_merge_placement_and_cache"),
 ];
 
-/// Reversing the whole graph grows with the history; the bound only catches a
-/// hung reversal, so it is generous (#1016).
-const REVERSE_TO_ZERO: Duration = Duration::from_secs(120);
+/// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
+/// physical rollback. Reversing 740 migrations took 321 seconds on a loaded
+/// host at background priority when reproducing CI run 49766924884.
+const REVERSE_TO_ZERO: Duration = Duration::from_secs(600);
 
 // Read one snapshot per rollback. FilesystemSource::get_migration parses
 // every file on each call, including for a lookup by name.
