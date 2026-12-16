@@ -10,6 +10,8 @@ enum Required {
 	Layer,
 	Checkpoint,
 	CapacityWait,
+	Eviction,
+	ExpiredLayer,
 }
 
 #[rstest::rstest]
@@ -17,6 +19,8 @@ enum Required {
 #[case::layer(Required::Layer)]
 #[case::checkpoint(Required::Checkpoint)]
 #[case::capacity_wait(Required::CapacityWait)]
+#[case::eviction(Required::Eviction)]
+#[case::expired_layer(Required::ExpiredLayer)]
 #[tokio::test]
 async fn busy_placement_row_releases_the_whole_attempt(
 	#[case] row: Required,
@@ -40,13 +44,33 @@ async fn busy_placement_row_releases_the_whole_attempt(
 			let pending = pending_checkpoint(rig, queue.reader.id, &placed).await;
 			("execution_layer_checkpoints", "id", pending.id)
 		}
-		Required::CapacityWait => {
+		Required::ExpiredLayer => {
+			let other = rig.place_task(queue.sibling).await.unwrap();
+			let expire = Query::update()
+				.table("execution_task_pods")
+				.value(
+					"lease_expires_at",
+					Expr::value(chrono::Utc::now() - chrono::Duration::minutes(1)),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(other.fence.pod_id)))
+				.to_string(PostgresQueryBuilder);
+			native::query(&expire)
+				.execute(queue.observer.in_scope(&rig.scope))
+				.await
+				.unwrap();
+			("execution_task_layers", "id", other.layer_id)
+		}
+		Required::CapacityWait | Required::Eviction => {
 			let mut tx = queue.observer.begin(&rig.scope).await.unwrap();
 			task_pods::waits::record_reported(
 				&mut tx,
 				"acme",
 				task,
-				task_pods::waits::WaitKind::Budget,
+				if matches!(row, Required::Eviction) {
+					task_pods::waits::WaitKind::Evicted
+				} else {
+					task_pods::waits::WaitKind::Budget
+				},
 				"prior shortage",
 			)
 			.await
@@ -56,6 +80,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		}
 	};
 	let prior = queue.fence(task).await;
+	let sibling = queue.fence(queue.sibling).await;
 	let wait = queue.capacity_wait().await;
 	let mut blocker = queue.observer.begin(&rig.scope).await.unwrap();
 	let lock = Query::select()
@@ -92,8 +117,9 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		blocker.rollback().await.unwrap();
 		assert_eq!(queue.fence(task).await, prior);
 		assert_eq!(queue.capacity_wait().await, wait);
-		if matches!(row, Required::CapacityWait) {
-			// The final clear can conflict after both new rows were written.
+		// Expiration writes the sibling Pod generation before locking its Layer.
+		assert_eq!(queue.fence(queue.sibling).await, sibling);
+		if matches!(row, Required::CapacityWait | Required::Eviction) {
 			let layers = Query::select()
 				.column("id")
 				.from("execution_task_layers")
@@ -112,9 +138,14 @@ async fn busy_placement_row_releases_the_whole_attempt(
 			.await
 			.map_err(Error::from);
 		let result = retry.finish(result).await;
-		if matches!(row, Required::Checkpoint) {
+		let expected_wait = match row {
+			Required::Checkpoint => Some("checkpoint"),
+			Required::Eviction => Some("evicted"),
+			_ => None,
+		};
+		if expected_wait.is_some() {
 			assert!(matches!(result, Err(Error::TaskPodCapacityPending(_))));
-			assert_eq!(queue.capacity_wait().await.as_deref(), Some("checkpoint"));
+			assert_eq!(queue.capacity_wait().await.as_deref(), expected_wait);
 			assert_eq!(queue.fence(task).await, prior);
 		} else {
 			let fence = result.unwrap().unwrap().runtime.execution_fence().unwrap();
@@ -124,6 +155,19 @@ async fn busy_placement_row_releases_the_whole_attempt(
 				assert_eq!(fence, prior);
 			}
 			assert_eq!(queue.capacity_wait().await, None);
+			if matches!(row, Required::ExpiredLayer) {
+				let retired = queue.fence(queue.sibling).await.unwrap();
+				let before = sibling.unwrap();
+				assert_eq!(retired.pod_id, before.pod_id);
+				assert_eq!(
+					retired.pod_generation.get(),
+					before.pod_generation.get() + 1
+				);
+				assert_eq!(
+					retired.task_generation.get(),
+					before.task_generation.get() + 1
+				);
+			}
 		}
 	})
 	.await
