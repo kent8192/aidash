@@ -74,6 +74,9 @@ struct Status {
 impl Status {
 	fn interrupted(&self) -> Result<()> {
 		if self.in_flight {
+			if let Some(first) = &self.aborted_by {
+				return Err(first.clone().into());
+			}
 			return Err(DatabaseError::new(
 				DatabaseErrorKind::Transaction,
 				"A database operation was cancelled before completion",
@@ -181,11 +184,35 @@ impl Remembering {
 		Ok(self.inner.commit().await?)
 	}
 
-	async fn prepare(&self) -> crate::Result<()> {
+	pub(super) fn ensure_usable(&self) -> crate::Result<()> {
 		if let Some(first) = &self.status.aborted_by {
 			return Err(crate::Error::from(FrameworkError::from(first.clone())));
 		}
 		self.status.interrupted()?;
+		Ok(())
+	}
+
+	// Independent evidence is a prerequisite of the parent's effect. A
+	// savepoint on the parent cannot undo or retry that separate commit.
+	pub(super) async fn require_audit(
+		&mut self,
+		audit: impl Future<Output = crate::Result<()>>,
+	) -> crate::Result<()> {
+		self.ensure_usable()?;
+		self.status.start()?;
+		let result = audit.await;
+		if result.is_ok() {
+			self.status.in_flight = false;
+		} else if let Err(crate::Error::Framework(error)) = &result
+			&& let Some(database) = error.database_error()
+		{
+			self.status.aborted_by = Some(database.clone());
+		}
+		result
+	}
+
+	async fn prepare(&self) -> crate::Result<()> {
+		self.ensure_usable()?;
 		if !self.memory.is_empty()
 			&& let Some(recovery) = &self.recovery
 		{

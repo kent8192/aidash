@@ -562,12 +562,19 @@ impl Access {
 
 	/// Read membership uses a durable commit separate from the live authority lease.
 	pub(crate) async fn commit_read_membership(
-		&self,
+		&mut self,
 		write: impl for<'t> AsyncFnOnce(&'t mut dyn TransactionExecutor) -> Result<()>,
 	) -> Result<()> {
-		let mut journal = self.pool.begin_audit(&self.tenancy()?).await?;
-		crate::database::native::borrowed(write(&mut *journal)).await?;
-		journal.commit().await
+		let scope = self.tenancy()?;
+		let pool = &self.pool;
+		self.tx
+			.try_native_mut()?
+			.require_audit(async {
+				let mut journal = pool.begin_audit(&scope).await?;
+				crate::database::native::borrowed(write(&mut *journal)).await?;
+				journal.commit().await
+			})
+			.await
 	}
 	// The same compound operation can narrow its subject chain or change the
 	// thread context. Never reuse a read decision from its earlier authority.
@@ -988,6 +995,7 @@ impl Access {
 				"authorization transaction is suspended".into(),
 			));
 		}
+		lease.tx.ensure_usable()?;
 		let mut tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
 		// The lease retains its distribution lock until this authority is done with it.
 		tx.inherit_distribution(lease.tx.distribution_hold());
@@ -1531,10 +1539,16 @@ impl Access {
 		if rows.is_empty() {
 			return Ok(());
 		}
-		let mut audit = self.pool.begin_audit(&self.identity.tenancy()?).await?;
-		AuthorizationDecision::append_rows(audit.as_mut(), &self.identity.tenant, &rows).await?;
-		audit.commit().await?;
-		Ok(())
+		let (pool, identity) = (&self.pool, &self.identity);
+		let write = async {
+			let mut audit = pool.begin_audit(&identity.tenancy()?).await?;
+			AuthorizationDecision::append_rows(audit.as_mut(), &identity.tenant, &rows).await?;
+			audit.commit().await
+		};
+		match self.tx.transaction.as_mut() {
+			Some(tx) => tx.require_audit(write).await,
+			None => write.await,
+		}
 	}
 
 	pub(crate) fn evaluation(

@@ -325,6 +325,15 @@ impl Transaction {
 	pub(crate) fn cancel_borrow(&mut self) {
 		self.active_mut().cancel();
 	}
+	pub(crate) fn ensure_usable(&self) -> Result<()> {
+		self.active().ensure_usable()
+	}
+	pub(crate) async fn require_audit(
+		&mut self,
+		audit: impl Future<Output = Result<()>>,
+	) -> Result<()> {
+		self.active_mut().require_audit(audit).await
+	}
 	pub(crate) fn lock_epoch(&self) -> u64 {
 		self.active().epoch
 	}
