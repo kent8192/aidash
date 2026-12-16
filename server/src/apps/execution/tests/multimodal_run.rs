@@ -1423,6 +1423,20 @@ async fn file_pod(
 					.with_header("Tus-Resumable", "1.0.0")
 					.with_header("Upload-Offset", &bytes.len().to_string())
 			}
+		} else if path.contains("/files/") && {
+			// Only ensure adopts a generation into the Runner's lease inventory (#1376).
+			let body = request.json::<Value>().unwrap();
+			let placement = &body["placement"];
+			let id = placement["pod_id"].as_str().unwrap();
+			pods.lock().unwrap().get(id).is_none_or(|pod| {
+				pod["generation"] != placement["pod_generation"] || pod["ready"] != true
+			})
+		} {
+			reinhardt::Response::new(http::StatusCode::CONFLICT)
+				.with_json(
+					&json!({"code":"stale_generation","message":"File Pod has not adopted this placement"}),
+				)
+				.unwrap()
 		} else {
 			let payload = match path {
 				"/v1/health" => json!({"instance":instance}),
