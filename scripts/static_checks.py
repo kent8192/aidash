@@ -489,7 +489,7 @@ def check_transaction_ownership(root):
             end = ends.get(test.end() - 1, test.end()) + 1
             code = code[:test.start()] + " " * (end - test.start()) + code[end:]
 
-        def report(offset, message):
+        def report(offset, message, *, source=source, name=name):
             line = source.count("\n", 0, offset) + 1
             errors.append(f"{name}:{line}: {message}")
 
