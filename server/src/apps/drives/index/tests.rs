@@ -144,6 +144,16 @@ impl Fixture {
 				index: true,
 			});
 		}
+		self.commit_files(access, drive, grant, changes).await
+	}
+
+	async fn commit_files(
+		&self,
+		mut access: Access,
+		drive: db::Drive,
+		grant: db::Grant,
+		changes: Vec<Change>,
+	) -> Pending {
 		let result = db::publish(
 			access.tx.as_mut(),
 			&drive,
@@ -233,6 +243,24 @@ impl Fixture {
 	}
 }
 
+async fn assert_idle(store: &Store) {
+	// Pool returns are asynchronous. With the work parked, no request should
+	// retain a connection or a transaction while awaiting a human.
+	tokio::time::timeout(std::time::Duration::from_secs(3), async {
+		loop {
+			if [&store.pool, &store.control_pool].iter().all(|pool| {
+				let usage = pool.usage();
+				usage.open as usize == usage.idle
+			}) {
+				return;
+			}
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("waiting for consent held a database connection");
+}
+
 async fn provider_losing_reply(
 	lose: usize,
 ) -> (
@@ -294,6 +322,8 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 40);
 	let prompt = f.prompts("alice").await.pop().unwrap();
 	assert_eq!(prompt.id, first.id);
+	let expected_path = format!("batch-{}.txt", calls[39].split_whitespace().last().unwrap());
+	assert_eq!(prompt.path, Some(expected_path));
 	assert_eq!(prompt.retry.cost_micros, None);
 	let attempt = prompt.retry.attempt;
 	assert!(f.prompts("bob").await.is_empty());
@@ -314,6 +344,7 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 
 	// A stale worker may have selected the request before it was paused.
 	process(&f.store, &first).await.unwrap();
+	assert_idle(&f.store).await;
 	let other = f.publish("independent", 1).await;
 	tick(&f.store).await.unwrap();
 	assert_eq!(f.request(other.version).await.state, "ready");
@@ -552,6 +583,65 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 		2
 	);
 	assert_eq!(log.lock().unwrap().len(), 3);
+	if !revoke {
+		// Same file, new path, new publication. The previous refusal is
+		// spending evidence, never permission to send the input again.
+		let lost = records
+			.iter()
+			.find(|row| row["id"] == json!(attempt))
+			.unwrap();
+		let mut access = f.access("alice").await;
+		let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), true)
+			.await
+			.unwrap();
+		let entry = db::rows::<db::Entry>(
+			access.tx.as_mut(),
+			db::select("drive_entries", TENANT).and_where(db::col("id").eq(Expr::value(
+				serde_json::from_value::<Uuid>(lost["source_id"].clone()).unwrap(),
+			))),
+		)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+		let copy = f
+			.commit_files(
+				access,
+				drive,
+				grant,
+				vec![Change::Put {
+					path: "copy.txt".into(),
+					digest: entry.file.digest,
+					size: entry.file.size,
+					media_type: entry.file.media_type,
+					index: true,
+				}],
+			)
+			.await;
+		tick(&f.store).await.unwrap();
+		let prompt = f.prompts("alice").await.pop().unwrap();
+		assert_eq!(prompt.id, copy.id);
+		assert_eq!(prompt.path.as_deref(), Some("copy.txt"));
+		assert_ne!(prompt.retry.attempt, attempt);
+		assert_eq!(log.lock().unwrap().len(), 3);
+		assert!(matches!(
+			f.answer("alice", copy.id, attempt, paid::Decision::Approve)
+				.await,
+			Err(Error::Conflict(_))
+		));
+		f.answer(
+			"alice",
+			copy.id,
+			prompt.retry.attempt,
+			paid::Decision::Approve,
+		)
+		.await
+		.unwrap();
+		tick(&f.store).await.unwrap();
+		assert_eq!(log.lock().unwrap().len(), 4);
+		assert_eq!(f.request(copy.version).await.state, "ready");
+		assert_eq!(f.request(request.version).await.state, "declined");
+	}
 }
 
 async fn switch_answer(
@@ -605,6 +695,38 @@ async fn switch_decline_does_not_clear_ambiguity_for_the_same_target_in_a_new_re
 	let attempt = serde_json::from_value(lost["id"].clone()).unwrap();
 	assert_eq!(lost["build"], format!("switch/{}", first.revision));
 	assert!(f.prompts("alice").await.is_empty());
+	// An already prepared Thread item observes the Drive pause before
+	// entering its provider or reserving a further call.
+	let thread_entry = crate::apps::knowledge::serializers::contracts::Entry {
+		id: Uuid::new_v4(),
+		thread_id: Uuid::new_v4(),
+		key: "cars".into(),
+		source: json!({"kind":"memory","text":"cars"}),
+		agent: None,
+		metadata: json!({}),
+		revision: 1,
+		point_id: Uuid::new_v4(),
+		index_revision: 1,
+		deleted: false,
+		state: "READY".into(),
+		attempts: 0,
+		last_error: None,
+		created_by: "alice".into(),
+		updated_at: chrono::Utc::now(),
+	};
+	let thread = paid::Replacement {
+		tenant: TENANT.into(),
+		revision: first.revision,
+		portion: paid::Portion::thread(&embedding_key(&target), &thread_entry, "cars"),
+	};
+	assert!(
+		paid::run_index(&f.store, Some(thread), |_| async {
+			panic!("Thread work crossed the Drive pause")
+		})
+		.await
+		.is_err()
+	);
+	assert_idle(&f.store).await;
 	// Host confirmation is still allowed as an idempotent model choice.
 	assert_eq!(select().await.unwrap().revision, first.revision);
 	assert!(matches!(

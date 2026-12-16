@@ -21,7 +21,7 @@ export function EmbeddingRetryNotice({
   decide,
 }: {
   retry: EmbeddingRetry;
-  scope: { version: number } | { revision: number };
+  scope: { version: number; path: string | null } | { revision: number };
   busy: boolean;
   decide: (answer: RetryAnswer) => void;
 }) {
@@ -39,15 +39,24 @@ export function EmbeddingRetryNotice({
       ? ja
         ? "Thread の 1 項目"
         : "One Thread entry"
-      : ja
-        ? `Drive の入力 ${retry.ordinal + 1}`
-        : `Drive input ${retry.ordinal + 1}`;
+      : !personal
+        ? ja
+          ? "Drive の 1 項目"
+          : "One Drive input"
+        : ja
+          ? `Drive の入力 ${retry.ordinal + 1}`
+          : `Drive input ${retry.ordinal + 1}`;
   return (
     <section aria-label={title} className="grid gap-2 rounded-md border p-3">
       <strong>{title}</strong>
       <p className="break-all text-sm">
-        <code>{retry.target}</code> · {item} · {ja ? "試行" : "Attempt"}{" "}
-        <code>{retry.attempt}</code>
+        <code>{retry.target}</code> ·{" "}
+        {personal && scope.path && (
+          <>
+            <code>{scope.path}</code> ·{" "}
+          </>
+        )}
+        {item} · {ja ? "試行" : "Attempt"} <code>{retry.attempt}</code>
       </p>
       <p>
         {ja

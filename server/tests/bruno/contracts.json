@@ -68861,6 +68861,9 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "path": {
+                "type": ["string", "null"]
+              },
               "retry": {
                 "$ref": "#/components/schemas/EmbeddingRetry"
               },
@@ -68869,7 +68872,7 @@
                 "type": "integer"
               }
             },
-            "required": ["id", "version", "retry"],
+            "required": ["id", "version", "path", "retry"],
             "type": "object"
           },
           "DriveTrash": {

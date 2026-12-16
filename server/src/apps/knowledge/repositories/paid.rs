@@ -132,6 +132,9 @@ impl Portion {
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "EmbeddingRetry")]
 pub struct Retry {
+	// Only the requester may resolve the path under the current Drive grant.
+	#[serde(skip)]
+	pub(crate) source_id: Uuid,
 	pub attempt: Uuid,
 	pub source: String,
 	pub ordinal: i64,
@@ -194,13 +197,14 @@ pub(crate) async fn pending(
 	build: Build,
 ) -> Result<Option<Retry>> {
 	let sql = gate(tenant, build)
-		.columns(["id", "source", "ordinal", "target"].map(Alias::new))
+		.columns(["id", "source_id", "source", "ordinal", "target"].map(Alias::new))
 		.and_where(decidable())
 		.to_string(PostgresQueryBuilder);
 	let Some(row) = native::query(&sql).fetch_optional(tx).await? else {
 		return Ok(None);
 	};
 	Ok(Some(Retry {
+		source_id: row.try_get("source_id")?,
 		attempt: row.try_get("id")?,
 		source: row.try_get("source")?,
 		ordinal: row.try_get("ordinal")?,

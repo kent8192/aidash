@@ -9,6 +9,7 @@ use aidash_domain::nodes::NodeName;
 pub struct Prompt {
 	pub id: Uuid,
 	pub version: i64,
+	pub path: Option<String>,
 	pub retry: paid::Retry,
 }
 
@@ -18,21 +19,31 @@ async fn permitted(access: &mut Access, grant: &db::Grant, request: &Pending) ->
 	if !grant.may_request_work || grant.person != request.requester {
 		return Ok(false);
 	}
-	let query = db::select("drive_entries", &grant.tenant)
-		.and_where(db::col("drive_id").eq(Expr::value(request.drive_id)))
-		.and_where(db::col("added_in_version").eq(request.version))
-		.and_where(db::col("indexed").eq(true))
-		.to_owned();
-	let entries = db::rows::<db::Entry>(access.tx.as_mut(), &query).await?;
-	if entries
-		.iter()
-		.any(|entry| !grant.authority().writes(&entry.file.path))
-	{
-		return Ok(false);
+	if !grant.administrator {
+		// With NODE_USE the only unwritable paths are other people's private
+		// folders. Stop at one such path instead of loading the full manifest
+		// on every dispatch.
+		let own = db::escape_like(&format!("private/{}", grant.person));
+		let query = db::select("drive_entries", &grant.tenant)
+			.and_where(db::col("drive_id").eq(Expr::value(request.drive_id)))
+			.and_where(db::col("added_in_version").eq(request.version))
+			.and_where(db::col("indexed").eq(true))
+			.and_where(db::col("path").like("private/%"))
+			.and_where(db::col("path").not_like(format!("{own}/%")))
+			.limit(1)
+			.to_owned();
+		if !db::rows::<db::Entry>(access.tx.as_mut(), &query)
+			.await?
+			.is_empty()
+		{
+			return Ok(false);
+		}
 	}
-	let visible =
-		db::producer_readable(access, &grant.tenant, request.drive_id, request.version).await?;
-	verified(access, visible)
+	match db::producer_readable(access, &grant.tenant, request.drive_id, request.version).await {
+		Ok(visible) => verified(access, visible),
+		Err(Error::Forbidden) => verified(access, false),
+		Err(error) => Err(error),
+	}
 }
 
 pub(super) fn verified(access: &Access, visible: bool) -> Result<bool> {
@@ -67,9 +78,21 @@ pub(crate) async fn prompts(
 		)
 		.await? && permitted(access, grant, &request).await?
 		{
+			let mut query = db::select("drive_entries", &grant.tenant);
+			query
+				.and_where(db::col("drive_id").eq(Expr::value(drive)))
+				.and_where(db::col("id").eq(Expr::value(retry.source_id)))
+				.and_where(db::col("indexed").eq(true))
+				.and_where(db::col("added_in_version").eq(request.version));
+			db::readable(&mut query, grant);
+			let path = db::rows::<db::Entry>(access.tx.as_mut(), &query)
+				.await?
+				.pop()
+				.map(|entry| entry.file.path);
 			prompts.push(Prompt {
 				id: request.id,
 				version: request.version,
+				path,
 				retry,
 			});
 		}

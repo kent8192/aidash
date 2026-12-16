@@ -359,20 +359,21 @@ async fn index_prepared(
 		return Ok(());
 	}
 	tx.commit().await?;
+	let work = IndexWork::Personal(pending);
+	populate(store, None, tenant, key, embedding, prepared, work).await?;
+	// Authority may have changed between the last paid call and publication.
 	let Some(mut access) = consent::requester(store, pending).await? else {
 		return Ok(());
 	};
-	let build = paid::Build::Drive(pending.id);
 	let result = async {
-		populate(store, None, tenant, key, embedding, prepared, build).await?;
 		let tx = access.tx.as_mut();
 		if !lock_request_in(tx, pending).await? {
 			return Ok(());
 		}
-		if config(tx, tenant).await?.0 != key || paid::blocked(tx, tenant, build).await? {
+		if config(tx, tenant).await?.0 != key || paid::blocked(tx, tenant, work.build()).await? {
 			return Ok(());
 		}
-		populate(store, Some(tx), tenant, key, embedding, prepared, build).await?;
+		populate(store, Some(tx), tenant, key, embedding, prepared, work).await?;
 		db::update(
 			tx,
 			"drive_index_requests",
@@ -416,6 +417,21 @@ async fn estimate_indexing(store: &Store, tenant: &str, prepared: &[Prepared]) -
 	Ok(rate.charge(tokens, 0)?)
 }
 
+#[derive(Clone, Copy)]
+enum IndexWork<'a> {
+	Personal(&'a Pending),
+	Switch(i64),
+}
+
+impl IndexWork<'_> {
+	fn build(self) -> paid::Build {
+		match self {
+			Self::Personal(request) => paid::Build::Drive(request.id),
+			Self::Switch(revision) => paid::Build::Switch(revision),
+		}
+	}
+}
+
 /// The first pass can buy and save vectors. The second can only adopt
 /// receipts matching the exact input, model, extraction and passage ordinal.
 async fn populate(
@@ -425,7 +441,7 @@ async fn populate(
 	key: &str,
 	embedding: &EmbeddingConfig,
 	prepared: &[Prepared],
-	build: paid::Build,
+	work: IndexWork<'_>,
 ) -> Result<()> {
 	let transport = crate::bootstrap::admitted_semantic_transport(
 		store,
@@ -437,7 +453,7 @@ async fn populate(
 		let file = &item.entry.file;
 		let mut operation = Embedding {
 			store,
-			build,
+			work,
 			transport: &transport,
 			config: embedding,
 			tenant,
@@ -658,8 +674,8 @@ async fn rebuild_generation(
 	// Documents are extracted on the Runner with no transaction open (#1168).
 	let prepared = prepare_all(store, tenant, &key, missing, &embedding).await?;
 	let result = async {
-		let build = paid::Build::Switch(revision);
-		populate(store, None, tenant, &key, &embedding, &prepared, build).await?;
+		let work = IndexWork::Switch(revision);
+		populate(store, None, tenant, &key, &embedding, &prepared, work).await?;
 		let Some(mut tx) = lock_pending(store, tenant, reference, revision).await? else {
 			return Ok(());
 		};
@@ -670,7 +686,7 @@ async fn rebuild_generation(
 			&key,
 			&embedding,
 			&prepared,
-			build,
+			work,
 		)
 		.await?;
 		tx.commit().await?;
@@ -726,7 +742,7 @@ struct Prepared {
 
 struct Embedding<'a> {
 	store: &'a Store,
-	build: paid::Build,
+	work: IndexWork<'a>,
 	publication: Option<&'a mut dyn TransactionExecutor>,
 	transport: &'a crate::apps::knowledge::repositories::postgres_vector::Transport,
 	config: &'a EmbeddingConfig,
@@ -748,15 +764,37 @@ impl Embedding<'_> {
 			return paid::receipt(&mut **tx, self.tenant, &portion).await;
 		}
 		let config = self.config;
+		let work = self.work;
+		let store = self.store;
 		let mut transport = self.transport.clone();
 		paid::run(
-			self.store,
+			store,
 			self.tenant,
-			self.build,
+			work.build(),
 			portion,
 			|dispatch| async move {
+				// Keep the policy lease for this send only. Never hold it over
+				// the remaining files, a lost reply or a person's decision.
+				let access = if let IndexWork::Personal(request) = work {
+					let Some(access) = consent::requester(store, request).await? else {
+						return Err(aidash_application::Error::Forbidden);
+					};
+					Some(access)
+				} else {
+					None
+				};
 				transport.embedding.dispatch = Some(dispatch);
-				Ok(transport.embed(config, input).await?.vector)
+				let result = transport
+					.embed(config, input)
+					.await
+					.map(|reply| reply.vector);
+				match access {
+					Some(access) => access
+						.finish(result.map_err(Error::from))
+						.await
+						.map_err(Into::into),
+					None => result,
+				}
 			},
 		)
 		.await

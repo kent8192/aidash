@@ -33,7 +33,12 @@ type DriveView = {
   can_write: boolean;
   can_administer: boolean;
   next_after: string | null;
-  index_retries?: { id: string; version: number; retry: EmbeddingRetry }[];
+  index_retries?: {
+    id: string;
+    version: number;
+    path: string | null;
+    retry: EmbeddingRetry;
+  }[];
   index_confirmations: {
     id: string;
     version: number;
@@ -398,7 +403,7 @@ export function NodeDrive({ node }: { node: string }) {
             <EmbeddingRetryNotice
               key={request.retry.attempt}
               retry={request.retry}
-              scope={{ version: request.version }}
+              scope={{ version: request.version, path: request.path }}
               busy={!!pending}
               decide={(retry) =>
                 void act(async () => {

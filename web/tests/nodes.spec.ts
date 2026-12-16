@@ -1332,6 +1332,7 @@ test("Drive retry consent is separate from the publication estimate", async ({
               {
                 id,
                 version: 6,
+                path: "reports/notes.txt",
                 retry: {
                   attempt,
                   source: "drive",
@@ -1348,6 +1349,7 @@ test("Drive retry consent is separate from the publication estimate", async ({
   const notice = page.getByRole("region", {
     name: "Indexing paused for Drive version 6",
   });
+  await expect(notice).toContainText("reports/notes.txt");
   await expect(notice).toContainText("Drive input 40");
   await expect(notice).toContainText("second charge");
   await notice.getByRole("button", { name: /Allow one retry/ }).click();
