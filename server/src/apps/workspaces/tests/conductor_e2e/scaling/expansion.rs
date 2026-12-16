@@ -113,6 +113,8 @@ async fn participant_passes_and_an_eight_to_sixteen_expansion_keep_renewing(
 	}
 	let gate = Arc::new(Semaphore::new(0));
 	let mut arrived = hold_first_two(&s, gate.clone());
+	let publications = publication::Publications::default();
+	let _subscriber = publications.observe();
 	let stopping = AtomicBool::new(false);
 	let mut observations = LeaseObservations::default();
 	observations.observe(&item_runs(&s, &initial).await);
@@ -200,4 +202,5 @@ async fn participant_passes_and_an_eight_to_sixteen_expansion_keep_renewing(
 	);
 	assert!(observations.renewed.len() >= 2);
 	assert_eq!(retries, 0);
+	publications.assert_before_renewal(s.runtime.config.lease_seconds);
 }

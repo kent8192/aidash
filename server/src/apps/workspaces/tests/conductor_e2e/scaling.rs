@@ -13,6 +13,9 @@ use std::collections::BTreeMap;
 #[path = "scaling/expansion.rs"]
 mod expansion;
 
+#[path = "scaling/publication.rs"]
+mod publication;
+
 const QUEUE: &str = "big";
 const MET: &str = r#"{"verdict":"met","reason":"The item is processed."}"#;
 const IMPOSSIBLE: &str = r#"{"verdict":"impossible","reason":"The item cannot be done."}"#;
