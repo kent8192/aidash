@@ -621,3 +621,103 @@ async fn publication_commit_rejection_preserves_the_original_database_reason(
 	assert!(try_sequence(&mut *next).await.unwrap());
 	next.rollback().await.unwrap();
 }
+
+#[rstest]
+#[tokio::test]
+async fn publication_holds_the_key_through_deferred_commit_and_never_leaks_a_cursor(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::store::Store;
+	use aidash_domain::nodes::DeploymentId;
+	let db = database.await;
+	let scope = db.tenant("acme").await;
+	let store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://publication-barrier").unwrap(),
+	)
+	.await
+	.unwrap();
+	// Fixture DDL delays only the first writer, after its real INSERT has
+	// allocated a public identity. No manual publication hook or fake clock.
+	for ddl in [
+		r#"CREATE FUNCTION block_event_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF NEW.sequence IS NULL THEN RAISE EXCEPTION 'missing cursor'; END IF;
+				PERFORM pg_advisory_xact_lock(4142001);
+				RETURN NEW;
+			END; $$"#,
+		"CREATE CONSTRAINT TRIGGER block_event_commit AFTER INSERT ON public.events DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.kind = 'test.delayed') EXECUTE FUNCTION block_event_commit()",
+	] {
+		db.owner_connection.execute(ddl, vec![]).await.unwrap();
+	}
+	let mut gate = db.begin_fixture().await;
+	let lock = Query::select()
+		.expr(Expr::cust("pg_advisory_xact_lock(4142001)"))
+		.to_string(PostgresQueryBuilder);
+	native::query(&lock).execute(&mut *gate).await.unwrap();
+	let mut first = store.pool.begin(&scope).await.unwrap();
+	let pid = native::query_scalar::<i32>(
+		&Query::select()
+			.expr(Expr::cust("pg_backend_pid()"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *first)
+	.await
+	.unwrap();
+	let id = store
+		.event(&mut first, None, "test.delayed", json!({}))
+		.await
+		.unwrap();
+	let observe = async {
+		let waiting = Query::select()
+			.column("pid")
+			.from("pg_locks")
+			.and_where(Expr::col("pid").eq(pid))
+			.and_where(Expr::col("locktype").eq("advisory"))
+			.and_where(Expr::col("objsubid").eq(1))
+			.and_where(Expr::col("classid").cast_as("int8").eq(0))
+			.and_where(Expr::col("objid").cast_as("int8").eq(4142001))
+			.and_where(Expr::col("granted").eq(false))
+			.to_string(PostgresQueryBuilder);
+		while native::query_scalar::<i32>(&waiting)
+			.scalar_optional(&mut *gate)
+			.await
+			.unwrap()
+			.is_none()
+		{
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		assert!(!try_sequence(&mut *gate).await.unwrap());
+		let busy = timeout(
+			Duration::from_secs(2),
+			store.emit(&scope, None, "test.next", json!({"key":"next"})),
+		)
+		.await
+		.expect("standalone retry budget must be finite")
+		.unwrap_err();
+		assert!(super::yielded(&busy), "{busy:?}");
+		assert!(page(&store.pool, &scope, 0).await.is_empty());
+		gate.rollback().await.unwrap();
+	};
+	timeout(Duration::from_secs(8), async {
+		let (result, ()) = tokio::join!(first.commit(), observe);
+		result.unwrap();
+	})
+	.await
+	.expect("did not observe the PostgreSQL commit barrier");
+	let next = store
+		.emit(&scope, None, "test.next", json!({"key":"next"}))
+		.await
+		.unwrap();
+	let rows = page(&store.pool, &scope, 0).await;
+	assert_eq!(
+		rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+		[id, next.id]
+	);
+	assert!(rows[0].sequence < next.sequence);
+	let resumed = page(&store.pool, &scope, rows[0].sequence).await;
+	assert_eq!(
+		resumed.iter().map(|row| row.id).collect::<Vec<_>>(),
+		[next.id]
+	);
+}
