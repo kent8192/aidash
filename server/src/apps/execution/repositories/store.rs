@@ -59,7 +59,10 @@ pub(crate) enum DutyTaskStart {
 /// Only standalone database operations with no external effects use this
 /// budget. A worker step or a Queue activation has its own retry owner.
 /// The attempt has already released its transaction before jitter starts.
-async fn retry_publication<T>(mut attempt: impl AsyncFnMut() -> Result<T>) -> Result<T> {
+async fn retry_publication<T, F>(attempt: impl Fn() -> F + Send) -> Result<T>
+where
+	F: Future<Output = Result<T>> + Send,
+{
 	for base_ms in [8_u64, 16] {
 		let result = attempt().await;
 		if !result.as_ref().is_err_and(event_records::yielded) {
@@ -1032,7 +1035,7 @@ impl Store {
 			DatabaseError, DatabaseErrorKind, Error as FrameworkError,
 		};
 		let id = Uuid::new_v4();
-		let result = retry_publication(async || {
+		let result = retry_publication(|| async {
 			self.pool
 				.atomic(scope, async |tx| {
 					event_records::record_id(tx, id, thread, kind, data.clone(), None).await
@@ -2880,7 +2883,7 @@ impl Store {
 		content: &str,
 		key: Option<&str>,
 	) -> Result<Message> {
-		retry_publication(async || {
+		retry_publication(|| async {
 			let mut tx = self.pool.begin(scope).await?;
 			let message = self
 				.message_in(&mut tx, thread, sender, content, key)
@@ -3044,7 +3047,7 @@ impl Store {
 		key: &str,
 		max_input_tokens: usize,
 	) -> Result<()> {
-		retry_publication(async || {
+		retry_publication(|| async {
 			self.pool
 				.atomic(scope, async |tx| {
 					InputRecord::admit(
