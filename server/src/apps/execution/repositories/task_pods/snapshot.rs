@@ -31,6 +31,18 @@ pub(super) struct Snapshot {
 	archive: tokio::sync::OnceCell<(u64, std::fs::File)>,
 }
 
+/// Only the blob-backed constructors below can produce a saved copy.
+/// Locked Fold and Stint callers cannot pass a live volume reader.
+pub(super) struct SavedSnapshot(Snapshot);
+
+impl std::ops::Deref for SavedSnapshot {
+	type Target = Snapshot;
+
+	fn deref(&self) -> &Snapshot {
+		&self.0
+	}
+}
+
 /// Where a Snapshot reads the Layer's upper.
 enum Source {
 	/// The Runner streams it from the Layer's volume. Boxed: the client is
@@ -94,15 +106,15 @@ impl Snapshot {
 		tx: &mut dyn TransactionExecutor,
 		layer: &TaskLayer,
 		digest: Digest,
-	) -> Result<Self> {
-		Ok(Self::with(
+	) -> Result<SavedSnapshot> {
+		Ok(SavedSnapshot(Self::with(
 			Source::Stored {
 				blobs,
 				tenant: layer.tenant.clone(),
 				digest,
 			},
 			stored_placement(tx, layer).await?,
-		))
+		)))
 	}
 
 	/// The Layer's newest saved copy, if any, read from the blob store without
@@ -112,7 +124,7 @@ impl Snapshot {
 		blobs: std::sync::Arc<dyn BlobStore>,
 		tx: &mut dyn TransactionExecutor,
 		layer: &TaskLayer,
-	) -> Result<Option<Self>> {
+	) -> Result<Option<SavedSnapshot>> {
 		if layer.discarded {
 			return Ok(None);
 		}
