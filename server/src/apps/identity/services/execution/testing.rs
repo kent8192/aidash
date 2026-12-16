@@ -193,8 +193,8 @@ impl super::StepAuthority {
 		result
 	}
 
-	/// Run one of the Conductor's team operations (`goal_propose`,
-	/// `topology_check`, `topology_apply`, `work_handoff`) under its lease with a call key the
+	/// Run a team operation (`goal_propose`,
+	/// `topology_check`, `topology_apply`, `work_handoff`, `queue_enqueue`) under its lease with a call key the
 	/// caller chooses, so a test can replay the key as a retried call would
 	/// (#1439). Not a production entry point.
 	pub async fn team_call(
@@ -207,7 +207,7 @@ impl super::StepAuthority {
 	) -> Result<serde_json::Value> {
 		if !matches!(
 			operation,
-			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff"
+			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff" | "queue_enqueue"
 		) {
 			return Err(Error::Forbidden);
 		}
@@ -304,4 +304,47 @@ pub async fn replace_projected_topology(
 		.await?;
 	tx.commit().await?;
 	Ok(())
+}
+
+/// Leave an existing Item at the crash boundary after its Back Pass reply
+/// commits and before the next start. Keep its real Task and receiver Runs.
+#[doc(hidden)]
+pub async fn stage_queue_correction(
+	f: &Federation,
+	thread: Uuid,
+	queue: &str,
+	item: &str,
+) -> Result<()> {
+	use conductor::work_queues::{ItemPhase, PendingItemNotice, journal_item_phase};
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let mut saved = conductor::journal::read(&mut *tx, thread)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	journal_item_phase(
+		&f.store,
+		&mut *tx,
+		&mut saved,
+		queue,
+		item,
+		ItemPhase::WaitingForCorrection,
+		"back-pass",
+	)
+	.await?;
+	saved
+		.runtime
+		.queues
+		.get_mut(queue)
+		.ok_or(Error::Forbidden)?
+		.update_progress(item, |progress| {
+			for name in &progress.entries {
+				progress.pending_notices.push(PendingItemNotice {
+					recipient: Some(name.clone()),
+					messages: vec![format!("Correct {item} for {name}")],
+				});
+			}
+		})
+		.ok_or(Error::Forbidden)?;
+	saved.persist_in(&mut *tx, thread).await?;
+	tx.commit().await
 }

@@ -1491,3 +1491,172 @@ async fn two_plan_queues_share_one_start_then_fill_without_an_evaluation(
 	assert_eq!(replay, first);
 	assert_eq!(committed_changes(&s, &streams).await.len(), events.len());
 }
+
+fn two_reader_document() -> Value {
+	json!({
+		"participants":[
+			{"id":"feeder","agent":"research@1.0.0","why":"Submit pages"},
+			{"id":"left","agent":"research@1.0.0","why":"Read each page"},
+			{"id":"right","agent":"research@1.0.0","why":"Read independently"},
+			{"id":"merger","agent":"research@1.0.0","why":"Combine both readings"},
+			{"id":"collector","agent":"research@1.0.0","why":"Collect the reviewed pages"}
+		],
+		"threads":[
+			{"id":"feed","participants":["feeder","left","right"],"writers":["feeder"],"pass":[["feeder","left"],["feeder","right"]],"ask":[],"why":"Both readers need the original"},
+			{"id":"review","participants":["left","right","merger"],"writers":["left","right","merger"],"pass":[["left","merger"],["right","merger"]],"ask":[],"why":"Merge readings for the same page"},
+			{"id":"result","participants":["merger","collector"],"writers":["merger","collector"],"pass":[["merger","collector"]],"ask":[],"why":"Send the result"}
+		],
+		"load_balancing":[{"queue":QUEUE,"members":["left","right","merger"],"completion_criteria":"Merge both readings.","why":"Isolate review per page"}],
+		"entry_points":["feeder"],"exit_points":["collector"],"why_entry_exit":"Submit pages and collect reviews"
+	})
+}
+
+#[rstest::rstest]
+#[case::resume_then_start(false)]
+#[case::lowered_ceiling(true)]
+#[tokio::test]
+async fn a_final_wave_replays_its_own_receipt_after_resuming_an_earlier_page(
+	#[case] lower: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::journal::{Change, fold};
+	use aidash_server::authorization::services::execution::{
+		StepAuthority, testing::stage_queue_correction,
+	};
+	use aidash_server::database::native::{query, query_scalar};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let (s, _) = open_queue_with(&fixture, two_reader_document(), None, Plan::default()).await;
+	let f = &s.runtime;
+	let store = &f.store;
+	let history = committed_changes(&s, &[s.thread])
+		.await
+		.into_iter()
+		.map(|(_, e)| e)
+		.collect::<Vec<_>>();
+	let feeder_id = fold(&history).unwrap().members["feeder"].run.unwrap();
+	let feeder = store.run(&TEST_FIXTURE, feeder_id).await.unwrap();
+	let authority = StepAuthority::begin(f, &feeder).await.unwrap();
+	let wave = |id: &str, last: bool| json!({"queue":QUEUE,"wave":"same name","final":last,"items":[{"item_id":id,"instruction":format!("Read {id}")}]});
+	let first = authority
+		.team_call(f, &feeder, "queue_enqueue", wave("p1", false), "first")
+		.await
+		.unwrap();
+	assert_eq!(first["dispatched"], 1, "{first}");
+	let p1 = folded_queue(&s).await;
+	let task = p1.state.items["p1"].child_task_id.unwrap();
+	assert_eq!(first["child_tasks"], json!([task]));
+	let readers = &p1.executions["p1"].participants;
+	assert_eq!(readers.len(), 2, "the merger must wait for both readers");
+	let left = readers["left"].run.unwrap();
+	let right = readers["right"].run.unwrap();
+	// Grow the one-page initial window through the real evaluator.
+	quiet_minute(&s).await;
+	assert_eq!(folded_queue(&s).await.state.scaler.effective_limit(), 2);
+	stage_queue_correction(f, s.thread, QUEUE, "p1")
+		.await
+		.unwrap();
+	if lower {
+		let (code, body) = put_limit(
+			&s,
+			json!({"expected_revision":0,"max_concurrency":1,"why_limit":"Only one available reader pair"}),
+		)
+		.await;
+		assert_eq!(code, 200, "{body}");
+	}
+	let before = committed_changes(&s, &[s.thread]).await;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	let mut holder = store.pool.begin(&scope).await.unwrap();
+	let lock = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(right)))
+		.lock(LockType::NoKeyUpdate)
+		.to_string(PostgresQueryBuilder);
+	query(&lock).fetch_one(&mut *holder).await.unwrap();
+	let input = wave("p2", true);
+	let submit = || authority.team_call(f, &feeder, "queue_enqueue", input.clone(), "second");
+	let error = tokio::time::timeout(std::time::Duration::from_secs(10), submit())
+		.await
+		.expect("acceptance waited for the second reader")
+		.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	holder.rollback().await.unwrap();
+	assert_eq!(committed_changes(&s, &[s.thread]).await.len(), before.len());
+	let rolled_back = folded_queue(&s).await;
+	assert!(!rolled_back.state.items.contains_key("p2"));
+	assert!(rolled_back.state.items["p1"].awaiting_correction);
+	for id in [left, right] {
+		assert!(
+			!store
+				.run_inputs(&TEST_FIXTURE, id)
+				.await
+				.unwrap()
+				.iter()
+				.any(|i| i.content.contains("Correct p1 for"))
+		);
+	}
+	let receipt = submit().await.unwrap();
+	assert_eq!(receipt["enqueued"], 1, "{receipt}");
+	assert_eq!(receipt["dispatched"], 0, "{receipt}");
+	assert_eq!(receipt["child_tasks"], json!([]));
+	assert_eq!(receipt["team_wait"], true);
+	assert_ne!(first["wave"], receipt["wave"]);
+	let live = folded_queue(&s).await;
+	assert_eq!(live.state.items["p1"].child_task_id, Some(task));
+	assert_eq!(live.state.items["p1"].attempts, 1);
+	assert_eq!(live.state.running_count(), if lower { 1 } else { 2 });
+	assert_eq!(live.state.items["p2"].attempts, u32::from(!lower));
+	assert_eq!(live.state.items["p2"].child_task_id.is_some(), !lower);
+	let events = committed_changes(&s, &[s.thread]).await;
+	let changes = &events[before.len()..];
+	let accepted = changes
+		.iter()
+		.find(|(_, e)| matches!(&e.change,Change::Enqueued{items,..} if items[0].item_id == "p2"))
+		.unwrap();
+	let resumed = changes
+		.iter()
+		.find(|(_, e)| matches!(&e.change,Change::Readmitted{item,..} if item=="p1"))
+		.unwrap();
+	assert_eq!(accepted.0, resumed.0);
+	if !lower {
+		let later = changes
+			.iter()
+			.find(|(_, e)| matches!(&e.change,Change::ItemDispatched{item,..} if item=="p2"))
+			.unwrap();
+		assert_ne!(later.0, resumed.0);
+	}
+	assert_eq!(submit().await.unwrap(), receipt);
+	assert_eq!(committed_changes(&s, &[s.thread]).await.len(), events.len());
+	for (reader, id) in [("left", left), ("right", right)] {
+		let expected = format!("Correct p1 for {reader}");
+		assert_eq!(
+			store
+				.run_inputs(&TEST_FIXTURE, id)
+				.await
+				.unwrap()
+				.iter()
+				.filter(|i| i.content.contains(&expected))
+				.count(),
+			1
+		);
+	}
+	let sql = Query::select()
+		.expr(Expr::col("data").cast_as("text"))
+		.from(Alias::new("events"))
+		.and_where(Expr::col("thread_id").eq(Expr::value(s.thread)))
+		.and_where(Expr::col("kind").eq("work_queue.enqueued"))
+		.order_by(Alias::new("sequence"), Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let rows: Vec<String> = query_scalar(&sql)
+		.scalar_all(store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(rows.len(), 2);
+	let event: Value = serde_json::from_str(&rows[1]).unwrap();
+	assert_eq!(event["wave"], receipt["wave"]);
+	assert_eq!(event["dispatched"], 0);
+}
