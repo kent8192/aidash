@@ -141,10 +141,11 @@ impl StatusScope for Scope<'_> {
 	}
 	async fn run_visible(&mut self, id: Uuid) -> Result<bool> {
 		let result: NativeResult<bool> = async {
-			let store = self.store.ok_or_else(|| {
+			self.store.ok_or_else(|| {
 				NativeError::Invalid("semantic status storage unavailable".into())
 			})?;
-			let run = store.run(&self.access.tenancy()?, id).await?;
+			let run = crate::apps::execution::models::RunInput::read_run(&mut **self.access.tx, id)
+				.await?;
 			self.access.run_visible(&run).await
 		}
 		.await;

@@ -17,6 +17,8 @@ pub(crate) mod judge;
 pub(crate) mod outbox;
 #[path = "work_queues/readings.rs"]
 mod readings;
+#[path = "work_queues/recipient.rs"]
+mod recipient;
 
 use super::{Access, Error, Federation, Result, Saved, nodes, plan, teams};
 use crate::{
@@ -7213,6 +7215,7 @@ async fn subnode_pass_once(
 	// Scaling changes are counted only once the pass commits (#1455).
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
 	let mut pending = false;
+	let mut retire = BTreeSet::new();
 	let work = crate::database::native::borrowed(async {
 		batch::begin(&mut **access.tx).await?;
 		if !teams::lock_open_root(&mut access, root_thread_id).await? {
@@ -7227,7 +7230,7 @@ async fn subnode_pass_once(
 		let outbox_changed =
 			outbox::reconcile(&mut access, &f.store, root_thread_id, &mut state).await?;
 		if let Some(now) = evaluate_at {
-			deliveries::recheck(&mut access, f, scope, &mut state).await?;
+			deliveries::recheck(&mut access, f, &mut retire, &mut state).await?;
 			let tenant = access.identity.tenant.clone();
 			let mut observations = Vec::new();
 			for queue_rt in state.runtime.queues.values_mut() {
@@ -7266,7 +7269,8 @@ async fn subnode_pass_once(
 	let result: Result<BTreeMap<String, PendingNode>> =
 		during_pass(evaluate_at.is_some(), work).await;
 	let result = batch::finish(&mut **access.tx, result).await;
-	let dispatches = access.finish(result).await?;
+	let result = access.finish(result).await;
+	let dispatches = recipient::retire_bindings(&f.store, retire, result).await?;
 	for (queue, change) in changes {
 		emit_scale_change(&queue, change);
 	}

@@ -295,6 +295,7 @@ pub(crate) struct BorrowedAccess<'a> {
 	access: Access,
 	finished: bool,
 	owner: &'a mut crate::database::native::Transaction,
+	audit_owner: Option<&'a mut Vec<(DecisionRow, SavepointMark)>>,
 }
 
 impl Deref for BorrowedAccess<'_> {
@@ -311,7 +312,13 @@ impl DerefMut for BorrowedAccess<'_> {
 impl BorrowedAccess<'_> {
 	/// Finish the loan only after its pending audit reaches the owner.
 	pub(crate) async fn finish_borrow(mut self) -> Result<()> {
-		self.access.flush_audit().await?;
+		if let Some(owner) = self.audit_owner.take() {
+			// Keep the original subject, Run and savepoint mark. The owner
+			// records denials even if it has to roll back a later delivery.
+			owner.append(&mut self.access.pending_decisions);
+		} else {
+			self.access.flush_audit().await?;
+		}
 		self.finished = true;
 		Ok(())
 	}
@@ -321,6 +328,16 @@ impl Drop for BorrowedAccess<'_> {
 	fn drop(&mut self) {
 		if let Some(mut lent) = self.access.tx.take() {
 			if !self.finished {
+				// An interrupted reader cannot authorize any further work. Its
+				// completed refusals still belong to the owner's failure audit.
+				if let Some(owner) = self.audit_owner.take() {
+					owner.extend(
+						self.access
+							.pending_decisions
+							.drain(..)
+							.filter(|(row, _)| !row.decision.allowed),
+					);
+				}
 				lent.cancel_borrow();
 			}
 			self.owner.restore(lent);
@@ -865,7 +882,29 @@ impl Access {
 			access,
 			owner,
 			finished: false,
+			audit_owner: None,
 		}
+	}
+
+	/// A recipient or admitting Run gets fresh authority and caches. The caller
+	/// owns the transaction and writes the decisions under their original subjects.
+	pub(super) fn borrow_recipient(
+		&mut self,
+		identity: &SubjectIdentity,
+		snapshot: Snapshot,
+	) -> Result<BorrowedAccess<'_>> {
+		if identity.tenant != self.identity.tenant {
+			return Err(Error::Forbidden);
+		}
+		let mut reader = Self::borrow(
+			self.tx.try_native_mut()?,
+			&self.node_id,
+			self.wire.clone(),
+			identity,
+			snapshot,
+		);
+		reader.audit_owner = Some(&mut self.pending_decisions);
+		Ok(reader)
 	}
 	/// Scope publisher checks on this physical transaction, preserving the reader's context.
 	pub(crate) async fn enter_publisher(
@@ -1891,6 +1930,18 @@ impl Access {
 		Ok(value)
 	}
 
+	/// A failed parent recheck cannot leave the child active for a later
+	/// suspend to commit. Apply the same rollback and denial rules as finish.
+	pub(super) async fn reject_worker(&mut self, error: Error) -> Result<()> {
+		let tx = self.tx.take();
+		let rejected = self.complete(tx, Err(error)).await;
+		// Unlike finish, a failed resume leaves this Access in the Guard.
+		// A later attempt must not reuse decisions from the rejected lease.
+		self.pending_decisions.clear();
+		self.recorded_decisions.clear();
+		rejected
+	}
+
 	/// Keep the policy and credential locks while transferring the same physical
 	/// transaction to Reinhardt for the protected mutation and its audit.
 	pub fn into_native(self) -> Result<NativeAccess> {
@@ -1903,10 +1954,18 @@ impl Access {
 	}
 
 	async fn complete<T>(
-		mut self,
+		&mut self,
 		tx: Option<crate::database::native::Transaction>,
 		result: Result<T>,
 	) -> Result<T> {
+		// An abandoned reader may already have denied an operation. Detect
+		// its poison before taking the rows for a commit that cannot succeed.
+		let result = result.and_then(|value| {
+			if let Some(owner) = &tx {
+				owner.ensure_usable()?;
+			}
+			Ok(value)
+		});
 		if result.is_ok() {
 			let mut tx =
 				tx.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?;

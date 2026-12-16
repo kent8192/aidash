@@ -36,9 +36,50 @@ pub(crate) struct WriteScope {
 	administrator: Option<Arc<TenantAdministrator>>,
 	actor: String,
 }
-pub(crate) struct AccessScope {
-	pub access: Box<Access>,
+pub(crate) struct AccessScope<A = Box<Access>> {
+	pub access: A,
 }
+pub(crate) async fn resolved_in(
+	db: impl crate::database::native::Executor,
+	tenant: &TenantName,
+	node: &NodeName,
+	source: &NodeAddress,
+	subject: &str,
+) -> NativeResult<Option<Mapping>> {
+	use reinhardt::query::ExprTrait as _;
+	let row: Option<PeerMapping> = crate::database::native::query_as(
+		&Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("authorization_peer_mappings"))
+			.and_where(Expr::col("tenant").eq(tenant.as_str()))
+			.and_where(Expr::col("node").eq(node.as_str()))
+			.and_where(Expr::col("source_node").eq(source.to_string()))
+			.and_where(Expr::col("source_subject").eq(subject))
+			.and_where(Expr::col("enabled").eq(true))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(db)
+	.await?;
+	row.map(Mapping::try_from).transpose()
+}
+
+pub(crate) async fn credential_subject_in(
+	db: impl crate::database::native::Executor,
+	mapping: &Mapping,
+) -> NativeResult<Option<String>> {
+	use reinhardt::query::ExprTrait as _;
+	crate::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("subject"))
+			.from(Alias::new("authorization_credentials"))
+			.and_where(Expr::col("id").eq(Expr::value(mapping.credential_id)))
+			.and_where(Expr::col("tenant").eq(mapping.tenant.as_str()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(db)
+	.await
+}
+
 #[async_trait]
 impl MappingRepository for Repository<'_> {
 	type Write = WriteScope;
@@ -83,67 +124,29 @@ impl MappingRepository for Repository<'_> {
 		source: &NodeAddress,
 		subject: &str,
 	) -> Result<Option<Mapping>> {
-		let result: NativeResult<Option<PeerMapping>> = async {
-			crate::database::native::query_as(
-				&Query::select()
-					.expr(SimpleExpr::from(Expr::col(reinhardt::query::ColumnRef::Asterisk)))
-					.from(Alias::new("authorization_peer_mappings"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(tenant = ? AND node = ? AND source_node = ? AND source_subject = ? AND enabled)"
-							.to_owned(),
-						vec![
-							Expr::value(tenant.as_str().to_owned()).into(),
-							Expr::value(node.as_str().to_owned()).into(),
-							Expr::value(source.to_string()).into(),
-							Expr::value(subject.to_owned()).into(),
-						],
-					))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(
-				self.runtime
-					.store
-					.pool
-					.in_scope(&TenancyScope::Tenant(tenant.clone())),
-			)
-			.await
-		}
-		.await;
-		result
-			.and_then(|row| row.map(Mapping::try_from).transpose())
-			.map_err(Into::into)
+		resolved_in(
+			self.runtime
+				.store
+				.pool
+				.in_scope(&TenancyScope::Tenant(tenant.clone())),
+			tenant,
+			node,
+			source,
+			subject,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn credential_subject(&self, mapping: &Mapping) -> Result<Option<String>> {
-		let f = self.runtime;
-		let result: NativeResult<Option<String>> = async {
-			Ok({
-				let query_bind_1 = mapping.credential_id;
-				let query_bind_2 = &mapping.tenant;
-				crate::database::native::query_scalar(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::Alias::new("subject")),
-						))
-						.from(reinhardt::query::Alias::new("authorization_credentials"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ? AND tenant = ?)".to_owned(),
-							vec![
-								Expr::value(query_bind_1.to_owned()).into(),
-								Expr::value(query_bind_2.to_owned()).into(),
-							],
-						))
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.scalar_optional(
-					f.store
-						.pool
-						.in_scope(&TenancyScope::tenant(&mapping.tenant)?),
-				)
-				.await?
-			})
-		}
-		.await;
-		result.map_err(Into::into)
+		credential_subject_in(
+			self.runtime
+				.store
+				.pool
+				.in_scope(&TenancyScope::tenant(&mapping.tenant)?),
+			mapping,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn begin_access(
 		&self,
@@ -442,7 +445,7 @@ impl MappingWrite for WriteScope {
 	}
 }
 #[async_trait]
-impl MappingAccess for AccessScope {
+impl<A: std::ops::DerefMut<Target = Access> + Send> MappingAccess for AccessScope<A> {
 	async fn current(
 		&mut self,
 		tenant: &TenantName,
@@ -450,43 +453,21 @@ impl MappingAccess for AccessScope {
 		source: &NodeAddress,
 		subject: &str,
 	) -> Result<Option<Mapping>> {
-		let result: NativeResult<Option<PeerMapping>> = async {
-			if !crate::database::gateway_locks::found(
-				&mut **self.access.tx,
-				"public.aidash_lock_peer_mapping(?, ?, ?)",
-				vec![
-					Expr::value(node.as_str()).into(),
-					Expr::value(source.to_string()).into(),
-					Expr::value(subject).into(),
-				],
-			)
-			.await?
-			{
-				return Ok(None);
-			}
-			crate::database::native::query_as(
-				&Query::select()
-					.expr(SimpleExpr::from(Expr::col(reinhardt::query::ColumnRef::Asterisk)))
-					.from(Alias::new("authorization_peer_mappings"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(tenant = ? AND node = ? AND source_node = ? AND source_subject = ? AND enabled)"
-							.to_owned(),
-						vec![
-							Expr::value(tenant.as_str().to_owned()).into(),
-							Expr::value(node.as_str().to_owned()).into(),
-							Expr::value(source.to_string()).into(),
-							Expr::value(subject.to_owned()).into(),
-						],
-					))
-
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut **self.access.tx)
-			.await
+		if !crate::database::gateway_locks::found(
+			&mut **self.access.tx,
+			"public.aidash_lock_peer_mapping(?, ?, ?)",
+			vec![
+				Expr::value(node.as_str()).into(),
+				Expr::value(source.to_string()).into(),
+				Expr::value(subject).into(),
+			],
+		)
+		.await?
+		{
+			return Ok(None);
 		}
-		.await;
-		result
-			.and_then(|row| row.map(Mapping::try_from).transpose())
+		resolved_in(&mut **self.access.tx, tenant, node, source, subject)
+			.await
 			.map_err(Into::into)
 	}
 	async fn registered(
