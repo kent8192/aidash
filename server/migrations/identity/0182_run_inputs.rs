@@ -99,15 +99,6 @@ pub(super) fn migration() -> Migration {
 						],
 					},
 				},
-				Constraint::ForeignKey {
-					name: "authorization_run_inputs_tenant_root_fkey".into(),
-					columns: vec!["tenant".into()],
-					referenced_table: "tenants".into(),
-					referenced_columns: vec!["name".into()],
-					on_delete: ForeignKeyAction::NoAction,
-					on_update: ForeignKeyAction::NoAction,
-					deferrable: None,
-				},
 			],
 			without_rowid: None,
 			interleave_in_parent: None,
@@ -165,52 +156,10 @@ pub(super) fn migration() -> Migration {
 						],
 					},
 				},
-				Constraint::ForeignKey {
-					name: "authorization_publications_tenant_root_fkey".into(),
-					columns: vec!["tenant".into()],
-					referenced_table: "tenants".into(),
-					referenced_columns: vec!["name".into()],
-					on_delete: ForeignKeyAction::NoAction,
-					on_update: ForeignKeyAction::NoAction,
-					deferrable: None,
-				},
 			],
 			without_rowid: None,
 			interleave_in_parent: None,
 			partition: None,
-		})
-		.add_operation(Operation::CreateNamedIndex {
-			table: "authorization_run_inputs".into(),
-			name: "authorization_run_inputs_resource_idx".into(),
-			columns: vec![
-				"tenant".into(),
-				"resource_kind".into(),
-				"resource_id".into(),
-			],
-			unique: false,
-			index_type: Some(IndexType::BTree),
-			where_clause: None,
-			concurrently: false,
-			expressions: None,
-			mysql_options: None,
-			operator_class: None,
-		})
-		.add_operation(Operation::CreateNamedIndex {
-			table: "authorization_publications".into(),
-			name: "authorization_publications_audience_idx".into(),
-			columns: vec![
-				"tenant".into(),
-				"audience_scope".into(),
-				"audience_id".into(),
-				"created_at".into(),
-			],
-			unique: false,
-			index_type: Some(IndexType::BTree),
-			where_clause: None,
-			concurrently: false,
-			expressions: None,
-			mysql_options: None,
-			operator_class: None,
 		})
 		// The models do not declare these CHECK constraints, so keep them in RunSQL
 		// (matching identity/0132_conductor_model).
