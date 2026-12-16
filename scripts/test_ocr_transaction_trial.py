@@ -91,6 +91,21 @@ class OcrTrial(unittest.TestCase):
         trial["submitted"].append(trial["submitted"][0])
         self.assertEqual(summarize(trial)["status"], "fail")
 
+    def test_settlement_identity_distinguishes_a_reread_from_a_second_commit(self):
+        trial = fixture()
+        first = trial["completions"][0]
+        first["receipt"] = "team:17"
+        trial["completions"].append(dict(first, seconds=2 * HOUR))
+        report = summarize(trial)
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["hours"][2]["completed"], 7)
+
+        trial["completions"][-1]["receipt"] = "team:19"
+        self.assertEqual(summarize(trial)["status"], "fail")
+        trial["completions"].pop()
+        trial["completions"][1]["receipt"] = "team:17"
+        self.assertEqual(summarize(trial)["status"], "fail")
+
     def test_a_correctness_violation_always_fails_even_if_never_completed(self):
         trial = fixture() | {"covered_seconds": HOUR}
         trial["completions"].append(
