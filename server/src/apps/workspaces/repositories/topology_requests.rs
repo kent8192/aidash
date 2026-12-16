@@ -11,7 +11,7 @@ use aidash_domain::{
 	topology::migration::{Mode, Plan},
 };
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, QueryStatementBuilder,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -768,6 +768,7 @@ mod tests {
 		database::native,
 	};
 	use aidash_domain::topology::migration::{PieceRef, Record as MigrationRecord};
+	use reinhardt::query::Query;
 	use rstest::rstest;
 
 	fn sample_move_plan(id: &str, source: &str, holder: &str) -> Value {
