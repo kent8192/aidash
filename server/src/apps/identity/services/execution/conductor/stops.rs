@@ -94,7 +94,8 @@ pub(super) async fn stop_locked(
 	runs.sort_unstable();
 	runs.dedup();
 	for run in runs {
-		let current = crate::apps::execution::models::RunInput::locked_run(&mut **tx, run).await?;
+		let current =
+			crate::apps::execution::models::RunInput::queue_receiver(&mut **tx, run).await?;
 		if !current.metadata().phase.is_terminal()
 			&& current.control != aidash_domain::RunControl::Cancelled
 		{
@@ -232,7 +233,24 @@ pub(crate) async fn close_for_cancelled_run(
 	let reason = "The Conductor Run was cancelled.";
 	let mut tasks = Vec::new();
 	let threads = std::iter::once(thread).chain(plan::subnode_threads(&mut *tx, thread).await?);
-	for thread in threads.collect::<Vec<_>>() {
+	let mut threads = threads.collect::<Vec<_>>();
+	threads.sort_unstable();
+	threads.dedup();
+	// Do not close one queue and then wait for a sibling's Card while
+	// holding the Conductor's Run or a pending Journal change.
+	native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("threads")
+			.and_where(Expr::col("id").is_in(threads.iter().copied().map(Expr::value)))
+			.order_by("id", reinhardt::query::Order::Asc)
+			.lock(reinhardt::query::LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	for thread in threads {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
 			&& subnode.state.stopped.is_none()
 		{

@@ -303,8 +303,11 @@ async fn renew_while_busy(
 	Ok(true)
 }
 
+mod locks;
+pub(crate) use locks::lock_for_finalization;
+
 async fn lock_thread_space(
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
 ) -> Result<(String, Uuid)> {
 	use reinhardt::query::{
@@ -317,11 +320,11 @@ async fn lock_thread_space(
 			.and_where(Expr::col("id").eq(Expr::value(thread)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(&mut **tx)
+	.fetch_one(&mut *tx)
 	.await?;
 	let tenant: String = location.try_get("tenant")?;
 	let space: Uuid = location.try_get("scratch_space_id")?;
-	lock_space(&mut **tx, &tenant, space).await?;
+	locks::space(&mut *tx, &tenant, space).await?;
 	Ok((tenant, space))
 }
 
@@ -389,33 +392,26 @@ pub(crate) async fn hand_over(
 	from: Uuid,
 	to: Uuid,
 ) -> Result<bool> {
-	let Some(found) = TaskPod::objects()
-		.filter(TaskPod::field_task_id().eq(Some(from)))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
-		// A released Layer has no volume to give: the new Task starts from the
-		// tree stored for it instead.
-		if let Some(layer) = TaskLayer::objects()
-			.filter(TaskLayer::field_task_id().eq(from))
-			.all_with_executor(&mut **tx)
-			.await
-			.map_err(DbError::from)?
-			.pop()
-			.filter(|l| l.discarded_at.is_none())
-		{
-			inspection::require_complete(&layer)?;
-			record_layer_source(tx, &layer.tenant, to, from).await?;
-		}
-		return Ok(false);
+	// A restarted participant must not seize a Layer which another
+	// hand-over or a release changed since discovery. Include the podless case.
+	use reinhardt::query::{
+		Expr, ExprTrait as _, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
+		QueryStatementBuilder as _,
 	};
-	lock_space(&mut **tx, &found.tenant, found.scratch_space_id).await?;
-	let Some(mut pod) = TaskPod::objects()
-		.filter(TaskPod::field_id().eq(found.id))
-		.filter(TaskPod::field_task_id().eq(Some(from)))
-		.select_for_update()
+	crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("tasks")
+			.and_where(Expr::col("id").is_in([Expr::value(from), Expr::value(to)]))
+			.order_by("id", Order::Asc)
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **tx)
+	.await?;
+	let Some(source) = TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(from))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
@@ -423,11 +419,23 @@ pub(crate) async fn hand_over(
 	else {
 		return Ok(false);
 	};
-	let Some(layer_id) = pod.layer_id else {
+	locks::space(&mut **tx, &source.tenant, source.scratch_space_id).await?;
+	locks::layers(&mut **tx, source.scratch_space_id, from, false).await?;
+	let source = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(source.id))
+		.filter(TaskLayer::field_task_id().eq(from))
+		.filter(TaskLayer::field_task_generation().eq(source.task_generation))
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?
+		.pop()
+		.ok_or(Error::TransactionPending)?;
+	if source.discarded_at.is_some() {
 		return Ok(false);
-	};
-	if TaskPod::objects()
-		.filter(TaskPod::field_task_id().eq(Some(to)))
+	}
+	inspection::require_complete(&source)?;
+	if TaskLayer::objects()
+		.filter(TaskLayer::field_task_id().eq(to))
 		.limit(1)
 		.all_with_executor(&mut **tx)
 		.await
@@ -439,21 +447,23 @@ pub(crate) async fn hand_over(
 			"The new Task already has a Task Layer.".into(),
 		));
 	}
-	let mut layer = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(layer_id))
-		.select_for_update()
+	let Some(mut pod) = TaskPod::objects()
+		.filter(TaskPod::field_layer_id().eq(Some(source.id)))
+		.filter(TaskPod::field_task_id().eq(Some(from)))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or_else(|| Error::Conflict("Task Layer missing".into()))?;
-	inspection::require_complete(&layer)?;
-	if layer.released_at.is_some() {
-		if layer.discarded_at.is_none() {
-			record_layer_source(tx, &layer.tenant, to, from).await?;
-		}
+	else {
+		record_layer_source(tx, &source.tenant, to, from).await?;
+		return Ok(false);
+	};
+	if source.released_at.is_some() {
+		record_layer_source(tx, &source.tenant, to, from).await?;
 		return Ok(false);
 	}
+	let mut layer = source;
+	let layer_id = layer.id;
 	let mut notices: Vec<String> = layer
 		.stint_notices
 		.as_ref()
@@ -835,7 +845,7 @@ pub(crate) async fn try_place(
 /// Space lock. The old generation stays charged until the Runner confirms
 /// retirement or its lost budget window expires.
 pub(super) async fn retire_provisioning(
-	tx: &mut crate::database::native::Transaction,
+	tx: &mut dyn TransactionExecutor,
 	space: Uuid,
 	task: Uuid,
 ) -> Result<()> {
@@ -844,12 +854,12 @@ pub(super) async fn retire_provisioning(
 		.filter(TaskPod::field_task_id().eq(Some(task)))
 		.filter(TaskPod::field_state().eq("provisioning".to_owned()))
 		.select_for_update()
-		.all_with_executor(&mut **tx)
+		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
 	{
-		end_incarnation(&mut **tx, &mut pod, "lost").await?;
+		end_incarnation(&mut *tx, &mut pod, "lost").await?;
 	}
 	Ok(())
 }

@@ -32,11 +32,16 @@ async fn files(store: &Store, tenant: &str, row: &SpaceBaseVersion) -> Result<Fi
 	fold::load_base(store, tenant, &row.digest, row.manifest_bytes as u64).await
 }
 /// Freeze pending results as clearable child leftovers on an unsuccessful ending.
-pub(crate) async fn park_pending(tx: &mut Transaction, task: &aidash_domain::Task) -> Result<()> {
+pub(crate) async fn park_pending(
+	tx: &mut dyn TransactionExecutor,
+	task: &aidash_domain::Task,
+) -> Result<()> {
 	let (_, space) = lock_thread_space(tx, task.thread_id).await?;
 	if matches!(
 		task.status,
-		aidash_domain::TaskStatus::Cancelled | aidash_domain::TaskStatus::Failed
+		aidash_domain::TaskStatus::Cancelled
+			| aidash_domain::TaskStatus::Failed
+			| aidash_domain::TaskStatus::Abandoned
 	) {
 		retire_provisioning(tx, space, task.id).await?;
 	}
@@ -55,7 +60,7 @@ pub(crate) async fn park_pending(tx: &mut Transaction, task: &aidash_domain::Tas
 			.and_where(Expr::col("result_version_id").is_not_null())
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut **tx)
+	.execute(&mut *tx)
 	.await?;
 	Ok(())
 }
@@ -454,9 +459,6 @@ pub(super) async fn start_task(
 	else {
 		return Ok(Vec::new());
 	};
-	if layer.last_stint_id == Some(stint) {
-		return notices(&layer);
-	}
 	if inspection::task_info(&mut *tx, task_id, true)
 		.await?
 		.is_some_and(|(_, s)| s.is_terminal())
@@ -464,8 +466,11 @@ pub(super) async fn start_task(
 		return Ok(Vec::new());
 	}
 	let space = layer.scratch_space_id;
-	lock_space(&mut *tx, tenant, space).await?;
+	let generation = layer.task_generation;
+	locks::space(&mut *tx, tenant, space).await?;
+	locks::layers(&mut *tx, space, task_id, true).await?;
 	let pod = TaskPod::objects()
+		.filter(TaskPod::field_task_id().eq(Some(task_id)))
 		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
 		.select_for_update()
 		.all_with_executor(&mut *tx)
@@ -474,12 +479,17 @@ pub(super) async fn start_task(
 		.pop();
 	layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(layer.id))
+		.filter(TaskLayer::field_task_id().eq(task_id))
+		.filter(TaskLayer::field_task_generation().eq(generation))
 		.select_for_update()
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::TransactionPending)?;
+	if layer.last_stint_id == Some(stint) {
+		return notices(&layer);
+	}
 	if pod.is_none() && layer.released_at.is_none() {
 		return Ok(Vec::new());
 	}

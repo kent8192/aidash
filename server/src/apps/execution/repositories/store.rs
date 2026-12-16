@@ -1366,6 +1366,7 @@ impl Store {
 			return Err(Error::Invalid("requirements must be an object".into()));
 		}
 		aidash_domain::deliverable::search_requirements(&input.requirements)?;
+		finalization::hierarchy(tx, thread).await?;
 		// Conducted admission seals the Thread after inserting its sole Root Task.
 		if crate::apps::workspaces::models::Thread::lock_for_task(&mut **tx, thread).await?
 			&& input.parent_id.is_none()
@@ -1448,24 +1449,7 @@ impl Store {
 		}
 		if let Some(parent) = input.parent_id {
 			// Completion takes the same row lock before testing its children.
-			let status: TaskStatus = {
-				let query_bind_1 = parent;
-				crate::database::query_as(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::Alias::new("status")),
-						))
-						.from(reinhardt::query::Alias::new("tasks"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.lock(reinhardt::query::LockType::Update)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.fetch_one(&mut **tx)
-				.await?
-			};
+			let status = finalization::task(tx, parent).await?.status;
 			let replay: bool = {
 				let query_bind_1 = key;
 				crate::database::native::query_scalar(
@@ -1694,8 +1678,19 @@ impl Store {
 		agent: &Entry,
 		admitted: Option<&aidash_domain::registry::bindings::BindingSnapshot>,
 	) -> Result<Task> {
-		super::node_cancellations::require_task_open(&mut **tx, task.id).await?;
 		let id = task.id;
+		let locked = finalization::task(tx, id).await?;
+		if locked.thread_id != task.thread_id
+			|| locked.revision != revision
+			|| locked.status != TaskStatus::Open
+		{
+			return Err(Error::Conflict(
+				"task already claimed, revision changed, or dependencies are incomplete".into(),
+			));
+		}
+		super::node_cancellations::require_task_open(&mut **tx, id).await?;
+		finalization::runs(tx, id).await?;
+		let task = &locked;
 		let mut requirements: Search =
 			aidash_domain::deliverable::search_requirements(&task.requirements)?;
 		requirements.kind = Some("agent".into());
@@ -2050,22 +2045,7 @@ impl Store {
 		owner: &str,
 		next: TaskStatus,
 	) -> Result<Task> {
-		let task: Task = {
-			let query_bind_1 = id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.column(reinhardt::query::ColumnRef::Asterisk)
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **tx)
-			.await?
-		};
+		let task = finalization::task(tx, id).await?;
 		let terminate_unclaimed = matches!(next, TaskStatus::Cancelled | TaskStatus::Failed)
 			&& task.status == crate::domain::TaskStatus::Open
 			&& task.owner.is_none();
@@ -2087,6 +2067,11 @@ impl Store {
 				"invalid task transition {} -> {next}",
 				task.status
 			)));
+		}
+		if after.is_terminal() || before == TaskStatus::Failed {
+			finalization::terminal(tx, &task).await?;
+		} else if after == TaskStatus::Blocked {
+			finalization::wakes(tx, id).await?;
 		}
 		let t: Task = { let query_bind_1 = id; let query_bind_2 = revision; let query_bind_3 = owner; let query_bind_4 = next; aidash_server::database::query_as(&reinhardt::query::Query::update().table(reinhardt::query::Alias::new("tasks")).value_expr(reinhardt::query::Alias::new("status"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into()])).value_expr(reinhardt::query::Alias::new("owner"), SimpleExpr::CustomWithExpr("(CASE WHEN ? = 'OPEN' THEN NULL ELSE ? END)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into(), Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).and_where(SimpleExpr::CustomWithExpr("(id = ? AND revision = ? AND (owner = ? OR (owner IS NULL AND status = 'OPEN' AND ? IN ('CANCELLED', 'FAILED'))))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_4.as_str()).into()])).returning_all().to_string(reinhardt::query::PostgresQueryBuilder)).fetch_optional(&mut **tx).await? }.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
 		if matches!(after, TaskStatus::Cancelled | TaskStatus::Failed)
@@ -2169,24 +2154,7 @@ impl Store {
 		actor: &str,
 	) -> Result<Task> {
 		nonempty(reason, "abandonment reason")?;
-		let task: Task = {
-			let query_bind_1 = id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::SimpleExpr::from(
-						reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-					))
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **tx)
-			.await?
-		};
+		let task = finalization::task(tx, id).await?;
 		let unassigned =
 			task.status == crate::domain::TaskStatus::Open && !self.started_in(tx, id).await?;
 		if task.revision != revision
@@ -2223,6 +2191,7 @@ impl Store {
 				"resolve or abandon this task's children first".into(),
 			));
 		}
+		finalization::terminal(tx, task).await?;
 		let updated: Task = {
 			let query_bind_1 = id;
 			aidash_server::database::query_as(
@@ -2246,6 +2215,7 @@ impl Store {
 			.fetch_one(&mut **tx)
 			.await?
 		};
+		super::task_pods::stint::park_pending(tx, &updated).await?;
 		self.event(
 			tx,
 			Some(task.thread_id),
@@ -2292,25 +2262,11 @@ impl Store {
 		ids.dedup();
 		let mut abandoned = Vec::new();
 		for id in ids {
-			let locked: Option<Task> = {
-				let query_bind_1 = id;
-				aidash_server::database::query_as(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-						))
-						.from(reinhardt::query::Alias::new("tasks"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.lock(reinhardt::query::LockType::Update)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **tx)
-				.await?
+			let child = match finalization::task(tx, id).await {
+				Ok(task) => task,
+				Err(Error::NotFound(_)) => continue,
+				Err(error) => return Err(error),
 			};
-			let Some(child) = locked else { continue };
 			if child.parent_id != Some(parent) || child.status != crate::domain::TaskStatus::Open {
 				continue;
 			}
@@ -2360,24 +2316,7 @@ impl Store {
 		owner: &str,
 		ids: &[Uuid],
 	) -> Result<Vec<Uuid>> {
-		let task: Task = {
-			let query_bind_1 = parent;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::SimpleExpr::from(
-						reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-					))
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **tx)
-			.await?
-		};
+		let task = finalization::task(tx, parent).await?;
 		if task.owner.as_deref() != Some(owner) {
 			return Err(Error::Unauthorized);
 		}
@@ -2479,24 +2418,7 @@ impl Store {
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
 		let card = settlement::lock_card(&mut **tx, id).await?;
-		let t: Task = {
-			let query_bind_1 = id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::SimpleExpr::from(
-						reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-					))
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **tx)
-			.await?
-		};
+		let t = finalization::task(tx, id).await?;
 		if t.owner.as_deref() != Some(owner) {
 			return Err(Error::Unauthorized);
 		}
@@ -2534,6 +2456,7 @@ impl Store {
 			}
 			return Ok((t, replay));
 		}
+		finalization::terminal(tx, &t).await?;
 		let mut completion = completion.clone();
 		let end = Box::pin(settlement::ended(
 			self,
@@ -4018,7 +3941,19 @@ impl Store {
 		let mut tx = self.pool.begin(scope).await?;
 		crate::transactions::gate::read_in(&mut tx).await?;
 		RunRecord::worker_context(tx.as_mut()).await?;
-		let card = settlement::lock_card(&mut *tx, run.task_id).await?;
+		// A remote Run has no local Home Task. Its admitted-message
+		// fences remain the responsibility of the Home.
+		let local = if run.is_local(self.deployment.as_str()) {
+			let card = settlement::lock_card(&mut *tx, run.task_id).await?;
+			let task = finalization::task(&mut tx, run.task_id).await?;
+			if task.thread_id != run.thread_id {
+				return Err(Error::Conflict("worker lease lost".into()));
+			}
+			finalization::runs(&mut tx, task.id).await?;
+			Some((card, task))
+		} else {
+			None
+		};
 		let valid: Option<Uuid> = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
@@ -4027,8 +3962,11 @@ impl Store {
 					reinhardt::query::Expr::col(reinhardt::query::Alias::new("id")),
 				))
 				.from(reinhardt::query::Alias::new("task_executions"))
-				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP AND control = 'CANCELLED')".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
-				.lock(reinhardt::query::LockType::Update)
+				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > clock_timestamp() AND control = 'CANCELLED')".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
+				.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
+                .and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+                .lock(reinhardt::query::LockType::Update)
+                .lock_behavior(reinhardt::query::LockBehavior::Nowait)
 				.to_string(reinhardt::query::PostgresQueryBuilder))
 		.scalar_optional(&mut *tx)
 		.await?
@@ -4038,6 +3976,12 @@ impl Store {
 		}
 		// Before the first event below; see `lock_end`.
 		super::subnodes::lock_for_end(&mut tx, run.id).await?;
+		if let Some((_, task)) = &local
+			&& !task.status.is_terminal()
+		{
+			finalization::wakes(&mut tx, task.id).await?;
+			super::task_pods::lock_for_finalization(&mut tx, task).await?;
+		}
 		HumanRequestRecord::close_for_run(tx.as_mut(), run.id).await?;
 		let saved: crate::domain::run_state::RawRun = crate::database::query_as(
 			&Query::select()
@@ -4078,25 +4022,7 @@ impl Store {
 				));
 			}
 		}
-		let phase = if run.is_local(self.deployment.as_str()) {
-			let task: Task = {
-				let query_bind_1 = run.task_id;
-				aidash_server::database::query_as(
-					&reinhardt::query::Query::select()
-						.expr(reinhardt::query::SimpleExpr::from(
-							reinhardt::query::Expr::col(reinhardt::query::ColumnRef::Asterisk),
-						))
-						.from(reinhardt::query::Alias::new("tasks"))
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(id = ?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.lock(reinhardt::query::LockType::Update)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.fetch_one(&mut *tx)
-				.await?
-			};
+		let phase = if let Some((card, task)) = local {
 			let phase = match task.status {
 				crate::domain::TaskStatus::Completed => "COMPLETED",
 				crate::domain::TaskStatus::Failed => "FAILED",
@@ -4132,6 +4058,7 @@ impl Store {
 					.fetch_one(&mut *tx)
 					.await?
 				};
+				super::task_pods::stint::park_pending(&mut tx, &task).await?;
 				settlement::failed(
 					self,
 					&mut tx,
@@ -4162,7 +4089,7 @@ impl Store {
 				},
 				&RecoveryState::default(),
 			)?;
-			crate::database::native::query(
+			let changed = crate::database::native::query(
 				&reinhardt::query::Query::update()
 					.table(reinhardt::query::Alias::new("task_executions"))
 					.value_expr(
@@ -4200,7 +4127,7 @@ impl Store {
 						reinhardt::query::Expr::cust("NULL"),
 					)
 					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ? AND lease_owner = ?)".to_owned(),
+						"(id = ? AND lease_owner = ? AND lease_until > clock_timestamp() AND control = 'CANCELLED')".to_owned(),
 						vec![
 							Expr::value(query_bind_1.to_owned()).into(),
 							Expr::value(query_bind_2.to_owned()).into(),
@@ -4209,7 +4136,10 @@ impl Store {
 					.to_string(reinhardt::query::PostgresQueryBuilder),
 			)
 			.execute(&mut *tx)
-			.await?
+			.await?;
+			if changed.rows_affected() != 1 {
+				return Err(Error::Conflict("worker lease lost".into()));
+			}
 		};
 		InvocationRecord::close_unrecorded(tx.as_mut(), run.id, false).await?;
 		self.run_event(
@@ -5479,24 +5409,7 @@ impl Store {
 				"remote run-message terminal transition must be cancelled or failed".into(),
 			));
 		}
-		let task: Task = {
-			let query_bind_1 = id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::select()
-					.expr(reinhardt::query::Expr::col(
-						reinhardt::query::ColumnRef::Asterisk,
-					))
-					.from(reinhardt::query::Alias::new("tasks"))
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.lock(reinhardt::query::LockType::Update)
-					.to_string(reinhardt::query::PostgresQueryBuilder),
-			)
-			.fetch_one(&mut **tx)
-			.await?
-		};
+		let task = finalization::task(tx, id).await?;
 		let terminate_unclaimed = task.status == crate::domain::TaskStatus::Open
 			&& task.owner.is_none()
 			&& matches!(next, TaskStatus::Cancelled | TaskStatus::Failed);
@@ -5516,6 +5429,7 @@ impl Store {
 				)));
 			}
 		}
+		finalization::terminal(tx, &task).await?;
 		match inputs {
 			TerminalRunMessageInputs::Keys(keys) => {
 				for key in keys {
@@ -6390,6 +6304,7 @@ impl Store {
 }
 #[path = "store/declines.rs"]
 pub(crate) mod declines;
+pub(crate) mod finalization;
 #[path = "store/run_state.rs"]
 pub(crate) mod run_state;
 #[path = "store/tenancies.rs"]

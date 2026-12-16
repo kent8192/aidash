@@ -251,7 +251,9 @@ pub(super) async fn task_info(
 		.from("tasks")
 		.and_where(Expr::col("id").eq(Expr::value(task)));
 	if lock {
-		query.lock(LockType::Update);
+		query
+			.lock(LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
 	}
 	let row = crate::database::native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(tx)
@@ -282,7 +284,7 @@ pub(crate) async fn clear(
 		));
 	}
 	let tenant = access.identity.tenant.clone();
-	lock_space(&mut **access.tx, &tenant, space).await?;
+
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
@@ -297,12 +299,13 @@ pub(crate) async fn clear(
 	.await?
 	.flatten();
 	let preserve = if let Some(parent) = parent {
-		task_info(&mut **access.tx, parent, false)
+		task_info(&mut **access.tx, parent, true)
 			.await?
 			.is_some_and(|(_, status)| !status.is_terminal())
 	} else {
 		false
 	};
+	locks::space(&mut **access.tx, &tenant, space).await?;
 	purge(store, &mut **access.tx, &tenant, space, task, preserve).await
 }
 
@@ -314,6 +317,7 @@ pub(super) async fn purge(
 	task: Uuid,
 	preserve_result: bool,
 ) -> Result<()> {
+	locks::before_delete(tx, space, task).await?;
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().eq(Some(task)))

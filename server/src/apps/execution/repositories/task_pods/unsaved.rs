@@ -316,7 +316,9 @@ pub(crate) async fn discard(
 		access.require_thread(thread, "message.create").await?;
 	}
 	let tenant = access.identity.tenant.clone();
-	lock_space(&mut **access.tx, &tenant, space).await?;
+	locks::space(&mut **access.tx, &tenant, space).await?;
+	locks::before_delete(&mut **access.tx, space, layer.task_id).await?;
+	let expected = (layer.task_id, layer.task_generation);
 	let mut layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(layer_id))
 		.select_for_update()
@@ -326,7 +328,10 @@ pub(crate) async fn discard(
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Layer not found".into()))?;
 	let stuck = stuck(&layer);
-	if !status.is_terminal()
+	if (layer.task_id, layer.task_generation) != expected
+		|| layer.tenant != tenant
+		|| layer.scratch_space_id != space
+		|| !status.is_terminal()
 		|| !((layer.unsaved_at.is_some() && layer.volume_status.is_none()) || stuck)
 		|| layer.released_at.is_some()
 		|| layer.discarded_at.is_some()
