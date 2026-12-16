@@ -1606,7 +1606,7 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
     )
     .toBe(true);
   // Visible rates must stay next to their verdicts, including per-Run counts.
-  for (const width of [390, 320]) {
+  for (const width of [320, 390, 768, 820, 1024]) {
     await page.setViewportSize({ width, height: 844 });
     const cells = panel.getByRole("cell");
     await expect
@@ -1614,7 +1614,11 @@ test("cache diagnostics preserve unknown usage and send only submitted filters",
         cells.evaluateAll((entries) =>
           entries.every((cell) => {
             const box = cell.getBoundingClientRect();
+            const container = cell.closest("table")?.parentElement;
             return (
+              container !== undefined &&
+              container !== null &&
+              container.scrollWidth <= container.clientWidth + 1 &&
               box.width > 0 &&
               box.left >= 0 &&
               box.right <= window.innerWidth &&

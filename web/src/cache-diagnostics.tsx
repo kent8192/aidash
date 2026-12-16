@@ -28,7 +28,7 @@ const filters = [
 ] as const;
 const purposes = ["main", "summary", "auxiliary"];
 
-/** Narrow screens repeat the column labels beside each value. Keep the
+/** Narrow panels repeat the column labels beside each value. Keep the
  * semantic table and the same cells for keyboard and screen reader users. */
 function ReportTable({
   label,
@@ -40,28 +40,30 @@ function ReportTable({
   rows: [string, ...ReactNode[]][];
 }) {
   return (
-    <Table aria-label={label} className="max-md:block">
-      <TableHeader className="max-md:sr-only">
+    <Table aria-label={label} className="@max-4xl:block">
+      <TableHeader className="@max-4xl:sr-only">
         <TableRow>
           {columns.map((column) => (
-            <TableHead key={column}>{column}</TableHead>
+            <TableHead key={column} className="whitespace-normal">
+              {column}
+            </TableHead>
           ))}
         </TableRow>
       </TableHeader>
-      <TableBody className="max-md:block">
+      <TableBody className="@max-4xl:block">
         {rows.map((row) => (
           <TableRow
             key={row[0]}
-            className="max-md:grid max-md:grid-cols-1 max-md:gap-1 max-md:pb-3"
+            className="@max-4xl:grid @max-4xl:grid-cols-1 @max-4xl:gap-1 @max-4xl:pb-3"
           >
             {row.map((value, index) => (
               <TableCell
                 key={columns[index]}
-                className="whitespace-normal [overflow-wrap:anywhere] md:first:max-w-72 max-md:flex max-md:h-auto max-md:items-baseline max-md:justify-between max-md:gap-3 max-md:px-2 max-md:py-0.5 max-md:text-right max-md:first:mb-1 max-md:first:bg-surface max-md:first:py-2 max-md:first:font-medium"
+                className="whitespace-normal [overflow-wrap:anywhere] @4xl:first:max-w-72 @max-4xl:flex @max-4xl:h-auto @max-4xl:items-baseline @max-4xl:justify-between @max-4xl:gap-3 @max-4xl:px-2 @max-4xl:py-0.5 @max-4xl:text-right @max-4xl:first:mb-1 @max-4xl:first:bg-surface @max-4xl:first:py-2 @max-4xl:first:font-medium"
               >
                 <span
                   aria-hidden="true"
-                  className="max-w-[46%] shrink-0 text-left text-xs text-muted-foreground md:hidden"
+                  className="max-w-[46%] shrink-0 text-left text-xs text-muted-foreground @4xl:hidden"
                 >
                   {columns[index]}
                 </span>
@@ -105,7 +107,7 @@ function Results({ report }: { report: CacheReport }) {
   const counts = (n: number, d: number) =>
     number.format(n) + " / " + number.format(d);
   return (
-    <>
+    <div className="@container grid min-w-0 gap-3">
       <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs tabular-nums">
         <strong>
           {t("cacheCoverage")} {show(overall.coverage)}
@@ -196,7 +198,7 @@ function Results({ report }: { report: CacheReport }) {
             />
           ),
       )}
-    </>
+    </div>
   );
 }
 
