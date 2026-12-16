@@ -21,6 +21,7 @@ impl State {
 		let name = match change {
 			Enqueued { queue, .. }
 			| QueuePassEnqueued { queue, .. }
+			| QueuePassAdmitted { queue, .. }
 			| QueuePassRecorded { queue, .. }
 			| QueueDelivered { queue, .. }
 			| JudgmentHold { queue, .. }
@@ -98,6 +99,44 @@ impl State {
 					q.state.set_source_task(&ids, task);
 				}
 				q.waiter = waiter.clone();
+			}
+			QueuePassAdmitted {
+				entries,
+				item,
+				source,
+				initial_work,
+				..
+			} => {
+				let slot = queued_slots(doc)
+					.into_iter()
+					.find(|slot| slot.queue == *name)
+					.ok_or(Refusal::UnknownQueue)?;
+				if entries.is_empty() || !entries.is_subset(&slot.entries) {
+					return Err(Refusal::Unlinked);
+				}
+				if !entries.is_disjoint(&self.inactive_participants) {
+					return Err(Refusal::Stopped);
+				}
+				if initial_work.is_none() {
+					self.work
+						.bind_queue_entries(entries, &item.item_id)
+						.map_err(|_| Refusal::StaleHolder)?;
+				}
+				let (wave, ids) = q
+					.state
+					.enqueue_identified(
+						entries.clone(),
+						Some(item.item_id.clone()),
+						vec![item.clone()],
+						wave_id,
+					)
+					.map_err(Refusal::Invalid)?;
+				q.state.set_source_task(&ids, *source);
+				q.wave_waiters.insert(wave, None);
+				let mut exec =
+					initial_execution(&q.state.items[&item.item_id], self.revision as i64);
+				exec.initial_work = initial_work.as_deref().cloned();
+				q.executions.insert(item.item_id.clone(), exec);
 			}
 			QueuePassEnqueued {
 				holder,
@@ -225,6 +264,17 @@ impl State {
 				if q.has_earlier_runnable_item(item) {
 					return Err(Refusal::Invalid("Dispatch skipped an eligible item".into()));
 				}
+				// A correction with an ended Task must take a fresh slot. Its
+				// pending delivery is the same readiness signal as for readmission.
+				if q.correction_ready(item)
+					&& let Some(row) = q.state.items.get_mut(item)
+					&& q.attempts
+						.get(item)
+						.and_then(|m| m.get(&row.attempts))
+						.is_some_and(|a| a.item_task_ended)
+				{
+					row.awaiting_correction = false;
+				}
 				let first = q.state.next_dispatch_item(DispatchAdmission {
 					budget_refused: *budget_refused,
 					capacity_waiting: q.capacity_waiting,
@@ -239,6 +289,16 @@ impl State {
 					return Err(Refusal::DuplicateTask);
 				}
 				q.state.bind_child_task(item, *task);
+				// Keep prior bindings on their attempt for late Run acknowledgements.
+				// They cannot receive work or contribute evidence on the new Task.
+				if q.attempts.contains_key(item)
+					&& let Some(exec) = q.executions.get_mut(item)
+				{
+					exec.participants.clear();
+					exec.judge_until = None;
+					exec.judge_not_yet_attempts = 0;
+					exec.last_error = None;
+				}
 				start_attempt(q, item, *task);
 				q.last_evaluated_at.get_or_insert(now);
 			}
@@ -429,6 +489,11 @@ impl State {
 				if row.attempts != *attempt {
 					return Err(Refusal::StaleHolder);
 				}
+				let doc = q
+					.executions
+					.get(item)
+					.and_then(|exec| exec.document.as_ref())
+					.unwrap_or(doc);
 				let slot = queued_slots(doc)
 					.into_iter()
 					.find(|s| s.queue == *name)
@@ -475,10 +540,6 @@ impl State {
 						waiting_for_reply: false,
 					},
 				);
-				let exec = q
-					.executions
-					.entry(item.clone())
-					.or_insert_with(|| initial_execution(row, self.revision as i64));
 				let kind = if doc.participants.iter().any(|p| {
 					p.id() == participant
 						&& matches!(p, crate::topology::Participant::ExternalAgent { .. })
@@ -487,6 +548,10 @@ impl State {
 				} else {
 					execution::ItemParticipantKind::Agent
 				};
+				let exec = q
+					.executions
+					.entry(item.clone())
+					.or_insert_with(|| initial_execution(row, self.revision as i64));
 				exec.participants
 					.entry(participant.clone())
 					.and_modify(|p| {
@@ -818,6 +883,13 @@ impl State {
 }
 
 impl Queue {
+	fn correction_ready(&self, item: &str) -> bool {
+		self.executions.get(item).is_some_and(|exec| {
+			exec.phase == execution::ItemPhase::WaitingForCorrection
+				&& !exec.pending_notices.is_empty()
+		})
+	}
+
 	/// Corrections become runnable when the pending delivery reaches the
 	/// Journal. They compete with fresh items in the same item ID order.
 	fn has_earlier_runnable_item(&self, item: &str) -> bool {
@@ -828,11 +900,7 @@ impl Queue {
 			.any(|i| {
 				i.status == QueueItemStatus::Pending
 					&& !i.judgment_hold
-					&& (!i.awaiting_correction
-						|| self.executions.get(&i.item_id).is_some_and(|e| {
-							e.phase == execution::ItemPhase::WaitingForCorrection
-								&& !e.pending_notices.is_empty()
-						}))
+					&& (!i.awaiting_correction || self.correction_ready(&i.item_id))
 			})
 	}
 }

@@ -11,7 +11,8 @@ impl Change {
 			ItemsAdvanced(progress) => {
 				matches!(&progress.queues, QueueDeltas::Progress(q) if !q.is_empty())
 			}
-			ItemDispatched { .. }
+			QueuePassAdmitted { .. }
+			| ItemDispatched { .. }
 			| RunEnded { .. }
 			| Readmitted { .. }
 			| JudgeLease { .. }
