@@ -236,7 +236,7 @@ pub(crate) async fn wipe_thread(
 			tx.commit().await?;
 			continue;
 		};
-		let slot = lifecycle::slot_of(&rows)?;
+		let slot = receipt_slot(&rows)?;
 		if candidate.slot != slot {
 			return Err(Error::TransactionPending);
 		}
@@ -356,7 +356,7 @@ impl ThreadWipe<'_> {
 		let rows = lifecycle::load(&mut tx, binding.layer_id)
 			.await?
 			.ok_or(Error::TransactionPending)?;
-		let slot = lifecycle::slot_of(&rows)?;
+		let slot = receipt_slot(&rows)?;
 		if slot.layer.state != LayerState::Active
 			|| !slot.layer.has_volume
 			|| rows.layer.scratch_space_id != self.space
@@ -376,6 +376,17 @@ impl ThreadWipe<'_> {
 			slot,
 		})
 	}
+}
+
+/// Healthy polls advance the lease while the Runner is answering. A
+/// receipt covers the same placement and copies across such renewals.
+/// Keep all identity, state, generation, claim and checkpoint evidence.
+fn receipt_slot(rows: &lifecycle::Rows) -> Result<aidash_domain::scratch::lifecycle::Slot> {
+	let mut slot = lifecycle::slot_of(rows)?;
+	if let Some(pod) = &mut slot.pod {
+		pod.lease_expires_at = None;
+	}
+	Ok(slot)
 }
 
 /// A Task Layer a Thread wipe must check, and the placement to ask the
@@ -437,7 +448,7 @@ async fn candidates(
 		let Some(rows) = lifecycle::load(tx, layer.id).await? else {
 			continue;
 		};
-		let slot = lifecycle::slot_of(&rows)?;
+		let slot = receipt_slot(&rows)?;
 		let copy = slot.layer.restore.is_some() || slot.newest_saved().is_some();
 		if !rows.layer.has_volume && !copy {
 			continue;
