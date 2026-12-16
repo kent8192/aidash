@@ -452,6 +452,7 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 	#[future] capability_fixture: CoreFixture,
 	worker_control: WorkerControl,
 ) {
+	use base64::{Engine as _, engine::general_purpose::STANDARD};
 	use std::time::Duration;
 	let mut c = Box::pin(capability_fixture).await;
 	let bytes = b"first second";
@@ -594,7 +595,7 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 			.column("size")
 			.from("core_blobs")
 			.and_where(Expr::col("tenant").eq("acme"))
-			.and_where(Expr::col("digest").eq(digest))
+			.and_where(Expr::col("digest").eq(digest.as_str()))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(pool)
@@ -613,7 +614,17 @@ async fn assembly_loses_its_lease_after_put_and_resumes_from_committed_parts(
 		one["reference"]["reference_id"],
 		two["reference"]["reference_id"]
 	);
-	assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+	assert_eq!(one["reference"]["digest"], digest);
+	let reference = two["reference"]["reference_id"].as_str().unwrap();
+	let (status, download) = common::get(
+		&c.app,
+		&c.token,
+		&format!("/api/references/{reference}/download"),
+	)
+	.await;
+	assert_eq!(status, 200, "{download}");
+	let recovered = STANDARD.decode(download["data"].as_str().unwrap()).unwrap();
+	assert_eq!(recovered, bytes);
 	c.close().await;
 }
 
