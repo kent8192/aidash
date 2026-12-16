@@ -1,7 +1,8 @@
 //! Authority Changes and the new work that waits for them (ADR 0121).
 //!
-//! An Authority Change returns only once nothing admitted under the old rules
-//! is still running, so it waits on row locks that running work holds. A
+//! An Authority Change waits on the row locks of work using the old authority.
+//! A private PNG decode can finish after a change. The attachment service
+//! ends its read lease first and reauthorizes before using any result. A
 //! waiting `FOR UPDATE` does not stop new `FOR SHARE` requests, so while work
 //! overlaps it would never get its turn. So it raises a flag for its Tenant,
 //! an exclusive advisory lock its transaction holds, and new work tests that
