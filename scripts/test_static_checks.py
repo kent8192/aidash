@@ -172,6 +172,47 @@ class RunnerOutsideLocksTests(unittest.TestCase):
         )
         self.assertEqual(static_checks.check_runner_outside_locks(tree.root), [])
 
+    def test_rejects_clients_in_transaction_scopes(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            struct Mixed<'a> { access: &'a mut Access, transport: &'a dyn RunnerTransport }
+            struct Pair(Transaction, Box<runner::RunnerHttp>);
+            struct Another { db: Locked<'static>, http: Option<RunnerHttp> }
+            struct Plan { http: RunnerHttp, id: Uuid }
+            struct Scope { tx: Transaction, /* runner: RunnerHttp */ }
+            #[cfg(test)]
+            struct Fixture { tx: Transaction, runner: RunnerHttp }
+            """,
+        )
+        errors = static_checks.check_runner_outside_locks(tree.root)
+        self.assertEqual(len(errors), 3, errors)
+        for name, error in zip(["Mixed", "Pair", "Another"], errors):
+            self.assertIn(name, error)
+
+    def test_rejects_local_runner_helpers_even_without_direct_request_tokens(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            async fn under_access(access: &mut Access) { stop(client).await }
+            async fn under_row_lock() { q.lock(LockType::Update); Self::fetch (http).await }
+            async fn under_tx(tx: &Transaction) { obj.read_copy(snapshot).await }
+            async fn stop(client: &dyn RunnerTransport) { other::stop_it(client).await }
+            async fn fetch(http: &RunnerHttp) { http.health().await }
+            async fn read_copy(&self, snapshot: &Snapshot) { snapshot.entries().await }
+            async fn clean(tx: &Transaction) { let s = "stop(x)"; /* fetch(x) */ }
+            async fn unlocked() { stop(client).await }
+            """,
+        )
+        errors = static_checks.check_runner_outside_locks(tree.root)
+        self.assertEqual(len(errors), 3, errors)
+        for name, error in zip(["under_access", "under_row_lock", "under_tx"], errors):
+            self.assertIn(name, error)
+
     def test_rejects_runner_call_under_lock_or_transaction(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)

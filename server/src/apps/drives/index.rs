@@ -1,5 +1,6 @@
 //! Drive-specific passages. The manifest and current authority own visibility.
 use super::repository as db;
+use crate::apps::execution::capabilities::services::extraction::StagedText;
 use crate::{Error, Result, apps::identity::repositories::embedding_settings, store::Store};
 use aidash_application::{
 	embedding::{EmbeddingRef, tenant_embedding},
@@ -267,9 +268,7 @@ async fn process(store: &Store, pending: &Pending) -> Result<()> {
 	}
 	tx.commit().await?;
 	let prepared = prepare_all(store, tenant, &key, missing, &embedding).await?;
-	let result = index_prepared(store, pending, &key, &embedding, &prepared).await;
-	release_all(store, tenant, &prepared).await;
-	result
+	index_prepared(store, pending, &key, &embedding, &prepared).await
 }
 
 /// Embed what [`prepare_all`] found, unless the estimate asks the requester to
@@ -561,17 +560,12 @@ async fn rebuild_generation(store: &Store, tenant: &str, reference: &EmbeddingRe
 	tx.commit().await?;
 	// Documents are extracted on the Runner with no transaction open (#1168).
 	let prepared = prepare_all(store, tenant, &key, missing, &embedding).await?;
-	let result = async {
-		let Some(mut tx) = lock_pending(store, tenant, reference).await? else {
-			return Ok(());
-		};
-		populate(store, tx.as_mut(), tenant, &key, &embedding, &prepared).await?;
-		tx.commit().await?;
-		Ok(())
-	}
-	.await;
-	release_all(store, tenant, &prepared).await;
-	result
+	let Some(mut tx) = lock_pending(store, tenant, reference).await? else {
+		return Ok(());
+	};
+	populate(store, tx.as_mut(), tenant, &key, &embedding, &prepared).await?;
+	tx.commit().await?;
+	Ok(())
 }
 
 #[derive(Deserialize)]
@@ -608,8 +602,8 @@ enum Body {
 enum TextSource {
 	/// A Drive text file in the Tenant's blob store.
 	Blob { digest: String, size: u64 },
-	/// A document's extracted text, held on the Runner until released.
-	Held(Box<aidash_application::capabilities::extraction::Held>),
+	/// Verified text downloaded before the indexing transaction.
+	Staged(tokio::sync::Mutex<StagedText>),
 }
 
 struct Prepared {
@@ -700,19 +694,6 @@ impl Passages<'_> {
 	}
 }
 
-#[async_trait::async_trait]
-impl aidash_application::capabilities::extraction::OutputSink for Passages<'_> {
-	async fn begin(&mut self, _: u64) -> aidash_application::Result<()> {
-		Ok(())
-	}
-	async fn write(&mut self, bytes: &[u8]) -> aidash_application::Result<()> {
-		self.push(bytes).await.map_err(Into::into)
-	}
-	async fn finish(&mut self, _: &str) -> aidash_application::Result<()> {
-		self.close().await.map_err(Into::into)
-	}
-}
-
 /// Stream `source` into `passages` in parts.
 async fn stream(
 	store: &Store,
@@ -722,7 +703,20 @@ async fn stream(
 ) -> Result<()> {
 	use crate::apps::execution::capabilities::services::extraction;
 	match source {
-		TextSource::Held(held) => extraction::stream_text(store, tenant, held, passages).await,
+		TextSource::Staged(text) => {
+			use aidash_application::capabilities::extraction::OriginalSource as _;
+			let mut text = text.lock().await;
+			let mut offset = 0;
+			loop {
+				let part = text.read_part(offset).await?;
+				if part.is_empty() {
+					break;
+				}
+				offset += part.len() as u64;
+				passages.push(&part).await?;
+			}
+			passages.close().await
+		}
 		TextSource::Blob { digest, size } => {
 			use aidash_application::capabilities::extraction::OriginalSource as _;
 			let mut source = extraction::BlobSource::new(store, tenant, digest, *size).await?;
@@ -863,7 +857,6 @@ async fn prepare_all(
 		match prepare(store, tenant, &entry, embedding).await {
 			Ok(body) => prepared.push(Prepared { entry, body }),
 			Err(error) => {
-				release_all(store, tenant, &prepared).await;
 				if let Some(reason) = waiting(&error) {
 					record_states(store, tenant, key, &[&entry], "waiting", &reason).await?;
 				}
@@ -899,17 +892,6 @@ fn waiting(error: &Error) -> Option<String> {
 	}
 }
 
-async fn release_all(store: &Store, tenant: &str, prepared: &[Prepared]) {
-	for item in prepared {
-		if let Body::Text(TextSource::Held(held)) = &item.body {
-			crate::apps::execution::capabilities::services::extraction::release(
-				store, tenant, held,
-			)
-			.await;
-		}
-	}
-}
-
 /// Whether the Runner extractor reads this file (#1168 decision 7): PDF and
 /// Office documents, which the server never parses itself.
 fn document(media: &str, file: &str) -> bool {
@@ -932,12 +914,21 @@ async fn prepare(
 			extraction::BlobSource::new(store, tenant, &file.digest, file.size as u64).await?;
 		let held = extraction::extract_held(store, tenant, &mut source).await?;
 		let state = held.extracted.summary.state.clone();
-		return Ok(if held.text_bytes().is_some() {
-			Body::Text(TextSource::Held(Box::new(held)))
-		} else {
-			extraction::release(store, tenant, &held).await;
-			Body::Skip(format!("its text could not be extracted: {state}"))
-		});
+		let result = async {
+			if held.text_bytes().is_none() {
+				return Ok(Body::Skip(format!(
+					"its text could not be extracted: {state}"
+				)));
+			}
+			let mut text = StagedText::new()?;
+			extraction::stream_text(store, tenant, &held, &mut text).await?;
+			Ok(Body::Text(TextSource::Staged(tokio::sync::Mutex::new(
+				text,
+			))))
+		}
+		.await;
+		extraction::release(store, tenant, &held).await;
+		return result;
 	}
 	if file.media_type.starts_with("image/") {
 		if !config.inputs.contains(&EmbeddingInputKind::Image) {

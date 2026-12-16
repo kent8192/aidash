@@ -2507,7 +2507,13 @@ pub(crate) fn file_scope<'a>(
 	access: &'a mut crate::authorization::access::Access,
 	run: Option<&'a crate::domain::Run>,
 ) -> crate::apps::execution::repositories::files::Scope<'a> {
-	crate::apps::execution::repositories::files::Scope { store, access, run }
+	crate::apps::execution::repositories::files::Scope {
+		store,
+		access,
+		run,
+		draw: None,
+		drawn: None,
+	}
 }
 
 pub(crate) fn capability_configuration_scope<'a>(

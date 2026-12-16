@@ -574,29 +574,60 @@ async fn enqueue_source(
 	candidate: Candidate,
 ) -> Result<()> {
 	use aidash_domain::registry::bindings::memory_defaults;
-	let mut access = Access::begin(store, identity).await?;
-	access.use_node(node.clone()).await?;
-	access.require_thread(thread, "thread.read").await?;
-	access.worker();
-	let enrollment = super::super::memory_enrollment::read_for_dispatch(&mut access, node).await?;
-	if enrollment.revision != duty.revision
-		|| enrollment.duty != Some(duty.duty)
-		|| enrollment.payer.is_none()
-	{
-		return Err(Error::Forbidden);
+	let bank = Bank {
+		home: store.deployment.node(node.clone()).to_string(),
+		tenant: identity.tenant.clone(),
+		thread,
+		participant: None,
+	};
+	let provider = EntityRef {
+		id: memory_defaults::MEMORY_ID.into(),
+		version: memory_defaults::VERSION.into(),
+	};
+	let authorize = async || {
+		let mut access = Access::begin(store, identity).await?;
+		access.use_node(node.clone()).await?;
+		access.require_thread(thread, "thread.read").await?;
+		access.worker();
+		let enrollment =
+			super::super::memory_enrollment::read_for_dispatch(&mut access, node).await?;
+		if enrollment.revision != duty.revision
+			|| enrollment.duty != Some(duty.duty)
+			|| enrollment.payer.is_none()
+		{
+			return Err(Error::Forbidden);
+		}
+		Ok::<_, Error>((access, enrollment))
+	};
+	let (mut access, mut enrollment) = authorize().await?;
+	let mut prepared = None;
+	if let Candidate::File(proof) = &candidate {
+		let mut lease = Lease::Scoped(Box::new(access));
+		repository::lock_thread(&mut lease, thread, true).await?;
+		super::super::bank_settings::ensure(&mut lease, &bank, &provider).await?;
+		crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
+		let source = Evidence::DriveFile {
+			file: proof.clone(),
+		};
+		let key =
+			aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(&source)?);
+		if already_queued(&mut lease, &bank, &key).await? {
+			return lease.finish(Ok(())).await;
+		}
+		prepared = Some(
+			super::super::learning::drive_text(
+				store,
+				lease,
+				thread,
+				proof,
+				MAX_VERSIONED_SOURCE_BYTES,
+			)
+			.await?,
+		);
+		(access, enrollment) = authorize().await?;
 	}
 	let mut lease = Lease::Scoped(Box::new(access));
 	let result = async {
-		let bank = Bank {
-			home: store.deployment.node(node.clone()).to_string(),
-			tenant: identity.tenant.clone(),
-			thread,
-			participant: None,
-		};
-		let provider = EntityRef {
-			id: memory_defaults::MEMORY_ID.into(),
-			version: memory_defaults::VERSION.into(),
-		};
 		let (source, priority) = match candidate {
 			Candidate::ExternalSource(key) => {
 				let (source, _) = super::super::external_memory::source(
@@ -686,7 +717,7 @@ async fn enqueue_source(
 			return Ok(());
 		}
 		let text = super::super::learning::versioned_text(
-			store,
+			prepared,
 			&mut lease,
 			&bank,
 			&source,
