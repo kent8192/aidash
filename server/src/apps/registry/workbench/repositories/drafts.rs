@@ -127,12 +127,14 @@ impl DefinitionLookup for Scope {
 			identity,
 			snapshot,
 		);
-		let result =
-			crate::authorization::catalog::resolve(&mut access, reference, kind, "registry.read")
-				.await;
-		let audit = access.flush_audit().await;
-		drop(access);
-		audit?;
+		let result = crate::database::native::borrowed(crate::authorization::catalog::resolve(
+			&mut access,
+			reference,
+			kind,
+			"registry.read",
+		))
+		.await;
+		access.finish_borrow().await?;
 		Ok(result?.version)
 	}
 
@@ -314,13 +316,13 @@ impl PublicationScope for Scope {
 		let mut access = crate::authorization::access::Access::borrow(
 			&mut self.tx,
 			store.deployment.as_str(),
-			// `flush_audit` below holds the global audit lock through commit, so no
+			// `finish_borrow` holds the Tenant audit lock through commit, so no
 			// peer is asked meanwhile (#751).
 			Some(crate::apps::federation::remote::services::wire::Wire::without_peers(store)),
 			identity,
 			snapshot,
 		);
-		let result: crate::Result<()> = async {
+		let result: crate::Result<()> = crate::database::native::borrowed(async {
 			let reference = aidash_domain::registry::EntityRef {
 				id: entry.id.clone(),
 				version: entry.version.clone(),
@@ -340,11 +342,9 @@ impl PublicationScope for Scope {
 			)
 			.await?;
 			Ok(())
-		}
+		})
 		.await;
-		let audit = access.flush_audit().await;
-		drop(access);
-		audit?;
+		access.finish_borrow().await?;
 		result.map_err(Into::into)
 	}
 	async fn registrations(&mut self, draft: Uuid, agent: &str) -> Result<Vec<RegistrationRecord>> {

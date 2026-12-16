@@ -12,9 +12,35 @@ use reinhardt::core::exception::{DatabaseErrorKind, Error as FrameworkError};
 use reinhardt::db::backends::error::{DatabaseError, PgvectorOperationKind, Result};
 use reinhardt::db::backends::types::{RowLockCapabilities, RowStream};
 use reinhardt::db::backends::{DatabaseType, QueryResult, QueryValue, Row, TransactionExecutor};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+	collections::BTreeMap,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
+};
 
 type Fences = BTreeMap<uuid::Uuid, aidash_domain::memory::Unit>;
+
+/// A pending change made outside the executor can follow the lifetime of
+/// its database savepoint, even through erased executor calls. Changes at
+/// the top level need no allocation.
+#[derive(Clone, Default)]
+pub(crate) struct SavepointMark(Option<Arc<AtomicBool>>);
+
+impl SavepointMark {
+	pub(crate) fn valid(&self) -> bool {
+		self.0
+			.as_ref()
+			.is_none_or(|flag| flag.load(Ordering::Acquire))
+	}
+}
+
+struct Checkpoint {
+	name: String,
+	memory: Arc<Fences>,
+	first_mark: usize,
+}
 
 #[derive(Default)]
 pub(super) struct Locks {
@@ -35,7 +61,8 @@ pub(in crate::database) struct Remembering {
 	pub(super) epoch: u64,
 	pub(super) recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	pub(super) memory: Arc<Fences>,
-	checkpoints: Vec<(String, Arc<Fences>)>,
+	checkpoints: Vec<Checkpoint>,
+	marks: Vec<Arc<AtomicBool>>,
 }
 
 #[derive(Default)]
@@ -122,8 +149,23 @@ impl Remembering {
 			epoch: 0,
 			memory: Default::default(),
 			checkpoints: Vec::new(),
+			marks: Vec::new(),
 			recovery: None,
 		}
+	}
+
+	pub(super) fn mark(&mut self) -> SavepointMark {
+		let Some(checkpoint) = self.checkpoints.last() else {
+			return SavepointMark::default();
+		};
+		if self.marks.len() == checkpoint.first_mark {
+			self.marks.push(Arc::new(AtomicBool::new(true)));
+		}
+		SavepointMark(self.marks.last().cloned())
+	}
+
+	pub(super) fn cancel(&mut self) {
+		self.status.in_flight = true;
 	}
 
 	// Native, erased and both ORM entry points terminate here. No durable
@@ -400,7 +442,11 @@ impl TransactionExecutor for Remembering {
 		self.status.start()?;
 		let result = self.inner.savepoint(name).await;
 		self.status.observe(result)?;
-		self.checkpoints.push((name.into(), self.memory.clone()));
+		self.checkpoints.push(Checkpoint {
+			name: name.into(),
+			memory: self.memory.clone(),
+			first_mark: self.marks.len(),
+		});
 		Ok(())
 	}
 	async fn release_savepoint(&mut self, name: &str) -> Result<()> {
@@ -408,8 +454,16 @@ impl TransactionExecutor for Remembering {
 		let result = self.inner.release_savepoint(name).await;
 		self.status.observe(result)?;
 		// PostgreSQL resolves the newest matching name and drops its children.
-		if let Some(index) = self.checkpoints.iter().rposition(|(key, _)| key == name) {
+		if let Some(index) = self
+			.checkpoints
+			.iter()
+			.rposition(|checkpoint| checkpoint.name == name)
+		{
 			self.checkpoints.truncate(index);
+			// Released children remain subject to a rollback of the parent.
+			if self.checkpoints.is_empty() {
+				self.marks.clear();
+			}
 		}
 		Ok(())
 	}
@@ -420,8 +474,16 @@ impl TransactionExecutor for Remembering {
 		let result = self.inner.rollback_to_savepoint(name).await;
 		self.status.observe(result)?;
 		self.status.aborted_by = None;
-		if let Some(index) = self.checkpoints.iter().rposition(|(key, _)| key == name) {
-			self.memory = self.checkpoints[index].1.clone();
+		if let Some(index) = self
+			.checkpoints
+			.iter()
+			.rposition(|checkpoint| checkpoint.name == name)
+		{
+			let checkpoint = &self.checkpoints[index];
+			self.memory = checkpoint.memory.clone();
+			for flag in self.marks.drain(checkpoint.first_mark..) {
+				flag.store(false, Ordering::Release);
+			}
 			self.checkpoints.truncate(index + 1);
 		}
 		Ok(())

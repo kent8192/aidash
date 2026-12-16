@@ -820,9 +820,12 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 	};
 	for id in 0..decisions {
 		let resource = access.resource("thread", id, json!({}));
-		access.pending_decisions.push(DecisionRow::direct(
-			access.evaluation("alice", &resource, "thread.read"),
-			decision.clone(),
+		access.pending_decisions.push((
+			DecisionRow::direct(
+				access.evaluation("alice", &resource, "thread.read"),
+				decision.clone(),
+			),
+			SavepointMark::default(),
 		));
 	}
 	let transport = RoundTrips::default();

@@ -161,7 +161,7 @@ pub(crate) async fn check(
 		access.audit = !proof;
 		access.subjects = saved.subjects;
 		access.worker();
-		let result = Box::pin(check_source(
+		let result = native::borrowed(Box::pin(check_source(
 			&mut Lease::Inherited(&mut access),
 			&destination,
 			source_id,
@@ -169,11 +169,9 @@ pub(crate) async fn check(
 			max_visits,
 			visits,
 			reader,
-		))
+		)))
 		.await;
-		let audit = access.flush_audit().await;
-		drop(access);
-		audit?;
+		access.finish_borrow().await?;
 		result
 	} else {
 		if saved.subject != super::access::WITHOUT_SUBJECT

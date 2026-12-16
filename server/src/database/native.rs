@@ -319,6 +319,12 @@ impl Transaction {
 	pub(crate) fn scope(&self) -> Option<&TenancyScope> {
 		self.scope.as_deref()
 	}
+	pub(crate) fn savepoint_mark(&mut self) -> SavepointMark {
+		self.active_mut().mark()
+	}
+	pub(crate) fn cancel_borrow(&mut self) {
+		self.active_mut().cancel();
+	}
 	pub(crate) fn lock_epoch(&self) -> u64 {
 		self.active().epoch
 	}
@@ -780,6 +786,7 @@ pub(crate) mod distribution;
 pub(super) mod ownership;
 pub(crate) use ownership::{borrowed, in_other_cell};
 pub(super) mod poison;
+pub(crate) use poison::SavepointMark;
 #[cfg(test)]
 pub(crate) mod probe;
 #[cfg(test)]
