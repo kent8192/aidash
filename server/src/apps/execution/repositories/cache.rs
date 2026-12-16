@@ -231,29 +231,46 @@ impl Store {
 		attempt: Uuid,
 		diagnostic: &Diagnostic,
 	) -> Result<()> {
-		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
-		let row =
-			native::query(&owned_dispatch(scope, chain, attempt)?.to_string(PostgresQueryBuilder))
-				.fetch_one(tx.as_mut())
-				.await?;
-		let tenant: String = row.try_get("tenant")?;
-		let created_at: DateTime<Utc> = row.try_get("created_at")?;
 		let (run, call) = chain.columns();
-		if created_at <= Utc::now() - Duration::days(DETAIL_DAYS) {
-			return Err(Error::Invalid("expired prompt cache evidence".into()));
+		// Take the Tenant and dispatch time from the RLS-visible ledger in
+		// the INSERT itself. No second round trip or check/write gap. A
+		// diagnostic still has its own transaction, independent of settlement.
+		let mut source = owned_dispatch(scope, chain, attempt)?;
+		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
+		source
+			.column(("u", "attempt_id"))
+			.expr(Expr::value(run))
+			.expr(Expr::value(call))
+			.expr(Expr::value(serde_json::to_value(diagnostic)?))
+			.and_where(
+				Expr::col(("u", "created_at"))
+					.gt(Expr::value(Utc::now() - Duration::days(DETAIL_DAYS))),
+			);
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new(CacheDiagnostic::table_name()))
+			.columns(
+				[
+					"tenant",
+					"created_at",
+					"attempt_id",
+					"run_id",
+					"model_call_id",
+					"body",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(source)
+			.build(PostgresQueryBuilder);
+		if tx
+			.execute(&sql, convert_values(values))
+			.await?
+			.rows_affected
+			!= 1
+		{
+			return Err(Error::Invalid(
+				"missing or expired prompt cache dispatch".into(),
+			));
 		}
-		let item = CacheDiagnostic::build()
-			.attempt_id(attempt)
-			.tenant(tenant)
-			.run_id(run)
-			.model_call_id(call)
-			.created_at(created_at)
-			.body(Json(serde_json::to_value(diagnostic)?))
-			.finish();
-		CacheDiagnostic::objects()
-			.insert_with_executor(tx.as_mut(), &item)
-			.await
-			.map_err(FrameworkError::from)?;
 		tx.commit().await?;
 		Ok(())
 	}

@@ -1,13 +1,14 @@
 //! Execute only through Tenant administration or a read-only operator connection
 //! in an existing Tenant scope. CLI exports never change database scope.
-use crate::{Error, Result, database::native};
+use crate::{Error, Result};
 use aidash_domain::provider::cache::{
 	DAILY_DAYS, DETAIL_DAYS,
 	report::{Builder, Report},
 };
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use futures_util::TryStreamExt;
 use reinhardt::{
-	db::backends::TransactionExecutor,
+	db::backends::{QueryValue, TransactionExecutor},
 	query::{
 		Alias, Expr, ExprTrait, IntoIden, JoinType, PostgresQueryBuilder, Query,
 		QueryStatementBuilder, SelectStatement, SimpleExpr, TableRef,
@@ -189,11 +190,15 @@ pub(crate) async fn read(
 	filters: &Filters,
 ) -> Result<Report> {
 	let mut builder = Builder::default();
-	for row in native::query(&filters.sql(Some(tenant), Utc::now())?)
-		.fetch_all(&mut *tx)
-		.await?
-	{
-		builder.add(serde_json::from_value(row.try_get("observation")?)?);
+	// Keep one statement snapshot across retention and consume observations
+	// as they arrive. Only the grouped counters survive the current row.
+	let sql = filters.sql(Some(tenant), Utc::now())?;
+	let mut rows = tx.fetch_stream(sql, Vec::new(), 128)?;
+	while let Some(mut row) = rows.try_next().await? {
+		let Some(QueryValue::Json(Some(observation))) = row.data.remove("observation") else {
+			return Err(Error::Invalid("missing cache observation".into()));
+		};
+		builder.add(serde_json::from_value(*observation)?);
 	}
 	Ok(builder.finish())
 }
