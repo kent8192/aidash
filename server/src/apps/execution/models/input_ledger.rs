@@ -4,7 +4,7 @@ use crate::apps::execution::serializers::run_inputs::RunInput as InputContract;
 use crate::apps::execution::services::input_ledger::{
 	closing, context_size, input_size, reference_size, require_admission, summarized_input_frontier,
 };
-use crate::apps::workspaces::models::{Task, states::TaskStatus};
+use crate::apps::workspaces::models::{Publisher, Task, states::TaskStatus};
 use crate::apps::workspaces::serializers::entities::{
 	Message as MessageContract, Run as RunContract,
 };
@@ -26,7 +26,7 @@ use uuid::Uuid;
 pub(crate) const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
 
 enum Publication {
-	Append { publisher: Option<Uuid> },
+	Append { publisher: Publisher },
 	Existing(Uuid),
 	TopologyRequest(Uuid),
 	Team(Uuid),
@@ -345,13 +345,11 @@ impl RunInput {
 							thread: run.thread_id,
 							sender,
 							content,
-							key,
-							run: publisher,
+							key: Some(key),
+							publisher,
 							cause: None,
 						},
-						publisher,
 						aidash_domain::provenance::Audience::Run(run_id),
-						false,
 					)
 					.await?
 					.id
@@ -401,16 +399,23 @@ impl RunInput {
 		}
 		// The controller bounds the notice before it reaches the ledger. Like
 		// other execution results, it uses the normal context assembly limits.
-		Self::admit(
+		Self::admit_with_media(
 			tx,
 			node,
 			run_id,
-			"aidash:background",
-			&notice.to_string(),
-			&format!("{BACKGROUND_EXIT_PREFIX}{operation}"),
+			(
+				"aidash:background",
+				&notice.to_string(),
+				&format!("{BACKGROUND_EXIT_PREFIX}{operation}"),
+			),
 			usize::MAX,
+			false,
+			Publication::Append {
+				publisher: Publisher::System,
+			},
 		)
 		.await
+		.map(|_| ())
 	}
 
 	pub(crate) async fn admit(
@@ -429,7 +434,9 @@ impl RunInput {
 			(sender, content, key),
 			limit,
 			false,
-			Publication::Append { publisher: None },
+			Publication::Append {
+				publisher: Publisher::Person,
+			},
 		)
 		.await
 		.map(|_| ())
@@ -626,7 +633,7 @@ impl RunInput {
 			limit,
 			false,
 			Publication::Append {
-				publisher: Some(publisher),
+				publisher: Publisher::Run(publisher),
 			},
 		)
 		.await
@@ -664,7 +671,9 @@ impl RunInput {
 			(sender, content, key),
 			limit,
 			true,
-			Publication::Append { publisher: None },
+			Publication::Append {
+				publisher: Publisher::Person,
+			},
 		)
 		.await?;
 		let input = Self::for_run(tx, run)

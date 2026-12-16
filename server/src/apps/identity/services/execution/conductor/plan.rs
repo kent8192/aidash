@@ -9,6 +9,7 @@ mod cache_tests;
 mod migration;
 
 use super::*;
+use crate::apps::workspaces::models::Publisher;
 use crate::authorization::access::{RowVisibility, read_lookups::PlanSources};
 use aidash_application::ports::execution::{PlanActivity, PlanTaskActivity, QueueProgress};
 use aidash_domain::threads::playbooks::{
@@ -1855,13 +1856,11 @@ async fn stop_task(
 			thread: subnode,
 			sender: &sender,
 			content: &format!("Stop requested for {id}\n\n{reason}"),
-			key: &key,
-			run: Some(source.id),
+			key: Some(&key),
+			publisher: Publisher::Run(source.id),
 			cause: None,
 		},
-		Some(source.id),
 		audience,
-		false,
 	)
 	.await?;
 	Box::pin(stops::stop_team(access, f, source, subnode, reason)).await?;

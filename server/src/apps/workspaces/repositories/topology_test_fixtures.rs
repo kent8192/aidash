@@ -336,7 +336,7 @@ impl FixtureEnv {
 		content: &str,
 		run_id: Option<Uuid>,
 	) -> Message {
-		MessageRecord::append_in(
+		MessageRecord::insert_fixture(
 			&mut **tx,
 			card_id,
 			sender,

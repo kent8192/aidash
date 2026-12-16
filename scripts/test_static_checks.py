@@ -1161,6 +1161,30 @@ class MessagePublishTests(unittest.TestCase):
             self.assertIn(f"Message::{variant}", error)
             self.assertIn("ADR 0221", error)
 
+    def test_message_inserts_require_the_message_writer(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        inserts = (
+            'Query::insert().into_table(Alias::new("messages"));\n'
+            'Query::insert().into_table(Alias::new(Message::table_name()));\n'
+            'impl Message { fn write() { q.into_table(Self::table_name()); } }\n'
+            'sqlx::query(r#"INSERT INTO "public"."messages" (id) VALUES ($1)"#);\n'
+            'sqlx::query("insert into messages (id) values ($1)");\n'
+            'Message::objects().create(&message).await?;\n'
+            'MessageRecord::append_caused(tx);\n'
+        )
+        tree.write(static_checks.MESSAGES_WRITER, inserts)
+        tree.write("server/src/apps/workspaces/tests/messages.rs", inserts)
+        tree.write(
+            "server/src/apps/execution/repositories/store.rs",
+            inserts + 'Query::select().from(Alias::new("messages"));\n'
+            '// INSERT INTO messages\n#[cfg(test)] fn legacy() { q.into_table("messages"); }\n',
+        )
+        errors = static_checks.check_message_publish(tree.root)
+        self.assertEqual(
+            sorted(int(error.split(":")[1]) for error in errors), list(range(1, 8)), errors
+        )
+
     def test_messages_model_and_test_files_and_comments_pass(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)

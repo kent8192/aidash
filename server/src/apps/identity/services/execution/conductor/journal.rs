@@ -7,6 +7,7 @@ pub(crate) mod reconcile;
 
 use super::*;
 use crate::apps::execution::models::subnode_journal::{Append, EffectPolicy, JournalEvent, Stream};
+use crate::apps::workspaces::models::Publisher;
 use crate::cache::{
 	CachedSubnodeJournal, JournalCache, JournalIdentity, SUBNODE_JOURNAL_FORMAT_VERSION,
 	event_digest,
@@ -1004,13 +1005,11 @@ pub(crate) async fn record_spend(
 					thread: source,
 					sender: "system",
 					content: &content,
-					key: &key,
-					run: None,
+					key: Some(&key),
+					publisher: Publisher::System,
 					cause,
 				},
-				None,
 				aidash_domain::provenance::Audience::Thread(source),
-				false,
 			)
 			.await?;
 		} else {

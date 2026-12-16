@@ -1,4 +1,5 @@
 //! Channel persistence ports on the existing policy and credential lease.
+use crate::apps::workspaces::models::Publisher;
 use crate::{
 	apps::workspaces::{
 		access::Lease,
@@ -209,13 +210,11 @@ impl ChannelScope for NativeChannels<'_> {
 					thread,
 					sender,
 					content,
-					key,
-					run: Some(run),
+					key: Some(key),
+					publisher: Publisher::Run(run),
 					cause: None,
 				},
-				Some(run),
 				audience,
-				false,
 			)
 			.await?;
 			self.store

@@ -1,5 +1,6 @@
 //! Snapshot a Task Plan for the author and register the result in its transaction.
 use super::{read, visible_cards, write};
+use crate::apps::workspaces::models::Publisher;
 use crate::{
 	Error, Result,
 	apps::{
@@ -274,13 +275,11 @@ pub(crate) async fn complete(
 			thread: run.thread_id,
 			sender: "system",
 			content: &draft_msg,
-			key: &draft_key,
-			run: None,
+			key: Some(&draft_key),
+			publisher: Publisher::System,
 			cause: None,
 		},
-		None,
 		aidash_domain::provenance::Audience::Thread(run.thread_id),
-		false,
 	)
 	.await?;
 	f.store

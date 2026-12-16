@@ -1505,7 +1505,10 @@ def strip_cfg_test_items(cleaned):
 
 
 MESSAGE_APPEND = re.compile(
-    r"\bMessage\s*::\s*(append(?:_in|_keyed|_caused|_completion)?)\s*(?:::<[^>]*>\s*)?\("
+    r"\bMessage(?:Record)?\s*::\s*(append(?:_in|_keyed|_caused|_completion)?)\s*(?:::<[^>]*>\s*)?\("
+)
+MESSAGE_CREATE = re.compile(
+    r"\bMessage(?:Record)?\s*::\s*objects\s*\(\s*\)\s*\.\s*(?:bulk_)?create(?:_with_executor)?\s*\("
 )
 MESSAGES_WRITER = "server/src/apps/workspaces/models/messages.rs"
 
@@ -1523,6 +1526,14 @@ def check_message_publish(root):
                 f"{rel}:{line}: call Message::publish_message instead of "
                 f"Message::{match.group(1)} (ADR 0221)"
             )
+        for match in MESSAGE_CREATE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(f"{rel}:{line}: use Message::publish_message (ADR 0221)")
+        for line, table in protected_inserts(cleaned):
+            if table == "messages":
+                errors.append(
+                    f"{rel}:{line}: do not insert into messages outside {MESSAGES_WRITER} (ADR 0221)"
+                )
     return errors
 
 
@@ -1540,16 +1551,18 @@ RUN_INPUT_MODELS = {
 }
 RUN_INPUTS_WRITER = "server/src/apps/identity/services/run_inputs.rs"
 READ_DEPENDENCIES = "server/src/apps/identity/models/read_dependencies.rs"
-RAW_INSERT_RUN_INPUT = re.compile(
+PROTECTED_TABLES = (*RUN_INPUT_TABLES, "messages")
+PROTECTED_MODELS = {**RUN_INPUT_MODELS, "Message": "messages", "MessageRecord": "messages"}
+RAW_INSERT = re.compile(
     r'\bINSERT\s+INTO\s+(?:(?:\\?"?public\\?"?)\s*\.\s*)?(?:\\?")?('
-    + "|".join(RUN_INPUT_TABLES)
+    + "|".join(PROTECTED_TABLES)
     + r')\b',
     re.IGNORECASE,
 )
 INTO_TABLE_CALL = re.compile(r"\.\s*into_table\s*\(")
-INTO_TABLE_LITERAL = re.compile(r'"(' + "|".join(RUN_INPUT_TABLES) + r')"')
+INTO_TABLE_LITERAL = re.compile(r'"(' + "|".join(PROTECTED_TABLES) + r')"')
 INTO_TABLE_MODEL = re.compile(
-    r"\b(" + "|".join(RUN_INPUT_MODELS) + r")\s*::\s*table_name\s*\("
+    r"\b(" + "|".join(PROTECTED_MODELS) + r")\s*::\s*table_name\s*\("
 )
 INTO_TABLE_SELF = re.compile(r"\bSelf\s*::\s*table_name\s*\(")
 IMPL_HEADER = re.compile(
@@ -1589,6 +1602,22 @@ def enclosing_impl_type(cleaned, pos):
     return last
 
 
+def protected_inserts(cleaned):
+    """Yield the line and target of SQL and Reinhardt Query inserts."""
+    for match in RAW_INSERT.finditer(cleaned):
+        yield cleaned.count("\n", 0, match.start()) + 1, match.group(1).lower()
+    for match in INTO_TABLE_CALL.finditer(cleaned):
+        arg = balanced_paren_arg(cleaned, match.end() - 1)
+        tables = list(INTO_TABLE_LITERAL.findall(arg))
+        tables.extend(PROTECTED_MODELS[model] for model in INTO_TABLE_MODEL.findall(arg))
+        if INTO_TABLE_SELF.search(arg):
+            impl_type = enclosing_impl_type(cleaned, match.start())
+            if impl_type in PROTECTED_MODELS:
+                tables.append(PROTECTED_MODELS[impl_type])
+        for table in dict.fromkeys(tables):
+            yield cleaned.count("\n", 0, match.start()) + 1, table
+
+
 def check_run_input_writes(root):
     """Only run_inputs.rs writes publications, run inputs, and run outputs; read_dependencies.rs writes reads only (ADR 0221)."""
     errors = []
@@ -1597,27 +1626,11 @@ def check_run_input_writes(root):
             continue
         allowed_tables = {"authorization_run_reads"} if rel == READ_DEPENDENCIES else set()
         cleaned = strip_cfg_test_items(strip_rust_comments(path.read_text()))
-        for match in RAW_INSERT_RUN_INPUT.finditer(cleaned):
-            table = match.group(1).lower()
-            if table not in allowed_tables:
-                line = cleaned.count("\n", 0, match.start()) + 1
+        for line, table in protected_inserts(cleaned):
+            if table in RUN_INPUT_TABLES and table not in allowed_tables:
                 errors.append(
                     f"{rel}:{line}: do not insert into {table} outside {RUN_INPUTS_WRITER} (ADR 0221)"
                 )
-        for match in INTO_TABLE_CALL.finditer(cleaned):
-            arg = balanced_paren_arg(cleaned, match.end() - 1)
-            tables = list(INTO_TABLE_LITERAL.findall(arg))
-            tables.extend(RUN_INPUT_MODELS[model] for model in INTO_TABLE_MODEL.findall(arg))
-            if INTO_TABLE_SELF.search(arg):
-                impl_type = enclosing_impl_type(cleaned, match.start())
-                if impl_type in RUN_INPUT_MODELS:
-                    tables.append(RUN_INPUT_MODELS[impl_type])
-            for table in dict.fromkeys(tables):
-                if table not in allowed_tables:
-                    line = cleaned.count("\n", 0, match.start()) + 1
-                    errors.append(
-                        f"{rel}:{line}: do not insert into {table} outside {RUN_INPUTS_WRITER} (ADR 0221)"
-                    )
     return errors
 
 

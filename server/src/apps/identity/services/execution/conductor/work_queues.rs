@@ -32,7 +32,7 @@ use crate::{
 			subnodes::{Management, lock_for_queue},
 		},
 		workspaces::{
-			models::{Message, NewMessage},
+			models::{Message, NewMessage, Publisher},
 			repositories::goals,
 		},
 	},
@@ -2569,13 +2569,11 @@ pub(super) async fn deliver_item_notice_in(
 			thread: thread_id,
 			sender,
 			content,
-			key,
-			run: publisher,
+			key: Some(key),
+			publisher: publisher.map_or(Publisher::System, Publisher::Run),
 			cause,
 		},
-		publisher,
 		Audience::Run(run_id),
-		false,
 	)
 	.await?;
 	RunInput::team_message(
@@ -4598,13 +4596,11 @@ async fn participate_in_item_inner(
 						thread,
 						sender: "system",
 						content: &notice,
-						key: &key,
-						run: None,
+						key: Some(&key),
+						publisher: Publisher::System,
 						cause: state.cause(),
 					},
-					None,
 					audience,
-					false,
 				)
 				.await?;
 				if let Some(conductor) = state.runtime.conductor {
@@ -6320,13 +6316,12 @@ async fn settle_in_tx_inner(
 							thread,
 							sender: "system",
 							content: &content,
-							key: &pass_key,
-							run: None,
+							key: Some(&pass_key),
+							publisher: pass_producer
+								.map_or(Publisher::System, Publisher::SystemRelay),
 							cause: state.cause(),
 						},
-						pass_producer,
 						teams::card_link_audience(thread),
-						false,
 					)
 					.await?;
 				}
@@ -6345,13 +6340,11 @@ async fn settle_in_tx_inner(
 							thread,
 							sender: "system",
 							content: &notice,
-							key: &key,
-							run: None,
+							key: Some(&key),
+							publisher: Publisher::System,
 							cause: state.cause(),
 						},
-						None,
 						teams::card_link_audience(thread),
-						false,
 					)
 					.await?;
 					if let Some(conductor) = state.runtime.conductor {
@@ -6775,13 +6768,11 @@ async fn settle_in_tx_inner(
 						thread,
 						sender: "system",
 						content: &content,
-						key: &pass_key,
-						run: None,
+						key: Some(&pass_key),
+						publisher: pass_producer.map_or(Publisher::System, Publisher::SystemRelay),
 						cause: state.cause(),
 					},
-					pass_producer,
 					teams::card_link_audience(thread),
-					false,
 				)
 				.await?;
 			}
@@ -6799,13 +6790,11 @@ async fn settle_in_tx_inner(
 						thread,
 						sender: "system",
 						content: &notice,
-						key: &key,
-						run: None,
+						key: Some(&key),
+						publisher: Publisher::System,
 						cause: state.cause(),
 					},
-					None,
 					teams::card_link_audience(thread),
-					false,
 				)
 				.await?;
 				if let Some(conductor) = state.runtime.conductor {
@@ -6944,13 +6933,11 @@ async fn notify_run_caused(
 			thread,
 			sender: "system",
 			content,
-			key: &key,
-			run: None,
+			key: Some(&key),
+			publisher: Publisher::System,
 			cause,
 		},
-		None,
 		Audience::Run(run_id),
-		false,
 	)
 	.await?;
 	RunInput::team_message(
@@ -7039,13 +7026,11 @@ pub(super) async fn deliver_notice_in(
 			thread,
 			sender: "system",
 			content,
-			key: &key,
-			run: None,
+			key: Some(&key),
+			publisher: producer.map_or(Publisher::System, Publisher::SystemRelay),
 			cause,
 		},
-		producer,
 		Audience::Run(run_id),
-		false,
 	)
 	.await?;
 	RunInput::team_message(
