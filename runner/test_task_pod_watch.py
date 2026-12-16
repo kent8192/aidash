@@ -204,6 +204,35 @@ class WatchTest(Cluster):
         sync(manager)
         self.assertGreaterEqual(manager.deadlines[(task['pod_id'], 1)], int(time.time()) + 29)
 
+    def test_list_preserves_ensure_and_changes_while_reporting_real_removals(self):
+        manager = self.manager()
+        created, existing, removed = binding(), binding(), binding()
+        gone = self.cluster.pod(removed)
+        pod = self.cluster.pod(existing, ready=False)
+        sync(manager)
+        del self.cluster.pods[gone['metadata']['name']]
+        kube_json = self.cluster.kube_json
+
+        def during_list(args):
+            listing = kube_json(args)
+            if args[:4] == ['get', 'pods', '-l', 'aidash.run/task-layer']:
+                # A delayed GET older than the list cannot undo a real removal.
+                manager.watch.apply('pods', 'MODIFIED', gone)
+                self.send(manager, created, '/v2/pods/ensure')
+                pod['status']['conditions'][0]['status'] = 'True'
+                self.cluster.put('pods', pod)
+                manager.watch.apply('pods', 'MODIFIED', pod)
+            return listing
+
+        with patch.object(self.cluster, 'kube_json', side_effect=during_list):
+            manager.watch.sync('pods')
+        report = manager.observations(manager.watch.boot, 0)
+        self.assertEqual([(event['kind'], event['uid']) for event in report['observations']],
+                         [('pod_gone', gone['metadata']['uid'])])
+        self.assertEqual({row['pod_id']: row['ready'] for row in report['snapshot']['pods']},
+                         {created['pod_id']: True, existing['pod_id']: True})
+        self.send(manager, created, '/v2/pods/ensure')
+
     def test_cursor_returns_only_newer_events(self):
         manager = self.manager()
         sync(manager)
