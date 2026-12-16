@@ -857,11 +857,14 @@ async fn a_replayed_bare_node_loss_never_retires_a_bare_record_beside_an_invento
 			boot_id: None,
 		},
 	}]);
-	*reply.lock().unwrap() = next;
-	observations::poll(&rig.store).await.unwrap();
-	assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
-	assert_eq!(
-		recorded_node(&rig, placed.fence.pod_id).await,
-		json!("worker")
-	);
+	for complete in [false, true] {
+		next["complete"] = json!(complete);
+		*reply.lock().unwrap() = next.clone();
+		observations::poll(&rig.store).await.unwrap();
+		assert_eq!(rig.slot(layer).await.pod.unwrap().state, PodState::Running);
+		assert_eq!(
+			recorded_node(&rig, placed.fence.pod_id).await,
+			json!("worker")
+		);
+	}
 }

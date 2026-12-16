@@ -269,16 +269,12 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 				},
 				observed_at,
 			)),
-			// A bare name cannot say which boot ended, and a replayed one may
-			// predate the boot a bare record's sandbox runs on. With a complete
-			// inventory, absence decides instead. Without one, the name still
-			// reaches only bare records.
-			Ok(observation)
-				if poll.complete
-					&& matches!(observation.kind, ObservationKind::NodeGone { .. }) =>
-			{
-				continue;
-			}
+			// A replayed name alone cannot establish which boot ended,
+			// even for a legacy binding. Wait for inventory evidence.
+			Ok(Observation {
+				kind: ObservationKind::NodeGone { .. },
+				..
+			}) => continue,
 			Ok(observation) => reports.push(Report::of(observation)),
 			Err(error) => {
 				metrics::counter!("aidash_task_layer_ignored_total", "why" => "unreadable", "event" => "observed")
