@@ -1458,7 +1458,7 @@
   "scratchLayerPreserving": "The volume is missing. Storage stays reserved while remaining data is preserved and checked.",
   "scratchLayerPreservationBlocked": "Preservation is blocked and keeps retrying: {reason} A person can discard this layer to release its storage; what was already preserved stays.",
   "scratchLayerDiscardPreservingConfirm": "Discard the Task Layer of Task {task}? Its storage reservation is released. What was already preserved stays, but anything not yet preserved is given up.",
-  "scratchLayerDiscardedPreserved": "Discarded by {by} at {at}; what was already preserved remains.",
+  "scratchLayerDiscardedPreserved": "Discarded by {by} at {at}. Any data saved before discard was kept.",
   "scratchLayerUnidentified": "The returned claim could not be matched to the original volume. Capture and release are paused.",
   "scratchLayerMissing": "The volume is missing. Remaining data was preserved and the storage reservation was released.",
   "scratchLayerReadableAvailable": "A saved version is readable. It may lack the final changes.",

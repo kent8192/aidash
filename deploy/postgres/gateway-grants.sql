@@ -26,6 +26,11 @@ BEGIN
   IF to_regclass('public.node_names') IS NOT NULL THEN
     GRANT SELECT (name, tenant, created_at) ON public.node_names TO aidash_worker;
   END IF;
+  -- The table grants below exclude views. Worker session lookups use
+  -- this invoker-rights view over the Run and its execution scope.
+  IF to_regclass('public.core_run_scopes') IS NOT NULL THEN
+    GRANT SELECT (run_id, tenant, area_id) ON public.core_run_scopes TO aidash_worker;
+  END IF;
   -- Share only the owner's application relations and only the DML actually
   -- held by the server. This also upgrades retained server-only ACLs.
   FOR g IN

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  discardKeys,
+  preservationBlockedText,
   readableVersionText,
   showUnsavedNotice,
   volumeStatusNotice,
@@ -58,6 +60,24 @@ for (const [localeName, dict] of Object.entries(locales)) {
       tone: "hint",
       text: dict.scratchLayerMissing,
     });
+  });
+
+  test(`a discarded missing volume without a readable copy shows only the discard status (${localeName})`, () => {
+    const layer = {
+      volume_status: "missing",
+      volume_reason: "Discarded before preservation finished",
+      discarded_at: "2026-01-01T00:00:00Z",
+      readable_version: false,
+    };
+    assert.equal(volumeStatusNotice(t, layer), null);
+    assert.equal(
+      t(discardKeys(layer).discarded),
+      dict.scratchLayerDiscardedPreserved,
+    );
+    assert.equal(
+      readableVersionText(t, layer),
+      dict.scratchLayerReadableUnavailable,
+    );
   });
 
   test(`volumeStatusNotice handles fallback, blank reason, and absent status (${localeName})`, () => {
@@ -141,10 +161,7 @@ test("showUnsavedNotice suppresses generic unsaved notice when volume_status or 
   );
 });
 
-test("preservationBlockedText shows a blocked preservation reason only while preserving (#1710)", async () => {
-  const { preservationBlockedText, discardKeys } = await import(
-    "../src/scratch-layers.ts"
-  );
+test("preservationBlockedText shows a blocked preservation reason only while preserving (#1710)", () => {
   for (const name of Object.keys(locales)) {
     const t = makeTranslator(name);
     const text = preservationBlockedText(t, {

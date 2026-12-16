@@ -3,6 +3,11 @@
 version: 0.1
 cli:
   version: 1.25.0
+# Trunk starts one daemon per checkout from its Git hooks, and without an
+# idle timeout it never exits. Across many agent worktrees these idle daemons
+# held about 7.7 GB on a host that was out of swap (2026-12-15).
+daemon:
+  idle_timeout: 10m
 # Trunk provides extensibility via plugins. (https://docs.trunk.io/plugins)
 plugins:
   sources:

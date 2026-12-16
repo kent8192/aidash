@@ -1237,7 +1237,6 @@ def render():
                     "topology": {
                         "participants": [{"id": "reviewer", "kind": "agent",
                                           "ref": "bruno.missing-reviewer", "why": "Check each claim."}],
-                        "shape": {"one": "reviewer", "why": "One reviewer owns the check."},
                         "threads": [], "entry_points": ["reviewer"], "exit_points": ["reviewer"],
                         "why_entry_exit": "The reviewer receives the evidence and returns the result.",
                     },

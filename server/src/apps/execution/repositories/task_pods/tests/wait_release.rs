@@ -120,9 +120,12 @@ async fn start_stub_runner(state: Arc<Mutex<StubState>>) -> String {
 							}
 							json!({"quiescent": !blocked})
 						}
+						"layer/checkpoint" if body["inspect_only"] == true => {
+							json!({"claim":"original","data":null,"marker":null,"verified":false})
+						}
 						"layer/checkpoint" => {
 							s.archive_ids.push(body["stint_id"].clone());
-							json!({"local": true})
+							json!({"local": true, "digest": "a".repeat(64)})
 						}
 						"layer/manifest" => {
 							let gone = body["placement"]["pod_id"]
@@ -479,7 +482,10 @@ async fn checkpoint_pass_advances_one_due_waiter_beyond_a_failing_backlog(
 	// The stub omits the pending archive's size. The failed global attempt
 	// must keep its retry and still leave the waiter its own delivery turn.
 	let failure = checkpoints::deliver(&rig.store).await.unwrap_err();
-	assert!(failure.to_string().contains("archive size"), "{failure:?}");
+	assert!(
+		matches!(&failure, Error::Json(error) if error.to_string().contains("missing field `bytes`")),
+		"{failure:?}"
+	);
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
 	let rows = LayerCheckpoint::objects()
 		.filter(LayerCheckpoint::field_scratch_space_id().eq(rig.space))

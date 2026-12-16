@@ -89,7 +89,7 @@ pub(super) async fn lookup(store: &Store, token: &str) -> Result<EgressCredentia
 	{
 		return Err(Error::Unauthorized);
 	}
-	if let Some(run) = row.run_id {
+	if let Some(run) = row.run_id() {
 		use crate::apps::execution::models::Run;
 		use crate::apps::execution::services::states::{RunControl, RunPhase};
 		let active = Run::objects()

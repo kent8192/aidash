@@ -92,11 +92,27 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 		subnode: thread.id,
 		card: thread.id,
 	};
-	let doc=serde_json::from_value(json!({
-		"participants":[{"id":"worker","agent":"worker@1.0.0","why":"Process items"}],
-		"load_balancing":[{"queue":"items","members":["worker"],"source":{"items":[{"item_id":"first","instruction":"Process"}]},"completion_criteria":"Processed","why":"Process items concurrently"}],
-		"threads":[],"entry_points":["worker"],"exit_points":["worker"],"why_entry_exit":"Worker returns the result"
-	})).unwrap();
+	let doc = serde_json::from_value(json!({
+		"participants":[
+			{"id":"feeder","agent":"worker@1.0.0","why":"Supply items"},
+			{"id":"worker","agent":"worker@1.0.0","why":"Process items"},
+			{"id":"collector","agent":"worker@1.0.0","why":"Collect results"}
+		],
+		"load_balancing":[{
+			"queue":"items","members":["worker"],
+			"source":{"items":[{"item_id":"first","instruction":"Process"}]},
+			"completion_criteria":"Processed","why":"Process items concurrently"
+		}],
+		"threads":[
+			{"id":"input","participants":["feeder","worker"],"writers":["feeder"],
+			 "ask":[],"pass":[["feeder","worker"]],"why":"Submit items"},
+			{"id":"output","participants":["worker","collector"],"writers":["worker"],
+			 "ask":[],"pass":[["worker","collector"]],"why":"Return results"}
+		],
+		"entry_points":["feeder","worker"],"exit_points":["collector"],
+		"why_entry_exit":"Process supplied and initial items, then collect the results"
+	}))
+	.unwrap();
 	let topology = Change::TopologyApplied(Box::new(AppliedTopology {
 		document: doc,
 		conductor: Uuid::new_v4(),
@@ -104,9 +120,17 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 		bindings: Default::default(),
 		limits: Default::default(),
 	}));
-	submit(&pool, &scope, &stream, "apply", &topology)
+	let (Append::Written(applied, _), _) = submit(&pool, &scope, &stream, "apply", &topology)
 		.await
-		.unwrap();
+		.unwrap()
+	else {
+		panic!("unexpected topology replay");
+	};
+	assert!(
+		matches!(applied.change, Change::TopologyApplied(_)),
+		"{:?}",
+		applied.change
+	);
 	let barrier = Arc::new(tokio::sync::Barrier::new(16));
 	let mut writers = tokio::task::JoinSet::new();
 	for writer in 0..16 {
@@ -132,7 +156,11 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 					loop {
 						match submit(&pool, &scope, &stream, &key, &change).await {
 							Ok((Append::Written(event, _), elapsed)) => {
-								assert!(matches!(event.change, Change::Enqueued { .. }));
+								assert!(
+									matches!(event.change, Change::Enqueued { .. }),
+									"{key}: {:?}",
+									event.change
+								);
 								max = max.max(elapsed);
 								break;
 							}
@@ -178,16 +206,7 @@ async fn concurrent_subnode_appends_rebuild_search_rows(#[future] database: Data
 		);
 		assert_eq!(row.status, "pending");
 	}
-	let participants = JournalParticipant::objects()
-		.filter(JournalParticipant::field_subnode().eq(stream.subnode))
-		.all_with_executor(&mut *tx)
-		.await
-		.unwrap();
-	assert_eq!(participants.len(), 1);
-	assert_eq!(
-		participants[0].record.0["participant"],
-		serde_json::to_value(&state.topology.unwrap().document.participants[0]).unwrap()
-	);
+	compare_projections(&mut *tx, &stream).await;
 	tx.commit().await.unwrap();
 	let stop = Change::Stopped {
 		scope: journal::Stop::Item {
