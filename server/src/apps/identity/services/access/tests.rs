@@ -1171,18 +1171,23 @@ async fn an_audit_cannot_wait_on_its_own_cursor_or_acknowledge_the_change(
 async fn a_cancelled_read_membership_cannot_authorize_a_child_or_commit(
 	#[from(native_database::database)] database: native_database::DatabaseFuture,
 ) {
+	fn require_send<F: Future + Send>(future: F) -> F {
+		future
+	}
 	let db = database.await;
 	let (_, _, mut owner) = audited_owner(&db).await;
+	let marker = String::from("recording membership");
+	let message = marker.as_str();
 	let (entered, ready) = tokio::sync::oneshot::channel();
 	{
-		let evidence = owner.commit_read_membership(async |_tx| {
-			entered.send(()).unwrap();
+		let evidence = require_send(owner.commit_read_membership(async |_tx| {
+			entered.send(message).unwrap();
 			std::future::pending().await
-		});
+		}));
 		tokio::pin!(evidence);
 		tokio::select! {
 			result = &mut evidence => panic!("evidence ended early: {result:?}"),
-			result = ready => result.unwrap(),
+			result = ready => assert_eq!(result.unwrap(), "recording membership"),
 		}
 	}
 	assert!(Access::under_lease(&owner).await.is_err());
