@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::sync::{Arc, Mutex};
 
+mod publication;
+
 const TENANT: &str = "acme";
 const TARGET: &str = "fixture-embedding@1.0.0";
 
@@ -27,7 +29,7 @@ struct Fixture {
 	store: Store,
 	blobs: Arc<LocalBlobStore>,
 	_directory: tempfile::TempDir,
-	_database: test_database::DatabaseFixture,
+	database: test_database::DatabaseFixture,
 }
 
 fn policy(alice: bool) -> Value {
@@ -52,7 +54,6 @@ fn reference(version: &str) -> EmbeddingRef {
 
 impl Fixture {
 	async fn new(database: test_database::DatabaseFixture, endpoint: &str) -> Self {
-		database.tenant(TENANT).await;
 		let pool = database.pool().await;
 		let mut store = Store::from_pool(
 			pool.fixture_driver().clone(),
@@ -60,19 +61,51 @@ impl Fixture {
 		)
 		.await
 		.unwrap();
-		Authorization { pool }
-			.replace(
-				TENANT,
-				0,
-				serde_json::from_value(policy(true)).unwrap(),
-				"fixture",
-			)
-			.await
-			.unwrap();
 		let directory = tempfile::tempdir().unwrap();
 		let blobs = Arc::new(LocalBlobStore::new(directory.path()).unwrap());
 		store.capabilities = store.capabilities.clone().with_blob_store(blobs.clone());
 		store.keyless.permit_origin_of(endpoint).unwrap();
+		let fixture = Self {
+			store,
+			blobs,
+			_directory: directory,
+			database,
+		};
+		fixture.setup_tenant(TENANT, endpoint).await;
+		fixture
+	}
+
+	async fn restart(&self, endpoint: &str) -> Store {
+		let pool = self.database.pool().await;
+		let mut store = Store::from_pool(
+			pool.fixture_driver().clone(),
+			"aidash://drive-test".parse().unwrap(),
+		)
+		.await
+		.unwrap();
+		store.capabilities = store
+			.capabilities
+			.clone()
+			.with_blob_store(self.blobs.clone());
+		store.keyless.permit_origin_of(endpoint).unwrap();
+		store
+	}
+
+	async fn setup_tenant(&self, tenant: &str, endpoint: &str) {
+		self.database.tenant(tenant).await;
+		let store = &self.store;
+		let pool = self.database.pool().await;
+		let mut bundle = policy(true);
+		bundle["tenant"] = json!(tenant);
+		Authorization { pool }
+			.replace(
+				tenant,
+				0,
+				serde_json::from_value(bundle).unwrap(),
+				"fixture",
+			)
+			.await
+			.unwrap();
 		let registry = Registry::new(store.pool.clone(), &store.deployment)
 			.unwrap()
 			.with_keyless_origins(store.keyless.clone());
@@ -85,22 +118,16 @@ impl Fixture {
 			});
 			registry
 				.register(
-					&TenantName::new(TENANT).unwrap(),
+					&TenantName::new(tenant).unwrap(),
 					serde_json::from_value(definition).unwrap(),
 				)
 				.await
 				.unwrap();
 		}
-		let settings = embedding_settings_command::set(&store.pool, TENANT, reference("1.0.0"))
+		let settings = embedding_settings_command::set(&store.pool, tenant, reference("1.0.0"))
 			.await
 			.unwrap();
 		assert_eq!(embedding_key(&settings.active), TARGET);
-		Self {
-			store,
-			blobs,
-			_directory: directory,
-			_database: database,
-		}
 	}
 
 	async fn access(&self, who: &str) -> Access {
@@ -110,55 +137,91 @@ impl Fixture {
 	}
 
 	async fn publish(&self, prefix: &str, count: usize) -> Pending {
-		let mut access = self.access("alice").await;
-		let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), true)
+		self.publish_for(TENANT, prefix, count).await
+	}
+
+	async fn publish_for(&self, tenant: &str, prefix: &str, count: usize) -> Pending {
+		let mut access = Access::begin_subject(&self.store, tenant, "alice", false)
+			.await
+			.unwrap();
+		let (drive, grant) = db::drive(&mut access, &NodeName::derived(tenant), true)
 			.await
 			.unwrap();
 		let mut changes = Vec::new();
 		for n in 1..=count {
-			let bytes = format!("{prefix} input {n}").into_bytes();
-			let digest = Digest::from_bytes(sha2::Sha256::digest(&bytes).into());
-			let size = bytes.len() as i64;
-			self.blobs
-				.put_if_absent(
-					TENANT,
-					digest,
-					size as u64,
-					Box::pin(std::io::Cursor::new(bytes)),
+			changes.push(
+				self.put(
+					&mut access,
+					format!("{prefix}-{n}.txt"),
+					format!("{prefix} input {n}"),
 				)
-				.await
-				.unwrap();
-			db::insert(
-				access.tx.as_mut(),
-				"core_blobs",
-				["tenant", "digest", "size"],
-				[TENANT.into(), digest.to_string().into(), size.into()],
-			)
-			.await
-			.unwrap();
-			changes.push(Change::Put {
-				path: format!("{prefix}-{n}.txt"),
-				digest: digest.to_string(),
-				size,
-				media_type: "text/plain".into(),
-				index: true,
-			});
+				.await,
+			);
 		}
 		self.commit_files(access, drive, grant, changes).await
 	}
 
+	async fn put(&self, access: &mut Access, path: String, body: String) -> Change {
+		let tenant = access.identity.tenant.clone();
+		let bytes = body.into_bytes();
+		let digest = Digest::from_bytes(sha2::Sha256::digest(&bytes).into());
+		let size = bytes.len() as i64;
+		self.blobs
+			.put_if_absent(
+				&tenant,
+				digest,
+				size as u64,
+				Box::pin(std::io::Cursor::new(bytes)),
+			)
+			.await
+			.unwrap();
+		db::insert(
+			access.tx.as_mut(),
+			"core_blobs",
+			["tenant", "digest", "size"],
+			[tenant.into(), digest.to_string().into(), size.into()],
+		)
+		.await
+		.unwrap();
+		Change::Put {
+			path,
+			digest: digest.to_string(),
+			size,
+			media_type: "text/plain".into(),
+			index: true,
+		}
+	}
+
 	async fn commit_files(
+		&self,
+		access: Access,
+		drive: db::Drive,
+		grant: db::Grant,
+		changes: Vec<Change>,
+	) -> Pending {
+		self.commit_at(
+			access,
+			drive,
+			grant,
+			changes,
+			PublishBase::New(NewFile::New),
+		)
+		.await
+	}
+
+	async fn commit_at(
 		&self,
 		mut access: Access,
 		drive: db::Drive,
 		grant: db::Grant,
 		changes: Vec<Change>,
+		base: PublishBase,
 	) -> Pending {
 		let result = db::publish(
 			access.tx.as_mut(),
 			&drive,
 			&grant,
-			&PublishBase::New(NewFile::New),
+			&base,
 			changes,
 			db::Provenance {
 				author: "alice",
@@ -172,7 +235,42 @@ impl Fixture {
 		let db::Publication::Published { version } = access.finish(result).await.unwrap() else {
 			panic!("expected new files")
 		};
-		self.request(version.version).await
+		self.request_in(&grant.tenant, version.version).await
+	}
+
+	async fn request_in(&self, tenant: &str, version: i64) -> Pending {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(tenant).unwrap())
+			.await
+			.unwrap();
+		let request = db::rows::<Pending>(
+			tx.as_mut(),
+			db::select("drive_index_requests", tenant).and_where(db::col("version").eq(version)),
+		)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+		tx.commit().await.unwrap();
+		request
+	}
+
+	async fn hits(&self, who: &str) -> Vec<Hit> {
+		let mut access = self.access(who).await;
+		let (key, _) = config(access.tx.as_mut(), TENANT).await.unwrap();
+		// Use the provider fixture's unit vector to read the actual active
+		// passages without adding query traffic to its dispatch count.
+		let result = ranked_hits(
+			&mut access,
+			&db::select("drives", TENANT),
+			"semantic only",
+			Some((key, vec![1., 0., 0.])),
+			100,
+		)
+		.await;
+		access.finish(result).await.unwrap()
 	}
 
 	async fn rows<T: serde::de::DeserializeOwned>(
@@ -191,12 +289,7 @@ impl Fixture {
 	}
 
 	async fn request(&self, version: i64) -> Pending {
-		self.rows::<Pending>(
-			db::select("drive_index_requests", TENANT).and_where(db::col("version").eq(version)),
-		)
-		.await
-		.pop()
-		.unwrap()
+		self.request_in(TENANT, version).await
 	}
 
 	async fn claim(&self, request: &Pending) -> staging::Plan {
@@ -231,12 +324,16 @@ impl Fixture {
 	}
 
 	async fn prompts(&self, who: &str) -> Vec<consent::Prompt> {
+		self.status(who).await.0
+	}
+
+	async fn status(&self, who: &str) -> (Vec<consent::Prompt>, Vec<Progress>) {
 		let mut access = self.access(who).await;
 		let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), false)
 			.await
 			.unwrap();
 		let result = consent::status(&mut access, drive.id, &grant).await;
-		access.finish(result).await.unwrap().0
+		access.finish(result).await.unwrap()
 	}
 
 	async fn answer(
@@ -284,6 +381,22 @@ async fn provider_losing_reply(
 	reinhardt::test::fixtures::server::TestServerGuard,
 	Arc<Mutex<Vec<String>>>,
 ) {
+	provider_with_pause(lose, None).await
+}
+
+#[derive(Default)]
+struct Pause {
+	received: tokio::sync::Notify,
+	resume: tokio::sync::Notify,
+}
+
+async fn provider_with_pause(
+	lose: usize,
+	pause: Option<Arc<Pause>>,
+) -> (
+	reinhardt::test::fixtures::server::TestServerGuard,
+	Arc<Mutex<Vec<String>>>,
+) {
 	let log = Arc::new(Mutex::new(Vec::new()));
 	let received = log.clone();
 	let router = StubRouter::new()
@@ -301,7 +414,14 @@ async fn provider_losing_reply(
 					"usage":{"prompt_tokens":1,"total_tokens":1}
 				})
 			};
-			async move { Ok(reinhardt::Response::ok().with_json(&response).unwrap()) }
+			let pause = pause.clone().filter(|_| input["input"] == "slow input 1");
+			async move {
+				if let Some(pause) = pause {
+					pause.received.notify_one();
+					pause.resume.notified().await;
+				}
+				Ok(reinhardt::Response::ok().with_json(&response).unwrap())
+			}
 		})
 		.into_server_router();
 	(test_server_guard(router).await, log)
@@ -337,7 +457,16 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	);
 	assert!(f.records("drive_passages").await.is_empty());
 	assert_eq!(f.records("budget_spend").await[0]["unpriced_calls"], 40);
-	let prompt = f.prompts("alice").await.pop().unwrap();
+	let (mut prompts, progress) = f.status("alice").await;
+	assert_eq!(progress.len(), 1);
+	assert_eq!(
+		(progress[0].version, progress[0].prepared, progress[0].total),
+		(first.version, 39, 100)
+	);
+	assert!(f.status("bob").await.1.is_empty());
+	assert_eq!(f.records("drive_index_parts").await.len(), 39);
+	assert!(f.hits("alice").await.is_empty());
+	let prompt = prompts.pop().unwrap();
 	assert_eq!(prompt.id, first.id);
 	let expected_path = format!("batch-{}.txt", calls[39].split_whitespace().last().unwrap());
 	assert_eq!(prompt.path, Some(expected_path));
@@ -380,6 +509,8 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	assert_eq!(f.request(first.version).await.state, "ready");
 	assert!(f.prompts("alice").await.is_empty());
 	assert_eq!(f.records("drive_passages").await.len(), 101);
+	assert!(f.records("drive_index_parts").await.is_empty());
+	assert!(f.status("alice").await.1.is_empty());
 	let all = log.lock().unwrap().clone();
 	assert_eq!(all.len(), 102);
 	assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), 101);
