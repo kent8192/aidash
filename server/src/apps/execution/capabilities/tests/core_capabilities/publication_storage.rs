@@ -305,6 +305,11 @@ async fn a_blocked_upload_does_not_lock_tenant_quota_and_failure_releases_reserv
 	assert_eq!(created.status_code(), 201);
 	let location = created.header("Location").unwrap().to_owned();
 	// The part's bytes reach the object store inside the PATCH.
+	let id: Uuid = location
+		.strip_prefix("/api/uploads/")
+		.unwrap()
+		.parse()
+		.unwrap();
 	let task = tokio::spawn(async move {
 		let response = tus_request(
 			&app,
@@ -337,6 +342,31 @@ async fn a_blocked_upload_does_not_lock_tenant_quota_and_failure_releases_reserv
 		sqlx::query_scalar::<_, String>(&query).fetch_one(c.f.store.pool.fixture_driver()),
 	)
 	.await;
+	let pool = c.f.store.pool.fixture_driver();
+	let unlocked: Option<i64> = sqlx::query_scalar(
+		&Query::select()
+			.column("received")
+			.from("core_tus_uploads")
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.lock(reinhardt::query::LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(pool)
+	.await
+	.unwrap();
+	let digest = aidash_server::capabilities::objects::digest(bytes);
+	let available_digest: bool = sqlx::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+				"pg_try_advisory_xact_lock(hashtextextended(?, 0))".into(),
+				vec![Expr::value(format!("core-blob:acme:{digest}")).into()],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
 	paused.fail.store(true, std::sync::atomic::Ordering::SeqCst);
 	paused.resume.notify_one();
 	let (status, _) = task.await.unwrap();
@@ -368,4 +398,13 @@ async fn a_blocked_upload_does_not_lock_tenant_quota_and_failure_releases_reserv
 		tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 	}
 	c.close().await;
+	assert_eq!(
+		unlocked,
+		Some(0),
+		"PATCH held the upload row during transport"
+	);
+	assert!(
+		available_digest,
+		"PATCH held the digest lock during transport"
+	);
 }
