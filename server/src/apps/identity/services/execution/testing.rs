@@ -305,3 +305,39 @@ pub async fn replace_projected_topology(
 	tx.commit().await?;
 	Ok(())
 }
+
+/// Exercise the parent lease with a real remote admission, without asking a
+/// model to build a team. The test may revoke authority after Home has replied.
+#[doc(hidden)]
+pub async fn recheck_admitting_run(
+	f: &Federation,
+	child: &SubjectIdentity,
+	parent_run: &Run,
+	after_describe: impl AsyncFnOnce(),
+) -> Result<()> {
+	use crate::authorization::peer::parent;
+
+	let record = parent::discover(
+		f.store.pool.in_scope(&child.tenancy()?),
+		&parent_run.metadata(),
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	let prepared = parent::describe(f, record).await;
+	after_describe().await;
+	let mut owner = Access::begin(&f.store, child).await?;
+	let subjects = owner.subjects.clone();
+	let context = owner.context.clone();
+	parent::require(f, &mut owner, parent_run.id, Some(prepared)).await?;
+	if owner.subjects != subjects
+		|| owner.context != context
+		|| owner.identity.credential_id != child.credential_id
+	{
+		return owner
+			.finish(Err(Error::Internal(
+				"parent authority escaped its loan".into(),
+			)))
+			.await;
+	}
+	owner.finish(Ok(())).await
+}
