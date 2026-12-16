@@ -15,8 +15,8 @@ import random
 import re
 import statistics
 
-from fixed_task_evaluation import (prefix_metrics, pre_dispatch, settled_attempts, settled_cache_evidence,
-                                   validate_previous_inputs)
+from fixed_task_evaluation import (HIT_BASIS_POINTS, PREVIOUS_INPUT_BASIS_POINTS, prefix_metrics, pre_dispatch,
+                                   previous_input_pair, settled_attempts, settled_cache_evidence, validate_previous_inputs)
 
 WORKLOADS = ("ocr", "long_coding", "short_coding", "research", "multi_agent",
              "exposure", "recovery", "goal")
@@ -242,18 +242,48 @@ def validate_rows(frozen, rows, fingerprint):
         yield dict(row, case=case, routes=plan["routes"], records=records)
 
 
-def metric_groups(entries, key, expected=()):
+def metric_groups(entries, key, expected=(), reducer=prefix_metrics):
     by_key = defaultdict(list)
     for name in expected:
         by_key[name] = []
     for entry in entries:
         by_key[key(entry)].append(entry[0])
-    return {name: prefix_metrics(group) for name, group in sorted(by_key.items())}
+    return {name: reducer(group) for name, group in sorted(by_key.items())}
 
 
 def complete_sum(items):
     values = list(items)
     return sum(values) if values and None not in values else None
+
+
+def reuse_limits(records):
+    """Separate the loss forced by shorter inputs from the unexplained remainder."""
+    dispatched = [r for r in records if not pre_dispatch(r)]
+    pairs = [previous_input_pair(r, settled_cache_evidence(r)) for r in dispatched]
+    previous = complete_sum(size for _, size, _, _ in pairs)
+    capped = complete_sum(read for read, _, _, _ in pairs)
+    # An initial dispatch has no preceding input. Actual hits there still
+    # count. Other cache entries and resubmitted output can also contribute.
+    def maximum(size, current):
+        if size == 0:
+            return 0
+        return min(size, current) if None not in (size, current) else None
+
+    possible = complete_sum(maximum(size, current) for _, size, _, current in pairs)
+    inputs = complete_sum(r.get("input_tokens") for r in dispatched)
+    reads = complete_sum(r.get("cache_read_tokens") for r in dispatched)
+
+    def gap(total, observed, basis_points):
+        if not total or observed is None:
+            return None
+        return max(0, (total * basis_points + 9_999) // 10_000 - observed)
+
+    return dict(previous_input_ceiling=possible / previous if previous and possible is not None else None,
+                shorter_input_loss=previous - possible if previous and possible is not None else None,
+                remaining_loss=possible - capped if previous and None not in (possible, capped) else None,
+                previous_input_gap=gap(previous, capped, PREVIOUS_INPUT_BASIS_POINTS),
+                hit_gap=gap(inputs, reads, HIT_BASIS_POINTS),
+                reads_needed_beyond_previous_input=gap(inputs, possible, HIT_BASIS_POINTS))
 
 
 def costs(record, prices):
@@ -333,7 +363,10 @@ def summarize(rows):
     all_routes = metric_groups(entries, lambda e: e[0].get("route", e[1]["job"]["route"]), routes)
     models = metric_groups(supported, lambda e: model_key(e[0]),
                            (model_key(r) for r in routes.values() if r["mode"] != "unsupported"))
-    pooled = prefix_metrics([r for r, _ in supported])
+    supported_records = [r for r, _ in supported]
+    pooled = prefix_metrics(supported_records)
+    limits = dict(supported=reuse_limits(supported_records),
+                  by_supported_model=metric_groups(supported, lambda e: model_key(e[0]), models, reuse_limits))
     effective = prefix_metrics([r for r, _ in entries])
     targets = {}
     for metric in ("hit", "previous_input", "reuse", "preservation"):
@@ -354,7 +387,7 @@ def summarize(rows):
                 attempts=len(entries), pre_dispatch=len(entries) - len(billed),
                 diagnostics=sum(bool(d) for d in diagnostics),
                 no_dispatch=sum(not any(not pre_dispatch(r) for r in row["records"]) for row in rows),
-                supported=pooled, effective=effective, targets=targets,
+                supported=pooled, effective=effective, targets=targets, reuse_limits=limits,
                 unsupported=prefix_metrics([r for r, _ in unsupported]), by_workload=workloads,
                 by_route=all_routes, by_supported_model=models, by_primary_route=primary_routes(rows),
                 by_model=metric_groups(entries, lambda e: model_key(e[0]), map(model_key, routes.values())),

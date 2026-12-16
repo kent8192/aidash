@@ -60,6 +60,33 @@ class AcceptanceTests(unittest.TestCase):
     def score(self):
         return cache.score(self.frozen, self.rows, cache.digest(self.frozen))
 
+    def test_input_lengths_bound_reuse_but_do_not_bound_all_cache_reads(self):
+        first = dict(input_tokens=10_000, cache_read_tokens=9_000, cache_diagnostic=dict(cause="initial"))
+        shorter = dict(input_tokens=4_000, cache_read_tokens=3_000, cache_diagnostic=dict(
+            previous="a", previous_input_tokens=10_000, cause="compaction"))
+        longer = dict(input_tokens=8_000, cache_read_tokens=7_500, cache_diagnostic=dict(
+            previous="b", previous_input_tokens=4_000, cause="new_input"))
+        rejected = dict(outcome="rejected", rejection_class="not_dispatched")
+        limits = cache.reuse_limits([first, shorter, rejected, longer])
+        self.assertEqual(limits["previous_input_ceiling"], 8_000 / 14_000)
+        self.assertEqual(limits["shorter_input_loss"], 6_000)
+        self.assertEqual(limits["remaining_loss"], 1_000)
+        self.assertEqual(limits["previous_input_gap"], 6_999)
+        self.assertEqual(limits["hit_gap"], 1_400)
+        self.assertEqual(limits["reads_needed_beyond_previous_input"], 12_900)
+        self.assertIsNone(cache.reuse_limits([first])["previous_input_ceiling"])
+        self.assertEqual(cache.reuse_limits([first])["reads_needed_beyond_previous_input"], 9_500)
+        self.assertIsNone(cache.reuse_limits([])["hit_gap"])
+        missing = cache.reuse_limits([first, dict(shorter, cache_read_tokens=None)])
+        self.assertEqual(missing["shorter_input_loss"], 6_000)
+        self.assertIsNone(missing["remaining_loss"])
+        self.assertIsNone(missing["previous_input_gap"])
+        self.assertIsNone(missing["hit_gap"])
+        for incomplete in (dict(shorter, cache_diagnostic=None), dict(shorter, input_tokens=None)):
+            limits = cache.reuse_limits([first, shorter, incomplete])
+            self.assertIsNone(limits["previous_input_ceiling"])
+            self.assertIsNone(limits["reads_needed_beyond_previous_input"])
+
     def test_previous_inputs_cross_check_the_dispatch_ledger_before_pooling(self):
         row = self.rows[0]
         first = row["records"][0]
@@ -73,10 +100,14 @@ class AcceptanceTests(unittest.TestCase):
         def report():
             return self.score()["arms"][row["job"]["arm"]]
         self.assertEqual(report()["supported"]["previous_input"]["verdict"], "pass")
+        self.assertEqual(report()["reuse_limits"]["supported"]["previous_input_gap"], 0)
+        self.assertEqual(report()["reuse_limits"]["by_supported_model"][
+            first["model_id"] + "@" + first["model_version"]]["previous_input_ceiling"], 1)
         self.assertEqual(report()["by_cause"]["compaction"]["previous_input"]["numerator"], 19_998)
         self.assertEqual(report()["targets"]["previous_input"], "insufficient")
         second["cache_read_tokens"] -= 1
         self.assertEqual(report()["targets"]["previous_input"], "miss")
+        self.assertEqual(report()["reuse_limits"]["supported"]["previous_input_gap"], 1)
         for change in [dict(previous_input_tokens=19_997), dict(previous="missing"),
                        dict(previous="next"), dict(cause="initial")]:
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "previous input"):

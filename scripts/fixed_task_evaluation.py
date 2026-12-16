@@ -1476,6 +1476,8 @@ def long_context(observation, outcome):
 
 CACHE_ORIGINAL = "adr0203-pilot/1"
 CACHE_CANDIDATE = "adr0203-pilot/2"
+HIT_BASIS_POINTS = 9_500
+PREVIOUS_INPUT_BASIS_POINTS = 9_999
 
 
 def cache_features(profile):
@@ -1642,8 +1644,8 @@ def prefix_metrics(records):
         preservation["verdict"] = "miss"
     return {
         "hit": ratio(((r.get("cache_read_tokens"), r.get("input_tokens"), d.get("input_upper_bound"), None)
-                      for r, d in observations), 9_500),
-        "previous_input": ratio((previous_input_pair(r, d) for r, d in observations), 9_999),
+                      for r, d in observations), HIT_BASIS_POINTS),
+        "previous_input": ratio((previous_input_pair(r, d) for r, d in observations), PREVIOUS_INPUT_BASIS_POINTS),
         "reuse": ratio(((d.get("reused_tokens"), d.get("eligible_tokens"), d.get("eligible_upper_bound"),
                          r.get("cache_read_tokens")) for r, d in observations), 9_900),
         "preservation": preservation,

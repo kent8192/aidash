@@ -278,6 +278,23 @@ that handled it. The three `per_verified` values are actual nanocredits,
 input plus output tokens and reference nanocredits. Unknown totals and
 groups without verified completions have no corresponding quotient.
 
+Check `reuse_limits` for the supported pool and each supported model.
+At fixed input sizes a pair can reuse at most the smaller of its two
+inputs. The sum of these maxima divided by the sum of preceding inputs
+is `previous_input_ceiling`. A value below 99.99% rules out reaching
+that target at these sizes even with perfect routing. The token count
+`shorter_input_loss` is the part forced by shrinkage. Treat the
+`remaining_loss` as unattributed until the dispatch evidence explains it.
+
+`previous_input_gap` and `hit_gap` count the additional reads needed
+at the observed denominators to reach 99.99% and 95% respectively.
+`reads_needed_beyond_previous_input` gives the minimum reads the 95%
+target requires beyond even perfect reuse of the preceding inputs.
+Those reads can include hits on the first dispatch. The counts alone
+cannot identify which tokens were reused. Missing counts leave the
+affected values unknown. Never add calls or retain useless context to
+change the ratios.
+
 Compare `first_main` for short coding tasks. Its totals cover Root Main
 attempts labelled `first`. A first observation can already hit a cache.
 Compare provider time over all jobs and completion latency over verified
