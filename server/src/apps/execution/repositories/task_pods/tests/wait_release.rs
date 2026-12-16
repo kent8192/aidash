@@ -345,8 +345,27 @@ impl Rig {
 		phase: &str,
 		lease_owner: Option<Uuid>,
 	) -> Uuid {
+		self.insert_at_home(
+			thread_id,
+			task_id,
+			agent_id,
+			phase,
+			lease_owner,
+			format!("{}/{}", self.store.deployment, self.node),
+		)
+		.await
+	}
+
+	async fn insert_at_home(
+		&self,
+		thread_id: Uuid,
+		task_id: Uuid,
+		agent_id: &str,
+		phase: &str,
+		lease_owner: Option<Uuid>,
+		home_node: String,
+	) -> Uuid {
 		let run_id = Uuid::new_v4();
-		let home_node = format!("{}/{}", self.store.deployment, self.node);
 		let mut tx = self.store.control_pool.begin(&self.scope).await.unwrap();
 		crate::database::native::query(
 			&Query::insert()
@@ -892,6 +911,17 @@ async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: Data
 	.await;
 	let reader = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let reviewer = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	// A different Home can have an older eligible Run for the same Task.
+	// Skipping inside the ordered history would wrongly quiesce the Pod.
+	rig.insert_at_home(
+		rig.thread_id,
+		reader.id,
+		"old-reader",
+		"WAITING",
+		None,
+		format!("aidash://previous/{}", rig.node),
+	)
+	.await;
 	let run = rig.insert_run(reader.id, "reader", "WAITING", None).await;
 	let _reviewer = rig
 		.insert_run(reviewer.id, "reviewer", "THINKING", Some(Uuid::new_v4()))
@@ -924,7 +954,9 @@ async fn waiting_release_skips_a_run_locked_by_a_worker(#[future] database: Data
 		.await
 		.expect("release must not wait for the worker lock")
 		.unwrap();
+	assert!(skipped.contended);
 	assert!(!skipped.released_any);
+	assert!(skipped.live_blocked.is_empty());
 	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
 	worker.commit().await.unwrap();
 	assert!(release().await.unwrap().released_any);

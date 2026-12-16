@@ -281,6 +281,9 @@ pub enum Error {
 	/// Another transaction holds the Run row during an activation claim.
 	#[error("Run row lock contended")]
 	RunLockContended,
+	/// An activation delivery must retry the exact obligation after rollback.
+	#[error("Activation obligation busy")]
+	ActivationObligationBusy,
 	/// The Tenant Secret broker could not serve the call. A person cannot repair
 	/// this: the message names no broker reason, only the Deployment Administrator-side fault
 	/// and the correlation the broker logged.

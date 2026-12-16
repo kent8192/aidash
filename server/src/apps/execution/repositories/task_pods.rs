@@ -46,13 +46,16 @@ pub(crate) async fn lock_generation(
 		.filter(
 			TaskPod::field_generation().eq(i64::try_from(fence.pod_generation.get())
 				.map_err(|_| Error::Conflict("stale Pod generation".into()))?),
-		)
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-		.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?;
+		);
+	let pod = if crate::database::sweep::active() {
+		pod.select_for_update().nowait().all_with_executor(tx).await
+	} else {
+		// lock-wait: foreground writes hold their exact generation through commit.
+		pod.select_for_update().all_with_executor(tx).await
+	}
+	.map_err(DbError::from)?
+	.pop()
+	.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?;
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
 		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
@@ -60,11 +63,18 @@ pub(crate) async fn lock_generation(
 		.filter(
 			TaskLayer::field_task_generation().eq(i64::try_from(fence.task_generation.get())
 				.map_err(|_| Error::Conflict("stale Task generation".into()))?),
-		)
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?;
+		);
+	let layer = if crate::database::sweep::active() {
+		layer
+			.select_for_update()
+			.nowait()
+			.all_with_executor(tx)
+			.await
+	} else {
+		// lock-wait: foreground writes hold their exact generation through commit.
+		layer.select_for_update().all_with_executor(tx).await
+	}
+	.map_err(DbError::from)?;
 	if layer.is_empty() {
 		return Err(Error::Conflict("stale Task generation".into()));
 	}
@@ -235,6 +245,19 @@ async fn try_lock_space(
 	)
 	.scalar_one(&mut *tx)
 	.await
+}
+
+/// A busy capacity ledger cannot be read as an empty Space.
+async fn require_space_nowait(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	space: Uuid,
+) -> Result<()> {
+	if try_lock_space(tx, tenant, space).await? {
+		Ok(())
+	} else {
+		Err(Error::SweepBusy("Space capacity ledger"))
+	}
 }
 
 /// Take available Space locks in the same order as placement, before locking
@@ -547,6 +570,9 @@ impl PlacementMode {
 	) -> Result<Vec<M>> {
 		let result = match self {
 			Self::Tool { .. } => rows.nowait().all_with_executor(tx).await,
+			Self::Maintenance if crate::database::sweep::active() => {
+				rows.nowait().all_with_executor(tx).await
+			}
 			Self::Maintenance => rows.all_with_executor(tx).await,
 		};
 		Ok(result.map_err(DbError::from)?)

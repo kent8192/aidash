@@ -29,7 +29,7 @@ impl Request<'_> {
 			// wait so a concurrent clear cannot be undone by a late update.
 			.lock(LockType::Update)
 			.lock_tables([Alias::new("execution_task_capacity_waits")])
-			.lock_behavior(LockBehavior::SkipLocked)
+			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder);
 		Ok(query_scalar::<Uuid>(&sql)
 			.scalar_optional(&mut **tx)
@@ -57,7 +57,7 @@ impl Request<'_> {
 		)
 		.await?
 		else {
-			return Ok(None);
+			return Err(Error::SweepBusy("placement Space"));
 		};
 		let tx = &mut *locked.tx;
 		if !self.current(tx).await? {
@@ -147,15 +147,17 @@ impl Request<'_> {
 			cluster::invalidate(store);
 			return Ok(());
 		}
+		if outcome.contended {
+			return Err(Error::SweepBusy("placement holder"));
+		}
 		// Keep the original since and the reason for a volume shortage. Never
 		// recreate a cleared wait to attach a late live-process observation.
 		let mut tx = store
 			.control_pool
 			.begin(&TenancyScope::tenant(self.tenant)?)
 			.await?;
-		if !try_lock_space(&mut *tx, self.tenant, self.space).await?
-			|| !self.current(&mut tx).await?
-		{
+		require_space_nowait(&mut *tx, self.tenant, self.space).await?;
+		if !self.current(&mut tx).await? {
 			return Ok(());
 		}
 		if !outcome.live_blocked.is_empty() {

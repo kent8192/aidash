@@ -254,7 +254,7 @@ fn contended_every(start: Instant, every: Duration, total: Duration) -> Vec<Inst
 }
 
 #[test]
-fn contention_that_keeps_returning_warns_once_after_thirty_seconds() {
+fn contention_that_keeps_returning_warns_after_one_minute() {
 	// Arrange: a deferred delivery returns after 250 ms and the worker sleeps
 	// 100 ms, so a contended pass comes about every 350 ms with idle passes
 	// (which record nothing) between them.
@@ -262,7 +262,7 @@ fn contention_that_keeps_returning_warns_once_after_thirty_seconds() {
 	let mut contention = Contention::default();
 
 	// Act
-	let warned = contended_every(start, Duration::from_millis(350), Duration::from_secs(60))
+	let warned = contended_every(start, Duration::from_millis(350), Duration::from_secs(90))
 		.into_iter()
 		.filter(|at| contention.contended(*at))
 		.map(|at| at - start)
@@ -271,7 +271,7 @@ fn contention_that_keeps_returning_warns_once_after_thirty_seconds() {
 	// Assert
 	assert_eq!(warned.len(), 1, "{warned:?}");
 	assert!(
-		(Duration::from_secs(30)..Duration::from_secs(31)).contains(&warned[0]),
+		(Duration::from_secs(60)..Duration::from_secs(61)).contains(&warned[0]),
 		"{warned:?}"
 	);
 }
@@ -297,7 +297,7 @@ fn a_new_contention_after_a_silence_warns_again() {
 	// Arrange: the first contention warns.
 	let start = Instant::now();
 	let mut contention = Contention::default();
-	let first = contended_every(start, Duration::from_secs(1), Duration::from_secs(31));
+	let first = contended_every(start, Duration::from_secs(1), Duration::from_secs(61));
 	assert_eq!(
 		first
 			.into_iter()
@@ -308,7 +308,7 @@ fn a_new_contention_after_a_silence_warns_again() {
 
 	// Act: a second one begins after a silence.
 	let later = start + Duration::from_secs(120);
-	let second = contended_every(later, Duration::from_secs(1), Duration::from_secs(31))
+	let second = contended_every(later, Duration::from_secs(1), Duration::from_secs(61))
 		.into_iter()
 		.filter(|at| contention.contended(*at))
 		.count();
@@ -319,21 +319,21 @@ fn a_new_contention_after_a_silence_warns_again() {
 
 #[test]
 fn a_delivery_that_went_through_ends_the_contention() {
-	// Arrange: 20 seconds of contention.
+	// Arrange: 40 seconds of contention.
 	let start = Instant::now();
 	let mut contention = Contention::default();
-	for at in contended_every(start, Duration::from_secs(1), Duration::from_secs(20)) {
+	for at in contended_every(start, Duration::from_secs(1), Duration::from_secs(40)) {
 		assert!(!contention.contended(at));
 	}
 
-	// Act: a claim succeeds, then the lock is contended again for 20 seconds.
+	// Act: a claim succeeds, then the lock is contended again for 40 seconds.
 	contention.clear();
-	let resumed = start + Duration::from_secs(21);
-	let warned = contended_every(resumed, Duration::from_secs(1), Duration::from_secs(20))
+	let resumed = start + Duration::from_secs(41);
+	let warned = contended_every(resumed, Duration::from_secs(1), Duration::from_secs(40))
 		.into_iter()
 		.filter(|at| contention.contended(*at))
 		.count();
 
-	// Assert: neither stretch alone reached 30 seconds.
+	// Assert: neither stretch alone reached one minute.
 	assert_eq!(warned, 0);
 }

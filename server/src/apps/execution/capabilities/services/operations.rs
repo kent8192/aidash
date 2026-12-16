@@ -129,6 +129,7 @@ pub(crate) async fn task_layer_checkpoints(
 				for (stage, result, message) in stages {
 					match result {
 						Ok(_) => repeats.recover(stage),
+						Err(error) if crate::database::sweep::busy(&error) => continue,
 						Err(error) => repeats.warn(stage, &error.repeat_key(), &error, message),
 					}
 				}

@@ -1133,3 +1133,45 @@ async fn a_refused_prior_lookup_keeps_the_reservation_and_shows_why(
 	assert!(unsaved::stuck(&blocked));
 	assert!(rig.try_place_competitor().await.is_none());
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_prune_revisits_a_busy_pod_without_recording_a_failed_preservation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = MissingRig::new(&db, CheckpointReply::Missing, PruneReply::LayerGone).await;
+	let (first, pod) = rig.ended_layer(false).await;
+	let (other, _) = rig.ended_layer(false).await;
+	let mut holder = rig.f.store.control_pool.begin(&rig.f.scope).await.unwrap();
+	let locked = TaskPod::objects()
+		.filter(TaskPod::field_id().eq(pod.id))
+		.select_for_update()
+		.all_with_executor(&mut *holder)
+		.await
+		.unwrap();
+	assert_eq!(locked.len(), 1);
+
+	tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		cleanup::deliver(&rig.f.store),
+	)
+	.await
+	.expect("a busy Pod must not stop pruning another Layer")
+	.unwrap();
+	let held = rig.f.layer(first.id).await;
+	assert!(held.prune_retry_at.is_none());
+	assert!(held.preservation_blocked.is_none());
+	assert!(held.volume_status.is_none());
+	assert_eq!(
+		rig.f.layer(other.id).await.volume_status.as_deref(),
+		Some("preserving")
+	);
+
+	holder.rollback().await.unwrap();
+	cleanup::deliver(&rig.f.store).await.unwrap();
+	assert_eq!(
+		rig.f.layer(first.id).await.volume_status.as_deref(),
+		Some("preserving")
+	);
+}

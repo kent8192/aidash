@@ -134,12 +134,12 @@ pub(super) async fn collect(
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
+	nonblocking_lock: bool,
 ) -> Result<Snapshot> {
 	let creator = f.store.run(scope, c.creator_run_id).await?;
-	let mut access =
-		crate::authorization::execution::access_for_run(&f.store, &creator.metadata(), true)
-			.await?
-			.ok_or(Error::Forbidden)?;
+	let mut access = super::super::pass_access(&f.store, &creator, nonblocking_lock)
+		.await?
+		.ok_or(Error::Forbidden)?;
 	let result = assemble(f, scope, &mut access, c).await;
 	access.finish(result).await
 }
