@@ -90,8 +90,9 @@ async fn run(store: &Store, deletion: &TenantDeletion, step: PurgeStep) -> Resul
 	match step {
 		PurgeStep::ProviderCredentials | PurgeStep::CapabilityObjects => {
 			// The deletion lease excludes restore through every external erase.
-			// Hold it on Control so a Work batch never needs its connection.
-			let mut lease = store.control_pool.begin(&scope()).await?;
+			// Use the restoration pool so retirement and object batches can
+			// still borrow Control and Work while the deletion row is locked.
+			let mut lease = store.restoration_pool.begin(&scope()).await?;
 			tenant_purge::hold(&mut *lease, deletion).await?;
 			if step == PurgeStep::ProviderCredentials {
 				provider_credentials(store, &deletion.tenant).await?;
