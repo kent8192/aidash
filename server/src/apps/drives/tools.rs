@@ -61,35 +61,9 @@ pub(crate) async fn invoke(
 		"drive_search" => {
 			index::search(store, &mut access, run, serde_json::from_value(input)?).await
 		}
-		"file_read" => {
-			let revision = access.snapshot.revision;
-			let identity = access.identity.clone();
-			let result = read(store, &mut access, run, input.clone(), None).await;
-			let plan = match access.finish(result).await? {
-				Read::Ready(value) => return Ok(value),
-				Read::Draw(plan) => plan,
-			};
-			let drawn = plan.execute(store).await?;
-			let mut access = crate::apps::identity::services::execution::access_for_run(
-				store,
-				&run.metadata(),
-				false,
-			)
-			.await?
-			.ok_or(Error::Forbidden)?;
-			if access.snapshot.revision != revision
-				|| access.identity.tenant != identity.tenant
-				|| access.identity.credential_id != identity.credential_id
-				|| access.identity.subject != identity.subject
-			{
-				return Err(Error::Forbidden);
-			}
-			let result = read(store, &mut access, run, input, Some(drawn)).await;
-			return match access.finish(result).await? {
-				Read::Ready(value) => Ok(value),
-				Read::Draw(_) => Err(Error::Conflict("FILE_CHANGED".into())),
-			};
-		}
+		"file_read" => read(store, &mut access, run, input, None)
+			.await
+			.and_then(Read::ready),
 		"file_search" => files(store, &mut access, run, input).await,
 		"drive_publish_status" => {
 			let input: Status = serde_json::from_value(input)?;
@@ -100,17 +74,31 @@ pub(crate) async fn invoke(
 	access.finish(result).await
 }
 
-enum Read {
+pub(crate) enum Read {
 	Ready(Value),
-	Draw(Box<extraction::DrawPage>),
+	Draw {
+		entry: Uuid,
+		plan: Box<extraction::DrawPage>,
+	},
 }
 
-async fn read(
+impl Read {
+	/// Only the worker owning the outer lease can dispatch a draw. A
+	/// settlement must finish with a value, never a second Runner request.
+	pub(crate) fn ready(self) -> Result<Value> {
+		match self {
+			Self::Ready(value) => Ok(value),
+			Self::Draw { .. } => Err(Error::Conflict("FILE_CHANGED".into())),
+		}
+	}
+}
+
+pub(crate) async fn read(
 	store: &Store,
 	access: &mut Access,
 	run: &Run,
 	input: Value,
-	drawn: Option<Box<extraction::DrawnPage>>,
+	drawn: Option<(Uuid, Box<extraction::DrawnPage>)>,
 ) -> Result<Read> {
 	let input: ToolFileRead = serde_json::from_value(input)?;
 	let Some(location) = input.drive.filter(|_| {
@@ -159,6 +147,15 @@ async fn read(
 		return Ok(Read::Ready(
 			json!({"status":"absent","path":path,"version":version}),
 		));
+	};
+	// A replacement can have the same bytes but a new publication and
+	// source grant. Keep the original entry as well as the page digest.
+	let drawn = match drawn {
+		Some((expected, _)) if expected != entry.id => {
+			return Err(Error::Conflict("FILE_CHANGED".into()));
+		}
+		Some((_, page)) => Some(page),
+		None => None,
 	};
 	super::dependencies::record(
 		access,
@@ -326,7 +323,12 @@ async fn page_image(
 	.await?;
 	let view = match extraction::render_page(store, access, source, drawn, target).await? {
 		extraction::Page::Ready(view) => view,
-		extraction::Page::Draw(plan) => return Ok(Read::Draw(plan)),
+		extraction::Page::Draw(plan) => {
+			return Ok(Read::Draw {
+				entry: entry.id,
+				plan,
+			});
+		}
 	};
 	let mut result =
 		aidash_application::capabilities::files::document_view(target, view, |page_image| {

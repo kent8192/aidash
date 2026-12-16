@@ -1811,9 +1811,38 @@ impl WorkerAuthority {
 				self.refresh_pod_file_authority(&mut outer, store, run)
 					.await?;
 			}
-			let result = if name == "drive_publish"
-				|| (name == "file_read" && input["representation"] == "page_image")
-			{
+			let result = if name == "file_read" && input["representation"] == "page_image" {
+				use crate::apps::drives::tools::{Read, read};
+				// An absent file, a rejected request or a cache hit uses the
+				// uninterrupted step lease. Only the private draw needs a gap.
+				async {
+					if !was_active {
+						Self::remember_file_catalog(&mut outer, run, Some(name)).await?;
+					}
+					let mut access = Access::under_lease(&outer).await?;
+					let prepared = read(store, &mut access, run, input.clone(), None).await;
+					let (entry, plan) = match access.finish(prepared).await? {
+						Read::Ready(value) => return Ok(value),
+						Read::Draw { entry, plan } => (entry, plan),
+					};
+					let (drawn, _visibility) = self
+						.without_pod_file_authority(
+							&mut outer,
+							store,
+							run,
+							|| Error::Forbidden,
+							async { plan.execute(store).await.map_err(Into::into) },
+						)
+						.await?;
+					Self::remember_file_catalog(&mut outer, run, Some(name)).await?;
+					let mut access = Access::under_lease(&outer).await?;
+					let settled = read(store, &mut access, run, input, Some((entry, drawn)))
+						.await
+						.and_then(Read::ready);
+					access.finish(settled).await
+				}
+				.await
+			} else if name == "drive_publish" {
 				let identity = outer.identity.clone();
 				outer.suspend().await?;
 				let fresh = access_for_run(store, &run.metadata(), false)
