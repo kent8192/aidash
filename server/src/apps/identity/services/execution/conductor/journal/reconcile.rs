@@ -486,16 +486,33 @@ mod tests {
 			"threads": [
 				{
 					"id": "main",
-					"participants": ["lead", "worker", "peer"],
-					"writers": ["lead", "worker", "peer"],
-					"ask": [["lead", "peer"], ["worker", "peer"]],
-					"pass": [["lead", "worker"]],
+					"participants": ["lead", "worker"],
+					"writers": ["lead", "worker"],
+					"ask": [],
+					"pass": [["lead", "worker"], ["worker", "lead"]],
+					"back": [{"pair": ["worker", "lead"], "rounds": 1}],
 					"why": "Flow"
+				},
+				{
+					"id": "lead-peer",
+					"participants": ["lead", "peer"],
+					"writers": ["lead", "peer"],
+					"ask": [["lead", "peer"]],
+					"pass": [],
+					"why": "Lead asks the remote peer"
+				},
+				{
+					"id": "worker-peer",
+					"participants": ["worker", "peer"],
+					"writers": ["worker", "peer"],
+					"ask": [["worker", "peer"]],
+					"pass": [],
+					"why": "Worker asks the remote peer"
 				}
 			],
-			"entry_points": ["lead"],
+			"entry_points": ["lead", "worker"],
 			"exit_points": ["lead"],
-			"why_entry_exit": "Lead owns"
+			"why_entry_exit": "Lead and worker start; lead owns the result"
 		});
 		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap()
 	}
@@ -731,7 +748,43 @@ mod tests {
 				old_ts,
 			)
 			.await
+			.map(|(event, _)| {
+				assert!(
+					!matches!(
+						event.change,
+						aidash_domain::topology::journal::Change::Refused(_)
+					),
+					"{:?}",
+					event.change
+				)
+			})
 			.unwrap();
+		for (name, task) in [("lead", lead_task.id), ("worker", worker_task.id)] {
+			saved
+				.append_in(
+					&store,
+					&mut *tx,
+					Change::ParticipantJoined {
+						participant: name.into(),
+						task,
+					},
+					format!("join-{name}"),
+					None,
+					old_ts,
+				)
+				.await
+				.map(|(event, _)| {
+					assert!(
+						!matches!(
+							event.change,
+							aidash_domain::topology::journal::Change::Refused(_)
+						),
+						"{:?}",
+						event.change
+					)
+				})
+				.unwrap();
+		}
 		saved
 			.append_in(
 				&store,
@@ -745,6 +798,37 @@ mod tests {
 				old_ts,
 			)
 			.await
+			.map(|(event, _)| {
+				assert!(
+					!matches!(
+						event.change,
+						aidash_domain::topology::journal::Change::Refused(_)
+					),
+					"{:?}",
+					event.change
+				)
+			})
+			.unwrap();
+		// Both entries receive the Card's work before they ask the Node.
+		saved
+			.append_in(
+				&store,
+				&mut *tx,
+				Change::Routed(aidash_domain::topology::journal::Route::HandedOff {
+					text: "Start".into(),
+				}),
+				"handoff".into(),
+				None,
+				old_ts,
+			)
+			.await
+			.map(|(event, _)| {
+				assert!(
+					!matches!(event.change, Change::Refused(_)),
+					"{:?}",
+					event.change
+				)
+			})
 			.unwrap();
 		saved
 			.append_in(
@@ -752,15 +836,25 @@ mod tests {
 				&mut *tx,
 				Change::Routed(aidash_domain::topology::journal::Route::Asked {
 					from: "lead".into(),
-					thread: "main".into(),
+					thread: "lead-peer".into(),
 					to: "peer".into(),
 					text: "hi open".into(),
 				}),
 				"ask-node-open".into(),
-				None,
+				Some(lead_task.id),
 				old_ts,
 			)
 			.await
+			.map(|(event, _)| {
+				assert!(
+					!matches!(
+						event.change,
+						aidash_domain::topology::journal::Change::Refused(_)
+					),
+					"{:?}",
+					event.change
+				)
+			})
 			.unwrap();
 		saved
 			.append_in(
@@ -776,6 +870,16 @@ mod tests {
 				old_ts,
 			)
 			.await
+			.map(|(event, _)| {
+				assert!(
+					!matches!(
+						event.change,
+						aidash_domain::topology::journal::Change::Refused(_)
+					),
+					"{:?}",
+					event.change
+				)
+			})
 			.unwrap();
 		saved
 			.append_in(
@@ -783,15 +887,25 @@ mod tests {
 				&mut *tx,
 				Change::Routed(aidash_domain::topology::journal::Route::Asked {
 					from: "worker".into(),
-					thread: "main".into(),
+					thread: "worker-peer".into(),
 					to: "peer".into(),
 					text: "hi claimed".into(),
 				}),
 				"ask-node-claimed".into(),
-				None,
+				Some(worker_task.id),
 				old_ts,
 			)
 			.await
+			.map(|(event, _)| {
+				assert!(
+					!matches!(
+						event.change,
+						aidash_domain::topology::journal::Change::Refused(_)
+					),
+					"{:?}",
+					event.change
+				)
+			})
 			.unwrap();
 		saved
 			.append_in(
@@ -807,6 +921,16 @@ mod tests {
 				old_ts,
 			)
 			.await
+			.map(|(event, _)| {
+				assert!(
+					!matches!(
+						event.change,
+						aidash_domain::topology::journal::Change::Refused(_)
+					),
+					"{:?}",
+					event.change
+				)
+			})
 			.unwrap();
 		let seq = saved.state.sequence;
 		let crate::apps::execution::models::subnode_journal::Append::Written(open_stop_ev, _, _) =
@@ -844,6 +968,13 @@ mod tests {
 				old_ts,
 			)
 			.await
+			.map(|(event, _)| {
+				assert!(
+					!matches!(event.change, Change::Refused(_)),
+					"{:?}",
+					event.change
+				)
+			})
 			.unwrap();
 
 		assert!(

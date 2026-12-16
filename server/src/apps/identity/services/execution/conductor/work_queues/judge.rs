@@ -2666,7 +2666,7 @@ mod tests {
 			completion_criteria: None,
 		};
 		let now = Utc::now();
-		saved
+		let (appended, _) = saved
 			.append_in(
 				&store,
 				&mut **access.tx,
@@ -2695,24 +2695,64 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		saved
+		assert!(
+			!matches!(
+				appended.change,
+				aidash_domain::topology::journal::Change::Refused(_)
+			),
+			"{:?}",
+			appended.change
+		);
+		// The entry joins the Team and enqueues as the wave's waiter, as the
+		// Conductor does; a queue without a source refuses a waiterless wave.
+		let (appended, _) = saved
 			.append_in(
 				&store,
 				&mut **access.tx,
-				JournalChange::Enqueued {
-					queue: "pages".into(),
-					waiter: None,
-					wave: Some("w1".into()),
-					items: vec![spec("p1"), spec("p2")],
+				JournalChange::ParticipantJoined {
+					participant: "feeder".into(),
+					task: creator_task.id,
 				},
-				"enqueue-1".into(),
+				"join-feeder".into(),
 				None,
 				now,
 			)
 			.await
 			.unwrap();
+		assert!(
+			!matches!(
+				appended.change,
+				aidash_domain::topology::journal::Change::Refused(_)
+			),
+			"{:?}",
+			appended.change
+		);
+		let (appended, _) = saved
+			.append_in(
+				&store,
+				&mut **access.tx,
+				JournalChange::Enqueued {
+					queue: "pages".into(),
+					waiter: Some("feeder".into()),
+					wave: Some("w1".into()),
+					items: vec![spec("p1"), spec("p2")],
+				},
+				"enqueue-1".into(),
+				Some(creator_task.id),
+				now,
+			)
+			.await
+			.unwrap();
+		assert!(
+			!matches!(
+				appended.change,
+				aidash_domain::topology::journal::Change::Refused(_)
+			),
+			"{:?}",
+			appended.change
+		);
 		for (id, tid) in [("p1", t1.id), ("p2", t2.id)] {
-			saved
+			let (appended, _) = saved
 				.append_in(
 					&store,
 					&mut **access.tx,
@@ -2728,7 +2768,15 @@ mod tests {
 				)
 				.await
 				.unwrap();
-			saved
+			assert!(
+				!matches!(
+					appended.change,
+					aidash_domain::topology::journal::Change::Refused(_)
+				),
+				"{:?}",
+				appended.change
+			);
+			let (appended, _) = saved
 				.append_in(
 					&store,
 					&mut **access.tx,
@@ -2744,6 +2792,14 @@ mod tests {
 				)
 				.await
 				.unwrap();
+			assert!(
+				!matches!(
+					appended.change,
+					aidash_domain::topology::journal::Change::Refused(_)
+				),
+				"{:?}",
+				appended.change
+			);
 		}
 		sync_queues(&doc, &BTreeMap::new(), &mut saved.runtime).unwrap();
 		super::sync_queue(&mut saved, "pages").unwrap();

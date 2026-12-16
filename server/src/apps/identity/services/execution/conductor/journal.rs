@@ -769,6 +769,31 @@ mod tests {
 		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap()
 	}
 
+	/// Two plain members, so `worker` holds a seat that a Run can bind to.
+	fn member_doc() -> Topology {
+		let raw = json!({
+			"participants": [
+				{"id": "lead", "agent": "worker@1.0.0", "why": "Leads"},
+				{"id": "worker", "agent": "worker@1.0.0", "why": "Works"}
+			],
+			"threads": [
+				{
+					"id": "main",
+					"participants": ["lead", "worker"],
+					"writers": ["lead", "worker"],
+					"ask": [],
+					"pass": [["lead", "worker"], ["worker", "lead"]],
+					"back": [{"pair": ["worker", "lead"], "rounds": 1}],
+					"why": "Flow"
+				}
+			],
+			"entry_points": ["lead"],
+			"exit_points": ["lead"],
+			"why_entry_exit": "Lead owns"
+		});
+		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS).unwrap()
+	}
+
 	fn test_entry(kind: &str, id: &str, config: serde_json::Value) -> crate::registry::Entry {
 		serde_json::from_value(json!({
 			"id": id,
@@ -958,7 +983,7 @@ mod tests {
 		let unrelated_run =
 			crate::tenant_roots::local_run(&store, &scope, &unrelated_task, &agent).await;
 
-		let doc = sample_doc();
+		let doc = member_doc();
 		let stream = Stream {
 			tenant: "acme".into(),
 			node: card.node.to_string(),
@@ -1007,6 +1032,22 @@ mod tests {
 			)
 			.await
 			.unwrap();
+		for (name, task) in [("lead", lead_task.id), ("worker", worker_task.id)] {
+			saved
+				.append_in(
+					&store,
+					&mut *tx,
+					Change::ParticipantJoined {
+						participant: name.into(),
+						task,
+					},
+					format!("join-{name}"),
+					None,
+					Utc::now(),
+				)
+				.await
+				.unwrap();
+		}
 		saved
 			.append_in(
 				&store,
@@ -1037,20 +1078,26 @@ mod tests {
 		.unwrap();
 
 		let events = stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap();
-		assert!(events.iter().any(|ev| matches!(
-			ev.change,
-			Change::RunEnded {
-				run,
-				task,
-				phase: RunPhase::Failed,
-			} if run == worker_run.id && task == worker_task.id
-		)));
+		assert!(
+			events.iter().any(|ev| matches!(
+				ev.change,
+				Change::RunEnded {
+					run,
+					task,
+					phase: RunPhase::Failed,
+				} if run == worker_run.id && task == worker_task.id
+			)),
+			"{:?}",
+			events.iter().map(|ev| &ev.change).collect::<Vec<_>>()
+		);
 		assert!(!events.iter().any(|ev| matches!(
 			ev.change,
 			Change::RunEnded { run, .. } if run == unrelated_run.id
 		)));
 
 		// Saved::change without a Store refuses to silently drop effects.
+		// `record_run_ended_in` appended outside `saved`, so read it again.
+		let mut saved = read(&mut *tx, card.id).await.unwrap().unwrap();
 		let err = saved
 			.change(
 				&mut *tx,
@@ -1062,7 +1109,7 @@ mod tests {
 			)
 			.await
 			.unwrap_err();
-		assert!(err.to_string().contains("Store"));
+		assert!(err.to_string().contains("Store"), "{err}");
 
 		tx.commit().await.unwrap();
 	}

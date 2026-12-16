@@ -51,6 +51,7 @@ pub(crate) async fn held_work_revision(
 		.and_then(|(seat, _)| team.runtime.work.held_revision(seat)))
 }
 
+#[derive(Debug)]
 pub(crate) enum End {
 	Completion,
 	HostReturn,
@@ -394,12 +395,28 @@ mod tests {
 			],
 			"threads": [
 				{
-					"id": "main",
-					"participants": ["lead", "holder", "peer"],
-					"writers": ["lead", "holder", "peer"],
-					"ask": [["lead", "holder"], ["holder", "peer"], ["lead", "peer"]],
-					"pass": [["holder", "lead"], ["peer", "holder"]],
-					"why": "Flow"
+					"id": "lead-holder",
+					"participants": ["lead", "holder"],
+					"writers": ["lead", "holder"],
+					"ask": [["lead", "holder"]],
+					"pass": [],
+					"why": "Lead asks the holder"
+				},
+				{
+					"id": "holder-peer",
+					"participants": ["holder", "peer"],
+					"writers": ["holder", "peer"],
+					"ask": [["holder", "peer"]],
+					"pass": [],
+					"why": "Holder asks the peer"
+				},
+				{
+					"id": "lead-peer",
+					"participants": ["lead", "peer"],
+					"writers": ["lead", "peer"],
+					"ask": [["lead", "peer"]],
+					"pass": [],
+					"why": "Lead asks the peer"
 				}
 			],
 			"entry_points": ["lead"],
@@ -588,6 +605,27 @@ mod tests {
 		)
 		.await
 		.unwrap();
+		// Links name each seat's Task; the seats join the Team as the Conductor
+		// records them.
+		for (name, task) in [
+			("lead", lead_task.id),
+			("holder", holder_task.id),
+			("peer", peer_task.id),
+		] {
+			team.append_in(
+				&store,
+				&mut *tx,
+				JournalChange::ParticipantJoined {
+					participant: name.into(),
+					task,
+				},
+				format!("join-{name}"),
+				None,
+				chrono::Utc::now(),
+			)
+			.await
+			.unwrap();
+		}
 		for (name, run_id) in [("holder", holder_run.id), ("peer", peer_run.id)] {
 			team.append_in(
 				&store,
@@ -603,17 +641,37 @@ mod tests {
 			.await
 			.unwrap();
 		}
+		// The entry receives the Card's work before it can ask for help.
+		team.append_in(
+			&store,
+			&mut *tx,
+			JournalChange::Routed(JournalRoute::HandedOff {
+				text: "Start".into(),
+			}),
+			"handoff".into(),
+			None,
+			chrono::Utc::now(),
+		)
+		.await
+		.map(|(event, _)| {
+			assert!(
+				!matches!(event.change, JournalChange::Refused(_)),
+				"{:?}",
+				event.change
+			)
+		})
+		.unwrap();
 		team.append_in(
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
 				from: "lead".into(),
-				thread: "main".into(),
+				thread: "lead-holder".into(),
 				to: "holder".into(),
 				text: "Handle piece".into(),
 			}),
 			"ask-holder".into(),
-			None,
+			Some(lead_task.id),
 			chrono::Utc::now(),
 		)
 		.await
@@ -623,12 +681,12 @@ mod tests {
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
 				from: "holder".into(),
-				thread: "main".into(),
+				thread: "holder-peer".into(),
 				to: "peer".into(),
 				text: "Check detail".into(),
 			}),
 			"ask-peer".into(),
-			None,
+			Some(holder_task.id),
 			chrono::Utc::now(),
 		)
 		.await
@@ -808,7 +866,48 @@ mod tests {
 			chrono::Utc::now(),
 		)
 		.await
+		.map(|(event, _)| {
+			assert!(
+				!matches!(
+					event.change,
+					aidash_domain::topology::journal::Change::Refused(_)
+				),
+				"{:?}",
+				event.change
+			)
+		})
 		.unwrap();
+		// Links name each seat's Task; the seats join the Team as the Conductor
+		// records them.
+		for (name, task) in [
+			("lead", lead_task.id),
+			("holder", holder_task.id),
+			("peer", peer_task.id),
+		] {
+			team.append_in(
+				&store,
+				&mut *tx,
+				JournalChange::ParticipantJoined {
+					participant: name.into(),
+					task,
+				},
+				format!("join-{name}"),
+				None,
+				chrono::Utc::now(),
+			)
+			.await
+			.map(|(event, _)| {
+				assert!(
+					!matches!(
+						event.change,
+						aidash_domain::topology::journal::Change::Refused(_)
+					),
+					"{:?}",
+					event.change
+				)
+			})
+			.unwrap();
+		}
 		for (name, run_id) in [("holder", holder_run.id), ("peer", peer_run.id)] {
 			team.append_in(
 				&store,
@@ -822,22 +921,62 @@ mod tests {
 				chrono::Utc::now(),
 			)
 			.await
+			.map(|(event, _)| {
+				assert!(
+					!matches!(
+						event.change,
+						aidash_domain::topology::journal::Change::Refused(_)
+					),
+					"{:?}",
+					event.change
+				)
+			})
 			.unwrap();
 		}
+		// The entry receives the Card's work before it can ask for help.
+		team.append_in(
+			&store,
+			&mut *tx,
+			JournalChange::Routed(JournalRoute::HandedOff {
+				text: "Start".into(),
+			}),
+			"handoff".into(),
+			None,
+			chrono::Utc::now(),
+		)
+		.await
+		.map(|(event, _)| {
+			assert!(
+				!matches!(event.change, JournalChange::Refused(_)),
+				"{:?}",
+				event.change
+			)
+		})
+		.unwrap();
 		team.append_in(
 			&store,
 			&mut *tx,
 			JournalChange::Routed(JournalRoute::Asked {
 				from: "lead".into(),
-				thread: "main".into(),
+				thread: "lead-holder".into(),
 				to: "holder".into(),
 				text: "Handle piece".into(),
 			}),
 			"ask-holder".into(),
-			None,
+			Some(lead_task.id),
 			chrono::Utc::now(),
 		)
 		.await
+		.map(|(event, _)| {
+			assert!(
+				!matches!(
+					event.change,
+					aidash_domain::topology::journal::Change::Refused(_)
+				),
+				"{:?}",
+				event.change
+			)
+		})
 		.unwrap();
 		tx.commit().await.unwrap();
 
@@ -859,7 +998,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		assert!(matches!(end, End::Orphaned(_)));
+		assert!(matches!(end, End::Orphaned(_)), "{end:?}");
 
 		let reloaded = super::journal::read(&mut *tx, card.id)
 			.await
