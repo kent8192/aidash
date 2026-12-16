@@ -11,6 +11,7 @@ pub(super) struct Call<'a> {
 	pub reference: &'a EntityRef,
 	pub config: ModelConfig,
 	pub request: ModelRequest,
+	pub window: Option<aidash_domain::provider::cache::HistoryWindow>,
 	pub purpose: Purpose,
 	pub harness_contract: HarnessContract,
 	pub retry_key: Option<String>,
@@ -32,87 +33,139 @@ impl Executor<'_> {
 			reference,
 			config,
 			request,
+			window,
 			purpose,
 			harness_contract,
 			retry_key,
 		} = call;
 		let provider = self.environment.provider(config.clone())?;
-		if let Some(guard) = guard {
-			guard.inference().await?;
-		}
-		let attempt = Uuid::new_v4();
+		let scope = match &request.cache_scope {
+			Some(scope) => Some(scope.clone()),
+			None => self.environment.cache_scope(run).await.ok(),
+		};
 		let mut dispatch = Dispatch::new(purpose, &request)?;
 		if let Some(key) = retry_key {
 			dispatch = dispatch.with_retry_key(&key);
+		} else if config.plan_connection.is_some() {
+			// A fresh Goal judgment has no durable replay key. Only its
+			// one immediate Plan credential retry can share this identity.
+			dispatch = dispatch.with_retry_key(&Uuid::new_v4().to_string());
 		}
-		let reservation = match guard {
-			Some(guard) => guard.admit_inference(attempt, &request).await?,
-			None => None,
-		};
-		let dispatched = store
-			.record_usage_dispatch(
-				run,
-				token,
-				&UsageDispatch {
-					attempt,
-					lease: token,
-					response_epoch: match &run.state {
-						RunState::Thinking(_) => response_epoch(run.revision, run.step),
-						state => state.tool()?.response_epoch,
+		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
+		let mut request = request;
+		let (result, attempt, progress, reservation) = loop {
+			if let Some(guard) = guard {
+				guard.inference().await?;
+			}
+			let attempt = Uuid::new_v4();
+			let reservation = match guard {
+				Some(guard) => guard.admit_inference(attempt, &request).await?,
+				None => None,
+			};
+			let dispatched = store
+				.record_usage_dispatch(
+					run,
+					token,
+					&UsageDispatch {
+						attempt,
+						lease: token,
+						response_epoch: match &run.state {
+							RunState::Thinking(_) => response_epoch(run.revision, run.step),
+							state => state.tool()?.response_epoch,
+						},
+						model_id: reference.id.clone(),
+						model_version: reference.version.clone(),
+						projection_version: request.context.projection_version().number(),
+						harness_contract: harness_contract.number(),
+						upstream_model: config.model_id.clone(),
+						purpose: UsagePurpose::Auxiliary,
+						model_call: Some(dispatch.clone()),
+						requested_route: config
+							.provider_route
+							.as_ref()
+							.map(|route| route.tag.clone()),
+						estimate: request.request_estimate(),
+						shadow_estimates: Vec::new(),
+						calibration_sample: false,
+						cache_identity: request.cache_identity(),
 					},
-					model_id: reference.id.clone(),
-					model_version: reference.version.clone(),
-					projection_version: request.context.projection_version().number(),
-					harness_contract: harness_contract.number(),
-					upstream_model: config.model_id,
-					purpose: UsagePurpose::Auxiliary,
-					model_call: Some(dispatch),
-					requested_route: config
-						.provider_route
-						.as_ref()
-						.map(|route| route.tag.clone()),
-					estimate: request.request_estimate(),
-					shadow_estimates: Vec::new(),
-					calibration_sample: false,
-					cache_identity: None,
-				},
+				)
+				.await;
+			if let Err(error) = dispatched {
+				if let Some(reservation) = reservation {
+					reservation.abort().await?;
+				}
+				return Err(error);
+			}
+			if let Some(guard) = guard {
+				guard.suspend().await?;
+			}
+			visibility.suspend().await?;
+			let recheck = async {
+				match guard {
+					Some(guard) => wait_for_inference_refusal(guard).await,
+					None => std::future::pending().await,
+				}
+			};
+			let mut probe = cache::prepare(
+				store,
+				run,
+				attempt,
+				scope.clone(),
+				UsagePurpose::Auxiliary,
+				Some(purpose),
 			)
 			.await;
-		if let Err(error) = dispatched {
+			if let Some(probe) = &mut probe
+				&& window.is_some()
+			{
+				probe.window = window;
+				probe.compactions = run.context.prefix_rewrites();
+			}
+			let progress = cache::Silent(probe);
+			let result = tokio::select! {
+				biased;
+				interrupted = self.environment.wait_for_inference_interruption(run.id, run.included_input_seq()) => {
+					interrupted.and(Err(Error::TransactionPending))
+				}
+				error = recheck => Err(error),
+				// An auxiliary call has no turn in which the model could correct broken
+				// arguments (#1193).
+				result = timings::model(provider.infer_attempt(request, &progress, &mut plan_retry)) => {
+					result.and_then(aidash_application::model_calls::require_parsed_arguments)
+				}
+			};
+			if let Some(guard) = guard {
+				let suspended = guard.suspend().await;
+				if let Err(error) = suspended {
+					visibility.resume().await?;
+					return Err(error);
+				}
+			}
+			let Some(again) = plan_retry.take() else {
+				break (result, attempt, progress, reservation);
+			};
+			let refused = usage_outcome(&result);
+			let recorded = cache::settle(
+				store,
+				run,
+				attempt,
+				progress.0.as_ref(),
+				&refused,
+				store.complete_model_call(run, attempt, &refused, Outcome::Refused),
+			)
+			.await;
+			let resumed = visibility.resume().await;
 			if let Some(reservation) = reservation {
 				reservation.abort().await?;
 			}
-			return Err(error);
-		}
-		if let Some(guard) = guard {
-			guard.suspend().await?;
-		}
-		visibility.suspend().await?;
-		let recheck = async {
-			match guard {
-				Some(guard) => wait_for_inference_refusal(guard).await,
-				None => std::future::pending().await,
+			resumed?;
+			recorded?;
+			if let Some(guard) = guard {
+				guard.resume().await?;
 			}
+			request = again;
 		};
-		let result = tokio::select! {
-			biased;
-			interrupted = self.environment.wait_for_inference_interruption(run.id, run.included_input_seq()) => {
-				interrupted.and(Err(Error::TransactionPending))
-			}
-			error = recheck => Err(error),
-			// An auxiliary call has no turn in which the model could correct broken
-			// arguments (#1193).
-			result = timings::model(provider.infer(request, &aidash_application::ports::NoProgress)) => {
-				result.and_then(aidash_application::model_calls::require_parsed_arguments)
-			}
-		};
-		if let Some(guard) = guard {
-			let suspended = guard.suspend().await;
-			if let Err(error) = suspended {
-				visibility.resume().await?;
-				return Err(error);
-			}
-		}
 		let parsed = result
 			.as_ref()
 			.ok()
@@ -123,14 +176,23 @@ impl Executor<'_> {
 		} else {
 			aidash_application::model_calls::outcome(&result)
 		};
-		let recorded = store
-			.complete_model_call(run, attempt, &usage_outcome(&result), outcome)
-			.await;
+		let usage = usage_outcome(&result);
+		let recorded = cache::settle(
+			store,
+			run,
+			attempt,
+			progress.0.as_ref(),
+			&usage,
+			store.complete_model_call(run, attempt, &usage, outcome),
+		)
+		.await;
 		let resumed = visibility.resume().await;
-		if let Some(reservation) = reservation
-			&& let Some(response) = settled_usage(&result)
-		{
-			reservation.settle(response).await?;
+		if let Some(reservation) = reservation {
+			if let Some(response) = settled_usage(&result) {
+				reservation.settle(response).await?;
+			} else if matches!(&result, Err(error) if error.provider_dispatch_blocked()) {
+				reservation.abort().await?;
+			}
 		}
 		resumed?;
 		recorded?;

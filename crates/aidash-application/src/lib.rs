@@ -386,6 +386,11 @@ impl Error {
 		}
 	}
 
+	/// Only the gate that precedes provider I/O can attest to this.
+	pub fn provider_dispatch_blocked(&self) -> bool {
+		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>())
+	}
+
 	/// The provider's refusal to take the request now (#1403).
 	pub fn provider_throttle(&self) -> Option<&recovery::ProviderThrottle> {
 		match self {

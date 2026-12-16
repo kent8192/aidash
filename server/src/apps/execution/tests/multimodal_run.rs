@@ -188,6 +188,7 @@ async fn verify_audio_batches(
 	}
 	let mut audio_batches = Vec::new();
 	let mut saw_prefix_batch = false;
+	let mut prefix_tools = None;
 	for _ in 0..12 {
 		assert!(
 			worker.worker_once().await.unwrap(),
@@ -209,11 +210,21 @@ async fn verify_audio_batches(
 				if let Some(prefix) = &leading_text
 					&& body["messages"].to_string().contains(prefix.as_str())
 				{
-					assert!(body.get("tools").is_none());
+					if audio_run.context.cache_features().rendering {
+						// Preserve declarations but prohibit calls during media intake.
+						assert_eq!(body["tool_choice"], "none");
+						assert!(!body["tools"].as_array().unwrap().is_empty());
+						prefix_tools = Some(body["tools"].clone());
+					} else {
+						assert!(body.get("tools").is_none());
+					}
 					saw_prefix_batch = true;
 				}
 			} else {
 				assert_eq!(audio.len(), 1, "audio messages must fit individually");
+				if let Some(tools) = &prefix_tools {
+					assert_eq!(&body["tools"], tools);
+				}
 				if case.with_text {
 					let context = common::captured_context(&body);
 					let messages = context["snapshot"]["run_messages"].as_array().unwrap();
@@ -267,6 +278,16 @@ async fn verify_audio_batches(
 	);
 }
 
+async fn input_ids(f: &Federation, run: Uuid) -> Vec<(i64, Option<Uuid>, String)> {
+	f.store
+		.run_inputs(&TEST_FIXTURE, run)
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|input| (input.seq, input.message_id, input.idempotency_key))
+		.collect()
+}
+
 async fn verify_attachment_labels_count_toward_admission(
 	app: &common::TestApplication,
 	f: &Federation,
@@ -283,16 +304,11 @@ async fn verify_attachment_labels_count_toward_admission(
 	)
 	.await;
 	let thread = run.thread_id.to_string();
-	let seq = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.map_or(1, |input| input.seq + 1);
+	let initial = input_ids(f, run.id).await;
 	let short_name = "s.wav";
 	let long_name = format!("{}.wav", "x".repeat(251));
-	let short_label = format!("Run message {seq} attachment: {short_name}");
+	// The sequence belongs to the table. A rejected insert can also advance it.
+	let short_label = aidash_application::execution::media::run_message_label(i64::MAX, short_name);
 	let entry = f
 		.registry
 		.get(
@@ -308,7 +324,7 @@ async fn verify_attachment_labels_count_toward_admission(
 		&model,
 		json!({"run_message":""}),
 		vec![
-			ContentPart::Text(short_label),
+			short_label,
 			ContentPart::Audio {
 				format: "wav".into(),
 				bytes: vec![],
@@ -348,13 +364,7 @@ async fn verify_attachment_labels_count_toward_admission(
 			.unwrap()
 			.contains("context window")
 	);
-	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	assert_eq!(input_ids(f, run.id).await, initial);
 	let (status, sent) = common::post(
 		app,
 		member,
@@ -363,14 +373,12 @@ async fn verify_attachment_labels_count_toward_admission(
 	)
 	.await;
 	assert_eq!(status, 200, "{sent}");
-	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.len(),
-		1
-	);
+	let accepted = input_ids(f, run.id).await;
+	assert!(accepted.starts_with(&initial));
+	assert_eq!(accepted.len(), initial.len() + 1);
+	let (seq, message, _) = accepted.last().unwrap();
+	assert!(*seq > initial.last().map_or(0, |input| input.0));
+	assert!(message.is_some());
 }
 
 async fn verify_expired_route_retry(
@@ -430,36 +438,26 @@ async fn verify_expired_route_retry(
 	let key = Uuid::new_v4();
 	let input = json!({"content":"retry", "idempotency_key":key, "attachment_ids":[image["id"]]});
 	let path = format!("/api/executions/{}/message", run.id);
+	let initial = input_ids(f, run.id).await;
 	let (status, body) = common::post(app, member, &path, input.clone()).await;
 	assert_eq!(status, 200, "{body}");
+	let accepted = input_ids(f, run.id).await;
+	assert_eq!(accepted.len(), initial.len() + 1);
+	assert!(accepted.starts_with(&initial));
 	let expired = (route_expires_at - chrono::Utc::now() + chrono::Duration::seconds(1))
 		.to_std()
 		.unwrap_or_default();
 	tokio::time::sleep(expired).await;
 	let (status, body) = common::post(app, member, &path, input).await;
 	assert_eq!(status, 200, "{body}");
-	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.len(),
-		1
-	);
+	assert_eq!(input_ids(f, run.id).await, accepted);
 	assert!(worker.worker_once().await.unwrap());
 	assert!(worker.worker_once().await.unwrap());
 	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED");
 	assert_eq!(paused.phase().as_str(), "THINKING");
 	assert_eq!(paused.context.media_inferred_seq, 0);
-	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.len(),
-		1
-	);
+	assert_eq!(input_ids(f, run.id).await, accepted);
 }
 
 async fn verify_separate_format_routes(
@@ -638,7 +636,8 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		.await
 		.unwrap();
 	model.version = "1.0.1".into();
-	// Final media batches include the Native history and the full tool set.
+	// The ten-image request needs about 90k with the full tool set, Native
+	// history and Reply Room. Keep the paired audio clips over the window.
 	model.config["context_window"] = json!(96_000);
 	model.config["modalities"] = json!(["text", "image", "audio"]);
 	model.config["media_routes"] = json!([{

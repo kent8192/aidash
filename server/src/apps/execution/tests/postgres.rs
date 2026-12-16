@@ -8,6 +8,8 @@ use reinhardt::test::fixtures::server::TestServerGuard;
 use upstream_fixtures::{reply, upstream};
 #[path = "support/fixtures.rs"]
 mod common;
+#[path = "support/management.rs"]
+mod management;
 use aidash_server::{
 	config::Config,
 	domain::*,

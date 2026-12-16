@@ -613,6 +613,29 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(Into::into)
 	}
+	async fn previous_cache_request(
+		&self,
+		run: &Run,
+		attempt: Uuid,
+		purpose: aidash_domain::provider::usage::UsagePurpose,
+		role: Option<aidash_domain::model_call::Purpose>,
+	) -> Result<aidash_domain::provider::cache::Previous> {
+		self.store
+			.previous_cache_request(&self.scope, run.id, attempt, purpose, role)
+			.await
+			.map_err(Into::into)
+	}
+	async fn record_cache_diagnostic(
+		&self,
+		run: &Run,
+		attempt: Uuid,
+		diagnostic: &aidash_domain::provider::cache::Diagnostic,
+	) -> Result<()> {
+		self.store
+			.record_cache_diagnostic(&self.scope, run.id, attempt, diagnostic)
+			.await
+			.map_err(Into::into)
+	}
 	async fn complete_usage_record(
 		&self,
 		run: &Run,
@@ -2020,11 +2043,6 @@ impl ExecutionEnvironment for Environment<'_> {
 		})
 	}
 	async fn cache_scope(&self, run: &Run) -> Result<aidash_domain::projection::CacheScope> {
-		let keys = self.federation.store.cache_salt.as_ref().ok_or_else(|| {
-			aidash_application::Error::Invalid(
-				"this node has no Cache Salt Key for Native Runs".into(),
-			)
-		})?;
 		// The executing node's local Tenant: the worker's Access for scoped and
 		// remote Runs (the receiver's mapped Tenant), otherwise the Tenant that
 		// owns the local thread.
@@ -2032,10 +2050,9 @@ impl ExecutionEnvironment for Environment<'_> {
 			Some(authority) => authority.guard.tenant().await,
 			None => self.federation.store.thread_tenant(run.thread_id).await?,
 		};
-		Ok(aidash_domain::projection::CacheScope {
-			tenant,
-			key_version: keys.current(),
-		})
+		self.federation
+			.store
+			.native_cache_scope(run.context.cache_pin, tenant)
 	}
 
 	async fn run_message_limit(&self, run: &Run) -> Result<usize> {

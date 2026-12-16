@@ -935,6 +935,16 @@ impl RuntimeTasks {
 							}
 						}
 						for _ in 0..16 {
+							match retention.prune_cache_diagnostics(chrono::Utc::now()).await {
+								Ok(pruned) if pruned > 0 => continue,
+								Ok(_) => break,
+								Err(_) => {
+									tracing::warn!("cache evidence retention cleanup failed");
+									break;
+								}
+							}
+						}
+						for _ in 0..16 {
 							match retention.prune_inference_progress().await {
 								Ok(pruned) if pruned > 0 => continue,
 								Ok(_) => break,
@@ -2876,7 +2886,9 @@ impl aidash_application::ports::registry::workbench::sandbox::admission::Sandbox
 				"Workbench tests do not support Tenant Provider Credentials".into(),
 			));
 		}
-		let provider = aidash_integrations::inference::provider(
+		// Unsalted Workbench requests retain their original wire format.
+		// Supply keys for a private diagnostic MAC on the executing Node.
+		let provider = aidash_integrations::inference::salted_provider(
 			self.clients.clone(),
 			model.clone(),
 			self.keyless.clone(),
@@ -2884,6 +2896,7 @@ impl aidash_application::ports::registry::workbench::sandbox::admission::Sandbox
 				tenant: tenant.to_owned(),
 				..Default::default()
 			},
+			self.store.cache_salt.clone(),
 		)?;
 		Ok(Arc::new(
 			crate::apps::execution::repositories::model_calls::WorkbenchProvider {

@@ -231,7 +231,7 @@ pub(crate) fn request_body(
 /// `instructions` before `input` anyway, so for them only the message
 /// wrapper changes. A body without an `input` array keeps them top-level
 /// rather than losing them.
-fn lead_with_instructions(body: &mut Value, text: &str) {
+pub(super) fn lead_with_instructions(body: &mut Value, text: &str) {
 	let moved = match body["input"].as_array_mut() {
 		Some(items) => {
 			if !text.is_empty() {
@@ -252,7 +252,7 @@ fn lead_with_instructions(body: &mut Value, text: &str) {
 /// resending it would be rejected; it is left out of every request alike, so
 /// the cached prefix stays stable. Other Responses routes resend items as
 /// received (#942).
-fn drop_unreplayable_reasoning(body: &mut Value) {
+pub(super) fn drop_unreplayable_reasoning(body: &mut Value) {
 	if let Some(items) = body["input"].as_array_mut() {
 		items.retain(|item| {
 			item["type"] != "reasoning"
@@ -307,7 +307,22 @@ impl ModelProvider for ResponsesProvider {
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
-		let deadline = self.config.request_timeout()?;
+		aidash_application::model_calls::PlanRetry::unmetered(self, request, progress).await
+	}
+
+	async fn infer_attempt(
+		&self,
+		mut request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> Result<ModelResponse> {
+		let timeout = self.config.request_timeout()?;
+		let now = std::time::Instant::now();
+		let until = retry.deadline().unwrap_or_else(|| now + timeout);
+		let deadline = until.saturating_duration_since(now);
+		if deadline.is_zero() {
+			return Err(Error::InferenceStalled);
+		}
 		let stall = self.config.stream_stall_timeout()?;
 		tokio::time::timeout(deadline, async {
 			request.validate()?;
@@ -324,7 +339,8 @@ impl ModelProvider for ResponsesProvider {
 					&self.context,
 					&request.provider_tools,
 				)?;
-				self.infer_plan(&request, progress, deadline, stall).await
+				self.infer_plan(&mut request, progress, until, stall, retry)
+					.await
 			} else {
 				self.infer_openrouter(&request, progress, deadline, stall)
 					.await
@@ -346,10 +362,11 @@ impl ResponsesProvider {
 	/// OpenAI's plan Responses API, with the Plan Connection refresh rules.
 	async fn infer_plan(
 		&self,
-		request: &ModelRequest,
+		request: &mut ModelRequest,
 		progress: &dyn InferenceProgressSink,
-		deadline: std::time::Duration,
+		until: std::time::Instant,
 		stall: std::time::Duration,
+		retry: &mut aidash_application::model_calls::PlanRetry,
 	) -> Result<ModelResponse> {
 		for part in &request.content_parts {
 			let modality = match part {
@@ -388,87 +405,96 @@ impl ResponsesProvider {
 		let source = self.source();
 		// OpenAI may reject an access token that has not expired; one
 		// forced refresh may follow before the owner is asked to reconnect.
-		for attempt in 0..2 {
-			let access = self
-				.access
-				.resolve(&context, &self.config.endpoint, &source)
-				.await?;
-			#[cfg(feature = "test-support")]
-			let access = plan_endpoint_for_test::apply(&self.config.model_id, access);
-			let client = self.clients.select(&access)?;
-			let mut call = client
-				.post(format!(
-					"{}/responses",
-					access.endpoint.trim_end_matches('/')
-				))
-				.timeout(deadline)
-				.bearer_auth(access.bearer.expose_secret());
-			if let Some(session) = &session {
-				call = call.header("session-id", session);
-			}
-			progress.offer_request(
-				aidash_domain::model::WireApi::Responses,
-				&self.config.provider,
-				&body,
-				session.as_deref(),
-			);
-			let started = std::time::Instant::now();
-			let response = tokio::time::timeout(stall, call.json(&body).send())
-				.await
-				.map_err(|_| Error::InferenceStalled)?
-				.map_err(crate::keyless::send_error)?;
-			metrics::histogram!("aidash_model_response_headers_seconds")
-				.record(started.elapsed().as_secs_f64());
-			if response.status().is_success() {
-				let result = read_stream(response, progress, stall, false).await;
-				// A rejected bearer reported after the stream opened still
-				// needs its refresh or reconnection. Progress was shown, so
-				// this call is not replayed; a refreshed token serves the
-				// next attempt.
-				let disposition = match result {
-					Err(Error::Plan(Failure::Ineligible)) => Some(Disposition::MarkIneligible),
-					Err(Error::Plan(Failure::NeedsReconnection)) => {
-						Some(Disposition::RefreshThenReconnect)
-					}
-					_ => None,
-				};
-				if let Some(disposition) = disposition
-					&& self.access.plan_rejected(&context, disposition).await?
-				{
-					return Err(plan_unavailable());
-				}
-				return result;
-			}
-			let status = response.status().as_u16();
-			let body = crate::response::json::<Value>(response, 16_384).await.ok();
-			if let Some(error) = super::exposure_rejection(status, body.as_ref(), request) {
-				return Err(error);
-			}
-			let rejection = plan_rejection(status, body.as_ref());
-			match rejection.disposition {
-				Some(Disposition::RefreshThenReconnect) if attempt == 0 => {
-					if self
-						.access
-						.plan_rejected(&context, Disposition::RefreshThenReconnect)
-						.await?
-					{
-						continue;
-					}
-				}
-				// OpenAI asks for a new sign-in only after a terminal refresh
-				// error or a confirmed revocation; a freshly refreshed token's
-				// rejection is neither, so it is retried as unavailability.
-				Some(Disposition::RefreshThenReconnect) => return Err(plan_unavailable()),
-				Some(Disposition::MarkIneligible) => {
-					self.access
-						.plan_rejected(&context, Disposition::MarkIneligible)
-						.await?;
-				}
-				_ => {}
-			}
-			return Err(rejection.error);
+		let access = self
+			.access
+			.resolve(&context, &self.config.endpoint, &source)
+			.await?;
+		#[cfg(feature = "test-support")]
+		let access = plan_endpoint_for_test::apply(&self.config.model_id, access);
+		let client = self.clients.select(&access)?;
+		let mut call = client
+			.post(format!(
+				"{}/responses",
+				access.endpoint.trim_end_matches('/')
+			))
+			.timeout(until.saturating_duration_since(std::time::Instant::now()))
+			.bearer_auth(access.bearer.expose_secret());
+		if let Some(session) = &session {
+			call = call.header("session-id", session);
 		}
-		Err(plan_unavailable())
+		progress.offer_request(
+			aidash_domain::model::WireApi::Responses,
+			&self.config.provider,
+			&body,
+			session.as_deref(),
+		);
+		let started = std::time::Instant::now();
+		let response = tokio::time::timeout(
+			stall,
+			call.header(reqwest::header::CONTENT_TYPE, "application/json")
+				.body(super::cache::encode(
+					&body,
+					request,
+					&self.config.provider,
+					session.as_deref(),
+					self.cache_salt.as_ref(),
+					progress,
+				)?)
+				.send(),
+		)
+		.await
+		.map_err(|_| Error::InferenceStalled)?
+		.map_err(crate::keyless::send_error)?;
+		metrics::histogram!("aidash_model_response_headers_seconds")
+			.record(started.elapsed().as_secs_f64());
+		if response.status().is_success() {
+			let result = read_stream(response, progress, stall, false).await;
+			// A rejected bearer reported after the stream opened still
+			// needs its refresh or reconnection. Progress was shown, so
+			// this call is not replayed; a refreshed token serves the
+			// next attempt.
+			let disposition = match result {
+				Err(Error::Plan(Failure::Ineligible)) => Some(Disposition::MarkIneligible),
+				Err(Error::Plan(Failure::NeedsReconnection)) => {
+					Some(Disposition::RefreshThenReconnect)
+				}
+				_ => None,
+			};
+			if let Some(disposition) = disposition
+				&& self.access.plan_rejected(&context, disposition).await?
+			{
+				return Err(plan_unavailable());
+			}
+			return result;
+		}
+		let status = response.status().as_u16();
+		let body = crate::response::json::<Value>(response, 16_384).await.ok();
+		if let Some(error) = super::exposure_rejection(status, body.as_ref(), request) {
+			return Err(error);
+		}
+		let rejection = plan_rejection(status, body.as_ref());
+		match rejection.disposition {
+			Some(Disposition::RefreshThenReconnect) if retry.deadline().is_none() => {
+				if self
+					.access
+					.plan_rejected(&context, Disposition::RefreshThenReconnect)
+					.await?
+				{
+					return Err(retry.refreshed(std::mem::take(request), until));
+				}
+			}
+			// OpenAI asks for a new sign-in only after a terminal refresh
+			// error or a confirmed revocation; a freshly refreshed token's
+			// rejection is neither, so it is retried as unavailability.
+			Some(Disposition::RefreshThenReconnect) => return Err(plan_unavailable()),
+			Some(Disposition::MarkIneligible) => {
+				self.access
+					.plan_rejected(&context, Disposition::MarkIneligible)
+					.await?;
+			}
+			_ => {}
+		}
+		Err(rejection.error)
 	}
 
 	/// OpenRouter's Responses API, authenticated by the Tenant's Provider
@@ -574,7 +600,15 @@ impl ResponsesProvider {
 				access.endpoint.trim_end_matches('/')
 			))
 			.timeout(deadline)
-			.json(&body);
+			.header(reqwest::header::CONTENT_TYPE, "application/json")
+			.body(super::cache::encode(
+				&body,
+				request,
+				&self.config.provider,
+				session.as_deref(),
+				self.cache_salt.as_ref(),
+				progress,
+			)?);
 		if !access.bearer.expose_secret().is_empty() {
 			call = call.bearer_auth(access.bearer.expose_secret());
 		}
