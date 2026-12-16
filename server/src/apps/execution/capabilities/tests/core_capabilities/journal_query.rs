@@ -94,6 +94,25 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 				tokio::time::advance(std::time::Duration::from_secs(5)).await;
 				tokio::time::resume();
 			}
+			if path.starts_with("/v1/sessions/") || path.ends_with("/cancel") || path.ends_with("/ack") {
+				// An independent writer must be able to take both locks before
+				// the Runner answers, even during reclamation.
+				use reinhardt::query::{LockBehavior, LockType};
+				for (table, filter) in [
+					("task_executions", Expr::col("id").eq(Expr::value(run_id))),
+					("core_records", Expr::col("kind").eq("journal_session")),
+				] {
+					let query = Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new(table))
+						.and_where(filter)
+						.lock(LockType::Update)
+						.lock_behavior(LockBehavior::Nowait)
+						.to_string(PostgresQueryBuilder);
+					sqlx::query(&query).fetch_one(&driver).await
+						.unwrap_or_else(|error| panic!("{table} locked during {path}: {error}"));
+				}
+			}
 			if change {
 				let event = serde_json::to_value(ContextEvent::ModelMediaObservation {
 					text: "changed during cell".into(), through_seq: None, truncated: false,
