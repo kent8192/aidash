@@ -416,3 +416,72 @@ async fn sweep_node_loss_applies_to_free_pods_before_replaying_the_busy_one(
 	assert_eq!(replay[0].state, PodState::Lost.as_str());
 	assert_eq!(replay[1].generation, after[1].generation);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_retake_keeps_a_locked_newest_checkpoint_and_visits_the_next_layer(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_domain::scratch::lifecycle::CheckpointKey;
+	let db = database.await;
+	let rig = Rig::new(&db, None).await;
+	let (a, first) = running_layer(&rig, "first").await;
+	let (b, second) = running_layer(&rig, "second").await;
+	// Drive failures through the reducer. Only the most recent request of
+	// each slot is due when the maintenance clock ticks.
+	let now = lifecycle::clock(Utc::now());
+	for (task, layer, due) in [(a, first, false), (a, first, true), (b, second, true)] {
+		let stint_id = rig.stint(task).await;
+		let requested = rig.step(layer, Event::StintEnded { stint_id }, now).await;
+		rig.step(
+			layer,
+			Event::SaveFailed {
+				checkpoint: CheckpointKey::Stint(stint_id),
+				task_generation: requested.step.slot.layer.task_generation,
+				counted: true,
+			},
+			now,
+		)
+		.await;
+		if due {
+			let mut checkpoint = rig.rows(layer).await.checkpoints.pop().unwrap();
+			assert_eq!(checkpoint.state, "lost");
+			assert_eq!(checkpoint.attempts, 1);
+			checkpoint.retry_at = Some(now - chrono::Duration::seconds(5));
+			let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+			LayerCheckpoint::objects()
+				.save_with_executor(&mut *tx, &checkpoint)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+	}
+	let before = rig.rows(first).await.checkpoints;
+	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	assert_eq!(
+		LayerCheckpoint::objects()
+			.filter(LayerCheckpoint::field_id().eq(before[1].id))
+			.select_for_update()
+			.all_with_executor(&mut *holder)
+			.await
+			.unwrap()
+			.len(),
+		1
+	);
+	timeout(Duration::from_secs(5), events::tick(&rig.store))
+		.await
+		.unwrap()
+		.unwrap();
+	let peer = rig.rows(second).await.checkpoints;
+	assert_eq!(peer[0].state, "pending");
+	assert!(peer[0].requested);
+	holder.rollback().await.unwrap();
+	assert_eq!(rig.rows(first).await.checkpoints, before);
+	events::tick(&rig.store).await.unwrap();
+	let after = rig.rows(first).await.checkpoints;
+	assert_eq!(after[0], before[0]);
+	assert_eq!(after[1].state, "pending");
+	assert!(after[1].requested);
+	assert_eq!(after[1].attempts, 1);
+	assert!(after[1].retry_at.unwrap() > now);
+}

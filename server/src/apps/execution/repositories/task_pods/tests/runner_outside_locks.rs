@@ -563,3 +563,54 @@ async fn sweep_late_snapshot_cannot_acknowledge_a_new_delivery_lease(
 	assert_eq!(due(&rig, layer).await, vec![replacement]);
 	assert_eq!(rig.rows(layer).await.checkpoints, pending);
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_stale_stint_request_does_not_delay_the_current_final_snapshot(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let (rig, control, _server) = barrier_runner(&db, tar(&[]), false).await;
+	let task = rig.task().await;
+	let (layer, placed) = rig.place(task).await;
+	let now = lifecycle::clock(Utc::now());
+	rig.step(layer, observed(&placed, started("closing"), now), now)
+		.await;
+	let stint_id = rig.stint(task).await;
+	rig.step(layer, Event::StintEnded { stint_id }, now).await;
+	rig.end_task(task).await;
+	rig.step(layer, Event::TaskEnded { stop_at: now }, now)
+		.await;
+	rig.step(
+		layer,
+		observed(
+			&placed,
+			ObservationKind::PodGone {
+				uid: "uid-1".into(),
+				reason: PodEndReason::Stopped,
+			},
+			now,
+		),
+		now,
+	)
+	.await;
+	let pending = rig.slot(layer).await;
+	assert_ne!(pending.layer.task_generation, placed.fence.task_generation);
+	assert_eq!(pending.checkpoints.len(), 2);
+	assert!(pending.checkpoints.iter().all(|c| c.requested));
+	timeout(CONCURRENT_TIMEOUT, outbox::run_layer_now(&rig.store, layer))
+		.await
+		.unwrap()
+		.unwrap();
+	let saved = rig.slot(layer).await;
+	assert_eq!(saved.layer.state, LayerState::Releasing);
+	assert_eq!(
+		saved.newest_saved().unwrap().key,
+		aidash_domain::scratch::lifecycle::CheckpointKey::Final(saved.layer.task_generation)
+	);
+	assert_eq!(control.calls().len(), 1);
+	assert!(matches!(
+		rig.commands(layer).await.as_slice(),
+		[Command::DeleteVolume { .. }]
+	));
+}
