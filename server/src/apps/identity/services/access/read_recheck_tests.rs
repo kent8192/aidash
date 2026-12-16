@@ -3382,22 +3382,8 @@ async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
 
 	let fx = fixture(database.await, 0).await;
 	let origin = finished_run(&fx).await;
-	sqlx::query(
-		"INSERT INTO authorization_task_origins
-		(task_id, source_run_id, tenant, root_subject, subject_chain)
-		VALUES ($1,$2,'acme','reader',ARRAY['reader','helper'])",
-	)
-	.bind(fx.task)
-	.bind(origin)
-	.execute(fx.driver())
-	.await
-	.unwrap();
-	sqlx::query("UPDATE threads SET incoming_admission=$1 WHERE id=$2")
-		.bind(fx.run)
-		.bind(fx.thread)
-		.execute(fx.driver())
-		.await
-		.unwrap();
+	record_task_origin(&fx, fx.task, origin).await;
+	admit_card(&fx, fx.thread, fx.run).await;
 
 	let mut tx = fx
 		.store
@@ -3431,14 +3417,71 @@ async fn remote_post_reaches_only_the_task_origin_even_after_thread_admission(
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let recipients: Vec<Uuid> = sqlx::query_scalar(
-		"SELECT run_id FROM authorization_run_inputs WHERE resource_kind='message' AND resource_id=$1",
+	assert_eq!(
+		recipients_of(&fx, "message", message.id).await,
+		vec![origin]
+	);
+}
+
+/// The Task `task` was created by the Run `source`.
+async fn record_task_origin(fixture: &Fixture, task: Uuid, source: Uuid) {
+	sqlx::query(
+		&Query::insert()
+			.into_table(Alias::new("authorization_task_origins"))
+			.columns(
+				[
+					"task_id",
+					"source_run_id",
+					"tenant",
+					"root_subject",
+					"subject_chain",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(task))
+					.expr(Expr::value(source))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value("reader"))
+					.expr(crate::database::text_array(["reader", "helper"]))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
 	)
-	.bind(message.id)
-	.fetch_all(fx.driver())
+	.execute(fixture.driver())
 	.await
 	.unwrap();
-	assert_eq!(recipients, vec![origin]);
+}
+
+/// `thread` becomes a receiving Card whose admitted Run is `run`.
+async fn admit_card(fixture: &Fixture, thread: Uuid, run: Uuid) {
+	sqlx::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value_expr(Alias::new("incoming_admission"), Expr::value(run))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(fixture.driver())
+	.await
+	.unwrap();
+}
+
+/// The Runs that received one record as a Run Input.
+async fn recipients_of(fixture: &Fixture, kind: &str, id: Uuid) -> Vec<Uuid> {
+	sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("run_id"))
+			.from(Alias::new("authorization_run_inputs"))
+			.and_where(Expr::col("resource_kind").eq(Expr::value(kind)))
+			.and_where(Expr::col("resource_id").eq(Expr::value(id)))
+			.order_by(Alias::new("run_id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(fixture.driver())
+	.await
+	.unwrap()
 }
 
 /// A Run admitted from a peer: its Task and Thread IDs are the Home's.
@@ -3450,17 +3493,58 @@ async fn peer_admission(fixture: &Fixture, home_thread: Uuid) -> Uuid {
 	.unwrap();
 	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
 	let run = Uuid::new_v4();
-	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'fixture','1.0.0','COMPLETED',$6,1)").bind(run).bind(Uuid::new_v4()).bind(home_thread).bind(&node).bind(DEPLOYMENT).bind(pending).execute(fixture.driver()).await.unwrap();
+	sqlx::query(
+		&Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"pending",
+					"revision",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(run))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(Uuid::new_v4()))
+					.expr(Expr::value(home_thread))
+					.expr(Expr::value(node))
+					.expr(Expr::value(DEPLOYMENT))
+					.expr(Expr::value("fixture"))
+					.expr(Expr::value("1.0.0"))
+					.expr(Expr::value("COMPLETED"))
+					.expr(Expr::value(pending))
+					.expr(Expr::value(1_i64))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(fixture.driver())
+	.await
+	.unwrap();
 	run
 }
 
 async fn run_inputs_of(fixture: &Fixture, run: Uuid, kind: &str) -> Vec<Uuid> {
 	sqlx::query_scalar(
-		"SELECT resource_id FROM authorization_run_inputs
-		 WHERE run_id=$1 AND resource_kind=$2 ORDER BY resource_id",
+		&Query::select()
+			.column(Alias::new("resource_id"))
+			.from(Alias::new("authorization_run_inputs"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("resource_kind").eq(Expr::value(kind)))
+			.order_by(Alias::new("resource_id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder),
 	)
-	.bind(run)
-	.bind(kind)
 	.fetch_all(fixture.driver())
 	.await
 	.unwrap()
@@ -3495,19 +3579,53 @@ async fn a_peer_task_id_published_elsewhere_refuses_the_admission(
 	.unwrap();
 	tx.commit().await.unwrap();
 	// A Task of another Tenant, which this Tenant cannot see.
-	sqlx::query("INSERT INTO tenants (name,personal,created_at,created_by_kind) VALUES ('other',false,clock_timestamp(),'deployment_administrator')").execute(fx.driver()).await.unwrap();
 	let foreign = Uuid::new_v4();
-	sqlx::query(
-		"INSERT INTO authorization_publications
-		(resource_kind,resource_id,tenant,thread_id,producer_run_id,audience_scope,audience_id,subnode_handoff,created_at)
-		VALUES ('task',$1,'other',$2,NULL,'run',$3,false,clock_timestamp())",
-	)
-	.bind(foreign)
-	.bind(Uuid::new_v4())
-	.bind(Uuid::new_v4())
-	.execute(fx.driver())
-	.await
-	.unwrap();
+	for statement in [
+		Query::insert()
+			.into_table(Alias::new("tenants"))
+			.columns(["name", "personal", "created_at", "created_by_kind"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value("other"))
+					.expr(Expr::value(false))
+					.expr(Expr::cust("clock_timestamp()"))
+					.expr(Expr::value("deployment_administrator"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table(Alias::new("authorization_publications"))
+			.columns(
+				[
+					"resource_kind",
+					"resource_id",
+					"tenant",
+					"thread_id",
+					"producer_run_id",
+					"audience_scope",
+					"audience_id",
+					"subnode_handoff",
+					"created_at",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value("task"))
+					.expr(Expr::value(foreign))
+					.expr(Expr::value("other"))
+					.expr(Expr::value(Uuid::new_v4()))
+					.expr(Expr::value(Option::<Uuid>::None))
+					.expr(Expr::value("run"))
+					.expr(Expr::value(Uuid::new_v4()))
+					.expr(Expr::value(false))
+					.expr(Expr::cust("clock_timestamp()"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	] {
+		sqlx::query(&statement).execute(fx.driver()).await.unwrap();
+	}
 
 	for task in [local, foreign] {
 		let mut tx = fx.store.pool.begin(&scope).await.unwrap();
@@ -3608,12 +3726,7 @@ async fn a_remote_post_without_a_local_recipient_reaches_no_run_and_replays_noth
 
 	// The Card is admitted only after the post. Its replay must not
 	// address the post to that Run.
-	sqlx::query("UPDATE threads SET incoming_admission=$1 WHERE id=$2")
-		.bind(fx.run)
-		.bind(fx.thread)
-		.execute(fx.driver())
-		.await
-		.unwrap();
+	admit_card(&fx, fx.thread, fx.run).await;
 	let mut tx = fx.store.pool.begin(&scope).await.unwrap();
 	let (replayed, inserted) = fx
 		.store
@@ -3631,18 +3744,16 @@ async fn a_remote_post_without_a_local_recipient_reaches_no_run_and_replays_noth
 	assert!(!inserted);
 	assert_eq!(replayed.id, message.id);
 
-	let recipients: Vec<Uuid> = sqlx::query_scalar(
-		"SELECT run_id FROM authorization_run_inputs WHERE resource_kind='message' AND resource_id=$1",
-	)
-	.bind(message.id)
-	.fetch_all(fx.driver())
-	.await
-	.unwrap();
+	let recipients = recipients_of(&fx, "message", message.id).await;
 	assert!(recipients.is_empty(), "{recipients:?}");
 	let published: i64 = sqlx::query_scalar(
-		"SELECT count(*) FROM authorization_publications WHERE resource_kind='message' AND resource_id=$1",
+		&Query::select()
+			.expr(Expr::cust("COUNT(*)"))
+			.from(Alias::new("authorization_publications"))
+			.and_where(Expr::col("resource_kind").eq(Expr::value("message")))
+			.and_where(Expr::col("resource_id").eq(Expr::value(message.id)))
+			.to_string(PostgresQueryBuilder),
 	)
-	.bind(message.id)
 	.fetch_one(fx.driver())
 	.await
 	.unwrap();

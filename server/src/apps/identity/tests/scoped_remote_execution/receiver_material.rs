@@ -1,6 +1,17 @@
 //! Receiver material is pinned and read under the live authority of a Remote Grant.
 use super::*;
 use aidash_domain::federation::tool_lists::DEFAULT_TOOLS;
+use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+
+/// `columns` of the rows in `table` that name one record.
+fn rows_naming(table: &str, columns: &[&str], kind: &str, id: Uuid) -> String {
+	Query::select()
+		.columns(columns.iter().map(|column| Alias::new(*column)))
+		.from(Alias::new(table))
+		.and_where(Expr::col("resource_kind").eq(Expr::value(kind)))
+		.and_where(Expr::col("resource_id").eq(Expr::value(id)))
+		.to_string(PostgresQueryBuilder)
+}
 
 fn registration_path(peer: &Federation) -> String {
 	let node = aidash_domain::nodes::NodeName::derived("acme");
@@ -676,12 +687,16 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 				.await
 				.unwrap()
 				.thread_id;
-		sqlx::query("UPDATE threads SET incoming_admission=$1 WHERE id=$2")
-			.bind(run)
-			.bind(thread)
-			.execute(home)
-			.await
-			.unwrap();
+		sqlx::query(
+			&Query::update()
+				.table(Alias::new("threads"))
+				.value_expr(Alias::new("incoming_admission"), Expr::value(run))
+				.and_where(Expr::col("id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(home)
+		.await
+		.unwrap();
 	}
 	let path = "/federation/v0.1/scoped/execution/deliveries/commit";
 	let (status, committed) =
@@ -701,21 +716,22 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 	let attachment: Uuid =
 		serde_json::from_value(receipt["files"][0]["attachment_id"].clone()).unwrap();
 	for (kind, id) in [("message", message), ("attachment", attachment)] {
-		let outputs: Vec<Uuid> = sqlx::query_scalar(
-			"SELECT grant_id FROM authorization_remote_outputs WHERE resource_kind=$1 AND resource_id=$2",
-		)
-		.bind(kind)
-		.bind(id)
+		let outputs: Vec<Uuid> = sqlx::query_scalar(&rows_naming(
+			"authorization_remote_outputs",
+			&["grant_id"],
+			kind,
+			id,
+		))
 		.fetch_all(home)
 		.await
 		.unwrap();
 		assert_eq!(outputs, vec![p.grant]);
-		let addressed: Vec<(String, Uuid)> = sqlx::query_as(
-			"SELECT audience_scope, audience_id FROM authorization_publications
-			 WHERE resource_kind=$1 AND resource_id=$2",
-		)
-		.bind(kind)
-		.bind(id)
+		let addressed: Vec<(String, Uuid)> = sqlx::query_as(&rows_naming(
+			"authorization_publications",
+			&["audience_scope", "audience_id"],
+			kind,
+			id,
+		))
 		.fetch_all(home)
 		.await
 		.unwrap();
@@ -727,11 +743,12 @@ async fn the_home_checks_its_request_before_staging_a_message_without_a_delegati
 				.collect::<Vec<_>>(),
 			"{kind} must not be replayed to future Thread members"
 		);
-		let inputs: Vec<Uuid> = sqlx::query_scalar(
-			"SELECT run_id FROM authorization_run_inputs WHERE resource_kind=$1 AND resource_id=$2",
-		)
-		.bind(kind)
-		.bind(id)
+		let inputs: Vec<Uuid> = sqlx::query_scalar(&rows_naming(
+			"authorization_run_inputs",
+			&["run_id"],
+			kind,
+			id,
+		))
 		.fetch_all(home)
 		.await
 		.unwrap();
