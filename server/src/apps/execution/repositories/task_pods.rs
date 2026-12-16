@@ -512,13 +512,16 @@ async fn place_locked(
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.order_by(&["id"]);
 	let mut pods = if crate::database::sweep::active() {
-		ledger.select_for_update().nowait()
+		ledger
+			.select_for_update()
+			.nowait()
+			.all_with_executor(&mut **tx)
+			.await
 	} else {
 		// lock-wait: interactive placement must charge the complete Pod budget.
-		ledger.select_for_update()
+		let locked = ledger.select_for_update();
+		locked.all_with_executor(&mut **tx).await
 	}
-	.all_with_executor(&mut **tx)
-	.await
 	.map_err(DbError::from)?;
 	// An expired sibling is still charged until its retirement is observed.
 	// Fence it through the same reducer and roll back the entire attempt on

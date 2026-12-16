@@ -380,24 +380,30 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 	Locked::slot_in(&mut *tx, &found.tenant, found.scratch_space_id).await?;
 	let required = TaskPod::objects().filter(TaskPod::field_layer_id().eq(Some(layer_id)));
 	let pod = if crate::database::sweep::active() {
-		required.select_for_update().nowait()
+		required
+			.select_for_update()
+			.nowait()
+			.all_with_executor(&mut *tx)
+			.await
 	} else {
 		// lock-wait: foreground changes require every row of this slot until commit.
-		required.select_for_update()
+		let locked = required.select_for_update();
+		locked.all_with_executor(&mut *tx).await
 	}
-	.all_with_executor(&mut *tx)
-	.await
 	.map_err(DbError::from)?
 	.pop();
 	let required = TaskLayer::objects().filter(TaskLayer::field_id().eq(layer_id));
 	let Some(layer) = if crate::database::sweep::active() {
-		required.select_for_update().nowait()
+		required
+			.select_for_update()
+			.nowait()
+			.all_with_executor(&mut *tx)
+			.await
 	} else {
 		// lock-wait: foreground changes require every row of this slot until commit.
-		required.select_for_update()
+		let locked = required.select_for_update();
+		locked.all_with_executor(&mut *tx).await
 	}
-	.all_with_executor(&mut *tx)
-	.await
 	.map_err(DbError::from)?
 	.pop() else {
 		return Ok(None);
@@ -406,13 +412,16 @@ pub(crate) async fn load(tx: &mut dyn TransactionExecutor, layer_id: Uuid) -> Re
 		.filter(LayerCheckpoint::field_layer_id().eq(layer_id))
 		.order_by(&["id"]);
 	let mut checkpoints = if crate::database::sweep::active() {
-		required.select_for_update().nowait()
+		required
+			.select_for_update()
+			.nowait()
+			.all_with_executor(&mut *tx)
+			.await
 	} else {
 		// lock-wait: foreground changes require every row of this slot until commit.
-		required.select_for_update()
+		let locked = required.select_for_update();
+		locked.all_with_executor(&mut *tx).await
 	}
-	.all_with_executor(&mut *tx)
-	.await
 	.map_err(DbError::from)?;
 	checkpoints.sort_by_key(|c| c.position);
 	Ok(Some(Rows {
@@ -900,13 +909,16 @@ pub(super) async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Opti
 		.filter(TaskPod::field_layer_id().is_null())
 		.filter(TaskPod::field_task_id().is_null());
 	Ok(if crate::database::sweep::active() {
-		required.select_for_update().nowait()
+		required
+			.select_for_update()
+			.nowait()
+			.all_with_executor(&mut **tx)
+			.await
 	} else {
 		// lock-wait: foreground placement fences the exact unassigned Pod.
-		required.select_for_update()
+		let locked = required.select_for_update();
+		locked.all_with_executor(&mut **tx).await
 	}
-	.all_with_executor(&mut **tx)
-	.await
 	.map_err(DbError::from)?
 	.pop())
 }

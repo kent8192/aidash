@@ -524,26 +524,32 @@ async fn complete_locked(
 			.filter(TaskPod::field_task_id().eq(Some(task.id)))
 			.filter(TaskPod::field_scratch_space_id().eq(space));
 		let pod = if crate::database::sweep::active() {
-			required.select_for_update().nowait()
+			required
+				.select_for_update()
+				.nowait()
+				.all_with_executor(&mut **tx)
+				.await
 		} else {
 			// lock-wait: foreground completion owns the Task until the entire Fold commits.
-			required.select_for_update()
+			let locked = required.select_for_update();
+			locked.all_with_executor(&mut **tx).await
 		}
-		.all_with_executor(&mut **tx)
-		.await
 		.map_err(DbError::from)?
 		.pop();
 		let required = TaskLayer::objects()
 			.filter(TaskLayer::field_task_id().eq(task.id))
 			.filter(TaskLayer::field_scratch_space_id().eq(space));
 		let layer = if crate::database::sweep::active() {
-			required.select_for_update().nowait()
+			required
+				.select_for_update()
+				.nowait()
+				.all_with_executor(&mut **tx)
+				.await
 		} else {
 			// lock-wait: foreground completion owns the Task until the entire Fold commits.
-			required.select_for_update()
+			let locked = required.select_for_update();
+			locked.all_with_executor(&mut **tx).await
 		}
-		.all_with_executor(&mut **tx)
-		.await
 		.map_err(DbError::from)?
 		.pop();
 		(pod, layer)

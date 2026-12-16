@@ -263,13 +263,16 @@ async fn history(
 		.filter(TaskLayer::field_storage_history().is_not_null())
 		.limit(1);
 	let Some(layer) = if crate::database::sweep::active() {
-		required.select_for_update().nowait()
+		required
+			.select_for_update()
+			.nowait()
+			.all_with_executor(tx)
+			.await
 	} else {
 		// lock-wait: foreground placement reads its sizing history under the Space lock.
-		required.select_for_update()
+		let locked = required.select_for_update();
+		locked.all_with_executor(tx).await
 	}
-	.all_with_executor(tx)
-	.await
 	.map_err(DbError::from)?
 	.pop() else {
 		return Ok(None);
