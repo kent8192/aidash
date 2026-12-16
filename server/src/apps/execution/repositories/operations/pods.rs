@@ -137,12 +137,6 @@ async fn context(
 		.ok_or_else(|| NativeError::Conflict("RUNTIME_UNAVAILABLE: no isolated runner".into()))?
 		.image;
 	let mut settings = pod_settings(space, tenant, policy, image)?;
-	// Read before the transaction: it may ask the Runner (#1384 decision 12).
-	let cluster_free = if allocate {
-		task_pods::cluster::largest_free_bytes(store).await
-	} else {
-		None
-	};
 	let mut placement_tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
@@ -165,7 +159,6 @@ async fn context(
 			space.id,
 			task,
 			&mut settings,
-			cluster_free,
 		)
 		.await;
 		match attempt {
@@ -207,6 +200,10 @@ async fn context(
 	settings.task_capacity = None;
 	settings.use_task_placement(&binding);
 	placement_tx.commit().await?;
+	// The outbox sends the Pod's `EnsurePod`; a command waits for the server
+	// to see it Running in its prepared step (#1731), not here, where the
+	// caller holds the Scratch Space.
+	crate::apps::execution::repositories::task_pods::outbox::wake();
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run).await?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
@@ -582,7 +579,10 @@ impl PodOperationRepository for Repository<'_> {
 	}
 
 	async fn context(&self, operation: &PodOperation) -> Result<PodContext> {
-		if operation.state == "prepared" && operation.result.get("placement_wait").is_some() {
+		if operation.state == "prepared"
+			&& (operation.result.get("placement_wait").is_some()
+				|| operation.result.get("placement_recheck").is_some())
+		{
 			self.resume_command(operation, None).await?;
 		}
 		let policy = policy(self.store)?;
@@ -623,6 +623,10 @@ impl PodOperationRepository for Repository<'_> {
 		if defer_for_storage {
 			require_writable_storage(self.store, &operation.tenant, task).await?;
 		}
+		if operation.state == "prepared" {
+			// This background attempt has released its read transaction.
+			task_pods::cluster::largest_free_bytes(self.store).await;
+		}
 		let result = context(
 			self.store,
 			&policy,
@@ -657,19 +661,19 @@ impl PodOperationRepository for Repository<'_> {
 		state: &str,
 		result: &Value,
 	) -> Result<bool> {
-		if operation.state == "prepared"
-			&& state == "submitted"
-			&& let Some(wait) = placement::command_wait(&operation.result)?
-		{
-			// The Runner ensure happened outside Access. Repeat the proof
-			// through publication of the exact send intent.
-			let saved = self
-				.resume_command(operation, Some((result, wait.ticket)))
-				.await?;
-			if saved {
-				placement::recovered(&wait);
+		if operation.state == "prepared" && state == "submitted" {
+			let wait = placement::command_wait(&operation.result)?;
+			if let Some(ticket) = placement::command_ticket(&operation.result, wait.as_ref())? {
+				// Ensure and Running observations happen outside Access. Repeat
+				// the proof through publication of the exact send intent.
+				let saved = self
+					.resume_command(operation, Some((result, ticket)))
+					.await?;
+				if saved && let Some(wait) = &wait {
+					placement::recovered(wait);
+				}
+				return Ok(saved);
 			}
-			return Ok(saved);
 		}
 		self.save_pod(
 			operation.id,
@@ -819,6 +823,10 @@ impl Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		};
+		if state == "prepared" && prior["pod_status"].is_string() {
+			tx.commit().await?;
+			return Ok(false);
+		}
 		// A stale send must not restore `dispatch_pending`. A receipt is marked by
 		// `pod_status`. A send whose outcome is unknown clears the flag without a
 		// receipt, so the next pass polls before it sends again. Submission
@@ -842,12 +850,13 @@ impl Repository<'_> {
 		}
 		let mut result = result.clone();
 		let prior_wait = placement::command_wait(&prior)?;
-		if prior_wait.is_some() && observed.is_none() {
+		let prior_ticket = placement::command_ticket(&prior, prior_wait.as_ref())?;
+		if prior_ticket.is_some() && observed.is_none() {
 			// The caller cannot attest to this generation or ticket.
 			tx.rollback().await?;
 			return Ok(false);
 		}
-		if let Some(wait) = prior_wait.as_ref() {
+		if let Some(prior_ticket) = prior_ticket {
 			if let Some(ticket) = result.get("placement_wait")
 				&& ticket != &prior["placement_wait"]
 			{
@@ -858,17 +867,24 @@ impl Repository<'_> {
 				&Query::select()
 					.expr(crate::database::scope::set_config(
 						"aidash.placement_ticket",
-						wait.ticket.to_string(),
+						prior_ticket.to_string(),
 					))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut *tx)
 			.await?;
-		}
-		if prior_wait.is_some()
-			&& let Some(fields) = result.as_object_mut()
-		{
+			let fields = result.as_object_mut().ok_or_else(|| {
+				NativeError::Conflict("prepared command result must be an object".into())
+			})?;
 			fields.remove("placement_wait");
+			if state == "prepared" {
+				fields.insert(
+					"placement_recheck".into(),
+					Value::String(prior_ticket.to_string()),
+				);
+			} else {
+				fields.remove("placement_recheck");
+			}
 			if fields.get("waiting_reason").and_then(Value::as_str) == Some(placement::REASON) {
 				fields.remove("waiting_reason");
 			}
@@ -1098,7 +1114,7 @@ async fn work_begun(
 				Condition::any()
 					.add(Expr::col("last_stint_id").is_not_null())
 					.add(Expr::col("retained_version_id").is_not_null())
-					.add(Expr::col("released_at").is_not_null())
+					.add(Expr::col("has_volume").eq(Expr::value(false)))
 					.add(Expr::col("result_version_id").is_not_null()),
 			)
 			.limit(1)
@@ -1225,7 +1241,7 @@ pub(crate) async fn capacity_wait_with_live(
 		// The allocation still holds the Space and every Pod in its budget.
 		// Only a placed Task can be stuck provisioning.
 		if kind == WaitKind::Budget {
-			task_pods::retire_provisioning(&mut **tx, space, task).await?;
+			task_pods::retire_provisioning(tx, space, task).await?;
 		}
 		// A Work Queue item gets the same deadline as a single Task (#1503
 		// decision 11). Its Task is released to the queue as "capacity": the
@@ -1255,31 +1271,6 @@ pub(crate) async fn capacity_wait_with_live(
 			waited_seconds: waited.as_secs(),
 		},
 	))
-}
-
-#[cfg(test)]
-pub(crate) async fn test_placement(
-	store: &Store,
-	space: Uuid,
-	run: Uuid,
-	task: Uuid,
-) -> NativeResult<()> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant("acme")?).await?;
-	let space = scratch::hold_for_use(&mut *tx, "acme", space)
-		.await?
-		.unwrap();
-	context(
-		store,
-		&ScratchOperatorPolicy::default(),
-		&space,
-		"acme",
-		run,
-		task,
-		true,
-	)
-	.await?;
-	tx.commit().await?;
-	Ok(())
 }
 
 #[cfg(test)]

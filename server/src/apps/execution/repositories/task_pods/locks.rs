@@ -8,11 +8,12 @@ use reinhardt::query::{
 };
 
 pub(super) async fn space(tx: &mut dyn TransactionExecutor, tenant: &str, id: Uuid) -> Result<()> {
-	match require_space_nowait(tx, tenant, id).await {
-		Err(Error::SweepBusy(_)) if !crate::database::sweep::active() => {
-			Err(Error::TransactionPending)
-		}
-		result => result,
+	if Locked::try_slot_in(tx, tenant, id).await? {
+		Ok(())
+	} else if crate::database::sweep::active() {
+		Err(Error::SweepBusy("Space capacity ledger"))
+	} else {
+		Err(Error::TransactionPending)
 	}
 }
 
@@ -135,13 +136,30 @@ pub(crate) async fn lock_for_finalization(
 	tx: &mut dyn TransactionExecutor,
 	task: &aidash_domain::Task,
 ) -> Result<()> {
-	let (_, space) = lock_thread_space(tx, task.thread_id).await?;
-	layers(&mut *tx, space, task.id, true).await?;
+	let (_, space) = Locked::thread_in(tx, task.thread_id).await?;
+	let ids = layers(&mut *tx, space, task.id, true).await?;
+	dependents(tx, &ids).await?;
 	Ok(())
 }
 
-/// A Space purge cascades beyond live placements, including retained Layers
-/// with no Pod. Reserve the whole deletion set before the first Runner call.
+/// The outbox claims a command before inspecting its slot. A purge holds
+/// the Space first, so it must yield on a busy command, including Warm Pod
+/// commands without a Layer. A lease between calls holds no row lock.
+pub(super) async fn deletion_set(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<()> {
+	space_rows(
+		tx,
+		space,
+		&[
+			"execution_task_pods",
+			"execution_task_layers",
+			"execution_layer_checkpoints",
+			"execution_layer_captures",
+			"execution_task_layer_commands",
+		],
+	)
+	.await
+}
+
 pub(super) async fn space_rows(
 	tx: &mut dyn TransactionExecutor,
 	space: Uuid,

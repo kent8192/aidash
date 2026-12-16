@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|runner-codes|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|runner-codes|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -381,7 +381,122 @@ def check_runner_codes(root):
     return errors
 
 
-FLATTENED = re.compile(r"^\s*External\(\s*String\s*\)\s*,")
+OBSERVATIONS = "crates/aidash-domain/src/scratch/lifecycle/observation.rs"
+
+
+def check_observation_kinds(root):
+    """Every Runner observation kind has a row in the server's transition table (ADR 0217)."""
+    source = (root / OBSERVATIONS).read_text()
+    listed = re.search(r"OBSERVATION_KINDS: &\[&str\] = &\[(.*?)\];", source, re.S)
+    known = set(re.findall(r'"([a-z_]+)"', listed.group(1))) if listed else set()
+    errors = []
+    for path in sorted((root / "runner").glob("*.py")):
+        if path.name.startswith("test"):
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "_observation" and node.args
+                    and isinstance(node.args[0], ast.Constant) and node.args[0].value not in known):
+                errors.append(
+                    f"{path.relative_to(root)}:{node.lineno}: add the observation kind "
+                    f"{node.args[0].value!r} to OBSERVATION_KINDS and the transition table in {OBSERVATIONS}"
+                )
+    return errors
+
+
+# The Runner is stateless for Task Pods and Task Layers (ADR 0217): these files
+# keep no placement, incarnation, claim, storage binding, purge record or
+# waiting-release archive of their own. Kubernetes labels and the server do.
+TASK_POD_FILES = ("runner/task_pods.py", "runner/task_layer.py", "runner/layer_checkpoint.py")
+TASK_POD_STATE_FILES = {
+    "placement.json", "incarnation", "claim.json", "storage.json", "execution-v2-spaces", "waiting-release",
+}
+
+
+def check_runner_task_pod_state(root):
+    """The Runner journal holds operations only; no Task Pod or Task Layer state (ADR 0217)."""
+    errors = []
+    for name in TASK_POD_FILES:
+        path = root / name
+        if not path.is_file():
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Constant) and node.value in TASK_POD_STATE_FILES:
+                errors.append(
+                    f"{name}:{node.lineno}: do not keep {node.value!r} in the Runner journal; report a Runner "
+                    "observation or read the server's values and the Kubernetes labels (ADR 0217)"
+                )
+    return errors
+
+
+# The server writes Task Layer, Task Pod and checkpoint state only through the
+# seam that runs the domain machines (ADR 0217): it loads the slot, calls
+# `lifecycle::next` and stores the result with the commands in one
+# transaction. A write anywhere else bypasses the machine's guards.
+LIFECYCLE_SEAM = "server/src/apps/execution/repositories/task_pods/lifecycle.rs"
+TASK_POD_REPOSITORY = "server/src/apps/execution/repositories/task_pods"
+STATE_TABLES = ("execution_task_layers", "execution_task_pods", "execution_layer_checkpoints")
+STATE_COLUMNS = (
+    "state", "purpose", "outcome", "task_ended", "discarded", "thread_deleted", "has_volume", "claim_uid",
+    "lost", "restore", "phase", "phase_since", "warned", "storage_phase", "storage_target", "storage_held",
+    "storage_clear_since", "generation", "retiring", "ready", "ready_since", "lease_expires_at", "stop_at",
+    "ensured_at", "requested", "retry_at",
+)
+# Rows of the three models are named like this in the repository; a field of
+# another struct (the storage sampler's `self.generation`) is not a row.
+STATE_ASSIGNMENT = re.compile(
+    r"\b(?:layer|pod|row|checkpoint|old|current|found|rows\.layer|current\.layer|found\.layer)"
+    rf"\.({'|'.join(STATE_COLUMNS)})\s*=(?![=>])"
+)
+STATE_UPDATE_VALUE = re.compile(rf'\.value\(\s*"({"|".join(STATE_COLUMNS)})"')
+STATE_SQL = re.compile(
+    rf"\bUPDATE\s+(?:public\.)?({'|'.join(STATE_TABLES)})\b[^;]*?\bSET\b[^;]*?\b({'|'.join(STATE_COLUMNS)})\s*=",
+    re.I | re.S,
+)
+
+
+def _without_test_module(text):
+    """Drop a trailing `#[cfg(test)] mod ...` block: tests may set up rows by hand."""
+    match = re.search(r"(?m)^\s*#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s", text)
+    return text[: match.start()] if match else text
+
+
+def _is_test_path(name):
+    parts = pathlib.PurePosixPath(name).parts
+    return "tests" in parts or name.endswith("/tests.rs")
+
+
+def check_lifecycle_seam(root):
+    """Only the lifecycle seam writes Task Layer, Task Pod and checkpoint state (ADR 0217)."""
+    if not (root / LIFECYCLE_SEAM).is_file():
+        return []
+    errors = []
+    hint = f"apply an Event through {LIFECYCLE_SEAM} instead (ADR 0217)"
+    for name in tracked(root, "server/src/*.rs"):
+        if name == LIFECYCLE_SEAM or _is_test_path(name):
+            continue
+        text = _without_test_module((root / name).read_text())
+        if name.startswith(TASK_POD_REPOSITORY):
+            for match in STATE_ASSIGNMENT.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{name}:{line}: do not set `{match.group(1)}` on a Task Layer, Task Pod or "
+                    f"checkpoint row here; {hint}"
+                )
+        for table in STATE_TABLES:
+            for match in re.finditer(rf'\.table\(\s*(?:Alias::new\(\s*)?"{table}"', text):
+                # A Reinhardt Query update names its table and then its values.
+                window = text[match.end() : match.end() + 1200].split(".to_string(", 1)[0]
+                for value in STATE_UPDATE_VALUE.finditer(window):
+                    line = text.count("\n", 0, match.end() + value.start()) + 1
+                    errors.append(f"{name}:{line}: do not update `{table}.{value.group(1)}` here; {hint}")
+        for match in STATE_SQL.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(f"{name}:{line}: do not update `{match.group(1)}.{match.group(2)}` in SQL; {hint}")
+    return errors
+
+
+FLATTENED =re.compile(r"^\s*External\(\s*String\s*\)\s*,")
 
 
 def check_flattened_errors(root):
@@ -483,8 +598,9 @@ ACTIVATION = f"{APPS}/execution/activation/repositories"
 CONDUCTOR = f"{APPS}/identity/services/execution/conductor"
 SWEEP_FILES = (
     *(f"{PODS}/{name}.rs" for name in (
-        "cleanup", "unsaved", "pool", "checkpoints", "preservation", "locks",
-        "wait_release", "wait_release/placement", "storage/reconcile",
+        "events", "observations", "outbox", "lifecycle", "locked", "preservation",
+        "unsaved", "pool", "wait_release", "waits", "storage/reconcile",
+        "locks", "wipe", "wait_release/placement",
     )),
     f"{APPS}/execution/repositories/work_queue_signals.rs",
     f"{APPS}/execution/repositories/store/finalization.rs",
@@ -493,11 +609,12 @@ SWEEP_FILES = (
     f"{CONDUCTOR}/work_queues/outbox.rs", f"{CONDUCTOR}/work_queues/admission.rs",
 )
 SWEEP_FUNCTIONS = {
-    f"{PODS}.rs": ("lock_generation", "end_incarnation", "require_space_nowait", "try_lock_space"),
-    f"{PODS}/bases.rs": ("lock_content", "collect_version", "collect_versions"),
+    f"{PODS}.rs": ("lock_generation", "place_locked", "retire_provisioning"),
+    f"{PODS}/storage.rs": ("history",),
+    f"{PODS}/stint.rs": ("pending", "pending_for", "park_pending"),
+    f"{PODS}/fold.rs": ("complete_pending", "complete_locked", "locked_source"),
+    f"{PODS}/bases.rs": ("lock_content", "register_content_with", "collect_versions"),
     f"{PODS}/inspection.rs": ("task_info",),
-    f"{PODS}/fold.rs": ("locked_source",),
-    f"{PODS}/stint.rs": ("pending", "pending_for"),
     f"{APPS}/execution/models/input_ledger.rs": ("locked_run", "queue_receiver", "locked_run_with"),
     f"{APPS}/identity/repositories/subnodes.rs": ("lock", "lock_for_queue", "lock_pair"),
     f"{APPS}/execution/repositories/operations/pods.rs": ("context",),
@@ -890,6 +1007,333 @@ def check_conductor_effect_applier(root):
     return errors
 
 
+RUNNER_OUTSIDE_LOCKS_SCAN_ROOTS = ("server/src", "crates")
+RUNNER_OUTSIDE_LOCKS_PORT_TRAITS = (
+    (
+        "crates/aidash-application/src/ports/capabilities/reclamation.rs",
+        "ReclamationScope",
+    ),
+    (
+        "crates/aidash-application/src/ports/capabilities/reconciliation.rs",
+        "OperationReconciliationScope",
+    ),
+)
+RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset()
+RUNNER_CLIENT_TYPES = re.compile(r"\b(?:RunnerTransport|RunnerHttp)\b")
+RUNNER_PARAM_TYPES = re.compile(r"\b(?:RunnerTransport|RunnerHttp|Snapshot)\b")
+# Policy snapshots contain data only. Resolve their common imports so a
+# policy helper under a transaction is not mistaken for a Layer archive read.
+POLICY_SNAPSHOT = re.compile(
+    r"\buse\s+[^;]*?authorization\s*::\s*(?:\{[^;{}]*)?\bSnapshot\b(?!\s+as\b)"
+    r"|\buse\s+super::\{Authorization,\s*Snapshot\}"
+)
+RUST_STRUCT_FIELDS = re.compile(
+    r"\bstruct\s+(\w+)\s*(?:<[^;{}]*?>\s*)?(?:where\s+[^;{}]*)?"
+    r"(?:\{([^{}]*)\}|\(([^;{}]*)\)\s*;)"
+)
+LOCK_TAKE_CALLS = re.compile(
+    r"\bLocked\s*::|\.\s*select_for_update\b|\.\s*lock\s*\(\s*(?:\w+::)*LockType::|(?i:\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b)|\bpg_advisory_xact_lock\b"
+)
+LOCK_PARAM_TYPES = re.compile(r"\b(?:Access|AccessTransaction|Locked|Transaction|TransactionExecutor)\b")
+RUNNER_CALL_TOKENS = re.compile(
+    r"\boperation_runner\b|\bbound_runner\b|\bRunnerHttp\b|\bSnapshot\s*::\s*(?:of_layer|archive)\b"
+    r"|\bsnapshot_stream\b"
+    r"|\b(?:thread_wipe_probe|wipe_thread_layer)\s*\("
+    r"|\bquiesce_layer\b|\.\s*request\s*\(|\bRunnerTransport\s*::\s*request\b"
+)
+RUNNER_FORBIDDEN_PORT_METHOD = re.compile(r"\bfn\s+(request|health)\b")
+RUST_FN_HEADER = re.compile(
+    r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+([a-zA-Z_]\w*)"
+)
+
+
+def _blank_preserving_newlines(chunk):
+    return "".join("\n" if ch == "\n" else " " for ch in chunk)
+
+
+def _scan_rust_lex(source):
+    """Return equal-length (with_strings, without_strings) with comments stripped."""
+    with_strings = []
+    without_strings = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            j = i + 2
+            while j < n and source[j] != "\n":
+                j += 1
+            blank = _blank_preserving_newlines(source[i:j])
+            with_strings.append(blank)
+            without_strings.append(blank)
+            i = j
+            continue
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if source[j : j + 2] == "/*":
+                    depth += 1
+                    j += 2
+                elif source[j : j + 2] == "*/":
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            blank = _blank_preserving_newlines(source[i:j])
+            with_strings.append(blank)
+            without_strings.append(blank)
+            i = j
+            continue
+        # Raw strings r#"..."# / br#"..."#
+        raw_match = None
+        if ch == "r" or (ch == "b" and i + 1 < n and source[i + 1] == "r"):
+            k = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while k < n and source[k] == "#":
+                hashes += 1
+                k += 1
+            if k < n and source[k] == '"':
+                closing = '"' + ("#" * hashes)
+                end = source.find(closing, k + 1)
+                j = n if end == -1 else end + len(closing)
+                raw_match = source[i:j]
+                with_strings.append(raw_match)
+                without_strings.append(_blank_preserving_newlines(raw_match))
+                i = j
+                continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if source[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif source[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            lit = source[i:j]
+            with_strings.append(lit)
+            without_strings.append(_blank_preserving_newlines(lit))
+            i = j
+            continue
+        if ch == "'":
+            # Distinguish char literals ('a', '\n', '\x7f', '\'') from lifetimes ('a).
+            if i + 1 < n and source[i + 1] == "\\":
+                j = i + 2
+                while j < n and source[j] != "'" and source[j] != "\n":
+                    if source[j] == "\\" and j + 1 < n:
+                        j += 2
+                    else:
+                        j += 1
+                if j < n and source[j] == "'":
+                    j += 1
+                    lit = source[i:j]
+                    with_strings.append(lit)
+                    without_strings.append(_blank_preserving_newlines(lit))
+                    i = j
+                    continue
+            elif i + 2 < n and source[i + 2] == "'" and source[i + 1] != "\n":
+                lit = source[i : i + 3]
+                with_strings.append(lit)
+                without_strings.append(_blank_preserving_newlines(lit))
+                i += 3
+                continue
+        with_strings.append(ch)
+        without_strings.append(ch)
+        i += 1
+    return "".join(with_strings), "".join(without_strings)
+
+
+def _strip_test_items(with_strings, without_strings):
+    """Mask #[cfg(test)], #[test], and #[...::test] items while keeping offsets aligned."""
+    ws = list(with_strings)
+    wo = list(without_strings)
+    text = without_strings
+    n = len(text)
+    i = 0
+    attr_re = re.compile(r"#\[([^\]]+)\]")
+    test_attr_re = re.compile(r"^\s*(?:cfg\s*\(\s*test\s*\)|(?:[\w:]+::)?test(?:\s*\([^)]*\))?)\s*$")
+    while True:
+        m = attr_re.search(text, i)
+        if not m:
+            break
+        if not test_attr_re.match(m.group(1)):
+            i = m.end()
+            continue
+        # Advance past consecutive outer attributes to item body or semicolon.
+        j = m.end()
+        while j < n:
+            while j < n and text[j].isspace():
+                j += 1
+            if text[j : j + 2] == "#[":
+                close = text.find("]", j + 2)
+                if close == -1:
+                    j = n
+                    break
+                j = close + 1
+                continue
+            break
+        # Find balanced {...} item or terminating ';'.
+        paren = 0
+        brace = None
+        semi = None
+        k = j
+        while k < n:
+            c = text[k]
+            if c == "(":
+                paren += 1
+            elif c == ")":
+                paren -= 1
+            elif c == ";" and paren <= 0:
+                semi = k + 1
+                break
+            elif c == "{" and paren <= 0:
+                brace = k
+                break
+            k += 1
+        end = semi
+        if brace is not None:
+            depth = 0
+            k = brace
+            while k < n:
+                if text[k] == "{":
+                    depth += 1
+                elif text[k] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end = k + 1
+                        break
+                k += 1
+        if end is None:
+            end = n
+        for idx in range(m.start(), end):
+            if ws[idx] != "\n":
+                ws[idx] = " "
+            if wo[idx] != "\n":
+                wo[idx] = " "
+        i = end
+    return "".join(ws), "".join(wo)
+
+
+def _iter_rust_functions(with_strings, without_strings):
+    text = without_strings
+    n = len(text)
+    for m in RUST_FN_HEADER.finditer(text):
+        name = m.group(1)
+        start_line = text[: m.start()].count("\n") + 1
+        paren = 0
+        brace = None
+        i = m.end()
+        while i < n:
+            c = text[i]
+            if c == "(":
+                paren += 1
+            elif c == ")":
+                paren -= 1
+            elif c == "{" and paren <= 0:
+                brace = i
+                break
+            elif c == ";" and paren <= 0:
+                break
+            i += 1
+        if brace is None:
+            continue
+        depth = 0
+        j = brace
+        while j < n:
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            j += 1
+        yield (
+            name,
+            start_line,
+            without_strings[m.start() : brace],
+            with_strings[brace:j],
+            without_strings[brace:j],
+        )
+
+
+def check_runner_outside_locks(root, known_exceptions=RUNNER_OUTSIDE_LOCKS_KNOWN_EXCEPTIONS):
+    errors = []
+    for scan_rel in RUNNER_OUTSIDE_LOCKS_SCAN_ROOTS:
+        scan_dir = root / scan_rel
+        if not scan_dir.exists():
+            continue
+        for path in sorted(scan_dir.rglob("*.rs")):
+            rel_path = path.relative_to(root)
+            if "tests" in rel_path.parts[:-1] or rel_path.name == "tests.rs" or rel_path.name.endswith("_tests.rs"):
+                continue
+            rel = rel_path.as_posix()
+            raw = path.read_text()
+            if not (RUNNER_CALL_TOKENS.search(raw) or RUNNER_PARAM_TYPES.search(raw)):
+                continue
+            with_strings, without_strings = _strip_test_items(*_scan_rust_lex(raw))
+            for item in RUST_STRUCT_FIELDS.finditer(without_strings):
+                fields = item[2] or item[3] or ""
+                if LOCK_PARAM_TYPES.search(fields) and RUNNER_CLIENT_TYPES.search(fields):
+                    line = without_strings.count("\n", 0, item.start()) + 1
+                    errors.append(f"{rel}:{line}: {item[1]} must not hold both a transaction and a Runner client")
+            functions = list(_iter_rust_functions(with_strings, without_strings))
+            policy = POLICY_SNAPSHOT.search(without_strings)
+            params = RUNNER_PARAM_TYPES
+            if policy:
+                # A qualified Layer reader can coexist with a policy import.
+                params = re.compile(r"\b(?:RunnerTransport|RunnerHttp|snapshot\s*::\s*Snapshot)\b")
+            helpers = {
+                name for name, _, sig, _, _ in functions
+                if params.search(sig.partition("->")[0])
+            }
+            helper_call = (
+                re.compile(r"\b(?:" + "|".join(sorted(helpers)) + r")\s*(?:::\s*<[^;{}]*>)?\s*\(")
+                if helpers else None
+            )
+            for fn_name, start_line, sig, body_ws, body_wo in functions:
+                if (rel, fn_name) in known_exceptions:
+                    continue
+                if not (LOCK_PARAM_TYPES.search(sig) or LOCK_TAKE_CALLS.search(body_ws)):
+                    continue
+                runner_match = RUNNER_CALL_TOKENS.search(body_wo)
+                if not runner_match and helper_call:
+                    runner_match = helper_call.search(body_wo)
+                if runner_match:
+                    errors.append(
+                        f"{rel}:{start_line}: {fn_name} must not call Runner ({runner_match.group(0)}) while holding lock or transaction"
+                    )
+    for rel_port, trait_name in RUNNER_OUTSIDE_LOCKS_PORT_TRAITS:
+        port_path = root / rel_port
+        if not port_path.exists():
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(port_path.read_text()))
+        trait_match = re.search(rf"\btrait\s+{re.escape(trait_name)}\b[^{{]*\{{", clean)
+        if not trait_match:
+            continue
+        depth = 0
+        j = trait_match.end() - 1
+        while j < len(clean):
+            if clean[j] == "{":
+                depth += 1
+            elif clean[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    j += 1
+                    break
+            j += 1
+        trait_body = clean[trait_match.end() - 1 : j]
+        for bad in RUNNER_FORBIDDEN_PORT_METHOD.finditer(trait_body):
+            if (rel_port, f"{trait_name}.{bad.group(1)}") in known_exceptions:
+                continue
+            errors.append(
+                f"{rel_port}: {trait_name} must not declare `{bad.group(1)}` on lock/reconciliation port"
+            )
+    return errors
+
+
 CHECKS = {
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
@@ -900,6 +1344,10 @@ CHECKS = {
     "conductor-effect-applier": check_conductor_effect_applier,
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,
+    "observation-kinds": check_observation_kinds,
+    "runner-task-pod-state": check_runner_task_pod_state,
+    "lifecycle-seam": check_lifecycle_seam,
+    "runner-outside-locks": check_runner_outside_locks,
     "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
     "boundaries": check_boundaries,

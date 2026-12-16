@@ -21,9 +21,6 @@ impl Queue {
 	// A detached child with an empty diff still contributes a result that the
 	// first Stint consumes. Use normal completion to assign its sequence.
 	async fn complete_child(&self) -> (Uuid, Uuid) {
-		use crate::apps::execution::models::task_pods::TaskLayer;
-		use reinhardt::db::orm::Model as _;
-
 		let rig = &self.rig;
 		let child = running(
 			&rig.store,
@@ -33,7 +30,7 @@ impl Queue {
 		)
 		.await;
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		task_pods::lock_space(&mut *tx, "acme", rig.space)
+		task_pods::Locked::slot_in(&mut *tx, "acme", rig.space)
 			.await
 			.unwrap();
 		let lower = task_pods::base(&rig.store, &mut tx, "acme", rig.space)
@@ -50,8 +47,7 @@ impl Queue {
 			0,
 		);
 		layer.result_version_id = Some(lower.id);
-		TaskLayer::objects()
-			.insert_with_executor(&mut *tx, &layer)
+		task_pods::lifecycle::insert_without_volume(&mut tx, layer.clone())
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();
@@ -122,6 +118,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		Required::SourceLayer => {
 			// A Queue Item can start from another participant's live tree.
 			let source = rig.place_task(queue.sibling).await.unwrap();
+			rig.start_pod(&source).await;
 			let mut tx = queue.observer.begin(&rig.scope).await.unwrap();
 			task_pods::record_layer_source(&mut tx, "acme", task, queue.sibling)
 				.await
@@ -139,11 +136,12 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		}
 		Required::Checkpoint => {
 			let placed = rig.place_task(task).await.unwrap();
-			let pending = pending_checkpoint(rig, queue.reader.id, &placed).await;
+			let pending = pending_checkpoint(rig, &placed).await;
 			("execution_layer_checkpoints", "id", pending.id)
 		}
 		Required::ExpiredLayer => {
 			let other = rig.place_task(queue.sibling).await.unwrap();
+			rig.start_pod(&other).await;
 			let expire = Query::update()
 				.table("execution_task_pods")
 				.value(
@@ -209,7 +207,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		if matches!(row, Required::SourceLayer) {
 			let runner = rig.runner.lock().unwrap();
 			assert!(
-				!runner.calls.iter().any(|route| route.starts_with("layer/")),
+				!runner.calls.iter().any(|route| route.contains("/layer/")),
 				"the Tool contacted the Runner before owning its source Layer"
 			);
 		}
@@ -222,7 +220,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 		blocker.rollback().await.unwrap();
 		assert_eq!(queue.fence(task).await, prior);
 		assert_eq!(queue.capacity_wait().await, wait);
-		// Expiration writes the sibling Pod generation before locking its Layer.
+		// A refused expiry must preserve both fences.
 		assert_eq!(queue.fence(queue.sibling).await, sibling);
 		for &child in &children {
 			assert!(queue.has_child_result(child).await);
@@ -247,7 +245,7 @@ async fn busy_placement_row_releases_the_whole_attempt(
 			.map_err(Error::from);
 		let result = retry.finish(result).await;
 		let expected_wait = match row {
-			Required::Checkpoint => Some("checkpoint"),
+			Required::Checkpoint | Required::SourceLayer => Some("checkpoint"),
 			Required::Eviction => Some("evicted"),
 			_ => None,
 		};
@@ -255,6 +253,42 @@ async fn busy_placement_row_releases_the_whole_attempt(
 			assert!(matches!(result, Err(Error::TaskPodCapacityPending(_))));
 			assert_eq!(queue.capacity_wait().await.as_deref(), expected_wait);
 			assert_eq!(queue.fence(task).await, prior);
+			if matches!(row, Required::SourceLayer) {
+				let layer = rig.layer(queue.sibling).await;
+				assert!(
+					rig.runner
+						.lock()
+						.unwrap()
+						.calls
+						.iter()
+						.all(|path| !path.contains("/layer/"))
+				);
+				task_pods::outbox::run_layer_now(&rig.store, layer.id)
+					.await
+					.unwrap();
+				let mut next = queue.tool().await;
+				let result = pods::tool_context(&rig.store, &mut next, &queue.reader)
+					.await
+					.map_err(Error::from);
+				let context = next.finish(result).await.unwrap().unwrap();
+				assert_eq!(context.runtime.execution_fence().unwrap().task_id, task);
+				assert_eq!(queue.capacity_wait().await, None);
+				let runner = rig.runner.lock().unwrap();
+				assert_eq!(
+					runner
+						.calls
+						.iter()
+						.filter(|path| path.ends_with("/layer/checkpoint"))
+						.count(),
+					1
+				);
+				assert!(
+					!runner
+						.calls
+						.iter()
+						.any(|path| path.ends_with("/layer/release"))
+				);
+			}
 		} else {
 			let fence = result.unwrap().unwrap().runtime.execution_fence().unwrap();
 			assert_eq!(fence.task_id, task);
@@ -265,11 +299,6 @@ async fn busy_placement_row_releases_the_whole_attempt(
 			assert_eq!(queue.capacity_wait().await, None);
 			for child in children {
 				assert!(!queue.has_child_result(child).await);
-			}
-			if matches!(row, Required::SourceLayer) {
-				let runner = rig.runner.lock().unwrap();
-				assert_eq!(runner.archive_ids.len(), 1);
-				assert!(runner.calls.iter().any(|route| route == "layer/release"));
 			}
 			if matches!(row, Required::ExpiredLayer) {
 				let retired = queue.fence(queue.sibling).await.unwrap();
@@ -330,7 +359,7 @@ async fn file_scope_rechecks_revocation_after_a_busy_space(#[future] database: D
 	timeout(WATCHDOG, async {
 		// This holder does not depend on Queue dispatch locking the Subnode.
 		let mut blocker = queue.observer.begin(&rig.scope).await.unwrap();
-		task_pods::lock_space(&mut *blocker, "acme", rig.space)
+		task_pods::Locked::slot_in(&mut *blocker, "acme", rig.space)
 			.await
 			.unwrap();
 		queue.assert_placement_contention(queue.file_placement_failure().await);

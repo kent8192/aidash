@@ -5,60 +5,89 @@
 //! drivers such as TopoLVM publish per node.
 use crate::store::Store;
 use std::{
+	collections::BTreeMap,
 	sync::Mutex,
 	time::{Duration, Instant},
 };
 
-/// How long one reading is reused: a scratch read places a Task Pod on every
-/// call, and the cluster publishes new figures far less often.
+/// Age the sample from request start. A slow reply is not a fresh sample.
 const FRESH: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy)]
-struct Reading {
-	at: Instant,
-	free: Option<u64>,
-	profile: super::storage::Profile,
+pub(super) struct Reading {
+	pub(super) free: Option<u64>,
+	pub(super) profile: super::storage::Profile,
 }
 
-static LAST: Mutex<Option<(String, Reading)>> = Mutex::new(None);
+// Preserve a release boundary even when no reading is cached. An outstanding
+// poll from before the release must not put the old shortage back. Each
+// configured Runner has its own boundary and expired entries can be dropped
+// because outstanding reads of that age are also rejected.
+struct Observation {
+	started: Instant,
+	reading: Option<Reading>,
+}
 
-fn cached(store: &Store) -> Option<Reading> {
+static LAST: Mutex<BTreeMap<String, Observation>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn cached(store: &Store) -> Option<Reading> {
 	let endpoint = &store.capabilities.0.runner.as_ref()?.endpoint;
 	let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-	last.as_ref()
-		.filter(|(id, reading)| id == endpoint && reading.at.elapsed() < FRESH)
-		.map(|(_, reading)| *reading)
+	let sample = last.get(endpoint)?;
+	sample.reading.filter(|_| sample.started.elapsed() < FRESH)
 }
 
-/// A confirmed release can change both the available bytes and the profile.
-/// Never evict a reading for another Runner.
-pub(super) fn invalidate(store: &Store) {
-	let Some(runner) = &store.capabilities.0.runner else {
-		return;
-	};
+fn record(store: &Store, sample: Observation) -> Option<Reading> {
+	let endpoint = &store.capabilities.0.runner.as_ref()?.endpoint;
 	let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-	if last.as_ref().is_some_and(|(id, _)| id == &runner.endpoint) {
-		*last = None;
+	let now = Instant::now();
+	last.retain(|_, previous| now.duration_since(previous.started) < FRESH);
+	if now.duration_since(sample.started) >= FRESH
+		|| last.get(endpoint).is_some_and(|previous| {
+			previous.started > sample.started
+				|| (previous.started == sample.started && sample.reading.is_some())
+		}) {
+		return None;
 	}
+	let reading = sample.reading;
+	last.insert(endpoint.clone(), sample);
+	reading
+}
+
+pub(super) fn invalidate(store: &Store) {
+	record(
+		store,
+		Observation {
+			started: Instant::now(),
+			reading: None,
+		},
+	);
+}
+
+pub(super) fn observed_free_bytes(store: &Store) -> Option<u64> {
+	cached(store).and_then(|reading| reading.free)
 }
 
 pub(super) fn profile(store: &Store) -> Option<super::storage::Profile> {
 	cached(store).map(|reading| reading.profile)
 }
 
-pub(super) fn observe(store: &Store, reply: &serde_json::Value) -> Option<u64> {
-	let endpoint = &store.capabilities.0.runner.as_ref()?.endpoint;
-	let free = reply["largest_free_bytes"].as_u64();
-	let profile = serde_json::from_value(reply.clone()).unwrap_or_default();
-	*LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some((
-		endpoint.clone(),
-		Reading {
-			at: Instant::now(),
-			free,
-			profile,
+pub(super) fn observe(
+	store: &Store,
+	started: Instant,
+	reply: &serde_json::Value,
+) -> Option<Reading> {
+	let reading = Reading {
+		free: reply["largest_free_bytes"].as_u64(),
+		profile: serde_json::from_value(reply.clone()).unwrap_or_default(),
+	};
+	record(
+		store,
+		Observation {
+			started,
+			reading: Some(reading),
 		},
-	));
-	free
+	)
 }
 
 /// The largest volume the cluster can still provision for a Task Layer, or
@@ -72,16 +101,18 @@ pub(crate) async fn largest_free_bytes(store: &Store) -> Option<u64> {
 	refresh(store).await
 }
 
-/// A confirmed purge invalidates the pre-placement capacity reading.
+/// Poll without holding Access or the placement transaction. A superseded
+/// answer cannot justify reclaiming another Task's Pod.
 pub(crate) async fn refresh(store: &Store) -> Option<u64> {
 	use aidash_application::ports::capabilities::runner::RunnerTransport;
 	store.capabilities.0.runner.as_ref()?;
 	let runner = crate::bootstrap::operation_runner(store).ok()?;
+	let started = Instant::now();
 	let value = runner
 		.request("GET", "/v2/storage-capacity", None)
 		.await
 		.unwrap_or_default();
-	observe(store, &value)
+	observe(store, started, &value).and_then(|reading| reading.free)
 }
 
 /// Why a new Task Layer cannot be provisioned, when the cluster says so.

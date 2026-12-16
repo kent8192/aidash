@@ -4,8 +4,6 @@ use super::*;
 use aidash_domain::scratch::execution_pod::ExecutionFence;
 use tokio::sync::oneshot;
 
-type CapacityRefresh = oneshot::Receiver<oneshot::Sender<u64>>;
-
 #[derive(Debug, Clone, Copy)]
 enum Placement {
 	Fresh,
@@ -39,7 +37,7 @@ impl Queue {
 		}
 	}
 
-	async fn contend(&self, refresh: Option<(Uuid, CapacityRefresh)>) {
+	async fn contend(&self) {
 		let store = &self.rig.store;
 		let limit = native::query_scalar::<String>(
 			&Query::select()
@@ -54,24 +52,8 @@ impl Queue {
 		.unwrap();
 		let mut tool = self.tool().await;
 		let parent = pid(&mut tool).await;
-		let mut placement = Box::pin(pods::tool_context(store, &mut tool, &self.reader));
-
-		let reply = if let Some((holder, refresh)) = refresh {
-			let reply = tokio::select! {
-				early = &mut placement => panic!("placement ended before capacity refresh: {:?}", early.err()),
-				reply = refresh => reply.expect("Runner did not refresh after reclaim"),
-			};
-			// This must be an independently committed reclaim, not just a
-			// request sent to the Runner or a speculative release.
-			assert_eq!(self.fence(holder).await, None);
-			assert_eq!(
-				self.rig.runner.lock().unwrap().deleted_spaces,
-				[self.rig.space.to_string()]
-			);
-			Some(reply)
-		} else {
-			None
-		};
+		let calls = self.rig.runner.lock().unwrap().calls.clone();
+		let placement = Box::pin(pods::tool_context(store, &mut tool, &self.reader));
 
 		let mut dispatch = self.complete().await;
 		let writer = pid(&mut dispatch).await;
@@ -86,9 +68,6 @@ impl Queue {
 			let event = holds_event_lock(&self.observer, writer).await;
 			eprintln!("dispatch={writer} holds_event={event} control_statement_timeout={limit}");
 			let start = std::time::Instant::now();
-			if let Some(reply) = reply {
-				reply.send(64 << 30).unwrap();
-			}
 			let outcome = tokio::select! {
 				result = &mut placement => Some(result.map_err(Error::from)),
 				child = self.space_wait(writer) => {
@@ -125,6 +104,11 @@ impl Queue {
 			panic!("placement must yield the busy Space")
 		};
 		self.assert_placement_contention(error);
+		assert_eq!(
+			self.rig.runner.lock().unwrap().calls,
+			calls,
+			"a protected Tool contacted the Runner"
+		);
 	}
 
 	fn assert_placement_contention(&self, error: Error) {
@@ -157,14 +141,12 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
-	let (trigger, refresh) = oneshot::channel();
 	let reclaim = matches!(path, Placement::AfterReclaim);
 	let queue = Queue::new(
 		&db,
 		StubState {
 			largest_free_bytes: reclaim.then_some(0),
-			quiescent: true,
-			after_delete: reclaim.then_some(trigger),
+
 			..Default::default()
 		},
 	)
@@ -176,29 +158,82 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 	} else {
 		None
 	};
-	let barrier = if reclaim {
+	let holder = if reclaim {
 		let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 		rig.insert_run(idle.id, "waiting", "WAITING", None).await;
-		rig.place_task(idle.id).await.unwrap();
-		Some((idle.id, refresh))
+		let placed = rig.place_task(idle.id).await.unwrap();
+		rig.start_pod(&placed).await;
+		Some(placed)
 	} else {
 		None
 	};
 	assert_eq!(queue.fence(task).await, existing);
 	timeout(WATCHDOG, async {
-		if let Some((holder, _)) = &barrier {
-			// The old owner must finish before reclaim. Gate the new owner's
-			// refresh at the same point, after the purge and before allocation.
-			queue.request_reclaim(*holder, "cluster").await;
+		if let Some(placed) = &holder {
+			// Only the committed release receipt invalidates the old CSI
+			// reading. Do not clear the cache from the test.
+			let holder = placed.fence.task_id;
+			queue.request_reclaim(holder, "cluster").await;
 			task_pods::wait_release::maintain(&rig.store).await.unwrap();
+			rig.assert_stowing(holder).await;
+			// A GET started before the physical release may answer after
+			// the receipt. It must not repopulate the invalidated reading.
+			let (trigger, refresh) = oneshot::channel();
+			rig.runner.lock().unwrap().refresh = Some(trigger);
+			let mut stale = std::pin::pin!(task_pods::cluster::refresh(&rig.store));
+			let reply = tokio::select! {
+				early = &mut stale => panic!("expected an in-flight CSI read: {early:?}"),
+				reply = refresh => reply.unwrap(),
+			};
+			super::super::stopped(rig, placed).await;
+			for _ in 0..3 {
+				task_pods::outbox::run_layer_now(&rig.store, placed.layer_id)
+					.await
+					.unwrap();
+			}
+			let saved = rig.layer(holder).await;
+			assert_eq!(saved.state, "stowed");
+			assert!(saved.restore.is_some());
+			assert!(!saved.has_volume);
+			assert_eq!(queue.fence(holder).await, None);
+			reply.send(0).unwrap();
+			assert_eq!(stale.await, None);
+			assert_eq!(task_pods::cluster::observed_free_bytes(&rig.store), None);
+			let runner = rig.runner.lock().unwrap();
+			for route in ["/layer/checkpoint", "/layer/release"] {
+				assert_eq!(
+					runner
+						.calls
+						.iter()
+						.filter(|path| path.ends_with(route))
+						.count(),
+					1
+				);
+			}
 		}
 		let prior_wait = queue.capacity_wait().await;
 		assert_eq!(prior_wait.as_deref(), reclaim.then_some("cluster"));
-		queue.contend(barrier).await;
+		if reclaim {
+			// Invalidation must force an actual GET. Stall that independent
+			// request across the entire protected attempt and dispatch.
+			let (trigger, refresh) = oneshot::channel();
+			rig.runner.lock().unwrap().refresh = Some(trigger);
+			let mut poll = std::pin::pin!(task_pods::cluster::largest_free_bytes(&rig.store));
+			let reply = tokio::select! {
+				early = &mut poll => panic!("reused pre-release capacity: {early:?}"),
+				reply = refresh => reply.expect("missing detached capacity request"),
+			};
+			queue.contend().await;
+			reply.send(64 << 30).unwrap();
+			assert_eq!(poll.await, Some(64 << 30));
+		} else {
+			queue.contend().await;
+		}
 		assert_eq!(queue.capacity_wait().await, prior_wait);
 		assert_eq!(queue.fence(task).await, existing);
 		// Retry only after releasing the parent. Both a retry and a later
 		// call must reach the same committed Pod generation.
+		let calls = rig.runner.lock().unwrap().calls.clone();
 		let mut expected = existing;
 		for _ in 0..2 {
 			let mut tool = queue.tool().await;
@@ -211,6 +246,7 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 			assert_eq!(fence.task_id, task);
 			assert_eq!(*expected.get_or_insert(fence), fence);
 			assert_eq!(queue.fence(task).await, Some(fence));
+			assert_eq!(rig.runner.lock().unwrap().calls, calls);
 			assert_eq!(queue.capacity_wait().await, None);
 		}
 	})
@@ -220,14 +256,22 @@ async fn tool_yields_the_space_to_dispatch_before_retry(
 
 mod required;
 
+#[derive(Clone, Copy, Debug)]
+enum BusyReclaim {
+	Wait,
+	Requester,
+	Holder,
+}
+
 /// A failed sweep must leave the original pressure episode intact. A locked
 /// holder does not mean that the requester is out of reclaimable capacity.
 #[rstest::rstest]
-#[case::request(true)]
-#[case::holder(false)]
+#[case::request(BusyReclaim::Wait)]
+#[case::requester_transition(BusyReclaim::Requester)]
+#[case::holder(BusyReclaim::Holder)]
 #[tokio::test]
 async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
-	#[case] hold_request: bool,
+	#[case] busy: BusyReclaim,
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
@@ -235,7 +279,7 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 		&db,
 		StubState {
 			largest_free_bytes: Some(0),
-			quiescent: true,
+
 			..Default::default()
 		},
 	)
@@ -243,7 +287,9 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 	let rig = &queue.rig;
 	let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	let run = rig.insert_run(idle.id, "waiting", "WAITING", None).await;
-	let fence = rig.place_task(idle.id).await.unwrap().fence;
+	let placed = rig.place_task(idle.id).await.unwrap();
+	rig.start_pod(&placed).await;
+	let fence = placed.fence;
 	let task = queue.reader.task_id;
 	queue.request_reclaim(idle.id, "cluster").await;
 	let since = Query::select()
@@ -258,10 +304,10 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 			.unwrap()
 	};
 	let expected = episode().await;
-	let (table, key, id) = if hold_request {
-		("execution_task_capacity_waits", "task_id", task)
-	} else {
-		("task_executions", "id", run)
+	let (table, key, id) = match busy {
+		BusyReclaim::Wait => ("execution_task_capacity_waits", "task_id", task),
+		BusyReclaim::Requester => ("tasks", "id", task),
+		BusyReclaim::Holder => ("task_executions", "id", run),
 	};
 	let lock = Query::select()
 		.column(key)
@@ -284,7 +330,14 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 	assert_eq!(queue.capacity_wait().await.as_deref(), Some("cluster"));
 	assert_eq!(episode().await, expected);
 	assert_eq!(queue.fence(idle.id).await, Some(fence));
-	assert!(rig.runner.lock().unwrap().deleted_spaces.is_empty());
+	assert!(
+		rig.runner
+			.lock()
+			.unwrap()
+			.calls
+			.iter()
+			.all(|path| !path.contains("/layer/"))
+	);
 	assert!(
 		task_pods::try_lock_space(&mut *blocker, "acme", rig.space)
 			.await
@@ -294,14 +347,17 @@ async fn a_busy_reclaim_keeps_the_same_wait_until_a_later_pass(
 	task_pods::wait_release::maintain(&rig.store).await.unwrap();
 	assert_eq!(queue.fence(idle.id).await, None);
 	assert_eq!(queue.fence(task).await, None, "only a Tool can place");
-	assert_eq!(
-		rig.runner.lock().unwrap().deleted_spaces,
-		[rig.space.to_string()]
-	);
+	rig.assert_stowing(idle.id).await;
+	rig.finish_stow(idle.id).await;
+	assert_eq!(rig.layer(idle.id).await.state, "stowed");
 }
 
 impl Queue {
 	async fn request_reclaim(&self, holder: Uuid, kind: &str) {
+		if kind == "cluster" {
+			assert_eq!(task_pods::cluster::refresh(&self.rig.store).await, Some(0));
+		}
+		let before = self.rig.runner.lock().unwrap().calls.clone();
 		let mut tool = self.tool().await;
 		let parent = pid(&mut tool).await;
 		let result = pods::tool_context(&self.rig.store, &mut tool, &self.reader)
@@ -315,9 +371,18 @@ impl Queue {
 		);
 		assert_released(&self.observer, &[parent]).await;
 		assert_eq!(self.capacity_wait().await.as_deref(), Some(kind));
+		assert_eq!(self.rig.runner.lock().unwrap().calls, before);
 		assert_eq!(self.fence(self.reader.task_id).await, None);
 		assert!(self.fence(holder).await.is_some());
-		assert!(self.rig.runner.lock().unwrap().deleted_spaces.is_empty());
+		assert!(
+			self.rig
+				.runner
+				.lock()
+				.unwrap()
+				.calls
+				.iter()
+				.all(|path| !path.contains("/layer/"))
+		);
 	}
 }
 
@@ -331,18 +396,13 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(
 	#[future] database: DatabaseFixture,
 ) {
 	use std::sync::Arc;
-	use tokio::sync::Notify;
 	let db = database.await;
-	let entered = Arc::new(Notify::new());
-	let resume = Arc::new(Notify::new());
+	let gate = Arc::new(super::super::super::machines::Gate::default());
 	let queue = Queue::new(
 		&db,
 		StubState {
 			largest_free_bytes: free,
-			quiescent: true,
-			pause_manifest: true,
-			manifest_entered: Some(entered.clone()),
-			manifest_release: Some(resume.clone()),
+			checkpoint_gate: Some(gate.clone()),
 			..Default::default()
 		},
 	)
@@ -350,43 +410,60 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(
 	let rig = &queue.rig;
 	let idle = running(&rig.store, &rig.scope, rig.thread_id, None).await;
 	rig.insert_run(idle.id, "waiting", "WAITING", None).await;
-	if kind == "budget" {
-		// A single idle Pod occupies the default Space's entire volume budget.
+	let placed = if kind == "budget" {
 		let mut settings = rig.settings.clone();
 		settings.capacity_bytes = 100 << 30;
 		settings.task_capacity = Some(settings.capacity());
-		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		task_pods::place(&rig.store, &mut tx, "acme", rig.space, idle.id, &settings)
-			.await
-			.unwrap()
-			.unwrap();
-		tx.commit().await.unwrap();
+		rig.place_with(idle.id, &settings).await.unwrap()
 	} else {
-		rig.place_task(idle.id).await.unwrap();
-	}
-
+		rig.place_task(idle.id).await.unwrap()
+	};
+	rig.start_pod(&placed).await;
 	timeout(WATCHDOG, async {
 		tokio::select! {
-			() = queue.request_reclaim(idle.id, kind) => {}
-			() = entered.notified() => panic!("the protected Tool attempted the reclaim inline"),
+			()=queue.request_reclaim(idle.id,kind)=>{}
+			()=gate.entered.notified()=>panic!("protected Tool attempted reclaim inline")
 		}
-		let mut maintenance = std::pin::pin!(task_pods::wait_release::maintain(&rig.store));
+		task_pods::wait_release::maintain(&rig.store).await.unwrap();
+		rig.assert_stowing(idle.id).await;
+		super::super::stopped(rig, &placed).await;
+		let mut maintenance = std::pin::pin!(task_pods::outbox::run_layer_now(
+			&rig.store,
+			placed.layer_id
+		));
 		tokio::select! {
-			result = &mut maintenance => panic!("no independent reclaim: {result:?}"),
-			() = entered.notified() => {}
+			result=&mut maintenance=>panic!("no outbox checkpoint: {result:?}"),
+			()=gate.entered.notified()=>{}
 		}
 		let mut dispatch = queue.access().await;
 		queue.dispatch_lock(&mut dispatch).await.unwrap();
+		assert!(
+			task_pods::try_lock_space(&mut **dispatch.tx, "acme", rig.space)
+				.await
+				.unwrap()
+		);
 		dispatch.finish(Ok(())).await.unwrap();
-		// The background owner releases capacity. Only a new Tool can place.
-		rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
-		resume.notify_one();
+		assert!(rig.layer(idle.id).await.has_volume);
+		gate.release.notify_one();
 		maintenance.await.unwrap();
-		assert_eq!(queue.fence(idle.id).await, None);
+		for _ in 0..3 {
+			task_pods::outbox::run_layer_now(&rig.store, placed.layer_id)
+				.await
+				.unwrap();
+		}
+		let saved = rig.layer(idle.id).await;
+		assert_eq!(saved.state, "stowed");
+		assert!(!saved.has_volume);
+		assert!(saved.restore.is_some());
 		assert_eq!(queue.fence(queue.reader.task_id).await, None);
+		let runner = rig.runner.lock().unwrap();
+		let calls = &runner.calls;
 		assert_eq!(
-			rig.runner.lock().unwrap().deleted_spaces,
-			[rig.space.to_string()]
+			calls
+				.iter()
+				.filter(|path| path.ends_with("/layer/release"))
+				.count(),
+			1
 		);
 	})
 	.await
@@ -394,14 +471,19 @@ async fn a_slow_reclaim_does_not_hold_tool_authority(
 }
 
 #[rstest::rstest]
+#[case::before_maintenance(false)]
+#[case::during_maintenance(true)]
 #[tokio::test]
-async fn recovered_cluster_capacity_spares_the_idle_holder(#[future] database: DatabaseFixture) {
+async fn recovered_cluster_capacity_spares_the_idle_holder(
+	#[case] late_shortage: bool,
+	#[future] database: DatabaseFixture,
+) {
 	let db = database.await;
 	let queue = Queue::new(
 		&db,
 		StubState {
 			largest_free_bytes: Some(0),
-			quiescent: true,
+
 			..Default::default()
 		},
 	)
@@ -413,8 +495,28 @@ async fn recovered_cluster_capacity_spares_the_idle_holder(#[future] database: D
 	timeout(WATCHDOG, async {
 		queue.request_reclaim(idle.id, "cluster").await;
 		// A node became available after discovery, before any eviction.
-		rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
-		task_pods::wait_release::maintain(&rig.store).await.unwrap();
+		let mut maintenance = std::pin::pin!(task_pods::wait_release::maintain(&rig.store));
+		if late_shortage {
+			let (trigger, refresh) = oneshot::channel();
+			rig.runner.lock().unwrap().refresh = Some(trigger);
+			let reply = tokio::select! {
+				early = &mut maintenance => panic!("maintenance skipped the fresh CSI read: {early:?}"),
+				reply = refresh => reply.unwrap(),
+			};
+			rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
+			assert_eq!(
+				task_pods::cluster::refresh(&rig.store).await,
+				Some(64 << 30)
+			);
+			reply.send(0).unwrap();
+		} else {
+			rig.runner.lock().unwrap().largest_free_bytes = Some(64 << 30);
+		}
+		maintenance.await.unwrap();
+		assert_eq!(
+			task_pods::cluster::observed_free_bytes(&rig.store),
+			Some(64 << 30)
+		);
 		assert_eq!(queue.fence(idle.id).await, Some(holder));
 		assert_eq!(queue.fence(queue.reader.task_id).await, None);
 		assert!(
@@ -423,7 +525,7 @@ async fn recovered_cluster_capacity_spares_the_idle_holder(#[future] database: D
 				.unwrap()
 				.calls
 				.iter()
-				.any(|route| route == "layer/quiesce")
+				.any(|route| route.contains("/layer/"))
 		);
 		let mut tool = queue.tool().await;
 		let pod = pods::tool_context(&rig.store, &mut tool, &queue.reader)

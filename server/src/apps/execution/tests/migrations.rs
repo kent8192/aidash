@@ -326,6 +326,10 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0301_task_layer_state_machines"),
+	("execution", "0302_task_layer_state_machines_state"),
+	("execution", "0303_task_layer_copy_and_fold"),
+	("execution", "0304_task_layer_copy_and_fold_state"),
 	("execution", "0305_event_publication"),
 	("execution", "0306_upload_transfer_leases"),
 	("execution", "0307_placement_wait_indexes"),
@@ -575,6 +579,10 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0301_task_layer_state_machines"),
+	("execution", "0302_task_layer_state_machines_state"),
+	("execution", "0303_task_layer_copy_and_fold"),
+	("execution", "0304_task_layer_copy_and_fold_state"),
 	("execution", "0305_event_publication"),
 	("execution", "0306_upload_transfer_leases"),
 	("execution", "0307_placement_wait_indexes"),
@@ -837,6 +845,10 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0301_task_layer_state_machines"),
+	("execution", "0302_task_layer_state_machines_state"),
+	("execution", "0303_task_layer_copy_and_fold"),
+	("execution", "0304_task_layer_copy_and_fold_state"),
 	("execution", "0305_event_publication"),
 	("execution", "0306_upload_transfer_leases"),
 	("execution", "0307_placement_wait_indexes"),
@@ -1057,7 +1069,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		182
+		184
 	);
 	let tables = migrations
 		.iter()
@@ -2604,6 +2616,10 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -3206,7 +3222,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		182
+		184
 	);
 }
 
@@ -4851,6 +4867,10 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -8229,6 +8249,10 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -8477,6 +8501,10 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -8733,6 +8761,10 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -9451,6 +9483,10 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -9615,6 +9651,10 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -9756,6 +9796,10 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -9897,6 +9941,10 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -10150,6 +10198,10 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -10318,6 +10370,10 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -11024,6 +11080,10 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0301_task_layer_state_machines"),
+			("execution", "0302_task_layer_state_machines_state"),
+			("execution", "0303_task_layer_copy_and_fold"),
+			("execution", "0304_task_layer_copy_and_fold_state"),
 			("execution", "0305_event_publication"),
 			("execution", "0306_upload_transfer_leases"),
 			("execution", "0307_placement_wait_indexes"),
@@ -12567,8 +12627,11 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 /// Deployment fencing covers both kinds of pending owner. Check the actual
 /// reverse DDL, including what it sees without an active Tenant scope.
 #[rstest]
+#[case::contended(false)]
+#[case::awaiting_pod_start(true)]
 #[tokio::test]
 async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced(
+	#[case] starting: bool,
 	#[future] fresh_database: MigrationFixture,
 ) {
 	use aidash_domain::run_state::{PlacementWait, RecoveryState, RunState, encode};
@@ -12717,7 +12780,11 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 				Expr::value(1_i64),
 				Expr::value(json!([])),
 				Expr::value(json!({"runtime":"pod","scratch_space_id":space})),
-				Expr::value(json!({"placement_wait":wait})),
+				Expr::value(if starting {
+					json!({"waiting_reason":"Task Pod starting","placement_recheck":wait.ticket})
+				} else {
+					json!({"placement_wait":wait})
+				}),
 			])
 			.to_string(PostgresQueryBuilder),
 	] {
@@ -12732,6 +12799,18 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 		.and_where(Expr::col("id").eq(Expr::value(command)))
 		.to_string(PostgresQueryBuilder);
 	let error = sqlx::query(&submit).execute(&mut *stale).await.unwrap_err();
+	assert!(error.to_string().contains("placement ticket"), "{error}");
+	stale.rollback().await.unwrap();
+	let mut stale = begin_fixture_deployment(&pool).await.unwrap();
+	let forget = Query::update()
+		.table("core_operations")
+		.value(
+			Alias::new("result"),
+			json!({"waiting_reason":"Space Base staging"}),
+		)
+		.and_where(Expr::col("id").eq(Expr::value(command)))
+		.to_string(PostgresQueryBuilder);
+	let error = sqlx::query(&forget).execute(&mut *stale).await.unwrap_err();
 	assert!(error.to_string().contains("placement ticket"), "{error}");
 	stale.rollback().await.unwrap();
 	let reverse =

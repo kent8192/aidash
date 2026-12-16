@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::sync::{Arc, Mutex};
 
+mod documents;
 mod publication;
 
 const TENANT: &str = "acme";

@@ -102,8 +102,9 @@ impl Family {
 		);
 		layer.last_active_at = DateTime::from_timestamp(activity, 0).unwrap();
 		layer.result_version_id = Some(version.id);
-		TaskLayer::objects()
-			.insert_with_executor(&mut *tx, &layer)
+		// No sandbox ran for this child. Keep the detached result on a
+		// volume-free Stowed Layer until the parent consumes it.
+		lifecycle::insert_without_volume(&mut tx, layer)
 			.await
 			.unwrap();
 		tx.commit().await.unwrap();
@@ -356,17 +357,12 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	}
 	tx.commit().await.unwrap();
 	assert_eq!(f.complete(f.parent.id).await, message);
+	// The Task end reaches the Layer, which is then Released and can be cleared.
+	events::deliver(&f.store).await.unwrap();
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
-	inspection::purge(
-		&f.store,
-		&mut *tx,
-		"acme",
-		f.thread.scratch_space_id,
-		f.parent.id,
-		false,
-	)
-	.await
-	.unwrap();
+	inspection::purge(&mut tx, f.thread.scratch_space_id, f.parent.id, false)
+		.await
+		.unwrap();
 	assert!(
 		SpaceBaseVersion::objects()
 			.filter(SpaceBaseVersion::field_id().eq(retained))
@@ -412,6 +408,8 @@ async fn unsuccessful_parent_preserves_child_until_cleared(
 	assert_eq!(layer.result_version_id, Some(pending));
 	assert!(f.current_files().await.is_empty());
 	assert!(f.layer(f.parent.id).await.is_none());
+	// The ended child's Layer, which no sandbox used, is released empty.
+	events::deliver(&f.store).await.unwrap();
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();
 	let space = f.thread.scratch_space_id;
 	assert!(
@@ -420,7 +418,7 @@ async fn unsuccessful_parent_preserves_child_until_cleared(
 			.unwrap()
 			.is_empty()
 	);
-	inspection::purge(&f.store, &mut *tx, "acme", space, child, true)
+	inspection::purge(&mut tx, space, child, true)
 		.await
 		.unwrap();
 	assert!(

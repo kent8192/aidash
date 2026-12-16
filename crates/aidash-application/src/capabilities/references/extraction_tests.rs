@@ -82,8 +82,81 @@ impl ReferenceRepository for Shared {
 	async fn acknowledge(&self, _: Uuid) -> Result<()> {
 		Ok(())
 	}
-	async fn request(&self, _: &str, _: &str, _: Option<Value>) -> Result<Value> {
-		unreachable!("the scope asks the Runner")
+	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
+		Ok(Box::new(extraction::Collected::default()))
+	}
+	async fn verified_health(&self) -> Result<Value> {
+		Ok(
+			json!({"verified":true,"image":"runner@sha256:image","instance":"one","maximum_seconds":600}),
+		)
+	}
+	async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+		let mut state = self.0.lock().unwrap();
+		match (method, path) {
+			("POST", "/v1/operations") => {
+				if state.runner == Runner::DiskFull {
+					return Err(Error::upstream(
+						crate::upstream::Service::Runner,
+						"call Runner",
+						"runner 507: runner_disk_full: the Runner state volume /state would be 91.00% used (limit 90%)",
+					));
+				}
+				let body = body.unwrap();
+				if !body["code"].as_str().unwrap().ends_with("--count") {
+					state.dispatched = Some(body.clone());
+				}
+				state
+					.commands
+					.insert(body["operation_id"].as_str().unwrap().to_owned(), body);
+				Ok(json!({"status":"awaiting_files"}))
+			}
+			("POST", path) if path.ends_with("/ack") => Ok(json!({"acknowledged":true})),
+			("POST", path) if path.contains("/inputs/") => {
+				let data = STANDARD
+					.decode(body.unwrap()["data"].as_str().unwrap())
+					.unwrap();
+				state.staged.extend(data);
+				Ok(json!({}))
+			}
+			("POST", path) if path.ends_with("/start") => Ok(json!({"status":"running"})),
+			("GET", path) if path.contains("/files/") => {
+				let (path, offset) = path.rsplit_once("?offset=").unwrap();
+				let bytes = if path.ends_with(&digest(OUTLINE)) {
+					OUTLINE
+				} else {
+					TEXT
+				};
+				let offset: usize = offset.parse().unwrap();
+				let end = (offset + 5).min(bytes.len());
+				Ok(json!({"data":STANDARD.encode(&bytes[offset..end])}))
+			}
+			("GET", path)
+				if state
+					.commands
+					.get(path.rsplit('/').next().unwrap())
+					.is_some_and(|body| body["code"].as_str().unwrap().ends_with("--count")) =>
+			{
+				Ok(json!({"status":"completed","termination_confirmed":true,
+					"stdout":STANDARD.encode(r#"{"state":"counted","units":2}"#),"truncated":false,"files":[]}))
+			}
+			("GET", _) => {
+				let summary = Summary {
+					state: "ready".into(),
+					output: Some("extracted.txt".into()),
+					bytes: TEXT.len() as u64,
+					page_count: Some(2),
+					pages_without_text: vec![],
+					skipped_pages: vec![2],
+					outline: Some("outline.json".into()),
+				};
+				Ok(json!({"status":"completed","termination_confirmed":true,
+					"stdout":STANDARD.encode(serde_json::to_vec(&summary).unwrap()),
+					"truncated":state.runner == Runner::TruncatesSummary,
+					"files":[{"path":"extracted.txt","size":TEXT.len(),"object_id":digest(TEXT),"digest":digest(TEXT)},
+						{"path":"outline.json","size":OUTLINE.len(),"object_id":digest(OUTLINE),"digest":digest(OUTLINE)}]}))
+			}
+			other => unreachable!("{other:?}"),
+		}
 	}
 }
 
@@ -166,79 +239,6 @@ impl ReferenceScope for Shared {
 		assert_eq!(digest(bytes), expected);
 		Ok((Uuid::from_u128(12), expected.to_owned()))
 	}
-	async fn verified_health(&mut self) -> Result<Value> {
-		Ok(
-			json!({"verified":true,"image":"runner@sha256:image","instance":"one","maximum_seconds":600}),
-		)
-	}
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		let mut state = self.0.lock().unwrap();
-		match (method, path) {
-			("POST", "/v1/operations") => {
-				if state.runner == Runner::DiskFull {
-					return Err(Error::upstream(
-						crate::upstream::Service::Runner,
-						"call Runner",
-						"runner 507: runner_disk_full: the Runner state volume /state would be 91.00% used (limit 90%)",
-					));
-				}
-				let body = body.unwrap();
-				if !body["code"].as_str().unwrap().ends_with("--count") {
-					state.dispatched = Some(body.clone());
-				}
-				state
-					.commands
-					.insert(body["operation_id"].as_str().unwrap().to_owned(), body);
-				Ok(json!({"status":"awaiting_files"}))
-			}
-			("POST", path) if path.ends_with("/ack") => Ok(json!({"acknowledged":true})),
-			("POST", path) if path.contains("/inputs/") => {
-				let data = STANDARD
-					.decode(body.unwrap()["data"].as_str().unwrap())
-					.unwrap();
-				state.staged.extend(data);
-				Ok(json!({}))
-			}
-			("POST", path) if path.ends_with("/start") => Ok(json!({"status":"running"})),
-			("GET", path) if path.contains("/files/") => {
-				let (path, offset) = path.rsplit_once("?offset=").unwrap();
-				let bytes = if path.ends_with(&digest(OUTLINE)) {
-					OUTLINE
-				} else {
-					TEXT
-				};
-				let offset: usize = offset.parse().unwrap();
-				let end = (offset + 5).min(bytes.len());
-				Ok(json!({"data":STANDARD.encode(&bytes[offset..end])}))
-			}
-			("GET", path)
-				if state
-					.commands
-					.get(path.rsplit('/').next().unwrap())
-					.is_some_and(|body| body["code"].as_str().unwrap().ends_with("--count")) =>
-			{
-				Ok(json!({"status":"completed","termination_confirmed":true,
-					"stdout":STANDARD.encode(r#"{"state":"counted","units":2}"#),"truncated":false,"files":[]}))
-			}
-			("GET", _) => {
-				let summary = Summary {
-					state: "ready".into(),
-					output: Some("extracted.txt".into()),
-					bytes: TEXT.len() as u64,
-					page_count: Some(2),
-					pages_without_text: vec![],
-					skipped_pages: vec![2],
-					outline: Some("outline.json".into()),
-				};
-				Ok(json!({"status":"completed","termination_confirmed":true,
-					"stdout":STANDARD.encode(serde_json::to_vec(&summary).unwrap()),
-					"truncated":state.runner == Runner::TruncatesSummary,
-					"files":[{"path":"extracted.txt","size":TEXT.len(),"object_id":digest(TEXT),"digest":digest(TEXT)},
-						{"path":"outline.json","size":OUTLINE.len(),"object_id":digest(OUTLINE),"digest":digest(OUTLINE)}]}))
-			}
-			other => unreachable!("{other:?}"),
-		}
-	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
 		result
 	}
@@ -311,4 +311,12 @@ async fn a_runner_without_disk_room_names_the_volume_and_retries() {
 			.unwrap()
 			.contains("/state would be 91.00% used")
 	);
+}
+
+#[async_trait]
+impl extraction::OriginalSource for extraction::Collected {
+	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
+		let start = offset as usize;
+		Ok(self.bytes[start..(start + 8).min(self.bytes.len())].to_vec())
+	}
 }

@@ -553,7 +553,11 @@ pub(super) async fn immediate(
 			.table("execution_task_layers")
 			.value("completion_sequence", sequence)
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
-			.and_where(Expr::col("result_version_id").is_not_null())
+			.and_where(
+				reinhardt::query::Condition::any()
+					.add(Expr::col("result_version_id").is_not_null())
+					.add(Expr::col("fold_pending").eq(true)),
+			)
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(args)).await?;
 	} else {

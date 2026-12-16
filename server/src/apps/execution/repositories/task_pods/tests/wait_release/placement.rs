@@ -83,7 +83,7 @@ async fn oldest_eligible_placement_survives_skips_and_old_workers_cannot_claim(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
-	let rig = Rig::new(&db, StubState::default()).await;
+	let rig = Rig::new(&db).await;
 	let (older, first) = admitted(&rig).await;
 	let (younger, second) = admitted(&rig).await;
 	waits::defer(&rig.store, older, first, rig.space)
@@ -140,7 +140,7 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
-	let rig = Rig::new(&db, StubState::default()).await;
+	let rig = Rig::new(&db).await;
 	let (live, token) = admitted(&rig).await;
 	let (cancel, other) = admitted(&rig).await;
 	waits::defer(&rig.store, live, token, rig.space)
@@ -152,7 +152,7 @@ async fn two_observers_coalesce_warnings_and_releases_and_never_wake_cancellatio
 	parked(&rig, live, 65, 30).await;
 	parked(&rig, cancel, 10, 30).await;
 	let mut holder = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	lock_space(holder.as_mut(), "acme", rig.space)
+	Locked::slot_in(holder.as_mut(), "acme", rig.space)
 		.await
 		.unwrap();
 	let mut first = Observer::default();
@@ -237,7 +237,7 @@ async fn placement_keeps_the_queue_slot_without_capacity_or_worker_delay(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
-	let rig = Rig::new(&db, StubState::default()).await;
+	let rig = Rig::new(&db).await;
 	let (id, token) = admitted(&rig).await;
 	waits::defer(&rig.store, id, token, rig.space)
 		.await
@@ -261,7 +261,9 @@ async fn placement_keeps_the_queue_slot_without_capacity_or_worker_delay(
 	assert!(!signals.capacity_waiting);
 	assert!(!signals.scheduling_delayed);
 	// A subsequently confirmed shortage must still reach the scaler.
-	lock_space(tx.as_mut(), "acme", rig.space).await.unwrap();
+	Locked::slot_in(tx.as_mut(), "acme", rig.space)
+		.await
+		.unwrap();
 	crate::apps::execution::repositories::task_pods::waits::record(
 		&mut tx,
 		"acme",
@@ -328,7 +330,7 @@ async fn crash_on_either_side_of_the_wait_write_preserves_exact_unsent_proof(
 	#[future] database: DatabaseFixture,
 ) {
 	let db = database.await;
-	let rig = Rig::new(&db, StubState::default()).await;
+	let rig = Rig::new(&db).await;
 	let (id, token) = admitted(&rig).await;
 	let run = current(&rig, id).await;
 	let input = json!({"path":"probe.txt"});
@@ -406,7 +408,7 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	use crate::apps::execution::repositories::operations::reconciliation::Repository;
 	use aidash_application::ports::capabilities::pod_operations::PodOperationRepository;
 	let db = database.await;
-	let rig = Rig::new(&db, StubState::default()).await;
+	let rig = Rig::new(&db).await;
 	let (run, _) = admitted(&rig).await;
 	let id = Uuid::new_v4();
 	let repository = Repository { store: &rig.store };
@@ -501,7 +503,7 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 #[tokio::test]
 async fn skip_a_locked_older_owner_without_losing_its_age(#[future] database: DatabaseFixture) {
 	let db = database.await;
-	let rig = Rig::new(&db, StubState::default()).await;
+	let rig = Rig::new(&db).await;
 	let (older, first) = admitted(&rig).await;
 	let (younger, second) = admitted(&rig).await;
 	waits::defer(&rig.store, older, first, rig.space)

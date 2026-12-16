@@ -118,6 +118,9 @@ impl OperationWithdrawalRepository for Repository {
 }
 #[async_trait]
 impl OperationWithdrawalScope for Scope {
+	async fn finish_read(self: Box<Self>) -> Result<()> {
+		Ok(())
+	}
 	fn snapshot(&self) -> Snapshot {
 		self.0.lock().unwrap().snapshot.clone()
 	}
@@ -347,7 +350,7 @@ async fn captured_terminal_writer_preserves_saved_outcome(
 	let mut expected = original;
 	expected["termination_confirmed"] = json!(stopped);
 	assert_eq!(change.result, expected);
-	assert_eq!(state.calls, vec!["lock", "cancel", "commit", "drop"]);
+	assert_eq!(state.open_when_asked, vec![0]);
 }
 
 #[rstest]
@@ -478,7 +481,7 @@ async fn a_captured_pod_writer_is_stopped_through_the_pod(
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
-	assert_eq!(state.calls, vec!["lock", "cancel", "commit", "drop"]);
+	assert_eq!(state.open_when_asked, vec![0]);
 	assert_eq!(state.refusals, vec![None]);
 	let change = state.committed.last().unwrap();
 	assert_eq!(change.result["termination_confirmed"], json!(stopped));
@@ -486,4 +489,16 @@ async fn a_captured_pod_writer_is_stopped_through_the_pod(
 	assert_eq!(change.result["runner_acknowledged"], json!(stopped));
 	// The Area's writer epoch is never a Pod operation's.
 	assert!(change.area_state.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn captured_writer_does_not_overwrite_a_concurrent_completion(repository: Repository) {
+	repository.0.lock().unwrap().settled_by_the_sweep = Some("completed");
+	stop_captured_writer(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
+		.await
+		.unwrap();
+	let state = repository.0.lock().unwrap();
+	assert_eq!(state.snapshot.state, "completed");
+	assert!(state.committed.is_empty());
 }

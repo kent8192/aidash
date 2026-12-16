@@ -1,5 +1,5 @@
-//! The lock boundary in apply_judgment_and_dispatch. Complete an Item, then
-//! take the next dispatch's creator and Subnode locks in the same Access.
+//! Replay the original combined Apply and dispatch to expose both wait edges.
+//! Production settlement and admission have separate owners.
 //! The tests exercise those primitives without a model response or a live queue.
 use super::{Completion, DatabaseFixture, Rig, StubState, database, running};
 use crate::{
@@ -311,6 +311,8 @@ async fn confirmed_cluster_shortage_records_a_wait_without_allocating(
 	)
 	.await;
 	timeout(WATCHDOG, async {
+		// This is a detached poll. Tool placement can only use its result.
+		assert_eq!(task_pods::cluster::refresh(&queue.rig.store).await, Some(0));
 		let mut tool = queue.tool().await;
 		let result = pods::tool_context(&queue.rig.store, &mut tool, &queue.reader)
 			.await
@@ -322,6 +324,10 @@ async fn confirmed_cluster_shortage_records_a_wait_without_allocating(
 			result.err()
 		);
 		assert_eq!(queue.capacity_wait().await.as_deref(), Some("cluster"));
+		assert_eq!(
+			queue.rig.runner.lock().unwrap().calls,
+			["/v2/storage-capacity"]
+		);
 		let mut check = queue.observer.begin(&queue.rig.scope).await.unwrap();
 		assert!(matches!(
 			task_pods::existing(&mut *check, queue.rig.space, queue.reader.task_id).await,

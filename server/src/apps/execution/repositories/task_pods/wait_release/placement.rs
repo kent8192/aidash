@@ -14,21 +14,23 @@ pub(super) struct Request<'a> {
 impl Request<'_> {
 	/// Discovery can race cancellation, successful placement and a new wait.
 	/// Neither a stale snapshot nor a missed wake is a reason to evict a Pod.
-	async fn current(&self, tx: &mut Transaction) -> Result<bool> {
+	pub(super) async fn current(&self, tx: &mut Transaction) -> Result<bool> {
 		let sql = Query::select()
 			.column(("tasks", "id"))
 			.from("execution_task_capacity_waits")
 			.inner_join("tasks", Expr::col(("tasks", "id")).equals(("execution_task_capacity_waits", "task_id")))
 			.inner_join("threads", Expr::col(("threads", "id")).equals(("tasks", "thread_id")))
 			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(self.task)))
+			.and_where(Expr::col(("tasks", "tenant")).eq(self.tenant.to_owned()))
+			.and_where(Expr::col(("execution_task_capacity_waits", "tenant")).eq(self.tenant.to_owned()))
 			.and_where(Expr::col(("threads", "scratch_space_id")).eq(Expr::value(self.space)))
 			.and_where(Expr::col(("tasks", "status")).is_not_in(ENDED_TASKS))
 			.and_where(Expr::col(("execution_task_capacity_waits", "kind")).eq(self.kind.as_str()))
 			.and_where(Expr::col(("execution_task_capacity_waits", "since")).eq(Expr::value(self.since)))
-			// This is a single optional maintenance candidate. Lock only that
-			// wait so a concurrent clear cannot be undone by a late update.
-			.lock(LockType::Update)
-			.lock_tables([Alias::new("execution_task_capacity_waits")])
+			// The Task transition and the wait are independent writers.
+			// Neither may cross a retirement or Stow decision.
+			.lock(LockType::NoKeyUpdate)
+			.lock_tables([Alias::new("tasks"), Alias::new("execution_task_capacity_waits")])
 			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder);
 		Ok(query_scalar::<Uuid>(&sql)
@@ -45,52 +47,51 @@ impl Request<'_> {
 		else {
 			return Ok(None);
 		};
-		let mut owner = store
+		let owner = store
 			.control_pool
 			.begin(&TenancyScope::tenant(self.tenant)?)
 			.await?;
-		let Some(mut locked) = LockedSpace::try_acquire(
-			&mut owner,
-			self.tenant,
-			self.space,
-			PlacementMode::Maintenance,
-		)
-		.await?
-		else {
-			return Err(Error::SweepBusy("placement Space"));
-		};
-		let tx = &mut *locked.tx;
+		let policy = &bound.config.scratch_policy;
+		let mut locked = Locked::space(owner, self.tenant, self.space)
+			.await?
+			.with_storage(cluster::profile(store), Some(policy.task_pods.clone()));
+		let tx = locked.tx();
 		if !self.current(tx).await? {
 			return Ok(None);
 		}
 		let Some(row) = scratch::read(&mut **tx, self.tenant, self.space).await? else {
 			return Ok(None);
 		};
-		let policy = &bound.config.scratch_policy;
 		let Ok(mut settings) = pod_settings(&row, self.tenant, policy, &runner.image) else {
 			return Ok(None);
 		};
 		let effective = storage::effective(store, &mut **tx, self.tenant).await?;
 		settings.task_reservation = effective.reservation;
 		let mut target = effective.capacity;
-		let existing = TaskPod::objects()
-			.filter(TaskPod::field_task_id().eq(Some(self.task)))
-			.limit(1)
+		let layer = TaskLayer::objects()
+			.filter(TaskLayer::field_task_id().eq(self.task))
+			.filter(TaskLayer::field_scratch_space_id().eq(self.space))
+			.select_for_update()
+			.nowait()
 			.all_with_executor(&mut **tx)
 			.await
-			.map_err(DbError::from)?;
-		if existing.is_empty() {
-			let layer = TaskLayer::objects()
-				.filter(TaskLayer::field_task_id().eq(self.task))
-				.filter(TaskLayer::field_scratch_space_id().eq(self.space))
-				.filter(TaskLayer::field_discarded_at().is_null())
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.pop();
+			.map_err(DbError::from)?
+			.into_iter()
+			.find(|l| !(l.state == LayerState::Released.as_str() && l.discarded));
+		if layer.as_ref().is_some_and(|l| {
+			l.task_ended
+				|| !matches!(
+					LayerState::parse(&l.state),
+					Some(LayerState::Active | LayerState::Stowed)
+				)
+		}) {
+			return Ok(None);
+		}
+		if !layer.as_ref().is_some_and(|l| l.has_volume) {
 			target.storage_bytes = storage::size(
-				store,
 				&mut locked,
+				self.tenant,
+				self.space,
 				self.task,
 				target.storage_bytes,
 				layer.as_ref(),
@@ -103,7 +104,7 @@ impl Request<'_> {
 			return Ok(None);
 		}
 		settings.task_capacity = Some(target);
-		owner.commit().await?;
+		locked.commit().await?;
 		Ok(Some(settings))
 	}
 
@@ -120,6 +121,11 @@ impl Request<'_> {
 			return Ok(());
 		};
 		let reason = if cluster_wide {
+			// Recomputing the request may overlap another poll or a
+			// release. Never evict using a shortage that has disappeared.
+			if free != cluster::observed_free_bytes(store) {
+				return Ok(());
+			}
 			let Some(reason) = cluster::refusal(
 				free,
 				settings.task_capacity.unwrap_or_default().storage_bytes,
@@ -133,18 +139,18 @@ impl Request<'_> {
 			}
 			None
 		};
-		let outcome = release_for_capacity(
+		let outcome = release_for_request(
 			store,
 			self.tenant,
 			self.space,
 			self.task,
 			cluster_wide,
 			Some(&settings),
+			Some(self),
 		)
 		.await?;
 		if outcome.released_any {
-			// The next request must sample the Runner after the confirmed purge.
-			cluster::invalidate(store);
+			// A stow or a warm retirement still owns its reservation until the receipt.
 			return Ok(());
 		}
 		if outcome.contended {
@@ -156,7 +162,7 @@ impl Request<'_> {
 			.control_pool
 			.begin(&TenancyScope::tenant(self.tenant)?)
 			.await?;
-		require_space_nowait(&mut *tx, self.tenant, self.space).await?;
+		locks::space(&mut *tx, self.tenant, self.space).await?;
 		if !self.current(&mut tx).await? {
 			return Ok(());
 		}
