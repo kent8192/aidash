@@ -1,6 +1,8 @@
 //! Context Journal persistence: the append-only original events behind the
 //! lossy `runs.context` projection, and lease-fenced Compaction Attempts.
-use crate::{Error, Result, database::native, store::Store};
+use crate::{
+	Error, Result, apps::execution::models::Run as RunRecord, database::native, store::Store,
+};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	Run,
@@ -21,11 +23,16 @@ use uuid::Uuid;
 /// A Subnode Run's cross-Run access is limited to the range handed to its
 /// originating Task, including work delegated by its members.
 async fn handed_grant(
-	store: &Store,
 	scope: &TenancyScope,
 	access: &mut crate::apps::identity::services::access::Access,
 	reader: &Run,
 ) -> Result<Option<(Uuid, Option<aidash_domain::subnodes::JournalRange>)>> {
+	if scope
+		.tenant_name()
+		.is_some_and(|tenant| tenant.as_str() != access.identity.tenant)
+	{
+		return Err(Error::Forbidden);
+	}
 	let row = native::query(
 		&Query::select()
 			.columns(["id", "creator_run_id", "state"].map(Alias::new))
@@ -93,7 +100,9 @@ async fn handed_grant(
 				saved.map(serde_json::from_value).transpose()?;
 			return Ok(Some((creator, grant)));
 		}
-		let parent = store.run(scope, source).await?;
+		let parent = RunRecord::read_in(&mut **access.tx, source, None)
+			.await?
+			.ok_or_else(|| Error::NotFound("run".into()))?;
 		if parent.thread_id != reader.thread_id {
 			return Ok(Some((creator, None)));
 		}
@@ -116,7 +125,7 @@ pub(crate) async fn handed_to_run(
 		crate::apps::identity::services::execution::access_for_run(store, &run.metadata(), true)
 			.await?
 			.ok_or(Error::Forbidden)?;
-	let result = handed_grant(store, scope, &mut access, run)
+	let result = handed_grant(scope, &mut access, run)
 		.await
 		.map(|grant| grant.and_then(|(creator, range)| range.map(|range| (creator, range))));
 	access.finish(result).await
@@ -183,11 +192,9 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 		)
 		.await?
 		.ok_or(aidash_application::Error::Forbidden)?;
-		let result: Result<Vec<_>> = async {
+		let result: Result<Vec<_>> = native::borrowed(async {
 			if reader_run != target_run {
-				if let Some((creator, grant)) =
-					handed_grant(self, scope, &mut access, &reader).await?
-				{
+				if let Some((creator, grant)) = handed_grant(scope, &mut access, &reader).await? {
 					let granted = creator == target_run
 						&& grant.zip(range).is_some_and(|(grant, (from, through))| {
 							from >= grant.from_seq && through <= grant.through_seq
@@ -195,46 +202,46 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 					if !granted {
 						return Err(Error::Forbidden);
 					}
-					return Ok(self
-						.context_journal(scope, target_run, from, through)
-						.await?
-						.iter()
-						.map(Into::into)
-						.collect());
+					return Ok(Self::context_journal_in(
+						&mut **access.tx,
+						target_run,
+						from,
+						through,
+					)
+					.await?
+					.iter()
+					.map(Into::into)
+					.collect());
 				}
-				let target = self.run(scope, target_run).await.map_err(|error| {
-					match error {
-					Error::NotFound(kind) if kind == "run" => Error::Invalid(
+				let Some(target) = RunRecord::read_in(&mut **access.tx, target_run, None).await?
+				else {
+					return Err(Error::Invalid(
 						"Journal run not found. Check run_id, or omit it to search this Run's Journal.".into(),
-					),
-					other => other,
-				}
-				})?;
+					));
+				};
 				if !access.run_visible(target.metadata()).await? {
 					return Err(Error::Forbidden);
 				}
-				let mut tx = access
-					.journal_pool()
-					.begin(&access.tenancy()?)
-					.await?
-					.into_executor()
+				access
+					.commit_read_membership(async |tx| {
+						crate::apps::identity::models::AuthorizationRunRead::record_sources(
+							tx,
+							reader_run,
+							target.thread_id,
+							&[("run".into(), target_run)],
+						)
+						.await
+					})
 					.await?;
-				crate::apps::identity::models::AuthorizationRunRead::record_sources(
-					tx.as_mut(),
-					reader_run,
-					target.thread_id,
-					&[("run".into(), target_run)],
-				)
-				.await?;
-				tx.commit().await?;
 			}
-			Ok(self
-				.context_journal(scope, target_run, from, through)
-				.await?
-				.iter()
-				.map(Into::into)
-				.collect())
-		}
+			Ok(
+				Self::context_journal_in(&mut **access.tx, target_run, from, through)
+					.await?
+					.iter()
+					.map(Into::into)
+					.collect(),
+			)
+		})
 		.await;
 		access.finish(result).await.map_err(Into::into)
 	}
@@ -500,6 +507,15 @@ impl Store {
 		from: u64,
 		through: u64,
 	) -> Result<Vec<HistoryEntry>> {
+		Self::context_journal_in(self.pool.in_scope(scope), run, from, through).await
+	}
+
+	async fn context_journal_in(
+		executor: impl native::Executor,
+		run: Uuid,
+		from: u64,
+		through: u64,
+	) -> Result<Vec<HistoryEntry>> {
 		let rows = native::query(
 			&Query::select()
 				.columns(["seq", "event", "digest"].map(Alias::new))
@@ -510,7 +526,7 @@ impl Store {
 				.order_by(Alias::new("seq"), Order::Asc)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(self.pool.in_scope(scope))
+		.fetch_all(executor)
 		.await?;
 		let mut entries = Vec::with_capacity(rows.len());
 		for row in rows {

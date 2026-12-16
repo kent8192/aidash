@@ -110,3 +110,22 @@ async fn a_two_borrow_operation_does_not_wait_at_a_share_of_one() {
 	})
 	.await;
 }
+
+#[tokio::test]
+async fn a_full_pool_refuses_continuations_without_waiting_or_overbooking() {
+	let pool = Arc::new(FairShare::new(2));
+	let _other = occupy(&pool, "other", 1).await;
+	pool.operation(Some(TenantName::new("searching").unwrap()), async {
+		let authority = pool.borrow().await.unwrap();
+		let mut continuation = Box::pin(pool.borrow());
+		let std::task::Poll::Ready(Err(error)) = poll!(&mut continuation) else {
+			panic!("the owner must get pressure back before waiting for itself");
+		};
+		assert_eq!(error.database_error().unwrap().code(), Some(POOL_BUSY_CODE));
+		assert_eq!(pool.state.lock().unwrap().used, 2);
+		drop(authority);
+		drop(pool.borrow().await.unwrap());
+	})
+	.await;
+	assert_eq!(pool.state.lock().unwrap().used, 1);
+}

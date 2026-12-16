@@ -335,7 +335,7 @@ impl Management {
 		result.is_ok()
 	}
 	pub async fn list(&self, actor: Actor, tenant: String, page: Page) -> Result<Vec<Metadata>> {
-		let service = self.service()?;
+		self.service()?;
 		self.tenant(&actor, &tenant)?;
 		let access = match &actor {
 			Actor::Subject(identity) => {
@@ -354,11 +354,20 @@ impl Management {
 			let batch_size = 200;
 			let mut result = Vec::new();
 			loop {
-				let mut scope = service.repository.begin(&tenant).await?;
-				let rows = scope.list(source_offset, batch_size).await?;
+				let (tx, tenant) = audit
+					.access
+					.as_mut()
+					.ok_or(Error::Forbidden)?
+					.tenant_transaction();
+				let rows = crate::apps::identity::repositories::provider_credentials::list_in(
+					tx,
+					tenant,
+					source_offset,
+					batch_size,
+				)
+				.await?;
 				let exhausted = rows.len() < batch_size;
 				source_offset += rows.len();
-				scope.commit().await?;
 				for row in rows {
 					if let Some(access) = &mut audit.access {
 						let resource = access.resource(

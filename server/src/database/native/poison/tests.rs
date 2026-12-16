@@ -44,7 +44,7 @@ async fn aborted_transaction_without_a_remembered_error_is_not_transient(
 	let database = database.await;
 	let pool = database.pool().await;
 	use reinhardt::db::backends::{DatabaseBackend, PostgresBackend};
-	let mut raw = PostgresBackend::new(pool.driver().clone())
+	let mut raw = PostgresBackend::new(pool.driver.clone())
 		.begin()
 		.await
 		.unwrap();
@@ -112,4 +112,364 @@ async fn committing_an_aborted_transaction_fails_with_the_remembered_error(
 	// Assert
 	assert!(committed.has_database_code("40P01"), "{committed:?}");
 	assert!(committed.is_transient_database(), "{committed:?}");
+}
+
+#[rstest]
+#[case::atomic(false)]
+#[case::atomic_write(true)]
+#[tokio::test]
+async fn orm_commit_reports_the_first_swallowed_database_error(
+	#[future] database: DatabaseFixture,
+	#[case] write: bool,
+) {
+	let db = database.await;
+	let pool = db.pool().await;
+	let work = async |tx: &mut reinhardt::db::orm::AtomicTransaction| -> crate::Result<()> {
+		let first = native::query(DEADLOCK).execute(&mut *tx).await.unwrap_err();
+		assert!(first.has_database_code("40P01"));
+		Ok(())
+	};
+	let result = if write {
+		pool.atomic_write(&TEST_FIXTURE, work).await
+	} else {
+		pool.atomic(&TEST_FIXTURE, work).await
+	};
+	let error = result.expect_err("an aborted transaction cannot acknowledge a commit");
+	assert!(error.has_database_code("40P01"), "{error:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn erased_savepoint_rollback_invalidates_authority_locks(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let pool = db.pool().await;
+	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let epoch = owner.lock_epoch();
+	owner.savepoint("before_lock").await.unwrap();
+	owner.distribution().take();
+	let borrowed: &mut dyn TransactionExecutor = owner.as_mut();
+	borrowed.rollback_to_savepoint("before_lock").await.unwrap();
+	assert_ne!(epoch, owner.lock_epoch());
+	assert!(!owner.distribution().held());
+	owner.rollback().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn cancelled_statement_cannot_commit_a_prefix(#[future] database: DatabaseFixture) {
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	let db = database.await;
+	db.tenant("locked").await;
+	let pool = db.pool().await;
+	let lock = Query::select()
+		.column("name")
+		.from("tenants")
+		.and_where(Expr::col("name").eq("locked"))
+		.lock(LockType::Update)
+		.to_string(PostgresQueryBuilder);
+	let mut blocker = pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(&lock).execute(&mut *blocker).await.unwrap();
+	let mut owner = pool.begin(&TEST_FIXTURE).await.unwrap();
+	let write = Query::update()
+		.table(Alias::new("nodes"))
+		.value("label", "uncommitted")
+		.and_where(Expr::col("tenant").eq("locked"))
+		.to_string(PostgresQueryBuilder);
+	assert_eq!(
+		native::query(&write)
+			.execute(&mut *owner)
+			.await
+			.unwrap()
+			.rows_affected(),
+		1
+	);
+	{
+		let mut waiting = Box::pin(native::query(&lock).execute(&mut *owner));
+		assert!(futures_util::poll!(&mut waiting).is_pending());
+	}
+	blocker.rollback().await.unwrap();
+	let result = owner.commit().await;
+	let check = Query::select()
+		.column("label")
+		.from("nodes")
+		.and_where(Expr::col("tenant").eq("locked"))
+		.to_string(PostgresQueryBuilder);
+	let label: String = native::query_scalar(&check)
+		.scalar_one(pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	assert_eq!(label, "Default");
+	assert!(result.is_err(), "cancellation cannot acknowledge a commit");
+}
+
+#[rstest]
+#[tokio::test]
+#[allow(clippy::disallowed_methods)] // Exercise a bypass through a raw Reinhardt handle.
+async fn borrowed_work_rejects_another_pool_before_checkout(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let pool = db.pool().await;
+	let other = db.pool().await;
+	pool.scoped(&TEST_FIXTURE, async |tx| {
+		let error = other
+			.begin_serializable(&TEST_FIXTURE)
+			.await
+			.err()
+			.expect("nested checkout");
+		assert!(error.has_database_code("nested_transaction"), "{error:?}");
+		tx.savepoint("still_usable").await?;
+		tx.release_savepoint("still_usable").await?;
+		Ok(())
+	})
+	.await
+	.unwrap();
+	pool.atomic(&TEST_FIXTURE, async |_tx| {
+		let error = other
+			.connection()
+			.begin()
+			.await
+			.err()
+			.expect("raw checkout");
+		assert_eq!(
+			error.database_error().unwrap().code(),
+			Some("nested_transaction")
+		);
+		Ok(())
+	})
+	.await
+	.unwrap();
+	other
+		.begin(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.commit()
+		.await
+		.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn only_the_committed_memory_revision_reaches_the_recovery_ledger(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::knowledge::repositories::recovery::FileRecovery;
+	use aidash_domain::memory::{Bank, Content, Kind, Learning, Unit, Verification};
+	use std::sync::Arc;
+	use uuid::Uuid;
+
+	let db = database.await;
+	let dir = tempfile::tempdir().unwrap();
+	let deployment = "aidash://owner";
+	let recovery =
+		Arc::new(FileRecovery::new(dir.path().to_owned(), deployment.to_owned()).unwrap());
+	recovery.initialize(&[]).await.unwrap();
+	let pool = db.pool().await.with_memory_recovery(Some(recovery.clone()));
+	let unit = Unit {
+		id: Uuid::now_v7(),
+		bank: Bank {
+			home: aidash_domain::nodes::NodeAddress::derived(deployment, "acme").to_string(),
+			tenant: "acme".into(),
+			thread: Uuid::now_v7(),
+			participant: None,
+		},
+		revision: 1,
+		content: Content {
+			mental_model: None,
+			text: "first".into(),
+			kind: Kind::World,
+			learning: Learning::Fact,
+			verification: Verification::Recorded,
+			occurred: None,
+			entities: vec![],
+			evidence: vec![],
+			links: vec![],
+		},
+		learned_at: chrono::Utc::now(),
+		updated_at: chrono::Utc::now(),
+		deleted: false,
+		stale: false,
+		deletion_marks: vec![],
+	};
+	let mut second = unit.clone();
+	second.revision = 2;
+	second.content.text = "second".into();
+
+	let mut failed = pool.begin(&TEST_FIXTURE).await.unwrap();
+	failed.observe_memory(&second).unwrap();
+	native::query(DEADLOCK)
+		.execute(&mut *failed)
+		.await
+		.unwrap_err();
+	assert!(
+		failed
+			.commit()
+			.await
+			.unwrap_err()
+			.has_database_code("40P01")
+	);
+	assert!(recovery.load().unwrap().units.is_empty());
+
+	let mut tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+	tx.observe_memory(&unit).unwrap();
+	tx.savepoint("shadow").await.unwrap();
+	let mut lent = tx.lend();
+	lent.observe_memory(&second).unwrap();
+	lent.savepoint("shadow").await.unwrap();
+	lent.as_mut().rollback_to_savepoint("shadow").await.unwrap();
+	lent.require_memory_current(&second).unwrap();
+	lent.release_savepoint("shadow").await.unwrap();
+	tx.restore(lent);
+	tx.as_mut().rollback_to_savepoint("shadow").await.unwrap();
+	tx.require_memory_current(&unit).unwrap();
+	let erased = tx.into_executor().await.unwrap();
+	assert!(recovery.load().unwrap().units.is_empty());
+	erased.commit().await.unwrap();
+	let ledger = recovery.load().unwrap();
+	assert!(ledger.matches(&unit).unwrap());
+	assert!(!ledger.matches(&second).unwrap());
+
+	let mut rolled_back = pool.begin(&TEST_FIXTURE).await.unwrap();
+	rolled_back.observe_memory(&second).unwrap();
+	rolled_back
+		.into_executor()
+		.await
+		.unwrap()
+		.rollback()
+		.await
+		.unwrap();
+	assert!(recovery.load().unwrap().matches(&unit).unwrap());
+}
+
+#[rstest]
+#[case::native(false)]
+#[case::orm(true)]
+#[tokio::test]
+async fn losing_the_backend_rolls_back_the_owner(
+	#[future] database: DatabaseFixture,
+	#[case] orm: bool,
+) {
+	use reinhardt::query::{
+		Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	};
+	let db = database.await;
+	let scope = db.tenant("disconnect").await;
+	let pool = db.pool().await;
+	let mut killer = pool.begin(&scope).await.unwrap();
+	let write = Query::update()
+		.table("nodes")
+		.value("label", "lost")
+		.and_where(Expr::col("tenant").eq("disconnect"))
+		.to_string(PostgresQueryBuilder);
+	let pid = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"pg_backend_pid".into_iden(),
+			vec![],
+		))
+		.to_string(PostgresQueryBuilder);
+	let mut interrupt = async |tx: &mut dyn TransactionExecutor| -> crate::Result<()> {
+		assert_eq!(
+			native::query(&write)
+				.execute(&mut *tx)
+				.await?
+				.rows_affected(),
+			1
+		);
+		let victim: i32 = native::query_scalar(&pid).scalar_one(&mut *tx).await?;
+		// Wait for this backend's exit before trying to commit its mutation.
+		let terminate = Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_terminate_backend".into_iden(),
+				vec![Expr::value(victim).into(), Expr::value(5000_i64).into()],
+			))
+			.to_string(PostgresQueryBuilder);
+		let exited: bool = native::query_scalar(&terminate)
+			.scalar_one(&mut *killer)
+			.await?;
+		assert!(exited);
+		Ok(())
+	};
+	let result = if orm {
+		pool.atomic(&scope, async |tx| interrupt(tx).await).await
+	} else {
+		pool.scoped(&scope, async |tx| interrupt(&mut **tx).await)
+			.await
+	};
+	assert!(result.is_err(), "backend loss cannot acknowledge a commit");
+	killer.rollback().await.unwrap();
+	let read = Query::select()
+		.column("label")
+		.from("nodes")
+		.and_where(Expr::col("tenant").eq("disconnect"))
+		.to_string(PostgresQueryBuilder);
+	let label: String = native::query_scalar(&read)
+		.scalar_one(pool.in_scope(&scope))
+		.await
+		.unwrap();
+	assert_eq!(label, "Default");
+}
+
+#[rstest]
+#[case::partial(false)]
+#[case::drained(true)]
+#[tokio::test]
+async fn an_orm_stream_must_finish_before_commit(
+	#[future] database: DatabaseFixture,
+	#[case] drain: bool,
+) {
+	use futures_util::StreamExt;
+	use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+	let db = database.await;
+	let pool = db.pool().await;
+	let result = pool
+		.atomic_write(&TEST_FIXTURE, async |tx| {
+			let built = Query::select()
+				.expr(Expr::value(1_i32))
+				.build(PostgresQueryBuilder);
+			let mut rows = TransactionExecutor::fetch_stream_generated(tx, built, 1, None)?;
+			rows.next().await.expect("first row")?;
+			if drain {
+				assert!(rows.next().await.is_none());
+			}
+			Ok(())
+		})
+		.await;
+	assert_eq!(result.is_ok(), drain, "{result:?}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_cell_checkout_never_queues_behind_its_parent_or_grants_a_second_loan(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let pool = db.pool().await;
+	let mut owners = Vec::new();
+	for _ in 0..pool.usage().max {
+		owners.push(pool.begin(&TEST_FIXTURE).await.unwrap());
+	}
+	{
+		let mut attempt = Box::pin(pool.begin_in_cell(&TEST_FIXTURE));
+		let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut attempt) else {
+			panic!("an independent checkout must report saturation immediately");
+		};
+		assert!(error.has_database_code(crate::database::fair_share::POOL_BUSY_CODE));
+	}
+	owners.pop().unwrap().rollback().await.unwrap();
+	pool.atomic_in_cell(&TEST_FIXTURE, async |_tx| {
+		let error = pool
+			.begin(&TEST_FIXTURE)
+			.await
+			.err()
+			.expect("nested checkout");
+		assert!(error.has_database_code("nested_transaction"), "{error:?}");
+		Ok(())
+	})
+	.await
+	.unwrap();
+	for owner in owners {
+		owner.rollback().await.unwrap();
+	}
 }
