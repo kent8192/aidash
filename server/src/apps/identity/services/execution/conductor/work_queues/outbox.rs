@@ -1837,7 +1837,12 @@ pub(super) async fn legacy_recovery_cards(
 				.expr(Expr::value(1))
 				.from(Alias::new("subnode_journal_items"))
 				.and_where(Expr::col("subnode").eq(Expr::col(("threads", "id"))))
-				.and_where(Expr::col("status").is_in(["completed", "failed", "cancelled"]))
+				.and_where(Expr::col("status").is_in([
+					"completed",
+					"failed",
+					"cancelled",
+					"fold_conflict",
+				]))
 				.to_owned(),
 		))
 		.and_where(

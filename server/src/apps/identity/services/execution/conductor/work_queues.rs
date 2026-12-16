@@ -2956,18 +2956,24 @@ fn missing_loop_choice_for_participant(
 	reason.contains("loop").then_some(reason)
 }
 
+// The Journal's finished predicate also becomes true after all Stop
+// acknowledgements. Only an unstopped Card can send a success notice.
+fn can_report_finished(state: &Saved) -> bool {
+	state.runtime.stopped.is_none()
+		&& state.state.stopped.is_none()
+		&& state.state.orphaned_by.is_none()
+		&& state.state.finished()
+		&& teams::is_settled(state)
+}
+
 async fn maybe_finish_card_in_tx(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	root_thread_id: Uuid,
 	state: &mut Saved,
 ) -> Result<()> {
-	if state.runtime.stopped.is_none()
-		&& state.state.stopped.is_none()
-		&& state.state.orphaned_by.is_none()
-		&& state.state.finished()
-		&& !root_thread_id.is_nil()
-		&& teams::is_settled(state)
+	if !root_thread_id.is_nil()
+		&& can_report_finished(state)
 		&& let Some(conductor) = state.runtime.conductor
 		&& let Some(name) = plan::subnode_name(&mut **tx, conductor, root_thread_id).await?
 	{
@@ -7642,7 +7648,10 @@ mod tests {
 				settled_trees: vec![],
 			},
 		);
+		saved.state.stopped = Some("Stopped".into());
 		sync_all_after_stop(&mut saved, "Stopped");
+		assert!(saved.state.is_stop_settled() && saved.state.finished());
+		assert!(!can_report_finished(&saved));
 		let rt = &saved.runtime.queues["pages"];
 		assert!(rt.state.stopped);
 		assert_eq!(rt.state.items["p1"].status, QueueItemStatus::Cancelled);
