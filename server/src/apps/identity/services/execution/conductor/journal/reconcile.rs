@@ -248,6 +248,12 @@ pub(crate) async fn reconcile_subnode(
 								.await?;
 						}
 					} else if saved.state.has_unconfirmed_run_end(run) && control != "CANCELLED" {
+						let current = RunInput::queue_receiver(&mut **tx, run).await?;
+						if current.phase().is_terminal()
+							|| current.control == aidash_domain::RunControl::Cancelled
+						{
+							continue;
+						}
 						f.store
 							.control_in_executor(&mut **tx, run, RunControlAction::Cancel)
 							.await?;
@@ -449,6 +455,7 @@ async fn confirm_node_stop(
 			)
 			.await?;
 		if let Some(conductor) = conductor {
+			RunInput::queue_receiver(tx, conductor).await?;
 			RunInput::request_wake(tx, conductor, &format!("thread_task:{task}:{status}")).await?;
 		}
 	}

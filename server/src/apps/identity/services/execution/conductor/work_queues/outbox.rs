@@ -639,7 +639,7 @@ async fn inspect_recipient(
 			notify_conductor: false,
 		});
 	};
-	let run = match RunInput::locked_run(&mut *tx, run_id).await {
+	let run = match RunInput::queue_receiver(&mut *tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => {
 			return Ok(RecipientCheck::Hold {
@@ -872,7 +872,7 @@ async fn notify_conductor_blocker(
 			tx.release_savepoint("wq_outbox_blocker").await?;
 			Ok(())
 		}
-		Err(err) if batch::conflicted(&err) => {
+		Err(err) if batch::requires_rollback(&err) => {
 			let _ = tx.rollback_to_savepoint("wq_outbox_blocker").await;
 			Err(err)
 		}
@@ -1002,7 +1002,7 @@ async fn try_deliver_conductor_notice(
 	let Some(conductor) = state.runtime.conductor else {
 		return Ok(Some(BLOCKER_MISSING));
 	};
-	let run = match RunInput::locked_run(&mut **tx, conductor).await {
+	let run = match RunInput::queue_receiver(&mut **tx, conductor).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(Some(BLOCKER_ENDED)),
 		Err(err) => return Err(err),
@@ -1031,7 +1031,7 @@ async fn try_deliver_conductor_notice(
 			tx.release_savepoint("wq_outbox_conductor").await?;
 			Ok(None)
 		}
-		Err(err) if batch::conflicted(&err) => {
+		Err(err) if batch::requires_rollback(&err) => {
 			let _ = tx.rollback_to_savepoint("wq_outbox_conductor").await;
 			state.state = prior;
 			Err(err)
@@ -1196,7 +1196,7 @@ async fn process_one_item_notice(
 					}
 					Ok(true)
 				}
-				Err(err) if batch::conflicted(&err) => Err(err),
+				Err(err) if batch::requires_rollback(&err) => Err(err),
 				Err(_) => {
 					let changed = hold_pending_notice(
 						state,
@@ -1421,7 +1421,7 @@ async fn deliver_or_defer_pass_notices_inner(
 				.await
 				{
 					Ok(_) => {}
-					Err(err) if batch::conflicted(&err) => return Err(err),
+					Err(err) if batch::requires_rollback(&err) => return Err(err),
 					Err(_) => {
 						notify_conductor_blocker(
 							store,

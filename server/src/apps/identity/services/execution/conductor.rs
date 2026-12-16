@@ -905,6 +905,10 @@ impl WorkerAuthority {
 				*access = fresh;
 				return result.map(|_| ());
 			}
+			if result.as_ref().is_err_and(Error::is_transient_database) {
+				let _ = tx.rollback_to_savepoint(savepoint).await;
+				return result.map(|_| ());
+			}
 			if result.is_err() {
 				tx.rollback_to_savepoint(savepoint).await?;
 			}

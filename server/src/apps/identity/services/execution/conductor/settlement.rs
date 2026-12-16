@@ -90,24 +90,33 @@ pub(crate) async fn lock_card(
 	let Some(card) = card else {
 		return Ok(None);
 	};
-	let tenant: Option<String> = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("tenant"))
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(card)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.lock(LockType::NoKeyUpdate)
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut *tx)
-	.await?;
-	let Some(tenant) = tenant else {
+	let Some(tenant) = lock_card_thread(tx, card).await? else {
 		return Ok(None);
 	};
 	let Some(team) = super::journal::read(tx, card).await? else {
 		return Ok(None);
 	};
 	Ok(Some(LockedCard { card, tenant, team }))
+}
+
+/// Settlement can be reached from a nested completion or cancellation
+/// with another Run already held. A busy Card is never a missing Card.
+pub(super) async fn lock_card_thread(
+	tx: &mut dyn TransactionExecutor,
+	card: Uuid,
+) -> Result<Option<String>> {
+	native::query_scalar(
+		&Query::select()
+			.column(Alias::new("tenant"))
+			.from("threads")
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.lock(LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await
 }
 
 /// Settle the work `task` held when it ended. A successful completion with
@@ -235,7 +244,7 @@ pub(crate) async fn ended(
 	if team.state.node_tasks.contains_key(&task.id)
 		|| team.runtime.node_tasks.contains_key(&task.id)
 	{
-		let receiver = RunInput::locked_run(&mut **tx, conductor).await?;
+		let receiver = RunInput::queue_receiver(&mut **tx, conductor).await?;
 		if !closing(&receiver)
 			&& (!receiver.is_local(store.deployment.as_str())
 				|| !goals::task(&mut **tx, receiver.task_id, false)

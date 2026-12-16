@@ -3747,21 +3747,10 @@ async fn cancel_task_tree_in_tx(
 	let Some(root_thread_id) = card_thread else {
 		return Ok(false);
 	};
-	let open: bool = native::query_scalar(
-		&Query::select()
-			.expr(Expr::exists(
-				Query::select()
-					.expr(Expr::value(1))
-					.from(Alias::new("threads"))
-					.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-					.and_where(Expr::col("deleted_at").is_null())
-					.to_owned(),
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **tx)
-	.await?;
-	if !open {
+	if super::settlement::lock_card_thread(&mut **tx, root_thread_id)
+		.await?
+		.is_none()
+	{
 		return Ok(false);
 	}
 	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
@@ -5586,6 +5575,14 @@ async fn settle_in_tx_inner(
 		waits::clear(tx, task.id).await?;
 		return Ok(());
 	};
+	// Capacity return can enter without Store::complete_in's Card guard.
+	if super::settlement::lock_card_thread(&mut **tx, root_thread_id)
+		.await?
+		.is_none()
+	{
+		waits::clear(tx, task.id).await?;
+		return Ok(());
+	}
 	let Some(mut state) = super::journal::read(&mut **tx, root_thread_id).await? else {
 		waits::clear(tx, task.id).await?;
 		return Ok(());
@@ -6975,7 +6972,7 @@ pub(super) async fn deliver_notice_in(
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::locked_run(&mut *tx, run_id).await?;
+	let receiver = RunInput::queue_receiver(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let (message, _) =
@@ -7122,7 +7119,7 @@ async fn dispatch_node(
 		// The peer call released the lease. Only acknowledge the same grant
 		// in a fresh Journal view, leaving concurrent deliveries intact.
 		let mut access = authority.access.write().await;
-		if teams::root_is_open(&mut access, card).await?
+		if teams::lock_open_root(&mut access, card).await?
 			&& let Some(mut state) = super::saved(&mut access, card).await?
 			&& let Some(PendingNode::Dispatch { task: id, .. }) =
 				state.runtime.pending_nodes.get(&key)
@@ -7235,7 +7232,7 @@ async fn subnode_pass_once(
 	let mut changes: Vec<(String, ScalingChange)> = Vec::new();
 	let result: Result<BTreeMap<String, PendingNode>> = async {
 		batch::begin(&mut **access.tx).await?;
-		if !teams::root_is_open(&mut access, root_thread_id).await? {
+		if !teams::lock_open_root(&mut access, root_thread_id).await? {
 			return Ok(BTreeMap::new());
 		}
 		let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {

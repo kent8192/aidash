@@ -222,7 +222,7 @@ async fn lock_and_load_state(
 	root_thread_id: Uuid,
 	_nonblocking_lock: bool,
 ) -> Result<Option<Saved>> {
-	if !teams::root_is_open(access, root_thread_id).await? {
+	if !teams::lock_open_root(access, root_thread_id).await? {
 		return Ok(None);
 	}
 	super::super::saved(access, root_thread_id).await
