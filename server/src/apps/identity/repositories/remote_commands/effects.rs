@@ -35,11 +35,9 @@ impl Scope<'_> {
 		) {
 			return Err(crate::Error::Forbidden);
 		}
-		let sender = self
-			.runtime
-			.store
-			.run(&self.access.tenancy()?, asking)
-			.await?;
+		let sender =
+			crate::apps::execution::models::RunInput::read_run(&mut **self.access.tx, asking)
+				.await?;
 		let limit = self.runtime.run_message_limit(&sender).await?;
 		let key = format!(
 			"{}{grant}:{}",

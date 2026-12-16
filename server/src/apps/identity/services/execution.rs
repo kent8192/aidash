@@ -2837,8 +2837,11 @@ impl WorkerAuthority {
 		if matches!(command, Command::Message { .. }) && !is_member {
 			return Err(Error::Forbidden);
 		}
-		let tenancy = lease.identity.tenancy()?;
-		let creator = f.store.run(&tenancy, subnode.creator_run_id).await?;
+		let creator = crate::apps::execution::models::RunInput::read_run(
+			&mut **lease.tx,
+			subnode.creator_run_id,
+		)
+		.await?;
 		let mut creator_authority = aidash_domain::subnodes::Allowance::default();
 		let mut candidate_authority = None;
 		let mut creator_bindings = None;
