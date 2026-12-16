@@ -217,6 +217,15 @@ async fn lock_request(
 	let tenant = &pending.tenant;
 	let scope = TenancyScope::tenant(tenant)?;
 	let mut tx = store.pool.begin(&scope).await?;
+	if lock_request_in(tx.as_mut(), pending).await? {
+		Ok(Some(tx))
+	} else {
+		Ok(None)
+	}
+}
+
+async fn lock_request_in(tx: &mut dyn TransactionExecutor, pending: &Pending) -> Result<bool> {
+	let tenant = &pending.tenant;
 	// Serialize the active generation with Tenant embedding promotion.
 	let tenant_fence = Query::select()
 		.expr(Expr::value(1_i32))
@@ -225,18 +234,17 @@ async fn lock_request(
 		.lock(LockType::Share)
 		.to_owned();
 	let (sql, values) = tenant_fence.build(PostgresQueryBuilder);
-	tx.as_mut()
-		.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
+	tx.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
 		.await?;
 	let request = db::select("drive_index_requests", tenant)
 		.and_where(db::col("id").eq(Expr::value(pending.id)))
 		.and_where(db::col("state").eq(Expr::value(&pending.state)))
 		.lock(LockType::Update)
 		.to_owned();
-	if db::rows::<Pending>(tx.as_mut(), &request).await?.is_empty() {
-		return Ok(None);
+	if db::rows::<Pending>(tx, &request).await?.is_empty() {
+		return Ok(false);
 	}
-	Ok(Some(tx))
+	Ok(true)
 }
 
 async fn process(store: &Store, pending: &Pending) -> Result<()> {
@@ -351,32 +359,22 @@ async fn index_prepared(
 		return Ok(());
 	}
 	tx.commit().await?;
-	let Some(access) = consent::requester(store, pending).await? else {
+	let Some(mut access) = consent::requester(store, pending).await? else {
 		return Ok(());
 	};
 	let build = paid::Build::Drive(pending.id);
 	let result = async {
 		populate(store, None, tenant, key, embedding, prepared, build).await?;
-		let Some(mut tx) = lock_request(store, pending).await? else {
-			return Ok(());
-		};
-		if config(tx.as_mut(), tenant).await?.0 != key
-			|| paid::blocked(tx.as_mut(), tenant, build).await?
-		{
+		let tx = access.tx.as_mut();
+		if !lock_request_in(tx, pending).await? {
 			return Ok(());
 		}
-		populate(
-			store,
-			Some(tx.as_mut()),
-			tenant,
-			key,
-			embedding,
-			prepared,
-			build,
-		)
-		.await?;
+		if config(tx, tenant).await?.0 != key || paid::blocked(tx, tenant, build).await? {
+			return Ok(());
+		}
+		populate(store, Some(tx), tenant, key, embedding, prepared, build).await?;
 		db::update(
-			tx.as_mut(),
+			tx,
 			"drive_index_requests",
 			tenant,
 			pending.id,
@@ -386,8 +384,7 @@ async fn index_prepared(
 				("retry_at", Expr::cust("NULL").into()),
 			],
 		)
-		.await?;
-		tx.commit().await
+		.await
 	}
 	.await;
 	access.finish(result).await

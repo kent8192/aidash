@@ -32,6 +32,10 @@ async fn permitted(access: &mut Access, grant: &db::Grant, request: &Pending) ->
 	}
 	let visible =
 		db::producer_readable(access, &grant.tenant, request.drive_id, request.version).await?;
+	verified(access, visible)
+}
+
+pub(super) fn verified(access: &Access, visible: bool) -> Result<bool> {
 	if !visible && (access.has_silent_peers() || access.row_silence().is_some()) {
 		return Err(Error::Unavailable(
 			"Drive source authority could not be confirmed".into(),
@@ -127,7 +131,11 @@ async fn check(access: &mut Access, request: &Pending) -> Result<bool> {
 	else {
 		return Ok(false);
 	};
-	let grant = db::grant(access, &NodeName::parse(&drive.node)?).await?;
+	let grant = match db::grant(access, &NodeName::parse(&drive.node)?).await {
+		// This lookup is local. A deleted Node cannot grant more work.
+		Err(Error::NotFound(_)) => return Ok(false),
+		result => result?,
+	};
 	permitted(access, &grant, request).await
 }
 
