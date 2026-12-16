@@ -2406,6 +2406,39 @@ async fn concurrency_one_allows_internal_ask_before_starting_the_next_item(
 	})
 	.await;
 	assert_eq!(queue_summary(&done_a, PAGES_QUEUE)["running"], 0);
+	if !revoke {
+		// Observe the immutable Journal rows flushed by the transaction
+		// owner. Two correctly ordered events alone could share a commit.
+		let task = |item| {
+			serde_json::from_value::<Uuid>(
+				item_record(&done_a, PAGES_QUEUE, item)["child_task_id"].clone(),
+			)
+			.unwrap()
+		};
+		let mut writers = Vec::new();
+		for key in [
+			format!("settled:{}", task("c1")),
+			format!("dispatch:pages:c2:{}:%", task("c2")),
+		] {
+			let sql = Query::select()
+				.expr(Expr::col("xmin").cast_as(Alias::new("text")))
+				.from("subnode_journal_events")
+				.and_where(Expr::col("card").eq(Expr::value(scenario_a.thread)))
+				.and_where(Expr::col("dedup_key").like(key))
+				.to_string(PostgresQueryBuilder);
+			let ids: Vec<String> = query_scalar(&sql)
+				.scalar_all(scenario_a.runtime.store.pool.in_scope(&TEST_FIXTURE))
+				.await
+				.unwrap();
+			assert_eq!(ids.len(), 1, "each transition must commit exactly once");
+			writers.push(ids);
+		}
+		assert_ne!(
+			writers[0], writers[1],
+			"the next dispatch shared the settlement transaction"
+		);
+	}
+
 	if revoke {
 		let guard = shared_a.lock().unwrap();
 		assert_eq!(guard.item_judge_calls["c1"], 2);

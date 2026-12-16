@@ -2528,6 +2528,163 @@ mod tests {
 	}
 
 	#[rstest::rstest]
+	#[tokio::test]
+	async fn busy_second_receiver_rolls_back_both_notices_but_not_a_sibling(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let (task, first) = fx
+			.seed_member_run(
+				fx.create_thread("Collector").await,
+				"collector",
+				SeedState::Live,
+			)
+			.await;
+		let (_, second) = fx
+			.seed_member_run(
+				fx.create_thread("Conductor").await,
+				"conductor",
+				SeedState::Live,
+			)
+			.await;
+		let (item, _) = fx
+			.seed_member_run(
+				fx.create_thread("Item").await,
+				"item",
+				SeedState::TerminalFailed,
+			)
+			.await;
+		let snapshot = || {
+			let mut saved = empty_saved(collector_topology(), Some(second));
+			saved
+				.runtime
+				.members
+				.insert("collector".into(), test_member(task, Some(first)));
+			add_completed_item(&mut saved, "pages", "worker", "p1", "w1", item, "collector");
+			saved
+		};
+		let notices = || {
+			vec![
+				Notice {
+					recipient: Some("collector".into()),
+					messages: vec!["page one".into()],
+				},
+				Notice {
+					recipient: None,
+					messages: vec!["wave one".into()],
+				},
+			]
+		};
+		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
+		RunInput::locked_run(&mut *holder, second).await.unwrap();
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let mut saved = snapshot();
+		let error = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			deliver_or_defer_item_notices(
+				&fx.store,
+				&mut tx,
+				&mut saved,
+				fx.card_id,
+				"pages",
+				"p1",
+				notices(),
+			),
+		)
+		.await
+		.expect("settlement waited for a busy Conductor")
+		.unwrap_err();
+		assert!(
+			error.has_database_code("55P03") && error.is_transient_database(),
+			"{error:?}"
+		);
+		assert!(
+			saved.runtime.queues["pages"].executions["p1"]
+				.deliveries
+				.values()
+				.all(Delivery::delivered)
+		);
+		tx.rollback().await.unwrap();
+		for run in [first, second] {
+			assert!(
+				fx.store
+					.run_inputs(&fx.scope, run)
+					.await
+					.unwrap()
+					.is_empty()
+			);
+		}
+
+		// Even the inner savepoint for a blocker notice must preserve 55P03.
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		let error = notify_conductor_blocker(
+			&fx.store,
+			&mut tx,
+			&saved,
+			"pages",
+			Some("p1"),
+			Some("collector"),
+			BLOCKER_DENIED,
+		)
+		.await
+		.unwrap_err();
+		assert!(
+			error.has_database_code("55P03") && error.is_transient_database(),
+			"{error:?}"
+		);
+		tx.rollback().await.unwrap();
+
+		let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+		notify_run_caused(
+			&fx.store,
+			&mut tx,
+			first,
+			"page two",
+			format!("{TEAM_NOTICE_PREFIX}queue:pages:p2:0"),
+			None,
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		holder.rollback().await.unwrap();
+		for _ in 0..2 {
+			let mut tx = fx.store.pool.begin(&fx.scope).await.unwrap();
+			let mut saved = snapshot();
+			deliver_or_defer_item_notices(
+				&fx.store,
+				&mut tx,
+				&mut saved,
+				fx.card_id,
+				"pages",
+				"p1",
+				notices(),
+			)
+			.await
+			.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let inputs = fx.store.run_inputs(&fx.scope, first).await.unwrap();
+		assert_eq!(inputs.len(), 2);
+		assert_eq!(
+			inputs
+				.iter()
+				.filter(|input| input.content.contains("page one"))
+				.count(),
+			1
+		);
+		assert_eq!(
+			inputs
+				.iter()
+				.filter(|input| input.content == "page two")
+				.count(),
+			1
+		);
+		let inputs = fx.store.run_inputs(&fx.scope, second).await.unwrap();
+		assert_eq!(inputs.len(), 1);
+		assert!(inputs[0].content.contains("wave one"));
+	}
+
+	#[rstest::rstest]
 	#[case::closing(SeedState::Finalizing, BLOCKER_CLOSING)]
 	#[case::cancelled_control(SeedState::CancelledControl, BLOCKER_ENDED)]
 	#[case::failure_delivery(SeedState::FailureDelivery, BLOCKER_ENDED)]

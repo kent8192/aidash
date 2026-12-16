@@ -980,6 +980,59 @@ mod tests {
 		.unwrap();
 		tx.commit().await.unwrap();
 
+		// A nested completion must yield to the actual Card both before
+		// and after this owner has published an event (ADR 0215).
+		let mut holder = store.pool.begin(&scope).await.unwrap();
+		assert!(
+			lock_card(&mut *holder, peer_task.id)
+				.await
+				.unwrap()
+				.is_some()
+		);
+		for after_event in [false, true] {
+			let mut owner = store.pool.begin(&scope).await.unwrap();
+			if after_event {
+				store
+					.event(
+						&mut owner,
+						Some(child_thread.id),
+						"task.updated",
+						json!({"task":holder_task}),
+					)
+					.await
+					.unwrap();
+			}
+			owner.savepoint("nested_completion").await.unwrap();
+			let key = "finish-holder";
+			let completion = Completion::new(holder_task.id, key, "Done".into(), None);
+			let error = tokio::time::timeout(
+				std::time::Duration::from_secs(5),
+				Box::pin(store.complete_in(
+					&mut owner,
+					holder_task.id,
+					"alice",
+					key,
+					&completion,
+					crate::store::Publication::by(holder_run.id, false),
+					None,
+					&[],
+				)),
+			)
+			.await
+			.expect("waited for a sibling's Card")
+			.unwrap_err();
+			assert!(
+				error.has_database_code("55P03") && error.is_transient_database(),
+				"{error:?}"
+			);
+			owner
+				.rollback_to_savepoint("nested_completion")
+				.await
+				.unwrap();
+			owner.rollback().await.unwrap();
+		}
+		holder.rollback().await.unwrap();
+
 		let mut tx = store.pool.begin(&scope).await.unwrap();
 		let locked = lock_card(&mut *tx, holder_task.id)
 			.await
@@ -1006,6 +1059,9 @@ mod tests {
 			.unwrap();
 		assert!(reloaded.state.stopped.is_some());
 		assert_eq!(reloaded.state.orphaned_by, Some(holder_task.id));
+		assert!(reloaded.state.has_unconfirmed_run_end(peer_run.id));
+		assert!(!reloaded.state.is_stop_settled());
+		assert!(!reloaded.state.finished());
 		assert_eq!(
 			goals::task(&mut *tx, peer_task.id, false)
 				.await
