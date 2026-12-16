@@ -431,6 +431,12 @@ TASK_SQL_RAW_UPDATE = re.compile(
 )
 TRANSITION_ITEM_TASK = re.compile(r"\.transition_item_task_in\s*\(")
 RUN_CONTROL_IN = re.compile(r"\.control_in\s*\(")
+# Catch direct calls at review time. The Stream also checks the actual
+# decision before persisting a receipt, including commands passed by value.
+STORELESS_EFFECT_CHANGE = re.compile(
+    r"\.(?:change|append)\s*\(\s*[^,;()]+,\s*(?:\w+::)*(?:JournalChange|Change)::"
+    r"(?:MemberTaskEnded|Settled|Stopped|QueuesClosed|NodeStopRequested)\s*\{"
+)
 # Member-seat lifecycle transitions in teams.rs (`apply_team`, `complete_returned_members`,
 # late-registering member run on a stopped team) are not Work Queue / Journal effects.
 CONTROL_IN_ALLOWED = {EFFECT_APPLIER, "teams.rs"}
@@ -561,6 +567,12 @@ def check_conductor_effect_applier(root):
     for rel, cleaned in _conductor_production_sources(root):
         if rel == EFFECT_APPLIER:
             continue
+        for match in STORELESS_EFFECT_CHANGE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{CONDUCTOR_DIR}/{rel}:{line}: use change_in or append_in with a Store "
+                "for Journal commands that can emit effects (#1732)"
+            )
         for match in TRANSITION_ITEM_TASK.finditer(cleaned):
             line = cleaned.count("\n", 0, match.start()) + 1
             errors.append(

@@ -501,6 +501,22 @@ class ConductorJournalTests(unittest.TestCase):
                 self.assertEqual(len(errors), 1, errors)
                 self.assertIn("tasks.status", errors[0])
 
+    def test_effectful_journal_commands_require_a_store(self):
+        tree = self.tree()
+        tree.write(
+            f"{self.BASE}/teams.rs",
+            "state.change_in(store, tx, JournalChange::Settled { .. }, key).await?;\n"
+            "state.change(tx, JournalChange::ParticipantLeft { .. }, key).await?;\n"
+            "state.change(&mut **management.access.tx,\n"
+            "    JournalChange::MemberTaskEnded { participant, task }, key).await?;\n"
+            "state.append(tx, topology::journal::Change::Stopped { .. }, key, None, at).await?;\n"
+            "state.change(&mut **tx, JournalChange::Settled { .. }, key).await?;\n",
+        )
+        errors = static_checks.check_conductor_effect_applier(tree.root)
+        self.assertEqual(len(errors), 3, errors)
+        for line in [3, 5, 6]:
+            self.assertTrue(any(f"teams.rs:{line}:" in e and "Store" in e for e in errors), errors)
+
     def test_effect_applier_isolates_task_transitions_and_journal_run_control(self):
         tree = self.tree()
         tree.write(
