@@ -118,12 +118,18 @@ pub(crate) async fn take(
 			.and_where(Expr::col("tenant").eq(ticket.tenant.as_str()))
 			.and_where(Expr::col("key").eq(ticket.key.as_str()));
 	} else if let Some(after) = cursor.as_ref() {
+		// At most one revision per package in a pass. Newer revisions
+		// can keep arriving while the service is draining the old ones.
+		let end = after
+			.key
+			.rsplit_once(':')
+			.map(|(package, _)| format!("{package}:{:019}", i64::MAX));
 		query.and_where(
 			Expr::col("tenant")
 				.gt(after.tenant.as_str())
 				.or(Expr::col("tenant")
 					.eq(after.tenant.as_str())
-					.and(Expr::col("key").gt(after.key.as_str()))),
+					.and(Expr::col("key").gt(end.as_deref().unwrap_or(&after.key)))),
 		);
 	}
 	let (sql, args) = query.build(PostgresQueryBuilder);

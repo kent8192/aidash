@@ -134,11 +134,15 @@ pub(crate) async fn resume_deliveries(
 	let mut failures = aidash_application::repeats::Repeats::new();
 	let mut cursor = None;
 	while !*stopping.borrow() {
+		let in_pass = cursor.is_some();
 		let delay = match attempt(&store, None, &mut cursor).await {
 			Ok(delivered) => {
 				failures.recover("marketplace delivery");
 				if delivered {
 					Duration::from_millis(25)
+				} else if in_pass {
+					// Wrap before sleeping for a fully idle pass.
+					Duration::from_millis(100)
 				} else {
 					Duration::from_secs(5)
 				}
@@ -286,6 +290,89 @@ mod tests {
 			all.iter().map(|e| e.id).collect::<Vec<_>>(),
 			[alpha[0].id, beta[0].id, alpha[1].id, beta[1].id, beta[2].id]
 		);
+	}
+
+	#[rstest]
+	#[tokio::test]
+	async fn publication_recovery_rotates_packages_and_drains_after_a_restart(
+		#[future] database: DatabaseFixture,
+	) {
+		use aidash_domain::marketplace::{Audience, events::audience_announcements};
+		use std::time::Duration;
+		let db = database.await;
+		let reader = db.tenant("reader").await;
+		let store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			aidash_domain::nodes::DeploymentId::parse("aidash://distribution-recovery").unwrap(),
+		)
+		.await
+		.unwrap();
+		db.tenant("alpha").await;
+		db.tenant("beta").await;
+		let submit = async |owner: &str, revision: i64| {
+			let scope = TenancyScope::tenant(owner).unwrap();
+			let members = ["reader".to_owned()];
+			let before = Audience {
+				revision: revision - 1,
+				tenants: members.clone().into(),
+			};
+			let after = Audience {
+				revision,
+				tenants: members.into(),
+			};
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let notices = audience_announcements(owner, owner, &before, &after);
+			announcements::stage(&mut tx, owner, owner, revision, notices)
+				.await
+				.unwrap()
+				.unwrap();
+			tx.commit().await.unwrap();
+		};
+		submit("alpha", 2).await;
+		submit("beta", 2).await;
+		let mut cursor = None;
+		assert!(attempt(&store, None, &mut cursor).await.unwrap());
+		submit("alpha", 3).await;
+		// A fresh revision sorting before beta must wait for the next pass.
+		assert!(attempt(&store, None, &mut cursor).await.unwrap());
+		let rows = store.events(&reader, 0, None, 10).await.unwrap();
+		assert_eq!(rows.len(), 2);
+		assert_eq!(rows[0].data["key"], "alpha");
+		assert_eq!(rows[1].data["key"], "beta");
+		let mut holder = db.begin_fixture().await;
+		crate::apps::execution::models::event_records::hold_sequence(&mut *holder).await;
+		let error = attempt(&store, None, &mut None).await.unwrap_err();
+		assert!(crate::apps::execution::models::event_records::yielded(
+			&error
+		));
+		holder.rollback().await.unwrap();
+
+		// Lose the caller and every in-memory hint. The actual bootstrap
+		// service must discover the request and terminate on its stop signal.
+		let mut fresh = store.clone();
+		fresh.pool = db.pool().await;
+		let (stop, stopping) = tokio::sync::watch::channel(false);
+		let wait = async {
+			loop {
+				let rows = store.events(&reader, 0, None, 10).await.unwrap();
+				if rows.len() > 2 {
+					assert_eq!(rows.len(), 3);
+					assert_eq!(rows[2].data["key"], "alpha");
+					assert_eq!(rows[2].data["revision"], 3);
+					assert!(rows[1].sequence < rows[2].sequence);
+					stop.send(true).unwrap();
+					return;
+				}
+				tokio::time::sleep(Duration::from_millis(20)).await;
+			}
+		};
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let (result, ()) = tokio::join!(resume_deliveries(fresh, stopping), wait);
+			result.unwrap();
+		})
+		.await
+		.expect("recovery made no progress");
+		assert!(!attempt(&store, None, &mut None).await.unwrap());
 	}
 
 	#[rstest]
