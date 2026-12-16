@@ -827,6 +827,25 @@ def rederive(result, value):
 
 
 class ManifestTest(unittest.TestCase):
+    def test_recomputed_summary_cannot_hide_an_inconsistent_preceding_input(self):
+        result = full_result(corpus())
+        first = dict(attempt_id="a", run_id="run", purpose="main", outcome="completed",
+                     input_tokens=20_000, cache_read_tokens=0, cache_diagnostic={"cause": "initial"})
+
+        def replace_usage(size):
+            second = dict(first, attempt_id="b", cache_read_tokens=9_999, cache_diagnostic={
+                "cause": "new_input", "previous": "a", "previous_input_tokens": size})
+            result["runs"][0]["usage"] = evaluation.summarize_usage([first, second])
+            result["aggregates"] = evaluation.aggregate(result["runs"])
+
+        replace_usage(20_000)
+        evaluation.validate_result(result)
+        # An understated denominator could turn a 49.995% miss into a pass,
+        # even when every aggregate has been recomputed from the altered row.
+        replace_usage(10_000)
+        with self.assertRaisesRegex(evaluation.CorpusError, "previous input"):
+            evaluation.validate_result(result)
+
     def test_result_manifest_validates_and_counts_failures_in_denominators(self):
         value = corpus()
         result = evaluation.validate_result(full_result(value))
@@ -1162,6 +1181,11 @@ class NativeCacheFixtureTest(unittest.TestCase):
         self.assertEqual(routes[0]["model"], {"id": "trial-model-standard", "version": "1.0.0"})
         self.assertTrue(routes[0]["features"]["rendering"])
         self.assertEqual(routes[0]["features"]["images"], "4")
+        self.assertTrue(routes[0]["features"]["batch_image_eviction"])
+        self.assertTrue(routes[0]["features"]["on_demand_service_guidance"])
+        original = cli.fixture_cache_routes(True, "trial", selected, original=True)
+        self.assertNotIn("batch_image_eviction", original[0]["features"])
+        self.assertNotIn("on_demand_service_guidance", original[0]["features"])
         with self.assertRaises(ValueError):
             cli.fixture_cache_routes(True, "trial", [{"agent_fields": {}, "model": "standard"}])
 
@@ -1172,9 +1196,64 @@ class NativeCacheFixtureTest(unittest.TestCase):
         self.assertFalse(evaluation.candidate_observed([dict(attempt, purpose="auxiliary")]))
         self.assertFalse(evaluation.candidate_observed([attempt, dict(attempt, projection_version=4)]))
         self.assertFalse(evaluation.candidate_observed([dict(attempt, cache_diagnostic=None)]))
+        profile = "adr0203-pilot/2"
+        self.assertFalse(evaluation.candidate_observed([attempt], profile))
+        proven = dict(attempt, cache_diagnostic={"cause": "initial", "features": {
+            "rendering": True, "images": "4", "batch_image_eviction": True,
+            "on_demand_service_guidance": True, "exposure": True,
+            "tool_results": True, "model_calls": True}})
+        self.assertTrue(evaluation.candidate_observed([proven], profile))
+        self.assertFalse(evaluation.candidate_observed([proven], "adr0203-pilot/1"))
+        for key, value in (("images", "8"), ("tool_results", 1), ("exposure", False),
+                           ("compaction_tokens", 50_000)):
+            with self.subTest(key=key):
+                features = dict(proven["cache_diagnostic"]["features"], **{key: value})
+                changed = dict(attempt, cache_diagnostic={"features": features, "cause": "new_input"})
+                self.assertFalse(evaluation.candidate_observed([proven, changed], profile))
 
 
 class CacheReuseTest(unittest.TestCase):
+    def test_previous_input_pairs_use_the_whole_predecessor_and_cap_each_read(self):
+        first = dict(input_tokens=20_000, cache_read_tokens=0, output_tokens=999,
+                     cache_diagnostic={"cause": "initial"})
+        after = dict(input_tokens=25_000, cache_read_tokens=19_997, cache_diagnostic={
+            "previous": "first", "previous_input_tokens": 20_000, "cause": "new_input",
+            "eligible_tokens": 20_000, "required_bytes": 42, "preserved_bytes": 42})
+        folded = dict(input_tokens=30_000, cache_read_tokens=29_000, cache_diagnostic={
+            "previous": "after", "previous_input_tokens": 25_000, "cause": "compaction",
+            "eligible_tokens": 8_000, "reused_tokens": 7_000})
+        blocked = dict(outcome="rejected", rejection_class="not_dispatched")
+        result = evaluation.prefix_metrics([first, after, blocked, folded])
+        pair = result["previous_input"]
+        self.assertEqual((pair["numerator"], pair["denominator"]), (44_997, 45_000))
+        self.assertEqual(pair["verdict"], "pass")
+        self.assertEqual(result["hit"]["denominator"], 75_000)
+        self.assertIsNone(result["reuse"]["rate"])
+        self.assertEqual(evaluation.prefix_metrics([after])["previous_input"]["verdict"], "miss")
+
+    def test_previous_input_rejects_unlinked_counts_and_preserves_missing_reads(self):
+        linked = dict(input_tokens=11_000, cache_read_tokens=9_999, cache_diagnostic={
+            "previous": "a", "previous_input_tokens": 10_000, "cause": "new_input"})
+        def measured(records):
+            return evaluation.prefix_metrics(records)["previous_input"]
+        self.assertEqual(measured([linked])["verdict"], "pass")
+        missing = measured([linked, dict(linked, cache_read_tokens=None)])
+        self.assertEqual(missing["lower_bound"], 9_999 / 20_000)
+        self.assertEqual(missing["verdict"], "insufficient")
+        shorter = measured([dict(linked, input_tokens=4_000, cache_read_tokens=None)])
+        self.assertIsNone(shorter["rate"])
+        self.assertEqual(shorter["upper_bound"], 0.4)
+        self.assertEqual(shorter["verdict"], "miss")
+        for extra in ({}, {"cache_diagnostic": {"previous": "b", "eligible_upper_bound": 10}},
+                      {"cache_diagnostic": {"previous_input_tokens": 10}},
+                      dict(linked, cache_read_tokens=0)):
+            with self.subTest(extra=extra):
+                self.assertNotEqual(measured([linked, extra])["verdict"], "pass")
+        with self.assertRaises(ValueError):
+            measured([dict(linked, input_tokens=10)])
+        with self.assertRaises(ValueError):
+            measured([dict(linked, cache_diagnostic={"previous": "a", "previous_input_tokens": True})])
+
     def test_compaction_events_paginate_past_snapshot_limit(self):
         class Api:
             def get(self, path, token):

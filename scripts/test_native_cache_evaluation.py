@@ -60,6 +60,69 @@ class AcceptanceTests(unittest.TestCase):
     def score(self):
         return cache.score(self.frozen, self.rows, cache.digest(self.frozen))
 
+    def test_previous_inputs_cross_check_the_dispatch_ledger_before_pooling(self):
+        row = self.rows[0]
+        first = row["records"][0]
+        first.update(input_tokens=20_000, cache_read_tokens=0)
+        prior = first["attempt_id"]
+        second = dict(first, attempt_id="next", input_tokens=21_000, cache_read_tokens=19_998,
+                      observation="continuation", cache_diagnostic=dict(
+                          previous=prior, previous_input_tokens=20_000, cause="compaction"))
+        row["attempts"].append("next")
+        row["records"].append(second)
+        def report():
+            return self.score()["arms"][row["job"]["arm"]]
+        self.assertEqual(report()["supported"]["previous_input"]["verdict"], "pass")
+        self.assertEqual(report()["by_cause"]["compaction"]["previous_input"]["numerator"], 19_998)
+        self.assertEqual(report()["targets"]["previous_input"], "insufficient")
+        second["cache_read_tokens"] -= 1
+        self.assertEqual(report()["targets"]["previous_input"], "miss")
+        for change in [dict(previous_input_tokens=19_997), dict(previous="missing"),
+                       dict(previous="next"), dict(cause="initial")]:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "previous input"):
+                row["records"][1] = dict(second, cache_diagnostic=dict(second["cache_diagnostic"], **change))
+                report()
+        row["records"][1] = dict(second, purpose="summary")
+        with self.assertRaisesRegex(ValueError, "previous input"):
+            report()
+        row["records"] = [second, first]
+        with self.assertRaisesRegex(ValueError, "previous input"):
+            report()
+        retry = dict(first, attempt_id="retry", outcome="unknown", cache_diagnostic=None)
+        row["attempts"].append("retry")
+        row["records"] = [first, retry, second]
+        with self.assertRaisesRegex(ValueError, "previous input"):
+            report()
+        retry.update(outcome="rejected", rejection_class="not_dispatched", input_tokens=None,
+                     cache_read_tokens=None, output_tokens=None, cache_write_tokens=None,
+                     reasoning_tokens=None, cost_nanocredits=None)
+        self.assertEqual(report()["supported"]["previous_input"]["denominator"], 20_000)
+        row["records"][2] = dict(second, cache_diagnostic=dict(previous=prior, cause="new_input"))
+        self.assertEqual(report()["targets"]["previous_input"], "insufficient")
+
+    def test_previous_inputs_cannot_cross_node_owned_model_calls_or_descendants(self):
+        row = self.rows[0]
+        row["runs"]["other"] = "worker"
+        first = row["records"][0]
+        second = dict(first, attempt_id="other", run_id="other", observation="continuation",
+                      cache_diagnostic=dict(previous=first["attempt_id"], previous_input_tokens=100,
+                                            cause="new_input"))
+        row["attempts"].append("other")
+        row["records"].append(second)
+        with self.assertRaisesRegex(ValueError, "previous input"):
+            self.score()
+        first_aux = dict(first, attempt_id="aux", purpose="auxiliary", run_id=None, model_call_id="m")
+        second.update(run_id=None, purpose="auxiliary", model_call_id="n")
+        second["cache_diagnostic"]["previous"] = "aux"
+        row["attempts"].append("aux")
+        row["records"].insert(1, first_aux)
+        row["memory_sources"] = {"aux": [row["root"]], "other": [row["root"]]}
+        with self.assertRaisesRegex(ValueError, "previous input"):
+            self.score()
+        second["model_call_id"] = "m"
+        arm = self.score()["arms"][row["job"]["arm"]]
+        self.assertEqual(arm["by_purpose"]["auxiliary"]["previous_input"]["denominator"], 100)
+
     def test_initial_requests_have_no_prior_output_but_a_gap_remains_unknown(self):
         arm = self.rows[0]["job"]["arm"]
         def prior_output():

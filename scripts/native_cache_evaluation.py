@@ -15,7 +15,8 @@ import random
 import re
 import statistics
 
-from fixed_task_evaluation import prefix_metrics, pre_dispatch, settled_attempts, settled_cache_evidence
+from fixed_task_evaluation import (prefix_metrics, pre_dispatch, settled_attempts, settled_cache_evidence,
+                                   validate_previous_inputs)
 
 WORKLOADS = ("ocr", "long_coding", "short_coding", "research", "multi_agent",
              "exposure", "recovery", "goal")
@@ -225,6 +226,7 @@ def validate_rows(frozen, rows, fingerprint):
                 and all(type(v) is bool for v in [q["completed"], q["verified"], q["retrieved"], *q["critical"].values()]),
                 "missing independent judgment or safety check")
         require(not q["verified"] or q["completed"] and q["retrieved"], "unverified delivery")
+        validate_previous_inputs(records)
         require(not q["verified"] or root_dispatched, "missing primary route for verified Root Task")
         require(integer(q["checks"], 1) and integer(q["correct"]) and q["checks"] >= q["correct"],
                 "invalid structural score")
@@ -334,7 +336,7 @@ def summarize(rows):
     pooled = prefix_metrics([r for r, _ in supported])
     effective = prefix_metrics([r for r, _ in entries])
     targets = {}
-    for metric in ("hit", "reuse", "preservation"):
+    for metric in ("hit", "previous_input", "reuse", "preservation"):
         # Provider rates apply to the supported mix and every supported model.
         # The Harness contract applies to every route, even without caching.
         groups = [effective, *all_routes.values()] if metric == "preservation" else [pooled, *models.values()]
@@ -360,6 +362,7 @@ def summarize(rows):
                 by_agent=metric_groups(owned, lambda e: e[1]["runs"][e[0]["run_id"]]),
                 by_run=metric_groups(owned, lambda e: e[0]["run_id"]),
                 by_observation=metric_groups(billed, lambda e: e[0]["observation"]),
+                by_cause=metric_groups(billed, lambda e: settled_cache_evidence(e[0]).get("cause", "unknown")),
                 unweighted_hit=statistics.fmean(rates) if None not in rates else None,
                 observed_cross_run_tokens=sum(r["cross_run_tokens"] for r, _ in billed
                                               if r["observation"] == "cross_run"),

@@ -366,13 +366,22 @@ def consistency_errors(result, corpus, memory_corpus):
                 expected_usage.pop("cache_reuse")  # Older saved manifests predate this measurement.
             elif "prefix_metrics" not in usage["cache_reuse"] and not any("cache_diagnostic" in r for r in usage["records"]):
                 expected_usage["cache_reuse"].pop("prefix_metrics")
+            elif ("previous_input" not in usage["cache_reuse"]["prefix_metrics"]
+                  and not any("previous_input_tokens" in (r.get("cache_diagnostic") or {}) for r in usage["records"])):
+                # Preserve manifests recorded before full predecessor counts were exported.
+                expected_usage["cache_reuse"]["prefix_metrics"].pop("previous_input")
         except (KeyError, TypeError, AttributeError, ValueError):
             expected_usage = None
         if (experiment["harness"].get("native_cache_fixture") and not result.get("error")
-                and not candidate_observed(usage["records"])):
+                and not candidate_observed(usage["records"], experiment["harness"]["native_cache_fixture"])):
             errors.append(f"$.runs: {run['key']} lacks Native V5 cache evidence")
         if not json_equal(usage, expected_usage):
             errors.append(f"$.runs: {run['key']} has a usage summary that differs from its Usage Records")
+        elif any("previous_input_tokens" in (r.get("cache_diagnostic") or {}) for r in usage["records"]):
+            try:
+                validate_previous_inputs(usage["records"])
+            except (KeyError, TypeError, ValueError):
+                errors.append(f"$.runs: {run['key']} has an inconsistent previous input witness")
     errors += availability_errors(result, corpus)
     errors += memory_corpus_errors(result, memory_corpus)
     errors += plan_errors(result, corpus)
@@ -1465,10 +1474,29 @@ def long_context(observation, outcome):
 # --------------------------------------------------------------- usage
 
 
-def candidate_observed(records):
+CACHE_ORIGINAL = "adr0203-pilot/1"
+CACHE_CANDIDATE = "adr0203-pilot/2"
+
+
+def cache_features(profile):
+    features = {"rendering": True, "model_calls": True, "tool_results": True, "images": "4", "exposure": True}
+    if profile == CACHE_CANDIDATE:
+        features.update(batch_image_eviction=True, on_demand_service_guidance=True)
+    elif profile != CACHE_ORIGINAL:
+        raise ValueError("unknown Native cache fixture profile")
+    return features
+
+
+def candidate_observed(records, profile=CACHE_ORIGINAL):
     """A local rollout is demonstrated by the final Main attempts on the executing Node."""
     main = [r for r in records if r.get("purpose") == "main" and r.get("rejection_class") != "not_dispatched"]
-    return bool(main) and all(r.get("projection_version") == 5 and r.get("cache_diagnostic") for r in main)
+    expected = cache_features(profile)
+    if not main or any(r.get("projection_version") != 5 or not r.get("cache_diagnostic") for r in main):
+        return False
+    # Historical pilot/1 exports predate the admission evidence.
+    if profile == CACHE_ORIGINAL and all("features" not in r["cache_diagnostic"] for r in main):
+        return True
+    return all(json_equal(r["cache_diagnostic"].get("features"), expected) for r in main)
 
 
 def pre_dispatch(record):
@@ -1511,6 +1539,52 @@ def settled_cache_evidence(record):
     return evidence
 
 
+def validate_previous_inputs(records):
+    """Cross-check the previous-input proxy against an entire dispatch-ordered inventory."""
+    seen, latest = {}, {}
+    for record in records:
+        if pre_dispatch(record):
+            continue
+        run, purpose = record["run_id"], record["purpose"]
+        call = record.get("model_call_id") if run is None else None
+        chain = (run, purpose, call)
+        diagnostic = settled_cache_evidence(record)
+        # Several independent contracts can share Auxiliary within a Run.
+        # Only the server witness distinguishes their individual roles.
+        single = purpose != "auxiliary" or run is None and bool(call)
+        if single and diagnostic.get("cause") == "initial" and chain in latest:
+            raise ValueError("initial request hides a previous input")
+        size = diagnostic.get("previous_input_tokens")
+        if size is not None:
+            link = diagnostic.get("previous")
+            prior = seen.get(link) if isinstance(link, str) else None
+            if (type(size) is not int or size < 0 or prior is None or diagnostic.get("cause") == "initial"
+                    or type(prior.get("input_tokens")) is not int or prior["input_tokens"] != size
+                    or prior["run_id"] != run or prior["purpose"] != purpose
+                    or run is None and (not call or prior.get("model_call_id") != call)
+                    or single and latest.get(chain) != link):
+                raise ValueError("inconsistent previous input witness")
+        seen[record["attempt_id"]] = record
+        latest[chain] = record["attempt_id"]
+
+
+def previous_input_pair(record, evidence):
+    """Observed reads against the whole previous input. No token-range attribution."""
+    prior = evidence.get("previous_input_tokens")
+    if prior is not None and (type(prior) is not int or prior < 0):
+        raise ValueError("invalid previous input count")
+    if evidence.get("cause") == "initial" and evidence.get("previous") is None and prior is None:
+        return 0, 0, None, None
+    read = record.get("cache_read_tokens")
+    size = record.get("input_tokens")
+    if (not evidence.get("previous") or evidence.get("cause") == "initial"
+            or (read is not None and size is not None and read > size)):
+        return None, None, None, None
+    # Surplus reads can include a resubmitted response or a different
+    # cache entry. They cannot pay for a shortfall on another pair.
+    return min(read, prior) if None not in (read, prior) else None, prior, None, size
+
+
 def prefix_metrics(records):
     """ADR 0203. Bounds require proof from the adapter, never an estimate."""
     observations = []
@@ -1519,7 +1593,7 @@ def prefix_metrics(records):
             continue
         observations.append((record, settled_cache_evidence(record)))
 
-    def ratio(pairs, threshold):
+    def ratio(pairs, basis_points):
         numerator = denominator = allowance = unknown = unread = optional = 0
         bounded = True
         for read, size, limit, read_cap in pairs:
@@ -1553,24 +1627,25 @@ def prefix_metrics(records):
         lower = numerator / total if bounded and total else None
         upper = best_reads / best_total if bounded and best_total else None
         verdict = "insufficient"
-        if lower is not None and denominator and numerator * 100 >= threshold * total:
+        if lower is not None and denominator and numerator * 10_000 >= basis_points * total:
             verdict = "pass"
-        elif (bounded and best_total and best_reads * 100 < threshold * best_total
-              or threshold == 100 and numerator < denominator):
+        elif (bounded and best_total and best_reads * 10_000 < basis_points * best_total
+              or basis_points == 10_000 and numerator < denominator):
             verdict = "miss"
         return {"numerator": numerator, "denominator": denominator, "unknown": unknown,
                 "rate": numerator / denominator if denominator and not unknown else None,
                 "lower_bound": lower, "upper_bound": upper, "verdict": verdict}
 
     preservation = ratio(((d.get("preserved_bytes"), d.get("required_bytes"), None, None)
-                          for _, d in observations), 100)
+                          for _, d in observations), 10_000)
     if any(d.get("violation") is True for _, d in observations):
         preservation["verdict"] = "miss"
     return {
         "hit": ratio(((r.get("cache_read_tokens"), r.get("input_tokens"), d.get("input_upper_bound"), None)
-                      for r, d in observations), 95),
+                      for r, d in observations), 9_500),
+        "previous_input": ratio((previous_input_pair(r, d) for r, d in observations), 9_999),
         "reuse": ratio(((d.get("reused_tokens"), d.get("eligible_tokens"), d.get("eligible_upper_bound"),
-                         r.get("cache_read_tokens")) for r, d in observations), 99),
+                         r.get("cache_read_tokens")) for r, d in observations), 9_900),
         "preservation": preservation,
     }
 

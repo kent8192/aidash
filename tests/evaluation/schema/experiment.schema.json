@@ -116,7 +116,9 @@
           "pattern": "^[0-9a-f]{64}$"
         },
         "cache_salt": { "type": "boolean" },
-        "native_cache_fixture": { "const": "adr0203-pilot/1" },
+        "native_cache_fixture": {
+          "enum": ["adr0203-pilot/1", "adr0203-pilot/2"]
+        },
         "provider_credential": { "type": ["string", "null"] },
         "disclosure_approval": { "type": ["string", "null"] },
         "builtin_policy": {

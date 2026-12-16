@@ -43,6 +43,23 @@ from zero to full reuse of that allowance. Only the lower bound can certify
 a provider rate. Conflicting counts invalidate the bound. A violation fails
 preservation even if the prior bytes can no longer be reconstructed.
 
+Read `previous_input` alongside `hit`, `reuse` and `preservation`.
+It compares provider cache reads to the full preceding input in the same
+request chain. For each pair, cap reads at the preceding input count,
+sum the capped counts and divide by the sum of preceding inputs. Use
+the recorded input even when a shorter prefix was eligible after a rewrite.
+The unrounded target is 99.99% across the supported mix and for each
+supported model. Subtract the numerator from the denominator to find the
+observed shortfall on measured pairs. A known first request contributes
+only to the other metrics. A missing predecessor, missing usage or an old
+rollup without pair counts can leave this verdict undecided.
+
+For example, two previous inputs of 10,000 tokens followed by 9,997 and
+10,005 cache reads give 19,997 / 20,000, a miss. The five extra reads on
+the second request cannot offset the loss on the first. Some reads may
+come from a prior assistant reply or another matching input. Check the
+independent `reuse` and `preservation` results before attributing the gap.
+
 The first request has no prior output. A continuation needs an observed
 prior output count, including an explicit zero. Missing evidence makes the
 affected output or Summary total unavailable. The Dashboard shows
@@ -81,6 +98,14 @@ its path in `--binary`, its full commit in `--server-revision` and a separate
 output path. Omit `--native-cache-candidate` for that arm. Both invocations
 use the same evaluator. The operator-supplied server revision, the SHA-256
 of the executed copy and the evaluator checkout are distinct fields.
+
+For a same-binary comparison, pass `--native-cache-original` to the
+original V5 arm and `--native-cache-candidate` to the current V5 arm.
+The two switches are mutually exclusive. Omitting both keeps the ordinary
+control. The result records `adr0203-pilot/1` or `adr0203-pilot/2`.
+The second profile enables batched image eviction and service instructions
+on demand. Its Main attempts must show the exact pinned features as well
+as V5. An old report without feature evidence cannot prove the new profile.
 The candidate checks the executing Node's Main
 usage for revision 5 and a diagnostic. Compare the independent oracle,
 attempt inventory, returned tool results and preservation. The local fixture
@@ -170,7 +195,12 @@ Keep every scheduled slot in order in the results array. Copy the exact
 `job`, `fingerprint`, `revision` and `input_sha256`. Record the Root Run in
 `root` and every Run and Agent in `runs`. Reconcile `attempts` independently
 against the full set of `records` from `aidash diagnostics evaluation`,
-including failures, retries and children. For Memory attempts with no owning
+including failures, retries and children. Preserve dispatch order when
+combining exports. The scorer checks each measured previous input against
+its linked Usage Record, including the Model Call ID for Node-owned work.
+Main and Summary must link to their latest dispatch in the same Run and
+purpose. Run-owned Auxiliary work can have multiple independent roles.
+Use `by_cause` and `by_observation` to localize losses. For Memory attempts with no owning
 Run, supply a `memory_sources` map from attempt ID to the distinct
 `source_run_ids` in the `memory_model_attempts` export. Include all sources
 in the same Root Task inventory and charge each attempt once. Missing
@@ -309,7 +339,7 @@ development fixture, an approved OCR pilot and individually validated
 routes. Configure the executing Node with an exact model reference.
 
 ```sh
-export AIDASH_NATIVE_CACHE_ROLLOUT='[{"model":{"id":"reader","version":"1.0.0"},"features":{"rendering":true,"exposure":true,"model_calls":true,"tool_results":true,"images":"4"}}]'
+export AIDASH_NATIVE_CACHE_ROLLOUT='[{"model":{"id":"reader","version":"1.0.0"},"features":{"rendering":true,"exposure":true,"model_calls":true,"tool_results":true,"images":"4","batch_image_eviction":true,"on_demand_service_guidance":true}}]'
 ```
 
 - `rendering` selects Native V5. `exposure` permits in-history exposure only
@@ -322,11 +352,20 @@ export AIDASH_NATIVE_CACHE_ROLLOUT='[{"model":{"id":"reader","version":"1.0.0"},
   input budget and route limits also apply. Begin with 4. Compare all four
   options before choosing any production setting. A new selection keeps its
   own admission check.
+- With `images`, set `batch_image_eviction` to apply the
+  [ADR 0208](../adr/0208-images-the-model-was-shown-stay-in-the-runs-history.md) quarter rule on overflow. This
+  can leave fewer images than the cap. It never removes additional audio.
+  Compare page fidelity and later retrieval before adopting it.
+- With `rendering`, set `on_demand_service_guidance` to send the
+  constant service guidance in trusted step requirements when a listing
+  exists. Service names and descriptions stay in request-local data.
+  Discovery, consent and use checks still run.
 - Optionally set `compaction_tokens` to a positive threshold selected from
   matched quality and cost data. It can only lower the registered trigger.
   Reply Room, staged recovery and current access checks remain in force.
 
-To roll back one feature, remove that key and keep the other settings.
+To roll back one feature, remove that key and any dependent setting.
+An invalid combination leaves a new Run on the control rendering.
 To roll back the whole selection, remove the route entry. Verify a fresh
 admission and resume a pre-change Run. Keep its original renderer and salt
 key available. An unknown key, invalid persisted revision or failed access

@@ -16,7 +16,16 @@ Use OCR as the first benchmark. Evaluate the whole benchmark and each model sepa
 
 Pool Main, Summary and Auxiliary input, including first requests. Divide total cache reads by total input tokens for the Prompt Cache Hit Rate. Report each purpose separately and show distributions by Agent and Run. Report missing usage separately and withhold a verdict when the evidence is insufficient.
 
-Preserve task quality first and prefer lower total task cost when the goals conflict. A cheaper result below target still misses that target. Padding, retaining unnecessary history or making extra calls to inflate either rate invalidates the comparison.
+Also target **99.99% previous-input reuse** for the supported mix and each
+supported model. This operational comparison with Codex uses a proxy.
+For each subsequent dispatch, take the smaller of current cache reads and
+the preceding input token count. Divide the sum by all preceding input
+tokens in those pairs. Cap each pair before pooling. Include displaced
+input, even after compaction, and exclude preceding output. Apply the
+threshold to unrounded counts. This statistic cannot establish which tokens
+the provider reused. Keep the eligible-prefix and preservation tests independent.
+
+Preserve task quality first and prefer lower total task cost when the goals conflict. A cheaper result below target still misses that target. Padding, retaining unnecessary history or making extra calls to inflate any rate invalidates the comparison.
 
 ## What must remain stable
 

@@ -343,6 +343,7 @@
               "properties": {
                 "hit": { "$ref": "#/$defs/cache_rate" },
                 "reuse": { "$ref": "#/$defs/cache_rate" },
+                "previous_input": { "$ref": "#/$defs/cache_rate" },
                 "preservation": { "$ref": "#/$defs/cache_rate" }
               }
             },
