@@ -3948,6 +3948,7 @@ impl Store {
 		if saved.phase().is_terminal() {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
+			InferenceUsage::abandon_at_end(tx.as_mut(), saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
 			crate::authorization::execution::conductor::journal::record_run_ended_in(
 				&mut **tx,
@@ -4278,6 +4279,7 @@ impl Store {
 				return Err(Error::Conflict("worker lease lost".into()));
 			}
 		};
+		InferenceUsage::abandon_at_end(tx.as_mut(), run.id).await?;
 		let run_phase = match phase {
 			"COMPLETED" => RunPhase::Completed,
 			"FAILED" => RunPhase::Failed,
