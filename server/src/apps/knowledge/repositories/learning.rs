@@ -411,10 +411,35 @@ pub(super) async fn human_response(
 	Ok((record, serde_json::to_string(&input)?))
 }
 
+/// The immutable Drive member is checked again in the publishing lease.
+pub(super) struct DriveText {
+	file: aidash_domain::drive::FileEvidence,
+	text: Option<String>,
+}
+
+pub(super) async fn drive_text(
+	store: &crate::store::Store,
+	mut lease: Lease<'_>,
+	thread: uuid::Uuid,
+	proof: &aidash_domain::drive::FileEvidence,
+	max_bytes: usize,
+) -> Result<DriveText> {
+	let access = lease.access().ok_or(Error::Forbidden)?;
+	let tenant = access.identity.tenant.clone();
+	let node = access.thread_node(thread).await?;
+	let (_, file) = crate::apps::drives::repository::memory_file(access, &node, proof).await?;
+	lease.finish(Ok(())).await?;
+	let text = crate::apps::drives::index::memory_text(store, &tenant, &file, max_bytes).await?;
+	Ok(DriveText {
+		file: proof.clone(),
+		text,
+	})
+}
+
 /// Resolve the same revision the job selected. Preserve successful empty
 /// sources without sending an empty request to a provider.
 pub(crate) async fn versioned_text(
-	store: &crate::store::Store,
+	prepared: Option<DriveText>,
 	lease: &mut Lease<'_>,
 	bank: &Bank,
 	source: &Evidence,
@@ -527,9 +552,11 @@ pub(crate) async fn versioned_text(
 		Evidence::DriveFile { file } => {
 			let access = lease.access().ok_or(Error::Forbidden)?;
 			let node = access.thread_node(bank.thread).await?;
-			let (_, file) =
-				crate::apps::drives::repository::memory_file(access, &node, file).await?;
-			crate::apps::drives::index::memory_text(store, &bank.tenant, &file, max_bytes).await
+			crate::apps::drives::repository::memory_file(access, &node, file).await?;
+			let prepared = prepared
+				.filter(|read| &read.file == file)
+				.ok_or(Error::Forbidden)?;
+			Ok(prepared.text)
 		}
 		_ => Err(Error::Invalid(
 			"memory input needs a versioned source".into(),
