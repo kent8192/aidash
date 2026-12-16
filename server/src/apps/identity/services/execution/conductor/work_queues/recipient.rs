@@ -83,14 +83,15 @@ impl<'a> Recipient<'a> {
 pub(super) async fn retire_bindings<T>(
 	store: &Store,
 	retire: BTreeSet<Uuid>,
-	result: Result<T>,
+	mut result: Result<T>,
 ) -> Result<T> {
 	for id in retire {
 		if let Err(error) = SubjectIdentity::retire_binding(&store.pool, id).await {
 			if result.is_ok() {
-				return Err(error);
+				result = Err(error);
+			} else {
+				tracing::warn!(%error, "retiring a Queue recipient's removed Binding failed");
 			}
-			tracing::warn!(%error, "retiring a Queue recipient's removed Binding failed");
 		}
 	}
 	result

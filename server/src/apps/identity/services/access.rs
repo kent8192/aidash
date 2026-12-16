@@ -324,6 +324,16 @@ impl Drop for BorrowedAccess<'_> {
 	fn drop(&mut self) {
 		if let Some(mut lent) = self.access.tx.take() {
 			if !self.finished {
+				// An interrupted reader cannot authorize any further work. Its
+				// completed refusals still belong to the owner's failure audit.
+				if let Some(owner) = self.audit_owner.take() {
+					owner.extend(
+						self.access
+							.pending_decisions
+							.drain(..)
+							.filter(|(row, _)| !row.decision.allowed),
+					);
+				}
 				lent.cancel_borrow();
 			}
 			self.owner.restore(lent);
@@ -1911,7 +1921,12 @@ impl Access {
 	/// suspend to commit. Apply the same rollback and denial rules as finish.
 	pub(super) async fn reject_worker(&mut self, error: Error) -> Result<()> {
 		let tx = self.tx.take();
-		self.complete(tx, Err(error)).await
+		let rejected = self.complete(tx, Err(error)).await;
+		// Unlike finish, a failed resume leaves this Access in the Guard.
+		// A later attempt must not reuse decisions from the rejected lease.
+		self.pending_decisions.clear();
+		self.recorded_decisions.clear();
+		rejected
 	}
 
 	/// Keep the policy and credential locks while transferring the same physical
@@ -1930,6 +1945,14 @@ impl Access {
 		tx: Option<crate::database::native::Transaction>,
 		result: Result<T>,
 	) -> Result<T> {
+		// An abandoned reader may already have denied an operation. Detect
+		// its poison before taking the rows for a commit that cannot succeed.
+		let result = result.and_then(|value| {
+			if let Some(owner) = &tx {
+				owner.ensure_usable()?;
+			}
+			Ok(value)
+		});
 		if result.is_ok() {
 			let mut tx =
 				tx.ok_or_else(|| Error::Conflict("authorization transaction is suspended".into()))?;

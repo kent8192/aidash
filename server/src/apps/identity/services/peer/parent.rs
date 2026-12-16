@@ -270,7 +270,9 @@ async fn worker_lease_in(
 			)
 			.await?;
 		}
-		admission::bind_receiver_worker(&mut scope, run, &description, corpus_digest).await?;
+		admission::bind_receiver_worker(&mut scope, run, &description, corpus_digest)
+			.await
+			.map_err(|error| scope.access.named(error.into()))?;
 		if run.agent_id == aidash_domain::tool::conductor::ID {
 			let root = conducted::received_root(scope.access, run.id)
 				.await?
@@ -280,7 +282,6 @@ async fn worker_lease_in(
 		Ok(())
 	}
 	.await;
-	let result = result.map_err(|error| reader.named(error));
 	reader.finish_borrow().await?;
 	result
 }
