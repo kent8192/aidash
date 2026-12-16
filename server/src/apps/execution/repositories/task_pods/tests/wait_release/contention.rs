@@ -302,6 +302,10 @@ async fn confirmed_cluster_shortage_records_a_wait_without_allocating(
 			result.err()
 		);
 		assert_eq!(queue.capacity_wait().await.as_deref(), Some("cluster"));
+		assert_eq!(
+			queue.rig.runner.lock().unwrap().calls,
+			["/v2/storage-capacity"]
+		);
 		let mut check = queue.observer.begin(&queue.rig.scope).await.unwrap();
 		assert!(matches!(
 			task_pods::existing(&mut *check, queue.rig.space, queue.reader.task_id).await,

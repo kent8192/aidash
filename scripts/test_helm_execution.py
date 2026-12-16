@@ -1003,13 +1003,17 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(settings['proxy_selector'], {'app': 'proxy'})
         self.assertTrue(settings['allow_docker'])
         rules = select(objects, 'Role', '-sandbox')['rules']
-        self.assertTrue(any('persistentvolumeclaims' in rule.get('resources', []) and
-                            {'get', 'create', 'delete', 'patch'} <= set(rule['verbs']) for rule in rules))
+        # The Runner watches labelled Task Pods and claims for its observations (#1731).
+        for resource in ('pods', 'persistentvolumeclaims'):
+            self.assertTrue(any(resource in rule.get('resources', []) and
+                                {'get', 'list', 'watch', 'create', 'delete', 'patch'} <= set(rule['verbs'])
+                                for rule in rules), resource)
         # The reservation controller resizes a running Task Pod in place (#1503).
         self.assertIn({'apiGroups': [''], 'resources': ['pods/resize'], 'verbs': ['patch']}, rules)
         runtime_rules = select(objects, 'ClusterRole', '-runtime')['rules']
-        # Listing Nodes provides the same-node CPU and memory pairs the autoscaler refusal reports.
-        self.assertIn({'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get', 'list']}, runtime_rules)
+        # Listing Nodes provides the same-node CPU and memory pairs the autoscaler refusal reports;
+        # watching them reports a deleted or rebooted node (#1731).
+        self.assertIn({'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get', 'list', 'watch']}, runtime_rules)
 
     def test_execution_privileges_scheduling_and_independent_trusted_images(self):
         execution = {'createNamespaces': True, 'sandboxImage': 'sandbox@sha256:' + 'a' * 64,

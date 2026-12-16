@@ -3,7 +3,7 @@
 use super::super::super::models::task_pods::{TaskLayer, TaskPod};
 use crate::{Result, database::native::Transaction};
 use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
-use aidash_domain::scratch::execution_pod::PodCapacity;
+use aidash_domain::scratch::{execution_pod::PodCapacity, lifecycle::LayerState};
 use chrono::{DateTime, Utc};
 use reinhardt::{
 	core::exception::Error as DbError,
@@ -160,30 +160,25 @@ async fn upsert(
 }
 
 /// The layers a person may discard to free room: unsaved ones, and missing
-/// volumes whose preservation is blocked, with why (#1710).
+/// volumes whose copies are being recovered, with why (#1710).
 async fn unsaved_layers(tx: &mut Transaction, space: Uuid) -> Result<Discardable> {
-	let mut found: Discardable = TaskLayer::objects()
+	Ok(TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(TaskLayer::field_unsaved_at().is_not_null())
-		.filter(TaskLayer::field_discarded_at().is_null())
+		.filter(TaskLayer::field_state().is_in([
+			LayerState::Unsaved.as_str(),
+			LayerState::Recovering.as_str(),
+		]))
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?
 		.into_iter()
-		.map(|layer| (layer.id, None))
-		.collect();
-	found.extend(
-		TaskLayer::objects()
-			.filter(TaskLayer::field_scratch_space_id().eq(space))
-			.filter(TaskLayer::field_preservation_blocked().is_not_null())
-			.all_with_executor(&mut **tx)
-			.await
-			.map_err(DbError::from)?
-			.into_iter()
-			.filter(super::unsaved::stuck)
-			.map(|layer| (layer.id, layer.preservation_blocked)),
-	);
-	Ok(found)
+		.filter(super::unsaved::discardable)
+		.map(|layer| {
+			let why = (layer.state == LayerState::Recovering.as_str())
+				.then(|| "its volume is missing and its saved copies are being checked".to_owned());
+			(layer.id, why)
+		})
+		.collect())
 }
 
 /// Discardable layers; a blocked preservation carries its reason.
@@ -278,7 +273,7 @@ pub(crate) async fn record_with_live(
 			let named = named_holders(&pods, task);
 			let details = details(tx, &named).await?;
 			let unsaved = unsaved_layers(tx, space).await?;
-			describe_with_live(&pods, task, settings, &details, &unsaved, live_blocked, now)
+			describe_with_live(&pods, task, settings, &details, &unsaved, live_blocked)
 		}
 	};
 	let since = existing.map_or(now, |wait| wait.since);
@@ -653,9 +648,8 @@ fn describe(
 	settings: &ExecutionPodSettings,
 	details: &HashMap<Uuid, Detail>,
 	unsaved: &Discardable,
-	now: DateTime<Utc>,
 ) -> String {
-	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new(), now)
+	describe_with_live(pods, task, settings, details, unsaved, &HashSet::new())
 }
 
 fn describe_with_live(
@@ -665,7 +659,6 @@ fn describe_with_live(
 	details: &HashMap<Uuid, Detail>,
 	unsaved: &Discardable,
 	live_blocked: &HashSet<Uuid>,
-	now: DateTime<Utc>,
 ) -> String {
 	let budget = settings.capacity();
 	let size = settings.task_capacity.unwrap_or_default();
@@ -676,8 +669,8 @@ fn describe_with_live(
 		memory_bytes: settings.task_reservation.start_memory_bytes,
 		storage_bytes: if own.is_some() { 0 } else { size.storage_bytes },
 	};
-	let used = super::occupied(pods, now);
-	if own.is_some_and(|pod| pod.state == "lost" && super::occupies(pod, now)) {
+	let used = super::occupied(pods);
+	if own.is_some_and(|pod| pod.state == "lost" && super::occupies(pod)) {
 		return "The Task is waiting for its lost Pod to retire before reusing its reservation."
 			.into();
 	}
@@ -748,9 +741,14 @@ mod tests {
 			.ready_since(None)
 			.placement_backoff_ms(0)
 			.next_placement_at(None)
-			.gone_at(None)
 			.lease_expires_at(None)
 			.last_active_at(Utc::now())
+			.uid(None)
+			.node(None)
+			.ready(false)
+			.stop_at(None)
+			.retiring(reinhardt::db::orm::Json(serde_json::json!([])))
+			.ensured_at(None)
 			.finish()
 	}
 
@@ -803,10 +801,9 @@ mod tests {
 				(lost_layer, None),
 				(
 					stuck_layer,
-					Some("A prior Runner archive location is unconfirmed".to_owned()),
+					Some("its volume is missing and its saved copies are being checked".to_owned()),
 				),
 			]),
-			Utc::now(),
 		);
 		assert!(
 			reason.contains(&format!(
@@ -824,7 +821,7 @@ mod tests {
 		);
 		assert!(
 			reason.contains(&format!(
-				"Task {}…: 20.0 GiB (preservation blocked: A prior Runner archive location is unconfirmed — discarding frees 20.0 GiB)",
+				"Task {}…: 20.0 GiB (preservation blocked: its volume is missing and its saved copies are being checked — discarding frees 20.0 GiB)",
 				&stuck.to_string()[..8]
 			)),
 			"{reason}"
@@ -840,7 +837,6 @@ mod tests {
 
 	#[test]
 	fn describe_with_live_reports_live_holder_with_reservation_and_lost_retirement() {
-		let now = Utc::now();
 		let blocker = Uuid::new_v4();
 		let waiter = Uuid::new_v4();
 		let card = Uuid::new_v4();
@@ -886,7 +882,6 @@ mod tests {
 			&details,
 			&HashMap::new(),
 			&HashSet::from([blocker]),
-			now,
 		);
 		assert!(
 			reason.contains("CPU 0 mCPU free of 1000, 500 needed"),
@@ -894,8 +889,12 @@ mod tests {
 		);
 		assert!(reason.contains("live process prevents release"), "{reason}");
 
+		// A lost Pod whose end was not proved still holds its reservation.
 		let mut lost_own = pod(waiter, Uuid::new_v4(), "lost");
-		lost_own.last_active_at = now;
+		lost_own.generation = 2;
+		lost_own.retiring = reinhardt::db::orm::Json(
+			serde_json::json!([{"generation": 1, "uid": null, "node": null}]),
+		);
 		let retiring = describe_with_live(
 			&[lost_own],
 			waiter,
@@ -903,7 +902,6 @@ mod tests {
 			&HashMap::new(),
 			&HashMap::new(),
 			&HashSet::new(),
-			now,
 		);
 		assert!(
 			retiring.contains("waiting for its lost Pod to retire"),

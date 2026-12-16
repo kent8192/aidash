@@ -176,6 +176,219 @@ class RunnerCodeTests(unittest.TestCase):
         self.assertIn("changed", static_checks.check_runner_codes(tree.root)[0])
 
 
+class ObservationKindTests(unittest.TestCase):
+    def test_a_new_kind_needs_a_row_in_the_table(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(static_checks.OBSERVATIONS,
+                   'pub const OBSERVATION_KINDS: &[&str] = &[\n\t"pod_started",\n\t"pod_gone",\n];')
+        tree.write("runner/watch.py", "_observation('pod_gone', now, uid=uid)")
+        self.assertEqual(static_checks.check_observation_kinds(tree.root), [])
+        tree.write("runner/watch.py", "_observation('pod_running', now, uid=uid)")
+        self.assertIn("pod_running", static_checks.check_observation_kinds(tree.root)[0])
+
+
+class RunnerTaskPodStateTests(unittest.TestCase):
+    def test_task_pod_files_keep_no_state_of_their_own(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("runner/task_pods.py", "journal = root / 'operations'")
+        self.assertEqual(static_checks.check_runner_task_pod_state(tree.root), [])
+        tree.write("runner/task_pods.py", "marker = root / pod / 'placement.json'")
+        tree.write("runner/layer_checkpoint.py", "receipt = root / 'claim.json'")
+        errors = static_checks.check_runner_task_pod_state(tree.root)
+        self.assertEqual(len(errors), 2)
+        self.assertIn("placement.json", errors[0])
+
+
+class LifecycleSeamTests(unittest.TestCase):
+    SEAM = "server/src/apps/execution/repositories/task_pods/lifecycle.rs"
+    REPOSITORY = "server/src/apps/execution/repositories/task_pods/unsaved.rs"
+
+    def tree(self, repository, elsewhere="fn other() {}"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(self.SEAM, "row.state = slot.state(); row.has_volume = true;")
+        tree.write(self.REPOSITORY, repository)
+        tree.write("server/src/apps/execution/repositories/store.rs", elsewhere)
+        tree.write(
+            "server/src/apps/execution/repositories/task_pods/tests/machines.rs",
+            "layer.state = \"stowed\".into();",
+        )
+        return tree.commit()
+
+    def test_only_the_seam_writes_state(self):
+        clean = """
+            if layer.has_volume => true,
+            if layer.state == "unsaved" {}
+            self.generation = r.generation;
+            #[cfg(test)]
+            mod tests { fn f() { layer.discarded = true; } }
+        """
+        update = """Query::update().table("execution_task_layers")
+            .value("completion_sequence", 1).to_string(PostgresQueryBuilder)"""
+        self.assertEqual(static_checks.check_lifecycle_seam(self.tree(clean, update).root), [])
+
+    def test_a_write_outside_the_seam_fails(self):
+        update = """Query::update().table("execution_task_layers")
+            .value("result_parked", true)
+            .value("has_volume", false).to_string(PostgresQueryBuilder);
+            let sql = "UPDATE execution_task_pods SET ready = true WHERE id = $1";"""
+        errors = static_checks.check_lifecycle_seam(self.tree("found.layer.discarded = true;", update).root)
+        self.assertEqual(len(errors), 3, errors)
+        text = "\n".join(errors)
+        self.assertIn("unsaved.rs:1: do not set `discarded`", text)
+        self.assertIn("store.rs:3: do not update `execution_task_layers.has_volume`", text)
+        self.assertIn("`execution_task_pods.ready` in SQL", text)
+
+    def test_a_tree_without_the_seam_is_not_checked(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(self.REPOSITORY, "layer.state = x;").commit()
+        self.assertEqual(static_checks.check_lifecycle_seam(tree.root), [])
+
+
+class RunnerOutsideLocksTests(unittest.TestCase):
+    def test_clean_split_passes(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            async fn load(locked: &mut Locked<'_>) -> Result<()> {
+                let _ = sqlx::query("SELECT 1 FOR UPDATE");
+                Ok(())
+            }
+
+            async fn fetch(store: &Store) -> Result<()> {
+                let runner = crate::bootstrap::operation_runner(store)?;
+                runner.quiesce_layer(&binding).await
+            }
+            """,
+        )
+        self.assertEqual(static_checks.check_runner_outside_locks(tree.root), [])
+
+    def test_rejects_runner_call_under_lock_or_transaction(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            #[cfg(test)]
+            mod tests;
+
+            async fn with_locked(locked: &mut Locked<'_>) {
+                let _ = Snapshot::of_layer(store, locked.tx(), pod).await;
+            }
+
+            async fn with_for_update(store: &Store) {
+                let _ = "SELECT * FROM execution_task_layers FOR UPDATE";
+                let _ = crate::bootstrap::operation_runner(store);
+            }
+
+            async fn with_tx(tx: &mut Transaction) {
+                let _ = runner.request (req).await;
+            }
+            """,
+        )
+        errors = static_checks.check_runner_outside_locks(tree.root, known_exceptions=frozenset())
+        self.assertEqual(len(errors), 3)
+        self.assertIn("with_locked", errors[0])
+        self.assertIn("with_for_update", errors[1])
+        self.assertIn("with_tx", errors[2])
+
+    def test_ignores_cfg_test_and_unit_test_functions(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            #[tokio::test]
+            async fn test_ok(tx: &mut Transaction) {
+                let _ = operation_runner(store);
+            }
+
+            #[cfg(test)]
+            mod tests {
+                async fn helper(locked: &mut Locked<'_>) {
+                    let _ = quiesce_layer(x);
+                }
+            }
+            """,
+        )
+        self.assertEqual(static_checks.check_runner_outside_locks(tree.root), [])
+
+    def test_rejects_runner_methods_on_reconciliation_ports(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-application/src/ports/capabilities/reclamation.rs",
+            """
+            pub trait ReclamationScope {
+                async fn request(&self);
+            }
+            """,
+        )
+        tree.write(
+            "crates/aidash-application/src/ports/capabilities/reconciliation.rs",
+            """
+            pub trait OperationReconciliationScope {
+                async fn health(&self);
+            }
+            """,
+        )
+        errors = static_checks.check_runner_outside_locks(tree.root, known_exceptions=frozenset())
+        self.assertEqual(len(errors), 2)
+        self.assertIn("ReclamationScope", errors[0])
+        self.assertIn("OperationReconciliationScope", errors[1])
+
+    def test_detects_lock_calls_and_respects_known_exceptions(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            async fn by_select_for_update(pool: &Pool) {
+                let _ = q.select_for_update().snapshot_stream(&b, &p).await;
+            }
+
+            async fn by_lock_type(pool: &Pool) {
+                let _ = q.lock (LockType::Shared).all(&db).await;
+                let _ = bound_runner(store);
+            }
+
+            async fn by_advisory(pool: &Pool) {
+                let _ = sqlx::query("SELECT pg_advisory_xact_lock(1)");
+                let _ = Snapshot::archive(s);
+            }
+            """,
+        )
+        errors = static_checks.check_runner_outside_locks(tree.root, known_exceptions=frozenset())
+        self.assertEqual(len(errors), 3)
+        reduced = static_checks.check_runner_outside_locks(
+            tree.root,
+            known_exceptions=frozenset({("server/src/app.rs", "by_lock_type")}),
+        )
+        self.assertEqual(len(reduced), 2)
+
+    def test_handles_lifetimes_and_raw_sql_strings(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/app.rs",
+            """
+            async fn with_raw_sql<'a>(pool: &'a Pool) -> &'a str {
+                let sql = r#"SELECT id FROM execution_task_layers WHERE tenant = 'a' FOR UPDATE"#;
+                let _ = operation_runner(store);
+                sql
+            }
+            """,
+        )
+        errors = static_checks.check_runner_outside_locks(tree.root, known_exceptions=frozenset())
+        self.assertEqual(len(errors), 1)
+        self.assertIn("with_raw_sql", errors[0])
+
+
 class MigrationTests(unittest.TestCase):
     def tree(self, head="0002_b", count=1, probe="0003", parent="0002_b"):
         tree = Tree()
@@ -553,6 +766,22 @@ class LockWaitTests(unittest.TestCase):
                         "free.select_for_update().skip_locked();")
                 [error] = static_checks.lock_wait_errors("cleanup.rs", code, 15)
                 self.assertIn("cleanup.rs:18:", error)
+
+    def test_layer_sweeps_cover_the_state_machines_and_command_delivery(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        for path in static_checks.SWEEP_FILES:
+            tree.write(path, "")
+        for path, functions in static_checks.SWEEP_FUNCTIONS.items():
+            tree.write(path, "".join(f"async fn {name}() {{\n}}\n" for name in functions))
+        for name in ("locked", "lifecycle", "events", "observations", "outbox", "pool",
+                     "wait_release", "storage/reconcile"):
+            path = f"{static_checks.PODS}/{name}.rs"
+            with self.subTest(module=name):
+                tree.write(path, "fn take() { row.select_for_update(); }")
+                [error] = static_checks.check_lock_waits(tree.root)
+                self.assertIn(f"{path}:1:", error)
+                tree.write(path, "")
 
     def test_inventory_includes_new_queue_modules_and_shared_helpers(self):
         tree = Tree()

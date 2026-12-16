@@ -16,7 +16,6 @@ use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait as _, LockBehavior, LockType, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
-use serde_json::Value;
 use uuid::Uuid;
 
 /// The capability worker reaches every Tenant's operations and work areas.
@@ -581,12 +580,6 @@ impl ReclamationScope for Scope<'_> {
 		records::update_committed(&mut self.tx, &mut current).await?;
 		record.revision = current.revision;
 		Ok(())
-	}
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-		crate::bootstrap::operation_runner(self.store)?
-			.request(method, path, body.as_ref())
-			.await
 	}
 	async fn finish(self: Box<Self>, result: Result<bool>) -> Result<()> {
 		let Scope { tx, .. } = *self;

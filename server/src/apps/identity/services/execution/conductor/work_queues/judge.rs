@@ -57,6 +57,7 @@ enum Decision {
 const READ_HOLD: &str = "A source or its read authority could not be verified.";
 fn unavailable(err: Error) -> Result<Decision> {
 	match err {
+		Error::Conflict(message) if message == evidence::STALE_MANIFEST => Ok(Decision::Changed),
 		Error::Forbidden
 		| Error::NotFound(_)
 		| Error::Unavailable(_)
@@ -919,6 +920,7 @@ async fn prepare_judge_call(
 	snapshot: &evidence::Snapshot,
 	nonblocking_lock: bool,
 ) -> Result<Option<PreparedJudgeCall>> {
+	let manifests = evidence::prefetch(f, scope, candidate).await?;
 	let judge_run = f.store.run(scope, candidate.creator_run_id).await?;
 	let mut access = super::pass_access(&f.store, &judge_run, nonblocking_lock)
 		.await?
@@ -980,10 +982,12 @@ async fn prepare_judge_call(
 		if !matches_snapshot(&current, candidate)
 			|| task.status.is_terminal()
 			|| task.goal != candidate.goal
-			|| evidence::assemble(f, scope, &mut access, candidate)
-				.await?
-				.fingerprint != snapshot.fingerprint
 		{
+			return Ok(None);
+		}
+		let current_snapshot =
+			evidence::assemble(f, scope, &mut access, candidate, &manifests).await?;
+		if current_snapshot.fingerprint != snapshot.fingerprint {
 			return Ok(None);
 		}
 		budgets::admit(
@@ -1200,6 +1204,11 @@ async fn record_judge_failure(
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
 	batch::retry!(async {
+		let manifests = if matches!(decision, Decision::Verdict(_)) && snapshot.is_some() {
+			Some(evidence::prefetch(f, scope, candidate).await)
+		} else {
+			None
+		};
 		let creator_run = match f.store.run(scope, creator_run_id).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(()),
@@ -1347,7 +1356,14 @@ async fn apply_judgment_and_dispatch(
 			let decision = if item_task.goal != candidate.goal {
 				&Decision::Changed
 			} else if let (Decision::Verdict(_), Some(before)) = (decision, snapshot) {
-				match evidence::assemble(f, scope, &mut access, candidate).await {
+				let current = match manifests {
+					Some(Ok(ref manifests)) => {
+						evidence::assemble(f, scope, &mut access, candidate, manifests).await
+					}
+					Some(Err(err)) => Err(err),
+					None => return Ok(()),
+				};
+				match current {
 					Ok(now) if now.fingerprint == before.fingerprint => decision,
 					Ok(_) => &Decision::Changed,
 					Err(err) => {

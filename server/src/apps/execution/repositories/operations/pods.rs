@@ -238,6 +238,7 @@ async fn context(
 			)
 			.await?;
 			placement_tx.commit().await?;
+			crate::apps::execution::repositories::task_pods::outbox::wake();
 			if !release_contended {
 				crate::apps::execution::repositories::task_pods::wait_release::notify_unresolvable(
 					store,
@@ -257,6 +258,10 @@ async fn context(
 	settings.task_capacity = None;
 	settings.use_task_placement(&binding);
 	placement_tx.commit().await?;
+	// The outbox sends the Pod's `EnsurePod`; a command waits for the server
+	// to see it Running in its prepared step (#1731), not here, where the
+	// caller holds the Scratch Space.
+	crate::apps::execution::repositories::task_pods::outbox::wake();
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run).await?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
@@ -685,6 +690,10 @@ impl PodOperationRepository for Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		};
+		if state == "prepared" && prior["pod_status"].is_string() {
+			tx.commit().await?;
+			return Ok(false);
+		}
 		// A stale send must not restore `dispatch_pending`. A receipt is marked by
 		// `pod_status`. A send whose outcome is unknown clears the flag without a
 		// receipt, so the next pass polls before it sends again. Submission
@@ -927,7 +936,7 @@ async fn work_begun(
 				Condition::any()
 					.add(Expr::col("last_stint_id").is_not_null())
 					.add(Expr::col("retained_version_id").is_not_null())
-					.add(Expr::col("released_at").is_not_null())
+					.add(Expr::col("has_volume").eq(Expr::value(false)))
 					.add(Expr::col("result_version_id").is_not_null()),
 			)
 			.limit(1)
@@ -1054,10 +1063,13 @@ pub(crate) async fn capacity_wait_with_live(
 		// Only a placed Task can be stuck provisioning. A cluster storage
 		// refusal happens before placement and does not take the Space lock.
 		if kind == WaitKind::Budget {
-			crate::apps::execution::repositories::task_pods::lock_space(&mut **tx, tenant, space)
-				.await?;
+			let mut locked =
+				crate::apps::execution::repositories::task_pods::Locked::borrow(tx, tenant, space)
+					.await?;
 			crate::apps::execution::repositories::task_pods::retire_provisioning(
-				&mut **tx, space, task,
+				locked.tx(),
+				space,
+				task,
 			)
 			.await?;
 		}
@@ -1089,31 +1101,6 @@ pub(crate) async fn capacity_wait_with_live(
 			waited_seconds: waited.as_secs(),
 		},
 	))
-}
-
-#[cfg(test)]
-pub(crate) async fn test_placement(
-	store: &Store,
-	space: Uuid,
-	run: Uuid,
-	task: Uuid,
-) -> NativeResult<()> {
-	let mut tx = store.pool.begin(&TenancyScope::tenant("acme")?).await?;
-	let space = scratch::hold_for_use(&mut *tx, "acme", space)
-		.await?
-		.unwrap();
-	context(
-		store,
-		&ScratchOperatorPolicy::default(),
-		&space,
-		"acme",
-		run,
-		task,
-		true,
-	)
-	.await?;
-	tx.commit().await?;
-	Ok(())
 }
 
 #[cfg(test)]
