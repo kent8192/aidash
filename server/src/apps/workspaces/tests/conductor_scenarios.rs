@@ -121,6 +121,52 @@ fn run_message_catch_up(request: &Value) -> bool {
 			.contains("Run-message catch-up:")
 }
 
+/// Answers a catch-up turn: first each message the harness requires to be
+/// read, then `summary`.
+fn catch_up_reply(request: &Value, summary: &str) -> Option<Value> {
+	if !run_message_catch_up(request) {
+		return None;
+	}
+	Some(required_read(request).unwrap_or_else(|| say(summary)))
+}
+
+/// Reads the next message the harness requires before it accepts any other
+/// reply, in any turn. Large notices arrive as references; a reply that skips
+/// them is refused and the Run thinks again forever.
+fn required_read(request: &Value) -> Option<Value> {
+	let offers_read = request["tools"].as_array().is_some_and(|tools| {
+		tools
+			.iter()
+			.any(|tool| tool["function"]["name"] == "thread_read")
+	});
+	if !offers_read {
+		return None;
+	}
+	let context = common::captured_context(request);
+	let snapshot = &context["snapshot"];
+	let required = snapshot["run_messages"]
+		.as_array()
+		.into_iter()
+		.flatten()
+		.filter(|entry| entry["requires_thread_read"] == true)
+		.map(|entry| &entry["record"]["id"])
+		.chain(
+			snapshot["deferred_run_message_reads"]
+				.as_array()
+				.into_iter()
+				.flatten(),
+		);
+	let history = context["history"].as_array().unwrap();
+	required
+		.filter(|id| {
+			!history.iter().any(|event| {
+				event["call"]["name"] == "thread_read" && &event["call"]["arguments"]["id"] == *id
+			})
+		})
+		.map(|id| call("thread_read", json!({"kind":"message","id":id})))
+		.next()
+}
+
 fn execution_summary_reply(body: &Value, prose: &str) -> Option<Value> {
 	// A continuation can surround the JSON with other user content.
 	let retained = body["messages"]

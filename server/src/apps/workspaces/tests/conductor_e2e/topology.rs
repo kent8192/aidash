@@ -3512,10 +3512,13 @@ async fn open_reviews(
 		{
 			return None;
 		}
-		if run_message_catch_up(request) {
-			return Some(say(
+		if let Some(reply) = required_read(request).or_else(|| {
+			catch_up_reply(
+				request,
 				"Check each outstanding team result before completing the task.",
-			));
+			)
+		}) {
+			return Some(reply);
 		}
 		let next = match participant_id(&messages) {
 			Some("collect") => collect.pop_front(),
@@ -3558,6 +3561,21 @@ async fn all_input_keys(scenario: &Scenario) -> Vec<String> {
 		);
 	}
 	keys
+}
+
+/// Item results `queue` delivered to its exit recipients, per item, any Run.
+async fn queue_deliveries(scenario: &Scenario, queue: &str) -> BTreeMap<String, usize> {
+	let prefix = format!("team-notice:queue:{queue}:");
+	let mut seen = BTreeMap::new();
+	for key in all_input_keys(scenario).await {
+		if let Some(item) = key
+			.strip_prefix(&prefix)
+			.and_then(|rest| rest.split(':').next())
+		{
+			*seen.entry(item.to_owned()).or_default() += 1;
+		}
+	}
+	seen
 }
 
 /// Conductor notices of `event` per Work Queue item of `reviews`.
@@ -3663,6 +3681,13 @@ async fn a_resumed_breaker_hold_delivers_each_review_once(
 	assert_eq!(status, 200, "{resumed}");
 	assert!(resumed["breaker_hold"].is_null(), "{resumed}");
 	assert_eq!(resumed["pending"], 6, "{resumed}");
+	// The server's evaluation loop starts the resumed items.
+	aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+		&scenario.runtime,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
 	tick_until(&scenario, |c| {
 		c["task_plan"]["activity"][0]["queue"]["done"] == 6
 	})
@@ -3689,23 +3714,10 @@ async fn a_resumed_breaker_hold_delivers_each_review_once(
 	let waves = wave_completions(&scenario, &card_id).await;
 	assert_eq!(waves.len(), 6, "{waves:?}");
 	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
-	for reviewer in reviewers {
-		let thread = card["thread_ids"][format!("{reviewer}-collect")]
-			.as_str()
-			.unwrap();
-		let (status, history) = common::get(
-			&scenario.app,
-			&scenario.token,
-			&format!("/api/threads/{thread}/message-history"),
-		)
-		.await;
-		assert_eq!(status, 200, "{history}");
-		assert_eq!(
-			history["messages"].as_array().unwrap().len(),
-			1,
-			"{reviewer}: {history}"
-		);
-	}
+	// Each review reached the collector once, the retried ones included.
+	let delivered = queue_deliveries(&scenario, "reviews").await;
+	assert_eq!(delivered.len(), 6, "{delivered:?}");
+	assert!(delivered.values().all(|count| *count == 1), "{delivered:?}");
 }
 
 /// An initial failure that no hold retries still settles, exactly once: when

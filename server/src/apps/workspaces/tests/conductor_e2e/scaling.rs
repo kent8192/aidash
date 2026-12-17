@@ -68,6 +68,12 @@ fn item_of(text: &str) -> Option<String> {
 fn serve(plan: Shared) -> impl FnMut(&Value) -> Option<Value> + Send + 'static {
 	let mut collected = 0;
 	move |body| {
+		// Reads the harness requires must not use up a scripted Conductor turn.
+		if let Some(reply) =
+			required_read(body).or_else(|| catch_up_reply(body, "Waiting for the items."))
+		{
+			return Some(reply);
+		}
 		let text = body.to_string();
 		// The queue's outgoing Pass wakes a separate Participant. Its notice
 		// quotes the Item ID but this is not another item model response.
@@ -1132,14 +1138,37 @@ async fn grow_to_eight(s: &Scenario) {
 }
 
 async fn resume_as_person(s: &Scenario) -> (u16, Value) {
-	common::request(
+	let resumed = common::request(
 		&s.app,
 		&s.token,
 		"POST",
 		&format!("/api/threads/{}/queues/{QUEUE}/resume", s.thread),
 		json!({}),
 	)
-	.await
+	.await;
+	// The server's evaluation loop starts the resumed items.
+	evaluate(s).await;
+	resumed
+}
+
+/// The Conductor's `queue_resume`, as the step that calls it ends: the step's
+/// completion starts the resumed items.
+async fn resume_as_conductor(s: &Scenario, key: &str) -> Value {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let root = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let authority = StepAuthority::begin(&s.runtime, &root).await.unwrap();
+	let result = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue": QUEUE}),
+			key,
+		)
+		.await
+		.unwrap();
+	evaluate(s).await;
+	result
 }
 
 /// Five initial failures hold the queue instead of cancelling it (#1849).
@@ -1157,20 +1186,24 @@ async fn five_impossible_items_with_no_success_hold_the_queue_until_a_person_res
 		plan.judge
 			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
 	}
-	let (s, _) = open_queue_with(&fixture, queue_document(12), None, plan).await;
+	let (s, plan) = open_queue_with(&fixture, queue_document(12), None, plan).await;
 	grow_to_eight(&s).await;
 	let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
 		q["circuit_broken"] == true && n(q, "running") == 0
 	})
 	.await;
+	// An item that never started would fail on its first run after the resume.
+	plan.lock().unwrap().judge.clear();
+	// Freed slots start pending items until the fifth failure, so how many
+	// never started depends on timing. None is cancelled.
+	assert!(n(&q, "failed") >= 5, "{q}");
 	assert_eq!(
 		(
-			n(&q, "pending"),
-			n(&q, "failed"),
+			n(&q, "pending") + n(&q, "failed"),
 			n(&q, "cancelled"),
 			n(&q, "completed")
 		),
-		(4, 8, 0, 0),
+		(12, 0, 0),
 		"the hold keeps the items that never started: {q}"
 	);
 	let held = items_in(&q, "failed");
@@ -1204,7 +1237,7 @@ async fn five_impossible_items_with_no_success_hold_the_queue_until_a_person_res
 	assert_eq!(status, 200, "{resumed}");
 	assert!(resumed["breaker_hold"].is_null(), "{resumed}");
 	assert_eq!(n(&resumed, "pending"), 12, "{resumed}");
-	// Only the first attempt was scripted to fail, so every item completes.
+	// Only attempts before the hold were scripted to fail, so every item completes.
 	let q = settled(&s, 12).await;
 	assert_eq!((n(&q, "failed"), n(&q, "cancelled")), (0, 0), "{q}");
 	for (id, first) in failed {
@@ -1228,7 +1261,6 @@ async fn the_conductor_resumes_a_breaker_hold_and_the_held_items_run_first(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use aidash_server::authorization::services::execution::StepAuthority;
 	let mut plan = Plan::default();
 	for id in 1..=6 {
 		plan.judge
@@ -1244,19 +1276,8 @@ async fn the_conductor_resumes_a_breaker_hold_and_the_held_items_run_first(
 	let held = items_in(&q, "failed");
 	assert_eq!(held, ["i01", "i02", "i03", "i04", "i05", "i06"], "{q}");
 	let first: Vec<Uuid> = held.iter().map(|id| child_of(&q, id)).collect();
-	let root = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
-	let authority = StepAuthority::begin(&s.runtime, &root).await.unwrap();
 	for _ in 0..2 {
-		let resumed = authority
-			.team_call(
-				&s.runtime,
-				&root,
-				"queue_resume",
-				json!({"queue": QUEUE}),
-				"resume-1",
-			)
-			.await
-			.unwrap();
+		let resumed = resume_as_conductor(&s, "resume-1").await;
 		assert_eq!(resumed["status"], "resumed", "{resumed}");
 		assert!(resumed["queue"]["breaker_hold"].is_null(), "{resumed}");
 	}
@@ -1297,7 +1318,6 @@ async fn the_third_breaker_hold_waits_for_a_person(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use aidash_server::authorization::services::execution::StepAuthority;
 	let mut plan = Plan::default();
 	for id in 1..=5 {
 		plan.judge.insert(
@@ -1306,24 +1326,13 @@ async fn the_third_breaker_hold_waits_for_a_person(
 		);
 	}
 	let (s, _) = open_queue_with(&fixture, queue_document(6), Some(1), plan).await;
-	let root = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
-	let authority = StepAuthority::begin(&s.runtime, &root).await.unwrap();
 	for (resume, left) in [("resume-1", 2), ("resume-2", 1)] {
 		let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
 			q["breaker_hold"]["conductor_resumes_left"] == left && n(q, "running") == 0
 		})
 		.await;
 		assert_eq!(items_in(&q, "pending"), ["i06"], "{q}");
-		let resumed = authority
-			.team_call(
-				&s.runtime,
-				&root,
-				"queue_resume",
-				json!({"queue": QUEUE}),
-				resume,
-			)
-			.await
-			.unwrap();
+		let resumed = resume_as_conductor(&s, resume).await;
 		assert_eq!(resumed["status"], "resumed", "{resumed}");
 	}
 	let q = tick_until_queue(&s, "a hold only a person may resume", |q| {
@@ -1331,16 +1340,7 @@ async fn the_third_breaker_hold_waits_for_a_person(
 	})
 	.await;
 	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 0, "{q}");
-	let refused = authority
-		.team_call(
-			&s.runtime,
-			&root,
-			"queue_resume",
-			json!({"queue": QUEUE}),
-			"resume-3",
-		)
-		.await
-		.unwrap();
+	let refused = resume_as_conductor(&s, "resume-3").await;
 	assert_eq!(refused["status"], "refused", "{refused}");
 	let (status, history) = common::get(
 		&s.app,
