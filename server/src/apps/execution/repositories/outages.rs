@@ -962,7 +962,14 @@ impl aidash_application::ports::decision::ApprovalRecovery for Gate {
 	) -> aidash_application::Result<aidash_application::decision::Ruling> {
 		let routes = judgement.decider.config.routes.len().max(1) as i64;
 		let ticket = self.admit(Duration::seconds(60 * routes)).await?;
-		let result = gate.judge_approval(judgement).await;
+		// The worker step keeps its authority transaction open across the
+		// Decider call: it suspends around inference but not around this
+		// judgement. #1823 PR B moves the call out (ADR 0224, Known exceptions).
+		let result = crate::database::provider_io::known_exception(
+			"approval auto-judge",
+			gate.judge_approval(judgement),
+		)
+		.await;
 		match &result {
 			Err(aidash_application::Error::DeciderOutage) => {
 				if let Some(wait) = self.failed(ticket, "unavailable", Duration::zero()).await? {

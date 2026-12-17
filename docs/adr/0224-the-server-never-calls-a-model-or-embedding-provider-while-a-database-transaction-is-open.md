@@ -58,6 +58,7 @@ Other paths call providers inside transactions in the same way:
 - Run semantic search (`semantic/retrieval.rs`);
 - Federation source semantic search, which keeps its description lease across the query embedding (`aidash-application` `authorization/source/search.rs`, marked at runtime only because the static check does not see its scope type);
 - index embedding (`semantic.rs`, `indexing.rs`);
+- the approval auto-judge, whose Decider call runs while the worker step holds its authority transaction. The step suspends that transaction around inference but not around this call (`outages.rs` `Gate::judge`, marked at runtime only because the call reaches the provider through the Decision Gate's ports);
 - the Drive personal index, which holds its policy lease for one send on purpose. The second PR decides whether it stays.
 
 ## Consequences
