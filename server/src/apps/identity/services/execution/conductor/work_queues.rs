@@ -2719,96 +2719,100 @@ fn wave_waiter(state: &Saved, queue_name: &str, wave: &str) -> Option<String> {
 /// close ended. Their bound work returns to its asker, the waiter of a failed
 /// item and the exit recipients learn it produced nothing, and each wave this
 /// completes sends its manifest. The caller sends the manifest of `reported`.
-async fn finalize_items(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	state: &mut Saved,
+/// The future is boxed here, not by callers: built in a caller's frame, it
+/// overflows the 8 MiB test stack under `settle_in_tx_inner`.
+fn finalize_items<'a>(
+	store: &'a Store,
+	tx: &'a mut crate::database::native::Transaction,
+	state: &'a mut Saved,
 	root_thread_id: Uuid,
-	queue_name: &str,
-	items: &[String],
-	reported: Option<&str>,
-) -> Result<()> {
-	// Each wave, and whether settled bound work already carried its manifest.
-	let mut waves = BTreeMap::<String, bool>::new();
-	for item_id in items {
-		let Some((wave, failed, reason)) = state
-			.runtime
-			.queues
-			.get(queue_name)
-			.and_then(|queue| queue.state.items.get(item_id))
-			.map(|item| {
-				(
-					item.wave.clone(),
-					item.status == QueueItemStatus::Failed,
-					item.error.clone().unwrap_or_default(),
-				)
-			})
-		else {
-			continue;
-		};
-		let event = if failed { "queue-fail" } else { "queue-stop" };
-		let carried = settle_ended_bound_item_in_tx(
-			store,
-			tx,
-			state,
-			root_thread_id,
-			queue_name,
-			item_id,
-			event,
-		)
-		.await?;
-		*waves.entry(wave.clone()).or_default() |= carried;
-		if failed
-			&& let Some(run) = wave_waiter(state, queue_name, &wave)
-				.and_then(|waiter| state.runtime.members.get(&waiter))
-				.and_then(|member| member.run)
-		{
-			let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
-			let msg = format!(
-				"Work Queue {queue_name:?} item {item_id:?} (wave {wave}) failed without a result: {reason}"
-			);
-			notify_run_caused(store, tx, run, &msg, key, state.cause()).await?;
+	queue_name: &'a str,
+	items: &'a [String],
+	reported: Option<&'a str>,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(async move {
+		// Each wave, and whether settled bound work already carried its manifest.
+		let mut waves = BTreeMap::<String, bool>::new();
+		for item_id in items {
+			let Some((wave, failed, reason)) = state
+				.runtime
+				.queues
+				.get(queue_name)
+				.and_then(|queue| queue.state.items.get(item_id))
+				.map(|item| {
+					(
+						item.wave.clone(),
+						item.status == QueueItemStatus::Failed,
+						item.error.clone().unwrap_or_default(),
+					)
+				})
+			else {
+				continue;
+			};
+			let event = if failed { "queue-fail" } else { "queue-stop" };
+			let carried = settle_ended_bound_item_in_tx(
+				store,
+				tx,
+				state,
+				root_thread_id,
+				queue_name,
+				item_id,
+				event,
+			)
+			.await?;
+			*waves.entry(wave.clone()).or_default() |= carried;
+			if failed
+				&& let Some(run) = wave_waiter(state, queue_name, &wave)
+					.and_then(|waiter| state.runtime.members.get(&waiter))
+					.and_then(|member| member.run)
+			{
+				let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
+				let msg = format!(
+					"Work Queue {queue_name:?} item {item_id:?} (wave {wave}) failed without a result: {reason}"
+				);
+				notify_run_caused(store, tx, run, &msg, key, state.cause()).await?;
+			}
+			missing_result(
+				store,
+				tx,
+				state,
+				root_thread_id,
+				queue_name,
+				item_id,
+				&reason,
+			)
+			.await?;
 		}
-		missing_result(
-			store,
-			tx,
-			state,
-			root_thread_id,
-			queue_name,
-			item_id,
-			&reason,
-		)
-		.await?;
-	}
-	for (wave, carried) in waves {
-		if reported == Some(wave.as_str()) {
-			continue;
+		for (wave, carried) in waves {
+			if reported == Some(wave.as_str()) {
+				continue;
+			}
+			let Some(manifest) = state
+				.runtime
+				.queues
+				.get(queue_name)
+				.filter(|queue| queue.state.wave_complete(&wave))
+				.map(|queue| queue.state.manifest(&wave))
+			else {
+				continue;
+			};
+			if !carried {
+				let waiter = wave_waiter(state, queue_name, &wave);
+				deliver_manifest_in(store, tx, state, waiter.as_deref(), &manifest).await?;
+			}
+			if !root_thread_id.is_nil() {
+				store
+					.event(
+						tx,
+						Some(root_thread_id),
+						"work_queue.wave_completed",
+						json!(manifest),
+					)
+					.await?;
+			}
 		}
-		let Some(manifest) = state
-			.runtime
-			.queues
-			.get(queue_name)
-			.filter(|queue| queue.state.wave_complete(&wave))
-			.map(|queue| queue.state.manifest(&wave))
-		else {
-			continue;
-		};
-		if !carried {
-			let waiter = wave_waiter(state, queue_name, &wave);
-			deliver_manifest_in(store, tx, state, waiter.as_deref(), &manifest).await?;
-		}
-		if !root_thread_id.is_nil() {
-			store
-				.event(
-					tx,
-					Some(root_thread_id),
-					"work_queue.wave_completed",
-					json!(manifest),
-				)
-				.await?;
-		}
-	}
-	Ok(())
+		Ok(())
+	})
 }
 
 /// A missing result is a notice, never a successful piece of work.
