@@ -12,6 +12,9 @@ STOP_RETRY_SECONDS = 15 * 60
 LATE_RESULT_SECONDS = 24 * 60 * 60
 OUTPUT_RETRY_SECONDS = 60
 FOLD_SCOPE_SECONDS = 2
+# Local and cloud drivers create a volume in seconds to tens of seconds; the
+# margin covers a heavily loaded test host (#1832).
+VOLUME_PROVISION_SECONDS = 120
 # Late result observation lasts 24h; leave one 15-minute stop retry window as
 # margin. RunnerHttp's v2 command calls time out after 30s and its execution_pod
 # adapter does not retry requests itself (crates/aidash-integrations/src/runner).
@@ -1374,6 +1377,10 @@ class ExecutionPodController:
             # a busy test node. Keep checking for typed startup failures during the wait.
             deadline = time.monotonic() + 300
             next_diagnosis = 0
+            claim_name = self.config.get('claim_name', name)
+            # A Pod with a WaitForFirstConsumer claim gets no node until the volume
+            # exists, so time provisioning from the node the scheduler chose for it.
+            node_selected_at = None
             while time.monotonic() < deadline:
                 pod = self._get('pod', name)
                 if not pod:
@@ -1393,11 +1400,13 @@ class ExecutionPodController:
                 if status.get('phase') == 'Pending' and time.monotonic() >= next_diagnosis:
                     if not any('running' in c.get('state', {}) for c in status.get('initContainerStatuses', [])):
                         self._check_startup_problem(name, pod, settings)
+                    if not node:
+                        node_selected_at = self._check_claim_provisioning(claim_name, settings, node_selected_at)
                     next_diagnosis = time.monotonic() + 5
                 if not metadata.get('uid') or not node or epoch < 1:
                     time.sleep(.2)
                     continue
-                claim = self._get('pvc', self.config.get('claim_name', name))
+                claim = self._get('pvc', claim_name)
                 if not claim or not claim.get('spec', {}).get('volumeName'):
                     time.sleep(.2)
                     continue
@@ -1432,10 +1441,29 @@ class ExecutionPodController:
                                            "t=p.with_suffix('.tmp');t.write_text(sys.argv[1]);t.replace(p)", str(limit)])
                     return
                 time.sleep(.2)
-            refusal = self._claim_refusal(name)
+            refusal = self._claim_refusal(claim_name)
             if refusal:
                 raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, refusal))
             raise PodStartupWait('startup_timeout', 'Waiting for the Execution Pod admission gate')
+
+    def _check_claim_provisioning(self, claim_name, settings, selected_at):
+        """Return when the claim's node was first seen selected, or None while none is.
+
+        A storage driver that cannot create volumes, such as one whose disks were
+        lost with a node restart (#1832), leaves the claim unbound indefinitely."""
+        import time
+
+        claim = self._get('pvc', claim_name) or {}
+        node = claim.get('metadata', {}).get('annotations', {}).get('volume.kubernetes.io/selected-node')
+        if not node or claim.get('spec', {}).get('volumeName'):
+            return None
+        selected_at = selected_at or time.monotonic()
+        if time.monotonic() - selected_at >= VOLUME_PROVISION_SECONDS:
+            detail = self._claim_refusal(claim_name) or (
+                'no volume {} s after node {} was selected; check the storage driver on that node'
+                .format(VOLUME_PROVISION_SECONDS, node))
+            raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, detail))
+        return selected_at
 
     def _verify_execution_guard(self, pod, settings):
         if not pod:
@@ -1479,6 +1507,13 @@ class ExecutionPodController:
                 report['bounded_fork_probe'] = fork_report
         except (ValueError, KeyError, TypeError) as error:
             raise ExecutionPodError('admission_failed', 'User isolation probe failed: ' + str(error)) from error
+        if settings.get('_admission'):
+            # Startup admission also proves the fresh volume takes data (#1832).
+            storage = probe('storage')
+            if storage.get('storage_verified') is not True:
+                raise ExecutionPodError('admission_failed', 'Scratch storage write probe failed: '
+                                        + str(storage.get('storage_error') or 'no evidence'))
+            report['storage_probe'] = storage
         self._record_guard(pod, 'execution', container_id, epoch, host_evidence=evidence, user_evidence=report,
                            scratch_space_id=settings.get('scratch_space_id'))
         self._verify_network_pod(pod, settings, container_id, epoch)
