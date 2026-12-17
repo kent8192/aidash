@@ -4,9 +4,9 @@
 A Runner admits Execution Pods once at startup; the node can restart later and
 lose its loop-backed volume group. Before submitting work, check that
 
-1. the node's boot unit verified the recorded backing files in this VM boot,
-2. a fresh 1 GiB claim binds, takes a 16 MiB write and is released, and
-3. the Runner reports that Execution Pods are admitted.
+1. a /v3/health reply fetched within 120 s shows admitted Execution Pods,
+2. the node's boot unit verified the recorded backing files in this VM boot, and
+3. a fresh 1 GiB claim binds, takes a 16 MiB write and is released.
 
 Nothing is repaired. Exit status 0 means verified; 1 prints the reason.
 
@@ -131,9 +131,10 @@ def runner_admitted(path, now=time.time):
 
 
 def check(rig, health):
+    # The reply's age counts from before the probes, which may take minutes.
+    runner_admitted(health)
     node_status(rig)
     probe_storage(rig)
-    runner_admitted(health)
 
 
 def main(arguments=None):
