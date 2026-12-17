@@ -220,7 +220,7 @@ pub(crate) fn sample_holder(pool: &Pool, scope: &TenancyScope, table: &'static s
 				recent.push_back(report);
 			}
 			Err(error) => {
-				tracing::debug!(target: "aidash::contention", %error, table, "holder sample failed");
+				tracing::warn!(target: "aidash::contention", %error, table, "holder sample failed");
 			}
 		}
 	}));
