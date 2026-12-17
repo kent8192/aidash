@@ -176,6 +176,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 "#);
 	}
 	if version == VERSION {
+		instructions.push('\n');
 		instructions.push_str(include_str!("conducting-breaker-hold.md"));
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
@@ -424,6 +425,7 @@ mod tests {
 			assert_eq!(expected.matches(old).count(), 1, "{old}");
 			expected = expected.replacen(old, new, 1);
 		}
+		expected.push('\n');
 		expected.push_str(include_str!("conducting-breaker-hold.md"));
 		assert_eq!(text, expected);
 		assert!(!text.contains("/work/queues/"));
