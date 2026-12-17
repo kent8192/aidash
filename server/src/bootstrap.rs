@@ -781,6 +781,11 @@ impl RuntimeTasks {
 		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+			let (observer, shutdown) = (store.clone(), stopping.clone());
+			tasks.spawn_service("Task Pod placement", async move {
+				crate::apps::execution::repositories::placement::watch_releases(&observer, shutdown)
+					.await
+			});
 			tasks.spawn_service("Task Pod leases", async move {
 				crate::apps::execution::capabilities::services::operations::task_pod_leases(
 					&store, stopping,

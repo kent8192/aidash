@@ -325,6 +325,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0307_placement_wait_indexes"),
+	("execution", "0308_placement_wait_fence"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -569,6 +571,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0307_placement_wait_indexes"),
+	("execution", "0308_placement_wait_fence"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -823,6 +827,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0300_merge_topology_and_external_agent_tenant"),
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
+	("execution", "0307_placement_wait_indexes"),
+	("execution", "0308_placement_wait_fence"),
 ];
 
 /// Reversing the whole graph grows with the history; the bound only catches a
@@ -1020,7 +1026,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("identity"),
 		["0181_merge_topology_and_model_relations"]
 	);
-	assert_eq!(head("execution"), ["0302_egress_credential_relations"]);
+	assert_eq!(head("execution"), ["0308_placement_wait_fence"]);
 	assert_eq!(
 		head("knowledge"),
 		["0074_merge_topology_and_model_relations"]
@@ -2356,14 +2362,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0303_policy_probe")
+		.get_migration("execution", "0309_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0302_egress_credential_relations".to_owned()
+			"0308_placement_wait_fence".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2587,6 +2593,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -4671,6 +4679,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8045,6 +8055,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8288,6 +8300,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8539,6 +8553,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9251,6 +9267,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9411,6 +9429,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9548,6 +9568,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9685,6 +9707,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -9934,6 +9958,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 		])
 		.await;
 
@@ -10098,6 +10124,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10800,6 +10828,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0300_merge_topology_and_external_agent_tenant"),
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
+			("execution", "0307_placement_wait_indexes"),
+			("execution", "0308_placement_wait_fence"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -12334,4 +12364,224 @@ async fn durable_event_intake_migrates_populated_pending_and_reverses(
 	assert_eq!(pol.len(), 1, "tenant_isolation policy must be restored");
 	tx.commit().await.unwrap();
 	fixture_pool.close().await;
+}
+
+/// Deployment fencing covers both kinds of pending owner. Check the actual
+/// reverse DDL, including what it sees without an active Tenant scope.
+#[rstest]
+#[tokio::test]
+async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced(
+	#[future] fresh_database: MigrationFixture,
+) {
+	use aidash_domain::run_state::{PlacementWait, RecoveryState, RunState, encode};
+	use aidash_server::database::scope::begin_fixture_deployment;
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let tenant = "placement";
+	fixture.tenant_root(tenant).await;
+	let space = fixture.scratch_space(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let thread = Uuid::new_v4();
+	let run = Uuid::new_v4();
+	let task = Uuid::new_v4();
+	let command = Uuid::new_v4();
+	let wait = PlacementWait::blocked(
+		None,
+		format!("{command}:1"),
+		space,
+		Uuid::new_v4(),
+		chrono::Utc::now(),
+	);
+	let state = RunState::ToolCall(Box::default());
+	let pending = encode(
+		&state,
+		&RecoveryState {
+			placement: Some(PlacementWait {
+				operation: run.to_string(),
+				ticket: Uuid::new_v4(),
+				..wait.clone()
+			}),
+			..Default::default()
+		},
+	)
+	.unwrap();
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut tx = begin_fixture_deployment(&pool).await.unwrap();
+	for sql in [
+		Query::insert()
+			.into_table("threads")
+			.columns([
+				"id",
+				"tenant",
+				"node",
+				"title",
+				"revision",
+				"scratch_space_id",
+				"created_by",
+			])
+			.values_panic([
+				Expr::value(thread),
+				Expr::value(tenant),
+				Expr::value(node.clone()),
+				Expr::value("Placement"),
+				Expr::value(0_i64),
+				Expr::value(space),
+				Expr::value("alice"),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("tasks")
+			.columns([
+				"id",
+				"tenant",
+				"thread_id",
+				"title",
+				"description",
+				"status",
+				"revision",
+				"created_by",
+			])
+			.values_panic([
+				Expr::value(task),
+				Expr::value(tenant),
+				Expr::value(thread),
+				Expr::value("Placement"),
+				Expr::value("Resume"),
+				Expr::value("RUNNING"),
+				Expr::value(1_i64),
+				Expr::value("alice"),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("task_executions")
+			.columns([
+				"id",
+				"tenant",
+				"task_id",
+				"thread_id",
+				"node",
+				"home_node",
+				"agent_id",
+				"agent_version",
+				"phase",
+				"control",
+				"pending",
+			])
+			.values_panic([
+				Expr::value(run),
+				Expr::value(tenant),
+				Expr::value(task),
+				Expr::value(thread),
+				Expr::value(node.clone()),
+				Expr::value(format!("aidash://migration/{node}")),
+				Expr::value("agent"),
+				Expr::value("1"),
+				Expr::value("TOOL_CALL"),
+				Expr::value("ACTIVE"),
+				Expr::value(pending),
+			])
+			.to_string(PostgresQueryBuilder),
+		Query::insert()
+			.into_table("core_operations")
+			.columns([
+				"id",
+				"area_id",
+				"run_id",
+				"credential_id",
+				"tenant",
+				"principal",
+				"request_key",
+				"digest",
+				"kind",
+				"state",
+				"epoch",
+				"generation",
+				"revision",
+				"policy_revision",
+				"subjects",
+				"input",
+				"result",
+			])
+			.values_panic([
+				Expr::value(command),
+				Expr::value(Uuid::new_v4()),
+				Expr::value(run),
+				Expr::value(Uuid::new_v4()),
+				Expr::value(tenant),
+				Expr::value("agent"),
+				Expr::value(command.to_string()),
+				Expr::value("fixture"),
+				Expr::value("shell"),
+				Expr::value("prepared"),
+				Expr::value(1_i64),
+				Expr::value(1_i64),
+				Expr::value(1_i64),
+				Expr::value(1_i64),
+				Expr::value(json!([])),
+				Expr::value(json!({"runtime":"pod","scratch_space_id":space})),
+				Expr::value(json!({"placement_wait":wait})),
+			])
+			.to_string(PostgresQueryBuilder),
+	] {
+		sqlx::query(&sql).execute(&mut *tx).await.unwrap();
+	}
+	tx.commit().await.unwrap();
+	let mut stale = begin_fixture_deployment(&pool).await.unwrap();
+	let submit = Query::update()
+		.table("core_operations")
+		.value(Alias::new("state"), "submitted")
+		.value(Alias::new("result"), json!({"dispatch_pending":true}))
+		.and_where(Expr::col("id").eq(Expr::value(command)))
+		.to_string(PostgresQueryBuilder);
+	let error = sqlx::query(&submit).execute(&mut *stale).await.unwrap_err();
+	assert!(error.to_string().contains("placement ticket"), "{error}");
+	stale.rollback().await.unwrap();
+	let reverse =
+		include_str!("../../../../migrations/execution/sql/backward/0308_placement_wait_fence.sql");
+	let drain_run = Query::update()
+		.table("task_executions")
+		.value(
+			Alias::new("pending"),
+			encode(&state, &RecoveryState::default()).unwrap(),
+		)
+		.and_where(Expr::col("id").eq(Expr::value(run)))
+		.to_string(PostgresQueryBuilder);
+	let cancel = Query::update()
+		.table("core_operations")
+		.value(Alias::new("state"), "cancelled")
+		.value(Alias::new("result"), json!({"termination_confirmed":true}))
+		.and_where(Expr::col("id").eq(Expr::value(command)))
+		.to_string(PostgresQueryBuilder);
+	for (constraint, drain) in [
+		("execution_drain_placement_waits", drain_run),
+		("execution_drain_prepared_placements", cancel),
+	] {
+		let mut rollback = pool.begin().await.unwrap();
+		let error = sqlx::raw_sql(reverse)
+			.execute(&mut *rollback)
+			.await
+			.unwrap_err();
+		assert_eq!(
+			error.as_database_error().unwrap().constraint(),
+			Some(constraint),
+			"{error}"
+		);
+		rollback.rollback().await.unwrap();
+		let mut tx = begin_fixture_deployment(&pool).await.unwrap();
+		assert_eq!(
+			sqlx::query(&drain)
+				.execute(&mut *tx)
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+		tx.commit().await.unwrap();
+	}
+	let mut rollback = pool.begin().await.unwrap();
+	sqlx::raw_sql(reverse)
+		.execute(&mut *rollback)
+		.await
+		.unwrap();
+	rollback.rollback().await.unwrap();
 }

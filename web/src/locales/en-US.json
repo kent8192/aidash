@@ -145,6 +145,7 @@
   "wqItems": "Work Queue items",
   "wqWave": "Wave",
   "wqAttempts": "Attempts",
+  "wqPlacementWait": "The Scratch Space is busy. Task Pod placement will retry automatically.",
   "wqWaitReason": "Waiting",
   "wqRevision": "Revision",
   "wqPinnedRevision": "pinned",

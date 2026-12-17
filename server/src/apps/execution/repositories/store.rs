@@ -3779,6 +3779,11 @@ impl Store {
 			result => result?,
 		};
 		tx.commit().await?;
+		if let Some(wait) = run.recovery.placement.as_ref()
+			&& saved.recovery.placement.is_none()
+		{
+			super::placement::recovered(wait);
+		}
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
 			self, &saved,

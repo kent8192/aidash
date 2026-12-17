@@ -132,6 +132,7 @@ impl Session {
 
 /// Why a session could not start: a cause code for a finding or a not-delivered call.
 enum Setup {
+	Placement(Error),
 	Cause(String),
 	CapacityPending(crate::CapacityPending),
 }
@@ -141,6 +142,7 @@ impl Setup {
 	}
 	fn cause(self) -> String {
 		match self {
+			Self::Placement(_) => START_FAILED.into(),
 			Self::Cause(cause) => cause,
 			Self::CapacityPending(pending) => pending.reason,
 		}
@@ -149,6 +151,7 @@ impl Setup {
 impl From<Error> for Setup {
 	fn from(error: Error) -> Self {
 		match error {
+			error if error.is_placement_contention() => Self::Placement(error),
 			Error::TaskPodCapacityPending(pending) => Self::CapacityPending(pending),
 			Error::Invalid(cause) if !cause.contains(' ') => Self::Cause(cause),
 			_ => Self::new(START_FAILED),
@@ -560,6 +563,7 @@ impl StdioPluginSessions for RunStdio {
 			.await
 			.map_err(|setup| match setup {
 				Setup::Cause(cause) => Error::Invalid(cause),
+				Setup::Placement(error) => error,
 				Setup::CapacityPending(pending) => Error::TaskPodCapacityPending(pending),
 			})?;
 		Ok(opened
@@ -597,6 +601,7 @@ impl StdioPluginSessions for RunStdio {
 				.await
 				.map_err(|setup| match setup {
 					Setup::Cause(cause) => not_delivered(&cause),
+					Setup::Placement(error) => error,
 					Setup::CapacityPending(pending) => Error::TaskPodCapacityPending(pending),
 				})?;
 		let session = opened.slot.as_mut().expect("session was open");

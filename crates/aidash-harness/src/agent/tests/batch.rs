@@ -646,6 +646,14 @@ impl ExecutionStore for Bench {
 			unexecuted: true,
 		})
 	}
+	async fn invocation_unplaced(&self, _: &Run, token: Uuid, key: &str) -> Result<()> {
+		assert_eq!(token, self.0.token);
+		let mut journal = self.0.journal.lock().unwrap();
+		let row = journal.get_mut(key).unwrap();
+		assert_eq!(row.status, "STARTED");
+		row.delivery_pending = true;
+		Ok(())
+	}
 	async fn invocation_not_delivered(&self, _run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		assert_eq!(token, self.0.token);
 		let mut journal = self.0.journal.lock().unwrap();
@@ -2543,4 +2551,84 @@ async fn a_newer_message_leaves_an_undeclined_response_to_be_discarded_alone() {
 	advance(&bench, &mut run).await.unwrap();
 	assert!(matches!(run.state, RunState::Thinking(_)));
 	assert!(adopted(&run).is_empty());
+}
+
+#[tokio::test]
+async fn placement_before_an_unsafe_send_preserves_the_key_without_spending_a_delivery_attempt() {
+	let lab = Lab::new(|_, call| {
+		async move {
+			if call.attempt == 1 {
+				Err(aidash_application::PlacementContention::new(
+					Uuid::nil(),
+					std::io::Error::from(std::io::ErrorKind::WouldBlock),
+				)
+				.into())
+			} else {
+				Ok(read(&call.path))
+			}
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(&lab, &["unsafe_test"], 1, None);
+	let first = advance(&bench, &mut run).await.unwrap_err();
+	assert_eq!(first.placement_contention().unwrap().space, Uuid::nil());
+	let id = key(&run, 0);
+	{
+		let journal = bench.0.journal.lock().unwrap();
+		assert!(
+			journal[&id].delivery_pending,
+			"an unsent call must not need reconciliation"
+		);
+		assert_eq!(journal[&id].delivery_failures, 0);
+	}
+	advance(&bench, &mut run).await.unwrap();
+	assert_eq!(lab.attempts(&id), 2);
+	assert_eq!(adopted(&run), expected(&[(0, read("p0"))]));
+}
+
+#[tokio::test]
+async fn placement_resume_rechecks_batch_authority_and_preserves_finished_siblings() {
+	let lab = Lab::new(|_, call| {
+		async move {
+			if call.path == "p1" && call.attempt == 1 {
+				return Err(aidash_application::PlacementContention::new(
+					Uuid::nil(),
+					std::io::Error::from(std::io::ErrorKind::WouldBlock),
+				)
+				.into());
+			}
+			Ok(read(&call.path))
+		}
+		.boxed()
+	});
+	let (bench, mut run) = bench(
+		&lab,
+		&["file_read", "file_read", "file_read"],
+		3,
+		Some(ToolSlots::new(3)),
+	);
+	assert!(
+		advance(&bench, &mut run)
+			.await
+			.unwrap_err()
+			.is_placement_contention()
+	);
+	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
+	assert_eq!(bench.status(&key(&run, 2)), ("COMPLETED", Some(read("p2"))));
+	let mut resumed = bench.admitted_run();
+	bench.deny("call-0");
+	bench.deny("call-1");
+	advance(&bench, &mut resumed).await.unwrap();
+	for i in 0..3 {
+		assert_eq!(lab.attempts(&key(&run, i)), 1);
+	}
+	assert_eq!(bench.status(&key(&run, 0)), ("COMPLETED", Some(read("p0"))));
+	assert_eq!(
+		adopted(&resumed),
+		expected(&[
+			(0, json!({"error":"call-0 revoked"})),
+			(1, json!({"error":"call-1 revoked"})),
+			(2, read("p2")),
+		])
+	);
 }
