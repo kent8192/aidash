@@ -11,6 +11,10 @@ pub struct Harness {
 }
 impl Harness {
 	pub async fn worker_once(&self) -> Result<bool> {
+		// `pg_stat_activity` names a step's sessions `<process>/step` (#1823).
+		crate::database::labels::work("step", self.step_once()).await
+	}
+	async fn step_once(&self) -> Result<bool> {
 		let leases = crate::bootstrap::worker_leases(&self.federation.store);
 		let terminal = crate::bootstrap::terminal_repository(&self.federation);
 		if aidash_harness::execution::failure_once(

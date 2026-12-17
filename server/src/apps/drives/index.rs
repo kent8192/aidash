@@ -799,10 +799,14 @@ impl Embedding<'_> {
 					None
 				};
 				transport.embedding.dispatch = Some(dispatch);
-				let result = transport
-					.embed(config, input)
-					.await
-					.map(|reply| reply.vector);
+				// The policy lease stays open for this one send on purpose;
+				// #1823's second PR decides whether it may (ADR 0224).
+				let result = crate::database::provider_io::known_exception(
+					"Drive personal index send",
+					transport.embed(config, input),
+				)
+				.await
+				.map(|reply| reply.vector);
 				match access {
 					Some(access) => access
 						.finish(result.map_err(Error::from))

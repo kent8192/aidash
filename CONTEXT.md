@@ -895,6 +895,10 @@ _Avoid_: Summary (unqualified), run message summary
 A tool result that the Context Projection shows only as a marker naming its place in the Context Journal, either on arrival because it is too large or later to free room. The original stays in the Context Journal, and the Agent reads it back with Journal Query.
 _Avoid_: pruned result, truncated result, elided result, cleared result
 
+**Offload Extraction**:
+The background learning pass that runs while a Run is still working. It extracts facts from Context Journal ranges that became Offloaded Results. Closing Extraction is its counterpart after the Run ends.
+_Avoid_: offload learning, learn job (unqualified)
+
 **Closing Extraction**:
 The background learning pass for a completed or failed Run. It extracts facts from eligible Context Journal evidence that earlier extraction has not covered. When the last accepted provider request is still available and compatible with the authorized route, the pass replays its prefix with one appended user message. Otherwise it rebuilds the input from the Journal.
 

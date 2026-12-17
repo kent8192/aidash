@@ -20,7 +20,24 @@ use crate::apps::knowledge::services::memory_models::Models;
 
 const MAX_NODE_BANKS: usize = 256;
 
+/// A Run's source query embeds inside the Run's lease until #1823's second PR
+/// moves it out (ADR 0224, known exceptions).
 pub(crate) async fn run_source_query(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	run: &Run,
+	key: &str,
+	query: SourceQuery,
+	mode: SourceQueryMode,
+) -> Result<serde_json::Value> {
+	crate::database::provider_io::known_exception(
+		"Run source query",
+		run_source_query_held(store, lease, run, key, query, mode),
+	)
+	.await
+}
+
+async fn run_source_query_held(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	run: &Run,
@@ -111,6 +128,7 @@ pub(crate) async fn run_source_query(
 							models: &models,
 							delivered: &mut Vec::new(),
 							start_keyword_scores: None,
+							phases: None,
 						},
 						bank,
 						&query,
@@ -152,6 +170,7 @@ pub(crate) async fn run_source_query(
 						models: &models,
 						delivered: &mut Vec::new(),
 						start_keyword_scores: None,
+						phases: None,
 					},
 					bank,
 					candidates,

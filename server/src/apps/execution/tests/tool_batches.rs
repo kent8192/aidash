@@ -176,6 +176,20 @@ async fn registry_contract_bounds_tool_parallelism_and_concurrency_narrowing(
 type Responses = Arc<Mutex<VecDeque<Value>>>;
 type Requests = Arc<Mutex<Vec<Value>>>;
 
+/// Holds back a scripted answer marked `"hold": true` until the test
+/// releases it, so a test can look at the database while the call is open.
+#[derive(Default)]
+struct ModelGate {
+	entered: tokio::sync::Notify,
+	release: tokio::sync::Notify,
+}
+type Gate = Arc<ModelGate>;
+
+#[rstest::fixture]
+fn model_gate() -> Gate {
+	Arc::default()
+}
+
 #[rstest::fixture]
 fn scripted_responses() -> Responses {
 	Arc::new(Mutex::new(VecDeque::new()))
@@ -191,6 +205,7 @@ fn captured_requests() -> Requests {
 fn scripted_model_router(
 	scripted_responses: Responses,
 	captured_requests: Requests,
+	model_gate: Gate,
 ) -> Arc<Router> {
 	Arc::new(
 		reinhardt::test::stub::StubRouter::new()
@@ -201,7 +216,7 @@ fn scripted_model_router(
 					let body = request.json::<Value>().unwrap();
 					let input = body.to_string();
 					captured_requests.lock().unwrap().push(body);
-					let message = {
+					let mut message = {
 						let mut responses = scripted_responses.lock().unwrap();
 						let next = responses.iter().position(|response| {
 							response["when_request_contains"].as_array().is_none_or(|terms| {
@@ -215,12 +230,18 @@ fn scripted_model_router(
 							})
 							.unwrap_or_else(|| json!({"role":"assistant","content":"Done"}))
 					};
+					let hold = message.as_object_mut().unwrap().remove("hold").is_some();
+					let gate = model_gate.clone();
 					let finish = if message.get("tool_calls").is_some() {
 						"tool_calls"
 					} else {
 						"stop"
 					};
 					async move {
+						if hold {
+							gate.entered.notify_one();
+							gate.release.notified().await;
+						}
 						reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
 					}
 				}),
@@ -254,14 +275,16 @@ struct ScriptedModel {
 	server: TestServerGuard,
 	responses: Responses,
 	requests: Requests,
+	gate: Gate,
 }
 
 #[rstest::fixture]
 async fn scripted_model(
 	scripted_responses: Responses,
 	captured_requests: Requests,
+	model_gate: Gate,
 	#[from(scripted_model_router)]
-	#[with(scripted_responses.clone(), captured_requests.clone())]
+	#[with(scripted_responses.clone(), captured_requests.clone(), model_gate.clone())]
 	_router: Arc<Router>,
 	#[future(awt)]
 	#[from(upstream_fixtures::upstream)]
@@ -272,6 +295,7 @@ async fn scripted_model(
 		server,
 		responses: scripted_responses,
 		requests: captured_requests,
+		gate: model_gate,
 	}
 }
 
@@ -290,6 +314,7 @@ struct Batching {
 	root: tempfile::TempDir,
 	responses: Arc<Mutex<VecDeque<Value>>>,
 	requests: Arc<Mutex<Vec<Value>>>,
+	gate: Gate,
 }
 
 const AGENT_VERSION: &str = "1.0.1";
@@ -317,6 +342,7 @@ impl Batching {
 			server: provider,
 			responses,
 			requests,
+			gate,
 		} = model;
 		let endpoint = provider.url.clone();
 		let (mut f, url, schema) = runtime.parts();
@@ -428,6 +454,7 @@ impl Batching {
 			root,
 			responses,
 			requests,
+			gate,
 		}
 	}
 	async fn close(self) {
@@ -2044,6 +2071,211 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 			"{recalled}"
 		);
 	}
+	b.close().await;
+}
+
+/// The sorted texts of the Units in a Thread's Built-in Memory bank.
+async fn bank_texts(b: &Batching, thread: Uuid, home: &Value) -> Vec<String> {
+	let (status, listed) = common::post(
+		&b.app,
+		&b.token,
+		&format!("/api/threads/{thread}/memory/units/query"),
+		json!({
+			"provider":{"id":"aidash.memory","version":"1.0.0"},
+			"bank":{"home":home,"tenant":"acme","workspace":thread}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	let mut texts: Vec<String> = listed["units"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|unit| unit["content"]["text"].as_str().map(str::to_owned))
+		.collect();
+	texts.sort();
+	texts
+}
+
+/// A memory engine job's state and the claim that holds it.
+async fn job_claim(pool: &sqlx::PgPool, job: Uuid) -> (String, Option<Uuid>) {
+	sqlx::query_as("SELECT state, claim FROM memory_engine_jobs WHERE id = $1")
+		.bind(job)
+		.fetch_one(pool)
+		.await
+		.unwrap()
+}
+
+/// #1823, ADR 0224: Closing Extraction holds no database transaction while
+/// its model answers, so a Run step can lock the Run and its Thread
+/// meanwhile. A worker that lost its claim during the call publishes nothing
+/// more, and the next claimant replays the recorded answers without another
+/// provider request or a duplicate Unit.
+#[rstest::rstest]
+#[case::claim_kept(false, false)]
+#[case::claim_lost(true, false)]
+#[case::claim_lost_after_a_published_part(true, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_extraction_calls_its_model_outside_any_transaction(
+	#[case] lose_claim: bool,
+	#[case] two_parts: bool,
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let fact = "The calibration threshold for Kestrel is 37 millivolts.";
+	let later = "Kestrel is calibrated against the reference cell.";
+	let b = Batching::with_files(runtime, scripted_model, 1, &[fact.to_owned()]).await;
+	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+	b.enable_hosted_memory(task.thread_id).await;
+	let run = b.delegate(b.task).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	b.script(&[(
+		"small-read",
+		"file_read",
+		json!({"file_id":b.files[0]["file_id"],"representation":"text","max_bytes":512}),
+	)]);
+	complete(&b.f, run.id).await;
+	let finished = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let read_seq: i64 = sqlx::query_scalar(
+		"SELECT seq FROM run_context_events WHERE run_id = $1 AND event->'call'->>'id' = 'small-read'",
+	)
+	.bind(run.id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	wait_for_closing_job(&pool, run.id).await;
+	let parts: Vec<&str> = if two_parts {
+		vec![fact, later]
+	} else {
+		vec![fact]
+	};
+	for (index, text) in parts.iter().enumerate() {
+		let more = index + 1 < parts.len();
+		let answer = json!({
+			"facts":[{
+				"text":text,"kind":"world","learning":"fact","occurred":null,"entities":[],
+				"evidence":[{"from_seq":read_seq,"through_seq":read_seq}]
+			}],
+			"more":more
+		});
+		let mut response = json!({
+			"role":"assistant",
+			"content":answer.to_string(),
+			"when_request_contains":["eligible_tool_results"]
+		});
+		if !more {
+			response["hold"] = json!(true);
+		}
+		b.responses.lock().unwrap().push_back(response);
+	}
+	let extraction_requests = || {
+		b.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|request| request.to_string().contains("eligible_tool_results"))
+			.count()
+	};
+	let home = json!(finished.home_node);
+	let job: Uuid = sqlx::query_scalar(
+		"SELECT id FROM memory_engine_jobs WHERE input->>'kind' = 'closing_run' AND input->>'run' = $1",
+	)
+	.bind(run.id.to_string())
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	let store = b.f.store.clone();
+	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+	tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+		.await
+		.expect("Closing Extraction must call its model");
+
+	// While the model answers, a Run step takes the locks it needs at once.
+	let mut step = pool.begin().await.unwrap();
+	sqlx::query("SELECT 1 FROM task_executions WHERE id = $1 FOR UPDATE NOWAIT")
+		.bind(run.id)
+		.execute(&mut *step)
+		.await
+		.expect("the Run row is free during the model call");
+	sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
+		.bind(task.thread_id)
+		.execute(&mut *step)
+		.await
+		.expect("the Thread row is free during the model call");
+	step.rollback().await.unwrap();
+	let idle: Vec<Option<String>> = sqlx::query_scalar(
+		"SELECT application_name FROM pg_stat_activity WHERE datname = $1 \
+		 AND state = 'idle in transaction' AND state_change < now() - interval '500 milliseconds'",
+	)
+	.bind(&b.schema)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert!(
+		idle.is_empty(),
+		"no transaction waits on the model: {idle:?}"
+	);
+	let taken_over = Uuid::now_v7();
+	if lose_claim {
+		// Another worker reclaimed the job, as after an expired claim.
+		tokio::time::timeout(
+			Duration::from_secs(10),
+			sqlx::query(
+				"UPDATE memory_engine_jobs SET claim = $2 WHERE id = $1 AND state = 'running'",
+			)
+			.bind(job)
+			.bind(taken_over)
+			.execute(&pool),
+		)
+		.await
+		.expect("the job row is free during the model call")
+		.unwrap();
+	}
+	b.gate.release.notify_one();
+	sweep.await.unwrap().unwrap();
+	let mut all: Vec<String> = parts.iter().map(|text| (*text).to_owned()).collect();
+	all.sort();
+	if !lose_claim {
+		assert_eq!(job_claim(&pool, job).await.0, "complete");
+		assert_eq!(bank_texts(&b, task.thread_id, &home).await, all);
+		b.close().await;
+		return;
+	}
+	assert_eq!(
+		job_claim(&pool, job).await,
+		("running".to_owned(), Some(taken_over)),
+		"a worker without the claim settles nothing"
+	);
+	// Only the part published while the claim was still held is in the bank.
+	let published: Vec<String> = parts[..parts.len() - 1]
+		.iter()
+		.map(|text| (*text).to_owned())
+		.collect();
+	assert_eq!(bank_texts(&b, task.thread_id, &home).await, published);
+
+	// The next claimant replays every recorded answer.
+	let sent = extraction_requests();
+	sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() WHERE id = $1")
+		.bind(job)
+		.execute(&pool)
+		.await
+		.unwrap();
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	assert_eq!(
+		extraction_requests(),
+		sent,
+		"a replay sends no provider request"
+	);
+	assert_eq!(job_claim(&pool, job).await.0, "complete");
+	assert_eq!(
+		bank_texts(&b, task.thread_id, &home).await,
+		all,
+		"each fact is published once"
+	);
 	b.close().await;
 }
 

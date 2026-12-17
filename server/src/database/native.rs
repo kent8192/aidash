@@ -243,6 +243,7 @@ impl Pool {
 			lease
 				.handle()
 				.atomic(async |tx| {
+					let _held = super::provider_io::Held::enter();
 					borrowed(async {
 						super::scope::enter(tx, scope).await?;
 						work(tx).await
@@ -265,6 +266,7 @@ impl Pool {
 			lease
 				.handle()
 				.atomic_write(async |tx| {
+					let _held = super::provider_io::Held::enter();
 					borrowed(async {
 						super::scope::enter(tx, scope).await?;
 						work(tx).await
@@ -303,6 +305,9 @@ pub struct Transaction {
 	scope: Option<Box<TenancyScope>>,
 	borrowed: Option<Arc<()>>,
 	outstanding: Option<Arc<()>>,
+	/// The owner counts once toward its task's open transactions (ADR 0224);
+	/// a loan of the same executor does not.
+	_held: Option<super::provider_io::Held>,
 }
 
 impl std::ops::Deref for Transaction {
@@ -325,6 +330,7 @@ impl Transaction {
 			scope: scope.map(Box::new),
 			borrowed: None,
 			outstanding: None,
+			_held: Some(super::provider_io::Held::enter()),
 		}
 	}
 	fn active(&self) -> &poison::Remembering {
@@ -359,6 +365,7 @@ impl Transaction {
 			scope: self.scope.clone(),
 			borrowed: Some(token),
 			outstanding: None,
+			_held: None,
 		}
 	}
 	pub(crate) fn restore(&mut self, lent: Self) {
