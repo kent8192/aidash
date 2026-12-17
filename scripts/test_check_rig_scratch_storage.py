@@ -105,8 +105,10 @@ class CheckRigScratchStorageTest(unittest.TestCase):
     def test_the_runner_must_have_admitted_execution_pods_recently(self):
         with self.assertRaisesRegex(CHECK.Refused, 'has not admitted'):
             CHECK.check(FakeCluster().rig(), self.health(verified=False))
+        cluster = FakeCluster()
         with self.assertRaisesRegex(CHECK.Refused, 'older than 120 s'):
-            CHECK.check(FakeCluster().rig(), self.health(age=600))
+            CHECK.check(cluster.rig(), self.health(age=600))
+        self.assertFalse(any('create' in call for call in cluster.calls))
 
 
 if __name__ == '__main__':
