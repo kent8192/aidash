@@ -643,10 +643,7 @@ impl Entry {
 fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
 	for item in &mut bindings {
 		let target = &mut item.binding.target;
-		if target.registry_deployment == node && takes_skill_digest(target) {
-			target.version =
-				QualifiedRef::builtin(node, target.id.trim_start_matches("aidash.")).version;
-		}
+		*target = current_skill_tool(node, target.clone());
 		if target.registry_deployment == node
 			&& matches!(
 				(target.id.as_str(), target.version.as_str()),
@@ -686,6 +683,18 @@ fn upgraded(node: &str, mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedB
 		);
 	}
 	bindings
+}
+
+/// The Skill tool that `target` names, at the version that selects a pinned
+/// Skill by `skill_id` (#1844). Bundle members resolve through this too: a
+/// Bundle published earlier must not bring back a loader that needs a digest
+/// the listing no longer shows.
+pub fn current_skill_tool(node: &str, mut target: QualifiedRef) -> QualifiedRef {
+	if target.registry_deployment == node && takes_skill_digest(&target) {
+		target.version =
+			QualifiedRef::builtin(node, target.id.trim_start_matches("aidash.")).version;
+	}
+	target
 }
 
 /// The Skill tool versions that made the model copy a Skill digest (#1844).
