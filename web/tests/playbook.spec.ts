@@ -842,6 +842,13 @@ test("a person resumes or closes a Breaker Hold beside the queue limit", async (
     },
     items: [],
   };
+  await open(page, {
+    ...snapshot,
+    topology: { revision: 3, document: heldDoc },
+    queue_limits: [],
+    work_queues: [held],
+  });
+  // Registered after open() so it wins over the fixture's catch-all.
   const requests: string[] = [];
   await page.route("**/api/threads/thread-one/queues/pages/*", (route) => {
     const request = route.request();
@@ -863,12 +870,6 @@ test("a person resumes or closes a Breaker Hold beside the queue limit", async (
     return route.fulfill({
       json: { ...held, circuit_broken: false, breaker_hold: null },
     });
-  });
-  await open(page, {
-    ...snapshot,
-    topology: { revision: 3, document: heldDoc },
-    queue_limits: [],
-    work_queues: [held],
   });
   await page.getByRole("button", { name: /Work Queue: pages/ }).click();
   const panel = page.getByRole("region", { name: "Work Queue · pages" });
