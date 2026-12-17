@@ -24,6 +24,14 @@ actions:
       run: bash scripts/pre-push-format.sh
       triggers:
         - git_hooks: [pre-push]
+    # An integration branch takes only merges; a direct fix there was lost
+    # from its component branch (#1821, #1822).
+    - id: aidash-integration-merge-only
+      display_name: Integration branch takes only merges
+      description: Fails a push that adds a non-merge commit to a *-final-integration branch.
+      run: python3 scripts/pre_push_integration.py
+      triggers:
+        - git_hooks: [pre-push]
   disabled:
     - trunk-announce
     - trunk-check-pre-push
@@ -31,6 +39,7 @@ actions:
     # Formats staged files on every commit; Trunk installs the Git hook itself.
     - trunk-fmt-pre-commit
     - aidash-format-pre-push
+    - aidash-integration-merge-only
     - trunk-upgrade-available
 lint:
   ignore:
