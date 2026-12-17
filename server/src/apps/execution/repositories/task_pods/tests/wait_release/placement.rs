@@ -4,7 +4,6 @@ use super::*;
 use crate::apps::execution::repositories::placement::monitor::Observer;
 use crate::{
 	apps::execution::{
-		activation::repositories::scheduling::Scope,
 		models::Run as RunRecord,
 		repositories::{placement as waits, work_queue_signals},
 	},
@@ -33,12 +32,10 @@ async fn current(rig: &Rig, id: Uuid) -> Run {
 
 async fn claim(rig: &Rig, id: Uuid, capabilities: &'static [PersistedCapability]) -> Option<Run> {
 	let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
+	let mut scope = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false);
+	scope.capabilities = capabilities;
 	let run = aidash_application::activation::lease(
-		&mut Scope {
-			tx: tx.as_mut(),
-			capabilities,
-			holds_recoveries: false,
-		},
+		&mut scope,
 		Uuid::new_v4(),
 		60,
 		Some(id),
@@ -398,18 +395,9 @@ async fn crash_on_either_side_of_the_wait_write_preserves_exact_unsent_proof(
 	}
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn command_generation_and_observed_result_fence_duplicate_and_late_completions(
-	#[future] database: DatabaseFixture,
-) {
-	use crate::apps::execution::repositories::operations::reconciliation::Repository;
-	use aidash_application::ports::capabilities::pod_operations::PodOperationRepository;
-	let db = database.await;
-	let rig = Rig::new(&db, StubState::default()).await;
-	let (run, _) = admitted(&rig).await;
+/// A prepared shell command of `run` in the rig's Scratch Space, as admission writes it.
+async fn prepared_command(rig: &Rig, run: Uuid) -> Uuid {
 	let id = Uuid::new_v4();
-	let repository = Repository { store: &rig.store };
 	let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
 	native::query(
 		&Query::insert()
@@ -458,6 +446,21 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	.await
 	.unwrap();
 	tx.commit().await.unwrap();
+	id
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn command_generation_and_observed_result_fence_duplicate_and_late_completions(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::repositories::operations::reconciliation::Repository;
+	use aidash_application::ports::capabilities::pod_operations::PodOperationRepository;
+	let db = database.await;
+	let rig = Rig::new(&db, StubState::default()).await;
+	let (run, _) = admitted(&rig).await;
+	let repository = Repository { store: &rig.store };
+	let id = prepared_command(&rig, run).await;
 	let op = repository.load(id).await.unwrap();
 	let mut stale = op.clone();
 	stale.generation += 1;
@@ -495,6 +498,97 @@ async fn command_generation_and_observed_result_fence_duplicate_and_late_complet
 	let cancelled = repository.load(id).await.unwrap();
 	assert_eq!(cancelled.state, "cancelled");
 	assert!(cancelled.result.get("placement_wait").is_none());
+}
+
+/// #1821: a receipt saved without an attested observation rendered invalid SQL,
+/// so a completed command stayed `submitted` with `dispatch_pending` set.
+#[rstest::rstest]
+#[tokio::test]
+async fn receipts_persist_once_with_or_without_an_observation_and_not_after_cancellation(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::execution::repositories::operations::reconciliation::Repository;
+	use aidash_application::{
+		capabilities::pod::observe,
+		ports::capabilities::{
+			execution_pod::CommandResult, pod_operations::PodOperationRepository,
+		},
+	};
+	let db = database.await;
+	let rig = Rig::new(&db, StubState::default()).await;
+	let (run, _) = admitted(&rig).await;
+	let repository = Repository { store: &rig.store };
+	let intent = json!({"dispatch_pending": true, "runner_acknowledged": true});
+	let receipt = |id: Uuid| -> CommandResult {
+		serde_json::from_value(
+			json!({"operation_id": id.to_string(), "status": "completed", "exit_code": 0}),
+		)
+		.unwrap()
+	};
+
+	// With an observation: the prepared row's exact image is attested.
+	let id = prepared_command(&rig, run).await;
+	let prepared = repository.load(id).await.unwrap();
+	assert!(
+		repository
+			.save_attempt(&prepared, "submitted", &intent)
+			.await
+			.unwrap()
+	);
+	let submitted = repository.load(id).await.unwrap();
+	assert_eq!(submitted.state, "submitted");
+	assert_eq!(submitted.result["dispatch_pending"], true);
+
+	// Without an observation: the Runner's receipt.
+	let (state, result) = observe(&submitted, &receipt(id), 1.0);
+	assert!(
+		repository
+			.save(id, "submitted", &state, &result)
+			.await
+			.unwrap()
+	);
+	let completed = repository.load(id).await.unwrap();
+	assert_eq!(completed.state, "completed");
+	assert_eq!(completed.result["pod_status"], "completed");
+	assert!(completed.result.get("dispatch_pending").is_none());
+	assert!(
+		!repository
+			.save(id, "submitted", &state, &result)
+			.await
+			.unwrap()
+	);
+	assert_eq!(repository.load(id).await.unwrap(), completed);
+
+	// A receipt that arrives after cancellation is refused.
+	let id = prepared_command(&rig, run).await;
+	assert!(
+		repository
+			.save(id, "prepared", "submitted", &intent)
+			.await
+			.unwrap()
+	);
+	let submitted = repository.load(id).await.unwrap();
+	assert!(
+		repository
+			.save(
+				id,
+				"submitted",
+				"cancelled",
+				&json!({"termination_confirmed": true})
+			)
+			.await
+			.unwrap()
+	);
+	let (state, result) = observe(&submitted, &receipt(id), 1.0);
+	assert!(
+		!repository
+			.save(id, "submitted", &state, &result)
+			.await
+			.unwrap()
+	);
+	let cancelled = repository.load(id).await.unwrap();
+	assert_eq!(cancelled.state, "cancelled");
+	assert!(cancelled.result.get("pod_status").is_none());
 }
 
 #[rstest::rstest]
