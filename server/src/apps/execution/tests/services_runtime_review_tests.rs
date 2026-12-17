@@ -97,6 +97,7 @@ async fn interruption_store(
 		plugin_sessions: crate::store::plugin_sessions(&keyless, &tool_clients),
 		stdio_sessions: Default::default(),
 		browser_sessions: Default::default(),
+		run_credentials: Default::default(),
 		keyless,
 		egress: Default::default(),
 		egress_prices: Default::default(),
