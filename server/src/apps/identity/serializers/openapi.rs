@@ -9,9 +9,9 @@ use crate::apps::identity::serializers::peer::MappingPage;
 use crate::apps::identity::serializers::peer::MappingRevision as AuthorizationPeerMappingRevision;
 use crate::apps::identity::serializers::peer::PeerMapping;
 use crate::apps::identity::serializers::peer::PeerMappingInput;
-use crate::apps::identity::serializers::policies::AuthorizationPage;
 use crate::apps::identity::serializers::policies::AuthorizationUpdate;
 use crate::apps::identity::serializers::policies::CredentialInput;
+use crate::apps::identity::serializers::policies::{AuthorizationPage, DecisionPage};
 use crate::apps::identity::serializers::policies::{
 	CatalogApprovalRequestPage, CatalogApprovalRequestView, CatalogApprovals, CatalogImpactQuery,
 	CatalogInput, CatalogMailPreference, CatalogPendingCount, CatalogRequestDecline,
@@ -1197,7 +1197,7 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
-	contracts.query::<_, AuthorizationPage>(document, views::policies::decisions)?;
+	contracts.query::<_, DecisionPage>(document, views::policies::decisions)?;
 	contracts.path(document, views::policies::decisions, &["String"])?;
 	contracts.response::<_, Vec<aidash_domain::safety_stop::Record>>(
 		document,

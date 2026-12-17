@@ -1,0 +1,682 @@
+//! Isolation, recovery and visibility at the public cache boundary.
+use super::*;
+
+#[test]
+fn pinned_input_foreign_key_matches_the_staging_columns() {
+	use crate::apps::drives::models::DriveIndexInput;
+	use reinhardt::db::orm::Model;
+
+	// Pinning and admission use physical columns. Resolve the ORM's logical
+	// constraint fields to the same composite key as migration 0077.
+	let fields = DriveIndexInput::field_metadata();
+	let columns = DriveIndexInput::constraint_fields("drive_index_inputs_build_id_fkey")
+		.expect("the input must reference its build")
+		.into_iter()
+		.map(|name| {
+			fields
+				.iter()
+				.find(|field| field.name == name)
+				.expect("each foreign key field must be persisted")
+				.db_column_name()
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(columns, ["tenant", "build_id"]);
+}
+
+#[test]
+fn identical_bytes_are_reusable_only_under_the_same_interpretation() {
+	let mut file = aidash_domain::drive::File {
+		path: "notes.txt".into(),
+		digest: aidash_domain::semantic::indexing::content_digest("notes"),
+		size: 5,
+		media_type: "text/plain".into(),
+		added_in_version: 1,
+	};
+	// Keep the legacy plain-text key across renames and publications.
+	assert_eq!(staging::cache_key(TARGET, &file), TARGET);
+	file.path = "copy.txt".into();
+	file.added_in_version += 1;
+	assert_eq!(staging::cache_key(TARGET, &file), TARGET);
+	file.media_type = "application/octet-stream".into();
+	let unsupported = staging::cache_key(TARGET, &file);
+	file.path = "code.rs".into();
+	let text = staging::cache_key(TARGET, &file);
+	file.path = "notes.docx".into();
+	let document = staging::cache_key(TARGET, &file);
+	let keys = BTreeSet::from([TARGET.to_owned(), unsupported, text, document]);
+	assert_eq!(keys.len(), 4);
+	assert!(!keys.contains(&staging::cache_key("fixture-embedding@2.0.0", &file)));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn copies_share_passages_but_unsupported_files_do_not_inherit_text(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let (provider, log) = provider_losing_reply(usize::MAX).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let mut access = f.access("alice").await;
+	let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), true)
+		.await
+		.unwrap();
+	let original = f.put(&mut access, "one.txt".into(), "shared".into()).await;
+	let copy = |name: &str, media: &str| {
+		let mut change = original.clone();
+		let Change::Put {
+			path, media_type, ..
+		} = &mut change
+		else {
+			unreachable!()
+		};
+		*path = name.to_owned();
+		*media_type = media.to_owned();
+		change
+	};
+	let changes = vec![
+		original.clone(),
+		copy("two.txt", "text/plain"),
+		copy("raw.bin", "application/octet-stream"),
+	];
+	let request = f.commit_files(access, drive, grant, changes).await;
+	tick(&f.store).await.unwrap();
+	assert_eq!(f.request(request.version).await.state, "ready");
+	assert_eq!(log.lock().unwrap().as_slice(), &["shared"]);
+	let hits = f.hits("alice").await;
+	assert_eq!(
+		hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+		["one.txt", "two.txt"]
+	);
+	let files = f
+		.rows::<db::Entry>(&db::select("drive_entries", TENANT))
+		.await
+		.into_iter()
+		.map(|e| e.file)
+		.collect::<Vec<_>>();
+	let mut access = f.access("alice").await;
+	let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), true)
+		.await
+		.unwrap();
+	let states = file_states(access.tx.as_mut(), TENANT, drive.id, &files)
+		.await
+		.unwrap();
+	assert_eq!(states.len(), 3);
+	let raw = states.iter().find(|row| row.path == "raw.bin").unwrap();
+	assert_eq!(raw.state, "not_indexed");
+	assert!(raw.reason.as_deref().unwrap().contains("not indexed"));
+	let later = f
+		.commit_files(access, drive, grant, vec![copy("later.txt", "text/plain")])
+		.await;
+	let plan = f.claim(&later).await;
+	assert!(plan.missing.is_empty());
+	publish(&f.store, &later, &plan.claim).await.unwrap();
+	assert_eq!(f.hits("alice").await.len(), 3);
+	assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn slow_provider_releases_business_rows_and_another_tenant_finishes(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use reinhardt::query::LockBehavior;
+	let pause = Arc::new(Pause::default());
+	let (provider, log) = provider_with_pause(usize::MAX, Some(pause.clone())).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	f.setup_tenant("neighbor", &provider.url).await;
+	let first = f.publish("slow", 1).await;
+	let other = f.publish_for("neighbor", "unrelated", 1).await;
+	let observe = async {
+		pause.received.notified().await;
+		let mut tx = f
+			.store
+			.pool
+			.begin(&TenancyScope::tenant(TENANT).unwrap())
+			.await
+			.unwrap();
+		for table in [
+			"drives",
+			"drive_entries",
+			"drive_index_requests",
+			"drive_index_builds",
+			"drive_index_inputs",
+			"tenant_embedding_settings",
+		] {
+			let locked = db::rows::<Value>(
+				tx.as_mut(),
+				db::select(table, TENANT)
+					.lock(LockType::Update)
+					.lock_behavior(LockBehavior::Nowait),
+			)
+			.await
+			.unwrap();
+			assert_eq!(locked.len(), 1, "expected one unlocked {table} row");
+		}
+		tx.commit().await.unwrap();
+		loop {
+			if f.request_in("neighbor", other.version).await.state == "ready" {
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+		assert_eq!(f.request(first.version).await.state, "pending");
+		assert!(f.records("drive_passages").await.is_empty());
+		pause.resume.notify_one();
+	};
+	let (worker, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+		tokio::join!(tick(&f.store), observe)
+	})
+	.await
+	.expect("the slow provider blocked the neighboring Tenant");
+	worker.unwrap();
+	assert_eq!(f.request(first.version).await.state, "ready");
+	assert_eq!(log.lock().unwrap().len(), 2);
+	assert_idle(&f.store).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn last_file_failure_then_restart_publishes_only_surviving_versions(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use aidash_domain::drive::BaseVersion;
+	let (provider, log) = provider_losing_reply(5).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let previous = f.publish("previous", 1).await;
+	tick(&f.store).await.unwrap();
+	let batch = f.publish("report", 4).await;
+	tick(&f.store).await.unwrap();
+	let first = log.lock().unwrap().clone();
+	assert_eq!(first.len(), 5);
+	assert_eq!(f.records("drive_index_parts").await.len(), 3);
+	assert_eq!(f.records("drive_passages").await.len(), 1);
+	let hits = f.hits("alice").await;
+	assert_eq!(hits.len(), 1);
+	assert_eq!(hits[0].version, previous.version);
+	let prompt = f.prompts("alice").await.pop().unwrap();
+
+	// Delete one completed input and replace a second at its original
+	// path. The fourth input still needs consent. Discovery order is by id.
+	let path = |n: usize| format!("report-{}.txt", first[n].split_whitespace().last().unwrap());
+	let mut access = f.access("alice").await;
+	let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), true)
+		.await
+		.unwrap();
+	let replacement = f.put(&mut access, path(2), "new edition".into()).await;
+	let base = PublishBase::Paths(BTreeMap::from([
+		(path(1), BaseVersion::Version(batch.version)),
+		(path(2), BaseVersion::Version(batch.version)),
+	]));
+	let next = f
+		.commit_at(
+			access,
+			drive,
+			grant,
+			vec![Change::Trash { path: path(1) }, replacement],
+			base,
+		)
+		.await;
+	let restarted = f.restart(&provider.url).await;
+	process(&restarted, &batch).await.unwrap();
+	assert_eq!(*log.lock().unwrap(), first);
+	assert_eq!(f.hits("alice").await.len(), 1);
+	let progress = f.status("alice").await.1;
+	assert_eq!((progress[0].prepared, progress[0].total), (1, 2));
+	f.answer(
+		"alice",
+		batch.id,
+		prompt.retry.attempt,
+		paid::Decision::Approve,
+	)
+	.await
+	.unwrap();
+	process(&restarted, &batch).await.unwrap();
+	assert_eq!(f.request(batch.version).await.state, "ready");
+	assert_eq!(f.request(next.version).await.state, "pending");
+	let hits = f.hits("alice").await;
+	assert_eq!(hits.len(), 3);
+	assert!(
+		hits.iter()
+			.all(|hit| hit.path != path(1) && hit.path != path(2))
+	);
+	assert_eq!(f.records("drive_passages").await.len(), 3);
+	let calls = log.lock().unwrap().clone();
+	assert_eq!(calls.len(), 6);
+	assert_eq!(calls[5], first[4]);
+	tick(&restarted).await.unwrap();
+	let hits = f.hits("alice").await;
+	assert_eq!(hits.len(), 4);
+	assert!(!hits.iter().any(|hit| hit.path == path(1)));
+	let new = hits.iter().find(|hit| hit.path == path(2)).unwrap();
+	assert_eq!(new.version, next.version);
+	assert_eq!(new.text.as_deref(), Some("new edition"));
+	assert_eq!(log.lock().unwrap().len(), 7);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn final_passage_loss_keeps_a_private_prefix_and_reuses_every_saved_input(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let (provider, log) = provider_losing_reply(33).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let mut access = f.access("alice").await;
+	let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), true)
+		.await
+		.unwrap();
+	// 32 full strides and 500 characters left. Include unique text in
+	// every window so a duplicate cannot hide behind deduplication.
+	let mut body = String::new();
+	for n in 0..32 {
+		body.push_str(&format!("{n:04}"));
+		body.push_str(&"x".repeat(1796));
+	}
+	body.push_str(&"y".repeat(500));
+	let change = f.put(&mut access, "book.txt".into(), body.clone()).await;
+	let request = f.commit_files(access, drive, grant, vec![change]).await;
+	tick(&f.store).await.unwrap();
+	let first = log.lock().unwrap().clone();
+	assert_eq!(first.len(), 33);
+	assert_eq!(first[32], "y".repeat(500));
+	assert_eq!(f.records("drive_index_parts").await.len(), 32);
+	assert!(f.records("drive_index_inputs").await[0]["passage_count"].is_null());
+	assert!(f.records("drive_index_files").await.is_empty());
+	assert!(f.hits("alice").await.is_empty());
+	let (prompts, progress) = f.status("alice").await;
+	assert_eq!(progress[0].prepared, 0);
+	assert_eq!(prompts[0].retry.ordinal, 32);
+	let restarted = f.restart(&provider.url).await;
+	f.answer(
+		"alice",
+		request.id,
+		prompts[0].retry.attempt,
+		paid::Decision::Approve,
+	)
+	.await
+	.unwrap();
+	tick(&restarted).await.unwrap();
+	let calls = log.lock().unwrap().clone();
+	assert_eq!(calls.len(), 34);
+	assert_eq!(calls[33], first[32]);
+	assert_eq!(f.request(request.version).await.state, "ready");
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant(TENANT).unwrap())
+		.await
+		.unwrap();
+	let published = passages(
+		tx.as_mut(),
+		TENANT,
+		&aidash_domain::semantic::indexing::content_digest(&body),
+		TARGET,
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	assert_eq!(published.len(), 33);
+	for (index, row) in published.iter().enumerate() {
+		assert_eq!(row.body.as_deref(), Some(first[index].as_str()));
+		assert_eq!(row.vector, vec![1.0, 0.0, 0.0]);
+	}
+	assert!(f.records("drive_index_builds").await.is_empty());
+	assert!(f.records("drive_index_inputs").await.is_empty());
+	assert!(f.records("drive_index_parts").await.is_empty());
+}
+
+async fn expire(f: &Fixture, claim: &staging::Claim) {
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant(TENANT).unwrap())
+		.await
+		.unwrap();
+	db::update(
+		tx.as_mut(),
+		"drive_index_builds",
+		TENANT,
+		claim.id,
+		[(
+			"lease_until",
+			Expr::value(chrono::Utc::now() - chrono::Duration::minutes(1)).into(),
+		)],
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_without_rereading(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let (provider, log) = provider_losing_reply(usize::MAX).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let request = f.publish("handoff", 2).await;
+	let first = f.claim(&request).await;
+	expire(&f, &first.claim).await;
+	let second = f.claim(&request).await;
+	assert_ne!(first.claim.owner.token, second.claim.owner.token);
+	assert_eq!(first.claim.id, second.claim.id);
+	let work = IndexWork::Personal(&request);
+	let attempts = paid::run(
+		&f.store,
+		TENANT,
+		work.build(),
+		part(&first.missing[0].entry, &first.claim.owner, 0),
+		|dispatch| async move {
+			dispatch.begin().await?;
+			panic!("old owner was admitted")
+		},
+	)
+	.await;
+	assert!(attempts.is_err());
+	assert!(f.records("embedding_attempts").await.is_empty());
+
+	// Stop the second worker immediately after its last durable file.
+	let mut tx = f
+		.store
+		.pool
+		.begin(&TenancyScope::tenant(TENANT).unwrap())
+		.await
+		.unwrap();
+	let (_, embedding) = config(tx.as_mut(), TENANT).await.unwrap();
+	tx.commit().await.unwrap();
+	let prepared = prepare_all(&f.store, TENANT, &second.claim, second.missing, &embedding)
+		.await
+		.unwrap();
+	populate(&f.store, TENANT, &second.claim, &embedding, &prepared, work)
+		.await
+		.unwrap();
+	release_all(&f.store, TENANT, &prepared).await;
+	assert_eq!(log.lock().unwrap().len(), 2);
+	assert!(f.records("drive_passages").await.is_empty());
+	assert!(publish(&f.store, &request, &first.claim).await.is_err());
+	assert_eq!(f.request(request.version).await.state, "pending");
+	expire(&f, &second.claim).await;
+	let third = f.claim(&request).await;
+	assert!(third.missing.is_empty());
+	assert!(publish(&f.store, &request, &second.claim).await.is_err());
+	assert!(f.hits("alice").await.is_empty());
+	run_plan(&f.store, TENANT, work, &embedding, third)
+		.await
+		.unwrap();
+	assert_eq!(f.hits("alice").await.len(), 2);
+	assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transaction(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use crate::apps::knowledge::repositories::reembedding;
+	use aidash_domain::drive::BaseVersion;
+	let (provider, log) = provider_losing_reply(usize::MAX).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let original = f.publish("library", 2).await;
+	tick(&f.store).await.unwrap();
+	let target = reference("2.0.0");
+	let selection = embedding_settings_command::set(&f.store.pool, TENANT, target.clone())
+		.await
+		.unwrap();
+	tick(&f.store).await.unwrap();
+	assert_eq!(log.lock().unwrap().len(), 4);
+	assert_eq!(f.hits("alice").await.len(), 2);
+	assert_eq!(f.records("drive_index_parts").await.len(), 2);
+	let ready = f.records("drive_index_builds").await;
+	assert_eq!(ready.len(), 1);
+	assert!(ready[0]["owner"].is_null());
+	// Drive housekeeping continues while the Thread side is delayed.
+	tick(&f.store).await.unwrap();
+	assert_eq!(f.records("drive_index_builds").await, ready);
+	assert_eq!(log.lock().unwrap().len(), 4);
+
+	let mut access = f.access("alice").await;
+	let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), true)
+		.await
+		.unwrap();
+	let path = "library-1.txt".to_owned();
+	let file = f
+		.put(&mut access, path.clone(), "updated edition".into())
+		.await;
+	let next = f
+		.commit_at(
+			access,
+			drive,
+			grant,
+			vec![file],
+			PublishBase::Paths(BTreeMap::from([(
+				path.clone(),
+				BaseVersion::Version(original.version),
+			)])),
+		)
+		.await;
+	let hits = f.hits("alice").await;
+	assert_eq!(hits.len(), 1);
+	assert_eq!(hits[0].path, "library-2.txt");
+	process(&f.store, &next).await.unwrap();
+	assert_eq!(f.request(next.version).await.state, "ready");
+	let scope = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	embedding_settings::lock_tenant(tx.as_mut(), TENANT, LockType::Update)
+		.await
+		.unwrap();
+	assert!(
+		!publish_reembedding(tx.as_mut(), TENANT, &target, selection.revision)
+			.await
+			.unwrap()
+	);
+	tx.rollback().await.unwrap();
+	assert_eq!(f.records("drive_passages").await.len(), 3);
+	assert_eq!(f.hits("alice").await.len(), 2);
+
+	// The new ready input belongs to the next set. Prepare it and then
+	// simulate Thread publication failing after Drive adoption.
+	tick(&f.store).await.unwrap();
+	assert_eq!(log.lock().unwrap().len(), 6);
+	let mut tx = f.store.pool.begin(&scope).await.unwrap();
+	embedding_settings::lock_tenant(tx.as_mut(), TENANT, LockType::Update)
+		.await
+		.unwrap();
+	assert!(
+		publish_reembedding(tx.as_mut(), TENANT, &target, selection.revision)
+			.await
+			.unwrap()
+	);
+	assert_eq!(
+		db::rows::<Value>(tx.as_mut(), &db::select("drive_passages", TENANT))
+			.await
+			.unwrap()
+			.len(),
+		5
+	);
+	assert_eq!(f.records("drive_passages").await.len(), 3);
+	tx.rollback().await.unwrap();
+	assert_eq!(f.records("drive_passages").await.len(), 3);
+	assert_eq!(
+		f.records("tenant_embedding_settings").await[0]["active"]["version"],
+		"1.0.0"
+	);
+	reembedding::sweep(&f.store).await.unwrap();
+	let active = f
+		.records("drive_passages")
+		.await
+		.into_iter()
+		.filter(|row| row["embedding_key"] == embedding_key(&target))
+		.map(|row| row["body"].as_str().unwrap().to_owned())
+		.collect::<BTreeSet<_>>();
+	assert_eq!(
+		active,
+		BTreeSet::from(["library input 2".to_owned(), "updated edition".to_owned()])
+	);
+	assert_eq!(
+		f.records("tenant_embedding_settings").await[0]["active"]["version"],
+		"2.0.0"
+	);
+	assert_eq!(log.lock().unwrap().len(), 6);
+	assert!(f.records("drive_index_parts").await.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn publication_revalidates_the_requester_and_search_checks_current_private_access(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	let (provider, log) = provider_losing_reply(usize::MAX).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let previous = f.publish("private/alice/secret", 1).await;
+	tick(&f.store).await.unwrap();
+	assert_eq!(f.hits("bob").await.len(), 1);
+	let request = f.publish("other", 1).await;
+	let plan = f.claim(&request).await;
+	let tenant = TenancyScope::tenant(TENANT).unwrap();
+	let mut tx = f.store.pool.begin(&tenant).await.unwrap();
+	let (_, config) = config(tx.as_mut(), TENANT).await.unwrap();
+	tx.commit().await.unwrap();
+	let prepared = prepare_all(&f.store, TENANT, &plan.claim, plan.missing, &config)
+		.await
+		.unwrap();
+	populate(
+		&f.store,
+		TENANT,
+		&plan.claim,
+		&config,
+		&prepared,
+		IndexWork::Personal(&request),
+	)
+	.await
+	.unwrap();
+	release_all(&f.store, TENANT, &prepared).await;
+	assert_eq!(f.records("drive_index_parts").await.len(), 1);
+	let mut rules = policy(false);
+	rules["policies"][0]["actions"] = json!(["node.use", "node.read"]);
+	Authorization {
+		pool: f.store.pool.clone(),
+	}
+	.replace(TENANT, 1, serde_json::from_value(rules).unwrap(), "fixture")
+	.await
+	.unwrap();
+	publish(&f.store, &request, &plan.claim).await.unwrap();
+	assert_eq!(f.request(request.version).await.state, "access_lost");
+	assert_eq!(f.request(previous.version).await.state, "ready");
+	assert_eq!(f.records("drive_passages").await.len(), 1);
+	assert!(f.hits("bob").await.is_empty());
+	assert_eq!(log.lock().unwrap().len(), 2);
+	// Terminal builds no longer need temporary text. Keep paid evidence
+	// for the two retained files, including the unpublished result.
+	f.store
+		.pool
+		.atomic(&tenant, async |tx| retain(tx, TENANT).await)
+		.await
+		.unwrap();
+	assert!(f.records("drive_index_parts").await.is_empty());
+	assert_eq!(
+		f.records("embedding_attempts")
+			.await
+			.iter()
+			.filter(|row| row["vector"].is_array())
+			.count(),
+		2
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn new_model_invalidates_the_personal_owner_even_before_the_first_send(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use crate::apps::knowledge::repositories::reembedding;
+	let (provider, log) = provider_losing_reply(usize::MAX).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let request = f.publish("draft", 1).await;
+	let first = f.claim(&request).await;
+	let target = reference("2.0.0");
+	let selection = embedding_settings_command::set(&f.store.pool, TENANT, target.clone())
+		.await
+		.unwrap();
+	assert_eq!(selection.pending, Some(target.clone()));
+	// Personal work that is not ready must not hold back activation.
+	reembedding::sweep(&f.store).await.unwrap();
+	assert_eq!(
+		f.records("tenant_embedding_settings").await[0]["active"]["version"],
+		"2.0.0"
+	);
+	let input = part(&first.missing[0].entry, &first.claim.owner, 0);
+	assert!(
+		paid::run(
+			&f.store,
+			TENANT,
+			paid::Build::Drive(request.id),
+			input,
+			|dispatch| async move {
+				dispatch.begin().await?;
+				panic!("the old model was dispatched")
+			}
+		)
+		.await
+		.is_err()
+	);
+	publish(&f.store, &request, &first.claim).await.unwrap();
+	assert!(f.records("embedding_attempts").await.is_empty());
+	assert_eq!(f.request(request.version).await.state, "pending");
+	tick(&f.store).await.unwrap();
+	assert_eq!(log.lock().unwrap().len(), 1);
+	assert_eq!(f.request(request.version).await.state, "ready");
+	assert_eq!(
+		f.records("drive_passages").await[0]["embedding_key"],
+		embedding_key(&target)
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn replacing_a_pinned_file_before_admission_prevents_the_old_send(
+	#[from(test_database::database)] database: test_database::DatabaseFuture,
+) {
+	use aidash_domain::drive::BaseVersion;
+	let (provider, log) = provider_losing_reply(usize::MAX).await;
+	let f = Fixture::new(database.await, &provider.url).await;
+	let request = f.publish("source", 1).await;
+	let plan = f.claim(&request).await;
+	let mut access = f.access("alice").await;
+	let (_, embedding) = config(access.tx.as_mut(), TENANT).await.unwrap();
+	let (drive, grant) = db::drive(&mut access, &NodeName::derived(TENANT), true)
+		.await
+		.unwrap();
+	let path = plan.missing[0].entry.file.path.clone();
+	let replacement = f.put(&mut access, path.clone(), "corrected".into()).await;
+	let next = f
+		.commit_at(
+			access,
+			drive,
+			grant,
+			vec![replacement],
+			PublishBase::Paths(BTreeMap::from([(
+				path,
+				BaseVersion::Version(request.version),
+			)])),
+		)
+		.await;
+
+	// The old bytes remain readable in the blob store. Visibility and
+	// admission must still follow the live entry, even at the same path.
+	let stale = run_plan(
+		&f.store,
+		TENANT,
+		IndexWork::Personal(&request),
+		&embedding,
+		plan,
+	)
+	.await;
+	assert!(stale.is_err());
+	assert!(log.lock().unwrap().is_empty());
+	assert!(f.records("embedding_attempts").await.is_empty());
+	assert!(f.hits("alice").await.is_empty());
+	tick(&f.store).await.unwrap();
+	assert_eq!(log.lock().unwrap().as_slice(), &["corrected"]);
+	let hits = f.hits("alice").await;
+	assert_eq!(hits.len(), 1);
+	assert_eq!(hits[0].version, next.version);
+	assert_eq!(hits[0].text.as_deref(), Some("corrected"));
+}

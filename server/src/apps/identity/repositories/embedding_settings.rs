@@ -1,11 +1,12 @@
-use crate::{Error, Result, database::native};
+use crate::{Error, Result, apps::knowledge::repositories::paid, database::native};
 use aidash_application::embedding::{
 	EmbeddingRef, EmbeddingSettingsPort, default_embedding, tenant_embedding,
 };
 use aidash_domain::semantic::EmbeddingConfig;
+use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Func, LockType, OnConflict, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait, Func, LockBehavior, LockType, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
 use schemars::JsonSchema;
@@ -40,6 +41,7 @@ pub struct Update {
 	pub expected_revision: i64,
 	#[serde(default)]
 	pub confirm: bool,
+	pub retry: Option<paid::Answer>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -57,6 +59,7 @@ pub struct Response {
 	pub settings: Settings,
 	pub embeddings: Vec<EmbeddingRef>,
 	pub estimate: Option<Estimate>,
+	pub retry: Option<paid::Retry>,
 }
 
 pub(crate) struct EmbeddingSettings<'a>(pub tokio::sync::Mutex<&'a mut dyn TransactionExecutor>);
@@ -164,6 +167,20 @@ pub(crate) async fn lock_tenant(
 	Ok(())
 }
 
+/// The activation transaction can already hold source locks and foreign-key
+/// references. Yield on contention rather than queueing for a lock upgrade.
+pub(crate) async fn try_lock_switch(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()> {
+	let sql = Query::select()
+		.column(Alias::new("name"))
+		.from(Alias::new("tenants"))
+		.and_where(Expr::col("name").eq(tenant))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	native::query(&sql).fetch_one(tx).await?;
+	Ok(())
+}
+
 pub(crate) async fn lock_active_config(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -216,6 +233,58 @@ pub(crate) async fn drive_reembedding_ready(
 	crate::apps::drives::index::reembedding_ready(tx, tenant, pending).await
 }
 
+/// A separate decision bound to the visible target, settings revision and
+/// specific attempt. An ordinary update, including Host Access, cannot enter it.
+pub(crate) async fn decide_retry(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	actor: &str,
+	update: &Update,
+	answer: &paid::Answer,
+) -> Result<()> {
+	if update.confirm {
+		return Err(Error::Invalid(
+			"decide a retry separately from confirming a model".into(),
+		));
+	}
+	lock_tenant(tx, tenant, LockType::Update).await?;
+	let current = read(tx, tenant).await?;
+	if current.revision != update.expected_revision
+		|| current.pending.as_ref() != Some(&update.embedding)
+	{
+		return Err(Error::Conflict("embedding switch changed".into()));
+	}
+	paid::decide(
+		tx,
+		tenant,
+		paid::Build::Switch(current.revision),
+		actor,
+		answer,
+	)
+	.await?;
+	let mut query = Query::update();
+	query
+		.table(Alias::new(TABLE))
+		.value_expr(Alias::new("next_attempt"), Expr::cust("clock_timestamp()"))
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("revision").eq(current.revision))
+		.and_where(Expr::col("pending").is_not_null());
+	if answer.decision == paid::Decision::Decline {
+		query
+			.value_expr(Alias::new("pending"), Expr::null())
+			.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64));
+	}
+	if native::query(&query.to_string(PostgresQueryBuilder))
+		.execute(tx)
+		.await?
+		.rows_affected()
+		!= 1
+	{
+		return Err(Error::Conflict("embedding switch changed".into()));
+	}
+	Ok(())
+}
+
 pub(crate) async fn change(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -223,6 +292,11 @@ pub(crate) async fn change(
 ) -> Result<Option<Estimate>> {
 	lock_tenant(tx, tenant, LockType::Update).await?;
 	let current = read(tx, tenant).await?;
+	if update.retry.is_some() {
+		return Err(Error::Invalid(
+			"use a separate embedding retry decision".into(),
+		));
+	}
 	if current.revision != update.expected_revision {
 		return Err(Error::Conflict(
 			"embedding settings revision changed".into(),
@@ -244,6 +318,13 @@ pub(crate) async fn change(
 		return Ok(None);
 	}
 
+	if current.pending.is_some()
+		&& paid::blocked(tx, tenant, paid::Build::Switch(current.revision)).await?
+	{
+		return Err(Error::Conflict(
+			"resolve the outstanding embedding attempt before replacing this switch".into(),
+		));
+	}
 	let (active, pending) = if thread_indexes == 0 && drive_files == 0 {
 		(update.embedding, None)
 	} else {
@@ -266,7 +347,7 @@ pub(crate) async fn change(
 					Error::Conflict("embedding settings revision exhausted".into())
 				})?,
 			),
-			Expr::value(chrono::Utc::now()),
+			Expr::current_timestamp(),
 		])
 		.on_conflict(
 			OnConflict::column(Alias::new("tenant"))
@@ -278,44 +359,132 @@ pub(crate) async fn change(
 	Ok(None)
 }
 
-pub(crate) async fn defer(store: &crate::store::Store, tenant: &str, revision: i64) -> Result<()> {
-	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
-	let sql = Query::update()
-		.table(Alias::new(TABLE))
-		.value_expr(
-			Alias::new("next_attempt"),
-			Expr::value(chrono::Utc::now() + chrono::Duration::minutes(5)),
-		)
-		.and_where(Expr::col("tenant").eq(tenant))
-		.and_where(Expr::col("revision").eq(revision))
-		.to_string(PostgresQueryBuilder);
-	native::query(&sql)
-		.execute(store.pool.in_scope(&scope))
-		.await?;
-	Ok(())
+/// The exact retry deadline returned by PostgreSQL is also the lease token.
+/// Reclaim only a due row, and never extend a lease after it has expired.
+/// A retry decision resets the deadline, fencing even a still-running owner.
+#[derive(Clone)]
+pub(crate) struct SwitchClaim {
+	pub tenant: String,
+	pub revision: i64,
+	pub target: EmbeddingRef,
+	until: DateTime<Utc>,
 }
 
-pub(crate) async fn activate(
+fn changed() -> Error {
+	Error::Conflict("embedding switch claim expired or changed".into())
+}
+
+pub(crate) async fn claim(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	revision: i64,
-	target: &EmbeddingRef,
-) -> Result<()> {
-	let sql = Query::update()
-		.table(Alias::new(TABLE))
-		.value_expr(
-			Alias::new("active"),
-			Expr::value(serde_json::to_value(target)?),
-		)
-		.value_expr(Alias::new("pending"), Expr::null())
-		.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+) -> Result<Option<SwitchClaim>> {
+	let sql = Query::select()
+		.column(Alias::new("pending"))
+		.from(Alias::new(TABLE))
 		.and_where(Expr::col("tenant").eq(tenant))
 		.and_where(Expr::col("revision").eq(revision))
+		.and_where(Expr::col("pending").is_not_null())
+		.and_where(Expr::col("next_attempt").lte(Expr::cust("clock_timestamp()")))
+		.lock(LockType::Update)
+		.lock_behavior(LockBehavior::SkipLocked)
 		.to_string(PostgresQueryBuilder);
-	if native::query(&sql).execute(tx).await?.rows_affected() != 1 {
-		return Err(Error::Conflict(
-			"embedding settings revision changed".into(),
-		));
+	let Some(target) = native::query_scalar::<EmbeddingRef>(&sql)
+		.scalar_optional(&mut *tx)
+		.await?
+	else {
+		return Ok(None);
+	};
+	let until = schedule(tx, tenant, revision, None).await?;
+	Ok(Some(SwitchClaim {
+		tenant: tenant.into(),
+		revision,
+		target,
+		until,
+	}))
+}
+
+async fn schedule(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	revision: i64,
+	previous: Option<&SwitchClaim>,
+) -> Result<DateTime<Utc>> {
+	let mut update = Query::update();
+	update
+		.table(Alias::new(TABLE))
+		.value_expr(
+			Alias::new("next_attempt"),
+			Expr::cust("clock_timestamp() + INTERVAL '5 minutes'"),
+		)
+		.and_where(Expr::col("tenant").eq(tenant))
+		.and_where(Expr::col("revision").eq(revision))
+		.and_where(Expr::col("pending").is_not_null());
+	if let Some(previous) = previous {
+		update.and_where(previous.live()?);
 	}
-	Ok(())
+	let sql = update.returning_all().to_string(PostgresQueryBuilder);
+	native::query(&sql)
+		.fetch_optional(tx)
+		.await?
+		.ok_or_else(changed)?
+		.try_get("next_attempt")
+}
+
+impl SwitchClaim {
+	pub(crate) fn key(&self) -> String {
+		format!("{}@{}", self.target.id, self.target.version)
+	}
+
+	fn live(&self) -> Result<reinhardt::query::SimpleExpr> {
+		// Keep the database's microseconds even when rendering a literal.
+		Ok(Expr::col("tenant")
+			.eq(self.tenant.as_str())
+			.and(Expr::col("revision").eq(self.revision))
+			.and(Expr::col("pending").eq(Expr::value(serde_json::to_value(&self.target)?)))
+			.and(Expr::col("next_attempt").eq(Expr::value(self.until.to_rfc3339())))
+			.and(Expr::col("next_attempt").gt(Expr::cust("clock_timestamp()"))))
+	}
+
+	pub(crate) async fn renew(&self, tx: &mut dyn TransactionExecutor) -> Result<Self> {
+		let until = schedule(tx, &self.tenant, self.revision, Some(self)).await?;
+		Ok(Self {
+			until,
+			..self.clone()
+		})
+	}
+
+	/// Admission already owns the settings row. Activation must acquire it
+	/// after the Tenant fence, including when no Thread indexes exist.
+	pub(crate) async fn require(&self, tx: &mut dyn TransactionExecutor, lock: bool) -> Result<()> {
+		let mut query = Query::select();
+		query
+			.column(Alias::new("tenant"))
+			.from(Alias::new(TABLE))
+			.and_where(self.live()?);
+		if lock {
+			query
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait);
+		}
+		native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_optional(tx)
+			.await?
+			.ok_or_else(changed)?;
+		Ok(())
+	}
+
+	pub(crate) async fn activate(&self, tx: &mut dyn TransactionExecutor) -> Result<()> {
+		let sql = Query::update()
+			.table(Alias::new(TABLE))
+			.value_expr(Alias::new("active"), Expr::col("pending"))
+			.value_expr(Alias::new("pending"), Expr::null())
+			.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
+			.and_where(self.live()?)
+			.to_string(PostgresQueryBuilder);
+		if native::query(&sql).execute(tx).await?.rows_affected() != 1 {
+			return Err(changed());
+		}
+		Ok(())
+	}
 }

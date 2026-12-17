@@ -28,6 +28,12 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 			stopping.clone()
 		)),
 		Box::pin(read_recheck_maintenance(&store, stopping.clone())),
+		Box::pin(
+			crate::apps::execution::repositories::placement::watch_releases(
+				&store,
+				stopping.clone()
+			)
+		),
 		Box::pin(task_pod_leases(&store, stopping.clone())),
 		Box::pin(task_layer_checkpoints(&store, stopping.clone())),
 		Box::pin(jobs.network(stopping.clone())),
@@ -129,6 +135,7 @@ pub(crate) async fn task_layer_checkpoints(
 				for (stage, result, message) in stages {
 					match result {
 						Ok(_) => repeats.recover(stage),
+						Err(error) if crate::database::sweep::busy(&error) => continue,
 						Err(error) => repeats.warn(stage, &error.repeat_key(), &error, message),
 					}
 				}

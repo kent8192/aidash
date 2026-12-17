@@ -30,6 +30,18 @@ fn cached(store: &Store) -> Option<Reading> {
 		.map(|(_, reading)| *reading)
 }
 
+/// A confirmed release can change both the available bytes and the profile.
+/// Never evict a reading for another Runner.
+pub(super) fn invalidate(store: &Store) {
+	let Some(runner) = &store.capabilities.0.runner else {
+		return;
+	};
+	let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+	if last.as_ref().is_some_and(|(id, _)| id == &runner.endpoint) {
+		*last = None;
+	}
+}
+
 pub(super) fn profile(store: &Store) -> Option<super::storage::Profile> {
 	cached(store).map(|reading| reading.profile)
 }

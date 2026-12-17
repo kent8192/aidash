@@ -1046,21 +1046,22 @@ pub(crate) async fn record_queues(
 	card: Uuid,
 	queues: Vec<WorkQueueSummary>,
 ) -> Result<()> {
-	let prior: Vec<Event> = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("events"))
+	let prior = crate::database::native::query_scalar::<Value>(
+		&crate::apps::execution::models::event_records::readable(tx)
+			.await?
+			.column("data")
 			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
 			.and_where(Expr::col("kind").eq(QUEUE_EVENT_KIND))
-			.order_by(Alias::new("sequence"), Order::Asc)
+			.order_by("sequence", Order::Asc)
+			.order_by("ordinal", Order::Asc)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_all(&mut *tx)
+	.scalar_all(&mut *tx)
 	.await?;
 
 	let mut state = LedgerState::default();
-	for event in prior {
-		let parsed: QueueLedgerEvent = serde_json::from_value(event.data)?;
+	for data in prior {
+		let parsed: QueueLedgerEvent = serde_json::from_value(data)?;
 		state.apply(&parsed, false);
 	}
 
@@ -1208,6 +1209,14 @@ async fn filter_current_queues_inner(
 	card: Option<Uuid>,
 	queues: &mut [WorkQueueSummary],
 ) -> Result<()> {
+	// Redact placement together with other live reasons, including when
+	// task IDs remain visible but a source or cross-queue link was revoked.
+	crate::apps::execution::repositories::placement::annotate(
+		&mut **access.tx,
+		&access.identity.tenant,
+		queues,
+	)
+	.await?;
 	let mut cache = ReplayCache::default();
 	let now = Utc::now();
 	for queue in queues.iter_mut() {

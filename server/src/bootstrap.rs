@@ -511,6 +511,13 @@ impl RuntimeTasks {
 				);
 			}
 			tasks.spawn_service("event bus", runtime_task(EventBus::run(federation.clone())));
+			tasks.spawn_service(
+				"marketplace audience delivery",
+				runtime_task(crate::marketplace::resume_deliveries(
+					federation.store.clone(),
+					receiver.clone(),
+				)),
+			);
 		}
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {
 			let mut stopping = receiver.clone();
@@ -779,8 +786,34 @@ impl RuntimeTasks {
 				},
 			)),
 		);
+		let journal_reconcile = recovery_runtime.clone();
+		tasks.spawn_service(
+			"subnode-journal-reconcile",
+			runtime_task(watched_loop::run(
+				"subnode-journal-reconcile",
+				crate::authorization::execution::conductor::journal::reconcile::RECONCILE_INTERVAL,
+				move |_| {
+					let runtime = journal_reconcile.clone();
+					async move {
+						if let Err(error) =
+							crate::authorization::execution::conductor::journal::reconcile::reconcile(
+								&runtime,
+							)
+							.await
+						{
+							tracing::warn!(%error, "Subnode Journal reconcile failed");
+						}
+					}
+				},
+			)),
+		);
 		if recovery_runtime.store.capabilities.0.runner.is_some() {
 			let (store, stopping) = (recovery_runtime.store.clone(), receiver.clone());
+			let (observer, shutdown) = (store.clone(), stopping.clone());
+			tasks.spawn_service("Task Pod placement", async move {
+				crate::apps::execution::repositories::placement::watch_releases(&observer, shutdown)
+					.await
+			});
 			tasks.spawn_service("Task Pod leases", async move {
 				crate::apps::execution::capabilities::services::operations::task_pod_leases(
 					&store, stopping,
@@ -1116,6 +1149,7 @@ pub fn semantic_transport(
 	crate::apps::knowledge::repositories::postgres_vector::Transport {
 		pool: store.pool.clone(),
 		embedding: aidash_integrations::semantic::SemanticClient {
+			dispatch: None,
 			clients: store.provider_clients.clone(),
 			access: keyless_provider_access(store),
 			context: Default::default(),

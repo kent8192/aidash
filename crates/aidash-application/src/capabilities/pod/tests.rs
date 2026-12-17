@@ -412,6 +412,7 @@ impl PodOperationRepository for Repository {
 
 fn operation(kind: &str, state: &str) -> PodOperation {
 	PodOperation {
+		generation: 1,
 		id: Uuid::from_u128(7),
 		tenant: "acme".into(),
 		run_id: Uuid::from_u128(9),

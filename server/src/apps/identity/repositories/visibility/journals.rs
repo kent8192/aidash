@@ -10,7 +10,6 @@ use aidash_application::{
 	ports::authorization::journals::{GrantJournalScope, ReadJournalScope, ReadMembership},
 };
 use async_trait::async_trait;
-use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait as _, OnConflict, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
@@ -95,23 +94,18 @@ impl ReadJournalScope for Reads<'_> {
 		thread: Uuid,
 		sources: &[(String, Uuid)],
 	) -> Result<()> {
-		let result: NativeResult<()> = async {
-			let mut tx: Box<dyn TransactionExecutor> = Box::new(
-				self.access
-					.journal_pool()
-					.begin(&self.access.tenancy()?)
-					.await?,
-			);
-			if let ReadMembership::RemoteGrant(scope) = membership {
-				AuthorizationRemoteGrantRead::record_sources(tx.as_mut(), scope, thread, sources)
-					.await?;
-			} else if let ReadMembership::Run(scope) = membership {
-				AuthorizationRunRead::record_sources(tx.as_mut(), scope, thread, sources).await?;
-			}
-			tx.commit().await?;
-			Ok(())
-		}
-		.await;
+		let result = self
+			.access
+			.commit_read_membership(async |tx| {
+				if let ReadMembership::RemoteGrant(scope) = membership {
+					AuthorizationRemoteGrantRead::record_sources(tx, scope, thread, sources)
+						.await?;
+				} else if let ReadMembership::Run(scope) = membership {
+					AuthorizationRunRead::record_sources(tx, scope, thread, sources).await?;
+				}
+				Ok(())
+			})
+			.await;
 		result.map_err(Into::into)
 	}
 	async fn record_registry(
@@ -132,35 +126,37 @@ impl Reads<'_> {
 		versions: Vec<String>,
 		run_only: bool,
 	) -> Result<()> {
-		let result: NativeResult<()> = async {
-			{
-				let query_bind_1 = run;
-				let query_bind_2 = ids;
-				let query_bind_3 = versions;
-				let conflict = OnConflict::columns(["run_id", "entry_id", "entry_version"]);
-				let conflict = if run_only {
-					conflict.do_nothing()
-				} else {
-					// An ordinary Registry read of the same revision remains inheritable.
-					conflict
-						.update_columns(["run_only"])
-						.action_and_where(Expr::col((
-							"authorization_run_registry_reads",
-							"run_only",
-						)))
-				};
-				crate::database::native::query(
-					&Query::insert()
-						.into_table(Alias::new("authorization_run_registry_reads"))
-						.columns([
-							Alias::new("run_id"),
-							Alias::new("entry_id"),
-							Alias::new("entry_version"),
-							Alias::new("tenant"),
-							Alias::new("run_only"),
-						])
-						.from_subquery(
-							Query::select()
+		let result = self
+			.access
+			.commit_read_membership(async |tx| {
+				{
+					let query_bind_1 = run;
+					let query_bind_2 = ids;
+					let query_bind_3 = versions;
+					let conflict = OnConflict::columns(["run_id", "entry_id", "entry_version"]);
+					let conflict = if run_only {
+						conflict.do_nothing()
+					} else {
+						// An ordinary Registry read of the same revision remains inheritable.
+						conflict
+							.update_columns(["run_only"])
+							.action_and_where(Expr::col((
+								"authorization_run_registry_reads",
+								"run_only",
+							)))
+					};
+					crate::database::native::query(
+						&Query::insert()
+							.into_table(Alias::new("authorization_run_registry_reads"))
+							.columns([
+								Alias::new("run_id"),
+								Alias::new("entry_id"),
+								Alias::new("entry_version"),
+								Alias::new("tenant"),
+								Alias::new("run_only"),
+							])
+							.from_subquery(
+								Query::select()
 								.distinct()
 								// DISTINCT resolves an untyped literal to text, so the Run id is cast.
 								.expr(SimpleExpr::CustomWithExpr(
@@ -178,16 +174,16 @@ impl Reads<'_> {
 								.expr(crate::database::scope::tenant())
 								.expr(Expr::value(run_only))
 								.to_owned(),
-						)
-						.on_conflict(conflict)
-						.to_string(PostgresQueryBuilder),
-				)
-				.execute(self.access.journal_pool().in_scope(&self.access.tenancy()?))
-				.await?
-			};
-			Ok(())
-		}
-		.await;
+							)
+							.on_conflict(conflict)
+							.to_string(PostgresQueryBuilder),
+					)
+					.execute(tx)
+					.await?
+				};
+				Ok(())
+			})
+			.await;
 		result.map_err(Into::into)
 	}
 }

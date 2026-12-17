@@ -1,5 +1,43 @@
 # Aidash native migration history
 
+For #1673, `execution/0305_event_publication` prepares the optional event
+buffer on the writing PostgreSQL connection. Reinhardt has no DDL for a
+session-local table with `ON COMMIT DELETE ROWS` or its trigger functions.
+The server role needs temporary table privileges. The shared event table,
+identity and foreign keys stay intact. Drain staged writers and close their
+pooled sessions before reversal so no temporary trigger depends on the
+function being removed. Legacy writers use the existing placement rule.
+The event-specific guard checks the same atomic gate for both tables with a
+fixed search path. It permits Egress to publish with its existing event grants
+while keeping the gate inaccessible. The key guard covers the Worker's
+read-only Node directory. Neither guard resolves caller-provided relations.
+
+Before applying `execution/0306_upload_transfer_leases`, stop all upload
+writers and collectors across Cells. Drain pending writes and upgrade both
+roles together. An older collector can remove a digest still in use by a
+transfer. For rollback, stop new writes, reconcile uncertain outcomes and
+let a compatible collector finish or reclaim every transfer, including
+expired ones. Drain legacy intents before stopping that collector. Never
+delete reservations by hand. The migration uses PostgreSQL DDL for a
+column comment and a rollback-only check, which have no typed Reinhardt
+equivalents. The check runs under the table lock before any columns drop.
+If it fails, keep the current schema and complete recovery with a
+transfer-aware version.
+
+For #1267, `knowledge/0075_embedding_attempts` records an embedding dispatch
+before a provider can charge for it. `0076_embedding_attempts_state` supplies
+the model state. The physical migration uses PostgreSQL DDL for forced row
+security and a transactional downgrade check. Reinhardt does not express
+those operations. Declining a retry ends the request. It cannot prove that
+the earlier dispatch was free or that its reply will never arrive.
+
+Stop every old indexing process, including combined servers, **before**
+migrating any Cell. Check each Cell's migration ledger before restarting
+workers. Keep the binary and its migration tree together. An older image
+cannot start on this history. Downgrade refuses to discard unresolved heads,
+including decisions awaiting dispatch. Recover with a compatible image and
+preserve the attempt ledger. See the [operator steps](../README.md#rolling-out-embedding-retry-consent).
+
 For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
 validator after `registry/0125_playbook_definition_lock`. The registered
 `queue_wave_read` operation uses the Conductor provider and the existing
@@ -241,6 +279,14 @@ define the Node trigger, forced Tenant row policies and PostgreSQL validators
 because Reinhardt has no typed operations for them. Reversing the tool
 contract requires removing persisted Drive tool definitions and Agent
 configurations that remove the `drive_search` default.
+
+`knowledge/0077_drive_index_staging` and `0078_drive_index_staging_state`
+follow the paid embedding ledger. The private build owns pinned inputs
+and their passage batches through cascading Tenant-scoped foreign keys.
+The three pairs of SQL assets implement forced PostgreSQL row security,
+which Reinhardt cannot express. Existing published passages and requests
+stay in their original tables. Drain old workers before migration and
+keep the new ledger and staging tables together during recovery.
 
 `execution/0197_unorder_runs` through `0201_retire_area_holds` follow the Drive
 tool contract at `0196`. They retire the Working Area queue and file manifests
@@ -1417,3 +1463,12 @@ wrapper delegates every operation it does not own to the validator it
 replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
+
+`execution/0306_upload_transfer_leases` adds nullable fields to the physical
+reservation ledger from 0118. A transfer keeps its own UUID and deadline.
+The tus ID identifies the protected upload and survives termination until
+cleanup, so there is no cascading foreign key. Assemblies check the net
+charge when replacing their parts. Stop older writers and collectors before
+activation. Drain leased reservations before downgrading or reversing it.
+
+`workspaces/0145_drop_task_plan_node_stops` drops the `task_plan_node_stops` table (and its forced RLS policy in SQL forward/backward scripts), because remote Node stop tracking and 30-second reconciliation moved into the Subnode Journal (`EndKind::Node` in `ends_unconfirmed`, reconciled by `conductor/journal/reconcile.rs`) (#1732).

@@ -441,6 +441,7 @@ impl Access {
 		let Some(_visit) = self.checking_reads.enter(key.clone()) else {
 			return Ok(true);
 		};
+		let _recheck = aidash_harness::execution::timings::read_recheck();
 		let walk = self.begin_read_walk(DecisionOwner::Run(run), outermost);
 		let coordinator = self.dependency_frontier.is_none();
 		if coordinator {
@@ -458,6 +459,7 @@ impl Access {
 		}
 		// A `false` reached while a Node did not answer may be that Node's
 		// silence; it is kept like an abandoned check, not as a verdict (#751).
+		let result = self.end_read_walk(walk, result).await;
 		let unconfirmed = matches!(result, Ok(false)) && !self.unavailable_peers.is_empty();
 		match result {
 			Ok(_) if unconfirmed && outermost => self.read_verdicts.abandon(),
@@ -466,7 +468,7 @@ impl Access {
 			Err(_) if outermost => self.read_verdicts.abandon(),
 			Err(_) => {}
 		}
-		self.end_read_walk(walk, result).await
+		result
 	}
 	async fn run_reads_visible_in(&mut self, run: Uuid) -> Result<bool> {
 		let block = aidash_application::authorization::visibility::provenance::run_reads_block(

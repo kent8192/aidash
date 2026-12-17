@@ -14,6 +14,8 @@ mod connections;
 mod knowledge_e2e;
 #[path = "scoped_remote_execution/native_memory.rs"]
 mod native_memory;
+#[path = "scoped_remote_execution/parent_lease.rs"]
+mod parent_lease;
 #[path = "scoped_remote_execution/previews.rs"]
 mod previews;
 #[path = "scoped_remote_execution/queue_deliveries.rs"]

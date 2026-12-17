@@ -3,7 +3,7 @@ use super::{
 	Access, Error, Federation, ItemExecution, JudgeCandidate, Result, Run, TenancyScope, goals,
 	json, packet, storage,
 };
-use crate::apps::execution::repositories::goal_evidence;
+use crate::apps::execution::{models::RunInput, repositories::goal_evidence};
 use aidash_domain::{
 	goal::{Judgment, Verdict},
 	registry::rules::digest,
@@ -134,13 +134,13 @@ pub(super) async fn collect(
 	f: &Federation,
 	scope: &TenancyScope,
 	c: &JudgeCandidate,
+	nonblocking_lock: bool,
 ) -> Result<Snapshot> {
 	let creator = f.store.run(scope, c.creator_run_id).await?;
-	let mut access =
-		crate::authorization::execution::access_for_run(&f.store, &creator.metadata(), true)
-			.await?
-			.ok_or(Error::Forbidden)?;
-	let result = assemble(f, scope, &mut access, c).await;
+	let mut access = super::super::pass_access(&f.store, &creator, nonblocking_lock)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let result = crate::database::native::borrowed(assemble(f, scope, &mut access, c)).await;
 	access.finish(result).await
 }
 
@@ -167,7 +167,7 @@ pub(super) async fn assemble(
 		{
 			return Err(Error::Forbidden);
 		}
-		let run = f.store.run(scope, source.run).await?;
+		let run = RunInput::read_run(&mut **access.tx, source.run).await?;
 		if run.task_id != source.task
 			|| run.id != source.run
 			|| !run.is_local(f.store.deployment.as_str())
@@ -221,7 +221,7 @@ pub(super) async fn assemble(
 			return Err(Error::Forbidden);
 		}
 		if let Some(source) = reply.run {
-			let run = f.store.run(scope, source).await?;
+			let run = RunInput::read_run(&mut **access.tx, source).await?;
 			if run.task_id != reply.task || !access.run_visible(run.metadata()).await? {
 				return Err(Error::Forbidden);
 			}

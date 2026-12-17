@@ -820,17 +820,23 @@ async fn finishing_a_compound_check_bounds_audit_round_trips(
 	};
 	for id in 0..decisions {
 		let resource = access.resource("thread", id, json!({}));
-		access.pending_decisions.push(DecisionRow::direct(
-			access.evaluation("alice", &resource, "thread.read"),
-			decision.clone(),
+		access.pending_decisions.push((
+			DecisionRow::direct(
+				access.evaluation("alice", &resource, "thread.read"),
+				decision.clone(),
+			),
+			SavepointMark::default(),
 		));
 	}
 	let transport = RoundTrips::default();
 	// Act
 	access
-		.complete(Some(Box::new(transport.clone())), Ok(()))
-		.await
-		.unwrap();
+		.tx
+		.install(crate::database::native::probe::transaction(
+			access.pool.clone(),
+			transport.clone(),
+		));
+	access.finish(Ok(())).await.unwrap();
 	// Assert: per-decision SQL would make a large response spend its time on I/O.
 	let round_trips = transport.0.load(Ordering::Relaxed);
 	assert_eq!(
@@ -973,4 +979,217 @@ async fn thread_owner_cache_respects_lock_strength_and_savepoint_rollback() {
 	tx.rollback_to_savepoint("owner").await.unwrap();
 	assert_eq!(tx.thread_owner(locked, false), None);
 	assert_eq!(tx.thread_owner(unlocked, false), None);
+}
+
+async fn audited_owner(
+	db: &native_database::DatabaseFixture,
+) -> (Pool, aidash_application::tenancy::TenancyScope, Access) {
+	let scope = db.tenant("acme").await;
+	let pool = db.pool().await;
+	let store = Store::from_pool(
+		pool.fixture_driver().clone(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://lease").unwrap(),
+	)
+	.await
+	.unwrap();
+	let auth = Authorization { pool: pool.clone() };
+	let policy = serde_json::from_value(json!({
+		"tenant":"acme", "subjects":{"alice":{"kind":"user"}},
+		"policies":[{"id":"read","effect":"allow","subjects":{"any":true},
+			"actions":["thread.read"],"resources":{"kinds":["thread"]}}]
+	}))
+	.unwrap();
+	auth.replace("acme", 0, policy, "fixture").await.unwrap();
+	let credential = auth
+		.issue_credential("acme", "alice", 3600, "fixture")
+		.await
+		.unwrap();
+	let identity = SubjectIdentity {
+		http_session: None,
+		tenant: "acme".into(),
+		subject: "alice".into(),
+		credential_id: credential.credential.id,
+	};
+	let owner = Access::begin(&store, &identity).await.unwrap();
+	(pool, scope, owner)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_independent_audit_survives_rollback_without_releasing_the_lease(
+	#[from(native_database::database)] database: native_database::DatabaseFuture,
+) {
+	use crate::database::native;
+	let db = database.await;
+	let (pool, scope, mut owner) = audited_owner(&db).await;
+	let resource = owner.resource("thread", "independent-audit", json!({}));
+	owner.durable_audit = true;
+	owner.tx.distribution().take();
+	native::borrowed(async {
+		assert!(owner.decide(&resource, "thread.read").await.unwrap());
+		let mut child = Access::under_lease(&owner).await.unwrap();
+		assert!(child.tx.distribution().held());
+		assert!(!child.decide(&resource, "thread.update").await.unwrap());
+		let denied = child.finish::<()>(Err(Error::Forbidden)).await;
+		assert!(matches!(denied, Err(Error::Forbidden)));
+		assert!(owner.tx.distribution().held());
+	})
+	.await;
+	let hold = owner.tx.distribution_hold();
+	let abandoned = owner
+		.finish::<()>(Err(Error::Conflict("abandoned".into())))
+		.await;
+	assert!(matches!(abandoned, Err(Error::Conflict(_))));
+	assert!(!hold.held());
+	let rows = pool
+		.atomic(&scope, async |tx| {
+			AuthorizationDecision::page(tx, "acme", 0, 200).await
+		})
+		.await
+		.unwrap();
+	let decisions: Vec<_> = rows
+		.iter()
+		.filter(|row| row["resource_id"] == "independent-audit")
+		.map(|row| {
+			(
+				row["action"].as_str().unwrap(),
+				row["decision"]["allowed"].as_bool().unwrap(),
+			)
+		})
+		.collect();
+	assert_eq!(decisions, [("thread.read", true), ("thread.update", false)]);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn rolling_back_an_allow_forgets_its_pending_row_and_repeat_key(
+	#[from(native_database::database)] database: native_database::DatabaseFuture,
+) {
+	let db = database.await;
+	let (pool, scope, mut owner) = audited_owner(&db).await;
+	let resource = |id| owner.resource("thread", id, json!({}));
+	let (first, repeat, discarded) = (resource("first"), resource("repeat"), resource("discarded"));
+	assert!(owner.decide(&first, "thread.read").await.unwrap());
+	owner.tx.savepoint("attempt").await.unwrap();
+	owner.tx.savepoint("inner").await.unwrap();
+	assert!(owner.decide(&repeat, "thread.read").await.unwrap());
+	assert!(owner.decide(&discarded, "thread.read").await.unwrap());
+	owner.tx.release_savepoint("inner").await.unwrap();
+	owner
+		.tx
+		.as_mut()
+		.rollback_to_savepoint("attempt")
+		.await
+		.unwrap();
+	let after = owner.resource("thread", "after", json!({}));
+	assert!(owner.decide(&after, "thread.read").await.unwrap());
+	assert!(owner.decide(&repeat, "thread.read").await.unwrap());
+	owner.tx.release_savepoint("attempt").await.unwrap();
+	owner.finish(Ok(())).await.unwrap();
+
+	let rows = pool
+		.atomic(&scope, async |tx| {
+			AuthorizationDecision::page(tx, "acme", 0, 200).await
+		})
+		.await
+		.unwrap();
+	let ids: Vec<_> = rows
+		.iter()
+		.filter(|row| row["action"] == "thread.read")
+		.map(|row| row["resource_id"].as_str().unwrap())
+		.collect();
+	assert_eq!(ids, ["first", "after", "repeat"]);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn dropping_a_borrow_before_its_audit_cannot_commit_the_owner(access: Access) {
+	let probe = crate::database::native::probe::SavepointProbe::default();
+	let mut owner = probe.transaction(access.pool.clone());
+	{
+		let mut borrowed = Access::borrow(
+			&mut owner,
+			"aidash://home",
+			None,
+			&access.identity,
+			access.snapshot,
+		);
+		let resource = borrowed.resource("thread", "cancel", json!({}));
+		let input = borrowed.evaluation("alice", &resource, "thread.read");
+		borrowed
+			.record(&[(
+				input,
+				Decision {
+					allowed: true,
+					reason: "allow".into(),
+					matched_policies: vec![],
+					effective_roles: Default::default(),
+					revision: 1,
+				},
+			)])
+			.await
+			.unwrap();
+		// Cancellation after the last statement, before the audit append.
+	}
+	assert!(owner.commit().await.is_err());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_audit_cannot_wait_on_its_own_cursor_or_acknowledge_the_change(
+	#[from(native_database::database)] database: native_database::DatabaseFuture,
+) {
+	let db = database.await;
+	let (pool, scope, mut owner) = audited_owner(&db).await;
+	let first = owner.resource("thread", "held", json!({}));
+	assert!(owner.decide(&first, "thread.read").await.unwrap());
+	owner.flush_audit().await.unwrap();
+	// The authority's first append retains the Tenant cursor through commit.
+	owner.durable_audit = true;
+	let second = owner.resource("thread", "blocked", json!({}));
+	let error = tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		owner.decide(&second, "thread.read"),
+	)
+	.await
+	.expect("independent audit waited for the live authority")
+	.unwrap_err();
+	assert!(error.has_database_code("55P03"), "{error:?}");
+	let result = owner.finish(Ok(())).await.unwrap_err();
+	assert!(result.has_database_code("55P03"), "{result:?}");
+	let rows = pool
+		.atomic(&scope, async |tx| {
+			AuthorizationDecision::page(tx, "acme", 0, 200).await
+		})
+		.await
+		.unwrap();
+	assert!(!rows.iter().any(|row| row["action"] == "thread.read"));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_cancelled_read_membership_cannot_authorize_a_child_or_commit(
+	#[from(native_database::database)] database: native_database::DatabaseFuture,
+) {
+	fn require_send<F: Future + Send>(future: F) -> F {
+		future
+	}
+	let db = database.await;
+	let (_, _, mut owner) = audited_owner(&db).await;
+	let marker = String::from("recording membership");
+	let message = marker.as_str();
+	let (entered, ready) = tokio::sync::oneshot::channel();
+	{
+		let evidence = require_send(owner.commit_read_membership(async |_tx| {
+			entered.send(message).unwrap();
+			std::future::pending().await
+		}));
+		tokio::pin!(evidence);
+		tokio::select! {
+			result = &mut evidence => panic!("evidence ended early: {result:?}"),
+			result = ready => assert_eq!(result.unwrap(), "recording membership"),
+		}
+	}
+	assert!(Access::under_lease(&owner).await.is_err());
+	assert!(owner.finish(Ok(())).await.is_err());
 }
