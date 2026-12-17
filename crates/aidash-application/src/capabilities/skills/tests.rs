@@ -332,11 +332,18 @@ mod exposure {
 			denied: BTreeSet::new(),
 		}
 	}
+	/// The values two OCR Readers sent on 2026-12-17 (#1844): the first 29 and
+	/// 37 hex digits of the pinned digest, then invented characters.
+	const READER_DIGESTS: [&str; 2] = [
+		"sha256:3650088552cd4d781f41cdd481a1c147a4be8caf",
+		"sha256:3650088552cd4d781f41cdd481a1c56c1a147b5d4dc?",
+	];
+
 	#[rstest::rstest]
 	#[case::load("skill_load", "expected_digest", "SKILL.md", 1)]
 	#[case::read("skill_read", "digest", "guide.md", 0)]
 	#[tokio::test]
-	async fn correcting_a_skill_digest_still_requires_the_listed_pin(
+	async fn a_pinned_skill_is_selected_by_its_id_without_copying_a_digest(
 		#[case] operation: &str,
 		#[case] field: &str,
 		#[case] path: &str,
@@ -350,37 +357,48 @@ mod exposure {
 		let mut scope = scope(false, &skill);
 		let run = run();
 		let binding = scope.snapshot.operation(operation).unwrap().clone();
+		let listed = invoke(&mut scope, &run, "skill_list", json!({}))
+			.await
+			.unwrap();
+		assert_eq!(listed["skills"][0]["skill_id"], json!(skill.skill_id));
+		assert_eq!(listed["skills"][0].get("digest"), None);
+
 		let mut input = json!({"skill_id":skill.skill_id});
 		if operation == "skill_read" {
 			input["path"] = json!(path);
 		}
-		input[field] = json!("sha256:??");
-		assert!(matches!(validate_bound_input(&binding, &input),
-			Err(Error::Invalid(code)) if code == "INVALID_SKILL_DIGEST"));
-
-		input[field] = json!(digest(&json!("stale")));
-		validate_bound_input(&binding, &input).unwrap();
-		assert!(
-			matches!(invoke(&mut scope, &run, operation, input.clone()).await,
-			Err(Error::Conflict(code)) if code == "SKILL_CONTENT_CHANGED")
-		);
+		for sent in READER_DIGESTS {
+			let mut copied = input.clone();
+			copied[field] = json!(sent);
+			assert!(matches!(validate_bound_input(&binding, &copied),
+				Err(Error::Invalid(code)) if code == "INVALID_SKILL_DIGEST"));
+		}
+		let mut stale = input.clone();
+		stale[field] = json!(digest(&json!("stale")));
+		validate_bound_input(&binding, &stale).unwrap();
+		assert!(matches!(invoke(&mut scope, &run, operation, stale).await,
+			Err(Error::Invalid(code)) if code == "SKILL_CONTENT_CHANGED"));
 		assert!(scope.reads.is_empty());
-		assert_eq!(scope.updates, 0);
 
-		let listed = invoke(&mut scope, &run, "skill_list", json!({}))
+		validate_bound_input(&binding, &input).unwrap();
+		let result = invoke(&mut scope, &run, operation, input.clone())
 			.await
 			.unwrap();
-		assert_eq!(listed["skills"][0]["skill_id"], input["skill_id"]);
-		input[field] = listed["skills"][0]["digest"].clone();
-		validate_bound_input(&binding, &input).unwrap();
-		let result = invoke(&mut scope, &run, operation, input).await.unwrap();
 		assert_eq!(result["path"], path);
 		assert_eq!(
 			result["content"],
 			std::str::from_utf8(&scope.files[path]).unwrap()
 		);
-		assert_eq!(scope.reads.len(), 1);
-		assert_eq!(scope.updates, updates);
+		assert_eq!(result.get("digest"), None);
+		assert_eq!(result["skill"].get("digest"), None);
+		if let Some(files) = result["files"].as_array() {
+			assert!(files.iter().all(|file| file.get("digest").is_none()));
+		}
+		let mut exact = input;
+		exact[field] = json!(skill.digest);
+		invoke(&mut scope, &run, operation, exact).await.unwrap();
+		assert_eq!(scope.reads.len(), 2);
+		assert_eq!(scope.updates, 2 * updates);
 	}
 
 	#[tokio::test]
@@ -644,18 +662,20 @@ mod exposure {
 		}
 		scope.pinned = json!(pinned);
 		let run = run();
+		// The legacy listing leaves digests out; deferred selection still needs them.
+		let listed = |skill: &SkillMetadata| {
+			if deferred {
+				serde_json::to_string(skill).unwrap()
+			} else {
+				let mut value = json!(skill);
+				value.as_object_mut().unwrap().remove("digest");
+				serde_json::to_string(&value).unwrap()
+			}
+		};
 		let expected_items = [
-			format!(
-				"{}\n{}\n",
-				serde_json::to_string(&skills[0]).unwrap(),
-				bodies[0]
-			),
-			format!(
-				"{}\n{}\n",
-				serde_json::to_string(&skills[1]).unwrap(),
-				bodies[1]
-			),
-			format!("{}\n", serde_json::to_string(&skills[2]).unwrap()),
+			format!("{}\n{}\n", listed(&skills[0]), bodies[0]),
+			format!("{}\n{}\n", listed(&skills[1]), bodies[1]),
+			format!("{}\n", listed(&skills[2])),
 		];
 		let expected_context = format!(
 			"\nPinned Skills (select by UUID and origin; use skill_load):\n{}{}{}",

@@ -171,7 +171,7 @@ pub(crate) async fn release_tool(
 ) -> Result<Option<Value>> {
 	use aidash_application::capabilities::{
 		files::admit_tool,
-		skills::{list_page, text_chunk},
+		skills::{list_page, text_chunk, without_digests},
 	};
 	use aidash_application::ports::capabilities::skills::SkillScope;
 	use aidash_domain::registry::rules::{
@@ -244,8 +244,12 @@ pub(crate) async fn release_tool(
 	if let Some(binding) = selected {
 		if name == "skill_read" {
 			let request: SkillRead = serde_json::from_value(input)?;
-			if release_id(binding) != request.skill_id || binding.digest != request.digest {
-				return Err(crate::Error::Conflict("SKILL_CONTENT_CHANGED".into()));
+			if release_id(binding) != request.skill_id
+				|| request
+					.digest
+					.is_some_and(|digest| digest != binding.digest)
+			{
+				return Err(crate::Error::Invalid("SKILL_CONTENT_CHANGED".into()));
 			}
 			crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
 				.await?;
@@ -261,12 +265,12 @@ pub(crate) async fn release_tool(
 				None => return Err(crate::Error::NotFound("skill file unavailable".into())),
 			};
 			if encoding.as_deref() == Some("base64") {
-				return Ok(Some(json!({
+				return Ok(Some(without_digests(json!({
 					"skill": metadata(binding),
 					"path": request.path,
 					"encoding": "binary",
 					"truncated": false,
-				})));
+				}))));
 			}
 			let maximum = crate::apps::execution::repositories::files::run_read_bytes(Some(run));
 			let limit = request.max_chars.unwrap_or(maximum);
@@ -290,11 +294,15 @@ pub(crate) async fn release_tool(
 				result["input_correction"] =
 					json!({"field":"offset","requested":requested,"used":offset});
 			}
-			return Ok(Some(result));
+			return Ok(Some(without_digests(result)));
 		}
 		let request: SkillLoad = serde_json::from_value(input)?;
-		if release_id(binding) != request.skill_id || binding.digest != request.expected_digest {
-			return Err(crate::Error::Conflict("SKILL_CONTENT_CHANGED".into()));
+		if release_id(binding) != request.skill_id
+			|| request
+				.expected_digest
+				.is_some_and(|digest| digest != binding.digest)
+		{
+			return Err(crate::Error::Invalid("SKILL_CONTENT_CHANGED".into()));
 		}
 		crate::authorization::catalog::entry(access, &binding.identity.local(), "skill.use")
 			.await?;
@@ -317,9 +325,9 @@ pub(crate) async fn release_tool(
 			.into_iter()
 			.map(|file| file.path)
 			.collect::<Vec<_>>();
-		return Ok(Some(
+		return Ok(Some(without_digests(
 			json!({"skill":metadata(binding),"files":files,"loaded":true}),
-		));
+		)));
 	}
 	let mut listed = Vec::new();
 	let settings = AgentConfig::from_snapshot(snapshot)?;
@@ -332,5 +340,5 @@ pub(crate) async fn release_tool(
 		listed.extend(mounted.into_iter().map(|skill| skill.metadata));
 	}
 	listed.extend(release.into_iter().map(metadata));
-	Ok(Some(list_page(&listed, input)?))
+	Ok(Some(without_digests(list_page(&listed, input)?)))
 }

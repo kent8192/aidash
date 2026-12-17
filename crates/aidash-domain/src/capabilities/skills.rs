@@ -126,13 +126,13 @@ pub struct SkillList {
 #[serde(deny_unknown_fields)]
 pub struct SkillLoad {
 	pub skill_id: Uuid,
-	pub expected_digest: String,
+	pub expected_digest: Option<String>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SkillRead {
 	pub skill_id: Uuid,
-	pub digest: String,
+	pub digest: Option<String>,
 	pub path: String,
 	/// Zero-based Unicode scalar-value position in the text file.
 	pub offset: Option<usize>,
