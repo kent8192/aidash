@@ -55,7 +55,11 @@ async fn audited_frames_allocate_sequences_only_after_serialization_lock(
 						Expr::col((Alias::new("pg_locks"), Alias::new("pid")))
 							.equals((Alias::new("pg_stat_activity"), Alias::new("pid"))),
 					)
-					.and_where(Expr::col(Alias::new("application_name")).eq(fixture.schema.clone()))
+					// A transaction appends its label after `|` (#1847).
+					.and_where(Expr::cust_with_values(
+						"split_part(application_name, '|', 1) = ?",
+						[fixture.schema.clone()],
+					))
 					.and_where(Expr::col(Alias::new("locktype")).eq("advisory"))
 					.and_where(Expr::col(Alias::new("classid")).eq(71003202))
 					.and_where(

@@ -184,9 +184,10 @@ pub async fn begin_fixture_deployment(
 /// Write `scope` into the transaction's settings. Call it once, before any
 /// other statement of the transaction.
 ///
-/// `application_name` names the transaction in `pg_stat_activity` outside a
-/// Deployment Scope. A Deployment Scope keeps `deployment:<reason>`, which the
-/// tenancy policy functions compare against.
+/// `application_name` labels the transaction in `pg_stat_activity` outside a
+/// Deployment Scope, after the connection's own name and a `|`. A Deployment
+/// Scope keeps `deployment:<reason>`, which the tenancy policy functions
+/// compare against.
 pub(crate) async fn enter(
 	tx: &mut dyn TransactionExecutor,
 	scope: &TenancyScope,
@@ -206,7 +207,20 @@ pub(crate) async fn enter(
 			format!("deployment:{}", reason.label()),
 		));
 	} else if let Some(name) = application_name {
-		select.expr(set_config("application_name", name.to_owned()));
+		// The connection's own name (a worker's `worker`, a test's schema)
+		// stays in front, so whatever tells backends apart by it still can.
+		select.expr(SimpleExpr::FunctionCall(
+			"set_config".into_iden(),
+			vec![
+				Expr::value("application_name".to_owned()).into(),
+				Expr::cust_with_values(
+					"left(concat_ws('|', nullif(split_part(current_setting('application_name'), '|', 1), ''), ?), 63)",
+					[name.to_owned()],
+				)
+				.into(),
+				Expr::value(true).into(),
+			],
+		));
 	}
 	if super::sweep::active() {
 		// The shortest positive PostgreSQL lock timeout. Zero disables it.
