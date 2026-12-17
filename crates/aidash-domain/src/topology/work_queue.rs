@@ -347,6 +347,11 @@ pub struct CircuitBreaker {
 	/// Breaker Holds so far, which keys each hold's notices.
 	#[serde(default, skip_serializing_if = "is_zero")]
 	pub trips: u32,
+	/// Failures while nothing has succeeded and no hold is on. Each may still
+	/// join a hold and be retried, so its final effects wait until a success,
+	/// the queue running dry or a close settles it.
+	#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+	pub unsettled: BTreeSet<String>,
 }
 
 impl Default for CircuitBreaker {
@@ -358,6 +363,7 @@ impl Default for CircuitBreaker {
 			hold: None,
 			conductor_resumes: 0,
 			trips: 0,
+			unsettled: BTreeSet::new(),
 		}
 	}
 }
@@ -780,6 +786,13 @@ impl WorkQueueState {
 		if self.wave_counter == 0 {
 			self.scaler.start_within(batch.len());
 		}
+		// Failures of a queue that ran dry were final; new items must not
+		// reopen them.
+		if self.circuit_breaker.hold.is_none()
+			&& self.items.values().all(|item| item.status.is_terminal())
+		{
+			self.circuit_breaker.unsettled.clear();
+		}
 		self.wave_counter = self.wave_counter.saturating_add(1);
 		self.items.extend(batch);
 		self.current_wave = Some(wave.clone());
@@ -934,6 +947,8 @@ impl WorkQueueState {
 		item.acp = acp;
 		self.circuit_breaker.successes = self.circuit_breaker.successes.saturating_add(1);
 		self.circuit_breaker.consecutive_logical_failures = 0;
+		// The breaker can no longer trip, so earlier failures are final.
+		self.circuit_breaker.unsettled.clear();
 		self.reopen_held();
 	}
 
@@ -989,7 +1004,11 @@ impl WorkQueueState {
 		}
 		breaker.consecutive_logical_failures =
 			breaker.consecutive_logical_failures.saturating_add(1);
-		if breaker.successes > 0 || breaker.consecutive_logical_failures < breaker.threshold {
+		if breaker.successes > 0 {
+			return false;
+		}
+		breaker.unsettled.insert(item_id.to_owned());
+		if breaker.consecutive_logical_failures < breaker.threshold {
 			return false;
 		}
 		breaker.trips = breaker.trips.saturating_add(1);
@@ -998,12 +1017,7 @@ impl WorkQueueState {
 				"Circuit breaker tripped after {} consecutive initial failures (last: {error}).",
 				breaker.consecutive_logical_failures
 			),
-			failed_items: self
-				.items
-				.values()
-				.filter(|item| item.status == QueueItemStatus::Failed)
-				.map(|item| item.item_id.clone())
-				.collect(),
+			failed_items: std::mem::take(&mut breaker.unsettled),
 		});
 		true
 	}
@@ -1043,15 +1057,36 @@ impl WorkQueueState {
 		}
 	}
 
-	/// Whether the item waits in a Breaker Hold. Its failure is not final, so
-	/// its wave stays open.
+	/// Whether the item's failure is not final yet: it waits in a Breaker Hold,
+	/// or it failed while nothing has succeeded and other items are still
+	/// open, so a hold may still retry it. Its final effects wait and its wave
+	/// stays open.
 	pub fn held(&self, item_id: &str) -> bool {
-		!self.stopped
-			&& self
-				.circuit_breaker
-				.hold
-				.as_ref()
-				.is_some_and(|hold| hold.failed_items.contains(item_id))
+		self.held_items().contains(item_id)
+	}
+
+	/// Every item whose failure is not final yet (see [`Self::held`]).
+	pub fn held_items(&self) -> BTreeSet<String> {
+		if self.stopped {
+			return BTreeSet::new();
+		}
+		let breaker = &self.circuit_breaker;
+		if let Some(hold) = &breaker.hold {
+			return hold.failed_items.clone();
+		}
+		if !self.items.values().any(|item| !item.status.is_terminal()) {
+			return BTreeSet::new();
+		}
+		breaker
+			.unsettled
+			.iter()
+			.filter(|id| {
+				self.items
+					.get(*id)
+					.is_some_and(|item| item.status == QueueItemStatus::Failed)
+			})
+			.cloned()
+			.collect()
 	}
 
 	/// The active Breaker Hold. A closed queue keeps its hold for its manifest,
@@ -1859,6 +1894,57 @@ mod tests {
 		assert_eq!(q.circuit_breaker.conductor_resumes_left(), 2);
 		assert_eq!(q.items["doc-03"].status, QueueItemStatus::Pending);
 		assert_eq!(q.runnable_count(), 7);
+	}
+
+	fn fail(q: &mut WorkQueueState, id: &str) -> bool {
+		q.items.get_mut(id).unwrap().status = QueueItemStatus::Running;
+		q.record_logical_failure(id, "no output".into())
+	}
+
+	#[test]
+	fn an_initial_failure_stays_open_until_the_queue_runs_dry() {
+		let mut q = WorkQueueState::new("pages", None);
+		let (first, _) = q
+			.enqueue_wave(
+				"reader",
+				None,
+				vec![spec("p-01"), spec("p-02"), spec("p-03")],
+			)
+			.unwrap();
+		assert!(!fail(&mut q, "p-01"));
+		// A hold may still retry it, so its wave waits.
+		assert!(q.held("p-01"));
+		assert!(!q.wave_complete(&first));
+		fail(&mut q, "p-02");
+		fail(&mut q, "p-03");
+		assert!(q.held_items().is_empty());
+		assert!(q.wave_complete(&first));
+		// The failures of a queue that ran dry stay final: a later hold
+		// holds only the new ones.
+		q.enqueue_wave("reader", None, vec![spec("p-04"), spec("p-05")])
+			.unwrap();
+		assert!(!q.held("p-01"));
+		assert!(!fail(&mut q, "p-04"));
+		assert!(fail(&mut q, "p-05"));
+		assert_eq!(q.breaker_hold().unwrap().failed_items, ["p-04", "p-05"]);
+	}
+
+	#[test]
+	fn a_success_makes_earlier_initial_failures_final() {
+		let mut q = WorkQueueState::new("pages", None);
+		q.enqueue_wave(
+			"reader",
+			None,
+			vec![spec("p-01"), spec("p-02"), spec("p-03")],
+		)
+		.unwrap();
+		fail(&mut q, "p-01");
+		q.items.get_mut("p-02").unwrap().status = QueueItemStatus::Running;
+		q.record_success("p-02", None, None);
+		assert!(!q.held("p-01"));
+		assert_eq!(q.items["p-01"].status, QueueItemStatus::Failed);
+		fail(&mut q, "p-03");
+		assert!(q.held_items().is_empty());
 	}
 
 	#[test]

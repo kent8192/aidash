@@ -2670,6 +2670,147 @@ async fn settle_ended_bound_item_in_tx(
 	Ok(true)
 }
 
+/// Items of `queue_name` whose failure is not final yet (#1849).
+fn held_items(state: &Saved, queue_name: &str) -> BTreeSet<String> {
+	state
+		.runtime
+		.queues
+		.get(queue_name)
+		.map(|queue| queue.state.held_items())
+		.unwrap_or_default()
+}
+
+/// Failures that were held before a change and are final after it: a success,
+/// the queue running dry or a close settled them without a retry.
+fn released_failures(
+	state: &Saved,
+	queue_name: &str,
+	held_before: &BTreeSet<String>,
+) -> Vec<String> {
+	let Some(queue) = state.runtime.queues.get(queue_name) else {
+		return Vec::new();
+	};
+	let held = queue.state.held_items();
+	held_before
+		.iter()
+		.filter(|id| !held.contains(*id))
+		.filter(|id| {
+			queue
+				.state
+				.items
+				.get(*id)
+				.is_some_and(|item| item.status == QueueItemStatus::Failed)
+		})
+		.cloned()
+		.collect()
+}
+
+fn wave_waiter(state: &Saved, queue_name: &str, wave: &str) -> Option<String> {
+	let queue = state.runtime.queues.get(queue_name)?;
+	queue
+		.wave_waiters
+		.get(wave)
+		.cloned()
+		.unwrap_or_else(|| queue.waiter.clone())
+}
+
+/// Final effects of items whose outcome became final outside their own
+/// settlement (#1849): failures a Breaker Hold no longer covers, and items a
+/// close ended. Their bound work returns to its asker, the waiter of a failed
+/// item and the exit recipients learn it produced nothing, and each wave this
+/// completes sends its manifest. The caller sends the manifest of `reported`.
+async fn finalize_items(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	items: &[String],
+	reported: Option<&str>,
+) -> Result<()> {
+	// Each wave, and whether settled bound work already carried its manifest.
+	let mut waves = BTreeMap::<String, bool>::new();
+	for item_id in items {
+		let Some((wave, failed, reason)) = state
+			.runtime
+			.queues
+			.get(queue_name)
+			.and_then(|queue| queue.state.items.get(item_id))
+			.map(|item| {
+				(
+					item.wave.clone(),
+					item.status == QueueItemStatus::Failed,
+					item.error.clone().unwrap_or_default(),
+				)
+			})
+		else {
+			continue;
+		};
+		let event = if failed { "queue-fail" } else { "queue-stop" };
+		let carried = settle_ended_bound_item_in_tx(
+			store,
+			tx,
+			state,
+			root_thread_id,
+			queue_name,
+			item_id,
+			event,
+		)
+		.await?;
+		*waves.entry(wave.clone()).or_default() |= carried;
+		if failed
+			&& let Some(run) = wave_waiter(state, queue_name, &wave)
+				.and_then(|waiter| state.runtime.members.get(&waiter))
+				.and_then(|member| member.run)
+		{
+			let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
+			let msg = format!(
+				"Work Queue {queue_name:?} item {item_id:?} (wave {wave}) failed without a result: {reason}"
+			);
+			notify_run_caused(store, tx, run, &msg, key, state.cause()).await?;
+		}
+		missing_result(
+			store,
+			tx,
+			state,
+			root_thread_id,
+			queue_name,
+			item_id,
+			&reason,
+		)
+		.await?;
+	}
+	for (wave, carried) in waves {
+		if reported == Some(wave.as_str()) {
+			continue;
+		}
+		let Some(manifest) = state
+			.runtime
+			.queues
+			.get(queue_name)
+			.filter(|queue| queue.state.wave_complete(&wave))
+			.map(|queue| queue.state.manifest(&wave))
+		else {
+			continue;
+		};
+		if !carried {
+			let waiter = wave_waiter(state, queue_name, &wave);
+			deliver_manifest_in(store, tx, state, waiter.as_deref(), &manifest).await?;
+		}
+		if !root_thread_id.is_nil() {
+			store
+				.event(
+					tx,
+					Some(root_thread_id),
+					"work_queue.wave_completed",
+					json!(manifest),
+				)
+				.await?;
+		}
+	}
+	Ok(())
+}
+
 /// A missing result is a notice, never a successful piece of work.
 async fn missing_result(
 	store: &Store,
@@ -2819,6 +2960,7 @@ pub(crate) async fn fail_item_in_tx(
 		}
 	}
 
+	let held_before = held_items(state, queue_name);
 	let decision = if already_settled_in_state {
 		None
 	} else if state.stream.is_some()
@@ -2888,7 +3030,8 @@ pub(crate) async fn fail_item_in_tx(
 		);
 		notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await?;
 	}
-	if let Some(waiter) = waiter_name
+	if !held
+		&& let Some(waiter) = waiter_name
 		&& let Some(run_id) = state.runtime.members.get(&waiter).and_then(|m| m.run)
 	{
 		let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
@@ -2926,6 +3069,17 @@ pub(crate) async fn fail_item_in_tx(
 			notify_breaker_hold(store, tx, state, root_thread_id, queue_name).await?;
 		}
 	}
+	let released = released_failures(state, queue_name, &held_before);
+	finalize_items(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		&released,
+		Some(&wave_id),
+	)
+	.await?;
 	if held {
 		return Ok(());
 	}
@@ -3003,6 +3157,7 @@ pub(crate) async fn cancel_item_in_tx(
 				.await?;
 		}
 	}
+	let held_before = held_items(state, queue_name);
 	if state.stream.is_some()
 		&& let Some(rec) = state
 			.state
@@ -3066,6 +3221,18 @@ pub(crate) async fn cancel_item_in_tx(
 		queue_name,
 		item_id,
 		reason,
+	)
+	.await?;
+	// Cancelling the last open item settles the failures that waited on it.
+	let released = released_failures(state, queue_name, &held_before);
+	finalize_items(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		&released,
+		Some(&wave_id),
 	)
 	.await
 }
@@ -5319,6 +5486,14 @@ async fn settle_in_tx_inner(
 		.get(&queue_name)
 		.is_some_and(|q| q.executions.contains_key(&item_id));
 	if !has_execution {
+		let held_before = held_items(&state, &queue_name);
+		let wave = state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.state.items.get(&item_id))
+			.map(|i| i.wave.clone())
+			.unwrap_or_default();
 		let decision = if state.stream.is_some()
 			&& state
 				.state
@@ -5497,6 +5672,17 @@ async fn settle_in_tx_inner(
 					.await?;
 			}
 		}
+		let released = released_failures(&state, &queue_name, &held_before);
+		finalize_items(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&released,
+			Some(&wave),
+		)
+		.await?;
 		teams::complete_draining_members(store, tx, &mut state).await?;
 		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
@@ -5526,18 +5712,20 @@ async fn settle_in_tx_inner(
 		return Ok(());
 	}
 
+	let held_before = held_items(&state, &queue_name);
+	let wave = state
+		.runtime
+		.queues
+		.get(&queue_name)
+		.and_then(|q| q.state.items.get(&item_id))
+		.map(|i| i.wave.clone())
+		.unwrap_or_default();
 	let (decision, waiter, cross_queue, held_outside, pinned_doc, entry_primary, had_fold_conflict) = {
 		let queue_rt = state
 			.runtime
 			.queues
 			.get_mut(&queue_name)
 			.ok_or(Error::Forbidden)?;
-		let wave = queue_rt
-			.state
-			.items
-			.get(&item_id)
-			.map(|i| i.wave.clone())
-			.unwrap_or_default();
 		let entry_primary = queue_rt
 			.state
 			.items
@@ -5741,6 +5929,17 @@ async fn settle_in_tx_inner(
 			)
 			.await?;
 		}
+		let released = released_failures(&state, &queue_name, &held_before);
+		finalize_items(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&released,
+			Some(&wave),
+		)
+		.await?;
 		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 		waits::clear(tx, task.id).await?;
@@ -5912,6 +6111,19 @@ async fn settle_in_tx_inner(
 			)
 			.await?;
 	}
+
+	// A success makes the failures that waited on it final.
+	let released = released_failures(&state, &queue_name, &held_before);
+	finalize_items(
+		store,
+		tx,
+		&mut state,
+		root_thread_id,
+		&queue_name,
+		&released,
+		Some(&wave),
+	)
+	.await?;
 
 	// Clean up draining members that no active item references anymore.
 	teams::complete_draining_members(store, tx, &mut state).await?;
@@ -6740,6 +6952,10 @@ async fn notify_breaker_hold(
 		return Ok(());
 	};
 	let trip = queue.circuit_breaker.trips;
+	// A Conductor pinned before `queue_resume` cannot resume, so its holds are
+	// the person's from the start.
+	let pinned = !conductor_may_resume(tx, state.runtime.conductor).await?;
+	let person = hold.person_required || pinned;
 	let failures = hold
 		.failed_items
 		.iter()
@@ -6749,8 +6965,15 @@ async fn notify_breaker_hold(
 		})
 		.collect::<Vec<_>>()
 		.join("\n");
-	let next = if hold.person_required {
-		"You have used your resumes. A person resumes or closes this queue from its Card. Tell them what you found and what you would change.".to_owned()
+	let next = if person {
+		let why = if hold.person_required {
+			"You have used your resumes."
+		} else {
+			"You cannot resume a queue."
+		};
+		format!(
+			"{why} A person resumes or closes this queue from its Card. Tell them what you found and what you would change."
+		)
 	} else {
 		format!(
 			"Read what the failed items wrote in their Item Output Folders. Change the team or the plan first if the failures call for it. Then call queue_resume with this queue to retry the failed items first, from their saved work. Resumes left: {}.",
@@ -6768,13 +6991,18 @@ async fn notify_breaker_hold(
 		);
 		notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await?;
 	}
-	if hold.person_required && !root_thread_id.is_nil() {
+	if person && !root_thread_id.is_nil() {
+		let why = if hold.person_required {
+			"the Conductor has used its resumes"
+		} else {
+			"this Conductor cannot resume it"
+		};
 		Message::append_caused(
 			&mut **tx,
 			root_thread_id,
 			"system",
 			&format!(
-				"Work Queue {queue_name:?} stopped starting items after repeated failures, and the Conductor has used its resumes. Resume or close it next to its concurrency limit on this Card.\n{}\nFailed items:\n{failures}",
+				"Work Queue {queue_name:?} stopped starting items after repeated failures, and {why}. Resume or close it next to its concurrency limit on this Card.\n{}\nFailed items:\n{failures}",
 				hold.reason
 			),
 			&format!("wq-breaker-person:{root_thread_id}:{queue_name}:{trip}"),
@@ -6784,6 +7012,35 @@ async fn notify_breaker_hold(
 		.await?;
 	}
 	Ok(())
+}
+
+/// Whether the team's Conductor Run may call `queue_resume`.
+async fn conductor_may_resume(
+	tx: &mut crate::database::native::Transaction,
+	conductor: Option<Uuid>,
+) -> Result<bool> {
+	let Some(run) = conductor else {
+		return Ok(false);
+	};
+	let mut agent = Vec::with_capacity(2);
+	for column in ["agent_id", "agent_version"] {
+		let value: Option<String> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new(column))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		agent.extend(value);
+	}
+	Ok(matches!(agent.as_slice(), [id, version]
+	if aidash_domain::tool::conductor::permits(
+		id,
+		version,
+		aidash_domain::tool::conductor::BREAKER_RESUME
+	)))
 }
 
 /// Resume one queue's Breaker Hold (#1849). The Conductor's `queue_resume`, a
@@ -6830,8 +7087,9 @@ pub(crate) async fn resume_breaker(
 
 /// A person closes one Work Queue, typically one in a Breaker Hold: its
 /// failures become final, pending items are cancelled, the Runs of items under
-/// way are cancelled and each wave that ends sends its manifest. The journal
-/// records the close, so a re-read keeps the queue closed.
+/// way are cancelled, bound work returns to its askers and each wave that ends
+/// sends its manifest. The journal records the close, so a re-read keeps the
+/// queue closed.
 pub(crate) async fn close_queue(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -6844,19 +7102,72 @@ pub(crate) async fn close_queue(
 	let queue_rt = state
 		.runtime
 		.queues
-		.get_mut(queue_name)
+		.get(queue_name)
 		.ok_or_else(|| Error::NotFound("queue unavailable".into()))?;
 	if queue_rt.state.stopped {
 		return Ok(queue_rt.summary());
 	}
-	let open_waves: BTreeSet<String> = queue_rt
+	let mut ended = queue_rt.state.held_items();
+	ended.extend(
+		queue_rt
+			.state
+			.items
+			.values()
+			.filter(|item| !item.status.is_terminal())
+			.map(|item| item.item_id.clone()),
+	);
+	// The journal refuses every change to a closed queue, delivery included,
+	// so the items that hold bound work end one by one before the close.
+	let bound: Vec<(String, Option<Uuid>, u32, u32)> = queue_rt
 		.state
 		.items
 		.values()
-		.map(|item| item.wave.clone())
-		.filter(|wave| !queue_rt.state.wave_complete(wave))
+		.filter(|item| {
+			!item.status.is_terminal() && state.runtime.work.holds_item(&item.entry, &item.item_id)
+		})
+		.map(|item| {
+			(
+				item.item_id.clone(),
+				item.child_task_id,
+				item.attempts,
+				item.capacity_returns,
+			)
+		})
 		.collect();
-	let closed = queue_rt.state.close(reason);
+	let mut closed = Vec::new();
+	for (item, child, attempts, returns) in bound {
+		closed.extend(child);
+		if state.stream.is_some() {
+			state
+				.change(
+					&mut **tx,
+					JournalChange::Stopped {
+						scope: aidash_domain::topology::journal::Stop::Item {
+							queue: queue_name.to_owned(),
+							item: item.clone(),
+						},
+						reason: reason.into(),
+					},
+					format!("stop-item:{queue_name}:{item}:a{attempts}:c{returns}"),
+				)
+				.await?;
+			sync_queue(state, queue_name)?;
+		} else if let Some(rec) = state
+			.runtime
+			.queues
+			.get_mut(queue_name)
+			.and_then(|queue| queue.state.items.get_mut(&item))
+		{
+			rec.status = QueueItemStatus::Cancelled;
+			rec.error = Some(reason.to_owned());
+		}
+	}
+	let queue_rt = state
+		.runtime
+		.queues
+		.get_mut(queue_name)
+		.ok_or_else(|| Error::NotFound("queue unavailable".into()))?;
+	closed.extend(queue_rt.state.close(reason));
 	let mut running_tasks = closed.clone();
 	for exec in queue_rt.executions.values_mut() {
 		outbox::clear_on_stop(exec);
@@ -6885,18 +7196,8 @@ pub(crate) async fn close_queue(
 		}
 	}
 	emit_queue_gauges(&queue_rt.state);
-	let manifests: Vec<(Option<String>, AggregatedManifest)> = open_waves
-		.iter()
-		.filter(|wave| queue_rt.state.wave_complete(wave))
-		.map(|wave| {
-			let waiter = queue_rt
-				.wave_waiters
-				.get(wave)
-				.cloned()
-				.unwrap_or_else(|| queue_rt.waiter.clone());
-			(waiter, queue_rt.state.manifest(wave))
-		})
-		.collect();
+	let ended: Vec<String> = ended.into_iter().collect();
+	finalize_items(store, tx, state, root_thread_id, queue_name, &ended, None).await?;
 	state
 		.change(
 			&mut **tx,
@@ -6910,17 +7211,6 @@ pub(crate) async fn close_queue(
 	if !closed.is_empty() {
 		native::query(&cancel_item_tasks_sql(closed))
 			.execute(&mut **tx)
-			.await?;
-	}
-	for (waiter, manifest) in &manifests {
-		deliver_manifest_in(store, tx, state, waiter.as_deref(), manifest).await?;
-		store
-			.event(
-				tx,
-				Some(root_thread_id),
-				"work_queue.wave_completed",
-				json!(manifest),
-			)
 			.await?;
 	}
 	persist_state_in_tx(&mut **tx, root_thread_id, state).await?;
@@ -8118,21 +8408,24 @@ mod tests {
 				t0(),
 			);
 			assert_eq!(decision.breaker_held, idx == 4, "{id}");
-			assert_eq!(decision.held, idx == 4, "{id}");
-			if !decision.held {
-				runtime.work.drop_bound_item(id);
-			}
+			// Nothing has succeeded and review-6 is still open, so every
+			// failure may join the hold: none is final yet.
+			assert!(decision.held, "{id}");
 		}
 
 		let q = runtime.queues.get_mut("sections").unwrap();
 		assert_eq!(q.state.items["review-6"].status, QueueItemStatus::Pending);
-		assert!(runtime.work.holds_item("worker", "review-5"));
+		for id in ids.iter().take(5) {
+			assert!(runtime.work.holds_item("worker", id), "{id}");
+		}
 		assert!(!settled(&doc, &runtime));
 		let q = runtime.queues.get_mut("sections").unwrap();
 		q.state.resume_breaker(BreakerResumer::Person).unwrap();
 		assert_eq!(q.state.runnable_count(), 6);
-		assert_eq!(q.state.items["review-5"].status, QueueItemStatus::Pending);
-		assert!(q.state.items["review-5"].retry_of.is_some());
+		for id in ids.iter().take(5) {
+			assert_eq!(q.state.items[id].status, QueueItemStatus::Pending, "{id}");
+			assert!(q.state.items[id].retry_of.is_some(), "{id}");
+		}
 	}
 
 	#[test]

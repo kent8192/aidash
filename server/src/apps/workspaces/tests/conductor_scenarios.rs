@@ -3949,9 +3949,11 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 			.find(|entry| entry["item_id"] == expected_id)
 			.unwrap_or_else(|| panic!("missing item {expected_id} in {queue}"));
 		assert_eq!(item["status"], "completed", "{item}");
-		assert_eq!(
-			item["output_dir"],
-			format!("/work/queues/chapters/{expected_id}/"),
+		// The Item Output Folder lies in the Item Task's Thread (#1846).
+		let dir = item["output_dir"].as_str().unwrap();
+		assert!(
+			dir.starts_with("/work/threads/")
+				&& dir.ends_with(&format!("/queues/chapters/{expected_id}/")),
 			"{item}"
 		);
 		assert!(item["child_task_id"].is_string(), "{item}");

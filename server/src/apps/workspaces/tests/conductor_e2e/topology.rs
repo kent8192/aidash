@@ -3407,6 +3407,194 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 	);
 }
 
+/// While nothing has succeeded, a pass-fed item's failure may still join a
+/// Breaker Hold and be retried, so neither its asker nor the exit recipients
+/// hear of it (#1849). A person resumes the hold, every review succeeds, and
+/// each one reaches the collector exactly once.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_resumed_breaker_hold_delivers_each_review_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let leads = ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "lead-f"];
+	let reviewers = ["a", "b", "c", "d", "e", "f"];
+	let mut links = Vec::new();
+	for (lead, reviewer) in leads.into_iter().zip(reviewers) {
+		for (from, to) in [(lead, reviewer), (reviewer, "collect")] {
+			links.push(thread(
+				&format!("{from}-{to}"),
+				&[from, to],
+				json!([]),
+				json!([[from, to]]),
+			));
+		}
+	}
+	let mut team = doc(
+		&[leads.as_slice(), reviewers.as_slice(), &["collect"]].concat(),
+		json!(links),
+		&leads,
+		&["collect"],
+	);
+	team["load_balancing"] = json!([{
+		"queue":"reviews","members":reviewers,"why":"Review the draft independently.",
+		"completion_criteria":"Check the draft against the source."
+	}]);
+	let plan = json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"review","deliverable":"Review the draft.","completion_criteria":"Check all sources.",
+		"topology":team,"dependencies":[]
+	}}]});
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			ask_user("Can you provide the missing source?"),
+		],
+	)
+	.await;
+	let reason = "The review source is missing.";
+	let mut reviews: VecDeque<Value> = (0..5)
+		.flat_map(|_| {
+			[
+				call(
+					"task_outcome",
+					json!({"outcome":"could_not","reason":reason}),
+				),
+				say("I could not review the draft."),
+			]
+		})
+		.chain((0..6).flat_map(|_| {
+			[
+				call("pass", json!({"content":"Reviewed against the source."})),
+				say("The review is done."),
+			]
+		}))
+		.collect();
+	let mut drafts: HashMap<String, VecDeque<Value>> = leads
+		.iter()
+		.map(|lead| {
+			(
+				(*lead).to_owned(),
+				VecDeque::from([call(
+					"pass",
+					json!({"content": format!("Draft from {lead}.")}),
+				)]),
+			)
+		})
+		.collect();
+	let mut collect = VecDeque::from([ask_user("Can you supply the reviews?")]);
+	let verdict = say(r#"{"verdict":"met","reason":"The review was checked."}"#);
+	let idle = say("Nothing more to do.");
+	scenario.respond_with(move |request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(verdict.clone());
+		}
+		if request["tools"].as_array().is_none_or(Vec::is_empty)
+			|| request["tools"].to_string().contains("goal_propose")
+		{
+			return None;
+		}
+		if run_message_catch_up(request) {
+			return Some(say(
+				"Check each outstanding team result before completing the task.",
+			));
+		}
+		let next = match participant_id(&messages) {
+			Some("collect") => collect.pop_front(),
+			Some(lead) if lead.starts_with("lead-") => {
+				drafts.get_mut(lead).and_then(VecDeque::pop_front)
+			}
+			_ => reviews.pop_front(),
+		};
+		Some(next.unwrap_or_else(|| idle.clone()))
+	});
+	let root = tick_until(&scenario, |c| c["task_plan"]["cards"]["review"].is_string()).await;
+	let card_id = root["task_plan"]["cards"]["review"].as_str().unwrap();
+	let (status, result) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{card_id}/queues/reviews/limit"),
+		json!({"expected_revision":0,"max_concurrency":1,"why_limit":"Share one source reader."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	tick_until(&scenario, |c| {
+		let progress = &c["task_plan"]["activity"][0]["queue"];
+		progress["done"] == 5 && progress["left"] == 1 && progress["running"] == 0
+	})
+	.await;
+	let (status, resumed) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"POST",
+		&format!("/api/threads/{card_id}/queues/reviews/resume"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	assert!(resumed["breaker_hold"].is_null(), "{resumed}");
+	assert_eq!(resumed["pending"], 6, "{resumed}");
+	tick_until(&scenario, |c| {
+		c["task_plan"]["activity"][0]["queue"]["done"] == 6
+	})
+	.await;
+	let (status, card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card_id}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{card}");
+	let queue = &card["work_queues"][0];
+	assert_eq!(
+		(&queue["completed"], &queue["failed"]),
+		(&json!(6), &json!(0)),
+		"{queue}"
+	);
+	// No failure became final, so no asker got a failed manifest and no exit
+	// recipient heard of a missing result.
+	let store = &scenario.runtime.store;
+	let mut keys = Vec::new();
+	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		keys.extend(
+			store
+				.run_inputs(&TEST_FIXTURE, run.id)
+				.await
+				.unwrap()
+				.into_iter()
+				.map(|input| input.idempotency_key),
+		);
+	}
+	for event in [":queue-fail:", ":missing:", "wq-missing-result:"] {
+		assert!(
+			!keys.iter().any(|key| key.contains(event)),
+			"{event}: {keys:?}"
+		);
+	}
+	for reviewer in reviewers {
+		let thread = card["thread_ids"][format!("{reviewer}-collect")]
+			.as_str()
+			.unwrap();
+		let (status, history) = common::get(
+			&scenario.app,
+			&scenario.token,
+			&format!("/api/threads/{thread}/message-history"),
+		)
+		.await;
+		assert_eq!(status, 200, "{history}");
+		assert_eq!(
+			history["messages"].as_array().unwrap().len(),
+			1,
+			"{reviewer}: {history}"
+		);
+	}
+}
+
 #[rstest::rstest]
 #[case::early_break(false)]
 #[case::continue_then_exhausted(true)]

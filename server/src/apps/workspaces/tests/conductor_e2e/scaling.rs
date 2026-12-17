@@ -1287,6 +1287,82 @@ async fn the_conductor_resumes_a_breaker_hold_and_the_held_items_run_first(
 	assert_eq!(folded.state.circuit_breaker.conductor_resumes, 1);
 }
 
+/// The Conductor resumes a hold twice. The third hold is the person's: the
+/// Conductor's resume is refused, the Card's Thread tells the person, and the
+/// person's resume runs the held items to completion (#1849).
+#[rstest::rstest]
+#[tokio::test]
+async fn the_third_breaker_hold_waits_for_a_person(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let mut plan = Plan::default();
+	for id in 1..=5 {
+		plan.judge.insert(
+			format!("i{id:02}"),
+			VecDeque::from([say(IMPOSSIBLE), say(IMPOSSIBLE), say(IMPOSSIBLE)]),
+		);
+	}
+	let (s, _) = open_queue_with(&fixture, queue_document(6), Some(1), plan).await;
+	let root = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let authority = StepAuthority::begin(&s.runtime, &root).await.unwrap();
+	for (resume, left) in [("resume-1", 2), ("resume-2", 1)] {
+		let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
+			q["breaker_hold"]["conductor_resumes_left"] == left && n(q, "running") == 0
+		})
+		.await;
+		assert_eq!(items_in(&q, "pending"), ["i06"], "{q}");
+		let resumed = authority
+			.team_call(
+				&s.runtime,
+				&root,
+				"queue_resume",
+				json!({"queue": QUEUE}),
+				resume,
+			)
+			.await
+			.unwrap();
+		assert_eq!(resumed["status"], "resumed", "{resumed}");
+	}
+	let q = tick_until_queue(&s, "a hold only a person may resume", |q| {
+		q["breaker_hold"]["person_required"] == true && n(q, "running") == 0
+	})
+	.await;
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 0, "{q}");
+	let refused = authority
+		.team_call(
+			&s.runtime,
+			&root,
+			"queue_resume",
+			json!({"queue": QUEUE}),
+			"resume-3",
+		)
+		.await
+		.unwrap();
+	assert_eq!(refused["status"], "refused", "{refused}");
+	let (status, history) = common::get(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/message-history", s.thread),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let told: Vec<_> = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|m| m.to_string().contains("the Conductor has used its resumes"))
+		.collect();
+	assert_eq!(told.len(), 1, "{history}");
+	let (status, resumed) = resume_as_person(&s).await;
+	assert_eq!(status, 200, "{resumed}");
+	let q = settled(&s, 6).await;
+	assert_eq!(n(&q, "failed"), 0, "{q}");
+	assert_eq!(folded_queue(&s).await.state.circuit_breaker.trips, 3);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn one_confirmed_success_keeps_the_breaker_closed_through_five_failures(
