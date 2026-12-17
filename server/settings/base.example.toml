@@ -294,7 +294,7 @@ master_key = { env = "AIDASH_PROVIDER_STORE_MASTER_KEY" }
 # [cache]
 # backend = "memory" # or "redis" with location = "redis://127.0.0.1:6379"
 # location = "redis://127.0.0.1:6379"
-# timeout = 300
+# timeout = 300 # Positive seconds required to expire obsolete Journal versions.
 #
 # [journal_cache]
 # history_generation = 1
