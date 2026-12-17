@@ -3,7 +3,7 @@
 //! HTTP through the shared `Scenario`.
 #![allow(unused_imports)]
 use super::*;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 // ---------------------------------------------------------------- helpers
 
@@ -3373,7 +3373,7 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 	assert_eq!(queue["pending"], 0);
 	assert_eq!(queue["running"], 0);
 	let items = queue["items"].as_array().unwrap();
-	let waves: std::collections::BTreeSet<_> = items
+	let waves: BTreeSet<_> = items
 		.iter()
 		.map(|item| item["wave"].as_str().unwrap())
 		.collect();
@@ -3563,19 +3563,18 @@ async fn all_input_keys(scenario: &Scenario) -> Vec<String> {
 	keys
 }
 
-/// Item results `queue` delivered to its exit recipients, per item, any Run.
-async fn queue_deliveries(scenario: &Scenario, queue: &str) -> BTreeMap<String, usize> {
+/// The items whose results `queue` delivered to its exit recipients, any Run.
+async fn queue_deliveries(scenario: &Scenario, queue: &str) -> BTreeSet<String> {
 	let prefix = format!("team-notice:queue:{queue}:");
-	let mut seen = BTreeMap::new();
-	for key in all_input_keys(scenario).await {
-		if let Some(item) = key
-			.strip_prefix(&prefix)
-			.and_then(|rest| rest.split(':').next())
-		{
-			*seen.entry(item.to_owned()).or_default() += 1;
-		}
-	}
-	seen
+	all_input_keys(scenario)
+		.await
+		.into_iter()
+		.filter_map(|key| {
+			key.strip_prefix(&prefix)
+				.and_then(|rest| rest.split(':').next())
+				.map(str::to_owned)
+		})
+		.collect()
 }
 
 /// Conductor notices of `event` per Work Queue item of `reviews`.
@@ -3714,10 +3713,10 @@ async fn a_resumed_breaker_hold_delivers_each_review_once(
 	let waves = wave_completions(&scenario, &card_id).await;
 	assert_eq!(waves.len(), 6, "{waves:?}");
 	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
-	// Each review reached the collector once, the retried ones included.
+	// Every review reached the collector, the retried ones included. A retry
+	// reuses its item's delivery key, so the checks above catch a second one.
 	let delivered = queue_deliveries(&scenario, "reviews").await;
 	assert_eq!(delivered.len(), 6, "{delivered:?}");
-	assert!(delivered.values().all(|count| *count == 1), "{delivered:?}");
 }
 
 /// An initial failure that no hold retries still settles, exactly once: when

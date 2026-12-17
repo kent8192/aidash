@@ -130,6 +130,17 @@ async fn open_queue_with(
 	limit: Option<u32>,
 	plan: Plan,
 ) -> (Scenario, Shared) {
+	open_queue_pinned(fixture, doc, limit, plan, None).await
+}
+
+/// `open_queue_with`, with the Conductor pinned at `conductor` when given.
+async fn open_queue_pinned(
+	fixture: &common::ApplicationFixture,
+	doc: Value,
+	limit: Option<u32>,
+	plan: Plan,
+	conductor: Option<&str>,
+) -> (Scenario, Shared) {
 	let mut plan = plan;
 	plan.conductor = VecDeque::from([
 		call("goal_propose", json!({"goal": "Process every item."})),
@@ -149,6 +160,9 @@ async fn open_queue_with(
 			),
 		)
 		.await;
+	}
+	if let Some(version) = conductor {
+		scenario.pin_conductor(version).await;
 	}
 	scenario.advance_until(|run| run.recovery.team_wait).await;
 	(scenario, plan)
@@ -1361,6 +1375,133 @@ async fn the_third_breaker_hold_waits_for_a_person(
 	let q = settled(&s, 6).await;
 	assert_eq!(n(&q, "failed"), 0, "{q}");
 	assert_eq!(folded_queue(&s).await.state.circuit_breaker.trips, 3);
+}
+
+/// A Conductor pinned before `queue_resume` cannot resume a hold, so its first
+/// hold is already the person's: the Card's Thread tells them (#1849).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_conductor_pinned_before_queue_resume_leaves_its_first_hold_to_a_person(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=5 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	let (s, _) = open_queue_pinned(
+		&fixture,
+		queue_document(6),
+		Some(1),
+		plan,
+		Some(aidash_domain::tool::conductor::SETTLEMENT_VERSION),
+	)
+	.await;
+	let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
+		q["circuit_broken"] == true && n(q, "running") == 0
+	})
+	.await;
+	assert_eq!(items_in(&q, "pending"), ["i06"], "{q}");
+	let (status, history) = common::get(
+		&s.app,
+		&s.token,
+		&format!("/api/threads/{}/message-history", s.thread),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let told = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|m| m.to_string().contains("only a person can resume it"))
+		.count();
+	assert_eq!(told, 1, "{history}");
+	let (status, resumed) = resume_as_person(&s).await;
+	assert_eq!(status, 200, "{resumed}");
+	let q = settled(&s, 6).await;
+	assert_eq!(n(&q, "failed"), 0, "{q}");
+}
+
+/// A success during a Breaker Hold resumes the queue by itself and spends no
+/// Conductor resume. i06 waits out a Retry-After, so it is still running when
+/// the fifth failure trips the breaker (#1849).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_success_during_a_breaker_hold_resumes_the_queue(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let mut plan = Plan::default();
+	for id in 1..=5 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	plan.work.insert(
+		"i06".into(),
+		VecDeque::from([http_failure(429, Some(300)), say("Done i06.")]),
+	);
+	let (s, _) = open_queue_with(&fixture, queue_document(6), None, plan).await;
+	tick_until_queue(&s, "a Breaker Hold while i06 runs", |q| {
+		q["circuit_broken"] == true && items_in(q, "running") == ["i06"]
+	})
+	.await;
+	let w = worker(&s);
+	for _ in 0..200 {
+		if throttle_rows(&s).await > 0 {
+			break;
+		}
+		tick(&w).await;
+	}
+	assert_eq!(throttle_rows(&s).await, 1, "i06 waits out its Retry-After");
+	let q = queue(&s).await;
+	assert_eq!(n(&q, "failed"), 5, "{q}");
+	assert_eq!(items_in(&q, "running"), ["i06"], "{q}");
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 2, "{q}");
+	let first: BTreeMap<String, Uuid> = items_in(&q, "failed")
+		.into_iter()
+		.map(|id| {
+			let child = child_of(&q, &id);
+			(id, child)
+		})
+		.collect();
+	// The Retry-After passes and i06 succeeds.
+	let waiting = item_runs(&s, &q).await["i06"].id;
+	exec(
+		&s,
+		"UPDATE inference_attempts SET throttled_at = throttled_at - interval '400 seconds' WHERE throttle_status IS NOT NULL",
+	)
+	.await;
+	exec(
+		&s,
+		&format!(
+			"UPDATE task_executions SET pending = jsonb_set(pending, '{{recovery,retry,at}}', to_jsonb(clock_timestamp())) WHERE id = '{waiting}'"
+		),
+	)
+	.await;
+	let q = tick_until_queue(&s, "i06 completed", |q| {
+		items_in(q, "completed").contains(&"i06".to_owned())
+	})
+	.await;
+	assert!(
+		q["breaker_hold"].is_null(),
+		"the success resumes the queue: {q}"
+	);
+	// The server's evaluation loop starts the resumed items.
+	evaluate_at(&s, Utc::now() + Span::seconds(301)).await;
+	let q = settled(&s, 6).await;
+	assert_eq!(n(&q, "failed"), 0, "{q}");
+	for (id, before) in first {
+		assert_ne!(
+			child_of(&q, &id),
+			before,
+			"{id} retries from a new Item Task"
+		);
+	}
+	let breaker = folded_queue(&s).await.state.circuit_breaker;
+	assert_eq!((breaker.trips, breaker.conductor_resumes), (1, 0));
 }
 
 #[rstest::rstest]
