@@ -806,19 +806,23 @@ impl Repository<'_> {
 			tx.rollback().await?;
 			return Ok(false);
 		}
-		let prior: Option<Value> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("result"))
-				.from(Alias::new("core_operations"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("state").eq(expected.to_owned()))
-				.cond_where(observed.map_or_else(Condition::all, placement::command_identity))
-				.and_where(Expr::cust(POD_ROWS))
-				.lock(reinhardt::query::LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
+		let mut prior_query = Query::select();
+		prior_query
+			.column(Alias::new("result"))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("state").eq(expected.to_owned()))
+			.and_where(Expr::cust(POD_ROWS))
+			.lock(reinhardt::query::LockType::NoKeyUpdate);
+		// An empty `Condition::all()` renders as `AND  AND` (#1821), so the
+		// identity is added only when a caller attests to one.
+		if let Some(op) = observed {
+			prior_query.cond_where(placement::command_identity(op));
+		}
+		let prior: Option<Value> =
+			crate::database::native::query_scalar(&prior_query.to_string(PostgresQueryBuilder))
+				.scalar_optional(&mut *tx)
+				.await?;
 		let Some(prior) = prior else {
 			tx.commit().await?;
 			return Ok(false);
