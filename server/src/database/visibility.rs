@@ -116,6 +116,7 @@ fn mark_stale(task: tokio::task::Id, epoch: Option<i64>) -> bool {
 }
 
 fn pending() -> FrameworkError {
+	super::contention::refused_by_aidash("atomic_visibility");
 	DatabaseError::new(
 		DatabaseErrorKind::Transaction,
 		"atomic transaction visibility pending; retry after recovery",

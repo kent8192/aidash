@@ -183,7 +183,15 @@ pub async fn begin_fixture_deployment(
 
 /// Write `scope` into the transaction's settings. Call it once, before any
 /// other statement of the transaction.
-pub(crate) async fn enter(tx: &mut dyn TransactionExecutor, scope: &TenancyScope) -> Result<()> {
+///
+/// `application_name` names the transaction in `pg_stat_activity` outside a
+/// Deployment Scope. A Deployment Scope keeps `deployment:<reason>`, which the
+/// tenancy policy functions compare against.
+pub(crate) async fn enter(
+	tx: &mut dyn TransactionExecutor,
+	scope: &TenancyScope,
+	application_name: Option<&str>,
+) -> Result<()> {
 	let tenant = scope
 		.tenant_name()
 		.map(|name| name.as_str().to_owned())
@@ -197,6 +205,8 @@ pub(crate) async fn enter(tx: &mut dyn TransactionExecutor, scope: &TenancyScope
 			"application_name",
 			format!("deployment:{}", reason.label()),
 		));
+	} else if let Some(name) = application_name {
+		select.expr(set_config("application_name", name.to_owned()));
 	}
 	if super::sweep::active() {
 		// The shortest positive PostgreSQL lock timeout. Zero disables it.

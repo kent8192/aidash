@@ -2402,6 +2402,8 @@ pub(crate) fn remote_command_scope<'a>(
 }
 
 pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
+	// ADR 0219: the server never calls the runner while a transaction is open.
+	crate::database::held::check_released("runner_call");
 	let runner = store.capabilities.0.runner.as_ref().ok_or_else(|| {
 		crate::Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into())
 	})?;

@@ -105,17 +105,19 @@ pub(super) async fn lock_card_thread(
 	tx: &mut dyn TransactionExecutor,
 	card: Uuid,
 ) -> Result<Option<String>> {
-	native::query_scalar(
-		&Query::select()
-			.column(Alias::new("tenant"))
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(card)))
-			.and_where(Expr::col("deleted_at").is_null())
-			.lock(LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+	let sql = Query::select()
+		.column(Alias::new("tenant"))
+		.from("threads")
+		.and_where(Expr::col("id").eq(Expr::value(card)))
+		.and_where(Expr::col("deleted_at").is_null())
+		.lock(LockType::NoKeyUpdate)
+		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	crate::database::contention::row(
+		"threads",
+		card,
+		native::query_scalar(&sql).scalar_optional(tx),
 	)
-	.scalar_optional(tx)
 	.await
 }
 

@@ -8,6 +8,7 @@ use reinhardt::db::backends::{DatabaseConnection, QueryValue, TransactionExecuto
 use reinhardt::db::orm::AtomicTransaction;
 use reinhardt::db::orm::connection::{DatabaseConnectionLease, QueryRow};
 use serde::de::{DeserializeOwned, IntoDeserializer};
+use std::panic::Location;
 use std::{future::Future, marker::PhantomData, sync::Arc};
 
 /// PostgreSQL gives each writing savepoint its own xmin, including after
@@ -186,18 +187,37 @@ impl Pool {
 
 	/// Open a transaction in `scope`. The scope is fixed for the transaction's
 	/// lifetime; savepoints inherit it.
-	pub async fn begin(&self, scope: &TenancyScope) -> Result<Transaction> {
-		self.open(scope, false).await
+	///
+	/// The caller's location names the transaction in `pg_stat_activity`, so a
+	/// lock refusal can be traced to the transaction that held the row (#1847).
+	#[track_caller]
+	pub fn begin<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Transaction>> + use<'a> {
+		self.open(scope, false, Location::caller())
 	}
 	/// Like [`Self::begin`], at the serializable isolation level.
-	pub async fn begin_serializable(&self, scope: &TenancyScope) -> Result<Transaction> {
-		self.open(scope, true).await
+	#[track_caller]
+	pub fn begin_serializable<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Transaction>> + use<'a> {
+		self.open(scope, true, Location::caller())
 	}
-	async fn open(&self, scope: &TenancyScope, serializable: bool) -> Result<Transaction> {
+	async fn open(
+		&self,
+		scope: &TenancyScope,
+		serializable: bool,
+		site: &'static Location<'static>,
+	) -> Result<Transaction> {
+		super::held::before_open();
 		let mut executor = self
 			.operation(scope, || self.backend.open(serializable))
 			.await?;
-		super::scope::enter(executor.as_mut(), scope).await?;
+		let name = super::contention::application_name(Some(site));
+		super::scope::enter(executor.as_mut(), scope, Some(&name)).await?;
+		executor.name(name, self.clone(), scope.clone());
 		executor.recovery = self.memory_recovery();
 		Ok(Transaction::new(
 			executor,
@@ -207,13 +227,15 @@ impl Pool {
 	}
 	/// Run `work` in a transaction opened in `scope`, committing when it
 	/// succeeds. An error rolls the transaction back.
-	pub async fn scoped<T>(
-		&self,
-		scope: &TenancyScope,
-		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
-	) -> Result<T> {
-		self.operation(scope, || async {
-			let mut tx = self.begin(scope).await?;
+	#[track_caller]
+	pub fn scoped<'a, T: 'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T> + 'a,
+	) -> impl Future<Output = Result<T>> + 'a {
+		let site = Location::caller();
+		self.operation(scope, move || async move {
+			let mut tx = self.open(scope, false, site).await?;
 			// Invoke the higher-ranked callback inside the task-local scope.
 			// Keeping its future inside the async block also preserves Send for
 			// callbacks that capture short-lived request data.
@@ -229,7 +251,6 @@ impl Pool {
 			tx.commit().await?;
 			Ok(value)
 		})
-		.await
 	}
 	/// Run `work` in a Reinhardt ORM transaction opened in `scope`.
 	#[allow(clippy::disallowed_methods)] // The scope is written before any other statement.
@@ -244,7 +265,8 @@ impl Pool {
 				.handle()
 				.atomic(async |tx| {
 					borrowed(async {
-						super::scope::enter(tx, scope).await?;
+						let name = super::contention::application_name(None);
+						super::scope::enter(tx, scope, Some(&name)).await?;
 						work(tx).await
 					})
 					.await
@@ -266,7 +288,8 @@ impl Pool {
 				.handle()
 				.atomic_write(async |tx| {
 					borrowed(async {
-						super::scope::enter(tx, scope).await?;
+						let name = super::contention::application_name(None);
+						super::scope::enter(tx, scope, Some(&name)).await?;
 						work(tx).await
 					})
 					.await

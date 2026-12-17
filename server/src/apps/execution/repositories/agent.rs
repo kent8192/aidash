@@ -375,10 +375,13 @@ impl ExecutionStore for RunStore {
 			.map_err(Into::into)
 	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
-		Store::save_run(&self.store, &self.scope, run, token, event)
-			.await
-			.map(|_| ())
-			.map_err(Into::into)
+		crate::database::contention::operation(
+			"save_run",
+			Store::save_run(&self.store, &self.scope, run, token, event),
+		)
+		.await
+		.map(|_| ())
+		.map_err(Into::into)
 	}
 	async fn closing_prefix_enabled(&self, run: &Run) -> Result<bool> {
 		Ok(crate::apps::knowledge::repositories::closing_prefixes::enabled(self, run.id).await?)

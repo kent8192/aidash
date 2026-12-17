@@ -50,16 +50,20 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 	if location.try_get::<bool>("conducted")? {
 		lock_conducted(tx, thread).await?;
 	}
-	let task: Task = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from("tasks")
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
+	let task: Task = crate::database::contention::row(
+		"tasks",
+		id,
+		crate::database::query_as(
+			&Query::select()
+				.column(ColumnRef::Asterisk)
+				.from("tasks")
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *tx),
 	)
-	.fetch_one(&mut *tx)
 	.await?;
 	if task.thread_id != thread {
 		return Err(Error::TransactionPending);
@@ -243,16 +247,14 @@ pub(super) async fn hierarchy(tx: &mut dyn TransactionExecutor, thread: Uuid) ->
 
 async fn lock_conducted(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
 	// guard_conducted_task_write and close_conducted_thread (0074).
-	native::query(
-		&Query::select()
-			.column("id")
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.lock(LockType::NoKeyUpdate)
-			.lock_behavior(LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut *tx)
-	.await?;
+	let sql = Query::select()
+		.column("id")
+		.from("threads")
+		.and_where(Expr::col("id").eq(Expr::value(thread)))
+		.lock(LockType::NoKeyUpdate)
+		.lock_behavior(LockBehavior::Nowait)
+		.to_string(PostgresQueryBuilder);
+	crate::database::contention::row("threads", thread, native::query(&sql).fetch_one(&mut *tx))
+		.await?;
 	Ok(())
 }
