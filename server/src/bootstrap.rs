@@ -1397,6 +1397,11 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
 		crate::capabilities::tools::pre_scratch_specifications()
 	}
+	fn digest_skill_specifications(
+		&self,
+	) -> std::collections::BTreeMap<String, aidash_domain::provider::ToolSpec> {
+		crate::capabilities::tools::digest_skill_specifications()
+	}
 
 	fn specifications(
 		&self,

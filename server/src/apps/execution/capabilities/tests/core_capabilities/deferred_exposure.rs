@@ -1428,6 +1428,98 @@ async fn legacy_agent_beside_deferred_keeps_legacy_tools_and_skill_record(
 	d.close().await;
 }
 
+/// #1844: two OCR Readers sent a mangled 71-character digest three times and
+/// paused. A legacy Run now never sees a Skill digest, loads by skill_id
+/// alone, and the same Run recovers from that Repeat Pause by resuming.
+#[rstest::rstest]
+#[tokio::test]
+async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
+	#[future] deferred_fixture: Deferred,
+) {
+	const READER: &str = "sha256:3650088552cd4d781f41cdd481a1c147a4be8caf";
+	let d = Box::pin(deferred_fixture).await;
+	d.script(|_, context| {
+		let list = results(context, "skill_list");
+		let skill_id = || list[0]["skills"][0]["skill_id"].clone();
+		match events(context).len() {
+			0 => Reply::Call("skill_list", json!({})),
+			1..=3 => Reply::Call(
+				"skill_load",
+				json!({"skill_id":skill_id(),"expected_digest":READER}),
+			),
+			4 => Reply::Call("skill_load", json!({"skill_id":skill_id()})),
+			_ => Reply::Text("Loaded the Skill."),
+		}
+	});
+	let run = d.delegate(d.c.task, LEGACY).await;
+	let paused = d.drive(run.id).await;
+	assert_eq!(paused.control, RunControl::Paused, "{paused:?}");
+	assert!(
+		paused
+			.error
+			.as_deref()
+			.is_some_and(|error| error.starts_with("Repeat Pause: skill_load")),
+		"{:?}",
+		paused.error
+	);
+	let context = durable(&paused);
+	let listed = &results(&context, "skill_list")[0]["skills"];
+	assert!(
+		listed
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|skill| skill.get("digest").is_none()),
+		"{listed}"
+	);
+	let refused = results(&context, "skill_load");
+	assert_eq!(refused.len(), 3, "{context}");
+	for result in &refused {
+		let error = result["error"].as_str().unwrap_or_default();
+		assert!(
+			error.starts_with("INVALID_SKILL_DIGEST")
+				&& error.contains("leave out expected_digest"),
+			"{result}"
+		);
+	}
+	assert!(refused[1]["warning"].is_string(), "{}", refused[1]);
+
+	let (status, resumed) = request(
+		&d.c.app,
+		&d.c.token,
+		"POST",
+		&format!("/api/executions/{}/control", run.id),
+		json!({"action":"resume"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	let finished = d.drive(run.id).await;
+	completed(&finished);
+	let context = durable(&finished);
+	let loads = results(&context, "skill_load");
+	assert_eq!(loads.len(), 4, "{context}");
+	let loaded = loads[3];
+	assert!(
+		loaded["content"]
+			.as_str()
+			.is_some_and(|content| content.contains(DIRECT_BODY)),
+		"{loaded}"
+	);
+	assert!(loaded["skill"].get("digest").is_none(), "{loaded}");
+	let requests = d.requests();
+	// list, three refused loads, the load after resuming, the answer: one Run.
+	assert_eq!(requests.len(), 6);
+	for body in &requests {
+		let text = instructions(body);
+		let pinned = text
+			.split_once("Pinned Skills (select by UUID and origin; use skill_load):\n")
+			.map(|(_, list)| list)
+			.unwrap_or_default();
+		assert!(!pinned.contains("\"digest\""), "{pinned}");
+	}
+	d.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn deferred_skill_source_reenters_thinking_after_a_retryable_provider_error(
