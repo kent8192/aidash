@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|runner-codes|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|runner-codes|runner-identity|flattened-errors|migrations|model-fields|boundaries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -379,6 +379,36 @@ def check_runner_codes(root):
     return errors
 
 
+def check_runner_identity(root):
+    """A Runner request digest must leave out the Run Credential (#1822).
+
+    The server issues a new Run Credential for each send, so a resend after a
+    lost reply differs only there. Hashing the whole request turned such a
+    resend into `command_conflict` and a failed command. A function that
+    reads `proxy_credential` from its request is checked; requests without
+    one may still bind every field.
+    """
+    errors = []
+    for path in sorted((root / "runner").glob("*.py")):
+        if path.name.startswith("test"):
+            continue
+        for function in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) or not any(
+                    isinstance(node, ast.Constant) and node.value == "proxy_credential" for node in ast.walk(function)):
+                continue
+            for digest in ast.walk(function):
+                if not (isinstance(digest, ast.Call) and isinstance(digest.func, ast.Attribute)
+                        and digest.func.attr.startswith("sha")):
+                    continue
+                for node in ast.walk(digest):
+                    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                            and node.func.attr == "dumps" and node.args
+                            and isinstance(node.args[0], ast.Name) and node.args[0].id == "request"):
+                        errors.append(f"{path.relative_to(root)}:{node.lineno}: digest a command with "
+                                      "request_identity(request); the Run Credential changes on every resend (#1822)")
+    return errors
+
+
 FLATTENED = re.compile(r"^\s*External\(\s*String\s*\)\s*,")
 
 
@@ -414,6 +444,7 @@ def check_provenance_projection(root):
 CHECKS = {
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,
+    "runner-identity": check_runner_identity,
     "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
     "boundaries": check_boundaries,

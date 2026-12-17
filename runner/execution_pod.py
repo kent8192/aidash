@@ -585,19 +585,34 @@ def volume_refusal(settings, detail):
             .format(settings['capacity_bytes'], str(detail).strip()[-1000:]))
 
 
-def request_fields(request):
-    """Per-field fingerprints of a command request (#1822).
+# Fields a resend may change without naming a different command. The server
+# issues a Run Credential per request, so a resend after a lost reply carries a
+# new one; the process keeps the credential it started with (#1822).
+IDENTITY_EXEMPT_FIELDS = frozenset({'proxy_credential'})
 
-    The journal keeps these beside the whole-request digest so a later
+
+def request_identity(request):
+    """Digest of the fields that name a command, without the Run Credential (#1822)."""
+    import hashlib
+    import json
+
+    named = {key: value for key, value in request.items() if key not in IDENTITY_EXEMPT_FIELDS}
+    return hashlib.sha256(json.dumps(named, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def request_fields(request):
+    """Per-field fingerprints of the fields that name a command (#1822).
+
+    The journal keeps these beside the identity digest so a later
     `command_conflict` can name the fields that changed without logging any
-    value. A fingerprint is a truncated SHA-256, so it does not reveal a
-    credential or command text.
+    value. A fingerprint is a truncated SHA-256, so it does not reveal
+    command text.
     """
     import hashlib
     import json
 
     return {key: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16]
-            for key, value in request.items()}
+            for key, value in request.items() if key not in IDENTITY_EXEMPT_FIELDS}
 
 
 def log_command_conflict(operation_id, site, prior_fields, request):
@@ -607,6 +622,8 @@ def log_command_conflict(operation_id, site, prior_fields, request):
         log.warning('command_conflict %s', logfmt(operation_id=operation_id, site=site, prior_fields='absent',
                                                   keys=','.join(sorted(current))))
         return
+    # Journals written before the exemption also fingerprinted the exempt fields.
+    prior_fields = {key: value for key, value in prior_fields.items() if key not in IDENTITY_EXEMPT_FIELDS}
     changed = sorted(key for key in current.keys() & prior_fields.keys() if current[key] != prior_fields[key])
     log.warning('command_conflict %s', logfmt(
         operation_id=operation_id, site=site,
@@ -2673,7 +2690,6 @@ print(json.dumps(r))'''
 
     def _submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False,
                         client_fields=None):
-        import hashlib
         import json
         import secrets
         import shutil
@@ -2722,7 +2738,7 @@ print(json.dumps(r))'''
             if not endpoint:
                 raise ValueError('proxy endpoint is unavailable')
             proxy = pod_proxy_url(endpoint, credential)
-        digest = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        digest = request_identity(request)
         with self.lock:
             self._require_space_termination_confirmed(scratch_id)
             if path.exists():
@@ -4903,8 +4919,6 @@ print(json.dumps(r))'''
 
     def _python_cell(self, request):
         import base64
-        import hashlib
-        import json
         import shlex
 
         env = request.get('env', {})
@@ -4915,7 +4929,7 @@ print(json.dumps(r))'''
 
         operation_id = request['operation_id']
         path = self._command_path(operation_id)
-        original_digest = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        original_digest = request_identity(request)
         with self.lock:
             if path.exists():
                 prior = self._read_command(operation_id)

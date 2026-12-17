@@ -80,6 +80,24 @@ class RunnerCodeTests(unittest.TestCase):
         self.assertIn("changed", static_checks.check_runner_codes(tree.root)[0])
 
 
+class RunnerIdentityTests(unittest.TestCase):
+    def test_a_request_with_a_run_credential_is_digested_without_it(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        submit = ("def submit(request):\n"
+                  "    credential = request.get('proxy_credential')\n"
+                  "    digest = {}\n")
+        tree.write("runner/api.py", submit.format("request_identity(request)"))
+        # A request without a Run Credential may bind every field.
+        tree.write("runner/sandbox.py", "def accept(request):\n"
+                   "    return hashlib.sha256(json.dumps(request).encode()).hexdigest()\n")
+        tree.write("runner/test_api.py", submit.format("hashlib.sha256(json.dumps(request).encode())"))
+        self.assertEqual(static_checks.check_runner_identity(tree.root), [])
+        tree.write("runner/api.py", submit.format("hashlib.sha256(json.dumps(request, sort_keys=True).encode())"))
+        self.assertEqual(len(errors := static_checks.check_runner_identity(tree.root)), 1)
+        self.assertIn("runner/api.py:3: digest a command with request_identity", errors[0])
+
+
 class MigrationTests(unittest.TestCase):
     def tree(self, head="0002_b", count=1, probe="0003", parent="0002_b"):
         tree = Tree()
