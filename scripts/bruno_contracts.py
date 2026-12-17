@@ -1053,6 +1053,9 @@ def render():
             add(endpoint, "Anonymous queue resume or close is rejected", 401, path=uri)
             add(endpoint, "A direct Thread does not have a Work Queue", 404,
                 path=uri, headers=SUBJECT)
+            add(endpoint, "Queue resume or close requires a valid Thread UUID", 400,
+                path=path.replace("{id}", "not-a-uuid").replace("{queue}", "missing"),
+                headers=SUBJECT)
             continue
         if route["name"] == "thread-topology":
             uri = path.replace("{id}", MISSING)
