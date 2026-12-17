@@ -1062,7 +1062,23 @@ impl WorkQueueState {
 	/// open, so a hold may still retry it. Its final effects wait and its wave
 	/// stays open.
 	pub fn held(&self, item_id: &str) -> bool {
-		self.held_items().contains(item_id)
+		if self.stopped {
+			return false;
+		}
+		let breaker = &self.circuit_breaker;
+		match &breaker.hold {
+			Some(hold) => hold.failed_items.contains(item_id),
+			// At most `threshold - 1` failures wait here, so the scan for an
+			// open item stays rare.
+			None => {
+				breaker.unsettled.contains(item_id)
+					&& self
+						.items
+						.get(item_id)
+						.is_some_and(|item| item.status == QueueItemStatus::Failed)
+					&& self.items.values().any(|item| !item.status.is_terminal())
+			}
+		}
 	}
 
 	/// Every item whose failure is not final yet (see [`Self::held`]).

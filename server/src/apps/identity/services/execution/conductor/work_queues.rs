@@ -3009,7 +3009,11 @@ pub(crate) async fn fail_item_in_tx(
 		})
 	};
 	// A held item may still be retried, so its failure is not final yet.
-	let held = decision.as_ref().is_some_and(|d| d.held);
+	let held = state
+		.runtime
+		.queues
+		.get(queue_name)
+		.is_some_and(|q| q.state.held(item_id));
 	let bound_settled = !held
 		&& settle_ended_bound_item_in_tx(
 			store,
@@ -3023,7 +3027,11 @@ pub(crate) async fn fail_item_in_tx(
 		.await?;
 
 	if let Some(conductor) = state.runtime.conductor {
-		let key = item_notice_key(root_thread_id, queue_name, item_id, "wq-item-fail", 0);
+		// A retry fails as a new Item Task, which needs its own notice.
+		let mut key = item_notice_key(root_thread_id, queue_name, item_id, "wq-item-fail", 0);
+		if let Some(task) = item_task_id {
+			key.push_str(&format!(":{task}"));
+		}
 		let msg = format!(
 			"Work Queue {:?} item {:?} failed (no result produced): {}",
 			queue_name, item_id, reason
@@ -5901,7 +5909,10 @@ async fn settle_in_tx_inner(
 					"Work Queue {:?} item {:?} did not settle: {err}",
 					queue_name, item_id
 				),
-				format!("wq-fold-fail:{root_thread_id}:{queue_name}:{item_id}"),
+				format!(
+					"wq-fold-fail:{root_thread_id}:{queue_name}:{item_id}:{}",
+					task.id
+				),
 				state.cause(),
 			)
 			.await?;
@@ -6995,7 +7006,7 @@ async fn notify_breaker_hold(
 		let why = if hold.person_required {
 			"the Conductor has used its resumes"
 		} else {
-			"this Conductor cannot resume it"
+			"only a person can resume it"
 		};
 		Message::append_caused(
 			&mut **tx,

@@ -15,13 +15,14 @@ Nothing checked that one item's result reached its declared recipient before the
 3. **Breaker Hold.** When a queue's first items fail one after another (five by default, before any success), the host holds the queue instead of cancelling it. Pending items wait and the queue dispatches nothing new. Failed items keep their Task Layers, and their waves stay open. The Conductor wakes with each failed item and its error, and the resumes it has left.
 4. **Resume.** One operation resumes a hold, whether the Conductor calls `queue_resume`, a person presses the button beside the queue limit control, or a client calls `POST /api/threads/{id}/queues/{queue}/resume`. Held items run first, each in a new Item Task whose Participant Tasks continue from the failed item's Task Layers. Plan changes stay in Task Plan operations. The Conductor may resume a queue twice. The third hold waits for a person, who is notified only then.
 5. **Auto-resume.** A success during a hold resumes the queue without using one of the Conductor's resumes.
-6. **Close.** A person may close a held queue with `POST /api/threads/{id}/queues/{queue}/close`. Its held failures become final, pending items are cancelled, and each wave that ends delivers its manifest.
-7. **Journal.** A resume is the Subnode Journal change `BreakerResumed`, which records whether an Agent or a person resumed. `Taken` and `ItemDispatched` carry the Item Task's Thread, so a replay rebuilds each Item Output Folder.
+6. **Close.** A person may close a held queue with `POST /api/threads/{id}/queues/{queue}/close`. Its held failures become final, pending items are cancelled, their bound work returns to its askers, and each wave that ends delivers its manifest.
+7. **Final failures.** A failure before the queue's first success may still join a hold and be retried, so it is not final until a success, the queue running dry or a close. Until then its bound work stays with the item, its exit recipients and wave waiter hear nothing, and its wave stays open. The Conductor still hears of each failure at once. A Conductor pinned before `queue_resume` cannot resume, so its first hold already goes to the person.
+8. **Journal.** A resume is the Subnode Journal change `BreakerResumed`, which records whether an Agent or a person resumed. A close is `QueueClosed`. `Taken` and `ItemDispatched` carry the Item Task's Thread, so a replay rebuilds each Item Output Folder.
 
 The Conductor declaration moves to 0.1.14 with the new guide text and `queue_resume`. Version 0.1.13 keeps its pinned guide. Registry migration `0129_queue_resume_tool` lets the descriptor validator accept the new operation.
 
 ## Consequences
 
-An item's output reaches the Space Base, where the next reader finds it. A systemic failure no longer destroys the remaining items. Distinguishing infrastructure failures from logical ones remains #1848.
+An item's output reaches the Space Base, where the next reader finds it. A systemic failure no longer destroys the remaining items, and a retried item delivers its result once. Distinguishing infrastructure failures from logical ones remains #1848.
 
 Records written under the old prefix are not migrated.

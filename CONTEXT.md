@@ -1312,7 +1312,7 @@ The folder where a Work Queue Item writes its results, `/work/threads/<Item Task
 _Avoid_: output prefix, `/work/queues/`
 
 **Breaker Hold** (ADR 0222):
-The state of a Work Queue whose first items failed one after another. Pending items wait and failed items keep their Task Layers. A resume retries the held items first; the Conductor may resume a queue twice, and a person decides after that.
+The state of a Work Queue whose first items failed one after another. Pending items wait and failed items keep their Task Layers. A resume retries the held items first; the Conductor may resume a queue twice, and a person decides after that. A failure before the first success is not final until a success, the queue running dry or a close, because a hold may still retry it.
 _Avoid_: circuit broken, tripped queue, cancelled queue
 
 **Participant Task** (ADR 0209):

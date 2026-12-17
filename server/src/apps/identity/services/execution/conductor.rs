@@ -1511,9 +1511,12 @@ async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) 
 	let queue = input["queue"]
 		.as_str()
 		.ok_or_else(|| Error::Invalid("Name the Work Queue to resume.".into()))?;
+	let key = format!("breaker-resume:{key}");
 	let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
 	roots.push(run.thread_id);
-	let mut found = None;
+	// A replayed call answers from the team it resumed, even once that hold
+	// is gone; otherwise the team whose queue is held.
+	let mut found: Option<(u8, Saved)> = None;
 	for root in roots {
 		let Some(state) = saved(access, root).await? else {
 			continue;
@@ -1526,13 +1529,16 @@ async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) 
 		else {
 			continue;
 		};
-		if held {
-			found = Some(state);
-			break;
+		let rank = if state.state.seen.contains_key(&key) {
+			2
+		} else {
+			u8::from(held)
+		};
+		if found.as_ref().is_none_or(|(best, _)| rank > *best) {
+			found = Some((rank, state));
 		}
-		found.get_or_insert(state);
 	}
-	let Some(mut state) = found else {
+	let Some((_, mut state)) = found else {
 		return Err(Error::NotFound("queue unavailable".into()));
 	};
 	match work_queues::resume_breaker(
@@ -1540,7 +1546,7 @@ async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) 
 		&mut state,
 		queue,
 		aidash_domain::topology::journal::LiftBy::Agent,
-		format!("breaker-resume:{key}"),
+		key,
 	)
 	.await
 	{
