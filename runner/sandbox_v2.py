@@ -38,6 +38,15 @@ def run_admission_probe(root, docker_enabled, kind, targets):
 
 FORWARD_GRACE_SECONDS = 5
 PROCESS_CGROUP_ROOT = Path('/sys/fs/cgroup')
+# Agents write Bash. Debian's /bin/sh (dash) leaves `{a,b}` unexpanded, so a
+# copy of two files fails as one missing path (#1851). The check runs inside
+# the chroot, where the command itself runs. `sandbox.py` keeps the same text.
+SHELL_SELECTOR = 'if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; fi; exec /bin/sh -c "$1"'
+
+
+def shell_command(code):
+    """Argv that runs a shell tool command under Bash, or `/bin/sh` without it."""
+    return ['/bin/sh', '-c', SHELL_SELECTOR, 'aidash-shell', code]
 # Match the preview startup log's 4 KiB tail without spending its saved-output budget.
 STARTUP_DIAGNOSTIC_BYTES = 4096
 FORK_FAILURE = re.compile(
@@ -456,7 +465,7 @@ def supervise_command(operation_id, run_id, cwd, code, timeout, docker_enabled, 
         stop_forwarding()
         notify_left(result)
     observer = register(Path('/scratch-system'), operation_id, run_id) if record_changes else None
-    argv = chroot_helper_command('docker' if docker_enabled else 'normal', root, cwd, '/bin/sh', '-c', code)
+    argv = chroot_helper_command('docker' if docker_enabled else 'normal', root, cwd, *shell_command(code))
     try:
         if left_auth:
             marker.update(operation_id=operation_id, running_at=time.time(), protocol_version=HELPER_PROTOCOL)
