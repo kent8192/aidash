@@ -1737,10 +1737,54 @@ def check_journal_replay(root):
     return errors
 
 
+# Callers that classify a temporary database failure (skip to the next pass,
+# keep the error typed) instead of waiting in place. Counts are per file. A new
+# in-place wait uses crate::database::retry, which backs off with jitter and
+# reports a long wait (#1847). Raise a count only for another classification.
+TRANSIENT_CALLERS = {
+    "server/src/apps/execution/models/subnode_journal/batch.rs": 1,
+    "server/src/apps/execution/repositories/live_previews.rs": 1,
+    "server/src/apps/execution/repositories/worker.rs": 1,
+    "server/src/apps/identity/repositories/secret_store.rs": 1,
+    "server/src/apps/identity/services/execution/conductor.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/settlement.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/work_queues.rs": 1,
+    "server/src/apps/identity/services/execution/conductor/work_queues/judge.rs": 2,
+    "server/src/apps/identity/services/execution/conductor/work_queues/outbox.rs": 3,
+    "server/src/apps/identity/services/execution/conductor/work_queues/receiver_contention.rs": 2,
+    "server/src/apps/knowledge/repositories/engine_jobs.rs": 1,
+    "server/src/apps/knowledge/repositories/engine_jobs/managed.rs": 2,
+    "server/src/apps/knowledge/repositories/memory_reads.rs": 1,
+    "server/src/apps/knowledge/repositories/purge.rs": 1,
+    "server/src/apps/workspaces/services/duty_scripts.rs": 2,
+    "server/src/bootstrap/migrations.rs": 1,
+    "server/src/database/retry.rs": 1,
+    "server/src/database/visibility.rs": 1,
+    "server/src/error.rs": 3,
+}
+
+
+def check_transient_retries(root):
+    """Waiting out a temporary database failure goes through one helper (#1847)."""
+    errors = []
+    for name in tracked(root, "server/src/*.rs"):
+        if "/tests/" in name or name.endswith(("tests.rs", "_tests.rs")):
+            continue
+        count = (root / name).read_text().count("is_transient_database")
+        allowed = TRANSIENT_CALLERS.get(name, 0)
+        if count > allowed:
+            errors.append(
+                f"{name}: {count} is_transient_database call(s), {allowed} reviewed; wait with "
+                "crate::database::retry, or record a classifying caller in TRANSIENT_CALLERS (#1847)"
+            )
+    return errors
+
+
 CHECKS = {
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,
+    "transient-retries": check_transient_retries,
     "transaction-ownership": check_transaction_ownership,
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,

@@ -12,6 +12,7 @@ pub mod native;
 pub mod policy;
 pub mod purge;
 mod records;
+pub(crate) mod retry;
 pub mod runtime;
 pub mod scope;
 pub mod setup_roles;
