@@ -1517,6 +1517,28 @@ async fn legacy_skill_load_selects_by_skill_id_and_resumes_after_a_repeat_pause(
 			.unwrap_or_default();
 		assert!(!pinned.contains("\"digest\""), "{pinned}");
 	}
+	// No request, its instructions and tool results included, carries a pinned digest.
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let source =
+		d.c.f
+			.registry
+			.get(&tenant, "fixture-skills", "1.0.0")
+			.await
+			.unwrap();
+	let digests: Vec<&str> = source.config["source"]["attachments"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.map(|item| item["digest"].as_str().unwrap())
+		.collect();
+	assert!(!digests.is_empty());
+	for body in &requests {
+		let text = body.to_string();
+		assert!(
+			digests.iter().all(|digest| !text.contains(digest)),
+			"a model request shows a Skill digest"
+		);
+	}
 	d.close().await;
 }
 

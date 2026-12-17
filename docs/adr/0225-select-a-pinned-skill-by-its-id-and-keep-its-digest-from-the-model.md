@@ -11,7 +11,7 @@ That digest protected nothing. A Run copies its Skills when it starts and later 
 ## Decision
 
 1. `skill_load` 1.1.0 and `skill_read` 1.2.0 select a Pinned Skill by `skill_id` alone. A supplied digest is optional and must match the pin exactly. A malformed digest is refused with `INVALID_SKILL_DIGEST`, a different one with `SKILL_CONTENT_CHANGED`. The corrected example in both refusals is the same call without the digest. A refusal never shows a digest.
-2. Under these versions and `skill_list` 1.1.0 the model sees no Skill digest. The `skill_list` result, the Pinned Skills list at the start of the Run and the `skill_load` and `skill_read` results all leave it out. Loading an already resident Skill returns its identity only.
+2. Under these versions and `skill_list` 1.1.0 the model sees no Skill digest. The `skill_list` result, the Pinned Skills list at the start of the Run and the `skill_load` and `skill_read` results all leave it out, over HTTP too.
 3. The three versions form one set. Saved Agent bindings on the old versions (`skill_list` 1.0.0, `skill_load` 1.0.0, `skill_read` 1.0.0 or 1.1.0), explicit pins included, move to the set together. A new definition that mixes old and new versions is refused with `SKILL_TOOLS_MIXED`. As with earlier tool upgrades, a Run admitted on the old versions does not carry over: its Binding snapshot no longer matches its Agent's bindings, so the Run fails its snapshot check. Aidash is not deployed, so no Run has to carry over.
 4. Repeat Pause does not change. It stopped a Run that could not correct itself, as intended.
 
@@ -24,6 +24,6 @@ That digest protected nothing. A Run copies its Skills when it starts and later 
 
 ## Consequences
 
-- The HTTP endpoint `/api/executions/{id}/skills/load` shares the request shape, so it also accepts a request without a digest.
+- The HTTP endpoints `/api/executions/{id}/skills/load` and `/skills/read` share the request shape, so they also accept a request without a digest. A digest that differs from the pin now answers 400 instead of 409, because only the caller can have made it wrong.
 - The published schemas of the old and new versions are recorded in a test fixture. An unversioned change to them fails the test.
 - Under deferred exposure the Pinned Skills list still shows digests, because `capability_load` and `skill_asset_read` still require one (#1856).
