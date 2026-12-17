@@ -12,8 +12,10 @@ use rstest::rstest;
 #[case::complete(Ok(()), false, ("complete", None, true))]
 #[case::budget_at_hard_limit(Err(Error::BudgetExhausted { stop: true, message: "Budget".into() }), true, ("pending", Some("budget_exhausted"), false))]
 // ADR 0224: a source that moved during the provider call is retried, not
-// blocked; the next attempt replays the recorded answer.
+// blocked; the next attempt replays the recorded answer. On the last
+// attempt it blocks, as a change found before the call does.
 #[case::changed_during_call(Err(Error::Conflict(CHANGED_DURING_CALL.into())), false, ("pending", Some("sources_changed_during_call"), true))]
+#[case::still_changing_on_the_last_attempt(Err(Error::Conflict(CHANGED_DURING_CALL.into())), true, ("blocked", Some("authority_or_source_changed"), true))]
 #[case::other_conflict(Err(Error::Conflict("question source changed".into())), false, ("blocked", Some("authority_or_source_changed"), true))]
 fn a_live_model_attempt_waits_without_consuming_a_job_attempt(
 	#[case] outcome: crate::Result<()>,

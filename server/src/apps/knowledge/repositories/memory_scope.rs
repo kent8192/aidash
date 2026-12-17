@@ -48,7 +48,7 @@ enum Phase {
 pub(crate) struct Phases<'a> {
 	reopen: &'a (dyn Reopen + 'a),
 	phase: Phase,
-	called: bool,
+	reopened: bool,
 }
 
 impl<'a> Phases<'a> {
@@ -57,7 +57,7 @@ impl<'a> Phases<'a> {
 		Self {
 			reopen,
 			phase: Phase::Reading,
-			called: false,
+			reopened: false,
 		}
 	}
 }
@@ -110,7 +110,7 @@ impl Scope<'_, '_> {
 			.finish(Ok(()))
 			.await
 	}
-	async fn come_back(&mut self, after_call: bool) -> Result<()> {
+	async fn come_back(&mut self) -> Result<()> {
 		let Some(phases) = &mut self.phases else {
 			return Ok(());
 		};
@@ -119,7 +119,7 @@ impl Scope<'_, '_> {
 		}
 		*self.lease = phases.reopen.reopen().await?;
 		phases.phase = Phase::Writing;
-		phases.called |= after_call;
+		phases.reopened = true;
 		Ok(())
 	}
 	/// Hold the write locks before changing anything. A scope still in its
@@ -130,17 +130,18 @@ impl Scope<'_, '_> {
 			None | Some(Phase::Writing) => Ok(()),
 			Some(Phase::Reading) => {
 				self.go_away().await?;
-				self.come_back(false).await
+				self.come_back().await
 			}
 			Some(Phase::Away) => Err(Error::Conflict(
 				"memory work wrote while it was away from the database".into(),
 			)),
 		}
 	}
-	/// Whether the scope has come back from a provider call, so the rows it
-	/// read before the call may have changed since.
-	pub(crate) fn after_call(&self) -> bool {
-		self.phases.as_ref().is_some_and(|phases| phases.called)
+	/// Whether the scope has left its first transaction and opened another,
+	/// for a provider call or to take the write locks. Rows it read before
+	/// may have changed since; nothing held them in between.
+	pub(crate) fn reopened(&self) -> bool {
+		self.phases.as_ref().is_some_and(|phases| phases.reopened)
 	}
 	async fn stamp(&mut self, bank: &Bank) -> Result<String> {
 		let bank_id = repository::bank_id(self.lease, bank, false)
@@ -331,7 +332,7 @@ impl Scope<'_, '_> {
 		}
 		self.go_away().await?;
 		let embedded = self.models.embed(model, text, allowance).await?;
-		self.come_back(true).await?;
+		self.come_back().await?;
 		let index = self.same_index(bank, index).await?;
 		let ids = Box::pin(self.query_points(
 			bank,
@@ -391,7 +392,7 @@ impl Scope<'_, '_> {
 			.models
 			.embed_thread_index(&spec.embedding, text, allowance)
 			.await?;
-		self.come_back(true).await?;
+		self.come_back().await?;
 		let index = self.same_index(bank, index).await?;
 		let ids = Box::pin(self.query_points(
 			bank,
@@ -739,7 +740,7 @@ impl MemoryScope for Scope<'_, '_> {
 		self.go_away().await.map_err(Into::into)
 	}
 	async fn reenter(&mut self) -> aidash_application::Result<()> {
-		self.come_back(true).await.map_err(Into::into)
+		self.come_back().await.map_err(Into::into)
 	}
 	async fn current(
 		&mut self,

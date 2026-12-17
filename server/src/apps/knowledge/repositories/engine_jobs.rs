@@ -723,11 +723,17 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 		Err(Error::Conflict(message)) if message == DUTY_AUTHORITY_UNAVAILABLE => {
 			("blocked", Some(DUTY_AUTHORITY_UNAVAILABLE), false)
 		}
-		// Another writer moved the job's sources while it waited for a
-		// provider. The next attempt reads them again; a change that makes the
-		// job ineligible blocks it there.
+		// Another writer moved the job's sources while it was away from the
+		// database. The next attempt reads them again; a change that makes the
+		// job ineligible blocks it there. Sources that are still changing on
+		// the last attempt block the job, as a change found before any call
+		// does, so the discovery that revives blocked jobs can retry it.
 		Err(Error::Conflict(message)) if message == CHANGED_DURING_CALL => {
-			("pending", Some("sources_changed_during_call"), true)
+			if last {
+				("blocked", Some("authority_or_source_changed"), true)
+			} else {
+				("pending", Some("sources_changed_during_call"), true)
+			}
 		}
 		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
 			("blocked", Some("authority_or_source_changed"), true)
@@ -757,9 +763,9 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 	}
 }
 
-/// A conflict found after a provider call: rows the job read before the call
-/// changed while it was away from the database (ADR 0224). The next attempt
-/// reads them again and replays the call's recorded answer.
+/// A conflict found after the job left its first transaction: rows it read
+/// there changed while it was away from the database (ADR 0224). The next
+/// attempt reads them again and replays any recorded model answer.
 const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
 
 /// A claimed job's way into the database around its provider calls
@@ -874,14 +880,33 @@ impl super::memory_scope::Reopen for Claimed<'_> {
 /// What the Observation of `sources` needs now: nothing when a job already
 /// consolidated this exact source group, otherwise the change that writes
 /// `content` at `target`.
+///
+/// The job built `sources` from a bank snapshot read before its model
+/// calls (ADR 0224). If another job has since published an Observation
+/// over some of them, the group is no longer complete: writing it would
+/// narrow or duplicate that Observation and drop support it keeps. The
+/// job then reads the bank again on its next attempt.
 async fn observation_change(
 	lease: &mut Lease<'_>,
+	bank: &Bank,
+	bounds: &Bounds,
 	target: Uuid,
 	sources: &[Unit],
 	content: Content,
 ) -> Result<Option<Change>> {
-	let existing = units::load(lease, target, false).await?;
 	let group: std::collections::BTreeSet<_> = sources.iter().map(Unit::evidence).collect();
+	let snapshot = repository::list(lease, bank, bounds.max_units, bounds.max_graph_visits).await?;
+	let complete =
+		aidash_domain::memory::consolidation::preserve_observations(sources, &snapshot, bounds)?;
+	if complete
+		.iter()
+		.map(Unit::evidence)
+		.collect::<std::collections::BTreeSet<_>>()
+		!= group
+	{
+		return Err(Error::Conflict("observation group changed".into()));
+	}
+	let existing = units::load(lease, target, false).await?;
 	if existing.as_ref().is_some_and(|unit| {
 		unit.visible()
 			&& unit.content.kind == Kind::Observation
@@ -1260,7 +1285,14 @@ async fn execute(
 					// Another bounded job already consolidated this exact source
 					// group. A crash/replay or duplicate trigger cannot synthesize
 					// it again, and a deleted Observation is not paid for.
-					if observation_change(scope.lease, target, sources, placeholder)
+					if observation_change(
+						scope.lease,
+						bank,
+						&policy.bounds,
+						target,
+						sources,
+						placeholder,
+					)
 						.await?
 						.is_none()
 					{
@@ -1282,7 +1314,8 @@ async fn execute(
 					// Decide again: another job may have written this Observation
 					// while this one waited for the model.
 					if let Some(change) =
-						observation_change(scope.lease, target, sources, content).await?
+						observation_change(scope.lease, bank, &policy.bounds, target, sources, content)
+							.await?
 					{
 						engine
 							.mutate(
@@ -1369,11 +1402,11 @@ async fn execute(
 			Ok(dropped) => dropped,
 			// Waiting for review or for the Duty's authority keeps its own outcome.
 			Err(Error::Conflict(message))
-				if scope.after_call()
+				if scope.reopened()
 					&& message != super::candidates::QUEUE_FULL
 					&& message != DUTY_AUTHORITY_UNAVAILABLE =>
 			{
-				tracing::info!(job = %id, %message, "memory job sources changed during its provider call");
+				tracing::info!(job = %id, %message, "memory job sources changed while it was away from the database");
 				return Err(Error::Conflict(CHANGED_DURING_CALL.into()));
 			}
 			Err(error) => return Err(error),
