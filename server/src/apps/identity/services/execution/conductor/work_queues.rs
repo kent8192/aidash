@@ -2719,8 +2719,9 @@ fn wave_waiter(state: &Saved, queue_name: &str, wave: &str) -> Option<String> {
 /// close ended. Their bound work returns to its asker, the waiter of a failed
 /// item and the exit recipients learn it produced nothing, and each wave this
 /// completes sends its manifest. The caller sends the manifest of `reported`.
-/// The future is boxed here, not by callers: built in a caller's frame, it
-/// overflows the 8 MiB test stack under `settle_in_tx_inner`.
+/// Boxed so its four callers hold a pointer: in debug builds an inline future
+/// is copied into every enclosing frame, and the queued Node handoff scenario
+/// already needs more than 8 MiB of stack.
 fn finalize_items<'a>(
 	store: &'a Store,
 	tx: &'a mut crate::database::native::Transaction,
