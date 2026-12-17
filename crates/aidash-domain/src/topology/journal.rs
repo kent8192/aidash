@@ -297,12 +297,18 @@ pub enum Change {
 		item: String,
 		task: Uuid,
 		budget_refused: bool,
+		/// The Item Task's Thread, which assigns the Item Output Folder (#1846).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		thread: Option<Uuid>,
 	},
 	/// The complete batch selected under the original admission rule.
 	Taken {
 		queue: String,
 		tasks: BTreeMap<String, Uuid>,
 		budget_refused: bool,
+		/// The Item Tasks' Thread, which assigns their Item Output Folders (#1846).
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		thread: Option<Uuid>,
 	},
 	Settled {
 		queue: String,
@@ -322,6 +328,17 @@ pub enum Change {
 	HoldReleased {
 		queue: String,
 		sign_in: bool,
+	},
+	/// The Conductor or a person resumed a Breaker Hold (#1849).
+	BreakerResumed {
+		queue: String,
+		by: LiftBy,
+	},
+	/// A person closed one Work Queue, typically one in a Breaker Hold. Its
+	/// held failures become final and its pending items are cancelled (#1849).
+	QueueClosed {
+		queue: String,
+		reason: String,
 	},
 	Stopped {
 		scope: Stop,

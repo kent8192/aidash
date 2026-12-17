@@ -610,6 +610,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			(conductor::WORK_QUEUE_ITEMS_VERSION, "1.2.0", true),
 			(conductor::ASK_VERIFICATION_VERSION, "1.2.0", true),
 			(conductor::MIGRATION_VERSION, latest, true),
+			(conductor::SETTLEMENT_VERSION, latest, true),
 			(conductor::VERSION, latest, true),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
@@ -623,8 +624,12 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			let entry = &declarations[&format!("{id}@{expected}")];
 			assert!(builtin_reference(&EntityRef::from(entry)));
 			let description = if name == "topology_apply"
-				&& matches!(version, conductor::VERSION | conductor::MIGRATION_VERSION)
-			{
+				&& matches!(
+					version,
+					conductor::VERSION
+						| conductor::SETTLEMENT_VERSION
+						| conductor::MIGRATION_VERSION
+				) {
 				assert!(entry.description["en"].contains("topology_check ($defs.Topology)"));
 				&declarations["aidash.topology_check@1.3.0"].description["en"]
 			} else {
@@ -682,6 +687,12 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 		),
 		(
 			conductor::MIGRATION_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::SETTLEMENT_VERSION,
 			"1.1.0",
 			"1.3.0",
 			json!(["id"]),

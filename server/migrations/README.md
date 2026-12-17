@@ -1,5 +1,12 @@
 # Aidash native migration history
 
+For #1849, `registry/0129_queue_resume_tool` extends the PostgreSQL descriptor
+validator after `registry/0128_merge_topology_and_external_agent_descriptor`.
+The registered `queue_resume` operation uses the Conductor provider and the
+existing task plan read contract. Reinhardt has no typed operation for
+PostgreSQL function bodies. The reverse migration checks every Tenant and
+refuses to remove the validator while any registered tool uses the operation.
+
 For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
 validator after `registry/0125_playbook_definition_lock`. The registered
 `queue_wave_read` operation uses the Conductor provider and the existing

@@ -642,6 +642,7 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "task_plan_reject"
 		| "task_plan_observe"
 		| "team_stop"
+		| "queue_resume"
 		| "work_handoff" => ToolReach::ReceiverAgents,
 		"human_request" | "connection_request" => ToolReach::People,
 		"outbound_get" => ToolReach::ExternalServices,
@@ -1006,9 +1007,8 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
-		"task_plan_confirm" | "task_plan_reject" | "team_stop" | "playbook_draft" => {
-			behavior.effect = ToolEffect::Idempotent
-		}
+		"task_plan_confirm" | "task_plan_reject" | "team_stop" | "queue_resume"
+		| "playbook_draft" => behavior.effect = ToolEffect::Idempotent,
 		"goal_propose" | "topology_apply" => {
 			if name == "goal_propose" {
 				behavior.continuation = Continuation::Wait;
@@ -1142,6 +1142,7 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"task_plan_reject",
 	"task_plan_observe",
 	"team_stop",
+	"queue_resume",
 	"ask",
 	"pass",
 	"work_return",
@@ -1441,6 +1442,7 @@ mod tests {
 				"task_plan_reject",
 				"task_plan_observe",
 				"team_stop",
+				"queue_resume",
 				"work_handoff",
 				"ask",
 				"pass",

@@ -1131,9 +1131,23 @@ async fn grow_to_eight(s: &Scenario) {
 	assert_eq!(n(&q, "current_concurrency"), 8, "{q}");
 }
 
+async fn resume_as_person(s: &Scenario) -> (u16, Value) {
+	common::request(
+		&s.app,
+		&s.token,
+		"POST",
+		&format!("/api/threads/{}/queues/{QUEUE}/resume", s.thread),
+		json!({}),
+	)
+	.await
+}
+
+/// Five initial failures hold the queue instead of cancelling it (#1849).
+/// Running items finish and join the hold, the items that never started stay
+/// pending, and a person's resume retries the failures from new Item Tasks.
 #[rstest::rstest]
 #[tokio::test]
-async fn five_impossible_items_with_no_success_trip_the_breaker_without_changing_concurrency(
+async fn five_impossible_items_with_no_success_hold_the_queue_until_a_person_resumes_it(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -1145,23 +1159,132 @@ async fn five_impossible_items_with_no_success_trip_the_breaker_without_changing
 	}
 	let (s, _) = open_queue_with(&fixture, queue_document(12), None, plan).await;
 	grow_to_eight(&s).await;
-	let q = tick_until_queue(&s, "breaker tripped and nothing left to run", |q| {
+	let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
 		q["circuit_broken"] == true && n(q, "running") == 0
 	})
 	.await;
 	assert_eq!(
-		n(&q, "pending"),
-		0,
-		"the breaker leaves nothing to start: {q}"
+		(
+			n(&q, "pending"),
+			n(&q, "failed"),
+			n(&q, "cancelled"),
+			n(&q, "completed")
+		),
+		(4, 8, 0, 0),
+		"the hold keeps the items that never started: {q}"
 	);
-	assert_eq!(n(&q, "completed"), 0, "{q}");
-	assert!(n(&q, "failed") >= 5, "{q}");
-	assert_eq!(n(&q, "failed") + n(&q, "cancelled"), 12, "{q}");
+	let held = items_in(&q, "failed");
+	assert_eq!(q["breaker_hold"]["failed_items"], json!(held), "{q}");
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 2, "{q}");
+	assert_eq!(q["breaker_hold"]["person_required"], false, "{q}");
 	assert_eq!(
 		n(&q, "current_concurrency"),
 		8,
 		"outcomes never change concurrency: {q}"
 	);
+	// Each started item names its Item Output Folder in its Item Task's Thread.
+	for id in &held {
+		let item = q["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|item| item["item_id"] == id.as_str())
+			.unwrap();
+		let dir = item["output_dir"].as_str().unwrap();
+		assert!(
+			dir.starts_with("/work/threads/") && dir.ends_with(&format!("/queues/{QUEUE}/{id}/")),
+			"{item}"
+		);
+	}
+	let failed: BTreeMap<String, Uuid> = held
+		.iter()
+		.map(|id| (id.clone(), child_of(&q, id)))
+		.collect();
+	let (status, resumed) = resume_as_person(&s).await;
+	assert_eq!(status, 200, "{resumed}");
+	assert!(resumed["breaker_hold"].is_null(), "{resumed}");
+	assert_eq!(n(&resumed, "pending"), 12, "{resumed}");
+	// Only the first attempt was scripted to fail, so every item completes.
+	let q = settled(&s, 12).await;
+	assert_eq!((n(&q, "failed"), n(&q, "cancelled")), (0, 0), "{q}");
+	for (id, first) in failed {
+		assert_ne!(
+			child_of(&q, &id),
+			first,
+			"{id} retries from a new Item Task"
+		);
+	}
+	// Nothing is held any more.
+	let (status, refused) = resume_as_person(&s).await;
+	assert_eq!(status, 409, "{refused}");
+}
+
+/// The Conductor resumes a hold with `queue_resume`. The held items run before
+/// the items that never started, and a replayed call spends no second resume.
+#[rstest::rstest]
+#[tokio::test]
+async fn the_conductor_resumes_a_breaker_hold_and_the_held_items_run_first(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let mut plan = Plan::default();
+	for id in 1..=6 {
+		plan.judge
+			.insert(format!("i{id:02}"), VecDeque::from([say(IMPOSSIBLE)]));
+	}
+	// Two items at a time make the order of starts visible.
+	let (s, _) = open_queue_with(&fixture, queue_document(8), Some(2), plan).await;
+	let q = tick_until_queue(&s, "a Breaker Hold with nothing running", |q| {
+		q["circuit_broken"] == true && n(q, "running") == 0
+	})
+	.await;
+	assert_eq!(items_in(&q, "pending"), ["i07", "i08"], "{q}");
+	let held = items_in(&q, "failed");
+	assert_eq!(held, ["i01", "i02", "i03", "i04", "i05", "i06"], "{q}");
+	let first: Vec<Uuid> = held.iter().map(|id| child_of(&q, id)).collect();
+	let root = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
+	let authority = StepAuthority::begin(&s.runtime, &root).await.unwrap();
+	for _ in 0..2 {
+		let resumed = authority
+			.team_call(
+				&s.runtime,
+				&root,
+				"queue_resume",
+				json!({"queue": QUEUE}),
+				"resume-1",
+			)
+			.await
+			.unwrap();
+		assert_eq!(resumed["status"], "resumed", "{resumed}");
+		assert!(resumed["queue"]["breaker_hold"].is_null(), "{resumed}");
+	}
+	let q = settled(&s, 8).await;
+	let retried: Vec<Uuid> = held.iter().map(|id| child_of(&q, id)).collect();
+	for (before, after) in first.iter().zip(&retried) {
+		assert_ne!(before, after, "a retry starts a new Item Task");
+	}
+	let list = |ids: &[Uuid]| {
+		ids.iter()
+			.map(|id| format!("'{id}'"))
+			.collect::<Vec<_>>()
+			.join(",")
+	};
+	let fresh = [child_of(&q, "i07"), child_of(&q, "i08")];
+	let late = count(
+		&s,
+		&format!(
+			"SELECT count(*) FROM tasks WHERE id IN ({}) AND created_at > (SELECT min(created_at) FROM tasks WHERE id IN ({}))",
+			list(&retried),
+			list(&fresh)
+		),
+	)
+	.await;
+	assert_eq!(late, 0, "every held item starts before a fresh one");
+	// One resume was spent: the replayed call key did not count twice.
+	let folded = folded_queue(&s).await;
+	assert_eq!(folded.state.circuit_breaker.conductor_resumes, 1);
 }
 
 #[rstest::rstest]

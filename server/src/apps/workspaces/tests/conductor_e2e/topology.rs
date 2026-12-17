@@ -3229,7 +3229,7 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
+async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -3313,6 +3313,43 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
+	// Five initial failures hold the queue: the sixth review waits instead of
+	// being cancelled, and the failures keep their Tasks (#1849).
+	tick_until(&scenario, |c| {
+		let progress = &c["task_plan"]["activity"][0]["queue"];
+		progress["done"] == 5 && progress["left"] == 1 && progress["running"] == 0
+	})
+	.await;
+	let (status, card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card_id}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{card}");
+	let queue = &card["work_queues"][0];
+	assert_eq!(queue["circuit_broken"], true, "{queue}");
+	assert_eq!(
+		(&queue["failed"], &queue["pending"], &queue["cancelled"]),
+		(&json!(5), &json!(1), &json!(0)),
+		"{queue}"
+	);
+	let hold = &queue["breaker_hold"];
+	assert_eq!(hold["failed_items"].as_array().unwrap().len(), 5, "{hold}");
+	assert_eq!(hold["conductor_resumes_left"], 2, "{hold}");
+	assert_eq!(hold["person_required"], false, "{hold}");
+	// A person closes it: the held failures become final and the sixth review
+	// is cancelled without starting its Task.
+	let (status, closed) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"POST",
+		&format!("/api/threads/{card_id}/queues/reviews/close"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{closed}");
+	assert!(closed["breaker_hold"].is_null(), "{closed}");
 	let root = tick_until(&scenario, |c| {
 		c["task_plan"]["activity"][0]["queue"]["done"] == 6
 	})
@@ -3326,7 +3363,10 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 	assert_eq!(status, 200, "{card}");
 	let queue = &card["work_queues"][0];
 	assert_eq!(queue["max_concurrency"], 1);
-	assert_eq!(queue["circuit_broken"], true);
+	assert_eq!(
+		queue["circuit_broken"], false,
+		"a closed queue holds nothing"
+	);
 	assert_eq!(queue["total"], 6);
 	assert_eq!(queue["failed"], 5);
 	assert_eq!(queue["cancelled"], 1);

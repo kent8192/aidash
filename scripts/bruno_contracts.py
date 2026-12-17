@@ -1048,6 +1048,12 @@ def render():
             add(endpoint, "A queue ceiling must be positive", 400, path=uri, headers=SUBJECT,
                 body='{"expected_revision":0,"max_concurrency":0,"why_limit":"Protect capacity"}')
             continue
+        if route["name"] in {"thread-queue-resume", "thread-queue-close"}:
+            uri = path.replace("{id}", "{{thread_id}}").replace("{queue}", "missing")
+            add(endpoint, "Anonymous queue resume or close is rejected", 401, path=uri)
+            add(endpoint, "A direct Thread does not have a Work Queue", 404,
+                path=uri, headers=SUBJECT)
+            continue
         if route["name"] == "thread-topology":
             uri = path.replace("{id}", MISSING)
             add(endpoint, "Anonymous Card read is rejected", 401, path=uri)

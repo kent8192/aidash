@@ -176,7 +176,8 @@ fn changes(
 			}
 		}
 	}
-	changes.retain(|p, _| !rules.ignored(p));
+	// An Item Output Folder Folds whole (#1846): no ignore rule drops its files.
+	changes.retain(|p, _| scope.item_output(p) || !rules.ignored(p));
 	changes
 }
 
@@ -261,7 +262,7 @@ async fn publish(
 		.collect();
 	let sizes = final_children::sizes(tx, tenant, children.edits.values().flatten()).await?;
 	for (p, edit) in &children.edits {
-		if scope.includes(p) && !rules.ignored(p) {
+		if scope.includes(p) && (scope.item_output(p) || !rules.ignored(p)) {
 			let change = match edit {
 				Some(d) => Change::Stored(*d, sizes[&d.to_string()] as u64),
 				None => Change::Upper(Entry::Deleted),
@@ -2139,6 +2140,9 @@ mod tests {
 			(format!("{dir}/ignored.log"), file),
 			(format!("{dir}/sub/accepted.log"), file),
 			(format!("{dir}/sub/ignored.log"), file),
+			// An Item Output Folder Folds whole, ignored names included (#1846).
+			(format!("{dir}/queues/pages/p-01/page.log"), file),
+			(format!("{dir}/queues/pages/p-01/node_modules/cache"), file),
 			("shared/prior".into(), Entry::Deleted),
 			("shared/target/item".into(), file),
 			("etc/service".into(), file),
@@ -2153,6 +2157,10 @@ mod tests {
 		));
 		assert!(matches!(selected.get("shared/prior"), Some(Entry::Deleted)));
 		assert!(selected.contains_key(&format!("{dir}/sub/accepted.log")));
+		for item_output in ["page.log", "node_modules/cache"] {
+			let path = format!("{dir}/queues/pages/p-01/{item_output}");
+			assert!(selected.contains_key(&path), "{path}");
+		}
 		for excluded in [
 			format!("{dir}/link/prior"),
 			format!("{dir}/ignored.log"),
