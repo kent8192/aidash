@@ -31,6 +31,8 @@ def run_admission_probe(root, docker_enabled, kind, targets):
         raise OSError(ctypes.get_errno(), 'prctl')
     if kind in ('user', 'user-fork'):
         return user_probe.probe(check_forks=not docker_enabled)
+    if kind == 'storage':
+        return user_probe.storage_probe('/.aidash-storage-' + str(os.getpid()))
     if kind == 'network':
         return network_probe.probe(json.loads(targets), docker_enabled)
     raise ValueError('invalid probe kind')

@@ -403,6 +403,43 @@ pub(super) async fn matches_filter(
 	Ok(user_matches)
 }
 
+async fn fact_producer(
+	lease: &mut Lease<'_>,
+	bank_thread: Uuid,
+	evidence: &[Evidence],
+) -> Result<Option<Uuid>> {
+	for source in evidence {
+		if let Some(run_id) = source.run_id() {
+			return Ok(Some(run_id));
+		}
+		match source {
+			Evidence::Message { id, .. } | Evidence::Deliverable { id, .. } => {
+				let run_id: Option<Uuid> = native::query_scalar::<Option<Uuid>>(
+					&Query::select()
+						.column(Alias::new("run_id"))
+						.from(Alias::new("messages"))
+						.and_where(Expr::col("id").eq(Expr::value(*id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **lease.tx())
+				.await?
+				.flatten();
+				if run_id.is_some() {
+					return Ok(run_id);
+				}
+			}
+			Evidence::DriveFile { file } if lease.access().is_some() => {
+				let origin = units::drive_file_origin(lease, bank_thread, file).await?;
+				if origin.run_id.is_some() {
+					return Ok(origin.run_id);
+				}
+			}
+			_ => {}
+		}
+	}
+	Ok(None)
+}
+
 pub(crate) async fn record(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Result<()> {
 	// The delivery transaction owns durability. A savepoint also prevents a
 	// rejected operation leaking staged roots when an inherited caller recovers.
@@ -501,6 +538,7 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 		.scalar_optional(&mut **lease.tx())
 		.await?;
 		let references = source_references(lease, &current, policy.bounds.max_graph_visits).await?;
+		let producer = fact_producer(lease, current.bank.thread, &references.evidence).await?;
 		let inserted = native::query(
 			&Query::insert()
 				.into_table(Alias::new("memory_run_reads"))
@@ -541,6 +579,20 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **lease.tx())
+		.await?;
+		crate::apps::identity::services::run_inputs::publish(
+			&mut **lease.tx(),
+			current.bank.thread,
+			&aidash_domain::provenance::Publication {
+				content: aidash_domain::provenance::Content::new(
+					aidash_domain::provenance::ContentKind::Memory,
+					current.id,
+				),
+				producer,
+				audience: aidash_domain::provenance::Audience::Run(run),
+				subnode_handoff: false,
+			},
+		)
 		.await?;
 		if metadata.home_node == unit.bank.home {
 			super::memory_decay::delivery(
@@ -1347,7 +1399,7 @@ async fn source_read(
 					return Ok(Some(failure));
 				}
 				let access = lease.access().ok_or(Error::Forbidden)?;
-				access.recheck_threads.push(vec![thread]);
+				access.open_recheck_thread(thread);
 				let result = check_thread_source(lease, thread, evidence).await;
 				lease
 					.access()
@@ -1433,7 +1485,7 @@ async fn bank_source(
 		return Ok(Some((Failure::Authority, MemoryCause::Unsourced)));
 	}
 	let access = lease.access().ok_or(Error::Forbidden)?;
-	access.recheck_threads.push(vec![thread]);
+	access.open_recheck_thread(thread);
 	let resource = access.thread(thread).await;
 	access.recheck_threads.pop();
 	let readable = match resource {

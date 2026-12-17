@@ -215,6 +215,10 @@ impl OperationWithdrawalRepository for Repository<'_> {
 }
 #[async_trait]
 impl OperationWithdrawalScope for Scope {
+	async fn finish_read(self: Box<Self>) -> Result<()> {
+		self.tx.commit().await?;
+		Ok(())
+	}
 	fn snapshot(&self) -> Snapshot {
 		Snapshot {
 			operation_id: self.operation.id,

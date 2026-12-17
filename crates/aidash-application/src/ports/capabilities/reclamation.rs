@@ -2,7 +2,6 @@
 use crate::Result;
 use aidash_domain::capabilities::records::Record;
 use async_trait::async_trait;
-use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
 pub trait ReclamationRepository: Send + Sync {
@@ -34,6 +33,5 @@ pub trait ReclamationScope: Send {
 	async fn working_tenant(&mut self, id: Uuid) -> Result<Option<String>>;
 	async fn erase(&mut self, tenant: &str, id: Uuid) -> Result<()>;
 	async fn update(&mut self, record: &mut Record) -> Result<()>;
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value>;
 	async fn finish(self: Box<Self>, result: Result<bool>) -> Result<()>;
 }

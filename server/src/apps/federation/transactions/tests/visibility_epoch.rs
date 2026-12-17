@@ -2,6 +2,10 @@
 use crate::endpoint::{EndpointFixture, endpoint};
 use aidash_application::tenancy::TenancyScope;
 use aidash_server::{Error, database::visibility::VisibilityEpoch};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	SimpleExpr,
+};
 use rstest::rstest;
 
 const GATE_KEY: i64 = 71_153_001;
@@ -12,13 +16,33 @@ async fn in_task(work: impl Future<Output = ()> + Send + 'static) {
 	tokio::spawn(work).await.unwrap();
 }
 
+fn advance_epoch() -> String {
+	Query::update()
+		.table(Alias::new("atomic_gate"))
+		.value_expr(
+			Alias::new("commit_epoch"),
+			Expr::col("commit_epoch").add(Expr::value(1_i64)),
+		)
+		.and_where(Expr::col("singleton").eq(true))
+		.to_string(PostgresQueryBuilder)
+}
+
+fn exclusive_gate() -> String {
+	Query::select()
+		.expr_as(
+			SimpleExpr::FunctionCall(
+				"pg_try_advisory_xact_lock".into_iden(),
+				vec![Expr::value(GATE_KEY).into()],
+			),
+			Alias::new("locked"),
+		)
+		.to_string(PostgresQueryBuilder)
+}
+
 async fn commit_atomic_transaction(app: &EndpointFixture) {
 	app.database
 		.connection
-		.execute(
-			"UPDATE atomic_gate SET commit_epoch = commit_epoch + 1 WHERE singleton",
-			vec![],
-		)
+		.execute(&advance_epoch(), vec![])
 		.await
 		.unwrap();
 }
@@ -121,10 +145,7 @@ async fn an_idle_unit_holds_nothing_a_commit_waits_for(#[future] endpoint: Endpo
 		let mut writer = app.database.connection.begin().await.unwrap();
 		// Act
 		let taken = writer
-			.fetch_one(
-				&format!("SELECT pg_try_advisory_xact_lock({GATE_KEY}) AS locked"),
-				vec![],
-			)
+			.fetch_one(&exclusive_gate(), vec![])
 			.await
 			.unwrap()
 			.get::<bool>("locked")
@@ -157,7 +178,7 @@ async fn a_transaction_in_flight_keeps_the_commit_out_until_it_ends(
 		let store = &app.runtime.store;
 		let _unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
 		let in_flight = store.pool.begin(&TenancyScope::NoTenant).await.unwrap();
-		let try_lock = format!("SELECT pg_try_advisory_xact_lock({GATE_KEY}) AS locked");
+		let try_lock = exclusive_gate();
 		let mut writer = app.database.connection.begin().await.unwrap();
 		// Act
 		let while_open = writer
@@ -177,6 +198,74 @@ async fn a_transaction_in_flight_keeps_the_commit_out_until_it_ends(
 		// Assert
 		assert!(!while_open);
 		assert!(after);
+	})
+	.await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn cancelled_work_releases_the_gate_and_cannot_resume_a_stale_epoch(
+	#[future] endpoint: EndpointFixture,
+) {
+	let app = endpoint.await;
+	in_task(async move {
+		let store = &app.runtime.store;
+		let mut unit = VisibilityEpoch::begin_for(store, "test").await.unwrap();
+		let (ready, entered) = tokio::sync::oneshot::channel();
+		let mut job = Box::pin(async {
+			let _admission = store.step_admission.admit().await;
+			let _transaction = store.pool.begin(&TenancyScope::NoTenant).await.unwrap();
+			ready.send(()).unwrap();
+			std::future::pending::<()>().await;
+		});
+		tokio::select! {
+			() = &mut job => panic!("the step ended before cancellation"),
+			r = entered => r.unwrap(),
+		}
+		let mut writer = app.database.connection.begin().await.unwrap();
+		let probe = exclusive_gate();
+		assert!(
+			!writer
+				.fetch_one(&probe, vec![])
+				.await
+				.unwrap()
+				.get::<bool>("locked")
+				.unwrap()
+		);
+		drop(job);
+		// Rollback on drop may run asynchronously. A probe must never block
+		// the cancelled connection's cleanup or assume a fixed cleanup delay.
+		tokio::time::timeout(std::time::Duration::from_secs(10), async {
+			while !writer
+				.fetch_one(&probe, vec![])
+				.await
+				.unwrap()
+				.get::<bool>("locked")
+				.unwrap()
+			{
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("the cancelled step still holds the visibility gate");
+		writer.execute(&advance_epoch(), vec![]).await.unwrap();
+		writer.commit().await.unwrap();
+		assert!(matches!(
+			store.pool.begin(&TenancyScope::NoTenant).await,
+			Err(Error::StaleInference)
+		));
+		assert!(matches!(
+			unit.resume(store).await,
+			Err(Error::StaleInference)
+		));
+		store
+			.pool
+			.begin(&TenancyScope::NoTenant)
+			.await
+			.unwrap()
+			.commit()
+			.await
+			.unwrap();
 	})
 	.await;
 }

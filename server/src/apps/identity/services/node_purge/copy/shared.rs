@@ -42,7 +42,7 @@ pub(crate) async fn refresh(home: &Pool, local: &Pool, tenant: &str, node: &str)
 		));
 	};
 	let current: Option<Uuid> = receipt.try_get("shared_revision")?;
-	let mut src = home.begin_serializable(&scope).await?;
+	let mut src = home.serializable_in_cell(&scope).await?;
 	if crate::apps::identity::repositories::tenant_deletions::is_deleted(&mut *src, tenant).await? {
 		return Err(Error::TenantDeleted);
 	}
