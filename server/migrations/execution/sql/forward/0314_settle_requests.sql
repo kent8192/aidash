@@ -7,6 +7,9 @@
 -- row level security.
 SET LOCAL aidash.scope = 'deployment';
 
+-- An arrival time the model leaves to the database.
+ALTER TABLE public.settle_requests ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP;
+
 ALTER TABLE public.settle_requests
     ADD CONSTRAINT settle_requests_task_executions_fkey FOREIGN KEY (tenant, run_id)
         REFERENCES public.task_executions (tenant, id) ON DELETE CASCADE ON UPDATE RESTRICT,

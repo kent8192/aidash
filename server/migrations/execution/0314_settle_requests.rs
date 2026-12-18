@@ -33,9 +33,8 @@ pub(super) fn migration() -> Migration {
 					.with_default(Some("0".to_owned())),
 				ColumnDefinition::new("last_error", FieldType::Text),
 				ColumnDefinition::new("failed_at", FieldType::TimestampTz),
-				ColumnDefinition::new("created_at", FieldType::TimestampTz)
-					.with_not_null(true)
-					.with_default(Some("CURRENT_TIMESTAMP".to_owned())),
+				// The DB default is set in the SQL file; the model has none.
+				ColumnDefinition::new("created_at", FieldType::TimestampTz).with_not_null(true),
 			],
 			constraints: vec![],
 			without_rowid: None,

@@ -46,10 +46,10 @@ pub struct SettleRequest {
 	#[field]
 	pub control_revision: i64,
 	/// Tries that met a temporary failure.
-	#[field]
+	#[field(default = 0)]
 	pub attempts: i32,
 	/// Tries that failed for a reason retrying cannot fix.
-	#[field]
+	#[field(default = 0)]
 	pub failures: i32,
 	#[field(null = true, field_type = "text")]
 	pub last_error: Option<String>,
