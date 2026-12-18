@@ -5,6 +5,8 @@ use super::*;
 use aidash_application::ports::blob_store::BlobStore;
 use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 use aidash_domain::capabilities::Digest;
+use aidash_server::database::native::{Pool, query_as};
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -143,20 +145,22 @@ fn cluster_pvc_by_name(
 	}
 }
 
-async fn fetch_layer(pool: &sqlx::PgPool, task_id: Uuid) -> LayerRow {
+async fn fetch_layer(pool: &Pool, task_id: Uuid) -> LayerRow {
 	let (id, state, outcome, has_volume, claim_uid): (
 		Uuid,
 		String,
 		Option<String>,
 		bool,
 		Option<String>,
-	) = sqlx::query_as(
-		"SELECT id, state, outcome, has_volume, claim_uid
-		 FROM execution_task_layers
-		 WHERE task_id = $1",
+	) = query_as(
+		&Query::select()
+			.columns(["id", "state", "outcome", "has_volume", "claim_uid"])
+			.from("execution_task_layers")
+			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+			.to_string(PostgresQueryBuilder),
 	)
-	.bind(task_id)
-	.fetch_one(pool)
+	.columns(&["id", "state", "outcome", "has_volume", "claim_uid"])
+	.fetch_one(pool.in_scope(&TEST_FIXTURE))
 	.await
 	.expect("query execution_task_layers");
 	LayerRow {
@@ -168,15 +172,17 @@ async fn fetch_layer(pool: &sqlx::PgPool, task_id: Uuid) -> LayerRow {
 	}
 }
 
-async fn fetch_checkpoints(pool: &sqlx::PgPool, layer_id: Uuid) -> Vec<CheckpointRow> {
-	let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-		"SELECT kind, state, digest
-		 FROM execution_layer_checkpoints
-		 WHERE layer_id = $1
-		 ORDER BY position ASC",
+async fn fetch_checkpoints(pool: &Pool, layer_id: Uuid) -> Vec<CheckpointRow> {
+	let rows: Vec<(String, String, Option<String>)> = query_as(
+		&Query::select()
+			.columns(["kind", "state", "digest"])
+			.from("execution_layer_checkpoints")
+			.and_where(Expr::col("layer_id").eq(Expr::value(layer_id)))
+			.order_by("position", Order::Asc)
+			.to_string(PostgresQueryBuilder),
 	)
-	.bind(layer_id)
-	.fetch_all(pool)
+	.columns(&["kind", "state", "digest"])
+	.fetch_all(pool.in_scope(&TEST_FIXTURE))
 	.await
 	.expect("query execution_layer_checkpoints");
 	rows.into_iter()
@@ -188,7 +194,7 @@ async fn fetch_checkpoints(pool: &sqlx::PgPool, layer_id: Uuid) -> Vec<Checkpoin
 		.collect()
 }
 
-async fn wait_active_layer_with_claim(pool: &sqlx::PgPool, task_id: Uuid) -> LayerRow {
+async fn wait_active_layer_with_claim(pool: &Pool, task_id: Uuid) -> LayerRow {
 	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
 	loop {
 		let layer = fetch_layer(pool, task_id).await;
@@ -207,7 +213,7 @@ async fn wait_active_layer_with_claim(pool: &sqlx::PgPool, task_id: Uuid) -> Lay
 	}
 }
 
-async fn wait_layer_released(pool: &sqlx::PgPool, task_id: Uuid) -> (LayerRow, Vec<CheckpointRow>) {
+async fn wait_layer_released(pool: &Pool, task_id: Uuid) -> (LayerRow, Vec<CheckpointRow>) {
 	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
 	loop {
 		let layer = fetch_layer(pool, task_id).await;
@@ -236,20 +242,34 @@ async fn wait_layer_released(pool: &sqlx::PgPool, task_id: Uuid) -> (LayerRow, V
 			return (layer, checkpoints);
 		}
 		if tokio::time::Instant::now() >= deadline {
-			let rows: Vec<(String,)> = sqlx::query_as(
-				"SELECT row_to_json(x)::text FROM (
-					SELECT 'layer' AS kind, l.task_generation, l.purpose, l.state, l.outcome, l.has_volume, l.claim_uid, t.status::text AS task
-					FROM execution_task_layers l JOIN tasks t ON t.id = l.task_id WHERE l.task_id = $1
-					UNION ALL SELECT 'pod', p.generation, NULL, p.state, NULL, NULL, p.uid, NULL FROM execution_task_pods p WHERE p.task_id = $1
-					UNION ALL SELECT 'checkpoint', c.task_generation, c.kind, c.state, c.digest, NULL, NULL, NULL FROM execution_layer_checkpoints c
-						JOIN execution_task_layers l ON l.id = c.layer_id WHERE l.task_id = $1
-				) x",
+			let pods: Vec<(i64, String, Option<String>)> = query_as(
+				&Query::select()
+					.columns(["generation", "state", "uid"])
+					.from("execution_task_pods")
+					.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+					.to_string(PostgresQueryBuilder),
 			)
-			.bind(task_id)
-			.fetch_all(pool)
+			.columns(&["generation", "state", "uid"])
+			.fetch_all(pool.in_scope(&TEST_FIXTURE))
 			.await
 			.unwrap();
-			panic!("Task Layer did not reach state=released within 10 minutes: {rows:?}");
+			let task: (String,) = query_as(
+				&Query::select()
+					.expr_as(
+						Expr::col("status").cast_as(Alias::new("text")),
+						Alias::new("status"),
+					)
+					.from("tasks")
+					.and_where(Expr::col("id").eq(Expr::value(task_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["status"])
+			.fetch_one(pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+			panic!(
+				"Task Layer did not reach state=released within 10 minutes: {layer:?}, task={task:?}, pods={pods:?}, checkpoints={checkpoints:?}"
+			);
 		}
 		tokio::time::sleep(POLL_INTERVAL).await;
 	}
@@ -320,7 +340,7 @@ async fn verify_released_layer_and_read_blob(
 	runner: &aidash_server::capabilities::RunnerProfile,
 	task_id: Uuid,
 ) -> Vec<u8> {
-	let (layer, checkpoints) = wait_layer_released(c.f.store.pool.fixture_driver(), task_id).await;
+	let (layer, checkpoints) = wait_layer_released(&c.f.store.pool, task_id).await;
 	assert_eq!(layer.state, "released", "{layer:?}");
 	assert_eq!(layer.outcome.as_deref(), Some("saved"), "{layer:?}");
 	assert!(
@@ -630,7 +650,7 @@ async fn completed_task_saves_copy_releases_volume_and_leaves_no_pod_state_in_jo
 	let done = operation_until(&c, run.id, "shell", &op["operation_id"], &["completed"]).await;
 	assert_eq!(done["termination_confirmed"], true, "{done}");
 
-	let pool = c.f.store.pool.fixture_driver();
+	let pool = &c.f.store.pool;
 	let active = wait_active_layer_with_claim(pool, run.task_id).await;
 	let claim_uid = active.claim_uid.as_deref().expect("claim_uid");
 	let pvcs = cluster_layer_pvcs(&cluster.runner, active.id);
@@ -686,7 +706,7 @@ async fn task_survives_runner_sigkill_and_restart_and_saves_both_writes(
 	.await;
 	assert_eq!(first_done["termination_confirmed"], true, "{first_done}");
 
-	let pool = c.f.store.pool.fixture_driver();
+	let pool = &c.f.store.pool;
 	let active = wait_active_layer_with_claim(pool, run.task_id).await;
 	let claim_uid = active.claim_uid.as_deref().expect("claim_uid");
 	let pvcs = cluster_layer_pvcs(&cluster.runner, active.id);
@@ -752,7 +772,7 @@ async fn child_task_starts_from_parents_saved_copy(
 	let (c, parent_run, worker) = Box::pin(runtime_fixture).await;
 	let stop = worker.stop.clone();
 	let cluster = load_cluster_profile();
-	let pool = c.f.store.pool.fixture_driver();
+	let pool = &c.f.store.pool;
 
 	// Keep both default Task volumes in budget until the child has read
 	// its own Layer. The parent has not ended or folded into the Space Base.
