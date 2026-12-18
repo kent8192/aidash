@@ -713,22 +713,27 @@ impl SemanticIndexingSession for Session {
 			if self.replacement.is_some() {
 				models.require_origins(None).await?;
 			}
-			return super::paid::run_index(
-				&self.store,
-				self.replacement.take(),
-				|dispatch| async move {
-					models.embedding_dispatch = dispatch;
-					let produced = models
-						.embed(
-							role,
-							text,
-							Allowance {
-								calls: policy.bounds.max_model_calls,
-							},
-						)
-						.await?;
-					Ok(produced.output)
-				},
+			// Built-in Memory's index embedding runs inside the indexing lease
+			// until #1823's second PR moves it out (ADR 0224, known exceptions).
+			return crate::database::provider_io::known_exception(
+				"Built-in Memory index embedding",
+				super::paid::run_index(
+					&self.store,
+					self.replacement.take(),
+					|dispatch| async move {
+						models.embedding_dispatch = dispatch;
+						let produced = models
+							.embed(
+								role,
+								text,
+								Allowance {
+									calls: policy.bounds.max_model_calls,
+								},
+							)
+							.await?;
+						Ok(produced.output)
+					},
+				),
 			)
 			.await;
 		}

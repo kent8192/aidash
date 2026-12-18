@@ -315,7 +315,25 @@ struct TaskStartSearch<'a> {
 	scores: &'a mut HashMap<Uuid, i32>,
 }
 
+/// Memory operations still run their provider calls inside the caller's
+/// lease: Run recall, recall at Task start and the direct memory API.
+/// #1823's second PR moves them out (ADR 0224, known exceptions).
 async fn operate_staged_in(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	input: Operation,
+	run: Option<Uuid>,
+	delivered: &mut Vec<Unit>,
+	start_search: Option<TaskStartSearch<'_>>,
+) -> Result<Outcome> {
+	crate::database::provider_io::known_exception(
+		"memory operations (recall, reflect, retain, learn, maintain)",
+		operate_staged_held(store, lease, input, run, delivered, start_search),
+	)
+	.await
+}
+
+async fn operate_staged_held(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	input: Operation,
@@ -555,6 +573,7 @@ async fn operate_staged_in(
 		models: &models,
 		delivered,
 		start_keyword_scores,
+		phases: None,
 	};
 	match &input.action {
 		Action::RecallIncludingDormant { query } => Ok(Outcome::Recall(

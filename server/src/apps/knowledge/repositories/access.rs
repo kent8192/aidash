@@ -25,6 +25,9 @@ pub(crate) enum Lease<'a> {
 	BorrowedProofWithoutSubject(&'a mut crate::database::native::Transaction),
 	Scoped(Box<Access>),
 	Inherited(&'a mut Access),
+	/// The work committed and left the database for a provider call
+	/// (ADR 0224). It must be reopened before its next statement.
+	Released,
 }
 impl Lease<'_> {
 	/// Begin as `actor`. A Subject works in its own Tenant; a Deployment
@@ -110,6 +113,11 @@ impl Lease<'_> {
 			Self::BorrowedWithoutSubject(tx) | Self::BorrowedProofWithoutSubject(tx) => tx,
 			Self::Scoped(a) => &mut a.tx,
 			Self::Inherited(a) => &mut a.tx,
+			Self::Released => {
+				panic!(
+					"a lease that left the database for a provider call was used before reopening"
+				)
+			}
 		}
 	}
 	pub(crate) fn access(&mut self) -> Option<&mut Access> {
@@ -117,7 +125,8 @@ impl Lease<'_> {
 			Self::WithoutSubject(_)
 			| Self::BorrowedWithoutSubject(_)
 			| Self::ProofWithoutSubject(_)
-			| Self::BorrowedProofWithoutSubject(_) => None,
+			| Self::BorrowedProofWithoutSubject(_)
+			| Self::Released => None,
 			Self::Scoped(a) => Some(a),
 			Self::Inherited(a) => Some(a),
 		}
@@ -169,7 +178,7 @@ impl Lease<'_> {
 	pub(crate) fn proof(&self) -> bool {
 		match self {
 			Self::ProofWithoutSubject(_) | Self::BorrowedProofWithoutSubject(_) => true,
-			Self::WithoutSubject(_) | Self::BorrowedWithoutSubject(_) => false,
+			Self::WithoutSubject(_) | Self::BorrowedWithoutSubject(_) | Self::Released => false,
 			Self::Scoped(access) => !access.audit,
 			Self::Inherited(access) => !access.audit,
 		}
@@ -180,6 +189,11 @@ impl Lease<'_> {
 		}
 	}
 	pub(crate) fn saved(&mut self) -> Result<Value> {
+		if matches!(self, Self::Released) {
+			return Err(Error::Conflict(
+				"a lease that left the database has no authority to save".into(),
+			));
+		}
 		let saved = match self.access() {
 			None => SavedAuthority {
 				credential: None,
@@ -209,7 +223,8 @@ impl Lease<'_> {
 			Self::Scoped(a) => a.finish(result).await,
 			Self::Inherited(_)
 			| Self::BorrowedWithoutSubject(_)
-			| Self::BorrowedProofWithoutSubject(_) => result,
+			| Self::BorrowedProofWithoutSubject(_)
+			| Self::Released => result,
 		}
 	}
 	pub(crate) async fn thread(&mut self, thread: Uuid, action: &str) -> Result<()> {

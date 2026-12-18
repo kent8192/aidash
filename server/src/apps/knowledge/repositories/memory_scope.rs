@@ -22,6 +22,44 @@ pub(crate) struct Scope<'a, 'scope> {
 	pub models: &'a Models,
 	pub delivered: &'a mut Vec<Unit>,
 	pub start_keyword_scores: Option<&'a mut HashMap<Uuid, i32>>,
+	/// How the work leaves the database around each provider call and comes
+	/// back (ADR 0224). `None` keeps one transaction for the whole scope: the
+	/// paths #1823 has not moved yet.
+	pub phases: Option<Phases<'a>>,
+}
+
+/// Opens a lease that holds a job's write locks and its confirmed claim.
+#[async_trait]
+pub(crate) trait Reopen: Send + Sync {
+	async fn reopen(&self) -> Result<Lease<'static>>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+	/// The first transaction: checks and reads, no write locks.
+	Reading,
+	/// Committed; a provider call is under way.
+	Away,
+	/// Reopened with the write locks; publication may follow.
+	Writing,
+}
+
+/// The phases of work that does provider I/O between short transactions.
+pub(crate) struct Phases<'a> {
+	reopen: &'a (dyn Reopen + 'a),
+	phase: Phase,
+	reopened: bool,
+}
+
+impl<'a> Phases<'a> {
+	/// Start in the read transaction the scope's lease already holds.
+	pub(crate) fn reading(reopen: &'a (dyn Reopen + 'a)) -> Self {
+		Self {
+			reopen,
+			phase: Phase::Reading,
+			reopened: false,
+		}
+	}
 }
 
 fn automatic_changes(
@@ -59,6 +97,52 @@ fn automatic_changes(
 }
 
 impl Scope<'_, '_> {
+	/// Commit the current transaction and hold none until [`Self::come_back`].
+	async fn go_away(&mut self) -> Result<()> {
+		let Some(phases) = &mut self.phases else {
+			return Ok(());
+		};
+		if phases.phase == Phase::Away {
+			return Ok(());
+		}
+		phases.phase = Phase::Away;
+		std::mem::replace(self.lease, Lease::Released)
+			.finish(Ok(()))
+			.await
+	}
+	async fn come_back(&mut self) -> Result<()> {
+		let Some(phases) = &mut self.phases else {
+			return Ok(());
+		};
+		if phases.phase != Phase::Away {
+			return Ok(());
+		}
+		*self.lease = phases.reopen.reopen().await?;
+		phases.phase = Phase::Writing;
+		phases.reopened = true;
+		Ok(())
+	}
+	/// Hold the write locks before changing anything. A scope still in its
+	/// read transaction commits it and reopens one that takes the locks
+	/// first, in the order every memory writer takes them.
+	pub(crate) async fn writing(&mut self) -> Result<()> {
+		match self.phases.as_ref().map(|phases| phases.phase) {
+			None | Some(Phase::Writing) => Ok(()),
+			Some(Phase::Reading) => {
+				self.go_away().await?;
+				self.come_back().await
+			}
+			Some(Phase::Away) => Err(Error::Conflict(
+				"memory work wrote while it was away from the database".into(),
+			)),
+		}
+	}
+	/// Whether the scope has left its first transaction and opened another,
+	/// for a provider call or to take the write locks. Rows it read before
+	/// may have changed since; nothing held them in between.
+	pub(crate) fn reopened(&self) -> bool {
+		self.phases.as_ref().is_some_and(|phases| phases.reopened)
+	}
 	async fn stamp(&mut self, bank: &Bank) -> Result<String> {
 		let bank_id = repository::bank_id(self.lease, bank, false)
 			.await?
@@ -246,7 +330,10 @@ impl Scope<'_, '_> {
 			points.push(point);
 			point_to_unit.insert(point, *id);
 		}
+		self.go_away().await?;
 		let embedded = self.models.embed(model, text, allowance).await?;
+		self.come_back().await?;
+		let index = self.same_index(bank, index).await?;
 		let ids = Box::pin(self.query_points(
 			bank,
 			&index,
@@ -300,10 +387,13 @@ impl Scope<'_, '_> {
 		if points.is_empty() {
 			return Ok(None);
 		}
+		self.go_away().await?;
 		let embedded = self
 			.models
 			.embed_thread_index(&spec.embedding, text, allowance)
 			.await?;
+		self.come_back().await?;
+		let index = self.same_index(bank, index).await?;
 		let ids = Box::pin(self.query_points(
 			bank,
 			&index,
@@ -318,6 +408,28 @@ impl Scope<'_, '_> {
 			output: ids,
 			usage: embedded.usage,
 		}))
+	}
+	/// Lock the Thread's index again after a provider call and require the
+	/// generation the points were read from.
+	async fn same_index(
+		&mut self,
+		bank: &Bank,
+		before: crate::apps::knowledge::serializers::contracts::Index,
+	) -> Result<crate::apps::knowledge::serializers::contracts::Index> {
+		if self.phases.is_none() {
+			return Ok(before);
+		}
+		let now = crate::semantic::models::SemanticIndexe::locked(
+			&mut **self.lease.tx(),
+			bank.thread,
+			false,
+		)
+		.await?
+		.ok_or(Error::SemanticUnavailable)?;
+		if now.revision != before.revision {
+			return Err(Error::SemanticUnavailable);
+		}
+		Ok(now)
 	}
 	/// The vector point of a Unit embedded at its current revision in this
 	/// index generation, or `None` while it is not.
@@ -613,15 +725,36 @@ impl MemoryScope for Scope<'_, '_> {
 		bank: &Bank,
 		units: &[Unit],
 	) -> aidash_application::Result<()> {
+		self.writing().await?;
+		if units.iter().any(|unit| unit.bank != *bank) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		// The caller read these units in an earlier transaction, and a writer
+		// may have corrected one since. Reactivate only the revisions it saw;
+		// a conflict here sends the job back to read them again (ADR 0224).
+		if self.reopened() {
+			let evidence: Vec<_> = units.iter().map(Unit::evidence).collect();
+			units::current_for_run(
+				self.lease,
+				bank.thread,
+				&evidence,
+				self.models.policy.bounds.max_graph_visits,
+				self.models.run,
+			)
+			.await?;
+		}
 		let mut ordered: Vec<_> = units.iter().collect();
 		ordered.sort_by_key(|unit| unit.id);
 		for unit in ordered {
-			if unit.bank != *bank {
-				return Err(aidash_application::Error::Forbidden);
-			}
 			super::memory_decay::reactivate(self.lease, unit.id).await?;
 		}
 		Ok(())
+	}
+	async fn leave(&mut self) -> aidash_application::Result<()> {
+		self.go_away().await.map_err(Into::into)
+	}
+	async fn reenter(&mut self) -> aidash_application::Result<()> {
+		self.come_back().await.map_err(Into::into)
 	}
 	async fn current(
 		&mut self,
@@ -643,6 +776,7 @@ impl MemoryScope for Scope<'_, '_> {
 		mutation: &Mutation,
 		bounds: &Bounds,
 	) -> aidash_application::Result<Vec<Unit>> {
+		self.writing().await?;
 		if let Some(pin) = self.models.managed_pin() {
 			repository::mutate_versioned(self.lease, mutation, bounds, pin).await
 		} else {
@@ -657,6 +791,7 @@ impl MemoryScope for Scope<'_, '_> {
 		content: &[Content],
 		bounds: &Bounds,
 	) -> aidash_application::Result<Vec<Candidate>> {
+		self.writing().await?;
 		use aidash_domain::registry::bindings::memory_defaults;
 		if self.models.provider.id == memory_defaults::MEMORY_ID
 			&& self.models.provider.version == memory_defaults::VERSION
@@ -690,6 +825,7 @@ impl MemoryScope for Scope<'_, '_> {
 		mutation: Option<&Mutation>,
 		bounds: &Bounds,
 	) -> aidash_application::Result<Option<Unit>> {
+		self.writing().await?;
 		candidates::review(
 			self.lease,
 			&self.models.bank,
@@ -708,6 +844,7 @@ impl MemoryScope for Scope<'_, '_> {
 		mutation: &Mutation,
 		bounds: &Bounds,
 	) -> aidash_application::Result<Vec<Unit>> {
+		self.writing().await?;
 		super::publications::publish(self.lease, source, mutation, bounds)
 			.await
 			.map_err(Into::into)

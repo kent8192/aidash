@@ -278,21 +278,26 @@ pub(crate) async fn embed_index_input(
 		};
 		crate::bootstrap::admitted_semantic_transport(store, run, tenant, maintenance)
 	};
-	crate::apps::knowledge::repositories::paid::run_index(
-		store,
-		replacement,
-		|dispatch| async move {
-			transport.embedding.dispatch = dispatch;
-			aidash_application::semantic::embedding::invoke_input(
-				&mut crate::bootstrap::semantic_embedding_scope(store, lease),
-				&transport,
-				thread,
-				config,
-				input,
-				origin,
-			)
-			.await
-		},
+	// Index embedding and semantic search still embed inside the caller's
+	// lease until #1823's second PR moves them out (ADR 0224, known exceptions).
+	crate::database::provider_io::known_exception(
+		"index embedding and semantic search",
+		crate::apps::knowledge::repositories::paid::run_index(
+			store,
+			replacement,
+			|dispatch| async move {
+				transport.embedding.dispatch = dispatch;
+				aidash_application::semantic::embedding::invoke_input(
+					&mut crate::bootstrap::semantic_embedding_scope(store, lease),
+					&transport,
+					thread,
+					config,
+					input,
+					origin,
+				)
+				.await
+			},
+		),
 	)
 	.await
 	.map_err(Into::into)

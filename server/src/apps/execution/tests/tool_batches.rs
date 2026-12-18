@@ -176,6 +176,20 @@ async fn registry_contract_bounds_tool_parallelism_and_concurrency_narrowing(
 type Responses = Arc<Mutex<VecDeque<Value>>>;
 type Requests = Arc<Mutex<Vec<Value>>>;
 
+/// Holds back a scripted answer marked `"hold": true` until the test
+/// releases it, so a test can look at the database while the call is open.
+#[derive(Default)]
+struct ModelGate {
+	entered: tokio::sync::Notify,
+	release: tokio::sync::Notify,
+}
+type Gate = Arc<ModelGate>;
+
+#[rstest::fixture]
+fn model_gate() -> Gate {
+	Arc::default()
+}
+
 #[rstest::fixture]
 fn scripted_responses() -> Responses {
 	Arc::new(Mutex::new(VecDeque::new()))
@@ -191,6 +205,7 @@ fn captured_requests() -> Requests {
 fn scripted_model_router(
 	scripted_responses: Responses,
 	captured_requests: Requests,
+	model_gate: Gate,
 ) -> Arc<Router> {
 	Arc::new(
 		reinhardt::test::stub::StubRouter::new()
@@ -201,7 +216,7 @@ fn scripted_model_router(
 					let body = request.json::<Value>().unwrap();
 					let input = body.to_string();
 					captured_requests.lock().unwrap().push(body);
-					let message = {
+					let mut message = {
 						let mut responses = scripted_responses.lock().unwrap();
 						let next = responses.iter().position(|response| {
 							response["when_request_contains"].as_array().is_none_or(|terms| {
@@ -215,12 +230,18 @@ fn scripted_model_router(
 							})
 							.unwrap_or_else(|| json!({"role":"assistant","content":"Done"}))
 					};
+					let hold = message.as_object_mut().unwrap().remove("hold").is_some();
+					let gate = model_gate.clone();
 					let finish = if message.get("tool_calls").is_some() {
 						"tool_calls"
 					} else {
 						"stop"
 					};
 					async move {
+						if hold {
+							gate.entered.notify_one();
+							gate.release.notified().await;
+						}
 						reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":finish,"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
 					}
 				}),
@@ -254,14 +275,16 @@ struct ScriptedModel {
 	server: TestServerGuard,
 	responses: Responses,
 	requests: Requests,
+	gate: Gate,
 }
 
 #[rstest::fixture]
 async fn scripted_model(
 	scripted_responses: Responses,
 	captured_requests: Requests,
+	model_gate: Gate,
 	#[from(scripted_model_router)]
-	#[with(scripted_responses.clone(), captured_requests.clone())]
+	#[with(scripted_responses.clone(), captured_requests.clone(), model_gate.clone())]
 	_router: Arc<Router>,
 	#[future(awt)]
 	#[from(upstream_fixtures::upstream)]
@@ -272,6 +295,7 @@ async fn scripted_model(
 		server,
 		responses: scripted_responses,
 		requests: captured_requests,
+		gate: model_gate,
 	}
 }
 
@@ -290,6 +314,7 @@ struct Batching {
 	root: tempfile::TempDir,
 	responses: Arc<Mutex<VecDeque<Value>>>,
 	requests: Arc<Mutex<Vec<Value>>>,
+	gate: Gate,
 }
 
 const AGENT_VERSION: &str = "1.0.1";
@@ -317,6 +342,7 @@ impl Batching {
 			server: provider,
 			responses,
 			requests,
+			gate,
 		} = model;
 		let endpoint = provider.url.clone();
 		let (mut f, url, schema) = runtime.parts();
@@ -428,6 +454,7 @@ impl Batching {
 			root,
 			responses,
 			requests,
+			gate,
 		}
 	}
 	async fn close(self) {
@@ -2044,6 +2071,549 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 			"{recalled}"
 		);
 	}
+	b.close().await;
+}
+
+/// The visible Units of a Thread's Built-in Memory bank, as the API lists them.
+async fn bank_units(b: &Batching, thread: Uuid, home: &Value) -> Vec<Value> {
+	let (status, listed) = common::post(
+		&b.app,
+		&b.token,
+		&format!("/api/threads/{thread}/memory/units/query"),
+		json!({
+			"provider":{"id":"aidash.memory","version":"1.0.0"},
+			"bank":{"home":home,"tenant":"acme","workspace":thread}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{listed}");
+	listed["units"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|unit| unit["deleted"] != true && unit["stale"] != true)
+		.cloned()
+		.collect()
+}
+
+/// The sorted texts of the Units in a Thread's Built-in Memory bank.
+async fn bank_texts(b: &Batching, thread: Uuid, home: &Value) -> Vec<String> {
+	let mut texts: Vec<String> = bank_units(b, thread, home)
+		.await
+		.iter()
+		.filter_map(|unit| unit["content"]["text"].as_str().map(str::to_owned))
+		.collect();
+	texts.sort();
+	texts
+}
+
+/// A memory engine job's state and the claim that holds it.
+async fn job_claim(pool: &sqlx::PgPool, job: Uuid) -> (String, Option<Uuid>) {
+	sqlx::query_as("SELECT state, claim FROM memory_engine_jobs WHERE id = $1")
+		.bind(job)
+		.fetch_one(pool)
+		.await
+		.unwrap()
+}
+
+/// #1823, ADR 0224: Closing Extraction holds no database transaction while
+/// its model answers, so a Run step can lock the Run and its Thread
+/// meanwhile. A worker that lost its claim during the call publishes nothing
+/// more, and the next claimant replays the recorded answers without another
+/// provider request or a duplicate Unit. If the Run moved on during the call,
+/// the stale answer is not published: the job retries, and its next attempt
+/// checks the Run again before any model call.
+#[rstest::rstest]
+#[case::claim_kept(false, false, false)]
+#[case::claim_lost(true, false, false)]
+#[case::claim_lost_after_a_published_part(true, true, false)]
+#[case::run_changed(false, false, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_extraction_calls_its_model_outside_any_transaction(
+	#[case] lose_claim: bool,
+	#[case] two_parts: bool,
+	#[case] change_run: bool,
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let fact = "The calibration threshold for Kestrel is 37 millivolts.";
+	let later = "Kestrel is calibrated against the reference cell.";
+	let b = Batching::with_files(runtime, scripted_model, 1, &[fact.to_owned()]).await;
+	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+	b.enable_hosted_memory(task.thread_id).await;
+	let run = b.delegate(b.task).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	b.script(&[(
+		"small-read",
+		"file_read",
+		json!({"file_id":b.files[0]["file_id"],"representation":"text","max_bytes":512}),
+	)]);
+	complete(&b.f, run.id).await;
+	let finished = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let read_seq: i64 = sqlx::query_scalar(
+		"SELECT seq FROM run_context_events WHERE run_id = $1 AND event->'call'->>'id' = 'small-read'",
+	)
+	.bind(run.id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	wait_for_closing_job(&pool, run.id).await;
+	let parts: Vec<&str> = if two_parts {
+		vec![fact, later]
+	} else {
+		vec![fact]
+	};
+	for (index, text) in parts.iter().enumerate() {
+		let more = index + 1 < parts.len();
+		let answer = json!({
+			"facts":[{
+				"text":text,"kind":"world","learning":"fact","occurred":null,"entities":[],
+				"evidence":[{"from_seq":read_seq,"through_seq":read_seq}]
+			}],
+			"more":more
+		});
+		let mut response = json!({
+			"role":"assistant",
+			"content":answer.to_string(),
+			"when_request_contains":["eligible_tool_results"]
+		});
+		if !more {
+			response["hold"] = json!(true);
+		}
+		b.responses.lock().unwrap().push_back(response);
+	}
+	let extraction_requests = || {
+		b.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|request| request.to_string().contains("eligible_tool_results"))
+			.count()
+	};
+	let home = json!(finished.home_node);
+	let job: Uuid = sqlx::query_scalar(
+		"SELECT id FROM memory_engine_jobs WHERE input->>'kind' = 'closing_run' AND input->>'run' = $1",
+	)
+	.bind(run.id.to_string())
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	let store = b.f.store.clone();
+	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+	tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+		.await
+		.expect("Closing Extraction must call its model");
+
+	// While the model answers, a Run step takes the locks it needs at once.
+	let mut step = pool.begin().await.unwrap();
+	sqlx::query("SELECT 1 FROM task_executions WHERE id = $1 FOR UPDATE NOWAIT")
+		.bind(run.id)
+		.execute(&mut *step)
+		.await
+		.expect("the Run row is free during the model call");
+	sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
+		.bind(task.thread_id)
+		.execute(&mut *step)
+		.await
+		.expect("the Thread row is free during the model call");
+	step.rollback().await.unwrap();
+	// A transaction held across the call would be idle for longer than the
+	// check's 500 ms threshold by now.
+	tokio::time::sleep(Duration::from_millis(700)).await;
+	let idle: Vec<Option<String>> = sqlx::query_scalar(
+		"SELECT application_name FROM pg_stat_activity WHERE datname = $1 \
+		 AND state = 'idle in transaction' AND state_change < now() - interval '500 milliseconds'",
+	)
+	.bind(&b.schema)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert!(
+		idle.is_empty(),
+		"no transaction waits on the model: {idle:?}"
+	);
+	let taken_over = Uuid::now_v7();
+	if lose_claim {
+		// Another worker reclaimed the job, as after an expired claim.
+		tokio::time::timeout(
+			Duration::from_secs(10),
+			sqlx::query(
+				"UPDATE memory_engine_jobs SET claim = $2 WHERE id = $1 AND state = 'running'",
+			)
+			.bind(job)
+			.bind(taken_over)
+			.execute(&pool),
+		)
+		.await
+		.expect("the job row is free during the model call")
+		.unwrap();
+	}
+	if change_run {
+		// The Run moved on while the model answered.
+		sqlx::query("UPDATE task_executions SET revision = revision + 1 WHERE id = $1")
+			.bind(run.id)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+	b.gate.release.notify_one();
+	sweep.await.unwrap().unwrap();
+	let mut all: Vec<String> = parts.iter().map(|text| (*text).to_owned()).collect();
+	all.sort();
+	if change_run {
+		let state = || {
+			let pool = pool.clone();
+			async move {
+				sqlx::query_as::<_, (String, Option<String>)>(
+					"SELECT state, last_error FROM memory_engine_jobs WHERE id = $1",
+				)
+				.bind(job)
+				.fetch_one(&pool)
+				.await
+				.unwrap()
+			}
+		};
+		assert_eq!(
+			state().await,
+			(
+				"pending".to_owned(),
+				Some("sources_changed_during_call".to_owned())
+			),
+			"a stale answer is retried, not settled"
+		);
+		assert!(bank_texts(&b, task.thread_id, &home).await.is_empty());
+		// The next attempt reads the Run again, finds it no longer the
+		// revision the job was scheduled for, and stops before any call.
+		let sent = extraction_requests();
+		sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() WHERE id = $1")
+			.bind(job)
+			.execute(&pool)
+			.await
+			.unwrap();
+		aidash_server::semantic::worker::sweep(&b.f.store)
+			.await
+			.unwrap();
+		assert_eq!(extraction_requests(), sent);
+		assert_eq!(state().await.0, "blocked");
+		assert!(bank_texts(&b, task.thread_id, &home).await.is_empty());
+		b.close().await;
+		return;
+	}
+	if !lose_claim {
+		assert_eq!(job_claim(&pool, job).await.0, "complete");
+		assert_eq!(bank_texts(&b, task.thread_id, &home).await, all);
+		b.close().await;
+		return;
+	}
+	assert_eq!(
+		job_claim(&pool, job).await,
+		("running".to_owned(), Some(taken_over)),
+		"a worker without the claim settles nothing"
+	);
+	// Only the part published while the claim was still held is in the bank.
+	let published: Vec<String> = parts[..parts.len() - 1]
+		.iter()
+		.map(|text| (*text).to_owned())
+		.collect();
+	assert_eq!(bank_texts(&b, task.thread_id, &home).await, published);
+
+	// The next claimant replays every recorded answer.
+	let sent = extraction_requests();
+	sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() WHERE id = $1")
+		.bind(job)
+		.execute(&pool)
+		.await
+		.unwrap();
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	assert_eq!(
+		extraction_requests(),
+		sent,
+		"a replay sends no provider request"
+	);
+	assert_eq!(job_claim(&pool, job).await.0, "complete");
+	assert_eq!(
+		bank_texts(&b, task.thread_id, &home).await,
+		all,
+		"each fact is published once"
+	);
+	b.close().await;
+}
+
+/// Complete `run` after one read of the Batching file and wait for its
+/// Closing Extraction job. Returns the read's Journal position and the job.
+async fn read_and_close(b: &Batching, run: Uuid) -> (i64, Uuid) {
+	let pool = b.f.store.pool.fixture_driver().clone();
+	b.script(&[(
+		"small-read",
+		"file_read",
+		json!({"file_id":b.files[0]["file_id"],"representation":"text","max_bytes":512}),
+	)]);
+	complete(&b.f, run).await;
+	let read_seq: i64 = sqlx::query_scalar(
+		"SELECT seq FROM run_context_events WHERE run_id = $1 AND event->'call'->>'id' = 'small-read'",
+	)
+	.bind(run)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	wait_for_closing_job(&pool, run).await;
+	let job: Uuid = sqlx::query_scalar(
+		"SELECT id FROM memory_engine_jobs WHERE input->>'kind' = 'closing_run' AND input->>'run' = $1",
+	)
+	.bind(run.to_string())
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	(read_seq, job)
+}
+
+/// A Closing Extraction answer with `facts` about Kestrel, cited at `seq`.
+/// The shared entity puts every such fact in one Observation group.
+fn kestrel_facts(seq: i64, facts: &[&str]) -> Value {
+	let facts: Vec<Value> = facts
+		.iter()
+		.map(|text| {
+			json!({
+				"text":text,"kind":"world","learning":"fact","occurred":null,
+				"entities":[{"name":"Kestrel","category":"device"}],
+				"evidence":[{"from_seq":seq,"through_seq":seq}]
+			})
+		})
+		.collect();
+	json!({
+		"role":"assistant",
+		"content":json!({"facts":facts,"more":false}).to_string(),
+		"when_request_contains":["eligible_tool_results"]
+	})
+}
+
+/// A derivation answer: the Observation of `sources`, citing each exactly.
+fn kestrel_observation(sources: &[&Value], hold: bool) -> Value {
+	let evidence: Vec<Value> = sources
+		.iter()
+		.map(
+			|unit| json!({"kind":"unit","bank":unit["bank"],"id":unit["id"],"revision":unit["revision"]}),
+		)
+		.collect();
+	let content = json!({
+		"mental_model":null,"text":"Kestrel calibration notes.","kind":"observation",
+		"learning":"fact","verification":"unverified","occurred":null,
+		"entities":[{"name":"Kestrel","category":"device"}],"evidence":evidence,"links":[]
+	});
+	let mut response = json!({
+		"role":"assistant",
+		"content":content.to_string(),
+		"when_request_contains":["unverified typed Content observation"]
+	});
+	if hold {
+		response["hold"] = json!(true);
+	}
+	response
+}
+
+/// The Unit IDs each visible Observation in the bank cites, sorted.
+async fn observation_groups(b: &Batching, thread: Uuid, home: &Value) -> Vec<Vec<String>> {
+	let mut groups: Vec<Vec<String>> = bank_units(b, thread, home)
+		.await
+		.iter()
+		.filter(|unit| unit["content"]["kind"] == "observation")
+		.map(|unit| {
+			let mut ids: Vec<String> = unit["content"]["evidence"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.map(|proof| proof["id"].as_str().unwrap().to_owned())
+				.collect();
+			ids.sort();
+			ids
+		})
+		.collect();
+	groups.sort();
+	groups
+}
+
+/// #1823, ADR 0224: two consolidation jobs in one Thread no longer run under
+/// one Thread lock from read to publish. While the first waits for its
+/// derivation model, a later Run learns a third fact and its job publishes
+/// the Observation of all three. The first job's group, read before the
+/// call, is no longer complete. It must not narrow that Observation or add a
+/// second one: it reads the bank again and finds the group consolidated.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_consolidation_that_waited_on_its_model_keeps_a_larger_observation(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	// Arrange
+	let facts = [
+		"Kestrel's calibration threshold is 37 millivolts.",
+		"Kestrel is calibrated against the reference cell.",
+		"Kestrel is recalibrated every Monday.",
+	];
+	let b = Batching::with_files(runtime, scripted_model, 1, &[facts[0].to_owned()]).await;
+	let task = b.f.store.task(&TEST_FIXTURE, b.task).await.unwrap();
+	b.enable_hosted_memory(task.thread_id).await;
+	let pool = b.f.store.pool.fixture_driver().clone();
+	// Both Runs finish while the bank is empty, so neither recalls anything.
+	// The child Task's Run goes first: a finished Root Task takes no child.
+	let later = task_in_thread(&b, task.thread_id, "Kestrel", "Read the notes").await;
+	let later = b.delegate(later).await;
+	let (later_seq, later_job) = read_and_close(&b, later.id).await;
+	let first = b.delegate(b.task).await;
+	let (first_seq, _) = read_and_close(&b, first.id).await;
+	let postpone = |job: Uuid| {
+		sqlx::query(
+			"UPDATE memory_engine_jobs SET next_attempt = now() + interval '1 hour' WHERE id = $1",
+		)
+		.bind(job)
+		.execute(&pool)
+	};
+	let due = |job: Uuid| {
+		sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() WHERE id = $1")
+			.bind(job)
+			.execute(&pool)
+	};
+	postpone(later_job).await.unwrap();
+	b.responses
+		.lock()
+		.unwrap()
+		.push_back(kestrel_facts(first_seq, &facts[..2]));
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	let home = json!(
+		b.f.store
+			.run(&TEST_FIXTURE, first.id)
+			.await
+			.unwrap()
+			.home_node
+	);
+	let units = bank_units(&b, task.thread_id, &home).await;
+	let unit = |text: &str| {
+		units
+			.iter()
+			.find(|unit| unit["content"]["text"] == text)
+			.unwrap_or_else(|| panic!("{text} is learned: {units:?}"))
+			.clone()
+	};
+	let (one, two) = (unit(facts[0]), unit(facts[1]));
+	let observation_job = |unit: &Value| {
+		sqlx::query_scalar::<_, Uuid>(
+			"SELECT id FROM memory_engine_jobs WHERE kind = 'observation' AND input->'source'->>'id' = $1",
+		)
+		.bind(unit["id"].as_str().unwrap().to_owned())
+		.fetch_one(&pool)
+	};
+	let (waiting, other) = (
+		observation_job(&one).await.unwrap(),
+		observation_job(&two).await.unwrap(),
+	);
+	postpone(other).await.unwrap();
+	b.responses
+		.lock()
+		.unwrap()
+		.push_back(kestrel_observation(&[&one, &two], true));
+
+	// Act: the first job asks for the Observation of the two facts it read.
+	let store = b.f.store.clone();
+	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+	tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+		.await
+		.expect("the first consolidation job must ask its derivation model");
+	// Meanwhile the later Run learns a third fact, and its own job publishes
+	// the Observation of all three.
+	due(later_job).await.unwrap();
+	b.responses
+		.lock()
+		.unwrap()
+		.push_back(kestrel_facts(later_seq, &facts[2..]));
+	tokio::time::timeout(
+		Duration::from_secs(60),
+		aidash_server::semantic::worker::sweep(&b.f.store),
+	)
+	.await
+	.expect("the later Closing Extraction is not blocked by the waiting job")
+	.unwrap();
+	let three = bank_units(&b, task.thread_id, &home)
+		.await
+		.into_iter()
+		.find(|unit| unit["content"]["text"] == facts[2])
+		.expect("the later Run learned the third fact");
+	b.responses
+		.lock()
+		.unwrap()
+		.push_back(kestrel_observation(&[&one, &two, &three], false));
+	tokio::time::timeout(
+		Duration::from_secs(60),
+		aidash_server::semantic::worker::sweep(&b.f.store),
+	)
+	.await
+	.expect("the third fact's consolidation is not blocked by the waiting job")
+	.unwrap();
+	let mut all: Vec<String> = [&one, &two, &three]
+		.iter()
+		.map(|unit| unit["id"].as_str().unwrap().to_owned())
+		.collect();
+	all.sort();
+	assert_eq!(
+		observation_groups(&b, task.thread_id, &home).await,
+		vec![all.clone()]
+	);
+	b.gate.release.notify_one();
+	sweep.await.unwrap().unwrap();
+
+	// Assert: the first job published nothing and goes back to pending.
+	let settled: (String, Option<String>) =
+		sqlx::query_as("SELECT state, last_error FROM memory_engine_jobs WHERE id = $1")
+			.bind(waiting)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(
+		settled,
+		(
+			"pending".to_owned(),
+			Some("sources_changed_during_call".to_owned())
+		)
+	);
+	assert_eq!(
+		observation_groups(&b, task.thread_id, &home).await,
+		vec![all.clone()],
+		"the waiting job neither narrowed nor duplicated the Observation"
+	);
+	// Its next attempt reads the whole group and needs no model call.
+	let derivations = || {
+		b.requests
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|request| {
+				request
+					.to_string()
+					.contains("unverified typed Content observation")
+			})
+			.count()
+	};
+	let asked = derivations();
+	due(waiting).await.unwrap();
+	due(other).await.unwrap();
+	aidash_server::semantic::worker::sweep(&b.f.store)
+		.await
+		.unwrap();
+	assert_eq!(derivations(), asked);
+	for job in [waiting, other] {
+		assert_eq!(job_claim(&pool, job).await.0, "complete");
+	}
+	assert_eq!(
+		observation_groups(&b, task.thread_id, &home).await,
+		vec![all]
+	);
 	b.close().await;
 }
 

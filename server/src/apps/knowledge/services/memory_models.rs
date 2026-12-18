@@ -1273,6 +1273,7 @@ impl Models {
 			Some(role),
 		)
 		.await;
+		crate::database::provider_io::require_no_transaction("memory model call");
 		let response = tokio::time::timeout(
 			std::time::Duration::from_secs(u64::from(self.policy.bounds.max_call_seconds)),
 			observation.infer(&self.store,&scope,&mut model_call,provider.as_ref(),request),
@@ -1490,6 +1491,7 @@ impl Models {
 			}),
 		);
 		transport.embedding.dispatch = self.embedding_dispatch.clone();
+		crate::database::provider_io::require_no_transaction("memory embedding call");
 		let output = tokio::time::timeout(
 			std::time::Duration::from_secs(u64::from(self.policy.bounds.max_call_seconds)),
 			transport.embed(config, aidash_domain::semantic::EmbeddingInput::Text(text)),

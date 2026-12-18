@@ -254,7 +254,25 @@ pub(crate) async fn stamp(
 	))
 }
 
+/// Recall for a remote Run embeds and reranks inside the lease until #1823's
+/// second PR moves it out (ADR 0224, known exceptions).
 pub(crate) async fn retrieve(
+	runtime: &Federation,
+	lease: &mut Lease<'_>,
+	receiver: &str,
+	binding: &NativeBinding,
+	operation: &Operation,
+	cycle: i32,
+	budget: usize,
+) -> Result<NativeContext> {
+	crate::database::provider_io::known_exception(
+		"remote memory recall",
+		retrieve_held(runtime, lease, receiver, binding, operation, cycle, budget),
+	)
+	.await
+}
+
+async fn retrieve_held(
 	runtime: &Federation,
 	lease: &mut Lease<'_>,
 	receiver: &str,
@@ -334,6 +352,7 @@ pub(crate) async fn retrieve(
 				models: &models,
 				delivered: &mut Vec::new(),
 				start_keyword_scores: None,
+				phases: None,
 			};
 			engine.recall(&mut scope, &declared.bank, &query).await?
 		};
