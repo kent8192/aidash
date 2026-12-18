@@ -13030,6 +13030,8 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 	fixture
 		.migrate_excluding(&[("execution", "0311_run_leases")])
 		.await;
+	// The copied leases root at their Tenant (run_leases_tenant_fkey).
+	fixture.tenant_root("acme").await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	// Postgres keeps microseconds; compare what it can store.
 	let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 6);

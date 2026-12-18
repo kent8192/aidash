@@ -3294,8 +3294,10 @@ mod tests {
 			.await
 			.unwrap()
 			.unwrap();
-		// ADR 0222: both paths wait their turn for the Card instead of
-		// refusing. Each waiting attempt is dropped; nothing commits.
+		// ADR 0222: an ordinary writer waits its turn for the Card instead of
+		// refusing. A sweep pass (nonblocking) keeps its 1 ms lock timeout
+		// and yields the busy Card to its next pass. Each waiting attempt is
+		// dropped; nothing commits.
 		for nonblocking in [true, false] {
 			for outcome in [
 				Ok((Decision::Changed, None)),
@@ -3306,7 +3308,14 @@ mod tests {
 					settle_candidate(&fed, &scope, &candidate_p1, outcome, nonblocking),
 				)
 				.await;
-				assert!(waited.is_err(), "settled past a held Card: {waited:?}");
+				if nonblocking {
+					let err = waited
+						.expect("a sweep pass yields at once")
+						.expect_err("a sweep pass settled past a held Card");
+					assert!(err.has_database_code("55P03"), "{err:?}");
+				} else {
+					assert!(waited.is_err(), "settled past a held Card: {waited:?}");
+				}
 			}
 		}
 		// A Card that refused a writer still feeds the evidence path a
