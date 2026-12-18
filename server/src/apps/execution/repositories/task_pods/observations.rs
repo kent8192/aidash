@@ -53,7 +53,14 @@ pub(crate) fn woken() -> tokio::sync::futures::Notified<'static> {
 struct Poll {
 	boot: Uuid,
 	next: u64,
+	/// When the snapshot was true: a listed Pod was there then, so its lease
+	/// counts from this time.
 	observed_at: i64,
+	/// Before this time every Runner call that may create a Pod had returned,
+	/// so only a Pod asked for before it can be gone by absence. A slow
+	/// `EnsurePod` holds this back, never `observed_at`: one Pod creation
+	/// longer than a lease would otherwise lapse every lease.
+	settled_at: i64,
 	complete: bool,
 	#[serde(default)]
 	snapshot: Snapshot,
@@ -150,9 +157,14 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 		)
 		.await?;
 	let poll: Poll = serde_json::from_value(reply)?;
-	let Some(observed_at) = DateTime::<Utc>::from_timestamp(poll.observed_at, 0) else {
+	let (Some(observed_at), Some(settled_at)) = (
+		DateTime::<Utc>::from_timestamp(poll.observed_at, 0),
+		DateTime::<Utc>::from_timestamp(poll.settled_at, 0),
+	) else {
 		return Err(Error::Invalid("invalid Runner observation time".into()));
 	};
+	// Absence is never proven past what the snapshot saw.
+	let settled_at = settled_at.min(observed_at);
 	let now = Utc::now();
 	// A reply from the future or older than a lease proves nothing about now.
 	if observed_at > now + chrono::Duration::seconds(1) || observed_at + LEASE_DURATION <= now {
@@ -200,7 +212,7 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 		}
 	}
 	if poll.complete {
-		reports.extend(absent(store, &poll.snapshot, observed_at).await?);
+		reports.extend(absent(store, &poll.snapshot, settled_at).await?);
 	}
 	let mut outcome = Ok(());
 	for report in &reports {
@@ -225,13 +237,13 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 }
 
 /// What a complete snapshot proves by absence: a live Pod generation the
-/// Runner acknowledged before `observed_at` that it no longer lists, a known
+/// Runner acknowledged before `settled_at` that it no longer lists, a known
 /// claim it no longer lists, and a node a Pod row names that is gone or came
 /// back as another machine.
 async fn absent(
 	store: &Store,
 	snapshot: &Snapshot,
-	observed_at: DateTime<Utc>,
+	settled_at: DateTime<Utc>,
 ) -> Result<Vec<Report>> {
 	let mut tx = store.control_pool.begin(&scope()).await?;
 	let pods = TaskPod::objects()
@@ -265,7 +277,7 @@ async fn absent(
 		named.extend(retiring.into_iter().filter_map(|old| old.node));
 		// An unscheduled Pod names no node.
 		named.remove("");
-		let requested = pod.ensured_at.is_some_and(|at| at < observed_at);
+		let requested = pod.ensured_at.is_some_and(|at| at < settled_at);
 		if !(live(pod) && requested && !listed.contains(&(pod.id, pod.generation as u64))) {
 			continue;
 		}
@@ -274,7 +286,7 @@ async fn absent(
 			task_layer_id: pod.layer_id,
 			pod_generation: NonZeroU64::new(pod.generation as u64),
 			task_generation: None,
-			observed_at,
+			observed_at: settled_at,
 			kind: ObservationKind::PodGone {
 				uid: pod.uid.clone().unwrap_or_default(),
 				reason: PodEndReason::Lost,
@@ -293,13 +305,13 @@ async fn absent(
 			task_layer_id: Some(layer.id),
 			pod_generation: None,
 			task_generation: NonZeroU64::new(layer.task_generation as u64),
-			observed_at,
+			observed_at: settled_at,
 			kind: ObservationKind::VolumeGone {
 				claim_uid: Some(claim.clone()),
 			},
 		}));
 	}
-	track_orphan_volumes(snapshot, &pods, &layers, observed_at);
+	track_orphan_volumes(snapshot, &pods, &layers, settled_at);
 	let before = NODES.lock().expect("nodes").clone();
 	let nodes: HashMap<&str, &SnapshotNode> = snapshot
 		.nodes
@@ -319,7 +331,7 @@ async fn absent(
 				task_layer_id: None,
 				pod_generation: None,
 				task_generation: None,
-				observed_at,
+				observed_at: settled_at,
 				kind: ObservationKind::NodeGone { node: name },
 			}));
 		}
@@ -616,7 +628,7 @@ mod tests {
 			})
 		};
 		let poll: Poll = serde_json::from_value(serde_json::json!({
-			"boot": Uuid::new_v4(), "next": 7, "observed_at": 1, "complete": true,
+			"boot": Uuid::new_v4(), "next": 7, "observed_at": 1, "settled_at": 1, "complete": true,
 			"snapshot": {
 				"pods": [
 					{"pod_id": pod, "task_layer_id": layer, "pod_generation": 3,

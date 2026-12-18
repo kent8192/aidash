@@ -409,7 +409,8 @@ impl FakeRunner {
 				.collect();
 			reply(json!({
 				"boot": uuid::Uuid::from_u128(1), "next": 0,
-				"observed_at": chrono::Utc::now().timestamp(), "complete": true,
+				"observed_at": chrono::Utc::now().timestamp(),
+				"settled_at": chrono::Utc::now().timestamp(), "complete": true,
 				"snapshot": {"pods": pods, "volumes": volumes,
 					"nodes": [{"name": "node-1", "uid": "node-uid", "boot_id": "boot-1"}]},
 				"observations": [],

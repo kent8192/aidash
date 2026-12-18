@@ -1457,7 +1457,8 @@ async fn file_pod(f: &mut Federation) -> TestServerGuard {
 						.map(|pod| json!({"task_layer_id": pod["task_layer_id"], "claim_uid": pod["claim_uid"], "bytes": null}))
 						.collect();
 					json!({"boot": Uuid::from_u128(1), "next": 0,
-						"observed_at": chrono::Utc::now().timestamp(), "complete": true,
+						"observed_at": chrono::Utc::now().timestamp(),
+						"settled_at": chrono::Utc::now().timestamp(), "complete": true,
 						"snapshot": {"pods": pods, "volumes": volumes,
 							"nodes": [{"name": "node", "uid": "n", "boot_id": "b"}]},
 						"observations": []})

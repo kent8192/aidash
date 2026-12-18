@@ -5017,7 +5017,15 @@ class StartupAdmissionTest(unittest.TestCase):
 
         runner = self.admission_runner('imageVolume')
         runner.kube = Mock(return_value=SimpleNamespace(returncode=0, stdout=b''))
-        runner.kube_json = Mock(side_effect=[{'status': {'phase': phase}} for phase in ('Failed', 'Succeeded')])
+        phases = iter(('Failed', 'Succeeded'))
+
+        def kube_json(arguments):
+            # The probe Pod's phases; the pool reads the Pods labelled with its row.
+            if arguments[:2] == ['get', 'pods']:
+                return {'items': []}
+            return {'status': {'phase': next(phases)}}
+
+        runner.kube_json = Mock(side_effect=kube_json)
         runner.activate_execution_pods()
         self.assertIn('ImageVolume probe failed', runner.execution_pods.admission_error)
 

@@ -20,6 +20,7 @@ fn complete_snapshot(
 		"boot": Uuid::new_v4(),
 		"next": 1,
 		"observed_at": observed_at,
+		"settled_at": observed_at,
 		"complete": true,
 		"snapshot": {
 			"pods": pods,
@@ -499,4 +500,84 @@ async fn hand_over_fences_stale_renewal_and_preserves_generation(
 	assert_eq!(active_after.state, PodState::Running);
 	assert_eq!(active_after.generation, resumed.fence.pod_generation);
 	assert!(active_after.lease_expires_at.is_some());
+}
+
+/// E2E run 8 (#1731): an `EnsurePod` slower than a lease holds the Runner's
+/// `settled_at` back while `observed_at` moves on. A listed Pod renews its
+/// lease from `observed_at`; a Pod asked for after `settled_at` is not gone
+/// by its absence until the call settles.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_slow_ensure_holds_back_absence_but_not_the_lease(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let reply = Arc::new(Mutex::new(Value::Null));
+	let endpoint = observation_runner(reply.clone()).await;
+	let rig = Rig::new(&db, Some(&endpoint)).await;
+	let now = Utc::now();
+	let listed_task = rig.task().await;
+	let (listed, listed_placed) = rig.place(listed_task).await;
+	let pending_task = rig.task().await;
+	let (pending, pending_placed) = rig.place(pending_task).await;
+	{
+		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+		for (layer, placed, ago) in [(listed, &listed_placed, 60), (pending, &pending_placed, 10)] {
+			lifecycle::record_ensured(
+				&mut tx,
+				layer,
+				placed.fence.pod_generation,
+				now - chrono::Duration::seconds(ago),
+			)
+			.await
+			.unwrap();
+		}
+		tx.commit().await.unwrap();
+	}
+	let reply_at = |settled_at: i64| {
+		json!({
+			"boot": Uuid::new_v4(),
+			"next": 1,
+			"observed_at": now.timestamp(),
+			"settled_at": settled_at,
+			"complete": true,
+			"snapshot": {
+				"pods": [{
+					"pod_id": listed_placed.fence.pod_id,
+					"task_layer_id": listed,
+					"pod_generation": listed_placed.fence.pod_generation,
+					"task_generation": listed_placed.fence.task_generation,
+					"uid": "uid-listed",
+					"node": "node-slow",
+					"ready": true,
+					"claim_uid": "claim-listed",
+					"reservation": null,
+					"capacity": null
+				}],
+				"volumes": [{"task_layer_id": listed, "claim_uid": "claim-listed", "bytes": 21474836480_u64}],
+				"nodes": [{"name": "node-slow", "uid": "node-slow-uid", "boot_id": "boot-1"}]
+			},
+			"observations": []
+		})
+	};
+	// Another ensure started 46 s ago and has not returned.
+	*reply.lock().unwrap() = reply_at((now - chrono::Duration::seconds(47)).timestamp());
+	observations::poll(&rig.store).await.unwrap();
+	let pod = rig.slot(listed).await.pod.unwrap();
+	assert_eq!(pod.state, PodState::Running);
+	assert!(
+		pod.lease_expires_at
+			.is_some_and(|lease| lease > now + chrono::Duration::seconds(20)),
+		"the lease counts from observed_at, not from the pending call: {:?}",
+		pod.lease_expires_at
+	);
+	let waiting = rig.slot(pending).await.pod.unwrap();
+	assert_eq!(waiting.state, PodState::Provisioning);
+	assert_eq!(waiting.generation, pending_placed.fence.pod_generation);
+	// The call returned and the Pod is still not listed: now it is gone.
+	*reply.lock().unwrap() = reply_at(now.timestamp());
+	observations::poll(&rig.store).await.unwrap();
+	let gone = rig.slot(pending).await.pod.unwrap();
+	assert!(
+		gone.state == PodState::Lost || gone.generation > pending_placed.fence.pod_generation,
+		"an unlisted Pod asked for before settled_at is gone: {gone:?}"
+	);
 }
