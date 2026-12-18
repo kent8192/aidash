@@ -68,7 +68,6 @@ fn local_run_record(
 		revision: 0,
 		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		created_at: Utc::now(),
 		updated_at: Utc::now(),
 		observed_input_seq: 0,

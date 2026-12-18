@@ -302,7 +302,7 @@ pub(super) async fn publish_batch(
 		)
 		.to_owned();
 	let mut live = owner.clone();
-	live.and_where(Expr::col((a("r"), a("lease_until"))).gt(Expr::current_timestamp()));
+	live.and_where(crate::apps::execution::models::RunLease::live("r"));
 	let state = Expr::case()
 		.when(
 			Expr::exists(owner),
@@ -316,7 +316,10 @@ pub(super) async fn publish_batch(
 			"GREATEST".into_iden(),
 			vec![
 				Expr::current_timestamp().into(),
-				Expr::col((a("r"), a("lease_until"))).into(),
+				Expr::cust(
+					"(SELECT run_leases.until FROM run_leases WHERE run_leases.run_id = r.id)",
+				)
+				.into(),
 			],
 		))
 		.from_as(a("task_executions"), a("r"))

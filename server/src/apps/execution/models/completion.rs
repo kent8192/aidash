@@ -1,14 +1,12 @@
 //! Fenced execution completion on a caller-owned native transaction.
 use super::Run;
 use crate::{Error, Result};
-use chrono::{DateTime, Utc};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::Model;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, Func, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
-	SimpleExpr,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -27,13 +25,7 @@ impl Run {
 			.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
 		let (sql, values) = Query::select()
 			.expr_as(
-				Func::coalesce(vec![
-					Expr::col("lease_until").gt(SimpleExpr::FunctionCall(
-						"clock_timestamp".into_iden(),
-						vec![],
-					)),
-					Expr::value(false).into(),
-				]),
+				Expr::cust(super::RunLease::live_now_sql(Self::table_name())),
 				Alias::new("leased"),
 			)
 			.from(Alias::new(Self::table_name()))
@@ -55,20 +47,17 @@ impl Run {
 					&crate::domain::RecoveryState::default(),
 				)?),
 			)
-			.value_expr(Alias::new("error"), Expr::value(None::<String>))
+			.value_expr(Alias::new("causes"), Expr::cust("causes - 'current_wait'"))
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(reinhardt::query::Expr::value(1_i64)),
 			)
 			.value_expr(Alias::new("lease_owner"), Expr::value(None::<Uuid>))
-			.value_expr(
-				Alias::new("lease_until"),
-				Expr::value(None::<DateTime<Utc>>),
-			)
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.and_where(Expr::col("id").eq(Expr::value(id)))
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
+		super::RunLease::clear(tx, id).await?;
 		super::HumanRequest::close_for_run(tx, id).await?;
 		let task_id: Option<Uuid> = crate::database::native::query_scalar(
 			&Query::select()

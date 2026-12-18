@@ -1927,7 +1927,6 @@ fn fixture() -> Fixture {
 		control_source: Default::default(),
 		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 	let backend = Backend(Arc::new(State {

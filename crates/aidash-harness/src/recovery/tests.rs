@@ -132,7 +132,6 @@ fn repository(now: DateTime<Utc>) -> Repository {
 			control_source: Default::default(),
 			causes: Default::default(),
 			lease_owner: Some(token),
-			lease_until: Some(now + chrono::Duration::seconds(60)),
 			updated_at: now,
 		})),
 	}

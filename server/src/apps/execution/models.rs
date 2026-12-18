@@ -28,6 +28,8 @@ pub use invocations::Invocation;
 pub(crate) mod input_ledger;
 mod run_inputs;
 pub use run_inputs::RunInput;
+mod run_leases;
+pub use run_leases::RunLease;
 mod runs;
 pub use runs::Run;
 

@@ -397,7 +397,7 @@ async fn remote_runs_share_the_receiving_node_default(
 			"home_node":"aidash://home", "agent_id":"agent", "agent_version":"1",
 			"phase":"READY", "control":"ACTIVE", "step":0, "revision":0,
 			"observed_input_seq":0, "ledger_worker_ready":true, "error":null,
-			"lease_owner":null, "lease_until":null, "updated_at":Utc::now(),
+			"lease_owner":null, "updated_at":Utc::now(),
 			"context":aidash_domain::context::Context::default(),
 			"pending":{"state_version":1,"data":{},"recovery":{"retry":null,"lease_recoveries":0}}
 		}))
@@ -616,7 +616,7 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 		"id":Uuid::new_v4(), "task_id":Uuid::new_v4(), "thread_id":thread, "node":node,
 		"home_node":format!("aidash://receiver/{node}"), "agent_id":"agent", "agent_version":"1",
 		"phase":"READY", "control":"ACTIVE", "step":0, "revision":0, "observed_input_seq":0,
-		"ledger_worker_ready":true, "error":null, "lease_owner":null, "lease_until":null,
+		"ledger_worker_ready":true, "error":null, "lease_owner":null,
 		"updated_at":now, "context":aidash_domain::context::Context::default(),
 		"pending":{"state_version":1,"data":{},"recovery":{"retry":null,"lease_recoveries":0}}
 	}))

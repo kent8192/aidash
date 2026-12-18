@@ -542,12 +542,12 @@ async fn recovering_an_expired_lease_finalizes_its_dispatched_attempts(
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
 	sqlx::query(
 		&Query::update()
-			.table(Alias::new("task_executions"))
+			.table(Alias::new("run_leases"))
 			.value_expr(
-				Alias::new("lease_until"),
+				Alias::new("until"),
 				Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 SECOND'"),
 			)
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
+			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(store.pool.fixture_driver())
@@ -1568,12 +1568,12 @@ async fn retried_model_calls_record_late_usage_once_under_the_original_owner(
 	assert!(store.lease_run(Uuid::new_v4(), 30).await.unwrap().is_none());
 	sqlx::query(
 		&Query::update()
-			.table(Alias::new("task_executions"))
+			.table(Alias::new("run_leases"))
 			.value_expr(
-				Alias::new("lease_until"),
+				Alias::new("until"),
 				Expr::value(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH),
 			)
-			.and_where(Expr::col("id").eq(Expr::value(run.id)))
+			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(store.pool.fixture_driver())

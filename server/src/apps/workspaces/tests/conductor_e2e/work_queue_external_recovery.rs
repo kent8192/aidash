@@ -544,12 +544,12 @@ async fn exhaust_run_lease_recovery(s: &Scenario, target_run_id: Uuid) {
 				);
 			}
 			let sql = Query::update()
-				.table(Alias::new("task_executions"))
+				.table(Alias::new("run_leases"))
 				.value(
-					Alias::new("lease_until"),
+					Alias::new("until"),
 					Expr::value(Utc::now() - Span::seconds(5)),
 				)
-				.and_where(Expr::col("id").eq(Expr::value(target_run_id)))
+				.and_where(Expr::col("run_id").eq(Expr::value(target_run_id)))
 				.to_string(PostgresQueryBuilder);
 			query(&sql)
 				.execute(s.runtime.store.pool.in_scope(&TEST_FIXTURE))

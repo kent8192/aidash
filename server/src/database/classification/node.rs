@@ -186,6 +186,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "inference_attempts"
 		| "invocations"
 		| "run_inputs"
+		| "run_leases"
 		| "run_task_snapshots"
 		| "subnode_operation_receipts" => Link("run_id", Run),
 		"generation_budgets" => Link("request_id", Request),

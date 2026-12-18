@@ -4,7 +4,7 @@
 use super::Store;
 use super::targeted_leases::run_fixtures::{self, run};
 use crate::apps::execution::models::{
-	Run as Record,
+	Run as Record, RunLease,
 	states::{RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
@@ -50,12 +50,23 @@ async fn world(database: DatabaseFixture, run: Record) -> World {
 		control: RunControl::Active,
 		pending: run_fixtures::pending(state, RecoveryState::default()).into(),
 		lease_owner: Some(worker),
-		lease_until: Some(Utc::now() + Duration::minutes(1)),
 		..run
 	};
 	let mut db = database.lease.handle();
 	Record::objects()
 		.create_with_conn(&mut db, &record)
+		.await
+		.unwrap();
+	RunLease::objects()
+		.create_with_conn(
+			&mut db,
+			&RunLease {
+				run_id: record.id,
+				tenant: record.tenant.clone(),
+				owner: worker,
+				until: Utc::now() + Duration::minutes(1),
+			},
+		)
 		.await
 		.unwrap();
 	let world = World {

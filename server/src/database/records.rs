@@ -142,7 +142,6 @@ record!(
 		ledger_worker_ready,
 		control_revision,
 		lease_owner,
-		lease_until,
 		updated_at
 	},
 	phase = |row| text(row, "phase"),

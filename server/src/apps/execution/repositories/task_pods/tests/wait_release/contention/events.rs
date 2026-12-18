@@ -21,6 +21,7 @@ enum Dependency {
 impl Queue {
 	async fn renew_reader(&self) {
 		let worker = self.reader.lease_owner.unwrap();
+		let before = self.lease_until(self.reader.id).await;
 		let start = std::time::Instant::now();
 		assert!(
 			self.rig
@@ -36,12 +37,21 @@ impl Queue {
 			.await
 			.unwrap();
 		assert_eq!(reader.lease_owner, Some(worker));
-		assert!(reader.lease_until > self.reader.lease_until);
+		assert!(self.lease_until(reader.id).await > before);
 		eprintln!(
 			"reader={} lease renewed in {:?}",
 			reader.id,
 			start.elapsed()
 		);
+	}
+
+	async fn lease_until(&self, run: Uuid) -> Option<chrono::DateTime<chrono::Utc>> {
+		let mut tx = self.rig.store.pool.begin(&self.rig.scope).await.unwrap();
+		let until = crate::apps::execution::models::RunLease::deadline(tx.as_mut(), run)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		until
 	}
 
 	async fn notify(&self, queue: &mut Access, receiver: Uuid) {

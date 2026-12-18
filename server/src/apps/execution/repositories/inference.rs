@@ -19,8 +19,8 @@ use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, execution::convert_values};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait as _, Func, IntoIden, JoinType, LockBehavior, LockType,
-	Order, PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, Expr, ExprTrait as _, Func, IntoIden, JoinType, LockBehavior, LockType, Order,
+	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -319,17 +319,9 @@ pub(crate) async fn close_orphans(
 		Query::select()
 			.column((Alias::new("task_executions"), Alias::new("id")))
 			.from(Alias::new("task_executions"))
-			.cond_where(
-				Condition::any()
-					.add(
-						Expr::col((Alias::new("task_executions"), Alias::new("lease_until")))
-							.is_null(),
-					)
-					.add(
-						Expr::col((Alias::new("task_executions"), Alias::new("lease_until")))
-							.lte(Expr::current_timestamp()),
-					),
-			)
+			.and_where(crate::apps::execution::models::RunLease::open(
+				"task_executions",
+			))
 			.and_where(Expr::exists(
 				Query::select()
 					.expr(Expr::value(1_i64))

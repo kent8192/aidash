@@ -343,7 +343,7 @@ impl World {
 			response_epoch: epoch,
 			..Default::default()
 		}));
-		sqlx::query("UPDATE task_executions SET pending = $1, phase = 'TOOL_CALL', control = 'ACTIVE', lease_owner = NULL, lease_until = NULL WHERE id = $2")
+		sqlx::query("WITH released AS (DELETE FROM run_leases WHERE run_id = $2) UPDATE task_executions SET pending = $1, phase = 'TOOL_CALL', control = 'ACTIVE', lease_owner = NULL WHERE id = $2")
             .bind(encode(&state, &recovery).unwrap()).bind(run_id)
             .execute(self.f.store.pool.fixture_driver()).await.unwrap();
 		format!("{run_id}:{epoch}:0")

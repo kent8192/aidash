@@ -166,6 +166,22 @@ async fn exec(s: &Scenario, sql: &str) {
 	tx.commit().await.unwrap();
 }
 
+/// Each Run's lease owner and lease clock, read in one snapshot: the clock
+/// lives apart from the Run (#1847), and a release clears both at once.
+async fn lease_clocks(
+	s: &Scenario,
+) -> BTreeMap<Uuid, (Option<Uuid>, Option<chrono::DateTime<Utc>>)> {
+	sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<chrono::DateTime<Utc>>)>(
+		"SELECT r.id, r.lease_owner, l.until FROM task_executions r LEFT JOIN run_leases l ON l.run_id = r.id",
+	)
+		.fetch_all(s.runtime.store.pool.fixture_driver())
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|(id, owner, until)| (id, (owner, until)))
+		.collect()
+}
+
 async fn pod_capacity_wait(s: &Scenario, task: Uuid, kind: &str) {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let marker = Query::insert()
@@ -1143,7 +1159,9 @@ async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_
 	exec(
 		&s,
 		&format!(
-			"UPDATE task_executions SET updated_at = now() - interval '15 seconds', lease_owner = gen_random_uuid(), lease_until = now() + interval '5 minutes' WHERE id IN ({ids})"
+			"WITH leased AS (UPDATE task_executions SET updated_at = now() - interval '15 seconds', lease_owner = gen_random_uuid() WHERE id IN ({ids}) RETURNING id, tenant, lease_owner) \
+			 INSERT INTO run_leases (run_id, tenant, owner, until) SELECT id, tenant, lease_owner, now() + interval '5 minutes' FROM leased \
+			 ON CONFLICT (run_id) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until"
 		),
 	)
 	.await;
@@ -1158,7 +1176,7 @@ async fn an_item_run_due_for_ten_seconds_without_a_worker_halves_the_queue_once_
 	exec(
 		&s,
 		&format!(
-			"UPDATE task_executions SET lease_owner = NULL, lease_until = NULL WHERE id = '{one}'"
+			"WITH released AS (DELETE FROM run_leases WHERE run_id = '{one}') UPDATE task_executions SET lease_owner = NULL WHERE id = '{one}'"
 		),
 	)
 	.await;

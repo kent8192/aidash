@@ -41,7 +41,7 @@ fn run() -> Run {
         "node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa","agent_id":"agent","agent_version":"1","phase":"READY","control":"ACTIVE",
         "step":4,"revision":7,"observed_input_seq":9,"ledger_worker_ready":true,
         "causes":{"current_wait":{"kind":"database","detail":"saved diagnostic"},"last_transient_error":"database","terminal_cause":null},
-        "lease_owner":Uuid::from_u128(5),"lease_until":"2030-01-01T00:00:00Z","updated_at":"2030-01-01T00:00:00Z",
+        "lease_owner":Uuid::from_u128(5),"updated_at":"2030-01-01T00:00:00Z",
         "context":Context::default(),"pending":{"state_version":1,"data":{},"recovery":{"retry":{"count":3,"at":"2030-01-01T00:00:00Z"},"lease_recoveries":1}}
     })).unwrap().decode().unwrap()
 }

@@ -1742,16 +1742,14 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 	)
 	.await
 	.unwrap();
+	// The lease clock lives in run_leases (#1847); it still rejects a
+	// deadline that never comes or has always passed.
 	let lease_deadline_update = |deadline: &str| {
-		Query::update()
-			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("lease_owner"), Expr::cust("gen_random_uuid()"))
-			.value_expr(
-				Alias::new("lease_until"),
-				Expr::cust(format!("'{deadline}'::timestamptz")),
-			)
-			.and_where(Expr::col(Alias::new("id")).eq(Expr::cust("$1")))
-			.to_string(PostgresQueryBuilder)
+		format!(
+			"INSERT INTO run_leases (run_id, tenant, owner, until) \
+			 SELECT id, tenant, gen_random_uuid(), '{deadline}'::timestamptz FROM task_executions WHERE id = $1 \
+			 ON CONFLICT (run_id) DO UPDATE SET until = EXCLUDED.until"
+		)
 	};
 	for deadline in ["infinity", "-infinity"] {
 		check_rejected(
@@ -1760,7 +1758,7 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 				.execute(f.store.pool.fixture_driver())
 				.await
 				.map(|_| ()),
-			"task_executions_lease",
+			"run_leases_until_finite",
 		);
 	}
 	sqlx::query(&lease_deadline_update("2030-01-01 00:00:00+00"))

@@ -11218,22 +11218,27 @@ async fn stints_record_the_last_lease_holder_and_lease_recoveries(
 	assert!(worker.worker_once().await.unwrap());
 	// Lease writes pass the input ledger gate as an upgraded worker's do.
 	let lease = async |owner: Option<Uuid>| {
-		let (owner, until) = match owner {
-			Some(owner) => (
-				format!("'{owner}'"),
-				"CURRENT_TIMESTAMP + interval '5 minutes'".to_owned(),
-			),
-			None => ("NULL".to_owned(), "NULL".to_owned()),
-		};
 		let mut tx = driver.begin().await.unwrap();
 		sqlx::query("SELECT set_config('aidash.input_ledger_worker', 'true', true)")
 			.execute(&mut *tx)
 			.await
 			.unwrap();
-		sqlx::query(&format!(
-			"UPDATE task_executions SET lease_owner = {owner}, lease_until = {until} WHERE id = '{}'",
-			run.id
-		))
+		// The owner stays on the Run row; the lease clock lives in run_leases.
+		sqlx::query(
+			"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) \
+			 UPDATE task_executions SET lease_owner = $2 WHERE id = $1",
+		)
+		.bind(run.id)
+		.bind(owner)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		sqlx::query(
+			"INSERT INTO run_leases (run_id, tenant, owner, until) \
+			 SELECT id, tenant, lease_owner, CURRENT_TIMESTAMP + interval '5 minutes' \
+			 FROM task_executions WHERE id = $1 AND lease_owner IS NOT NULL",
+		)
+		.bind(run.id)
 		.execute(&mut *tx)
 		.await
 		.unwrap();
