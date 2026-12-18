@@ -200,6 +200,10 @@ async fn lease_page(
 	cursor: &mut RecoveryCursor,
 ) -> Result<Option<Run>> {
 	let now = scope.now().await?;
+	// A successful step moves updated_at forward. Its Run can therefore
+	// reappear after its own key, ahead of older siblings on every scan.
+	// Let the resumed page finish first, then reconsider it on wraparound.
+	let previous = cursor.map(|(_, id)| id);
 	let rows = scope.candidates(target, *cursor).await?;
 	if rows.is_empty() {
 		*cursor = None;
@@ -209,6 +213,9 @@ async fn lease_page(
 	for raw in rows {
 		let m = &raw.metadata;
 		*cursor = Some((m.updated_at, m.id));
+		if target.is_none() && previous == Some(m.id) {
+			continue;
+		}
 		// Cancellation needs no state, so a cancelled Run never waits for a capable worker.
 		let cancelled = m.control == RunControl::Cancelled;
 		let unmet = unmet_capabilities(&raw, scope.capabilities());
