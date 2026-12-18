@@ -69,11 +69,11 @@ fn authority_router(#[from(authority_state)] state: Arc<ModelState>) -> Arc<Rout
 /// 12-17 OCR run saw refused (#1845) are free, and a policy change does not
 /// wait. The recall then comes back through the Run's own authority check.
 #[rstest]
-#[case::fresh_thread(None, false)]
-#[case::empty_dependency(Some(false), false)]
-#[case::lost_run_authority(Some(true), false)]
-#[case::recall_embedding_held(None, true)]
-#[case::run_authority_lost_during_the_recall_embedding(Some(true), true)]
+#[case::fresh_thread((None, false))]
+#[case::empty_dependency((Some(false), false))]
+#[case::lost_run_authority((Some(true), false))]
+#[case::recall_embedding_held((None, true))]
+#[case::run_authority_lost_during_the_recall_embedding((Some(true), true))]
 #[tokio::test]
 async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	#[future] database: DatabaseFixture,
@@ -87,9 +87,11 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 	#[with(_router.clone())]
 	provider: reinhardt::test::fixtures::server::TestServerGuard,
 	runtime_controls: RuntimeControls,
-	#[case] revoke_run: Option<bool>,
-	#[case] during_recall: bool,
+	// Which authority the member loses, and whether its recall embedding is
+	// held while that happens.
+	#[case] authority: (Option<bool>, bool),
 ) {
+	let (revoke_run, during_recall) = authority;
 	let database = database.await;
 	let endpoint = format!("{}/v1", provider.url);
 	let (store, registry, _) = setup_endpoint_window(&database, bounds, &endpoint, 65_536).await;
