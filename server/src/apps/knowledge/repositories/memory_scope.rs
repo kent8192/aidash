@@ -726,12 +726,26 @@ impl MemoryScope for Scope<'_, '_> {
 		units: &[Unit],
 	) -> aidash_application::Result<()> {
 		self.writing().await?;
+		if units.iter().any(|unit| unit.bank != *bank) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		// The caller read these units in an earlier transaction, and a writer
+		// may have corrected one since. Reactivate only the revisions it saw;
+		// a conflict here sends the job back to read them again (ADR 0224).
+		if self.reopened() {
+			let evidence: Vec<_> = units.iter().map(Unit::evidence).collect();
+			units::current_for_run(
+				self.lease,
+				bank.thread,
+				&evidence,
+				self.models.policy.bounds.max_graph_visits,
+				self.models.run,
+			)
+			.await?;
+		}
 		let mut ordered: Vec<_> = units.iter().collect();
 		ordered.sort_by_key(|unit| unit.id);
 		for unit in ordered {
-			if unit.bank != *bank {
-				return Err(aidash_application::Error::Forbidden);
-			}
 			super::memory_decay::reactivate(self.lease, unit.id).await?;
 		}
 		Ok(())

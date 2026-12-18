@@ -2120,15 +2120,19 @@ async fn job_claim(pool: &sqlx::PgPool, job: Uuid) -> (String, Option<Uuid>) {
 /// its model answers, so a Run step can lock the Run and its Thread
 /// meanwhile. A worker that lost its claim during the call publishes nothing
 /// more, and the next claimant replays the recorded answers without another
-/// provider request or a duplicate Unit.
+/// provider request or a duplicate Unit. If the Run moved on during the call,
+/// the stale answer is not published: the job retries, and its next attempt
+/// checks the Run again before any model call.
 #[rstest::rstest]
-#[case::claim_kept(false, false)]
-#[case::claim_lost(true, false)]
-#[case::claim_lost_after_a_published_part(true, true)]
+#[case::claim_kept(false, false, false)]
+#[case::claim_lost(true, false, false)]
+#[case::claim_lost_after_a_published_part(true, true, false)]
+#[case::run_changed(false, false, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn closing_extraction_calls_its_model_outside_any_transaction(
 	#[case] lose_claim: bool,
 	#[case] two_parts: bool,
+	#[case] change_run: bool,
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
@@ -2246,10 +2250,57 @@ async fn closing_extraction_calls_its_model_outside_any_transaction(
 		.expect("the job row is free during the model call")
 		.unwrap();
 	}
+	if change_run {
+		// The Run moved on while the model answered.
+		sqlx::query("UPDATE task_executions SET revision = revision + 1 WHERE id = $1")
+			.bind(run.id)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
 	b.gate.release.notify_one();
 	sweep.await.unwrap().unwrap();
 	let mut all: Vec<String> = parts.iter().map(|text| (*text).to_owned()).collect();
 	all.sort();
+	if change_run {
+		let state = || {
+			let pool = pool.clone();
+			async move {
+				sqlx::query_as::<_, (String, Option<String>)>(
+					"SELECT state, last_error FROM memory_engine_jobs WHERE id = $1",
+				)
+				.bind(job)
+				.fetch_one(&pool)
+				.await
+				.unwrap()
+			}
+		};
+		assert_eq!(
+			state().await,
+			(
+				"pending".to_owned(),
+				Some("sources_changed_during_call".to_owned())
+			),
+			"a stale answer is retried, not settled"
+		);
+		assert!(bank_texts(&b, task.thread_id, &home).await.is_empty());
+		// The next attempt reads the Run again, finds it no longer the
+		// revision the job was scheduled for, and stops before any call.
+		let sent = extraction_requests();
+		sqlx::query("UPDATE memory_engine_jobs SET next_attempt = now() WHERE id = $1")
+			.bind(job)
+			.execute(&pool)
+			.await
+			.unwrap();
+		aidash_server::semantic::worker::sweep(&b.f.store)
+			.await
+			.unwrap();
+		assert_eq!(extraction_requests(), sent);
+		assert_eq!(state().await.0, "blocked");
+		assert!(bank_texts(&b, task.thread_id, &home).await.is_empty());
+		b.close().await;
+		return;
+	}
 	if !lose_claim {
 		assert_eq!(job_claim(&pool, job).await.0, "complete");
 		assert_eq!(bank_texts(&b, task.thread_id, &home).await, all);

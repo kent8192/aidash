@@ -305,9 +305,6 @@ pub struct Transaction {
 	scope: Option<Box<TenancyScope>>,
 	borrowed: Option<Arc<()>>,
 	outstanding: Option<Arc<()>>,
-	/// The owner counts once toward its task's open transactions (ADR 0224);
-	/// a loan of the same executor does not.
-	_held: Option<super::provider_io::Held>,
 }
 
 impl std::ops::Deref for Transaction {
@@ -323,14 +320,20 @@ impl std::ops::DerefMut for Transaction {
 }
 
 impl Transaction {
-	fn new(executor: Box<poison::Remembering>, pool: Pool, scope: Option<TenancyScope>) -> Self {
+	fn new(
+		mut executor: Box<poison::Remembering>,
+		pool: Pool,
+		scope: Option<TenancyScope>,
+	) -> Self {
+		// The executor carries the count, so a loan or `into_executor` moves it
+		// along instead of counting twice or dropping it early (ADR 0224).
+		executor.hold();
 		Self {
 			executor: Some(executor),
 			pool,
 			scope: scope.map(Box::new),
 			borrowed: None,
 			outstanding: None,
-			_held: Some(super::provider_io::Held::enter()),
 		}
 	}
 	fn active(&self) -> &poison::Remembering {
@@ -365,7 +368,6 @@ impl Transaction {
 			scope: self.scope.clone(),
 			borrowed: Some(token),
 			outstanding: None,
-			_held: None,
 		}
 	}
 	pub(crate) fn restore(&mut self, lent: Self) {
