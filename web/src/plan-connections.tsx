@@ -139,6 +139,7 @@ export function PlanConnectionsPage({
   const status = usePlanConnection(tenant, subject);
   const [pending, setPending] = useState<{
     authorizationUrl: string;
+    manual?: boolean;
     listening: boolean;
   } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -509,6 +510,7 @@ export function PlanConnectionsPage({
                   if (!pending.listening || !flow || !holds(flow)) return;
                   flow.popup = window.open(pending.authorizationUrl, "_blank");
                   if (flow.popup) event.preventDefault();
+                  else setPending({ ...pending, manual: true });
                 }}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -518,11 +520,15 @@ export function PlanConnectionsPage({
               {pending.listening ? (
                 <>
                   <Hint role="status">
-                    {ja
-                      ? "ブラウザで許可すると、自動で接続を完了します。この画面のままお待ちください。"
-                      : "Approve in the browser and Aidash completes the connection automatically. Keep this page open."}
+                    {pending.manual
+                      ? ja
+                        ? "自動接続用のウィンドウを開けませんでした。ブラウザで許可した後、下の欄に戻り先の URL を貼り付けてください。"
+                        : "The authorization popup was blocked. After consent, paste the callback URL below."
+                      : ja
+                        ? "ブラウザで許可すると、自動で接続を完了します。この画面のままお待ちください。"
+                        : "Approve in the browser and Aidash completes the connection automatically. Keep this page open."}
                   </Hint>
-                  <details>
+                  <details open={pending.manual}>
                     <summary className="cursor-pointer text-sm">
                       {ja
                         ? "自動で完了しない場合（別のマシンのブラウザなど）"
