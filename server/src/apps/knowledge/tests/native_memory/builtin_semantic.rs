@@ -63,7 +63,7 @@ fn builtin_semantic_router(
 					let replay = replay_reflection.load(Ordering::SeqCst);
 					async move {
 						assert_eq!(request["reasoning_effort"], "high");
-                        let call = reflections.fetch_add(1, Ordering::SeqCst);
+						let call = reflections.fetch_add(1, Ordering::SeqCst);
 						if replay && call == 0 {
 							return reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE);
 						}
@@ -71,11 +71,7 @@ fn builtin_semantic_router(
 							request["messages"][1]["content"].as_str().unwrap(),
 						).unwrap();
 						let unit = &context["context"][0];
-						let step = if replay && call % 2 == 1 {
-							json!({"step":"recall","query":{"text":"water","time":null,"kinds":[],"max_tokens":8192}})
-						} else {
-							json!({"step":"answer","reflection":{"text":"The office plants need water.","evidence":[{"kind":"unit","bank":unit["bank"],"id":unit["id"],"revision":unit["revision"]}]}})
-						};
+						let step = json!({"step":"answer","reflection":{"text":"The office plants need water.","evidence":[{"kind":"unit","bank":unit["bank"],"id":unit["id"],"revision":unit["revision"]}]}});
 						reinhardt::Response::ok()
 							.with_json(&json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":step.to_string()}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}))
 							.unwrap()
@@ -518,6 +514,44 @@ pub(super) async fn missing_vector_replay(
 	fixture: BuiltinSemanticProvider,
 ) {
 	let store = &f.store;
+	let worker = Uuid::new_v4();
+	let leased = store.lease_run(worker, 120).await.unwrap().unwrap();
+	assert_eq!(leased.id, run.id);
+	let run = leased;
+	// Reflection inference belongs to the worker's open Stint.
+	let execution = Query::select()
+		.expr(Expr::value(Uuid::new_v4()))
+		.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+		.expr(Expr::current_timestamp())
+		.column(Alias::new("lease_owner"))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+		.to_owned();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(execution)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
 	let vector = index_change(endpoint, 1, true, false).spec.vector;
 	let transport = aidash_server::bootstrap::semantic_transport(store);
 	let (point, collection, payload): (Uuid, String, serde_json::Value) =
@@ -544,44 +578,55 @@ pub(super) async fn missing_vector_replay(
 	};
 	let tools = aidash_server::tool::builtins();
 	let reflect = &tools["memory_reflect"];
-	let query = json!({"text":"irrigation","time":null,"kinds":[],"max_tokens":8192});
+	let query = json!({"text":"water","time":null,"kinds":[],"max_tokens":8192});
 	fixture
 		.state
 		.replay_reflection
 		.store(true, Ordering::SeqCst);
 	let embeddings = || fixture.state.embedding_calls.load(Ordering::SeqCst);
 	let before = embeddings();
-	assert!(
-		reflect
-			.invoke(&ctx, query.clone(), "missing-vector")
-			.await
-			.is_err()
-	);
+	let failed = reflect
+		.invoke(&ctx, query.clone(), "missing-vector")
+		.await
+		.unwrap();
+	assert_eq!(failed["error"]["kind"], "memory_unavailable");
 	assert_eq!(fixture.state.reflection_calls.load(Ordering::SeqCst), 1);
 	assert_eq!(embeddings(), before + 1);
 	transport
 		.upsert(&vector, &collection, point, &[0., 1., 0.], payload)
 		.await
 		.unwrap();
-	let pool = store.pool.fixture_driver();
-	let operation: Uuid = sqlx::query_scalar(
-		"SELECT operation_id FROM memory_model_attempts WHERE thread_index_fallback",
+	let operation: Uuid = aidash_server::database::native::query_scalar(
+		&Query::select()
+			.column(Alias::new("operation_id"))
+			.from(Alias::new("memory_model_attempts"))
+			.and_where(Expr::col("thread_index_fallback").eq(Expr::value(true)))
+			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_one(pool)
+	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.expect("the required reflection call recorded the keyword fallback");
-	sqlx::query(
-		"UPDATE memory_model_attempts SET created_at=now()-interval '1 hour' WHERE operation_id=$1",
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	aidash_server::database::native::query(
+		&Query::update()
+			.table(Alias::new("memory_model_attempts"))
+			.value(
+				Alias::new("created_at"),
+				Expr::value(chrono::Utc::now() - chrono::Duration::hours(1)),
+			)
+			.and_where(Expr::col("operation_id").eq(Expr::value(operation)))
+			.to_string(PostgresQueryBuilder),
 	)
-	.bind(operation)
-	.execute(pool)
+	.execute(&mut *tx)
 	.await
 	.unwrap();
-	reflect.invoke(&ctx, query, "missing-vector").await.unwrap();
-	assert_eq!(fixture.state.reflection_calls.load(Ordering::SeqCst), 3);
+	tx.commit().await.unwrap();
+	let replayed = reflect.invoke(&ctx, query, "missing-vector").await.unwrap();
+	assert!(replayed.get("error").is_none(), "{replayed}");
+	assert_eq!(fixture.state.reflection_calls.load(Ordering::SeqCst), 2);
 	assert_eq!(
 		embeddings(),
-		before + 2,
-		"only the follow-up recall embeds on replay"
+		before + 1,
+		"replay must retain keyword fallback even after vector repair"
 	);
 }
