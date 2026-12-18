@@ -793,7 +793,6 @@ async fn record_capacity(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::database::sweep;
 
 	/// The poll reply in the shape the Runner sends it (#1731 contract),
 	/// with every Pod fact the server records (#1503).

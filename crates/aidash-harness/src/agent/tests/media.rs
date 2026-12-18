@@ -449,6 +449,7 @@ async fn recent_image_limit_only_charges_older_selections(
 				images: Some(cap),
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
@@ -605,6 +606,7 @@ async fn a_batch_at_the_image_cap_leaves_intervening_audio_in_place() {
 				batch_image_eviction: true,
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()
@@ -637,6 +639,7 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 				images: Some(ImageCap::Four),
 				..Default::default()
 			},
+			task_state: false,
 			salt_version: 1,
 		}),
 		..Default::default()

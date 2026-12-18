@@ -39,24 +39,42 @@ pub(crate) async fn in_other_cell<F: Future>(work: F) -> F::Output {
 }
 
 impl Pool {
-	pub(crate) async fn begin_audit(&self, scope: &TenancyScope) -> Result<Transaction> {
-		let mut audit = USE.scope(Use::Audit, self.begin(scope)).await?;
-		// An audit cursor, a unique key or a reference can be held by the
-		// caller. Fail before disclosure or dispatch if evidence cannot commit.
-		crate::database::authority_change::limit_locks(
-			&mut *audit,
-			std::time::Duration::from_secs(1),
+	#[track_caller]
+	pub(crate) fn begin_audit<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Transaction>> + use<'a> {
+		let site = std::panic::Location::caller();
+		async move {
+			let mut audit = USE.scope(Use::Audit, self.open(scope, false, site)).await?;
+			// An audit cursor, a unique key or a reference can be held by the
+			// caller. Fail before disclosure or dispatch if evidence cannot commit.
+			crate::database::authority_change::limit_locks(
+				&mut *audit,
+				std::time::Duration::from_secs(1),
+			)
+			.await?;
+			Ok(audit)
+		}
+	}
+
+	#[track_caller]
+	pub(crate) fn begin_under_lease<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Transaction>> + use<'a> {
+		USE.scope(
+			Use::Lease,
+			self.open(scope, false, std::panic::Location::caller()),
 		)
-		.await?;
-		Ok(audit)
 	}
 
-	pub(crate) async fn begin_under_lease(&self, scope: &TenancyScope) -> Result<Transaction> {
-		USE.scope(Use::Lease, self.begin(scope)).await
-	}
-
-	pub(crate) async fn begin_in_cell(&self, scope: &TenancyScope) -> Result<Transaction> {
-		in_other_cell(self.begin(scope)).await
+	#[track_caller]
+	pub(crate) fn begin_in_cell<'a>(
+		&'a self,
+		scope: &'a TenancyScope,
+	) -> impl Future<Output = Result<Transaction>> + use<'a> {
+		in_other_cell(self.open(scope, false, std::panic::Location::caller()))
 	}
 
 	pub(crate) async fn serializable_in_cell(&self, scope: &TenancyScope) -> Result<Transaction> {

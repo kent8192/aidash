@@ -74,6 +74,10 @@ pub struct Route {
 pub struct Pin {
 	pub features: Features,
 	pub salt_version: u32,
+	/// Older V5 Runs sent the complete Task in the first message. Keep their
+	/// rendering on resume, including after compaction (ADR 0203).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub task_state: bool,
 }
 
 impl Context {
@@ -114,6 +118,7 @@ impl Context {
 		}
 		self.cache_pin = Some(Pin {
 			features: route.features,
+			task_state: route.features.rendering,
 			salt_version,
 		});
 	}
@@ -168,6 +173,7 @@ mod tests {
 		let mut recovered: Context = serde_json::from_value(stored.clone()).unwrap();
 		recovered.pin_native_cache(&[], 9);
 		assert_eq!(recovered.cache_pin.unwrap().salt_version, 7);
+		assert!(!recovered.cache_pin.unwrap().task_state);
 		assert_eq!(recovered.cache_features().images, Some(ImageCap::Four));
 		assert!(!recovered.cache_features().batch_image_eviction);
 		assert!(
@@ -257,6 +263,7 @@ mod tests {
 		let mut restarted: Context = serde_json::from_slice(&saved).unwrap();
 		restarted.pin_native_cache(&[], 8);
 		assert_eq!(restarted.cache_pin, run.cache_pin);
+		assert_eq!(restarted.cache_pin.unwrap().task_state, features.rendering);
 		assert_eq!(restarted.cache_pin.unwrap().salt_version, 7);
 		let newer = EntityRef {
 			version: "1.0.1".into(),

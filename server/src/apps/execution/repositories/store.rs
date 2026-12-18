@@ -2515,6 +2515,33 @@ impl Store {
 		remote_run_fence: Option<(Uuid, i64)>,
 		abandon: &[Uuid],
 	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
+		crate::database::contention::operation(
+			"complete",
+			self.complete_unlabelled(
+				tx,
+				id,
+				owner,
+				key,
+				completion,
+				publication,
+				remote_run_fence,
+				abandon,
+			),
+		)
+		.await
+	}
+	#[allow(clippy::too_many_arguments)]
+	async fn complete_unlabelled(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		id: Uuid,
+		owner: &str,
+		key: &str,
+		completion: &aidash_domain::deliverable::Completion,
+		publication: Publication,
+		remote_run_fence: Option<(Uuid, i64)>,
+		abandon: &[Uuid],
+	) -> Result<(Task, aidash_domain::deliverable::Completion)> {
 		nonempty(key, "idempotency key")?;
 		let card = settlement::lock_card(&mut **tx, id).await?;
 		let t = finalization::task(tx, id).await?;
@@ -3771,6 +3798,19 @@ impl Store {
 		worker: Uuid,
 		seconds: i32,
 	) -> Result<bool> {
+		crate::database::contention::operation(
+			"renew_lease",
+			self.renew_lease_unlabelled(scope, id, worker, seconds),
+		)
+		.await
+	}
+	async fn renew_lease_unlabelled(
+		&self,
+		scope: &TenancyScope,
+		id: Uuid,
+		worker: Uuid,
+		seconds: i32,
+	) -> Result<bool> {
 		// Housekeeping beside the step, which decides nothing from what it
 		// sees: a commit must not refuse it, or swallow the step's one Stale
 		// report (ADR 0153).
@@ -3948,6 +3988,7 @@ impl Store {
 		if saved.phase().is_terminal() {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
 			super::subnodes::lock_for_end(tx, saved.id).await?;
+			InferenceUsage::abandon_at_end(tx.as_mut(), saved.id).await?;
 			HumanRequestRecord::close_for_run(tx.as_mut(), saved.id).await?;
 			crate::authorization::execution::conductor::journal::record_run_ended_in(
 				&mut **tx,
@@ -4076,6 +4117,18 @@ impl Store {
 		run: &RunMetadata,
 		worker: Uuid,
 	) -> Result<()> {
+		crate::database::contention::operation(
+			"cancel",
+			self.cancel_owned_unlabelled(scope, run, worker),
+		)
+		.await
+	}
+	async fn cancel_owned_unlabelled(
+		&self,
+		scope: &TenancyScope,
+		run: &RunMetadata,
+		worker: Uuid,
+	) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?;
 		crate::transactions::gate::read_in(&mut tx).await?;
 		RunRecord::worker_context(tx.as_mut()).await?;
@@ -4095,7 +4148,7 @@ impl Store {
 		let valid: Option<Uuid> = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
-			crate::database::native::query_scalar(&reinhardt::query::Query::select()
+			let sql = reinhardt::query::Query::select()
 				.expr(reinhardt::query::SimpleExpr::from(
 					reinhardt::query::Expr::col(reinhardt::query::Alias::new("id")),
 				))
@@ -4105,9 +4158,13 @@ impl Store {
                 .and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
                 .lock(reinhardt::query::LockType::Update)
                 .lock_behavior(reinhardt::query::LockBehavior::Nowait)
-				.to_string(reinhardt::query::PostgresQueryBuilder))
-		.scalar_optional(&mut *tx)
-		.await?
+				.to_string(reinhardt::query::PostgresQueryBuilder);
+			crate::database::contention::row(
+				"task_executions",
+				run.id,
+				crate::database::native::query_scalar(&sql).scalar_optional(&mut *tx),
+			)
+			.await?
 		};
 		if valid.is_none() {
 			return Err(Error::Conflict("worker lease lost".into()));
@@ -4278,6 +4335,7 @@ impl Store {
 				return Err(Error::Conflict("worker lease lost".into()));
 			}
 		};
+		InferenceUsage::abandon_at_end(tx.as_mut(), run.id).await?;
 		let run_phase = match phase {
 			"COMPLETED" => RunPhase::Completed,
 			"FAILED" => RunPhase::Failed,

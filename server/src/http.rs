@@ -514,10 +514,10 @@ impl Middleware for Gateway {
 		if let Some(parent) = crate::telemetry::remote_parent(&request.headers) {
 			let _ = span.set_parent(parent);
 		}
-		let response = self
-			.process_in_span(request, next)
-			.instrument(span.clone())
-			.await;
+		let response =
+			crate::database::contention::operation("http", self.process_in_span(request, next))
+				.instrument(span.clone())
+				.await;
 		if let Ok(response) = &response {
 			span.record("http.status", response.status.as_u16());
 		}

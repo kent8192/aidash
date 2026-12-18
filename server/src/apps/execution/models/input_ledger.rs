@@ -206,9 +206,13 @@ impl RunInput {
 			row.lock(LockType::NoKeyUpdate);
 		}
 		let (sql, values) = row.build(PostgresQueryBuilder);
-		tx.fetch_optional(&sql, convert_values(values))
-			.await?
-			.ok_or_else(|| Error::NotFound("run".into()))?;
+		crate::database::contention::row(
+			"task_executions",
+			run,
+			tx.fetch_optional(&sql, convert_values(values)),
+		)
+		.await?
+		.ok_or_else(|| Error::NotFound("run".into()))?;
 		Self::read_run(tx, run).await
 	}
 

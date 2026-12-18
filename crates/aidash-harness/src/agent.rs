@@ -1966,7 +1966,7 @@ impl<'a> Executor<'a> {
 						);
 				}
 				let in_history = deferred && run.context.exposure.in_history();
-				let compatibility_rebuild = deferred && !in_history && !run.context.exposure.pending.is_empty();
+				let mut compatibility_rebuild = deferred && !in_history && !run.context.exposure.pending.is_empty();
 				if !isolated && !in_history {
 					run.context.exposure.activate();
 				}
@@ -2036,6 +2036,7 @@ impl<'a> Executor<'a> {
 				};
 				let mut source_instruction_slots = std::collections::BTreeMap::<String, [usize; 2]>::new();
 				let mut instruction_fragments: Vec<(&str, String)> = Vec::new();
+				let release_loads = (!deferred && !isolated).then(|| cache::release_loads(&run.context));
 				for source in source_plan
 					.iter()
 					.filter(|source| source.phase == ContextSourcePhase::Instructions)
@@ -2049,6 +2050,20 @@ impl<'a> Executor<'a> {
 						let (text, observed) = self
 							.revisioned_instruction_source(run, token, &binding_digest, source, source_frame)
 							.await?;
+						// Outside deferred exposure, skill_load updates the pinned
+						// record directly. There is no pending Exposure Entry. Only
+						// a newer record that actually changed the instruction text
+						// permits a compatibility rebuild under the same bindings.
+						if !deferred
+							&& let SkillRead::Retrieved(Some(current)) = &observed
+							&& let Some(previous) = run.context.source_observation.as_ref()
+							&& previous.binding_digest == binding_digest
+							&& let Some(old) = &previous.skill
+							&& current.revision > old.revision
+							&& current.digest != old.digest
+						{
+							compatibility_rebuild = true;
+						}
 						skill_read = observed;
 						text
 					} else {
@@ -2058,6 +2073,9 @@ impl<'a> Executor<'a> {
 							.unwrap_or_default()
 					};
 					instruction_fragments.push((source.contribution_slot.as_str(), text));
+				}
+				if let Some(loads) = release_loads {
+					compatibility_rebuild |= cache::release_head_changed(&run.context, &loads);
 				}
 				let index = match run.context.exposure.head_view() {
 					Some(head) => head.index.clone(),
@@ -2954,12 +2972,7 @@ impl<'a> Executor<'a> {
 							tokio::join!(infer, progress.flush(store, run, token, attempt)).0
 						}
 					};
-					let recheck = async {
-						let Some(guard) = guard else {
-							return std::future::pending().await;
-						};
-						wait_for_inference_refusal(guard).await
-					};
+					let mut recheck = InferenceRecheck::default();
 					let inference = tokio::select! {
 						biased;
 						interrupted = self.environment.wait_for_inference_interruption(run.id, input_seq) => match interrupted {
@@ -2967,15 +2980,16 @@ impl<'a> Executor<'a> {
 							Ok(InferenceInterruption::Superseded) => Inference::Superseded,
 							Err(error) => Inference::Interrupted(InterruptionReason::StreamError, error),
 						},
-						error = recheck => Inference::Interrupted(InterruptionReason::Revoked, error),
+						error = recheck.wait(guard) => Inference::Interrupted(InterruptionReason::Revoked, error),
 						result = provider => match result {
 							Ok(response) => Inference::Response(Box::new(response)),
 							Err(error @ Error::InferenceStalled) => Inference::Interrupted(InterruptionReason::Stall, error),
 							Err(error) => Inference::Interrupted(InterruptionReason::StreamError, error),
 						},
 					};
-					// A recheck dropped by another branch can stop after reacquiring the
-					// authority scope; release it before outcome writes lock the Run row.
+					// Drain only a check that already started, never the next timer.
+					// The provider may have billed this response even if access was revoked.
+					let checked = recheck.finish().await;
 					if let Some(guard) = guard
 						&& let Err(error) = guard.suspend().await
 					{
@@ -3014,6 +3028,25 @@ impl<'a> Executor<'a> {
 						store, run, attempt.0, progress.cache.as_ref(), &outcome,
 						store.complete_usage_record(run, attempt.0, &outcome),
 					).await;
+					if let Err(error) = checked {
+						self.interrupt_inference(run, token, attempt, InterruptionReason::Revoked).await;
+						if let Some(reservation) = reservation {
+							match &inference {
+								Inference::Response(response) => reservation.settle(response).await?,
+								Inference::Interrupted(_, cause) => match cause.terminal_usage() {
+									Some(response) => reservation.settle(response).await?,
+									None if cause.provider_dispatch_blocked() || matches!(cause, Error::ContextOverflow) => {
+										reservation.abort().await?
+									}
+									None => {}
+								},
+								Inference::Superseded => {}
+							}
+						}
+						resumed?;
+						recorded?;
+						return Err(error);
+					}
 					let Some(mut again) = plan_retry.take().filter(|_| matches!(&inference,
 						Inference::Interrupted(_,Error::ProviderRejected {status:401,..}))) else {
 						break (inference, attempt, reservation, progress, started, resumed, recorded);
@@ -5237,13 +5270,34 @@ fn record_model_turn(
 	Ok(())
 }
 
-/// Authority is rechecked at most this often while the provider call runs.
-async fn wait_for_inference_refusal(guard: &dyn ExecutionAuthority) -> Error {
-	let interval = std::time::Duration::from_secs(if guard.is_remote() { 10 } else { 1 });
-	loop {
-		tokio::time::sleep(interval).await;
-		if let Err(error) = guard.recheck_inference().await {
-			return error;
+/// Only the timer may be dropped when a provider or interruption wins the race.
+/// The authority can hold a borrowed transaction during the check. Dropping its
+/// statement future would poison that transaction before suspension and billing.
+#[derive(Default)]
+struct InferenceRecheck<'a> {
+	active: Option<futures_util::future::BoxFuture<'a, Result<()>>>,
+}
+
+impl<'a> InferenceRecheck<'a> {
+	async fn wait(&mut self, guard: Option<&'a dyn ExecutionAuthority>) -> Error {
+		let Some(guard) = guard else {
+			return std::future::pending().await;
+		};
+		let interval = std::time::Duration::from_secs(if guard.is_remote() { 10 } else { 1 });
+		loop {
+			tokio::time::sleep(interval).await;
+			let result = self.active.insert(guard.recheck_inference()).await;
+			self.active = None;
+			if let Err(error) = result {
+				return error;
+			}
+		}
+	}
+
+	async fn finish(self) -> Result<()> {
+		match self.active {
+			Some(check) => check.await,
+			None => Ok(()),
 		}
 	}
 }

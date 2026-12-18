@@ -1553,8 +1553,16 @@ async fn binding_snapshot_cache_reuses_and_verifies_run_tenant_node_thread(
 	let bs_key = binding_snapshot_key(
 		&BindingIdentity {
 			deployment: fx.deployment.clone(),
-			cell: "default".into(),
-			placement_generation: 0,
+			placement: super::journal::fetch_targets(
+				&mut *tx_uncomm,
+				&fx.deployment,
+				&[fx.subnode_a],
+			)
+			.await
+			.unwrap()[&fx.subnode_a]
+				.identity
+				.placement
+				.clone(),
 			tenant: "acme".into(),
 			node: fx.node.clone(),
 			thread_id: fx.subnode_a,

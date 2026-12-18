@@ -85,3 +85,103 @@ pub(super) async fn settle(
 	)
 	.await
 }
+
+/// A release Skill is loaded by receipt, outside both deferred exposure and
+/// the mounted Skills record. Keep only identities and digests for successful
+/// loads since the last assistant turn, before source refresh replaces them.
+pub(super) fn release_loads(ctx: &Context) -> Vec<(context::source::CandidateIdentity, String)> {
+	let mut loads = Vec::new();
+	for entry in ctx.history.iter().rev() {
+		match &entry.event {
+			ContextEvent::Assistant { .. } => break,
+			ContextEvent::Tool { call, result, .. }
+				if call.name == "skill_load"
+					&& result.get("loaded").and_then(Value::as_bool) == Some(true) =>
+			{
+				let Some(digest) = call
+					.arguments
+					.get("expected_digest")
+					.and_then(Value::as_str)
+				else {
+					continue;
+				};
+				if result.pointer("/skill/digest").and_then(Value::as_str) != Some(digest) {
+					continue;
+				}
+				for old in &ctx.source_contributions {
+					if old.identity.item.starts_with("registry_skills/")
+						&& old.identity.revision == digest
+					{
+						loads.push((old.identity.clone(), old.fetched_digest.clone()));
+					}
+				}
+			}
+			_ => {}
+		}
+	}
+	loads
+}
+
+/// Repeated loads must keep protecting the entire prefix. A changed
+/// definition, a different Skill or a missing source cannot justify a rebuild.
+pub(super) fn release_head_changed(
+	ctx: &Context,
+	loads: &[(context::source::CandidateIdentity, String)],
+) -> bool {
+	loads.iter().any(|(id, old)| {
+		ctx.source_contributions
+			.iter()
+			.any(|new| &new.identity == id && &new.fetched_digest != old)
+	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::context::source::{CandidateIdentity, Completeness, SourceCandidate};
+	use aidash_domain::registry::bindings::QualifiedRef;
+
+	#[test]
+	fn only_a_confirmed_release_load_that_changes_its_own_block_permits_rebuild() {
+		let block = |revision: &str, text: &str| {
+			SourceCandidate {
+				identity: CandidateIdentity {
+					source: QualifiedRef::builtin("aidash://node", "guide"),
+					item: "registry_skills/guide".into(),
+					revision: revision.into(),
+					range: None,
+				},
+				content: json!(text),
+				preview: text.into(),
+				provenance: vec![],
+				dependencies: vec![],
+				completeness: Completeness::Complete,
+				detail: None,
+				mandatory: false,
+			}
+			.into()
+		};
+		let mut ctx = Context::default();
+		ctx.source_contributions.push(block("r1", "summary"));
+		let load = |loaded: bool| {
+			ContextEvent::tool(
+				aidash_domain::provider::ToolCall {
+					id: "call".into(),
+					name: "skill_load".into(),
+					arguments: json!({"expected_digest":"r1"}),
+				},
+				json!({"loaded":loaded,"skill":{"digest":"r1"}}),
+			)
+		};
+		ctx.push(load(false));
+		let refused = release_loads(&ctx);
+		ctx.push(load(true));
+		let accepted = release_loads(&ctx);
+		ctx.source_contributions[0] = block("r2", "body");
+		assert!(!release_head_changed(&ctx, &accepted));
+		ctx.source_contributions[0] = block("r1", "body");
+		assert!(!release_head_changed(&ctx, &refused));
+		assert!(release_head_changed(&ctx, &accepted));
+		assert!(!release_head_changed(&ctx, &release_loads(&ctx)));
+	}
+}

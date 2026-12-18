@@ -111,12 +111,8 @@ pub(crate) async fn fetch_targets(
 			Alias::new("remote_trace_id"),
 		)
 		.expr_as(
-			Expr::cust("COALESCE(nn.cell, 'default')"),
-			Alias::new("cell"),
-		)
-		.expr_as(
-			Expr::cust("COALESCE(nn.cell_generation, 0)"),
-			Alias::new("placement_generation"),
+			Expr::cust("public.aidash_cache_placement(t.tenant, t.node)"),
+			Alias::new("placement"),
 		)
 		.expr_as(
 			Expr::cust("COALESCE(head.sequence, 0)"),
@@ -138,13 +134,6 @@ pub(crate) async fn fetch_targets(
 			),
 			Expr::col(("ara", "id")).equals(("lc", "incoming_admission")),
 		)
-		.join(
-			JoinType::LeftJoin,
-			TableRef::table_alias(Alias::new("node_names"), Alias::new("nn")),
-			Expr::col(("nn", "tenant"))
-				.equals(("t", "tenant"))
-				.and(Expr::col(("nn", "name")).equals(("t", "node"))),
-		)
 		.left_join(
 			Alias::new("head"),
 			Expr::col(("head", "subnode")).equals(("t", "id")),
@@ -165,8 +154,7 @@ pub(crate) async fn fetch_targets(
 			.as_deref()
 			.and_then(|value| Uuid::parse_str(value).ok())
 			.unwrap_or(local_card);
-		let cell: String = row.try_get("cell")?;
-		let placement_generation: i64 = row.try_get("placement_generation")?;
+		let placement: String = row.try_get("placement")?;
 		let committed_seq_raw: i64 = row.try_get("committed_sequence")?;
 		let committed_sequence = u64::try_from(committed_seq_raw)
 			.map_err(|_| Error::Internal("Negative Subnode Journal sequence".into()))?;
@@ -177,8 +165,7 @@ pub(crate) async fn fetch_targets(
 			SubnodeTarget {
 				identity: JournalIdentity {
 					deployment: deployment.to_owned(),
-					cell,
-					placement_generation,
+					placement,
 					tenant,
 					node,
 					card_trace,
