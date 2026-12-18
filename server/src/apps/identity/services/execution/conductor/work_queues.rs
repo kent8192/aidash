@@ -6455,7 +6455,7 @@ async fn dispatch_pending_for_thread_inner(
 	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
 		return Ok(());
 	};
-	card_pass(f, scope, root_thread_id, creator_run_id, None).await
+	Box::pin(card_pass(f, scope, root_thread_id, creator_run_id, None)).await
 }
 
 /// One pass over a Subnode's Work Queues. During evaluation,
@@ -6469,8 +6469,17 @@ async fn card_pass(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
+	// Both the worker and the evaluator poll this pass on their own stacks.
+	// Keep the transaction and judgment futures out of the retry scope.
 	batch::retry!(async {
-		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+		Box::pin(subnode_pass_once(
+			f,
+			scope,
+			root_thread_id,
+			creator_run_id,
+			evaluate_at,
+		))
+		.await
 	})
 	.await
 }
@@ -6565,7 +6574,13 @@ async fn subnode_pass_once(
 	for (key, delivery) in dispatches {
 		dispatch_node(f, &creator_run, root_thread_id, key, delivery).await?;
 	}
-	judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await?;
+	Box::pin(judge::settle_ready_items(
+		f,
+		scope,
+		root_thread_id,
+		evaluate_at.is_some(),
+	))
+	.await?;
 	Ok(())
 }
 
@@ -6781,7 +6796,14 @@ async fn evaluate_card(
 	let Some(creator_run_id) = creator else {
 		return Ok(());
 	};
-	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
+	Box::pin(card_pass(
+		f,
+		&scope,
+		root_thread_id,
+		creator_run_id,
+		Some(now),
+	))
+	.await
 }
 
 fn cancel_item_tasks_sql(item_parent_tasks: Vec<Uuid>) -> String {
