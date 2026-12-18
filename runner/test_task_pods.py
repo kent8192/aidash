@@ -365,6 +365,21 @@ class TaskPodTests(TestCase):
             self.assertEqual(call(), {'claim': 'missing'})
 
         self.assertEqual(inspected, [request['stint_id']])
+        archive = dict(request)
+        del archive['inspect_only']
+
+        def dispatch(controller, route, body):
+            self.assertNotIn('confirmed_layer_owner', body)
+            self.assertEqual(body['stint_id'], request['stint_id'])
+            return route
+
+        for route in ('/v2/layer/read', '/v2/layer/release'):
+            for invalid in (None, dict(owner, fence={}), dict(owner, expires_at=1)):
+                with self.subTest(route=route, invalid=invalid), self.assertRaises(ExecutionPodError):
+                    manager.request(successor['task_id'], route,
+                                    dict(archive, confirmed_layer_owner=invalid), dispatch)
+            self.assertEqual(manager.request(successor['task_id'], route, archive.copy(), dispatch), route)
+            self.assertEqual(marker.read_bytes(), before)
         self.assertEqual(marker.read_bytes(), before)
         self.assertEqual(stopped, [])
 
@@ -392,7 +407,8 @@ class TaskPodTests(TestCase):
             with self.subTest(placement=invalid), self.assertRaises(ExecutionPodError):
                 send(invalid)
         for changes in (
-            dict(path='/v2/layer/read'), dict(path='/v2/layer/release'), dict(path='/v2/files/write'),
+            dict(path='/v2/layer/read', fence={}), dict(path='/v2/layer/release', fence={}),
+            dict(path='/v2/layer/manifest'), dict(path='/v2/files/write'),
             dict(fence={}), dict(expires=1), dict(expires_at=1), dict(layer_id=str(uuid4())),
         ):
             with self.subTest(changes=changes), self.assertRaises(ExecutionPodError):
