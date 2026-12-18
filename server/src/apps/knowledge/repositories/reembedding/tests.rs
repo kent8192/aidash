@@ -649,13 +649,14 @@ async fn a_slow_embedding_does_not_serialize_other_tenant_switches(
 	let pending = Query::insert()
 		.into_table(Alias::new("tenant_embedding_settings"))
 		.columns(["tenant", "active", "pending", "revision", "next_attempt"].map(Alias::new))
-		.values_panic([
-			Expr::value("other"),
-			Expr::value(serde_json::to_value(default_embedding()).unwrap()),
-			Expr::value(serde_json::to_value(reference("e")).unwrap()),
-			Expr::value(1_i64),
-			Expr::current_timestamp(),
+		.values_expr(vec![
+			Expr::value("other").into(),
+			Expr::value(serde_json::to_value(default_embedding()).unwrap()).into(),
+			Expr::value(serde_json::to_value(reference("e")).unwrap()).into(),
+			Expr::value(1_i64).into(),
+			Expr::current_timestamp().into(),
 		])
+		.expect("one value per settings column")
 		.to_string(PostgresQueryBuilder);
 	native::query(&pending)
 		.execute(f.store.pool.in_scope(&other))
