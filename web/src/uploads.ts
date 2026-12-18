@@ -200,16 +200,13 @@ async function sendFile(
       onShouldRetry: (error) => {
         const response = error.originalResponse;
         const status = response?.getStatus() ?? 0;
-        if (
-          status === 409 &&
-          /\bobject_storage_full\b/.test(response?.getBody() ?? "")
-        )
-          return false;
+        if (status === 409) {
+          return /\b(?:UPLOAD_ASSEMBLING|UPLOAD_BUSY|UPLOAD_OFFSET_MISMATCH)\b/.test(
+            response?.getBody() ?? "",
+          );
+        }
         return (
-          status === 429 ||
-          status === 409 ||
-          status === 423 ||
-          !(status >= 400 && status < 500)
+          status === 429 || status === 423 || !(status >= 400 && status < 500)
         );
       },
       onProgress: onProgress ?? null,
