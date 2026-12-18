@@ -2536,7 +2536,7 @@ impl Store {
 		abandon: &[Uuid],
 	) -> std::result::Result<(Task, aidash_domain::deliverable::Completion), Settling> {
 		enum Ending {
-			Ended(Task, aidash_domain::deliverable::Completion),
+			Ended(Box<(Task, aidash_domain::deliverable::Completion)>),
 			Settling(Uuid),
 		}
 		let publication = Publication::by(run, tracked);
@@ -2553,13 +2553,13 @@ impl Store {
 				}
 				self.complete_in(tx, id, owner, key, completion, publication, None, abandon)
 					.await
-					.map(|(task, message)| Ending::Ended(task, message))
+					.map(|ended| Ending::Ended(Box::new(ended)))
 			},
 		)
 		.await
 		.map_err(Settling::Failed)?;
 		match ending {
-			Ending::Ended(task, message) => Ok((task, message)),
+			Ending::Ended(ended) => Ok(*ended),
 			Ending::Settling(card) => Err(Settling::Card(card)),
 		}
 	}
