@@ -145,6 +145,19 @@ class LifecycleSeamTests(unittest.TestCase):
         self.assertIn("store.rs:3: do not update `execution_task_layers.has_volume`", text)
         self.assertIn("`execution_task_pods.ready` in SQL", text)
 
+    def test_writes_after_test_modules_and_alias_columns_are_checked(self):
+        repository = """
+            #[cfg(test)] mod tests;
+            fn publish() { layer.discarded = true; }
+            #[cfg(test)] mod local { fn fixture() { pod.ready = true; } }
+            fn update() { Query::update().table(Alias::new("execution_task_pods"))
+                .value(Alias::new("ready"), true); }
+        """
+        errors = static_checks.check_lifecycle_seam(self.tree(repository).root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn("discarded", errors[0])
+        self.assertIn("execution_task_pods.ready", errors[1])
+
     def test_a_tree_without_the_seam_is_not_checked(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
