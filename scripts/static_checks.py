@@ -1744,6 +1744,9 @@ def check_journal_replay(root):
 TRANSIENT_CALLERS = {
     "server/src/apps/execution/models/subnode_journal/batch.rs": 1,
     "server/src/apps/execution/repositories/live_previews.rs": 1,
+    # A browser credential read that the database refused only for now is
+    # propagated so the step waits, instead of starting the Pod without it.
+    "server/src/apps/execution/repositories/operations/pods.rs": 1,
     "server/src/apps/execution/repositories/worker.rs": 1,
     "server/src/apps/identity/repositories/secret_store.rs": 1,
     "server/src/apps/identity/services/execution/conductor.rs": 1,

@@ -124,7 +124,11 @@ async fn workers_filter_terminal_paused_retry_and_waiting_records(
 	let now = Utc::now();
 	let ready = RunState::Ready(ReadyState {});
 	let retry = |at| RecoveryState {
-		retry: Some(RetryState { count: 1, at }),
+		retry: Some(RetryState {
+			count: 1,
+			at,
+			waits: 0,
+		}),
 		..Default::default()
 	};
 	let timer = |wake_at| {

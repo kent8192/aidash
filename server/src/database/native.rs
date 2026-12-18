@@ -212,11 +212,25 @@ impl Pool {
 		site: &'static Location<'static>,
 	) -> Result<Transaction> {
 		super::held::before_open();
-		let mut executor = self
-			.operation(scope, || self.backend.open(serializable))
-			.await?;
+		let beside = ownership::is_beside();
+		let admitted = self.operation(scope, || self.backend.open(serializable));
+		let mut executor = if beside {
+			match tokio::time::timeout(ownership::BESIDE_ADMISSION, admitted).await {
+				Ok(opened) => opened?,
+				Err(_) => return Err(beside_admission_refused()),
+			}
+		} else {
+			admitted.await?
+		};
 		let name = super::contention::application_name(Some(site));
 		super::scope::enter(executor.as_mut(), scope, Some(&name)).await?;
+		if beside {
+			crate::database::authority_change::limit_locks(
+				executor.as_mut(),
+				ownership::BESIDE_LOCK_LIMIT,
+			)
+			.await?;
+		}
 		executor.name(name, self.clone(), scope.clone());
 		executor.recovery = self.memory_recovery();
 		Ok(Transaction::new(
@@ -868,8 +882,22 @@ impl TransactionExecutor for Transaction {
 }
 
 pub(crate) mod distribution;
+/// A transaction [`beside`] a held one found no connection in time. The
+/// caller ends its own transaction before it tries again (ADR 0220).
+fn beside_admission_refused() -> Error {
+	use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
+	metrics::counter!("aidash_beside_admissions_refused_total").increment(1);
+	let error: reinhardt::core::exception::Error = DatabaseError::new(
+		DatabaseErrorKind::Timeout,
+		"No database connection was free beside the held transaction. Retry.",
+	)
+	.with_code(super::fair_share::POOL_BUSY_CODE)
+	.into();
+	error.into()
+}
+
 pub(super) mod ownership;
-pub(crate) use ownership::{borrowed, in_other_cell};
+pub(crate) use ownership::{beside, borrowed, in_other_cell};
 pub(super) mod poison;
 pub(crate) use poison::SavepointMark;
 #[cfg(test)]

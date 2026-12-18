@@ -821,6 +821,10 @@ impl RecoveryState {
 pub struct RetryState {
 	pub count: u32,
 	pub at: DateTime<Utc>,
+	/// Consecutive retries spent waiting for the database. Each one waits
+	/// longer, up to 30 seconds (#1847). Any other retry starts again at zero.
+	#[serde(default, skip_serializing_if = "is_zero")]
+	pub waits: u32,
 }
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]

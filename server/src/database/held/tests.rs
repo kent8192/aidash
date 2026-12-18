@@ -47,3 +47,26 @@ async fn joined_flows_do_not_share_their_transactions() {
 	// Assert
 	assert!(!other_saw);
 }
+
+/// A Tool call joined in a step runs while the step may still hold its own
+/// transaction. The step waits for the call before it can end it, so the
+/// call holds it too (#1847).
+#[rstest]
+#[tokio::test]
+async fn a_flow_sees_the_transactions_of_the_flow_it_runs_inside() {
+	let (inner, sibling_after) = tokio::spawn(async {
+		// Arrange
+		let held = Held::open();
+
+		// Act
+		let inner = flow(async { held_now() }).await;
+		drop(held);
+		let after = flow(async { held_now() }).await;
+		(inner, after)
+	})
+	.await
+	.unwrap();
+
+	// Assert
+	assert!(inner && !sibling_after);
+}
