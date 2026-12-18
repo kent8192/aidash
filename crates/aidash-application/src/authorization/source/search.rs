@@ -156,13 +156,20 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 				reservations.extend(access.reserve_home(&admission.usage).await?);
 				dispatch::admitted(repository.dispatch(), &admission, &reservations).await?;
 				journal::dispatched(repository.journal(), &attempt, &json!(reservations)).await?;
+				// The query embedding runs with the description lease committed
+				// (ADR 0224). Afterwards the candidates are read again; if they
+				// changed, the search is retried rather than answered from a
+				// candidate set it no longer holds.
+				access.leave().await?;
 				let embedding = repository
 					.embedding(&description.source_tenant)
 					.embed(
 						&spec.embedding,
 						aidash_domain::semantic::EmbeddingInput::Text(&input.query),
 					)
-					.await?;
+					.await;
+				access.reenter().await?;
+				let embedding = embedding?;
 				dispatch::finish(
 					repository.dispatch(),
 					repository.settlement(),
@@ -172,7 +179,27 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 					},
 				)
 				.await?;
-				access.finish_search(prepared, &embedding.vector).await?
+				// The grant's admission and Task are read again: the embedding
+				// held neither, so a revocation or a new admission refuses here.
+				let bound = access
+					.admission_binding(operation.grant_id)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				if bound.admission_id != operation.admission_id
+					|| access.disclosure_task(description.task.id).await?.revision != task.revision
+				{
+					return Err(Error::Forbidden);
+				}
+				let current = access
+					.prepare_search(task.thread_id, &input, &agent)
+					.await?;
+				if current.candidate_digest() != prepared.candidate_digest()
+					|| current.index.revision != prepared.index.revision
+					|| current.spec.embedding != prepared.spec.embedding
+				{
+					return Err(Error::RemoteSemantic(Failure::Unavailable));
+				}
+				access.finish_search(current, &embedding.vector).await?
 			};
 			let mut receipt = Receipt {
 				memory: None,

@@ -200,38 +200,131 @@ impl Access {
 	}
 }
 
-/// Keep the authority lease through reservation, provider I/O and settlement.
-pub(crate) async fn embed(
+/// One embedding input copied out of the caller's borrow, so the provider
+/// call can run after the caller has left its transaction (ADR 0224).
+enum OwnedInput {
+	Text(String),
+	Image {
+		media_type: String,
+		bytes: Vec<u8>,
+	},
+	DescribedImage {
+		text: String,
+		media_type: String,
+		bytes: Vec<u8>,
+	},
+}
+
+impl OwnedInput {
+	fn new(input: aidash_domain::semantic::EmbeddingInput<'_>) -> Self {
+		use aidash_domain::semantic::EmbeddingInput;
+		match input {
+			EmbeddingInput::Text(text) => Self::Text(text.to_owned()),
+			EmbeddingInput::Image { media_type, bytes } => Self::Image {
+				media_type: media_type.to_owned(),
+				bytes: bytes.to_vec(),
+			},
+			EmbeddingInput::DescribedImage {
+				text,
+				media_type,
+				bytes,
+			} => Self::DescribedImage {
+				text: text.to_owned(),
+				media_type: media_type.to_owned(),
+				bytes: bytes.to_vec(),
+			},
+		}
+	}
+	fn input(&self) -> aidash_domain::semantic::EmbeddingInput<'_> {
+		use aidash_domain::semantic::EmbeddingInput;
+		match self {
+			Self::Text(text) => EmbeddingInput::Text(text),
+			Self::Image { media_type, bytes } => EmbeddingInput::Image { media_type, bytes },
+			Self::DescribedImage {
+				text,
+				media_type,
+				bytes,
+			} => EmbeddingInput::DescribedImage {
+				text,
+				media_type,
+				bytes,
+			},
+		}
+	}
+}
+
+/// A reserved embedding that holds no lease. Its caller leaves the
+/// transaction, awaits [`PendingEmbedding::embed`], and rechecks what it read
+/// before publishing the vector (ADR 0224).
+pub(crate) struct EmbeddingCall {
+	store: Store,
+	transport: crate::apps::knowledge::repositories::postgres_vector::Transport,
+	config: EmbeddingConfig,
+	input: OwnedInput,
+	reservation:
+		Option<Box<dyn aidash_application::ports::semantic::embedding::EmbeddingAllowance>>,
+	replacement: Option<crate::apps::knowledge::repositories::paid::Replacement>,
+}
+
+#[async_trait::async_trait]
+impl aidash_application::ports::semantic::embedding::PendingEmbedding for EmbeddingCall {
+	async fn embed(self: Box<Self>) -> aidash_application::Result<Vec<f32>> {
+		let Self {
+			store,
+			mut transport,
+			config,
+			input,
+			mut reservation,
+			replacement,
+		} = *self;
+		let unsent = &mut reservation;
+		let result = crate::apps::knowledge::repositories::paid::run_index(
+			&store,
+			replacement,
+			|dispatch| async move {
+				transport.embedding.dispatch = dispatch;
+				aidash_application::semantic::embedding::call_input(
+					&transport,
+					&config,
+					input.input(),
+					unsent.take(),
+				)
+				.await
+			},
+		)
+		.await;
+		// A saved replacement vector or a blocked switch never reaches the
+		// provider. Release the reservation instead of leaving it charged.
+		if let Some(unsent) = reservation {
+			unsent.settle(Some(0)).await?;
+		}
+		result
+	}
+}
+
+pub(crate) async fn prepare_embedding(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	thread: Uuid,
 	config: &EmbeddingConfig,
 	text: &str,
 	origin: crate::generation::embedding::Origin,
-) -> Result<Vec<f32>> {
-	embed_input(
+) -> Result<EmbeddingCall> {
+	prepare_embedding_input(
 		store,
 		lease,
 		thread,
 		config,
 		aidash_domain::semantic::EmbeddingInput::Text(text),
 		origin,
+		None,
 	)
 	.await
 }
 
-pub(crate) async fn embed_input(
-	store: &Store,
-	lease: &mut Lease<'_>,
-	thread: Uuid,
-	config: &EmbeddingConfig,
-	input: aidash_domain::semantic::EmbeddingInput<'_>,
-	origin: crate::generation::embedding::Origin,
-) -> Result<Vec<f32>> {
-	embed_index_input(store, lease, thread, config, input, origin, None).await
-}
-
-pub(crate) async fn embed_index_input(
+/// Admit the Tenant's embedding transport and reserve the input under the
+/// caller's lease. The provider call happens later, in [`EmbeddingCall`].
+pub(crate) async fn prepare_embedding_input(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	thread: Uuid,
@@ -239,8 +332,8 @@ pub(crate) async fn embed_index_input(
 	input: aidash_domain::semantic::EmbeddingInput<'_>,
 	origin: crate::generation::embedding::Origin,
 	replacement: Option<crate::apps::knowledge::repositories::paid::Replacement>,
-) -> Result<Vec<f32>> {
-	let mut transport = {
+) -> Result<EmbeddingCall> {
+	let transport = {
 		use crate::generation::embedding::Origin;
 		use aidash_application::provider_access::MaintenancePurpose;
 		use reinhardt::query::{
@@ -278,27 +371,20 @@ pub(crate) async fn embed_index_input(
 		};
 		crate::bootstrap::admitted_semantic_transport(store, run, tenant, maintenance)
 	};
-	// Index embedding and semantic search still embed inside the caller's
-	// lease until #1823's second PR moves them out (ADR 0224, known exceptions).
-	crate::database::provider_io::known_exception(
-		"index embedding and semantic search",
-		crate::apps::knowledge::repositories::paid::run_index(
-			store,
-			replacement,
-			|dispatch| async move {
-				transport.embedding.dispatch = dispatch;
-				aidash_application::semantic::embedding::invoke_input(
-					&mut crate::bootstrap::semantic_embedding_scope(store, lease),
-					&transport,
-					thread,
-					config,
-					input,
-					origin,
-				)
-				.await
-			},
-		),
+	let reservation = aidash_application::semantic::embedding::reserve_input(
+		&mut crate::bootstrap::semantic_embedding_scope(store, lease),
+		thread,
+		config,
+		input,
+		origin,
 	)
-	.await
-	.map_err(Into::into)
+	.await?;
+	Ok(EmbeddingCall {
+		store: store.clone(),
+		transport,
+		config: config.clone(),
+		input: OwnedInput::new(input),
+		reservation,
+		replacement,
+	})
 }

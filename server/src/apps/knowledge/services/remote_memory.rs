@@ -1,7 +1,9 @@
 //! Home-issued native memory mappings retain current participant, role and disclosure authority.
 use super::{memory_models::Models, native_memory as memory};
 use crate::apps::knowledge::repositories::{
-	access::Lease, memory_scope::Scope, native_memory as repository,
+	access::Lease,
+	memory_scope::{Phases, Scope},
+	native_memory as repository,
 };
 use crate::{Error, Result, database::native, federation::Federation, store::Store};
 use aidash_domain::{
@@ -254,8 +256,10 @@ pub(crate) async fn stamp(
 	))
 }
 
-/// Recall for a remote Run embeds and reranks inside the lease until #1823's
-/// second PR moves it out (ADR 0224, known exceptions).
+/// Recall for a remote Run leaves the database for its embeddings and its
+/// reranker, and delivers each bank against the snapshot it read (ADR
+/// 0224). A bank that changed in between conflicts; the recall then runs
+/// again from new snapshots.
 pub(crate) async fn retrieve(
 	runtime: &Federation,
 	lease: &mut Lease<'_>,
@@ -265,14 +269,20 @@ pub(crate) async fn retrieve(
 	cycle: i32,
 	budget: usize,
 ) -> Result<NativeContext> {
-	crate::database::provider_io::known_exception(
-		"remote memory recall",
-		retrieve_held(runtime, lease, receiver, binding, operation, cycle, budget),
-	)
-	.await
+	let mut attempt = 1;
+	loop {
+		match retrieve_once(runtime, lease, receiver, binding, operation, cycle, budget).await {
+			Err(Error::Conflict(_))
+				if !lease.is_away() && attempt < memory::MEMORY_READ_ATTEMPTS =>
+			{
+				attempt += 1
+			}
+			result => return result,
+		}
+	}
 }
 
-async fn retrieve_held(
+async fn retrieve_once(
 	runtime: &Federation,
 	lease: &mut Lease<'_>,
 	receiver: &str,
@@ -346,13 +356,21 @@ async fn retrieve_held(
 				policy: &policy,
 				models: &models,
 			};
+			let rejoin = memory::Rejoin {
+				store: &runtime.store,
+				bank: &declared.bank,
+				provider: &declared.provider.entry,
+				permission: "memory.read",
+				writes: false,
+				policy: &policy,
+			};
 			let mut scope = Scope {
 				store: &runtime.store,
 				lease,
 				models: &models,
 				delivered: &mut Vec::new(),
 				start_keyword_scores: None,
-				phases: None,
+				phases: Some(Phases::reading(&rejoin)),
 			};
 			engine.recall(&mut scope, &declared.bank, &query).await?
 		};

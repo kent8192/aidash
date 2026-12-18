@@ -315,22 +315,98 @@ struct TaskStartSearch<'a> {
 	scores: &'a mut HashMap<Uuid, i32>,
 }
 
-/// Memory operations still run their provider calls inside the caller's
-/// lease: Run recall, recall at Task start and the direct memory API.
-/// #1823's second PR moves them out (ADR 0224, known exceptions).
+/// How many times a read that conflicted after leaving the database for a
+/// provider call runs again from a new snapshot (ADR 0224). Model and
+/// embedding outputs replay from the operation ledger, so a repeated call
+/// with the same input costs no second request.
+pub(crate) const MEMORY_READ_ATTEMPTS: usize = 3;
+
+/// A memory operation reads in one transaction, leaves the database for
+/// each model or embedding call and comes back to deliver or write (ADR
+/// 0224). Delivery rechecks the bank, the policy and the authority it read
+/// before: a writer that moved the bank in between makes a read conflict,
+/// and the read runs again from a new snapshot. A write that conflicts
+/// returns the conflict, as a compare-and-set does.
 async fn operate_staged_in(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	input: Operation,
 	run: Option<Uuid>,
 	delivered: &mut Vec<Unit>,
-	start_search: Option<TaskStartSearch<'_>>,
+	mut start_search: Option<TaskStartSearch<'_>>,
 ) -> Result<Outcome> {
-	crate::database::provider_io::known_exception(
-		"memory operations (recall, reflect, retain, learn, maintain)",
-		operate_staged_held(store, lease, input, run, delivered, start_search),
-	)
-	.await
+	let mut attempt = 1;
+	loop {
+		let mark = delivered.len();
+		let mut reopened = false;
+		let result = operate_staged_held(
+			store,
+			lease,
+			input.clone(),
+			run,
+			delivered,
+			start_search.as_mut().map(|search| TaskStartSearch {
+				keywords: search.keywords,
+				scores: &mut *search.scores,
+			}),
+			&mut reopened,
+		)
+		.await;
+		match result {
+			Err(Error::Conflict(_))
+				if reopened
+					&& !lease.is_away()
+					&& !input.action.writes()
+					&& attempt < MEMORY_READ_ATTEMPTS =>
+			{
+				delivered.truncate(mark);
+				if let Some(search) = start_search.as_mut() {
+					search.scores.clear();
+				}
+				attempt += 1;
+			}
+			result => return result,
+		}
+	}
+}
+
+/// How memory work on one bank comes back after a provider call (ADR
+/// 0224): its lease's authority again, then the Thread lock the work needs,
+/// its permission on the bank, the bank's provider and the same policy.
+pub(crate) struct Rejoin<'a> {
+	pub store: &'a Store,
+	pub bank: &'a Bank,
+	pub provider: &'a EntityRef,
+	pub permission: &'a str,
+	pub writes: bool,
+	pub policy: &'a Policy,
+}
+
+#[async_trait::async_trait]
+impl super::super::repositories::memory_scope::Reopen for Rejoin<'_> {
+	async fn leave(&self, lease: &mut Lease<'_>) -> Result<()> {
+		lease.leave().await
+	}
+	async fn reopen(&self, lease: &mut Lease<'_>) -> Result<()> {
+		lease.rejoin(self.store).await?;
+		repository::lock_thread(lease, self.bank.thread, self.writes).await?;
+		scope_for_operation(
+			self.store,
+			lease,
+			self.bank,
+			self.permission,
+			self.provider,
+			false,
+		)
+		.await?;
+		bank_provider(lease, self.bank, self.provider).await?;
+		if policy(lease, &self.bank.tenant, self.provider).await? != *self.policy {
+			return Err(Error::Conflict(
+				"memory policy changed during a provider call".into(),
+			));
+		}
+		Ok(())
+	}
 }
 
 async fn operate_staged_held(
@@ -340,8 +416,13 @@ async fn operate_staged_held(
 	run: Option<Uuid>,
 	delivered: &mut Vec<Unit>,
 	start_search: Option<TaskStartSearch<'_>>,
+	reopened: &mut bool,
 ) -> Result<Outcome> {
-	use super::super::repositories::{candidates, memory_scope::Scope, publications};
+	use super::super::repositories::{
+		candidates,
+		memory_scope::{Phases, Scope},
+		publications,
+	};
 	use aidash_application::ports::memory::MemoryScope;
 	repository::lock_thread(lease, input.bank.thread, input.action.writes()).await?;
 	scope_for_operation(
@@ -567,87 +648,100 @@ async fn operate_staged_held(
 		Some(search) => (Some(search.keywords), Some(search.scores)),
 		None => (None, None),
 	};
+	let rejoin = Rejoin {
+		store,
+		bank: &input.bank,
+		provider: &input.provider,
+		permission: input.action.permission(),
+		writes: input.action.writes(),
+		policy: &policy,
+	};
 	let mut authority = Scope {
 		store,
 		lease,
 		models: &models,
 		delivered,
 		start_keyword_scores,
-		phases: None,
+		phases: Some(Phases::reading(&rejoin)),
 	};
-	match &input.action {
-		Action::RecallIncludingDormant { query } => Ok(Outcome::Recall(
-			engine
-				.recall_including_dormant(&mut authority, &input.bank, query)
-				.await?,
-		)),
-		Action::Recall { query } => {
-			let recall = if let Some(keywords) = start_keywords {
+	let result = async {
+		match &input.action {
+			Action::RecallIncludingDormant { query } => Ok(Outcome::Recall(
 				engine
-					.recall_at_task_start(&mut authority, &input.bank, query, keywords)
-					.await?
-			} else {
-				engine.recall(&mut authority, &input.bank, query).await?
-			};
-			Ok(Outcome::Recall(recall))
-		}
-		Action::Reflect { query } => Ok(Outcome::Reflection(
-			engine.reflect(&mut authority, &input.bank, query).await?,
-		)),
-		Action::Retain { text, evidence } => {
-			let retained = engine
-				.retain(
-					&mut authority,
-					&input.bank,
-					input.operation_id,
-					text,
-					evidence,
-				)
-				.await?;
-			Ok(Outcome::Retained {
-				units: retained.units,
-				dropped: retained.dropped,
-			})
-		}
-		Action::Learn { run } => {
-			let (text, evidence) = learning.expect("validated learning input");
-			Ok(Outcome::Candidates(
-				engine
-					.learn(&mut authority, &input.bank, run, &text, &evidence)
-					.await?
-					.candidates,
-			))
-		}
-		Action::Derive {
-			mutation,
-			kind,
-			sources,
-		} => {
-			check_mutation(mutation)?;
-			authority.current(&input.bank, sources).await?;
-			let mut units = Vec::new();
-			for source in sources {
-				let Evidence::Unit { bank, id, revision } = source else {
-					return Err(Error::Invalid(
-						"derivation reads admitted units only".into(),
-					));
-				};
-				let unit = units::load(authority.lease, *id, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				if bank != &input.bank || unit.bank != *bank || unit.revision != *revision {
-					return Err(Error::Conflict("derived source changed".into()));
-				}
-				units.push(unit);
-			}
-			Ok(Outcome::Units(
-				engine
-					.maintain(&mut authority, mutation, *kind, &units)
+					.recall_including_dormant(&mut authority, &input.bank, query)
 					.await?,
-			))
+			)),
+			Action::Recall { query } => {
+				let recall = if let Some(keywords) = start_keywords {
+					engine
+						.recall_at_task_start(&mut authority, &input.bank, query, keywords)
+						.await?
+				} else {
+					engine.recall(&mut authority, &input.bank, query).await?
+				};
+				Ok(Outcome::Recall(recall))
+			}
+			Action::Reflect { query } => Ok(Outcome::Reflection(
+				engine.reflect(&mut authority, &input.bank, query).await?,
+			)),
+			Action::Retain { text, evidence } => {
+				let retained = engine
+					.retain(
+						&mut authority,
+						&input.bank,
+						input.operation_id,
+						text,
+						evidence,
+					)
+					.await?;
+				Ok(Outcome::Retained {
+					units: retained.units,
+					dropped: retained.dropped,
+				})
+			}
+			Action::Learn { run } => {
+				let (text, evidence) = learning.expect("validated learning input");
+				Ok(Outcome::Candidates(
+					engine
+						.learn(&mut authority, &input.bank, run, &text, &evidence)
+						.await?
+						.candidates,
+				))
+			}
+			Action::Derive {
+				mutation,
+				kind,
+				sources,
+			} => {
+				check_mutation(mutation)?;
+				authority.current(&input.bank, sources).await?;
+				let mut units = Vec::new();
+				for source in sources {
+					let Evidence::Unit { bank, id, revision } = source else {
+						return Err(Error::Invalid(
+							"derivation reads admitted units only".into(),
+						));
+					};
+					let unit = units::load(authority.lease, *id, false)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					if bank != &input.bank || unit.bank != *bank || unit.revision != *revision {
+						return Err(Error::Conflict("derived source changed".into()));
+					}
+					units.push(unit);
+				}
+				Ok(Outcome::Units(
+					engine
+						.maintain(&mut authority, mutation, *kind, &units)
+						.await?,
+				))
+			}
+			_ => unreachable!("non-model operations returned above"),
 		}
-		_ => unreachable!("non-model operations returned above"),
 	}
+	.await;
+	*reopened = authority.reopened();
+	result
 }
 
 pub(crate) fn request_id(run: Uuid, key: &str) -> Result<Uuid> {
@@ -805,7 +899,30 @@ pub(crate) async fn run_start_recall(
 	run_shared_recall(store, lease, run, &query, "start", Some(&keywords)).await
 }
 
+/// Each bank's recall delivers in its own transaction, and leaving for a
+/// provider call commits it (ADR 0224). A Unit delivered from one bank can
+/// change while the next bank is recalled; recording the reads then
+/// conflicts, and the shared recall runs again from new snapshots.
 async fn run_shared_recall(
+	store: &Store,
+	lease: &mut Lease<'_>,
+	run: &aidash_domain::Run,
+	query: &RecallQuery,
+	key: &str,
+	start_keywords: Option<&[&str]>,
+) -> Result<Outcome> {
+	let mut attempt = 1;
+	loop {
+		match run_shared_recall_once(store, lease, run, query, key, start_keywords).await {
+			Err(Error::Conflict(_)) if !lease.is_away() && attempt < MEMORY_READ_ATTEMPTS => {
+				attempt += 1
+			}
+			result => return result,
+		}
+	}
+}
+
+async fn run_shared_recall_once(
 	store: &Store,
 	lease: &mut Lease<'_>,
 	run: &aidash_domain::Run,

@@ -132,9 +132,24 @@ struct ReservationCheck {
 	grant: Uuid,
 	admission: Uuid,
 	purpose: &'static str,
+	/// Revoke the grant from inside the provider call (#1823).
+	revoke: bool,
 }
 impl ReservationCheck {
 	async fn before_http(&self) {
+		if self.revoke {
+			// Nothing holds the grant row during the Home's query embedding,
+			// so the revocation commits at once.
+			tokio::time::timeout(
+				std::time::Duration::from_secs(10),
+				sqlx::query("UPDATE authorization_remote_grants SET revoked = true WHERE id = $1")
+					.bind(self.grant)
+					.execute(&self.dispatcher),
+			)
+			.await
+			.expect("the grant row is free during the Home's embedding")
+			.unwrap();
+		}
 		let purposes = if self.purpose == "retrieval" {
 			vec!["embedding", "memory"]
 		} else {
@@ -7109,6 +7124,39 @@ async fn cancelled_foreign_intent_retries_delivery_after_an_uncertain_ack(
 	p.close().await;
 }
 
+/// #1823: the Home's query embedding runs with the description lease
+/// committed. A grant revoked during it is seen when the Home comes back, and
+/// the retrieval is refused before any answer leaves the Home.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_grant_revoked_during_the_home_embedding_refuses_the_retrieval(
+	#[future(awt)]
+	#[with(true, true)]
+	scoped_pair: Pair,
+) {
+	let p = scoped_pair;
+	*p.semantic.as_ref().unwrap().reservations.lock().await = Some(ReservationCheck {
+		pools: vec![],
+		dispatcher: p.a.store.pool.fixture_driver().clone(),
+		grant: p.grant,
+		admission: p.admission,
+		purpose: "embedding",
+		revoke: true,
+	});
+	let run = step_until_paused(&p).await;
+	assert_eq!(
+		run.recovery
+			.semantic_reason
+			.map(|reason| serde_json::to_value(reason).unwrap()),
+		Some(json!("authority")),
+		"{:?}",
+		run.error
+	);
+	assert!(p.requests.lock().await.is_empty());
+	assert_eq!(remote_retrievals(&p).await, 0);
+	p.close().await;
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_allowances(
@@ -7126,6 +7174,7 @@ async fn generated_foreign_executor_and_home_ancestor_share_durable_provider_all
 		grant: pair.grant,
 		admission: pair.admission,
 		purpose: "embedding",
+		revoke: false,
 	};
 	*pair.semantic.as_ref().unwrap().reservations.lock().await = Some(expectation.clone());
 	*pair.model.reservations.lock().await = Some(ReservationCheck {

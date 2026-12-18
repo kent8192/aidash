@@ -872,8 +872,9 @@ impl Claimed<'_> {
 
 #[async_trait::async_trait]
 impl super::memory_scope::Reopen for Claimed<'_> {
-	async fn reopen(&self) -> Result<Lease<'static>> {
-		self.write().await
+	async fn reopen(&self, lease: &mut Lease<'_>) -> Result<()> {
+		*lease = self.write().await?;
+		Ok(())
 	}
 }
 
