@@ -229,6 +229,7 @@ async fn setup_endpoint_policy_with_window(
 		.created_at(chrono::Utc::now())
 		.created_by_kind("deployment_administrator".to_owned())
 		.credential_max_seconds(None)
+		.default_time_zone(None)
 		.finish();
 	store
 		.pool

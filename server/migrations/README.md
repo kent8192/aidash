@@ -1417,3 +1417,7 @@ wrapper delegates every operation it does not own to the validator it
 replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
+
+## Time zones of people and Tenants (#1867)
+
+`identity/0186_time_zones` adds two nullable text columns: `dashboard_identities.time_zone`, a person's IANA zone, and `tenants.default_time_zone`, a Tenant's default. Neither is backfilled. A person's zone is recorded by their next sign-in in a browser; an absent Tenant default reads as UTC until the Tenant's creator records a zone in it or a Tenant Administrator sets one. It takes the number 0186 because open pull requests already use identity 0182 to 0185 (#1771). Reversing it drops both columns and the zones in them.
