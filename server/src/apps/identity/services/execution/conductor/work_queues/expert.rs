@@ -50,7 +50,7 @@ const MAX_NOTICE_LIMIT: usize = 1_048_576;
 
 /// Liveness classification of a persistent external seat (`OpenRequestKind::ExternalMember`).
 ///
-/// Lease timestamps (`lease_until`, `lease_owner`) are intentionally ignored so an
+/// Leases (`lease_owner` and its `run_leases` clock) are intentionally ignored so an
 /// expired lease awaiting recovery is never misclassified as ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SeatLiveness {

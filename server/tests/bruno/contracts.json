@@ -2134,10 +2134,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -2632,10 +2632,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -3165,10 +3165,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -3705,10 +3705,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -4782,10 +4782,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -5283,10 +5283,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -32977,11 +32977,8 @@
                 "type": ["integer", "null"]
               },
               "lease_owner": {
+                "description": "The worker that holds the Run. Its lease clock is kept apart, so\nrenewing it does not write the Run (#1847).",
                 "format": "uuid",
-                "type": ["string", "null"]
-              },
-              "lease_until": {
-                "format": "date-time",
                 "type": ["string", "null"]
               },
               "lease_wait": {
@@ -33083,7 +33080,6 @@
               "ledger_worker_ready",
               "causes",
               "lease_owner",
-              "lease_until",
               "updated_at",
               "state",
               "recovery",
@@ -33421,10 +33417,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -38793,11 +38789,8 @@
                 "type": "string"
               },
               "lease_owner": {
+                "description": "The worker that holds the Run. Its lease clock is kept apart, so\nrenewing it does not write the Run (#1847).",
                 "format": "uuid",
-                "type": ["string", "null"]
-              },
-              "lease_until": {
-                "format": "date-time",
                 "type": ["string", "null"]
               },
               "lease_wait": {
@@ -38890,7 +38883,6 @@
               "ledger_worker_ready",
               "causes",
               "lease_owner",
-              "lease_until",
               "updated_at",
               "state",
               "recovery",
@@ -39437,10 +39429,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -54285,11 +54277,8 @@
                 "type": ["integer", "null"]
               },
               "lease_owner": {
+                "description": "The worker that holds the Run. Its lease clock is kept apart, so\nrenewing it does not write the Run (#1847).",
                 "format": "uuid",
-                "type": ["string", "null"]
-              },
-              "lease_until": {
-                "format": "date-time",
                 "type": ["string", "null"]
               },
               "lease_wait": {
@@ -54391,7 +54380,6 @@
               "ledger_worker_ready",
               "causes",
               "lease_owner",
-              "lease_until",
               "updated_at",
               "state",
               "recovery",
@@ -54517,10 +54505,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -57737,10 +57725,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -58251,10 +58239,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {
@@ -60188,11 +60176,8 @@
                 "type": ["integer", "null"]
               },
               "lease_owner": {
+                "description": "The worker that holds the Run. Its lease clock is kept apart, so\nrenewing it does not write the Run (#1847).",
                 "format": "uuid",
-                "type": ["string", "null"]
-              },
-              "lease_until": {
-                "format": "date-time",
                 "type": ["string", "null"]
               },
               "lease_wait": {
@@ -60294,7 +60279,6 @@
               "ledger_worker_ready",
               "causes",
               "lease_owner",
-              "lease_until",
               "updated_at",
               "state",
               "recovery",
@@ -60420,10 +60404,10 @@
           },
           "TerminalCause": {
             "additionalProperties": false,
-            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nAn end no Completion Message describes keeps its own words instead.",
             "properties": {
               "detail": {
-                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "description": "What ended the Run, in words no Completion Message holds: the failure\nAidash or the database met, or the reason the Agent declared before\nits completion was saved. Run details show it under their read\nchecks; lists and other Nodes never do.",
                 "type": ["string", "null"]
               },
               "kind": {

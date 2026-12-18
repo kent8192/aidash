@@ -88,7 +88,6 @@ fn repository() -> Repository {
 			..Default::default()
 		},
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	};
 	Repository(Arc::new(Mutex::new(State {

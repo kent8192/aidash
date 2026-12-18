@@ -126,7 +126,6 @@ impl Scope {
 				control_source: Default::default(),
 				causes: Default::default(),
 				lease_owner: Some(Uuid::nil()),
-				lease_until: None,
 				updated_at: chrono::Utc::now(),
 			},
 		}
@@ -543,7 +542,6 @@ async fn terminal_delivery_drains_a_burst_without_per_run_sleep(leases: Leases) 
 			control_source: Default::default(),
 			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		})
 		.collect();

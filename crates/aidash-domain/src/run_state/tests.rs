@@ -381,7 +381,6 @@ fn a_runnable_run_that_needs_capabilities_is_waiting_for_a_capable_worker() {
 		control_source: Default::default(),
 		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	};
 
@@ -392,9 +391,9 @@ fn a_runnable_run_that_needs_capabilities_is_waiting_for_a_capable_worker() {
 		})
 	);
 	assert_eq!(run.lease_wait(&StateRequirements::default()), None);
-	run.lease_until = Some(Utc::now() + chrono::Duration::seconds(30));
+	run.lease_owner = Some(Uuid::nil());
 	assert_eq!(run.lease_wait(&requires), None);
-	run.lease_until = None;
+	run.lease_owner = None;
 	run.control = crate::RunControl::Paused;
 	assert_eq!(run.lease_wait(&requires), None);
 	run.control = crate::RunControl::Cancelled;

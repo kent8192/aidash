@@ -26,8 +26,9 @@ pub struct RunMetadata {
 	/// Why the Run waits, last tried again, and ended (#1848).
 	#[serde(default)]
 	pub causes: RunCauses,
+	/// The worker that holds the Run. Its lease clock is kept apart, so
+	/// renewing it does not write the Run (#1847).
 	pub lease_owner: Option<Uuid>,
-	pub lease_until: Option<DateTime<Utc>>,
 	pub updated_at: DateTime<Utc>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,7 +65,6 @@ impl RawRun {
 			ledger_worker_ready: m.ledger_worker_ready,
 			causes: m.causes.clone(),
 			lease_owner: m.lease_owner,
-			lease_until: m.lease_until,
 			updated_at: m.updated_at,
 		})
 	}
@@ -148,7 +148,6 @@ impl Run {
 			ledger_worker_ready: self.ledger_worker_ready,
 			causes: self.causes.clone(),
 			lease_owner: self.lease_owner,
-			lease_until: self.lease_until,
 			updated_at: self.updated_at,
 		}
 	}
@@ -237,10 +236,12 @@ impl RunMetadata {
 		self.phase
 	}
 	/// A runnable Run that needs capabilities is waiting for a capable worker
-	/// whenever no live lease holds it; this is not a stuck or damaged Run. A
+	/// whenever no worker holds it; this is not a stuck or damaged Run. A
 	/// cancelled Run is not waiting: any worker finishes its cancellation.
+	/// An expired lease still holds the Run until a worker takes it over
+	/// (#1847: the lease clock is not part of the Run).
 	pub fn lease_wait(&self, requires: &StateRequirements) -> Option<LeaseWait> {
-		let held = self.lease_until.is_some_and(|until| until > Utc::now());
+		let held = self.lease_owner.is_some();
 		(!requires.is_empty()
 			&& !held && !self.phase.is_terminal()
 			&& self.control == RunControl::Active)

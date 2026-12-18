@@ -135,7 +135,6 @@ export function desktopScene(now = Date.now()) {
       tool_calls: 5 + i,
       causes: {},
       lease_owner: null,
-      lease_until: null,
       updated_at: time(i + 1),
     }),
   );

@@ -2,7 +2,7 @@
 pub(super) mod run_fixtures;
 use super::Store;
 use crate::apps::execution::models::{
-	Run as Record,
+	Run as Record, RunLease,
 	states::{RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
@@ -53,13 +53,26 @@ async fn targeted_claim_never_acquires_an_older_neighbor(
 		control,
 		pending: run_fixtures::pending(state, Default::default()).into(),
 		lease_owner: owned.then(Uuid::new_v4),
-		lease_until: owned.then(|| Utc::now() + Duration::minutes(1)),
 		..run
 	};
 	Record::objects()
 		.create_with_conn(&mut db, &target)
 		.await
 		.unwrap();
+	if let Some(owner) = target.lease_owner {
+		RunLease::objects()
+			.create_with_conn(
+				&mut db,
+				&RunLease {
+					run_id: target.id,
+					tenant: target.tenant.clone(),
+					owner,
+					until: Utc::now() + Duration::minutes(1),
+				},
+			)
+			.await
+			.unwrap();
+	}
 	let worker = Uuid::new_v4();
 	let mut tx = store
 		.pool

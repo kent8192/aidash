@@ -468,7 +468,7 @@ async fn a_hard_limit_refuses_host_traffic_of_finished_and_model_paused_runs(
 	let rig = BudgetRig::new(&database, "stop").await;
 	rig.durable.admit_connection(&rig.scope).await.unwrap();
 	sqlx::query(
-		"UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL, lease_until = NULL WHERE id = $1",
+		"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL WHERE id = $1",
 	)
 	.bind(rig.run)
 	.execute(rig.pool())

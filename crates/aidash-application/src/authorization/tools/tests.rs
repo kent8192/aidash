@@ -371,7 +371,6 @@ fn run() -> RunMetadata {
 		control_source: Default::default(),
 		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: Utc::now(),
 	}
 }

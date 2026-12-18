@@ -359,9 +359,9 @@ async fn crash_on_either_side_of_the_wait_write_preserves_exact_unsent_proof(
 		RunRecord::worker_context(tx.as_mut()).await.unwrap();
 		native::query(
 			&Query::update()
-				.table("task_executions")
-				.value(Alias::new("lease_until"), Utc::now() - Duration::seconds(1))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.table("run_leases")
+				.value(Alias::new("until"), Utc::now() - Duration::seconds(1))
+				.and_where(Expr::col("run_id").eq(Expr::value(id)))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut *tx)

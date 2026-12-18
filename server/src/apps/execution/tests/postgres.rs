@@ -620,13 +620,13 @@ async fn lease_fencing_and_uncertain_effect_reconciliation(
 		let query_bind_1 = run.id;
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
+				.table(reinhardt::query::Alias::new("run_leases"))
 				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
+					reinhardt::query::Alias::new("until"),
 					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 SECOND'"),
 				)
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
+					"(run_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),
@@ -2404,13 +2404,13 @@ async fn recovery_publishes_reconciliation_marker_with_the_request(
 		let query_bind_1 = run.id;
 		sqlx::query(
 			&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions"))
+				.table(reinhardt::query::Alias::new("run_leases"))
 				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
+					reinhardt::query::Alias::new("until"),
 					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 SECOND'"),
 				)
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(id = ?)".to_owned(),
+					"(run_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(reinhardt::query::PostgresQueryBuilder),

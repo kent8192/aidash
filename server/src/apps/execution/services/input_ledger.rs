@@ -103,7 +103,6 @@ mod tests {
 			ledger_worker_ready: true,
 			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: chrono::Utc::now(),
 		}
 	}

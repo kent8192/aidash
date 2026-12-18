@@ -1174,7 +1174,7 @@ async fn rejected_batch_admission_writes_nothing(
 		Rejection::OtherWorker => worker = Uuid::new_v4(),
 		Rejection::ExpiredLease => {
 			sqlx::query(
-				"UPDATE task_executions SET lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE id = $1",
+				"UPDATE run_leases SET until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE run_id = $1",
 			)
 			.bind(run.id)
 			.execute(driver)
@@ -1448,7 +1448,7 @@ async fn tool_batch_latency_benchmark(
 		}
 		separate.push(started.elapsed());
 		sqlx::query(
-			"UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL, lease_until = NULL WHERE id = $1",
+			"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL WHERE id = $1",
 		)
 		.bind(run.id)
 		.execute(b.f.store.pool.fixture_driver())

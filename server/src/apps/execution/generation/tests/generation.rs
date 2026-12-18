@@ -845,7 +845,7 @@ async fn a_generated_agent_serves_its_persons_chains_and_retires_when_none_uses_
 		let pool = f.store.pool.fixture_driver().clone();
 		async move {
 			sqlx::query(
-				"UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL, lease_until = NULL WHERE id = $1",
+				"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL WHERE id = $1",
 			)
 			.bind(run)
 			.execute(&pool)

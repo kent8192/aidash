@@ -729,7 +729,6 @@ fn fixture_run(selected_media: Vec<ModelMedia>) -> (Run, HarnessBackend) {
 		control_source: Default::default(),
 		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 	let backend = HarnessBackend::new(&run);

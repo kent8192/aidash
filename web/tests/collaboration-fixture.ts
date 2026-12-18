@@ -107,7 +107,6 @@ export function fixture(reference = false) {
     revision: 1,
     causes: {},
     lease_owner: null,
-    lease_until: null,
     updated_at: task.created_at,
   }));
   const data = {

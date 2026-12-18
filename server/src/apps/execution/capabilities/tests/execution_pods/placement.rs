@@ -44,6 +44,14 @@ async fn next_step(p: &Pod, run: Uuid) -> Run {
 	.expect("the worker must yield even with the Space lock held")
 }
 
+async fn lease_until(p: &Pod, run: Uuid) -> Option<chrono::DateTime<chrono::Utc>> {
+	sqlx::query_scalar("SELECT until FROM run_leases WHERE run_id = $1")
+		.bind(run)
+		.fetch_optional(p.f.store.pool.fixture_driver())
+		.await
+		.unwrap()
+}
+
 async fn pending_read(p: &Pod) -> Run {
 	p.runner
 		.lock()
@@ -76,7 +84,7 @@ async fn placement_survives_worker_turnover_and_missing_release_without_a_failed
 		let current = next_step(&p, run.id).await;
 		assert_eq!(current.phase(), RunPhase::ToolCall);
 		assert_eq!(current.lease_owner, None);
-		assert_eq!(current.lease_until, None);
+		assert_eq!(lease_until(&p, run.id).await, None);
 		assert!(current.recovery.retry.is_none());
 		assert_eq!(current.recovery.lease_recoveries, 0);
 		assert!(
