@@ -187,7 +187,7 @@ async fn malformed_rows_fail_without_effect_replay_and_healthy_work_continues(
 			store.task(&ACME, run.task_id).await.unwrap().status,
 			TaskStatus::Failed
 		);
-		assert!(!inspected.error.as_ref().unwrap().contains("sensitive"));
+		assert!(!inspected.causes.end_detail().unwrap().contains("sensitive"));
 	}
 	for (run, phase) in newer {
 		let inspected = store.inspect_run(&ACME, run.id).await.unwrap();

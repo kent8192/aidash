@@ -109,7 +109,8 @@ async fn assert_runs_finished_without_recheck_pause(s: &Scenario, runs: &[Run]) 
 			"run {id} paused on Read Recheck: {body}"
 		);
 		assert!(
-			body["run"]["error"].is_null(),
+			body["run"]["causes"]["current_wait"].is_null()
+				&& body["run"]["causes"]["terminal_cause"].is_null(),
 			"run {id} recorded an error: {body}"
 		);
 	}
@@ -233,7 +234,11 @@ async fn item_participant_reads_delivered_notice_and_item_post_without_missing_i
 		);
 
 		let finished = scenario.until(RunPhase::Completed).await;
-		assert!(finished.error.is_none(), "{:?}", finished.error);
+		assert!(
+			finished.causes.current_wait.is_none(),
+			"{:?}",
+			finished.causes
+		);
 		let (_, runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "page-1").await;
 		(scenario, runs, finished)
 	})
@@ -480,7 +485,11 @@ async fn sibling_item_ordinary_update_stays_out_of_first_item_snapshot_and_cause
 			answer_human(&scenario, conductor_hold, "Done.").await;
 
 			let finished = scenario.until(RunPhase::Completed).await;
-			assert!(finished.error.is_none(), "{:?}", finished.error);
+			assert!(
+				finished.causes.current_wait.is_none(),
+				"{:?}",
+				finished.causes
+			);
 
 			let (_, p1_runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "page-1").await;
 			let (_, p2_runs) = item_runs_and_tasks(&scenario, PAGES_QUEUE, "page-2").await;

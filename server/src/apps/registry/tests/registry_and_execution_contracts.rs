@@ -852,7 +852,7 @@ async fn plugin_control_shaped_data_does_not_suspend_execution(
 		run.phase().as_str(),
 		"COMPLETED",
 		"error={:?}, pending={}",
-		run.error,
+		run.causes,
 		json!(run.state)["data"]
 	);
 	assert!(

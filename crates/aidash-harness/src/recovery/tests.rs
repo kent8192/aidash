@@ -130,7 +130,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: Some(token),
 			lease_until: Some(now + chrono::Duration::seconds(60)),
 			updated_at: now,
@@ -1615,7 +1615,11 @@ async fn waiting_on_the_database_says_so(repository: Repository, now: DateTime<U
 	// Arrange
 	{
 		let mut run = repository.run.lock().unwrap();
-		run.as_mut().unwrap().error = Some("an earlier step failed".into());
+		run.as_mut().unwrap().causes.wait(
+			aidash_domain::run_state::WaitKind::Provider,
+			"an earlier step failed",
+			Some(aidash_domain::run_state::TransientError::Provider),
+		);
 	}
 	// Act
 	recover(
@@ -1628,10 +1632,19 @@ async fn waiting_on_the_database_says_so(repository: Repository, now: DateTime<U
 	.unwrap();
 	// Assert
 	let run = repository.run.lock().unwrap();
+	let causes = &run.as_ref().unwrap().causes;
 	assert_eq!(
-		run.as_ref().unwrap().error.as_deref(),
-		Some("the database is temporarily unavailable")
+		causes.current_wait,
+		Some(aidash_domain::run_state::CurrentWait {
+			kind: aidash_domain::run_state::WaitKind::Database,
+			detail: "the database is temporarily unavailable".into(),
+		})
 	);
+	assert_eq!(
+		causes.last_transient_error,
+		Some(aidash_domain::run_state::TransientError::Database)
+	);
+	assert_eq!(causes.terminal_cause, None);
 }
 
 #[rstest]
@@ -1785,5 +1798,100 @@ async fn tool_retry_follows_outage_cadence_past_five_retries_and_pauses_after_24
 			"peer silent".into(),
 			"execution.service_unavailable".into()
 		))
+	);
+}
+
+#[rstest]
+#[case::failed(RunControl::Active, FailureTarget::Failed)]
+#[case::cancelled(RunControl::Cancelled, FailureTarget::Cancelled)]
+#[tokio::test]
+async fn a_declared_could_not_survives_a_database_failure_and_a_cancel(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] control: RunControl,
+	#[case] target: FailureTarget,
+) {
+	// Arrange: the Agent declared could_not, then the save that would have
+	// ended the Run hit a database failure no wait can fix, so the stored Run
+	// has the declaration and no cause yet (#1848).
+	let reason = "the source files are encrypted";
+	{
+		let mut run = repository.run.lock().unwrap();
+		let run = run.as_mut().unwrap();
+		run.control = control;
+		run.context.task_outcome = Some(aidash_domain::goal::OutcomeDeclaration {
+			outcome: aidash_domain::goal::TaskOutcome::CouldNot,
+			reason: Some(reason.into()),
+		});
+	}
+
+	// Act
+	let retry = recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::Database("duplicate key value violates unique constraint".into()),
+		now,
+	)
+	.await
+	.unwrap();
+
+	// Assert: the Run delivers the failure, still ended by the declaration.
+	assert!(!retry);
+	let run = repository.run.lock().unwrap();
+	let run = run.as_ref().unwrap();
+	assert!(
+		matches!(&run.state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::FailureDelivery { target: delivered, .. } if *delivered == target)),
+		"{:?}",
+		run.state
+	);
+	assert_eq!(
+		run.causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::CouldNot)
+	);
+	assert_eq!(run.causes.end_detail(), Some(reason));
+	assert_eq!(
+		run.causes.current_wait.as_ref().map(|wait| wait.kind),
+		Some(aidash_domain::run_state::WaitKind::Delivery)
+	);
+	// A restart reads the cause back from what the save wrote.
+	let saved = run.worker_snapshot("execution.failure_pending").unwrap();
+	assert_eq!(
+		saved.causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::CouldNot)
+	);
+	assert_eq!(
+		*repository.writes.lock().unwrap(),
+		[Write::Save("execution.failure_pending".into())]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_database_failure_ends_the_run_with_its_own_text(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Act
+	recover(
+		&repository,
+		repository.token,
+		ExecutionFailure::Database("duplicate key value violates unique constraint".into()),
+		now,
+	)
+	.await
+	.unwrap();
+
+	// Assert: a genuine database failure is kept, not turned into a wait.
+	let run = repository.run.lock().unwrap();
+	let causes = &run.as_ref().unwrap().causes;
+	assert_eq!(
+		causes.ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::DatabaseError)
+	);
+	assert!(
+		causes
+			.end_detail()
+			.is_some_and(|detail| detail.contains("duplicate key value")),
+		"{causes:?}"
 	);
 }

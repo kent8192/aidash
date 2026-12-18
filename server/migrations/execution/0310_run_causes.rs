@@ -1,0 +1,28 @@
+// reinhardt-migration-source: 1
+// #1848: a Run records why it waits, why it last tried again and why it
+// ended, in place of one `error` text that held whichever came last. The
+// Deployment is not yet in use, so earlier error texts are not carried over.
+// The Stint trigger read the dropped column; its function body needs RunSQL.
+use reinhardt::db::migrations::prelude::*;
+
+pub(super) fn migration() -> Migration {
+	Migration::new("0310_run_causes", "execution")
+		.add_dependency("execution", "0309_merge_placement_and_cache")
+		.atomic(true)
+		.add_operation(Operation::AddColumn {
+			table: "task_executions".into(),
+			column: ColumnDefinition::new("causes", FieldType::Jsonb)
+				.with_not_null(true)
+				.with_default(Some("'{}'::jsonb".into())),
+			mysql_options: None,
+		})
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0310_run_causes_stints.sql").into(),
+			reverse_sql: Some(include_str!("sql/forward/0154_worker_stints.sql").into()),
+		})
+		.add_operation(Operation::DropColumn {
+			table: "task_executions".into(),
+			column: "error".into(),
+			old_definition: Some(ColumnDefinition::new("error", FieldType::Text)),
+		})
+}

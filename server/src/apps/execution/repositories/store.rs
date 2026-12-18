@@ -3887,8 +3887,9 @@ impl Store {
 		worker: Uuid,
 		kind: &str,
 	) -> Result<(Run, Vec<aidash_domain::provider::progress::ProgressOutcome>)> {
-		let aidash_domain::run_state::persistence::WorkerSnapshot { pending, error } =
+		let aidash_domain::run_state::persistence::WorkerSnapshot { pending, causes } =
 			run.worker_snapshot(kind)?;
+		let causes = serde_json::to_value(&causes)?;
 		if kind == "execution.repeat_paused" {
 			let (sql, values) = Query::update()
 				.table(Alias::new("task_executions"))
@@ -3964,8 +3965,8 @@ impl Store {
 		// poll can continue the Run immediately.
 		let retain_lease = aidash_domain::run_state::persistence::retains_lease(kind);
 		let safe_context = run.context.clone();
-		let saved: Run = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = run.phase(); let query_bind_4 = &safe_context; let query_bind_5 = &pending; let query_bind_6 = run.step; let query_bind_7 = error; let query_bind_8 = kind != "model.completed"; let query_bind_9 = run.observed_input_seq; aidash_server::database::query_as(&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_3.as_str()).into()])).value_expr(reinhardt::query::Alias::new("context"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(serde_json::to_value(query_bind_4)?).into()])).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_5.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("step"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_6.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("error"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_7.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("observed_input_seq"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_9.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust(if retain_lease { "lease_owner" } else { "NULL" })).value_expr(reinhardt::query::Alias::new("lease_until"), reinhardt::query::Expr::cust(if retain_lease { "lease_until" } else { "NULL" }))
+		let saved: Run = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = run.phase(); let query_bind_4 = &safe_context; let query_bind_5 = &pending; let query_bind_6 = run.step; let query_bind_7 = &causes; let query_bind_8 = kind != "model.completed"; let query_bind_9 = run.observed_input_seq; aidash_server::database::query_as(&reinhardt::query::Query::update()
+				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_3.as_str()).into()])).value_expr(reinhardt::query::Alias::new("context"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(serde_json::to_value(query_bind_4)?).into()])).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_5.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("step"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_6.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("((?::jsonb - 'unrecorded_calls') || jsonb_strip_nulls(jsonb_build_object('unrecorded_calls', causes->'unrecorded_calls')))".to_owned(), vec![Expr::value(query_bind_7.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("observed_input_seq"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_9.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust(if retain_lease { "lease_owner" } else { "NULL" })).value_expr(reinhardt::query::Alias::new("lease_until"), reinhardt::query::Expr::cust(if retain_lease { "lease_until" } else { "NULL" }))
 				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP AND (? OR control <> 'CANCELLED'))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_8.to_owned()).into()]))
 				.returning_all()
 				.to_string(reinhardt::query::PostgresQueryBuilder))
@@ -3979,11 +3980,11 @@ impl Store {
 		let moved_on = kind == "execution.failure_deferred_for_connection"
 			|| (kind == "execution.message_received"
 				&& matches!(&saved.state, RunState::Thinking(_)));
-		if (saved.phase().is_terminal() || moved_on)
-			&& let Some(error) =
-				InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, moved_on).await?
-		{
-			saved.error = Some(error);
+		if saved.phase().is_terminal() || moved_on {
+			saved
+				.causes
+				.unrecorded_calls
+				.extend(InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, moved_on).await?);
 		}
 		if saved.phase().is_terminal() {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
@@ -4032,7 +4033,8 @@ impl Store {
 		} else {
 			Vec::new()
 		};
-		let mut data = json!({"run_id":saved.id,"task_id":saved.task_id,"thread_id":saved.thread_id,"agent_id":saved.agent_id,"phase":saved.phase(),"step":saved.step,"error":saved.error,"context_usage":saved.context.usage});
+		let mut data = json!({"run_id":saved.id,"task_id":saved.task_id,"thread_id":saved.thread_id,"agent_id":saved.agent_id,"phase":saved.phase(),"step":saved.step,"causes":saved.causes.listed(),"context_usage":saved.context.usage});
+
 		if kind == "execution.semantic_degraded"
 			&& let Some(degraded) = run.recovery.degraded.recent.last()
 		{
@@ -4216,8 +4218,24 @@ impl Store {
 				));
 			}
 		}
+		// A could_not the Agent declared before the cancel decides how the Task
+		// ends; the cancel is only recorded (#1848, hole 2).
+		let declared = saved
+			.decode()
+			.ok()
+			.and_then(|saved| saved.context.task_outcome)
+			.filter(|declared| declared.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
+		let mut causes = saved.causes.clone();
+		if let Some(could_not) =
+			aidash_domain::run_state::TerminalCause::declared(declared.as_ref())
+		{
+			causes.end(could_not);
+		}
+		causes.end(aidash_domain::run_state::TerminalCause::new(
+			aidash_domain::run_state::TerminalKind::Cancelled,
+		));
 		let phase = if let Some((card, task)) = local {
-			let phase = match task.status {
+			let mut phase = match task.status {
 				crate::domain::TaskStatus::Completed => "COMPLETED",
 				crate::domain::TaskStatus::Failed => "FAILED",
 				_ => "CANCELLED",
@@ -4229,6 +4247,9 @@ impl Store {
 					| crate::domain::TaskStatus::Cancelled
 					| crate::domain::TaskStatus::Abandoned
 			) {
+				if declared.is_some() {
+					phase = "FAILED";
+				}
 				let mut task: Task = {
 					let query_bind_1 = run.task_id;
 					aidash_server::database::query_as(
@@ -4236,7 +4257,19 @@ impl Store {
 							.table(reinhardt::query::Alias::new("tasks"))
 							.value_expr(
 								reinhardt::query::Alias::new("status"),
-								reinhardt::query::Expr::cust("'CANCELLED'"),
+								Expr::value(if declared.is_some() {
+									"FAILED"
+								} else {
+									"CANCELLED"
+								}),
+							)
+							.value_expr(
+								Alias::new("outcome"),
+								Expr::value(declared.as_ref().map(|d| d.outcome.as_str())),
+							)
+							.value_expr(
+								Alias::new("outcome_reason"),
+								Expr::value(declared.as_ref().and_then(|d| d.reason.clone())),
 							)
 							.value_expr(
 								reinhardt::query::Alias::new("revision"),
@@ -4259,7 +4292,12 @@ impl Store {
 					card,
 					&mut task,
 					Some(run.id),
-					Some("cancelled"),
+					Some(
+						declared
+							.as_ref()
+							.and_then(|d| d.reason.as_deref())
+							.unwrap_or("cancelled"),
+					),
 				)
 				.await?;
 				self.event(&mut tx, Some(run.thread_id), "task.updated", json!(task))
@@ -4276,10 +4314,10 @@ impl Store {
 			let query_bind_2 = worker;
 			let query_bind_3 = phase;
 			let query_bind_4 = crate::domain::run_state::encode(
-				&if phase == "COMPLETED" {
-					RunState::Completed(TerminalState {})
-				} else {
-					RunState::Cancelled(TerminalState {})
+				&match phase {
+					"COMPLETED" => RunState::Completed(TerminalState {}),
+					"FAILED" if declared.is_some() => RunState::Failed(TerminalState {}),
+					_ => RunState::Cancelled(TerminalState {}),
 				},
 				&RecoveryState::default(),
 			)?;
@@ -4301,8 +4339,8 @@ impl Store {
 						),
 					)
 					.value_expr(
-						reinhardt::query::Alias::new("error"),
-						reinhardt::query::Expr::cust("NULL"),
+						reinhardt::query::Alias::new("causes"),
+						Expr::value(serde_json::to_value(&causes)?),
 					)
 					.value_expr(
 						reinhardt::query::Alias::new("revision"),
@@ -4598,7 +4636,7 @@ impl Store {
 		.scalar_one(&mut *tx)
 		.await?;
 		let r: RawRun = { let query_bind_1 = id; let query_bind_2 = control; let query_bind_3 = resumed_pending; let query_bind_4 = source.as_str(); aidash_server::database::query_as(&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("control"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.as_str()).into()])).value_expr(reinhardt::query::Alias::new("error"), SimpleExpr::CustomWithExpr("(CASE WHEN ?::jsonb IS NOT NULL OR (? = 'PAUSED' AND error = 'identity status unavailable') THEN NULL ELSE error END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_2.as_str()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("control_revision + 1")).value_expr(reinhardt::query::Alias::new("control_source"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"))
+				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(COALESCE(?::jsonb, pending))".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("control"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.as_str()).into()])).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN ?::jsonb IS NOT NULL OR (? = 'PAUSED' AND causes->'current_wait'->>'kind' = 'identity_status') THEN causes - 'current_wait' ELSE causes END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_2.as_str()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("control_revision + 1")).value_expr(reinhardt::query::Alias::new("control_source"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP"))
 				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND NOT phase IN ('COMPLETED', 'FAILED', 'CANCELLED') AND control <> 'CANCELLED')".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()]))
 				.returning_all()
 				.to_string(reinhardt::query::PostgresQueryBuilder))
@@ -6450,10 +6488,10 @@ impl Store {
 			),
 			None => Expr::col("pending").into(),
 		};
-		let changed = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = reason; crate::database::native::query(&reinhardt::query::Query::update()
+		let changed = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(reason))?; crate::database::native::query(&reinhardt::query::Query::update()
 				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), pending).value_expr(reinhardt::query::Alias::new("control"), reinhardt::query::Expr::cust(
 						"CASE WHEN control = 'CANCELLED' THEN control ELSE 'PAUSED' END",
-					)).value_expr(reinhardt::query::Alias::new("error"), SimpleExpr::CustomWithExpr("(CASE WHEN control = 'PAUSED' AND error IS DISTINCT FROM 'identity status unavailable' THEN error ELSE ? END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust("NULL")).value_expr(reinhardt::query::Alias::new("lease_until"), reinhardt::query::Expr::cust("NULL"))
+					)).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN control = 'PAUSED' AND (causes->'current_wait'->>'kind') IS DISTINCT FROM 'identity_status' THEN causes ELSE jsonb_set(causes, '{current_wait}', ?::jsonb, true) END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust("NULL")).value_expr(reinhardt::query::Alias::new("lease_until"), reinhardt::query::Expr::cust("NULL"))
 				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND lease_owner = ? AND lease_until > CURRENT_TIMESTAMP)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into()]))
 				.to_string(reinhardt::query::PostgresQueryBuilder))
 		.execute(&mut *tx)

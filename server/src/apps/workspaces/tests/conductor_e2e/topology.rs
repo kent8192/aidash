@@ -321,7 +321,7 @@ async fn until_phase(scenario: &Scenario, phase: RunPhase) -> Run {
 			!run.phase().is_terminal(),
 			"{:?}: {:?}",
 			run.phase(),
-			run.error
+			run.causes
 		);
 		tick(&worker).await;
 	}

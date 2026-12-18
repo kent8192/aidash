@@ -952,7 +952,7 @@ async fn deletion_stops_the_tenants_runs_and_a_restore_cancels_them(
 	}
 	let state = || async {
 		sqlx::query_as::<_, (String, Option<String>)>(
-			"SELECT control, error FROM task_executions WHERE id = $1",
+			"SELECT control, causes->'current_wait'->>'detail' FROM task_executions WHERE id = $1",
 		)
 		.bind(run)
 		.fetch_one(pool)

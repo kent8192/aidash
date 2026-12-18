@@ -1925,7 +1925,7 @@ fn fixture() -> Fixture {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
 		lease_until: Some(now),
 		updated_at: now,
@@ -9458,7 +9458,9 @@ fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fix
 	assert_eq!(run.control, RunControl::Active);
 	observe_tool_result(run, &call, &mut error.clone(), true);
 	assert_eq!(run.control, RunControl::Paused);
-	assert!(run.error.as_deref().unwrap().contains("Repeat Pause"));
+	let wait = run.causes.current_wait.as_ref().unwrap();
+	assert_eq!(wait.kind, aidash_domain::run_state::WaitKind::Person);
+	assert!(wait.detail.contains("Repeat Pause"));
 }
 
 fn plan_activity(

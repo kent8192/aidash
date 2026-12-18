@@ -104,7 +104,7 @@ export function fixture(reference = false) {
     ledger_worker_ready: true,
     step: 1,
     revision: 1,
-    error: null,
+    causes: {},
     lease_owner: null,
     lease_until: null,
     updated_at: task.created_at,

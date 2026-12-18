@@ -2,7 +2,10 @@
 use aidash_application::{
 	Result, authorization::refusal_note, ports::ExecutionRecoveryStore, recovery::ExecutionFailure,
 };
-use aidash_domain::run_state::{OutageCadence, OutageTracking, SEMANTIC_CONTEXT_OUTAGE};
+use aidash_domain::run_state::{
+	OutageCadence, OutageTracking, SEMANTIC_CONTEXT_OUTAGE, TerminalCause, TerminalKind,
+	TransientError, WaitKind,
+};
 use aidash_domain::semantic::{Failure as SemanticFailure, OUTAGE_RETRIES, PENDING_REPLAY_SECONDS};
 use aidash_domain::{FailureTarget, RetryState, Run, RunControl, RunPhase, RunState, WaitingState};
 use chrono::{DateTime, Utc};
@@ -192,7 +195,11 @@ pub async fn recover(
 				at: now + chrono::Duration::seconds(1),
 				waits: 0,
 			});
-			current.error = Some(reason.to_string());
+			current.causes.wait(
+				WaitKind::Semantic,
+				reason.to_string(),
+				Some(TransientError::Semantic),
+			);
 			store
 				.save(&current, token, "execution.semantic_retrying")
 				.await?;
@@ -224,7 +231,11 @@ pub async fn recover(
 				at: now + chrono::Duration::seconds(delay),
 				waits: 0,
 			});
-			current.error = Some(reason.to_string());
+			current.causes.wait(
+				WaitKind::Semantic,
+				reason.to_string(),
+				Some(TransientError::Semantic),
+			);
 			store
 				.save(&current, token, "execution.semantic_retrying")
 				.await?;
@@ -275,7 +286,11 @@ pub async fn recover(
 				at: now + chrono::Duration::seconds(2_i64.pow(retries)),
 				waits: 0,
 			});
-			current.error = Some(failure.message());
+			current.causes.wait(
+				WaitKind::Decider,
+				failure.message(),
+				Some(TransientError::Decider),
+			);
 			store
 				.save(&current, token, "execution.decider_retrying")
 				.await?;
@@ -317,7 +332,11 @@ pub async fn recover(
 				at: now + chrono::Duration::seconds(2_i64.pow(retries)),
 				waits: 0,
 			});
-			current.error = Some(failure.message());
+			current.causes.wait(
+				WaitKind::Node,
+				failure.message(),
+				Some(TransientError::Node),
+			);
 			store
 				.save(&current, token, "execution.node_retrying")
 				.await?;
@@ -403,7 +422,13 @@ pub async fn recover(
 			return Ok(false);
 		}
 		let at = wait.next_try.min(deadline);
-		current.error = Some(message);
+		// A plan's usage limit is not a failure; a shared service outage is.
+		let (kind, error) = if service == PLAN_ALLOWANCE {
+			(WaitKind::PlanAllowance, None)
+		} else {
+			(WaitKind::Service, Some(TransientError::Service))
+		};
+		current.causes.wait(kind, message, error);
 		current.recovery.retry = None;
 		if let RunState::Waiting(existing) = &mut current.state {
 			if let WaitingState::Outage {
@@ -448,7 +473,11 @@ pub async fn recover(
 		// and 32 s, then wait it out (ADR 0129).
 		let outage_retries_exhausted =
 			track_outage(&mut current, service, now).short_retries_exhausted;
-		current.error = Some(failure.message());
+		current.causes.wait(
+			WaitKind::Service,
+			failure.message(),
+			Some(TransientError::Service),
+		);
 		if attempts <= OUTAGE_RETRIES && !outage_retries_exhausted {
 			current.recovery.retry = Some(RetryState {
 				count: attempts,
@@ -487,7 +516,7 @@ pub async fn recover(
 		// A Budget at its Hard Limit is a person's money decision, never a
 		// failure: stop for them, or sleep until it has room again (#1012).
 		current.recovery.retry = None;
-		current.error = Some(message.clone());
+		current.causes.wait(WaitKind::Budget, message.clone(), None);
 		if stop
 			|| !wait_outage(
 				store,
@@ -511,7 +540,9 @@ pub async fn recover(
 	} else if let ExecutionFailure::PlanAllowance(ref message) = failure {
 		// The plan's usage limit lifts by itself at a time OpenAI does not give,
 		// so the Run waits and tries again every hour (ADR 0129).
-		current.error = Some(message.clone());
+		current
+			.causes
+			.wait(WaitKind::PlanAllowance, message.clone(), None);
 		if !wait_outage(
 			store,
 			&mut current,
@@ -568,7 +599,11 @@ pub async fn recover(
 			at: now + delay,
 			waits: 0,
 		});
-		current.error = Some(message.clone());
+		current.causes.wait(
+			WaitKind::Provider,
+			message.clone(),
+			Some(TransientError::ProviderThrottle),
+		);
 		store.save(&current, token, "execution.retrying").await?;
 		return Ok(true);
 	} else if let ExecutionFailure::ToolRetry {
@@ -611,7 +646,11 @@ pub async fn recover(
 			at,
 			waits: 0,
 		});
-		current.error = Some(message.clone());
+		current.causes.wait(
+			WaitKind::ToolEndpoint,
+			message.clone(),
+			Some(TransientError::ToolEndpoint),
+		);
 		store.save(&current, token, "execution.retrying").await?;
 		return Ok(true);
 	} else if matches!(
@@ -650,10 +689,12 @@ pub async fn recover(
 			at: now + delay,
 			waits,
 		});
-		if waiting {
-			// Say what the Run waits for instead of showing the error of an earlier step.
-			current.error = Some(failure.message());
-		}
+		// Say what the Run waits for instead of showing the error of an earlier step.
+		current.causes.wait(
+			failure.wait_kind(),
+			failure.message(),
+			failure.transient_error(),
+		);
 		store.save(&current, token, "execution.retrying").await?;
 		return Ok(true);
 	} else if current.state.failure_delivery() {
@@ -667,6 +708,11 @@ pub async fn recover(
 			*last_delivery_error = Some(failure.message());
 			*wake_at = now + chrono::Duration::seconds(5);
 		}
+		current.causes.wait(
+			WaitKind::Delivery,
+			failure.message(),
+			Some(TransientError::Delivery),
+		);
 		store
 			.save(&current, token, "execution.failure_pending")
 			.await?;
@@ -684,7 +730,11 @@ pub async fn recover(
 			at: now + backoff.max(stated),
 			waits: 0,
 		});
-		current.error = Some(failure.message());
+		current.causes.wait(
+			failure.wait_kind(),
+			failure.message(),
+			failure.transient_error(),
+		);
 		store.save(&current, token, "execution.retrying").await?;
 		return Ok(true);
 	} else if current.control != RunControl::Cancelled
@@ -720,7 +770,9 @@ pub async fn recover(
 			answer_by: Some(deadline),
 			resume: aidash_domain::ResumeState::Thinking(Default::default()),
 		}));
-		current.error = Some(failure.message());
+		current
+			.causes
+			.wait(WaitKind::Person, failure.message(), None);
 		store
 			.save(&current, token, "execution.failure_deferred_for_connection")
 			.await?;
@@ -732,12 +784,30 @@ pub async fn recover(
 		} else {
 			FailureTarget::Failed
 		};
+		// The failure decides how the Run ends, unless an earlier declaration
+		// already did (#1848). The Run then waits to deliver it.
+		let ending = match (&target, &failure) {
+			(FailureTarget::Cancelled, _) => TerminalKind::Cancelled,
+			(_, ExecutionFailure::Database(_)) => TerminalKind::DatabaseError,
+			_ => TerminalKind::HarnessFailure,
+		};
 		current.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
 			target,
 			wake_at: now,
 			last_delivery_error: None,
 		}));
-		current.error = Some(failure.message());
+		// A could_not the Agent declared before this failure stays the cause,
+		// even if the save that would have recorded it is what failed.
+		if let Some(declared) = TerminalCause::declared(current.context.task_outcome.as_ref()) {
+			current.causes.end(declared);
+		}
+		current.causes.end(match ending {
+			TerminalKind::Cancelled => TerminalCause::new(ending),
+			_ => TerminalCause::failed(ending, failure.message()),
+		});
+		current
+			.causes
+			.wait(WaitKind::Delivery, failure.message(), None);
 		store
 			.save(&current, token, "execution.failure_pending")
 			.await?;

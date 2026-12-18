@@ -747,7 +747,7 @@ for (const locale of ["en-US", "ja-JP"] as const) {
       run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       phase: "THINKING",
       control: "ACTIVE",
-      error: null,
+      causes: {},
     };
     const semantic = {
       state: "ready",
@@ -2559,7 +2559,7 @@ for (const width of [1440, 390]) {
       run_id: "829cb342-d2c8-43e4-99c2-0dbe96bc4f70",
       phase: "THINKING",
       control: "ACTIVE",
-      error: null,
+      causes: {},
     };
     const humanRequests = [
       {

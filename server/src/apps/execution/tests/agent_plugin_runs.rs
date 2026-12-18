@@ -389,7 +389,7 @@ async fn step_until(harness: &Harness, world: &World, mut done: impl FnMut(&Run)
 	panic!(
 		"the Run did not reach the expected state: phase={} error={:?} state={:?}",
 		current.phase().as_str(),
-		current.error,
+		current.causes,
 		current.state
 	);
 }
@@ -460,7 +460,11 @@ async fn wait_for_run(world: &World, mut done: impl FnMut(&Run) -> bool) -> Run 
 				.run(&TEST_FIXTURE, world.run.id)
 				.await
 				.unwrap();
-			assert!(run.error.is_none(), "worker failed: {:?}", run.error);
+			assert!(
+				run.causes.current_wait.is_none(),
+				"worker failed: {:?}",
+				run.causes
+			);
 			if done(&run) {
 				return run;
 			}
@@ -745,7 +749,7 @@ async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 		assert!(
 			!matches!(current.phase().as_str(), "FAILED" | "CANCELLED"),
 			"error={:?} state={:?}",
-			current.error,
+			current.causes,
 			current.state
 		);
 		if let Some(retry) = &current.recovery.retry
@@ -796,14 +800,18 @@ async fn a_rate_limited_plugin_call_recovers_or_pauses_after_the_outage(
 		assert_eq!(recorded[0].0, alias("lookup"));
 		assert_eq!(recorded[0].1["isError"], false, "{recorded:?}");
 		assert_eq!(recorded[0].1["content"][0]["text"], r#"{"q":"call 0"}"#);
-		assert!(finished.error.is_none(), "{:?}", finished.error);
+		assert!(
+			finished.causes.current_wait.is_none(),
+			"{:?}",
+			finished.causes
+		);
 	} else {
 		assert_eq!(finished.control.as_str(), "PAUSED");
 		assert!(recorded.is_empty(), "{recorded:?}");
 		assert!(
 			finished
-				.error
-				.as_deref()
+				.causes
+				.wait_detail()
 				.is_some_and(|error| error.contains("HTTP 429"))
 		);
 	}

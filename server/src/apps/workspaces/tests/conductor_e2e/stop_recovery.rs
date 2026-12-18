@@ -787,9 +787,9 @@ async fn a_conductor_woken_by_a_members_return_is_not_system_paused(
 		done.control,
 		aidash_domain::RunControl::Active,
 		"{:?}",
-		done.error
+		done.causes
 	);
-	assert!(done.error.is_none(), "{:?}", done.error);
+	assert!(done.causes.current_wait.is_none(), "{:?}", done.causes);
 	let member = run_of(&scenario, child).await;
 	let mut tx = deployment(&scenario).await;
 	let own_reads: i64 = sqlx::query_scalar(
