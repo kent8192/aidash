@@ -56,9 +56,10 @@ async fn view(tx: &mut dyn TransactionExecutor, tenant: &str, person: Uuid) -> R
 }
 
 impl TimeZoneSettings {
-	/// The person's zones, after recording `change` if one is given. Writing
-	/// the person's zone also gives it to a Tenant they created whose default
-	/// nobody has set, such as the Personal Tenant made at their first sign-in.
+	/// The person's zones, after recording `change` if one is given. The first
+	/// zone recorded for a person also goes to the route's Tenant when they
+	/// created it and nobody has set its default, such as the Personal Tenant
+	/// made at their first sign-in. A later change never touches a Tenant.
 	pub(crate) async fn mine(
 		&self,
 		actor: Actor,
@@ -73,10 +74,11 @@ impl TimeZoneSettings {
 		let mut access = NativeAccess::begin(&self.runtime.store, &identity).await?;
 		let result = async {
 			let (tx, _) = access.tenant_transaction();
-			if let (Some(change), Some(zone)) = (&change, &zone)
-				&& stored::set_person(tx, person, zone, change.if_unset).await?
-			{
-				stored::adopt_creator_zone(tx, &tenant, person, zone).await?;
+			if let (Some(change), Some(zone)) = (&change, &zone) {
+				let first = stored::person(tx, person).await?.is_none();
+				if stored::set_person(tx, person, zone, change.if_unset).await? && first {
+					stored::adopt_creator_zone(tx, &tenant, person, zone).await?;
+				}
 			}
 			view(tx, &tenant, person).await
 		}

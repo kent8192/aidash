@@ -28,19 +28,18 @@ async fn time_zones_follow_the_person_and_the_tenant_default(
 	let d = Deployment::new(runtime, open_rules()).await;
 	let alice = d.person("zone-creator").await;
 	let bob = d.person("zone-member").await;
-	let (status, created) = d
-		.as_person(
-			&alice,
-			"POST",
-			"/api/tenants",
-			None,
-			json!({"label":"Zones"}),
-		)
-		.await;
-	assert_eq!(status, 201, "{created}");
-	let tenant = created["name"].as_str().unwrap().to_owned();
-	let alice_context = d.context(&alice, &tenant).await;
-	let bob_context = d.admit(&tenant, &bob, "bob", json!(["members"])).await;
+	let mut tenants = Vec::new();
+	for label in ["Zones", "Second"] {
+		let (status, created) = d
+			.as_person(&alice, "POST", "/api/tenants", None, json!({"label":label}))
+			.await;
+		assert_eq!(status, 201, "{created}");
+		tenants.push(created["name"].as_str().unwrap().to_owned());
+	}
+	let (tenant, second) = (&tenants[0], &tenants[1]);
+	let alice_context = d.context(&alice, tenant).await;
+	let second_context = d.context(&alice, second).await;
+	let bob_context = d.admit(tenant, &bob, "bob", json!(["members"])).await;
 	let alice_caller = Caller {
 		d: &d,
 		person: &alice,
@@ -52,28 +51,18 @@ async fn time_zones_follow_the_person_and_the_tenant_default(
 		context: &bob_context,
 	};
 
-	let (status, zones) = alice_caller.call("GET", mine(&tenant), Value::Null).await;
+	let (status, zones) = alice_caller.call("GET", mine(tenant), Value::Null).await;
 	assert_eq!(status, 200, "{zones}");
 	assert_eq!(
 		zones,
 		json!({"own":null,"tenant_default":"UTC","effective":"UTC"})
 	);
 
-	// A member's zone is theirs alone: the Tenant keeps its default.
-	let (status, zones) = bob_caller
-		.call("POST", mine(&tenant), json!({"time_zone":"Europe/Paris"}))
-		.await;
-	assert_eq!(status, 200, "{zones}");
-	assert_eq!(
-		zones,
-		json!({"own":"Europe/Paris","tenant_default":"UTC","effective":"Europe/Paris"})
-	);
-
 	// The creator's first zone becomes the default of the Tenant they made.
 	let (status, zones) = alice_caller
 		.call(
 			"POST",
-			mine(&tenant),
+			mine(tenant),
 			json!({"time_zone":" Asia/Tokyo ","if_unset":true}),
 		)
 		.await;
@@ -87,14 +76,25 @@ async fn time_zones_follow_the_person_and_the_tenant_default(
 	let (status, zones) = alice_caller
 		.call(
 			"POST",
-			mine(&tenant),
+			mine(tenant),
 			json!({"time_zone":"America/New_York","if_unset":true}),
 		)
 		.await;
 	assert_eq!(status, 200, "{zones}");
 	assert_eq!(zones["own"], "Asia/Tokyo");
 
-	let (status, zones) = bob_caller.call("GET", mine(&tenant), Value::Null).await;
+	// A person with no zone of their own works in the Tenant's default.
+	let (status, zones) = bob_caller.call("GET", mine(tenant), Value::Null).await;
+	assert_eq!(status, 200, "{zones}");
+	assert_eq!(
+		zones,
+		json!({"own":null,"tenant_default":"Asia/Tokyo","effective":"Asia/Tokyo"})
+	);
+
+	// A member's zone is theirs alone: the Tenant keeps its default.
+	let (status, zones) = bob_caller
+		.call("POST", mine(tenant), json!({"time_zone":"Europe/Paris"}))
+		.await;
 	assert_eq!(status, 200, "{zones}");
 	assert_eq!(
 		zones,
@@ -102,7 +102,7 @@ async fn time_zones_follow_the_person_and_the_tenant_default(
 	);
 
 	let (status, refused) = bob_caller
-		.call("POST", mine(&tenant), json!({"time_zone":"Mars/Olympus"}))
+		.call("POST", mine(tenant), json!({"time_zone":"Mars/Olympus"}))
 		.await;
 	assert_eq!(status, 400, "{refused}");
 
@@ -130,19 +130,25 @@ async fn time_zones_follow_the_person_and_the_tenant_default(
 	assert_eq!(status, 200, "{saved}");
 	assert_eq!(saved, json!({"name":tenant,"time_zone":"Europe/London"}));
 
-	// A set default stays when the creator changes their own zone.
-	let (status, zones) = alice_caller
-		.call(
+	// Only the first zone recorded for the creator goes to a Tenant: a later
+	// change leaves another Tenant they made without a default.
+	let (status, zones) = d
+		.as_person(
+			&alice,
 			"POST",
-			mine(&tenant),
+			&mine(second),
+			Some(&second_context),
 			json!({"time_zone":"America/New_York"}),
 		)
 		.await;
 	assert_eq!(status, 200, "{zones}");
 	assert_eq!(
 		zones,
-		json!({"own":"America/New_York","tenant_default":"Europe/London","effective":"America/New_York"})
+		json!({"own":"America/New_York","tenant_default":"UTC","effective":"America/New_York"})
 	);
+	let (status, zones) = alice_caller.call("GET", mine(tenant), Value::Null).await;
+	assert_eq!(status, 200, "{zones}");
+	assert_eq!(zones["tenant_default"], "Europe/London");
 
 	let (status, _) = alice_caller.call("GET", mine("other"), Value::Null).await;
 	assert_eq!(status, 403);
@@ -171,5 +177,44 @@ async fn time_zones_follow_the_person_and_the_tenant_default(
 		.await;
 	assert_eq!(status, 200, "{zones}");
 	assert_eq!(zones["tenant_default"], "America/New_York");
+	d.finish().await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_personal_tenant_takes_its_owner_first_zone(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let d = Deployment::new(
+		runtime,
+		TenancyRules {
+			personal_tenants: true,
+			..TenancyRules::of(Offering::SelfHosted)
+		},
+	)
+	.await;
+	let carol = d.person("zone-personal").await;
+	let (status, session) = d
+		.as_person(&carol, "GET", "/auth/session", None, Value::Null)
+		.await;
+	assert_eq!(status, 200, "{session}");
+	let personal = &session["mappings"][0];
+	assert_eq!(personal["personal"], true, "{session}");
+	let tenant = personal["tenant"].as_str().unwrap().to_owned();
+	let context = d.context(&carol, &tenant).await;
+	let (status, zones) = d
+		.as_person(
+			&carol,
+			"POST",
+			&mine(&tenant),
+			Some(&context),
+			json!({"time_zone":"Asia/Tokyo","if_unset":true}),
+		)
+		.await;
+	assert_eq!(status, 200, "{zones}");
+	assert_eq!(
+		zones,
+		json!({"own":"Asia/Tokyo","tenant_default":"Asia/Tokyo","effective":"Asia/Tokyo"})
+	);
 	d.finish().await;
 }
