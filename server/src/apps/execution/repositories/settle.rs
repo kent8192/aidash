@@ -39,10 +39,9 @@ pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(5);
 /// held work of its Card, leave a Settle Request and put the Run in Settle
 /// Wait. Returns the Card, or `None` when the completion stays synchronous.
 ///
-/// Only checks that need no Card lock run here; the Card Writer runs the
-/// whole completion again. A completion carrying a Goal verdict, or for a
-/// Task with a Goal, stays synchronous, so a missing verdict still reaches
-/// the worker, which can judge and try again.
+/// Only checks that need no Card lock run here, on unlocked reads; the Card
+/// Writer runs the whole completion again under its locks. A completion for
+/// a Task with a Goal, or carrying a verdict, stays synchronous.
 #[allow(clippy::too_many_arguments)] // The completion's own parameters.
 pub(crate) async fn defer(
 	tx: &mut native::Transaction,
@@ -54,9 +53,13 @@ pub(crate) async fn defer(
 	publication: Publication,
 	abandon: &[Uuid],
 ) -> Result<Option<Uuid>> {
-	if let Some(card) = requested(&mut **tx, run).await? {
+	match requested(&mut **tx, run).await? {
 		// The worker asked again before it saw the first answer.
-		return Ok(Some(card));
+		Some((card, false)) => return Ok(Some(card)),
+		// The Card Writer gave up and handed the end back: the worker
+		// completes synchronously and sees the error itself.
+		Some((_, true)) => return Ok(None),
+		None => {}
 	}
 	let Some(card) = crate::authorization::execution::conductor::settlement::settling_card(
 		&mut **tx, task_id, run,
@@ -65,14 +68,26 @@ pub(crate) async fn defer(
 	else {
 		return Ok(None);
 	};
-	let task = super::store::finalization::task(&mut **tx, task_id).await?;
+	// Unlocked: no Task lock before the Card head (Card head -> Task ->
+	// Run). The Card Writer checks everything again under its locks.
+	let task: crate::domain::Task = crate::database::query_as(
+		&Query::select()
+			.expr(Expr::col(reinhardt::query::ColumnRef::Asterisk))
+			.from(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(task_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **tx)
+	.await?;
 	if task.owner.as_deref() != Some(owner) {
 		return Err(Error::Unauthorized);
 	}
-	let could_not = completion.outcome == Some(aidash_domain::goal::TaskOutcome::CouldNot);
+	// A Task with a Goal goes through the judged path, which records the
+	// final Model Turn only after its completion returns; it stays
+	// synchronous, and so does any completion carrying a verdict.
 	if task.status != TaskStatus::Running
 		|| completion.verdict.is_some()
-		|| (task.goal.is_some() && !could_not && !completion.failed())
+		|| task.goal.is_some()
 		|| replayed(&mut **tx, task.thread_id, completion.message_id, key).await?
 		|| unresolved(&mut **tx, task_id, abandon).await?
 	{
@@ -128,9 +143,6 @@ pub(crate) async fn defer(
 			"the Run was cancelled before it ended".into(),
 		));
 	}
-	// Senders take the inbox head before they read whether the Run still
-	// takes input, so once this commits they see it closing.
-	RunInbox::lock(&mut **tx, run).await?;
 	let wait = serde_json::to_value(aidash_domain::run_state::CurrentWait {
 		kind: aidash_domain::run_state::WaitKind::Settle,
 		detail: "Waiting for its Card to settle the work it held".into(),
@@ -150,6 +162,7 @@ pub(crate) async fn defer(
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("lease_owner").is_not_null())
+			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **tx)
@@ -157,23 +170,31 @@ pub(crate) async fn defer(
 	if updated.rows_affected() != 1 {
 		return Err(Error::Conflict("worker lease lost".into()));
 	}
+	// Senders take the inbox head before they read whether the Run still
+	// takes input, so once this commits they see it closing. Taken after
+	// the Run row: the head is a leaf lock.
+	RunInbox::lock(&mut **tx, run).await?;
 	RunLease::clear(&mut **tx, run).await?;
 	Ok(Some(card))
 }
 
+/// The Card of `run`'s request, and whether the Card Writer gave up on it.
 async fn requested(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: Uuid,
-) -> Result<Option<Uuid>> {
-	native::query_scalar(
+) -> Result<Option<(Uuid, bool)>> {
+	let row = native::query(
 		&Query::select()
 			.column(Alias::new("card_id"))
+			.expr_as(Expr::col("failed_at").is_not_null(), Alias::new("gave_up"))
 			.from(Alias::new("settle_requests"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(tx)
-	.await
+	.fetch_optional(tx)
+	.await?;
+	row.map(|row| Ok((row.try_get("card_id")?, row.try_get("gave_up")?)))
+		.transpose()
 }
 
 /// Whether this completion was already written; the synchronous path
@@ -230,9 +251,32 @@ async fn unresolved(
 enum Step {
 	/// No request is waiting.
 	Idle,
-	/// A request was settled or dropped; its Task's Thread may have work to
-	/// dispatch next.
-	Done(Uuid),
+	/// A request was settled or handed back; its Task's Thread may have
+	/// work to dispatch next.
+	Done(Uuid, Option<Ended>),
+}
+
+/// A Run the Card Writer ended, for the work a worker's save does after
+/// its commit.
+struct Ended {
+	before: Run,
+	saved: Run,
+	closed: Vec<aidash_domain::provider::progress::ProgressOutcome>,
+}
+
+/// Whether a failed try may succeed by itself. Contention, a pending
+/// transaction and a busy sweep or policy clear on their own; anything else
+/// counts toward giving up.
+fn retryable(error: &Error) -> bool {
+	error.is_transient_database()
+		|| crate::apps::execution::models::subnode_journal::batch::conflicted(error)
+		|| matches!(
+			error,
+			Error::TransactionPending
+				| Error::SweepBusy(_)
+				| Error::PolicyBusy { .. }
+				| Error::RunLockContended
+		)
 }
 
 /// The Card Writer for `card`: settles its waiting requests in arrival
@@ -252,14 +296,17 @@ pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Ve
 		.await;
 		match result {
 			Ok(Step::Idle) => break,
-			Ok(Step::Done(thread)) => {
+			Ok(Step::Done(thread, ended)) => {
+				if let Some(ended) = ended {
+					after_end(store, ended);
+				}
 				threads.push(thread);
 				backoff = FIRST_BACKOFF;
 				waiting_since = None;
 			}
 			Err(error) => {
 				let since = *waiting_since.get_or_insert_with(Instant::now);
-				let transient = error.is_transient_database();
+				let transient = retryable(&error);
 				if let Err(record) = failed(store, scope, card, &error, transient).await {
 					tracing::warn!(%card, error = %record, "recording a Settle failure failed");
 				}
@@ -275,6 +322,21 @@ pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Ve
 		}
 	}
 	threads
+}
+
+/// What `Store::save_run` does after its commit, for a Run the Card Writer
+/// ended.
+fn after_end(store: &Store, ended: Ended) {
+	if let Some(wait) = ended.before.recovery.placement.as_ref()
+		&& ended.saved.recovery.placement.is_none()
+	{
+		super::placement::recovered(wait);
+	}
+	crate::apps::execution::repositories::inference::record_interruptions(&ended.closed);
+	crate::apps::knowledge::repositories::engine_jobs::closing::scheduled_after_terminal(
+		store,
+		&ended.saved,
+	);
 }
 
 fn jittered(base: Duration) -> Duration {
@@ -338,56 +400,80 @@ async fn forget(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
 	Ok(())
 }
 
+/// Gives a Run in Settle Wait back to the ordinary path: no lease, no
+/// Settle Wait. A worker then finishes it as it would have without the Card
+/// Writer, for example a cancellation, or a completion whose error it sees.
+async fn hand_back(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
+	native::query(
+		&Query::update()
+			.table(Alias::new("task_executions"))
+			.value_expr(Alias::new("causes"), Expr::cust("causes - 'current_wait'"))
+			.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.and_where(Expr::col("lease_owner").is_null())
+			.and_where(Expr::cust("causes->'current_wait'->>'kind' = 'settle'"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
 async fn step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result<Step> {
 	// One writer per Card; the request's own lock only keeps a second
-	// writer that waited here from taking the same request.
-	if !CardHead::lock(&mut **tx, card).await? {
-		return Ok(Step::Idle);
-	}
+	// writer that waited here from taking the same request. A deleted Card
+	// has no head: its requests still end, as a synchronous completion
+	// without a Card would.
+	CardHead::lock(&mut **tx, card).await?;
 	let Some(request) = next(tx, card).await? else {
 		return Ok(Step::Idle);
 	};
-	let mut run = RunInput::read_run(&mut **tx, request.run_id).await?;
-	if run.causes.current_wait.as_ref().map(|wait| wait.kind)
-		!= Some(aidash_domain::run_state::WaitKind::Settle)
-	{
-		// The Run left Settle Wait some other way, such as a stop.
-		forget(tx, request.run_id).await?;
-		return Ok(Step::Done(run.thread_id));
-	}
-	let (control, revision): (String, i64) = {
+	// Card head -> Task -> Run.
+	let task = super::store::finalization::task(&mut **tx, request.task_id).await?;
+	let (control, revision, waiting): (String, i64, bool) = {
 		let row = native::query(
 			&Query::select()
 				.columns([Alias::new("control"), Alias::new("control_revision")])
+				.expr_as(
+					Expr::cust(
+						"lease_owner IS NULL AND causes->'current_wait'->>'kind' = 'settle' \
+						 AND phase NOT IN ('COMPLETED','FAILED','CANCELLED')",
+					),
+					Alias::new("waiting"),
+				)
 				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("id").eq(Expr::value(request.run_id)))
 				.lock(LockType::NoKeyUpdate)
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_one(&mut **tx)
 		.await?;
-		(row.try_get("control")?, row.try_get("control_revision")?)
+		(
+			row.try_get("control")?,
+			row.try_get("control_revision")?,
+			row.try_get("waiting")?,
+		)
 	};
-	let task = super::store::finalization::task(&mut **tx, request.task_id).await?;
-	if control == "CANCELLED" {
-		// Cancelled while it waited: it ends cancelled, and its Run ending
-		// settles the held work as any cancelled Run's does.
-		let cancelled = run.cancelled_delivery();
-		end(store, tx, &cancelled, "execution.cancelled").await?;
+	if !waiting {
+		// The Run left Settle Wait some other way, such as a stop.
 		forget(tx, request.run_id).await?;
-		return Ok(Step::Done(run.thread_id));
+		return Ok(Step::Done(task.thread_id, None));
 	}
-	if task.owner.as_deref() != Some(request.owner.as_str()) || revision != request.control_revision
+	if control == "CANCELLED"
+		|| task.owner.as_deref() != Some(request.owner.as_str())
+		|| revision != request.control_revision
 	{
-		// The authority the completion was made under is gone; the Run's
-		// work is left with no one to finish it.
-		run.state = RunState::Failed(TerminalState {});
-		run.causes
-			.end(TerminalCause::new(TerminalKind::OrphanedWork));
-		end(store, tx, &run, "execution.failed").await?;
+		// The authority the completion was made under changed while it
+		// waited. A worker finishes the Run under the authority it has now:
+		// a cancellation ends it cancelled and orphans its work, a pause
+		// waits, and a new owner refuses the completion.
 		forget(tx, request.run_id).await?;
-		return Ok(Step::Done(run.thread_id));
+		hand_back(tx, request.run_id).await?;
+		return Ok(Step::Done(task.thread_id, None));
 	}
+	let mut run = RunInput::read_run(&mut **tx, request.run_id).await?;
+	let before = run.clone();
 	let completion: Completion = serde_json::from_value(request.completion.0.clone())?;
 	let abandon: Vec<Uuid> = serde_json::from_value(request.abandon.0.clone())?;
 	let (_, message) = store
@@ -415,29 +501,23 @@ async fn step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result
 	};
 	run.end_from_completion(None);
 	run.context.goal_transcript = None;
-	end(
-		store,
-		tx,
-		&run,
-		if failed {
-			"execution.failed"
-		} else {
-			"execution.completed"
-		},
-	)
-	.await?;
-	forget(tx, request.run_id).await?;
-	Ok(Step::Done(run.thread_id))
-}
-
-async fn end(store: &Store, tx: &mut native::Transaction, run: &Run, kind: &str) -> Result<()> {
-	let (_, closed) = store
-		.save_run_fenced(tx, run, RunFence::Settle, kind)
+	let kind = if failed {
+		"execution.failed"
+	} else {
+		"execution.completed"
+	};
+	let (saved, closed) = store
+		.save_run_fenced(tx, &run, RunFence::Settle, kind)
 		.await?;
-	// Recorded before commit, unlike a worker's save: a rollback only
-	// leaves a counted interruption that did not happen, never loses one.
-	crate::apps::execution::repositories::inference::record_interruptions(&closed);
-	Ok(())
+	forget(tx, request.run_id).await?;
+	Ok(Step::Done(
+		task.thread_id,
+		Some(Ended {
+			before,
+			saved,
+			closed,
+		}),
+	))
 }
 
 /// Counts a failed try of the Card's oldest request.
@@ -479,15 +559,21 @@ async fn failed(
 
 /// After [`GIVE_UP_AFTER`] failures retrying cannot fix, the oldest request
 /// stops blocking its Card: the Task fails and the Run ends as Settle
-/// failed. The request stays, marked, for diagnosis. When even the failed
-/// completion cannot be written, only the Run ends; a failed statement
-/// spoils its transaction, so that is a second one.
+/// failed. When even that cannot be written, the Run goes back to a worker,
+/// whose synchronous completion meets the error itself. Either way the
+/// request stays, marked, for diagnosis, and its Run never defers again.
+/// A failed statement spoils its transaction, so the fallback is a second one.
 async fn give_up(store: &Store, scope: &TenancyScope, card: Uuid) -> Result<()> {
 	match abandon_request(store, scope, card, true).await {
-		Ok(()) => Ok(()),
+		Ok(ended) => {
+			if let Some(ended) = ended {
+				after_end(store, ended);
+			}
+			Ok(())
+		}
 		Err(error) => {
-			tracing::warn!(%card, %error, "failing the Task of an unsettled Run failed");
-			abandon_request(store, scope, card, false).await
+			tracing::warn!(%card, %error, "failing the Task of an unsettled Run failed; handing it back");
+			abandon_request(store, scope, card, false).await.map(|_| ())
 		}
 	}
 }
@@ -497,53 +583,18 @@ async fn abandon_request(
 	scope: &TenancyScope,
 	card: Uuid,
 	fail_task: bool,
-) -> Result<()> {
+) -> Result<Option<Ended>> {
 	crate::apps::execution::models::subnode_journal::batch::transaction!(
 		&store.pool,
 		scope,
 		async |tx| {
-			if !CardHead::lock(&mut **tx, card).await? {
-				return Ok(());
-			}
+			CardHead::lock(&mut **tx, card).await?;
 			let Some(request) = next(tx, card).await? else {
-				return Ok(());
+				return Ok(None);
 			};
 			if request.failures < GIVE_UP_AFTER {
-				return Ok(());
+				return Ok(None);
 			}
-			let reason = format!(
-				"settle_failed: {}",
-				request.last_error.as_deref().unwrap_or("unknown")
-			);
-			let mut run = RunInput::read_run(&mut **tx, request.run_id).await?;
-			if fail_task {
-				let mut completion: Completion =
-					serde_json::from_value(request.completion.0.clone())?;
-				completion.harness_failure = Some(reason.clone());
-				completion.outcome_reason = Some(reason);
-				completion.verdict = None;
-				let (_, message) = store
-					.complete_in(
-						tx,
-						request.task_id,
-						&request.owner,
-						&format!("{}:settle-failed", request.completion_key),
-						&completion,
-						Publication {
-							run: Some(request.run_id),
-							tracked: request.tracked,
-						},
-						None,
-						&[],
-					)
-					.await?;
-				run.context.final_completion = Some(Box::new(message));
-			}
-			run.state = RunState::Failed(TerminalState {});
-			run.causes
-				.end(TerminalCause::new(TerminalKind::SettleFailed));
-			run.context.goal_transcript = None;
-			end(store, tx, &run, "execution.failed").await?;
 			native::query(
 				&Query::update()
 					.table(Alias::new("settle_requests"))
@@ -553,7 +604,49 @@ async fn abandon_request(
 			)
 			.execute(&mut **tx)
 			.await?;
-			Ok(())
+			if !fail_task {
+				hand_back(tx, request.run_id).await?;
+				return Ok(None);
+			}
+			let reason = format!(
+				"settle_failed: {}",
+				request.last_error.as_deref().unwrap_or("unknown")
+			);
+			super::store::finalization::task(&mut **tx, request.task_id).await?;
+			let mut run = RunInput::read_run(&mut **tx, request.run_id).await?;
+			let before = run.clone();
+			let mut completion: Completion = serde_json::from_value(request.completion.0.clone())?;
+			completion.harness_failure = Some(reason.clone());
+			completion.outcome_reason = Some(reason);
+			completion.verdict = None;
+			let (_, message) = store
+				.complete_in(
+					tx,
+					request.task_id,
+					&request.owner,
+					&format!("{}:settle-failed", request.completion_key),
+					&completion,
+					Publication {
+						run: Some(request.run_id),
+						tracked: request.tracked,
+					},
+					None,
+					&[],
+				)
+				.await?;
+			run.context.final_completion = Some(Box::new(message));
+			run.state = RunState::Failed(TerminalState {});
+			run.causes
+				.end(TerminalCause::new(TerminalKind::SettleFailed));
+			run.context.goal_transcript = None;
+			let (saved, closed) = store
+				.save_run_fenced(tx, &run, RunFence::Settle, "execution.failed")
+				.await?;
+			Ok(Some(Ended {
+				before,
+				saved,
+				closed,
+			}))
 		},
 	)
 	.await
@@ -561,7 +654,7 @@ async fn abandon_request(
 
 /// Cards with requests waiting, across Tenants, for the sweep.
 pub(crate) async fn waiting(store: &Store) -> Result<Vec<(String, Uuid)>> {
-	let scope = TenancyScope::Deployment(DeploymentScopeReason::ActivationClaim);
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::SettleSweep);
 	let mut tx = store.pool.begin(&scope).await?;
 	let rows = native::query(
 		&Query::select()

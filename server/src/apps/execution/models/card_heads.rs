@@ -9,7 +9,8 @@ use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model as _, execution::convert_values};
 use reinhardt::model;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, LockBehavior, LockType, OnConflict, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -51,5 +52,44 @@ impl CardHead {
 			.await?
 			.rows_affected
 			== 1)
+	}
+
+	/// Like [`Self::lock`], but refuses (55P03) instead of waiting. For
+	/// paths that may already hold a Run a Card writer waits for, such as a
+	/// parent cancellation, until #1847's PR 5 moves stops to the Card
+	/// Writer. `false` when the Card's Thread does not exist or was deleted.
+	pub(crate) async fn lock_nowait(tx: &mut dyn TransactionExecutor, card: Uuid) -> Result<bool> {
+		let source = Query::select()
+			.column(Alias::new("id"))
+			.column(Alias::new("tenant"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.and_where(Expr::col("deleted_at").is_null())
+			.to_owned();
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new(Self::table_name()))
+			.columns(["card_id", "tenant"].map(Alias::new))
+			.from_subquery(source)
+			.on_conflict(
+				OnConflict::column(Alias::new("card_id"))
+					.do_nothing()
+					.to_owned(),
+			)
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		let sql = Query::select()
+			.column(Alias::new("card_id"))
+			.from(Alias::new(Self::table_name()))
+			.and_where(Expr::col("card_id").eq(Expr::value(card)))
+			.lock(LockType::NoKeyUpdate)
+			.lock_behavior(LockBehavior::Nowait)
+			.to_string(PostgresQueryBuilder);
+		let held: Option<Uuid> = crate::database::contention::row(
+			"card_heads",
+			card,
+			crate::database::native::query_scalar(&sql).scalar_optional(tx),
+		)
+		.await?;
+		Ok(held.is_some())
 	}
 }

@@ -1361,7 +1361,7 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	);
 	scenario.advance_until(|run| run.recovery.team_wait).await;
 	let driver = scenario.runtime.store.pool.fixture_driver();
-	// Another writer holds every Card head until the member has asked.
+	// Another Card writer holds every Card until the member has asked.
 	let mut holder = driver.begin().await.unwrap();
 	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
 		.execute(&mut *holder)
@@ -1378,6 +1378,15 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	.unwrap()
 	.rows_affected();
 	assert!(held > 0, "the team has a Card");
+	// What `lock_card_thread` holds: the head and the Card's Thread row.
+	sqlx::query(
+		"SELECT id FROM threads WHERE id IN \
+		 (SELECT card_thread_id FROM threads WHERE card_thread_id IS NOT NULL) \
+		 FOR NO KEY UPDATE",
+	)
+	.execute(&mut *holder)
+	.await
+	.unwrap();
 	let worker = Harness {
 		federation: scenario.runtime.clone(),
 	};
