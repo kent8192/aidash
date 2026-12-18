@@ -108,9 +108,12 @@ async fn assert_runs_finished_without_recheck_pause(s: &Scenario, runs: &[Run]) 
 			body["run"]["control"], "PAUSED",
 			"run {id} paused on Read Recheck: {body}"
 		);
+		// A member the closing Card cancelled ended normally; only a
+		// failure or a wait left behind is an error here (#1848).
+		let terminal = &body["run"]["causes"]["terminal_cause"];
 		assert!(
 			body["run"]["causes"]["current_wait"].is_null()
-				&& body["run"]["causes"]["terminal_cause"].is_null(),
+				&& (terminal.is_null() || terminal["kind"] == "cancelled"),
 			"run {id} recorded an error: {body}"
 		);
 	}
