@@ -1404,6 +1404,8 @@ async fn a_conductor_pinned_before_queue_resume_leaves_its_first_hold_to_a_perso
 	})
 	.await;
 	assert_eq!(items_in(&q, "pending"), ["i06"], "{q}");
+	assert_eq!(q["breaker_hold"]["conductor_resumes_left"], 0, "{q}");
+	assert_eq!(q["breaker_hold"]["person_required"], true, "{q}");
 	let (status, history) = common::get(
 		&s.app,
 		&s.token,
