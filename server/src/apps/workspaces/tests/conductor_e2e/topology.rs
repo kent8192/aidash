@@ -3767,6 +3767,159 @@ async fn an_initial_review_failure_settles_once_it_is_final(
 	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
 }
 
+/// The Run of the team seat `id`, once it has one.
+async fn seat_run(scenario: &Scenario, id: &str) -> Option<Uuid> {
+	let store = &scenario.runtime.store;
+	let marker = format!("Your Participant id is {id}.");
+	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		if run.id == scenario.run {
+			continue;
+		}
+		let task = store.task(&TEST_FIXTURE, run.task_id).await.unwrap();
+		if task.title == id || task.description.contains(&marker) {
+			return Some(run.id);
+		}
+	}
+	None
+}
+
+/// Reviews complete while another transaction holds the collector's Run row,
+/// the recipient of their results. A busy recipient refuses at once instead
+/// of holding a worker step (ADR 0215, #1914), and nothing is lost or failed
+/// meanwhile. Once the row is free, each review reaches the collector once,
+/// with its result (#1906).
+#[rstest::rstest]
+#[tokio::test]
+async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use std::time::Duration;
+	let leads = ["lead-a", "lead-b"];
+	let reviewers = ["a", "b"];
+	let reviews = (0..2).flat_map(|_| passed_review()).collect();
+	let (scenario, card_id) = open_reviews(&fixture, &leads, &reviewers, reviews).await;
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let mut collector = None;
+	for _ in 0..50 {
+		collector = seat_run(&scenario, "collect").await;
+		if collector.is_some() {
+			break;
+		}
+		tick(&worker).await;
+	}
+	let collector = collector.expect("the collector has a Run");
+	assert!(
+		queue_deliveries(&scenario, "reviews").await.is_empty(),
+		"a review reached the collector before its Run row was held"
+	);
+
+	// A second connection holds the recipient's Run row, as a concurrent
+	// Writer step would.
+	let mut holder = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *holder)
+		.await
+		.unwrap();
+	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR UPDATE")
+		.bind(collector)
+		.fetch_one(&mut *holder)
+		.await
+		.unwrap();
+	// Every wait on the held row must be a refusal, never a block: a step
+	// that waits would hold this test's worker until the row is free.
+	let mut escaped = Vec::new();
+	let mut blocked = false;
+	for _ in 0..80 {
+		match tokio::time::timeout(Duration::from_secs(20), worker.worker_once()).await {
+			Err(_) => {
+				blocked = true;
+				break;
+			}
+			Ok(Ok(true)) => {}
+			Ok(Ok(false)) => tokio::time::sleep(Duration::from_millis(200)).await,
+			Ok(Err(error)) => escaped.push(error.to_string()),
+		}
+		let queue = &review_queue(&scenario, &card_id).await["work_queues"][0];
+		if queue["completed"] == 2 {
+			break;
+		}
+	}
+	let while_held = review_queue(&scenario, &card_id).await["work_queues"][0].clone();
+	let reached = queue_deliveries(&scenario, "reviews").await;
+	holder.rollback().await.unwrap();
+	assert!(
+		!blocked,
+		"a worker step waited on the held row: {while_held}"
+	);
+	assert!(
+		escaped.is_empty(),
+		"a refusal escaped a worker step: {escaped:?}"
+	);
+	assert!(
+		reached.is_empty(),
+		"delivered through a held row: {reached:?}"
+	);
+	assert_eq!(
+		(&while_held["failed"], &while_held["cancelled"]),
+		(&json!(0), &json!(0)),
+		"a busy recipient lost a review: {while_held}"
+	);
+
+	// The outbox retries the held notices once the row is free.
+	let mut delivered = BTreeSet::new();
+	for _ in 0..100 {
+		delivered = queue_deliveries(&scenario, "reviews").await;
+		if delivered.len() == 2 {
+			break;
+		}
+		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+			&scenario.runtime,
+			Utc::now(),
+		)
+		.await
+		.unwrap();
+		tick(&worker).await;
+	}
+	let card = review_queue(&scenario, &card_id).await;
+	let queue = &card["work_queues"][0];
+	assert_eq!(
+		(&queue["completed"], &queue["failed"], &queue["cancelled"]),
+		(&json!(2), &json!(0), &json!(0)),
+		"{queue}"
+	);
+	let items: BTreeSet<String> = items_with(queue, "completed").into_iter().collect();
+	assert_eq!(delivered, items, "{queue}");
+	let keys = all_input_keys(&scenario).await;
+	for item in &items {
+		let prefix = format!("team-notice:queue:reviews:{item}:");
+		assert_eq!(
+			keys.iter().filter(|key| key.starts_with(&prefix)).count(),
+			1,
+			"{item}: {keys:?}"
+		);
+	}
+	let reviewed = member_inputs(&scenario, "collect")
+		.await
+		.iter()
+		.filter(|input| input.contains("Reviewed against the source."))
+		.count();
+	assert_eq!(reviewed, 2, "each review reaches the collector once");
+	let waves = wave_completions(&scenario, &card_id).await;
+	assert_eq!(waves.len(), 2, "{waves:?}");
+	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
+}
+
 #[rstest::rstest]
 #[case::early_break(false)]
 #[case::continue_then_exhausted(true)]

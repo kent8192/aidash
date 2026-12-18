@@ -632,7 +632,8 @@ async fn inspect_recipient(
 			notify_conductor: false,
 		});
 	};
-	let run = match RunInput::locked_run(&mut *tx, run_id).await {
+	// A busy recipient refuses at once and the owner retries (ADR 0215).
+	let run = match RunInput::queue_receiver(&mut *tx, run_id).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => {
 			return Ok(RecipientCheck::Hold {
