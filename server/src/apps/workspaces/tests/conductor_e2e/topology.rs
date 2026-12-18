@@ -3227,17 +3227,18 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 	}
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
-	#[future(awt)]
-	#[from(common::native_application)]
-	fixture: common::ApplicationFixture,
-) {
+const REVIEW_FAILURE: &str = "The review source is missing.";
+const REVIEWERS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+
+/// Six leads each pass a draft to their own reviewer in the Task Plan Task
+/// `review`. The queue runs one review at a time and the first five could not
+/// be done, so the breaker holds the sixth (#1849). Returns the Scenario and
+/// the Task's Card once the hold leaves the sixth review pending.
+async fn reviews_in_breaker_hold(fixture: &common::ApplicationFixture) -> (Scenario, String) {
 	// One Pass to several entries now starts one item. Six independent
 	// drafts must each submit their own Pass to exercise the breaker.
 	let leads = ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "lead-f"];
-	let reviewers = ["a", "b", "c", "d", "e", "f"];
+	let reviewers = REVIEWERS;
 	let mut links = Vec::new();
 	for (lead, reviewer) in leads.into_iter().zip(reviewers) {
 		for (from, to) in [(lead, reviewer), (reviewer, "collect")] {
@@ -3264,7 +3265,7 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 		"topology":team,"dependencies":[]
 	}}]});
 	let scenario = Scenario::open(
-		&fixture,
+		fixture,
 		false,
 		vec![
 			call("goal_propose", json!({"goal":"Review the draft."})),
@@ -3273,12 +3274,11 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 		],
 	)
 	.await;
-	let reason = "The review source is missing.";
 	let failures = (0..5).flat_map(|_| {
 		[
 			call(
 				"task_outcome",
-				json!({"outcome":"could_not","reason":reason}),
+				json!({"outcome":"could_not","reason":REVIEW_FAILURE}),
 			),
 			say("I could not review the draft."),
 		]
@@ -3303,7 +3303,10 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 		failures.collect(),
 	);
 	let root = tick_until(&scenario, |c| c["task_plan"]["cards"]["review"].is_string()).await;
-	let card_id = root["task_plan"]["cards"]["review"].as_str().unwrap();
+	let card_id = root["task_plan"]["cards"]["review"]
+		.as_str()
+		.unwrap()
+		.to_owned();
 	let (status, result) = common::request(
 		&scenario.app,
 		&scenario.token,
@@ -3315,11 +3318,17 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 	assert_eq!(status, 200, "{result}");
 	// Five initial failures hold the queue: the sixth review waits instead of
 	// being cancelled, and the failures keep their Tasks (#1849).
-	tick_until(&scenario, |c| {
+	let root = tick_until(&scenario, |c| {
 		let progress = &c["task_plan"]["activity"][0]["queue"];
-		progress["done"] == 5 && progress["left"] == 1 && progress["running"] == 0
+		progress["failed"] == 5 && progress["left"] == 1 && progress["running"] == 0
 	})
 	.await;
+	// The plan counts the held failures as failed, not as finished work (#1902).
+	assert_eq!(
+		root["task_plan"]["activity"][0]["queue"],
+		json!({"done":5,"completed":0,"failed":5,"cancelled":0,"running":0,"left":1}),
+		"{root}"
+	);
 	let (status, card) = common::get(
 		&scenario.app,
 		&scenario.token,
@@ -3338,6 +3347,18 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 	assert_eq!(hold["failed_items"].as_array().unwrap().len(), 5, "{hold}");
 	assert_eq!(hold["conductor_resumes_left"], 2, "{hold}");
 	assert_eq!(hold["person_required"], false, "{hold}");
+	(scenario, card_id)
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let (scenario, card_id) = reviews_in_breaker_hold(&fixture).await;
+	let card_id = card_id.as_str();
 	// A person closes it: the held failures become final and the sixth review
 	// is cancelled without starting its Task.
 	let (status, closed) = common::request(
@@ -3384,10 +3405,15 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 		} else {
 			assert_eq!(item["status"], "failed", "{item}");
 			assert!(item["child_task_id"].is_string(), "{item}");
-			assert_eq!(item["error"], reason);
+			assert_eq!(item["error"], REVIEW_FAILURE);
 		}
 	}
-	for reviewer in reviewers {
+	assert_eq!(
+		root["task_plan"]["activity"][0]["queue"],
+		json!({"done":6,"completed":0,"failed":5,"cancelled":1,"running":0,"left":0}),
+		"{root}"
+	);
+	for reviewer in REVIEWERS {
 		let thread = card["thread_ids"][format!("{reviewer}-collect")]
 			.as_str()
 			.unwrap();
@@ -3415,6 +3441,85 @@ async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 		root["task_plan"]["plan"]["entries"]["review"]["execution"], "finished",
 		"{root}"
 	);
+}
+
+/// The #1818 benchmark's order (#1845): the breaker holds a Task's queue, then
+/// the Conductor's Task Plan stops the Task. Each held failure keeps its own
+/// error and the review that never started reads cancelled with the stop's
+/// reason, so every item says how it ended.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_task_plan_stop_during_a_breaker_hold_ends_each_review_with_its_own_reason(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_server::authorization::services::execution::StepAuthority;
+	let (scenario, card_id) = reviews_in_breaker_hold(&fixture).await;
+	// The Conductor heard of each failure once, as it happened.
+	let told = conductor_notices(&scenario, "wq-item-fail").await;
+	assert_eq!(told.len(), 5, "{told:?}");
+	assert!(told.values().all(|count| *count == 1), "{told:?}");
+	let root = scenario
+		.runtime
+		.store
+		.run(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap();
+	let authority = StepAuthority::begin(&scenario.runtime, &root)
+		.await
+		.unwrap();
+	let reason = "The reviews are saved outside the Fold Scope.";
+	let stop = json!({"revision":1,"operations":[
+		{"operation":"stop","id":"review","reason":reason}
+	]});
+	let stopped = authority
+		.task_plan_call(
+			&scenario.runtime,
+			&root,
+			"task_plan_apply",
+			json!({"document":stop.to_string()}),
+			"stop-review",
+		)
+		.await
+		.unwrap();
+	assert_eq!(stopped["revision"], 2, "{stopped}");
+	drop(authority);
+	// The entry reads stopped only once no Run of the Task is left (#1408).
+	let root = tick_until(&scenario, |c| {
+		c["task_plan"]["plan"]["entries"]["review"]["execution"] == "stopped"
+	})
+	.await;
+	assert_eq!(
+		root["task_plan"]["activity"][0]["queue"],
+		json!({"done":6,"completed":0,"failed":5,"cancelled":1,"running":0,"left":0}),
+		"{root}"
+	);
+	let (status, card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card_id}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{card}");
+	let queue = &card["work_queues"][0];
+	assert_eq!(
+		(
+			&queue["failed"],
+			&queue["cancelled"],
+			&queue["pending"],
+			&queue["running"]
+		),
+		(&json!(5), &json!(1), &json!(0), &json!(0)),
+		"{queue}"
+	);
+	for item in queue["items"].as_array().unwrap() {
+		match item["status"].as_str() {
+			Some("failed") => assert_eq!(item["error"], REVIEW_FAILURE, "{item}"),
+			Some("cancelled") => assert_eq!(item["error"], reason, "{item}"),
+			other => panic!("an item ended {other:?}: {item}"),
+		}
+	}
 }
 
 /// A Task Plan whose leads each pass a draft to their own reviewer in the

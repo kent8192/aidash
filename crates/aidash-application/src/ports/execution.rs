@@ -132,10 +132,17 @@ pub enum InferenceInterruption {
 	Superseded,
 }
 
-/// Work Queue progress of one Task Plan Task.
+/// Work Queue progress of one Task Plan Task. `done` counts every item that
+/// ended; `completed`, `failed` and `cancelled` say how (#1902).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueueProgress {
 	pub done: u32,
+	#[serde(default)]
+	pub completed: u32,
+	#[serde(default)]
+	pub failed: u32,
+	#[serde(default)]
+	pub cancelled: u32,
 	pub running: u32,
 	pub left: u32,
 }

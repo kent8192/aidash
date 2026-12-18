@@ -2080,4 +2080,26 @@ mod tests {
 		assert_eq!(q.circuit_breaker.successes, 0);
 		assert_eq!(q.runnable_count(), 0);
 	}
+
+	/// A settlement that reaches the queue again, because its transaction was
+	/// retried or a late duplicate arrived, counts once (#1845).
+	#[test]
+	fn a_repeated_settlement_counts_once() {
+		let mut q = WorkQueueState::new("q", None);
+		q.enqueue_wave("worker", None, vec![spec("a"), spec("b")])
+			.unwrap();
+		q.next_dispatch_batch(admit(t(0)));
+		q.record_success("a", Some("first".into()), None);
+		q.record_success("a", Some("again".into()), None);
+		assert!(!q.record_logical_failure("a", "late".into()));
+		q.record_logical_failure("b", "could not".into());
+		q.record_logical_failure("b", "could not".into());
+		q.record_success("b", Some("late".into()), None);
+		let manifest = q.manifest(q.current_wave.as_ref().unwrap());
+		assert_eq!((manifest.completed, manifest.failed), (1, 1));
+		assert_eq!(q.circuit_breaker.successes, 1);
+		assert_eq!(q.circuit_breaker.consecutive_logical_failures, 1);
+		assert_eq!(q.items["a"].summary.as_deref(), Some("first"));
+		assert_eq!(q.items["b"].error.as_deref(), Some("could not"));
+	}
 }
