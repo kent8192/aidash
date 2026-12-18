@@ -2080,15 +2080,33 @@ async fn write_home_entry(
 			.await
 			.unwrap()
 			.thread_id;
+	// A revision edits the entry metadata. Its source Message stays immutable.
+	let (source, metadata) = if expected_revision == 0 {
+		(message_source(&p.a, thread, text).await, json!({}))
+	} else {
+		let source: Value = sqlx::query_scalar(
+			&Query::select()
+				.column(Alias::new("source"))
+				.from(Alias::new("semantic_entries"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.and_where(Expr::col("key").eq(Expr::value(key.to_owned())))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+		(source, json!({"note":text}))
+	};
 	let (status, body) = request(
 		&p.aa,
 		&p.token,
 		"POST",
 		&format!("/api/threads/{thread}/semantic/entries"),
-		json!({"key":key,"expected_revision":expected_revision,"source":message_source(&p.a, thread, text).await,"agent":agent,"metadata":{}}),
+		json!({"key":key,"expected_revision":expected_revision,"source":source,"agent":agent,"metadata":metadata}),
 	)
 	.await;
 	assert_eq!(status, 200, "{body}");
+	assert_eq!(body["revision"], expected_revision + 1, "{body}");
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
 	loop {
 		aidash_server::semantic::worker::sweep(&p.a.store)
@@ -2171,7 +2189,6 @@ async fn model_saw(p: &Pair, request: usize, text: &str) -> bool {
 /// source invalidates the Run instead (see
 /// `consumed_home_semantic_revision_blocks_next_remote_inference`).
 #[rstest::rstest]
-#[ignore = "fixture replaces an immutable semantic source identity; see #1277"]
 #[tokio::test]
 async fn remote_run_retrieves_again_after_the_home_corpus_changes(
 	#[with(true, false, false, false, (false, false, 32), true)]
@@ -2618,7 +2635,6 @@ async fn remote_run_keeps_reusing_its_retrieval_through_a_home_embedding_outage(
 /// before inference, through the existing pause and invalidation paths.
 #[rstest::rstest]
 #[case::grant_revoked("revoked", Some("authority"))]
-#[ignore = "fixture replaces an immutable semantic source identity; see #1277"]
 #[case::consumed_source_edited("edited", Some("invalidated"))]
 #[tokio::test]
 async fn remote_reuse_stops_after_revocation_or_a_consumed_source_edit(
