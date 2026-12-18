@@ -1473,6 +1473,25 @@ impl Runtime {
 		grandfather_existing: bool,
 		conversion_credit: i64,
 	) -> Result<()> {
+		Self::adjust_quota_with_deployment_tx(
+			tx,
+			tenant,
+			bytes,
+			column,
+			grandfather_existing,
+			conversion_credit,
+		)
+		.await
+	}
+
+	pub(crate) async fn adjust_quota_with_deployment_tx(
+		tx: &mut crate::database::native::Transaction,
+		tenant: &str,
+		bytes: i64,
+		column: &str,
+		grandfather_existing: bool,
+		conversion_credit: i64,
+	) -> Result<()> {
 		{
 			let query_bind_1 = tenant;
 			crate::database::native::query(

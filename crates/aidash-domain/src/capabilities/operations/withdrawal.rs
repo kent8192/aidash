@@ -4,7 +4,7 @@ use uuid::Uuid;
 /// Why an operation's authority ended, recorded in its result. A refused request
 /// keeps answering that its authority was revoked, not that it expired.
 pub const AUTHORITY_WITHDRAWN: &str = "AUTHORITY_WITHDRAWN";
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Snapshot {
 	pub operation_id: Uuid,
 	pub digest: String,

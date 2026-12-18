@@ -5,6 +5,7 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 		async {
 			aidash_runtime::reclamation::run(
 				&crate::bootstrap::reclamation_repository(&store),
+				&crate::bootstrap::runner_transport(&store),
 				stopping.clone(),
 			)
 			.await

@@ -368,11 +368,13 @@ impl Harness {
 				);
 				self.queue.push_back(reaction);
 			}
-			Command::StopPod { pod_generation } | Command::DeletePod { pod_generation } => {
-				let reason = if matches!(command, Command::StopPod { .. }) {
-					PodEndReason::Stopped
-				} else {
+			Command::StopPod { pod_generation }
+			| Command::IdleStop { pod_generation }
+			| Command::DeletePod { pod_generation } => {
+				let reason = if matches!(command, Command::DeletePod { .. }) {
 					PodEndReason::Lost
+				} else {
+					PodEndReason::Stopped
 				};
 				let alive = self
 					.pods
@@ -400,8 +402,10 @@ impl Harness {
 				};
 				self.queue.push_back(reaction);
 			}
-			Command::TakeSnapshot { checkpoint, .. } => match (&self.volume, self.fail_next.take())
-			{
+			Command::TakeSnapshot {
+				checkpoint,
+				task_generation,
+			} => match (&self.volume, self.fail_next.take()) {
 				(None, _) => {
 					// The Runner answers `layer_gone`; the server names the
 					// claim it knows.
@@ -411,6 +415,7 @@ impl Harness {
 				}
 				(Some(_), Some(counted)) => {
 					self.queue.push_back(Reaction::Server(Event::SaveFailed {
+						task_generation,
 						checkpoint,
 						counted,
 					}))

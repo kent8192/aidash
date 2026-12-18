@@ -1,9 +1,12 @@
 //! Immutable Space Base versions share the blob publication lock with garbage collection.
 use super::*;
+use crate::apps::execution::capabilities::services::core::Runtime;
 use crate::apps::execution::models::task_pods::SpaceBaseBlob;
 use crate::database::native::Transaction;
 use aidash_application::{
-	ports::blob_store::BlobReader, scratch::space_base::SpaceBaseRepository, tenancy::TenancyScope,
+	ports::blob_store::{BlobReader, BlobStore},
+	scratch::space_base::SpaceBaseRepository,
+	tenancy::TenancyScope,
 };
 use aidash_domain::capabilities::Digest;
 use reinhardt::query::{
@@ -26,8 +29,21 @@ async fn lock_content(tx: &mut Transaction, tenant: &str, digest: Digest) -> Res
 	Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn store_content(
 	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	digest: Digest,
+	bytes: u64,
+	reader: BlobReader,
+) -> Result<()> {
+	let blobs = store.capabilities.blob_store().await?;
+	store_content_with(blobs.as_ref(), tx, tenant, digest, bytes, reader).await
+}
+
+pub(super) async fn store_content_with(
+	blobs: &dyn BlobStore,
 	tx: &mut Transaction,
 	tenant: &str,
 	digest: Digest,
@@ -50,17 +66,9 @@ pub(super) async fn store_content(
 	if prior.is_some_and(|n| n != size) {
 		return Err(Error::Conflict("blob size changed".into()));
 	}
-	store
-		.capabilities
-		.blob_store()
-		.await?
-		.put_if_absent(tenant, digest, bytes, reader)
-		.await?;
+	blobs.put_if_absent(tenant, digest, bytes, reader).await?;
 	if prior.is_none() {
-		store
-			.capabilities
-			.adjust_quota_tx(tx, tenant, size, "used_bytes", false, 0)
-			.await?;
+		Runtime::adjust_quota_with_deployment_tx(tx, tenant, size, "used_bytes", false, 0).await?;
 		crate::database::native::query(
 			&Query::insert()
 				.into_table("core_blobs")
@@ -85,6 +93,17 @@ pub(super) async fn register_content(
 	digest: Digest,
 	bytes: u64,
 ) -> Result<()> {
+	let blobs = store.capabilities.blob_store().await?;
+	register_content_with(blobs.as_ref(), tx, tenant, digest, bytes).await
+}
+
+pub(super) async fn register_content_with(
+	blobs: &dyn BlobStore,
+	tx: &mut Transaction,
+	tenant: &str,
+	digest: Digest,
+	bytes: u64,
+) -> Result<()> {
 	lock_content(tx, tenant, digest).await?;
 	let size = i64::try_from(bytes).map_err(|_| Error::Invalid("blob size overflow".into()))?;
 	let hash = digest.to_string();
@@ -102,20 +121,11 @@ pub(super) async fn register_content(
 		return Err(Error::Conflict("blob size changed".into()));
 	}
 	// Collection may have removed an unreferenced copy before the lock.
-	if !store
-		.capabilities
-		.blob_store()
-		.await?
-		.exists(tenant, digest)
-		.await?
-	{
+	if !blobs.exists(tenant, digest).await? {
 		return Err(Error::Conflict("the stored snapshot disappeared".into()));
 	}
 	if prior.is_none() {
-		store
-			.capabilities
-			.adjust_quota_tx(tx, tenant, size, "used_bytes", false, 0)
-			.await?;
+		Runtime::adjust_quota_with_deployment_tx(tx, tenant, size, "used_bytes", false, 0).await?;
 		crate::database::native::query(
 			&Query::insert()
 				.into_table("core_blobs")
@@ -130,18 +140,31 @@ pub(super) async fn register_content(
 	Ok(())
 }
 
-pub(super) async fn install(
-	store: &Store,
+pub(super) async fn install_with(
+	blobs: &dyn BlobStore,
 	tx: &mut Transaction,
 	tenant: &str,
 	space: Uuid,
 	manifest: &SpaceBaseManifest,
 ) -> Result<SpaceBaseVersion> {
-	version(store, tx, tenant, space, manifest, true).await
+	version_with(blobs, tx, tenant, space, manifest, true).await
 }
 
+#[cfg(test)]
 pub(super) async fn version(
 	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	manifest: &SpaceBaseManifest,
+	current: bool,
+) -> Result<SpaceBaseVersion> {
+	let blobs = store.capabilities.blob_store().await?;
+	version_with(blobs.as_ref(), tx, tenant, space, manifest, current).await
+}
+
+pub(super) async fn version_with(
+	blobs: &dyn BlobStore,
 	tx: &mut Transaction,
 	tenant: &str,
 	space: Uuid,
@@ -159,19 +182,12 @@ pub(super) async fn version(
 			.parse()
 			.map_err(|_| Error::Invalid("invalid digest".into()))?;
 		lock_content(tx, tenant, d).await?;
-		if members.contains(&hash)
-			&& !store
-				.capabilities
-				.blob_store()
-				.await?
-				.exists(tenant, d)
-				.await?
-		{
+		if members.contains(&hash) && !blobs.exists(tenant, d).await? {
 			return Err(Error::NotFound("Space Base file blob".into()));
 		}
 	}
-	store_content(
-		store,
+	store_content_with(
+		blobs,
 		tx,
 		tenant,
 		digest,
@@ -235,16 +251,16 @@ impl SpaceBaseRepository for Store {
 		expected: Option<Digest>,
 		manifest: &SpaceBaseManifest,
 	) -> aidash_application::Result<Digest> {
-		let mut tx = self
+		let tx = self
 			.control_pool
 			.begin(&TenancyScope::tenant(tenant)?)
 			.await?;
-		lock_space(&mut *tx, tenant, space).await?;
+		let mut locked = Locked::space(tx, tenant, space).await?;
 		let prior = SpaceBaseVersion::objects()
 			.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
 			.filter(SpaceBaseVersion::field_is_current().eq(true))
 			.select_for_update()
-			.all_with_executor(&mut *tx)
+			.all_with_executor(&mut **locked.tx())
 			.await
 			.map_err(DbError::from)
 			.map_err(Error::from)?
@@ -255,8 +271,8 @@ impl SpaceBaseRepository for Store {
 				"Space Base advanced".into(),
 			));
 		}
-		let version = replace(self, &mut tx, tenant, space, prior, manifest).await?;
-		tx.commit().await?;
+		let version = replace(self, locked.tx(), tenant, space, prior, manifest).await?;
+		locked.commit().await?;
 		version
 			.digest
 			.parse()
@@ -272,6 +288,18 @@ pub(super) async fn replace(
 	prior: Option<SpaceBaseVersion>,
 	manifest: &SpaceBaseManifest,
 ) -> Result<SpaceBaseVersion> {
+	let blobs = store.capabilities.blob_store().await?;
+	replace_with(blobs.as_ref(), tx, tenant, space, prior, manifest).await
+}
+
+pub(super) async fn replace_with(
+	blobs: &dyn BlobStore,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	prior: Option<SpaceBaseVersion>,
+	manifest: &SpaceBaseManifest,
+) -> Result<SpaceBaseVersion> {
 	if let Some(mut row) = prior {
 		row.is_current = false;
 		SpaceBaseVersion::objects()
@@ -279,7 +307,7 @@ pub(super) async fn replace(
 			.await
 			.map_err(DbError::from)?;
 	}
-	let version = install(store, tx, tenant, space, manifest).await?;
+	let version = install_with(blobs, tx, tenant, space, manifest).await?;
 	collect_versions(&mut **tx, space).await?;
 	Ok(version)
 }

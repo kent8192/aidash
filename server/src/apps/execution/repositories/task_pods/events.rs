@@ -23,7 +23,44 @@ fn scope() -> TenancyScope {
 pub(crate) async fn deliver(store: &Store) -> Result<()> {
 	let ended = task_ends(store).await;
 	let stints = stint_ends(store).await;
-	ended.and(stints)
+	// Retry after a crash between the upload commit and Fold, or a transient
+	// error reading an immutable object. A failed Fold must not delay release.
+	let folds = resume_folds(store).await;
+	ended.and(stints).and(folds)
+}
+
+async fn resume_folds(store: &Store) -> Result<()> {
+	let mut tx = store.control_pool.begin(&scope()).await?;
+	let saved = Query::select()
+		.column("layer_id")
+		.from("execution_layer_checkpoints")
+		.and_where(Expr::col("state").eq("saved"))
+		.to_owned();
+	let layers = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("execution_task_layers")
+			.and_where(Expr::col("fold_pending").eq(true))
+			.and_where(
+				Condition::any()
+					.add(Expr::col("id").in_subquery(saved))
+					.add(Expr::col("has_volume").eq(false))
+					.add(Expr::col("discarded").eq(true)),
+			)
+			.order_by("last_active_at", reinhardt::query::Order::Asc)
+			.limit(BATCH)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *tx)
+	.await?;
+	tx.commit().await?;
+	let mut result = Ok(());
+	for layer in layers {
+		if let Err(err) = fold::complete_pending(store, layer).await {
+			result = Err(err);
+		}
+	}
+	result
 }
 
 /// When an ended Task's Pod stops: at the latest limit of a remaining Live

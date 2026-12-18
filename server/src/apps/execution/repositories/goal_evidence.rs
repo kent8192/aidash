@@ -769,6 +769,8 @@ async fn shell_observation(
 		}
 	}
 	let mut scope = super::files::Scope {
+		draw: None,
+		drawn: None,
 		store: Some(store),
 		access,
 		run: Some(run),

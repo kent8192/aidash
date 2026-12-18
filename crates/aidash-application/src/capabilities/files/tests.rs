@@ -33,7 +33,7 @@ async fn invoke(
 ) -> Result<Envelope> {
 	match super::invoke(scope, run, name, input, key).await? {
 		Invocation::Complete(result) => Ok(result),
-		Invocation::Pod(_) => panic!("expected a Working Area result"),
+		Invocation::DrawPage | Invocation::Pod(_) => panic!("expected a Working Area result"),
 	}
 }
 
@@ -149,16 +149,18 @@ impl FileScopePort for Scope {
 		&mut self,
 		file: &FileEntry,
 		page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<(
-		aidash_domain::registry::DocumentOriginal,
-		aidash_domain::capabilities::extraction::PageView,
-	)> {
+	) -> Result<
+		Option<(
+			aidash_domain::registry::DocumentOriginal,
+			aidash_domain::capabilities::extraction::PageView,
+		)>,
+	> {
 		self.rendered
 			.as_mut()
 			.expect("a page image was drawn")
 			.push((file.file_id, page.page));
 		if page.text_only {
-			return Ok((
+			return Ok(Some((
 				aidash_domain::registry::DocumentOriginal {
 					digest: "b".repeat(64),
 					size: 4096,
@@ -168,9 +170,9 @@ impl FileScopePort for Scope {
 					truncated: false,
 					page_count: Some(9),
 				},
-			));
+			)));
 		}
-		Ok((
+		Ok(Some((
 			aidash_domain::registry::DocumentOriginal {
 				digest: "b".repeat(64),
 				size: 4096,
@@ -182,7 +184,7 @@ impl FileScopePort for Scope {
 					page_count: Some(9),
 				},
 			),
-		))
+		)))
 	}
 	async fn require(&mut self, _resource: &Resource, _action: &str) -> Result<()> {
 		assert!(self.snapshot.is_some());

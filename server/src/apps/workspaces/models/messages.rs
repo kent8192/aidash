@@ -160,6 +160,33 @@ impl Message {
 		Ok(message)
 	}
 
+	/// Append deferred Fold notices to an already-created Task completion
+	/// message once its saved snapshot lands (#1735).
+	pub(crate) async fn append_fold_notice(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		task: Uuid,
+		addition: &str,
+	) -> Result<()> {
+		if addition.is_empty() {
+			return Ok(());
+		}
+		let (sql, values) = Query::update()
+			.table(Alias::new("messages"))
+			.value_expr(
+				Alias::new("content"),
+				Expr::cust_with_values("content || ?", [addition.to_owned()]),
+			)
+			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
+			.and_where(Expr::cust_with_values(
+				"completion ->> 'task_id' = ?",
+				[task.to_string()],
+			))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		Ok(())
+	}
+
 	pub(crate) async fn append_in(
 		tx: &mut dyn TransactionExecutor,
 		thread: Uuid,

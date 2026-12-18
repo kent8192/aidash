@@ -746,8 +746,9 @@ async fn execute(
 	input: &Input,
 	authority: serde_json::Value,
 ) -> Result<()> {
-	let mut lease = Lease::restore(store, authority, bank.thread).await?;
-	let result = async {
+	let authorize = async || {
+		let mut lease = Lease::restore(store, authority.clone(), bank.thread).await?;
+
 		repository::lock_thread(&mut lease, bank.thread, true).await?;
 		// Hold the exact claim through admission, so an expired worker cannot publish.
 		let active = native::query(
@@ -766,6 +767,42 @@ async fn execute(
 			return Err(Error::Conflict("engine claim was replaced".into()));
 		}
 		crate::semantic::native_memory::bank_provider(&mut lease, bank, provider).await?;
+		Ok::<_, Error>(lease)
+	};
+	let mut lease = authorize().await?;
+	let mut prepared = None;
+	if let Input::VersionedSource {
+		source: Evidence::DriveFile { file },
+		duty,
+		..
+	} = input
+	{
+		if duty.stage != LearningStage::Extraction {
+			return Err(Error::Forbidden);
+		}
+		let access = lease.access().ok_or(Error::Forbidden)?;
+		let node = access.thread_node(bank.thread).await?;
+		match memory_learning::authorize_duty(store, access, &node, duty).await {
+			Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
+				return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
+			}
+			result => {
+				result?;
+			}
+		}
+		prepared = Some(
+			super::learning::drive_text(
+				store,
+				lease,
+				bank.thread,
+				file,
+				MAX_VERSIONED_SOURCE_BYTES,
+			)
+			.await?,
+		);
+		lease = authorize().await?;
+	}
+	let result = async {
 		let mut policy =
 			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, provider).await?;
 		let digest =
@@ -986,7 +1023,7 @@ async fn execute(
 					return Err(Error::Forbidden);
 				}
 				let text = super::learning::versioned_text(
-					store,
+					prepared,
 					scope.lease,
 					bank,
 					source,

@@ -1,10 +1,12 @@
 //! End-to-end capability-runtime checks for server-owned Task Layer state
 //! machines and the stateless Runner (#1731, R4-Q4).
-use super::task_layer_room_tests::{end_task, shell};
+use super::task_layer_room_tests::{end_task, shell, space_capacity};
 use super::*;
 use aidash_application::ports::blob_store::BlobStore;
 use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 use aidash_domain::capabilities::Digest;
+use aidash_server::database::native::{Pool, query_as};
+use reinhardt::query::{Alias, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -143,20 +145,22 @@ fn cluster_pvc_by_name(
 	}
 }
 
-async fn fetch_layer(pool: &sqlx::PgPool, task_id: Uuid) -> LayerRow {
+async fn fetch_layer(pool: &Pool, task_id: Uuid) -> LayerRow {
 	let (id, state, outcome, has_volume, claim_uid): (
 		Uuid,
 		String,
 		Option<String>,
 		bool,
 		Option<String>,
-	) = sqlx::query_as(
-		"SELECT id, state, outcome, has_volume, claim_uid
-		 FROM execution_task_layers
-		 WHERE task_id = $1",
+	) = query_as(
+		&Query::select()
+			.columns(["id", "state", "outcome", "has_volume", "claim_uid"])
+			.from("execution_task_layers")
+			.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+			.to_string(PostgresQueryBuilder),
 	)
-	.bind(task_id)
-	.fetch_one(pool)
+	.columns(&["id", "state", "outcome", "has_volume", "claim_uid"])
+	.fetch_one(pool.in_scope(&TEST_FIXTURE))
 	.await
 	.expect("query execution_task_layers");
 	LayerRow {
@@ -168,15 +172,17 @@ async fn fetch_layer(pool: &sqlx::PgPool, task_id: Uuid) -> LayerRow {
 	}
 }
 
-async fn fetch_checkpoints(pool: &sqlx::PgPool, layer_id: Uuid) -> Vec<CheckpointRow> {
-	let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-		"SELECT kind, state, digest
-		 FROM execution_layer_checkpoints
-		 WHERE layer_id = $1
-		 ORDER BY position ASC",
+async fn fetch_checkpoints(pool: &Pool, layer_id: Uuid) -> Vec<CheckpointRow> {
+	let rows: Vec<(String, String, Option<String>)> = query_as(
+		&Query::select()
+			.columns(["kind", "state", "digest"])
+			.from("execution_layer_checkpoints")
+			.and_where(Expr::col("layer_id").eq(Expr::value(layer_id)))
+			.order_by("position", Order::Asc)
+			.to_string(PostgresQueryBuilder),
 	)
-	.bind(layer_id)
-	.fetch_all(pool)
+	.columns(&["kind", "state", "digest"])
+	.fetch_all(pool.in_scope(&TEST_FIXTURE))
 	.await
 	.expect("query execution_layer_checkpoints");
 	rows.into_iter()
@@ -188,7 +194,7 @@ async fn fetch_checkpoints(pool: &sqlx::PgPool, layer_id: Uuid) -> Vec<Checkpoin
 		.collect()
 }
 
-async fn wait_active_layer_with_claim(pool: &sqlx::PgPool, task_id: Uuid) -> LayerRow {
+async fn wait_active_layer_with_claim(pool: &Pool, task_id: Uuid) -> LayerRow {
 	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
 	loop {
 		let layer = fetch_layer(pool, task_id).await;
@@ -207,7 +213,7 @@ async fn wait_active_layer_with_claim(pool: &sqlx::PgPool, task_id: Uuid) -> Lay
 	}
 }
 
-async fn wait_layer_released(pool: &sqlx::PgPool, task_id: Uuid) -> (LayerRow, Vec<CheckpointRow>) {
+async fn wait_layer_released(pool: &Pool, task_id: Uuid) -> (LayerRow, Vec<CheckpointRow>) {
 	let deadline = tokio::time::Instant::now() + LIFECYCLE_TIMEOUT;
 	loop {
 		let layer = fetch_layer(pool, task_id).await;
@@ -236,20 +242,34 @@ async fn wait_layer_released(pool: &sqlx::PgPool, task_id: Uuid) -> (LayerRow, V
 			return (layer, checkpoints);
 		}
 		if tokio::time::Instant::now() >= deadline {
-			let rows: Vec<(String,)> = sqlx::query_as(
-				"SELECT row_to_json(x)::text FROM (
-					SELECT 'layer' AS kind, l.task_generation, l.purpose, l.state, l.outcome, l.has_volume, l.claim_uid, t.status::text AS task
-					FROM execution_task_layers l JOIN tasks t ON t.id = l.task_id WHERE l.task_id = $1
-					UNION ALL SELECT 'pod', p.generation, NULL, p.state, NULL, NULL, p.uid, NULL FROM execution_task_pods p WHERE p.task_id = $1
-					UNION ALL SELECT 'checkpoint', c.task_generation, c.kind, c.state, c.digest, NULL, NULL, NULL FROM execution_layer_checkpoints c
-						JOIN execution_task_layers l ON l.id = c.layer_id WHERE l.task_id = $1
-				) x",
+			let pods: Vec<(i64, String, Option<String>)> = query_as(
+				&Query::select()
+					.columns(["generation", "state", "uid"])
+					.from("execution_task_pods")
+					.and_where(Expr::col("task_id").eq(Expr::value(task_id)))
+					.to_string(PostgresQueryBuilder),
 			)
-			.bind(task_id)
-			.fetch_all(pool)
+			.columns(&["generation", "state", "uid"])
+			.fetch_all(pool.in_scope(&TEST_FIXTURE))
 			.await
 			.unwrap();
-			panic!("Task Layer did not reach state=released within 10 minutes: {rows:?}");
+			let task: (String,) = query_as(
+				&Query::select()
+					.expr_as(
+						Expr::col("status").cast_as(Alias::new("text")),
+						Alias::new("status"),
+					)
+					.from("tasks")
+					.and_where(Expr::col("id").eq(Expr::value(task_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.columns(&["status"])
+			.fetch_one(pool.in_scope(&TEST_FIXTURE))
+			.await
+			.unwrap();
+			panic!(
+				"Task Layer did not reach state=released within 10 minutes: {layer:?}, task={task:?}, pods={pods:?}, checkpoints={checkpoints:?}"
+			);
 		}
 		tokio::time::sleep(POLL_INTERVAL).await;
 	}
@@ -286,48 +306,14 @@ fn find_forbidden_journal_entries(journal: &Path) -> Vec<PathBuf> {
 	found
 }
 
-async fn verify_released_layer_and_read_blob(
-	c: &CoreFixture,
-	runner: &aidash_server::capabilities::RunnerProfile,
-	task_id: Uuid,
-) -> Vec<u8> {
-	let (layer, checkpoints) = wait_layer_released(c.f.store.pool.fixture_driver(), task_id).await;
-	assert_eq!(layer.state, "released", "{layer:?}");
-	assert_eq!(layer.outcome.as_deref(), Some("saved"), "{layer:?}");
-	assert!(
-		!layer.has_volume,
-		"released Layer still has_volume: {layer:?}"
-	);
-	assert!(
-		layer.claim_uid.is_none(),
-		"released Layer still holds claim_uid: {layer:?}"
-	);
-
-	let final_cp = checkpoints
-		.iter()
-		.rev()
-		.find(|cp| cp.kind == "final")
-		.expect("released Layer must have a final checkpoint");
-	assert_eq!(final_cp.state, "saved", "{final_cp:?}");
-	let digest_hex = final_cp
+async fn read_saved_copy(c: &CoreFixture, checkpoint: &CheckpointRow) -> Vec<u8> {
+	let digest_hex = checkpoint
 		.digest
 		.as_deref()
-		.expect("saved final checkpoint must record a digest");
+		.expect("saved checkpoint must record a digest");
 	let expected_digest: Digest = digest_hex
 		.parse()
 		.unwrap_or_else(|e| panic!("invalid checkpoint digest {digest_hex:?}: {e}"));
-
-	let pvcs = cluster_layer_pvcs(runner, layer.id);
-	assert!(
-		pvcs.is_empty(),
-		"Task Layer PVC still present in cluster after release: {pvcs:?}"
-	);
-	let named_pvc = cluster_pvc_by_name(runner, &format!("task-layer-{}", layer.id));
-	assert!(
-		named_pvc.is_none(),
-		"Task Layer claim task-layer-{} still present in cluster: {named_pvc:?}",
-		layer.id
-	);
 
 	let blobs = server_blob_store(c);
 	let mut reader = blobs
@@ -345,6 +331,46 @@ async fn verify_released_layer_and_read_blob(
 		actual_digest, expected_digest,
 		"SHA-256 of blob bytes ({actual_digest}) must match DB digest ({expected_digest})"
 	);
+
+	bytes
+}
+
+async fn verify_released_layer_and_read_blob(
+	c: &CoreFixture,
+	runner: &aidash_server::capabilities::RunnerProfile,
+	task_id: Uuid,
+) -> Vec<u8> {
+	let (layer, checkpoints) = wait_layer_released(&c.f.store.pool, task_id).await;
+	assert_eq!(layer.state, "released", "{layer:?}");
+	assert_eq!(layer.outcome.as_deref(), Some("saved"), "{layer:?}");
+	assert!(
+		!layer.has_volume,
+		"released Layer still has_volume: {layer:?}"
+	);
+	assert!(
+		layer.claim_uid.is_none(),
+		"released Layer still holds claim_uid: {layer:?}"
+	);
+
+	let final_cp = checkpoints
+		.iter()
+		.rev()
+		.find(|cp| cp.kind == "final")
+		.expect("released Layer must have a final checkpoint");
+	assert_eq!(final_cp.state, "saved", "{final_cp:?}");
+	let pvcs = cluster_layer_pvcs(runner, layer.id);
+	assert!(
+		pvcs.is_empty(),
+		"Task Layer PVC still present in cluster after release: {pvcs:?}"
+	);
+	let named_pvc = cluster_pvc_by_name(runner, &format!("task-layer-{}", layer.id));
+	assert!(
+		named_pvc.is_none(),
+		"Task Layer claim task-layer-{} still present in cluster: {named_pvc:?}",
+		layer.id
+	);
+
+	let bytes = read_saved_copy(c, final_cp).await;
 
 	let journal = runner
 		.journal
@@ -446,7 +472,8 @@ async fn restart_runner(c: &CoreFixture, profile_dir: &Path) {
 	}
 }
 
-/// `shell` for the first command after a Runner restart. A restart longer
+/// Retry the same command while placement waits for a parent copy or for
+/// recovery after a Runner restart. A restart longer
 /// than a lease loses the Pod, because the lease is the server's only proof
 /// that it runs. Until the server has retired the lost generation and placed
 /// a new one on the same Layer, it answers a retryable 503, and a client
@@ -472,9 +499,9 @@ async fn shell_once_placed(c: &CoreFixture, run: Uuid, revision: &Value, command
 			status == 503
 				&& op["error"]["retryable"] == true
 				&& tokio::time::Instant::now() < deadline,
-			"shell after the Runner restart: {status} {op}"
+			"shell for Run {run}: {status} {op}"
 		);
-		eprintln!("shell after the Runner restart waits: {op}");
+		eprintln!("shell for Run {run} waits for placement: {op}");
 		tokio::time::sleep(POLL_INTERVAL * 5).await;
 	}
 }
@@ -623,7 +650,7 @@ async fn completed_task_saves_copy_releases_volume_and_leaves_no_pod_state_in_jo
 	let done = operation_until(&c, run.id, "shell", &op["operation_id"], &["completed"]).await;
 	assert_eq!(done["termination_confirmed"], true, "{done}");
 
-	let pool = c.f.store.pool.fixture_driver();
+	let pool = &c.f.store.pool;
 	let active = wait_active_layer_with_claim(pool, run.task_id).await;
 	let claim_uid = active.claim_uid.as_deref().expect("claim_uid");
 	let pvcs = cluster_layer_pvcs(&cluster.runner, active.id);
@@ -679,7 +706,7 @@ async fn task_survives_runner_sigkill_and_restart_and_saves_both_writes(
 	.await;
 	assert_eq!(first_done["termination_confirmed"], true, "{first_done}");
 
-	let pool = c.f.store.pool.fixture_driver();
+	let pool = &c.f.store.pool;
 	let active = wait_active_layer_with_claim(pool, run.task_id).await;
 	let claim_uid = active.claim_uid.as_deref().expect("claim_uid");
 	let pvcs = cluster_layer_pvcs(&cluster.runner, active.id);
@@ -726,6 +753,124 @@ async fn task_survives_runner_sigkill_and_restart_and_saves_both_writes(
 		"missing post-restart file {after_path} in saved copy; entries: {:?}",
 		entries.keys().collect::<Vec<_>>()
 	);
+
+	stop.send(true).unwrap();
+	worker.await.unwrap().unwrap();
+	c.close().await;
+}
+
+/// #1735 (Q12): a child Task starts from its parent's saved copy and sees the
+/// file the parent wrote.
+#[cfg(feature = "capability-runtime-tests")]
+#[rstest::rstest]
+#[tokio::test]
+async fn child_task_starts_from_parents_saved_copy(
+	#[future]
+	#[from(running_runtime)]
+	runtime_fixture: (CoreFixture, aidash_server::domain::Run, CapabilityWorker),
+) {
+	let (c, parent_run, worker) = Box::pin(runtime_fixture).await;
+	let stop = worker.stop.clone();
+	let cluster = load_cluster_profile();
+	let pool = &c.f.store.pool;
+
+	// Keep both default Task volumes in budget until the child has read
+	// its own Layer. The parent has not ended or folded into the Space Base.
+	space_capacity(
+		&c,
+		2 * aidash_domain::scratch::execution_pod::PodCapacity::default().storage_bytes,
+	)
+	.await;
+	let parent_op = shell(
+		&c,
+		parent_run.id,
+		&json!(1),
+		"printf 'from-parent-copy\\n' > from-parent.txt",
+	)
+	.await;
+	let parent_done = operation_until(
+		&c,
+		parent_run.id,
+		"shell",
+		&parent_op["operation_id"],
+		&["completed"],
+	)
+	.await;
+	assert_eq!(parent_done["termination_confirmed"], true, "{parent_done}");
+	let parent_layer = wait_active_layer_with_claim(pool, parent_run.task_id).await;
+
+	let (status, child_task) = common::post(
+		&c.app,
+		&c.token,
+		&format!("/api/threads/{}/tasks", parent_run.thread_id),
+		json!({
+			"title": "Child reads parent copy",
+			"description": "Start from parent saved copy and read parent file",
+			"parent_id": parent_run.task_id,
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{child_task}");
+	let child_task_id: Uuid = serde_json::from_value(child_task["id"].clone()).unwrap();
+	let (status, delegated) = common::post(
+		&c.app,
+		&c.token,
+		&format!("/api/tasks/{child_task_id}/delegate"),
+		json!({
+			"node_id": c.f.config.deployment,
+			"agent": {"id": "research", "version": "1.1.0"},
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{delegated}");
+	let child_run =
+		c.f.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|r| r.task_id == child_task_id)
+			.expect("delegated child Run");
+
+	let child_op = shell_once_placed(&c, child_run.id, &json!(1), "cat from-parent.txt").await;
+	let child_done = operation_until(
+		&c,
+		child_run.id,
+		"shell",
+		&child_op["operation_id"],
+		&["completed"],
+	)
+	.await;
+	assert_eq!(child_done["termination_confirmed"], true, "{child_done}");
+	assert_eq!(
+		child_done["output"], "from-parent-copy\n",
+		"child Task must see the file its parent wrote: {child_done}"
+	);
+
+	let child_layer = wait_active_layer_with_claim(pool, child_task_id).await;
+	assert_ne!(child_layer.id, parent_layer.id);
+	assert_ne!(child_layer.claim_uid, parent_layer.claim_uid);
+
+	let parent_checkpoints = fetch_checkpoints(pool, parent_layer.id).await;
+	let saved_cp = parent_checkpoints
+		.iter()
+		.rev()
+		.find(|cp| cp.state == "saved")
+		.expect("parent Task Layer must have a saved copy checkpoint");
+	let parent_bytes = read_saved_copy(&c, saved_cp).await;
+	let parent_entries = extract_tar_files(&parent_bytes);
+	let expected_path = format!("work/threads/{}/from-parent.txt", parent_run.thread_id);
+	assert_eq!(
+		parent_entries.get(&expected_path).map(Vec::as_slice),
+		Some(b"from-parent-copy\n".as_slice()),
+		"missing {expected_path} in parent saved copy; entries: {:?}",
+		parent_entries.keys().collect::<Vec<_>>()
+	);
+
+	end_task(&c, &child_run).await;
+	verify_released_layer_and_read_blob(&c, &cluster.runner, child_run.task_id).await;
+	end_task(&c, &parent_run).await;
+	verify_released_layer_and_read_blob(&c, &cluster.runner, parent_run.task_id).await;
 
 	stop.send(true).unwrap();
 	worker.await.unwrap().unwrap();

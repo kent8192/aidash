@@ -119,11 +119,11 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 	else {
 		return Ok(());
 	};
-	lock_space(&mut *tx, tenant, space).await?;
-	let settings = warm_from(store, &mut tx, tenant, &object).await?;
+	let mut locked = Locked::space(tx, tenant, space).await?;
+	let settings = warm_from(store, locked.tx(), tenant, &object).await?;
 	let mut pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **locked.tx())
 		.await
 		.map_err(DbError::from)?;
 	let now = Utc::now();
@@ -132,8 +132,8 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 		.any(|p| p.task_id.is_some() && live(p) && p.last_active_at > now - ACTIVE_SPACE_WINDOW);
 	let mut remaining = if active
 		&& target > 0
-		&& !storage::under_pressure(&mut *tx, space).await?
-		&& !has_waiter(&mut *tx, space).await?
+		&& !storage::under_pressure(&mut **locked.tx(), space).await?
+		&& !has_waiter(&mut **locked.tx(), space).await?
 	{
 		target
 	} else {
@@ -151,7 +151,7 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 		{
 			remaining -= 1;
 		} else if state.is_some_and(PodState::live) && state != Some(PodState::Draining) {
-			lifecycle::retire_warm(&mut tx, pod.id, now).await?;
+			lifecycle::retire_warm(locked.tx(), pod.id, now).await?;
 			changed = true;
 		}
 	}
@@ -174,11 +174,11 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 				settings.task_reservation,
 				now,
 			);
-			pods.push(lifecycle::insert_warm(&mut tx, row, now).await?);
+			pods.push(lifecycle::insert_warm(locked.tx(), row, now).await?);
 			changed = true;
 		}
 	}
-	tx.commit().await?;
+	locked.commit().await?;
 	if changed {
 		outbox::wake();
 	}
@@ -188,25 +188,25 @@ async fn reconcile_space(store: &Store, tenant: &str, space: Uuid, target: u8) -
 /// Drain unassigned Pods before choosing a Task for offload. The Pod machine
 /// retires them and returns their charges only after the Runner confirms.
 pub(super) async fn drain_unused(store: &Store, tenant: &str, space: Uuid) -> Result<bool> {
-	let mut tx = store
+	let tx = store
 		.control_pool
 		.begin(&TenancyScope::tenant(tenant)?)
 		.await?;
-	lock_space(&mut *tx, tenant, space).await?;
+	let mut locked = Locked::space(tx, tenant, space).await?;
 	let spares = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.filter(TaskPod::field_task_id().is_null())
-		.all_with_executor(&mut *tx)
+		.all_with_executor(&mut **locked.tx())
 		.await
 		.map_err(DbError::from)?;
 	let draining = !spares.is_empty();
 	let now = Utc::now();
 	for pod in spares {
 		if pod.state != PodState::Draining.as_str() {
-			lifecycle::retire_warm(&mut tx, pod.id, now).await?;
+			lifecycle::retire_warm(locked.tx(), pod.id, now).await?;
 		}
 	}
-	tx.commit().await?;
+	locked.commit().await?;
 	if draining {
 		outbox::wake();
 	}

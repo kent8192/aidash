@@ -215,6 +215,9 @@ pub struct TaskLayer {
 	pub storage_held: bool,
 	#[field(null = true)]
 	pub storage_clear_since: Option<DateTime<Utc>>,
+	/// Completion committed before a copy was available to Fold (#1735).
+	#[field]
+	pub fold_pending: bool,
 }
 
 #[model(app_label = "execution", table_name = "execution_task_pods")]
@@ -335,7 +338,8 @@ pub struct LayerCheckpoint {
 	pub state: String,
 	#[field(field_type = "text", null = true)]
 	pub digest: Option<String>,
-	/// `stint` (taken at a Stint end) or `final` (taken once no sandbox can write).
+	/// `stint` (taken at a Stint end), `copy` (taken on demand), or `final`
+	/// (taken once no sandbox can write).
 	#[field(field_type = "text")]
 	pub kind: String,
 	#[field(null = true)]

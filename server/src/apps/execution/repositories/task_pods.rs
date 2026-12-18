@@ -70,8 +70,19 @@ pub(crate) async fn lock_generation(
 	Ok(())
 }
 
+#[cfg(test)]
 pub(super) async fn base(
 	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	space: Uuid,
+) -> Result<SpaceBaseVersion> {
+	let blobs = store.capabilities.blob_store().await?;
+	base_with(blobs.as_ref(), tx, tenant, space).await
+}
+
+async fn base_with(
+	blobs: &dyn aidash_application::ports::blob_store::BlobStore,
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	space: Uuid,
@@ -86,7 +97,7 @@ pub(super) async fn base(
 	{
 		return Ok(version);
 	}
-	bases::install(store, tx, tenant, space, &SpaceBaseManifest::default()).await
+	bases::install_with(blobs, tx, tenant, space, &SpaceBaseManifest::default()).await
 }
 
 pub(super) fn to_binding(
@@ -202,49 +213,6 @@ fn next_backoff(previous_ms: i64) -> i64 {
 	doubled.clamp(PLACEMENT_BACKOFF_START_MS, PLACEMENT_BACKOFF_MAX_MS)
 }
 
-pub(super) async fn lock_space(
-	tx: &mut dyn TransactionExecutor,
-	tenant: &str,
-	space: Uuid,
-) -> Result<()> {
-	use reinhardt::query::{
-		Expr, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
-	};
-	crate::database::native::query(
-		&Query::select()
-			.expr(SimpleExpr::CustomWithExpr(
-				"pg_advisory_xact_lock(hashtextextended(?, 0))".into(),
-				vec![Expr::value(format!("task-pods:{tenant}:{space}")).into()],
-			))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await?;
-	Ok(())
-}
-
-async fn lock_thread_space(
-	tx: &mut crate::database::native::Transaction,
-	thread: Uuid,
-) -> Result<(String, Uuid)> {
-	use reinhardt::query::{
-		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
-	};
-	let location = crate::database::native::query(
-		&Query::select()
-			.columns(["tenant", "scratch_space_id"])
-			.from("threads")
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut **tx)
-	.await?;
-	let tenant: String = location.try_get("tenant")?;
-	let space: Uuid = location.try_get("scratch_space_id")?;
-	lock_space(&mut **tx, &tenant, space).await?;
-	Ok((tenant, space))
-}
-
 /// Record that `task`'s Task Layer starts from a snapshot of `source`'s Layer
 /// although `source` is not its parent: a Work Queue item and the Participant
 /// that enqueued it (#1386). Read once, when the Layer is placed.
@@ -356,6 +324,7 @@ pub(crate) async fn hand_over(
 	layer.result_version_id = None;
 	layer.result_parked = None;
 	layer.completion_sequence = None;
+	layer.fold_pending = false;
 	layer.cleanup_receipt = None;
 	let space = layer.scratch_space_id;
 	lifecycle::apply_rows(tx, rows, &Event::HandedOver { task_id: to }, Utc::now()).await?;
@@ -379,6 +348,7 @@ pub(crate) async fn place(
 
 /// An expected placement delay. Only resource shortages can benefit from
 /// releasing another Task's Pod.
+#[derive(Debug)]
 pub(crate) enum PlacementWait {
 	Budget,
 	Cluster(String),
@@ -397,7 +367,30 @@ pub(crate) async fn try_place(
 	task: Uuid,
 	settings: &ExecutionPodSettings,
 ) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
-	lock_space(&mut **tx, tenant, space).await?;
+	let blobs = store.capabilities.blob_store().await?;
+	let mut locked = Locked::borrow(tx, tenant, space)
+		.await?
+		.with_blobs(blobs)
+		.with_deployment(store.deployment.clone())
+		.with_storage(
+			cluster::profile(store),
+			store
+				.in_process
+				.get()
+				.map(|r| r.config.scratch_policy.task_pods.clone()),
+		);
+	place_locked(&mut locked, tenant, space, task, settings).await
+}
+
+async fn place_locked(
+	locked: &mut Locked<'_>,
+	tenant: &str,
+	space: Uuid,
+	task: Uuid,
+	settings: &ExecutionPodSettings,
+) -> Result<std::result::Result<TaskPlacement, PlacementWait>> {
+	let blobs = locked.blob_arc()?;
+	let tx = locked.tx();
 	let now = lifecycle::clock(Utc::now());
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
@@ -476,8 +469,7 @@ pub(crate) async fn try_place(
 			return Ok(Err(PlacementWait::Budget));
 		}
 		let target = storage::size(
-			store,
-			tx,
+			locked,
 			tenant,
 			space,
 			task,
@@ -489,6 +481,7 @@ pub(crate) async fn try_place(
 		warm.storage_bytes = target.warm;
 		sizing = Some(target);
 	}
+	let tx = locked.tx();
 	let pooled_candidate = pods.iter().find(|p| {
 		p.state == PodState::Pooled.as_str()
 			&& p.task_id.is_none()
@@ -585,9 +578,13 @@ pub(crate) async fn try_place(
 			found
 		}
 		None => {
-			let version = base(store, tx, tenant, space).await?;
+			let version = base_with(blobs.as_ref(), tx, tenant, space).await?;
 			let (space_ancestor_id, version, inherited, retry_notice) =
-				fold::child_base(store, tx, tenant, space, task, version).await?;
+				match fold::child_base(locked, tenant, space, task, version).await? {
+					Ok(base) => base,
+					Err(wait) => return Ok(Err(wait)),
+				};
+			let tx = locked.tx();
 			let mut l = new_layer(
 				pooled.map_or_else(Uuid::new_v4, |p| p.id),
 				tenant,
@@ -601,7 +598,7 @@ pub(crate) async fn try_place(
 			let sizing = sizing.ok_or(Error::Forbidden)?;
 			l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
 			l.history_key = sizing.history_key;
-			stint::first(store, tx, &mut l, &version).await?;
+			stint::first(blobs.as_ref(), tx, &mut l, &version).await?;
 			if let Some(notice) = retry_notice {
 				let mut notices: Vec<String> = l
 					.stint_notices
@@ -620,6 +617,7 @@ pub(crate) async fn try_place(
 			}
 		}
 	};
+	let tx = locked.tx();
 	let pod_id = match (&rows.pod, pooled) {
 		(Some(pod), _) => pod.id,
 		(None, Some(spare)) => {
@@ -1028,6 +1026,8 @@ pub(crate) mod events;
 pub(crate) mod fold;
 pub(crate) mod inspection;
 pub(crate) mod lifecycle;
+pub(crate) mod locked;
+pub(crate) use locked::Locked;
 pub(crate) mod observations;
 pub(crate) mod outbox;
 mod preservation;
@@ -1051,7 +1051,8 @@ pub(crate) async fn expand(
 	bytes: u64,
 	limit: u64,
 ) -> Result<()> {
-	lock_space(&mut **tx, tenant, space).await?;
+	let mut locked = Locked::borrow(tx, tenant, space).await?;
+	let tx = locked.tx();
 	let pods = TaskPod::objects()
 		.filter(TaskPod::field_scratch_space_id().eq(space))
 		.all_with_executor(&mut **tx)
@@ -1398,95 +1399,65 @@ async fn wipe_candidates(store: &Store, tenant: &str, space: Uuid) -> Result<Vec
 	Ok(candidates)
 }
 
-/// Called under the Scratch Space wipe transaction. A lost external reply leaves
-/// ownership intact, so the next attempt repeats the same generation and PVC.
+/// Record a Scratch Space wipe under the Space lock: feed discard events to
+/// every Task Layer and retire every Warm Pod so the outbox deletes their
+/// Runner state after commit, and unpin Space Base versions.
 pub(crate) async fn purge_space(
-	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	tenant: &str,
 	space: Uuid,
 ) -> Result<()> {
-	use aidash_application::ports::capabilities::{
-		execution_pod::ExecutionPodRuntime, runner::RunnerTransport,
-	};
-	lock_space(&mut **tx, tenant, space).await?;
-	let pods = TaskPod::objects()
+	let mut locked = Locked::borrow(tx, tenant, space).await?;
+	let tx = locked.tx();
+	let now = Utc::now();
+	let layers = TaskLayer::objects()
+		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
+		.filter(TaskLayer::field_scratch_space_id().eq(space))
+		.order_by(&["id"])
+		.all_with_executor(&mut **tx)
+		.await
+		.map_err(DbError::from)?;
+	for layer in layers {
+		if !layer.thread_deleted
+			|| !layer.discarded
+			|| !layer.task_ended
+			|| layer.state == LayerState::Released.as_str()
+		{
+			lifecycle::apply(tx, layer.id, &Event::ThreadDeleted, now).await?;
+		}
+	}
+	let warm_pods = TaskPod::objects()
+		.filter(TaskPod::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskPod::field_scratch_space_id().eq(space))
+		.filter(TaskPod::field_layer_id().is_null())
+		.order_by(&["id"])
 		.select_for_update()
 		.all_with_executor(&mut **tx)
 		.await
 		.map_err(DbError::from)?;
-	let transport = crate::bootstrap::operation_runner(store)?;
-	for pod in pods {
-		if let Some(layer) = pod.layer_id {
-			let layer = TaskLayer::objects()
-				.filter(TaskLayer::field_id().eq(layer))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.pop()
-				.ok_or(Error::Forbidden)?;
-			let version = SpaceBaseVersion::objects()
-				.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
-				.all_with_executor(&mut **tx)
-				.await
-				.map_err(DbError::from)?
-				.pop()
-				.ok_or(Error::Forbidden)?;
-			let binding = to_binding(&pod, &layer, version)?;
-			bound_runner(store, tenant, binding)
-				.await?
-				.delete(&space.to_string())
-				.await
-				.map_err(Error::from)?;
-		} else {
-			let request = serde_json::json!({
-				"action": "retire", "pod_id": pod.id,
-				"generation": pod.generation, "scratch_space_id": space,
-			});
-			let reply = transport
-				.request("POST", "/v3/task-pool/reconcile", Some(&request))
-				.await?;
-			if reply["retired"] != true {
-				return Err(Error::Conflict("pool retirement unconfirmed".into()));
-			}
+	for pod in warm_pods {
+		let state = PodState::parse(&pod.state);
+		if state.is_some_and(PodState::live) && state != Some(PodState::Draining) {
+			lifecycle::retire_warm(tx, pod.id, now).await?;
+		} else if state.is_some_and(|s| !s.live()) && !retiring(&pod) {
+			lifecycle::apply_warm(tx, pod.id, None, now).await?;
 		}
-		TaskPod::objects()
-			.delete_with_executor(&mut **tx, pod.id)
-			.await
-			.map_err(DbError::from)?;
-	}
-	// This authenticated cleanup is the only migration operation on #1176 volumes.
-	let reply = transport
-		.request(
-			"POST",
-			"/v3/legacy-spaces/purge",
-			Some(&serde_json::json!({"scratch_space_id":space})),
-		)
-		.await?;
-	if reply["deleted"] != true {
-		return Err(Error::Conflict(
-			"legacy Scratch Space retirement unconfirmed".into(),
-		));
 	}
 	use reinhardt::query::{
 		Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	};
-	for table in [
-		"execution_task_layer_commands",
-		"execution_task_layers",
-		"execution_space_base_versions",
-	] {
-		crate::database::native::query(
-			&Query::delete()
-				.from_table(table)
-				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-				.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut **tx)
-		.await?;
-	}
+	crate::database::native::query(
+		&Query::update()
+			.table("execution_space_base_versions")
+			.value("is_current", false)
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("scratch_space_id").eq(Expr::value(space)))
+			.and_where(Expr::col("is_current").eq(true))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	bases::collect_versions(&mut **tx, space).await?;
 	Ok(())
 }
 
@@ -1615,5 +1586,6 @@ fn new_layer(
 		.storage_target(None)
 		.storage_held(false)
 		.storage_clear_since(None)
+		.fold_pending(false)
 		.finish()
 }

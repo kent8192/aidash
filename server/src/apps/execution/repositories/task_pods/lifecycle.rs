@@ -96,6 +96,7 @@ fn key_of(row: &LayerCheckpoint) -> Result<CheckpointKey> {
 		"stint" => Ok(CheckpointKey::Stint(
 			row.stint_id.ok_or_else(|| invalid("checkpoint"))?,
 		)),
+		"copy" => Ok(CheckpointKey::Copy(row.id)),
 		"final" => Ok(CheckpointKey::Final(generation(
 			row.final_generation.ok_or_else(|| invalid("checkpoint"))?,
 		)?)),
@@ -261,6 +262,11 @@ fn write_checkpoint(
 			row.stint_id = Some(stint);
 			row.final_generation = None;
 		}
+		CheckpointKey::Copy(_) => {
+			row.kind = "copy".into();
+			row.stint_id = None;
+			row.final_generation = None;
+		}
 		CheckpointKey::Final(generation) => {
 			row.kind = "final".into();
 			row.stint_id = None;
@@ -359,7 +365,8 @@ pub(crate) async fn load(tx: &mut Transaction, layer_id: Uuid) -> Result<Option<
 	else {
 		return Ok(None);
 	};
-	lock_space(&mut **tx, &found.tenant, found.scratch_space_id).await?;
+	let mut locked = Locked::borrow(tx, &found.tenant, found.scratch_space_id).await?;
+	let tx = locked.tx();
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(layer_id)))
 		.select_for_update()
@@ -471,6 +478,11 @@ pub(crate) async fn store(
 			Some(index) => {
 				let mut row = rows.checkpoints.swap_remove(index);
 				let before = row.clone();
+				if checkpoint.requested && !matches!(checkpoint.key, CheckpointKey::Final(_)) {
+					row.task_generation = rows.layer.task_generation;
+					row.pod_generation = rows.pod.as_ref().map(|p| p.generation);
+					row.pod_id = rows.pod.as_ref().map(|p| p.id);
+				}
 				write_checkpoint(&mut row, checkpoint, position)?;
 				if row != before {
 					LayerCheckpoint::objects()
@@ -484,6 +496,7 @@ pub(crate) async fn store(
 				let pod = rows.pod.as_ref();
 				let id = match checkpoint.key {
 					CheckpointKey::Stint(stint) => stint,
+					CheckpointKey::Copy(id) => id,
 					CheckpointKey::Final(_) => Uuid::new_v4(),
 				};
 				let mut row = LayerCheckpoint::build()
@@ -690,6 +703,7 @@ async fn carry_out(
 		}
 		Command::EnsurePod { .. }
 		| Command::StopPod { .. }
+		| Command::IdleStop { .. }
 		| Command::DeletePod { .. }
 		| Command::TakeSnapshot { .. }
 		| Command::VerifyCopy { .. }
@@ -813,7 +827,8 @@ async fn load_warm(tx: &mut Transaction, pod_id: Uuid) -> Result<Option<TaskPod>
 	else {
 		return Ok(None);
 	};
-	lock_space(&mut **tx, &found.tenant, found.scratch_space_id).await?;
+	let mut locked = Locked::borrow(tx, &found.tenant, found.scratch_space_id).await?;
+	let tx = locked.tx();
 	Ok(TaskPod::objects()
 		.filter(TaskPod::field_id().eq(pod_id))
 		.filter(TaskPod::field_layer_id().is_null())

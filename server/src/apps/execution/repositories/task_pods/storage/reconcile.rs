@@ -234,7 +234,7 @@ async fn pool_room(
 	pool: &str,
 	free: u64,
 ) -> Result<(usize, u64)> {
-	lock_space(tx, &format!("storage-pool:{pool}"), Uuid::nil()).await?;
+	Locked::storage_pool(tx, pool).await?;
 	let reservations = TaskLayer::objects()
 		.filter(TaskLayer::field_storage_pool().eq(Some(pool.to_owned())))
 		.filter(TaskLayer::field_pending_bytes().is_not_null())

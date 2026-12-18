@@ -597,7 +597,11 @@ async fn running_task_with_missing_volume_recovers_from_saved_stint_and_reads_sy
 	// system_changes reads the saved copy when no live volume exists.
 	{
 		let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-		let changes = inspection::system_changes_in(&rig.store, &mut tx, rig.space, task)
+		let plan = inspection::prepare_system_changes(&rig.store, &mut tx, rig.space, task)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		let changes = inspection::finish_system_changes(&rig.store, plan)
 			.await
 			.unwrap();
 		assert!(
