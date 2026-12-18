@@ -86,6 +86,62 @@ pub(crate) async fn apply_effects(
 	Ok(())
 }
 
+/// The effects of a team-wide stop (#1847, ADR 0222). They are queued for
+/// `card` one per row, in order, then each is applied at once in its own
+/// savepoint. An effect whose member is busy rolls back to its savepoint and
+/// stays queued for the Card Writer, so one busy member no longer fails the
+/// stop of the whole team. Any other error fails the stop, as before.
+pub(crate) async fn queue_and_apply_free(
+	tx: &mut dyn TransactionExecutor,
+	store: &crate::store::Store,
+	card: Uuid,
+	effects: &[Effect],
+) -> Result<()> {
+	use crate::database::native;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	const SAVEPOINT: &str = "card_effect";
+	for (position, effect) in effects.iter().enumerate() {
+		let id = Uuid::new_v4();
+		let source = Query::select()
+			.expr(Expr::value(id))
+			.column(Alias::new("tenant"))
+			.expr(Expr::value(card))
+			.expr(Expr::value(i32::try_from(position).unwrap_or(i32::MAX)))
+			.expr(Expr::value(serde_json::to_value(effect)?))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_owned();
+		let inserted = native::query(
+			&Query::insert()
+				.into_table(Alias::new("card_effects"))
+				.columns(["id", "tenant", "card_id", "position", "effect"].map(Alias::new))
+				.from_subquery(source)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await?;
+		if inserted.rows_affected() != 1 {
+			return Err(crate::Error::NotFound("Card".into()));
+		}
+		tx.savepoint(SAVEPOINT).await?;
+		match apply_effects(tx, store, std::slice::from_ref(effect)).await {
+			Ok(()) => {
+				tx.release_savepoint(SAVEPOINT).await?;
+				crate::apps::execution::repositories::settle::forget_effect(&mut *tx, id).await?;
+			}
+			Err(error) if crate::apps::execution::repositories::settle::retryable(&error) => {
+				tx.rollback_to_savepoint(SAVEPOINT).await?;
+				tx.release_savepoint(SAVEPOINT).await?;
+				tracing::debug!(%card, ?effect, %error, "stop effect left for the Card Writer");
+			}
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(())
+}
+
 async fn transition_terminal(
 	tx: &mut dyn TransactionExecutor,
 	store: &crate::store::Store,
@@ -326,5 +382,107 @@ mod tests {
 		assert_eq!(updated_events, 4);
 
 		tx.commit().await.unwrap();
+	}
+
+	/// A team-wide stop's effects: a busy member's effect stays queued while
+	/// the others apply at once, and the Card Writer applies it after the
+	/// member lets go (#1847, ADR 0222).
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn a_busy_member_leaves_its_stop_effect_to_the_card_writer(
+		#[future] database: DatabaseFixture,
+	) {
+		let database = database.await;
+		database.tenant("acme").await;
+		let pool = database.connection.clone().into_postgres().unwrap();
+		let store =
+			crate::store::Store::from_pool(pool, DeploymentId::parse("aidash://journal").unwrap())
+				.await
+				.unwrap()
+				.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let agent = seed_agent(&store).await;
+		let card = store
+			.create_thread(&scope, "alice", "Stop effects")
+			.await
+			.unwrap();
+		let mut runs = Vec::new();
+		for title in ["busy", "free"] {
+			let task = store
+				.create_task(
+					&scope,
+					card.id,
+					&crate::domain::NewTask {
+						task_model: None,
+						title: title.into(),
+						description: title.into(),
+						goal: None,
+						requirements: json!({}),
+						dependencies: vec![],
+						parent_id: None,
+					},
+					"alice",
+					None,
+				)
+				.await
+				.unwrap();
+			runs.push(
+				crate::tenant_roots::local_run(&store, &scope, &task, &agent)
+					.await
+					.id,
+			);
+		}
+		let (busy, free) = (runs[0], runs[1]);
+		let queued = async || -> i64 {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let count = crate::database::native::query_scalar(
+				&Query::select()
+					.expr(Expr::cust("COUNT(*)"))
+					.from(Alias::new("card_effects"))
+					.and_where(Expr::col("card_id").eq(Expr::value(card.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut *tx)
+			.await
+			.unwrap();
+			tx.rollback().await.unwrap();
+			count
+		};
+		let control = async |run: Uuid| {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let control = RunInput::read_run(&mut *tx, run).await.unwrap().control;
+			tx.rollback().await.unwrap();
+			control
+		};
+
+		// A worker step holds the busy member's Run.
+		let mut holder = store.pool.begin(&scope).await.unwrap();
+		RunInput::locked_run(&mut *holder, busy).await.unwrap();
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			queue_and_apply_free(
+				&mut *tx,
+				&store,
+				card.id,
+				&[
+					Effect::CancelRun { run: busy },
+					Effect::CancelRun { run: free },
+				],
+			),
+		)
+		.await
+		.expect("a busy member must not hold up the stop")
+		.unwrap();
+		tx.commit().await.unwrap();
+		assert_eq!(control(free).await, RunControl::Cancelled);
+		assert_ne!(control(busy).await, RunControl::Cancelled);
+		assert_eq!(queued().await, 1);
+
+		// The Card Writer applies it once the member lets go.
+		holder.rollback().await.unwrap();
+		crate::apps::execution::repositories::settle::drain(&store, &scope, card.id).await;
+		assert_eq!(control(busy).await, RunControl::Cancelled);
+		assert_eq!(queued().await, 0);
 	}
 }

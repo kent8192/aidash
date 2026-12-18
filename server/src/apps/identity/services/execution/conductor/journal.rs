@@ -855,8 +855,23 @@ impl Saved {
 		let (event, notices, effects) = self
 			.append_raw(tx, change, key, sender_task, at, EffectPolicy::Return)
 			.await?;
-		if !effects.is_empty() {
-			effects::apply_effects(tx, store, &effects).await?;
+		if effects.is_empty() {
+			return Ok((event, notices));
+		}
+		// A stop of the whole team reaches every member; a busy one leaves
+		// its effect to the Card Writer instead of failing the stop (#1847).
+		let team_stop = matches!(
+			event.change,
+			Change::Stopped {
+				scope: journal::Stop::Subnode | journal::Stop::Parent | journal::Stop::Orphaned(_),
+				..
+			}
+		);
+		match self.stream.as_ref().filter(|_| team_stop) {
+			Some(stream) => {
+				effects::queue_and_apply_free(tx, store, stream.card, &effects).await?;
+			}
+			None => effects::apply_effects(tx, store, &effects).await?,
 		}
 		Ok((event, notices))
 	}

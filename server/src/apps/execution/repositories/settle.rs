@@ -267,7 +267,7 @@ struct Ended {
 /// Whether a failed try may succeed by itself. Contention, a pending
 /// transaction and a busy sweep or policy clear on their own; anything else
 /// counts toward giving up.
-fn retryable(error: &Error) -> bool {
+pub(crate) fn retryable(error: &Error) -> bool {
 	error.is_transient_database()
 		|| crate::apps::execution::models::subnode_journal::batch::conflicted(error)
 		|| matches!(
@@ -321,7 +321,135 @@ pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Ve
 			}
 		}
 	}
+	drain_effects(store, scope, card, started).await;
 	threads
+}
+
+/// Applies `card`'s queued stop effects, one per transaction, in the order
+/// their stop emitted them (#1847, ADR 0222). A busy member makes the
+/// writer back off and try again: it waits its turn instead of refusing.
+async fn drain_effects(store: &Store, scope: &TenancyScope, card: Uuid, started: Instant) {
+	let mut backoff = FIRST_BACKOFF;
+	let mut applied = 0;
+	while applied < TURN_REQUESTS && started.elapsed() < TURN_TIME {
+		let result = crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&store.pool,
+			scope,
+			async |tx| effect_step(store, tx, card).await,
+		)
+		.await;
+		match result {
+			Ok(false) => break,
+			Ok(true) => {
+				applied += 1;
+				backoff = FIRST_BACKOFF;
+			}
+			Err(error) => {
+				let transient = retryable(&error);
+				if let Err(record) = effect_failed(store, scope, card, &error, transient).await {
+					tracing::warn!(%card, error = %record, "recording a stop effect failure failed");
+				}
+				if !transient {
+					tracing::warn!(%card, %error, "a stop effect failed");
+				}
+				tokio::time::sleep(jittered(backoff)).await;
+				backoff = (backoff * 2).min(MAX_BACKOFF);
+			}
+		}
+	}
+}
+
+/// The oldest queued effect of `card`, applied under the Card's head lock.
+/// Returns whether there was one.
+async fn effect_step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result<bool> {
+	CardHead::lock(&mut **tx, card).await?;
+	let row = native::query(
+		&oldest_effect(card)
+			.columns([Alias::new("id"), Alias::new("effect")])
+			.lock(LockType::Update)
+			.lock_behavior(LockBehavior::SkipLocked)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?;
+	let Some(row) = row else {
+		return Ok(false);
+	};
+	let id: Uuid = row.try_get("id")?;
+	let effect: aidash_domain::topology::journal::Effect =
+		serde_json::from_value(row.try_get("effect")?)?;
+	crate::authorization::execution::conductor::journal::effects::apply_effects(
+		&mut **tx,
+		store,
+		std::slice::from_ref(&effect),
+	)
+	.await?;
+	forget_effect(&mut **tx, id).await?;
+	Ok(true)
+}
+
+fn oldest_effect(card: Uuid) -> reinhardt::query::SelectStatement {
+	Query::select()
+		.from(Alias::new("card_effects"))
+		.and_where(Expr::col("card_id").eq(Expr::value(card)))
+		.and_where(Expr::col("failed_at").is_null())
+		.order_by(Alias::new("created_at"), Order::Asc)
+		.order_by(Alias::new("position"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(1)
+		.to_owned()
+}
+
+/// Drops a queued stop effect once it is applied.
+pub(crate) async fn forget_effect(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	id: Uuid,
+) -> Result<()> {
+	native::query(
+		&Query::delete()
+			.from_table(Alias::new("card_effects"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(tx)
+	.await?;
+	Ok(())
+}
+
+/// Counts a failed try of the Card's oldest effect. After [`GIVE_UP_AFTER`]
+/// failures retrying cannot fix, it stops blocking the Card and stays for
+/// diagnosis.
+async fn effect_failed(
+	store: &Store,
+	scope: &TenancyScope,
+	card: Uuid,
+	error: &Error,
+	transient: bool,
+) -> Result<()> {
+	let text: String = error.to_string().chars().take(512).collect();
+	let counter = if transient { "attempts" } else { "failures" };
+	let mut update = Query::update();
+	update
+		.table(Alias::new("card_effects"))
+		.value_expr(Alias::new(counter), Expr::cust(format!("{counter} + 1")))
+		.value(Alias::new("last_error"), text)
+		.and_where(
+			Expr::col("id").in_subquery(oldest_effect(card).column(Alias::new("id")).to_owned()),
+		);
+	if !transient {
+		update.value_expr(
+			Alias::new("failed_at"),
+			Expr::cust(format!(
+				"CASE WHEN failures + 1 >= {GIVE_UP_AFTER} THEN CURRENT_TIMESTAMP END"
+			)),
+		);
+	}
+	let mut tx = store.pool.begin(scope).await?;
+	native::query(&update.to_string(PostgresQueryBuilder))
+		.execute(&mut *tx)
+		.await?;
+	tx.commit().await?;
+	Ok(())
 }
 
 /// What `Store::save_run` does after its commit, for a Run the Card Writer
@@ -652,25 +780,30 @@ async fn abandon_request(
 	.await
 }
 
-/// Cards with requests waiting, across Tenants, for the sweep.
+/// Cards with requests or stop effects waiting, across Tenants, for the
+/// sweep.
 pub(crate) async fn waiting(store: &Store) -> Result<Vec<(String, Uuid)>> {
 	let scope = TenancyScope::Deployment(DeploymentScopeReason::SettleSweep);
 	let mut tx = store.pool.begin(&scope).await?;
-	let rows = native::query(
-		&Query::select()
-			.distinct()
-			.columns([Alias::new("tenant"), Alias::new("card_id")])
-			.from(Alias::new("settle_requests"))
-			.and_where(Expr::col("failed_at").is_null())
-			.limit(100)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut *tx)
-	.await?;
+	let mut cards = std::collections::BTreeSet::new();
+	for table in ["settle_requests", "card_effects"] {
+		let rows = native::query(
+			&Query::select()
+				.distinct()
+				.columns([Alias::new("tenant"), Alias::new("card_id")])
+				.from(Alias::new(table))
+				.and_where(Expr::col("failed_at").is_null())
+				.limit(100)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut *tx)
+		.await?;
+		for row in rows {
+			cards.insert((row.try_get("tenant")?, row.try_get("card_id")?));
+		}
+	}
 	tx.commit().await?;
-	rows.into_iter()
-		.map(|row| Ok((row.try_get("tenant")?, row.try_get("card_id")?)))
-		.collect()
+	Ok(cards.into_iter().collect())
 }
 
 /// Runs the Card Writer for `card` now, off the worker's request, and
