@@ -85,12 +85,12 @@ fn builtin_semantic_router(
 			.into_server_router(),
 	)
 }
-struct BuiltinSemanticProvider {
+pub(super) struct BuiltinSemanticProvider {
 	state: BuiltinSemanticState,
-	server: reinhardt::test::fixtures::server::TestServerGuard,
+	pub(super) server: reinhardt::test::fixtures::server::TestServerGuard,
 }
 #[fixture]
-async fn builtin_semantic_provider(
+pub(super) async fn builtin_semantic_provider(
 	#[from(builtin_semantic_state)] state: BuiltinSemanticState,
 	#[from(builtin_semantic_router)]
 	#[with(state.clone())]
@@ -506,4 +506,82 @@ fn builtin_config() -> serde_json::Value {
 		.find(memory_defaults::is_builtin_memory)
 		.unwrap()
 		.config
+}
+
+/// Replay the same Run tool call after a READY projection temporarily lost
+/// its vector. The original query shares no tokens with the indexed fact.
+pub(super) async fn missing_vector_replay(
+	f: &aidash_server::federation::Federation,
+	run: aidash_domain::Run,
+	thread: Uuid,
+	endpoint: &str,
+	fixture: BuiltinSemanticProvider,
+) {
+	let store = &f.store;
+	let vector = index_change(endpoint, 1, true, false).spec.vector;
+	let transport = aidash_server::bootstrap::semantic_transport(store);
+	let (point, collection, payload): (Uuid, String, serde_json::Value) =
+		aidash_server::database::native::query_as(
+			&Query::select()
+				.columns(["id", "collection", "payload"].map(Alias::new))
+				.from(Alias::new("semantic_vectors"))
+				.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["id", "collection", "payload"])
+		.fetch_one(store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	transport
+		.delete_point(&vector, &collection, point)
+		.await
+		.unwrap();
+	let ctx = aidash_server::tool::ToolContext {
+		home: aidash_server::federation::Home::new(f.clone(), run.clone()),
+		store: store.clone(),
+		run,
+		scope: aidash_application::tenancy::TenancyScope::tenant("acme").unwrap(),
+	};
+	let tools = aidash_server::tool::builtins();
+	let reflect = &tools["memory_reflect"];
+	let query = json!({"text":"irrigation","time":null,"kinds":[],"max_tokens":8192});
+	fixture
+		.state
+		.replay_reflection
+		.store(true, Ordering::SeqCst);
+	let embeddings = || fixture.state.embedding_calls.load(Ordering::SeqCst);
+	let before = embeddings();
+	assert!(
+		reflect
+			.invoke(&ctx, query.clone(), "missing-vector")
+			.await
+			.is_err()
+	);
+	assert_eq!(fixture.state.reflection_calls.load(Ordering::SeqCst), 1);
+	assert_eq!(embeddings(), before + 1);
+	transport
+		.upsert(&vector, &collection, point, &[0., 1., 0.], payload)
+		.await
+		.unwrap();
+	let pool = store.pool.fixture_driver();
+	let operation: Uuid = sqlx::query_scalar(
+		"SELECT operation_id FROM memory_model_attempts WHERE thread_index_fallback",
+	)
+	.fetch_one(pool)
+	.await
+	.expect("the required reflection call recorded the keyword fallback");
+	sqlx::query(
+		"UPDATE memory_model_attempts SET created_at=now()-interval '1 hour' WHERE operation_id=$1",
+	)
+	.bind(operation)
+	.execute(pool)
+	.await
+	.unwrap();
+	reflect.invoke(&ctx, query, "missing-vector").await.unwrap();
+	assert_eq!(fixture.state.reflection_calls.load(Ordering::SeqCst), 3);
+	assert_eq!(
+		embeddings(),
+		before + 2,
+		"only the follow-up recall embeds on replay"
+	);
 }
