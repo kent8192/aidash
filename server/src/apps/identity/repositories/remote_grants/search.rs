@@ -205,6 +205,13 @@ impl SemanticSearchScope for Scope {
 		)
 		.await
 	}
+	async fn leave(&mut self) -> Result<()> {
+		self.lease.leave().await.map_err(Into::into)
+	}
+	async fn reenter(&mut self) -> Result<()> {
+		let store = self.runtime.store.clone();
+		self.lease.rejoin(&store).await.map_err(Into::into)
+	}
 	async fn finish(self, result: Result<Receipt>) -> Result<Receipt> {
 		self.lease
 			.finish(result.map_err(Into::into))

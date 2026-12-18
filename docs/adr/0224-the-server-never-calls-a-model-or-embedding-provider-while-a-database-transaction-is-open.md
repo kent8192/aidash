@@ -52,14 +52,17 @@ Other paths call providers inside transactions in the same way:
 
 ## Known exceptions
 
-#1823's first PR moves the memory engine jobs. The paths below still call a provider inside their transaction. They are listed in `PROVIDER_IO_KNOWN_EXCEPTIONS` in `scripts/static_checks.py` and wrapped in `provider_io::known_exception` at runtime. The second PR moves them and empties both lists.
+#1823's first PR moved the memory engine jobs; its second PR moved the other paths that called a provider inside their transaction:
 
-- Run recall, recall at Task start, and the direct recall and reflect API (`aidash-application` `memory.rs`);
-- Run semantic search (`semantic/retrieval.rs`);
-- Federation source semantic search, which keeps its description lease across the query embedding (`aidash-application` `authorization/source/search.rs`, marked at runtime only because the static check does not see its scope type);
-- index embedding (`semantic.rs`, `indexing.rs`);
-- the approval auto-judge, whose Decider call runs while the worker step holds its authority transaction. The step suspends that transaction around inference but not around this call (`outages.rs` `Gate::judge`, marked at runtime only because the call reaches the provider through the Decision Gate's ports);
-- the Drive personal index, which holds its policy lease for one send on purpose. The second PR decides whether it stays.
+- Run recall, recall at Task start, and the direct recall and reflect API. The query embedding and the rerank or reflect call run with the recall scope away. The scope comes back with its authority checked again, and delivery checks every source. A read that a concurrent write invalidated replays up to three times; the replay reuses the saved model operations, so it sends no second request.
+- Semantic search, the Thread context of a Run step, Reference Image search and Drive search. The query embedding is reserved under the caller's lease, sent with the lease away, and the index, candidates or collections are read again afterwards. A change in between returns a conflict or an outage, never a result from what the search no longer holds.
+- Federation source semantic search, which commits its description lease for the query embedding and compares its candidates after it.
+- Index embedding. The indexer claims the entry for a bounded time, commits, embeds, and confirms the claim before it publishes. A lost claim publishes nothing; an entry whose revision, authority or index changed is deferred. An embedding switch's re-embedding commits its source lease before the call; activation checks the source again.
+- The approval auto-judge. The worker step suspends its authority transaction around the Decider call, as around inference, and the settlement checks the approval again.
+
+One path remains, marked at runtime with `provider_io::known_exception`. The static list `PROVIDER_IO_KNOWN_EXCEPTIONS` is empty, because the static check does not see this path's scope type.
+
+- The Drive personal index holds the requester's policy lease for each send, so a consent revocation never overlaps a send. #1908 decides whether it may commit first and check again after the call.
 
 ## Consequences
 

@@ -23,15 +23,25 @@ pub(crate) struct Scope<'a, 'scope> {
 	pub delivered: &'a mut Vec<Unit>,
 	pub start_keyword_scores: Option<&'a mut HashMap<Uuid, i32>>,
 	/// How the work leaves the database around each provider call and comes
-	/// back (ADR 0224). `None` keeps one transaction for the whole scope: the
-	/// paths #1823 has not moved yet.
+	/// back (ADR 0224). `None` keeps one transaction for the whole scope, for
+	/// work that calls no provider.
 	pub phases: Option<Phases<'a>>,
 }
 
-/// Opens a lease that holds a job's write locks and its confirmed claim.
+/// How memory work leaves the database before a provider call and comes
+/// back after it (ADR 0224).
 #[async_trait]
 pub(crate) trait Reopen: Send + Sync {
-	async fn reopen(&self) -> Result<Lease<'static>>;
+	/// Commit before the call. By default the lease ends here and
+	/// [`Self::reopen`] replaces it.
+	async fn leave(&self, lease: &mut Lease<'_>) -> Result<()> {
+		std::mem::replace(lease, Lease::Released)
+			.finish(Ok(()))
+			.await
+	}
+	/// Open the next transaction with the work's authority and locks taken
+	/// again, so the scope can recheck what it read before.
+	async fn reopen(&self, lease: &mut Lease<'_>) -> Result<()>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,9 +116,7 @@ impl Scope<'_, '_> {
 			return Ok(());
 		}
 		phases.phase = Phase::Away;
-		std::mem::replace(self.lease, Lease::Released)
-			.finish(Ok(()))
-			.await
+		phases.reopen.leave(self.lease).await
 	}
 	async fn come_back(&mut self) -> Result<()> {
 		let Some(phases) = &mut self.phases else {
@@ -117,7 +125,7 @@ impl Scope<'_, '_> {
 		if phases.phase != Phase::Away {
 			return Ok(());
 		}
-		*self.lease = phases.reopen.reopen().await?;
+		phases.reopen.reopen(self.lease).await?;
 		phases.phase = Phase::Writing;
 		phases.reopened = true;
 		Ok(())
@@ -331,8 +339,11 @@ impl Scope<'_, '_> {
 			point_to_unit.insert(point, *id);
 		}
 		self.go_away().await?;
-		let embedded = self.models.embed(model, text, allowance).await?;
+		let embedded = self.models.embed(model, text, allowance).await;
+		// Come back even when the call failed: a Run's own lease must be
+		// usable by the step that lent it.
 		self.come_back().await?;
+		let embedded = embedded?;
 		let index = self.same_index(bank, index).await?;
 		let ids = Box::pin(self.query_points(
 			bank,
@@ -391,8 +402,9 @@ impl Scope<'_, '_> {
 		let embedded = self
 			.models
 			.embed_thread_index(&spec.embedding, text, allowance)
-			.await?;
+			.await;
 		self.come_back().await?;
+		let embedded = embedded?;
 		let index = self.same_index(bank, index).await?;
 		let ids = Box::pin(self.query_points(
 			bank,

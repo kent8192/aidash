@@ -39,6 +39,10 @@ struct State {
 	cleanup_failure: Vec<Option<String>>,
 	description: Option<String>,
 	embedded_text: Option<String>,
+	/// Another indexer took the entry while its embedding was under way.
+	claim_lost: bool,
+	/// The indexer's write permission is revoked during the embedding call.
+	revoke_during_call: bool,
 }
 fn vector_config() -> VectorConfig {
 	VectorConfig {
@@ -89,6 +93,8 @@ impl Default for Fixture {
 			cleanup_failure: vec![],
 			description: None,
 			embedded_text: None,
+			claim_lost: false,
+			revoke_during_call: false,
 		})))
 	}
 }
@@ -269,19 +275,21 @@ impl SemanticIndexingSession for Session {
 		self.fixture
 			.record(&format!("unsupported:{}", reason.as_str()))
 	}
-	async fn embed_image(
+	async fn prepare_embed_image(
 		&mut self,
 		_: Uuid,
 		_: &EmbeddingConfig,
 		image: &IndexImage,
 		_: Uuid,
-	) -> Result<Vec<f32>> {
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
 		self.fixture.record("embed_image")?;
 		if let aidash_domain::semantic::EmbeddingInput::DescribedImage { text, .. } = image.input()
 		{
 			self.fixture.0.lock().unwrap().embedded_text = Some(text.to_owned());
 		}
-		Ok(vec![0.1, 0.2, 0.3])
+		Ok(Box::new(crate::ports::semantic::embedding::Ready(Ok(
+			vec![0.1, 0.2, 0.3],
+		))))
 	}
 	async fn set_revoked(&mut self, _: Uuid, reason: &str) -> Result<()> {
 		self.fixture.record(&format!("revoked:{reason}"))
@@ -299,6 +307,30 @@ impl SemanticIndexingSession for Session {
 	async fn defer(&mut self, _: Uuid) -> Result<()> {
 		self.fixture.record("defer")
 	}
+	async fn claim(&mut self, _: Uuid, seconds: i64) -> Result<String> {
+		assert_eq!(seconds, INDEX_CLAIM_SECONDS);
+		self.fixture.record("claim")?;
+		Ok("claim".into())
+	}
+	async fn reclaim(&mut self, id: Uuid, claim: &str) -> Result<Option<IndexingEntry>> {
+		assert_eq!(claim, "claim");
+		if self.fixture.0.lock().unwrap().claim_lost {
+			self.fixture.record("claim_lost")?;
+			return Ok(None);
+		}
+		self.lock_entry(id).await
+	}
+	async fn leave(&mut self) -> Result<()> {
+		self.fixture.record("leave")
+	}
+	async fn reenter(&mut self) -> Result<()> {
+		self.fixture.record("reenter")?;
+		let mut s = self.fixture.0.lock().unwrap();
+		if s.revoke_during_call {
+			s.write = false;
+		}
+		Ok(())
+	}
 	async fn rotate(&mut self, _: Uuid, point: Uuid) -> Result<IndexingEntry> {
 		self.fixture.record("rotate")?;
 		let mut s = self.fixture.0.lock().unwrap();
@@ -311,20 +343,17 @@ impl SemanticIndexingSession for Session {
 	async fn schedule_point(&mut self, _: &str) -> Result<()> {
 		self.fixture.record("schedule")
 	}
-	async fn embed(
+	async fn prepare_embed(
 		&mut self,
 		_: Uuid,
 		config: &EmbeddingConfig,
 		_: &str,
 		_: Uuid,
-	) -> Result<Vec<f32>> {
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
 		assert_eq!(config.dimensions, 3);
 		self.fixture.record("embed")?;
 		let pending = self.fixture.0.lock().unwrap().pending_embed;
-		if pending {
-			std::future::pending::<()>().await;
-		}
-		Ok(vec![0.1, 0.2, 0.3])
+		Ok(Box::new(Embedding { pending }))
 	}
 	async fn record_digest(&mut self, _: Uuid, digest: &str) -> Result<()> {
 		let (source, description) = {
@@ -480,6 +509,17 @@ async fn indexing_uses_both_permissions_and_commits_ready_after_external_acknowl
 			"point",
 			"ensure",
 			"embed",
+			// ADR 0224: claimed, then the call runs away from the database,
+			// then the claim and the entry are checked again.
+			"claim",
+			"leave",
+			"reenter",
+			"entry",
+			"authority",
+			"plan",
+			"thread",
+			"semantic.write",
+			"semantic.read",
 			"upsert",
 			"digest",
 			"ready",
@@ -972,4 +1012,51 @@ async fn a_retired_working_image_is_never_embedded() {
 	assert!(fixture.has("retire"));
 	assert!(!fixture.has("image"));
 	assert!(!fixture.has("embed_image"));
+}
+
+/// The test's embedding call: it never answers while `pending` is set.
+struct Embedding {
+	pending: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::ports::semantic::embedding::PendingEmbedding for Embedding {
+	async fn embed(self: Box<Self>) -> Result<Vec<f32>> {
+		if self.pending {
+			std::future::pending::<()>().await;
+		}
+		Ok(vec![0.1, 0.2, 0.3])
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn indexing_publishes_nothing_once_its_claim_was_lost() {
+	let f = Fixture::default();
+	f.0.lock().unwrap().claim_lost = true;
+	let id = f.0.lock().unwrap().entry.id;
+	assert!(process(&f, &f, id).await.unwrap());
+	let trace = f.trace();
+	assert!(trace.contains(&"claim_lost".to_owned()), "{trace:?}");
+	for effect in ["upsert", "digest", "ready", "failed", "defer"] {
+		assert!(!f.has(effect), "a lost claim must not {effect}: {trace:?}");
+	}
+	assert_eq!(f.0.lock().unwrap().payload, None);
+}
+
+#[rstest]
+#[tokio::test]
+async fn indexing_defers_an_entry_whose_authority_changed_during_the_call() {
+	let f = Fixture::default();
+	f.0.lock().unwrap().revoke_during_call = true;
+	let id = f.0.lock().unwrap().entry.id;
+	assert!(process(&f, &f, id).await.unwrap());
+	let trace = f.trace();
+	assert!(f.has("defer"), "{trace:?}");
+	for effect in ["upsert", "digest", "ready"] {
+		assert!(
+			!f.has(effect),
+			"a revoked entry must not {effect}: {trace:?}"
+		);
+	}
 }

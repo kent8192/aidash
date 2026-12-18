@@ -84,6 +84,21 @@ async fn restore_outer<T>(
 	result
 }
 
+/// Bring a Run's worker authority back to the database after it left for a
+/// provider call (ADR 0224): the same refresh and Run check
+/// [`restore_outer`] gives the Run's own lease after a tool.
+pub(crate) async fn rejoin_run(access: &mut Access, store: &Store) -> Result<()> {
+	let id = access.read_run.ok_or(Error::Forbidden)?;
+	// A new transaction with the policy snapshot locked again; the Run is read
+	// on it, not on another connection.
+	access.refresh_execution(id).await?;
+	let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, id, None)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	refresh_access_for_run(access, store, &run).await?;
+	memory_run_check(access, &run.metadata()).await
+}
+
 async fn memory_run_check(access: &mut Access, run: &crate::domain::RunMetadata) -> Result<()> {
 	let mark = access.call_mark();
 	match access.run_invalidity(run).await? {
