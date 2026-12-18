@@ -236,6 +236,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "run_inbox_heads", TenantOwned),
 	// the right to write a Card's team state (#1847, ADR 0222)
 	table("execution", "card_heads", TenantOwned),
+	// a team-wide stop's effect left for the Card Writer (#1847)
+	table("execution", "card_effects", TenantOwned),
 	// a finishing Run's request to have its Card's held work settled (#1847)
 	table("execution", "settle_requests", TenantOwned),
 	// Safety Stop audit and replay receipts; no key to a Run (ADR 0101)
