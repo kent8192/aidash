@@ -521,7 +521,21 @@ def check_transaction_ownership(root):
     return errors
 
 
+def check_insert_values(root):
+    # values_panic converts Expr to Value. SQL functions and column references
+    # need values_expr so the database can evaluate them.
+    call = re.compile(r"\.values_panic\s*\(\s*\[(.*?)\]\s*\)", re.S)
+    expression = re.compile(r"\bExpr::(?:current_timestamp|cust|col)\s*\(")
+    for name in tracked(root, "server/**/*.rs"):
+        source = (root / name).read_text()
+        for match in call.finditer(source):
+            if expression.search(match[1]):
+                line = source.count("\n", 0, match.start()) + 1
+                yield f"{name}:{line}: use values_expr for SQL expressions"
+
+
 CHECKS = {
+    "insert-values": check_insert_values,
     "transaction-ownership": check_transaction_ownership,
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,
