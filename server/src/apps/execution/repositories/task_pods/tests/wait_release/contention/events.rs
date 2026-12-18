@@ -240,6 +240,16 @@ async fn queue_yields_busy_rows_before_publishing_events(
 		.await
 		.expect("same-key retry stalled after rollback");
 	if let Some(message) = competing {
+		// ADR 0222: a Card writer waits its turn for the Card instead of
+		// refusing. The queue has not taken the event lock first, so the
+		// competing write does not wait for it and nothing cycles.
+		if matches!(target, Dependency::Card) {
+			assert!(
+				!early && row.is_ok() && message.is_ok(),
+				"a Card writer must wait without a cycle: early={early}, row={row:?}, message={message:?}"
+			);
+			return;
+		}
 		let deadlocked =
 			|result: &Result<()>| result.as_ref().is_err_and(|e| e.has_database_code("40P01"));
 		assert!(

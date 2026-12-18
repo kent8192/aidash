@@ -155,7 +155,9 @@ async fn a_fresh_process_settles_a_request_left_behind(#[future(awt)] database: 
 	);
 	assert!(
 		!waiting
-			.scalar::<bool>("SELECT causes ? 'current_wait' FROM task_executions WHERE id = $1")
+			.scalar::<bool>(
+				"SELECT COALESCE(jsonb_typeof(causes->'current_wait') = 'object', false) FROM task_executions WHERE id = $1"
+			)
 			.await,
 		"the Run no longer waits"
 	);
@@ -207,7 +209,9 @@ async fn three_failures_retrying_cannot_fix_hand_the_run_back(
 	);
 	assert!(
 		!waiting
-			.scalar::<bool>("SELECT causes ? 'current_wait' FROM task_executions WHERE id = $1")
+			.scalar::<bool>(
+				"SELECT COALESCE(jsonb_typeof(causes->'current_wait') = 'object', false) FROM task_executions WHERE id = $1"
+			)
 			.await,
 		"the Run left Settle Wait"
 	);
