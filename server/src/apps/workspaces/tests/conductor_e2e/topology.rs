@@ -3783,12 +3783,11 @@ async fn seat_run(scenario: &Scenario, id: &str) -> Option<Uuid> {
 	None
 }
 
-/// #1906 groundwork for #1845, on the current base. Reviews complete while
-/// another transaction holds the collector's Run row, the recipient of their
-/// results. Delivery meets a NOWAIT refusal (55P03); the outbox holds the
-/// notice and nothing is lost or failed. Once the row is free, each review
-/// reaches the collector once, with its result. #1854 moves where transient
-/// failures are retried; #1848 owns what a Run reports afterwards.
+/// Reviews complete while another transaction holds the collector's Run row,
+/// the recipient of their results. A busy recipient refuses at once instead
+/// of holding a worker step (ADR 0215, #1914), and nothing is lost or failed
+/// meanwhile. Once the row is free, each review reaches the collector once,
+/// with its result (#1906).
 #[rstest::rstest]
 #[tokio::test]
 async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
@@ -3863,7 +3862,10 @@ async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 		!blocked,
 		"a worker step waited on the held row: {while_held}"
 	);
-	eprintln!("#1906 while held: escaped={escaped:?} queue={while_held}");
+	assert!(
+		escaped.is_empty(),
+		"a refusal escaped a worker step: {escaped:?}"
+	);
 	assert!(
 		reached.is_empty(),
 		"delivered through a held row: {reached:?}"
@@ -3916,14 +3918,6 @@ async fn a_review_reaches_its_busy_recipient_once_the_row_is_free(
 	let waves = wave_completions(&scenario, &card_id).await;
 	assert_eq!(waves.len(), 2, "{waves:?}");
 	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
-	// #1848 owns this: whether a refusal outlives its retry as a Run's error.
-	let mut left = BTreeMap::new();
-	for run in scenario.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {
-		if let Some(error) = run.error {
-			left.insert(run.id, error);
-		}
-	}
-	eprintln!("#1906 Run errors after the retry (#1848): {left:?}");
 }
 
 #[rstest::rstest]
