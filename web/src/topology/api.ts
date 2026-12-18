@@ -242,8 +242,8 @@ export type Snapshot = {
   work_pieces?: WorkPiece[];
   migration_mode?: MigrationMode;
 };
-const base = (id: string) =>
-  "/api/threads/" + encodeURIComponent(id) + "/topology";
+const threadPath = (id: string) => "/api/threads/" + encodeURIComponent(id);
+const base = (id: string) => threadPath(id) + "/topology";
 export const readTopology = (id: string, signal?: AbortSignal) =>
   apiFetch<Snapshot>(base(id), { signal });
 export const liftSendHold = (id: string, hold: string) =>
@@ -311,7 +311,7 @@ export const setQueueLimit = (
   },
 ) =>
   apiFetch<{ revision: number; limit: QueueLimit | null }>(
-    base(id) + "/queues/" + encodeURIComponent(queue) + "/limit",
+    threadPath(id) + "/queues/" + encodeURIComponent(queue) + "/limit",
     {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
