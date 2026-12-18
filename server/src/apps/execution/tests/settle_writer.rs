@@ -230,3 +230,140 @@ async fn three_failures_retrying_cannot_fix_hand_the_run_back(
 			.any(|(_, card)| *card == waiting.thread.id)
 	);
 }
+
+/// What a worker leaves when its process stops in Settle Wait: the Run, with
+/// `causes`, and its Settle Request for `completion`.
+async fn leave_request(
+	database: &DatabaseFixture,
+	thread: Uuid,
+	task: &Task,
+	completion: &Completion,
+	causes: serde_json::Value,
+) -> Uuid {
+	let record = Record {
+		task_id: task.id,
+		thread_id: thread,
+		home_node: "aidash://settle-writer".into(),
+		causes: causes.into(),
+		..run()
+	};
+	let mut db = database.lease.handle();
+	Record::objects()
+		.create_with_conn(&mut db, &record)
+		.await
+		.unwrap();
+	SettleRequest::objects()
+		.create_with_conn(
+			&mut db,
+			&SettleRequest {
+				run_id: record.id,
+				tenant: "acme".into(),
+				card_id: thread,
+				task_id: task.id,
+				owner: "alice".into(),
+				completion_key: completion.message_id.to_string(),
+				completion: Json(serde_json::to_value(completion).unwrap()),
+				abandon: Json(json!([])),
+				tracked: false,
+				control_revision: 0,
+				attempts: 0,
+				failures: 0,
+				last_error: None,
+				failed_at: None,
+				created_at: chrono::Utc::now(),
+			},
+		)
+		.await
+		.unwrap();
+	record.id
+}
+
+/// #1847, #1848: four Readers of one Card finish while their process stops.
+/// One declared `could_not` first, and another transaction holds its Run
+/// when the restarted process settles the Card. The writer waits its turn
+/// instead of failing the Card, every Reader settles, and the declaration
+/// stays the cause of the Reader that made it.
+#[rstest::rstest]
+#[tokio::test]
+async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::goal::TaskOutcome;
+	database.tenant("acme").await;
+	let first = store(&database).await;
+	let scope = crate::tenant_roots::tenant_scope(&first, "acme").await;
+	let thread = first
+		.create_thread(&scope, "alice", "Four Readers")
+		.await
+		.unwrap();
+	let settling = json!({"current_wait": {"kind": "settle", "detail": "Settling"}});
+	let mut readers = Vec::new();
+	for page in 0..4 {
+		let task = running(&first, &scope, thread.id, None).await;
+		let mut completion = Completion::new(task.id, "final", format!("page {page}"), None);
+		let mut causes = settling.clone();
+		if page == 2 {
+			completion.outcome = Some(TaskOutcome::CouldNot);
+			completion.outcome_reason = Some("page 2 is unreadable".into());
+			// The worker saved the declaration before its completion.
+			causes["terminal_cause"] =
+				json!({"kind": "could_not", "detail": "page 2 is unreadable"});
+		}
+		let run = leave_request(&database, thread.id, &task, &completion, causes).await;
+		readers.push((task.id, run));
+	}
+	let (could_not_task, could_not_run) = readers[2];
+
+	// Another transaction holds the could_not Reader's Run, as a slow
+	// observer would.
+	let pool = first.pool.fixture_driver().clone();
+	let mut holder = pool.begin().await.unwrap();
+	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
+		.bind(could_not_run)
+		.fetch_one(&mut *holder)
+		.await
+		.unwrap();
+
+	// The restarted process never saw the workers.
+	let restarted = store(&database).await;
+	let drain = tokio::spawn({
+		let scope = scope.clone();
+		async move { settle::drain(&restarted, &scope, thread.id).await }
+	});
+	tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+	assert!(!drain.is_finished(), "the writer waits for the held Run");
+	holder.rollback().await.unwrap();
+	let threads = tokio::time::timeout(std::time::Duration::from_secs(30), drain)
+		.await
+		.expect("the writer settles the Card once the Run is free")
+		.unwrap();
+	assert_eq!(threads, [thread.id; 4], "one settled request per Reader");
+
+	for (task, run) in &readers {
+		let status = first.task(&scope, *task).await.unwrap().status;
+		let (phase, kind, detail): (String, Option<String>, Option<String>) = sqlx::query_as(
+			"SELECT phase::text, causes->'terminal_cause'->>'kind', causes->'terminal_cause'->>'detail' \
+			 FROM task_executions WHERE id = $1",
+		)
+		.bind(run)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+		if *task == could_not_task {
+			assert_eq!(status, TaskStatus::Failed);
+			assert_eq!(phase, "FAILED");
+			assert_eq!(kind.as_deref(), Some("could_not"));
+			assert_eq!(detail.as_deref(), Some("page 2 is unreadable"));
+		} else {
+			assert_eq!(status, TaskStatus::Completed, "task {task}");
+			assert_eq!(phase, "COMPLETED", "run {run}");
+			assert_eq!(kind, None, "run {run}");
+		}
+	}
+	let left: i64 = sqlx::query_scalar("SELECT count(*) FROM settle_requests WHERE card_id = $1")
+		.bind(thread.id)
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert_eq!(left, 0);
+}
