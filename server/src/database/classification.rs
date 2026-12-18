@@ -232,6 +232,12 @@ pub const TABLES: &[Table] = &[
 	table("execution", "run_inputs", TenantOwned),
 	// a Run's worker lease clock, one row per leased Run (#1847)
 	table("execution", "run_leases", TenantOwned),
+	// a Run's inbox head; admission locks it instead of the Run row (#1847)
+	table("execution", "run_inbox_heads", TenantOwned),
+	// the right to write a Card's team state (#1847, ADR 0222)
+	table("execution", "card_heads", TenantOwned),
+	// a finishing Run's request to have its Card's held work settled (#1847)
+	table("execution", "settle_requests", TenantOwned),
 	// Safety Stop audit and replay receipts; no key to a Run (ADR 0101)
 	audit("execution", "run_safety_stops"),
 	table("execution", "run_task_snapshots", TenantOwned),

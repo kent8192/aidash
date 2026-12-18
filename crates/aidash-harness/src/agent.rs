@@ -3483,6 +3483,8 @@ connection: None,
 							run.state.tool_mut()?.finalizing = false;
 							run.context.final_completion = None;
 						}
+						// The Card Writer ends this Run; the worker no longer holds it.
+						Err(Error::Settling) => return Ok(()),
 						Err(error) => return Err(error),
 					}
 				}
@@ -3949,6 +3951,8 @@ connection: None,
 								run.context.final_completion = Some(Box::new(published));
 								failed
 							}
+							// The Card Writer ends this Run; the worker no longer holds it.
+							Err(Error::Settling) => return Ok(()),
 							Err(error) => {
 								if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
 									if home.task().await?.goal != judged_goal {
