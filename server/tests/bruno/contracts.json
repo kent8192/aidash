@@ -2302,6 +2302,11 @@
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
                 "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
+                "type": "string"
               }
             ]
           }
@@ -2799,6 +2804,11 @@
               {
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
+                "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
                 "type": "string"
               }
             ]
@@ -3332,6 +3342,11 @@
               {
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
+                "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
                 "type": "string"
               }
             ]
@@ -3872,6 +3887,11 @@
               {
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
+                "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
                 "type": "string"
               }
             ]
@@ -4950,6 +4970,11 @@
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
                 "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
+                "type": "string"
               }
             ]
           }
@@ -5450,6 +5475,11 @@
               {
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
+                "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
                 "type": "string"
               }
             ]
@@ -34048,6 +34078,11 @@
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
                 "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
+                "type": "string"
               }
             ]
           },
@@ -40084,6 +40119,11 @@
               {
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
+                "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
                 "type": "string"
               }
             ]
@@ -55091,6 +55131,11 @@
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
                 "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
+                "type": "string"
               }
             ]
           },
@@ -57893,6 +57938,11 @@
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
                 "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
+                "type": "string"
               }
             ]
           }
@@ -58406,6 +58456,11 @@
               {
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
+                "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
                 "type": "string"
               }
             ]
@@ -60989,6 +61044,11 @@
               {
                 "description": "Delivering the Run's failure to its Task.",
                 "enum": ["delivery"],
+                "type": "string"
+              },
+              {
+                "description": "The Card Writer has yet to end the Run and settle the work it held\n(Settle Wait, ADR 0222). No worker runs the Run meanwhile.",
+                "enum": ["settle"],
                 "type": "string"
               }
             ]
