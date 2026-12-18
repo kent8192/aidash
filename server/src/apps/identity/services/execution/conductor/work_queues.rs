@@ -2536,7 +2536,7 @@ pub(super) async fn deliver_item_notice_in(
 	publisher: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let _receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
+	let _receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = Message::publish_message(
 		&mut **tx,
@@ -6961,7 +6961,7 @@ async fn notify_run_caused(
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
+	let receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
 	if crate::apps::execution::services::input_ledger::closing(&receiver) {
 		return Ok(());
 	}
@@ -7057,7 +7057,7 @@ pub(super) async fn deliver_notice_in(
 	producer: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::queue_receiver(&mut *tx, run_id).await?;
+	let receiver = RunInput::inbox_receiver(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = Message::publish_message(

@@ -189,6 +189,21 @@ impl RunInput {
 		Self::locked_run_with(tx, run, true).await
 	}
 
+	/// Locks the inbox head of `run` and reads the Run without locking its
+	/// row, for a sender that only admits an input (#1847). Waits for another
+	/// sender and for a transaction accepting a response or ending the Run,
+	/// then reads its committed state. Nothing holding the head waits for a
+	/// Run row, so waiting here cannot close a cycle.
+	pub(crate) async fn inbox_receiver(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+	) -> Result<RunContract> {
+		if !super::RunInbox::lock(tx, run).await? {
+			return Err(Error::NotFound("run".into()));
+		}
+		Self::read_run(tx, run).await
+	}
+
 	async fn locked_run_with(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -244,12 +259,8 @@ impl RunInput {
 		if !media {
 			nonempty(content, "message")?;
 		}
-		// Some team messages enter via a shared ledger helper without a
-		// prior receiver read. Keep ordinary message admission serialized.
-		let run = match publication {
-			Publication::Team(_) => Self::queue_receiver(tx, run_id).await?,
-			_ => Self::locked_run(tx, run_id).await?,
-		};
+		// Admissions of one Run queue on its inbox head, not its Run row.
+		let run = Self::inbox_receiver(tx, run_id).await?;
 		if let Some(previous) = Self::objects()
 			.filter(Self::field_run_id().eq(run_id))
 			.filter(Self::field_idempotency_key().eq(key))
@@ -375,7 +386,7 @@ impl RunInput {
 		operation: Uuid,
 		notice: &serde_json::Value,
 	) -> Result<()> {
-		let run = match Self::locked_run(tx, run_id).await {
+		let run = match Self::inbox_receiver(tx, run_id).await {
 			Ok(run) => run,
 			Err(Error::NotFound(_)) => return Ok(()),
 			Err(error) => return Err(error),
@@ -697,8 +708,8 @@ impl RunInput {
 		if messages.is_empty() {
 			return Ok(());
 		}
-		// Hold one run lock across the entire history batch and new admission.
-		let run = Self::locked_run(tx, run_id).await?;
+		// Hold the inbox head across the entire history batch and new admission.
+		let run = Self::inbox_receiver(tx, run_id).await?;
 		for (key, message) in messages {
 			let (inputs, used) = Self::with_budget(tx, &run, limit).await?;
 			let previous = inputs.iter().find(|input| input.idempotency_key == *key);

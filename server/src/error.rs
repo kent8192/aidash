@@ -61,6 +61,9 @@ pub enum Error {
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity")]
 	TaskPodCapacityPending(aidash_application::CapacityPending),
+	/// A Settle Request now holds the completion (ADR 0222).
+	#[error("SETTLING")]
+	Settling,
 	#[error(transparent)]
 	PlacementContention(aidash_application::PlacementContention),
 	/// Someone else decided the approval first (ADR 0135); 409 naming who and how.
@@ -297,6 +300,7 @@ impl Error {
 			Self::QueueLimit | Self::ApprovalDecided { .. } => {
 				(StatusCode::CONFLICT, self.to_string())
 			}
+			Self::Settling => (StatusCode::ACCEPTED, self.to_string()),
 			Self::NotFound(s) => (StatusCode::NOT_FOUND, s.clone()),
 			Self::TaskModel(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
 			Self::Unprocessable(s) => (StatusCode::UNPROCESSABLE_ENTITY, s.clone()),
@@ -776,6 +780,7 @@ impl From<aidash_application::Error> for Error {
 				Self::TaskPodCapacityPending(pending)
 			}
 			ApplicationError::QueueLimit => Self::QueueLimit,
+			ApplicationError::Settling => Self::Settling,
 			ApplicationError::ApprovalDecided {
 				decided_by,
 				outcome,
@@ -1016,6 +1021,7 @@ impl From<Error> for aidash_application::Error {
 			}
 			Error::Conflict(message) => Self::Conflict(message),
 			Error::QueueLimit => Self::QueueLimit,
+			Error::Settling => Self::Settling,
 			Error::TaskPodCapacityPending(pending) => Self::TaskPodCapacityPending(pending),
 			Error::PlacementContention(busy) => busy.into(),
 			Error::ApprovalDecided {

@@ -641,6 +641,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::SweepBusy(_)
 		| NativeError::TransactionPending
 		| NativeError::StaleInference
+		// The harness stops on Settling; the Card Writer ends the Run.
+		| NativeError::Settling
 		| NativeError::PolicyBusy { .. } => ExecutionFailure::Deferred,
 		NativeError::ToolRetry {
 			message,

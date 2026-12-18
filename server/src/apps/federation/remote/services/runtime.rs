@@ -1455,20 +1455,32 @@ impl Home {
 	) -> Result<aidash_domain::deliverable::Completion> {
 		if self.local() {
 			let scope = self.tenancy().await?;
-			let (task, message) = self
+			let ended = self
 				.federation
 				.store
-				.complete_from_run(
+				.complete_from_worker(
 					&scope,
 					self.run.task_id,
+					self.run.id,
 					&self.owner(),
 					key,
 					completion,
-					crate::store::Publication::by(self.run.id, self.authority.is_some()),
-					None,
+					self.authority.is_some(),
 					abandon,
 				)
-				.await?;
+				.await;
+			let (task, message) = match ended {
+				Ok(ended) => ended,
+				Err(crate::store::Settling::Failed(error)) => return Err(error),
+				Err(crate::store::Settling::Card(card)) => {
+					crate::apps::execution::repositories::settle::start(
+						self.federation.clone(),
+						scope,
+						card,
+					);
+					return Err(Error::Settling);
+				}
+			};
 			if let Err(error) =
 				crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
 					&self.federation,

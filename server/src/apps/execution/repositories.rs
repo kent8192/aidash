@@ -201,6 +201,7 @@ pub(crate) mod live_previews;
 pub(crate) mod previews;
 
 pub(crate) mod node_cancellations;
+pub(crate) mod settle;
 pub(crate) mod source_delivery;
 
 pub(crate) mod mcp_connections;

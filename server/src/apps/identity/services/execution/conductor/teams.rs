@@ -135,9 +135,12 @@ async fn root_available(
 		query.and_where(Expr::col("closed_at").is_null());
 	}
 	if lock {
-		query
-			.lock(reinhardt::query::LockType::NoKeyUpdate)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
+		// Card writers wait their turn on the Card's head (ADR 0222), then on
+		// the Thread row that Task triggers still lock until #1847's PR 4.
+		if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, root).await? {
+			return Ok(false);
+		}
+		query.lock(reinhardt::query::LockType::NoKeyUpdate);
 	}
 	Ok(native::query(&query.to_string(PostgresQueryBuilder))
 		.fetch_optional(&mut **access.tx)
@@ -3972,7 +3975,7 @@ async fn admit_notice(
 	message: &aidash_domain::Message,
 	key: &str,
 ) -> Result<()> {
-	let receiver = RunInput::queue_receiver(&mut **access.tx, run).await?;
+	let receiver = RunInput::inbox_receiver(&mut **access.tx, run).await?;
 	let limit = match f.run_message_limit(&receiver).await {
 		// Applying a saved team and handing it work can admit the receiver
 		// in this transaction, before other connections can read its Run.

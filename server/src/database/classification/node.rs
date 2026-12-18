@@ -117,6 +117,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"scratch_space_settings" | "scratch_space_members" => Link("space_id", ScratchSpace),
 		"agent_plugin_data" => Link("scratch_space_id", ScratchSpace),
 		"identity_thread_approval_modes" | "thread_queue_limits" => Link("thread_id", Thread),
+		"card_heads" => Link("card_id", Thread),
 		"approval_observations" | "approval_observation_population" => Approvals,
 		"approval_observation_attempts" => Link("observation", Observation),
 		"tasks"
@@ -187,6 +188,8 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "invocations"
 		| "run_inputs"
 		| "run_leases"
+		| "run_inbox_heads"
+		| "settle_requests"
 		| "run_task_snapshots"
 		| "subnode_operation_receipts" => Link("run_id", Run),
 		"generation_budgets" => Link("request_id", Request),

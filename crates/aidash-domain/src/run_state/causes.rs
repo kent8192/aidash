@@ -76,6 +76,9 @@ pub enum WaitKind {
 	AccountSuspended,
 	/// Delivering the Run's failure to its Task.
 	Delivery,
+	/// The Card Writer has yet to end the Run and settle the work it held
+	/// (Settle Wait, ADR 0222). No worker runs the Run meanwhile.
+	Settle,
 }
 
 /// The fixed code of a failure the Run tried again after. The API shows

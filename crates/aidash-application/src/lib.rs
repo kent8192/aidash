@@ -98,6 +98,11 @@ pub enum Error {
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity: {}", .0.reason)]
 	TaskPodCapacityPending(CapacityPending),
+	/// The Task's completion was accepted and left to its Card Writer, which
+	/// settles the work the Task held and ends the Run (Settle Wait, ADR
+	/// 0222). The worker no longer holds the Run and stops here.
+	#[error("SETTLING")]
+	Settling,
 	/// Someone else decided the approval first (ADR 0135). Only a person who
 	/// may decide it now is told who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]

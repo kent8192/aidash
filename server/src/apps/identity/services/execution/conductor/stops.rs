@@ -225,6 +225,11 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 	let mut threads = threads.collect::<Vec<_>>();
 	threads.sort_unstable();
 	threads.dedup();
+	// Card heads come before Thread rows on every path (ADR 0222), so take
+	// them first, in id order, before the Thread rows below.
+	for thread in &threads {
+		crate::apps::execution::models::CardHead::lock(&mut *tx, *thread).await?;
+	}
 	// Do not close one queue and then wait for a sibling's Card while
 	// holding the Conductor's Run or a pending Journal change.
 	native::query_scalar::<Uuid>(

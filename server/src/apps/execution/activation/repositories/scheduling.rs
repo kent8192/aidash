@@ -113,6 +113,11 @@ fn leasable() -> SelectStatement {
 		.and_where(Expr::col("control").ne(Expr::value("PAUSED")))
 		.and_where(Expr::col("revision").lt(Expr::value(i64::MAX - 2)))
 		.and_where(RunLease::open("task_executions"))
+		// A Run in Settle Wait belongs to its Card Writer, even when cancelled
+		// (#1847, ADR 0222).
+		.and_where(Expr::cust(
+			"task_executions.causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'",
+		))
 		.to_owned()
 }
 

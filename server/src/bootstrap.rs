@@ -526,6 +526,13 @@ impl RuntimeTasks {
 				)),
 			);
 		}
+		tasks.spawn_service(
+			"card writer sweep",
+			runtime_task(crate::apps::execution::repositories::settle::sweep(
+				federation.clone(),
+				receiver.clone(),
+			)),
+		);
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {
 			let mut stopping = receiver.clone();
 			let connections = event_streams
