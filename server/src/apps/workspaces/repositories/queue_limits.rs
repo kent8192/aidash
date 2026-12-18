@@ -31,7 +31,7 @@ pub(crate) struct Limit {
 pub(crate) struct Applied {
 	/// `None` after a clear: the queue scales unbounded-but-scaled.
 	pub limit: Option<Limit>,
-	/// The revision the client should name next; 0 once cleared.
+	/// The revision the client should name next; 0 only before the first write.
 	pub revision: i64,
 }
 
@@ -39,12 +39,13 @@ pub(crate) struct Applied {
 pub(crate) async fn all(
 	tx: &mut dyn TransactionExecutor,
 	thread: Uuid,
-) -> Result<BTreeMap<String, Limit>> {
+) -> Result<(BTreeMap<String, Limit>, BTreeMap<String, i64>)> {
 	let rows = native::query(
 		&Query::select()
 			.columns(
 				[
 					"queue",
+					"cleared",
 					"max_concurrency",
 					"why_limit",
 					"revision",
@@ -61,7 +62,12 @@ pub(crate) async fn all(
 	.fetch_all(&mut *tx)
 	.await?;
 	let mut limits = BTreeMap::new();
+	let mut cleared = BTreeMap::new();
 	for row in rows {
+		if row.try_get::<bool>("cleared")? {
+			cleared.insert(row.try_get("queue")?, row.try_get("revision")?);
+			continue;
+		}
 		let max_concurrency: i64 = row.try_get("max_concurrency")?;
 		let limit = Limit {
 			queue: row.try_get("queue")?,
@@ -73,7 +79,7 @@ pub(crate) async fn all(
 		};
 		limits.insert(limit.queue.clone(), limit);
 	}
-	Ok(limits)
+	Ok((limits, cleared))
 }
 
 /// The ceiling each queue dispatches under, for the runtime's scaler.
@@ -83,6 +89,7 @@ pub(crate) async fn caps(
 ) -> Result<BTreeMap<String, u32>> {
 	Ok(all(tx, thread)
 		.await?
+		.0
 		.into_iter()
 		.map(|(queue, limit)| (queue, limit.max_concurrency))
 		.collect())
@@ -179,6 +186,7 @@ pub(crate) async fn write(
 						i64::from(limit.max_concurrency),
 					)
 					.value(Alias::new("why_limit"), limit.why_limit.clone())
+					.value(Alias::new("cleared"), false)
 					.value(Alias::new("revision"), revision + 1)
 					.value(Alias::new("updated_by"), by.to_owned())
 					.value(Alias::new("updated_at"), now)
@@ -201,10 +209,14 @@ pub(crate) async fn write(
 				revision: revision + 1,
 			})
 		}
-		(Some(_), None) => {
+		(Some(revision), None) => {
 			native::query(
-				&Query::delete()
-					.from_table(Alias::new("thread_queue_limits"))
+				&Query::update()
+					.table(Alias::new("thread_queue_limits"))
+					.value(Alias::new("cleared"), true)
+					.value(Alias::new("revision"), revision + 1)
+					.value(Alias::new("updated_by"), by.to_owned())
+					.value(Alias::new("updated_at"), now)
 					.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 					.and_where(Expr::col("queue").eq(queue.to_owned()))
@@ -214,7 +226,7 @@ pub(crate) async fn write(
 			.await?;
 			Ok(Applied {
 				limit: None,
-				revision: 0,
+				revision: revision + 1,
 			})
 		}
 	}

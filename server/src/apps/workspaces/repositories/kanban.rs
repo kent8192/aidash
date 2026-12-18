@@ -314,13 +314,21 @@ fn card_threads(
 	card: impl Into<reinhardt::query::SimpleExpr>,
 ) -> reinhardt::query::SelectStatement {
 	let card = card.into();
+	// A planned Task owns a Card under the root. Its workers run one level below it.
+	let planned = Query::select()
+		.column("id")
+		.from_as("threads", "planned_cards")
+		.and_where(Expr::col(("planned_cards", "card_thread_id")).eq(card.clone()))
+		.and_where(Expr::col(("planned_cards", "deleted_at")).is_null())
+		.to_owned();
 	Query::select()
 		.column(Alias::new("id"))
 		.from_as(Alias::new("threads"), Alias::new("card_threads"))
 		.and_where(
 			Expr::col((Alias::new("card_threads"), Alias::new("id")))
 				.eq(card.clone())
-				.or(Expr::col((Alias::new("card_threads"), Alias::new("card_thread_id"))).eq(card)),
+				.or(Expr::col((Alias::new("card_threads"), Alias::new("card_thread_id"))).eq(card))
+				.or(Expr::col(("card_threads", "card_thread_id")).in_subquery(planned)),
 		)
 		.to_owned()
 }
@@ -521,14 +529,43 @@ async fn card(
 			.await?;
 		work.extend(tasks);
 	}
+	if row.conducted {
+		let planned = crate::authorization::execution::conductor::plan::subnode_threads(
+			&mut **access.tx,
+			row.id,
+		)
+		.await?;
+		if !planned.is_empty() {
+			let members = Query::select()
+				.column("id")
+				.from("threads")
+				.and_where(Expr::col("deleted_at").is_null())
+				.and_where(
+					Expr::col("card_thread_id").is_in(planned.iter().copied().map(Expr::value)),
+				)
+				.to_owned();
+			let sql = Query::select()
+				.column(ColumnRef::Asterisk)
+				.from("tasks")
+				.and_where(
+					Expr::col("thread_id")
+						.is_in(planned.into_iter().map(Expr::value))
+						.or(Expr::col("thread_id").in_subquery(members)),
+				)
+				.to_string(PostgresQueryBuilder);
+			let nested: Vec<Task> = crate::database::query_as(&sql)
+				.fetch_all(&mut **access.tx)
+				.await?;
+			work.extend(nested);
+		}
+	}
 	let mut ids = HashSet::new();
 	let mut counts = BTreeMap::new();
 	while let Some(task) = work.pop() {
 		if let Some(children) = children.remove(&Some(task.id)) {
 			work.extend(children);
 		}
-		if task.id == root.id || access.task_visible(&task).await? {
-			ids.insert(task.id);
+		if (task.id == root.id || access.task_visible(&task).await?) && ids.insert(task.id) {
 			*counts.entry(task.status.as_str().to_owned()).or_default() += 1;
 		}
 	}

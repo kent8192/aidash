@@ -233,6 +233,7 @@ export type Snapshot = {
   can_lift_send_hold?: boolean;
   work_queues?: WorkQueueSummary[];
   queue_limits?: QueueLimit[];
+  cleared_queue_revisions?: Record<string, number>;
   /// The Tenant's person-owned ceiling on a ring or loop's rounds (ADR 0193).
   rounds_cap?: number;
   can_write?: boolean;
