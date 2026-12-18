@@ -6959,6 +6959,29 @@ mod tests {
 	use metrics_exporter_prometheus::PrometheusBuilder;
 
 	#[test]
+	fn queue_callers_do_not_embed_the_settlement_future() {
+		use aidash_application::tenancy::TenancyScope;
+		// Measure the returned types without constructing a Federation or polling.
+		fn size<Args, F>(_: impl FnOnce(Args) -> F) -> usize {
+			std::mem::size_of::<F>()
+		}
+		type Context = (&'static Federation, &'static TenancyScope);
+		let pass = size(|(f, scope): Context| card_pass(f, scope, Uuid::nil(), Uuid::nil(), None));
+		let worker =
+			size(|(f, scope): Context| dispatch_pending_for_thread_inner(f, scope, Uuid::nil()));
+		let evaluator =
+			size(|f: &'static Federation| evaluate_card(f, "acme", Uuid::nil(), Utc::now()));
+		// Keep each caller below 1/128 of the default 16 MiB thread stack.
+		for (name, bytes) in [
+			("card_pass", pass),
+			("worker", worker),
+			("evaluator", evaluator),
+		] {
+			assert!(bytes < 128 * 1024, "{name} embeds a {bytes}-byte future");
+		}
+	}
+
+	#[test]
 	fn replacement_separates_prior_feedback_from_current_evidence() {
 		let feedback = "You already read the image. Use the previous reading.";
 		let first = participant_request("Read once.".into(), feedback, false);
