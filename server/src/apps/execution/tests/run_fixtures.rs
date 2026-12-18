@@ -32,7 +32,7 @@ pub fn run() -> Run {
 		provider_container: None,
 		step: 0,
 		revision: 0,
-		causes: Default::default(),
+		causes: json!({}).into(),
 		lease_owner: None,
 		created_at: Utc::now(),
 		updated_at: Utc::now(),
