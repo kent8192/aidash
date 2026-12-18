@@ -285,7 +285,21 @@ jobs:
         if: matrix.partition == 'foundation' && matrix.shard == 1
         run: python3 scripts/test_rust_test_partitions.py
       - name: Test the selected partition with disposable services and collect LCOV
-        run: scripts/test-rust.sh --coverage --partition '${{ matrix.partition }}' --shard '${{ matrix.shard }}'
+        env:
+          RUSTC_WORKSPACE_WRAPPER: ${{ github.workspace }}/scripts/measure-server-rustc.sh
+          SERVER_RSS_LOG: ${{ runner.temp }}/server-rss.log
+        run: |
+          # Stream high-water marks even if the VM dies before GNU time exits.
+          (
+            while sleep 15; do
+              for pid in $(pgrep -f '^([^ ]*/)?rustc --crate-name aidash_server ' || true); do
+                awk -v pid="$pid" '/^VmHWM:/ {print "aidash_server pid=" pid " peak RSS KiB=" $2}' "/proc/$pid/status" || true
+              done
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" || true; if test -f "$SERVER_RSS_LOG"; then cat "$SERVER_RSS_LOG"; fi' EXIT
+          scripts/test-rust.sh --coverage --partition '${{ matrix.partition }}' --shard '${{ matrix.shard }}'
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: rust-coverage-${{ matrix.partition }}-${{ matrix.shard }}
