@@ -1196,3 +1196,70 @@ async fn wipe_pending_thread_releases_row_lock_before_runner_and_wipe_thread(
 			.unwrap();
 	assert!(!pending);
 }
+
+/// #1847: two Tools that use a new Space at once both insert its first
+/// heartbeat. The later one skips instead of waiting for the earlier Tool to
+/// finish, and its own transaction stays usable.
+#[rstest]
+#[tokio::test]
+async fn a_second_first_use_skips_the_heartbeat_instead_of_waiting(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let tenant = database.tenant("scratch-a").await;
+	let now = Utc::now();
+	let space = ScratchSpace {
+		is_default: false,
+		id: Uuid::new_v4(),
+		node: NodeName::derived("scratch-a"),
+		name: "First use".into(),
+		creator: "alice".into(),
+		state: ScratchState::Active,
+		revision: 0,
+		wipe_generation: 0,
+		wipe_completed_generation: 0,
+		settings: ScratchSettings::default(),
+		members: BTreeSet::new(),
+		created_at: now,
+		last_used_at: now,
+	};
+	let mut tx = database.begin_in(&tenant).await;
+	insert(&mut *tx, "scratch-a", &space).await.unwrap();
+	tx.commit().await.unwrap();
+
+	let first_use = now + chrono::Duration::minutes(2);
+	let mut first = database.begin_in(&tenant).await;
+	touch(&mut *first, "scratch-a", space.id, first_use)
+		.await
+		.unwrap();
+	let mut second = database.begin_in(&tenant).await;
+	tokio::time::timeout(
+		std::time::Duration::from_secs(5),
+		touch(
+			&mut *second,
+			"scratch-a",
+			space.id,
+			first_use + chrono::Duration::seconds(1),
+		),
+	)
+	.await
+	.expect("a second first use must not wait for the first Tool")
+	.unwrap();
+	// The skipped insert did not abort the second Tool's transaction.
+	assert!(
+		read(&mut *second, "scratch-a", space.id)
+			.await
+			.unwrap()
+			.is_some()
+	);
+	second.commit().await.unwrap();
+	first.commit().await.unwrap();
+	let mut check = database.begin_in(&tenant).await;
+	let used = read(&mut *check, "scratch-a", space.id)
+		.await
+		.unwrap()
+		.unwrap()
+		.last_used_at;
+	assert_eq!(used.timestamp_micros(), first_use.timestamp_micros());
+	check.rollback().await.unwrap();
+}

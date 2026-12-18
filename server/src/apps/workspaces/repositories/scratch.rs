@@ -445,7 +445,10 @@ async fn touch(
 	}
 	// The first use inserts the row. Any heartbeat, fresh or held by
 	// another use, means there is nothing to insert, so only two first uses
-	// at once can meet here.
+	// at once meet here; the later one would wait for the earlier Tool to
+	// finish. It may wait 1 ms, then skips, as a busy heartbeat above does.
+	// The savepoint keeps the refusal from aborting the Tool's transaction,
+	// and rolling back to it also restores `lock_timeout`.
 	let existing = Query::select()
 		.expr(Expr::val(1))
 		.from(HEARTBEATS)
@@ -471,9 +474,27 @@ async fn touch(
 				.to_owned(),
 		)
 		.to_string(PostgresQueryBuilder);
-	tx.execute(&sql, Vec::new()).await?;
+	tx.savepoint(HEARTBEAT_SAVEPOINT).await?;
+	let previous =
+		crate::database::authority_change::current_setting(&mut *tx, "lock_timeout").await?;
+	crate::database::authority_change::set_local(&mut *tx, "lock_timeout", "1ms".into()).await?;
+	let inserted: Result<_> = tx.execute(&sql, Vec::new()).await.map_err(Into::into);
+	match inserted {
+		Ok(_) => {
+			crate::database::authority_change::set_local(&mut *tx, "lock_timeout", previous)
+				.await?;
+			tx.release_savepoint(HEARTBEAT_SAVEPOINT).await?;
+		}
+		Err(error) if error.has_database_code("55P03") => {
+			tx.rollback_to_savepoint(HEARTBEAT_SAVEPOINT).await?;
+			tx.release_savepoint(HEARTBEAT_SAVEPOINT).await?;
+		}
+		Err(error) => return Err(error),
+	}
 	Ok(())
 }
+
+const HEARTBEAT_SAVEPOINT: &str = "scratch_heartbeat";
 
 /// The table a Tool records a Space's use in (#1847).
 const HEARTBEATS: &str = "scratch_space_heartbeats";
