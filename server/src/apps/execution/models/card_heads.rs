@@ -76,7 +76,15 @@ impl CardHead {
 					.to_owned(),
 			)
 			.build(PostgresQueryBuilder);
+		// NOWAIT below covers a head that exists. Creating one can still
+		// wait for another writer's uncommitted first insert of the same
+		// head, so that insert may wait only 1 ms (55P03 otherwise).
+		let previous =
+			crate::database::authority_change::current_setting(&mut *tx, "lock_timeout").await?;
+		crate::database::authority_change::set_local(&mut *tx, "lock_timeout", "1ms".into())
+			.await?;
 		tx.execute(&sql, convert_values(values)).await?;
+		crate::database::authority_change::set_local(&mut *tx, "lock_timeout", previous).await?;
 		let sql = Query::select()
 			.column(Alias::new("card_id"))
 			.from(Alias::new(Self::table_name()))

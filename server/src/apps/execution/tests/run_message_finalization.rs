@@ -149,36 +149,10 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.unwrap();
 	assert_eq!(leased.id, run.id);
 	assert!(leased.ledger_worker_ready);
+	// #1847 PR 4 dropped the legacy message triggers that fenced a stale
+	// old-server response by its output key: deploys stop every process and
+	// start together, so no old server writes messages any more.
 	let output_key = format!("{}:{}:output", run.id, run.step);
-	assert!(
-		f.store
-			.message_record(
-				&TEST_FIXTURE,
-				run.thread_id,
-				"agent",
-				"stale legacy response",
-				Some(&output_key),
-			)
-			.await
-			.is_err()
-	);
-	let peer_output_key = format!(
-		"{}:{}:{}:{}:output",
-		f.store.deployment, run.task_id, run.id, run.step
-	);
-	assert!(
-		f.store
-			.message_record(
-				&TEST_FIXTURE,
-				run.thread_id,
-				"agent",
-				"stale peer-prefixed response",
-				Some(&peer_output_key),
-			)
-			.await
-			.is_err(),
-		"peer-prefixed legacy output must be fenced too"
-	);
 	Home::new(f.clone(), leased.clone())
 		.response_message(
 			upgraded_worker,
