@@ -14,6 +14,7 @@ ALTER TABLE public.settle_requests
         REFERENCES public.threads (tenant, id) ON DELETE CASCADE ON UPDATE RESTRICT,
     ADD CONSTRAINT settle_requests_counts CHECK (attempts >= 0 AND failures >= 0),
     ADD CONSTRAINT settle_requests_abandon_array CHECK (jsonb_typeof(abandon) = 'array');
+ALTER TABLE public.settle_requests ADD CONSTRAINT settle_requests_tenant_fkey FOREIGN KEY (tenant) REFERENCES public.tenants(name);
 CREATE INDEX settle_requests_card_order_idx ON public.settle_requests (card_id, created_at, run_id)
     WHERE failed_at IS NULL;
 ALTER TABLE public.settle_requests ENABLE ROW LEVEL SECURITY;

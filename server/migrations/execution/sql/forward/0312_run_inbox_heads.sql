@@ -13,6 +13,7 @@ SET LOCAL aidash.scope = 'deployment';
 ALTER TABLE public.run_inbox_heads
     ADD CONSTRAINT run_inbox_heads_task_executions_fkey FOREIGN KEY (tenant, run_id)
         REFERENCES public.task_executions (tenant, id) ON DELETE CASCADE ON UPDATE RESTRICT;
+ALTER TABLE public.run_inbox_heads ADD CONSTRAINT run_inbox_heads_tenant_fkey FOREIGN KEY (tenant) REFERENCES public.tenants(name);
 ALTER TABLE public.run_inbox_heads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.run_inbox_heads FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON public.run_inbox_heads AS PERMISSIVE FOR ALL TO PUBLIC

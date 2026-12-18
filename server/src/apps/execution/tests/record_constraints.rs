@@ -734,16 +734,8 @@ async fn thread_task_and_run_constraints_preserve_local_and_remote_boundaries(
 		.await,
 		"task_executions_counters",
 	);
-	check_rejected(
-		update(
-			f.store.pool.fixture_driver(),
-			"task_executions",
-			"lease_owner",
-			Expr::cust("gen_random_uuid()"),
-		)
-		.await,
-		"task_executions_lease",
-	);
+	// The lease clock left the Run row in execution 0311, and with it
+	// `task_executions_lease`; `run_leases_until_finite` covers the clock.
 	cleanup(f, &url, &schema).await;
 }
 

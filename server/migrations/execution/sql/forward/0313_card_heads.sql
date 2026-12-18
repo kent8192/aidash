@@ -10,6 +10,7 @@ SET LOCAL aidash.scope = 'deployment';
 ALTER TABLE public.card_heads
     ADD CONSTRAINT card_heads_threads_fkey FOREIGN KEY (tenant, card_id)
         REFERENCES public.threads (tenant, id) ON DELETE CASCADE ON UPDATE RESTRICT;
+ALTER TABLE public.card_heads ADD CONSTRAINT card_heads_tenant_fkey FOREIGN KEY (tenant) REFERENCES public.tenants(name);
 ALTER TABLE public.card_heads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.card_heads FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON public.card_heads AS PERMISSIVE FOR ALL TO PUBLIC
