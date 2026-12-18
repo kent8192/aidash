@@ -257,6 +257,8 @@ class FakeKube:
             if kind == 'network':
                 return answer({'gateway': True, 'peer': False, 'node': False,
                                'metadata': False, 'internet': False})
+            if kind == 'storage':
+                return answer({'storage_bytes': 16 << 20, 'storage_verified': True, 'storage_error': None})
         if action == 'room':
             uid = (pod or {}).get('metadata', {}).get('uid', args[1])
             return answer({'pod_uid': uid, 'memory_bytes': 1024, 'memory_limit': 2 << 30,

@@ -591,6 +591,8 @@ class Runner(AllocationJournal):
             scratch_id = allocation_key(binding)
             error = None
             cache_full = False
+            # Missing storage does not come back within the quick retries (#1832).
+            storage_down = False
             try:
                 settings = {'scratch_space_id': scratch_id, 'image': self.config['image'],
                             'cpu': min(self.config.get('cpu', 2), 2),
@@ -614,14 +616,16 @@ class Runner(AllocationJournal):
                         time.sleep(1)
             except Exception as failure:
                 error = str(failure) or type(failure).__name__
-                cache_full = isinstance(failure, ExecutionPodError) and failure.code == 'node_cache_full'
+                code = failure.code if isinstance(failure, ExecutionPodError) else None
+                cache_full = code == 'node_cache_full'
+                storage_down = code == 'volume_unprovisionable'
             try:
                 self._cleanup_admission_probe()
             except RuntimeError as failure:
                 cache_full = False
                 error = (error + '; ' if error else '') + str(failure)
                 break
-            if not error or cache_full:
+            if not error or cache_full or storage_down:
                 break
             if attempt < 2:
                 time.sleep(10)

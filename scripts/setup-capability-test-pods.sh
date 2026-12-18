@@ -15,16 +15,30 @@ kind load docker-image --name "$cluster" "$image"
 docker exec "$node" ctr -n k8s.io images tag "$image" "$helper"
 
 # A loop-backed volume group gives each Scratch Space its own fixed-size filesystem.
-docker exec "$node" sh -eu -c '
-  apt-get install -y --no-install-recommends lvm2
-  echo "activation { udev_sync = 0 udev_rules = 0 }" > /etc/lvm/lvmlocal.conf
-  # Sparse backing leaves room for two 20 GiB Task Pod volumes and
-  # TopoLVM overhead while test teardown catches up.
-  truncate -s 48G /var/lib/aidash-test-volumes.img
-  loop=$(losetup --find --show /var/lib/aidash-test-volumes.img)
-  echo "$loop" > /var/lib/aidash-test-loop
-  vgcreate "$1" "$loop"
-' sh "$group"
+# Loop devices do not survive an engine or VM restart, so a boot unit reattaches
+# the recorded backing files before kubelet starts (#1832).
+docker exec "$node" apt-get install -y --no-install-recommends lvm2
+docker exec -i "$node" sh -c 'cat > /opt/aidash/kind_scratch_volumes.py' < scripts/kind_scratch_volumes.py
+docker exec -i "$node" sh -c 'cat > /etc/systemd/system/aidash-scratch-volumes.service' <<'UNIT'
+[Unit]
+Description=Reattach the recorded Scratch Space volume group
+Before=kubelet.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=60
+ExecStart=/usr/bin/python3 -I /opt/aidash/kind_scratch_volumes.py restore
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+# Sparse backing leaves room for two 20 GiB Task Pod volumes and
+# TopoLVM overhead while test teardown catches up.
+docker exec "$node" python3 -I /opt/aidash/kind_scratch_volumes.py create "$group" \
+  /var/lib/aidash-test-volumes.img $((48 << 30))
+docker exec "$node" systemctl daemon-reload
+docker exec "$node" systemctl enable --now aidash-scratch-volumes.service
 helm upgrade --install topolvm topolvm --repo https://topolvm.github.io/topolvm --version 17.3.1 \
   --namespace topolvm-system --create-namespace --wait --timeout 5m -f - <<VALUES
 scheduler:

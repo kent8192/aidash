@@ -193,6 +193,71 @@ pub(crate) fn pre_scratch_specifications() -> BTreeMap<String, ToolSpec> {
 	.map(|(name, description, parameters)| (name.to_owned(), ToolSpec { name: name.into(), description: description.into(), parameters }))
 	.collect()
 }
+/// The Skill tool declarations that took a required Skill digest, before #1844.
+pub(crate) fn digest_skill_specifications() -> BTreeMap<String, ToolSpec> {
+	use super::skills::SkillList;
+
+	#[derive(schemars::JsonSchema)]
+	#[serde(deny_unknown_fields)]
+	#[schemars(rename = "SkillLoad")]
+	#[allow(dead_code)]
+	struct DigestSkillLoad {
+		skill_id: uuid::Uuid,
+		expected_digest: String,
+	}
+
+	#[derive(schemars::JsonSchema)]
+	#[serde(deny_unknown_fields)]
+	#[schemars(rename = "SkillRead")]
+	#[allow(dead_code)]
+	struct DigestSkillRead {
+		skill_id: uuid::Uuid,
+		digest: String,
+		path: String,
+		/// Zero-based Unicode scalar-value position in the text file.
+		offset: Option<usize>,
+		/// Maximum scalar values; encoded-byte resource limits apply independently.
+		max_chars: Option<usize>,
+	}
+
+	let legacy_reader = crate::tool::builtins()
+		.get("skill_read")
+		.expect("legacy Skill reader")
+		.specification()
+		.parameters;
+	[
+		("skill_list", SKILL_LIST_DESCRIPTION, schema::<SkillList>()),
+		(
+			"skill_load",
+			SKILL_LOAD_DESCRIPTION,
+			schema::<DigestSkillLoad>(),
+		),
+		(
+			"skill_read",
+			SKILL_READ_DESCRIPTION,
+			json!({"oneOf":[schema::<DigestSkillRead>(),legacy_reader]}),
+		),
+	]
+	.into_iter()
+	.map(|(name, description, parameters)| {
+		(
+			name.to_owned(),
+			ToolSpec {
+				name: name.into(),
+				description: description.into(),
+				parameters,
+			},
+		)
+	})
+	.collect()
+}
+
+const SKILL_LIST_DESCRIPTION: &str =
+	"List pinned Skill metadata. Select by UUID and origin because names can collide.";
+const SKILL_LOAD_DESCRIPTION: &str = "Load complete immutable Skill instructions and inventory. Loading never executes scripts or raises permissions.";
+const SKILL_READ_DESCRIPTION: &str =
+	"Read a bounded pinned Skill file or an exact legacy Registry Skill.";
+
 /// Provider implementation inventory; capability availability comes from Bindings.
 pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 	let mut tools = BTreeMap::<String, Arc<dyn Tool>>::new();
@@ -324,21 +389,9 @@ pub(crate) fn implementations() -> BTreeMap<String, Arc<dyn Tool>> {
 			"Lets the stdio MCP servers of this Agent's plugins run in the Run's Execution Pod. Call their tools by the names they were given; this tool does nothing itself.",
 			json!({"type":"object","properties":{},"additionalProperties":false}),
 		),
-		(
-			"skill_list",
-			"List pinned Skill metadata. Select by UUID and origin because names can collide.",
-			schema::<SkillList>(),
-		),
-		(
-			"skill_load",
-			"Load complete immutable Skill instructions and inventory. Loading never executes scripts or raises permissions.",
-			schema::<SkillLoad>(),
-		),
-		(
-			"skill_read",
-			"Read a bounded pinned Skill file or an exact legacy Registry Skill.",
-			schema::<SkillRead>(),
-		),
+		("skill_list", SKILL_LIST_DESCRIPTION, schema::<SkillList>()),
+		("skill_load", SKILL_LOAD_DESCRIPTION, schema::<SkillLoad>()),
+		("skill_read", SKILL_READ_DESCRIPTION, schema::<SkillRead>()),
 	] {
 		if name == "skill_read" {
 			let legacy = crate::tool::builtins()

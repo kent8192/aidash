@@ -590,6 +590,9 @@ jobs:
       - run: python3 -m unittest discover -s scripts -p test_ci_success_aggregate.py
       - run: python3 -m unittest discover -s scripts -p test_develop_red.py
       - run: python3 -m unittest discover -s scripts -p test_e2e_coverage_gate.py
+      # kind rig storage that survives an engine restart, and its preflight (#1832).
+      - run: python3 -m unittest discover -s scripts -p test_kind_scratch_volumes.py
+      - run: python3 -m unittest discover -s scripts -p test_check_rig_scratch_storage.py
       # Fixed-task evaluator (#122): deterministic corpus, oracles and guard rails; no Docker or credentials.
       - run: python3 -m unittest discover -s scripts -p test_fixed_task_evaluation.py
       # Matched projection campaign import, statistical gates and shared limits (#181).
