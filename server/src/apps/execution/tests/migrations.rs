@@ -13001,7 +13001,7 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		.migrate_excluding(&[("execution", "0311_run_leases")])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
-	// PostgreSQL keeps microseconds; Linux clocks give nanoseconds.
+	// Postgres keeps microseconds; compare what it can store.
 	let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 6);
 	let rows = [
 		Some(now + chrono::Duration::minutes(5)),
