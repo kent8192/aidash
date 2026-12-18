@@ -140,6 +140,8 @@ async fn root_available(
 		if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, root).await? {
 			return Ok(false);
 		}
+		// The Card head above already serializes this Card's writers.
+		// lock-wait: the Thread row is held only by short Task writes.
 		query.lock(reinhardt::query::LockType::NoKeyUpdate);
 	}
 	Ok(native::query(&query.to_string(PostgresQueryBuilder))

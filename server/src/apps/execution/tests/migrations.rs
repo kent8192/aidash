@@ -2415,7 +2415,7 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0312_policy_probe")
+		.get_migration("execution", "0315_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
