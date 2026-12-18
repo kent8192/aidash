@@ -210,7 +210,10 @@ async fn read_team(tx: &mut dyn TransactionExecutor, subnode: Uuid) -> Result<Sa
 		.ok_or_else(|| Error::NotFound("Subnode Journal".into()))
 }
 
-async fn terminal(tx: &mut dyn TransactionExecutor, members: &teams::Runtime) -> Result<bool> {
+pub(super) async fn terminal(
+	tx: &mut dyn TransactionExecutor,
+	members: &teams::Runtime,
+) -> Result<bool> {
 	let local: Vec<_> = members.members.values().map(|member| member.task).collect();
 	let ids: Vec<_> = local
 		.into_iter()
@@ -263,6 +266,7 @@ async fn refresh(tx: &mut dyn TransactionExecutor, state: &mut State) -> Result<
 		};
 		entry.last_change_at = team.state.last_change_at.or(entry.started_at);
 	}
+	state.plan.include_active_descendants();
 	Ok(())
 }
 /// The plan Task whose team runs on `subnode`, when `conductor` is the Run of a
@@ -520,6 +524,7 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 				.members
 				.values()
 				.map(|member| member.task)
+				.chain(queue_producers(&team.runtime).map(|(task, _)| task))
 				.collect::<Vec<_>>();
 			crate::apps::drives::jobs::require_byproducts(
 				tx,
@@ -906,6 +911,24 @@ async fn result_visible(access: &mut Access, root: Uuid, message: &Message) -> R
 	Ok(reader.decide(&thread, "thread.read").await? && reader.message_visible(message).await?)
 }
 
+// A queue seat has no persistent Member. Only recorded item Tasks and
+// their own Participants may supply results, never a feeder or an external request.
+fn queue_producers(team: &teams::Runtime) -> impl Iterator<Item = (Uuid, Option<Uuid>)> + '_ {
+	team.queues.values().flat_map(|queue| {
+		queue
+			.state
+			.items
+			.values()
+			.filter_map(|item| item.child_task_id.map(|id| (id, None)))
+			.chain(
+				queue
+					.executions
+					.values()
+					.flat_map(|execution| execution.participants.values().map(|p| (p.task, p.run))),
+			)
+	})
+}
+
 pub(super) async fn confirm(
 	access: &mut Access,
 	f: &Federation,
@@ -942,7 +965,14 @@ pub(super) async fn confirm(
 		.completion
 		.as_ref()
 		.is_some_and(|completion| team.runtime.node_tasks.contains_key(&completion.task_id));
-	if !local_result && !node_result {
+	let item_result = queue_producers(&team.runtime).any(|(task, producer)| {
+		producer.is_some_and(|id| message.run_id == Some(id))
+			|| message
+				.completion
+				.as_ref()
+				.is_some_and(|completion| completion.task_id == task)
+	});
+	if !local_result && !node_result && !item_result {
 		return Err(Error::Refused(
 			"The result must have been published by the producing Task.".into(),
 		));

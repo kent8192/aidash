@@ -304,3 +304,41 @@ fn invalid_controls_keep_the_task_plan_path() {
 		"/operations/0/task/topology/threads/0/back/0/control"
 	);
 }
+
+#[test]
+fn a_returned_grandparent_can_stop_its_running_descendant() {
+	let mut child = ready_task("child");
+	child.parent = Some("parent".into());
+	let mut leaf = ready_task("leaf");
+	leaf.parent = Some("child".into());
+	let mut plan = ActivePlan::default()
+		.transition(Change {
+			revision: 0,
+			operations: [ready_task("parent"), child, leaf]
+				.into_iter()
+				.map(|task| Operation::Append { task })
+				.collect(),
+		})
+		.unwrap()
+		.plan;
+	for entry in plan.entries.values_mut() {
+		entry.execution = Execution::Finished;
+	}
+	plan.include_active_descendants();
+	assert_eq!(plan.entries["parent"].execution, Execution::Finished);
+	plan.entries.get_mut("leaf").unwrap().execution = Execution::Running;
+	plan.include_active_descendants();
+	let result = plan
+		.transition(Change {
+			revision: 1,
+			operations: vec![Operation::Stop {
+				id: "parent".into(),
+				reason: "cancel work".into(),
+			}],
+		})
+		.unwrap();
+	assert_eq!(
+		result.stop,
+		BTreeSet::from(["parent".into(), "child".into(), "leaf".into()])
+	);
+}

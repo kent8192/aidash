@@ -677,6 +677,9 @@ impl WorkQueueState {
 		if self.stopped {
 			return Err("This Work Queue has been stopped.".into());
 		}
+		if self.circuit_breaker.tripped {
+			return Err("This Work Queue's circuit breaker has tripped.".into());
+		}
 		if specs.is_empty() {
 			return Err("Provide at least one item to enqueue.".into());
 		}
@@ -1608,6 +1611,12 @@ mod tests {
 				assert!(cancelled.is_empty());
 			}
 		}
+		let before = serde_json::to_value(&q).unwrap();
+		let refusal = q
+			.enqueue_wave("worker", None, vec![spec("doc-09")])
+			.unwrap_err();
+		assert!(refusal.contains("circuit breaker"), "{refusal}");
+		assert_eq!(serde_json::to_value(&q).unwrap(), before);
 		assert!(q.circuit_breaker.tripped);
 		assert_eq!(q.runnable_count(), 0);
 		assert_eq!(q.manifest(q.current_wave.as_ref().unwrap()).cancelled, 3);

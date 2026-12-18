@@ -199,6 +199,9 @@ pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bo
 		return Ok(false);
 	}
 	Ok(team.state.has_unfinished_items()
+		|| !team.runtime.pending_nodes.is_empty()
+		|| (!team.runtime.node_tasks.is_empty()
+			&& !super::plan::terminal(&mut **access.tx, &team.runtime).await?)
 		|| !unended_runs(&mut **access.tx, &team.runtime)
 			.await?
 			.is_empty())
