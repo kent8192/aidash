@@ -99,8 +99,9 @@ pub(crate) async fn lock_card(
 	Ok(Some(LockedCard { card, tenant, team }))
 }
 
-/// Waits for the right to write the Card's team state (ADR 0222), then for
-/// the Card's Thread row, which Task triggers still lock until #1847's PR 4.
+/// Waits for the right to write the Card's team state (ADR 0222), then
+/// shares the Card's Thread row so the Card cannot close meanwhile. Task
+/// writes share it too (guard_conducted_task_write, execution 0315).
 /// Settlement can be reached with another Run already held; a cycle through
 /// that Run ends as a deadlock error, which the transaction owner retries.
 pub(super) async fn lock_card_thread(
@@ -115,7 +116,7 @@ pub(super) async fn lock_card_thread(
 		.from("threads")
 		.and_where(Expr::col("id").eq(Expr::value(card)))
 		.and_where(Expr::col("deleted_at").is_null())
-		.lock(LockType::NoKeyUpdate)
+		.lock(LockType::Share)
 		.to_string(PostgresQueryBuilder);
 	crate::database::contention::row(
 		"threads",
