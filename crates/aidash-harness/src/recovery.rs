@@ -747,12 +747,14 @@ pub async fn recover(
 
 /// The delay before the `waits`-th consecutive retry that waits for the
 /// database: 1, 2, 4, 8, 16 and then 30 seconds, each scaled by a factor
-/// between 0.5 and 1.5 drawn from `entropy`, so Runs that met the same busy
-/// rows do not all return together (#1847).
+/// between 0.5 and 1 drawn from `entropy`, so Runs that met the same busy
+/// rows do not all return together (#1847). No wait is longer than its
+/// step: a Run deferred once, for example because input arrived while it
+/// inferred, still returns within the second it always did.
 fn database_wait_delay(waits: u32, entropy: u128) -> chrono::Duration {
 	const SECONDS: [i64; 6] = [1, 2, 4, 8, 16, 30];
 	let step = (waits.max(1) - 1).min(SECONDS.len() as u32 - 1) as usize;
-	let permille = 500 + (entropy % 1001) as i64;
+	let permille = 500 + (entropy % 501) as i64;
 	chrono::Duration::milliseconds(SECONDS[step] * permille)
 }
 

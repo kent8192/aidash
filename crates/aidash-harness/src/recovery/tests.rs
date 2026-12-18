@@ -1546,11 +1546,12 @@ async fn waiting_for_resources_spends_no_retry_allowance(
 	}
 }
 
-/// #1847: consecutive database waits back off from 1 to 30 seconds, with up
-/// to 50% jitter either way.
+/// #1847: consecutive database waits back off from 1 to 30 seconds, each
+/// shortened by up to half and never lengthened.
 #[rstest]
 #[case::first_wait_shortest(1, 0, 500)]
-#[case::first_wait_longest(1, 1000, 1500)]
+#[case::first_wait_longest(1, 500, 1000)]
+#[case::first_wait_never_passes_a_second(1, 1000, 999)]
 #[case::third_wait(3, 500, 4000)]
 #[case::sixth_wait(6, 500, 30000)]
 #[case::later_waits_stay_at_thirty(40, 500, 30000)]
