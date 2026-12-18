@@ -792,7 +792,7 @@ async fn an_exhausted_plan_allowance_waits_hourly_until_recovery_or_pause(
 	);
 	assert_eq!(run.control.as_str(), "ACTIVE");
 	assert!(run.lease_owner.is_none(), "{run:?}");
-	let error = run.error.clone().unwrap_or_default();
+	let error = run.causes.wait_detail().unwrap_or_default().to_owned();
 	assert!(error.contains("usage limit"), "{error}");
 	assert!(!error.contains("limit detail"), "{error}");
 	worker.worker_once().await.unwrap();

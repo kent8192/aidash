@@ -48,8 +48,10 @@ pub struct Run {
 	pub step: i32,
 	#[field(default = 0)]
 	pub revision: i64,
-	#[field(field_type = "text", null = true)]
-	pub error: Option<String>,
+	/// Why the Run waits, last tried again and ended (#1848): a
+	/// `aidash_domain::run_state::RunCauses`.
+	#[field(default = "{}")]
+	pub causes: Json<Value>,
 	#[field(null = true)]
 	pub lease_owner: Option<uuid::Uuid>,
 	#[field(null = true)]
@@ -99,23 +101,67 @@ END",
 }
 
 impl Run {
+	pub fn run_causes(&self) -> aidash_domain::run_state::RunCauses {
+		serde_json::from_value(self.causes.0.clone()).unwrap_or_default()
+	}
+
+	/// Whether the Run is paused with a Current Wait of `kind` (#1848).
+	pub(crate) fn paused_for(&self, kind: aidash_domain::run_state::WaitKind) -> bool {
+		self.control == RunControl::Paused
+			&& self
+				.run_causes()
+				.current_wait
+				.is_some_and(|wait| wait.kind == kind)
+	}
+
+	fn waits_for_identity(&self) -> bool {
+		self.paused_for(aidash_domain::run_state::WaitKind::IdentityStatus)
+	}
+
+	/// Which of `ids` are paused with a Current Wait of one of `kinds`. The
+	/// ORM cannot filter inside `causes`, so the paused Runs are read and
+	/// told apart here.
+	pub(crate) async fn paused_waiting<E: OrmExecutor>(
+		db: &mut E,
+		ids: Vec<Uuid>,
+		kinds: &[aidash_domain::run_state::WaitKind],
+	) -> Result<std::collections::HashSet<Uuid>> {
+		if ids.is_empty() {
+			return Ok(Default::default());
+		}
+		Ok(Self::objects()
+			.filter(Self::field_id().is_in(ids))
+			.filter(Self::field_control().eq(RunControl::Paused))
+			.all_with_db(db)
+			.await?
+			.into_iter()
+			.filter(|run| kinds.iter().any(|kind| run.paused_for(*kind)))
+			.map(|run| run.id)
+			.collect())
+	}
+
 	pub(crate) async fn mark_identity_disabled<E: OrmExecutor>(
 		db: &mut E,
 		ids: Vec<Uuid>,
 	) -> Result<()> {
-		if !ids.is_empty() {
-			Self::objects()
-				.filter(Self::field_id().is_in(ids))
-				.filter(Self::field_control().eq(RunControl::Paused))
-				.filter(Self::field_error().eq(Some("identity status unavailable".to_owned())))
-				.update_fields_with_conn(
-					db,
-					[(
-						Self::field_error(),
-						Some("external identity disabled".to_owned()),
-					)],
-				)
-				.await?;
+		if ids.is_empty() {
+			return Ok(());
+		}
+		let rows = Self::objects()
+			.filter(Self::field_id().is_in(ids))
+			.filter(Self::field_control().eq(RunControl::Paused))
+			.all_with_db(db)
+			.await?;
+		for mut row in rows.into_iter().filter(Self::waits_for_identity) {
+			// A disabled identity does not come back by itself: a person decides.
+			let mut causes = row.run_causes();
+			causes.wait(
+				aidash_domain::run_state::WaitKind::Person,
+				"external identity disabled",
+				None,
+			);
+			row.causes = Json(serde_json::to_value(causes)?);
+			Self::objects().update_with_conn(db, &row).await?;
 		}
 		Ok(())
 	}
@@ -130,17 +176,18 @@ impl Run {
 			let row = Self::objects()
 				.filter(Self::field_id().eq(id))
 				.filter(Self::field_control().eq(RunControl::Paused))
-				.filter(Self::field_error().eq(Some("identity status unavailable".to_owned())))
 				.select_for_update()
 				.all_with_executor(tx)
 				.await
 				.map_err(FrameworkError::from)?
 				.pop();
-			let Some(mut row) = row else {
+			let Some(mut row) = row.filter(Self::waits_for_identity) else {
 				return Ok(false);
 			};
+			let mut causes = row.run_causes();
+			causes.current_wait = None;
 			row.control = RunControl::Active;
-			row.error = None;
+			row.causes = Json(serde_json::to_value(causes)?);
 			row.revision += 1;
 			row.updated_at = Utc::now();
 			Self::objects().update_with_conn(tx, &row).await?;

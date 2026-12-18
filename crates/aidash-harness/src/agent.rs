@@ -71,10 +71,14 @@ fn observe_tool_result(
 		}
 		3 => {
 			run.control = RunControl::Paused;
-			run.error = Some(format!(
-				"Repeat Pause: {} returned the same error three times. Review the tool results and resume the Run.",
-				call.name
-			));
+			run.causes.wait(
+				aidash_domain::run_state::WaitKind::Person,
+				format!(
+					"Repeat Pause: {} returned the same error three times. Review the tool results and resume the Run.",
+					call.name
+				),
+				None,
+			);
 		}
 		_ => {}
 	}
@@ -1716,6 +1720,13 @@ impl<'a> Executor<'a> {
 			} else {
 				"execution.reconciled"
 			};
+			run.end_from_completion(match task.status {
+				TaskStatus::Failed => Some(aidash_domain::run_state::TerminalKind::HarnessFailure),
+				TaskStatus::Cancelled | TaskStatus::Abandoned => {
+					Some(aidash_domain::run_state::TerminalKind::Cancelled)
+				}
+				_ => None,
+			});
 			run.recovery.lease_recoveries = 0;
 			timings::outcome("terminal_reconciliation");
 			store.save_run(run, token, kind).await?;
@@ -3356,7 +3367,7 @@ connection: None,
 					batch_end: None,
 					mcp: None,
 				}));
-				run.error = None;
+				run.causes.current_wait = None;
 				record_provider_turn(run)?;
 				if let Err(error) = store.save_run(run, token, "model.completed").await {
 					run.context.accepted_page_images = previous_accepted_page_images;
@@ -3464,6 +3475,7 @@ connection: None,
 							let impossible = message.failed();
 							run.context.final_completion = Some(Box::new(message));
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
+							run.end_from_completion(None);
 							run.context.goal_transcript = None;
 							return store.save_run(run, token, if impossible {"execution.failed"} else { "execution.completed" }).await;
 						}
@@ -3983,6 +3995,7 @@ connection: None,
 							run.state = RunState::Completed(TerminalState {});
 							"execution.completed"
 						};
+						run.end_from_completion(None);
 						run.context.goal_transcript = None;
 						store.save_run(run, token, event).await?;
 					} else {

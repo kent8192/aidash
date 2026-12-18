@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 mod capability;
+mod causes;
+pub use causes::{
+	ACCOUNT_SUSPENDED, CurrentWait, IDENTITY_STATUS_UNAVAILABLE, RunCauses, TerminalCause,
+	TerminalKind, TransientError, UnrecordedCall, WaitKind,
+};
 mod placement;
 pub use placement::PlacementWait;
 mod reads;
@@ -1005,11 +1010,30 @@ impl Run {
 }
 
 impl Run {
-	/// Receiver cleanup changes only the cancelled disposition and clears its prior execution error.
+	/// Name why the Run ended from its final completion, or `otherwise` when
+	/// the completion does not end it as failed (#1848). A cause settled
+	/// earlier stays.
+	pub fn end_from_completion(&mut self, otherwise: Option<TerminalKind>) {
+		let cause = self
+			.context
+			.final_completion
+			.as_deref()
+			.and_then(TerminalCause::of_completion)
+			.or(otherwise.map(TerminalCause::new));
+		match cause {
+			Some(cause) => self.causes.end(cause),
+			None => self.causes.current_wait = None,
+		}
+	}
+
+	/// Receiver cleanup changes only the cancelled disposition. A cause an
+	/// earlier declaration settled stays (#1848).
 	pub fn cancelled_delivery(&self) -> Self {
 		let mut cancelled = self.clone();
 		cancelled.state = RunState::Cancelled(TerminalState {});
-		cancelled.error = None;
+		cancelled
+			.causes
+			.end(TerminalCause::new(TerminalKind::Cancelled));
 		cancelled
 	}
 }

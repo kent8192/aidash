@@ -188,6 +188,9 @@ pub struct Admission {
 	pub task_id: Uuid,
 	pub expires_at: DateTime<Utc>,
 }
+/// What the Home is told in place of a remote Run's own wait text.
+pub const REMOTE_WAIT_SENTENCE: &str = "Remote execution requires attention.";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Activation {
 	pub grant_id: Uuid,
@@ -195,7 +198,9 @@ pub struct Activation {
 	pub run_id: Uuid,
 	pub phase: RemoteExecutionPhase,
 	pub control: RemoteExecutionControlState,
-	pub error: Option<String>,
+	/// The remote Run's causes, redacted with [`REMOTE_WAIT_SENTENCE`] (#1848).
+	#[serde(default)]
+	pub causes: crate::run_state::RunCauses,
 	#[serde(flatten, with = "semantic_failure")]
 	#[schemars(with = "semantic_failure::Wire")]
 	pub semantic_reason: Option<Failure>,

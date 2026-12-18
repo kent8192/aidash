@@ -2516,7 +2516,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 					panic!(
 						"{name} did not finish while advancing the Run: {:?} {last:?} {state} error={:?}",
 						current.phase(),
-						current.error
+						current.causes
 					)
 				}
 			}
@@ -2638,7 +2638,7 @@ async fn configurator_worker_dispatches_consecutive_bound_calls(
 				panic!(
 					"missing {name} result, state {:?}, error {:?}",
 					current.state.phase(),
-					current.error
+					current.causes
 				)
 			});
 		if name == "catalog_review_approve" {

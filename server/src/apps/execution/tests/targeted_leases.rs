@@ -307,7 +307,10 @@ async fn a_cancelled_run_no_worker_can_load_is_handed_to_cancellation_delivery(
 	pending["requires"] = serde_json::json!(["future_capability"]);
 	let cancelled = Record {
 		control: RunControl::Cancelled,
-		error: Some("earlier step failure".into()),
+		causes: serde_json::json!({
+			"current_wait": {"kind": "person", "detail": "earlier step failure"}
+		})
+		.into(),
 		pending: pending.into(),
 		..run
 	};
@@ -347,7 +350,8 @@ async fn a_cancelled_run_no_worker_can_load_is_handed_to_cancellation_delivery(
 	tx.commit().await.unwrap();
 
 	// Assert: the Run is not hidden or leased; its unloadable state is replaced by
-	// cancellation delivery, without an error, and the lease is released.
+	// cancellation delivery, which no longer waits on the earlier step but ends
+	// as cancelled, and the lease is released.
 	assert_eq!(visible, [cancelled.id]);
 	assert_eq!(waiting, 0);
 	assert!(claimed.is_none());
@@ -360,7 +364,11 @@ async fn a_cancelled_run_no_worker_can_load_is_handed_to_cancellation_delivery(
 	assert_eq!(stored.pending.0["data"]["reason"], "failure_delivery");
 	assert_eq!(stored.pending.0["data"]["target"], "CANCELLED");
 	assert!(stored.pending.0.get("requires").is_none());
-	assert_eq!(stored.error, None);
+	assert_eq!(stored.run_causes().current_wait, None);
+	assert_eq!(
+		stored.run_causes().ended_by(),
+		Some(aidash_domain::run_state::TerminalKind::Cancelled)
+	);
 	assert_eq!(stored.lease_owner, None);
 	assert_eq!(stored.revision, 2);
 

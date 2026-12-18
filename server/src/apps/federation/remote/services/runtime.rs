@@ -1338,6 +1338,17 @@ impl Home {
 	) -> Result<Task> {
 		let scope = self.tenancy().await?;
 		let task = self.task().await?;
+		// A could_not the Agent declared before the Run failed is how its Task
+		// ends, with the Agent's reason (#1848).
+		let declared = self
+			.run
+			.causes
+			.terminal_cause
+			.as_ref()
+			.filter(|cause| cause.kind == aidash_domain::run_state::TerminalKind::CouldNot)
+			.map(|cause| cause.detail.clone());
+		let declared_reason = declared.clone().flatten();
+		let reason = reason.or(declared_reason.as_deref());
 		if self.local() {
 			let store = &self.federation.store;
 			let mut tx = store.pool.begin(&scope).await?;
@@ -1348,6 +1359,28 @@ impl Home {
 			let mut ended = store
 				.transition_in(&mut tx, task.id, task.revision, &self.owner(), next)
 				.await?;
+			if let Some(detail) = declared.filter(|_| next == TaskStatus::Failed) {
+				use reinhardt::query::{ExprTrait, QueryStatementBuilder};
+				let outcome = aidash_domain::goal::TaskOutcome::CouldNot;
+				crate::database::native::query(
+					&reinhardt::query::Query::update()
+						.table(reinhardt::query::Alias::new("tasks"))
+						.value(reinhardt::query::Alias::new("outcome"), outcome.as_str())
+						.value(
+							reinhardt::query::Alias::new("outcome_reason"),
+							detail.clone(),
+						)
+						.and_where(
+							reinhardt::query::Expr::col("id")
+								.eq(reinhardt::query::Expr::value(ended.id)),
+						)
+						.to_string(reinhardt::query::PostgresQueryBuilder),
+				)
+				.execute(&mut *tx)
+				.await?;
+				ended.outcome = Some(outcome);
+				ended.outcome_reason = detail;
+			}
 			crate::authorization::execution::conductor::settlement::failed(
 				store,
 				&mut tx,

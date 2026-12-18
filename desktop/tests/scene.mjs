@@ -133,7 +133,7 @@ export function desktopScene(now = Date.now()) {
       input_tokens: 1234 + i,
       output_tokens: 432 + i,
       tool_calls: 5 + i,
-      error: null,
+      causes: {},
       lease_owner: null,
       lease_until: null,
       updated_at: time(i + 1),

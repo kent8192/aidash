@@ -10,7 +10,7 @@ use aidash_domain::{
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{OnConflict, Order};
 const TABLE: &str = "authorization_remote_terminal_receipts";
-const SANITIZED_ERROR: &str = "Remote execution requires attention.";
+use aidash_domain::federation::execution::admission::REMOTE_WAIT_SENTENCE;
 struct Receipt {
 	id: Uuid,
 	tenant: String,
@@ -40,7 +40,7 @@ fn terminal(value: &Activation) -> bool {
 			&& value.semantic_reason.is_none()
 			&& value.context_reason.is_none()
 			&& value.summary_exhaustion.is_none()
-			&& value.error.is_none())
+			&& value.causes == Default::default())
 }
 fn checked(receipt: &Receipt) -> Result<Activation> {
 	let activation: Activation =
@@ -58,10 +58,7 @@ fn checked(receipt: &Receipt) -> Result<Activation> {
 		|| activation.run_id != receipt.id
 		|| activation.grant_id != receipt.grant_id
 		|| !terminal(&activation)
-		|| activation
-			.error
-			.as_deref()
-			.is_some_and(|error| error != SANITIZED_ERROR)
+		|| activation.causes != activation.causes.redact(REMOTE_WAIT_SENTENCE)
 		|| serde_json::to_value(&activation)? != receipt.activation
 	{
 		return Err(blocked());
@@ -219,7 +216,7 @@ async fn project(
 		semantic_reason,
 		context_reason,
 		summary_exhaustion,
-		error,
+		causes,
 		declinable_call,
 	) = if let Some(raw) = raw {
 		let state: State = Record {
@@ -254,7 +251,7 @@ async fn project(
 			run.recovery.as_ref().and_then(|r| r.semantic_reason),
 			run.recovery.as_ref().and_then(|r| r.context_reason),
 			summary_exhaustion,
-			run.error.as_ref().map(|_| SANITIZED_ERROR.to_owned()),
+			run.causes.redact(REMOTE_WAIT_SENTENCE),
 			run.declinable_call.clone(),
 		)
 	} else if record.cancelled {
@@ -264,7 +261,7 @@ async fn project(
 			None,
 			None,
 			None,
-			None,
+			Default::default(),
 			None,
 		)
 	} else {
@@ -279,7 +276,7 @@ async fn project(
 		semantic_reason,
 		context_reason,
 		summary_exhaustion,
-		error,
+		causes,
 		declinable_call,
 	})
 }

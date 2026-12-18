@@ -456,7 +456,9 @@ pub struct Run {
 	pub revision: i64,
 	pub observed_input_seq: i64,
 	pub ledger_worker_ready: bool,
-	pub error: Option<String>,
+	/// Why the Run waits, last tried again, and ended (#1848).
+	#[serde(default)]
+	pub causes: crate::run_state::RunCauses,
 	pub lease_owner: Option<Uuid>,
 	pub lease_until: Option<DateTime<Utc>>,
 	pub updated_at: DateTime<Utc>,

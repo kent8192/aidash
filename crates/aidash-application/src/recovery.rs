@@ -153,9 +153,56 @@ pub enum ExecutionFailure {
 		message: String,
 	},
 	ProjectionRetired(String),
+	/// A database failure that waiting cannot fix. The Run ends with it as
+	/// its Terminal Cause (#1848).
+	Database(String),
 	Other(String),
 }
 impl ExecutionFailure {
+	/// The fixed code a retry after this failure records as the Run's Last
+	/// Transient Error (#1848). None for a failure the Run does not retry.
+	pub fn transient_error(&self) -> Option<aidash_domain::run_state::TransientError> {
+		use aidash_domain::run_state::TransientError;
+		Some(match self {
+			Self::DatabaseUnavailable => TransientError::Database,
+			Self::Deferred => TransientError::ExecutionState,
+			Self::TaskPodCapacityPending(_) => TransientError::PodCapacity,
+			Self::Throttle { .. } => TransientError::ProviderThrottle,
+			Self::Inference { .. } => TransientError::Provider,
+			Self::ToolRetry { .. } => TransientError::ToolEndpoint,
+			Self::DeciderOutage => TransientError::Decider,
+			Self::NodeUnreachable { .. } => TransientError::Node,
+			Self::ServiceOutage(_) | Self::DependencyWait(_) => TransientError::Service,
+			Self::Semantic(_) => TransientError::Semantic,
+			_ => return None,
+		})
+	}
+	/// What a Run that waits after this failure waits for (#1848).
+	pub fn wait_kind(&self) -> aidash_domain::run_state::WaitKind {
+		use aidash_domain::run_state::WaitKind;
+		match self {
+			Self::DatabaseUnavailable | Self::Database(_) => WaitKind::Database,
+			Self::Deferred => WaitKind::ExecutionState,
+			Self::TaskPodCapacityPending(_) | Self::TaskPodCapacityExhausted(_) => {
+				WaitKind::PodCapacity
+			}
+			Self::Throttle { .. } | Self::Inference { .. } => WaitKind::Provider,
+			Self::ToolRetry { .. } => WaitKind::ToolEndpoint,
+			Self::DeciderOutage => WaitKind::Decider,
+			Self::NodeUnreachable { .. } => WaitKind::Node,
+			Self::ServiceOutage(_) | Self::DependencyWait(_) => WaitKind::Service,
+			Self::Semantic(_) => WaitKind::Semantic,
+			Self::PlanAllowance(_) => WaitKind::PlanAllowance,
+			Self::Budget { .. } => WaitKind::Budget,
+			Self::Context(_)
+			| Self::SummaryExhausted(_)
+			| Self::Authority(_)
+			| Self::MediaRoute(_)
+			| Self::QueueLimit
+			| Self::ProjectionRetired(_)
+			| Self::Other(_) => WaitKind::Person,
+		}
+	}
 	pub fn retryable(&self) -> bool {
 		matches!(self, Self::Throttle { .. })
 			|| matches!(
@@ -184,6 +231,7 @@ impl ExecutionFailure {
 			| Self::Inference { message, .. }
 			| Self::Throttle { message, .. }
 			| Self::TaskPodCapacityExhausted(message)
+			| Self::Database(message)
 			| Self::Other(message) => message.clone(),
 			Self::ProjectionRetired(reason) => format!("PROJECTION_RETIRED: {reason}"),
 			Self::TaskPodCapacityPending(pending) => {

@@ -221,6 +221,16 @@ impl Store {
 			.value_expr(a("updated_at"), Expr::current_timestamp())
 			.value_expr(a("lease_owner"), Expr::cust("NULL"))
 			.value_expr(a("lease_until"), Expr::cust("NULL"))
+			// Delivered, the Run no longer waits; why it ended was settled
+			// when the failure was taken up (#1848).
+			.value_expr(
+				a("causes"),
+				Expr::cust(if state.phase().is_terminal() {
+					"causes - 'current_wait'"
+				} else {
+					"causes"
+				}),
+			)
 			.and_where(Expr::col(a("id")).eq(Expr::value(m.id)))
 			.and_where(Expr::col(a("revision")).eq(Expr::value(m.revision)))
 			.and_where(Expr::col(a("lease_owner")).eq(Expr::value(worker)))

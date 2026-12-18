@@ -1128,7 +1128,11 @@ async fn exhausted_collector_holds_outstanding_delivery_across_restart_while_sib
 		answer_human(&scenario, cond_wait, "Finish").await;
 	}
 	let completed = scenario.until(RunPhase::Completed).await;
-	assert!(completed.error.is_none(), "{:?}", completed.error);
+	assert!(
+		completed.causes.current_wait.is_none(),
+		"{:?}",
+		completed.causes
+	);
 
 	let final_card = scenario.card().await;
 	let final_p1 = item_record(&final_card, PAGES_QUEUE, "p1");

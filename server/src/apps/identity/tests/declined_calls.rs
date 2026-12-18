@@ -234,11 +234,17 @@ impl World {
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
 		sqlx::query(
-			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', error = $3 WHERE id = $4",
+			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', \
+			 causes = jsonb_set(causes, '{current_wait}', $3, true) WHERE id = $4",
 		)
 		.bind(encode(&state, &recovery).unwrap())
 		.bind(phase.as_str().unwrap())
-		.bind("task_delegate: task.delegate was denied")
+		.bind(
+			serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(
+				"task_delegate: task.delegate was denied",
+			))
+			.unwrap(),
+		)
 		.bind(self.run)
 		.execute(self.f.store.pool.fixture_driver())
 		.await
@@ -499,7 +505,7 @@ async fn a_new_child_run_does_not_inherit_the_parent_decision(
 		stopped.control,
 		aidash_domain::RunControl::Paused,
 		"{:?}",
-		stopped.error
+		stopped.causes
 	);
 	let paused = stopped
 		.recovery

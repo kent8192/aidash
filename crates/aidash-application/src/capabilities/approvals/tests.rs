@@ -264,7 +264,7 @@ fn scope(extra: Value) -> Fake {
 			ledger_worker_ready: true,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
 			lease_until: None,
 			updated_at: now,

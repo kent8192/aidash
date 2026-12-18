@@ -379,7 +379,7 @@ fn a_runnable_run_that_needs_capabilities_is_waiting_for_a_capable_worker() {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
 		lease_until: None,
 		updated_at: Utc::now(),

@@ -39,7 +39,8 @@ fn run() -> Run {
 	serde_json::from_value::<RawRun>(json!({
         "id":Uuid::from_u128(1),"task_id":Uuid::from_u128(2),"thread_id":Uuid::from_u128(3),
         "node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa","agent_id":"agent","agent_version":"1","phase":"READY","control":"ACTIVE",
-        "step":4,"revision":7,"observed_input_seq":9,"ledger_worker_ready":true,"error":"saved diagnostic",
+        "step":4,"revision":7,"observed_input_seq":9,"ledger_worker_ready":true,
+        "causes":{"current_wait":{"kind":"database","detail":"saved diagnostic"},"last_transient_error":"database","terminal_cause":null},
         "lease_owner":Uuid::from_u128(5),"lease_until":"2030-01-01T00:00:00Z","updated_at":"2030-01-01T00:00:00Z",
         "context":Context::default(),"pending":{"state_version":1,"data":{},"recovery":{"retry":{"count":3,"at":"2030-01-01T00:00:00Z"},"lease_recoveries":1}}
     })).unwrap().decode().unwrap()
@@ -50,16 +51,16 @@ fn run() -> Run {
 #[case::decider_retry("execution.decider_retrying", true, true)]
 #[case::node_retry("execution.node_retrying", true, true)]
 #[case::failure_delivery("execution.failure_pending", true, true)]
-#[case::failed("execution.failed", false, true)]
+#[case::failed("execution.failed", false, false)]
 #[case::model_completed("model.completed", false, false)]
 #[case::run_completed("execution.completed", false, false)]
 #[case::cancelled("execution.cancelled", false, false)]
 #[case::unknown("execution.future", false, false)]
-fn worker_save_keeps_only_the_event_specific_retry_and_error_disposition(
+fn worker_save_keeps_only_the_event_specific_retry_and_wait(
 	run: Run,
 	#[case] event: &str,
 	#[case] keep_retry: bool,
-	#[case] keep_error: bool,
+	#[case] keep_wait: bool,
 ) {
 	let before = serde_json::to_value(&run).unwrap();
 	let snapshot = run.worker_snapshot(event).unwrap();
@@ -73,7 +74,14 @@ fn worker_save_keeps_only_the_event_specific_retry_and_error_disposition(
 		.unwrap()
 		.remove("lease_recoveries");
 	assert_eq!(snapshot.pending, pending);
-	assert_eq!(snapshot.error, keep_error.then_some("saved diagnostic"));
+	assert_eq!(snapshot.causes.current_wait.is_some(), keep_wait, "{event}");
+	// Hole 1 of #1848: no save turns the last retry into the Run's end, and
+	// none forgets that the Run had to retry.
+	assert_eq!(
+		snapshot.causes.last_transient_error,
+		Some(crate::run_state::TransientError::Database)
+	);
+	assert_eq!(snapshot.causes.terminal_cause, None);
 	assert_eq!(serde_json::to_value(&run).unwrap(), before);
 	assert_eq!(
 		snapshot.pending["recovery"]["lease_recoveries"],
@@ -132,11 +140,11 @@ fn only_a_scheduled_node_retry_carries_its_count_to_the_next_lease(mut run: Run)
 }
 #[rstest]
 fn absent_diagnostics_and_retries_remain_absent_for_retry_events(mut run: Run) {
-	run.error = None;
+	run.causes = Default::default();
 	run.recovery.retry = None;
 	run.recovery.lease_recoveries = 0;
 	let snapshot = run.worker_snapshot("execution.retrying").unwrap();
-	assert_eq!(snapshot.error, None);
+	assert_eq!(snapshot.causes, Default::default());
 	assert_eq!(snapshot.pending["recovery"]["retry"], Value::Null);
 	assert_eq!(snapshot.pending, run.stored_pending().unwrap());
 }

@@ -116,7 +116,22 @@ impl DashboardExecutionOrigin {
 		let update = Query::update()
 			.table(Alias::new("task_executions"))
 			.value(Alias::new("control"), "PAUSED")
-			.value(Alias::new("error"), "external identity disabled")
+			// A disabled identity does not come back by itself: a person decides (#1848).
+			.value_expr(
+				Alias::new("causes"),
+				reinhardt::query::SimpleExpr::CustomWithExpr(
+					"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".to_owned(),
+					vec![
+						Expr::value(serde_json::to_value(
+							aidash_domain::run_state::CurrentWait {
+								kind: aidash_domain::run_state::WaitKind::Person,
+								detail: "external identity disabled".to_owned(),
+							},
+						)?)
+						.into(),
+					],
+				),
+			)
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),
@@ -368,20 +383,29 @@ impl DashboardExecutionOrigin {
 		db: &mut E,
 		identity: Uuid,
 	) -> Result<Vec<Uuid>> {
-		Ok(Self::objects()
+		let paused: Vec<Uuid> = Self::objects()
 			.filter(Self::field_identity_id().eq(identity))
 			.filter_in_subquery("run_id", |runs: QuerySet<Run>| {
 				runs.filter(Run::field_control().eq(RunControl::Paused))
-					.filter(Run::field_error().is_in([
-						Some("identity status unavailable".to_owned()),
-						Some("account_suspended".to_owned()),
-					]))
 					.values(&["id"])
 			})?
 			.all_with_db(db)
 			.await?
 			.into_iter()
 			.map(|row| row.run_id())
+			.collect();
+		let waiting = Run::paused_waiting(
+			db,
+			paused.clone(),
+			&[
+				aidash_domain::run_state::WaitKind::IdentityStatus,
+				aidash_domain::run_state::WaitKind::AccountSuspended,
+			],
+		)
+		.await?;
+		Ok(paused
+			.into_iter()
+			.filter(|run| waiting.contains(run))
 			.collect())
 	}
 

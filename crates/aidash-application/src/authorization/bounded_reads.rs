@@ -204,7 +204,7 @@ mod tests {
 						revision: 0,
 						observed_input_seq: 0,
 						ledger_worker_ready: true,
-						error: None,
+						causes: Default::default(),
 						lease_owner: None,
 						lease_until: None,
 						updated_at: chrono::Utc::now(),

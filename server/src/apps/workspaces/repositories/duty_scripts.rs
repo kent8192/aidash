@@ -409,9 +409,9 @@ pub(crate) async fn outcome(
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	let error: Option<Option<String>> = native::query_scalar(
+	let causes: Option<serde_json::Value> = native::query_scalar(
 		&Query::select()
-			.column(Alias::new("error"))
+			.column(Alias::new("causes"))
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("task_id").eq(Expr::value(task)))
 			.order_by(Alias::new("updated_at"), Order::Desc)
@@ -420,7 +420,11 @@ pub(crate) async fn outcome(
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	Ok((content, error.flatten()))
+	let error = causes
+		.map(serde_json::from_value::<aidash_domain::run_state::RunCauses>)
+		.transpose()?
+		.and_then(|causes| causes.explanation().map(str::to_owned));
+	Ok((content, error))
 }
 
 /// The open model Tasks of a Duty, as its Router sees them: Tasks its ticks

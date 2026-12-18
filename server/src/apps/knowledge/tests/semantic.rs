@@ -385,7 +385,7 @@ async fn local_auto_context_semantic_outage_is_a_typed_transient_failure_for_eve
 		reason,
 		"{unavailable:?}"
 	);
-	assert_eq!(run.error.as_deref(), Some(message), "{unavailable:?}");
+	assert_eq!(run.causes.wait_detail(), Some(message), "{unavailable:?}");
 	assert!(
 		!matches!(
 			&run.state,
@@ -1934,7 +1934,7 @@ async fn semantic_context_is_provenanced_and_revocation_hides_run_journals(
 	worker.worker_once().await.unwrap();
 	worker.worker_once().await.unwrap();
 	let run = f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
-	assert_eq!(run.phase().as_str(), "TOOL_CALL", "{:?}", run.error);
+	assert_eq!(run.phase().as_str(), "TOOL_CALL", "{:?}", run.causes);
 	let context = captured.lock().unwrap()[0].clone();
 	assert_eq!(
 		context["snapshot"]["semantic_memory"]["thread"]["matches"][0]["entry_id"],

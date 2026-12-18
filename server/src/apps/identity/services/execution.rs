@@ -4195,15 +4195,33 @@ pub async fn suspension_paused(f: &Federation, identity: &SubjectIdentity) -> Re
 		.filter(AuthorizationExecution::field_root_subject().eq(identity.subject.clone()))
 		.filter_in_subquery("run_id", |runs: QuerySet<Run>| {
 			runs.filter(Run::field_control().eq(RunControl::Paused))
-				.filter(Run::field_error().eq(Some("account_suspended".to_owned())))
 				.values(&["id"])
 		})?
 		.order_by(&["run_id"])
 		.all_with_executor(tx.as_mut())
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?;
+	// The ORM cannot filter inside `causes`; tell the paused Runs apart here (#1848).
+	let ids: Vec<Uuid> = grants.iter().map(|grant| grant.run_id).collect();
+	let suspended: std::collections::HashSet<Uuid> = if ids.is_empty() {
+		Default::default()
+	} else {
+		Run::objects()
+			.filter(Run::field_id().is_in(ids))
+			.all_with_executor(tx.as_mut())
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.into_iter()
+			.filter(|run| run.paused_for(aidash_domain::run_state::WaitKind::AccountSuspended))
+			.map(|run| run.id)
+			.collect()
+	};
 	tx.commit().await?;
-	Ok(grants.into_iter().map(|grant| grant.run_id).collect())
+	Ok(grants
+		.into_iter()
+		.map(|grant| grant.run_id)
+		.filter(|run| suspended.contains(run))
+		.collect())
 }
 
 pub async fn decline_call(

@@ -428,6 +428,9 @@ pub(crate) async fn restart(
 	run.context.goal_transcript = None;
 	run.context.goal_judging = Default::default();
 	run.state = RunState::Thinking(ThinkingState::default());
+	// The Run goes on with the edited goal: it neither waits nor has ended (#1848).
+	run.causes.current_wait = None;
+	run.causes.terminal_cause = None;
 	let next = run.step.saturating_add(1);
 	let changed = native::query(
 		&Query::update()
@@ -440,7 +443,10 @@ pub(crate) async fn restart(
 				Expr::value(serde_json::to_value(&run.context)?),
 			)
 			.value_expr(Alias::new("control"), Expr::value("ACTIVE"))
-			.value_expr(Alias::new("error"), Expr::value(None::<String>))
+			.value_expr(
+				Alias::new("causes"),
+				Expr::value(serde_json::to_value(&run.causes)?),
+			)
 			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
 			.and_where(Expr::col("id").eq(Expr::value(run.id)))
 			.and_where(Expr::col("revision").eq(run.revision))
@@ -454,7 +460,6 @@ pub(crate) async fn restart(
 	run.step = next;
 	run.revision += 1;
 	run.control = aidash_domain::RunControl::Active;
-	run.error = None;
 	Ok(run)
 }
 
