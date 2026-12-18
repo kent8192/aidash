@@ -2427,3 +2427,66 @@ fn finalization_router(
 			}
 		})).into_server_router())
 }
+
+/// Ending a Task does not wait for a worker holding the Run row (#1847,
+/// execution 0315). It waits for a sender holding the Run's inbox head, so an
+/// input cannot slip past the unobserved-input check.
+#[rstest::rstest]
+#[tokio::test]
+async fn ending_a_task_waits_for_its_runs_inbox_not_for_the_run_row(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	// Arrange
+	let (f, url, schema) = fixture.runtime.parts();
+	let app = fixture.application;
+	let (_, token) = bootstrap_subject(&f, &app, "http://127.0.0.1:9").await;
+	let run = root_run(&f, &app, &token, "Ending", "Reply").await;
+	let pool = f.store.pool.fixture_driver();
+	let mut worker = pool.begin().await.unwrap();
+	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
+		.bind(run.id)
+		.execute(&mut *worker)
+		.await
+		.unwrap();
+	let end = "UPDATE tasks SET status = 'FAILED', revision = revision + 1 WHERE id = $1";
+	// Act: end the Task while the worker holds the Run row.
+	let mut ending = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL lock_timeout = '2s'")
+		.execute(&mut *ending)
+		.await
+		.unwrap();
+	let past_worker = sqlx::query(end)
+		.bind(run.task_id)
+		.execute(&mut *ending)
+		.await;
+	ending.rollback().await.unwrap();
+	worker.rollback().await.unwrap();
+	// Act: end it while a sender holds the inbox head.
+	let mut sender = pool.begin().await.unwrap();
+	sqlx::query(
+		"INSERT INTO run_inbox_heads (run_id, tenant) SELECT id, tenant FROM task_executions \
+		 WHERE id = $1 ON CONFLICT (run_id) DO UPDATE SET tenant = EXCLUDED.tenant",
+	)
+	.bind(run.id)
+	.execute(&mut *sender)
+	.await
+	.unwrap();
+	let mut ending = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL lock_timeout = '200ms'")
+		.execute(&mut *ending)
+		.await
+		.unwrap();
+	let past_sender = sqlx::query(end)
+		.bind(run.task_id)
+		.execute(&mut *ending)
+		.await;
+	ending.rollback().await.unwrap();
+	sender.rollback().await.unwrap();
+	// Assert
+	assert!(past_worker.is_ok(), "{past_worker:?}");
+	let error = past_sender.expect_err("ending waits for the inbox sender");
+	assert!(error.to_string().contains("lock timeout"), "{error}");
+	cleanup(f, &url, &schema).await;
+}
