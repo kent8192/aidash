@@ -384,9 +384,11 @@ def memory_matrix_deterministic(api, experiment, corpus, memory_corpus, model_re
         checks = []
         for variant, provider, agent in variants:
             try:
-                thread = api.post("/api/threads", {"title": f"{experiment.prefix} memory {scenario['id']} "
-                                                            f"{variant['id']}"},
-                                  experiment.token)["id"]
+                title = f"{experiment.prefix} memory {scenario['id']} {variant['id']}"
+                thread = api.post("/api/threads", {
+                    "title": title, "request": f"Evaluate memory scenario {scenario['id']}.",
+                    "target_kind": "node", "target": {"id": experiment.default_node(), "version": "1"},
+                }, experiment.token)["id"]
                 # Memory banks require an enabled Thread index (enabled per Thread); its embeddings
                 # come from the fixture.
                 api.post(f"/api/threads/{thread}/semantic/index", {"expected_revision": 0, "spec": {
