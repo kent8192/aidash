@@ -479,8 +479,9 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			"work_return",
 			json!({"content":format!("Here is {filename}."),"files":[filename]}),
 		);
+		p.runner.script_for("hub", [ask]);
 		p.runner
-			.script(std::iter::once(ask).chain(shell).chain([response]));
+			.script_for(seat, shell.into_iter().chain([response]));
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		let (attachment, sha256, thread): (Uuid, String, String) = loop {
 			let found = sqlx::query_as(
@@ -505,12 +506,15 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		assert_eq!(thread, format!("{seat}-file"));
 		assert_eq!(sha256, aidash_server::capabilities::objects::digest(bytes));
 		let path = format!("threads/{hub_thread}/{filename}");
-		p.runner.script([call(
-			"attachment_copy",
-			json!({
-				"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path
-			}),
-		)]);
+		p.runner.script_for(
+			"hub",
+			[call(
+				"attachment_copy",
+				json!({
+					"id":attachment,"idempotency_key":Uuid::new_v4(),"path":path
+				}),
+			)],
+		);
 		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		while !p.runner.lock().files.contains_key(&path) {
 			if tokio::time::Instant::now() >= deadline {
