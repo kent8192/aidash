@@ -15,7 +15,7 @@ pub(super) fn migration() -> Migration {
 			table: "task_executions".into(),
 			column: ColumnDefinition::new("causes", FieldType::Jsonb)
 				.with_not_null(true)
-				.with_default(Some("'{}'::jsonb".into())),
+				.with_default(Some("'{}'".into())),
 			mysql_options: None,
 		})
 		.add_operation(Operation::RunSQL {
@@ -27,12 +27,11 @@ pub(super) fn migration() -> Migration {
 			reverse_sql: Some(include_str!("sql/backward/0310_run_causes_backfill.sql").into()),
 		})
 		// `null` is valid JSON; the Run's causes must decode as an object.
-		.add_operation(Operation::AddConstraintDefinition {
-			table: "task_executions".into(),
-			constraint: Constraint::Check {
-				name: "task_executions_causes_object".into(),
-				expression: "jsonb_typeof(causes) = 'object'".into(),
-			},
+		// The model cannot declare a check, so it is RunSQL like the other
+		// execution checks and stays out of the model state.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0310_run_causes_check.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0310_run_causes_check.sql").into()),
 		})
 		.add_operation(Operation::DropColumn {
 			table: "task_executions".into(),
