@@ -411,7 +411,24 @@ def check_provenance_projection(root):
     return errors
 
 
+JOURNAL = "server/src/apps/identity/services/execution/conductor/journal.rs"
+
+
+def check_journal_replay(root):
+    """Replay owns its state. Only live writes need rollback on refusal (#1671)."""
+    source = (root / JOURNAL).read_text()
+    errors = []
+    for match in re.finditer(r"(?<!\.)\bstate\s*\.\s*apply\s*\(", source):
+        line = source.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"{JOURNAL}:{line}: use journal::fold or State::appended during replay "
+            "to avoid cloning the entire state for every event."
+        )
+    return errors
+
+
 CHECKS = {
+    "journal-replay": check_journal_replay,
     "provenance-projection": check_provenance_projection,
     "runner-codes": check_runner_codes,
     "flattened-errors": check_flattened_errors,

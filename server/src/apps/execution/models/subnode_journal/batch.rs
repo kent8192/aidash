@@ -107,7 +107,7 @@ async fn cursor(tx: &mut dyn TransactionExecutor) -> Result<Option<usize>> {
 		})
 		.transpose()
 }
-pub(super) async fn pending(
+pub(crate) async fn pending(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	subnodes: &BTreeSet<Uuid>,

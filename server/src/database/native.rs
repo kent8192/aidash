@@ -10,6 +10,22 @@ use reinhardt::db::orm::connection::{DatabaseConnectionLease, QueryRow};
 use serde::de::{DeserializeOwned, IntoDeserializer};
 use std::{future::Future, marker::PhantomData, sync::Arc};
 
+/// PostgreSQL gives each writing savepoint its own xmin, including after
+/// RELEASE. An older visible row is already committed. For other rows use
+/// the signed XID age difference to recover the full xid8 across wraparound.
+/// Reinhardt Query has no typed expression for these MVCC system functions.
+pub(crate) fn committed_row(alias: Option<&'static str>) -> reinhardt::query::SimpleExpr {
+	let xmin = alias.map_or_else(|| "xmin".to_owned(), |table| format!("{table}.xmin"));
+	reinhardt::query::Expr::cust(format!(
+		"CASE WHEN pg_current_xact_id_if_assigned() IS NULL THEN TRUE
+ WHEN age({xmin}) > age(pg_current_xact_id_if_assigned()::xid) THEN TRUE
+ ELSE pg_xact_status((pg_current_xact_id_if_assigned()::text::bigint
+ + age(pg_current_xact_id_if_assigned()::xid) - age({xmin}))::text::xid8)
+ IS NOT DISTINCT FROM 'committed' END"
+	))
+	.into()
+}
+
 /// A pool's connection counts at one moment, for metrics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolUsage {
@@ -28,6 +44,7 @@ pub struct Pool {
 	memory_recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
 	memory_recovery_bypass: bool,
 	dashboard_policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
+	journal_cache: Arc<crate::cache::JournalCache>,
 	#[cfg(debug_assertions)]
 	fixture_driver: Arc<std::sync::OnceLock<sqlx::PgPool>>,
 }
@@ -54,6 +71,7 @@ impl Pool {
 			memory_recovery: None,
 			memory_recovery_bypass: false,
 			dashboard_policy: None,
+			journal_cache: Arc::new(crate::cache::JournalCache::in_memory_default()),
 			#[cfg(debug_assertions)]
 			fixture_driver: Default::default(),
 		}
@@ -69,6 +87,15 @@ impl Pool {
 		&self,
 	) -> Option<aidash_application::ports::authorization::dashboard::AccountPolicy> {
 		self.dashboard_policy.clone()
+	}
+
+	pub(crate) fn with_journal_cache(mut self, cache: Arc<crate::cache::JournalCache>) -> Self {
+		self.journal_cache = cache;
+		self
+	}
+
+	pub(crate) fn journal_cache(&self) -> &Arc<crate::cache::JournalCache> {
+		&self.journal_cache
 	}
 
 	pub(crate) fn with_memory_recovery(

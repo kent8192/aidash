@@ -257,17 +257,15 @@ impl ReadProvenanceScope for Reads<'_> {
 					let raw: Option<Value> = if let Some(snapshot) = this.state_snapshot(run) {
 						snapshot
 					} else {
-						crate::database::native::query_scalar(
-							&Query::select()
-								.expr(Expr::cust("context -> 'binding_snapshot'"))
-								.from(Alias::new("task_executions"))
-								.and_where(Expr::col("id").eq(Expr::value(run)))
-								.and_where(
-									Expr::col("tenant").eq(Expr::value(&this.identity.tenant)),
-								)
-								.to_string(PostgresQueryBuilder),
+						crate::apps::execution::models::Run::cached_binding_snapshot_in(
+							&mut **this.tx,
+							&this.journal_cache,
+							&this.node_id,
+							run,
+							&this.identity.tenant,
+							None,
+							None,
 						)
-						.scalar_optional(&mut **this.tx)
 						.await?
 					};
 					let binding = raw

@@ -2,12 +2,17 @@
 //! identify the execution authority allocated by Management for a document.
 use super::*;
 use crate::apps::execution::models::subnode_journal::{Append, JournalEvent, Stream};
+use crate::cache::{
+	CachedSubnodeJournal, JournalCache, JournalIdentity, SUBNODE_JOURNAL_FORMAT_VERSION,
+	event_digest,
+};
 use aidash_domain::topology::{
-	journal::{self, Change, Command, Event},
+	journal::{self, Change, Command, Event, State},
 	team::Notice,
 };
-use reinhardt::db::backends::TransactionExecutor;
-use std::collections::BTreeSet;
+use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
+use reinhardt::query::{JoinType, Order, TableRef};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) async fn stream(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Stream> {
 	let row = native::query(
@@ -32,6 +37,394 @@ pub(super) async fn stream(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Re
 		card: trace,
 		subnode: thread,
 	})
+}
+
+pub(crate) struct SubnodeTarget {
+	pub identity: JournalIdentity,
+	pub committed_sequence: u64,
+	pub head_dedup_key: Option<String>,
+	pub has_direct_appends: bool,
+}
+
+impl SubnodeTarget {
+	fn stream(&self) -> Stream {
+		Stream {
+			tenant: self.identity.tenant.clone(),
+			node: self.identity.node.clone(),
+			card: self.identity.card_trace,
+			subnode: self.identity.subnode,
+		}
+	}
+}
+
+/// Fetch placement, Card trace, and the latest committed sequence for all
+/// requested Subnodes in one batch query from PostgreSQL (ADR 0116).
+pub(crate) async fn fetch_targets(
+	tx: &mut dyn TransactionExecutor,
+	deployment: &str,
+	subnodes: &[Uuid],
+) -> Result<BTreeMap<Uuid, SubnodeTarget>> {
+	let unique: Vec<Uuid> = subnodes
+		.iter()
+		.copied()
+		.collect::<BTreeSet<_>>()
+		.into_iter()
+		.collect();
+	if unique.is_empty() {
+		return Ok(BTreeMap::new());
+	}
+	let mut head = Query::select();
+	head.distinct_on([Alias::new("subnode")])
+		.columns(["subnode", "sequence", "dedup_key"].map(Alias::new))
+		.from(Alias::new("subnode_journal_events"))
+		.and_where(Expr::col("subnode").is_in(unique.iter().copied().map(Expr::value)))
+		.and_where(native::committed_row(None))
+		.order_by(Alias::new("subnode"), Order::Asc)
+		.order_by(Alias::new("sequence"), Order::Desc);
+
+	// The transaction can have an XID for unrelated work. Probe beyond each
+	// committed head in this same snapshot before loading any private suffix.
+	let direct = Query::select()
+		.expr(Expr::value(1_i64))
+		.from_as(Alias::new("subnode_journal_events"), Alias::new("pending"))
+		.and_where(Expr::col(("pending", "subnode")).equals(("t", "id")))
+		.and_where(Expr::col(("pending", "sequence")).gt(Expr::cust("COALESCE(head.sequence, 0)")))
+		.to_owned();
+	let mut query = Query::select();
+	query
+		.with_cte("head", head)
+		.column((Alias::new("t"), Alias::new("id")))
+		.column((Alias::new("t"), Alias::new("tenant")))
+		.column((Alias::new("t"), Alias::new("node")))
+		.expr_as(
+			Expr::cust("COALESCE(t.card_thread_id, t.id)"),
+			Alias::new("local_card"),
+		)
+		.expr_as(
+			Expr::cust("(ara.description -> 'node_handoff' ->> 'trace_id')"),
+			Alias::new("remote_trace_id"),
+		)
+		.expr_as(
+			Expr::cust("COALESCE(nn.cell, 'default')"),
+			Alias::new("cell"),
+		)
+		.expr_as(
+			Expr::cust("COALESCE(nn.cell_generation, 0)"),
+			Alias::new("placement_generation"),
+		)
+		.expr_as(
+			Expr::cust("COALESCE(head.sequence, 0)"),
+			Alias::new("committed_sequence"),
+		)
+		.column((Alias::new("head"), Alias::new("dedup_key")))
+		.expr_as(Expr::exists(direct), Alias::new("has_direct_appends"))
+		.from_as(Alias::new("threads"), Alias::new("t"))
+		.join(
+			JoinType::LeftJoin,
+			TableRef::table_alias(Alias::new("threads"), Alias::new("lc")),
+			Expr::cust("lc.id = COALESCE(t.card_thread_id, t.id)"),
+		)
+		.join(
+			JoinType::LeftJoin,
+			TableRef::table_alias(
+				Alias::new("authorization_remote_admissions"),
+				Alias::new("ara"),
+			),
+			Expr::col(("ara", "id")).equals(("lc", "incoming_admission")),
+		)
+		.join(
+			JoinType::LeftJoin,
+			TableRef::table_alias(Alias::new("node_names"), Alias::new("nn")),
+			Expr::col(("nn", "tenant"))
+				.equals(("t", "tenant"))
+				.and(Expr::col(("nn", "name")).equals(("t", "node"))),
+		)
+		.left_join(
+			Alias::new("head"),
+			Expr::col(("head", "subnode")).equals(("t", "id")),
+		)
+		.and_where(Expr::col(("t", "id")).is_in(unique.iter().copied().map(Expr::value)));
+
+	let (sql, values) = query.build(PostgresQueryBuilder);
+	let rows =
+		crate::database::native::Executor::rows(&mut *tx, &sql, convert_values(values)).await?;
+	let mut targets = BTreeMap::new();
+	for row in rows {
+		let subnode: Uuid = row.try_get("id")?;
+		let tenant: String = row.try_get("tenant")?;
+		let node: String = row.try_get("node")?;
+		let local_card: Uuid = row.try_get("local_card")?;
+		let remote_trace_id: Option<String> = row.try_get("remote_trace_id")?;
+		let card_trace = remote_trace_id
+			.as_deref()
+			.and_then(|value| Uuid::parse_str(value).ok())
+			.unwrap_or(local_card);
+		let cell: String = row.try_get("cell")?;
+		let placement_generation: i64 = row.try_get("placement_generation")?;
+		let committed_seq_raw: i64 = row.try_get("committed_sequence")?;
+		let committed_sequence = u64::try_from(committed_seq_raw)
+			.map_err(|_| Error::Internal("Negative Subnode Journal sequence".into()))?;
+		let head_dedup_key: Option<String> = row.try_get("dedup_key")?;
+		let has_direct_appends: bool = row.try_get("has_direct_appends")?;
+		targets.insert(
+			subnode,
+			SubnodeTarget {
+				identity: JournalIdentity {
+					deployment: deployment.to_owned(),
+					cell,
+					placement_generation,
+					tenant,
+					node,
+					card_trace,
+					subnode,
+				},
+				committed_sequence,
+				head_dedup_key,
+				has_direct_appends,
+			},
+		);
+	}
+	Ok(targets)
+}
+
+async fn try_delta_replay(
+	tx: &mut dyn TransactionExecutor,
+	stream: &Stream,
+	target: &SubnodeTarget,
+	candidate: CachedSubnodeJournal,
+	cache: &JournalCache,
+) -> Result<Option<(State, Option<Uuid>)>> {
+	let target_seq = target.committed_sequence;
+	if candidate.sequence == target_seq {
+		if target.head_dedup_key.as_deref() == Some(candidate.head_dedup_key.as_str()) {
+			cache.record_delta_hit();
+			return Ok(Some((candidate.state, candidate.management_subnode)));
+		}
+		cache.record_anomaly();
+		return Ok(None);
+	}
+	let min_seq = i64::try_from(candidate.sequence)
+		.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
+	let max_seq = i64::try_from(target_seq)
+		.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
+	let rows = stream.committed_range(tx, min_seq, max_seq).await?;
+	let decoded = stream.decode_with_management(rows)?;
+	let Some((anchor_event, _)) = decoded.first() else {
+		cache.record_anomaly();
+		return Ok(None);
+	};
+	if anchor_event.sequence != candidate.sequence
+		|| anchor_event.dedup_key != candidate.head_dedup_key
+		|| event_digest(anchor_event)? != candidate.head_event_digest
+	{
+		cache.record_anomaly();
+		return Ok(None);
+	}
+	let delta = &decoded[1..];
+	let expected_len = usize::try_from(target_seq - candidate.sequence).unwrap_or(usize::MAX);
+	if delta.len() != expected_len {
+		cache.record_anomaly();
+		return Ok(None);
+	}
+	let mut state = candidate.state;
+	let mut management_subnode = candidate.management_subnode;
+	for (expected_seq, (event, mgmt)) in (candidate.sequence + 1..).zip(delta.iter()) {
+		if event.sequence != expected_seq {
+			cache.record_anomaly();
+			return Ok(None);
+		}
+		let Ok(next) = state.appended(event) else {
+			cache.record_anomaly();
+			return Ok(None);
+		};
+		state = next;
+		if matches!(event.change, Change::TopologyApplied(_)) {
+			management_subnode = *mgmt;
+		}
+	}
+	if state.sequence != target_seq {
+		cache.record_anomaly();
+		return Ok(None);
+	}
+	let Some((tail_event, _)) = delta.last() else {
+		cache.record_anomaly();
+		return Ok(None);
+	};
+	if target.head_dedup_key.as_deref() != Some(tail_event.dedup_key.as_str()) {
+		cache.record_anomaly();
+		return Ok(None);
+	}
+	let cached = CachedSubnodeJournal {
+		identity: target.identity.clone(),
+		history_generation: cache.history_generation(),
+		format_version: SUBNODE_JOURNAL_FORMAT_VERSION,
+		sequence: target_seq,
+		head_dedup_key: tail_event.dedup_key.clone(),
+		head_event_digest: event_digest(tail_event)?,
+		management_subnode,
+		state: state.clone(),
+	};
+	cache.record_delta_hit();
+	cache.publish_journal_state(&cached).await;
+	Ok(Some((state, management_subnode)))
+}
+
+async fn full_reconstruct_committed(
+	rows: Vec<JournalEvent>,
+	stream: &Stream,
+	target: &SubnodeTarget,
+	cache: &JournalCache,
+) -> Result<(State, Option<Uuid>)> {
+	cache.record_full_rebuild();
+	let target_seq = target.committed_sequence;
+	let decoded = stream.decode_with_management(rows)?;
+	let expected_len = usize::try_from(target_seq).unwrap_or(usize::MAX);
+	if decoded.len() != expected_len {
+		return Err(Error::Internal(
+			"Corrupt Subnode Journal: missing committed sequence".into(),
+		));
+	}
+	for (index, (event, _)) in decoded.iter().enumerate() {
+		if event.sequence != (index as u64) + 1 {
+			return Err(Error::Internal(
+				"Corrupt Subnode Journal: non-contiguous sequence".into(),
+			));
+		}
+	}
+	let state = journal::fold(decoded.iter().map(|(event, _)| event))
+		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why:?}")))?;
+	if state.sequence != target_seq {
+		return Err(Error::Internal(
+			"Corrupt Subnode Journal: sequence mismatch".into(),
+		));
+	}
+	let management_subnode = decoded
+		.iter()
+		.rev()
+		.find(|(event, _)| matches!(event.change, Change::TopologyApplied(_)))
+		.and_then(|(_, mgmt)| *mgmt);
+	if let Some((tail_event, _)) = decoded.last() {
+		let cached = CachedSubnodeJournal {
+			identity: target.identity.clone(),
+			history_generation: cache.history_generation(),
+			format_version: SUBNODE_JOURNAL_FORMAT_VERSION,
+			sequence: target_seq,
+			head_dedup_key: tail_event.dedup_key.clone(),
+			head_event_digest: event_digest(tail_event)?,
+			management_subnode,
+			state: state.clone(),
+		};
+		cache.publish_journal_state(&cached).await;
+	}
+	Ok((state, management_subnode))
+}
+
+fn apply_uncommitted_overlay(
+	stream: &Stream,
+	uncommitted: Vec<JournalEvent>,
+	mut state: State,
+	mut management_subnode: Option<Uuid>,
+) -> Result<(State, Option<Uuid>)> {
+	if uncommitted.is_empty() {
+		return Ok((state, management_subnode));
+	}
+	let decoded = stream.decode_with_management(uncommitted)?;
+	for (event, mgmt) in decoded {
+		state = state
+			.appended(&event)
+			.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why:?}")))?;
+		if matches!(event.change, Change::TopologyApplied(_)) {
+			management_subnode = mgmt;
+		}
+	}
+	Ok((state, management_subnode))
+}
+
+/// Validate all heads in one statement. Group cold misses by tenant so
+/// adding participants does not add full Journal queries.
+pub(super) async fn load_batch(
+	tx: &mut dyn TransactionExecutor,
+	subnodes: &[Uuid],
+	deployment: &str,
+	cache: &JournalCache,
+) -> Result<BTreeMap<Uuid, Option<Saved>>> {
+	let targets = fetch_targets(tx, deployment, subnodes).await?;
+	if subnodes.iter().any(|id| !targets.contains_key(id)) {
+		return Err(Error::NotFound("Subnode Journal".into()));
+	}
+	let mut result = BTreeMap::new();
+	let mut misses = BTreeMap::<String, BTreeSet<Uuid>>::new();
+	for (&id, target) in &targets {
+		let stream = target.stream();
+		let committed = if target.committed_sequence == 0 {
+			Some((State::default(), None))
+		} else if let Some(hit) = cache
+			.get_exact_journal(
+				&target.identity,
+				target.committed_sequence,
+				target.head_dedup_key.as_deref(),
+			)
+			.await
+		{
+			Some((hit.state, hit.management_subnode))
+		} else if let Some(candidate) = cache
+			.get_delta_candidate(&target.identity, target.committed_sequence)
+			.await
+		{
+			try_delta_replay(tx, &stream, target, candidate, cache).await?
+		} else {
+			None
+		};
+		let Some((state, physical)) = committed else {
+			misses.entry(stream.tenant).or_default().insert(id);
+			continue;
+		};
+		let max = i64::try_from(target.committed_sequence)
+			.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
+		let suffix = stream
+			.uncommitted_rows(tx, max, target.has_direct_appends)
+			.await?;
+		let (state, physical) = apply_uncommitted_overlay(&stream, suffix, state, physical)?;
+		result.insert(id, saved_from_state(stream, state, physical)?);
+	}
+	for (tenant, ids) in misses {
+		let mut rows = Stream::stored_rows_for(tx, &tenant, &ids).await?;
+		for id in ids {
+			let target = &targets[&id];
+			let stream = target.stream();
+			let mut events = rows.remove(&id).unwrap_or_default();
+			// Only the prefix confirmed by fetch_targets may enter a shared cache.
+			let max = i64::try_from(target.committed_sequence)
+				.map_err(|_| Error::Internal("Journal sequence exhausted".into()))?;
+			events.truncate(events.partition_point(|row| row.sequence <= max));
+			let suffix = stream
+				.uncommitted_rows(tx, max, target.has_direct_appends)
+				.await?;
+			if events.last().map(|row| row.dedup_key.as_str()) != target.head_dedup_key.as_deref() {
+				return Err(Error::Internal(
+					"Subnode Journal head changed during replay".into(),
+				));
+			}
+			let (state, physical) =
+				full_reconstruct_committed(events, &stream, target, cache).await?;
+			let (state, physical) = apply_uncommitted_overlay(&stream, suffix, state, physical)?;
+			result.insert(id, saved_from_state(stream, state, physical)?);
+		}
+	}
+	Ok(result)
+}
+
+/// Read one Subnode Journal using the cross-request cache.
+pub(crate) async fn read_cached(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+	deployment: &str,
+	cache: &JournalCache,
+) -> Result<Option<Saved>> {
+	load_batch(tx, &[thread], deployment, cache)
+		.await?
+		.remove(&thread)
+		.ok_or_else(|| Error::NotFound("Subnode Journal".into()))
 }
 
 pub(crate) async fn read(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<Option<Saved>> {
@@ -108,11 +501,19 @@ fn reconstruct(stream: Stream, rows: Vec<JournalEvent>) -> Result<Option<Saved>>
 		.iter()
 		.rev()
 		.find(|row| row.event.0["change"].get("topology_applied").is_some())
-		.and_then(|row| row.management_subnode)
-		.map(SubnodeId);
+		.and_then(|row| row.management_subnode);
 	let events = stream.decode(rows)?;
 	let state = journal::fold(&events)
 		.map_err(|why| Error::Internal(format!("Corrupt Subnode Journal: {why:?}")))?;
+	saved_from_state(stream, state, physical)
+}
+
+fn saved_from_state(
+	stream: Stream,
+	state: State,
+	management_subnode: Option<Uuid>,
+) -> Result<Option<Saved>> {
+	let physical = management_subnode.map(SubnodeId);
 	let Some(applied) = state.topology.as_ref() else {
 		return Ok(None);
 	};
