@@ -3294,24 +3294,29 @@ mod tests {
 			.await
 			.unwrap()
 			.unwrap();
-		// ADR 0222: a sweep pass (nonblocking) keeps its 1 ms lock timeout
-		// and yields the busy Card to its next pass. An ordinary writer waits
-		// its turn instead; `settlement` and the event contention tests cover
-		// that. It is not raced here: a timed-out wait leaves its backend
-		// queued for the Card, and once the holder lets go that backend takes
-		// the Card and stalls every later write in this test.
-		for outcome in [
-			Ok((Decision::Changed, None)),
-			Err(Error::SemanticUnavailable),
-		] {
-			let err = tokio::time::timeout(
-				std::time::Duration::from_millis(500),
-				settle_candidate(&fed, &scope, &candidate_p1, outcome, true),
-			)
-			.await
-			.expect("a sweep pass yields at once")
-			.expect_err("a sweep pass settled past a held Card");
-			assert!(err.has_database_code("55P03"), "{err:?}");
+		// ADR 0222: an ordinary writer waits its turn for the Card instead of
+		// refusing. A sweep pass (nonblocking) keeps its 1 ms lock timeout
+		// and yields the busy Card to its next pass. Each waiting attempt is
+		// dropped; nothing commits.
+		for nonblocking in [true, false] {
+			for outcome in [
+				Ok((Decision::Changed, None)),
+				Err(Error::SemanticUnavailable),
+			] {
+				let waited = tokio::time::timeout(
+					std::time::Duration::from_millis(500),
+					settle_candidate(&fed, &scope, &candidate_p1, outcome, nonblocking),
+				)
+				.await;
+				if nonblocking {
+					let err = waited
+						.expect("a sweep pass yields at once")
+						.expect_err("a sweep pass settled past a held Card");
+					assert!(err.has_database_code("55P03"), "{err:?}");
+				} else {
+					assert!(waited.is_err(), "settled past a held Card: {waited:?}");
+				}
+			}
 		}
 		// A Card that refused a writer still feeds the evidence path a
 		// transient error; it must not count as a judge failure.
