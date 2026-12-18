@@ -1474,7 +1474,8 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 			let mut pending = common::tool_pending(json!({"response":response,"cursor":0}));
 			pending["recovery"]["retry"] = json!(RetryState {
 				count: 5,
-				at: chrono::Utc::now() - chrono::Duration::seconds(1)
+				at: chrono::Utc::now() - chrono::Duration::seconds(1),
+				waits: 0,
 			});
 			pending
 		};

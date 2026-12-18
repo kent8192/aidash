@@ -31245,6 +31245,12 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "waits": {
+                "description": "Consecutive retries spent waiting for the database. Each one waits\nlonger, up to 30 seconds (#1847). Any other retry starts again at zero.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": ["count", "at"],
@@ -36767,6 +36773,12 @@
                 "type": "string"
               },
               "count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waits": {
+                "description": "Consecutive retries spent waiting for the database. Each one waits\nlonger, up to 30 seconds (#1847). Any other retry starts again at zero.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
@@ -51920,6 +51932,12 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "waits": {
+                "description": "Consecutive retries spent waiting for the database. Each one waits\nlonger, up to 30 seconds (#1847). Any other retry starts again at zero.",
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "required": ["count", "at"],
@@ -57035,6 +57053,12 @@
                 "type": "string"
               },
               "count": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waits": {
+                "description": "Consecutive retries spent waiting for the database. Each one waits\nlonger, up to 30 seconds (#1847). Any other retry starts again at zero.",
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"

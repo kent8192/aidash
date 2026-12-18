@@ -116,6 +116,7 @@ async fn wait_outage(
 			run.recovery.retry = Some(RetryState {
 				count: 0,
 				at: wake_at,
+				waits: 0,
 			});
 		}
 	} else {
@@ -189,6 +190,7 @@ pub async fn recover(
 			current.recovery.retry = Some(RetryState {
 				count: attempts,
 				at: now + chrono::Duration::seconds(1),
+				waits: 0,
 			});
 			current.error = Some(reason.to_string());
 			store
@@ -220,6 +222,7 @@ pub async fn recover(
 					attempts
 				},
 				at: now + chrono::Duration::seconds(delay),
+				waits: 0,
 			});
 			current.error = Some(reason.to_string());
 			store
@@ -270,6 +273,7 @@ pub async fn recover(
 			current.recovery.retry = Some(RetryState {
 				count: retries,
 				at: now + chrono::Duration::seconds(2_i64.pow(retries)),
+				waits: 0,
 			});
 			current.error = Some(failure.message());
 			store
@@ -311,6 +315,7 @@ pub async fn recover(
 			current.recovery.retry = Some(RetryState {
 				count: retries,
 				at: now + chrono::Duration::seconds(2_i64.pow(retries)),
+				waits: 0,
 			});
 			current.error = Some(failure.message());
 			store
@@ -418,7 +423,11 @@ pub async fn recover(
 				*cause = Some(wait.reason.clone());
 				*asked = wait.asked.clone();
 			} else {
-				current.recovery.retry = Some(RetryState { count: 0, at });
+				current.recovery.retry = Some(RetryState {
+					count: 0,
+					at,
+					waits: 0,
+				});
 			}
 		} else {
 			current.suspend(|resume| WaitingState::Outage {
@@ -444,6 +453,7 @@ pub async fn recover(
 			current.recovery.retry = Some(RetryState {
 				count: attempts,
 				at: now + chrono::Duration::seconds(2_i64.pow(attempts)),
+				waits: 0,
 			});
 			store.save(&current, token, "execution.retrying").await?;
 			return Ok(true);
@@ -556,6 +566,7 @@ pub async fn recover(
 		current.recovery.retry = Some(RetryState {
 			count: attempts - 1,
 			at: now + delay,
+			waits: 0,
 		});
 		current.error = Some(message.clone());
 		store.save(&current, token, "execution.retrying").await?;
@@ -595,7 +606,11 @@ pub async fn recover(
 				.await?;
 			return Ok(false);
 		};
-		current.recovery.retry = Some(RetryState { count, at });
+		current.recovery.retry = Some(RetryState {
+			count,
+			at,
+			waits: 0,
+		});
 		current.error = Some(message.clone());
 		store.save(&current, token, "execution.retrying").await?;
 		return Ok(true);
@@ -611,18 +626,29 @@ pub async fn recover(
 		);
 		// A Task waiting for Pod room backs off from 1 to 30 seconds; the
 		// server ends the tool call once the Deployment's limit passes
-		// (#1384 decisions 10 and 11).
-		let delay = match &failure {
-			ExecutionFailure::TaskPodCapacityPending(pending) => {
+		// (#1384 decisions 10 and 11). A busy or unavailable database backs
+		// off the same way here, counting its consecutive waits (#1847).
+		let (delay, waits) = match &failure {
+			ExecutionFailure::TaskPodCapacityPending(pending) => (
 				chrono::Duration::from_std(pending.retry_after())
-					.unwrap_or_else(|_| chrono::Duration::seconds(1))
+					.unwrap_or_else(|_| chrono::Duration::seconds(1)),
+				0,
+			),
+			_ => {
+				let waits = current
+					.recovery
+					.retry
+					.as_ref()
+					.map_or(0, |retry| retry.waits)
+					.saturating_add(1);
+				(database_wait_delay(waits, Uuid::new_v4().as_u128()), waits)
 			}
-			_ => chrono::Duration::seconds(1),
 		};
 		current.recovery.retry = Some(RetryState {
 			// Waiting for a resource spends none of the attempts that bound a step failure.
 			count: if waiting { attempts - 1 } else { attempts },
 			at: now + delay,
+			waits,
 		});
 		if waiting {
 			// Say what the Run waits for instead of showing the error of an earlier step.
@@ -656,6 +682,7 @@ pub async fn recover(
 		current.recovery.retry = Some(RetryState {
 			count: attempts,
 			at: now + backoff.max(stated),
+			waits: 0,
 		});
 		current.error = Some(failure.message());
 		store.save(&current, token, "execution.retrying").await?;
@@ -716,6 +743,17 @@ pub async fn recover(
 			.await?;
 	}
 	Ok(false)
+}
+
+/// The delay before the `waits`-th consecutive retry that waits for the
+/// database: 1, 2, 4, 8, 16 and then 30 seconds, each scaled by a factor
+/// between 0.5 and 1.5 drawn from `entropy`, so Runs that met the same busy
+/// rows do not all return together (#1847).
+fn database_wait_delay(waits: u32, entropy: u128) -> chrono::Duration {
+	const SECONDS: [i64; 6] = [1, 2, 4, 8, 16, 30];
+	let step = (waits.max(1) - 1).min(SECONDS.len() as u32 - 1) as usize;
+	let permille = 500 + (entropy % 1001) as i64;
+	chrono::Duration::milliseconds(SECONDS[step] * permille)
 }
 
 #[cfg(test)]

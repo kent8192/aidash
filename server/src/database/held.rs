@@ -39,13 +39,6 @@ fn open_counts() -> std::sync::MutexGuard<'static, HashMap<Flow, u32>> {
 /// Run `work` as a flow of its own, so the transactions it opens are not
 /// mistaken for those of other futures polled by the same task. Boxed and
 /// not an `async fn`, like [`super::contention::operation`].
-#[cfg_attr(
-	not(test),
-	expect(
-		dead_code,
-		reason = "#1847 PR 1b runs each joined tool call in its own flow"
-	)
-)]
 pub(crate) fn flow<F: Future>(work: F) -> impl Future<Output = F::Output> {
 	static NEXT: AtomicU64 = AtomicU64::new(0);
 	FLOW.scope(NEXT.fetch_add(1, Ordering::Relaxed), Box::pin(work))

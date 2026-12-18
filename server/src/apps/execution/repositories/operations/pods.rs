@@ -336,8 +336,11 @@ pub(crate) async fn context_for_tool(
 			"the Scratch Space belongs to a different Node",
 		));
 	}
+	// Placement commits its own capacity record and the Pod's credentials are
+	// issued on their own connections while this authority holds the Space.
+	// Neither may wait on what the authority holds (ADR 0220, #1847).
 	Ok(Some(
-		context(
+		crate::database::native::beside(context(
 			store,
 			&policy,
 			&space,
@@ -345,7 +348,7 @@ pub(crate) async fn context_for_tool(
 			run.id,
 			run.task_id,
 			allocate,
-		)
+		))
 		.await?,
 	))
 }
@@ -369,7 +372,11 @@ pub(crate) async fn inspection_context(
 	if !space.may_use(&starter) || space.node != run.node {
 		return Err(NativeError::Forbidden.into());
 	}
-	Ok(context(store, &policy, &space, &tenant, run.id, target, false).await?)
+	// See `context_for_tool`: the lookup must not wait on this authority.
+	Ok(crate::database::native::beside(context(
+		store, &policy, &space, &tenant, run.id, target, false,
+	))
+	.await?)
 }
 
 /// The Run's Task selects the Duty directory when a Duty started it.

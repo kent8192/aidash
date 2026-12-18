@@ -895,6 +895,15 @@ pub trait ExecutionEnvironment: Send + Sync {
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		None
 	}
+	/// Run one call of a Tool Batch. One task polls every call of a batch; an
+	/// environment that tracks open transactions per flow of work gives each
+	/// call a flow of its own (#1847, ADR 0220). The default runs it as is.
+	fn tool_call<'a>(
+		&self,
+		call: futures_util::future::BoxFuture<'a, ()>,
+	) -> futures_util::future::BoxFuture<'a, ()> {
+		call
+	}
 	async fn collect_deliverable(
 		&self,
 		_run: &Run,

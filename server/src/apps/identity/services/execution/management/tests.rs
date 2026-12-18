@@ -42,6 +42,7 @@ fn inspection(
 			retry: retry.then(|| RetryState {
 				count: 1,
 				at: chrono::Utc::now(),
+				waits: 0,
 			}),
 			..Default::default()
 		}),
