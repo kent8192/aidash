@@ -50,7 +50,7 @@ pub struct Run {
 	pub revision: i64,
 	/// Why the Run waits, last tried again and ended (#1848): a
 	/// `aidash_domain::run_state::RunCauses`.
-	#[field]
+	#[field(default = "{}")]
 	pub causes: Json<Value>,
 	/// The worker that holds the Run; its lease clock is in `run_leases`
 	/// (#1847).
