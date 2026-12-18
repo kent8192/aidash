@@ -162,7 +162,16 @@ pub(crate) async fn stage_attachments(
 		while offset < file.size {
 			let bytes = pod_files::read_part_bounded(pod, &file, offset, 64 * 1024).await?;
 			if offset == 0 {
-				media_type = aidash_domain::provider::detect_image(&bytes).unwrap_or(media_type);
+				media_type = aidash_domain::provider::detect_image(&bytes).unwrap_or_else(|| {
+					if path
+						.rsplit_once('.')
+						.is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("json"))
+					{
+						"application/json"
+					} else {
+						"application/octet-stream"
+					}
+				});
 			}
 			upload.write_block(&bytes).await?;
 			offset += bytes.len() as u64;

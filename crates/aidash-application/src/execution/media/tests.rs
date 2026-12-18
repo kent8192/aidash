@@ -1128,3 +1128,31 @@ async fn registered_image_cap_defers_whole_run_messages(mut scope: Scope, mut mo
 	}
 	assert_eq!(batch.parts.iter().filter(|part| part.is_image()).count(), 1);
 }
+
+#[rstest]
+#[tokio::test]
+async fn delivered_documents_are_referenced_alongside_inline_media(
+	mut scope: Scope,
+	model: ModelConfig,
+) {
+	scope.rows.insert(
+		id(2),
+		vec![attachment(
+			"manifest.json",
+			"application/octet-stream",
+			b"{}".to_vec(),
+		)],
+	);
+	let output = authorized(
+		&mut scope,
+		id(10),
+		&[(7, id(2), 128000), (9, id(1), 128000)],
+		&model,
+	)
+	.await
+	.unwrap();
+	assert_eq!(output.through_seq, Some(9));
+	assert_eq!(output.references.len(), 2);
+	assert!(output.parts.iter().any(|part| matches!(part, ContentPart::Text(text)
+        if text.contains("manifest.json") && text.contains("2 bytes") && text.contains("file_read"))));
+}
