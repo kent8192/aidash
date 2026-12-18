@@ -3294,45 +3294,28 @@ mod tests {
 			.await
 			.unwrap()
 			.unwrap();
+		// ADR 0222: both paths wait their turn for the Card instead of
+		// refusing. Each waiting attempt is dropped; nothing commits.
 		for nonblocking in [true, false] {
-			let applied = tokio::time::timeout(
-				std::time::Duration::from_secs(5),
-				settle_candidate(
-					&fed,
-					&scope,
-					&candidate_p1,
-					Ok((Decision::Changed, None)),
-					nonblocking,
-				),
-			)
-			.await
-			.expect("Apply waited for the Card")
-			.unwrap_err();
-			assert!(applied.has_database_code("55P03"), "{applied:?}");
-			let recorded = tokio::time::timeout(
-				std::time::Duration::from_secs(5),
-				settle_candidate(
-					&fed,
-					&scope,
-					&candidate_p1,
-					Err(Error::SemanticUnavailable),
-					nonblocking,
-				),
-			)
-			.await
-			.expect("JudgeFailed waited for the Card")
-			.unwrap_err();
-			assert!(recorded.has_database_code("55P03"), "{recorded:?}");
+			for outcome in [
+				Ok((Decision::Changed, None)),
+				Err(Error::SemanticUnavailable),
+			] {
+				let waited = tokio::time::timeout(
+					std::time::Duration::from_millis(500),
+					settle_candidate(&fed, &scope, &candidate_p1, outcome, nonblocking),
+				)
+				.await;
+				assert!(waited.is_err(), "settled past a held Card: {waited:?}");
+			}
 		}
-		let busy = settle_candidate(
-			&fed,
-			&scope,
-			&candidate_p1,
-			Ok((Decision::Changed, None)),
-			true,
-		)
-		.await
-		.unwrap_err();
+		// A Card that refused a writer still feeds the evidence path a
+		// transient error; it must not count as a judge failure.
+		let mut probe = store.pool.begin(&scope).await.unwrap();
+		let busy = crate::apps::execution::models::CardHead::lock_nowait(&mut *probe, card)
+			.await
+			.unwrap_err();
+		probe.rollback().await.unwrap();
 		holder.rollback().await.unwrap();
 		let err = settle_candidate(&fed, &scope, &candidate_p1, Err(busy), true)
 			.await

@@ -304,6 +304,11 @@ impl RunInput {
 			run.lease_owner.is_some(),
 		)?;
 		if !run.ledger_worker_ready {
+			// Only Runs created before the input ledger lack the flag; current
+			// servers create every Run ready. Writing it needs the Run row,
+			// which a sender holding the inbox head must not wait for: the
+			// worker takes the Run row first and the head second (#1847).
+			Self::locked_run_with(tx, run_id, true).await?;
 			let (sql, values) = Query::update()
 				.table(Alias::new("task_executions"))
 				.value_expr(Alias::new("ledger_worker_ready"), Expr::value(true))
@@ -661,7 +666,10 @@ impl RunInput {
 		run: Uuid,
 		key: &str,
 	) -> Result<Option<(Uuid, Uuid)>> {
-		let run = Self::locked_run(tx, run).await?;
+		// The admission before this already holds the inbox head. Waiting for
+		// the Run row here would hold a sender behind the receiver's worker
+		// (#1847, #1906).
+		let run = Self::read_run(tx, run).await?;
 		let input = Self::for_run(tx, run.id)
 			.await?
 			.into_iter()

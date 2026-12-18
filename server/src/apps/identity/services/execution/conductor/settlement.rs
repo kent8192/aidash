@@ -1223,8 +1223,8 @@ mod tests {
 		.unwrap();
 		tx.commit().await.unwrap();
 
-		// A nested completion must yield to the actual Card both before
-		// and after this owner has published an event (ADR 0215).
+		// A nested completion waits its turn for the actual Card (ADR 0222),
+		// both before and after this owner has published an event.
 		let mut holder = store.pool.begin(&scope).await.unwrap();
 		assert!(
 			lock_card(&mut *holder, peer_task.id)
@@ -1248,6 +1248,12 @@ mod tests {
 			owner.savepoint("nested_completion").await.unwrap();
 			let key = "finish-holder";
 			let completion = Completion::new(holder_task.id, key, "Done".into(), None);
+			// Bound the wait so the owner's connection stays usable.
+			native::query("SET LOCAL lock_timeout = '300ms'")
+				.execute(&mut *owner)
+				.await
+				.unwrap();
+			let started = std::time::Instant::now();
 			let error = tokio::time::timeout(
 				std::time::Duration::from_secs(5),
 				Box::pin(store.complete_in(
@@ -1262,11 +1268,12 @@ mod tests {
 				)),
 			)
 			.await
-			.expect("waited for a sibling's Card")
+			.expect("the lock timeout ends the wait")
 			.unwrap_err();
+			assert!(error.has_database_code("55P03"), "{error:?}");
 			assert!(
-				error.has_database_code("55P03") && error.is_transient_database(),
-				"{error:?}"
+				started.elapsed() >= std::time::Duration::from_millis(250),
+				"refused without waiting for the Card: {error:?}"
 			);
 			owner
 				.rollback_to_savepoint("nested_completion")
