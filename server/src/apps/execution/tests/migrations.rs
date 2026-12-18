@@ -13139,7 +13139,7 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 				"tenant".into(),
 				json!([]).into(),
 				json!({}).into(),
-				error.map(str::to_owned).into(),
+				reinhardt::query::Value::String(error.map(|text| Box::new(text.to_owned()))).into(),
 			])
 			.to_string(PostgresQueryBuilder);
 		sqlx::query(&insert).execute(&mut *seed).await.unwrap();
