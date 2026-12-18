@@ -1831,6 +1831,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "The remote Run's causes, redacted with [`REMOTE_WAIT_SENTENCE`] (#1848)."
+              },
               "context_reason": {
                 "anyOf": [
                   {
@@ -1855,9 +1859,6 @@
                   }
                 ],
                 "description": "The tool call a paused Run stopped on that its Home may decline: the key, the tool and the\nkind of refusal, never the action, the subject or the receiver's own sentence (#763)."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "grant_id": {
                 "format": "uuid",
@@ -1899,7 +1900,7 @@
               "run_id",
               "phase",
               "control",
-              "error",
+              "causes",
               "semantic_reason"
             ],
             "type": "object"
@@ -1923,6 +1924,21 @@
               "refused"
             ],
             "type": "string"
+          },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
           },
           "DeclinableCall": {
             "additionalProperties": false,
@@ -2019,6 +2035,57 @@
               }
             ]
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "SummaryExhaustion": {
             "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
             "properties": {
@@ -2064,6 +2131,179 @@
             "description": "Only a confirmed default renews on accepted ordinary inference.",
             "enum": ["until_accepted", "run"],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
+          },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -2089,6 +2329,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "The remote Run's causes, redacted with [`REMOTE_WAIT_SENTENCE`] (#1848)."
+              },
               "context_reason": {
                 "anyOf": [
                   {
@@ -2113,9 +2357,6 @@
                   }
                 ],
                 "description": "The tool call a paused Run stopped on that its Home may decline: the key, the tool and the\nkind of refusal, never the action, the subject or the receiver's own sentence (#763)."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "grant_id": {
                 "format": "uuid",
@@ -2157,7 +2398,7 @@
               "run_id",
               "phase",
               "control",
-              "error",
+              "causes",
               "semantic_reason"
             ],
             "type": "object"
@@ -2181,6 +2422,21 @@
               "refused"
             ],
             "type": "string"
+          },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
           },
           "DeclinableCall": {
             "additionalProperties": false,
@@ -2277,6 +2533,57 @@
               }
             ]
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "SummaryExhaustion": {
             "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
             "properties": {
@@ -2322,6 +2629,179 @@
             "description": "Only a confirmed default renews on accepted ordinary inference.",
             "enum": ["until_accepted", "run"],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
+          },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -2382,6 +2862,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "The remote Run's causes, redacted with [`REMOTE_WAIT_SENTENCE`] (#1848)."
+              },
               "context_reason": {
                 "anyOf": [
                   {
@@ -2406,9 +2890,6 @@
                   }
                 ],
                 "description": "The tool call a paused Run stopped on that its Home may decline: the key, the tool and the\nkind of refusal, never the action, the subject or the receiver's own sentence (#763)."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "grant_id": {
                 "format": "uuid",
@@ -2450,7 +2931,7 @@
               "run_id",
               "phase",
               "control",
-              "error",
+              "causes",
               "semantic_reason"
             ],
             "type": "object"
@@ -2474,6 +2955,21 @@
               "refused"
             ],
             "type": "string"
+          },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
           },
           "DeclinableCall": {
             "additionalProperties": false,
@@ -2570,6 +3066,57 @@
               }
             ]
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "SummaryExhaustion": {
             "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
             "properties": {
@@ -2615,6 +3162,179 @@
             "description": "Only a confirmed default renews on accepted ordinary inference.",
             "enum": ["until_accepted", "run"],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
+          },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -2696,6 +3416,21 @@
             ],
             "type": "string"
           },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
+          },
           "DeclinableCall": {
             "additionalProperties": false,
             "description": "What a person is offered to decline: the call by its key, the tool, and the kind of refusal.\nNever the action, the subject or the receiver's own sentence.",
@@ -2748,6 +3483,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "The remote Run's causes as its Node redacted them (#1848)."
+              },
               "context_reason": {
                 "anyOf": [
                   {
@@ -2772,9 +3511,6 @@
                   }
                 ],
                 "description": "The tool call the remote Run is paused on, present only when the caller may decline it."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "grant_id": {
                 "format": "uuid",
@@ -2815,7 +3551,7 @@
               "run_id",
               "phase",
               "control",
-              "error",
+              "causes",
               "semantic_reason",
               "context_reason"
             ],
@@ -2870,6 +3606,57 @@
               }
             ]
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "SummaryExhaustion": {
             "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
             "properties": {
@@ -2915,6 +3702,179 @@
             "description": "Only a confirmed default renews on accepted ordinary inference.",
             "enum": ["until_accepted", "run"],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
+          },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -2996,6 +3956,21 @@
               "refused"
             ],
             "type": "string"
+          },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
           },
           "DeclinableCall": {
             "additionalProperties": false,
@@ -3327,6 +4302,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "The remote Run's causes as its Node redacted them (#1848)."
+              },
               "context_reason": {
                 "anyOf": [
                   {
@@ -3351,9 +4330,6 @@
                   }
                 ],
                 "description": "The tool call the remote Run is paused on, present only when the caller may decline it."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "grant_id": {
                 "format": "uuid",
@@ -3394,7 +4370,7 @@
               "run_id",
               "phase",
               "control",
-              "error",
+              "causes",
               "semantic_reason",
               "context_reason"
             ],
@@ -3671,6 +4647,57 @@
             ],
             "type": "object"
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "SemanticRecovery": {
             "additionalProperties": false,
             "properties": {
@@ -3752,6 +4779,179 @@
             "description": "Only a confirmed default renews on accepted ordinary inference.",
             "enum": ["until_accepted", "run"],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
+          },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -3793,6 +4993,21 @@
               "refused"
             ],
             "type": "string"
+          },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
           },
           "DeclinableCall": {
             "additionalProperties": false,
@@ -3846,6 +5061,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "The remote Run's causes as its Node redacted them (#1848)."
+              },
               "context_reason": {
                 "anyOf": [
                   {
@@ -3870,9 +5089,6 @@
                   }
                 ],
                 "description": "The tool call the remote Run is paused on, present only when the caller may decline it."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "grant_id": {
                 "format": "uuid",
@@ -3913,7 +5129,7 @@
               "run_id",
               "phase",
               "control",
-              "error",
+              "causes",
               "semantic_reason",
               "context_reason"
             ],
@@ -3968,6 +5184,57 @@
               }
             ]
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "SummaryExhaustion": {
             "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
             "properties": {
@@ -4013,6 +5280,179 @@
             "description": "Only a confirmed default renews on accepted ordinary inference.",
             "enum": ["until_accepted", "run"],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
+          },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -29883,6 +31323,21 @@
             ],
             "type": "object"
           },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
+          },
           "DeclinedCall": {
             "additionalProperties": false,
             "description": "A call a person declined; the worker answers it with the kind's fixed sentence.",
@@ -30717,6 +32172,54 @@
             "required": ["key", "index", "replay_safe", "tool", "kind"],
             "type": "object"
           },
+          "PlacementWait": {
+            "additionalProperties": false,
+            "properties": {
+              "collisions": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "operation": {
+                "type": "string"
+              },
+              "released_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "retry_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "since": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "space": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "ticket": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "warned_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "space",
+              "operation",
+              "ticket",
+              "since",
+              "retry_at",
+              "collisions",
+              "warned_at",
+              "released_at"
+            ],
+            "type": "object"
+          },
           "QualifiedRef": {
             "additionalProperties": false,
             "properties": {
@@ -30951,6 +32454,17 @@
                   }
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
+              },
+              "placement": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlacementWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "No change to the Run phase or its admitted Queue slot."
               },
               "plan_not_started_told": {
                 "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
@@ -31256,6 +32770,57 @@
             "required": ["count", "at"],
             "type": "object"
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "RunControl": {
             "enum": ["ACTIVE", "PAUSED", "CANCELLED"],
             "type": "string"
@@ -31382,6 +32947,10 @@
               "agent_version": {
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "Why the Run waits, last tried again, and ended (#1848)."
+              },
               "control": {
                 "$ref": "#/components/schemas/RunControl"
               },
@@ -31394,9 +32963,6 @@
               "control_source": {
                 "$ref": "#/components/schemas/ControlSource",
                 "description": "The kind of actor that last changed `control`."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "home_node": {
                 "type": "string"
@@ -31515,7 +33081,7 @@
               "revision",
               "observed_input_seq",
               "ledger_worker_ready",
-              "error",
+              "causes",
               "lease_owner",
               "lease_until",
               "updated_at",
@@ -31852,6 +33418,69 @@
               "ABANDONED"
             ],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
           },
           "TerminalState": {
             "additionalProperties": false,
@@ -32235,6 +33864,23 @@
             ],
             "type": "object"
           },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
           "UnassignedTask": {
             "description": "An open child Task that nobody is working on or can start.",
             "properties": {
@@ -32296,6 +33942,20 @@
             ],
             "type": "string"
           },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
           "VisualOptions": {
             "additionalProperties": false,
             "description": "Optional worksheet coordinates or a deliberate request for a hidden slide.",
@@ -32315,6 +33975,85 @@
               }
             },
             "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           },
           "WaitingState": {
             "oneOf": [
@@ -33924,6 +35663,21 @@
                 "type": "string"
               }
             ]
+          },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
           },
           "DeclinableCall": {
             "additionalProperties": false,
@@ -35823,6 +37577,54 @@
             ],
             "type": "object"
           },
+          "PlacementWait": {
+            "additionalProperties": false,
+            "properties": {
+              "collisions": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "operation": {
+                "type": "string"
+              },
+              "released_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "retry_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "since": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "space": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "ticket": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "warned_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "space",
+              "operation",
+              "ticket",
+              "since",
+              "retry_at",
+              "collisions",
+              "warned_at",
+              "released_at"
+            ],
+            "type": "object"
+          },
           "PluginFinding": {
             "additionalProperties": false,
             "description": "A Run-start finding names its plugin, because [`Finding::component`] only names the server.",
@@ -36216,6 +38018,17 @@
                   }
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
+              },
+              "placement": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlacementWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "No change to the Run phase or its admitted Queue slot."
               },
               "plan_not_started_told": {
                 "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
@@ -36787,6 +38600,57 @@
             "required": ["count", "at"],
             "type": "object"
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "RunControl": {
             "enum": ["ACTIVE", "PAUSED", "CANCELLED"],
             "type": "string"
@@ -36894,6 +38758,10 @@
               "agent_version": {
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "Why the Run waits, last tried again, and ended (#1848)."
+              },
               "context": {
                 "anyOf": [
                   {
@@ -36916,9 +38784,6 @@
               "control_source": {
                 "$ref": "#/components/schemas/ControlSource",
                 "description": "The kind of actor that last changed `control`."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "home_node": {
                 "type": "string"
@@ -37023,7 +38888,7 @@
               "revision",
               "observed_input_seq",
               "ledger_worker_ready",
-              "error",
+              "causes",
               "lease_owner",
               "lease_until",
               "updated_at",
@@ -37570,6 +39435,69 @@
             "required": ["id", "version", "text"],
             "type": "object"
           },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
+          },
           "TerminalState": {
             "additionalProperties": false,
             "type": "object"
@@ -37950,6 +39878,23 @@
             "required": ["name", "description", "parameters"],
             "type": "object"
           },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
           "UnassignedTask": {
             "description": "An open child Task that nobody is working on or can start.",
             "properties": {
@@ -37972,6 +39917,20 @@
               }
             },
             "required": ["id", "title", "abandonable", "handed_over"],
+            "type": "object"
+          },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
             "type": "object"
           },
           "Verdict": {
@@ -38057,6 +40016,85 @@
               }
             },
             "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           },
           "WaitingState": {
             "oneOf": [
@@ -51062,6 +53100,21 @@
               }
             ]
           },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
+          },
           "DeclinedCall": {
             "additionalProperties": false,
             "description": "A call a person declined; the worker answers it with the kind's fixed sentence.",
@@ -51456,6 +53509,54 @@
             "required": ["key", "index", "replay_safe", "tool", "kind"],
             "type": "object"
           },
+          "PlacementWait": {
+            "additionalProperties": false,
+            "properties": {
+              "collisions": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "operation": {
+                "type": "string"
+              },
+              "released_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "retry_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "since": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "space": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "ticket": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "warned_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "space",
+              "operation",
+              "ticket",
+              "since",
+              "retry_at",
+              "collisions",
+              "warned_at",
+              "released_at"
+            ],
+            "type": "object"
+          },
           "ReadPlan": {
             "additionalProperties": false,
             "properties": {
@@ -51673,6 +53774,17 @@
                   }
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
+              },
+              "placement": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlacementWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "No change to the Run phase or its admitted Queue slot."
               },
               "plan_not_started_told": {
                 "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
@@ -51943,6 +54055,57 @@
             "required": ["count", "at"],
             "type": "object"
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "RunControl": {
             "enum": ["ACTIVE", "PAUSED", "CANCELLED"],
             "type": "string"
@@ -52092,6 +54255,10 @@
               "agent_version": {
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "Why the Run waits, last tried again, and ended (#1848)."
+              },
               "control": {
                 "$ref": "#/components/schemas/RunControl"
               },
@@ -52104,9 +54271,6 @@
               "control_source": {
                 "$ref": "#/components/schemas/ControlSource",
                 "description": "The kind of actor that last changed `control`."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "home_node": {
                 "type": "string"
@@ -52225,7 +54389,7 @@
               "revision",
               "observed_input_seq",
               "ledger_worker_ready",
-              "error",
+              "causes",
               "lease_owner",
               "lease_until",
               "updated_at",
@@ -52350,6 +54514,69 @@
             "description": "Only a confirmed default renews on accepted ordinary inference.",
             "enum": ["until_accepted", "run"],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
           },
           "TerminalState": {
             "additionalProperties": false,
@@ -52688,6 +54915,23 @@
             ],
             "type": "object"
           },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
           "UnassignedTask": {
             "description": "An open child Task that nobody is working on or can start.",
             "properties": {
@@ -52749,6 +54993,20 @@
             ],
             "type": "string"
           },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
           "VisualOptions": {
             "additionalProperties": false,
             "description": "Optional worksheet coordinates or a deliberate request for a hidden slide.",
@@ -52768,6 +55026,85 @@
               }
             },
             "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           },
           "WaitingState": {
             "oneOf": [
@@ -55111,6 +57448,21 @@
             ],
             "type": "string"
           },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
+          },
           "DeclinableCall": {
             "additionalProperties": false,
             "description": "What a person is offered to decline: the call by its key, the tool, and the kind of refusal.\nNever the action, the subject or the receiver's own sentence.",
@@ -55163,6 +57515,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "The remote Run's causes as its Node redacted them (#1848)."
+              },
               "context_reason": {
                 "anyOf": [
                   {
@@ -55187,9 +57543,6 @@
                   }
                 ],
                 "description": "The tool call the remote Run is paused on, present only when the caller may decline it."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "grant_id": {
                 "format": "uuid",
@@ -55230,7 +57583,7 @@
               "run_id",
               "phase",
               "control",
-              "error",
+              "causes",
               "semantic_reason",
               "context_reason"
             ],
@@ -55285,6 +57638,57 @@
               }
             ]
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "SummaryExhaustion": {
             "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
             "properties": {
@@ -55330,6 +57734,179 @@
             "description": "Only a confirmed default renews on accepted ordinary inference.",
             "enum": ["until_accepted", "run"],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
+          },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -55355,6 +57932,10 @@
                 "format": "uuid",
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "The remote Run's causes, redacted with [`REMOTE_WAIT_SENTENCE`] (#1848)."
+              },
               "context_reason": {
                 "anyOf": [
                   {
@@ -55379,9 +57960,6 @@
                   }
                 ],
                 "description": "The tool call a paused Run stopped on that its Home may decline: the key, the tool and the\nkind of refusal, never the action, the subject or the receiver's own sentence (#763)."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "grant_id": {
                 "format": "uuid",
@@ -55423,7 +58001,7 @@
               "run_id",
               "phase",
               "control",
-              "error",
+              "causes",
               "semantic_reason"
             ],
             "type": "object"
@@ -55447,6 +58025,21 @@
               "refused"
             ],
             "type": "string"
+          },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
           },
           "DeclinableCall": {
             "additionalProperties": false,
@@ -55559,6 +58152,57 @@
               }
             ]
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "SummaryExhaustion": {
             "description": "A snapshot of a single pause. A manual grant admits only the next dispatch\nat precisely this consumption count, even across worker replacement.",
             "properties": {
@@ -55604,6 +58248,179 @@
             "description": "Only a confirmed default renews on accepted ordinary inference.",
             "enum": ["until_accepted", "run"],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
+          },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           }
         },
         "schema": {
@@ -56186,6 +59003,21 @@
               }
             ]
           },
+          "CurrentWait": {
+            "additionalProperties": false,
+            "description": "What a Run waits for, with the sentence the Run's own readers see.",
+            "properties": {
+              "detail": {
+                "description": "Shown to callers that may read the Run, like the error it replaces.",
+                "type": "string"
+              },
+              "kind": {
+                "$ref": "#/components/schemas/WaitKind"
+              }
+            },
+            "required": ["kind", "detail"],
+            "type": "object"
+          },
           "DeclinedCall": {
             "additionalProperties": false,
             "description": "A call a person declined; the worker answers it with the kind's fixed sentence.",
@@ -56580,6 +59412,54 @@
             "required": ["key", "index", "replay_safe", "tool", "kind"],
             "type": "object"
           },
+          "PlacementWait": {
+            "additionalProperties": false,
+            "properties": {
+              "collisions": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "operation": {
+                "type": "string"
+              },
+              "released_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "retry_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "since": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "space": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "ticket": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "warned_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "space",
+              "operation",
+              "ticket",
+              "since",
+              "retry_at",
+              "collisions",
+              "warned_at",
+              "released_at"
+            ],
+            "type": "object"
+          },
           "ReadPlan": {
             "additionalProperties": false,
             "properties": {
@@ -56797,6 +59677,17 @@
                   }
                 ],
                 "description": "The tool call an Authority Pause stopped, when a person may decline it (#763). Cleared on\nresume; people never read it, only whether they may decline."
+              },
+              "placement": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PlacementWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "No change to the Run phase or its admitted Queue slot."
               },
               "plan_not_started_told": {
                 "description": "The Conductor was told once that Task Plan Tasks have not started. A tool call\nresets it; a second tool-less turn end then reaches the Goal judge.",
@@ -57067,6 +59958,57 @@
             "required": ["count", "at"],
             "type": "object"
           },
+          "RunCauses": {
+            "description": "The three causes a Run records in place of a single error.",
+            "properties": {
+              "current_wait": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/CurrentWait"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "What the Run waits for now. Cleared by any save that does not wait."
+              },
+              "last_transient_error": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TransientError"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The most recent failure the Run tried again after. Kept after the Run\nends, beside the Terminal Cause, never in place of it."
+              },
+              "terminal_cause": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TerminalCause"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Why the Run ended, decided once from its final completion, its\ncancellation or a failure that ends it."
+              },
+              "unrecorded_calls": {
+                "description": "Calls that are not replay-safe and did not record their outcome\nbefore the Run stopped or moved on (#1195). They may have partly\nhappened. Not a cause of a wait or an end, so kept beside them.",
+                "items": {
+                  "$ref": "#/components/schemas/UnrecordedCall"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "current_wait",
+              "last_transient_error",
+              "terminal_cause"
+            ],
+            "type": "object"
+          },
           "RunControl": {
             "enum": ["ACTIVE", "PAUSED", "CANCELLED"],
             "type": "string"
@@ -57216,6 +60158,10 @@
               "agent_version": {
                 "type": "string"
               },
+              "causes": {
+                "$ref": "#/components/schemas/RunCauses",
+                "description": "Why the Run waits, last tried again, and ended (#1848)."
+              },
               "control": {
                 "$ref": "#/components/schemas/RunControl"
               },
@@ -57228,9 +60174,6 @@
               "control_source": {
                 "$ref": "#/components/schemas/ControlSource",
                 "description": "The kind of actor that last changed `control`."
-              },
-              "error": {
-                "type": ["string", "null"]
               },
               "home_node": {
                 "type": "string"
@@ -57349,7 +60292,7 @@
               "revision",
               "observed_input_seq",
               "ledger_worker_ready",
-              "error",
+              "causes",
               "lease_owner",
               "lease_until",
               "updated_at",
@@ -57474,6 +60417,69 @@
             "description": "Only a confirmed default renews on accepted ordinary inference.",
             "enum": ["until_accepted", "run"],
             "type": "string"
+          },
+          "TerminalCause": {
+            "additionalProperties": false,
+            "description": "Why a Run ended, and the Completion Message that says so when there is one.\nA failure no Completion Message describes keeps its own text instead.",
+            "properties": {
+              "detail": {
+                "description": "What failed, for a Run Aidash or the database ended: Run details show\nit under their read checks, lists and other Nodes never do.",
+                "type": ["string", "null"]
+              },
+              "kind": {
+                "$ref": "#/components/schemas/TerminalKind"
+              },
+              "message": {
+                "description": "The Completion Message, read under its own checks. Lists and other\nNodes see the kind only.",
+                "format": "uuid",
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["kind"],
+            "type": "object"
+          },
+          "TerminalKind": {
+            "oneOf": [
+              {
+                "enum": ["cancelled"],
+                "type": "string"
+              },
+              {
+                "description": "The Agent declared it could not reach the goal.",
+                "enum": ["could_not"],
+                "type": "string"
+              },
+              {
+                "description": "The Decider judged the goal impossible.",
+                "enum": ["goal_impossible"],
+                "type": "string"
+              },
+              {
+                "description": "Aidash ended the Run as failed.",
+                "enum": ["harness_failure"],
+                "type": "string"
+              },
+              {
+                "description": "A person stopped the Run at a Budget's Hard Limit.",
+                "enum": ["budget_stop"],
+                "type": "string"
+              },
+              {
+                "description": "The Run's work was left with no one allowed to finish it.",
+                "enum": ["orphaned_work"],
+                "type": "string"
+              },
+              {
+                "description": "Settling the Run's Card kept failing.",
+                "enum": ["settle_failed"],
+                "type": "string"
+              },
+              {
+                "description": "A database failure that waiting could not fix.",
+                "enum": ["database_error"],
+                "type": "string"
+              }
+            ]
           },
           "TerminalState": {
             "additionalProperties": false,
@@ -57812,6 +60818,23 @@
             ],
             "type": "object"
           },
+          "TransientError": {
+            "description": "The fixed code of a failure the Run tried again after. The API shows\nonly the code: the failure's text can name things a reader of the Run\nmay not see.",
+            "enum": [
+              "database",
+              "execution_state",
+              "provider",
+              "provider_throttle",
+              "tool_endpoint",
+              "decider",
+              "node",
+              "service",
+              "semantic",
+              "pod_capacity",
+              "delivery"
+            ],
+            "type": "string"
+          },
           "UnassignedTask": {
             "description": "An open child Task that nobody is working on or can start.",
             "properties": {
@@ -57873,6 +60896,20 @@
             ],
             "type": "string"
           },
+          "UnrecordedCall": {
+            "additionalProperties": false,
+            "properties": {
+              "moved_on": {
+                "description": "The Run thought again past the call instead of stopping.",
+                "type": "boolean"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": ["tool", "moved_on"],
+            "type": "object"
+          },
           "VisualOptions": {
             "additionalProperties": false,
             "description": "Optional worksheet coordinates or a deliberate request for a hidden slide.",
@@ -57892,6 +60929,85 @@
               }
             },
             "type": "object"
+          },
+          "WaitKind": {
+            "oneOf": [
+              {
+                "description": "The database was busy or unreachable.",
+                "enum": ["database"],
+                "type": "string"
+              },
+              {
+                "description": "Another step held the Run's execution state.",
+                "enum": ["execution_state"],
+                "type": "string"
+              },
+              {
+                "description": "Room for the Task's Pod.",
+                "enum": ["pod_capacity"],
+                "type": "string"
+              },
+              {
+                "description": "A model provider asked the Run to slow down or failed for a moment.",
+                "enum": ["provider"],
+                "type": "string"
+              },
+              {
+                "description": "A Tool endpoint asked the Run to try later.",
+                "enum": ["tool_endpoint"],
+                "type": "string"
+              },
+              {
+                "description": "Every Decider Route was unavailable.",
+                "enum": ["decider"],
+                "type": "string"
+              },
+              {
+                "description": "Another Node did not answer.",
+                "enum": ["node"],
+                "type": "string"
+              },
+              {
+                "description": "The semantic context service.",
+                "enum": ["semantic"],
+                "type": "string"
+              },
+              {
+                "description": "A service the Run depends on, shared with other Runs.",
+                "enum": ["service"],
+                "type": "string"
+              },
+              {
+                "description": "A Budget at its Hard Limit.",
+                "enum": ["budget"],
+                "type": "string"
+              },
+              {
+                "description": "A plan's usage limit.",
+                "enum": ["plan_allowance"],
+                "type": "string"
+              },
+              {
+                "description": "A person: a pause, a question or a decision.",
+                "enum": ["person"],
+                "type": "string"
+              },
+              {
+                "description": "The Node's identity status, which the Run resumes from by itself.",
+                "enum": ["identity_status"],
+                "type": "string"
+              },
+              {
+                "description": "The Account that started the Run is suspended (ADR 0132).",
+                "enum": ["account_suspended"],
+                "type": "string"
+              },
+              {
+                "description": "Delivering the Run's failure to its Task.",
+                "enum": ["delivery"],
+                "type": "string"
+              }
+            ]
           },
           "WaitingState": {
             "oneOf": [
@@ -72029,9 +75145,12 @@
                     "type": "null"
                   }
                 ]
+              },
+              "unconfirmed": {
+                "type": "boolean"
               }
             },
-            "required": ["playbooks"],
+            "required": ["playbooks", "unconfirmed"],
             "type": "object"
           },
           "TaskStatus": {
@@ -72137,6 +75256,10 @@
                   }
                 ]
               },
+              "unconfirmed": {
+                "default": false,
+                "type": "boolean"
+              },
               "work_pieces": {
                 "items": {
                   "$ref": "#/components/schemas/TopologyWorkPiece"
@@ -72157,7 +75280,8 @@
               "can_write",
               "participants",
               "can_lift_send_hold",
-              "rounds_cap"
+              "rounds_cap",
+              "unconfirmed"
             ],
             "type": "object"
           },
@@ -73795,9 +76919,12 @@
                     "type": "null"
                   }
                 ]
+              },
+              "unconfirmed": {
+                "type": "boolean"
               }
             },
-            "required": ["playbooks"],
+            "required": ["playbooks", "unconfirmed"],
             "type": "object"
           },
           "TaskStatus": {
@@ -73903,6 +77030,10 @@
                   }
                 ]
               },
+              "unconfirmed": {
+                "default": false,
+                "type": "boolean"
+              },
               "work_pieces": {
                 "items": {
                   "$ref": "#/components/schemas/TopologyWorkPiece"
@@ -73923,7 +77054,8 @@
               "can_write",
               "participants",
               "can_lift_send_hold",
-              "rounds_cap"
+              "rounds_cap",
+              "unconfirmed"
             ],
             "type": "object"
           },
