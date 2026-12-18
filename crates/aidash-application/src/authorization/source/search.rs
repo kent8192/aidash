@@ -179,6 +179,17 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 					},
 				)
 				.await?;
+				// The grant's admission and Task are read again: the embedding
+				// held neither, so a revocation or a new admission refuses here.
+				let bound = access
+					.admission_binding(operation.grant_id)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				if bound.admission_id != operation.admission_id
+					|| access.disclosure_task(description.task.id).await?.revision != task.revision
+				{
+					return Err(Error::Forbidden);
+				}
 				let current = access
 					.prepare_search(task.thread_id, &input, &agent)
 					.await?;

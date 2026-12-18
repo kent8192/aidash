@@ -1234,7 +1234,16 @@ impl Access {
 			return Ok(());
 		}
 		if self.inherited_lease {
-			return self.resume_inherited().await;
+			// The outer lease keeps its worker authority, but nothing held the
+			// policy or the Run during the call: take the snapshot again, drop
+			// cached reads and recheck the Run this authority reads for.
+			self.resume_inherited().await?;
+			self.snapshot = self.identity.lock_with_mode(&mut self.tx, false).await?;
+			self.clear_read_caches();
+			if self.read_run.is_some() {
+				return crate::apps::identity::services::execution::recheck_run(self).await;
+			}
+			return Ok(());
 		}
 		if self.read_run.is_some() {
 			return crate::apps::identity::services::execution::rejoin_run(self, store).await;
@@ -1249,6 +1258,13 @@ impl Access {
 		self.tx
 			.install(self.pool.begin(&self.identity.tenancy()?).await?);
 		self.snapshot = self.identity.lock_with_mode(&mut self.tx, false).await?;
+		self.clear_read_caches();
+		Ok(())
+	}
+
+	/// Reads cached under a transaction that has ended. What the work left
+	/// out and whether it lists stay, so its caller still reports them.
+	fn clear_read_caches(&mut self) {
 		self.remote_read_cache.clear();
 		self.unavailable_peers.clear();
 		self.checking_reads.clear();
@@ -1257,7 +1273,6 @@ impl Access {
 		self.read_lookups = Default::default();
 		self.cached_runs.clear();
 		self.cached_humans.clear();
-		Ok(())
 	}
 
 	/// Commit the completed authorization checks and release their row locks

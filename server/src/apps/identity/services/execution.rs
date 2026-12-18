@@ -99,6 +99,17 @@ pub(crate) async fn rejoin_run(access: &mut Access, store: &Store) -> Result<()>
 	memory_run_check(access, &run.metadata()).await
 }
 
+/// The Run check of [`rejoin_run`] for an authority inherited under the
+/// Run's lease: the lease keeps its worker authority, so only the Run is read
+/// again on the new transaction.
+pub(crate) async fn recheck_run(access: &mut Access) -> Result<()> {
+	let id = access.read_run.ok_or(Error::Forbidden)?;
+	let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, id, None)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	memory_run_check(access, &run.metadata()).await
+}
+
 async fn memory_run_check(access: &mut Access, run: &crate::domain::RunMetadata) -> Result<()> {
 	let mark = access.call_mark();
 	match access.run_invalidity(run).await? {
