@@ -1449,7 +1449,6 @@ async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_b
 
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 async fn model_memory_mutations_preserve_existing_human_verification(
 	#[future(awt)]
 	#[from(semantic_fixture)]
@@ -1477,6 +1476,12 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 		thread: run.thread_id,
 		participant: Some(participant),
 	};
+	let evidence: aidash_domain::memory::Evidence = serde_json::from_value(
+		journal_for_run(fixture.f.store.pool.fixture_driver(), run.id)
+			.await
+			.expect("generated Run has Journal evidence"),
+	)
+	.unwrap();
 	let context = aidash_server::tool::ToolContext {
 		home: aidash_server::federation::Home::new(fixture.f.clone(), run.clone()),
 		store: fixture.f.store.clone(),
@@ -1500,7 +1505,7 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 				mental_model: None,
 				occurred: None,
 				entities: vec![],
-				evidence: vec![],
+				evidence: vec![evidence.clone()],
 				links: vec![],
 			};
 			memory::mutate(
@@ -1941,7 +1946,7 @@ fn builtin_memory() -> Value {
 /// terminal: nested scenarios pause the parent before the child remembers, and
 /// the Journal provenance Run of the shared fact has completed.
 async fn current_journal(pool: &sqlx::PgPool) -> Option<Value> {
-	use reinhardt::query::{Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query};
+	use reinhardt::query::{Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query};
 	let run: Option<Uuid> = sqlx::query_scalar(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -1957,7 +1962,11 @@ async fn current_journal(pool: &sqlx::PgPool) -> Option<Value> {
 	.fetch_optional(pool)
 	.await
 	.unwrap();
-	let run = run?;
+	journal_for_run(pool, run?).await
+}
+
+async fn journal_for_run(pool: &sqlx::PgPool, run: Uuid) -> Option<Value> {
+	use reinhardt::query::{Alias, Expr, Func, PostgresQueryBuilder, Query};
 	let seq: Option<i64> = sqlx::query_scalar(
 		&Query::select()
 			.expr(Func::min(Expr::col("seq").into()))
