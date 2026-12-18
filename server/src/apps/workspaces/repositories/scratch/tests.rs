@@ -648,15 +648,17 @@ async fn thread_run_loses_scratch_authority_when_starter_is_removed(
 		scratch_space_for_run(&mut adapter, &run, later),
 	)
 	.await
-	.expect("the timestamp update must skip a space held for use")
+	.expect("recording a use must not wait for a space held for use")
 	.unwrap();
 	assert_eq!(resolved, space.id);
+	// #1847: the use is recorded in the heartbeat row, so the Space held
+	// for use neither blocks nor loses it.
 	let last_used = read(&mut **adapter.access.tx, tenant, space.id)
 		.await
 		.unwrap()
 		.unwrap()
 		.last_used_at;
-	assert_eq!(last_used.timestamp_micros(), now.timestamp_micros());
+	assert_eq!(last_used.timestamp_micros(), later.timestamp_micros());
 	holder.rollback().await.unwrap();
 	assert_eq!(
 		scratch_space_for_run(&mut adapter, &run, later)

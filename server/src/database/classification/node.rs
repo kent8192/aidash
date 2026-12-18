@@ -114,7 +114,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "identity_approval_rules" => Subject("subject"),
 		"registry_requests" | "core_requests" => Subject("principal"),
 		"subnode_members" => Link("subnode_id", Subnode),
-		"scratch_space_settings" | "scratch_space_members" => Link("space_id", ScratchSpace),
+		"scratch_space_settings" | "scratch_space_members" | "scratch_space_heartbeats" => Link("space_id", ScratchSpace),
 		"agent_plugin_data" => Link("scratch_space_id", ScratchSpace),
 		"identity_thread_approval_modes" | "thread_queue_limits" => Link("thread_id", Thread),
 		"card_heads" | "card_effects" => Link("card_id", Thread),

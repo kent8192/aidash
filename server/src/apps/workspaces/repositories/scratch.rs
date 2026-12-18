@@ -92,10 +92,10 @@ async fn load_with_lock(
 				"wipe_generation",
 				"wipe_completed_generation",
 				"created_at",
-				"last_used_at",
 			]
 			.map(Alias::new),
 		)
+		.expr_as(last_used_at(), Alias::new("last_used_at"))
 		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("tenant").eq(Expr::value(tenant.to_owned())))
 		.and_where(Expr::col("id").eq(Expr::value(id)));
@@ -325,10 +325,10 @@ async fn list_visible(
 				"wipe_generation",
 				"wipe_completed_generation",
 				"created_at",
-				"last_used_at",
 			]
 			.map(Alias::new),
 		)
+		.expr_as(last_used_at(), Alias::new("last_used_at"))
 		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 		.and_where(Expr::col("node").eq(node.to_owned()))
@@ -401,33 +401,89 @@ async fn list_visible(
 	Ok(spaces)
 }
 
-/// A tool can hold the Space for use across a slow operation. Skip a busy
-/// timestamp rather than queuing every Run behind that tool. The next use
-/// retries the touch. The caller has already checked access and state.
+/// Record a use in the Space's heartbeat row, never the Space row, so a
+/// Tool transaction that records a use does not hold the Space against Pod
+/// cleanup (#1847, ADR 0222). At most one write a minute. A heartbeat
+/// another use is still writing is skipped rather than waited for; the next
+/// use retries. The caller has already checked access and state.
 async fn touch(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 	id: Uuid,
 	now: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
-	let eligible = Query::select()
-		.column("id")
-		.from("scratch_spaces")
+	let active = Query::select()
+		.expr(Expr::val(1))
+		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
 		.and_where(Expr::col("id").eq(Expr::value(id)))
 		.and_where(Expr::col("state").eq("active"))
+		.to_owned();
+	let stale = Query::select()
+		.column("space_id")
+		.from(HEARTBEATS)
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("space_id").eq(Expr::value(id)))
 		.and_where(Expr::col("last_used_at").lt(Expr::value(now - chrono::Duration::minutes(1))))
+		.and_where(Expr::exists(active.clone()))
 		.lock(LockType::NoKeyUpdate)
 		.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
 		.to_owned();
 	let (sql, values) = Query::update()
-		.table(Alias::new("scratch_spaces"))
+		.table(Alias::new(HEARTBEATS))
 		.value(Alias::new("last_used_at"), now)
 		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
-		.and_where(Expr::col("id").in_subquery(eligible))
+		.and_where(Expr::col("space_id").in_subquery(stale))
 		.build(PostgresQueryBuilder);
-	tx.execute(&sql, convert_values(values)).await?;
+	if tx
+		.execute(&sql, convert_values(values))
+		.await?
+		.rows_affected
+		> 0
+	{
+		return Ok(());
+	}
+	// The first use inserts the row. Any heartbeat, fresh or held by
+	// another use, means there is nothing to insert, so only two first uses
+	// at once can meet here.
+	let existing = Query::select()
+		.expr(Expr::val(1))
+		.from(HEARTBEATS)
+		.and_where(Expr::col("space_id").eq(Expr::value(id)))
+		.to_owned();
+	let source = Query::select()
+		.column("id")
+		.column("tenant")
+		.expr(Expr::value(now))
+		.from(Alias::new("scratch_spaces"))
+		.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("state").eq("active"))
+		.and_where(Expr::exists(existing).not())
+		.to_owned();
+	let sql = Query::insert()
+		.into_table(Alias::new(HEARTBEATS))
+		.columns(["space_id", "tenant", "last_used_at"].map(Alias::new))
+		.from_subquery(source)
+		.on_conflict(
+			reinhardt::query::OnConflict::column(Alias::new("space_id"))
+				.do_nothing()
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	tx.execute(&sql, Vec::new()).await?;
 	Ok(())
+}
+
+/// The table a Tool records a Space's use in (#1847).
+const HEARTBEATS: &str = "scratch_space_heartbeats";
+
+/// A Space's last use: the later of its own column and its heartbeat row.
+/// Postgres `GREATEST` ignores the NULL of a Space with no heartbeat yet.
+fn last_used_at() -> Expr {
+	Expr::cust(
+		"GREATEST(\"scratch_spaces\".\"last_used_at\", (SELECT \"h\".\"last_used_at\" FROM \"scratch_space_heartbeats\" AS \"h\" WHERE \"h\".\"space_id\" = \"scratch_spaces\".\"id\"))",
+	)
 }
 
 pub(crate) async fn delete(tx: &mut dyn TransactionExecutor, tenant: &str, id: Uuid) -> Result<()> {
@@ -805,7 +861,7 @@ async fn claim_pending_space_wipe(store: &Store) -> Result<Option<PendingSpaceWi
 		.from(Alias::new("scratch_spaces"))
 		.and_where(Expr::col("wipe_generation").gt(Expr::col("wipe_completed_generation")))
 		.and_where(Expr::col("id").is_not_in(deferred_wipes()))
-		.order_by(Alias::new("last_used_at"), reinhardt::query::Order::Asc)
+		.order_by_expr(last_used_at(), reinhardt::query::Order::Asc)
 		.limit(1)
 		.lock(LockType::NoKeyUpdate)
 		.lock_behavior(reinhardt::query::LockBehavior::SkipLocked)
