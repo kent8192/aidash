@@ -10,7 +10,7 @@ reattaches only devices whose LVM label matches it.
   create GROUP FILE BYTES   new volume group on one new sparse file
   grow FILE BYTES           add a new sparse file to the recorded group
   restore                   boot unit: verify, reattach, activate (idempotent)
-  record GROUP              rewrite the record from the live group
+  record GROUP FILE...      rewrite the record from the live group and its files
   release                   deactivate the group and detach its own devices
 """
 import json
@@ -112,18 +112,19 @@ def locate(record):
     return devices
 
 
-def record(group):
+def record(group, *paths):
     report = json.loads(run(['pvs', '--reportformat', 'json', '-o', 'pv_name,pv_uuid,vg_name,vg_uuid']))
     rows = [row for row in report['report'][0]['pv'] if row['vg_name'] == group]
     if not rows:
         raise SystemExit('volume group {} has no physical volumes'.format(group))
-    loops = json.loads(run(['losetup', '--json', '--list', '-O', 'NAME,BACK-FILE']))['loopdevices']
-    backing = {loop['name']: loop['back-file'] for loop in loops}
+    # The kernel names a loop's file relative to the volume it was opened from,
+    # such as /lib/x.img for the node's /var/lib/x.img, so match by inode instead.
+    owners = {device: str(path) for path in paths for device in attached(path)}
     files = []
     for row in rows:
-        path = backing.get(row['pv_name'])
+        path = owners.get(row['pv_name'])
         if not path:
-            raise SystemExit('{} is not a loop device'.format(row['pv_name']))
+            raise SystemExit('{} is not attached to any of {}'.format(row['pv_name'], ', '.join(map(str, paths))))
         files.append({'path': path, 'bytes': Path(path).stat().st_size, 'pv_uuid': row['pv_uuid']})
     write_json(RECORD, {'group': group, 'vg_uuid': rows[0]['vg_uuid'], 'files': files})
 
@@ -143,7 +144,7 @@ def create(group, path, size):
     device = new_backing_file(path, size)
     write_lvm_config([device])
     run(['vgcreate', group, device])
-    record(group)
+    record(group, path)
     return restore()
 
 
@@ -153,7 +154,7 @@ def grow(path, size):
     device = new_backing_file(path, size)
     write_lvm_config(devices + [device])
     run(['vgextend', current['group'], device])
-    record(current['group'])
+    record(current['group'], *[entry['path'] for entry in current['files']], path)
     return restore()
 
 
@@ -205,9 +206,10 @@ def release():
 
 
 def main(arguments):
-    commands = {'create': (create, 3), 'grow': (grow, 2), 'restore': (restore, 0),
-                'record': (record, 1), 'release': (release, 0)}
-    if not arguments or arguments[0] not in commands or len(arguments) - 1 != commands[arguments[0]][1]:
+    # Argument counts; record takes a group and at least one file.
+    commands = {'create': (create, {3}), 'grow': (grow, {2}), 'restore': (restore, {0}),
+                'record': (record, range(2, 65)), 'release': (release, {0})}
+    if not arguments or arguments[0] not in commands or len(arguments) - 1 not in commands[arguments[0]][1]:
         raise SystemExit(__doc__)
     function, _ = commands[arguments[0]]
     try:

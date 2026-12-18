@@ -51,7 +51,8 @@ class FakeKernel:
             return ''.join('{}: [1]:2 ({})\n'.format(device, loop['path'])
                            for device, loop in sorted(self.loops.items()) if loop['path'] == arguments[1])
         if arguments[0] == '--json':
-            return json.dumps({'loopdevices': [{'name': device, 'back-file': loop['path']}
+            # Like a kind node: the kernel names the file relative to its volume, not the node's path.
+            return json.dumps({'loopdevices': [{'name': device, 'back-file': '/' + Path(loop['path']).name}
                                                for device, loop in self.loops.items()]})
         if arguments[0] == '--detach':
             del self.loops[arguments[1]]
@@ -162,6 +163,22 @@ class KindScratchVolumesTest(unittest.TestCase):
         self.kernel.restart()
         self.assertEqual(volumes.main(['restore']), 0)
         self.assertEqual(self.admitted_devices(), ['/dev/loop0', '/dev/loop1'])
+
+    def test_grow_after_a_restart_records_the_node_paths(self):
+        self.kernel.restart()
+        self.assertEqual(volumes.main(['restore']), 0)
+        second = self.root / 'more.img'
+        self.assertEqual(volumes.main(['grow', str(second), str(2 << 20)]), 0)
+        record = json.loads((self.root / 'record.json').read_text())
+        self.assertEqual([entry['path'] for entry in record['files']], [str(self.first), str(second)])
+
+    def test_record_adopts_a_live_group_from_named_files(self):
+        (self.root / 'record.json').unlink()
+        self.assertEqual(volumes.main(['record', 'scratch_group', str(self.first)]), 0)
+        record = json.loads((self.root / 'record.json').read_text())
+        self.assertEqual(record['files'][0]['path'], str(self.first))
+        with self.assertRaisesRegex(SystemExit, 'is not attached to any of'):
+            volumes.main(['record', 'scratch_group', str(self.root / 'other.img')])
 
     def test_create_refuses_a_node_that_already_has_a_record(self):
         with self.assertRaises(SystemExit):
