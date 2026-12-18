@@ -148,13 +148,9 @@ impl Work {
 					.participants
 					.iter()
 					.any(|p| p.id() == dest.holder && p.kind() == ParticipantKind::Node);
-				if to_node
-					&& source_pieces
-						.iter()
-						.any(|piece| piece.holder != dest.holder)
-				{
+				if to_node {
 					return Err(format!(
-						"Destination holder {:?} is a Node; a migration cannot hand work to a Node. Give the work to a local Participant, which can delegate it to the Node.",
+						"Destination holder {:?} is a Node; omit unchanged Node work from the mapping or give it to a local Participant that can delegate it.",
 						dest.holder
 					));
 				}
@@ -931,6 +927,32 @@ mod tests {
 			.unwrap_err();
 		assert!(err.contains("is a Node"));
 		assert_eq!(serde_json::to_value(&work).unwrap(), snapshot);
+
+		let mut delegated = Work::default();
+		delegated.handoff(&node_doc, "root").unwrap();
+		delegated.ask(&node_doc, "a", "an", "n", "review").unwrap();
+		delegated.identify(2);
+		let piece = delegated
+			.pieces()
+			.into_iter()
+			.find(|p| p.holder == "n")
+			.unwrap()
+			.id;
+		let before = serde_json::to_value(&delegated).unwrap();
+		let err = delegated
+			.migrate(
+				&node_doc,
+				&plan(
+					"keep-node",
+					vec![mapping(
+						vec![piece.as_str()],
+						vec![dest("n", "continue review", vec![])],
+					)],
+				),
+			)
+			.unwrap_err();
+		assert!(err.contains("is a Node"), "{err}");
+		assert_eq!(serde_json::to_value(&delegated).unwrap(), before);
 
 		// 3. Circular wait created by moving an Ask onto a waiting ancestor.
 		let ask_doc = make_doc(
