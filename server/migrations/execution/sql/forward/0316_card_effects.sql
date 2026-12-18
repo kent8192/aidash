@@ -7,6 +7,9 @@
 -- and row level security.
 SET LOCAL aidash.scope = 'deployment';
 
+-- An arrival time the model leaves to the database.
+ALTER TABLE public.card_effects ALTER COLUMN created_at SET DEFAULT CURRENT_TIMESTAMP;
+
 ALTER TABLE public.card_effects
     ADD CONSTRAINT card_effects_threads_fkey FOREIGN KEY (tenant, card_id)
         REFERENCES public.threads (tenant, id) ON DELETE CASCADE ON UPDATE RESTRICT,
