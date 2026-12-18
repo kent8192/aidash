@@ -2406,7 +2406,7 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0311_policy_probe")
+		.get_migration("execution", "0312_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
@@ -12955,6 +12955,8 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 	fixture
 		.migrate_excluding(&[("execution", "0311_run_leases")])
 		.await;
+	// The copied leases root at their Tenant (run_leases_tenant_fkey).
+	fixture.tenant_root("acme").await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
 	// Postgres keeps microseconds; compare what it can store.
 	let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 6);
