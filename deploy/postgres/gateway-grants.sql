@@ -84,6 +84,22 @@ BEGIN
   CROSS JOIN LATERAL unnest(relations) AS t(rel)
   WHERE to_regclass(format('public.%I', rel)) IS NOT NULL
   LOOP
+    -- A migration test may stop the history before a granted column exists
+    -- (`causes` arrives in execution 0310). Skip that grant loudly; a
+    -- migration that reaches head grants it.
+    IF EXISTS (
+      SELECT 1
+      FROM regexp_matches(g.privileges, '\(([^)]*)\)', 'g') AS list(cols)
+      CROSS JOIN LATERAL unnest(string_to_array(list.cols[1], ',')) AS col(name)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = format('public.%I', g.rel)::regclass
+          AND attname = btrim(col.name) AND NOT attisdropped
+      )
+    ) THEN
+      RAISE WARNING 'gateway grant to % on % skipped: a column in (%) does not exist', g.role_name, g.rel, g.privileges;
+      CONTINUE;
+    END IF;
     IF g.privileges LIKE '%UPDATE (%' THEN
       EXECUTE format('REVOKE UPDATE ON TABLE public.%I FROM %I', g.rel, g.role_name);
     END IF;
