@@ -66,7 +66,7 @@ fn local_run_record(
 		provider_container: None,
 		step: 0,
 		revision: 0,
-		causes: Default::default(),
+		causes: serde_json::json!({}).into(),
 		lease_owner: None,
 		lease_until: None,
 		created_at: Utc::now(),

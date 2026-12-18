@@ -55,7 +55,8 @@ impl Run {
 					&crate::domain::RecoveryState::default(),
 				)?),
 			)
-			.value_expr(Alias::new("error"), Expr::value(None::<String>))
+			// A completed Run no longer waits; its end and last retry error stay.
+			.value_expr(Alias::new("causes"), Expr::cust("causes - 'current_wait'"))
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(reinhardt::query::Expr::value(1_i64)),

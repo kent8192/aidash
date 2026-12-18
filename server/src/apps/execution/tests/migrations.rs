@@ -12927,3 +12927,134 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 		.unwrap();
 	rollback.rollback().await.unwrap();
 }
+
+/// A Run paused or ended before #1848 keeps its reason in `causes`, so a
+/// resumed Deployment still finds Runs paused by a Budget, a tenant deletion
+/// or an identity check. Rolling back puts the text back in `error`.
+#[rstest]
+#[tokio::test]
+async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0310_run_causes")])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let budget = "Egress Budget Hard Limit reached; raise the limit, then resume the Run";
+	let rows = [
+		("PAUSED", "WAITING", Some(budget)),
+		("PAUSED", "READY", Some("tenant deleted")),
+		("PAUSED", "READY", Some("identity status unavailable")),
+		("ACTIVE", "FAILED", Some("duplicate key value")),
+		("CANCELLED", "CANCELLED", Some("tenant deleted")),
+		("ACTIVE", "THINKING", Some("provider timed out")),
+		("ACTIVE", "READY", Some("execution.queued")),
+		("ACTIVE", "COMPLETED", None),
+	]
+	.map(|(control, phase, error)| (Uuid::new_v4(), control, phase, error));
+	// Seed beside the Run triggers, which need a Task and a Thread this
+	// history does not otherwise create.
+	let mut seed = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL session_replication_role = replica")
+		.execute(&mut *seed)
+		.await
+		.unwrap();
+	for &(id, control, phase, error) in &rows {
+		let insert = Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"control_source",
+					"context",
+					"pending",
+					"error",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				id.into(),
+				"acme".into(),
+				Uuid::new_v4().into(),
+				Uuid::new_v4().into(),
+				"acme".into(),
+				"aidash://migration/acme".into(),
+				"agent".into(),
+				"1".into(),
+				phase.into(),
+				control.into(),
+				"tenant".into(),
+				json!([]).into(),
+				json!({}).into(),
+				error.map(str::to_owned).into(),
+			])
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&insert).execute(&mut *seed).await.unwrap();
+	}
+	seed.commit().await.unwrap();
+
+	fixture.migrate().await;
+
+	let causes = |id: Uuid| {
+		let pool = pool.clone();
+		async move {
+			let select = Query::select()
+				.column(Alias::new("causes"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder);
+			sqlx::query_scalar::<_, serde_json::Value>(&select)
+				.fetch_one(&pool)
+				.await
+				.unwrap()
+		}
+	};
+	let wait = |kind: &str, detail: &str| json!({"current_wait": {"kind": kind, "detail": detail}});
+	let end =
+		|kind: &str, detail: &str| json!({"terminal_cause": {"kind": kind, "detail": detail}});
+	let expected = [
+		wait("budget", budget),
+		wait("person", "tenant deleted"),
+		wait("identity_status", "identity status unavailable"),
+		end("harness_failure", "duplicate key value"),
+		end("cancelled", "tenant deleted"),
+		// A Run that is not paused gets its wait from its next worker.
+		json!({}),
+		json!({}),
+		json!({}),
+	];
+	for ((id, control, phase, _), expected) in rows.iter().zip(expected) {
+		assert_eq!(causes(*id).await, expected, "{control} {phase}");
+	}
+
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0310_run_causes")])
+		.await
+		.unwrap();
+	for &(id, control, phase, error) in &rows[..5] {
+		let select = Query::select()
+			.column(Alias::new("error"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
+			.to_string(PostgresQueryBuilder);
+		let restored: Option<String> = sqlx::query_scalar(&select).fetch_one(&pool).await.unwrap();
+		assert_eq!(restored.as_deref(), error, "{control} {phase}");
+	}
+}

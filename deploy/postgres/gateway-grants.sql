@@ -60,7 +60,7 @@ BEGIN
     ('aidash_egress', 'SELECT, INSERT, UPDATE, DELETE', ARRAY['egress_scope_connections']),
     ('aidash_egress', 'SELECT, INSERT, UPDATE (sent_bytes, received_bytes, cost_nanocredits)', ARRAY['egress_usage_daily']),
     ('aidash_egress', 'SELECT, INSERT, UPDATE (spent_nanocredits, unpriced_calls)', ARRAY['budget_spend']),
-    ('aidash_egress', 'SELECT, UPDATE (pending, control, error, revision, control_revision, control_source, updated_at)', ARRAY['task_executions']),
+    ('aidash_egress', 'SELECT, UPDATE (pending, control, causes, revision, control_revision, control_source, updated_at)', ARRAY['task_executions']),
     ('aidash_egress', 'SELECT, UPDATE (state)', ARRAY['dependency_outages']),
     ('aidash_preview', 'SELECT', ARRAY['reinhardt_migrations','core_previews','human_requests','authorization_execution','node_registrations','authorization_peer_mappings','authorization_remote_admissions','deployment_key_rollovers','dashboard_mappings']),
     ('aidash_preview', 'SELECT (name, tenant)', ARRAY['node_names']),
@@ -77,7 +77,7 @@ BEGIN
     ('aidash_preview', 'SELECT, UPDATE', ARRAY['core_live_previews']),
     ('aidash_preview', 'SELECT, UPDATE (disabled_at)', ARRAY['dashboard_identities']),
     ('aidash_preview', 'SELECT, UPDATE (revoked_at)', ARRAY['dashboard_sessions']),
-    ('aidash_preview', 'SELECT, UPDATE (error)', ARRAY['task_executions']),
+    ('aidash_preview', 'SELECT, UPDATE (causes)', ARRAY['task_executions']),
     ('aidash_preview', 'SELECT (tenant, coalesced, run_id, remote_grant_id, subject, action, resource_kind, resource_id, revision)', ARRAY['authorization_decisions']),
     ('aidash_preview', 'INSERT', ARRAY['authorization_decisions'])
   ) AS acl(role_name, privileges, relations)
