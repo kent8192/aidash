@@ -14,15 +14,18 @@ use crate::ports::{
 use aidash_domain::capabilities::Digest;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 
 type Result<T> = std::result::Result<T, ExecutionPodError>;
 
-/// A line search reads at most this much of one file; a larger file is skipped,
-/// as the Runner skips files it cannot read as text.
-const SEARCH_FILE_BYTES: u64 = 4 << 20;
-/// A matched line is cut to this many bytes and marked truncated.
-const SNIPPET_BYTES: usize = 500;
+const MAX_LINE: u64 = (1 << 20) + 1;
+const SNIPPET_CHARS: usize = 2000;
+
+fn manifest_order(path: &str) -> (Vec<&str>, &str) {
+	let mut parts: Vec<_> = path.split('/').collect();
+	let name = parts.pop().unwrap_or_default();
+	(parts, name)
+}
 
 /// One stored file: its content digest and size.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,20 +64,8 @@ fn under(path: &str, root: &str) -> bool {
 	is_tree_root(root) || path == root || path.starts_with(&format!("{root}/"))
 }
 
-fn glob(pattern: &str) -> Result<regex::Regex> {
-	let mut expression = String::from("^");
-	for character in pattern.chars() {
-		match character {
-			'*' => expression.push_str(".*"),
-			'?' => expression.push('.'),
-			other => expression.push_str(&regex::escape(&other.to_string())),
-		}
-	}
-	expression.push('$');
-	regex::RegexBuilder::new(&expression)
-		.size_limit(1 << 20)
-		.build()
-		.map_err(|_| refused("invalid glob"))
+fn glob(pattern: &str) -> Result<globset::GlobMatcher> {
+	super::files::glob_matcher(pattern).map_err(|_| refused("invalid glob"))
 }
 
 impl StoredTree {
@@ -128,13 +119,68 @@ impl StoredTree {
 		})
 	}
 
-	pub fn file_manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult> {
-		let include: Vec<regex::Regex> = request
+	async fn ignored(
+		&self,
+		path: &str,
+		names: &[String],
+		cache: &mut BTreeMap<String, ignore::gitignore::Gitignore>,
+	) -> Result<bool> {
+		if names.is_empty() {
+			return Ok(false);
+		}
+		let parts: Vec<_> = path.split('/').collect();
+		for end in 1..=parts.len() {
+			let mut ignored = false;
+			for depth in 0..end {
+				let dir = parts[..depth].join("/");
+				if !cache.contains_key(&dir) {
+					let mut builder = ignore::gitignore::GitignoreBuilder::new("");
+					for name in names {
+						let rule_path = if dir.is_empty() {
+							name.clone()
+						} else {
+							format!("{dir}/{name}")
+						};
+						if let Some(file) = self.files.get(&rule_path) {
+							if file.size > 1 << 20 {
+								return Err(refused("ignore file exceeds limit"));
+							}
+							let bytes = self.bytes(file, 0, file.size).await?;
+							if let Ok(text) = std::str::from_utf8(&bytes) {
+								for line in text.lines() {
+									builder
+										.add_line(None, line)
+										.map_err(|_| refused("invalid ignore rule"))?;
+								}
+							}
+						}
+					}
+					cache.insert(
+						dir.clone(),
+						builder
+							.build()
+							.map_err(|_| refused("invalid ignore rules"))?,
+					);
+				}
+				let matched = cache[&dir].matched(parts[depth..end].join("/"), end < parts.len());
+				if !matched.is_none() {
+					ignored = matched.is_ignore();
+				}
+			}
+			if ignored {
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
+	pub async fn file_manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult> {
+		let include: Vec<globset::GlobMatcher> = request
 			.include
 			.iter()
 			.map(|g| glob(g))
 			.collect::<Result<_>>()?;
-		let exclude: Vec<regex::Regex> = request
+		let exclude: Vec<globset::GlobMatcher> = request
 			.exclude
 			.iter()
 			.map(|g| glob(g))
@@ -142,17 +188,25 @@ impl StoredTree {
 		let limit = request.max_files.map_or(usize::MAX, |n| n as usize);
 		let mut files = Vec::new();
 		let mut truncated = false;
-		for (path, file) in &self.files {
+		let mut rules = BTreeMap::new();
+		let mut entries: Vec<_> = self.files.iter().collect();
+		entries.sort_by_cached_key(|(path, _)| manifest_order(path));
+		let after = request.after.as_deref().map(manifest_order);
+		for (path, file) in entries {
 			if !under(path, &request.root)
-				|| request
-					.after
-					.as_deref()
-					.is_some_and(|after| path.as_str() <= after)
+				|| after
+					.as_ref()
+					.is_some_and(|cursor| &manifest_order(path) <= cursor)
 			{
 				continue;
 			}
 			let included = include.iter().any(|g| g.is_match(path));
-			if !included && exclude.iter().any(|g| g.is_match(path)) {
+			if !included
+				&& (exclude.iter().any(|g| g.is_match(path))
+					|| self
+						.ignored(path, &request.ignore_files, &mut rules)
+						.await?)
+			{
 				continue;
 			}
 			if files.len() == limit {
@@ -184,79 +238,140 @@ impl StoredTree {
 
 	pub async fn file_search(&self, request: &FileSearchRequest) -> Result<FileSearchResult> {
 		let pattern = if request.regex {
-			regex::RegexBuilder::new(&request.pattern)
-				.size_limit(1 << 20)
-				.build()
-				.map_err(|_| refused("invalid regular expression"))?
+			Some(
+				fancy_regex::RegexBuilder::new(&request.pattern)
+					.backtrack_limit(100_000)
+					.delegate_size_limit(1 << 20)
+					.build()
+					.map_err(|_| refused("invalid regular expression"))?,
+			)
 		} else {
-			regex::RegexBuilder::new(&regex::escape(&request.pattern))
-				.build()
-				.map_err(|_| refused("invalid pattern"))?
+			None
 		};
 		let glob = request.glob.as_deref().map(glob).transpose()?;
 		let started = Instant::now();
 		let mut matches = Vec::new();
-		let max = request.max_results as usize;
-		for (path, file) in &self.files {
-			if let Some(after) = &request.after
-				&& path.as_str() < after.path.as_str()
+		let mut truncated = false;
+		let mut scanned = false;
+		let mut entries: Vec<_> = self.files.iter().collect();
+		entries.sort_by(|(a, _), (b, _)| a.split('/').cmp(b.split('/')));
+		for (path, file) in entries {
+			if request
+				.after
+				.as_ref()
+				.is_some_and(|after| path.split('/').lt(after.path.split('/')))
+				|| request
+					.path
+					.as_deref()
+					.is_some_and(|root| !under(path, root))
+				|| glob.as_ref().is_some_and(|g| !g.is_match(path))
 			{
 				continue;
 			}
-			if !request.path.as_deref().is_none_or(|root| under(path, root))
-				|| !glob.as_ref().is_none_or(|g| g.is_match(path))
-				|| file.size > SEARCH_FILE_BYTES
-			{
-				continue;
+			let skip = request
+				.after
+				.as_ref()
+				.filter(|a| a.path == *path)
+				.map_or(0, |a| a.line);
+			let mut reader = BufReader::new(
+				self.blobs
+					.get(&self.tenant, file.digest, None)
+					.await
+					.map_err(transport)?
+					.ok_or_else(|| refused("the stored file is no longer available"))?,
+			);
+			let mut raw = Vec::new();
+			let mut number = 0;
+			let mut skipping = false;
+			let mut batch = Vec::new();
+			let mut next = None;
+			// Keep hits provisional until the entire file passes text validation.
+			loop {
+				raw.clear();
+				let n = (&mut reader)
+					.take(MAX_LINE)
+					.read_until(b'\n', &mut raw)
+					.await
+					.map_err(|e| {
+						transport(crate::Error::upstream(
+							crate::upstream::Service::BlobStore,
+							"search stored file",
+							e,
+						))
+					})?;
+				if n == 0 {
+					break;
+				}
+				if !skipping {
+					number += 1;
+				}
+				if raw.contains(&0) {
+					batch.clear();
+					next = None;
+					break;
+				}
+				let continues = n as u64 == MAX_LINE && !raw.ends_with(b"\n");
+				if skipping || continues {
+					skipping = continues;
+					truncated = true;
+					continue;
+				}
+				let Ok(line) = std::str::from_utf8(&raw) else {
+					batch.clear();
+					next = None;
+					break;
+				};
+				if number <= skip || next.is_some() {
+					continue;
+				}
+				if scanned
+					&& (number == skip + 1 || number % 64 == 0)
+					&& started.elapsed().as_secs() >= request.seconds.max(1)
+				{
+					next = Some(SearchPosition {
+						path: path.clone(),
+						line: number - 1,
+					});
+					continue;
+				}
+				scanned = true;
+				let line = line.trim_end_matches(['\r', '\n']);
+				let found = match &pattern {
+					Some(re) => re
+						.is_match(line)
+						.map_err(|_| refused("regular expression exceeded its search limit"))?,
+					None => line.contains(&request.pattern),
+				};
+				if !found {
+					continue;
+				}
+				if matches.len() + batch.len() == request.max_results as usize {
+					next = Some(SearchPosition {
+						path: path.clone(),
+						line: number - 1,
+					});
+					continue;
+				}
+				let text: String = line.chars().take(SNIPPET_CHARS).collect();
+				batch.push(FileMatch {
+					path: path.clone(),
+					line: number,
+					truncated: text.len() < line.len(),
+					text,
+				});
 			}
-			if started.elapsed().as_secs() >= request.seconds.max(1) {
+			matches.extend(batch);
+			if next.is_some() {
 				return Ok(FileSearchResult {
 					matches,
 					truncated: true,
-					next: Some(SearchPosition {
-						path: path.clone(),
-						line: 0,
-					}),
-				});
-			}
-			let bytes = self.bytes(file, 0, file.size).await?;
-			let Ok(text) = std::str::from_utf8(&bytes) else {
-				continue;
-			};
-			let skip = match &request.after {
-				Some(after) if after.path == *path => after.line,
-				_ => 0,
-			};
-			for (index, line) in text.lines().enumerate() {
-				let number = index as u64 + 1;
-				if number <= skip || !pattern.is_match(line) {
-					continue;
-				}
-				if matches.len() == max {
-					return Ok(FileSearchResult {
-						matches,
-						truncated: true,
-						next: Some(SearchPosition {
-							path: path.clone(),
-							line: number - 1,
-						}),
-					});
-				}
-				let mut end = line.len().min(SNIPPET_BYTES);
-				while !line.is_char_boundary(end) {
-					end -= 1;
-				}
-				matches.push(FileMatch {
-					path: path.clone(),
-					line: number,
-					text: line[..end].to_owned(),
-					truncated: end < line.len(),
+					next,
 				});
 			}
 		}
 		Ok(FileSearchResult {
 			matches,
-			truncated: false,
+			truncated,
 			next: None,
 		})
 	}
@@ -336,7 +451,7 @@ impl crate::ports::capabilities::execution_pod::ExecutionPodRuntime for StoredTr
 		Err(refused("a stored tree is read-only"))
 	}
 	async fn file_manifest(&self, request: &FileManifestRequest) -> Result<FileManifestResult> {
-		StoredTree::file_manifest(self, request)
+		StoredTree::file_manifest(self, request).await
 	}
 	async fn preview_start(
 		&self,

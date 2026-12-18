@@ -530,19 +530,11 @@ fn within_bytes(matches: impl Iterator<Item = Value>, max_bytes: usize) -> (Vec<
 }
 
 /// A shell-style glob over a whole path, as the Runner's search uses.
-fn glob_matcher(glob: &str) -> Result<regex::Regex> {
-	let mut pattern = String::from("^");
-	for character in glob.chars() {
-		match character {
-			'*' => pattern.push_str(".*"),
-			'?' => pattern.push('.'),
-			other => pattern.push_str(&regex::escape(&other.to_string())),
-		}
-	}
-	pattern.push('$');
-	regex::RegexBuilder::new(&pattern)
-		.size_limit(65536)
+pub(super) fn glob_matcher(glob: &str) -> Result<globset::GlobMatcher> {
+	globset::GlobBuilder::new(glob)
+		.backslash_escape(false)
 		.build()
+		.map(|pattern| pattern.compile_matcher())
 		.map_err(|_| Error::Invalid("INVALID_GLOB".into()))
 }
 
