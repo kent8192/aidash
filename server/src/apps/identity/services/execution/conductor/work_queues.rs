@@ -7031,7 +7031,7 @@ async fn notify_breaker_hold(
 }
 
 /// Whether the team's Conductor Run may call `queue_resume`.
-async fn conductor_may_resume(
+pub(crate) async fn conductor_may_resume(
 	tx: &mut crate::database::native::Transaction,
 	conductor: Option<Uuid>,
 ) -> Result<bool> {
