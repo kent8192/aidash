@@ -231,20 +231,19 @@ fn source_plan() -> Value {
 
 /// A Conductor with an agreed Goal, parked on a question to the requester, so
 /// a test can drive its tools through `StepAuthority`.
+fn parked_script() -> Vec<Value> {
+	vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("task_plan_read", json!({})),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
+		),
+	]
+}
+
 async fn parked_conductor(fixture: &common::ApplicationFixture) -> (Scenario, Run) {
-	let scenario = Scenario::open(
-		fixture,
-		false,
-		vec![
-			call("goal_propose", json!({"goal":"Check the report."})),
-			call("task_plan_read", json!({})),
-			call(
-				"human_request",
-				json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
-			),
-		],
-	)
-	.await;
+	let scenario = Scenario::open(fixture, false, parked_script()).await;
 	let root = scenario.until(RunPhase::Waiting).await;
 	(scenario, root)
 }
@@ -407,7 +406,8 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (scenario, root) = parked_conductor(&fixture).await;
+	let scenario = Scenario::open_in_named_space(&fixture, parked_script()).await;
+	let root = scenario.until(RunPhase::Waiting).await;
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
 	let (status, mode) = admin
 		.send(
@@ -434,6 +434,17 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	let card: Uuid =
 		serde_json::from_value(scenario.card().await["task_plan"]["cards"]["source"].clone())
 			.unwrap();
+	let (status, detail) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(
+		detail["thread"]["scratch_space_id"],
+		json!(scenario.space.unwrap())
+	);
 	assert_eq!(mode_of(&scenario, card).await.as_deref(), Some("dont_ask"));
 	let members: Vec<Uuid> =
 		sqlx::query_scalar("SELECT id FROM threads WHERE card_thread_id = $1 AND id <> $1")

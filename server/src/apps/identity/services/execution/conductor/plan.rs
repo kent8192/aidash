@@ -1168,10 +1168,10 @@ async fn create_subnode_thread(
 	let resource = access.thread(run.thread_id).await?;
 	access.require(&resource, "task.create").await?;
 	let id = Uuid::new_v4();
-	let space = crate::apps::workspaces::repositories::scratch::default_space_id(
+	let space = crate::apps::workspaces::repositories::scratch::thread_space_id(
 		&mut **access.tx,
 		&tenant,
-		run.node.as_str(),
+		run.thread_id,
 	)
 	.await?;
 	f.store
