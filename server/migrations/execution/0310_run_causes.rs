@@ -39,4 +39,13 @@ pub(super) fn migration() -> Migration {
 			column: "error".into(),
 			old_definition: Some(ColumnDefinition::new("error", FieldType::Text)),
 		})
+		// Dropping `error` drops the partial index of Runs paused for an
+		// identity check, which matched on its text. The index comes back on
+		// the wait's kind; reversing it drops this one, and the backfill's
+		// reverse restores the old one once `error` is back. A partial index
+		// needs RunSQL.
+		.add_operation(Operation::RunSQL {
+			sql: include_str!("sql/forward/0310_run_causes_index.sql").into(),
+			reverse_sql: Some(include_str!("sql/backward/0310_run_causes_index.sql").into()),
+		})
 }
