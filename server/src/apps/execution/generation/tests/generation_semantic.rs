@@ -1537,9 +1537,13 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 				)
 				.await;
 			if verification == Verification::Unverified {
-				result.unwrap();
+				let reply = result.unwrap();
+				assert!(reply.get("error").is_none(), "{reply}");
 			} else {
-				assert!(matches!(result, Err(aidash_server::Error::Forbidden)));
+				assert_eq!(
+					result.unwrap(),
+					json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}})
+				);
 			}
 			let expected_revision = if verification == Verification::Unverified {
 				2
@@ -1554,9 +1558,13 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 				)
 				.await;
 			if verification == Verification::Unverified {
-				result.unwrap();
+				let reply = result.unwrap();
+				assert!(reply.get("error").is_none(), "{reply}");
 			} else {
-				assert!(matches!(result, Err(aidash_server::Error::Forbidden)));
+				assert_eq!(
+					result.unwrap(),
+					json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}})
+				);
 			}
 			let row = native::query(
 				&Query::select()
