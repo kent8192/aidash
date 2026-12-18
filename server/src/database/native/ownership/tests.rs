@@ -9,7 +9,7 @@ use uuid::Uuid;
 #[tokio::test]
 async fn work_beside_a_held_transaction_is_an_explicit_protocol() {
 	// Act
-	let inside = beside(async { independent() }).await;
+	let inside = beside("test", async { independent() }).await;
 	let outside = independent();
 
 	// Assert
@@ -49,7 +49,7 @@ async fn a_transaction_beside_a_held_one_refuses_its_locks(#[future] database: D
 
 	// Act
 	let started = Instant::now();
-	let refused = beside(async {
+	let refused = beside("test", async {
 		let mut tx = pool.begin(&scope).await?;
 		let updated = native::query("UPDATE beside_probe SET id = id WHERE id = $1")
 			.bind(row)

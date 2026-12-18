@@ -207,11 +207,14 @@ async fn context(
 	let authority = ScratchAuthority::new(store.clone(), policy.clone());
 	let credential = authority.credential(tenant, space.id, run).await?;
 	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
-	// use goes on (ADR 0163).
-	let browser_credential = authority
-		.browser_credential(tenant, space.id, run)
-		.await
-		.unwrap_or_default();
+	// use goes on (ADR 0163). A busy database is a wait, not a missing browser: beside a held
+	// transaction this lookup is refused quickly (#1847), and dropping the credential then
+	// would leave browser tools refusing for the rest of the call.
+	let browser_credential = match authority.browser_credential(tenant, space.id, run).await {
+		Ok(credential) => credential,
+		Err(error) if error.is_transient_database() => return Err(error),
+		Err(_) => String::new(),
+	};
 	let runner =
 		crate::apps::execution::repositories::task_pods::bound_runner(store, tenant, binding)
 			.await?;
@@ -340,15 +343,18 @@ pub(crate) async fn context_for_tool(
 	// issued on their own connections while this authority holds the Space.
 	// Neither may wait on what the authority holds (ADR 0220, #1847).
 	Ok(Some(
-		crate::database::native::beside(context(
-			store,
-			&policy,
-			&space,
-			&tenant,
-			run.id,
-			run.task_id,
-			allocate,
-		))
+		crate::database::native::beside(
+			"tool_pod_context",
+			context(
+				store,
+				&policy,
+				&space,
+				&tenant,
+				run.id,
+				run.task_id,
+				allocate,
+			),
+		)
 		.await?,
 	))
 }
@@ -373,9 +379,10 @@ pub(crate) async fn inspection_context(
 		return Err(NativeError::Forbidden.into());
 	}
 	// See `context_for_tool`: the lookup must not wait on this authority.
-	Ok(crate::database::native::beside(context(
-		store, &policy, &space, &tenant, run.id, target, false,
-	))
+	Ok(crate::database::native::beside(
+		"inspection_pod_context",
+		context(store, &policy, &space, &tenant, run.id, target, false),
+	)
 	.await?)
 }
 

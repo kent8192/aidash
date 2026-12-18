@@ -50,9 +50,20 @@ pub(in crate::database) fn is_beside() -> bool {
 /// each lock, so it never waits on a resource that is released only when
 /// the caller's transaction ends. A refusal surfaces as a transient database
 /// error, and the caller ends its transaction before it tries again.
+///
+/// The held-transaction reports do not count this work, since its waits are
+/// bounded. `aidash_beside_seconds`, labelled by `site`, records how long it
+/// ran instead, so time spent beside held rows stays visible (#1847).
 /// Boxed and not an `async fn`, like [`crate::database::held::flow`].
-pub(crate) fn beside<F: Future>(work: F) -> impl Future<Output = F::Output> {
-	USE.scope(Use::Beside, Box::pin(work))
+pub(crate) fn beside<F: Future>(site: &'static str, work: F) -> impl Future<Output = F::Output> {
+	let work = USE.scope(Use::Beside, Box::pin(work));
+	async move {
+		let started = std::time::Instant::now();
+		let output = work.await;
+		metrics::histogram!("aidash_beside_seconds", "site" => site)
+			.record(started.elapsed().as_secs_f64());
+		output
+	}
 }
 
 pub(crate) async fn borrowed<F: Future>(work: F) -> F::Output {
