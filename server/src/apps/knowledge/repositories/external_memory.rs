@@ -50,6 +50,13 @@ impl RunSources {
 	/// The invocation ledger retains provenance when the corresponding Journal
 	/// events expire. Plugin MCP rounds store the model-facing alias in their input.
 	pub(super) async fn load(lease: &mut Lease<'_>, run: &Run) -> Result<Self> {
+		Self::load_with_tx(&mut **lease.tx(), run).await
+	}
+
+	pub(crate) async fn load_with_tx(
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		run: &Run,
+	) -> Result<Self> {
 		let known = tool_aliases(run);
 		let invocations = native::query(
 			&Query::select()
@@ -71,7 +78,7 @@ impl RunSources {
 				.limit(10_001)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(&mut **lease.tx())
+		.fetch_all(tx)
 		.await?;
 		if invocations.len() > 10_000 {
 			return Err(Error::Invalid(

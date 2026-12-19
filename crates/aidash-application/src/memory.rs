@@ -1,4 +1,6 @@
 //! Native retain/recall/derived-memory/reflect orchestration adapted from Hindsight.
+pub mod dreaming;
+pub mod synthesis;
 use crate::{Error, Result, ports::memory::*};
 use aidash_domain::{memory::*, registry::EntityRef};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +18,7 @@ pub struct Retained {
 /// the host dropped because it could not admit them.
 #[derive(Debug, Clone)]
 pub struct Learned {
+	pub facts: Vec<Content>,
 	pub candidates: Vec<Candidate>,
 	pub dropped: usize,
 }
@@ -308,6 +311,7 @@ impl Engine<'_> {
 			candidates: scope
 				.propose(bank, source, &extracted.facts, &self.policy.bounds)
 				.await?,
+			facts: extracted.facts,
 			dropped: extracted.dropped.len(),
 		})
 	}

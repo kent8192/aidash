@@ -159,6 +159,8 @@ pub enum Error {
 	ProviderUnbound { provider: String },
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
+	#[error("journal_expired")]
+	JournalExpired,
 	#[error("{message}")]
 	BudgetExhausted { stop: bool, message: String },
 	#[error("{0}")]
@@ -254,6 +256,8 @@ impl Error {
 					s.as_str(),
 					"tenant_configurator_administrator_required"
 						| "tenant_configurator_remote_grant_forbidden"
+				) || s.starts_with(
+					aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
 				) =>
 			{
 				(StatusCode::FORBIDDEN, s.clone())
@@ -334,6 +338,7 @@ impl Error {
 			| Self::SemanticUnavailable
 			| Self::MemoryClosed
 			| Self::OrchestrationUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+			Self::JournalExpired => (StatusCode::GONE, self.to_string()),
 			Self::ProviderUnbound { .. } => (StatusCode::CONFLICT, self.to_string()),
 			Self::BudgetExhausted { .. } => (StatusCode::PAYMENT_REQUIRED, self.to_string()),
 			Self::RemoteSemantic(reason) => (
@@ -471,6 +476,7 @@ impl Error {
 			Self::Plan(aidash_domain::plan_connections::Failure::Unavailable(reason)) => {
 				json!({"error": message, "code": reason})
 			}
+			Self::JournalExpired => json!({"error": message, "code": "journal_expired"}),
 			Self::MediaDecoderBusy => json!({"error": message, "code": "media_decoder_busy"}),
 			Self::MediaDecodeTimeout => json!({"error": message, "code": "media_decode_timeout"}),
 			Self::PodOutage(outage) => json!({"error":message,"code":outage.code.to_string()}),
@@ -484,6 +490,25 @@ impl Error {
 			Self::ScratchSettings(refusal) => {
 				use crate::apps::workspaces::serializers::scratch::ScratchSettingsError;
 				json!(ScratchSettingsError::new(&message, refusal))
+			}
+			Self::Invalid(s)
+				if s.starts_with(
+					aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
+				) =>
+			{
+				let blocked_reasons: Vec<&str> = s
+					.strip_prefix(
+						aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
+					)
+					.unwrap_or("")
+					.split(',')
+					.filter(|part| !part.is_empty())
+					.collect();
+				json!({
+					"error": s,
+					"code": "episode_promotion_blocked",
+					"blocked_reasons": blocked_reasons,
+				})
 			}
 			Self::Invalid(s)
 				if matches!(
@@ -812,6 +837,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			ApplicationError::SemanticUnavailable => Self::SemanticUnavailable,
 			ApplicationError::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			ApplicationError::JournalExpired => Self::JournalExpired,
 			ApplicationError::MemoryClosed => Self::MemoryClosed,
 			ApplicationError::BudgetExhausted { stop, message } => {
 				Self::BudgetExhausted { stop, message }
@@ -1024,6 +1050,7 @@ impl From<Error> for aidash_application::Error {
 			}
 			Error::SemanticUnavailable => Self::SemanticUnavailable,
 			Error::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			Error::JournalExpired => Self::JournalExpired,
 			Error::MemoryClosed => Self::MemoryClosed,
 			Error::BudgetExhausted { stop, message } => Self::BudgetExhausted { stop, message },
 			Error::IdentityStatusUnavailable => Self::IdentityStatusUnavailable,

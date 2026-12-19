@@ -37,6 +37,7 @@ impl Owners<'_> {
 			Area => ("core_execution_scopes", "id"),
 			Request => ("generation_requests", "id"),
 			Bank => ("memory_banks", "id"),
+			MemoryDocument => ("memory_documents", "id"),
 			Unit => ("memory_units", "id"),
 			Entry => ("semantic_entries", "id"),
 			Grant => ("authorization_remote_grants", "id"),

@@ -1251,10 +1251,10 @@ pub(crate) fn validate_disabled_preinstalled_tools(
 		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
 			.filter(aidash_application::registry::system::is_preinstalled)
 			.collect::<Vec<_>>();
-	for id in &ids {
-		if !entries.iter().any(|entry| {
-			entry.id == *id && aidash_application::registry::system::is_preinstalled(entry)
-		}) {
+	for id in &mut ids {
+		if let Some(group) = aidash_domain::tool::preinstalled::MemoryGroup::switch(id) {
+			*id = group.id().into();
+		} else if !entries.iter().any(|entry| entry.id == *id) {
 			return Err(Error::Invalid(format!("unknown Preinstalled tool {id}")));
 		}
 	}
@@ -1272,6 +1272,27 @@ pub(crate) fn preinstalled_tool_options(
 		aidash_application::registry::system::pinned_declarations(&registry_validation(), node)?
 			.filter(aidash_application::registry::system::is_preinstalled)
 	{
+		if let Some(group) = aidash_domain::tool::preinstalled::MemoryGroup::switch(&entry.id) {
+			use aidash_domain::tool::preinstalled::MemoryGroup;
+			let (name, description) = match group {
+				MemoryGroup::Lookup => (
+					"Memory Lookup",
+					"List, search and read Memory documents. Also controls initial indexes and semantic search.",
+				),
+				MemoryGroup::Edit => (
+					"Memory Edit",
+					"Amend Memory documents. Dreaming is controlled separately.",
+				),
+			};
+			options
+				.entry(group.id().into())
+				.or_insert_with(|| PreinstalledTool {
+					id: group.id().into(),
+					name: name.into(),
+					description: description.into(),
+				});
+			continue;
+		}
 		if entry.id == "provider.openrouter.experimental__search_models" {
 			continue;
 		}
@@ -1361,6 +1382,16 @@ impl aidash_application::ports::registry::CoreToolCatalog for NativeCoreToolCata
 			return crate::apps::execution::services::research::providers()
 				.available(&descriptor.provider)
 				.map_err(Into::into);
+		}
+		if matches!(
+			descriptor.preinstalled(),
+			Some(aidash_domain::tool::preinstalled::Preinstalled::Internal(_))
+		) && !crate::tool::builtins().contains_key(&descriptor.operation)
+		{
+			return Err(aidash_application::Error::Invalid(format!(
+				"PROVIDER_UNAVAILABLE: {}",
+				descriptor.operation
+			)));
 		}
 		if descriptor.tier != ToolTier::Sandboxed {
 			return Ok(());
