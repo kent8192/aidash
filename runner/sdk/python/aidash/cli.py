@@ -126,13 +126,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rb.add_argument("--operations", required=True)
     p_rb.add_argument("--idempotency-key")
 
-    for kind in ("tasks", "runs", "drive", "people", "duties", "decisions", "spend"):
+    for kind in ("tasks", "runs", "duties", "decisions", "spend"):
         pk = data_sub.add_parser(kind)
         pk.add_argument("--node")
         pk.add_argument("--filter")
+        pk.add_argument("--sort")
         pk.add_argument("--limit", type=int)
         pk.add_argument("--offset", type=int)
         pk.add_argument("--selection")
+
+    p_drive = data_sub.add_parser("drive")
+    p_drive.add_argument("--node")
+    p_drive.add_argument("--version", type=int)
+    p_drive.add_argument("--filter")
+    p_drive.add_argument("--sort")
+    p_drive.add_argument("--limit", type=int)
+    p_drive.add_argument("--offset", type=int)
+    p_drive.add_argument("--selection")
+
+    p_people = data_sub.add_parser("people")
+    p_people.add_argument("--node")
+    p_people.add_argument("--selection")
 
     p_settings = data_sub.add_parser("settings")
     p_settings.add_argument("--node")
@@ -140,8 +154,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     for dc_name in ("drive-content", "drive_content"):
         p_dc = data_sub.add_parser(dc_name)
-        p_dc.add_argument("--version-id", required=True)
+        p_dc.add_argument("--path", required=True)
         p_dc.add_argument("--node")
+        p_dc.add_argument("--version", type=int)
         p_dc.add_argument("--out")
 
     p_events = sub.add_parser("events", help="Send, schedule, or cancel events")
@@ -353,7 +368,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _print_json(result)
                 return 0
             if args.kind in ("drive-content", "drive_content"):
-                content = data.drive_content(args.version_id, node=args.node, dest=args.out)
+                content = data.drive_content(
+                    args.path,
+                    node=args.node,
+                    version=args.version,
+                    dest=args.out,
+                )
                 if args.out:
                     _print_json(content)
                 else:
@@ -361,18 +381,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     sys.stdout.buffer.write(content)
                     sys.stdout.buffer.flush()
                 return 0
-            if args.kind == "settings":
+            if args.kind in ("people", "settings"):
                 kwargs: dict[str, Any] = {"node": args.node}
                 if args.selection is not None:
                     kwargs["selection"] = args.selection
-                _print_json(data.settings(**kwargs))
+                _print_json(getattr(data, args.kind)(**kwargs))
                 return 0
             kwargs = {
                 "node": args.node,
                 "filter": _load_json_arg(args.filter) if args.filter else None,
+                "sort": _load_json_arg(args.sort) if args.sort else None,
                 "limit": args.limit,
                 "offset": args.offset,
             }
+            if args.kind == "drive" and args.version is not None:
+                kwargs["version"] = args.version
             if args.selection is not None:
                 kwargs["selection"] = args.selection
             _print_json(getattr(data, args.kind)(**kwargs))

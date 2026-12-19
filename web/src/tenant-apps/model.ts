@@ -21,6 +21,11 @@ export const BRIDGE_OPEN_TARGETS = [
   "duty_template",
 ] as const;
 
+export const BRIDGE_COOKIE_DROPPED_REASONS = [
+  "detected",
+  "open_new_tab",
+] as const;
+
 export const WITHDRAW_UNAVAILABLE_SECONDS = 60;
 export const POD_READY_TIMEOUT_SECONDS = 120;
 const MAX_BRIDGE_PATH_LENGTH = 2048;
@@ -31,6 +36,8 @@ const MAX_BRIDGE_PARAM_VALUE_LENGTH = 1024;
 export type AppSource = "builtin" | "marketplace";
 export type AidashDataKind = (typeof AIDASH_DATA_KINDS)[number];
 export type BridgeOpenTarget = (typeof BRIDGE_OPEN_TARGETS)[number];
+export type BridgeCookieDroppedReason =
+  (typeof BRIDGE_COOKIE_DROPPED_REASONS)[number];
 export type PlacementScope = "node" | "tenant";
 export type AppPodStatus =
   | "stopped"
@@ -162,7 +169,16 @@ export type BridgeOpenMessage = {
   params?: Record<string, string>;
 };
 
-export type ValidatedBridgeMessage = BridgeNavigateMessage | BridgeOpenMessage;
+export type BridgeCookieDroppedMessage = {
+  type: "aidash:cookie-dropped";
+  reason: BridgeCookieDroppedReason;
+  path?: string;
+};
+
+export type ValidatedBridgeMessage =
+  | BridgeNavigateMessage
+  | BridgeOpenMessage
+  | BridgeCookieDroppedMessage;
 
 export type BridgeValidationResult =
   | { ok: true; message: ValidatedBridgeMessage }
@@ -351,6 +367,15 @@ function isBridgeOpenTarget(value: unknown): value is BridgeOpenTarget {
   );
 }
 
+function isBridgeCookieDroppedReason(
+  value: unknown,
+): value is BridgeCookieDroppedReason {
+  return (
+    typeof value === "string" &&
+    (BRIDGE_COOKIE_DROPPED_REASONS as readonly string[]).includes(value)
+  );
+}
+
 const FORBIDDEN_PARAM_KEYS = new Set([
   "__proto__",
   "constructor",
@@ -450,6 +475,33 @@ export function validateBridgeMessage(
             params: cleanParams,
           }
         : { type: "aidash:open", target: event.data.target, id },
+    };
+  }
+
+  if (messageType === "aidash:cookie-dropped") {
+    if (!isBridgeCookieDroppedReason(event.data.reason)) {
+      return { ok: false, reason: "invalid_cookie_dropped_reason" };
+    }
+    if (event.data.path === undefined) {
+      return {
+        ok: true,
+        message: { type: "aidash:cookie-dropped", reason: event.data.reason },
+      };
+    }
+    if (typeof event.data.path !== "string") {
+      return { ok: false, reason: "invalid_path" };
+    }
+    const normalized = normalizeAppSubPath(event.data.path);
+    if (normalized === null) {
+      return { ok: false, reason: "unsafe_path" };
+    }
+    return {
+      ok: true,
+      message: {
+        type: "aidash:cookie-dropped",
+        reason: event.data.reason,
+        path: normalized,
+      },
     };
   }
 

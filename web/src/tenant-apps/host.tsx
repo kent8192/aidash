@@ -12,6 +12,7 @@ import {
   appTicketErrorKey,
   isSafeAppOrigin,
   type AppPlacement,
+  type BridgeCookieDroppedMessage,
   type BridgeOpenMessage,
 } from "./model";
 
@@ -88,9 +89,16 @@ function TenantAppFrame({
   const copy = tenantAppsCopy[uiLocale];
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const bridgeRef = useRef<AppBridgeController | null>(null);
-  const callbacksRef = useRef({
+  const openingNewTabRef = useRef(false);
+  const callbacksRef = useRef<{
+    onNavigate: (subPath: string) => void;
+    onOpenTarget: (message: BridgeOpenMessage) => void;
+    onCookieDropped: (message: BridgeCookieDroppedMessage) => void;
+    onRejectedBridgeMessage?: (reason: string, origin: string) => void;
+  }>({
     onNavigate,
     onOpenTarget,
+    onCookieDropped: () => {},
     onRejectedBridgeMessage,
   });
   const issuedRef = useRef<{
@@ -106,13 +114,61 @@ function TenantAppFrame({
   );
   const [frameLoaded, setFrameLoaded] = useState(false);
   const [showCookieHint, setShowCookieHint] = useState(false);
+  const [frameCookieDropped, setFrameCookieDropped] = useState(false);
+  const [cookieDropPath, setCookieDropPath] = useState<string | null>(null);
   const [openingNewTab, setOpeningNewTab] = useState(false);
   const [newTabError, setNewTabError] = useState("");
+
+  const openInNewTab = async (overrideSubPath?: string) => {
+    if (
+      openingNewTabRef.current ||
+      placement.pod_status === "withdrawn" ||
+      (ticket.status === "error" && ticket.kind === "withdrawn")
+    ) {
+      return;
+    }
+    openingNewTabRef.current = true;
+    setOpeningNewTab(true);
+    setNewTabError("");
+    try {
+      const response = await issueAppPlacementTicket(placement.id, {
+        subPath: overrideSubPath ?? cookieDropPath ?? currentSubPath,
+      });
+      openTicketInNewTab(response.url);
+    } catch (error) {
+      const kind = appTicketErrorKey(error);
+      setNewTabError(
+        kind === "withdrawn"
+          ? copy.withdrawnBody
+          : kind === "access_denied"
+            ? copy.accessDenied
+            : kind === "not_found"
+              ? copy.notFound
+              : kind === "unavailable"
+                ? copy.unavailable
+                : copy.genericError,
+      );
+    } finally {
+      openingNewTabRef.current = false;
+      setOpeningNewTab(false);
+    }
+  };
+
+  const handleCookieDropped = (message: BridgeCookieDroppedMessage) => {
+    setFrameCookieDropped(true);
+    if (message.path !== undefined) {
+      setCookieDropPath(message.path);
+    }
+    if (message.reason === "open_new_tab") {
+      void openInNewTab(message.path);
+    }
+  };
 
   useEffect(() => {
     callbacksRef.current = {
       onNavigate,
       onOpenTarget,
+      onCookieDropped: handleCookieDropped,
       onRejectedBridgeMessage,
     };
   });
@@ -156,6 +212,8 @@ function TenantAppFrame({
       expectedOrigin: placement.origin,
       onNavigate: (path) => callbacksRef.current.onNavigate(path),
       onOpen: (message) => callbacksRef.current.onOpenTarget(message),
+      onCookieDropped: (message) =>
+        callbacksRef.current.onCookieDropped(message),
       onRejected: (reason, origin) =>
         callbacksRef.current.onRejectedBridgeMessage?.(reason, origin),
     });
@@ -181,37 +239,15 @@ function TenantAppFrame({
   };
 
   const retryTicket = () => {
+    if (placement.pod_status === "withdrawn") return;
     issuedRef.current = null;
     setFrameLoaded(false);
+    setShowCookieHint(false);
+    setFrameCookieDropped(false);
+    setCookieDropPath(null);
     setNewTabError("");
     setTicket({ status: "loading" });
     setRetryToken((value) => value + 1);
-  };
-
-  const openInNewTab = async () => {
-    setOpeningNewTab(true);
-    setNewTabError("");
-    try {
-      const response = await issueAppPlacementTicket(placement.id, {
-        subPath: currentSubPath,
-      });
-      openTicketInNewTab(response.url);
-    } catch (error) {
-      const kind = appTicketErrorKey(error);
-      setNewTabError(
-        kind === "withdrawn"
-          ? copy.withdrawnBody
-          : kind === "access_denied"
-            ? copy.accessDenied
-            : kind === "not_found"
-              ? copy.notFound
-              : kind === "unavailable"
-                ? copy.unavailable
-                : copy.genericError,
-      );
-    } finally {
-      setOpeningNewTab(false);
-    }
   };
 
   const statusLabel = {
@@ -239,6 +275,7 @@ function TenantAppFrame({
   const displayCookieFallback =
     cookieDropped ||
     showCookieHint ||
+    frameCookieDropped ||
     (ticket.status === "error" && ticket.kind === "cookie_dropped");
 
   return (
@@ -310,16 +347,35 @@ function TenantAppFrame({
                 </strong>
                 <span>{copy.cookieDropBody}</span>
               </div>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={openingNewTab}
-                onClick={() => void openInNewTab()}
-              >
-                <ExternalLink aria-hidden />
-                {copy.openInNewTab}
-              </Button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={
+                    placement.pod_status === "withdrawn" ||
+                    (ticket.status === "error" && ticket.kind === "withdrawn")
+                  }
+                  onClick={retryTicket}
+                >
+                  <RefreshCw aria-hidden />
+                  {copy.reload}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={
+                    openingNewTab ||
+                    placement.pod_status === "withdrawn" ||
+                    (ticket.status === "error" && ticket.kind === "withdrawn")
+                  }
+                  onClick={() => void openInNewTab()}
+                >
+                  <ExternalLink aria-hidden />
+                  {openingNewTab ? copy.openingNewTab : copy.openInNewTab}
+                </Button>
+              </div>
             </div>
           </Notice>
         </div>

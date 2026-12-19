@@ -18,8 +18,10 @@ Sub-namespaces:
   aidash.data.settings       Allowlisted viewer/Tenant/Node settings (effect: aidash:settings)
 
 CLI:
-  aidash data <kind> [--node NODE] [--filter JSON] [--limit N] [--offset N] [--selection GQL]
-  aidash data drive-content --version-id UUID [--node NODE] [--out PATH]
+  aidash data <tasks|runs|duties|decisions|spend> [--node NODE] [--filter JSON] [--sort JSON] [--limit N] [--offset N] [--selection GQL]
+  aidash data drive [--node NODE] [--version N] [--filter JSON] [--sort JSON] [--limit N] [--offset N] [--selection GQL]
+  aidash data <people|settings> [--node NODE] [--selection GQL]
+  aidash data drive-content --path PATH [--node NODE] [--version N] [--out PATH]
 """,
     "records": """aidash data records — Versioned Collection Records (#1655)
 

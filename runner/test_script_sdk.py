@@ -182,28 +182,311 @@ _SCRIPT_SCHEMA_CONTRACT: dict[str, dict[str, Any]] = {
         "input_allowed": {"invocationId", "level", "message", "fields"},
         "allowed_fields": {"recorded", "timestamp"},
     },
+    # Read-only Aidash data queries mirrored from server/src/apps/collections/graphql.rs (#1866).
+    "tasks": {
+        "op": "query",
+        "required_args": set(),
+        "allowed_args": {"node", "filter", "sort", "limit", "offset"},
+        "fields": {
+            "items": {
+                "id": None,
+                "threadId": None,
+                "node": None,
+                "threadTitle": None,
+                "cardNumber": None,
+                "parentId": None,
+                "title": None,
+                "status": None,
+                "kanbanColumn": None,
+                "assignedAgent": None,
+                "createdBy": None,
+                "startedByDuty": None,
+                "deadline": None,
+                "createdAt": None,
+                "updatedAt": None,
+            },
+            "total": None,
+            "limit": None,
+            "offset": None,
+        },
+    },
+    "runs": {
+        "op": "query",
+        "required_args": set(),
+        "allowed_args": {"node", "filter", "sort", "limit", "offset"},
+        "fields": {
+            "items": {
+                "id": None,
+                "taskId": None,
+                "threadId": None,
+                "node": None,
+                "agentId": None,
+                "agentVersion": None,
+                "status": None,
+                "control": None,
+                "startedAt": None,
+                "endedAt": None,
+                "costNanocredits": None,
+                "unpricedCalls": None,
+                "outputs": {"kind": None, "id": None},
+                "outputsHidden": None,
+            },
+            "total": None,
+            "limit": None,
+            "offset": None,
+        },
+    },
+    "drive": {
+        "op": "query",
+        "required_args": set(),
+        "allowed_args": {"node", "version", "filter", "sort", "limit", "offset"},
+        "fields": {
+            "files": {
+                "id": None,
+                "driveId": None,
+                "node": None,
+                "path": None,
+                "version": None,
+                "size": None,
+                "mediaType": None,
+                "digest": None,
+                "indexed": None,
+                "contentUrl": None,
+            },
+            "total": None,
+            "limit": None,
+            "offset": None,
+            "versions": {
+                "id": None,
+                "driveId": None,
+                "node": None,
+                "version": None,
+                "author": None,
+                "taskId": None,
+                "createdAt": None,
+            },
+        },
+    },
+    "people": {
+        "op": "query",
+        "required_args": set(),
+        "allowed_args": {"node"},
+        "fields": {
+            "members": {
+                "subject": None,
+                "displayName": None,
+                "avatarUrl": None,
+                "nodeRoles": None,
+                "isTenantAdministrator": None,
+            },
+            "agents": {
+                "node": None,
+                "id": None,
+                "version": None,
+                "name": None,
+                "description": None,
+            },
+        },
+    },
+    "duties": {
+        "op": "query",
+        "required_args": set(),
+        "allowed_args": {"node", "filter", "sort", "limit", "offset"},
+        "fields": {
+            "items": {
+                "id": None,
+                "node": None,
+                "threadId": None,
+                "name": None,
+                "enabled": None,
+                "halt": None,
+                "requester": None,
+                "triggers": {
+                    "id": None,
+                    "kind": None,
+                    "fromNode": None,
+                    "node": None,
+                    "topic": None,
+                    "collectionName": None,
+                    "whileBusy": None,
+                    "schedule": None,
+                    "timeZone": None,
+                    "everySeconds": None,
+                },
+                "firings": {
+                    "id": None,
+                    "triggerId": None,
+                    "source": None,
+                    "occurredAt": None,
+                    "outcome": None,
+                    "taskId": None,
+                    "runId": None,
+                },
+            },
+            "total": None,
+            "limit": None,
+            "offset": None,
+        },
+    },
+    "decisions": {
+        "op": "query",
+        "required_args": set(),
+        "allowed_args": {"node", "filter", "sort", "limit", "offset"},
+        "fields": {
+            "items": {
+                "id": None,
+                "kind": None,
+                "node": None,
+                "cardThreadId": None,
+                "cardNumber": None,
+                "waitingSince": None,
+                "waitingSeconds": None,
+                "link": None,
+            },
+            "total": None,
+            "limit": None,
+            "offset": None,
+        },
+    },
+    "spend": {
+        "op": "query",
+        "required_args": set(),
+        "allowed_args": {"node", "filter", "sort", "limit", "offset"},
+        "fields": {
+            "items": {
+                "id": None,
+                "scopeKind": None,
+                "scopeRef": None,
+                "period": None,
+                "softLimitNanocredits": None,
+                "hardLimitNanocredits": None,
+                "spentNanocredits": None,
+                "unpricedCalls": None,
+                "standing": None,
+                "windowStart": None,
+                "nextReset": None,
+            },
+            "total": None,
+            "limit": None,
+            "offset": None,
+        },
+    },
+    "settings": {
+        "op": "query",
+        "required_args": set(),
+        "allowed_args": {"node"},
+        "fields": {
+            "viewer": {
+                "subject": None,
+                "displayName": None,
+                "timeZone": None,
+                "locale": None,
+            },
+            "tenant": {
+                "name": None,
+                "label": None,
+                "defaultTimeZone": None,
+            },
+            "nodes": {
+                "name": None,
+                "label": None,
+                "isDefault": None,
+                "defaultTimeZone": None,
+            },
+            "budgets": {
+                "id": None,
+                "scopeKind": None,
+                "scopeRef": None,
+                "period": None,
+                "softLimitNanocredits": None,
+                "hardLimitNanocredits": None,
+                "standing": None,
+            },
+        },
+    },
 }
 
 
-def _parse_graphql_root(query: str) -> tuple[str, str, set[str], set[str]]:
+def _parse_selection_tree(text: str) -> dict[str, Any]:
+    tokens = re.findall(r"\{|\}|[A-Za-z_][A-Za-z0-9_]*", text)
+    pos = 0
+
+    def parse_block() -> dict[str, Any]:
+        nonlocal pos
+        node: dict[str, Any] = {}
+        while pos < len(tokens):
+            tok = tokens[pos]
+            if tok == "}":
+                pos += 1
+                if not node:
+                    raise AssertionError("empty GraphQL selection set")
+                return node
+            if tok == "{":
+                raise AssertionError("unexpected '{' in GraphQL selection set")
+            pos += 1
+            if pos < len(tokens) and tokens[pos] == "{":
+                pos += 1
+                node[tok] = parse_block()
+            else:
+                node[tok] = None
+        raise AssertionError("unterminated GraphQL selection set")
+
+    result = parse_block()
+    if pos != len(tokens):
+        raise AssertionError(f"unexpected trailing GraphQL tokens: {tokens[pos:]}")
+    return result
+
+
+def _validate_selection_tree(
+    field_name: str,
+    selection: dict[str, Any],
+    schema_fields: dict[str, Any],
+    path: str = "",
+) -> None:
+    for name, sub in selection.items():
+        full = f"{path}.{name}" if path else name
+        if name not in schema_fields:
+            raise AssertionError(f"{field_name}: unknown selection field '{full}'")
+        expected = schema_fields[name]
+        if expected is None and sub is not None:
+            raise AssertionError(f"{field_name}: scalar field '{full}' must not have sub-selection")
+        if expected is not None:
+            if not isinstance(sub, dict) or not sub:
+                raise AssertionError(f"{field_name}: object field '{full}' requires sub-selection")
+            _validate_selection_tree(field_name, sub, expected, full)
+
+
+def _parse_graphql_root(query: str) -> tuple[str, str, set[str], dict[str, Any]]:
     match = re.search(
-        r"\b(query|mutation)\b(?:\s+\w+)?(?:\s*\([^)]*\))?\s*\{\s*(\w+)\s*(?:\(([^)]*)\))?\s*\{([^}]*)\}",
+        r"\b(query|mutation)\b(?:\s+\w+)?(?:\s*\([^)]*\))?\s*\{\s*(\w+)\s*(?:\(([^)]*)\))?\s*\{",
         query,
         re.DOTALL,
     )
     if not match:
         raise AssertionError(f"could not parse GraphQL operation: {query}")
-    op_kind, field_name, raw_args, raw_selection = match.groups()
+    op_kind, field_name, raw_args = match.groups()
     arg_names = set(re.findall(r"\b(\w+)\s*:", raw_args or ""))
-    selection_fields = set(re.findall(r"\b(\w+)\b", raw_selection))
-    return op_kind, field_name, arg_names, selection_fields
+    # Find the matching closing brace for the root field selection set.
+    start = match.end()
+    depth = 1
+    end = start
+    while end < len(query) and depth > 0:
+        if query[end] == "{":
+            depth += 1
+        elif query[end] == "}":
+            depth -= 1
+        end += 1
+    if depth != 0:
+        raise AssertionError(f"unbalanced braces in GraphQL operation: {query}")
+    selection_tree = _parse_selection_tree(query[start:end])
+    return op_kind, field_name, arg_names, selection_tree
 
 
 def _validate_script_operation(
     query: str,
     variables: dict[str, Any],
-) -> tuple[str, set[str]]:
-    op_kind, field_name, arg_names, selection_fields = _parse_graphql_root(query)
+) -> tuple[str, dict[str, Any]]:
+    op_kind, field_name, arg_names, selection_tree = _parse_graphql_root(query)
     spec = _SCRIPT_SCHEMA_CONTRACT[field_name]
     if op_kind != spec["op"]:
         raise AssertionError(f"{field_name}: expected {spec['op']}, got {op_kind}")
@@ -216,9 +499,12 @@ def _validate_script_operation(
     unknown_vars = set(variables.keys()) - spec["allowed_args"]
     if unknown_vars:
         raise AssertionError(f"{field_name}: unexpected variable(s) {sorted(unknown_vars)}")
-    unknown_fields = selection_fields - spec["allowed_fields"]
-    if unknown_fields:
-        raise AssertionError(f"{field_name}: unknown selection fields {sorted(unknown_fields)}")
+    if "fields" in spec:
+        _validate_selection_tree(field_name, selection_tree, spec["fields"])
+    else:
+        unknown_fields = set(selection_tree.keys()) - spec["allowed_fields"]
+        if unknown_fields:
+            raise AssertionError(f"{field_name}: unknown selection fields {sorted(unknown_fields)}")
     if "input_allowed" in spec:
         gql_input = variables.get("input")
         if not isinstance(gql_input, dict):
@@ -229,7 +515,7 @@ def _validate_script_operation(
         missing_in = spec["input_required"] - set(gql_input.keys())
         if missing_in:
             raise AssertionError(f"{field_name}: missing required input fields {sorted(missing_in)}")
-    return field_name, selection_fields
+    return field_name, selection_tree
 
 
 def _extract_example_blocks(path: Path) -> list[tuple[str, str]]:
@@ -280,17 +566,42 @@ class _MockAppApiServer:
 
             def do_GET(self) -> None:
                 parsed = urlparse(self.path)
+                query_params = parse_qs(parsed.query)
                 outer.requests.append(
                     {
                         "method": "GET",
                         "path": parsed.path,
-                        "query": parse_qs(parsed.query),
+                        "query": query_params,
                         "auth": self.headers.get("Authorization"),
                     }
                 )
                 if parsed.path != "/api/app/drive/content":
                     self.send_response(404)
                     self.end_headers()
+                    return
+                # Mirror AppDriveContentQuery (#[serde(deny_unknown_fields)]): node, path, optional version.
+                unknown_q = set(query_params.keys()) - {"node", "path", "version"}
+                missing_q = {"node", "path"} - set(query_params.keys())
+                bad_version = False
+                if "version" in query_params:
+                    try:
+                        bad_version = int(query_params["version"][0]) < 0
+                    except ValueError:
+                        bad_version = True
+                if unknown_q or missing_q or bad_version:
+                    err_body = json.dumps(
+                        {
+                            "error": (
+                                f"invalid drive content query: unknown={sorted(unknown_q)} "
+                                f"missing={sorted(missing_q)} bad_version={bad_version}"
+                            )
+                        }
+                    ).encode("utf-8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.end_headers()
+                    self.wfile.write(err_body)
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -364,16 +675,242 @@ class _MockAppApiServer:
             return {"restoreRecord": {"record": {**rec, "version": 4}, "version": 4, "changedFields": []}}
         if "mutation BatchWriteRecords(" in query:
             return {"batchWriteRecords": [{"changeKind": "INSERTED", "record": rec}]}
-        for kind in ("tasks", "runs", "drive", "people", "duties", "decisions", "spend"):
-            if f" {kind}(" in query or f" {kind} " in query:
-                return {kind: {"items": [{"id": f"{kind}-1"}], "total": 1, "limit": 10, "offset": 0}}
-        if " settings(" in query or " settings " in query:
-            return {"settings": {"data": {"locale": "ja-JP"}}}
-
         for field_name in _SCRIPT_SCHEMA_CONTRACT:
             if re.search(rf"\b{field_name}\s*(\(|\{{)", query):
                 validated_name, selection = _validate_script_operation(query, variables)
                 self.seen_operations.append(validated_name)
+                if validated_name == "tasks":
+                    return {
+                        "tasks": {
+                            "items": [
+                                {
+                                    "id": "task-1",
+                                    "threadId": "thread-1",
+                                    "node": "node-alpha",
+                                    "threadTitle": "Invoices",
+                                    "cardNumber": 1,
+                                    "parentId": None,
+                                    "title": "Review invoice",
+                                    "status": "open",
+                                    "kanbanColumn": "doing",
+                                    "assignedAgent": None,
+                                    "createdBy": "alice",
+                                    "startedByDuty": None,
+                                    "deadline": None,
+                                    "createdAt": "2026-12-19T00:00:00Z",
+                                    "updatedAt": "2026-12-19T00:00:00Z",
+                                }
+                            ],
+                            "total": 1,
+                            "limit": 10,
+                            "offset": 0,
+                        }
+                    }
+                if validated_name == "runs":
+                    return {
+                        "runs": {
+                            "items": [
+                                {
+                                    "id": "run-1",
+                                    "taskId": "task-1",
+                                    "threadId": "thread-1",
+                                    "node": "node-alpha",
+                                    "agentId": "reviewer",
+                                    "agentVersion": "1.0.0",
+                                    "status": "completed",
+                                    "control": "normal",
+                                    "startedAt": "2026-12-19T00:00:00Z",
+                                    "endedAt": "2026-12-19T00:01:00Z",
+                                    "costNanocredits": 100,
+                                    "unpricedCalls": 0,
+                                    "outputs": [{"kind": "task", "id": "task-1"}],
+                                    "outputsHidden": False,
+                                }
+                            ],
+                            "total": 1,
+                            "limit": 10,
+                            "offset": 0,
+                        }
+                    }
+                if validated_name == "drive":
+                    ver = variables.get("version", 1)
+                    return {
+                        "drive": {
+                            "files": [
+                                {
+                                    "id": "entry-1",
+                                    "driveId": "drive-1",
+                                    "node": "node-alpha",
+                                    "path": "notes.txt",
+                                    "version": ver,
+                                    "size": 11,
+                                    "mediaType": "text/plain",
+                                    "digest": "sha256:00",
+                                    "indexed": False,
+                                    "contentUrl": f"/api/app/drive/content?node=node-alpha&path=notes.txt&version={ver}",
+                                }
+                            ],
+                            "total": 1,
+                            "limit": 10,
+                            "offset": 0,
+                            "versions": [
+                                {
+                                    "id": "ver-1",
+                                    "driveId": "drive-1",
+                                    "node": "node-alpha",
+                                    "version": ver,
+                                    "author": "alice",
+                                    "taskId": None,
+                                    "createdAt": "2026-12-19T00:00:00Z",
+                                }
+                            ],
+                        }
+                    }
+                if validated_name == "people":
+                    return {
+                        "people": {
+                            "members": [
+                                {
+                                    "subject": "alice",
+                                    "displayName": "Alice",
+                                    "avatarUrl": None,
+                                    "nodeRoles": {"node-alpha": "admin"},
+                                    "isTenantAdministrator": True,
+                                }
+                            ],
+                            "agents": [
+                                {
+                                    "node": "node-alpha",
+                                    "id": "reviewer",
+                                    "version": "1.0.0",
+                                    "name": {"en": "Reviewer"},
+                                    "description": None,
+                                }
+                            ],
+                        }
+                    }
+                if validated_name == "duties":
+                    return {
+                        "duties": {
+                            "items": [
+                                {
+                                    "id": "duty-1",
+                                    "node": "node-alpha",
+                                    "threadId": "thread-1",
+                                    "name": "Nightly",
+                                    "enabled": True,
+                                    "halt": None,
+                                    "requester": "alice",
+                                    "triggers": [
+                                        {
+                                            "id": "trig-1",
+                                            "kind": "topic",
+                                            "fromNode": None,
+                                            "node": "node-alpha",
+                                            "topic": "invoice.ready",
+                                            "collectionName": None,
+                                            "whileBusy": "all",
+                                            "schedule": None,
+                                            "timeZone": None,
+                                            "everySeconds": None,
+                                        }
+                                    ],
+                                    "firings": [
+                                        {
+                                            "id": "fire-1",
+                                            "triggerId": "trig-1",
+                                            "source": "topic",
+                                            "occurredAt": "2026-12-19T00:00:00Z",
+                                            "outcome": "started",
+                                            "taskId": "task-1",
+                                            "runId": "run-1",
+                                        }
+                                    ],
+                                }
+                            ],
+                            "total": 1,
+                            "limit": 10,
+                            "offset": 0,
+                        }
+                    }
+                if validated_name == "decisions":
+                    return {
+                        "decisions": {
+                            "items": [
+                                {
+                                    "id": "dec-1",
+                                    "kind": "approval",
+                                    "node": "node-alpha",
+                                    "cardThreadId": "thread-1",
+                                    "cardNumber": 1,
+                                    "waitingSince": "2026-12-19T00:00:00Z",
+                                    "waitingSeconds": 42,
+                                    "link": "/collaboration?card=1",
+                                }
+                            ],
+                            "total": 1,
+                            "limit": 10,
+                            "offset": 0,
+                        }
+                    }
+                if validated_name == "spend":
+                    return {
+                        "spend": {
+                            "items": [
+                                {
+                                    "id": "bud-1",
+                                    "scopeKind": "node",
+                                    "scopeRef": "node-alpha",
+                                    "period": "monthly",
+                                    "softLimitNanocredits": 1000,
+                                    "hardLimitNanocredits": 2000,
+                                    "spentNanocredits": 100,
+                                    "unpricedCalls": 0,
+                                    "standing": "ok",
+                                    "windowStart": "2026-12-01T00:00:00Z",
+                                    "nextReset": "2027-01-01T00:00:00Z",
+                                }
+                            ],
+                            "total": 1,
+                            "limit": 10,
+                            "offset": 0,
+                        }
+                    }
+                if validated_name == "settings":
+                    return {
+                        "settings": {
+                            "viewer": {
+                                "subject": "alice",
+                                "displayName": "Alice",
+                                "timeZone": "UTC",
+                                "locale": "ja-JP",
+                            },
+                            "tenant": {
+                                "name": "acme",
+                                "label": "Acme",
+                                "defaultTimeZone": "UTC",
+                            },
+                            "nodes": [
+                                {
+                                    "name": "node-alpha",
+                                    "label": "Alpha",
+                                    "isDefault": True,
+                                    "defaultTimeZone": "UTC",
+                                }
+                            ],
+                            "budgets": [
+                                {
+                                    "id": "bud-1",
+                                    "scopeKind": "node",
+                                    "scopeRef": "node-alpha",
+                                    "period": "monthly",
+                                    "softLimitNanocredits": 1000,
+                                    "hardLimitNanocredits": 2000,
+                                    "standing": "ok",
+                                }
+                            ],
+                        }
+                    }
                 if validated_name == "scriptTool":
                     return {
                         "scriptTool": {
@@ -544,16 +1081,30 @@ class ScriptSdkTest(unittest.TestCase):
             )
 
             # All 8 read-only Aidash data kinds + drive_content streaming
-            for kind in ("tasks", "runs", "drive", "people", "duties", "decisions", "spend"):
-                res = getattr(aidash.data, kind)(limit=10)
+            sort_spec = [{"field": "id", "valueType": "TEXT", "direction": "ASC"}]
+            for kind in ("tasks", "runs", "duties", "decisions", "spend"):
+                res = getattr(aidash.data, kind)(limit=10, sort=sort_spec)
                 self.assertEqual(res["total"], 1)
-            self.assertEqual(aidash.data.settings()["data"]["locale"], "ja-JP")
+                self.assertEqual(len(res["items"]), 1)
+            drive_res = aidash.data.drive(version=3, limit=10, sort=sort_spec)
+            self.assertEqual(drive_res["total"], 1)
+            self.assertEqual(drive_res["files"][0]["version"], 3)
+            self.assertEqual(drive_res["versions"][0]["version"], 3)
+            people_res = aidash.data.people()
+            self.assertEqual(people_res["members"][0]["subject"], "alice")
+            self.assertEqual(people_res["agents"][0]["id"], "reviewer")
+            self.assertEqual(aidash.data.settings()["viewer"]["locale"], "ja-JP")
 
-            raw = aidash.data.drive_content("ver-99")
+            raw = aidash.data.drive_content("notes.txt", version=3)
             self.assertEqual(raw, self.api.content_bytes)
+            self.assertEqual(self.api.requests[-1]["query"], {"node": ["node-alpha"], "path": ["notes.txt"], "version": ["3"]})
+            with self.assertRaises(aidash.AidashError):
+                aidash.data.drive_content("notes.txt", version=-1)
+            with self.assertRaises(aidash.AidashError):
+                aidash.data.drive_content("notes.txt", version=True)  # type: ignore[arg-type]
             with tempfile.TemporaryDirectory() as td:
                 dest = Path(td) / "file.bin"
-                meta = aidash.data.drive_content("ver-99", dest=dest)
+                meta = aidash.data.drive_content("notes.txt", dest=dest)
                 self.assertEqual(meta["bytes"], len(self.api.content_bytes))
                 self.assertEqual(dest.read_bytes(), self.api.content_bytes)
 
@@ -842,13 +1393,48 @@ class ScriptSdkTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_file = Path(td) / "blob.bin"
             r_dc = subprocess.run(
-                [str(SDK_BIN), "data", "drive-content", "--version-id", "v-1", "--out", str(out_file)],
+                [str(SDK_BIN), "data", "drive-content", "--path", "notes.txt", "--version", "2", "--out", str(out_file)],
                 env=base_env,
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(r_dc.returncode, 0, r_dc.stderr)
             self.assertEqual(out_file.read_bytes(), self.api.content_bytes)
+
+        r_drv = subprocess.run(
+            [str(SDK_BIN), "data", "drive", "--version", "2", "--limit", "5"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_drv.returncode, 0, r_drv.stderr)
+        self.assertEqual(json.loads(r_drv.stdout)["files"][0]["version"], 2)
+
+        r_ppl = subprocess.run(
+            [str(SDK_BIN), "data", "people"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_ppl.returncode, 0, r_ppl.stderr)
+        self.assertEqual(json.loads(r_ppl.stdout)["members"][0]["subject"], "alice")
+
+        r_ppl_bad = subprocess.run(
+            [str(SDK_BIN), "data", "people", "--limit", "5"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(r_ppl_bad.returncode, 0)
+
+        r_tasks = subprocess.run(
+            [str(SDK_BIN), "data", "tasks", "--sort", '[{"field":"id","valueType":"TEXT","direction":"ASC"}]'],
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_tasks.returncode, 0, r_tasks.stderr)
+        self.assertEqual(json.loads(r_tasks.stdout)["total"], 1)
 
         r_log = subprocess.run(
             [str(SDK_BIN), "log", "warn", "low confidence", "--data", '{"score":0.4}'],
@@ -874,9 +1460,17 @@ class ScriptSdkTest(unittest.TestCase):
             "const me = await aidash.me();\n"
             "const notice = await aidash.notify('Hi', 'Done', '/app');\n"
             "const page = await aidash.data.records.query('invoices', { limit: 10 });\n"
-            "const tasks = await aidash.data.tasks({ limit: 5 });\n"
+            "const tasks = await aidash.data.tasks({ limit: 5, sort: [{ field: 'id', valueType: 'TEXT', direction: 'ASC' }] });\n"
+            "const runs = await aidash.data.runs({ limit: 5 });\n"
+            "const drive = await aidash.data.drive({ version: 2, limit: 5 });\n"
+            "const people = await aidash.data.people();\n"
+            "const duties = await aidash.data.duties({ limit: 5 });\n"
+            "const decisions = await aidash.data.decisions({ limit: 5 });\n"
+            "const spend = await aidash.data.spend({ limit: 5 });\n"
             "const settings = await aidash.data.settings();\n"
-            "const bytes = await aidash.data.driveContent('v-1');\n"
+            "const bytes = await aidash.data.driveContent('notes.txt', { version: 2 });\n"
+            "const stream = await aidash.data.driveContentStream('notes.txt', { version: 2 });\n"
+            "const streamLen = new Uint8Array(await new Response(stream).arrayBuffer()).length;\n"
             "const ev = await aidash.events.send('topic.a', { ok: true }, { key: 'k-now' });\n"
             "const evLater = await aidash.events.sendLater('topic.a', { ok: true }, { key: 'k-lat', delaySeconds: 30 });\n"
             "const evCancel = await aidash.events.cancel('topic.a', 'k-lat');\n"
@@ -886,7 +1480,7 @@ class ScriptSdkTest(unittest.TestCase):
             "const ag = await aidash.agent.run({ agent: 'rev@1.0.0', title: 'Review', prompt: 'Check' });\n"
             "const agStart = await aidash.agent.start({ policyId: 'auto', reason: 'Draft', title: 'Draft', prompt: 'Write', eventKey: 'ek-1' });\n"
             "const lw = await aidash.log.write('info', 'ts log', { invocationId: '01950000-0000-7000-8000-000000000001', fields: { ok: true } });\n"
-            "const out = { me, notice, total: page.total, tasks: (tasks as { total: number }).total, settings, bytesLen: bytes.length, ev, evLater, evCancel, toolInfoId: toolInfo.id, toolOut, modOut, agStatus: ag.status, startKey: agStart.eventKey, logRecorded: lw.recorded };\n"
+            "const out = { me, notice, total: page.total, tasks: (tasks as { total: number }).total, runs: (runs as { total: number }).total, driveFileVersion: (drive as { files: { version: number }[] }).files[0].version, member: (people as { members: { subject: string }[] }).members[0].subject, duties: (duties as { total: number }).total, decisions: (decisions as { total: number }).total, spend: (spend as { total: number }).total, settings, bytesLen: bytes.length, streamLen, ev, evLater, evCancel, toolInfoId: toolInfo.id, toolOut, modOut, agStatus: ag.status, startKey: agStart.eventKey, logRecorded: lw.recorded };\n"
             "console.log(JSON.stringify(out));\n"
         )
         with tempfile.TemporaryDirectory() as td:
@@ -916,7 +1510,15 @@ class ScriptSdkTest(unittest.TestCase):
         self.assertEqual(payload["me"], {"tenant": "acme", "subject": "alice"})
         self.assertEqual(payload["total"], 1)
         self.assertEqual(payload["tasks"], 1)
+        self.assertEqual(payload["runs"], 1)
+        self.assertEqual(payload["driveFileVersion"], 2)
+        self.assertEqual(payload["member"], "alice")
+        self.assertEqual(payload["duties"], 1)
+        self.assertEqual(payload["decisions"], 1)
+        self.assertEqual(payload["spend"], 1)
+        self.assertEqual(payload["settings"]["viewer"]["locale"], "ja-JP")
         self.assertEqual(payload["bytesLen"], len(self.api.content_bytes))
+        self.assertEqual(payload["streamLen"], len(self.api.content_bytes))
         self.assertEqual(payload["ev"]["eventId"], "ev-1")
         self.assertTrue(payload["evLater"]["delayed"])
         self.assertTrue(payload["evCancel"]["cancelled"])
