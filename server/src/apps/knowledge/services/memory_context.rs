@@ -1,6 +1,5 @@
 //! Every inference receives bounded Home memory with exact role and source provenance.
-use super::native_memory::{self as memory, Action, Operation, Outcome};
-use crate::apps::knowledge::repositories::{access::Lease, bindings, native_memory as repository};
+use crate::apps::knowledge::repositories::{access::Lease, bindings};
 use crate::{
 	Error, Result,
 	domain::{Run, Task},
@@ -460,75 +459,9 @@ pub(crate) async fn recheck(
 		.await?;
 	}
 	if observed["memory"]["banks"].is_array() {
-		for bank in observed["memory"]["banks"].as_array().into_iter().flatten() {
-			for item in bank["recall"]["units"].as_array().into_iter().flatten() {
-				let unit: Unit = serde_json::from_value(item.clone())?;
-				current_unit(store, lease, run, &unit).await?;
-			}
-		}
-
-		// Lost authority keeps the generic authority pause (ADR 0013); any other
-		// cause pauses with its exact semantic reason, never a re-retrieval.
-		match super::super::repositories::memory_reads::invalidity(lease, run.id).await? {
-			None => {}
-			Some(crate::semantic::remote::Failure::Authority) => return Err(Error::Forbidden),
-			Some(failure) => return Err(Error::RemoteSemantic(failure)),
-		}
-	}
-	Ok(())
-}
-
-pub(crate) async fn current_unit(
-	store: &Store,
-	lease: &mut Lease<'_>,
-	run: &Run,
-	unit: &Unit,
-) -> Result<()> {
-	super::native_memory::scope(store, lease, &unit.bank, "memory.read").await?;
-	let current = super::super::repositories::units::load(lease, unit.id, false).await?;
-	if current.as_ref() != Some(unit) || !unit.visible() {
 		return Err(Error::RemoteSemantic(
 			crate::semantic::remote::Failure::Invalidated,
 		));
-	}
-	// A bank without settings is the initial Built-in Memory bank. Its Units
-	// still need the requester's Thread read; only an explicitly non-built-in
-	// settings row may skip the check.
-	let settings = super::super::repositories::bank_settings::get(lease, &unit.bank).await?;
-	let provider = settings
-		.as_ref()
-		.map(|settings| settings.provider.clone())
-		.unwrap_or_else(|| aidash_domain::registry::EntityRef {
-			id: aidash_domain::registry::bindings::memory_defaults::MEMORY_ID.into(),
-			version: aidash_domain::registry::bindings::memory_defaults::VERSION.into(),
-		});
-	if provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-		&& provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
-	{
-		let policy = memory::policy(lease, &unit.bank.tenant, &provider).await?;
-		super::super::repositories::sharing::require_unit(
-			lease,
-			unit,
-			&run.metadata(),
-			policy.bounds.max_graph_visits,
-		)
-		.await?;
-	}
-	Ok(())
-}
-/// Automatic retrieval stages Units, but does not attest they reached a model.
-/// Only exact final candidates at accepted inference enter #125's read journal.
-pub(crate) async fn accept(
-	store: &Store,
-	lease: &mut Lease<'_>,
-	run: &Run,
-	units: &[Unit],
-) -> Result<()> {
-	for unit in units {
-		current_unit(store, lease, run, unit).await?;
-	}
-	if !units.is_empty() {
-		super::super::repositories::memory_reads::record(lease, run.id, units).await?;
 	}
 	Ok(())
 }

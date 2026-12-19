@@ -337,7 +337,6 @@ pub(crate) async fn admit(
 		provider,
 	};
 	repository::bank_id(lease, &binding.bank, true).await?;
-	super::bank_settings::ensure(lease, &binding.bank, &binding.provider).await?;
 	if reauthorize {
 		units::authorize(lease, &binding.bank, "memory.participant.use").await?;
 	}
@@ -407,6 +406,15 @@ pub(crate) async fn configuration(
 			continue;
 		}
 		if kind == "memory" {
+			if binding.target.local().id
+				!= aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+				|| binding.target.local().version
+					!= aidash_domain::registry::bindings::memory_defaults::VERSION
+			{
+				return Err(Error::Invalid(
+					"non-built-in memory provider bindings are retired".into(),
+				));
+			}
 			if settings.memory.replace(binding.target.local()).is_some() {
 				return Err(Error::Invalid(
 					"Agent requires one primary memory provider".into(),

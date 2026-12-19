@@ -84,7 +84,10 @@ async fn restore_outer<T>(
 	result
 }
 
-async fn memory_run_check(access: &mut Access, run: &crate::domain::RunMetadata) -> Result<()> {
+pub(crate) async fn memory_run_check(
+	access: &mut Access,
+	run: &crate::domain::RunMetadata,
+) -> Result<()> {
 	let mark = access.call_mark();
 	match access.run_invalidity(run).await? {
 		None => Ok(()),
@@ -552,12 +555,25 @@ impl WorkerAuthority {
 			.binding_snapshot
 			.as_ref()
 			.ok_or(Error::Forbidden)?;
+		// capability_search/describe/load reconstruct specifications from the pin.
+		// Apply current Tenant switches even when the alias was already loaded.
+		let disabled = {
+			let mut access = self.access.write().await;
+			let tenant = access.identity.tenant.clone();
+			crate::apps::identity::repositories::execution_settings::get(&mut **access.tx, &tenant)
+				.await?
+				.disabled_preinstalled_tools
+		};
 		let mut contracts = std::collections::BTreeMap::new();
 		for binding in &snapshot.bindings {
 			if let Some(alias) = &binding.alias
 				&& binding.excluded_reason.is_none()
 				&& specs.contains_key(alias)
 			{
+				if aidash_domain::tool::preinstalled::disabled(&binding.identity.id, &disabled) {
+					specs.remove(alias);
+					continue;
+				}
 				let descriptor: ToolDescriptor =
 					serde_json::from_value(binding.definition.config.clone())?;
 				contracts.insert(
@@ -2455,172 +2471,55 @@ impl WorkerAuthority {
 		access.finish(result).await
 	}
 
-	pub async fn memory_mutate(
+	pub(crate) async fn memory_amend(
 		&self,
 		store: &Store,
 		run: &Run,
-		key: &str,
-		changes: &[aidash_domain::memory::Change],
-	) -> Result<Vec<aidash_domain::memory::Unit>> {
-		let mut outer = self.access.write().await;
-		if outer.tx.is_active() {
-			outer.suspend().await?;
-		}
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		let mut access = access_for_run(store, &run.metadata(), true)
+			.await?
+			.ok_or(Error::Forbidden)?;
 		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
 			memory_run_check(&mut access, &run.metadata()).await?;
-			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
-			let result =
-				crate::semantic::native_memory::run_mutate(store, &mut lease, run, key, changes)
-					.await;
-			lease.finish(result).await
-		}
-		.await;
-		restore_outer(&mut outer, store, run, result).await
-	}
-	pub async fn memory_recall(
-		&self,
-		store: &Store,
-		run: &Run,
-		key: &str,
-		query: aidash_domain::memory::RecallQuery,
-		reflect: bool,
-	) -> Result<(
-		crate::semantic::native_memory::Outcome,
-		Vec<aidash_domain::unconfirmed::Unconfirmed>,
-	)> {
-		let mut outer = self.access.write().await;
-		if outer.tx.is_active() {
-			outer.suspend().await?;
-		}
-		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			memory_run_check(&mut access, &run.metadata()).await?;
-			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
-			lease.lists();
-			let result = crate::semantic::native_memory::run_recall(
-				store, &mut lease, run, key, query, reflect,
-			)
-			.await;
-			let left_out = lease.take_unconfirmed().into_entries();
-			lease
-				.finish(result)
+			access
+				.ensure_thread_writable(run.thread_id, "memory.write")
+				.await?;
+			crate::apps::knowledge::services::memory_edit::local(store, &mut access, run, edit)
 				.await
-				.map(|outcome| (outcome, left_out))
 		}
 		.await;
+		access.finish(result).await
+	}
+
+	pub async fn memory_start_l0(
+		&self,
+		store: &Store,
+		run: &Run,
+		task: &aidash_domain::Task,
+	) -> Result<Option<aidash_application::ports::execution::StartMemory>> {
+		let mut outer = self.access.write().await;
+		if outer.tx.is_active() {
+			outer.suspend().await?;
+		}
+		let result =
+			crate::apps::knowledge::services::memory_lookup::l0::start_l0(store, run, task).await;
 		restore_outer(&mut outer, store, run, result).await
 	}
 
-	pub async fn memory_query(
+	pub async fn memory_hydrate_l0(
 		&self,
 		store: &Store,
 		run: &Run,
-		key: &str,
-		query: aidash_domain::memory::SourceQuery,
-		mode: aidash_application::memory::SourceQueryMode,
-	) -> Result<(
-		serde_json::Value,
-		Vec<aidash_domain::unconfirmed::Unconfirmed>,
-	)> {
-		let mut outer = self.access.write().await;
-		if outer.tx.is_active() {
-			outer.suspend().await?;
-		}
-		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			memory_run_check(&mut access, &run.metadata()).await?;
-			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
-			lease.lists();
-			let result = crate::semantic::native_memory::run_source_query(
-				store, &mut lease, run, key, query, mode,
-			)
-			.await;
-			let left_out = lease.take_unconfirmed().into_entries();
-			lease
-				.finish(result)
-				.await
-				.map(|outcome| (outcome, left_out))
-		}
-		.await;
-		restore_outer(&mut outer, store, run, result).await
-	}
-
-	pub async fn memory_hydrate(
-		&self,
-		store: &Store,
-		run: &Run,
-		sources: &[aidash_domain::memory::Evidence],
+		documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<serde_json::Value> {
 		let mut outer = self.access.write().await;
 		if outer.tx.is_active() {
 			outer.suspend().await?;
 		}
-		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			memory_run_check(&mut access, &run.metadata()).await?;
-			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
-			let result =
-				crate::semantic::native_memory::run_hydrate(store, &mut lease, run, sources).await;
-			lease.finish(result).await
-		}
-		.await;
-		restore_outer(&mut outer, store, run, result).await
-	}
-
-	pub async fn memory_deletion_notices(
-		&self,
-		store: &Store,
-		run: &Run,
-	) -> Result<Vec<aidash_domain::memory::DeletionNotice>> {
-		let mut outer = self.access.write().await;
-		if outer.tx.is_active() {
-			outer.suspend().await?;
-		}
-		let result = async {
-			let Some(access) = access_for_run(store, &run.metadata(), true).await? else {
-				return Ok(Vec::new());
-			};
-			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
-			let result =
-				crate::apps::knowledge::repositories::deletion_marks::notices(&mut lease, run.id)
-					.await;
-			lease.finish(result).await
-		}
-		.await;
-		restore_outer(&mut outer, store, run, result).await
-	}
-
-	pub async fn memory_start_recall(
-		&self,
-		store: &Store,
-		run: &Run,
-		query: aidash_domain::memory::RecallQuery,
-	) -> Result<crate::semantic::native_memory::Outcome> {
-		let mut outer = self.access.write().await;
-		if outer.tx.is_active() {
-			outer.suspend().await?;
-		}
-		let result = async {
-			let mut access = access_for_run(store, &run.metadata(), true)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			memory_run_check(&mut access, &run.metadata()).await?;
-			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
-			let result =
-				crate::semantic::native_memory::run_start_recall(store, &mut lease, run, query)
-					.await;
-			lease.finish(result).await
-		}
-		.await;
+		let result =
+			crate::apps::knowledge::services::memory_lookup::l0::hydrate_l0(store, run, documents)
+				.await;
 		restore_outer(&mut outer, store, run, result).await
 	}
 

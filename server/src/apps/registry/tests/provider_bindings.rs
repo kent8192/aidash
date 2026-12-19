@@ -518,12 +518,10 @@ async fn develop_system_tools_survive_upgrade_seeding(#[future] database: Databa
 			*entry
 		);
 	}
-	// The Scratch Space file declarations moved these past 1.1.0 (#1020),
-	// subnode_task gained its Goal and Task Model fields (#1020, #1154), and
-	// memory_mutate the versioned learning sources' Evidence (#1205).
+	// The Scratch Space file declarations moved these past 1.1.0 (#1020), and
+	// subnode_task gained its Goal and Task Model fields (#1020, #1154).
 	for (operation, version) in [
 		("subnode_task", "1.4.0"),
-		("memory_mutate", "1.3.0"),
 		("workspace_message", "1.2.0"),
 		("workspace_search", "1.2.0"),
 	] {
@@ -565,9 +563,29 @@ async fn tenant_seed_lists_mail_reads_and_drafts_without_any_send_operation(
 
 	let mut endpoints = BTreeSet::new();
 	let mut mail = BTreeMap::new();
+	let mut internal = BTreeSet::new();
 	for entry in entries {
-		let descriptor: ToolDescriptor = serde_json::from_value(entry.config).unwrap();
+		let descriptor: ToolDescriptor = serde_json::from_value(entry.config.clone()).unwrap();
 		assert!(descriptor.is_preinstalled());
+		if matches!(
+			descriptor.preinstalled(),
+			Some(aidash_domain::tool::preinstalled::Preinstalled::Internal(_))
+		) {
+			assert!(aidash_application::registry::system::approval_exempt(
+				&entry
+			));
+			assert!(!aidash_application::registry::system::is_external_preinstalled(&entry));
+			assert!(descriptor.transport.is_none());
+			let contract = descriptor
+				.declared_contract(QualifiedRef::builtin(
+					"aidash://node",
+					&descriptor.operation,
+				))
+				.unwrap();
+			assert!(!contract.behavior.tenant_tool_call());
+			assert!(internal.insert(entry.id));
+			continue;
+		}
 		if descriptor.provider == aidash_domain::tool::preinstalled::WEB_REQUEST_PROVIDER {
 			assert!(descriptor.transport.is_none());
 			continue;
@@ -592,6 +610,18 @@ async fn tenant_seed_lists_mail_reads_and_drafts_without_any_send_operation(
 		}
 		endpoints.insert(endpoint);
 	}
+	assert_eq!(
+		internal,
+		[
+			"aidash.memory_list",
+			"aidash.memory_grep",
+			"aidash.memory_read",
+			"aidash.memory_amend"
+		]
+		.map(String::from)
+		.into_iter()
+		.collect()
+	);
 	assert_eq!(
 		endpoints,
 		[

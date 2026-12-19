@@ -58,7 +58,6 @@ impl Catalog {
 				"workspace_read"
 					| "workspace_observe"
 					| "workspace_message"
-					| "memory_mutate"
 					| "subnode_task"
 					| "skill_read" | "agent_discover"
 					| "task_create" | "task_delegate"
@@ -296,10 +295,7 @@ async fn develop_normalization_keeps_legacy_tool_versions() {
 	let mut agent = agent_entry(&config);
 	agent.normalize_agent(NODE).unwrap();
 	for binding in &mut agent.binding_normalization.as_mut().unwrap().bindings {
-		if matches!(
-			binding.binding.target.id.as_str(),
-			"aidash.memory_mutate" | "aidash.subnode_task"
-		) {
+		if binding.binding.target.id.as_str() == "aidash.subnode_task" {
 			binding.binding.target.version = "1.0.0".into();
 		}
 	}
@@ -323,7 +319,7 @@ async fn develop_normalization_keeps_legacy_tool_versions() {
 			.binding_normalization,
 		original
 	);
-	for id in ["aidash.memory_mutate", "aidash.subnode_task"] {
+	for id in ["aidash.subnode_task"] {
 		assert!(
 			resolved
 				.bindings
@@ -375,7 +371,6 @@ async fn previously_normalized_agent_resolves_without_rewriting_its_builtin_bind
 				| "aidash.task_delegate"
 				| "aidash.workspace_observe"
 				| "aidash.workspace_message"
-				| "aidash.memory_mutate"
 				| "aidash.subnode_task"
 				| "aidash.file_read"
 				| "aidash.file_search"
@@ -650,12 +645,13 @@ async fn alias_collisions_are_checked_after_expansion() {
 fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
 	use crate::test_support::{agent, binding, entry, resolve, try_resolve};
 	let node = "aidash://node-a";
+	let built_in_memory = ["memory_list", "memory_grep", "memory_read", "memory_amend"];
 	let memory_tools = |saved: &BindingSnapshot| -> Vec<Option<String>> {
 		saved
 			.bindings
 			.iter()
 			.filter(|b| {
-				MEMORY_TOOLS
+				built_in_memory
 					.iter()
 					.any(|tool| b.identity.id == format!("aidash.{tool}"))
 			})
@@ -672,11 +668,11 @@ fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
 	let entries = crate::test_support::builtin_entries(node);
 	let saved = resolve(node, &agent("agent"), false, entries.clone());
 	let reasons = memory_tools(&saved);
-	assert_eq!(reasons, vec![None; 3]);
-	saved.operation("memory_recall").unwrap();
+	assert_eq!(reasons, vec![None; 4]);
+	saved.operation("memory_read").unwrap();
 
 	let mut root = agent("agent");
-	root.config["bindings"] = json!([binding("tool", node, "aidash.memory_recall")]);
+	root.config["bindings"] = json!([binding("tool", node, "aidash.memory_read")]);
 	let saved = resolve(node, &root, false, entries.clone());
 	assert_eq!(
 		aidash_domain::registry::AgentConfig::from_snapshot(&saved)
@@ -686,7 +682,7 @@ fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
 			.id,
 		"aidash.memory"
 	);
-	assert!(saved.operation("memory_recall").is_ok());
+	assert!(saved.operation("memory_read").is_ok());
 	for adapter in ["semantic_memory", "conversation_memory"] {
 		let mut entries = entries.clone();
 		entries.push(entry(
@@ -764,7 +760,7 @@ async fn recovered_remote_snapshots_preserve_exclusions_and_provider_evidence_at
 	let tools = resolver.tools(&run).await.unwrap();
 	// A Never tool stays out; a listable one stays a candidate (ADR 0139).
 	assert!(!tools.contains_key("duty_list"));
-	assert!(tools.contains_key("memory_mutate"));
+	assert!(tools.contains_key("memory_amend"));
 	// A remote Run hands work on through its Home, so these stay candidates (#1013).
 	assert!(tools.contains_key("agent_discover"));
 	assert!(tools.contains_key("task_delegate"));
@@ -1444,6 +1440,7 @@ use std::sync::{
 	atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 struct Live {
+	disable_lookup: AtomicBool,
 	available: AtomicBool,
 	authorized: AtomicBool,
 	invocations: Arc<AtomicUsize>,
@@ -1451,6 +1448,7 @@ struct Live {
 impl Live {
 	fn new() -> Self {
 		Self {
+			disable_lookup: AtomicBool::new(false),
 			available: AtomicBool::new(true),
 			authorized: AtomicBool::new(true),
 			invocations: Arc::new(AtomicUsize::new(0)),
@@ -1484,7 +1482,14 @@ impl ProviderSet for Live {
 }
 #[async_trait]
 impl BindingAuthority for Live {
-	async fn check(&self, _: &Run, _: &ResolvedBinding) -> Result<()> {
+	async fn check(&self, _: &Run, binding: &ResolvedBinding) -> Result<()> {
+		if self.disable_lookup.load(Ordering::SeqCst)
+			&& aidash_domain::tool::preinstalled::disabled(
+				&binding.identity.id,
+				&["aidash.memory_lookup".into()],
+			) {
+			return Err(Error::Forbidden);
+		}
 		if self.authorized.load(Ordering::SeqCst) {
 			Ok(())
 		} else {
@@ -1811,7 +1816,7 @@ async fn another_nodes_valid_snapshot_cannot_be_admitted_or_dispatch_for_the_sam
 async fn recovered_snapshots_must_match_the_agent_binding_closure_before_run_admission() {
 	let mut catalog = Catalog::new();
 	let mut config = agent_config();
-	config.remove_default.push("memory_mutate".into());
+	config.remove_default.push("memory_amend".into());
 	let mut get = Binding::tool(catalog.core("outbound_get"));
 	get.alias = Some("lookup".into());
 	get.narrow.allowed_hosts = Some(BTreeSet::from(["example.com".into()]));
@@ -2094,7 +2099,7 @@ async fn aggregate_reference_mounts_require_files_and_unique_identities() {
 #[test]
 fn builtin_memory_respects_removed_read_operations() {
 	let mut root = crate::test_support::agent("memory-read-disabled");
-	root.config["remove_default"] = json!(["memory_recall", "memory_reflect"]);
+	root.config["remove_default"] = json!(["memory_list", "memory_grep", "memory_read"]);
 	let admitted = crate::test_support::resolve(
 		NODE,
 		&root,
@@ -2107,8 +2112,9 @@ fn builtin_memory_respects_removed_read_operations() {
 		aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
 	);
 	assert!(!aidash_domain::tool::contract::AgentFlag::MemoryRead.permitted(&settings));
-	assert!(admitted.operation("memory_recall").is_err());
-	assert!(admitted.operation("memory_reflect").is_err());
+	assert!(admitted.operation("memory_list").is_err());
+	assert!(admitted.operation("memory_grep").is_err());
+	assert!(admitted.operation("memory_read").is_err());
 }
 
 #[tokio::test]
@@ -2854,6 +2860,9 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 	let [guide, agent] = conductor::definitions(NODE).unwrap();
 	let mut catalog = Catalog::new();
 	catalog.insert(guide);
+	for op in ["memory_list", "memory_read", "memory_grep", "memory_amend"] {
+		catalog.core(op);
+	}
 	let page = aidash_domain::registry::bindings::builtin_agents::page_target(NODE);
 	let mut reader = entry(
 		&page.id,
@@ -2889,6 +2898,26 @@ async fn conductor_snapshot_has_only_its_operations_and_no_memory_provider() {
 			.bindings
 			.iter()
 			.any(|binding| binding.identity == page && binding.excluded_reason.is_none())
+	);
+	for op in ["memory_list", "memory_read", "memory_grep"] {
+		let lookup = snapshot
+			.bindings
+			.iter()
+			.find(|binding| binding.alias.as_deref() == Some(op))
+			.unwrap();
+		assert!(
+			lookup
+				.narrow
+				.apply(&mut json!({"scope":"personal"}))
+				.is_err()
+		);
+		assert!(lookup.narrow.apply(&mut json!({"scope":"node"})).is_ok());
+	}
+	assert!(
+		!snapshot
+			.bindings
+			.iter()
+			.any(|binding| binding.identity.id == "aidash.memory_amend")
 	);
 	for binding in snapshot.bindings {
 		assert_ne!(binding.definition.kind, "memory");
@@ -2954,4 +2983,82 @@ async fn admitted_runs_keep_cached_history_across_summary_refresh_and_restart() 
 		old["messages"][1]["content"][1],
 		before["messages"][3]["content"][0]
 	);
+}
+
+#[tokio::test]
+async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
+	let run = bound_run(&agent_config()).await;
+	let live = Arc::new(Live::new());
+	let resolver = execution::PinnedResolver {
+		providers: live.clone(),
+		authority: live.clone(),
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let read = &tools["memory_read"];
+	let input = read.admit(&run, json!({"query":"project"})).await.unwrap();
+	live.authorized.store(false, Ordering::SeqCst);
+	assert!(matches!(
+		read.dispatch(&run, input, "loaded").await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn preinstalled_lookup_disappears_from_discovery_and_loaded_aliases_stop_dispatching() {
+	use aidash_domain::exposure::{self, BindingExposure, ExposurePolicy};
+	let mut config = agent_config();
+	config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+	let mut catalog = Catalog::new();
+	let mut aliased = Binding::tool(catalog.core("memory_read"));
+	aliased.alias = Some("notes_read".into());
+	aliased.exposure = Some(BindingExposure::Eager);
+	config.bindings.push(aliased);
+	for op in ["memory_list", "memory_grep", "memory_amend"] {
+		catalog.core(op);
+	}
+	let run = snapshot_run(snapshot(&mut catalog, &config, false).await.unwrap());
+	let live = Arc::new(Live::new());
+	let resolver = execution::PinnedResolver {
+		providers: live.clone(),
+		authority: live.clone(),
+		sessions: None,
+	};
+	let tools = resolver.tools(&run).await.unwrap();
+	let discover = |tools: &crate::ports::execution::Tools| {
+		let specs = tools
+			.iter()
+			.map(|(name, tool)| (name.clone(), tool.specification()))
+			.collect();
+		exposure::catalog(
+			run.context.binding_snapshot.as_ref().unwrap(),
+			&specs,
+			&[],
+			None,
+		)
+		.unwrap()
+	};
+	assert!(
+		discover(&tools)
+			.iter()
+			.any(|cap| cap.alias == "notes_read" && !cap.eager)
+	);
+	let read = &tools["notes_read"];
+	let input = read
+		.admit(&run, json!({"scope":"node","path":"topic"}))
+		.await
+		.unwrap();
+	live.disable_lookup.store(true, Ordering::SeqCst);
+	assert!(matches!(
+		read.dispatch(&run, input, "lookup").await,
+		Err(Error::Forbidden)
+	));
+	assert_eq!(live.invocations.load(Ordering::SeqCst), 0);
+	let visible = discover(&resolver.tools(&run).await.unwrap());
+	assert!(visible.iter().any(|cap| cap.alias == "memory_amend"));
+	assert!(!visible.iter().any(|cap| matches!(
+		cap.alias.as_str(),
+		"notes_read" | "memory_list" | "memory_grep"
+	)));
 }

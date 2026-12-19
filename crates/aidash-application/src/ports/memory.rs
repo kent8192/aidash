@@ -19,6 +19,13 @@ pub trait MemoryRecovery: Send + Sync {
 		None
 	}
 	fn require_serving(&self) -> Result<()>;
+	fn withdrawals(&self, source: Uuid) -> Result<Vec<documents::SourceRevocationKind>>;
+	async fn withdraw(
+		&self,
+		source: Uuid,
+		prior: &[documents::SourceRevocationKind],
+		kind: &documents::SourceRevocationKind,
+	) -> Result<()>;
 	fn epoch(&self) -> Result<Uuid>;
 	/// Every canonical read also checks the independently retained body fence.
 	/// A database rewind or uncertain commit cannot be served with an open epoch.
@@ -30,8 +37,6 @@ pub trait MemoryRecovery: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
 	pub units: Vec<Unit>,
-	/// Disposable edges are separate from canonical unit content/digests.
-	pub graph: Vec<graph::Edge>,
 	pub authority_revision: String,
 }
 

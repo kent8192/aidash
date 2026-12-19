@@ -817,8 +817,12 @@ pub use super::context_source::{
 };
 
 /// References and transient data from the Run's one initial memory search.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StartMemory {
+	#[serde(default)]
 	pub sources: Vec<aidash_domain::memory::Evidence>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub documents: Vec<aidash_domain::memory::l0::DeliveredDocument>,
 	pub content: Value,
 }
 
@@ -850,20 +854,15 @@ pub trait ExecutionEnvironment: Send + Sync {
 	async fn external_services(&self, _run: &Run) -> Result<Vec<ExternalServiceLine>> {
 		Ok(Vec::new())
 	}
-	/// Recheck and hydrate only the exact Units recalled at Run start.
-	async fn hydrate_start_memory(
+	/// Recheck and hydrate only the exact L0 index entries delivered at Run
+	/// start, returning disabled status immediately if Memory Lookup was turned
+	/// off before the next inference (ADR 0217/0218).
+	async fn hydrate_start_l0(
 		&self,
 		_run: &Run,
-		_sources: &[aidash_domain::memory::Evidence],
+		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
-	}
-	/// Pending deletion notices under the Run's current Home authority.
-	async fn memory_deletion_notices(
-		&self,
-		_run: &Run,
-	) -> Result<Vec<aidash_domain::memory::DeletionNotice>> {
-		Ok(Vec::new())
+		Ok(serde_json::json!({"status": "empty"}))
 	}
 	/// The process's Tool Parallelism ceiling. `None` keeps every call sequential.
 	fn tool_slots(&self) -> Option<&ToolSlots> {

@@ -192,79 +192,6 @@ impl SemanticConfigurationSession for Configuration {
 		spec: Value,
 		collection: &str,
 	) -> Result<Index> {
-		// The Thread lock serializes index generations with bank policy pins.
-		// Include empty banks: their next projection and recall must remain usable.
-		let proposed: IndexingSpec = serde_json::from_value(spec.clone())?;
-		let mut after = Uuid::nil();
-		let mut checked = std::collections::BTreeSet::new();
-		loop {
-			let rows = crate::database::native::query(
-				&Query::select()
-					.columns([
-						("s", "bank_id"),
-						("s", "provider_id"),
-						("s", "provider_version"),
-						("memory_banks", "tenant"),
-					])
-					.from_as(Alias::new("memory_bank_settings"), Alias::new("s"))
-					.inner_join(
-						Alias::new("memory_banks"),
-						Expr::col(("s", "bank_id")).equals(("memory_banks", "id")),
-					)
-					.and_where(Expr::col(("memory_banks", "thread_id")).eq(Expr::value(thread)))
-					.and_where(Expr::col(("s", "bank_id")).gt(Expr::value(after)))
-					.order_by(("s", "bank_id"), Order::Asc)
-					.limit(256)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_all(self.tx()?)
-			.await?;
-			if rows.is_empty() {
-				break;
-			}
-			for row in rows {
-				after = row.try_get("bank_id")?;
-				let reference = (
-					row.try_get::<String>("tenant")?,
-					row.try_get::<String>("provider_id")?,
-					row.try_get::<String>("provider_version")?,
-				);
-				if !checked.insert(reference.clone()) {
-					continue;
-				}
-				let provider = crate::apps::registry::models::Definition::read_of(
-					self.tx()?,
-					&reference.0,
-					&reference.1,
-					&reference.2,
-				)
-				.await?;
-				let config: aidash_domain::memory::ProviderConfig =
-					serde_json::from_value(provider.config)?;
-				let Some(role) = &config.policy.embedding else {
-					continue;
-				};
-				if !proposed.enabled {
-					return Err(aidash_application::Error::Conflict(
-						"Thread index must remain enabled for pinned memory banks".into(),
-					));
-				}
-				let embedding = crate::apps::registry::models::Definition::read_of(
-					self.tx()?,
-					&reference.0,
-					&role.id,
-					&role.version,
-				)
-				.await?;
-				let embedding: aidash_domain::semantic::EmbeddingConfig =
-					serde_json::from_value(embedding.config)?;
-				if proposed.embedding != embedding {
-					return Err(aidash_application::Error::Conflict(
-						"Thread index embedding differs from a pinned memory bank policy".into(),
-					));
-				}
-			}
-		}
 		Ok(SemanticIndexe::replace_generation(
 			self.tx()?,
 			thread,
@@ -320,58 +247,11 @@ impl SemanticConfigurationSession for Configuration {
 			.await
 			.map_err(Into::into)
 	}
-	async fn backfill_memory(&mut self, thread: Uuid) -> Result<()> {
-		let lease = self
-			.lease
-			.as_mut()
-			.ok_or_else(|| Error::Conflict("semantic index configuration ended".into()))?;
-		super::native_memory::backfill_builtin(lease, thread)
-			.await
-			.map_err(Into::into)
+	async fn backfill_memory(&mut self, _thread: Uuid) -> Result<()> {
+		Ok(())
 	}
-	async fn memory_embeddings(&mut self, thread: Uuid) -> Result<i64> {
-		use aidash_domain::registry::bindings::memory_defaults;
-		// Explicit providers pin their embedding and are refused by `replace`.
-		Ok(crate::database::native::query_scalar(
-			&Query::select()
-				.expr(Func::count(Expr::col(("e", "id")).into()))
-				.from_as(Alias::new("semantic_entries"), Alias::new("e"))
-				.inner_join(
-					Alias::new("memory_units"),
-					Expr::col(("e", "id")).equals(("memory_units", "id")),
-				)
-				.inner_join(
-					Alias::new("memory_bank_settings"),
-					Expr::col(("memory_units", "bank_id"))
-						.equals(("memory_bank_settings", "bank_id")),
-				)
-				.inner_join(
-					Alias::new("semantic_indexes"),
-					Expr::col(("e", "thread_id")).equals(("semantic_indexes", "thread_id")),
-				)
-				.inner_join(
-					Alias::new("semantic_points"),
-					Expr::col(("e", "point_id")).equals(("semantic_points", "id")),
-				)
-				.and_where(Expr::col(("e", "thread_id")).eq(Expr::value(thread)))
-				.and_where(
-					Expr::col(("e", "index_revision")).equals(("semantic_indexes", "revision")),
-				)
-				.and_where(Expr::col(("semantic_points", "retired")).eq(false))
-				.and_where(Expr::col(("semantic_points", "content_digest")).is_not_null())
-				.and_where(Expr::col(("e", "deleted")).eq(false))
-				.and_where(
-					Expr::col(("memory_bank_settings", "provider_id"))
-						.eq(memory_defaults::MEMORY_ID),
-				)
-				.and_where(
-					Expr::col(("memory_bank_settings", "provider_version"))
-						.eq(memory_defaults::VERSION),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(self.tx()?)
-		.await?)
+	async fn memory_embeddings(&mut self, _thread: Uuid) -> Result<i64> {
+		Ok(0)
 	}
 	async fn history(&mut self, thread: Uuid, revision: i64) -> Result<()> {
 		SemanticHistory::append(

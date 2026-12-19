@@ -47,33 +47,14 @@ impl Home {
 		)
 		.await
 	}
-	/// `memory_recall` and `memory_reflect`: the Home's published bank and this Agent's
-	/// participant bank.
-	pub(crate) async fn forward_memory_recall(
+	pub(crate) async fn forward_memory_amend(
 		&self,
 		key: &str,
-		query: &RecallQuery,
-		reflect: bool,
+		edit: &aidash_domain::memory::edit::Amend,
 	) -> Result<Value> {
 		self.command(
-			if reflect {
-				"memory_reflect"
-			} else {
-				"memory_recall"
-			},
-			json!({"run_id":self.run.id,"key":key,"query":query}),
-		)
-		.await
-	}
-	/// `memory_mutate`: the Home writes only this Agent's participant bank.
-	pub(crate) async fn forward_memory_mutate(
-		&self,
-		key: &str,
-		changes: &[Change],
-	) -> Result<Vec<Unit>> {
-		self.command(
-			"memory_mutate",
-			json!({"run_id":self.run.id,"key":key,"changes":changes}),
+			"memory_amend",
+			json!({"run_id":self.run.id,"key":key,"edit":edit}),
 		)
 		.await
 	}

@@ -1,449 +1,20 @@
-//! Live authority and source revisions are held through all four recall arms and delivery.
-use super::{access::Lease, candidates, native_memory as repository, units};
+//! Authority scope adapter for Dreaming Phase 1 versioned-source extraction.
+use super::{access::Lease, units};
 use crate::semantic::services::{memory_models::Models, native_memory as service};
-use crate::{Error, Result, database::native, store::Store};
-use aidash_application::ports::{VectorIndex, memory::*};
-use aidash_domain::{
-	memory::*,
-	registry::EntityRef,
-	semantic::{EmbeddingConfig, VectorFilter},
-};
+use crate::store::Store;
+use aidash_application::ports::memory::*;
+use aidash_domain::{memory::*, registry::EntityRef};
 use async_trait::async_trait;
-use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
-};
-use serde_json::Value;
-use std::collections::HashMap;
 use uuid::Uuid;
 
 pub(crate) struct Scope<'a, 'scope> {
 	pub store: &'a Store,
 	pub lease: &'a mut Lease<'scope>,
 	pub models: &'a Models,
-	pub delivered: &'a mut Vec<Unit>,
-	pub start_keyword_scores: Option<&'a mut HashMap<Uuid, i32>>,
 }
 
-fn automatic_changes(
-	operation: Uuid,
-	source: &Evidence,
-	content: &[Content],
-) -> Result<Vec<Change>> {
-	let namespace = if matches!(source, Evidence::JournalRange { .. }) {
-		"offload-fact"
-	} else if source.is_versioned_learning_source() {
-		"source-fact"
-	} else {
-		return Err(Error::Invalid(
-			"automatic memory needs a direct input".into(),
-		));
-	};
-	let mut changes = Vec::with_capacity(content.len());
-	for (index, fact) in content.iter().enumerate() {
-		if fact.kind.derived() || !fact.evidence.contains(source) {
-			return Err(Error::Invalid(
-				"automatic memory needs source provenance".into(),
-			));
-		}
-		let mut fact = fact.clone();
-		fact.verification = Verification::Recorded;
-		changes.push(Change::Add {
-			id: crate::semantic::native_memory::request_id(
-				operation,
-				&format!("{namespace}:{index}"),
-			)?,
-			content: fact,
-		});
-	}
-	Ok(changes)
-}
-
-impl Scope<'_, '_> {
-	async fn stamp(&mut self, bank: &Bank) -> Result<String> {
-		let bank_id = repository::bank_id(self.lease, bank, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
-		let revision: i64 = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("revision"))
-				.from(Alias::new("memory_banks"))
-				.and_where(Expr::col("id").eq(Expr::value(bank_id)))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut **self.lease.tx())
-		.await?;
-		let authority: Option<i64> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("revision"))
-				.from(Alias::new("authorization_bundles"))
-				.and_where(Expr::col("tenant").eq(bank.tenant.as_str()))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **self.lease.tx())
-		.await?;
-		Ok(serde_json::to_string(&(
-			revision,
-			authority,
-			self.lease.saved()?,
-		))?)
-	}
-	async fn snapshot_mode(
-		&mut self,
-		bank: &Bank,
-		limit: usize,
-		mode: repository::ListMode,
-	) -> aidash_application::Result<Snapshot> {
-		let units = repository::list_mode(
-			self.lease,
-			bank,
-			limit,
-			self.models.policy.bounds.max_graph_visits,
-			mode,
-		)
-		.await?;
-		let mut units = self.visible_units(bank, units, false).await?;
-		if self.start_keyword_scores.is_some()
-			&& let Some(run) = self.models.run
-		{
-			let requester: Option<String> = native::query_scalar(
-				&Query::select()
-					.column(Alias::new("root_subject"))
-					.from(Alias::new("authorization_execution"))
-					.and_where(Expr::col("run_id").eq(Expr::value(run)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.scalar_optional(&mut **self.lease.tx())
-			.await?;
-			let filter = SourceFilter {
-				user: requester.clone(),
-				..Default::default()
-			};
-			let mut applicable = Vec::with_capacity(units.len());
-			for unit in units {
-				let eligible = unit.content.learning != Learning::Preference
-					|| (requester.is_some()
-						&& super::memory_reads::matches_filter(
-							self.lease,
-							&unit,
-							&filter,
-							self.models.policy.bounds.max_graph_visits,
-						)
-						.await?);
-				if eligible {
-					applicable.push(unit);
-				}
-			}
-			units = applicable;
-		}
-		let graph = if let Some(role) = &self.models.policy.embedding {
-			let embedding: EmbeddingConfig =
-				serde_json::from_value(self.models.role(role, "embedding")?.config.clone())?;
-			super::memory_graph::current(self.lease, &units, &self.models.policy, &embedding)
-				.await?
-		} else {
-			Vec::new()
-		};
-		Ok(Snapshot {
-			units,
-			graph,
-			authority_revision: self.stamp(bank).await?,
-		})
-	}
-	async fn visible_units(
-		&mut self,
-		bank: &Bank,
-		units: Vec<Unit>,
-		delivery: bool,
-	) -> aidash_application::Result<Vec<Unit>> {
-		if units.is_empty() || (self.models.run.is_none() && !delivery) {
-			return Ok(units);
-		}
-		let builtin = self.models.provider.id
-			== aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-			&& self.models.provider.version
-				== aidash_domain::registry::bindings::memory_defaults::VERSION;
-		let reader;
-		let audience = if builtin && let Some(id) = self.models.run {
-			reader = super::memory_impact::run(self.lease, id)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			let audience = match super::sharing::Reader::for_bank(self.lease, bank, &reader).await {
-				Ok(audience) => audience,
-				Err(Error::Forbidden) => return Ok(Vec::new()),
-				Err(error) => return Err(error.into()),
-			};
-			// A query that selected another Node reads that Node's shared
-			// banks (ADR 0196); the requester's Thread read still holds.
-			Some(if self.models.node_query {
-				audience
-					.with_published_node(self.lease, bank, &reader)
-					.await?
-			} else {
-				audience
-			})
-		} else {
-			None
-		};
-		let bound = self.models.policy.bounds.max_graph_visits;
-		let mut visible = Vec::new();
-		for unit in units {
-			if let Some(audience) = &audience
-				&& !audience.permits(self.lease, &unit, bound).await?
-			{
-				continue;
-			}
-			match units::current_for_run(
-				self.lease,
-				bank.thread,
-				&unit.content.evidence,
-				bound,
-				self.models.run,
-			)
-			.await
-			{
-				Ok(()) => visible.push(unit),
-				Err(Error::Forbidden | Error::Conflict(_)) if !delivery => {}
-				Err(error) => return Err(error.into()),
-			}
-		}
-		Ok(visible)
-	}
-	async fn search(
-		&mut self,
-		bank: &Bank,
-		model: &EntityRef,
-		text: &str,
-		allowed: &[Uuid],
-		limit: usize,
-		allowance: Allowance,
-	) -> Result<Produced<Vec<Uuid>>> {
-		if Some(model) != self.models.policy.embedding.as_ref() {
-			return Err(Error::Conflict("memory embedding role changed".into()));
-		}
-		let index = crate::semantic::models::SemanticIndexe::locked(
-			&mut **self.lease.tx(),
-			bank.thread,
-			false,
-		)
-		.await?
-		.ok_or(Error::SemanticUnavailable)?;
-		let spec = index.configuration()?;
-		let config: EmbeddingConfig =
-			serde_json::from_value(self.models.role(model, "embedding")?.config.clone())?;
-		if !spec.enabled || serde_json::to_value(&spec.embedding)? != serde_json::to_value(&config)?
-		{
-			return Err(Error::SemanticUnavailable);
-		}
-		let mut points = Vec::with_capacity(allowed.len());
-		let mut point_to_unit = std::collections::BTreeMap::new();
-		for id in allowed {
-			let point = self
-				.indexed_point(bank, *id, index.revision)
-				.await?
-				.ok_or(Error::SemanticUnavailable)?;
-			points.push(point);
-			point_to_unit.insert(point, *id);
-		}
-		let embedded = self.models.embed(model, text, allowance).await?;
-		let ids = Box::pin(self.query_points(
-			bank,
-			&index,
-			&spec,
-			&points,
-			&point_to_unit,
-			&embedded.output,
-			limit,
-		))
-		.await?;
-		Ok(Produced {
-			output: ids,
-			usage: embedded.usage,
-		})
-	}
-	/// Built-in Memory's search by meaning with the Thread index's own
-	/// embedding (#1123). Units not yet embedded at their current revision are
-	/// left to keyword search instead of failing the recall.
-	async fn thread_search(
-		&mut self,
-		bank: &Bank,
-		text: &str,
-		allowed: &[Uuid],
-		limit: usize,
-		allowance: Allowance,
-	) -> Result<Option<Produced<Vec<Uuid>>>> {
-		if !self.models.policy.thread_index_embedding {
-			return Ok(None);
-		}
-		let Some(index) = crate::semantic::models::SemanticIndexe::locked(
-			&mut **self.lease.tx(),
-			bank.thread,
-			false,
-		)
-		.await?
-		else {
-			return Ok(None);
-		};
-		let spec = index.configuration()?;
-		if !spec.enabled {
-			return Ok(None);
-		}
-		let mut points = Vec::with_capacity(allowed.len());
-		let mut point_to_unit = std::collections::BTreeMap::new();
-		for id in allowed {
-			if let Some(point) = self.indexed_point(bank, *id, index.revision).await? {
-				points.push(point);
-				point_to_unit.insert(point, *id);
-			}
-		}
-		if points.is_empty() {
-			return Ok(None);
-		}
-		let embedded = self
-			.models
-			.embed_thread_index(&spec.embedding, text, allowance)
-			.await?;
-		let ids = Box::pin(self.query_points(
-			bank,
-			&index,
-			&spec,
-			&points,
-			&point_to_unit,
-			&embedded.output,
-			limit,
-		))
-		.await?;
-		Ok(Some(Produced {
-			output: ids,
-			usage: embedded.usage,
-		}))
-	}
-	/// The vector point of a Unit embedded at its current revision in this
-	/// index generation, or `None` while it is not.
-	async fn indexed_point(
-		&mut self,
-		bank: &Bank,
-		id: Uuid,
-		index_revision: i64,
-	) -> Result<Option<Uuid>> {
-		let unit = units::load(self.lease, id, false)
-			.await?
-			.ok_or(Error::SemanticUnavailable)?;
-		if unit.bank != *bank || !unit.visible() {
-			return Err(Error::Conflict("memory search scope changed".into()));
-		}
-		let Some(row) = native::query(
-			&Query::select()
-				.columns(["point_id", "index_revision", "state", "metadata"].map(Alias::new))
-				.from(Alias::new("semantic_entries"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("deleted").eq(false))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **self.lease.tx())
-		.await?
-		else {
-			return Ok(None);
-		};
-		let metadata: Value = row.try_get("metadata")?;
-		if row.try_get::<String>("state")? != "READY"
-			|| row.try_get::<i64>("index_revision")? != index_revision
-			|| metadata["unit_revision"].as_i64() != Some(unit.revision)
-		{
-			return Ok(None);
-		}
-		let point: Uuid = row.try_get("point_id")?;
-		let digest: Option<String> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("content_digest"))
-				.from(Alias::new("semantic_points"))
-				.and_where(Expr::col("id").eq(Expr::value(point)))
-				.and_where(Expr::col("retired").eq(false))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **self.lease.tx())
-		.await?
-		.flatten();
-		Ok((digest.as_deref()
-			== Some(&aidash_domain::semantic::indexing::content_digest(
-				&unit.content.text,
-			)))
-		.then_some(point))
-	}
-	#[allow(clippy::too_many_arguments)]
-	async fn query_points(
-		&mut self,
-		bank: &Bank,
-		index: &crate::apps::knowledge::serializers::contracts::Index,
-		spec: &crate::apps::knowledge::serializers::contracts::IndexSpec,
-		points: &[Uuid],
-		point_to_unit: &std::collections::BTreeMap<Uuid, Uuid>,
-		embedded: &[f32],
-		limit: usize,
-	) -> Result<Vec<Uuid>> {
-		let transport = crate::bootstrap::semantic_transport(self.store);
-		if !transport
-			.present(&spec.vector, &index.collection, &index.tenant, points)
-			.await?
-		{
-			// Indexed points are missing from the vector backend: the index needs
-			// repair. A Run retries it like a semantic search (#233), then pauses
-			// instead of waiting (ADR 0059).
-			return Err(Error::RemoteSemantic(
-				crate::semantic::remote::Failure::IndexRepair,
-			));
-		}
-		let results = transport
-			.query(
-				&spec.vector,
-				&index.collection,
-				embedded,
-				VectorFilter {
-					thread: bank.thread,
-					tenant: &bank.tenant,
-					allowed: points,
-				},
-				limit,
-			)
-			.await?;
-		let mut ids = vec![];
-		for point in results {
-			let id = point_to_unit
-				.get(&point.id)
-				.ok_or(Error::SemanticUnavailable)?;
-			if point.payload["entry_id"].as_str() != Some(id.to_string().as_str())
-				|| point.payload["index_revision"].as_i64() != Some(index.revision)
-			{
-				return Err(Error::SemanticUnavailable);
-			}
-			ids.push(*id);
-		}
-		Ok(ids)
-	}
-}
 #[async_trait]
 impl MemoryScope for Scope<'_, '_> {
-	async fn corrections(
-		&mut self,
-		units: &[Unit],
-	) -> aidash_application::Result<std::collections::BTreeSet<Uuid>> {
-		let mut ids = std::collections::BTreeSet::new();
-		for unit in units {
-			if super::memory_reads::is_corrected(
-				self.lease,
-				unit,
-				self.models.policy.bounds.max_graph_visits,
-			)
-			.await?
-			{
-				ids.insert(unit.id);
-			}
-		}
-		Ok(ids)
-	}
-
 	async fn authorize(
 		&mut self,
 		bank: &Bank,
@@ -460,168 +31,10 @@ impl MemoryScope for Scope<'_, '_> {
 	}
 	async fn snapshot(
 		&mut self,
-		bank: &Bank,
-		limit: usize,
-	) -> aidash_application::Result<Snapshot> {
-		self.snapshot_mode(bank, limit, repository::ListMode::All)
-			.await
-	}
-	async fn recall_snapshot(
-		&mut self,
-		bank: &Bank,
-		limit: usize,
-	) -> aidash_application::Result<Snapshot> {
-		self.snapshot_mode(bank, limit, repository::ListMode::Recall)
-			.await
-	}
-	async fn lookup_snapshot(
-		&mut self,
-		bank: &Bank,
-		id: Uuid,
+		_bank: &Bank,
 		_limit: usize,
 	) -> aidash_application::Result<Snapshot> {
-		let selected = async {
-			let unit = units::load(self.lease, id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			if &unit.bank != bank || !unit.visible() {
-				return Err(Error::Forbidden);
-			}
-			units::unexpired(self.lease, &unit).await?;
-			super::deletion_marks::require_read(self.lease, &unit).await?;
-			units::current_for_run(
-				self.lease,
-				bank.thread,
-				&unit.content.evidence,
-				self.models.policy.bounds.max_graph_visits,
-				self.models.run,
-			)
-			.await?;
-			Ok(unit)
-		}
-		.await;
-		let units = match selected {
-			Ok(unit) => vec![unit],
-			Err(Error::Forbidden | Error::Conflict(_)) => vec![],
-			Err(error) => return Err(error.into()),
-		};
-		// The requester and audience checks of every other snapshot (#1274).
-		let units = self.visible_units(bank, units, false).await?;
-		Ok(Snapshot {
-			units,
-			graph: vec![],
-			authority_revision: self.stamp(bank).await?,
-		})
-	}
-	async fn filter_sources(
-		&mut self,
-		units: &[Unit],
-		filter: &SourceFilter,
-	) -> aidash_application::Result<std::collections::BTreeSet<Uuid>> {
-		let mut selected = std::collections::BTreeSet::new();
-		for unit in units {
-			if super::memory_reads::matches_filter(
-				self.lease,
-				unit,
-				filter,
-				self.models.policy.bounds.max_graph_visits,
-			)
-			.await?
-			{
-				selected.insert(unit.id);
-			}
-		}
-		Ok(selected)
-	}
-	async fn dormant_snapshot(
-		&mut self,
-		bank: &Bank,
-		limit: usize,
-	) -> aidash_application::Result<Snapshot> {
-		self.snapshot_mode(bank, limit, repository::ListMode::Dormant)
-			.await
-	}
-	async fn recall_including_dormant_snapshot(
-		&mut self,
-		bank: &Bank,
-		limit: usize,
-	) -> aidash_application::Result<Snapshot> {
-		let (mut units, dormant) = repository::recall_including_dormant(
-			self.lease,
-			bank,
-			limit,
-			self.models.policy.bounds.max_graph_visits,
-		)
-		.await?;
-		units.extend(dormant);
-		let units = self.visible_units(bank, units, false).await?;
-		// Each inclusive partition has its own source bound. Validate graph
-		// scalar work against the actual combined authorized snapshot.
-		let mut graph_policy = self.models.policy.clone();
-		graph_policy.bounds.max_units = graph_policy.bounds.max_units.max(units.len());
-		let graph = if let Some(role) = &self.models.policy.embedding {
-			let embedding: EmbeddingConfig =
-				serde_json::from_value(self.models.role(role, "embedding")?.config.clone())?;
-			super::memory_graph::current(self.lease, &units, &graph_policy, &embedding).await?
-		} else {
-			Vec::new()
-		};
-		Ok(Snapshot {
-			units,
-			graph,
-			authority_revision: self.stamp(bank).await?,
-		})
-	}
-	async fn retention_scores(
-		&mut self,
-		bank: &Bank,
-		units: &[Unit],
-	) -> aidash_application::Result<std::collections::BTreeMap<Uuid, f64>> {
-		super::memory_decay::scores(
-			self.lease,
-			bank,
-			&self.models.policy,
-			units,
-			chrono::Utc::now(),
-		)
-		.await
-		.map_err(Into::into)
-	}
-
-	async fn vectors(
-		&mut self,
-		bank: &Bank,
-		units: &[Unit],
-	) -> aidash_application::Result<std::collections::BTreeMap<Uuid, Vec<f32>>> {
-		// Callers pass units from the authorized snapshot; still refuse any unit
-		// outside the bank this scope was authorized for.
-		if bank != &self.models.bank || units.iter().any(|unit| unit.bank != *bank) {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		let Some(role) = &self.models.policy.embedding else {
-			return Ok(Default::default());
-		};
-		let embedding: EmbeddingConfig =
-			serde_json::from_value(self.models.role(role, "embedding")?.config.clone())?;
-		super::memory_graph::current_vectors(self.lease, units, &embedding)
-			.await
-			.map_err(Into::into)
-	}
-
-	async fn reactivate_support(
-		&mut self,
-		bank: &Bank,
-		units: &[Unit],
-	) -> aidash_application::Result<()> {
-		let mut ordered: Vec<_> = units.iter().collect();
-		ordered.sort_by_key(|unit| unit.id);
-		for unit in ordered {
-			if unit.bank != *bank {
-				return Err(aidash_application::Error::Forbidden);
-			}
-			super::memory_decay::reactivate(self.lease, unit.id).await?;
-		}
-		Ok(())
+		Err(aidash_application::Error::Forbidden)
 	}
 	async fn current(
 		&mut self,
@@ -640,211 +53,71 @@ impl MemoryScope for Scope<'_, '_> {
 	}
 	async fn mutate(
 		&mut self,
-		mutation: &Mutation,
-		bounds: &Bounds,
+		_mutation: &Mutation,
+		_bounds: &Bounds,
 	) -> aidash_application::Result<Vec<Unit>> {
-		if let Some(pin) = self.models.managed_pin() {
-			repository::mutate_versioned(self.lease, mutation, bounds, pin).await
-		} else {
-			repository::mutate_origin(self.lease, mutation, bounds, self.models.run).await
-		}
-		.map_err(Into::into)
+		Err(aidash_application::Error::Forbidden)
 	}
 	async fn propose(
 		&mut self,
-		bank: &Bank,
+		_bank: &Bank,
 		run: &Evidence,
-		content: &[Content],
-		bounds: &Bounds,
+		_content: &[Content],
+		_bounds: &Bounds,
 	) -> aidash_application::Result<Vec<Candidate>> {
 		use aidash_domain::registry::bindings::memory_defaults;
 		if self.models.provider.id == memory_defaults::MEMORY_ID
 			&& self.models.provider.version == memory_defaults::VERSION
+			&& run.is_versioned_learning_source()
 		{
-			let changes = automatic_changes(self.models.operation, run, content)?;
-			if !changes.is_empty() {
-				let mutation = Mutation {
-					operation_id: self.models.operation,
-					provider: self.models.provider.clone(),
-					bank: bank.clone(),
-					changes,
-				};
-				if run.is_versioned_learning_source() {
-					let pin = self.models.managed_pin().ok_or(Error::Forbidden)?;
-					repository::mutate_versioned(self.lease, &mutation, bounds, pin).await?;
-				} else {
-					repository::mutate_origin(self.lease, &mutation, bounds, self.models.run)
-						.await?;
-				}
-			}
+			// Dreaming Phase 1 persists extracted facts through episodes::Source::publish.
 			return Ok(Vec::new());
 		}
-		candidates::propose(self.lease, bank, run, content, bounds)
-			.await
-			.map_err(Into::into)
+		Err(aidash_application::Error::Forbidden)
 	}
 	async fn review(
 		&mut self,
-		id: Uuid,
-		expected: i64,
-		mutation: Option<&Mutation>,
-		bounds: &Bounds,
+		_id: Uuid,
+		_expected: i64,
+		_mutation: Option<&Mutation>,
+		_bounds: &Bounds,
 	) -> aidash_application::Result<Option<Unit>> {
-		candidates::review(
-			self.lease,
-			&self.models.bank,
-			self.models.operation,
-			id,
-			expected,
-			mutation,
-			bounds,
-		)
-		.await
-		.map_err(Into::into)
+		Err(aidash_application::Error::Forbidden)
 	}
 	async fn publish(
 		&mut self,
-		source: &Evidence,
-		mutation: &Mutation,
-		bounds: &Bounds,
+		_source: &Evidence,
+		_mutation: &Mutation,
+		_bounds: &Bounds,
 	) -> aidash_application::Result<Vec<Unit>> {
-		super::publications::publish(self.lease, source, mutation, bounds)
-			.await
-			.map_err(Into::into)
+		Err(aidash_application::Error::Forbidden)
 	}
 	async fn semantic(
 		&mut self,
-		bank: &Bank,
-		model: &EntityRef,
-		text: &str,
-		allowed: &[Uuid],
-		limit: usize,
-		allowance: Allowance,
+		_bank: &Bank,
+		_model: &EntityRef,
+		_text: &str,
+		_allowed: &[Uuid],
+		_limit: usize,
+		_allowance: Allowance,
 	) -> aidash_application::Result<Produced<Vec<Uuid>>> {
-		self.search(bank, model, text, allowed, limit, allowance)
-			.await
-			.map_err(Into::into)
-	}
-	async fn thread_semantic(
-		&mut self,
-		bank: &Bank,
-		text: &str,
-		allowed: &[Uuid],
-		limit: usize,
-		allowance: Allowance,
-	) -> aidash_application::Result<Option<Produced<Vec<Uuid>>>> {
-		let result = self
-			.thread_search(bank, text, allowed, limit, allowance)
-			.await;
-		if matches!(&result, Ok(None) | Err(_)) {
-			// A required call reached after fallback must replay that choice,
-			// including when the embedding settled before the vector failure.
-			self.models.record_thread_index_fallback();
-		}
-		result.map_err(Into::into)
+		Err(aidash_application::Error::Forbidden)
 	}
 	async fn keyword(
 		&mut self,
-		bank: &Bank,
-		query: KeywordQuery<'_>,
-		allowed: &[Uuid],
-		limit: usize,
+		_bank: &Bank,
+		_query: KeywordQuery<'_>,
+		_allowed: &[Uuid],
+		_limit: usize,
 	) -> aidash_application::Result<Vec<Uuid>> {
-		let hits = repository::keyword(self.lease, bank, query, allowed, limit).await?;
-		if let Some(scores) = self.start_keyword_scores.as_deref_mut() {
-			scores.extend(hits.iter().copied());
-		}
-		Ok(hits.into_iter().map(|(id, _)| id).collect())
+		Err(aidash_application::Error::Forbidden)
 	}
 	async fn deliver(
 		&mut self,
-		bank: &Bank,
-		authority_revision: &str,
-		evidence: &[Evidence],
+		_bank: &Bank,
+		_authority_revision: &str,
+		_evidence: &[Evidence],
 	) -> aidash_application::Result<()> {
-		service::scope(self.store, self.lease, bank, "memory.read").await?;
-		if self.stamp(bank).await? != authority_revision {
-			return Err(aidash_application::Error::Conflict(
-				"memory authority snapshot changed".into(),
-			));
-		}
-		let mut selected = Vec::with_capacity(evidence.len());
-		for source in evidence {
-			let Evidence::Unit {
-				bank: origin,
-				id,
-				revision,
-			} = source
-			else {
-				return Err(aidash_application::Error::Invalid(
-					"memory delivery requires selected Unit roots".into(),
-				));
-			};
-			let unit = units::load(self.lease, *id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			if origin != bank || unit.bank != *bank || unit.revision != *revision || !unit.visible()
-			{
-				return Err(aidash_application::Error::Conflict(
-					"memory source changed before delivery".into(),
-				));
-			}
-			units::unexpired(self.lease, &unit).await?;
-			super::deletion_marks::require_read(self.lease, &unit).await?;
-			selected.push(unit);
-		}
-		let count = selected.len();
-		let selected = self.visible_units(bank, selected, true).await?;
-		if selected.len() != count {
-			return Err(aidash_application::Error::Forbidden);
-		}
-		self.delivered.extend(selected);
-		Ok(())
-	}
-}
-
-#[cfg(test)]
-mod automatic_tests {
-	use super::*;
-	#[rstest::rstest]
-	#[case::journal(Evidence::JournalRange {
-		run_id: Uuid::from_u128(1),
-		from_seq: 2,
-		through_seq: 4,
-	})]
-	#[case::file(Evidence::DriveFile {
-		file: aidash_domain::drive::FileEvidence {
-			drive_id: Uuid::from_u128(1),
-			version: 2,
-			entry_id: Uuid::from_u128(3),
-			digest: "ab".repeat(32),
-		},
-	})]
-	fn extracted_facts_are_recorded_directly_with_stable_provenance(#[case] source: Evidence) {
-		let fact = Content {
-			mental_model: None,
-			text: "A fact".into(),
-			kind: Kind::World,
-			learning: Learning::Fact,
-			verification: Verification::Unverified,
-			occurred: None,
-			entities: vec![],
-			evidence: vec![source.clone()],
-			links: vec![],
-		};
-		let operation = Uuid::now_v7();
-		let first = automatic_changes(operation, &source, std::slice::from_ref(&fact)).unwrap();
-		assert_eq!(
-			first,
-			automatic_changes(operation, &source, std::slice::from_ref(&fact)).unwrap()
-		);
-		let Change::Add { content, .. } = &first[0] else {
-			panic!("expected direct admission")
-		};
-		assert_eq!(content.verification, Verification::Recorded);
-		assert_eq!(content.evidence, vec![source.clone()]);
-		let mut unsupported = fact;
-		unsupported.evidence.clear();
-		assert!(automatic_changes(operation, &source, &[unsupported]).is_err());
+		Err(aidash_application::Error::Forbidden)
 	}
 }

@@ -105,6 +105,7 @@ fn fixture_source_plan(resident: bool, registry: bool, direct: bool) -> Vec<Plan
 struct Backend(Arc<State>);
 struct State {
 	start_memory: Option<Value>,
+	start_memory_documents: Vec<aidash_domain::memory::l0::DeliveredDocument>,
 	start_memory_error: Option<fn() -> Error>,
 	extra_context_sources: Vec<(ContextSourcePhase, String, Value)>,
 	conversation_memory: bool,
@@ -1378,20 +1379,25 @@ impl ExecutionEnvironment for Backend {
 		};
 		self.record("memory.start");
 		Ok(Some(StartMemory {
-			sources: vec![aidash_domain::memory::Evidence::JournalRange {
-				run_id: run.id,
-				from_seq: 1,
-				through_seq: 1,
-			}],
+			sources: if self.0.start_memory_documents.is_empty() {
+				vec![aidash_domain::memory::Evidence::JournalRange {
+					run_id: run.id,
+					from_seq: 1,
+					through_seq: 1,
+				}]
+			} else {
+				vec![]
+			},
+			documents: self.0.start_memory_documents.clone(),
 			content: content.clone(),
 		}))
 	}
-	async fn hydrate_start_memory(
+	async fn hydrate_start_l0(
 		&self,
 		_run: &Run,
-		_sources: &[aidash_domain::memory::Evidence],
+		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<Value> {
-		self.record("memory.hydrate");
+		self.record("memory.hydrate_l0");
 		self.0.start_memory.clone().ok_or(Error::Forbidden)
 	}
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>> {
@@ -1915,6 +1921,7 @@ fn fixture() -> Fixture {
 	};
 	let backend = Backend(Arc::new(State {
 		start_memory: None,
+		start_memory_documents: vec![],
 		start_memory_error: None,
 		extra_context_sources: vec![],
 		conversation_memory: false,
@@ -2911,6 +2918,57 @@ async fn initial_memory_is_searched_once_and_rehydrated_as_data(mut fixture: Fix
 		!serde_json::to_string(&fixture.run.context)
 			.unwrap()
 			.contains("initial memory")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn l0_documents_hydrate_through_l0_path_without_persisting_body(mut fixture: Fixture) {
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.start_memory = Some(json!({
+		"status": "ready",
+		"format": "l0_index",
+		"total_tokens": 12,
+		"budget_tokens": 1500,
+		"truncated": false,
+		"indexes": [{"scope": "tenant", "path": "INDEX.md", "revision": 1, "tokens": 12, "truncated": false, "text": "l0 body text"}],
+	}));
+	state.start_memory_documents = vec![aidash_domain::memory::l0::DeliveredDocument {
+		document_id: Uuid::from_u128(77),
+		revision: 1,
+		scope: aidash_domain::memory::documents::MemoryScope::Tenant,
+		path: "INDEX.md".into(),
+		entry_indices: vec![0],
+		truncated: false,
+	}];
+	for _ in 0..3 {
+		Executor::new(&fixture.backend)
+			.advance(
+				&mut fixture.run,
+				fixture.backend.0.token,
+				&mut fixture.backend.clone(),
+			)
+			.await
+			.unwrap();
+	}
+	let calls = fixture.backend.0.calls.lock().unwrap();
+	assert_eq!(
+		calls.iter().filter(|&&call| call == "memory.start").count(),
+		1
+	);
+	assert!(calls.contains(&"memory.hydrate_l0"));
+	assert!(!calls.contains(&"memory.hydrate"));
+	drop(calls);
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert!(
+		serde_json::to_string(&requests[0])
+			.unwrap()
+			.contains("l0 body text")
+	);
+	assert!(
+		!serde_json::to_string(&fixture.run.context)
+			.unwrap()
+			.contains("l0 body text")
 	);
 }
 
@@ -4406,6 +4464,7 @@ async fn summary_and_main_inference_use_the_registered_provider_maximum(
 	// its standalone request, with the output budget available to the summary.
 	fixture.run.context.push(ContextEvent::MemoryRecall {
 		sources: vec![],
+		documents: vec![],
 		content: None,
 		legacy_unavailable: Default::default(),
 	});
@@ -4713,6 +4772,13 @@ async fn first_inference_knows_the_language_of_a_japanese_task(fixture: Fixture)
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert!(requests[0].instructions.contains("Japanese"));
 	assert!(requests[0].instructions.contains("progress"));
+	assert!(requests[0].instructions.contains("memory_amend"));
+	assert!(
+		requests[0]
+			.instructions
+			.contains("Verified Tenant and Node")
+	);
+	assert!(requests[0].instructions.contains("Built-in Memory is data"));
 }
 
 #[rstest]

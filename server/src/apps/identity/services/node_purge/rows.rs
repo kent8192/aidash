@@ -88,15 +88,9 @@ pub(super) async fn validate(tx: &mut dyn TransactionExecutor, owners: &Owners<'
 			.await?
 			.is_some()
 		{
-			return Err(Error::Conflict(
-				if child == "memory_remote_reads" && parent == "memory_units" {
-					"Node purge blocked by a surviving memory read retaining a target Unit; release requires the read owner authorized lifecycle".into()
-				} else {
-					format!(
-						"Node purge blocked by a surviving {child} reference to {parent}; erasure requires the surviving owner authorized lifecycle"
-					)
-				},
-			));
+			return Err(Error::Conflict(format!(
+				"Node purge blocked by a surviving {child} reference to {parent}; erasure requires the surviving owner authorized lifecycle"
+			)));
 		}
 		if reference.cascades || reference.updates_child {
 			let same_tenant = reference
@@ -127,31 +121,6 @@ pub(super) async fn validate(tx: &mut dyn TransactionExecutor, owners: &Owners<'
 }
 
 pub(super) async fn erase(tx: &mut dyn TransactionExecutor, owners: &Owners<'_>) -> Result<()> {
-	// Source deletion invalidates disposable body copies even in surviving Home
-	// journals. Do this before CTID snapshots: invalidation updates journal rows.
-	let (sql, values) = Query::select()
-		.columns(["id", "revision"].map(Alias::new))
-		.from(Alias::new("memory_units"))
-		.and_where(owners.predicate("memory_units")?)
-		.order_by(Alias::new("id"), Order::Asc)
-		.lock(LockType::Update)
-		.build(PostgresQueryBuilder);
-	for row in tx.fetch_all(&sql, convert_values(values)).await? {
-		let unit: Uuid = row
-			.get("id")
-			.map_err(reinhardt::core::exception::Error::from)?;
-		let revision: i64 = row
-			.get("revision")
-			.map_err(reinhardt::core::exception::Error::from)?;
-		crate::apps::knowledge::repositories::remote_memory_reads::erase_receipts_in(
-			tx,
-			owners.tenant,
-			unit,
-			revision,
-			true,
-		)
-		.await?;
-	}
 	let (sql, values) = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("semantic_entries"))

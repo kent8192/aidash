@@ -1,5 +1,6 @@
 //! The event stream of one Subnode (ADR 0197). The storage key scopes every
 //! sequence to that Subnode. A Card supplies the trace across all its streams.
+mod erasure;
 use super::{QueueItemSpec, Topology, team::Work, work_queue::*};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

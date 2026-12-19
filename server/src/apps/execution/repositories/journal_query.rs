@@ -61,6 +61,13 @@ async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
 	)
 	.scalar_optional(&mut **access.tx)
 	.await?;
+	// A cached kernel result cannot bypass an already committed tombstone.
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		&mut **access.tx,
+		run,
+		LockType::KeyShare,
+	)
+	.await?;
 	if phase.is_none_or(|phase| matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")) {
 		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 	}
@@ -311,6 +318,9 @@ pub(crate) async fn execute(
 	}
 	let text_limit = text_limit(profile.output_bytes)?;
 	let runner_profile = profile.runner.as_ref().ok_or(Error::Forbidden)?;
+	let snapshot =
+		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range)
+			.await?;
 	let transport = crate::bootstrap::operation_runner(store)?;
 	let health = verified_health(
 		&transport,
@@ -318,9 +328,6 @@ pub(crate) async fn execute(
 		true,
 	)
 	.await?;
-	let snapshot =
-		JournalSource::snapshot(store, tenancy, run.id, target_run.unwrap_or(run.id), range)
-			.await?;
 	let export = aidash_domain::context::journal_export::to_jsonl(&snapshot.lines).into_bytes();
 	if export.len() as u64 >= profile.working_bytes {
 		return Err(Error::Invalid("JOURNAL_EXPORT_LIMIT".into()));
@@ -487,7 +494,9 @@ pub(crate) async fn execute(
 	let withdrawn = match recheck {
 		Ok(current) => (current.generation != snapshot.generation)
 			.then(|| Error::Conflict("JOURNAL_GENERATION_CHANGED".into())),
-		Err(error @ (Error::Forbidden | Error::AccountSuspended { .. })) => Some(error),
+		Err(
+			error @ (Error::Forbidden | Error::JournalExpired | Error::AccountSuspended { .. }),
+		) => Some(error),
 		Err(error) => return Err(error),
 	};
 	if let Some(withdrawn) = withdrawn {

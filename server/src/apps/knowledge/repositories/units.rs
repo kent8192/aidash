@@ -1,7 +1,7 @@
-//! Native memory unit projections borrow the caller's authority transaction.
+//! Native memory authority and provenance checks borrow the caller's authority transaction.
 use super::access::Lease;
 use crate::{Error, Result, authorization::access::Access, database::native};
-use aidash_domain::memory::{Bank, Content, Policy, TimeRange, Unit};
+use aidash_domain::memory::Bank;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _,
@@ -13,120 +13,10 @@ fn run_memory_visible(reader: Option<Uuid>, run: Uuid, terminal: bool) -> bool {
 	terminal || reader.is_none_or(|reader| reader == run)
 }
 
-pub(crate) async fn load(lease: &mut Lease<'_>, id: Uuid, exclusive: bool) -> Result<Option<Unit>> {
-	let mut unit = Query::select();
-	unit.column(ColumnRef::Asterisk)
-		.from(Alias::new("memory_units"))
-		.and_where(Expr::col("id").eq(Expr::value(id)));
-	if exclusive {
-		unit.lock(LockType::Update);
-	} else {
-		unit = crate::database::gateway_locks::select(
-			lease.tx(),
-			unit,
-			LockType::Share,
-			"public.aidash_lock_unit(?)",
-			vec![Expr::value(id).into()],
-		)
-		.await?;
-	}
-	let row = native::query(&unit.to_string(PostgresQueryBuilder))
-		.fetch_optional(&mut **lease.tx())
-		.await?;
-	let Some(row) = row else {
-		return Ok(None);
-	};
-	let bank_id: Uuid = row.try_get("bank_id")?;
-	let bank = native::query(
-		&crate::database::gateway_locks::select(
-			lease.tx(),
-			Query::select()
-				.column(ColumnRef::Asterisk)
-				.from(Alias::new("memory_banks"))
-				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(bank_id)))
-				.to_owned(),
-			LockType::Share,
-			"public.aidash_lock_bank(?)",
-			vec![Expr::value(bank_id).into()],
-		)
-		.await?
-		.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut **lease.tx())
-	.await?;
-	let unit = Unit {
-		id,
-		bank: Bank {
-			home: bank.try_get("home")?,
-			tenant: bank.try_get("tenant")?,
-			thread: bank.try_get("thread_id")?,
-			participant: bank.try_get("participant_id")?,
-		},
-		revision: row.try_get("revision")?,
-		content: content(&row)?,
-		learned_at: row.try_get("learned_at")?,
-		updated_at: row.try_get("updated_at")?,
-		deleted: row.try_get("deleted")?,
-		stale: row.try_get("stale")?,
-		deletion_marks: row
-			.try_get::<Option<Vec<_>>>("deletion_marks")?
-			.unwrap_or_default(),
-	};
-	if !super::bank_settings::is_builtin(lease, &unit.bank).await? {
-		lease.tx().require_memory_current(&unit)?;
-	}
-	Ok(Some(unit))
-}
-
-pub(crate) fn content(row: &native::Row) -> Result<Content> {
-	let start = row.try_get("occurred_start")?;
-	let end = row.try_get("occurred_end")?;
-	let occurred = match (start, end) {
-		(Some(start), Some(end)) => Some(TimeRange { start, end }),
-		(None, None) => None,
-		_ => return Err(Error::Invalid("corrupt memory occurrence window".into())),
-	};
-	Ok(Content {
-		mental_model: row.try_get("mental_model")?,
-		text: row.try_get("text")?,
-		kind: serde_json::from_value(json!(row.try_get::<String>("kind")?))?,
-		learning: serde_json::from_value(json!(row.try_get::<String>("learning")?))?,
-		verification: serde_json::from_value(json!(row.try_get::<String>("verification")?))?,
-		occurred,
-		entities: row.try_get("entities")?,
-		evidence: row.try_get("evidence")?,
-		links: row.try_get("links")?,
-	})
-}
-
 pub(crate) async fn authorize(lease: &mut Lease<'_>, bank: &Bank, action: &str) -> Result<()> {
-	authorize_inner(lease, bank, action, false).await
-}
-
-pub(crate) async fn authorize_initial_builtin(
-	lease: &mut Lease<'_>,
-	bank: &Bank,
-	action: &str,
-) -> Result<()> {
-	if super::bank_settings::get(lease, bank).await?.is_some() {
-		return authorize(lease, bank, action).await;
-	}
-	authorize_inner(lease, bank, action, true).await
-}
-
-async fn authorize_inner(
-	lease: &mut Lease<'_>,
-	bank: &Bank,
-	action: &str,
-	initial_builtin: bool,
-) -> Result<()> {
-	let builtin = initial_builtin || super::bank_settings::is_builtin(lease, bank).await?;
-	if !builtin {
-		lease.tx().pool().require_memory_serving()?;
-	}
 	bank.validate()?;
 	if let Some(access) = lease.access() {
-		if builtin && bank.participant.is_none() && action == "memory.read" {
+		if bank.participant.is_none() && action == "memory.read" {
 			// This Thread stores the Node's shared bank. The source checks
 			// still require Thread visibility for any fact learned from it.
 			let home = aidash_domain::nodes::NodeAddress::parse(&bank.home)?;
@@ -244,114 +134,7 @@ async fn authorize_inner(
 	}
 }
 
-pub(crate) async fn text(lease: &mut Lease<'_>, id: Uuid, thread: Uuid) -> Result<Option<String>> {
-	let Some(unit) = load(lease, id, false).await? else {
-		return Ok(None);
-	};
-	if unit.bank.thread != thread || !unit.visible() {
-		return Ok(None);
-	}
-	authorize(lease, &unit.bank, "memory.read").await?;
-	let policy = unexpired(lease, &unit).await?;
-	current(
-		lease,
-		thread,
-		&unit.content.evidence,
-		policy.bounds.max_graph_visits,
-	)
-	.await?;
-	Ok(Some(unit.content.text))
-}
-
-const UNIT_EXPIRED: &str = "memory unit retention expired";
-const SUPPORT_REMOVED: &str = "memory support removed";
-const SUPPORT_CHANGED: &str = "memory support changed";
-
-/// TTL is a disclosure fence even before the bounded maintenance worker runs.
-/// Keep raw loading available to deletion/restore paths so they can clean up.
-pub(crate) async fn unexpired(lease: &mut Lease<'_>, unit: &Unit) -> Result<Policy> {
-	let settings = super::bank_settings::get(lease, &unit.bank)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	let policy =
-		crate::semantic::native_memory::policy(lease, &unit.bank.tenant, &settings.provider)
-			.await?;
-	if policy
-		.retention
-		.unit_expired(unit.learned_at, chrono::Utc::now())
-	{
-		return Err(Error::Conflict(UNIT_EXPIRED.into()));
-	}
-	Ok(policy)
-}
-
-/// Traverse exact support revisions under the same policy/source locks. Cycles and
-/// oversized provenance graphs fail closed rather than delivering partial evidence.
-pub(crate) async fn current(
-	lease: &mut Lease<'_>,
-	thread: Uuid,
-	evidence: &[aidash_domain::memory::Evidence],
-	max_visits: usize,
-) -> Result<()> {
-	current_in(lease, thread, evidence, max_visits, &mut 0).await
-}
-
-/// Apply the originating Run's visibility even for credentialless workers.
-pub(crate) async fn current_for_run(
-	lease: &mut Lease<'_>,
-	thread: Uuid,
-	evidence: &[aidash_domain::memory::Evidence],
-	max_visits: usize,
-	reader: Option<Uuid>,
-) -> Result<()> {
-	current_in_reader(lease, thread, evidence, max_visits, &mut 0, reader).await
-}
-
-pub(crate) fn current_in<'a>(
-	lease: &'a mut Lease<'_>,
-	thread: Uuid,
-	evidence: &'a [aidash_domain::memory::Evidence],
-	max_visits: usize,
-	visits: &'a mut usize,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-	current_in_reader(lease, thread, evidence, max_visits, visits, None)
-}
-
-pub(crate) fn current_in_reader<'a>(
-	lease: &'a mut Lease<'_>,
-	thread: Uuid,
-	evidence: &'a [aidash_domain::memory::Evidence],
-	max_visits: usize,
-	visits: &'a mut usize,
-	reader: Option<Uuid>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-	sources_in_reader(
-		lease,
-		thread,
-		evidence,
-		max_visits,
-		visits,
-		reader,
-		UnitChanges::Refuse,
-	)
-}
-
-/// How a provenance traversal treats a memory Unit on its way that changed,
-/// left its bank or expired.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum UnitChanges {
-	/// The Unit no longer supports what was read: `Conflict`.
-	Refuse,
-	/// Built-in Memory changes its own Units (#852 decision 8): pass over the
-	/// change and keep checking every source behind the Unit, so any `Conflict`
-	/// left reports a withdrawn source (revoked or expired Research, a removed
-	/// Journal range, message, Run or publication).
-	Forgive,
-	/// Follow a Built-in Memory fact's sources as a reader of derived content.
-	SourcesOnly,
-}
-
-pub(super) const TRAVERSAL_BOUND: &str = "memory evidence traversal exceeds its bound";
+pub(crate) const TRAVERSAL_BOUND: &str = "memory evidence traversal exceeds its bound";
 
 #[derive(Clone, Copy)]
 pub(super) enum RunVisibility {
@@ -413,7 +196,50 @@ pub(super) async fn run_source(lease: &mut Lease<'_>, thread: Uuid, id: Uuid) ->
 	RunVisibility::Dependency.require(lease.access(), run).await
 }
 
-/// [`current_in_reader`] with a choice of how changed Units count.
+pub(crate) async fn current(
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+	evidence: &[aidash_domain::memory::Evidence],
+	max_visits: usize,
+) -> Result<()> {
+	sources_in_reader(
+		lease,
+		thread,
+		evidence,
+		max_visits,
+		&mut 0,
+		None,
+		UnitChanges::Refuse,
+	)
+	.await
+}
+
+pub(crate) async fn current_for_run(
+	lease: &mut Lease<'_>,
+	thread: Uuid,
+	evidence: &[aidash_domain::memory::Evidence],
+	max_visits: usize,
+	reader: Option<Uuid>,
+) -> Result<()> {
+	sources_in_reader(
+		lease,
+		thread,
+		evidence,
+		max_visits,
+		&mut 0,
+		reader,
+		UnitChanges::Refuse,
+	)
+	.await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnitChanges {
+	Refuse,
+	SourcesOnly,
+}
+
+/// [`current_for_run`] with a choice of how provenance visibility is checked.
 pub(crate) fn sources_in_reader<'a>(
 	lease: &'a mut Lease<'_>,
 	thread: Uuid,
@@ -423,10 +249,9 @@ pub(crate) fn sources_in_reader<'a>(
 	reader: Option<Uuid>,
 	changes: UnitChanges,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-	let forgive = changes == UnitChanges::Forgive;
 	let visibility = match changes {
 		UnitChanges::SourcesOnly => RunVisibility::Dependency,
-		UnitChanges::Refuse | UnitChanges::Forgive => RunVisibility::Disclosure,
+		UnitChanges::Refuse => RunVisibility::Disclosure,
 	};
 	Box::pin(async move {
 		use aidash_application::ports::semantic::visibility::SemanticDisclosureScope;
@@ -572,51 +397,10 @@ pub(crate) fn sources_in_reader<'a>(
 							}
 						}
 					}
-					Evidence::Publication { id, revision } => {
-						Box::pin(super::publications::check(
-							lease, thread, id, revision, max_visits, visits, reader,
-						))
-						.await?;
-					}
-					Evidence::Unit { bank, id, revision } => {
-						if bank.thread != thread {
-							return Err(Error::Forbidden);
-						}
-						let Some(unit) = load(lease, id, false).await? else {
-							if forgive {
-								return Ok(());
-							}
-							return Err(Error::Conflict(SUPPORT_REMOVED.into()));
-						};
-						if unit.bank != bank {
-							if forgive {
-								return Ok(());
-							}
-							return Err(Error::Conflict(SUPPORT_CHANGED.into()));
-						}
-						// A forgiven Unit's current sources stand in for those of the
-						// revision that was read: older revisions are not kept. A stale
-						// Unit lost a purged source (purge dependencies), which is a
-						// withdrawal even for Built-in Memory.
-						if unit.stale
-							|| (!forgive && (unit.revision != revision || !unit.visible()))
-						{
-							return Err(Error::Conflict(SUPPORT_CHANGED.into()));
-						}
-						authorize(lease, &bank, "memory.read").await?;
-						match unexpired(lease, &unit).await {
-							Err(Error::Conflict(message)) if forgive && message == UNIT_EXPIRED => {
-							}
-							result => {
-								result?;
-							}
-						}
-						pending.extend(
-							unit.content
-								.evidence
-								.into_iter()
-								.map(|e| (e, ancestry.clone())),
-						);
+					Evidence::Publication { .. } | Evidence::Unit { .. } => {
+						return Err(Error::Conflict(
+							"legacy Hindsight memory evidence is retired".into(),
+						));
 					}
 					Evidence::Message {
 						id,
@@ -730,75 +514,6 @@ pub(crate) fn sources_in_reader<'a>(
 							.has_external_invocation
 						{
 							return Err(Error::Forbidden);
-						}
-						if changes != UnitChanges::SourcesOnly {
-							// A Run can carry an admitted unit into extracted candidates or
-							// later memory. Preserve this exact dependency for Deployment Administrator
-							// maintenance as well as subject disclosure, within the same
-							// traversal budget and ancestry (no recursive budget reset).
-							let sql = if crate::database::gateway_locks::deployment(lease.tx()) {
-								Query::select()
-									.columns(
-										["unit_id", "revision", "source_references"]
-											.map(Alias::new),
-									)
-									.from(Alias::new("memory_run_reads"))
-									.and_where(Expr::col("run_id").eq(Expr::value(id)))
-									.limit(max_visits as u64 + 1)
-									.lock(LockType::Share)
-									.to_string(PostgresQueryBuilder)
-							} else {
-								crate::database::gateway_locks::locked_rows(
-									"public.aidash_lock_run_reads(?, ?)",
-									vec![
-										Expr::value(id).into(),
-										Expr::value(max_visits as i64 + 1).into(),
-									],
-									None,
-								)
-							};
-							let reads = native::query(&sql).fetch_all(&mut **lease.tx()).await?;
-							if reads.len() > max_visits {
-								return Err(Error::Invalid(
-									"Run memory support exceeds its bound".into(),
-								));
-							}
-							if !reads.is_empty() {
-								let binding = super::bindings::load(lease.tx(), &run.metadata())
-									.await?
-									.ok_or(Error::Forbidden)?;
-								authorize(lease, &binding.bank, "memory.read").await?;
-							}
-							for read in reads {
-								if forgive
-									&& let Some(snapshot) = read.try_get::<Option<
-										super::memory_reads::ReadSources,
-									>>("source_references")?
-								{
-									if snapshot.bank.thread != thread {
-										return Err(Error::Forbidden);
-									}
-									authorize(lease, &snapshot.bank, "memory.read").await?;
-									pending.extend(
-										snapshot
-											.evidence
-											.into_iter()
-											.map(|source| (source, ancestry.clone())),
-									);
-									continue;
-								}
-								let unit = load(lease, read.try_get("unit_id")?, false)
-									.await?
-									.ok_or(Error::Forbidden)?;
-								pending.push_back((
-									Evidence::Unit {
-										bank: unit.bank,
-										id: unit.id,
-										revision: read.try_get("revision")?,
-									},
-									ancestry.clone(),
-								));
-							}
 						}
 						let sql = if crate::database::gateway_locks::deployment(lease.tx()) {
 							Query::select()

@@ -325,9 +325,48 @@ summary, because earlier projection changes may already have removed
 events. Message-read and inference coverage, semantic and authorization read
 journals, and pending execution state are kept outside the projection, so
 compaction cannot make an unread source look read or forget a revoked
-dependency. The journal is internal; it is deleted with its Run and is not
-exposed through the public API. The inspection API returns each history event
-with its `seq`, the `journal` cursor and any `execution_summary`.
+dependency. The journal is internal. Its lifecycle and highest committed sequence
+(`last_seq`) survive removal of the raw events (ADR 0219). A late worker
+cannot import the projection again after removal.
+
+| Journal state | Storage and access                                                                                                                                                                                 |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Active        | PostgreSQL keeps all events for active, paused and resumable Runs.                                                                                                                                 |
+| Closed        | A completed, failed or cancelled Run keeps events through the seven-day debugging grace period. Unfinished Subnode ranges and unsettled Work Queue proofs block removal even at the hard deadline. |
+| Archived      | A compressed, verified copy in the Tenant's blob store serves authorized reads. PostgreSQL events are pruned in batches.                                                                           |
+| Expired       | Raw events are unavailable. Finalized proofs, Memory Episodes, extraction outcome and sequence metadata remain.                                                                                    |
+| Erased        | Explicit erasure permanently denies access and removes the journal and its derivatives.                                                                                                            |
+
+Tenant Administrators use `PUT /api/tenants/{tenant}/execution-settings`.
+Omitting either setting preserves it. The `journal_archive` values are
+`disabled` (default), `optional` and `mandatory`. The Retention Rules for
+`journal_archive_days` allow 1 to 365 days from archive publication
+(default 365). Changes apply to existing archives. Retention is checked on
+read and again by maintenance.
+
+After grace, pending or partial Phase 1 extraction waits until the hard TTL
+(default 14 days after closing). At that deadline the removal outcome is
+`unextracted_expired`. Cancelled Runs and Runs with Dreaming disabled keep
+`not_applicable`. Maintenance processes up to two Runs concurrently through
+Database fair share, deleting at most 128 events per transaction. Disabled
+archiving expires eligible journals directly. Otherwise the server compresses
+each Run as gzip JSONL, uploads it, then reads it back and checks both
+SHA-256 and compressed byte count before publishing the archive. Failures
+are logged and retried with exponential backoff. Only optional archiving can
+fall back to expiration at hard TTL. Mandatory failures keep PostgreSQL
+events until verification succeeds.
+
+Journal Query, journal_search and journal_read use the same current Read
+authority and Subnode range restrictions for archived events. Expired and
+Erased journals return non-retryable `journal_expired`. Execution inspection
+returns HTTP 410 with that code when provider activity is unavailable.
+
+Explicit erasure takes precedence over active work and retention. The server
+first commits the Erased read fence, then invalidates dependent Runs,
+Subnodes and queue items, then redacts evidence. It removes projections,
+cached closing requests, derived memory and versions, raw events and archive
+bytes. Source revocation fences prevent relearning. Interrupted cleanup resumes
+from the durable tombstone.
 
 Every Agent uses Context Recovery. An immutable `context_policy` can override
 the defaults for the Native pipeline.

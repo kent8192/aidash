@@ -272,34 +272,42 @@ pub async fn execute(
 				.await?
 				.value
 		}
-		"memory_deletion_notices" => {
-			only_fields(data, &["run_id"])?;
-			scope.memory_deletion_notices(input.grant_id).await?
-		}
-		"memory_recall" | "memory_reflect" => {
-			only_fields(data, &["run_id", "key", "query"])?;
-			let query: aidash_domain::memory::RecallQuery =
-				serde_json::from_value(data["query"].clone())?;
+		"memory_start_l0" => {
+			only_fields(data, &["run_id", "share_intended"])?;
+			let share_intended = data
+				.get("share_intended")
+				.and_then(Value::as_bool)
+				.unwrap_or(false);
 			scope
-				.memory_recall(
-					input.grant_id,
-					input.admission_id,
-					field(data, "key")?,
-					&query,
-					input.operation == "memory_reflect",
-				)
+				.memory_start_l0(input.grant_id, share_intended)
 				.await?
 		}
-		"memory_mutate" => {
-			only_fields(data, &["run_id", "key", "changes"])?;
-			let changes: Vec<aidash_domain::memory::Change> =
-				serde_json::from_value(data["changes"].clone())?;
+		"memory_hydrate_l0" => {
+			only_fields(data, &["run_id", "documents"])?;
+			let documents: Vec<aidash_domain::memory::l0::DeliveredDocument> =
+				serde_json::from_value(data["documents"].clone())?;
+			scope.memory_hydrate_l0(input.grant_id, &documents).await?
+		}
+		op if aidash_domain::tool::preinstalled::MEMORY_LOOKUP.contains(&op) => {
+			only_fields(data, &["run_id", "input"])?;
 			scope
-				.memory_mutate(
+				.memory_lookup(input.grant_id, op, data["input"].clone())
+				.await?
+		}
+		"memory_amend" => {
+			only_fields(data, &["run_id", "key", "edit"])?;
+			let edit: aidash_domain::memory::edit::Amend =
+				serde_json::from_value(data["edit"].clone())?;
+			edit.validate()?;
+			if edit.scope != aidash_domain::memory::edit::Target::Personal {
+				return Err(Error::Forbidden);
+			}
+			scope
+				.memory_amend(
 					input.grant_id,
 					input.admission_id,
 					field(data, "key")?,
-					&changes,
+					&edit,
 				)
 				.await?
 		}

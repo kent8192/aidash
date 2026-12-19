@@ -45,9 +45,6 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 	"deliverable_note",
 	"thread_message",
 	"attachment_copy",
-	"memory_mutate",
-	"memory_recall",
-	"memory_reflect",
 	"duty_create",
 	"duty_list",
 	"duty_update",
@@ -56,13 +53,6 @@ pub const DEFAULT_TOOLS: &[&str] = &[
 /// The core capability `schedules` (#557): on by default, so its tools are
 /// default tools an Agent definition removes with `remove_default`.
 pub const SCHEDULE_TOOLS: &[&str] = &["duty_create", "duty_list", "duty_update", "duty_delete"];
-/// Default builtins that act on the Agent's own memory. Without a memory
-/// provider every call would be refused, so a Run excludes them instead of
-/// offering them (#600, #617). Binding resolution gives an Agent that binds
-/// no provider Built-in Memory (#852).
-pub const MEMORY_TOOLS: &[&str] = &["memory_mutate", "memory_recall", "memory_reflect"];
-/// Opt-in memory tools are registered but not added to existing default Bindings.
-pub const EXPLICIT_MEMORY_TOOLS: &[&str] = &["memory_repl", "memory_semantic_search"];
 /// Whether a resolved definition is a memory provider. A native conversation
 /// or semantic memory source (a definition with `schema_version`) is a
 /// `memory` Binding without one: it only feeds automatic context. This is
@@ -257,6 +247,59 @@ pub struct AgentBindings {
 	pub agent_plugin_settings: crate::agent_plugin::PluginSettings,
 }
 impl AgentBindings {
+	/// Lookup is the common prerequisite for L0, navigation and semantic search.
+	pub fn memory_lookup_disabled(&self, tenant: &[String]) -> bool {
+		crate::tool::preinstalled::MemoryGroup::Lookup.disabled(tenant, &self.remove_default)
+	}
+
+	pub fn memory_edit_disabled(&self, tenant: &[String]) -> bool {
+		crate::tool::preinstalled::MemoryGroup::Edit.disabled(tenant, &self.remove_default)
+	}
+
+	/// Evaluate removals by the declared operation, including aliased calls
+	/// and the legacy paths into the same data.
+	pub fn excludes_memory_tool(&self, agent: &QualifiedRef, id: &str) -> bool {
+		use crate::tool::{conductor, preinstalled::MemoryGroup};
+		let Some(operation) = id.strip_prefix("aidash.") else {
+			return false;
+		};
+		let Some(group) = MemoryGroup::switch(operation) else {
+			return false;
+		};
+		if agent.id == conductor::ID && MemoryGroup::operation(operation).is_some() {
+			return group != MemoryGroup::Lookup
+				|| !conductor::is_intake_version(&agent.version)
+				|| self
+					.remove_default
+					.iter()
+					.any(|name| MemoryGroup::switch(name) == Some(group));
+		}
+		group.disabled(&[], &self.remove_default)
+	}
+
+	/// Additional defaults are resolved against installed providers, outside
+	/// saved normalization, just like release Skills. The Conductor removed the
+	/// old Hindsight defaults to forbid Personal access, and gets scoped reads.
+	pub fn internal_memory_defaults(&self, agent: &QualifiedRef) -> Vec<NormalizedBinding> {
+		use crate::tool::preinstalled::MemoryGroup;
+		if !self.exposure_policy().is_deferred() {
+			return vec![];
+		}
+		MemoryGroup::ALL
+			.into_iter()
+			.flat_map(MemoryGroup::operations)
+			.filter_map(|operation| {
+				let target = QualifiedRef::builtin(&agent.registry_deployment, operation);
+				(!self.excludes_memory_tool(agent, &target.id)
+					&& !self.bindings.iter().any(|item| item.target == target))
+				.then(|| NormalizedBinding {
+					binding: Binding::tool(target),
+					origin: BindingOrigin::Default,
+				})
+			})
+			.collect()
+	}
+
 	/// Whether some Agent Plugin carries a Skill, which makes it a Skill context like a Skill
 	/// Source.
 	pub fn has_plugin_skills(&self) -> bool {
@@ -290,6 +333,7 @@ impl AgentBindings {
 		if self.remove_default.iter().any(|name| {
 			!defaults.contains(&crate::tool::thread_tools::current(name))
 				&& !builtin_skills::IDS.contains(&name.as_str())
+				&& crate::tool::preinstalled::MemoryGroup::switch(name).is_none()
 		}) || self.remove_default.iter().collect::<BTreeSet<_>>().len()
 			!= self.remove_default.len()
 		{
@@ -363,8 +407,8 @@ impl AgentBindings {
 	/// is today's set before the file tools moved to 1.0.1 with #745, which
 	/// sets 1–6 predate, and 7 is today's set before the Thread tools of
 	/// #1008 replaced the Workspace tools, which every historical set binds);
-	/// `mode >= HISTORICAL_DEFAULT_SETS` also binds `memory_mutate` and
-	/// `subnode_task` at the 1.0.0 they had before they moved to 1.1.0.
+	/// `mode >= HISTORICAL_DEFAULT_SETS` also binds `subnode_task` at the 1.0.0
+	/// it had before it moved to 1.1.0.
 	/// `previous_scratch_tools` checks snapshots with the old file declarations.
 	fn normalize_mode(
 		&self,
@@ -449,7 +493,7 @@ impl AgentBindings {
 				"workspace_search" if matches!(mode, 0 | 5) => &["1.0.0", "1.1.0"],
 				"file_read" => &["1.0.0", "1.0.1", "1.1.0", "1.2.0"],
 				"file_search" | "attachment_copy" => &["1.0.0", "1.0.1"],
-				"memory_mutate" | "agent_discover" => &["1.0.0", "1.1.0", "1.2.0"],
+				"agent_discover" => &["1.0.0", "1.1.0", "1.2.0"],
 				"skill_read" => &["1.0.0"],
 				"thread_read" | "thread_search" | "thread_message" => &["1.0.0"],
 				_ => &[],
@@ -462,7 +506,7 @@ impl AgentBindings {
 				target = binding.target.clone();
 			}
 
-			if previous_builtin_versions && matches!(*operation, "memory_mutate" | "subnode_task") {
+			if previous_builtin_versions && *operation == "subnode_task" {
 				target.version = "1.0.0".into();
 			}
 			let explicit = self
@@ -745,14 +789,12 @@ impl QualifiedRef {
 			registry_deployment: node.into(),
 			id: format!("aidash.{operation}"),
 			// Task Goals (#1020) and Task Models (#1155) each changed the task
-			// tools; the versions before both are kept as legacy entries. The
-			// versioned learning sources (#1205) added Evidence kinds to
-			// memory_mutate after the Topology's 1.2.0.
+			// tools; the versions before both are kept as legacy entries.
 			version: match operation {
 				"subnode_task" => "1.4.0",
-				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
-				| "file_read" | "duty_create" | "duty_update" | "agent_discover"
-				| "goal_propose" | "topology_check" | "topology_apply" => "1.3.0",
+				"workspace_read" | "task_create" | "task_delegate" | "file_read"
+				| "duty_create" | "duty_update" | "agent_discover" | "goal_propose"
+				| "topology_check" | "topology_apply" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
 				| "task_plan_apply" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"

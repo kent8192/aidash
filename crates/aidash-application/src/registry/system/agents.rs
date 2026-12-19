@@ -20,12 +20,7 @@ const PROFILES: [Profile; IDS.len()] = [
 	Profile {
 		name: "General assistant",
 		instructions: "Clarify the request when needed. Answer or organize the work, using available files and history for evidence. Report the result and any open decisions.",
-		tools: &[
-			"thread_search",
-			"memory_recall",
-			"deliverable_note",
-			"connection_request",
-		],
+		tools: &["thread_search", "deliverable_note", "connection_request"],
 	},
 	Profile {
 		name: "Researcher",

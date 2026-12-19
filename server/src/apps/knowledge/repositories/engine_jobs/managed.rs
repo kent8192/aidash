@@ -7,8 +7,143 @@ use reinhardt::query::{IntoIden, SimpleExpr};
 
 const PAGE: u64 = 8;
 
+/// Seed cursor rows independently of a learning Duty. Empty selections confer
+/// neither external OAuth access nor shared-memory billing authority.
+async fn bootstrap(tx: &mut native::Transaction) -> Result<()> {
+	for (table, owner, thread) in [
+		("threads", "created_by", "id"),
+		("messages", "sender", "thread_id"),
+		("authorization_execution", "root_subject", "thread_id"),
+	] {
+		let mut query = Query::select();
+		query
+			.distinct()
+			.columns([("threads", "tenant"), ("threads", "node"), (table, owner)])
+			.from("threads");
+		if table != "threads" {
+			query.inner_join(table, Expr::col((table, thread)).equals(("threads", "id")));
+		}
+		query
+			.inner_join(
+				"authorization_credentials",
+				reinhardt::query::Condition::all()
+					.add(
+						Expr::col(("authorization_credentials", "tenant"))
+							.equals(("threads", "tenant")),
+					)
+					.add(
+						Expr::col(("authorization_credentials", "subject")).equals((table, owner)),
+					),
+			)
+			.left_join(
+				"memory_learning_enrollments",
+				reinhardt::query::Condition::all()
+					.add(
+						Expr::col(("memory_learning_enrollments", "tenant"))
+							.equals(("threads", "tenant")),
+					)
+					.add(
+						Expr::col(("memory_learning_enrollments", "node"))
+							.equals(("threads", "node")),
+					)
+					.add(
+						Expr::col(("memory_learning_enrollments", "requester"))
+							.equals((table, owner)),
+					),
+			)
+			.and_where(Expr::col(("memory_learning_enrollments", "id")).is_null())
+			.and_where(Expr::col(("threads", "deleted_at")).is_null())
+			.and_where(Expr::col(("authorization_credentials", "revoked_at")).is_null())
+			.and_where(
+				Expr::col(("authorization_credentials", "expires_at")).gt(Expr::value(Utc::now())),
+			)
+			.and_where(
+				crate::apps::identity::repositories::nodes::live_node_condition(
+					Expr::col(("threads", "tenant")).into(),
+					Expr::col(("threads", "node")).into(),
+				),
+			)
+			.and_where(SimpleExpr::FunctionCall(
+				"public.aidash_node_writable".into_iden(),
+				vec![
+					Expr::col(("threads", "tenant")).into(),
+					Expr::col(("threads", "node")).into(),
+				],
+			))
+			.limit(PAGE);
+		for row in native::query(&query.to_string(PostgresQueryBuilder))
+			.fetch_all(&mut **tx)
+			.await?
+		{
+			native::query(
+				&Query::insert()
+					.into_table("memory_learning_enrollments")
+					.columns(["id", "tenant", "node", "requester", "revision"])
+					.values_panic::<_, reinhardt::query::Value>([
+						Uuid::new_v4().into(),
+						row.try_get::<String>("tenant")?.into(),
+						row.try_get::<String>("node")?.into(),
+						row.try_get::<String>(owner)?.into(),
+						0i64.into(),
+					])
+					.on_conflict(
+						OnConflict::columns(["tenant", "node", "requester"])
+							.do_nothing()
+							.to_owned(),
+					)
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+		}
+	}
+	Ok(())
+}
+
+pub(super) async fn credential(
+	tx: &mut native::Transaction,
+	tenant: &str,
+	node: &str,
+	subject: &str,
+) -> Result<Option<Uuid>> {
+	if let Some(id) = native::query_scalar(
+		&Query::select()
+			.column(("duties", "credential_id"))
+			.from("memory_learning_enrollments")
+			.inner_join(
+				"duties",
+				Expr::col(("duties", "id")).equals(("memory_learning_enrollments", "duty_id")),
+			)
+			.and_where(Expr::col(("memory_learning_enrollments", "tenant")).eq(tenant))
+			.and_where(Expr::col(("memory_learning_enrollments", "node")).eq(node))
+			.and_where(Expr::col(("memory_learning_enrollments", "requester")).eq(subject))
+			.and_where(Expr::col(("duties", "requester")).eq(subject))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await?
+	{
+		return Ok(Some(id));
+	}
+	native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("authorization_credentials")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("subject").eq(subject))
+			.and_where(Expr::col("revoked_at").is_null())
+			.and_where(Expr::col("expires_at").gt(Expr::value(Utc::now())))
+			.order_by("created_at", Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **tx)
+	.await
+}
+
 pub(super) async fn schedule(store: &Store) -> Result<()> {
 	let mut tx = store.pool.begin(&MAINTENANCE).await?;
+	bootstrap(&mut tx).await?;
 	// A worker has no Directory access. Reject fenced copies before claiming
 	// their scan interval, so they cannot displace work owned by this Cell.
 	let tenant = Expr::col(("memory_learning_enrollments", "tenant"));
@@ -35,9 +170,6 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 				.map(Alias::new),
 			)
 			.from(Alias::new("memory_learning_enrollments"))
-			.and_where(Expr::col("selection").is_not_null())
-			.and_where(Expr::col("duty_id").is_not_null())
-			.and_where(Expr::col("payer").is_not_null())
 			.and_where(Expr::col("next_scan").lte(Expr::value(Utc::now())))
 			.and_where(
 				crate::apps::identity::repositories::nodes::live_node_condition(
@@ -94,47 +226,67 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 	let tenant: String = row.try_get("tenant")?;
 	let node = NodeName::parse(&row.try_get::<String>("node")?)?;
 	let pin = DutyPin {
-		duty: row.try_get("duty_id")?,
+		duty: row.try_get::<Option<Uuid>>("duty_id")?.unwrap_or_default(),
 		revision: row.try_get("revision")?,
 		stage: LearningStage::Extraction,
 	};
 	let scope = TenancyScope::tenant(&tenant)?;
 	let mut tx = store.pool.begin(&scope).await?;
-	let duty =
-		crate::apps::workspaces::repositories::duties::load(&mut *tx, &tenant, pin.duty, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+	let subject: String = row.try_get("requester")?;
+	let credential_id = credential(&mut tx, &tenant, node.as_str(), &subject)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	let anchor = if !pin.duty.is_nil() {
+		let duty =
+			crate::apps::workspaces::repositories::duties::load(&mut *tx, &tenant, pin.duty, false)
+				.await?
+				.ok_or(Error::Forbidden)?;
+		if duty.halt.is_some() || duty.requester != subject {
+			return Err(Error::Forbidden);
+		}
+		Some(duty.thread_id)
+	} else {
+		native::query_scalar(
+			&Query::select()
+				.column("id")
+				.from("threads")
+				.and_where(Expr::col("node").eq(node.as_str()))
+				.and_where(Expr::col("created_by").eq(subject.as_str()))
+				.and_where(Expr::col("deleted_at").is_null())
+				.order_by("created_at", Order::Asc)
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?
+	};
 	tx.commit().await?;
-	if duty.requester != row.try_get::<String>("requester")? || duty.halt.is_some() {
-		return Err(Error::Forbidden);
-	}
 	let identity = SubjectIdentity {
 		http_session: None,
 		tenant: tenant.clone(),
-		subject: duty.requester,
-		credential_id: duty.credential_id,
+		subject,
+		credential_id,
 	};
 	let mut access = Access::begin(store, &identity).await?;
 	access.worker();
 	let result = async {
-		memory_learning::authorize_duty(store, &mut access, &node, &pin).await?;
-		let consolidation = DutyPin {
-			stage: LearningStage::Consolidation,
-			..pin.clone()
-		};
-		match memory_learning::authorize_duty(store, &mut access, &node, &consolidation).await {
-			Ok(_) => resume_consolidation(&mut access, &consolidation).await?,
-			Err(
-				Error::Forbidden
-				| Error::CredentialForbidden(_)
-				| Error::BudgetExhausted { .. }
-				| Error::Plan(_),
-			) => {}
-			Err(error) => return Err(error),
+		access.use_node(node.clone()).await?;
+		if !crate::apps::identity::repositories::approval_preferences::is_person(
+			&access.snapshot.bundle,
+			&access.identity.subject,
+		) {
+			return Err(Error::Forbidden);
 		}
 		let enrollment = super::super::memory_enrollment::read(&mut access, &node).await?;
-		let selection = enrollment.selection.ok_or(Error::Forbidden)?;
-		let sources = candidates(&mut access, &node, duty.thread_id, row, &selection).await?;
+		memory_learning::dreaming::ensure(&mut access, store, &node, &enrollment).await?;
+		let sources = candidates(
+			&mut access,
+			&node,
+			anchor.unwrap_or_default(),
+			row,
+			enrollment.selection.as_ref(),
+		)
+		.await?;
 		Ok::<_, Error>(sources)
 	}
 	.await;
@@ -193,38 +345,6 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 	.execute(&mut *tx)
 	.await?;
 	tx.commit().await
-}
-
-/// Resume only work blocked by a previously missing Duty prerequisite. Source
-/// failures remain blocked and completed provider requests keep their ledger.
-async fn resume_consolidation(access: &mut Access, duty: &DutyPin) -> Result<()> {
-	use reinhardt::query::{BinOper, types::PgBinOper};
-	let recorded = Expr::col("input").binary(
-		BinOper::PgOperator(PgBinOper::JsonGetByIndex),
-		Expr::value("duty"),
-	);
-	let field = |key: &'static str| {
-		recorded.clone().binary(
-			BinOper::PgOperator(PgBinOper::JsonGetAsText),
-			Expr::value(key).into(),
-		)
-	};
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_engine_jobs"))
-			.value(Alias::new("state"), "pending")
-			.value(Alias::new("next_attempt"), Utc::now())
-			.value(Alias::new("updated_at"), Utc::now())
-			.and_where(Expr::col("state").eq("blocked"))
-			.and_where(Expr::col("last_error").eq(DUTY_AUTHORITY_UNAVAILABLE))
-			.and_where(Expr::col("kind").eq("observation"))
-			.and_where(field("duty").eq(duty.duty.to_string()))
-			.and_where(field("revision").eq(duty.revision.to_string()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *access.tx)
-	.await?;
-	Ok(())
 }
 
 enum Candidate {
@@ -375,13 +495,16 @@ async fn candidates(
 	node: &NodeName,
 	duty_thread: Uuid,
 	row: &native::Row,
-	selection: &aidash_domain::memory::enrollment::Selection,
+	selection: Option<&aidash_domain::memory::enrollment::Selection>,
 ) -> Result<Discovery> {
 	use reinhardt::query::Condition;
-	let scopes = &selection.external_scopes;
+	let scopes = selection.map_or(&[][..], |s| s.external_scopes.as_slice());
 	let mut versions =
 		Condition::any().add(Expr::col(("drive_entries", "removed_in_version")).is_null());
-	for version in &selection.historical_drive_versions {
+	for version in selection
+		.into_iter()
+		.flat_map(|s| &s.historical_drive_versions)
+	{
 		versions = versions.add(
 			Condition::all()
 				.add(Expr::col(("drives", "head")).gte(*version))
@@ -579,10 +702,7 @@ async fn enqueue_source(
 	access.require_thread(thread, "thread.read").await?;
 	access.worker();
 	let enrollment = super::super::memory_enrollment::read_for_dispatch(&mut access, node).await?;
-	if enrollment.revision != duty.revision
-		|| enrollment.duty != Some(duty.duty)
-		|| enrollment.payer.is_none()
-	{
+	if enrollment.revision != duty.revision || enrollment.duty.unwrap_or_default() != duty.duty {
 		return Err(Error::Forbidden);
 	}
 	let mut lease = Lease::Scoped(Box::new(access));
@@ -672,12 +792,16 @@ async fn enqueue_source(
 			Candidate::File(file) => (Evidence::DriveFile { file }, false),
 		};
 		repository::lock_thread(&mut lease, thread, true).await?;
-		super::super::bank_settings::ensure(&mut lease, &bank, &provider).await?;
 		crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 		let policy =
 			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, &provider).await?;
-		let source_key =
-			aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(&source)?);
+		let episode = episodes::describe(&mut lease, &bank, None, Some(&source)).await?;
+		if !episode.pending(&mut lease, &bank, Some(&source)).await? {
+			return Ok(());
+		}
+		let source_key = aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(
+			&(&source, episode.id),
+		)?);
 		let job_seed = crate::semantic::native_memory::request_id(
 			thread,
 			&format!("source:{source_key}:{}:{}", duty.duty, duty.revision),
@@ -705,6 +829,7 @@ async fn enqueue_source(
 				&policy,
 				id,
 				Input::VersionedSource {
+					episode: Some(episode.clone()),
 					duty: duty.clone(),
 					source: source.clone(),
 					source_key: source_key.clone(),

@@ -110,6 +110,13 @@ impl ExposurePolicy {
 			DEFAULT_TOOLS.to_vec()
 		}
 	}
+	/// Internal Preinstalled Memory tools require `deferred@1`.
+	pub fn memory_group(&self, operation: &str) -> Option<crate::tool::preinstalled::MemoryGroup> {
+		self.is_deferred()
+			.then(|| crate::tool::preinstalled::MemoryGroup::switch(operation))
+			.flatten()
+	}
+
 	/// Defaults that bound Skills require and that receive origin `SkillSupport`.
 	pub fn skill_support_tools(&self) -> &'static [&'static str] {
 		if self.is_deferred() {
@@ -525,7 +532,11 @@ pub fn catalog(
 	let tools = snapshot
 		.bindings
 		.iter()
-		.filter(|binding| binding.excluded_reason.is_none() && binding.definition.kind == "tool")
+		.filter(|binding| {
+			binding.excluded_reason.is_none()
+				&& binding.definition.kind == "tool"
+				&& !config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
+		})
 		.filter_map(|binding| {
 			let alias = binding.alias.as_ref()?;
 			specs.contains_key(alias).then_some((binding, alias))

@@ -12,8 +12,6 @@ mod common;
 mod connections;
 #[path = "scoped_remote_execution/knowledge_e2e.rs"]
 mod knowledge_e2e;
-#[path = "scoped_remote_execution/native_memory.rs"]
-mod native_memory;
 #[path = "scoped_remote_execution/previews.rs"]
 mod previews;
 #[path = "scoped_remote_execution/queue_deliveries.rs"]
@@ -116,7 +114,6 @@ struct ModelScript {
 	entered: Arc<Notify>,
 	release: Arc<Notify>,
 	reservations: Arc<Mutex<Option<ReservationCheck>>>,
-	force_memory_mutate: Arc<AtomicBool>,
 	selected_attachment: Arc<Mutex<Option<String>>>,
 	/// Tool-call responses after the first, for Runs that need several inferences.
 	extra_tool_rounds: Arc<AtomicUsize>,
@@ -432,7 +429,7 @@ mod scoped_pair_composition {
 		let _ba = receiver.application.application;
 		let _aserver = source.server;
 		let _bserver = receiver.server;
-		let (large_native_graph, large_native_journal, native_graph_visits) = large_native;
+		let (_large_native_graph, large_native_journal, _native_graph_visits) = large_native;
 		let _ = tracing_subscriber::fmt()
 			.with_env_filter("aidash=debug")
 			.with_test_writer()
@@ -525,31 +522,11 @@ mod scoped_pair_composition {
 		} else {
 			None
 		};
-		let native = if native {
-			assert!(semantic.is_some());
-			let thread = a.store.task(&TEST_FIXTURE, task).await.unwrap().thread_id;
-			let data = native_remote_fixture(
-				&a,
-				&b,
-				&aa,
-				&ba,
-				&token,
-				thread,
-				(
-					large_native_graph,
-					large_native_journal,
-					native_graph_visits,
-				),
-			)
-			.await;
-			source_policy["subjects"]
-				[aidash_domain::agent_subject(&node_of(&b), "research-native", "1.0.0")] =
-				json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
-			common::replace_policy(&a.store, "acme", source_policy.clone()).await;
-			Some(data)
-		} else {
-			None
-		};
+		assert!(
+			!native,
+			"legacy native Hindsight fixture was retired under ADR 0217/0218 (#1981)"
+		);
+		let native: Option<Value> = None;
 		let generation = if generated {
 			let (created, input, prepared) = prepare_generated_pair(
 				&a,
@@ -1393,308 +1370,6 @@ async fn retrieval_receiver_agent(
 	}
 	source_policy["subjects"][&subject] =
 		json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
-}
-
-async fn native_remote_fixture(
-	a: &Federation,
-	b: &Federation,
-	aa: &common::TestApplication,
-	ba: &common::TestApplication,
-	token: &str,
-	thread: Uuid,
-	(large_graph, large_journal, graph_visits): (bool, bool, usize),
-) -> Value {
-	let (_, home_agent) = request(
-		aa,
-		&common::tenant_token(&a.store, "acme").await,
-		"GET",
-		"/api/registry/research/1.0.0",
-		Value::Null,
-	)
-	.await;
-	let (_, embedding) = request(
-		aa,
-		&common::tenant_token(&a.store, "acme").await,
-		"GET",
-		"/api/registry/home-embedding/1.0.0",
-		Value::Null,
-	)
-	.await;
-	let reference = |id: &str| json!({"id":id,"version":"1.0.0"});
-	let zero = json!({"input_per_million":0,"output_per_million":0});
-	let provider = reference("native-memory");
-	let mut policy = json!({"engine":"hindsight_rust","policy":{
-        "extraction":home_agent["config"]["model"],"derivation":home_agent["config"]["model"],"reflection":home_agent["config"]["model"],
-        "embedding":reference("home-embedding"),"reranker":reference("native-reranker"),"tokenizer":reference("native-tokenizer"),
-        "prices":{"extraction":zero,"derivation":zero,"reflection":zero,"embedding":zero,"reranker":zero},
-        "retention":{"unit_max_age_days":null,"candidate_days":7,"history_days":30,"history_versions":16,"model_result_days":7,"backup_days":7,"purge_after_seconds":60,"purge_batch":32,"max_unit_records":128,"max_model_operations":1024},
-        "bounds":{"max_unit_bytes":8192,"max_input_bytes":8192,"max_units":16,"max_candidates":8,"max_entities":8,"max_evidence":8,"max_links":8,"max_graph_hops":3,"max_graph_visits":32,"max_results":4,"max_context_tokens":8192,"max_model_calls":4,"max_retries":2,"max_call_seconds":30},
-        "semantic_link_min_similarity_millionths":700000,"learn_from_runs":false,"maintain_observations":false,"refresh_mental_models":false}});
-	policy["policy"]["bounds"]["max_graph_visits"] = json!(graph_visits);
-	if large_graph {
-		policy["policy"]["bounds"]["max_graph_visits"] = json!(4096);
-	}
-	if large_journal {
-		policy["policy"]["bounds"]["max_units"] = json!(2048);
-		policy["policy"]["bounds"]["max_candidates"] = json!(256);
-		policy["policy"]["retention"]["max_unit_records"] = json!(2048);
-	}
-	for (runtime, app) in [(a, aa), (b, ba)] {
-		let mut roles = vec![
-			("reranker", "native-reranker", json!({"provider":"rrf"})),
-			(
-				"tokenizer",
-				"native-tokenizer",
-				json!({"provider":"utf8_upper_bound"}),
-			),
-			("memory", "native-memory", policy.clone()),
-			(
-				"source",
-				"native-shared",
-				json!({"memory":provider,"scope":"thread","max_tokens":8192}),
-			),
-		];
-		if runtime.config.deployment == b.config.deployment {
-			roles.insert(
-				0,
-				("embedding", "home-embedding", embedding["config"].clone()),
-			);
-		}
-		for (kind, id, config) in roles {
-			let (status,body)=request(app,&common::tenant_token(&runtime.store, "acme").await,"POST","/api/registry",json!({"id":id,"version":"1.0.0","kind":kind,"name":{"en":id,"ja":id},"description":{"en":"Native remote fixture"},"config":config})).await;
-			assert_eq!(status, 200, "{body}");
-			let (status, body) = request(
-				app,
-				&common::tenant_token(&runtime.store, "acme").await,
-				"POST",
-				"/api/authorization/acme/catalog",
-				json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":reference(id),"expected_revision":0,"enabled":true}),
-			)
-			.await;
-			assert_eq!(status, 200, "{body}");
-		}
-		let (_, mut agent) = request(
-			app,
-			&common::tenant_token(&runtime.store, "acme").await,
-			"GET",
-			"/api/registry/research/1.0.0",
-			Value::Null,
-		)
-		.await;
-		// This is a new authored version, not a copy of server-derived normalization.
-		agent
-			.as_object_mut()
-			.unwrap()
-			.remove("binding_normalization");
-		agent["id"] = json!(if runtime.config.deployment == a.config.deployment {
-			"home-native"
-		} else {
-			"research-native"
-		});
-		let bindings = agent["config"]["bindings"].as_array_mut().unwrap();
-		bindings.retain(|binding| binding["kind"] != "memory");
-		for (kind, id) in [("memory", "native-memory"), ("source", "native-shared")] {
-			bindings.push(json!({"kind":kind,"target":{"registry_deployment":runtime.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}}));
-		}
-		let id = agent["id"].as_str().unwrap().to_owned();
-		let (status, body) = request(
-			app,
-			&common::tenant_token(&runtime.store, "acme").await,
-			"POST",
-			"/api/registry",
-			agent,
-		)
-		.await;
-		assert_eq!(status, 200, "{body}");
-		let (status, body) = request(
-			app,
-			&common::tenant_token(&runtime.store, "acme").await,
-			"POST",
-			"/api/authorization/acme/catalog",
-			json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":reference(&id),"expected_revision":0,"enabled":true}),
-		)
-		.await;
-		assert_eq!(status, 200, "{body}");
-		if runtime.config.deployment == b.config.deployment {
-			let (_, mut policy) = request(
-				app,
-				&common::administrator_token(&runtime.store.pool).await,
-				"GET",
-				"/api/authorization/acme",
-				Value::Null,
-			)
-			.await;
-			let revision = policy["revision"].clone();
-			policy["bundle"]["subjects"]
-				[aidash_domain::agent_subject(&node_of(b), "research-native", "1.0.0")] =
-				json!({"kind":"agent", "node": aidash_domain::nodes::NodeName::derived("acme")});
-			let (status, body) = request(
-				app,
-				&common::administrator_token(&runtime.store.pool).await,
-				"POST",
-				"/api/authorization/acme",
-				json!({"expected_revision":revision,"bundle":policy["bundle"]}),
-			)
-			.await;
-			assert_eq!(status, 200, "{body}");
-		}
-	}
-	let (status, participant) = request(
-		aa,
-		token,
-		"POST",
-		&format!("/api/threads/{thread}/memory/participants"),
-		json!({"agent":reference("home-native")}),
-	)
-	.await;
-	assert_eq!(status, 200, "{participant}");
-	let private = Uuid::new_v4();
-	let shared = Uuid::new_v4();
-	for (id, bank, text) in [
-		(
-			private,
-			participant["bank"].clone(),
-			"Native private claim: 日本の研究手順 is durably attributed.",
-		),
-		(
-			shared,
-			json!({"home":aidash_domain::nodes::NodeAddress::derived(a.config.deployment.as_str(),"acme").to_string(),"tenant":"acme","workspace":thread,"participant":null}),
-			"Native shared claim: 自転車の設計 uses reciprocal rank fusion.",
-		),
-	] {
-		if id == shared {
-			let (status,body)=request(aa,token,"POST",&format!("/api/threads/{thread}/memory/operate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"action":{"action":"configure_bank","expected_revision":0}})).await;
-			assert_eq!(status, 200, "{body}");
-		}
-		let (status,body)=request(aa,token,"POST",&format!("/api/threads/{thread}/memory/units/mutate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"changes":[{"operation":"add","id":id,"content":{"text":text,"kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[],"links":[]}}]})).await;
-		assert_eq!(status, 200, "{body}");
-	}
-	if large_journal {
-		use aidash_domain::memory::{
-			Bank, Change, Content, Kind, Learning, Mutation, Verification,
-		};
-		use aidash_server::apps::knowledge::services::native_memory as memory;
-		let actor = aidash_server::authorization::Authorization {
-			pool: a.store.pool.clone(),
-		}
-		.authenticate(token)
-		.await
-		.unwrap();
-		let bank: Bank = serde_json::from_value(participant["bank"].clone()).unwrap();
-		let provider: aidash_domain::registry::EntityRef =
-			serde_json::from_value(provider.clone()).unwrap();
-		// Model loss of the disposable index after valid bank admission. Canonical
-		// grant dependencies must remain readable across projection reconstruction,
-		// independently of the HTTP index's maximum 1,024 projected sources.
-		let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-		aidash_server::database::native::query(
-			&Query::delete()
-				.from_table(Alias::new("semantic_points"))
-				.and_where(
-					Expr::col("entry_id").in_subquery(
-						Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("semantic_entries"))
-							.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-							.to_owned(),
-					),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		for table in [
-			"semantic_entries",
-			"semantic_collections",
-			"semantic_indexes",
-		] {
-			aidash_server::database::native::query(
-				&Query::delete()
-					.from_table(Alias::new(table))
-					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
-		}
-		tx.commit().await.unwrap();
-		for batch in 0..5 {
-			let changes = (0..if batch == 4 { 1 } else { 256 })
-				.map(|offset| Change::Add {
-					id: Uuid::from_u128(1000 + batch * 256 + offset),
-					content: Content {
-						text: "Admitted long-lived grant dependency".into(),
-						kind: Kind::World,
-						learning: Learning::Fact,
-						verification: Verification::Unverified,
-						occurred: None,
-						mental_model: None,
-						entities: vec![],
-						evidence: vec![],
-						links: vec![],
-					},
-				})
-				.collect();
-			memory::mutate(
-				&a.store,
-				&actor,
-				Mutation {
-					operation_id: Uuid::now_v7(),
-					provider: provider.clone(),
-					bank: bank.clone(),
-					changes,
-				},
-			)
-			.await
-			.unwrap();
-		}
-		// Thread indexes take the Tenant embedding over HTTP; this fixture pins
-		// its own model through the service, as the semantic tests do.
-		let actor = aidash_server::authorization::Authorization {
-			pool: a.store.pool.clone(),
-		}
-		.authenticate(&common::tenant_token(&a.store, "acme").await)
-		.await
-		.unwrap();
-		let configured = aidash_server::semantic::service::configure(
-			&a.store,
-			&actor,
-			thread,
-			serde_json::from_value(json!({"expected_revision":0,"spec":{
-			"embedding":embedding["config"],"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
-			"enabled":true,"auto_context":false,"max_sources":100,"max_results":10,"max_result_tokens":32768,"max_input_bytes":32768
-		}})).unwrap(),
-		)
-		.await;
-		assert!(configured.is_ok(), "{configured:?}");
-	}
-	if !large_journal {
-		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-		loop {
-			aidash_server::semantic::worker::sweep(&a.store)
-				.await
-				.unwrap();
-			let ready: Vec<String> = sqlx::query_scalar(
-				&Query::select()
-					.column(Alias::new("state"))
-					.from(Alias::new("semantic_entries"))
-					.and_where(Expr::col("id").is_in([private, shared].map(Expr::value)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_all(a.store.pool.fixture_driver())
-			.await
-			.unwrap();
-			if ready == vec!["READY".to_string(); 2] {
-				break;
-			}
-			assert!(tokio::time::Instant::now() < deadline, "{ready:?}");
-			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-		}
-	}
-
-	json!({"selection":{"participant":participant["id"],"expected_revision":participant["revision"],"provider":provider},"bank":participant["bank"],"provider":provider,"private":private,"shared":shared})
 }
 
 // Each Home input stays an explicit argument.
@@ -8920,46 +8595,6 @@ async fn generated_remote_prerequisites_stop_before_embedding_dispatch(
 	p.close().await;
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn remote_memory_mutate_cannot_write_a_receiver_substitute(
-	#[future(awt)]
-	#[with(true)]
-	scoped_pair: Pair,
-) {
-	let p = scoped_pair;
-	p.model.force_memory_mutate.store(true, Ordering::Release);
-	p.step().await;
-	p.step().await;
-	p.step().await;
-	assert_eq!(p.requests.lock().await.len(), 1);
-	let run = p.run().await;
-	// memory_mutate is now a candidate a remote Run is offered (ADR 0139); a write it cannot
-	// make still answers an explicit tool error and leaves no Unit on either Node.
-	assert!(
-		first_result(&serde_json::to_value(&run.context).unwrap())["event"]["result"]["error"]
-			.as_str()
-			.is_some_and(|error| !error.is_empty()),
-		"unsupported remote writes must return an explicit tool error"
-	);
-	for node in [&p.a, &p.b] {
-		let count: i64 = sqlx::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("COUNT(*)"))
-				.from(Alias::new("memory_units"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(node.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		assert_eq!(
-			count, 0,
-			"remote writes cannot use either node's local memory"
-		);
-	}
-	p.close().await;
-}
-
 impl Drop for Pair {
 	fn drop(&mut self) {
 		// Preserve task ownership if a contract assertion fails or is cancelled.
@@ -9012,7 +8647,6 @@ fn model_script(
 	#[from(signal_state)] entered: Arc<Notify>,
 	#[from(signal_state)] release: Arc<Notify>,
 	#[from(reservation_state)] reservations: Arc<Mutex<Option<ReservationCheck>>>,
-	#[from(bool_state)] force_memory_mutate: Arc<AtomicBool>,
 ) -> ModelScript {
 	ModelScript {
 		requests,
@@ -9020,7 +8654,6 @@ fn model_script(
 		entered,
 		release,
 		reservations,
-		force_memory_mutate,
 		selected_attachment: Arc::new(Mutex::new(None)),
 		extra_tool_rounds: Arc::new(AtomicUsize::new(0)),
 		material_calls: Default::default(),
@@ -9047,7 +8680,7 @@ fn model_router(model_script: ModelScript) -> Arc<Router> {
         } else if let Some(id)=selected.filter(|_| count <= 2) {
             let (name, arguments) = if count == 1 { ("thread_observe", json!({})) } else { ("thread_read", json!({"kind":"attachment", "id":id, "representation":"model_input"})) };
             json!({"role":"assistant","content":if count == 2 { Some("Image selected") } else { None },"tool_calls":[{"id":format!("media-{count}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]})
-        } else if count==1 && script.force_memory_mutate.load(Ordering::Acquire) {json!({"role":"assistant","content":null,"tool_calls":[{"id":"forbidden-write","type":"function","function":{"name":"memory_mutate","arguments":"{\"data\":{\"forbidden\":true}}"}}]})} else if count<=1+script.extra_tool_rounds.load(Ordering::Acquire) {json!({"role":"assistant","content":null,"tool_calls":[{"id":if count==1 {"note".to_owned()} else {format!("note-{count}")},"type":"function","function":{"name":"thread_message","arguments":"{\"content\":\"Scoped remote progress\"}"}}]})} else {json!({"role":"assistant","content":"Scoped remote result"})};
+        } else if count<=1+script.extra_tool_rounds.load(Ordering::Acquire) {json!({"role":"assistant","content":null,"tool_calls":[{"id":if count==1 {"note".to_owned()} else {format!("note-{count}")},"type":"function","function":{"name":"thread_message","arguments":"{\"content\":\"Scoped remote progress\"}"}}]})} else {json!({"role":"assistant","content":"Scoped remote result"})};
         reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":if message.get("tool_calls").is_some(){"tool_calls"}else{"stop"},"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
     }}}))
 .into_server_router();

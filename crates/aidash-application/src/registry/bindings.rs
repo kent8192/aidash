@@ -7,7 +7,7 @@ use aidash_domain::{
 	agent_plugin::{AgentPluginRef, PinnedAgentPlugin},
 	registry::{Entry, bindings::*},
 	tool::providers::{
-		ToolDescriptor, memory_exclusion, remote_exclusion, reserved_aliases, validate_concurrency,
+		ToolDescriptor, remote_exclusion, reserved_aliases, validate_concurrency,
 		validate_restrictions,
 	},
 };
@@ -156,17 +156,35 @@ pub async fn resolve_with_model(
 	if conductor {
 		normalized.retain(|item| item.binding.kind != BindingKind::Memory);
 	}
-	let mut builtin_skills = BTreeMap::new();
+	let mut definitions = BTreeMap::new();
 	for binding in builtin_skills::bindings(&config, &agent.registry_deployment) {
 		let target = &binding.binding.target;
 		match catalog.definition(target).await {
 			Ok(entry) => {
-				builtin_skills.insert(target.clone(), entry);
+				definitions.insert(target.clone(), entry);
 				normalized.push(binding);
 			}
 			Err(crate::Error::NotFound(_)) => {}
 			Err(error) => return Err(error),
 		}
+	}
+	// New defaults follow provider installation without rewriting saved Agents.
+	for binding in config.internal_memory_defaults(&agent) {
+		let target = &binding.binding.target;
+		let entry = match catalog.definition(target).await {
+			Ok(entry) => entry,
+			Err(Error::NotFound(_)) => continue,
+			Err(error) => return Err(error),
+		};
+		let descriptor = serde_json::from_value(entry.config.clone())?;
+		match providers.implementation(&descriptor) {
+			Err(Error::Invalid(reason)) if reason.starts_with("PROVIDER_UNAVAILABLE:") => continue,
+			result => {
+				result?;
+			}
+		}
+		definitions.insert(target.clone(), entry);
+		normalized.push(binding);
 	}
 	let overrides = NormalizedBinding::member_overrides(&normalized);
 	let mut pending: Vec<_> = normalized
@@ -177,7 +195,6 @@ pub async fn resolve_with_model(
 			lifecycle: None,
 		})
 		.collect();
-	let mut definitions: BTreeMap<QualifiedRef, Entry> = builtin_skills;
 	// Pin the stored entry, not the normalized copy: the receiving Node
 	// compares this digest with its own Registry row.
 	definitions.insert(agent.clone(), stored_agent_definition);
@@ -243,6 +260,15 @@ pub async fn resolve_with_model(
 			}
 		};
 		if kind == BindingKind::Memory {
+			if target.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+				|| target.version != aidash_domain::registry::bindings::memory_defaults::VERSION
+			{
+				if aidash_domain::registry::bindings::memory_provider(&entry.kind, &entry.config) {
+					return Err(Error::Invalid(
+						"non-built-in memory provider bindings are retired".into(),
+					));
+				}
+			}
 			memory_provider |=
 				aidash_domain::registry::bindings::memory_provider(&entry.kind, &entry.config);
 		} else {
@@ -418,6 +444,11 @@ pub async fn resolve_with_model(
 			}
 			validate_restrictions(&descriptor.operation, &effective_narrow)?;
 			effective_narrow = descriptor.narrow.intersect(&effective_narrow)?;
+			aidash_domain::tool::conductor::restrict_memory(
+				&agent.id,
+				&descriptor.operation,
+				&mut effective_narrow,
+			)?;
 			validate_concurrency(&contract, &effective_narrow)?;
 			if let Some(tool) =
 				aidash_domain::tool::provider_tools::declaration(&descriptor.provider)
@@ -480,7 +511,7 @@ pub async fn resolve_with_model(
 			{
 				return Err(Error::Forbidden);
 			}
-			excluded_reason = memory_exclusion(origin, &descriptor.operation, memory_provider)?;
+			excluded_reason = None;
 			if remote
 				&& agent.id == aidash_domain::tool::conductor::ID
 				&& let Some(reason) =
@@ -866,10 +897,6 @@ fn validate_memory_sources(
 				"an Agent's memory providers require compatible embedding configurations".into(),
 			));
 		}
-		aidash_domain::memory::graph::validate_capacity(
-			&provider.policy.bounds,
-			configuration.dimensions,
-		)?;
 		embedding = Some(configuration);
 	}
 	Ok(())

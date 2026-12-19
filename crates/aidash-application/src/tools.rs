@@ -26,93 +26,9 @@ pub fn connection_outcome(value: Value, list: bool) -> Result<Option<Value>> {
 	}
 }
 
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct MemoryMutationInput {
-	changes: Vec<aidash_domain::memory::Change>,
-}
-
 pub struct ToolContext<'a> {
 	pub operations: &'a dyn ToolOperations,
 	pub run: &'a Run,
-}
-
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct MemoryReplInput {
-	code: String,
-	node: Option<aidash_domain::nodes::NodeName>,
-
-	#[serde(default)]
-	source: aidash_domain::memory::SourceFilter,
-	max_tokens: usize,
-}
-
-impl MemoryReplInput {
-	fn query(self) -> Result<aidash_domain::memory::SourceQuery> {
-		let invalid = || {
-			Error::Invalid(
-				"invalid arguments: memory_repl accepts list(), keyword(\"text\"), or inspect(\"unit UUID\")".into(),
-			)
-		};
-		if self.code.len() > aidash_domain::capabilities::operations::COMMAND_BYTES {
-			return Err(invalid());
-		}
-		let (call, argument) = self.code.trim().split_once('(').ok_or_else(invalid)?;
-		let argument = argument.strip_suffix(')').ok_or_else(invalid)?.trim();
-		let (text, id) = match call.trim() {
-			"list" if argument.is_empty() => (None, None),
-			"keyword" => (
-				Some(serde_json::from_str(argument).map_err(|_| invalid())?),
-				None,
-			),
-			"inspect" => (
-				None,
-				Some(serde_json::from_str(argument).map_err(|_| invalid())?),
-			),
-			_ => return Err(invalid()),
-		};
-		self.source.validate()?;
-		Ok(aidash_domain::memory::SourceQuery {
-			node: self.node,
-			text,
-			id,
-			source: self.source,
-			max_tokens: self.max_tokens,
-		})
-	}
-}
-
-fn builtin_memory(run: &Run) -> bool {
-	run.context
-		.binding_snapshot
-		.as_ref()
-		.is_some_and(|snapshot| {
-			snapshot.bindings.iter().any(|binding| {
-				binding.excluded_reason.is_none()
-					&& aidash_domain::registry::bindings::memory_defaults::definitions().is_ok_and(
-						|definitions| {
-							definitions
-								.iter()
-								.any(|entry| entry.kind == "memory" && entry == &binding.definition)
-						},
-					)
-			})
-		})
-}
-
-fn memory_tool_result(run: &Run, result: Result<Value>) -> Result<Value> {
-	match result {
-		Err(error) if builtin_memory(run) => {
-			// The model sees only the mapped, content-free error; keep the cause
-			// in the server log so an unavailable Built-in Memory is diagnosable.
-			tracing::warn!(run = %run.id, %error, "built-in memory operation failed");
-			Ok(
-				json!({"error": {"kind": "memory_unavailable", "message": "The memory operation failed."}}),
-			)
-		}
-		other => other,
-	}
 }
 
 fn journal_range(input: &Value, required: bool) -> Result<Option<(u64, u64)>> {
@@ -158,6 +74,20 @@ fn journal_target(input: &Value) -> Result<Option<uuid::Uuid>> {
 				.map_err(|_| Error::Invalid("invalid run_id".into()))
 		})
 		.transpose()
+}
+
+fn journal_result(result: Result<Value>) -> Result<Value> {
+	match result {
+		Err(Error::JournalExpired) => Ok(
+			json!({"error":aidash_domain::capabilities::errors::CapabilityError {
+				code: "journal_expired".into(),
+				message: "This Context Journal is no longer available.".into(),
+				retryable: false,
+				details: None,
+			}}),
+		),
+		other => other,
+	}
 }
 
 async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
@@ -374,7 +304,7 @@ impl Plugin {
 			}
 			ToolConfig::Native { .. } => Err(Error::Invalid("unknown native tool".into())),
 			ToolConfig::Http { secret_owner, .. } | ToolConfig::Mcp { secret_owner, .. } => {
-				let preinstalled = crate::registry::system::is_preinstalled(&self.entry);
+				let preinstalled = crate::registry::system::is_external_preinstalled(&self.entry);
 				let (endpoint, tool_name, kind, secret) = match &self.config {
 					ToolConfig::Mcp {
 						endpoint,
@@ -624,11 +554,32 @@ impl Builtin {
 		mut input: Value,
 		key: &str,
 	) -> Result<Value> {
-		if !aidash_domain::tool::conductor::permits(
-			&ctx.run.agent_id,
-			&ctx.run.agent_version,
-			self.name,
-		) && (!ctx.operations.is_remote_receiver()
+		use aidash_domain::tool::{conductor as policy, preinstalled::MEMORY_LOOKUP};
+		let lookup = MEMORY_LOOKUP.contains(&self.name);
+		if lookup
+			&& ctx.run.agent_id == policy::ID
+			&& (!policy::is_intake_version(&ctx.run.agent_version) || input["scope"] == "personal")
+		{
+			return Err(Error::Forbidden);
+		}
+		if lookup && let Some(pin) = ctx.run.context.binding_snapshot.as_ref() {
+			let root = pin
+				.definitions
+				.iter()
+				.find(|d| d.identity == pin.agent)
+				.ok_or(Error::Forbidden)?;
+			let agent: aidash_domain::registry::bindings::AgentBindings =
+				serde_json::from_value(root.definition.config.clone())?;
+			if agent.excludes_memory_tool(&pin.agent, &format!("aidash.{}", self.name)) {
+				return Err(Error::Forbidden);
+			}
+		}
+		if !lookup
+			&& !aidash_domain::tool::conductor::permits(
+				&ctx.run.agent_id,
+				&ctx.run.agent_version,
+				self.name,
+			) && (!ctx.operations.is_remote_receiver()
 			|| !matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
 		{
 			return Err(Error::Forbidden);
@@ -654,7 +605,7 @@ impl Builtin {
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
 		match aidash_domain::tool::thread_tools::current(self.name) {
-			"journal_query" => {
+			"journal_query" => journal_result(
 				ctx.operations
 					.journal_query(
 						required(&input, "code")?,
@@ -666,10 +617,10 @@ impl Builtin {
 							.flatten(),
 						key,
 					)
-					.await
-			}
-			"journal_read" => journal_read(ctx, &input).await,
-			"journal_search" => journal_search(ctx, &input).await,
+					.await,
+			),
+			"journal_read" => journal_result(journal_read(ctx, &input).await),
+			"journal_search" => journal_result(journal_search(ctx, &input).await),
 			"subnode_task"
 			| "subnode_add_member"
 			| "subnode_remove_member"
@@ -1071,53 +1022,34 @@ impl Builtin {
 					json!({"wait_seconds":input["seconds"].as_u64().unwrap_or(300).clamp(1,aidash_domain::run_state::MAX_WAIT_SECONDS)}),
 				)
 			}
-			"memory_mutate" => {
-				let mut input: MemoryMutationInput = parse_memory_arguments(&self.schema, &input)?;
-				let result = async {
-					let builtin = builtin_memory(ctx.run);
-					if input.changes.iter().any(|change| matches!(change,
-						aidash_domain::memory::Change::Add { content, .. } | aidash_domain::memory::Change::Correct { content, .. }
-						if content.verification != aidash_domain::memory::Verification::Unverified
-							&& !(builtin && content.verification == aidash_domain::memory::Verification::Recorded))) {
-						return Err(Error::Invalid("an agent cannot attest memory verification through a model tool".into()));
-					}
-					if builtin {
-						for change in &mut input.changes {
-							if let aidash_domain::memory::Change::Add { content, .. } | aidash_domain::memory::Change::Correct { content, .. } = change {
-								content.verification = aidash_domain::memory::Verification::Recorded;
-							}
-						}
-					}
-					let units = ctx.operations.memory_mutate(key, &input.changes).await?;
-					Ok(json!(aidash_domain::memory::Mutated::of(&input.changes, units)))
-				}.await;
-				memory_tool_result(ctx.run, result)
-			}
-			"memory_recall" | "memory_reflect" => {
-				let query = parse_memory_arguments(&self.schema, &input)?;
-				let result = ctx
-					.operations
-					.memory_recall(key, &query, self.name == "memory_reflect")
-					.await;
-				memory_tool_result(ctx.run, result)
-			}
-			"memory_repl" | "memory_semantic_search" => {
-				use crate::memory::SourceQueryMode;
-				if let Some(Value::String(node)) = input.get_mut("node") {
-					let deployment = ctx.operations.deployment();
-					*node = deployment.parse_tool_node(node)?.into_string();
+			op if lookup => {
+				use aidash_domain::memory::lookup::{Lookup, Output};
+				let (request, ere) = Lookup::parse(op, input)
+					.map_err(|error| Error::Invalid(format!("invalid arguments: {error}")))?;
+				match ctx.operations.memory_lookup(request, ere).await {
+					Ok(data) => Ok(serde_json::to_value(Output { data })?),
+					Err(_) => Ok(
+						json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}}),
+					),
 				}
-				let (query, mode) = if self.name == "memory_repl" {
-					let input: MemoryReplInput = parse_memory_arguments(&self.schema, &input)?;
-					(input.query()?, SourceQueryMode::Lookup)
-				} else {
-					(
-						parse_memory_arguments(&self.schema, &input)?,
-						SourceQueryMode::Semantic,
-					)
-				};
-				let result = ctx.operations.memory_query(key, &query, mode).await;
-				memory_tool_result(ctx.run, result)
+			}
+			"memory_amend" => {
+				if ctx
+					.run
+					.context
+					.standing_instructions
+					.as_ref()
+					.is_some_and(|standing| !standing.duty.trim().is_empty())
+				{
+					return Err(Error::Forbidden);
+				}
+				if let Some(node) = input["node"].as_str() {
+					input["node"] = json!(ctx.operations.deployment().parse_tool_node(node)?);
+				}
+				let edit: aidash_domain::memory::edit::Amend =
+					parse_memory_arguments(&self.schema, &input)?;
+				edit.validate()?;
+				ctx.operations.memory_amend(key, &edit).await
 			}
 			"connection_request" => {
 				if !ctx.operations.connection_person().await? {
@@ -1211,6 +1143,9 @@ pub fn required<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
 		.ok_or_else(|| Error::Invalid(format!("{key} must be a string")))
 }
 pub fn builtins() -> BTreeMap<String, Builtin> {
+	let (amend_description, amend_schema) =
+		crate::registry::system::internal_memory::declaration("memory_amend")
+			.expect("declared Memory Edit operation");
 	let string = json!({"type":"string"});
 	let entity_ref = json!({"type":"object","required":["id","version"],"properties":{"id":string,"version":string},"additionalProperties":false});
 	let entries = vec![
@@ -1414,39 +1349,11 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 			schema: json!({"type":"object","properties":{"seconds":{"type":"integer","minimum":1,"maximum":2592000},"on_trigger":{"type":"string","format":"uuid"}},"additionalProperties":false}),
 		},
 		Builtin {
-			name: "memory_mutate",
-			contract: aidash_domain::tool::builtin_contract("memory_mutate")
+			name: "memory_amend",
+			contract: aidash_domain::tool::builtin_contract("memory_amend")
 				.expect("declared builtin"),
-			description: "Explicitly add, correct, or delete individual unverified memory units in the host-bound private bank. Corrections and deletions require the caller-observed expected_revision. Preserve exact evidence. Never replace a bank.",
-			schema: json!(schemars::schema_for!(MemoryMutationInput)),
-		},
-		Builtin {
-			name: "memory_recall",
-			contract: aidash_domain::tool::builtin_contract("memory_recall")
-				.expect("declared builtin"),
-			description: "Recall bounded current memory from the Home's bound participant using semantic, keyword, graph and temporal search. Preserve provenance and uncertainty.",
-			schema: json!(schemars::schema_for!(aidash_domain::memory::RecallQuery)),
-		},
-		Builtin {
-			name: "memory_reflect",
-			contract: aidash_domain::tool::builtin_contract("memory_reflect")
-				.expect("declared builtin"),
-			description: "Explicitly reflect over currently admitted memory with bounded exact-citation reads. This operation does not admit new learning.",
-			schema: json!(schemars::schema_for!(aidash_domain::memory::RecallQuery)),
-		},
-		Builtin {
-			name: "memory_repl",
-			contract: aidash_domain::tool::builtin_contract("memory_repl")
-				.expect("declared builtin"),
-			description: r#"List or inspect authorized Built-in Memory. Evaluate one read-only expression: list(), keyword("words"), or inspect("unit UUID"). Source filters apply to each expression. Defaults to your current Node. You can name another Node you are authorized to use in the same Tenant."#,
-			schema: json!(schemars::schema_for!(MemoryReplInput)),
-		},
-		Builtin {
-			name: "memory_semantic_search",
-			contract: aidash_domain::tool::builtin_contract("memory_semantic_search")
-				.expect("declared builtin"),
-			description: "Find authorized Built-in Memory facts by meaning. Supply text and optional source filters. Defaults to your current Node. You can name another Node you are authorized to use in the same Tenant. This tool requires an available semantic index.",
-			schema: json!(schemars::schema_for!(aidash_domain::memory::SourceQuery)),
+			description: amend_description,
+			schema: amend_schema,
 		},
 		Builtin {
 			name: "duty_create",
@@ -1574,6 +1481,22 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 	];
 	entries
 		.into_iter()
+		.chain(
+			aidash_domain::tool::preinstalled::MEMORY_LOOKUP
+				.iter()
+				.map(|&name| {
+					let (description, schema) =
+						crate::registry::system::internal_memory::declaration(name)
+							.expect("declared lookup");
+					Builtin {
+						name,
+						description,
+						schema,
+						contract: aidash_domain::tool::builtin_contract(name)
+							.expect("lookup contract"),
+					}
+				}),
+		)
 		.chain(configurator::builtins())
 		.chain(conductor::builtins())
 		.chain(conductor::team_tools())

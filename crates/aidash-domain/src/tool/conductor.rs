@@ -312,6 +312,23 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 	}
 }
 
+/// Apply to every lookup, including explicitly aliased bindings. A narrower
+/// Agent scope stays narrower. Admission and snapshot validation share this rule.
+pub fn restrict_memory(
+	agent: &str,
+	operation: &str,
+	narrow: &mut crate::registry::bindings::Narrowing,
+) -> crate::Result<()> {
+	if agent == ID && super::preinstalled::MEMORY_LOOKUP.contains(&operation) {
+		let mut permitted = crate::registry::bindings::Narrowing::default();
+		permitted
+			.scope
+			.insert("scope".into(), ["tenant".into(), "node".into()].into());
+		*narrow = narrow.intersect(&permitted)?;
+	}
+	Ok(())
+}
+
 /// A Preinstalled binding must be read-only for every call the descriptor
 /// permits. Argument-dependent effects, such as Web request, fail closed.
 pub fn permits_tool(
@@ -322,6 +339,11 @@ pub fn permits_tool(
 ) -> bool {
 	if agent != ID {
 		return permits(agent, version, &descriptor.operation);
+	}
+	if let Some(super::preinstalled::Preinstalled::Internal(group)) = descriptor.preinstalled() {
+		return is_intake_version(version)
+			&& group == super::preinstalled::MemoryGroup::Lookup
+			&& contract.behavior.effect == super::ToolEffect::ReadOnly;
 	}
 	match descriptor.preinstalled_effect() {
 		Some(effect) => {
@@ -422,9 +444,10 @@ mod tests {
 			"task_delegate",
 			"subnode_create",
 			"task_wait",
-			"memory_recall",
-			"memory_reflect",
-			"memory_mutate",
+			"memory_list",
+			"memory_grep",
+			"memory_read",
+			"memory_amend",
 			"deliverable_note",
 			"connection_request",
 			"duty_list",

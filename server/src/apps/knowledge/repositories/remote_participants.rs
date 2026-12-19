@@ -1,5 +1,5 @@
 //! A foreign generated Agent receives a fresh Home logical identity, without copying a template's units.
-use super::{access::Lease, bank_settings, native_memory, units};
+use super::{access::Lease, native_memory, units};
 use crate::{Error, Result, database::native};
 use aidash_domain::{memory::Bank, registry::EntityRef, semantic::remote::NativeOrigin};
 use reinhardt::query::{
@@ -74,7 +74,6 @@ pub(crate) async fn issue(
 		.execute(&mut **lease.tx())
 		.await?;
 		native_memory::bank_id(lease, &bank, true).await?;
-		bank_settings::ensure(lease, &bank, provider).await?;
 	}
 	let row = native::query(
 		&Query::select()

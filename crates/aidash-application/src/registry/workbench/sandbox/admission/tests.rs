@@ -657,9 +657,10 @@ async fn admission_preserves_current_authority_locks_and_exact_plugin_indices() 
 		"task_create",
 		"task_delegate",
 		"task_assign",
-		"memory_mutate",
-		"memory_recall",
-		"memory_reflect",
+		"memory_list",
+		"memory_grep",
+		"memory_read",
+		"memory_amend",
 	] {
 		assert!(!names.contains(&excluded));
 	}

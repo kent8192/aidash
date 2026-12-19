@@ -424,17 +424,20 @@ pub trait ToolOperations: Send + Sync {
 			"Nodes are unavailable to this Run".into(),
 		))
 	}
-	async fn memory_mutate(
+	async fn memory_lookup(
 		&self,
-		key: &str,
-		changes: &[aidash_domain::memory::Change],
-	) -> Result<Vec<aidash_domain::memory::Unit>>;
-	async fn memory_recall(
+		_request: aidash_domain::memory::lookup::Lookup,
+		_ere: Option<aidash_domain::memory::ere::Ere>,
+	) -> Result<aidash_domain::memory::lookup::Data> {
+		Err(crate::Error::Forbidden)
+	}
+	async fn memory_amend(
 		&self,
-		key: &str,
-		query: &aidash_domain::memory::RecallQuery,
-		reflect: bool,
-	) -> Result<Value>;
+		_key: &str,
+		_edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn ask_participant(
 		&self,
 		_participant: &str,
@@ -442,14 +445,6 @@ pub trait ToolOperations: Send + Sync {
 		_prompt: &str,
 		_key: &str,
 	) -> Result<HumanRequest> {
-		Err(crate::Error::Forbidden)
-	}
-	async fn memory_query(
-		&self,
-		_key: &str,
-		_query: &aidash_domain::memory::SourceQuery,
-		_mode: crate::memory::SourceQueryMode,
-	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
 	async fn human_request(&self, kind: &str, prompt: &str, key: &str) -> Result<HumanRequest>;

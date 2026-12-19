@@ -167,6 +167,7 @@ pub(crate) struct ConductedStart<'a> {
 	pub task_model: Option<aidash_domain::TaskModel>,
 	pub playbooks: StartPlaybooks<'a>,
 	pub scratch_space_id: Option<Uuid>,
+	pub share_intended: bool,
 }
 
 /// Start the Conductor and persist the requester, snapshots and Task Model in
@@ -183,6 +184,7 @@ pub(crate) async fn conducted(
 		task_model: explicit,
 		playbooks,
 		scratch_space_id,
+		share_intended,
 	} = start;
 	use aidash_application::registry::system::conductor;
 	use aidash_domain::threads::playbooks::{PlaybookUse, ThreadPlaybooks};
@@ -237,13 +239,19 @@ pub(crate) async fn conducted(
 		// A named space passes the same use and same-Node checks as for a
 		// direct Thread; without one the Card works in the Node's space.
 		mutations.requested_scratch = scratch_space_id;
-		let (thread, task) = aidash_application::threads::mutations::open_conducted(
-			&mut mutations,
-			title,
-			request,
-			node,
-		)
-		.await?;
+		let mut requirements = json!({});
+		if share_intended {
+			requirements[aidash_domain::memory::l0::SHARE_INTENDED_REQUIREMENT] = json!(true);
+		}
+		let (thread, task) =
+			aidash_application::threads::mutations::open_conducted_with_requirements(
+				&mut mutations,
+				title,
+				request,
+				node,
+				requirements,
+			)
+			.await?;
 		access.set_node(thread.node.clone());
 		super::catalog::pin_task_model(&mut access, &mut selection).await?;
 		match &playbooks {
@@ -607,9 +615,20 @@ async fn answer_request(
 						return Err(Error::Forbidden);
 					}
 				}
-				f.store
+				let answered = f
+					.store
 					.answer_in(access.tx.as_mut(), id, response, &identity.subject)
-					.await
+					.await?;
+				if request.response.is_none() {
+					crate::apps::knowledge::services::memory_edit::confirmed(
+						&f.store,
+						&mut access,
+						&answered,
+						None,
+					)
+					.await?;
+				}
+				Ok(answered)
 			}
 			AnswerInput::Setting(answer) => {
 				answer_setting_locked(f, identity, &mut access, &run, request, answer).await
