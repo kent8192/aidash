@@ -1133,3 +1133,43 @@ async fn a_refused_prior_lookup_keeps_the_reservation_and_shows_why(
 	assert!(unsaved::stuck(&blocked));
 	assert!(rig.try_place_competitor().await.is_none());
 }
+
+#[rstest::rstest]
+#[case::new_checkpoint(false)]
+#[case::legacy_mixed_generation(true)]
+#[tokio::test]
+async fn claim_loss_after_prune_checks_the_original_pod_generation(
+	#[case] legacy: bool,
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = MissingRig::new(&db, CheckpointReply::Missing, PruneReply::ClaimReturned).await;
+	let (layer, pod) = rig.ended_layer(false).await;
+	let old = replaced(&pod);
+	let (id, digest) = rig.save_checkpoint(&layer, &old, b"old archive", 30).await;
+	let store = &rig.f.store;
+	cleanup::deliver(store).await.unwrap();
+	let mut event = rig.checkpoint_row(id).await;
+	assert_eq!(event.state, "pending");
+	assert_eq!(event.pod_generation, pod.generation);
+	if legacy {
+		event.pod_id = old.id;
+		let mut tx = store.control_pool.begin(&rig.f.scope).await.unwrap();
+		LayerCheckpoint::objects()
+			.save_with_executor(&mut *tx, &event)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+	} else {
+		assert_eq!(event.pod_id, pod.id);
+	}
+	rig.plan.lock().unwrap().prune = PruneReply::LayerGone;
+	checkpoints::deliver(store).await.unwrap();
+	cleanup::deliver(store).await.unwrap();
+	let calls = rig.route_calls("/v3/tasks/:task/layer/prior");
+	assert_eq!(calls.len(), 1, "{calls:?}");
+	assert_eq!(calls[0]["pod_id"], old.id.to_string());
+	assert_eq!(calls[0]["pod_generation"], old.generation);
+	assert!(rig.pod(layer.id).await.is_none());
+	assert_eq!(rig.blob_bytes(digest).await.unwrap(), b"old archive");
+}

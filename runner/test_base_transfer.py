@@ -56,6 +56,22 @@ class TusTests(TestCase):
     def blob(self, data):
         return self.pods.space_staging(self.space) / sha(data)
 
+    def test_head_recovers_a_final_write_interrupted_before_rename(self):
+        for data, final, expected in [(b'good', b'od', '4'), (b'fail', b'xx', '0')]:
+            with self.subTest(data=data):
+                self.assertEqual(self.patch(data, 0, 2)[0].status, 204)
+                target = self.blob(data)
+                with target.with_suffix('.partial').open('ab') as out:
+                    out.write(final)
+                response, _ = self.call('HEAD', data)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader('Upload-Offset'), expected)
+                if expected == '0':
+                    self.assertFalse(target.exists())
+                    self.assertEqual(self.patch(data, 0, len(data))[0].status, 204)
+                self.assertEqual(target.read_bytes(), data)
+                self.assertFalse(target.with_suffix('.partial').exists())
+
     def test_fresh_head_defers_length(self):
         response, payload = self.call('HEAD', b'fresh')
         assert response.status == 200 and payload == b''

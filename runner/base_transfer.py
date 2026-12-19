@@ -63,6 +63,27 @@ class TransferError(Exception):
 
 
 def blob_state(folder, checksum):
+    """Never advertise a completed offset before the verified blob is readable."""
+    target = folder / checksum
+    with active_transfer(folder), target.with_suffix('.lock').open('ab') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        offset, length = _blob_state(folder, checksum)
+        if target.is_file() or length is None or offset < length:
+            return offset, length
+        partial = target.with_suffix('.partial')
+        if offset == length and partial.is_file():
+            try:
+                _publish(folder, target, checksum, length)
+                return length, length
+            except TransferError:
+                # The interrupted write failed verification. Restart from zero.
+                return 0, None
+        partial.unlink(missing_ok=True)
+        target.with_suffix('.length').unlink(missing_ok=True)
+        return 0, None
+
+
+def _blob_state(folder, checksum):
     """Return (offset, length) of a staged blob; length is None until a PATCH declares it."""
     target = folder / checksum
     try:
@@ -91,7 +112,7 @@ def receive_blob(folder, checksum, offset, length, body):
 
 
 def append_blob(folder, target, checksum, offset, length, body):
-    current, stored = blob_state(folder, checksum)
+    current, stored = _blob_state(folder, checksum)
     if target.is_file():
         if offset != current:
             raise TransferError(409, 'offset_mismatch', 'Space Base blob offset mismatch')
@@ -116,6 +137,12 @@ def append_blob(folder, target, checksum, offset, length, body):
         os.fsync(out.fileno())
     if length is None or new_offset < length:
         return new_offset
+    return _publish(folder, target, checksum, length)
+
+
+def _publish(folder, target, checksum, length):
+    partial = target.with_suffix('.partial')
+    sidecar = target.with_suffix('.length')
     sha = hashlib.sha256()
     with partial.open('rb') as source:
         while chunk := source.read(1 << 20):

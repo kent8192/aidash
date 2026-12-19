@@ -121,13 +121,18 @@ async fn saved_layer(
 	let tx = access.tx.native_mut();
 	let notice = inspection::reason(layer);
 	let version = if let Some(reason) = notice {
-		inspection::readable(store, &mut **tx, layer)
+		let saved = inspection::readable(store, &mut **tx, layer)
 			.await?
 			.ok_or_else(|| {
 				Error::NotFound(format!(
 					"{reason} No saved tree is readable for Task {target}."
 				))
-			})?
+			})?;
+		if Some(saved.id) == layer.retained_version_id && layer.retained_bytes.is_some() {
+			fold::restored_version(store, tx, tenant, space, layer, &saved).await?
+		} else {
+			saved
+		}
 	} else {
 		match fold::recovered_version(store, tx, tenant, space, layer).await? {
 			Some(version) => version,
@@ -465,6 +470,16 @@ pub(crate) async fn task_layer_file_stat(
 		let Some(files) = load_version_files(store, tx, tenant, version_id).await? else {
 			return Ok(TaskLayerFileLookup::Unavailable);
 		};
+		let files =
+			if Some(version_id) == layer.retained_version_id && layer.retained_bytes.is_some() {
+				match fold::restored_files(store, tx, tenant, layer, &files).await {
+					Ok(tree) => tree,
+					Err(Error::NotFound(_)) => return Ok(TaskLayerFileLookup::Unavailable),
+					Err(error) => return Err(error),
+				}
+			} else {
+				files
+			};
 		let Some(&digest) = files.get(path) else {
 			return Ok(TaskLayerFileLookup::Missing);
 		};

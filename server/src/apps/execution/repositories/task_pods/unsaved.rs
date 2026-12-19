@@ -174,15 +174,7 @@ pub(crate) async fn retake(store: &Store) -> Result<()> {
 	} else {
 		match events.pop() {
 			Some(mut last) => {
-				last.digest = None;
-				last.state = "pending".into();
-				last.task_generation = layer.task_generation;
-				last.pod_generation = pod.generation;
-				last.retry_at = now;
-				LayerCheckpoint::objects()
-					.save_with_executor(&mut *tx, &last)
-					.await
-					.map_err(DbError::from)?;
+				preservation::requeue(&mut tx, &layer, &pod, &mut last).await?;
 			}
 			None => {
 				// A checkpoint is the record of one Stint (its id is the

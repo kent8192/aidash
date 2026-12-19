@@ -511,24 +511,7 @@ async fn prune(
 	// Replace the old archive with a checkpoint of the remaining private data.
 	events.sort_by_key(|e| (e.ended_at, e.id));
 	if let Some(mut last) = events.pop() {
-		// Keep the previous copy rooted until the replacement is durable.
-		if let Some(digest) = last.digest.take() {
-			let mut captures = preservation::history(tx, &layer).await?;
-			preservation::remember(
-				tx,
-				&mut captures,
-				preservation::record(&last, "verified", Some(digest), None),
-			)
-			.await?;
-		}
-		last.state = "pending".into();
-		last.task_generation = layer.task_generation;
-		last.pod_generation = pod.generation;
-		last.retry_at = Utc::now();
-		LayerCheckpoint::objects()
-			.save_with_executor(&mut **tx, &last)
-			.await
-			.map_err(DbError::from)?;
+		preservation::requeue(tx, &layer, &pod, &mut last).await?;
 	}
 	layer.stint_delta = None;
 	layer.pruned_generation = Some(layer.task_generation);

@@ -267,6 +267,7 @@ impl RunnerHttp {
 						| "/v2/layer/quiesce"
 						| "/v2/layer/prune"
 						| "/v2/layer/prune-chunk"
+						| "/v2/layer/read" | "/v2/layer/release"
 						| "/v2/layer/prior"
 				) {
 					fields.insert(

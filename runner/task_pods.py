@@ -35,6 +35,8 @@ ADOPT_PLACEMENT = (
 # any adopting request reaches it. These routes accept the server-confirmed
 # successor without adopting the placement (#1710).
 OWNER_CONFIRMED_ENDED = (
+    '/v2/layer/read',
+    '/v2/layer/release',
     '/v2/layer/prune-chunk',
     '/v2/layer/prune',
     '/v2/layer/prior',
