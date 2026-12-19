@@ -430,7 +430,8 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 	};
 	let fixture = semantic_fixture_1;
 	let entry = fixture.remember().await;
-	assert_eq!(fixture.usage().await["embedding_calls"], 1);
+	let before = fixture.usage().await;
+	assert_eq!(before["embedding_calls"], 1);
 	fixture.response_mode.store(1, Ordering::SeqCst);
 	// Stop the independent durable reservation after the indexer has read its
 	// source. Maintenance must not acquire the thread writer in this window:
@@ -540,7 +541,13 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 	}
 	.unwrap();
 	assert_eq!(reported, None);
-	assert_eq!(fixture.usage().await["used_tokens"], 14);
+	// The sweep also derives one observation. Its successful model call
+	// reports two tokens even though the index call reported none.
+	assert_eq!(fixture.derivations.load(Ordering::SeqCst), 1);
+	assert_eq!(
+		fixture.usage().await["used_tokens"],
+		before["used_tokens"].as_i64().unwrap() + 2
+	);
 	fixture.response_mode.store(0, Ordering::SeqCst);
 	{
 		let query_bind_1 = entry;
@@ -614,6 +621,8 @@ async fn background_indexing_uses_generated_authority_and_checks_expiry_before_h
 		let fixture = Box::pin(semantic_fixture_1).await;
 		stage.set("remember source");
 		let entry = fixture.remember().await;
+		let before = fixture.usage().await;
+		assert_eq!(before["embedding_calls"], 1);
 		stage.set("expire authority");
 		if expired {
 			sqlx::query(
@@ -668,8 +677,13 @@ async fn background_indexing_uses_generated_authority_and_checks_expiry_before_h
 			if expired { 1 } else { 2 }
 		);
 		assert_eq!(
+			fixture.derivations.load(Ordering::SeqCst),
+			usize::from(!expired)
+		);
+		assert_eq!(
 			fixture.usage().await["used_tokens"],
-			if expired { 14 } else { 16 }
+			before["used_tokens"].as_i64().unwrap() + if expired { 0 } else { 4 },
+			"indexing and observation each report two tokens under live authority"
 		);
 		stage.set("fixture cleanup");
 		fixture.dispose().await;
@@ -1095,7 +1109,7 @@ async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry
 #[case("current")]
 #[case("expired")]
 #[tokio::test]
-async fn shared_journal_fact_unions_nested_embedding_budgets(
+async fn shared_journal_fact_preserves_origins_and_nested_index_charges(
 	#[case] mode: &str,
 	#[future(awt)]
 	#[from(semantic_fixture)]
@@ -1108,9 +1122,30 @@ async fn shared_journal_fact_unions_nested_embedding_budgets(
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 
+	// Indexing and observation generation share a maintenance sweep. Keep
+	// the independent observation jobs pending to isolate index charges.
+	async fn defer_observations(fixture: &Fixture) {
+		sqlx::query(
+			&Query::update()
+				.table(Alias::new("memory_engine_jobs"))
+				.value(
+					Alias::new("next_attempt"),
+					chrono::Utc::now() + chrono::Duration::hours(1),
+				)
+				.and_where(Expr::col("kind").eq("observation"))
+				.and_where(Expr::col("state").eq("pending"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(fixture.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	}
 	let mut fixture = semantic_fixture_1;
 	let parent_job = fixture.job.clone();
 	let first = fixture.remember().await;
+	// Isolate the nested author's projection from its parent's pending entry.
+	defer_observations(&fixture).await;
+	semantic::worker::sweep(&fixture.f.store).await.unwrap();
 	let parent = fixture.generated_run().await;
 	let parent_request: Uuid = fixture.job["id"].as_str().unwrap().parse().unwrap();
 	fixture
@@ -1188,6 +1223,91 @@ async fn shared_journal_fact_unions_nested_embedding_budgets(
 	let second = fixture.remember_source(2).await;
 	let child_run = fixture.generated_run().await;
 	assert_ne!(child_run.id, parent.id);
+	// ADR 0126 charges the Thread index under the projecting subject.
+	// The child wrote this Unit and its delegation includes the parent.
+	let pool = fixture.f.store.pool.fixture_driver();
+	let budget_query = || {
+		Query::select()
+			.columns(["request_id", "used_tokens"].map(Alias::new))
+			.from(Alias::new("generation_budgets"))
+			.order_by(Alias::new("request_id"), reinhardt::query::Order::Asc)
+			.to_string(PostgresQueryBuilder)
+	};
+	if mode == "expired" {
+		sqlx::query(
+			&Query::update()
+				.table(Alias::new("generation_requests"))
+				.value(
+					Alias::new("expires_at"),
+					chrono::Utc::now() - chrono::Duration::seconds(1),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(child_request)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(fixture.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	}
+	let before: Vec<(Uuid, i64)> = sqlx::query_as(&budget_query())
+		.fetch_all(fixture.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	let calls = fixture.embeddings.load(Ordering::SeqCst);
+	defer_observations(&fixture).await;
+	semantic::worker::sweep(&fixture.f.store).await.unwrap();
+	let after: Vec<(Uuid, i64)> = sqlx::query_as(&budget_query())
+		.fetch_all(pool)
+		.await
+		.unwrap();
+	let state: String = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("state"))
+			.from(Alias::new("semantic_entries"))
+			.and_where(Expr::col("id").eq(Expr::value(second)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	let mut charged: Vec<(Uuid, Uuid, Option<i64>)> = sqlx::query_as(
+		&Query::select()
+			.columns(["request_id", "attempt_id", "reported_tokens"].map(Alias::new))
+			.from(Alias::new("generation_embedding_usage"))
+			.and_where(Expr::col("entry_id").eq(Expr::value(second)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(pool)
+	.await
+	.unwrap();
+	if mode == "current" {
+		assert_eq!(state, "READY");
+		assert_eq!(fixture.embeddings.load(Ordering::SeqCst), calls + 1);
+		assert_eq!(before.len(), 2);
+		assert_eq!(after.len(), 2);
+		for ((id, before), (after_id, after)) in before.iter().zip(&after) {
+			assert_eq!(id, after_id);
+			assert_eq!(*after - *before, 2, "the common ancestor is charged once");
+		}
+		charged.sort_unstable();
+		assert_eq!(charged.len(), 2);
+		let attempt = charged[0].1;
+		let mut expected = vec![
+			(parent_request, attempt, Some(2)),
+			(child_request, attempt, Some(2)),
+		];
+		expected.sort_unstable();
+		assert_eq!(charged, expected);
+	} else {
+		assert_eq!(state, "ERROR");
+		assert_eq!(fixture.embeddings.load(Ordering::SeqCst), calls);
+		assert_eq!(
+			before, after,
+			"a failed late reservation never partially charges an ancestor"
+		);
+		assert!(charged.is_empty(), "{charged:?}");
+		fixture.dispose().await;
+		return;
+	}
 	// A fact is visible to a different Run only after the author has ended.
 	// Finish both authors without replacing their generated delegation chains.
 	fixture.remember.store(usize::MAX, Ordering::SeqCst);
@@ -1206,6 +1326,7 @@ async fn shared_journal_fact_unions_nested_embedding_budgets(
 		.unwrap();
 	fixture.drive().await;
 	assert_eq!(fixture.generated_run().await.phase().as_str(), "COMPLETED");
+	defer_observations(&fixture).await;
 	semantic::worker::sweep(&fixture.f.store).await.unwrap();
 	let provider = EntityRef {
 		id: aidash_domain::registry::bindings::memory_defaults::MEMORY_ID.into(),
@@ -1223,7 +1344,6 @@ async fn shared_journal_fact_unions_nested_embedding_budgets(
 	};
 	// A Publication alone cannot prove a Built-in Memory fact. Cite the two
 	// original Journal ranges and verify the stored lineage before indexing.
-	let pool = fixture.f.store.pool.fixture_driver();
 	let mut evidence = vec![];
 	for (source, run) in [(first, parent.id), (second, child_run.id)] {
 		let recorded: Uuid = sqlx::query_scalar(
@@ -1259,39 +1379,15 @@ async fn shared_journal_fact_unions_nested_embedding_budgets(
 	let mut expected = vec![parent.id, child_run.id];
 	expected.sort_unstable();
 	assert_eq!(origins, expected);
-	let budget_query = || {
-		Query::select()
-			.columns(["request_id", "used_tokens"].map(Alias::new))
-			.from(Alias::new("generation_budgets"))
-			.order_by(Alias::new("request_id"), reinhardt::query::Order::Asc)
-			.to_string(PostgresQueryBuilder)
-	};
-	if mode == "expired" {
-		sqlx::query(
-			&Query::update()
-				.table(Alias::new("generation_requests"))
-				.value(
-					Alias::new("expires_at"),
-					chrono::Utc::now() - chrono::Duration::seconds(1),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(child_request)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(fixture.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	}
-	let before: Vec<(Uuid, i64)> = sqlx::query_as(&budget_query())
-		.fetch_all(fixture.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-	let calls = fixture.embeddings.load(Ordering::SeqCst);
-	semantic::worker::sweep(&fixture.f.store).await.unwrap();
-	let after: Vec<(Uuid, i64)> = sqlx::query_as(&budget_query())
+	// The human projection preserves both Journal origins. It does not
+	// spend the generated authors' budgets a second time.
+	let before = sqlx::query_as::<_, (Uuid, i64)>(&budget_query())
 		.fetch_all(pool)
 		.await
 		.unwrap();
-	let state: String = sqlx::query_scalar(
+	defer_observations(&fixture).await;
+	semantic::worker::sweep(&fixture.f.store).await.unwrap();
+	let projected: String = sqlx::query_scalar(
 		&Query::select()
 			.column(Alias::new("state"))
 			.from(Alias::new("semantic_entries"))
@@ -1301,43 +1397,14 @@ async fn shared_journal_fact_unions_nested_embedding_budgets(
 	.fetch_one(pool)
 	.await
 	.unwrap();
-	let mut charged: Vec<(Uuid, Uuid, Option<i64>)> = sqlx::query_as(
-		&Query::select()
-			.columns(["request_id", "attempt_id", "reported_tokens"].map(Alias::new))
-			.from(Alias::new("generation_embedding_usage"))
-			.and_where(Expr::col("entry_id").eq(Expr::value(target)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(pool)
-	.await
-	.unwrap();
-	if mode == "current" {
-		assert_eq!(state, "READY");
-		assert_eq!(fixture.embeddings.load(Ordering::SeqCst), calls + 1);
-		assert_eq!(before.len(), 2);
-		assert_eq!(after.len(), 2);
-		for ((id, before), (after_id, after)) in before.iter().zip(&after) {
-			assert_eq!(id, after_id);
-			assert_eq!(*after - *before, 2, "the common ancestor is charged once");
-		}
-		charged.sort_unstable();
-		assert_eq!(charged.len(), 2);
-		let attempt = charged[0].1;
-		let mut expected = vec![
-			(parent_request, attempt, Some(2)),
-			(child_request, attempt, Some(2)),
-		];
-		expected.sort_unstable();
-		assert_eq!(charged, expected);
-	} else {
-		assert_eq!(state, "ERROR");
-		assert_eq!(fixture.embeddings.load(Ordering::SeqCst), calls);
-		assert_eq!(
-			before, after,
-			"a failed late reservation never partially charges an ancestor"
-		);
-		assert!(charged.is_empty(), "{charged:?}");
-	}
+	assert_eq!(projected, "READY");
+	assert_eq!(
+		before,
+		sqlx::query_as::<_, (Uuid, i64)>(&budget_query())
+			.fetch_all(pool)
+			.await
+			.unwrap()
+	);
 	fixture.dispose().await;
 }
 
@@ -1519,7 +1586,14 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 	.scalar_one(fixture.f.store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
-	let (code, response) = common::post(&fixture.app, &fixture.token, &format!("/api/threads/{}/memory/operate", fixture.thread), json!({"operation_id":Uuid::now_v7(),"provider":metadata["provider"],"bank":metadata["bank"],"action":{"action":"reindex","expected_index_revision":fixture.index["revision"]}}))
+	// Built-in Memory follows the Thread index generation and has no
+	// independent embedding role for the provider-specific Reindex action.
+	let (code, response) = common::post(
+		&fixture.app,
+		&fixture.token,
+		&format!("/api/threads/{}/semantic/index", fixture.thread),
+		json!({"expected_revision":fixture.index["revision"],"spec":thread_index_spec()}),
+	)
 	.await;
 	assert_eq!(code, 200, "{response}");
 	fixture.response_mode.store(1, Ordering::SeqCst);
@@ -1621,26 +1695,14 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 	);
 	fixture.response_mode.store(0, Ordering::SeqCst);
 	let mut tx = fixture.f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	// Advance the failed model attempt beyond its durable single-call window;
-	// it remains charged while the semantic retry receives a fresh reservation.
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_model_attempts"))
-			.value(
-				Alias::new("created_at"),
-				chrono::Utc::now() - chrono::Duration::seconds(181),
-			)
-			.and_where(Expr::col("state").eq("pending"))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
+	// The Thread-wide rebuild also indexed the observation derived from
+	// this Unit. Retry all failed entries in this generation together.
 	native::query(
 		&Query::update()
 			.table(Alias::new("semantic_entries"))
 			.value(Alias::new("next_attempt"), chrono::Utc::now())
-			.and_where(Expr::col("id").eq(Expr::value(entry)))
+			.and_where(Expr::col("thread_id").eq(Expr::value(fixture.thread)))
+			.and_where(Expr::col("state").eq("ERROR"))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut *tx)
@@ -1838,6 +1900,11 @@ fn recovery_runtime(
 	}
 	.boxed()
 	.shared()
+}
+
+// The Tenant supplies the embedding. It appears only in the response.
+fn thread_index_spec() -> Value {
+	json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192})
 }
 
 fn standalone_derivation(request: &Value) -> Option<Value> {
@@ -2181,7 +2248,7 @@ mod semantic_fixture_composition {
 		let (status, response) = common::post(&app, &token, "/api/generation/acme/policies/semantic", json!({"expected_revision":0,"spec":spec}))
 		.await;
 		assert_eq!(status, 200, "{response}");
-		let (status, index) = common::post(&app, &token, &format!("/api/threads/{thread}/semantic/index"), json!({"expected_revision":0,"spec":{"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":true,"max_sources":64,"max_results":10,"max_result_tokens":4096,"max_input_bytes":8192}})).await;
+		let (status, index) = common::post(&app, &token, &format!("/api/threads/{thread}/semantic/index"), json!({"expected_revision":0,"spec":thread_index_spec()})).await;
 		assert_eq!(status, 200, "{index}");
 		assert_eq!(
 			index["spec"]["embedding"]["model"], "fixture-embedding",
@@ -2189,7 +2256,11 @@ mod semantic_fixture_composition {
 		);
 
 		if !memory_only {
-			assert_eq!(common::post(&app, &token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":"reference","expected_revision":0,"source":{"kind":"memory","text":"A car carries passengers."},"metadata":{}})).await.0,200);
+			// Workspace Retrieval selects messages and attachments. Memory entries
+			// belong to the bound Memory Provider and cannot fund this query.
+			let reference = f.store.message_record(&TEST_FIXTURE, thread, "human",
+				"A car carries passengers.", Some("semantic-reference")).await.unwrap();
+			assert_eq!(common::post(&app, &token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":"reference","expected_revision":0,"source":{"kind":"message","id":reference.id},"metadata":{}})).await.0,200);
 		} else {
 			let bank = json!({"home":aidash_domain::nodes::NodeAddress::derived(f.store.deployment.as_str(),"acme").to_string(),"tenant":"acme","workspace":thread,"participant":null});
 			let (status,response)=common::post(&app, &token, &format!("/api/threads/{thread}/memory/operate"), json!({"operation_id":Uuid::now_v7(),"provider":builtin_memory(),"bank":bank,"action":{"action":"configure_bank","expected_revision":0}})).await;
