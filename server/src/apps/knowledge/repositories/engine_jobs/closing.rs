@@ -334,6 +334,15 @@ pub(super) async fn schedule_run(store: &Store, id: Uuid) -> Result<()> {
 					),
 			)
 			.inner_join(
+				Alias::new("run_context_journals"),
+				Expr::col(("run_context_journals", "run_id")).equals(("task_executions", "id")),
+			)
+			.and_where(Expr::col(("run_context_journals", "journal_state")).eq("Closed"))
+			.and_where(
+				Expr::col(("run_context_journals", "extraction_outcome"))
+					.is_in(["pending", "partial"]),
+			)
+			.inner_join(
 				Alias::new("authorization_execution"),
 				reinhardt::query::Condition::all()
 					.add(

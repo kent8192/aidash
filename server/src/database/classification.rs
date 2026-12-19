@@ -225,6 +225,7 @@ pub const TABLES: &[Table] = &[
 	// recorded ends of Research account holders' agreements (ADR 0058)
 	table("execution", "run_activations", TenantOwned),
 	table("execution", "run_context_events", TenantOwned),
+	table("execution", "run_context_journals", TenantOwned),
 	table("execution", "run_inputs", TenantOwned),
 	// Safety Stop audit and replay receipts; no key to a Run (ADR 0101)
 	audit("execution", "run_safety_stops"),

@@ -159,6 +159,8 @@ pub enum Error {
 	ProviderUnbound { provider: String },
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
+	#[error("journal_expired")]
+	JournalExpired,
 	#[error("{message}")]
 	BudgetExhausted { stop: bool, message: String },
 	#[error("{0}")]
@@ -334,6 +336,7 @@ impl Error {
 			| Self::SemanticUnavailable
 			| Self::MemoryClosed
 			| Self::OrchestrationUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+			Self::JournalExpired => (StatusCode::GONE, self.to_string()),
 			Self::ProviderUnbound { .. } => (StatusCode::CONFLICT, self.to_string()),
 			Self::BudgetExhausted { .. } => (StatusCode::PAYMENT_REQUIRED, self.to_string()),
 			Self::RemoteSemantic(reason) => (
@@ -471,6 +474,7 @@ impl Error {
 			Self::Plan(aidash_domain::plan_connections::Failure::Unavailable(reason)) => {
 				json!({"error": message, "code": reason})
 			}
+			Self::JournalExpired => json!({"error": message, "code": "journal_expired"}),
 			Self::MediaDecoderBusy => json!({"error": message, "code": "media_decoder_busy"}),
 			Self::MediaDecodeTimeout => json!({"error": message, "code": "media_decode_timeout"}),
 			Self::PodOutage(outage) => json!({"error":message,"code":outage.code.to_string()}),
@@ -812,6 +816,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			ApplicationError::SemanticUnavailable => Self::SemanticUnavailable,
 			ApplicationError::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			ApplicationError::JournalExpired => Self::JournalExpired,
 			ApplicationError::MemoryClosed => Self::MemoryClosed,
 			ApplicationError::BudgetExhausted { stop, message } => {
 				Self::BudgetExhausted { stop, message }
@@ -1024,6 +1029,7 @@ impl From<Error> for aidash_application::Error {
 			}
 			Error::SemanticUnavailable => Self::SemanticUnavailable,
 			Error::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			Error::JournalExpired => Self::JournalExpired,
 			Error::MemoryClosed => Self::MemoryClosed,
 			Error::BudgetExhausted { stop, message } => Self::BudgetExhausted { stop, message },
 			Error::IdentityStatusUnavailable => Self::IdentityStatusUnavailable,

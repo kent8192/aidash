@@ -160,6 +160,20 @@ fn journal_target(input: &Value) -> Result<Option<uuid::Uuid>> {
 		.transpose()
 }
 
+fn journal_result(result: Result<Value>) -> Result<Value> {
+	match result {
+		Err(Error::JournalExpired) => Ok(
+			json!({"error":aidash_domain::capabilities::errors::CapabilityError {
+				code: "journal_expired".into(),
+				message: "This Context Journal is no longer available.".into(),
+				retryable: false,
+				details: None,
+			}}),
+		),
+		other => other,
+	}
+}
+
 async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 	let range = journal_range(input, true)?;
 	let offset = input
@@ -654,7 +668,7 @@ impl Builtin {
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
 		match aidash_domain::tool::thread_tools::current(self.name) {
-			"journal_query" => {
+			"journal_query" => journal_result(
 				ctx.operations
 					.journal_query(
 						required(&input, "code")?,
@@ -666,10 +680,10 @@ impl Builtin {
 							.flatten(),
 						key,
 					)
-					.await
-			}
-			"journal_read" => journal_read(ctx, &input).await,
-			"journal_search" => journal_search(ctx, &input).await,
+					.await,
+			),
+			"journal_read" => journal_result(journal_read(ctx, &input).await),
+			"journal_search" => journal_result(journal_search(ctx, &input).await),
 			"subnode_task"
 			| "subnode_add_member"
 			| "subnode_remove_member"
