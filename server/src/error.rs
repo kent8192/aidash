@@ -256,6 +256,8 @@ impl Error {
 					s.as_str(),
 					"tenant_configurator_administrator_required"
 						| "tenant_configurator_remote_grant_forbidden"
+				) || s.starts_with(
+					aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
 				) =>
 			{
 				(StatusCode::FORBIDDEN, s.clone())
@@ -488,6 +490,25 @@ impl Error {
 			Self::ScratchSettings(refusal) => {
 				use crate::apps::workspaces::serializers::scratch::ScratchSettingsError;
 				json!(ScratchSettingsError::new(&message, refusal))
+			}
+			Self::Invalid(s)
+				if s.starts_with(
+					aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
+				) =>
+			{
+				let blocked_reasons: Vec<&str> = s
+					.strip_prefix(
+						aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
+					)
+					.unwrap_or("")
+					.split(',')
+					.filter(|part| !part.is_empty())
+					.collect();
+				json!({
+					"error": s,
+					"code": "episode_promotion_blocked",
+					"blocked_reasons": blocked_reasons,
+				})
 			}
 			Self::Invalid(s)
 				if matches!(

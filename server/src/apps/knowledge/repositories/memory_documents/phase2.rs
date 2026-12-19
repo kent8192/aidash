@@ -136,36 +136,31 @@ fn metadata(key: &'static str) -> reinhardt::query::SimpleExpr {
 		Expr::value(key),
 	)
 }
-/// Orient using only changed inputs. The marker is written with the derived
-/// revision, never as an acknowledgement before processing.
-pub(crate) async fn sweep(pool: &Pool) -> Result<usize> {
-	let maintenance = TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
-	let rows = native::query(
-		&Query::select()
-			.columns(["id", "tenant"])
-			.from("memory_documents")
-			.and_where(
-				metadata("rebuild")
-					.eq("true")
-					.or(Expr::col("revoked").eq(false).and(
-						metadata("processed")
-							.is_null()
-							.or(metadata("processed").ne(Expr::col("revision").cast_as("text")))
-							.or(Expr::col("doc_kind")
-								.eq("index")
-								.and(Expr::col("virtual_path").eq("INDEX.md"))
-								.and(
-									Expr::col("updated_at")
-										.lt(Expr::value(Utc::now() - chrono::Duration::days(7))),
-								)),
-					)),
-			)
-			.order_by("updated_at", Order::Asc)
-			.limit(128)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(pool.in_scope(&maintenance))
-	.await?;
+fn dirty_query() -> reinhardt::query::SelectStatement {
+	Query::select()
+		.columns(["id", "tenant"])
+		.from("memory_documents")
+		.and_where(
+			metadata("rebuild")
+				.eq("true")
+				.or(Expr::col("revoked").eq(false).and(
+					metadata("processed")
+						.is_null()
+						.or(metadata("processed").ne(Expr::col("revision").cast_as("text")))
+						.or(Expr::col("doc_kind")
+							.eq("index")
+							.and(Expr::col("virtual_path").eq("INDEX.md"))
+							.and(
+								Expr::col("updated_at")
+									.lt(Expr::value(Utc::now() - chrono::Duration::days(7))),
+							)),
+				)),
+		)
+		.order_by("updated_at", Order::Asc)
+		.limit(128)
+		.to_owned()
+}
+async fn run_dirty(pool: &Pool, rows: Vec<native::Row>) -> Result<usize> {
 	let mut by_tenant = BTreeMap::<String, Vec<Uuid>>::new();
 	for row in rows {
 		by_tenant
@@ -195,6 +190,27 @@ pub(crate) async fn sweep(pool: &Pool) -> Result<usize> {
 		tx.commit().await?;
 	}
 	parallel(jobs.into_values().collect(), |job| Box::pin(run(pool, job))).await
+}
+/// Orient using only changed inputs. The marker is written with the derived
+/// revision, never as an acknowledgement before processing.
+pub(crate) async fn sweep(pool: &Pool) -> Result<usize> {
+	let maintenance = TenancyScope::Deployment(DeploymentScopeReason::SemanticMaintenance);
+	let rows = native::query(&dirty_query().to_string(PostgresQueryBuilder))
+		.fetch_all(pool.in_scope(&maintenance))
+		.await?;
+	run_dirty(pool, rows).await
+}
+/// Run differential synthesis/rebuilds strictly within one Tenant (used after
+/// opt-in Episode Promotion and deterministic Unshare so unaffected Tenants are
+/// not touched).
+pub(crate) async fn sweep_tenant(pool: &Pool, tenant: &str) -> Result<usize> {
+	let scope = TenancyScope::tenant(tenant)?;
+	let mut query = dirty_query();
+	query.and_where(Expr::col("tenant").eq(tenant));
+	let rows = native::query(&query.to_string(PostgresQueryBuilder))
+		.fetch_all(pool.in_scope(&scope))
+		.await?;
+	run_dirty(pool, rows).await
 }
 async fn run(pool: &Pool, job: Job) -> Result<Attempt> {
 	let tenant = TenancyScope::tenant(&job.tenant)?;
