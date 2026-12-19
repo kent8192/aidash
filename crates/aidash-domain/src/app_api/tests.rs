@@ -34,7 +34,7 @@ fn declared_effect_parses_and_rejects_invalid_entries() {
 		),
 		(
 			"external:stripe",
-			DeclaredEffect::External("stripe".to_owned()),
+			DeclaredEffect::ExternalService("stripe".to_owned()),
 		),
 		("model:gpt-5", DeclaredEffect::Model("gpt-5".to_owned())),
 		(

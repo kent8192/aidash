@@ -85,7 +85,7 @@ pub enum DeclaredEffect {
 	RecordsWrite,
 	Aidash(AidashDataKind),
 	Notify,
-	External(String),
+	ExternalService(String),
 	Model(String),
 	Agent(String),
 }
@@ -105,7 +105,9 @@ impl DeclaredEffect {
 			return Ok(Self::Aidash(AidashDataKind::parse(kind)?));
 		}
 		if let Some(service) = raw.strip_prefix("external:") {
-			return Ok(Self::External(validate_effect_target("external", service)?));
+			return Ok(Self::ExternalService(validate_effect_target(
+				"external", service,
+			)?));
 		}
 		if let Some(model) = raw.strip_prefix("model:") {
 			return Ok(Self::Model(validate_effect_target("model", model)?));
@@ -124,7 +126,7 @@ impl fmt::Display for DeclaredEffect {
 			Self::RecordsWrite => f.write_str("records:write"),
 			Self::Aidash(kind) => write!(f, "aidash:{}", kind.as_str()),
 			Self::Notify => f.write_str("notify"),
-			Self::External(service) => write!(f, "external:{service}"),
+			Self::ExternalService(service) => write!(f, "external:{service}"),
 			Self::Model(model) => write!(f, "model:{model}"),
 			Self::Agent(agent) => write!(f, "agent:{agent}"),
 		}
@@ -184,7 +186,7 @@ impl DeclaredEffects {
 
 	pub fn allows_external(&self, service: &str) -> bool {
 		self.0
-			.contains(&DeclaredEffect::External(service.to_owned()))
+			.contains(&DeclaredEffect::ExternalService(service.to_owned()))
 	}
 
 	pub fn allows_model(&self, model: &str) -> bool {
