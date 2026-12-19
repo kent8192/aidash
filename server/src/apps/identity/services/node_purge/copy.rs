@@ -277,6 +277,10 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 				let mut prior = owners(tenant, node.as_str(), &snapshot);
 				roles::resolve(&mut *left, &config.deployment, &mut prior).await?;
 				movement.save(&mut *left, "retired").await?;
+				crate::apps::knowledge::repositories::memory_replication::invalidate(
+					&mut *left, tenant,
+				)
+				.await?;
 				fence::install(&mut *left, &prior).await?;
 			}
 			_ => return Err(Error::Conflict("source fence mismatch".into())),
@@ -352,6 +356,11 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		if movement.phase(&mut *activate, None).await?.as_deref() != Some("ready") {
 			return Err(Error::Conflict("destination fence changed".into()));
 		}
+		crate::apps::knowledge::repositories::memory_replication::invalidate(
+			&mut *activate,
+			tenant,
+		)
+		.await?;
 		let mut release = Query::update();
 		release
 			.table(Alias::new("cell_node_copies"))

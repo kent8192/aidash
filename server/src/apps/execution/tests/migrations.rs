@@ -930,6 +930,7 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0075_memory_documents"),
 	("knowledge", "0076_memory_documents_state"),
 	("knowledge", "0077_memory_lookup"),
+	("knowledge", "0078_memory_replication"),
 ];
 
 async fn history_size() -> usize {
@@ -1028,7 +1029,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0181_merge_topology_and_model_relations"]
 	);
 	assert_eq!(head("execution"), ["0304_context_journals_state"]);
-	assert_eq!(head("knowledge"), ["0077_memory_lookup"]);
+	assert_eq!(head("knowledge"), ["0078_memory_replication"]);
 	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
 	assert_eq!(
 		head("marketplace"),
@@ -3505,6 +3506,8 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 	assert_tenant_policies(
 		&pool,
 		&[
+			"memory_cell_watermarks",
+			"memory_replica_states",
 			"memory_documents",
 			"memory_document_versions",
 			"memory_document_reads",

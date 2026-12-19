@@ -94,6 +94,7 @@ impl Address<'_> {
 			verification: "unverified".into(),
 			revision: 1,
 			revoked: false,
+			replica_generation: None,
 			metadata: serde_json::json!({}).into(),
 			created_at: now,
 			updated_at: now,
@@ -173,9 +174,13 @@ pub(crate) async fn snapshot(
 	Ok(())
 }
 
-/// Hide a loaded document without deleting its history or affecting a new
-/// document at the same path. A concurrent revision change requires a retry.
+/// Hide a loaded canonical document without deleting its history or affecting
+/// a new document at the same path. Read-only replicas cannot be mutated here.
+/// A concurrent revision change requires a retry.
 pub(crate) async fn revoke(tx: &mut AtomicTransaction, row: &Document) -> Result<()> {
+	if row.replica_generation.is_some() {
+		return Err(Error::Forbidden);
+	}
 	let changed = Document::objects()
 		.filter(Document::field_tenant().eq(&row.tenant))
 		.filter(Document::field_id().eq(row.id))

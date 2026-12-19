@@ -170,6 +170,7 @@ async fn index_provenance_distinguishes_grants_and_survives_snapshot_purge(
 			.create_with_conn(
 				tx,
 				&MemorySource {
+					source_cell: None,
 					id: source_id,
 					tenant: "acme".into(),
 					source_kind: "run".into(),

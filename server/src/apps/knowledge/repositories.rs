@@ -28,6 +28,7 @@ pub(crate) mod memory_impact;
 pub(crate) mod memory_lookup;
 pub(crate) mod memory_reads;
 pub(crate) mod memory_receipts;
+pub(crate) mod memory_replication;
 pub(crate) mod memory_scope;
 pub(crate) mod mutations;
 pub(crate) mod native_memory;

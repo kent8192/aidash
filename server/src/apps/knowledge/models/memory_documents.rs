@@ -50,6 +50,8 @@ pub struct MemoryDocument {
 	pub revision: i64,
 	#[field]
 	pub revoked: bool,
+	#[field(null = true)]
+	pub replica_generation: Option<i64>,
 	#[field]
 	pub metadata: Json<Value>,
 	#[field]
@@ -149,6 +151,8 @@ pub struct MemorySource {
 	pub do_not_relearn: bool,
 	#[field]
 	pub fence_epoch: i64,
+	#[field(field_type = "text", null = true)]
+	pub source_cell: Option<String>,
 	#[field]
 	pub metadata: Json<Value>,
 }
@@ -279,4 +283,46 @@ pub struct MemorySynonym {
 	pub term: String,
 	#[field]
 	pub synonyms: Vec<String>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_cell_watermarks")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryCellWatermark {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
+	#[field(primary_key = true)]
+	pub source_id: Uuid,
+	#[field(field_type = "text")]
+	pub source_cell: String,
+	#[field]
+	pub lease_generation: i64,
+	#[field]
+	pub fence_epoch: i64,
+	#[field]
+	pub verified_at: DateTime<Utc>,
+	#[field]
+	pub local_generation: i64,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_replica_states")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryReplicaState {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
+	#[field(primary_key = true)]
+	pub document_id: Uuid,
+	#[field]
+	pub replica_generation: i64,
+	#[field(field_type = "text")]
+	pub home_cell: String,
+	#[field]
+	pub home_generation: i64,
+	#[field]
+	pub synced_revision: i64,
+	#[field]
+	pub verified_at: DateTime<Utc>,
+	#[field]
+	pub required: Json<Vec<aidash_domain::memory::replication::Fence>>,
+	#[field(null = true)]
+	pub invalidated_at: Option<DateTime<Utc>>,
 }

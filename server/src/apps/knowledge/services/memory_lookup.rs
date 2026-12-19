@@ -170,6 +170,13 @@ pub(crate) async fn visible(
 		{
 			return Ok(false);
 		}
+		crate::apps::knowledge::repositories::memory_replication::verify_replica_freshness(
+			&mut **access.tx,
+			&tenant,
+			id,
+			revision,
+		)
+		.await?;
 	}
 	Ok(true)
 }
@@ -304,6 +311,10 @@ pub(crate) async fn execute(
 			last = Some(doc.id);
 			continue;
 		}
+		crate::apps::knowledge::repositories::memory_replication::verify_replica_freshness(
+			tx, &tenant, doc.id, revision,
+		)
+		.await?;
 		match &request {
 			Lookup::Read(p) => {
 				let body = db::body(tx, &tenant, doc, revision).await?;
