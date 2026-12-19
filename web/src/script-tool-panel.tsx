@@ -151,7 +151,8 @@ export function ScriptToolPanel({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [node, setNode] = useState(defaultNode);
+  const [node, setNode] = useState<string | null>(null);
+  const effectiveNode = node ?? defaultNode;
   const [idempotencyKey, setIdempotencyKey] = useState("");
   const [jsonInput, setJsonInput] = useState("{}");
   const [running, setRunning] = useState(false);
@@ -160,12 +161,6 @@ export function ScriptToolPanel({
     null,
   );
   const [expandedLogsId, setExpandedLogsId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (defaultNode && !node) {
-      setNode(defaultNode);
-    }
-  }, [defaultNode, node]);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -189,8 +184,33 @@ export function ScriptToolPanel({
   }, [basePath]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    let active = true;
+    Promise.all([
+      apiFetch<ScriptToolEffectsResponse>(`${basePath}/effects`),
+      apiFetch<ScriptToolTestsResponse>(`${basePath}/tests`),
+      apiFetch<ScriptToolInvocationsResponse>(
+        `${basePath}/invocations?limit=50&offset=0`,
+      ),
+    ])
+      .then(([effectsRes, testsRes, invocationsRes]) => {
+        if (!active) return;
+        setEffects(effectsRes);
+        setTests(testsRes);
+        setInvocations(invocationsRes.invocations);
+        setLoadError(null);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLoadError(errorText(err));
+      })
+      .finally(() => {
+        if (!active) return;
+        setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [basePath]);
 
   const refreshInvocations = useCallback(async () => {
     const res = await apiFetch<ScriptToolInvocationsResponse>(
@@ -204,7 +224,7 @@ export function ScriptToolPanel({
     setRunError(null);
     setRunResult(null);
 
-    const trimmedNode = node.trim();
+    const trimmedNode = effectiveNode.trim();
     if (!trimmedNode) {
       setRunError(
         isJa ? "Node 名を指定してください。" : "Please enter a Node name.",
@@ -400,7 +420,7 @@ export function ScriptToolPanel({
           <label className="grid gap-1 text-xs font-medium text-foreground">
             <span>Node</span>
             <Input
-              value={node}
+              value={effectiveNode}
               onChange={(event) => setNode(event.target.value)}
               placeholder="main"
               autoComplete="off"
