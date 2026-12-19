@@ -3500,6 +3500,7 @@ impl WorkerAuthority {
 
 pub(crate) use aidash_application::ports::execution::HumanMediaBatch;
 
+#[derive(Clone)]
 pub(crate) struct Guard {
 	pub(crate) scratch_space_id: Uuid,
 	remote: Option<Federation>,
