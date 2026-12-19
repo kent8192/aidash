@@ -11,6 +11,7 @@ use aidash_application::{
 	ports::capabilities::pod_operations::PodOperation, tenancy::TenancyScope,
 };
 use aidash_domain::capabilities::operations::OperationState;
+use aidash_domain::invocation::InvocationState;
 use aidash_domain::{RunControl, run_state::PlacementWait};
 use chrono::{DateTime, Utc};
 use reinhardt::{
@@ -54,7 +55,7 @@ pub(super) async fn unsent(
 					.value(Alias::new("delivery_pending"), true)
 					.and_where(Expr::col("run_id").eq(Expr::value(run)))
 					.and_where(Expr::col("idempotency_key").eq(Expr::value(key.to_owned())))
-					.and_where(Expr::col("status").eq("STARTED"))
+					.and_where(Expr::col("status").eq(InvocationState::Started.as_str()))
 					.to_string(PostgresQueryBuilder),
 			)
 			.execute(&mut **tx)

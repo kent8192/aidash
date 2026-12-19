@@ -630,7 +630,7 @@ impl ExecutionStore for Backend {
 			.clone();
 		Ok(InvocationOutcome {
 			agent_refusal: self.0.agent_refusals.lock().unwrap().contains(key),
-			status,
+			status: status.parse().unwrap(),
 			result,
 			uncertain_reason: self.0.invocation_reasons.lock().unwrap().get(key).cloned(),
 			unexecuted: false,
@@ -6469,7 +6469,7 @@ fn team_wait_never_infers_acceptance(
 ) {
 	let invocation = InvocationOutcome {
 		agent_refusal,
-		status: status.into(),
+		status: status.parse().unwrap(),
 		result: action.map(|a| json!({"team_wait":true, "status":a})),
 		uncertain_reason: None,
 		retrying: false,

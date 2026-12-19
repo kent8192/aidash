@@ -1,6 +1,7 @@
 //! Durable tool attempts share their run's worker fence and event transaction.
 use super::Invocation;
 use crate::Result;
+use aidash_domain::invocation::{InvocationEvent, InvocationState};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
@@ -20,12 +21,18 @@ impl Invocation {
 		let (sql, values) = Query::update()
 			.table(Alias::new(Self::table_name()))
 			.value(Alias::new("agent_refusal"), agent_refusal)
-			.value_expr(Alias::new("status"), Expr::value("COMPLETED"))
+			.value_expr(
+				Alias::new("status"),
+				Expr::value(InvocationState::Completed.as_str()),
+			)
 			.value_expr(Alias::new("result"), Expr::value(result.clone()))
 			.value(Alias::new("delivery_pending"), false)
 			.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("status").ne(reinhardt::query::Expr::value("COMPLETED")))
+			.and_where(
+				Expr::col("status")
+					.is_in(InvocationState::completion_sources().map(InvocationState::as_str)),
+			)
 			.build(PostgresQueryBuilder);
 		Ok(tx
 			.execute(&sql, convert_values(values))
@@ -43,12 +50,19 @@ impl Invocation {
 	) -> Result<bool> {
 		let (sql, values) = Query::update()
 			.table(Alias::new(Self::table_name()))
-			.value_expr(Alias::new("status"), Expr::value("REFUSED"))
+			.value_expr(
+				Alias::new("status"),
+				Expr::value(
+					InvocationState::Started
+						.next(InvocationEvent::RefuseBeforeDispatch)?
+						.as_str(),
+				),
+			)
 			.value_expr(Alias::new("result"), Expr::value(result.clone()))
 			.value(Alias::new("delivery_pending"), false)
 			.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("status").eq(Expr::value("STARTED")))
+			.and_where(Expr::col("status").eq(Expr::value(InvocationState::Started.as_str())))
 			.build(PostgresQueryBuilder);
 		Ok(tx
 			.execute(&sql, convert_values(values))
@@ -68,11 +82,18 @@ impl Invocation {
 	) -> Result<Vec<aidash_domain::run_state::UnrecordedCall>> {
 		let (sql, values) = Query::update()
 			.table(Alias::new(Self::table_name()))
-			.value_expr(Alias::new("status"), Expr::value("UNRECORDED"))
+			.value_expr(
+				Alias::new("status"),
+				Expr::value(
+					InvocationState::Started
+						.next(InvocationEvent::Abandon)?
+						.as_str(),
+				),
+			)
 			.value(Alias::new("delivery_pending"), false)
 			.value(Alias::new("uncertain_reason"), Option::<String>::None)
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("status").eq(Expr::value("STARTED")))
+			.and_where(Expr::col("status").eq(Expr::value(InvocationState::Started.as_str())))
 			.returning([Alias::new("tool"), Alias::new("replay_safe")])
 			.build(PostgresQueryBuilder);
 		let rows = tx.fetch_all(&sql, convert_values(values)).await?;

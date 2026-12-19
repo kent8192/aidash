@@ -483,7 +483,7 @@ impl ExecutionStore for RunStore {
 		)
 		.await?;
 		Ok(InvocationOutcome {
-			status: result.status,
+			status: result.status.parse()?,
 			result: result.result,
 			agent_refusal: result.agent_refusal,
 			uncertain_reason: result.uncertain_reason,
@@ -566,20 +566,20 @@ impl ExecutionStore for RunStore {
 			.iter()
 			.map(|call| (call.key, call.name, call.input))
 			.collect();
-		Ok(
-			Store::invocation_start_batch(&self.store, &self.scope, run, token, &calls)
-				.await?
-				.into_iter()
-				.map(|(invocation, unexecuted)| InvocationOutcome {
-					status: invocation.status,
+		Store::invocation_start_batch(&self.store, &self.scope, run, token, &calls)
+			.await?
+			.into_iter()
+			.map(|(invocation, unexecuted)| {
+				Ok(InvocationOutcome {
+					status: invocation.status.parse()?,
 					result: invocation.result,
 					agent_refusal: invocation.agent_refusal,
 					uncertain_reason: invocation.uncertain_reason,
 					retrying: invocation.delivery_pending,
 					unexecuted,
 				})
-				.collect(),
-		)
+			})
+			.collect()
 	}
 	async fn connection_refused(&self, run: &Run, token: Uuid, key: &str) -> Result<()> {
 		self.store

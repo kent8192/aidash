@@ -230,6 +230,29 @@ async fn a_run_that_thinks_again_past_a_failed_call_leaves_its_calls_unrecorded(
 	// Assert
 	assert_eq!(world.statuses().await, ["UNRECORDED", "UNRECORDED"]);
 	assert_eq!(world.unrecorded().await, unrecorded(true));
+	// A late completion must not replace the evidence left by moving on.
+	let mut tx = world
+		.store
+		.pool
+		.begin(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_executor()
+		.await
+		.unwrap();
+	assert!(
+		!crate::apps::execution::models::Invocation::complete(
+			tx.as_mut(),
+			world.id,
+			&world.key("unsafe"),
+			&json!("late"),
+			false
+		)
+		.await
+		.unwrap()
+	);
+	tx.commit().await.unwrap();
+	assert_eq!(world.statuses().await[0], "UNRECORDED");
 }
 
 #[rstest]

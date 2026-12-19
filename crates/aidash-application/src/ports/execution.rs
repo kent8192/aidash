@@ -74,7 +74,7 @@ pub struct ExternalServiceLine {
 }
 pub struct InvocationOutcome {
 	pub agent_refusal: bool,
-	pub status: String,
+	pub status: aidash_domain::invocation::InvocationState,
 	pub result: Option<Value>,
 	pub uncertain_reason: Option<String>,
 	pub retrying: bool,

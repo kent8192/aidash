@@ -3,6 +3,7 @@
 use super::Store;
 use crate::apps::execution::models::event_records;
 use crate::{Error, Result};
+use aidash_domain::invocation::{InvocationEvent, InvocationState};
 use aidash_domain::{
 	RawRun, RunControl, RunControlAction, RunInspection,
 	run_state::{DeclinedCall, PausedCall, RunState, StandingDecline, decode},
@@ -36,7 +37,7 @@ impl Store {
 		let id = raw.metadata.id;
 		let key = paused.key.as_str();
 		// Only a call that certainly did not run: no row, or a row a refusal left `REFUSED`.
-		let status: Option<String> = crate::database::native::query_scalar(
+		let status: Option<InvocationState> = crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("status"))
 				.from(Alias::new("invocations"))
@@ -52,17 +53,25 @@ impl Store {
 			.metadata
 			.is_local(self.deployment.as_str())
 			.then_some(raw.metadata.thread_id);
-		match status.as_deref() {
-			Some("REFUSED") => {
+		match status {
+			Some(InvocationState::Refused) => {
 				crate::database::native::query(
 					&Query::update()
 						.table(Alias::new("invocations"))
-						.value(Alias::new("status"), "COMPLETED")
+						.value(
+							Alias::new("status"),
+							InvocationState::Refused
+								.next(InvocationEvent::Decline)?
+								.as_str(),
+						)
 						.value_expr(Alias::new("result"), Expr::value(result.clone()))
 						.value(Alias::new("delivery_pending"), false)
 						.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(id)))
 						.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-						.and_where(Expr::col(Alias::new("status")).eq(Expr::value("REFUSED")))
+						.and_where(
+							Expr::col(Alias::new("status"))
+								.eq(Expr::value(InvocationState::Refused.as_str())),
+						)
 						.to_string(PostgresQueryBuilder),
 				)
 				.execute(&mut *tx)
@@ -118,7 +127,7 @@ impl Store {
 									"(?)".to_owned(),
 									vec![Expr::value(input.clone()).into()],
 								))
-								.expr(reinhardt::query::Expr::cust("'COMPLETED'"))
+								.expr(Expr::value(InvocationState::Completed.as_str()))
 								.expr(SimpleExpr::CustomWithExpr(
 									"(?)".to_owned(),
 									vec![Expr::value(result.clone()).into()],

@@ -8,6 +8,7 @@ use aidash_domain::agent_plugin::interaction::{
 	CallCheckpoint, ElicitationRequest, InputRequest, RequiredInput, SamplingRequest,
 	SamplingTarget, SentRound, ToolRound,
 };
+use aidash_domain::invocation::InvocationState;
 use aidash_domain::provider::{ModelContext, ModelRequest, SamplingContext};
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -173,9 +174,9 @@ impl Executor<'_> {
 					call.tool.replay_safe(),
 				)
 				.await?;
-			if invocation.status == "UNCERTAIN"
+			if invocation.status == InvocationState::Uncertain
 				|| (recovering_send
-					&& invocation.status != "COMPLETED"
+					&& invocation.status != InvocationState::Completed
 					&& !invocation.retrying
 					&& !call.tool.replay_safe())
 			{
@@ -195,7 +196,7 @@ impl Executor<'_> {
 				store.save_run(run, token, "execution.waiting").await?;
 				return Ok(None);
 			}
-			let round = if invocation.status == "COMPLETED" {
+			let round = if invocation.status == InvocationState::Completed {
 				let raw = invocation
 					.result
 					.ok_or_else(|| Error::Conflict("MCP round has no saved result".into()))?;
@@ -645,10 +646,10 @@ impl Executor<'_> {
 		let journal = store
 			.invocation_start(run, token, key, "mcp.sampling", &input, false)
 			.await?;
-		if journal.status == "UNCERTAIN" {
+		if journal.status == InvocationState::Uncertain {
 			return Err(Error::Invalid("MCP_SAMPLING_OUTCOME_UNKNOWN".into()));
 		}
-		if journal.status == "COMPLETED" {
+		if journal.status == InvocationState::Completed {
 			let value = journal
 				.result
 				.ok_or_else(|| Error::Conflict("sampling result is missing".into()))?;

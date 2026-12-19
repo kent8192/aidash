@@ -20,6 +20,7 @@ use crate::{
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::ControlSource;
+use aidash_domain::invocation::{InvocationEvent, InvocationState};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::OnConflict;
@@ -5216,7 +5217,9 @@ impl Store {
 			.from_table(Alias::new("invocations"))
 			.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
 			.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-			.and_where(Expr::col(Alias::new("status")).eq(Expr::value("STARTED")))
+			.and_where(
+				Expr::col(Alias::new("status")).eq(Expr::value(InvocationState::Started.as_str())),
+			)
 			.to_string(PostgresQueryBuilder);
 		crate::database::native::query(&query)
 			.execute(&mut *tx)
@@ -5352,7 +5355,9 @@ impl Store {
 								"(?)".to_owned(),
 								vec![Expr::value(query_bind_4.to_owned()).into()]
 							))
-							.expr(reinhardt::query::Expr::cust("'STARTED'"))
+							.expr(reinhardt::query::Expr::value(
+								InvocationState::Started.as_str()
+							))
 							.expr(SimpleExpr::CustomWithExpr(
 								"(?)".to_owned(),
 								vec![Expr::value(query_bind_5.to_owned()).into()]
@@ -5394,59 +5399,42 @@ impl Store {
 				"tool idempotency key reused with different input".into(),
 			));
 		}
-		let unexecuted = created || invocation.status == "REFUSED";
-		if !created
-			&& invocation.status == "STARTED"
-			&& (invocation.delivery_pending || invocation.replay_safe)
-		{
-			crate::database::native::query(
-				&Query::update()
+		let prior: InvocationState = invocation.status.parse()?;
+		let unexecuted = created || prior == InvocationState::Refused;
+		if !created {
+			let next = prior.next(InvocationEvent::Reenter {
+				replay_safe: invocation.replay_safe,
+				not_delivered: invocation.delivery_pending,
+			})?;
+			if next == InvocationState::Started || prior != next {
+				let mut update = Query::update();
+				update
 					.table(Alias::new("invocations"))
-					.value(Alias::new("delivery_pending"), false)
-					.value(Alias::new("uncertain_reason"), Option::<String>::None)
-					.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-		} else if !created && invocation.status == "REFUSED" {
-			// A refusal that paused the Run is decided again on resume. It proved nothing ran, so
-			// it starts over and is never reconciled (#754).
-			crate::database::native::query(
-				&Query::update()
-					.table(Alias::new("invocations"))
-					.value(Alias::new("status"), "STARTED")
-					.value_expr(Alias::new("result"), Expr::cust("NULL"))
-					.value(Alias::new("delivery_pending"), false)
-					.value(Alias::new("uncertain_reason"), Option::<String>::None)
-					.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-					.and_where(Expr::col(Alias::new("status")).eq(Expr::value("REFUSED")))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await?;
-			invocation.status = "STARTED".into();
-			invocation.result = None;
-		} else if !created && invocation.status != "COMPLETED" && !invocation.replay_safe {
-			{
-				let query_bind_1 = key;
-				crate::database::native::query(
-					&reinhardt::query::Query::update()
-						.table(reinhardt::query::Alias::new("invocations"))
-						.value_expr(
-							reinhardt::query::Alias::new("status"),
-							reinhardt::query::Expr::cust("'UNCERTAIN'"),
-						)
-						.and_where(SimpleExpr::CustomWithExpr(
-							"(idempotency_key = ?)".to_owned(),
-							vec![Expr::value(query_bind_1.to_owned()).into()],
-						))
-						.to_string(reinhardt::query::PostgresQueryBuilder),
-				)
-				.execute(&mut *tx)
-				.await?
-			};
-			invocation.status = "UNCERTAIN".into();
+					.value(Alias::new("status"), next.as_str())
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("idempotency_key").eq(Expr::value(key)))
+					.and_where(Expr::col("status").eq(prior.as_str()));
+				if next == InvocationState::Started {
+					update
+						.value(Alias::new("delivery_pending"), false)
+						.value(Alias::new("uncertain_reason"), Option::<String>::None);
+					if prior == InvocationState::Refused {
+						update.value_expr(Alias::new("result"), Expr::cust("NULL"));
+						invocation.result = None;
+					}
+				}
+				if crate::database::native::query(&update.to_string(PostgresQueryBuilder))
+					.execute(&mut *tx)
+					.await?
+					.rows_affected()
+					!= 1
+				{
+					return Err(Error::Conflict(
+						"invocation changed during admission".into(),
+					));
+				}
+				invocation.status = next.as_str().into();
+			}
 		}
 		if created {
 			self.run_event(
@@ -5483,7 +5471,10 @@ impl Store {
 				.value(Alias::new("delivery_pending"), true)
 				.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
 				.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-				.and_where(Expr::col(Alias::new("status")).eq(Expr::value("STARTED")))
+				.and_where(
+					Expr::col(Alias::new("status"))
+						.eq(Expr::value(InvocationState::Started.as_str())),
+				)
 				.returning([Alias::new("delivery_failures")])
 				.to_string(PostgresQueryBuilder),
 		)
@@ -5555,7 +5546,10 @@ impl Store {
 				.value(Alias::new("delivery_pending"), false)
 				.and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(run.id)))
 				.and_where(Expr::col(Alias::new("idempotency_key")).eq(Expr::value(key)))
-				.and_where(Expr::col(Alias::new("status")).eq(Expr::value("STARTED")))
+				.and_where(
+					Expr::col(Alias::new("status"))
+						.eq(Expr::value(InvocationState::Started.as_str())),
+				)
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(tx.as_mut())
@@ -6469,7 +6463,7 @@ impl Store {
 		let (Some(call), Some(kind)) = (&refusal.call, refusal.check.declinable_kind()) else {
 			return Ok(None);
 		};
-		let status: Option<String> = crate::database::native::query_scalar(
+		let status: Option<InvocationState> = crate::database::native::query_scalar(
 			&Query::select()
 				.column(Alias::new("status"))
 				.from(Alias::new("invocations"))
@@ -6482,7 +6476,7 @@ impl Store {
 		.scalar_optional(&mut *tx)
 		.await?;
 		Ok(
-			matches!(status.as_deref(), None | Some("REFUSED")).then(|| {
+			matches!(status, None | Some(InvocationState::Refused)).then(|| {
 				aidash_domain::run_state::PausedCall {
 					key: call.key.clone(),
 					index: call.index,

@@ -86,7 +86,11 @@ impl Invocation {
 				"tool idempotency key reused with different input".into(),
 			));
 		}
-		if saved.status == "COMPLETED" {
+		if saved
+			.status
+			.parse::<aidash_domain::invocation::InvocationState>()?
+			== aidash_domain::invocation::InvocationState::Completed
+		{
 			saved
 				.result
 				.map(Some)

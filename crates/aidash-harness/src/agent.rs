@@ -11,6 +11,7 @@ use aidash_application::{
 	ports::execution::*,
 	tools::check_call_arguments,
 };
+use aidash_domain::invocation::InvocationState;
 use aidash_domain::{
 	approval_rules::ApprovalMode,
 	context::{self, Context, ContextEvent, ContextUsage},
@@ -93,7 +94,7 @@ fn team_action_status(
 	let ToolIdentity::Builtin(name) = identity else {
 		return None;
 	};
-	if invocation.status != "COMPLETED" || invocation.agent_refusal {
+	if invocation.status != InvocationState::Completed || invocation.agent_refusal {
 		return None;
 	}
 	let receipt = invocation.result.as_ref()?;
@@ -554,8 +555,8 @@ impl<'a> Executor<'a> {
 		for (offset, outcome) in outcomes.iter().enumerate() {
 			let call = &calls[cursor + offset];
 			let denial = denied[offset].take();
-			match outcome.status.as_str() {
-				"COMPLETED" => {
+			match outcome.status {
+				InvocationState::Completed => {
 					if denial.is_none() {
 						fixable[offset] = outcome.agent_refusal;
 					}
@@ -567,7 +568,7 @@ impl<'a> Executor<'a> {
 					continue;
 				}
 				// A refused call is reopened by the store; it never ran, so it runs now.
-				"STARTED" | "REFUSED" => {}
+				InvocationState::Started | InvocationState::Refused => {}
 				_ => {
 					return Err(Error::Conflict(
 						"batched invocation is not replay-safe".into(),
@@ -4367,7 +4368,7 @@ connection: None,
 					}
 				}
 				let invocation = if let Some(refused) = run.state.tool()?.connection.as_ref().and_then(|state|state.refused.clone()) {
-                    InvocationOutcome { agent_refusal: false, status:"COMPLETED".into(), result:Some(refused), uncertain_reason: None, retrying: false, unexecuted: false }
+                    InvocationOutcome { agent_refusal: false, status:InvocationState::Completed, result:Some(refused), uncertain_reason: None, retrying: false, unexecuted: false }
                 } else if tool.mcp_rounds() {
                     let Some(guard) = guard else { return self.tool_error(run, token, call, cursor, "MCP inputs require local authority".into()).await; };
                     let output = match self.mcp_call(run, token, mcp::Call { tool: tool.as_ref(), call, key: &key, agent: &agent, guard, visibility }).await {
@@ -4375,7 +4376,7 @@ connection: None,
                         Err(Error::Connection(_))=>run.state.tool()?.connection.as_ref().and_then(|state|state.refused.clone()).ok_or_else(||Error::Conflict("typed MCP refusal was not checkpointed".into()))?,
                         Err(error)=>return Err(error),
                     };
-                    InvocationOutcome { agent_refusal: false, status: "COMPLETED".into(), result: Some(output), uncertain_reason: None, retrying: false, unexecuted: false }
+                    InvocationOutcome { agent_refusal: false, status: InvocationState::Completed, result: Some(output), uncertain_reason: None, retrying: false, unexecuted: false }
                 } else {
                     store
 					.invocation_start(
@@ -4388,7 +4389,7 @@ connection: None,
 					)
 					.await?
                 };
-				if invocation.status == "UNCERTAIN" {
+				if invocation.status == InvocationState::Uncertain {
 					// A reconciliation refusal must leave the effect unresolved.
 					if let Some(guard) = guard {
 						guard.action("human.request", "run", run.id).await?;
@@ -4404,7 +4405,7 @@ connection: None,
 					store.save_run(run, token, "execution.waiting").await?;
 					return Ok(());
 				}
-				let unfinished_key = (invocation.status != "COMPLETED").then_some(key.as_str());
+				let unfinished_key = (invocation.status != InvocationState::Completed).then_some(key.as_str());
 				let waited_output = run.state.tool_mut()?.wait_result.take();
 				let resumed_operation = waited_output.is_some();
 				let mut fixable = invocation.agent_refusal;
@@ -4415,7 +4416,7 @@ connection: None,
 						wake.insert("status".into(), json!(status));
 					}
 					output
-				} else if invocation.status == "COMPLETED" {
+				} else if invocation.status == InvocationState::Completed {
 					invocation.result.ok_or_else(|| {
 						Error::Conflict("completed invocation has no result".into())
 					})?
@@ -4515,7 +4516,7 @@ connection: None,
 				// an answer nothing on this Node gives: the Home's person's, for a Run executing for
 				// another Home (ADR 0139). Its invocation stays open, so the next wake asks again
 				// instead of replaying this wait for good. Only a replay-safe call may run again.
-				let reraised = invocation.status != "COMPLETED"
+				let reraised = invocation.status != InvocationState::Completed
 					&& contract.replay_safe()
 					&& !contract.behavior.tenant_tool_call()
 					&& !resumed_operation
@@ -4525,7 +4526,7 @@ connection: None,
 							Ok(FrameworkResult::Approval(id)) if id == approval
 						)
 					});
-                let output = if !reraised && invocation.status != "COMPLETED" && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
+                let output = if !reraised && invocation.status != InvocationState::Completed && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
                     store.finish_tool_result(run, token, &key, &output, fixable).await?
                 } else { output };
                 let Some(output) = tool_step!(*call, self.connection_result(

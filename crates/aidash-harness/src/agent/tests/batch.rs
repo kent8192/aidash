@@ -2,6 +2,7 @@
 //! journal, scripted read providers and a shared Node `ToolSlots`.
 use super::*;
 use aidash_application::ports::bindings::BindingResolver;
+use aidash_domain::invocation::InvocationState;
 use aidash_domain::provider::ToolSpec;
 use aidash_domain::tool::{
 	Concurrency, ToolContract, builtin_contract,
@@ -615,7 +616,7 @@ impl ExecutionStore for Bench {
 				existing.status
 			};
 			return Ok(InvocationOutcome {
-				status: status.into(),
+				status: status.parse().unwrap(),
 				result: existing.result.clone(),
 				agent_refusal: existing.agent_refusal,
 				uncertain_reason: existing.uncertain_reason.clone(),
@@ -637,7 +638,7 @@ impl ExecutionStore for Bench {
 			},
 		);
 		Ok(InvocationOutcome {
-			status: "STARTED".into(),
+			status: InvocationState::Started,
 			result: None,
 			agent_refusal: false,
 			uncertain_reason: None,
@@ -745,7 +746,7 @@ impl ExecutionStore for Bench {
 					invocation.result = None;
 				}
 				InvocationOutcome {
-					status: invocation.status.into(),
+					status: invocation.status.parse().unwrap(),
 					result: invocation.result.clone(),
 					agent_refusal: invocation.agent_refusal,
 					uncertain_reason: invocation.uncertain_reason.clone(),

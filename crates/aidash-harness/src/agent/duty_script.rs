@@ -7,6 +7,7 @@
 //! publishes text, recalls memory or reaches Thinking.
 use super::*;
 use aidash_domain::duties::scripts::{self, Invocation, Language, TaskScript};
+use aidash_domain::invocation::InvocationState;
 use std::sync::Arc;
 
 /// A Run of a Task whose Duty script is gone fails: it never falls through to
@@ -224,7 +225,7 @@ impl Executor<'_> {
 				contract.replay_safe(),
 			)
 			.await?;
-		if journaled.status == "UNCERTAIN" {
+		if journaled.status == InvocationState::Uncertain {
 			return Err(Error::Invalid(
 				"the script may have run before the worker stopped, so it is not run again".into(),
 			));
@@ -233,7 +234,7 @@ impl Executor<'_> {
 		let resumed = waited.is_some();
 		let output = match waited {
 			Some(output) => output,
-			None if journaled.status == "COMPLETED" => journaled
+			None if journaled.status == InvocationState::Completed => journaled
 				.result
 				.ok_or_else(|| Error::Conflict("completed invocation has no result".into()))?,
 			None => timings::tool(tool.invoke(run, call.arguments.clone(), &key)).await?,
@@ -273,7 +274,7 @@ impl Executor<'_> {
 				.map_err(|_| Error::Invalid("operation result is missing a valid ID".into()))?;
 			return self.wait_for_operation(run, token, id, 300).await;
 		}
-		let output = if journaled.status == "COMPLETED" {
+		let output = if journaled.status == InvocationState::Completed {
 			output
 		} else {
 			store.invocation_finish(run, token, &key, &output).await?
