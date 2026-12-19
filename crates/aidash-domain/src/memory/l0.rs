@@ -1,0 +1,835 @@
+//! Run-shape-aware L0 Memory Index selection, budget allocation, and
+//! per-delivered-entry provenance tracking (ADR 0217 and ADR 0218).
+use super::documents::{IndexAllocation, MemoryScope, PersonalOwner, ProvenanceRef};
+use crate::{
+	context::{bytes_within_tokens, estimated_tokens_for_bytes},
+	nodes::NodeName,
+	registry::bindings::{BindingSnapshot, memory_defaults},
+	tool::preinstalled::MemoryGroup,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+pub const TENANT_INDEX_PATH: &str = "INDEX.md";
+pub const NODE_INDEX_PATH: &str = "INDEX.md";
+pub const PERSONAL_INDEX_PATH: &str = "MEMORY.md";
+pub const PERSONAL_INDEX_FALLBACK_PATH: &str = "INDEX.md";
+pub const SHARE_INTENDED_REQUIREMENT: &str = "share_intended";
+
+/// Whether a Task opted into share-intended start mode (no Personal L0).
+pub fn task_requests_share_intended(requirements: &Value) -> bool {
+	requirements
+		.get(SHARE_INTENDED_REQUIREMENT)
+		.and_then(Value::as_bool)
+		.unwrap_or(false)
+}
+
+/// Whether a Run's admitted Bindings use Built-in Memory L0 injection.
+/// Explicit non-built-in memory providers opt out.
+pub fn uses_builtin_memory_l0(snapshot: &BindingSnapshot) -> bool {
+	let explicit_memory: Vec<_> = snapshot
+		.bindings
+		.iter()
+		.filter(|b| b.excluded_reason.is_none() && b.definition.kind == "memory")
+		.collect();
+	if !explicit_memory.is_empty() {
+		return explicit_memory.iter().any(|b| {
+			b.identity.id == memory_defaults::MEMORY_ID
+				&& b.identity.version == memory_defaults::VERSION
+		});
+	}
+	snapshot.bindings.iter().any(|b| {
+		b.excluded_reason.is_none()
+			&& MemoryGroup::operation(
+				b.identity
+					.id
+					.strip_prefix("aidash.")
+					.unwrap_or(&b.identity.id),
+			) == Some(MemoryGroup::Lookup)
+	})
+}
+
+/// Eligible L0 scope shape derived from a Run's sharing boundary (ADR 0217/0218).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunMemoryShape {
+	/// Single-user interactive local Run. Omits Personal only when `share_intended`.
+	Individual {
+		node: NodeName,
+		subject: String,
+		share_intended: bool,
+	},
+	/// Collaborative, multi-human, shared Node, or Conductor-delegated Run.
+	/// Never auto-injects any individual's Personal L0.
+	Collaborative { node: NodeName },
+	/// Duty Run partitioned by `(duty_id, thread_generation)` (ADR 0145).
+	Duty {
+		node: NodeName,
+		duty_id: Uuid,
+		thread_generation: i64,
+	},
+	/// Remote Grant Run receiving only what the grant authorizes (ADR 0126).
+	RemoteGrant {
+		home_node: String,
+		node: NodeName,
+		participant: String,
+		shared_authorized: bool,
+		node_authorized: bool,
+		share_intended: bool,
+	},
+}
+
+impl RunMemoryShape {
+	/// Eligible scopes in fixed delivery order: `Tenant` -> `Node` -> `Personal`.
+	pub fn scopes(&self) -> Vec<MemoryScope> {
+		let mut out = Vec::with_capacity(3);
+		match self {
+			Self::Individual {
+				node,
+				subject,
+				share_intended,
+			} => {
+				out.push(MemoryScope::Tenant);
+				out.push(MemoryScope::Node(node.clone()));
+				if !share_intended {
+					out.push(MemoryScope::Personal(PersonalOwner::Subject(
+						subject.clone(),
+					)));
+				}
+			}
+			Self::Collaborative { node } => {
+				out.push(MemoryScope::Tenant);
+				out.push(MemoryScope::Node(node.clone()));
+			}
+			Self::Duty {
+				node,
+				duty_id,
+				thread_generation,
+			} => {
+				out.push(MemoryScope::Tenant);
+				out.push(MemoryScope::Node(node.clone()));
+				out.push(MemoryScope::Personal(PersonalOwner::Duty {
+					duty_id: *duty_id,
+					thread_generation: *thread_generation,
+				}));
+			}
+			Self::RemoteGrant {
+				home_node,
+				node,
+				participant,
+				shared_authorized,
+				node_authorized,
+				share_intended,
+			} => {
+				if *shared_authorized {
+					out.push(MemoryScope::Tenant);
+					if *node_authorized {
+						out.push(MemoryScope::Node(node.clone()));
+					}
+				}
+				if !share_intended {
+					out.push(MemoryScope::Personal(PersonalOwner::RemoteParticipant {
+						home_node: home_node.clone(),
+						participant: participant.clone(),
+					}));
+				}
+			}
+		}
+		out
+	}
+}
+
+/// Persisted in the Context Journal without body text so hydration rechecks
+/// live authority and purged snapshots never break Read Recheck.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveredDocument {
+	pub document_id: Uuid,
+	pub revision: i64,
+	pub scope: MemoryScope,
+	pub path: String,
+	pub entry_indices: Vec<usize>,
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub truncated: bool,
+}
+
+/// One logical entry parsed from an L0 `INDEX.md` or `MEMORY.md` document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexEntry {
+	/// 0-based index among all parsed entries in the immutable document revision.
+	pub index: usize,
+	pub text: String,
+	keys: BTreeSet<String>,
+}
+
+impl IndexEntry {
+	pub fn matches_key(&self, key: &str) -> bool {
+		let trimmed = key.trim();
+		!trimmed.is_empty() && self.keys.contains(trimmed)
+	}
+}
+
+/// Parse top-level Markdown entries in document order while grouping indented
+/// continuation lines with their bullet item.
+pub fn parse_index_entries(body: &str) -> Vec<IndexEntry> {
+	let mut blocks: Vec<String> = Vec::new();
+	for line in body.split('\n') {
+		let clean = line.strip_suffix('\r').unwrap_or(line);
+		if clean.trim().is_empty() {
+			continue;
+		}
+		let is_continuation = (clean.starts_with(' ') || clean.starts_with('\t'))
+			&& blocks.last().is_some_and(|b| is_list_item(b));
+		if is_continuation {
+			let last = blocks.last_mut().expect("checked above");
+			last.push('\n');
+			last.push_str(clean);
+		} else {
+			blocks.push(clean.to_owned());
+		}
+	}
+	blocks
+		.into_iter()
+		.enumerate()
+		.map(|(index, text)| {
+			let keys = extract_entry_keys(&text);
+			IndexEntry { index, text, keys }
+		})
+		.collect()
+}
+
+fn is_list_item(text: &str) -> bool {
+	let first = text.split('\n').next().unwrap_or("");
+	let trimmed = first.trim_start();
+	trimmed.starts_with("- ")
+		|| trimmed.starts_with("* ")
+		|| trimmed.starts_with("+ ")
+		|| strip_ordered_prefix(trimmed).is_some()
+}
+
+fn strip_ordered_prefix(s: &str) -> Option<&str> {
+	let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+	if digits == 0 {
+		return None;
+	}
+	let rest = &s[digits..];
+	rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))
+}
+
+fn strip_bullet(line: &str) -> &str {
+	let trimmed = line.trim();
+	trimmed
+		.strip_prefix("- ")
+		.or_else(|| trimmed.strip_prefix("* "))
+		.or_else(|| trimmed.strip_prefix("+ "))
+		.or_else(|| strip_ordered_prefix(trimmed))
+		.unwrap_or(trimmed)
+		.trim()
+}
+
+fn extract_entry_keys(text: &str) -> BTreeSet<String> {
+	let mut keys = BTreeSet::new();
+	let trimmed_full = text.trim();
+	if !trimmed_full.is_empty() {
+		keys.insert(trimmed_full.to_owned());
+	}
+	let first_line = trimmed_full.split('\n').next().unwrap_or("").trim();
+	if !first_line.is_empty() {
+		keys.insert(first_line.to_owned());
+	}
+	let stripped_heading = {
+		let hashes = first_line.bytes().take_while(|b| *b == b'#').count();
+		if hashes > 0 {
+			first_line[hashes..].strip_prefix(' ').map(str::trim)
+		} else {
+			None
+		}
+	};
+	if let Some(heading) = stripped_heading
+		&& !heading.is_empty()
+	{
+		keys.insert(heading.to_owned());
+	}
+	let body = strip_bullet(first_line);
+	if !body.is_empty() {
+		keys.insert(body.to_owned());
+		for sep in [" — ", ": ", " - "] {
+			if let Some((prefix, _)) = body.split_once(sep) {
+				let key = prefix.trim();
+				if !key.is_empty() {
+					keys.insert(key.to_owned());
+				}
+			}
+		}
+	}
+	// Exact `<!-- entry:KEY -->` markers.
+	let mut rest = text;
+	while let Some(start) = rest.find("<!-- entry:") {
+		let after = &rest[start + "<!-- entry:".len()..];
+		let Some(end) = after.find("-->") else {
+			break;
+		};
+		let key = after[..end].trim();
+		if !key.is_empty() {
+			keys.insert(key.to_owned());
+		}
+		rest = &after[end + 3..];
+	}
+	// Exact Markdown link `[label](target)` pairs.
+	let mut scan = text;
+	while let Some(open_bracket) = scan.find('[') {
+		let after_open = &scan[open_bracket + 1..];
+		let Some(mid) = after_open.find("](") else {
+			scan = after_open;
+			continue;
+		};
+		let label = after_open[..mid].trim();
+		let after_mid = &after_open[mid + 2..];
+		let Some(close_paren) = after_mid.find(')') else {
+			break;
+		};
+		let target = after_mid[..close_paren].trim();
+		if !label.is_empty() {
+			keys.insert(label.to_owned());
+		}
+		if !target.is_empty() {
+			keys.insert(target.to_owned());
+		}
+		scan = &after_mid[close_paren + 1..];
+	}
+	keys
+}
+
+/// Matching provenance for one entry: doc-level (`index_entry_key IS NULL`)
+/// rows plus keyed rows matching this entry.
+pub fn entry_provenance(
+	entry: &IndexEntry,
+	rows: &[(Option<String>, ProvenanceRef)],
+) -> Vec<ProvenanceRef> {
+	let mut out = Vec::new();
+	for (key, proof) in rows {
+		let matches = match key.as_deref() {
+			None => true,
+			Some(k) => entry.matches_key(k),
+		};
+		if matches && !out.contains(proof) {
+			out.push(*proof);
+		}
+	}
+	out
+}
+
+/// One authorized index candidate for a single scope.
+#[derive(Debug, Clone)]
+pub struct ScopedIndexCandidate {
+	pub document_id: Uuid,
+	pub revision: i64,
+	pub scope: MemoryScope,
+	pub path: String,
+	/// Authorized entries in original document order, each paired with its provenance.
+	pub entries: Vec<(IndexEntry, Vec<ProvenanceRef>)>,
+}
+
+/// Result of deterministic L0 allocation and truncation.
+#[derive(Debug, Clone)]
+pub struct PackedL0 {
+	pub documents: Vec<DeliveredDocument>,
+	/// Aligned 1:1 with `documents`; contains ONLY delivered entries' provenance.
+	pub provenance_per_document: Vec<Vec<ProvenanceRef>>,
+	pub total_tokens: usize,
+	pub truncated: bool,
+	pub content: Value,
+}
+
+fn scope_slot(scope: &MemoryScope) -> usize {
+	match scope {
+		MemoryScope::Tenant => 0,
+		MemoryScope::Node(_) => 1,
+		MemoryScope::Personal(_) => 2,
+	}
+}
+
+fn scope_label(scope: &MemoryScope) -> &'static str {
+	match scope {
+		MemoryScope::Tenant => "tenant",
+		MemoryScope::Node(_) => "node",
+		MemoryScope::Personal(_) => "personal",
+	}
+}
+
+fn entries_bytes(entries: &[(IndexEntry, Vec<ProvenanceRef>)]) -> usize {
+	entries
+		.iter()
+		.enumerate()
+		.map(|(i, (entry, _))| usize::from(i > 0) + entry.text.len())
+		.sum()
+}
+
+/// Pack authorized index candidates in fixed `Tenant` -> `Node` -> `Personal`
+/// order within `IndexAllocation::MAX_TOKENS` (1,500), truncating in reverse
+/// priority (`Personal`, then `Node`, then `Tenant`) and preserving top entries.
+pub fn pack_l0_indexes(
+	candidates: Vec<ScopedIndexCandidate>,
+	allocation: IndexAllocation,
+) -> PackedL0 {
+	let mut slots: [Option<ScopedIndexCandidate>; 3] = [None, None, None];
+	for candidate in candidates {
+		if candidate.entries.is_empty() {
+			continue;
+		}
+		let slot = scope_slot(&candidate.scope);
+		slots[slot] = Some(candidate);
+	}
+	let requested = std::array::from_fn(|i| {
+		slots[i].as_ref().map_or(0, |c| {
+			estimated_tokens_for_bytes(entries_bytes(&c.entries) as u64)
+		})
+	});
+	let budget = allocation.allocate(requested);
+	let mut documents = Vec::new();
+	let mut provenance_per_document = Vec::new();
+	let mut rendered_indexes = Vec::new();
+	let mut total_tokens = 0usize;
+	let mut truncated = budget.truncated;
+
+	for (i, slot) in slots.into_iter().enumerate() {
+		let Some(candidate) = slot else {
+			continue;
+		};
+		let cap = budget.tokens[i];
+		let cap_bytes = bytes_within_tokens(cap);
+		let mut text = String::new();
+		let mut entry_indices = Vec::new();
+		let mut provenance = Vec::new();
+		let mut scope_truncated = false;
+
+		for (entry, entry_sources) in candidate.entries {
+			let sep = usize::from(!text.is_empty());
+			let needed = text.len() + sep + entry.text.len();
+			if needed <= cap_bytes {
+				if sep == 1 {
+					text.push('\n');
+				}
+				text.push_str(&entry.text);
+				entry_indices.push(entry.index);
+				for source in entry_sources {
+					if !provenance.contains(&source) {
+						provenance.push(source);
+					}
+				}
+			} else {
+				scope_truncated = true;
+				if text.is_empty() && cap_bytes > 0 {
+					let end = entry
+						.text
+						.floor_char_boundary(cap_bytes.min(entry.text.len()));
+					if end > 0 {
+						text.push_str(&entry.text[..end]);
+						entry_indices.push(entry.index);
+						for source in entry_sources {
+							if !provenance.contains(&source) {
+								provenance.push(source);
+							}
+						}
+					}
+				}
+				break;
+			}
+		}
+		truncated |= scope_truncated;
+		if entry_indices.is_empty() {
+			continue;
+		}
+		let tokens = estimated_tokens_for_bytes(text.len() as u64);
+		total_tokens += tokens;
+		let label = scope_label(&candidate.scope);
+		rendered_indexes.push(json!({
+			"scope": label,
+			"path": candidate.path,
+			"revision": candidate.revision,
+			"tokens": tokens,
+			"truncated": scope_truncated,
+			"text": text,
+		}));
+		documents.push(DeliveredDocument {
+			document_id: candidate.document_id,
+			revision: candidate.revision,
+			scope: candidate.scope,
+			path: candidate.path,
+			entry_indices,
+			truncated: scope_truncated,
+		});
+		provenance_per_document.push(provenance);
+	}
+
+	let content = if rendered_indexes.is_empty() {
+		json!({"status": "empty"})
+	} else {
+		let mut value = json!({
+			"status": "ready",
+			"format": "l0_index",
+			"total_tokens": total_tokens,
+			"budget_tokens": IndexAllocation::MAX_TOKENS,
+			"truncated": truncated,
+			"indexes": rendered_indexes,
+		});
+		if truncated {
+			value["truncation_note"] = json!(
+				"Truncated in reverse priority (Personal -> Node -> Tenant) to fit the 1,500-token L0 ceiling; use memory_list, memory_grep, or memory_read for additional entries."
+			);
+		}
+		value
+	};
+
+	PackedL0 {
+		documents,
+		provenance_per_document,
+		total_tokens,
+		truncated,
+		content,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::registry::{
+		EntityRef, Entry,
+		bindings::{BindingOrigin, ResolvedBinding},
+	};
+
+	fn node(name: &str) -> NodeName {
+		NodeName::derived(name)
+	}
+
+	fn proof(id: u128, grant: Option<u128>) -> ProvenanceRef {
+		ProvenanceRef {
+			source_id: Uuid::from_u128(id),
+			source_revision: 1,
+			grant_id: grant.map(Uuid::from_u128),
+		}
+	}
+
+	#[test]
+	fn run_shape_selects_scopes_in_fixed_order_without_personal_leak() {
+		let n = node("team");
+		let individual = RunMemoryShape::Individual {
+			node: n.clone(),
+			subject: "alice".into(),
+			share_intended: false,
+		};
+		assert_eq!(
+			individual.scopes(),
+			vec![
+				MemoryScope::Tenant,
+				MemoryScope::Node(n.clone()),
+				MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
+			]
+		);
+
+		let share_intended = RunMemoryShape::Individual {
+			node: n.clone(),
+			subject: "alice".into(),
+			share_intended: true,
+		};
+		assert_eq!(
+			share_intended.scopes(),
+			vec![MemoryScope::Tenant, MemoryScope::Node(n.clone())]
+		);
+
+		let collaborative = RunMemoryShape::Collaborative { node: n.clone() };
+		assert_eq!(
+			collaborative.scopes(),
+			vec![MemoryScope::Tenant, MemoryScope::Node(n.clone())]
+		);
+
+		let duty_id = Uuid::from_u128(7);
+		let gen1 = PersonalOwner::duty_thread_generation(Uuid::from_u128(100));
+		let gen2 = PersonalOwner::duty_thread_generation(Uuid::from_u128(101));
+		assert_ne!(gen1, gen2);
+		assert!(gen1 >= 0 && gen2 >= 0);
+		assert_eq!(
+			RunMemoryShape::Duty {
+				node: n.clone(),
+				duty_id,
+				thread_generation: gen1,
+			}
+			.scopes(),
+			vec![
+				MemoryScope::Tenant,
+				MemoryScope::Node(n.clone()),
+				MemoryScope::Personal(PersonalOwner::Duty {
+					duty_id,
+					thread_generation: gen1,
+				}),
+			]
+		);
+
+		let remote_participant_only = RunMemoryShape::RemoteGrant {
+			home_node: "dep/team".into(),
+			node: n.clone(),
+			participant: "p1".into(),
+			shared_authorized: false,
+			node_authorized: false,
+			share_intended: false,
+		};
+		assert_eq!(
+			remote_participant_only.scopes(),
+			vec![MemoryScope::Personal(PersonalOwner::RemoteParticipant {
+				home_node: "dep/team".into(),
+				participant: "p1".into(),
+			})]
+		);
+
+		let remote_shared = RunMemoryShape::RemoteGrant {
+			home_node: "dep/team".into(),
+			node: n.clone(),
+			participant: "p1".into(),
+			shared_authorized: true,
+			node_authorized: true,
+			share_intended: false,
+		};
+		assert_eq!(
+			remote_shared.scopes(),
+			vec![
+				MemoryScope::Tenant,
+				MemoryScope::Node(n.clone()),
+				MemoryScope::Personal(PersonalOwner::RemoteParticipant {
+					home_node: "dep/team".into(),
+					participant: "p1".into(),
+				}),
+			]
+		);
+	}
+
+	#[test]
+	fn pack_enforces_order_budget_and_per_delivered_entry_provenance() {
+		let n = node("team");
+		let pa = proof(1, Some(10));
+		let pb = proof(2, Some(20));
+		let doc_level = proof(99, None);
+		let tenant_body = format!("A\nB\n{}", "t".repeat(700));
+		let node_body = format!("- [Guide](ops/guide.md) — steps\n- {}", "n".repeat(600));
+		let personal_body = format!("- alpha: {}\n- beta: {}", "p".repeat(300), "q".repeat(300));
+
+		let tenant_rows = vec![
+			(None, doc_level),
+			(Some("A".into()), pa),
+			(Some("B".into()), pb),
+		];
+		let node_rows = vec![(Some("ops/guide.md".into()), pb)];
+		let personal_rows = vec![(Some("alpha".into()), pa), (Some("beta".into()), pb)];
+
+		let candidate = |id: u128,
+		                 scope: MemoryScope,
+		                 path: &str,
+		                 body: &str,
+		                 rows: &[(Option<String>, ProvenanceRef)]| {
+			let entries = parse_index_entries(body)
+				.into_iter()
+				.map(|e| {
+					let p = entry_provenance(&e, rows);
+					(e, p)
+				})
+				.collect();
+			ScopedIndexCandidate {
+				document_id: Uuid::from_u128(id),
+				revision: 3,
+				scope,
+				path: path.into(),
+				entries,
+			}
+		};
+
+		// Intentionally pass out of order to confirm fixed Tenant -> Node -> Personal order.
+		let packed = pack_l0_indexes(
+			vec![
+				candidate(
+					3,
+					MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
+					PERSONAL_INDEX_PATH,
+					&personal_body,
+					&personal_rows,
+				),
+				candidate(
+					2,
+					MemoryScope::Node(n.clone()),
+					NODE_INDEX_PATH,
+					&node_body,
+					&node_rows,
+				),
+				candidate(
+					1,
+					MemoryScope::Tenant,
+					TENANT_INDEX_PATH,
+					&tenant_body,
+					&tenant_rows,
+				),
+			],
+			IndexAllocation::default(),
+		);
+
+		assert!(packed.total_tokens <= IndexAllocation::MAX_TOKENS);
+		assert!(packed.truncated);
+		assert!(packed.content["truncation_note"].is_string());
+		let scopes: Vec<_> = packed.documents.iter().map(|d| &d.scope).collect();
+		assert_eq!(
+			scopes,
+			vec![
+				&MemoryScope::Tenant,
+				&MemoryScope::Node(n),
+				&MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
+			]
+		);
+		// Tenant delivered entries 0 and 1 (A and B), dropping oversized entry 2.
+		assert_eq!(packed.documents[0].entry_indices, vec![0, 1]);
+		assert!(packed.documents[0].truncated);
+		assert_eq!(packed.provenance_per_document[0], vec![doc_level, pa, pb]);
+		// Node delivered entry 0 (ops/guide.md), dropping oversized entry 1.
+		assert_eq!(packed.documents[1].entry_indices, vec![0]);
+		assert_eq!(packed.provenance_per_document[1], vec![pb]);
+		// Personal delivered ONLY alpha (entry 0); beta (entry 1) was truncated
+		// and its provenance `pb` MUST NOT taint the Run.
+		assert_eq!(packed.documents[2].entry_indices, vec![0]);
+		assert!(packed.documents[2].truncated);
+		assert_eq!(packed.provenance_per_document[2], vec![pa]);
+		assert!(!packed.provenance_per_document[2].contains(&pb));
+	}
+
+	#[test]
+	fn oversized_first_entry_clips_on_utf8_boundary_and_records_its_provenance() {
+		let p = proof(42, None);
+		let body = "あ".repeat(300); // 900 bytes > 400 Personal token cap
+		let entries = parse_index_entries(&body)
+			.into_iter()
+			.map(|e| (e, vec![p]))
+			.collect();
+		let packed = pack_l0_indexes(
+			vec![ScopedIndexCandidate {
+				document_id: Uuid::from_u128(10),
+				revision: 1,
+				scope: MemoryScope::Personal(PersonalOwner::Subject("alice".into())),
+				path: PERSONAL_INDEX_PATH.into(),
+				entries,
+			}],
+			IndexAllocation::default(),
+		);
+		assert_eq!(packed.total_tokens, 399); // 400 bytes rounds down to 133 chars * 3 bytes
+		assert!(packed.truncated);
+		assert_eq!(packed.documents[0].entry_indices, vec![0]);
+		assert_eq!(packed.provenance_per_document[0], vec![p]);
+		assert_eq!(
+			packed.content["indexes"][0]["text"].as_str().unwrap().len(),
+			399
+		);
+	}
+
+	#[test]
+	fn entry_key_matching_is_exact_and_never_matches_prefixes() {
+		let entries = parse_index_entries(
+			"A\nAlpha\n- [Deploy](ops/deploy.md) — steps\n<!-- entry:custom-1 --> - note",
+		);
+		let rows = vec![(Some("A".into()), proof(1, None))];
+		assert_eq!(entry_provenance(&entries[0], &rows).len(), 1);
+		assert_eq!(entry_provenance(&entries[1], &rows).len(), 0);
+		assert_eq!(
+			entry_provenance(
+				&entries[2],
+				&[(Some("ops/deploy.md".into()), proof(2, None))]
+			)
+			.len(),
+			1
+		);
+		assert_eq!(
+			entry_provenance(&entries[2], &[(Some("ops/deploy".into()), proof(2, None))]).len(),
+			0
+		);
+		assert_eq!(
+			entry_provenance(&entries[3], &[(Some("custom-1".into()), proof(3, None))]).len(),
+			1
+		);
+	}
+
+	#[test]
+	fn builtin_l0_detection_respects_custom_memory_opt_out() {
+		let dep = "aidash://node";
+		let resolved = |id: &str, version: &str, kind: &str| ResolvedBinding {
+			identity: crate::registry::bindings::QualifiedRef {
+				registry_deployment: dep.into(),
+				id: id.into(),
+				version: version.into(),
+			},
+			alias: None,
+			origin: BindingOrigin::Default,
+			narrow: Default::default(),
+			installation: None,
+			excluded_reason: None,
+			provider_contract_digest: None,
+			provider_implementation: None,
+			digest: String::new(),
+			definition: Entry {
+				id: id.into(),
+				version: version.into(),
+				kind: kind.into(),
+				name: Default::default(),
+				description: Default::default(),
+				capabilities: vec![],
+				tags: vec![],
+				languages: vec![],
+				schema: json!({}),
+				config: json!({}),
+				installation: None,
+				binding_normalization: None,
+			},
+		};
+		let snapshot = |bindings| BindingSnapshot {
+			task_model: None,
+			schema_version: 1,
+			agent: crate::registry::bindings::QualifiedRef {
+				registry_deployment: dep.into(),
+				id: "agent".into(),
+				version: "1.0.0".into(),
+			},
+			remote: false,
+			definitions: vec![],
+			bindings,
+			agent_plugins: vec![],
+		};
+		assert!(uses_builtin_memory_l0(&snapshot(vec![resolved(
+			memory_defaults::MEMORY_ID,
+			memory_defaults::VERSION,
+			"memory",
+		)])));
+		assert!(!uses_builtin_memory_l0(&snapshot(vec![resolved(
+			"custom.memory",
+			"1.0.0",
+			"memory",
+		)])));
+		assert!(uses_builtin_memory_l0(&snapshot(vec![resolved(
+			"aidash.memory_read",
+			"1.0.0",
+			"tool",
+		)])));
+		assert!(!uses_builtin_memory_l0(&snapshot(vec![resolved(
+			"custom.tool",
+			"1.0.0",
+			"tool",
+		)])));
+		let _ = EntityRef {
+			id: "x".into(),
+			version: "1.0.0".into(),
+		};
+	}
+
+	#[test]
+	fn share_intended_requirement_defaults_to_false() {
+		assert!(!task_requests_share_intended(&json!({})));
+		assert!(!task_requests_share_intended(
+			&json!({"share_intended": false})
+		));
+		assert!(task_requests_share_intended(
+			&json!({"share_intended": true})
+		));
+	}
+}

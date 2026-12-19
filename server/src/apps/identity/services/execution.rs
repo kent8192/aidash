@@ -2516,6 +2516,15 @@ impl WorkerAuthority {
 				.await?
 				.ok_or(Error::Forbidden)?;
 			memory_run_check(&mut access, &run.metadata()).await?;
+			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
+				&mut **access.tx,
+				&access.identity.tenant,
+				run.context.binding_snapshot.as_deref(),
+			)
+			.await?
+			{
+				return Err(Error::Forbidden);
+			}
 			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
 			lease.lists();
 			let result = crate::semantic::native_memory::run_recall(
@@ -2553,13 +2562,12 @@ impl WorkerAuthority {
 				.ok_or(Error::Forbidden)?;
 			memory_run_check(&mut access, &run.metadata()).await?;
 			let tenant = access.identity.tenant.clone();
-			let switches = crate::apps::identity::repositories::execution_settings::get(
+			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
 				&mut **access.tx,
 				&tenant,
+				run.context.binding_snapshot.as_deref(),
 			)
-			.await?;
-			if aidash_domain::tool::preinstalled::MemoryGroup::Lookup
-				.disabled(&switches.disabled_preinstalled_tools, &[])
+			.await?
 			{
 				return Err(Error::Forbidden);
 			}
@@ -2594,12 +2602,52 @@ impl WorkerAuthority {
 				.await?
 				.ok_or(Error::Forbidden)?;
 			memory_run_check(&mut access, &run.metadata()).await?;
+			if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
+				&mut **access.tx,
+				&access.identity.tenant,
+				run.context.binding_snapshot.as_deref(),
+			)
+			.await?
+			{
+				return Ok(serde_json::json!({"status": "disabled"}));
+			}
 			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
 			let result =
 				crate::semantic::native_memory::run_hydrate(store, &mut lease, run, sources).await;
 			lease.finish(result).await
 		}
 		.await;
+		restore_outer(&mut outer, store, run, result).await
+	}
+
+	pub async fn memory_start_l0(
+		&self,
+		store: &Store,
+		run: &Run,
+		task: &aidash_domain::Task,
+	) -> Result<Option<aidash_application::ports::execution::StartMemory>> {
+		let mut outer = self.access.write().await;
+		if outer.tx.is_active() {
+			outer.suspend().await?;
+		}
+		let result =
+			crate::apps::knowledge::services::memory_lookup::l0::start_l0(store, run, task).await;
+		restore_outer(&mut outer, store, run, result).await
+	}
+
+	pub async fn memory_hydrate_l0(
+		&self,
+		store: &Store,
+		run: &Run,
+		documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<serde_json::Value> {
+		let mut outer = self.access.write().await;
+		if outer.tx.is_active() {
+			outer.suspend().await?;
+		}
+		let result =
+			crate::apps::knowledge::services::memory_lookup::l0::hydrate_l0(store, run, documents)
+				.await;
 		restore_outer(&mut outer, store, run, result).await
 	}
 
@@ -2626,6 +2674,7 @@ impl WorkerAuthority {
 		restore_outer(&mut outer, store, run, result).await
 	}
 
+	#[allow(dead_code)] // Retained for PR 14 Hindsight retirement; active startup uses L0.
 	pub async fn memory_start_recall(
 		&self,
 		store: &Store,
