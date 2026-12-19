@@ -1413,14 +1413,16 @@ pub(crate) fn plan_recoveries<'a>(
 	access: &'a mut Access,
 	root_thread: Uuid,
 	subnodes: &'a BTreeMap<String, Uuid>,
+	teams: &'a BTreeMap<Uuid, Saved>,
 ) -> futures_util::future::BoxFuture<'a, Result<PlanRecoveries>> {
-	Box::pin(plan_recoveries_inner(access, root_thread, subnodes))
+	Box::pin(plan_recoveries_inner(access, root_thread, subnodes, teams))
 }
 
 async fn plan_recoveries_inner(
 	access: &mut Access,
 	root_thread: Uuid,
 	subnodes: &BTreeMap<String, Uuid>,
+	teams: &BTreeMap<Uuid, Saved>,
 ) -> Result<PlanRecoveries> {
 	let mut out = PlanRecoveries::default();
 	let mut seen_cards = BTreeSet::new();
@@ -1430,13 +1432,13 @@ async fn plan_recoveries_inner(
 		if !thread_readable(access, card).await? {
 			continue;
 		}
-		let Some(saved_state) = super::super::saved(access, card).await? else {
+		let Some(saved_state) = teams.get(&card) else {
 			continue;
 		};
 		if saved_state.runtime.queues.is_empty() {
 			continue;
 		}
-		let liveness = inspect_open_seats(&mut **access.tx, &saved_state).await?;
+		let liveness = inspect_open_seats(&mut **access.tx, saved_state).await?;
 		if liveness.is_empty() {
 			continue;
 		}

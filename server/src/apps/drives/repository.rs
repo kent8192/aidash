@@ -936,31 +936,56 @@ pub(crate) async fn memory_file(
 	Ok((origin, entry.file))
 }
 
+/// Entry and Drive facts only. Grant and publication checks stay live.
+#[derive(Clone, Deserialize)]
+pub(crate) struct DriveSource {
+	pub(crate) id: Uuid,
+	drive_id: Uuid,
+	path: String,
+	added_in_version: i64,
+	node: String,
+	closed: bool,
+}
+
+pub(crate) async fn drive_sources(
+	access: &mut Access,
+	files: BTreeSet<Uuid>,
+) -> Result<Vec<DriveSource>> {
+	let query = Query::select()
+		.columns(["id", "drive_id", "path", "added_in_version"].map(|name| ("drive_entries", name)))
+		.columns([("drives", "node"), ("drives", "closed")])
+		.from("drive_entries")
+		.inner_join(
+			"drives",
+			Expr::col(("drive_entries", "drive_id"))
+				.equals(("drives", "id"))
+				.and(Expr::col(("drive_entries", "tenant")).equals(("drives", "tenant"))),
+		)
+		.and_where(Expr::col(("drive_entries", "tenant")).eq(Expr::value(&access.identity.tenant)))
+		.and_where(Expr::col(("drive_entries", "id")).is_in(files.into_iter().map(Expr::value)))
+		.to_owned();
+	rows(access.tx.as_mut(), &query).await
+}
+
 /// The current reader's authority is checked again for every recorded entry.
 pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bool> {
-	#[derive(Deserialize)]
-	struct Parent {
-		drive_id: Uuid,
-		path: String,
-		added_in_version: i64,
-	}
+	let entry = match access
+		.plan_sources()
+		.and_then(|plan| plan.files.get(&file).cloned())
+	{
+		Some(entry) => entry,
+		None => {
+			let Some(entry) = drive_sources(access, BTreeSet::from([file])).await?.pop() else {
+				return Ok(false);
+			};
+			entry
+		}
+	};
 	let tenant = access.identity.tenant.clone();
-	let query = select("drive_entries", &tenant)
-		.and_where(col("id").eq(Expr::value(file)))
-		.to_owned();
-	let Some(entry) = rows::<Parent>(access.tx.as_mut(), &query).await?.pop() else {
-		return Ok(false);
-	};
-	let query = select("drives", &tenant)
-		.and_where(col("id").eq(Expr::value(entry.drive_id)))
-		.to_owned();
-	let Some(drive) = rows::<Drive>(access.tx.as_mut(), &query).await?.pop() else {
-		return Ok(false);
-	};
-	let node = NodeName::parse(&drive.node)?;
+	let node = NodeName::parse(&entry.node)?;
 	match grant(access, &node).await {
-		Ok(grant) if grant.authority().reads(drive.closed, &entry.path) => {
-			producer_readable(access, &tenant, drive.id, entry.added_in_version).await
+		Ok(grant) if grant.authority().reads(entry.closed, &entry.path) => {
+			producer_readable(access, &tenant, entry.drive_id, entry.added_in_version).await
 		}
 		Ok(_) => Ok(false),
 		Err(Error::NotFound(_) | Error::Forbidden) => Ok(false),

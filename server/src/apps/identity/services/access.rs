@@ -14,7 +14,9 @@ use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[path = "visibility.rs"]
@@ -104,6 +106,14 @@ fn read_action(action: &str) -> bool {
 	action.ends_with(".read") || action == "thread.events"
 }
 
+/// Membership facts for this transaction. Delivered inputs still need their
+/// parent Threads and permissions checked under each reader's authority.
+#[derive(Clone, Default)]
+pub(super) struct RunThreads {
+	pub(super) owned: Arc<BTreeSet<Uuid>>,
+	pub(super) delivered: Arc<[Uuid]>,
+}
+
 #[derive(Default)]
 pub(crate) struct AccessTransaction {
 	transaction: Option<crate::database::native::Transaction>,
@@ -126,6 +136,8 @@ pub(crate) struct AccessTransaction {
 	>,
 	thread_nodes: std::collections::BTreeMap<Uuid, String>,
 	threads_epoch: u64,
+	subnode_threads: std::collections::BTreeMap<Uuid, RunThreads>,
+	subnode_creators: std::collections::BTreeMap<Uuid, Option<Uuid>>,
 }
 
 impl AccessTransaction {
@@ -139,6 +151,8 @@ impl AccessTransaction {
 			thread_owners: Default::default(),
 			thread_nodes: Default::default(),
 			threads_epoch: 0,
+			subnode_threads: Default::default(),
+			subnode_creators: Default::default(),
 		}
 	}
 
@@ -179,6 +193,8 @@ impl AccessTransaction {
 	fn forget_threads(&mut self) {
 		self.thread_owners.clear();
 		self.thread_nodes.clear();
+		self.subnode_threads.clear();
+		self.subnode_creators.clear();
 	}
 
 	/// A savepoint rollback may have released the locks these facts rest on.
@@ -191,6 +207,63 @@ impl AccessTransaction {
 			self.forget_threads();
 			self.threads_epoch = epoch;
 		}
+	}
+
+	pub(super) async fn run_threads(&mut self, tenant: &str, run: Uuid) -> Result<RunThreads> {
+		self.current_threads();
+		if let Some(threads) = self.subnode_threads.get(&run) {
+			return Ok(threads.clone());
+		}
+		let rows = crate::apps::execution::models::subnodes::SubnodeRecord::threads_of_run(
+			self.native_mut(),
+			tenant,
+			run,
+		)
+		.await?;
+		let mut owned = BTreeSet::new();
+		let mut delivered = Vec::new();
+		for (id, input) in rows {
+			if input {
+				delivered.push(id);
+			} else {
+				owned.insert(id);
+			}
+		}
+		let threads = RunThreads {
+			owned: Arc::new(owned),
+			delivered: delivered.into(),
+		};
+		self.subnode_threads.insert(run, threads.clone());
+		Ok(threads)
+	}
+
+	/// A single Task Plan apply may create several Subnodes for the same Run.
+	/// Only extend a complete index. A cold lookup must still load older rows.
+	pub(crate) fn remember_subnode(&mut self, run: Uuid, thread: Uuid) {
+		self.current_threads();
+		if let Some(threads) = self.subnode_threads.get_mut(&run) {
+			Arc::make_mut(&mut threads.owned).insert(thread);
+		}
+		self.subnode_creators.insert(thread, Some(run));
+	}
+
+	pub(super) async fn subnode_creator(
+		&mut self,
+		tenant: &str,
+		thread: Uuid,
+	) -> Result<Option<Uuid>> {
+		self.current_threads();
+		if let Some(creator) = self.subnode_creators.get(&thread) {
+			return Ok(*creator);
+		}
+		let creator = crate::apps::execution::models::subnodes::SubnodeRecord::creator_of_thread(
+			self.native_mut(),
+			tenant,
+			thread,
+		)
+		.await?;
+		self.subnode_creators.insert(thread, creator);
+		Ok(creator)
 	}
 
 	pub(crate) fn thread_owner(
@@ -355,12 +428,8 @@ pub(crate) struct Access {
 	/// The address of `node`, which Federation references name Nodes by.
 	pub(crate) node_address: Option<String>,
 	pub(crate) dependency_frontier: Option<Vec<super::peer::dependencies::Reference>>,
-	/// The Subnode Threads a Read Recheck in progress has opened, one entry per
-	/// Run it is checking, and what each Run opens.
-	pub(crate) recheck_threads: Vec<Vec<Uuid>>,
-	pub(crate) subnode_threads: std::collections::BTreeMap<Uuid, Vec<(Uuid, bool)>>,
-	/// Which Run created the Subnode that owns a Thread, if any.
-	pub(crate) subnode_creators: std::collections::BTreeMap<Uuid, Option<Uuid>>,
+	/// Each open Run lends only its own Threads to the current walk.
+	pub(crate) recheck_threads: Vec<Arc<BTreeSet<Uuid>>>,
 	pub tx: AccessTransaction,
 	pub identity: SubjectIdentity,
 	pub snapshot: Snapshot,
@@ -729,8 +798,6 @@ impl Access {
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
-			subnode_threads: Default::default(),
-			subnode_creators: Default::default(),
 			wire,
 			node_id: node.to_owned(),
 			node: None,
@@ -943,8 +1010,6 @@ impl Access {
 			walking_run: None,
 			dependency_frontier: None,
 			recheck_threads: Default::default(),
-			subnode_threads: Default::default(),
-			subnode_creators: Default::default(),
 			wire: lease.wire.clone(),
 			node_id: lease.node_id.clone(),
 			node: lease.node.clone(),

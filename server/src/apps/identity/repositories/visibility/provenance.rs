@@ -19,6 +19,7 @@ use reinhardt::query::{
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
+use std::sync::Arc;
 use uuid::Uuid;
 
 // Native interactions and regular visibility checks use the same projection.
@@ -247,23 +248,42 @@ impl ReadProvenanceScope for Reads<'_> {
 					.fetch_all(&mut **this.tx)
 					.await?
 				};
-			let snapshot: Option<serde_json::Value> =
-				if let Some(snapshot) = this.state_snapshot(run) {
-					snapshot
-				} else {
-					crate::database::native::query_scalar(
-						&Query::select()
-							.expr(Expr::cust("context -> 'binding_snapshot'"))
-							.from(Alias::new("task_executions"))
-							.and_where(Expr::col("id").eq(Expr::value(run)))
-							.to_string(PostgresQueryBuilder),
-					)
-					.scalar_optional(&mut **this.tx)
-					.await?
-				};
-			if let Some(snapshot) = snapshot.filter(|snapshot| !snapshot.is_null()) {
-				let snapshot = inspection_snapshot(snapshot)?;
-				for definition in snapshot.definitions {
+			let snapshot = match this
+				.plan_sources()
+				.and_then(|plan| plan.bindings.get(&run).cloned())
+			{
+				Some(snapshot) => Some(snapshot),
+				None => {
+					let raw: Option<Value> = if let Some(snapshot) = this.state_snapshot(run) {
+						snapshot
+					} else {
+						crate::database::native::query_scalar(
+							&Query::select()
+								.expr(Expr::cust("context -> 'binding_snapshot'"))
+								.from(Alias::new("task_executions"))
+								.and_where(Expr::col("id").eq(Expr::value(run)))
+								.and_where(
+									Expr::col("tenant").eq(Expr::value(&this.identity.tenant)),
+								)
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_optional(&mut **this.tx)
+						.await?
+					};
+					let binding = raw
+						.filter(|value| !value.is_null())
+						.map(inspection_snapshot)
+						.transpose()?
+						.map(Arc::new);
+					// Only a positive, already admitted pin is immutable.
+					if let (Some(plan), Some(binding)) = (this.plan_sources(), &binding) {
+						plan.bindings.insert(run, Arc::clone(binding));
+					}
+					binding
+				}
+			};
+			if let Some(snapshot) = snapshot {
+				for definition in &snapshot.definitions {
 					if definition.identity.registry_deployment != this.node_id {
 						continue;
 					}
@@ -285,7 +305,10 @@ impl ReadProvenanceScope for Reads<'_> {
 							));
 						}
 					} else {
-						entries.push((definition.identity.id, definition.identity.version));
+						entries.push((
+							definition.identity.id.clone(),
+							definition.identity.version.clone(),
+						));
 					}
 				}
 			}

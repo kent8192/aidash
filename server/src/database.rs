@@ -15,6 +15,7 @@ pub mod scope;
 pub mod setup_roles;
 pub mod visibility;
 pub(crate) mod workload;
+pub(crate) use records::TASK_COLUMNS;
 pub use records::{RUN_METADATA_COLUMNS, Record};
 mod projections;
 pub use projections::query_as;

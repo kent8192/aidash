@@ -341,40 +341,21 @@ impl Access {
 		if !self.inherited_lease {
 			return Ok(false);
 		}
-		let threads = match self.subnode_threads.get(&run) {
-			Some(threads) => threads.clone(),
-			None => {
-				let threads =
-					crate::apps::execution::models::subnodes::SubnodeRecord::threads_of_run(
-						&mut **self.tx,
-						&self.identity.tenant,
-						run,
-					)
-					.await?;
-				self.subnode_threads.insert(run, threads.clone());
-				threads
-			}
-		};
-		if threads.is_empty() {
+		let threads = self.tx.run_threads(&self.identity.tenant, run).await?;
+		if threads.owned.is_empty() && threads.delivered.is_empty() {
 			return Ok(false);
 		}
-		let mut reachable = Vec::new();
-		for (id, delivered_input) in &threads {
-			if *delivered_input {
-				reachable.extend(
-					super::execution::conductor::teams::delivery_proof_threads(self, *id).await?,
-				);
-			} else {
-				reachable.push(*id);
-			}
+		let mut reachable = threads.owned;
+		for &id in threads.delivered.iter() {
+			let inputs =
+				super::execution::conductor::teams::delivery_proof_threads(self, id).await?;
+			std::sync::Arc::make_mut(&mut reachable).extend(inputs);
 		}
 		self.recheck_threads.push(reachable);
 		let decision = async {
-			for (id, delivered_input) in threads {
-				if delivered_input {
-					let thread = self.thread(id).await?;
-					self.require(&thread, "thread.read").await?;
-				}
+			for &id in threads.delivered.iter() {
+				let thread = self.thread(id).await?;
+				self.require(&thread, "thread.read").await?;
 			}
 			Ok(())
 		}
@@ -385,14 +366,20 @@ impl Access {
 		}
 		Ok(true)
 	}
+	pub(crate) fn open_recheck_thread(&mut self, thread: Uuid) {
+		self.recheck_threads
+			.push(std::sync::Arc::new(std::collections::BTreeSet::from([
+				thread,
+			])));
+	}
 	pub(crate) fn close_run_reads(&mut self) {
 		self.recheck_threads.pop();
 	}
 	pub(crate) fn recheck_reaches(&self, id: Uuid) -> bool {
 		self.recheck_threads
 			.iter()
-			.flatten()
-			.any(|opened| *opened == id)
+			.rev()
+			.any(|opened| opened.contains(&id))
 	}
 	/// The producers of a record in `thread` whose reads this reader checks. A
 	/// Run working in a Subnode's Thread leaves out the Run that created it:
@@ -409,20 +396,10 @@ impl Access {
 		{
 			return Ok(producers);
 		}
-		let creator = match self.subnode_creators.get(&thread) {
-			Some(creator) => *creator,
-			None => {
-				let creator =
-					crate::apps::execution::models::subnodes::SubnodeRecord::creator_of_thread(
-						&mut **self.tx,
-						&self.identity.tenant,
-						thread,
-					)
-					.await?;
-				self.subnode_creators.insert(thread, creator);
-				creator
-			}
-		};
+		let creator = self
+			.tx
+			.subnode_creator(&self.identity.tenant, thread)
+			.await?;
 		if let Some(creator) = creator {
 			producers.retain(|producer| *producer != creator);
 		}
