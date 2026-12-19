@@ -413,9 +413,16 @@ impl ExecutionStore for RunStore {
 		attempt: InferenceAttemptId,
 		batch: &[InferenceProgress],
 	) -> Result<()> {
-		Store::append_inference_progress(&self.store, &self.scope, run.id, token, attempt, batch)
-			.await
-			.map_err(Into::into)
+		let store = self.store.clone();
+		let scope = self.scope.clone();
+		let run_id = run.id;
+		let batch = batch.to_vec();
+		crate::database::provider_io::isolated_task(async move {
+			Store::append_inference_progress(&store, &scope, run_id, token, attempt, &batch)
+				.await
+				.map_err(Into::into)
+		})
+		.await
 	}
 	async fn finish_inference(
 		&self,
@@ -1190,13 +1197,24 @@ impl ExecutionAuthority for Authority<'_> {
 	/// Hold the authority boundary only for this check so the provider call
 	/// stays suspended, whether or not the Run may still infer.
 	async fn recheck_inference(&self) -> Result<()> {
-		let authorized = match self.guard.resume(self.federation).await {
-			Ok(()) => self.guard.inference_after_resume().await,
-			Err(error) => Err(error),
-		};
-		let suspended = self.guard.suspend().await;
-		authorized?;
-		suspended.map_err(Into::into)
+		let guard = self.guard.clone();
+		let federation = self.federation.clone();
+		let (result, note) = crate::database::provider_io::isolated_task(
+			aidash_application::authorization::refusal_note::scoped(async move {
+				let authorized = match guard.resume(&federation).await {
+					Ok(()) => guard.inference_after_resume().await,
+					Err(error) => Err(error),
+				};
+				let suspended = guard.suspend().await;
+				authorized?;
+				suspended.map_err(Into::into)
+			}),
+		)
+		.await;
+		if let Some(note) = note {
+			aidash_application::authorization::refusal_note::set(note);
+		}
+		result
 	}
 	async fn resume(&self) -> Result<()> {
 		self.guard.resume(self.federation).await.map_err(Into::into)
