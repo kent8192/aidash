@@ -245,7 +245,6 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "core_quotas"
 		| "core_capacity_limits"
 		| "core_preview_limits"
-		| "estimate_calibration_samples"
 		| "generation_policies"
 		| "generation_policy_history"
 		| "inbox"

@@ -1,4 +1,4 @@
-//! Typed context-recovery outcomes and the per-Run overflow allowance.
+//! Typed context-recovery outcomes and per-episode rejection history.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +19,7 @@ pub enum Failure {
 	#[error("The source selection Decider call allowance is exhausted")]
 	SourceSelectionCallsExhausted,
 	#[error(
-		"Mandatory context cannot fit the model window; reduce instructions, tools or pinned context"
+		"The provider rejected the minimum request. Reduce instructions, tools or pinned context."
 	)]
 	ContextUnreducible,
 	#[error("The Decider is not approved")]
@@ -36,6 +36,14 @@ pub enum Failure {
 	SummaryInvalid,
 	#[error("The provider still reported a context overflow after bounded recovery")]
 	OverflowRetriesExhausted,
+	#[error(
+		"The context retry allowance was exhausted. Reduce the input or change the model before resuming."
+	)]
+	ContextRetryExhausted,
+	#[error("The model reached its context window while generating. No tool calls were executed.")]
+	ModelContextWindowExceeded,
+	#[error("Required source data exceeds the source delivery byte limit")]
+	SourceTooLarge,
 	#[error("The provider truncated its output; no tool call from it was dispatched")]
 	OutputTruncated,
 	#[error("The provider refused the request")]
@@ -58,6 +66,9 @@ impl Failure {
 			Self::SummaryAllowanceExhausted => "summary_allowance_exhausted",
 			Self::SummaryInvalid => "summary_invalid",
 			Self::OverflowRetriesExhausted => "overflow_retries_exhausted",
+			Self::ContextRetryExhausted => "context_retry_exhausted",
+			Self::ModelContextWindowExceeded => "model_context_window_exceeded",
+			Self::SourceTooLarge => "source_too_large",
 			Self::OutputTruncated => "output_truncated",
 			Self::Refused => "refused",
 		}
@@ -107,61 +118,137 @@ pub struct SummaryBlock {
 	pub retry_through: Option<u64>,
 }
 
-/// Per-Run state that bounds Context Overflow recovery. The effective window
-/// shrink persists for the Run because its model binding is pinned; the
-/// consecutive-overflow count resets after an accepted inference.
+/// Digest of the actual projection sent at the last accepted inference.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct InputAnchor {
+	pub tokens: u64,
+	pub head: String,
+	pub history: String,
+	pub entries: usize,
+	pub media: Vec<crate::media::MediaKey>,
+	pub volatile: String,
+	#[serde(default)]
+	pub harness: String,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[schemars(rename = "ContextRecoveryState")]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryState {
-	/// Effective window as thousandths of the configured request window.
-	pub window_permille: u16,
-	pub overflow_attempts: u8,
-	/// Estimated request size of the last overflowing request.
-	pub overflow_request_tokens: Option<u64>,
+#[serde(rename_all = "snake_case")]
+pub enum InputRejection {
+	ContextOverflow,
+	ProviderInputTooLarge,
+	BrokerRequestBodyTooLarge,
 }
 
-impl Default for RecoveryState {
-	fn default() -> Self {
-		Self {
-			window_permille: 1000,
-			overflow_attempts: 0,
-			overflow_request_tokens: None,
+impl InputRejection {
+	pub fn label(self) -> &'static str {
+		match self {
+			Self::ContextOverflow => "context_overflow",
+			Self::ProviderInputTooLarge => "provider_input_too_large",
+			Self::BrokerRequestBodyTooLarge => "broker_request_body_too_large",
 		}
+	}
+	pub fn is_payload(self) -> bool {
+		self != Self::ContextOverflow
 	}
 }
 
+/// What was rejected, without retaining prompts or media bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RejectedInput {
+	pub cause: InputRejection,
+	pub shape: InputShape,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InputShape {
+	pub projection: String,
+	pub text_bytes: usize,
+	pub compactions: u32,
+	pub media: Vec<crate::media::MediaKey>,
+	pub media_bytes: usize,
+	pub selected: usize,
+	pub older: usize,
+	pub human_through: Option<i64>,
+}
+
+impl RejectedInput {
+	pub fn rejection_class(&self) -> &'static str {
+		self.cause.label()
+	}
+	pub fn minimal(&self) -> bool {
+		self.cause != InputRejection::BrokerRequestBodyTooLarge
+			&& self.shape.selected == 0
+			&& self.shape.older == 0
+			&& self.shape.human_through.is_none()
+	}
+}
+
+impl InputShape {
+	pub fn reduced_from(&self, rejection: &RejectedInput) -> bool {
+		let previous = &rejection.shape;
+		let fewer = self.media.len() < previous.media.len() || self.selected < previous.selected;
+		// Changing volatile bookkeeping alone does not justify another attempt.
+		let smaller = self.compactions > previous.compactions
+			&& self.text_bytes < previous.text_bytes
+			&& self.projection != previous.projection;
+		if rejection.cause.is_payload() {
+			(fewer && self.media_bytes < previous.media_bytes)
+				|| (smaller && self.media_bytes <= previous.media_bytes)
+		} else {
+			fewer || (smaller && self.media.len() <= previous.media.len())
+		}
+	}
+}
+/// Earlier workers stored a window multiplier here. Ignore it on upgrade.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "ContextRecoveryState")]
+#[serde(default)]
+pub struct RecoveryState {
+	pub input_seq: i64,
+	pub retry_limit: u8,
+	pub rejected: Vec<RejectedInput>,
+}
 impl RecoveryState {
 	pub fn is_initial(&self) -> bool {
-		*self == Self::default()
+		self.rejected.is_empty()
 	}
-
-	pub fn effective_window(&self, window: usize) -> usize {
-		window.saturating_mul(usize::from(self.window_permille)) / 1000
-	}
-
-	/// Record a proven overflow and shrink the effective window. Returns false
-	/// when the allowance is spent or the overflowing request did not shrink
-	/// since the previous overflow, so recovery must pause instead of looping.
-	pub fn overflowed(&mut self, request_tokens: u64, retries: u8, shrink_permille: u16) -> bool {
-		if self.overflow_attempts >= retries
-			|| self
-				.overflow_request_tokens
-				.is_some_and(|previous| request_tokens >= previous)
-		{
-			return false;
-		}
-		self.overflow_attempts += 1;
-		self.overflow_request_tokens = Some(request_tokens);
-		self.window_permille =
-			(u32::from(self.window_permille) * u32::from(shrink_permille) / 1000) as u16;
-		true
-	}
-
-	/// An accepted inference ends the current overflow episode.
 	pub fn inference_accepted(&mut self) {
-		self.overflow_attempts = 0;
-		self.overflow_request_tokens = None;
+		*self = Self::default();
+	}
+	pub fn permits(&self, shape: &InputShape) -> bool {
+		self.rejected
+			.last()
+			.is_none_or(|last| shape.reduced_from(last))
+			&& !self.rejected.iter().any(|old| {
+				old.shape.projection == shape.projection
+					&& old.shape.media == shape.media
+					&& old.shape.selected == shape.selected
+			})
+	}
+	/// An episode permits one original request and the pinned number of retries.
+	pub fn retries_left(&self) -> usize {
+		usize::from(self.retry_limit).saturating_sub(self.rejected.len().saturating_sub(1))
+	}
+
+	/// Collapse intermediate stages when there are only enough attempts for
+	/// a single item and a mandatory-only request. Never authorize extra calls.
+	pub fn prefix(&self, count: usize, reduced_history: bool) -> usize {
+		let Some(last) = self.rejected.last() else {
+			return count;
+		};
+		let last = &last.shape;
+		let remaining = self.retries_left();
+		let prior = count.min(last.selected);
+		if last.human_through.is_some() {
+			return prior;
+		}
+		if (last.older > 0 || reduced_history) && (remaining > 2 || prior <= 1) {
+			return prior;
+		}
+		match prior {
+			0 | 1 => 0,
+			_ if remaining <= 2 => 1,
+			_ => prior / 2,
+		}
 	}
 }
 
@@ -248,24 +335,11 @@ mod tests {
 	use super::*;
 
 	#[test]
-	fn overflow_allowance_is_finite_and_requires_reduction() {
-		let mut state = RecoveryState::default();
-		assert!(state.overflowed(10_000, 2, 750));
-		assert_eq!(state.effective_window(1000), 750);
-		// A retry whose request did not shrink cannot consume another attempt.
-		assert!(!state.overflowed(10_000, 2, 750));
-		assert!(state.overflowed(7_000, 2, 750));
-		assert_eq!(state.effective_window(1000), 562);
-		assert!(!state.overflowed(5_000, 2, 750));
-		state.inference_accepted();
-		assert_eq!(state.effective_window(1000), 562);
-		assert!(state.overflowed(5_000, 2, 750));
-	}
-
-	#[test]
-	fn prune_only_policy_never_retries_overflow() {
-		let mut state = RecoveryState::default();
-		assert!(!state.overflowed(10_000, 0, 750));
+	fn legacy_recovery_does_not_shrink_later_requests() {
+		let state: RecoveryState = serde_json::from_str(
+			r#"{"window_permille":562,"overflow_attempts":2,"overflow_request_tokens":900}"#,
+		)
+		.unwrap();
 		assert!(state.is_initial());
 	}
 }

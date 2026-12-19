@@ -383,11 +383,12 @@ impl DefinitionValidation {
 				if m.provider != provider
 					|| m.model_id.trim().is_empty()
 					|| m.context_window < 2048
-					|| m.provider_max_output_tokens == 0
+					|| m.provider_max_output_tokens == Some(0)
+					|| (m.provider != "openai_compatible" && m.provider_max_output_tokens.is_none())
 					|| !m.modalities.iter().any(|m| m == "text")
 				{
 					return Err(Error::Invalid(
-					"model requires openrouter with provider_credential, chatgpt with plan_connection or openai_compatible for a Keyless endpoint, model_id, text modality, context_window >= 2048 and a valid provider_max_output_tokens value"
+					"model requires openrouter with provider_credential, chatgpt with plan_connection or openai_compatible for a Keyless endpoint, model_id, text modality, context_window >= 2048 and positive provider_max_output_tokens (optional for Keyless)"
 						.into(),
 				));
 				}
@@ -401,7 +402,7 @@ impl DefinitionValidation {
 					aidash_domain::tool::provider_tools::reject_implicit_tools(&m.model_id)?;
 				}
 				m.validate_model_variant()?;
-				m.validate_estimate_diagnostics()?;
+
 				if m.provider_credential.is_some() || m.plan_connection.is_some() {
 					aidash_domain::provider_credentials::validate_model_id(&m.model_id)?;
 				}
@@ -685,14 +686,11 @@ impl DefinitionValidation {
 		);
 		aidash_domain::context::request_context_budget(
 			model.context_window,
-			model.reply_room(model.context_window),
 			&instructions,
 			&specifications,
 			private_context,
 			&registration_projection(),
 			aidash_domain::provider::InputFormat::for_model(&model),
-			// Registration measures the conservative byte estimate (ADR 0017).
-			aidash_domain::provider::estimate::EstimateSnapshot::default(),
 		)
 		.map_err(Into::into)
 	}
@@ -798,28 +796,19 @@ impl DefinitionValidation {
 			+ budgets
 				.skill_bytes
 				.saturating_sub(selection.usage.skill_bytes);
-		aidash_domain::context::request_context_budget(
+		let available = aidash_domain::context::request_context_budget(
 			model.context_window,
-			model.reply_room(model.context_window),
 			&instructions,
 			&exposed,
 			private_context,
 			&registration_projection(),
 			aidash_domain::provider::InputFormat::for_model(model),
-			// Registration measures the conservative byte estimate (ADR 0017).
-			aidash_domain::provider::estimate::EstimateSnapshot::default(),
-		)?
-		.checked_sub(reserve)
-		.ok_or_else(|| {
-			Error::Invalid(
-				"deferred@1 exposure budgets cannot fit the model window with output and context reserves"
-					.into(),
-			)
-		})
+		)?;
+		Ok(available.saturating_sub(reserve))
 	}
 }
 
-/// Only the presence of the Cache Scope affects the registration estimate.
+/// Only the presence of the Cache Scope affects the registration byte quota.
 fn registration_projection() -> aidash_domain::context::RequestProjection {
 	aidash_domain::context::RequestProjection::Native(aidash_domain::projection::CacheScope {
 		tenant: String::new(),

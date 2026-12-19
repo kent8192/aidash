@@ -645,7 +645,6 @@ impl HarnessManagement {
 				.await?;
 			let model: crate::registry::ModelConfig =
 				crate::registry::ModelConfig::from_stored(model.config)?;
-			let headroom = f.run_request_headroom(&run).await?;
 			let batch = aidash_application::execution::media::load(
 				&mut crate::apps::workspaces::repositories::media::ScopedMedia {
 					access: lease.access_mut(),
@@ -653,7 +652,7 @@ impl HarnessManagement {
 					pending: Some((message, input.attachment_ids.clone(), principal.clone())),
 				},
 				run.thread_id,
-				&[(record.seq, message, headroom)],
+				&[(record.seq, message)],
 				&model,
 			)
 			.await
@@ -682,7 +681,6 @@ impl HarnessManagement {
 				parts,
 			);
 			request.validate()?;
-			request.ensure_fits(headroom)?;
 			Ok(())
 		}
 		.await;

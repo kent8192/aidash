@@ -990,7 +990,7 @@ mod tests {
 		}
 		async fn human_message_media(
 			&self,
-			_: &[(i64, Uuid, usize)],
+			_: &[(i64, Uuid)],
 			_: &ModelConfig,
 		) -> Result<HumanMediaBatch> {
 			Ok(HumanMediaBatch {
@@ -1171,9 +1171,6 @@ mod tests {
 			unreachable!("semantic retrieval must not run during independent reading")
 		}
 		async fn run_message_limit(&self, _: &Run) -> Result<usize> {
-			Ok(16_000)
-		}
-		async fn run_request_headroom(&self, _: &Run) -> Result<usize> {
 			Ok(16_000)
 		}
 		async fn deliver_run_messages(&self, _: &Run) -> Result<()> {

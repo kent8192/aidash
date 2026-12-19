@@ -179,12 +179,13 @@ pub struct Context {
 	pub offloaded: Option<journal_query::Offloaded>,
 	#[serde(default, skip_serializing_if = "recovery::RecoveryState::is_initial")]
 	pub recovery: recovery::RecoveryState,
-	/// Estimate Snapshots (ADR 0017); absent until a step pins a calibrated one.
-	#[serde(
-		default,
-		skip_serializing_if = "crate::provider::estimate::EstimateState::is_initial"
-	)]
-	pub estimate: crate::provider::estimate::EstimateState,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub input_anchor: Option<recovery::InputAnchor>,
+	/// Stable media and route digests survive acceptance of a mandatory-only retry.
+	#[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+	pub rejected_media: std::collections::BTreeSet<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub ineffective_summary: Option<String>,
 	pub usage: Option<ContextUsage>,
 	pub compactions: u32,
 	// Execution proof stays out of provider context and survives Jev history
@@ -280,7 +281,15 @@ struct StoredContext {
 	#[serde(default)]
 	recovery: recovery::RecoveryState,
 	#[serde(default)]
-	estimate: crate::provider::estimate::EstimateState,
+	input_anchor: Option<recovery::InputAnchor>,
+	#[serde(default)]
+	rejected_media: std::collections::BTreeSet<String>,
+	#[serde(default)]
+	ineffective_summary: Option<String>,
+	#[serde(default, rename = "estimate_diagnostics")]
+	_legacy_diagnostics: Option<serde::de::IgnoredAny>,
+	#[serde(default, rename = "estimate")]
+	_legacy_estimate: Option<serde::de::IgnoredAny>,
 	usage: Option<ContextUsage>,
 	compactions: u32,
 	message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
@@ -399,7 +408,9 @@ impl<'de> Deserialize<'de> for Context {
 			offload_reads: stored.offload_reads,
 			offloaded: stored.offloaded,
 			recovery: stored.recovery,
-			estimate: stored.estimate,
+			input_anchor: stored.input_anchor,
+			rejected_media: stored.rejected_media,
+			ineffective_summary: stored.ineffective_summary,
 			usage: stored.usage,
 			compactions: stored.compactions,
 			message_read_coverage: stored.message_read_coverage,
@@ -636,9 +647,6 @@ pub struct InspectionContext<'a> {
 	pub message_inference_coverage: &'a BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	#[serde(skip_serializing_if = "ExposureState::is_empty")]
 	pub exposure: &'a ExposureState,
-	/// The Run's pinned Estimate Snapshot, without its sample count.
-	#[serde(skip_serializing_if = "Option::is_none")]
-	pub estimate: Option<crate::provider::estimate::EstimateView>,
 	/// The most recent Goal verdict and the current no-progress count.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub goal_judging: Option<&'a crate::goal::JudgingProgress>,
@@ -666,7 +674,6 @@ impl Context {
 			message_read_coverage: &self.message_read_coverage,
 			message_inference_coverage: &self.message_inference_coverage,
 			exposure: &self.exposure,
-			estimate: self.estimate.view(),
 			goal_judging: Some(&self.goal_judging).filter(|progress| !progress.is_empty()),
 			plugin_tools: self.plugin_tools.as_ref(),
 			standing_instructions: self.standing_instructions.as_ref(),
@@ -687,8 +694,7 @@ pub fn serialize_inspection_context<S: serde::Serializer>(
 use crate::{Error, Result, exposure::ExposureState};
 use serde_json::{Value, json};
 
-// Conservative upper bound for mixed-language text, not a provider tokenizer.
-// The budget includes system instructions, tools, thread and output reserve.
+/// Legacy text quotas count UTF-8 bytes. They do not predict provider usage.
 pub fn estimated_tokens(value: &str) -> usize {
 	estimated_tokens_for_bytes(value.len() as u64)
 }
@@ -705,11 +711,9 @@ pub fn bytes_within_tokens(tokens: usize) -> usize {
 	tokens
 }
 
-/// Estimate how much one durable event adds to a complete provider request,
-/// in the byte-quota unit of the Run's current Estimate Snapshot. Fixed instructions, tools, and pinned context cancel out, so this probe
-/// measures the same encoded context growth without storing that payload.
-/// Reserve the larger growth when Provider activity can add native Responses
-/// items. The final fitting gate measures the actual provider format.
+/// Measure the encoded growth in bytes for the tool result quota.
+/// Fixed instructions and tools cancel out. Provider activity may also
+/// produce Responses items, so reserve the larger of the two envelopes.
 pub fn tool_event_growth(context: &Context, event: &ContextEvent) -> usize {
 	use crate::provider::{InputFormat, ModelContext, ModelRequest};
 
@@ -721,10 +725,9 @@ pub fn tool_event_growth(context: &Context, event: &ContextEvent) -> usize {
 			)),
 			input_format,
 			// This is growth in the unit of the Run's current byte quotas.
-			estimate: context.estimate.current().quota(),
 			..Default::default()
 		}
-		.estimated_total_tokens()
+		.projection_bytes()
 	};
 	let base = context.isolated_for_independent_reading();
 	let mut after = base.clone();
@@ -751,10 +754,7 @@ pub struct RequestBudget<'a> {
 	pub window: usize,
 	pub instructions: &'a str,
 	pub tools: &'a [crate::provider::ToolSpec],
-	pub reply_room: u32,
 	pub projection: &'a RequestProjection,
-	/// The step's Estimate Snapshot; every request this budget builds carries it.
-	pub estimate: crate::provider::estimate::EstimateSnapshot,
 }
 
 /// The upstream tool a binding pins when it is a provider-owned tool, one the
@@ -844,36 +844,25 @@ impl RequestBudget<'_> {
 			instructions: self.instructions.into(),
 			context,
 			tools,
-			max_output_tokens: self.reply_room,
+			max_output_tokens: None,
 			response_format: None,
 			media_anchors: Default::default(),
 			content_parts: vec![],
 			cache_scope: Some(scope.clone()),
-			// Set per step by the harness; salted estimates count it either way.
+			// Enabled per step by the harness.
 			cache_breakpoints: false,
 			tool_choice_none: false,
 			in_history_exposure,
 			routing_run: None,
-			disable_provider_transforms: false,
 			input_format: self.input_format,
-			estimate: self.estimate,
 		};
 		source::fit_declared(&mut request, context_sources, self.window);
 		request
 	}
 
-	/// The same budget under the conservative byte estimate. Run-fixed quotas
-	/// derive from it, so they never move with calibration (ADR 0017).
-	pub fn conservative(&self) -> Self {
-		Self {
-			estimate: crate::provider::estimate::EstimateSnapshot::conservative(self.estimate.step),
-			..*self
-		}
-	}
-
 	pub fn remaining(&self, context: &Context, pinned: &Value) -> usize {
 		self.window
-			.saturating_sub(self.request(context, pinned).estimated_total_tokens())
+			.saturating_sub(self.request(context, pinned).projection_bytes())
 	}
 }
 
@@ -930,10 +919,9 @@ pub(crate) fn volatile_part(pinned: &Value, extra: Option<(&str, &Value)>) -> St
 
 /// Byte quota for the Stable Prefix snapshot fields of a Native request. It
 /// depends only on Run-stable model limits, so bounding the same task yields
-/// the same bytes on every step, whatever the history, Exposure set or
-/// estimator does.
-pub fn stable_snapshot_quota(window: usize, reply_room: u32) -> usize {
-	window.saturating_sub(reply_room as usize) / 4
+/// the same bytes on every step regardless of history or Exposure changes.
+pub fn stable_snapshot_quota(window: usize) -> usize {
+	window / 4
 }
 
 /// Bound a Native snapshot: Stable Prefix fields with the Run-stable quota,
@@ -970,36 +958,24 @@ pub fn bound_native_snapshot(
 	stable_fit.and(volatile_fit)
 }
 
-/// Reserve room for history using the same complete request estimate as
-/// execution. Registration passes the conservative snapshot.
-// These inputs describe the same fixed request at registration and execution.
-#[allow(clippy::too_many_arguments)]
+/// Run-fixed byte quota for optional context. Never gates inference.
 pub fn request_context_budget(
 	window: usize,
-	reply_room: u32,
 	instructions: &str,
 	specifications: &[crate::provider::ToolSpec],
 	private_context: &Value,
 	projection: &RequestProjection,
 	input_format: crate::provider::InputFormat,
-	estimate: crate::provider::estimate::EstimateSnapshot,
 ) -> Result<usize> {
 	let request = RequestBudget {
 		input_format,
 		window,
 		instructions,
 		tools: specifications,
-		reply_room,
 		projection,
-		estimate,
 	}
 	.request(&Context::default(), private_context);
-	if request.ensure_fits(window).is_err() {
-		return Err(Error::Invalid(
-			"agent instructions, skills, tools and private context cannot fit the model window with its Reply Room".into(),
-		));
-	}
-	Ok(window - request.estimated_total_tokens())
+	Ok(window.saturating_sub(request.projection_bytes()))
 }
 
 /// Strip personal documents before sending pinned context to a compaction
@@ -1015,8 +991,8 @@ pub fn compaction_snapshot(pinned: &Value) -> Value {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ContextUsage {
-	pub input_tokens: u64,
-	pub output_tokens: u64,
+	pub input_tokens: Option<u64>,
+	pub output_tokens: Option<u64>,
 	pub context_window: usize,
 	pub compactions: u32,
 	/// Exposure accounting of a `deferred@1` request.
@@ -1438,7 +1414,7 @@ mod independent_reading_tests {
 		},
 		memory::{DeletionNotice, Evidence as MemoryEvidence},
 		projection::CacheScope,
-		provider::{InputFormat, ModelContext, ToolCall, ToolSpec, estimate::EstimateSnapshot},
+		provider::{InputFormat, ModelContext, ToolCall, ToolSpec},
 		registry::{
 			Entry,
 			bindings::{BindingOrigin, BindingSnapshot, Narrowing, QualifiedRef, ResolvedBinding},
@@ -1631,9 +1607,8 @@ mod independent_reading_tests {
 			window: 128_000,
 			instructions: "sys",
 			tools: &tools,
-			reply_room: 1024,
+
 			projection: &projection,
-			estimate: EstimateSnapshot::conservative(1),
 		};
 
 		let request = budget.request(&context, &pinned);

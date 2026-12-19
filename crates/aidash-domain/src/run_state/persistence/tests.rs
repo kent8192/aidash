@@ -83,7 +83,6 @@ fn worker_save_keeps_only_the_event_specific_retry_and_error_disposition(
 #[rstest]
 #[case::sources("execution.sources_observed")]
 #[case::degraded("execution.semantic_degraded")]
-#[case::estimate("execution.estimate_pinned")]
 #[case::mcp("execution.mcp_checkpoint")]
 #[case::summary_revoked("context.summary_revoked")]
 #[case::early_abandonment("execution.unassigned_tasks_abandoned")]

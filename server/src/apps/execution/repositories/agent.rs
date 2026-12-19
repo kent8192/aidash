@@ -126,6 +126,7 @@ impl ExecutionStore for RunStore {
 		};
 		let reasons = reinhardt::query::Condition::any()
 			.add(Expr::col("reason").like(task_events))
+			.add(Expr::col("reason").like("context_retry_exhausted:%"))
 			.add(Expr::col("reason").like("duty_event:%"));
 		let mut query = Query::select();
 		query
@@ -192,6 +193,25 @@ impl ExecutionStore for RunStore {
 						duty_event: Some(duty_event),
 					});
 				}
+				continue;
+			}
+			if let Some(task) = reason.strip_prefix("context_retry_exhausted:") {
+				// An Intervention is a notice, never a Task completion or an
+				// invitation to read the child's private recovery details.
+				events.push(ThreadEvent {
+					generation,
+					task_id: Uuid::parse_str(task).map_err(|_| {
+						aidash_application::Error::Invalid("invalid intervention task".into())
+					})?,
+					thread_id: None,
+					completion_message_id: None,
+					status: context::recovery::Failure::ContextRetryExhausted
+						.label()
+						.into(),
+					outcome: None,
+					outcome_reason: None,
+					duty_event: None,
+				});
 				continue;
 			}
 			let (id, status) = reason
@@ -302,17 +322,6 @@ impl ExecutionStore for RunStore {
 		.await?;
 		Ok(())
 	}
-	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		*run = Store::save_run(
-			&self.store,
-			&self.scope,
-			run,
-			token,
-			"execution.estimate_pinned",
-		)
-		.await?;
-		Ok(())
-	}
 	async fn pin_plugin_tools(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		*run = Store::save_run(
 			&self.store,
@@ -360,15 +369,6 @@ impl ExecutionStore for RunStore {
 			.map_err(Into::into)
 	}
 
-	async fn calibration_samples(
-		&self,
-		upstream_model: &str,
-		projection: aidash_domain::projection::ProjectionVersion,
-	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		Store::calibration_samples(&self.store, upstream_model, projection.number())
-			.await
-			.map_err(Into::into)
-	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
 		Store::save_run(&self.store, &self.scope, run, token, event)
 			.await
@@ -1129,7 +1129,7 @@ impl ExecutionAuthority for Authority<'_> {
 	}
 	async fn human_message_media(
 		&self,
-		messages: &[(i64, Uuid, usize)],
+		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		self.guard
@@ -1620,6 +1620,26 @@ impl ExecutionEnvironment for Environment<'_> {
 		tx.commit().await?;
 		Ok(result)
 	}
+	async fn delivery_credential(&self, model: &ModelConfig) -> Option<(Uuid, i64)> {
+		if !model.is_openrouter()
+			|| !model
+				.media_routes
+				.iter()
+				.any(|route| route.compression_opt_out.is_some())
+		{
+			return None;
+		}
+		let tenant = self.authority.as_ref()?.guard.tenancy().tenant_name()?;
+		crate::apps::identity::repositories::provider_credentials::delivery_credential(
+			&self.federation.store,
+			tenant.as_str(),
+			self.step_run.id,
+		)
+		.await
+		.ok()
+		.flatten()
+	}
+
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
 		// Carries this node's Cache Salt Keys for Native Runs.
 		// The Provider Credential pin is read in the step's own Tenant scope
@@ -2047,12 +2067,6 @@ impl ExecutionEnvironment for Environment<'_> {
 		self.federation
 			.store
 			.url_intents(&self.run_store.scope, run.id)
-			.await
-			.map_err(Into::into)
-	}
-	async fn run_request_headroom(&self, run: &Run) -> Result<usize> {
-		self.federation
-			.run_request_headroom(run)
 			.await
 			.map_err(Into::into)
 	}

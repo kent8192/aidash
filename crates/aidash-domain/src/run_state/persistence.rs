@@ -9,7 +9,6 @@ pub fn retains_lease(event: &str) -> bool {
 		"execution.sources_observed"
 			| "execution.semantic_degraded"
 			| "execution.semantic_recovered"
-			| "execution.estimate_pinned"
 			| "execution.plugin_tools_pinned"
 			| "execution.mcp_checkpoint"
 			| "execution.memory_notice"

@@ -42,7 +42,7 @@ pub struct ResponsesProvider {
 impl ResponsesProvider {
 	fn call_context(
 		&self,
-		max_output_tokens: u32,
+		max_output_tokens: Option<u32>,
 		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	) -> Context {
 		let mut context = self.context.clone();
@@ -202,7 +202,9 @@ pub(crate) fn request_body(
 	// Plan usage requires both; neither is configurable (ADR 0007).
 	body["store"] = json!(false);
 	body["stream"] = json!(true);
-	body["max_output_tokens"] = json!(request.max_output_tokens);
+	if let Some(cap) = request.max_output_tokens {
+		body["max_output_tokens"] = json!(cap);
+	}
 	// With `store: false` the provider keeps no reasoning item, so a replayed
 	// item is usable only with its encrypted content, which the provider
 	// returns only when asked (#942). A route with passback off replays none.
@@ -282,10 +284,11 @@ fn openrouter_request_body(
 		&mut body,
 		&format!("{}{}", salt.unwrap_or_default(), request.instructions),
 	);
-	body["max_output_tokens"] = json!(request.max_output_tokens);
-	if request.disable_provider_transforms {
-		body["truncation"] = json!("disabled");
+	if let Some(cap) = request.max_output_tokens {
+		body["max_output_tokens"] = json!(cap);
 	}
+	body["truncation"] = json!("disabled");
+	body["plugins"] = aidash_domain::tool::provider_tools::compression_disabled();
 	body["provider"] = super::provider_preferences(config, media_routes, requirement);
 	if let Some(effort) = config.reasoning_effort {
 		body["reasoning"] = if matches!(effort, aidash_domain::model::ReasoningEffort::None) {
@@ -1095,6 +1098,7 @@ fn incomplete(
 		.and_then(Value::as_str)
 	{
 		Some("max_output_tokens" | "max_messages") => ContextFailure::OutputTruncated,
+		Some("model_context_window_exceeded") => ContextFailure::ModelContextWindowExceeded,
 		Some("content_filter") => ContextFailure::Refused,
 		_ => {
 			return Err(Error::upstream(
@@ -1105,8 +1109,11 @@ fn incomplete(
 		}
 	};
 	let mut result = usage_only_with_cost(response, cost, openrouter);
-	if failure == ContextFailure::OutputTruncated {
-		// Only terminal text is eligible for bounded sampling; partial calls never escape.
+	if matches!(
+		failure,
+		ContextFailure::OutputTruncated | ContextFailure::ModelContextWindowExceeded
+	) {
+		// Keep partial text for terminal accounting. Never parse incomplete calls.
 		for item in response["output"].as_array().into_iter().flatten() {
 			if item["type"] == "message" {
 				for part in item["content"].as_array().into_iter().flatten() {

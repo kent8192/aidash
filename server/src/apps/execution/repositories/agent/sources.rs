@@ -74,7 +74,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 		if serde_json::to_vec(&batch)?.len() > request.max_bytes {
 			if request.declaration.required_home {
 				return Err(aidash_application::Error::Context(
-					aidash_domain::context::recovery::Failure::ContextUnreducible,
+					aidash_domain::context::recovery::Failure::SourceTooLarge,
 				));
 			}
 			return Ok(SourceBatch {
@@ -1051,7 +1051,7 @@ fn fragment_batches(fragments: &[Fragment], max_bytes: usize) -> Result<Vec<Vec<
 		};
 		if serde_json::to_vec(&singleton)?.len() > max_bytes {
 			return Err(aidash_application::Error::Context(
-				aidash_domain::context::recovery::Failure::ContextUnreducible,
+				aidash_domain::context::recovery::Failure::SourceTooLarge,
 			));
 		}
 		let mut proposed = current.clone();
@@ -1066,7 +1066,7 @@ fn fragment_batches(fragments: &[Fragment], max_bytes: usize) -> Result<Vec<Vec<
 		if proposed.len() > MAX_CANDIDATES || serde_json::to_vec(&batch)?.len() > max_bytes {
 			if current.is_empty() {
 				return Err(aidash_application::Error::Context(
-					aidash_domain::context::recovery::Failure::ContextUnreducible,
+					aidash_domain::context::recovery::Failure::SourceTooLarge,
 				));
 			}
 			batches.push(std::mem::take(&mut current));
@@ -1168,7 +1168,7 @@ mod tests {
 			assert!(matches!(
 				fragment_batches(&fragments, 1024),
 				Err(aidash_application::Error::Context(
-					aidash_domain::context::recovery::Failure::ContextUnreducible
+					aidash_domain::context::recovery::Failure::SourceTooLarge
 				))
 			));
 		}

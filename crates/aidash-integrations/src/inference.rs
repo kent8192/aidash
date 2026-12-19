@@ -36,7 +36,7 @@ impl OpenRouterProvider {
 	fn call_context(
 		&self,
 		operation: Operation,
-		max_output_tokens: u32,
+		max_output_tokens: Option<u32>,
 		cache_breakpoints: bool,
 		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	) -> Context {
@@ -350,7 +350,6 @@ async fn verified_media_routes(
 			endpoints,
 			zdr,
 			&config.model_id,
-			request,
 			requirement,
 		);
 		if candidate.reasons.is_empty() {
@@ -380,7 +379,7 @@ fn discovery_context(context: &Context, config: &ModelConfig) -> Context {
 		provider_tools: vec![],
 		model: config.model_id.clone(),
 		operations: vec![Operation::Discovery],
-		max_output_tokens: config.provider_max_output_tokens,
+		max_output_tokens: Some(1),
 		cache_breakpoints: false,
 		call: None,
 		hosts: vec![],
@@ -414,7 +413,6 @@ fn eligible_route(
 	endpoints: &[Value],
 	zdr: Option<&[Value]>,
 	model: &str,
-	request: &ModelRequest,
 	requirement: aidash_domain::data_protection::Requirement,
 ) -> Vec<RouteReason> {
 	let mut reasons = Vec::new();
@@ -436,20 +434,6 @@ fn eligible_route(
 		.collect();
 	if matches.is_empty() {
 		reasons.push(RouteReason::EndpointMissing);
-	} else {
-		let estimated = request.estimated_total_tokens() as u64;
-		if matches.iter().all(|endpoint| {
-			endpoint["context_length"]
-				.as_u64()
-				.is_some_and(|limit| estimated > limit)
-		}) {
-			let limit = matches
-				.iter()
-				.filter_map(|endpoint| endpoint["context_length"].as_u64())
-				.max()
-				.unwrap_or_default();
-			reasons.push(RouteReason::ContextTooLong { estimated, limit });
-		}
 	}
 	if let Some(reason) = zdr.and_then(|catalog| {
 		crate::data_protection::pinned_route_refusal(catalog, model, tag, requirement)
@@ -480,7 +464,7 @@ pub fn salted_provider(
 ) -> Result<Arc<dyn ModelProvider>> {
 	config.validate_provider_route_structure()?;
 	config.validate_model_variant()?;
-	config.validate_estimate_diagnostics()?;
+
 	config.validate_wire_api()?;
 	if config.provider == "openrouter" {
 		aidash_domain::tool::provider_tools::reject_implicit_tools(&config.model_id)?;
@@ -749,9 +733,8 @@ pub(crate) fn routing_session(
 	}
 }
 
-/// The Chat Completions body. A request from an Agent with a Context Policy
-/// sends `transforms: []`, disabling OpenRouter's middle-out compression so
-/// only that policy reduces context; prune-only requests keep their body.
+/// OpenRouter compression is disabled on every request. Delivery evidence
+/// requires the provider to receive the entire projection.
 /// A salted request's Tenant Cache Salt line starts `system`; it never enters
 /// request metadata or accounting, and a Keyless endpoint gets it too, since it
 /// still separates Tenants on a shared endpoint.
@@ -780,6 +763,7 @@ fn closing_replay(
 	let same_requirements = [
 		"provider",
 		"transforms",
+		"truncation",
 		"plugins",
 		"reasoning",
 		"reasoning_effort",
@@ -796,14 +780,10 @@ fn closing_replay(
 				.all(|tool| tool["type"].as_str() == Some("function"))
 		})
 	});
-	let within_output_bound = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+	let same_limit = ["max_tokens", "max_completion_tokens", "max_output_tokens"]
 		.into_iter()
-		.all(|field| {
-			replay.body[field]
-				.as_u64()
-				.is_none_or(|value| value <= u64::from(config.provider_max_output_tokens))
-		});
-	if !same_requirements || !local_tools || !within_output_bound {
+		.all(|key| replay.body.get(key) == fallback.get(key));
+	if !same_requirements || !local_tools || !same_limit {
 		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
 			Some(rebuilt) => Ok((rebuilt_body(rebuilt.body, &fallback), None)),
 			None => Ok((fallback, session)),
@@ -825,6 +805,7 @@ fn rebuilt_body(mut rebuilt: Value, fallback: &Value) -> Value {
 		"max_output_tokens",
 		"provider",
 		"transforms",
+		"truncation",
 		"plugins",
 		"reasoning",
 		"reasoning_effort",
@@ -834,6 +815,8 @@ fn rebuilt_body(mut rebuilt: Value, fallback: &Value) -> Value {
 	] {
 		if let Some(value) = fallback.get(field) {
 			rebuilt[field] = value.clone();
+		} else if let Some(object) = rebuilt.as_object_mut() {
+			object.remove(field);
 		}
 	}
 	rebuilt
@@ -901,16 +884,17 @@ fn request_body(
 		*system = Value::String(salted);
 	}
 	body["model"] = json!(config.model_id);
-	body["max_tokens"] = json!(request.max_output_tokens);
+	if let Some(cap) = request.max_output_tokens {
+		body["max_tokens"] = json!(cap);
+	}
 	if !config.is_openrouter() {
 		if let Some(effort) = config.reasoning_effort {
 			body["reasoning_effort"] = json!(effort);
 		}
 		return body;
 	}
-	if request.disable_provider_transforms {
-		body["transforms"] = json!([]);
-	}
+	body["transforms"] = json!([]);
+	body["plugins"] = aidash_domain::tool::provider_tools::compression_disabled();
 	body["provider"] = provider_preferences(config, media_routes, requirement);
 	if let Some(effort) = config.reasoning_effort {
 		body["reasoning"] = if matches!(effort, aidash_domain::model::ReasoningEffort::None) {
@@ -956,13 +940,22 @@ async fn model_rejection(
 	let status = response.status().as_u16();
 	let retry_after = crate::tools::tool_retry_after(response.headers());
 	let body = crate::response::json::<Value>(response, 16_384).await.ok();
-	exposure_rejection(status, body.as_ref(), request)
-		.unwrap_or_else(|| rejection_after(status, retry_after, body.as_ref(), config))
+	exposure_rejection(status, body.as_ref(), request).unwrap_or_else(|| {
+		rejection_after(
+			status,
+			retry_after,
+			body.as_ref(),
+			config.provider_credential.is_some(),
+		)
+	})
 }
 
 #[cfg(test)]
 fn rejection(status: u16, body: Option<&Value>, config: &ModelConfig) -> Error {
-	rejection_after(status, None, body, config)
+	name_input_too_large(
+		rejection_after(status, None, body, config.provider_credential.is_some()),
+		config,
+	)
 }
 
 /// A `400` of an in-history request whose body names the appended tool items
@@ -991,48 +984,63 @@ pub(crate) fn exposure_rejection(
 		})
 }
 
-/// Classifies a non-2xx chat reply. The upstream body is never exposed.
-/// Only a body that reports a context-length limit proves an overflow; a bare
-/// `413` can also be a media payload limit, which compaction cannot fix.
+/// The Credential Broker sends only this classification across the trust
+/// boundary. Its own request-body limit is handled before upstream dispatch.
+pub fn input_rejection_code(status: u16, body: Option<&Value>) -> Option<&'static str> {
+	match input_rejection(status, body, false)? {
+		Error::ContextOverflow => Some("provider_context_overflow"),
+		Error::ProviderInputTooLarge { .. } => Some("provider_payload_too_large"),
+		_ => None,
+	}
+}
+
+/// Only explicit evidence of an input context limit warrants a Summary.
+/// A bare 413 calls for payload reduction.
+fn input_rejection(status: u16, body: Option<&Value>, in_stream: bool) -> Option<Error> {
+	if matches!(status, 400 | 413) && body.is_some_and(context_overflow) {
+		return Some(Error::ContextOverflow);
+	}
+	unnamed_input_too_large(status, body, in_stream)
+}
+
+/// Both Chat and Responses consume the same normalized Broker envelope.
+/// Keep the reason unadorned here. The outer inference boundary adds
+/// provider and model once, including for errors from an open stream.
 fn rejection_after(
 	status: u16,
 	retry_after: Option<std::time::Duration>,
 	body: Option<&Value>,
-	config: &ModelConfig,
+	byok: bool,
 ) -> Error {
-	if matches!(status, 400 | 413) && body.is_some_and(context_overflow) {
-		return Error::ContextOverflow;
+	if byok {
+		let code = body
+			.and_then(|body| body.pointer("/error/code"))
+			.and_then(Value::as_str);
+		match (status, code) {
+			(413, Some("broker_request_body_too_large")) => {
+				return Error::BrokerRequestBodyTooLarge;
+			}
+			(400, Some("provider_context_overflow")) => return Error::ContextOverflow,
+			(413, Some("provider_payload_too_large")) => {
+				return Error::ProviderInputTooLarge {
+					status,
+					reason: "provider payload limit exceeded".into(),
+				};
+			}
+			_ => {}
+		}
 	}
-	if let Some(message) = input_too_large(status, body) {
-		return Error::ProviderRejected {
-			status,
-			reason: provider_input_too_large(&config.provider, &config.model_id, &message),
-		};
-	}
-	crate::response::rejection_after(
-		status,
-		retry_after,
-		body,
-		config.provider_credential.is_some(),
-	)
-}
-
-/// [`rejection`] for a failure that arrived inside an open stream, where no
-/// model is at hand.
-fn stream_rejection(status: u16, body: Option<&Value>, byok: bool) -> Error {
-	if matches!(status, 400 | 413) && body.is_some_and(context_overflow) {
-		return Error::ContextOverflow;
-	}
-	if let Some(error) = unnamed_input_too_large(status, body, true) {
+	if let Some(error) = input_rejection(status, body, false) {
 		return error;
 	}
-	crate::response::rejection(status, body, byok)
+	crate::response::rejection_after(status, retry_after, body, byok)
 }
 
-/// Marks a size refusal classified where the model is not at hand: a plan
-/// rejection or a failure inside a stream. [`name_input_too_large`] adds the
-/// provider and model before the error leaves the provider.
-const UNNAMED_INPUT_TOO_LARGE: &str = "provider_input_too_large\u{1f}";
+/// A failure that arrived inside an open stream, where no model is at hand.
+fn stream_rejection(status: u16, body: Option<&Value>, byok: bool) -> Error {
+	input_rejection(status, body, true)
+		.unwrap_or_else(|| crate::response::rejection(status, body, byok))
+}
 
 /// [`input_too_large`] where the model is not at hand. Inside a stream the
 /// status is often not the provider's own, so `in_stream` trusts the phrase.
@@ -1043,24 +1051,19 @@ pub(crate) fn unnamed_input_too_large(
 ) -> Option<Error> {
 	input_too_large(status, body)
 		.or_else(|| in_stream.then(|| size_phrase(body)).flatten())
-		.map(|message| Error::ProviderRejected {
+		.map(|message| Error::ProviderInputTooLarge {
 			status,
-			reason: format!("{UNNAMED_INPUT_TOO_LARGE}{message}"),
+			reason: message,
 		})
 }
 
 /// Complete a size refusal classified without the model with its provider and model.
 pub(crate) fn name_input_too_large(error: Error, config: &ModelConfig) -> Error {
 	match error {
-		Error::ProviderRejected { status, reason } => {
-			match reason.strip_prefix(UNNAMED_INPUT_TOO_LARGE) {
-				Some(message) => Error::ProviderRejected {
-					status,
-					reason: provider_input_too_large(&config.provider, &config.model_id, message),
-				},
-				None => Error::ProviderRejected { status, reason },
-			}
-		}
+		Error::ProviderInputTooLarge { status, reason } => Error::ProviderInputTooLarge {
+			status,
+			reason: provider_input_too_large(&config.provider, &config.model_id, &reason),
+		},
 		other => other,
 	}
 }
@@ -1069,7 +1072,13 @@ pub(crate) fn name_input_too_large(error: Error, config: &ModelConfig) -> Error 
 /// a `413`, or a `400` whose message says so. Aidash checks no size
 /// beforehand, so this is how a size limit reaches the Run (#1168 decision 12).
 fn input_too_large(status: u16, body: Option<&Value>) -> Option<String> {
-	if status == 413 {
+	if status == 413
+		|| (status == 400
+			&& body
+				.and_then(|b| b.pointer("/error/code"))
+				.and_then(Value::as_str)
+				== Some("provider_input_too_large"))
+	{
 		return Some(provider_message(body).unwrap_or_else(|| format!("HTTP {status}")));
 	}
 	(status == 400).then(|| size_phrase(body)).flatten()
@@ -1294,13 +1303,22 @@ pub fn parse_openai(body: &[u8]) -> Result<ModelResponse> {
 	// can accept truncated text, while no terminal tool call may escape.
 	let terminal = |failure| {
 		let mut response = usage.clone();
-		if failure == Failure::OutputTruncated {
+		if matches!(
+			failure,
+			Failure::OutputTruncated | Failure::ModelContextWindowExceeded
+		) {
 			response.text = message["content"].as_str().unwrap_or_default().to_owned();
 		}
 		Err(Error::TerminalResponse(failure, Box::new(response)))
 	};
 	if !message["refusal"].is_null() {
 		return terminal(Failure::Refused);
+	}
+	if ["native_finish_reason", "finish_reason"]
+		.iter()
+		.any(|key| choice[*key] == "model_context_window_exceeded")
+	{
+		return terminal(Failure::ModelContextWindowExceeded);
 	}
 	match choice["finish_reason"].as_str() {
 		Some("stop" | "tool_calls") => {}

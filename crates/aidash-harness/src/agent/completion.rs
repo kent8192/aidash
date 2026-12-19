@@ -58,7 +58,7 @@ impl Executor<'_> {
 		if record.is_none()
 			&& let Some(reason) = evidence.veto()
 		{
-			match self.judge_model(run, agent, &goal).await {
+			match self.judge_model(run, agent).await {
 				Ok(_) => {
 					record = Some(VerdictRecord {
 						run_id: run.id,
@@ -203,7 +203,6 @@ impl Executor<'_> {
 		&self,
 		run: &Run,
 		agent: &ExecutionAgent,
-		goal: &str,
 	) -> Result<(EntityRef, ModelConfig)> {
 		let remote = self
 			.environment
@@ -228,7 +227,6 @@ impl Executor<'_> {
 			version: definition.version,
 		};
 		let config = ModelConfig::from_stored(definition.config)?;
-		aidash_domain::goal::validate_goal_window(goal, config.context_window)?;
 		Ok((reference, config))
 	}
 
@@ -243,7 +241,7 @@ impl Executor<'_> {
 		answer: &str,
 		evidence: &Evidence,
 	) -> Result<(Judgment, EntityRef, Option<i64>)> {
-		let (reference, config) = self.judge_model(run, agent, goal).await?;
+		let (reference, config) = self.judge_model(run, agent).await?;
 		let transcript =
 			run.context.goal_transcript.as_ref().ok_or_else(|| {
 				Error::Invalid("The working model transcript is unavailable".into())
@@ -284,7 +282,7 @@ pub(super) fn judge_request(
 ) -> Result<ModelRequest> {
 	let deliverable = evidence.deliverable_block()?;
 	let commands = evidence.command_block();
-	let build = |omitted: usize, attachments: bool, output: u32, commands: &[Value]| {
+	let build = |omitted: usize, attachments: bool, commands: &[Value]| {
 		let mut transcript = transcript.clone();
 		let mut omitted_attachments = 0;
 		if let ModelContext::Native(native) = &mut transcript {
@@ -309,17 +307,11 @@ pub(super) fn judge_request(
 		ModelRequest {
 			instructions: GOAL_JUDGE_PROMPT.into(),
 			context: ModelContext::native_data(&data),
-			max_output_tokens: output,
-			disable_provider_transforms: true,
 			input_format: InputFormat::for_model(config),
 			..Default::default()
 		}
 	};
-	let window = config.context_window;
-	let fit_output = |mut request: ModelRequest| {
-		request.fit_output(window, config.provider_max_output_tokens as usize)?;
-		Ok(request)
-	};
+	let byte_quota = config.context_window;
 	let full_commands = judge_commands(&commands, usize::MAX);
 	let longest_output = commands
 		.iter()
@@ -335,45 +327,38 @@ pub(super) fn judge_request(
 		ModelContext::Native(native) => native.history.len(),
 		ModelContext::Sampling(_) => 0,
 	};
-	// Preserve command evidence and prefer the configured Reply Room when it fits.
-	for reserve in [config.reply_room(window).max(1), 1] {
-		let full = build(0, true, reserve, &full_commands);
-		if full.ensure_fits(window).is_ok() {
-			return fit_output(full);
-		}
-		for limit in limits.clone() {
-			let shortened;
-			let commands = if limit == usize::MAX {
-				&full_commands
-			} else {
-				shortened = judge_commands(&commands, limit);
-				&shortened
-			};
-			// Leaving out more messages never makes the request larger, so search for the fewest.
-			for attachments in [true, false] {
-				if build(history, attachments, reserve, commands)
-					.ensure_fits(window)
-					.is_err()
-				{
-					continue;
-				}
-				let (mut fits, mut low) = (history, 0);
-				while low < fits {
-					let middle = low + (fits - low) / 2;
-					if build(middle, attachments, reserve, commands)
-						.ensure_fits(window)
-						.is_ok()
-					{
-						fits = middle;
-					} else {
-						low = middle + 1;
-					}
-				}
-				return fit_output(build(fits, attachments, reserve, commands));
+	// Keep command evidence and the most recent optional history within
+	// the byte quota. Mandatory evidence is always sent.
+	let full = build(0, true, &full_commands);
+	if full.projection_bytes() <= byte_quota {
+		return Ok(full);
+	}
+	for limit in limits {
+		let shortened;
+		let commands = if limit == usize::MAX {
+			&full_commands
+		} else {
+			shortened = judge_commands(&commands, limit);
+			&shortened
+		};
+		// Leaving out more messages never makes the request larger, so search for the fewest.
+		for attachments in [true, false] {
+			if build(history, attachments, commands).projection_bytes() > byte_quota {
+				continue;
 			}
+			let (mut fits, mut low) = (history, 0);
+			while low < fits {
+				let middle = low + (fits - low) / 2;
+				if build(middle, attachments, commands).projection_bytes() <= byte_quota {
+					fits = middle;
+				} else {
+					low = middle + 1;
+				}
+			}
+			return Ok(build(fits, attachments, commands));
 		}
 	}
-	fit_output(build(history, false, 1, &judge_commands(&commands, 0)))
+	Ok(build(history, false, &judge_commands(&commands, 0)))
 }
 
 fn judge_commands(

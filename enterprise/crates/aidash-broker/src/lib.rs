@@ -316,12 +316,18 @@ fn failure(f: Failure) -> Response {
 	};
 	(
 		status,
-		axum::Json(json!({"error":{"code":format!("capability_{f}")}})),
+		axum::Json(
+			json!({"error":{"class":"capability_violation", "code":format!("capability_{f}")}}),
+		),
 	)
 		.into_response()
 }
-fn safe_error(status: StatusCode, reason: &str) -> Response {
-	(status, axum::Json(json!({"error":{"message":reason}}))).into_response()
+fn safe_error(status: StatusCode, reason: &'static str) -> Response {
+	let mut error = json!({"message":reason});
+	if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+		error["class"] = json!("uncertain_failure");
+	}
+	(status, axum::Json(json!({"error":error}))).into_response()
 }
 /// The operation, the upstream path relative to the API root (`…/api`), and
 /// the request size limit.
@@ -358,7 +364,7 @@ fn route(request: &Request, claims: &Claims) -> Result<(Operation, String, usize
 		("GET", "endpoints/zdr") => (Operation::Discovery, 8 * 1024 * 1024),
 		("GET", "models/user")
 			if claims.ops == [Operation::Discovery]
-				&& claims.max_output_tokens == 1
+				&& claims.max_output_tokens == Some(1)
 				&& matches!(
 					claims.sub,
 					aidash_capability::TokenSubject::Maintenance {
@@ -447,28 +453,25 @@ fn body_policy(body: &[u8], claims: &Claims, op: Operation, path: &str) -> Resul
 	{
 		return Err(Failure::ClaimViolation);
 	}
-	if op == Operation::Chat && responses {
-		// Responses has one completion limit and no alternate names.
-		if value.get("max_tokens").is_some()
+	if op == Operation::Chat {
+		use aidash_capability::OutputLimit;
+		let (limit, alias) = if responses {
+			("max_output_tokens", "max_tokens")
+		} else {
+			("max_tokens", "max_output_tokens")
+		};
+		if value.get(alias).is_some()
 			|| value.get("max_completion_tokens").is_some()
-			|| value
-				.get("max_output_tokens")
-				.and_then(Value::as_u64)
-				.is_none_or(|max| max == 0 || max > claims.max_output_tokens)
-		{
+			|| !match claims.generative_limit() {
+				Some(OutputLimit::Capped(n)) => value
+					.get(limit)
+					.and_then(Value::as_u64)
+					.is_some_and(|max| (1..=n).contains(&max)),
+				Some(OutputLimit::ModelDefault) => value.get(limit).is_none(),
+				None => false,
+			} {
 			return Err(Failure::ClaimViolation);
 		}
-	} else if op == Operation::Chat
-		// Keep one completion limit; the provider also accepts an alternate name.
-		&& (value.get("max_completion_tokens").is_some()
-			|| value
-				.get("max_tokens")
-				.and_then(Value::as_u64)
-				.is_none_or(|max| max == 0 || max > claims.max_output_tokens))
-	{
-		return Err(Failure::ClaimViolation);
-	}
-	if op == Operation::Chat {
 		if !claims.provider_tools.is_empty()
 			&& !matches!(claims.sub, aidash_capability::TokenSubject::Run { .. })
 		{
@@ -647,7 +650,20 @@ impl AuditGuard {
 		self.status(response.status());
 		response
 	}
-	fn error(&mut self, status: StatusCode, reason: &str) -> Response {
+	fn size_rejection(&mut self, code: &'static str) -> Response {
+		let status = if code == "provider_context_overflow" {
+			StatusCode::BAD_REQUEST
+		} else {
+			StatusCode::PAYLOAD_TOO_LARGE
+		};
+		self.status(status);
+		(
+			status,
+			axum::Json(json!({"error":{"class":code,"code":code}})),
+		)
+			.into_response()
+	}
+	fn error(&mut self, status: StatusCode, reason: &'static str) -> Response {
 		self.status(status);
 		safe_error(status, reason)
 	}
@@ -731,7 +747,16 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		.await
 	{
 		Ok(Ok(b)) => b,
-		Ok(Err(_)) => return guard.failure(Failure::ClaimViolation),
+		Ok(Err(error))
+			if std::error::Error::source(&error)
+				.is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>()) =>
+		{
+			if op == Operation::Chat {
+				return guard.size_rejection("broker_request_body_too_large");
+			}
+			return guard.failure(Failure::ClaimViolation);
+		}
+		Ok(Err(_)) => return guard.error(StatusCode::BAD_GATEWAY, "request body unavailable"),
 		Err(_) => return guard.error(StatusCode::REQUEST_TIMEOUT, "request admission timed out"),
 	};
 	if let Err(e) = body_policy(&body, &claims, op, &path) {
@@ -786,8 +811,16 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 			}
 			detail.extend_from_slice(&chunk);
 		}
-		let audio_limit = serde_json::from_slice::<Value>(&detail)
-			.ok()
+		// Never relay arbitrary provider JSON. Return only a recognized size
+		// code, derived by the same classifier as a direct Worker request.
+		let body = serde_json::from_slice::<Value>(&detail).ok();
+		if op == Operation::Chat
+			&& let Some(code) =
+				aidash_integrations::inference::input_rejection_code(status.as_u16(), body.as_ref())
+		{
+			return guard.size_rejection(code);
+		}
+		let audio_limit = body
 			.and_then(|v| {
 				v.pointer("/error/message")
 					.and_then(Value::as_str)

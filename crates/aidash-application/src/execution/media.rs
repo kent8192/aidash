@@ -212,10 +212,10 @@ pub(super) fn run_media_budget_request(
 pub async fn authorized<S: AuthorizedMediaScope + ?Sized>(
 	scope: &mut S,
 	thread: Uuid,
-	messages: &[(i64, Uuid, usize)],
+	messages: &[(i64, Uuid)],
 	model: &ModelConfig,
 ) -> Result<HumanMediaBatch> {
-	for (_, message, _) in messages {
+	for (_, message) in messages {
 		scope.authorize_message(thread, *message).await?;
 	}
 	load(scope, thread, messages, model).await
@@ -223,7 +223,7 @@ pub async fn authorized<S: AuthorizedMediaScope + ?Sized>(
 pub async fn load<S: MediaAttachments + ?Sized>(
 	scope: &mut S,
 	thread: Uuid,
-	messages: &[(i64, Uuid, usize)],
+	messages: &[(i64, Uuid)],
 	model: &ModelConfig,
 ) -> Result<HumanMediaBatch> {
 	let mut parts = Vec::new();
@@ -233,8 +233,8 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 	let mut memory = MediaMemory(0);
 	let mut through_seq = None;
 	let mut has_more = false;
-	let request = run_media_budget_request(model, Vec::new());
-	for (seq, id, headroom) in messages {
+
+	for (seq, id) in messages {
 		let attachments = scope.attachments(thread, *id).await?;
 		let size = attachments
 			.iter()
@@ -247,7 +247,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			has_more = true;
 			break;
 		}
-		// Admit whole messages. The model's declared cap and request headroom
+		// Admit whole messages. Image count, route and memory limits
 		// apply to the combined, rendered batch.
 		let old_len = accepted.len();
 		for attachment in attachments {
@@ -306,11 +306,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 				bytes,
 			)?);
 		}
-		if let Err(error) = check_limits(model, &proposed).and_then(|()| {
-			request
-				.ensure_fits_with_parts(*headroom, &proposed)
-				.map_err(Error::from)
-		}) {
+		if let Err(error) = check_limits(model, &proposed) {
 			accepted.truncate(old_len);
 			if through_seq.is_none() {
 				return Err(error);
@@ -538,9 +534,8 @@ pub async fn selected(
 	Ok(parts)
 }
 
-pub fn limits(model: &ModelConfig, headroom: usize) -> MediaLimits {
+pub fn limits(model: &ModelConfig) -> MediaLimits {
 	MediaLimits {
-		tokens: headroom,
 		images: model
 			.max_images_per_request
 			.map_or(usize::MAX, |cap| cap as usize),
@@ -548,20 +543,19 @@ pub fn limits(model: &ModelConfig, headroom: usize) -> MediaLimits {
 	}
 }
 
-pub fn cost(input_format: InputFormat, parts: &[ContentPart]) -> Result<MediaLimits> {
-	Ok(MediaLimits {
-		tokens: ModelRequest::content_parts_reservation(parts, input_format)?,
+pub fn cost(parts: &[ContentPart]) -> MediaLimits {
+	MediaLimits {
 		images: parts.iter().filter(|part| part.is_image()).count(),
 		bytes: parts
 			.iter()
 			.map(ContentPart::memory_bytes)
 			.fold(0, usize::saturating_add),
-	})
+	}
 }
 
 pub fn check_limits(model: &ModelConfig, parts: &[ContentPart]) -> Result<()> {
-	let mut limits = limits(model, usize::MAX);
-	if !limits.admit(cost(InputFormat::for_model(model), parts)?) {
+	let mut limits = limits(model);
+	if !limits.admit(cost(parts)) {
 		return Err(Error::Invalid(
 			"run media batch exceeds the image count or worker memory limit".into(),
 		));

@@ -193,7 +193,7 @@ fn request(with_tools: bool) -> ModelRequest {
 		} else {
 			vec![]
 		},
-		max_output_tokens: 512,
+		max_output_tokens: None,
 		response_format: None,
 		media_anchors: Default::default(),
 		content_parts: vec![],
@@ -202,9 +202,7 @@ fn request(with_tools: bool) -> ModelRequest {
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,
-		disable_provider_transforms: false,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	}
 }
 

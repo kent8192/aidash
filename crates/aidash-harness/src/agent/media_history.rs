@@ -43,12 +43,44 @@ pub(super) fn reference(selection: ModelMedia, parts: &[ContentPart]) -> MediaRe
 	}
 }
 
+pub(super) struct Selection {
+	pub pending: BTreeSet<MediaKey>,
+	pub delivered: Vec<ModelMedia>,
+	pub omitted: Vec<(MediaKey, MediaOmission)>,
+}
+/// Independent of the tool call ID, anchor, and appended conversation.
+/// A new source, rendition, route or materially rebuilt projection can try again.
+pub(super) fn reread_key(context: &Context, model: &ModelConfig, selection: &ModelMedia) -> String {
+	use aidash_domain::registry::rules::digest;
+	use serde_json::json;
+	let item = match selection {
+		ModelMedia::PageImage(p) => json!([p.source_digest, p.page, p.visual, p.page_image]),
+		other => json!(other),
+	};
+	digest(&json!([
+		item,
+		model.provider,
+		model.provider_credential,
+		model.plan_connection,
+		model.model_id,
+		model.endpoint,
+		model.wire_api,
+		model.provider_route,
+		model.media_routes,
+		context.compactions,
+		context.exposure.visible_generation(),
+		context.independent_pages
+	]))
+}
+
 pub(super) fn bind_new(
 	context: &mut Context,
 	selections: &[ModelMedia],
 	media: &mut ResolvedMedia,
 	request: &mut ModelRequest,
-) -> BTreeSet<MediaKey> {
+	limit: usize,
+	model: &ModelConfig,
+) -> Selection {
 	let tool_anchors = context
 		.history
 		.iter()
@@ -82,11 +114,13 @@ pub(super) fn bind_new(
 		})
 		.collect::<Vec<_>>();
 
+	let mut delivered = Vec::new();
+	let mut omitted = Vec::new();
 	let mut parts = std::mem::take(&mut media.parts);
 	let human_parts = parts.split_off(media.selected_part_count);
 	if !parts.is_empty() {
 		let mut parts = parts.into_iter().peekable();
-		for key in keys.into_iter().rev() {
+		for (index, key) in keys.into_iter().rev().enumerate() {
 			let Some(label) = parts.next() else { break };
 			let mut group = vec![label];
 			if parts
@@ -95,12 +129,40 @@ pub(super) fn bind_new(
 			{
 				group.extend(parts.next());
 			}
-			if group.len() == 1
-				&& let Some((_, anchor)) = tool_anchors
+			let reason = if group.len() == 1 {
+				Some(MediaOmission::Unavailable)
+			} else if context.rejected_media.contains(&reread_key(
+				context,
+				model,
+				&selections[index],
+			)) {
+				Some(MediaOmission::TooLarge)
+			} else if delivered.len() >= limit {
+				Some(
+					if limit == 0 && !omitted.iter().any(|(_, r)| *r == MediaOmission::TooLarge) {
+						MediaOmission::TooLarge
+					} else {
+						MediaOmission::Limit
+					},
+				)
+			} else {
+				None
+			};
+			if let Some(reason) = reason {
+				if let Some((_, anchor)) = tool_anchors
 					.iter()
 					.find(|(_, anchor)| Some(anchor.key) == key)
-			{
-				group = vec![anchor.reference.omission(MediaOmission::Unavailable)];
+				{
+					group = vec![anchor.reference.omission(reason)];
+					omitted.push((anchor.key, reason));
+				} else if group.len() > 1 {
+					group = vec![ContentPart::Text(
+						"[This media could not fit in the rejected request. Do not retry this item unchanged. Choose a smaller input.]"
+							.into(),
+					)];
+				}
+			} else {
+				delivered.push(selections[index].clone());
 			}
 			place(request, key, group);
 		}
@@ -125,7 +187,11 @@ pub(super) fn bind_new(
 		place(request, key, human_parts.by_ref().take(2));
 	}
 	request.content_parts.extend(human_parts);
-	pending
+	Selection {
+		pending,
+		delivered,
+		omitted,
+	}
 }
 
 fn place(
@@ -146,11 +212,29 @@ pub(super) async fn replay(
 	context: &Context,
 	guard: Option<&dyn ExecutionAuthority>,
 	model: &ModelConfig,
-	pending: &BTreeSet<MediaKey>,
-	headroom: usize,
+	selection: &Selection,
 	request: &mut ModelRequest,
 ) -> Result<MediaReplay> {
+	let pending = &selection.pending;
 	let mut replay = context.media_replay.clone();
+	let anchors = context
+		.history
+		.iter()
+		.flat_map(|entry| entry.media())
+		.map(|anchor| (anchor.key, anchor.reference))
+		.collect::<std::collections::BTreeMap<_, _>>();
+	if !context.is_independent_reading() {
+		replay.omitted.retain(|(key, _)| anchors.contains_key(key));
+	}
+	for (key, reason) in &replay.omitted {
+		if !pending.contains(key)
+			&& let Some(reference) = anchors.get(key)
+		{
+			place(request, Some(*key), [reference.omission(*reason)]);
+		}
+	}
+	replay.omitted.extend_from_slice(&selection.omitted);
+
 	let mut residents = context
 		.history
 		.iter()
@@ -158,8 +242,14 @@ pub(super) async fn replay(
 		.filter(|(anchor, _)| !pending.contains(&anchor.key) && replay.retains(anchor.key))
 		.collect::<Vec<_>>();
 	residents.sort_unstable_by_key(|(anchor, _)| std::cmp::Reverse(anchor.key));
-	let mut limits = media::limits(model, headroom);
-	let new = media::cost(request.input_format, &request.content_parts)?;
+	if !context.recovery.is_initial() {
+		if let Some((anchor, _)) = residents.first() {
+			replay.omit_through(anchor.key, pending);
+		}
+		return Ok(replay);
+	}
+	let mut limits = media::limits(model);
+	let new = media::cost(&request.content_parts);
 	limits.images = limits.images.saturating_sub(new.images);
 	limits.bytes = limits.bytes.saturating_sub(new.bytes);
 	let mut resolved: Vec<(MediaKey, Vec<ContentPart>)> = Vec::new();
@@ -229,7 +319,7 @@ pub(super) async fn replay(
 				Err(error) => return Err(error),
 			}
 		};
-		let cost = media::cost(request.input_format, &parts)?;
+		let cost = media::cost(&parts);
 		if cost.bytes > 0 && !limits.admit(cost) {
 			replay.omit_through(
 				residents[eviction_start(residents.len(), index)].0.key,
@@ -237,7 +327,18 @@ pub(super) async fn replay(
 			);
 			break;
 		}
-		resolved.push((anchor.key, parts));
+		if parts.iter().all(|part| part.route_format().is_none()) {
+			let reason = if matches!(parts.first(),Some(ContentPart::Text(text)) if *text==reference.omission_text(MediaOmission::Unsupported))
+			{
+				MediaOmission::Unsupported
+			} else {
+				MediaOmission::Unavailable
+			};
+			replay.omitted.push((anchor.key, reason));
+			place(request, Some(anchor.key), parts);
+		} else {
+			resolved.push((anchor.key, parts));
+		}
 	}
 	for (key, parts) in resolved {
 		if replay.retains(key) {

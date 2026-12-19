@@ -129,9 +129,8 @@ async fn verify_audio_batches(
 	)
 	.await;
 	let audio_thread = audio_run.thread_id.to_string();
-	// Both messages must fit the admitted Binding's ledger budget. The audio
-	// still forces separate provider requests; tool declarations determine the
-	// remaining window, so a fixed text length is not a stable fixture boundary.
+	// Both clips are admitted. The provider rejects requests containing
+	// both clips, forcing whole-message intake and then replay eviction.
 	let message_limit = f.run_message_limit(&audio_run).await.unwrap();
 	let message_text = |index| {
 		if case.with_text {
@@ -143,14 +142,7 @@ async fn verify_audio_batches(
 	let leading_text = case
 		.leading_text
 		.map(|text| text.chars().take(message_limit / 2).collect::<String>());
-	// Reserve space for media framing and intake context while keeping this
-	// clip near the actual window. The leading instruction then needs its own
-	// request, even when Binding declarations reduce the available headroom.
-	let audio_limit = message_limit
-		.saturating_mul(4)
-		.saturating_sub(3_072)
-		.saturating_mul(16);
-	let first_audio = wav_bytes(case.first_audio.len().min(audio_limit));
+	let first_audio = wav_bytes(case.first_audio.len());
 	if let Some(content) = &leading_text {
 		let (status, sent) = common::post(
 			app,
@@ -188,6 +180,7 @@ async fn verify_audio_batches(
 	}
 	let mut audio_batches = Vec::new();
 	let mut saw_prefix_batch = false;
+	let mut saw_rejection = false;
 	for _ in 0..12 {
 		assert!(
 			worker.worker_once().await.unwrap(),
@@ -205,6 +198,18 @@ async fn verify_audio_batches(
 				.iter()
 				.filter_map(|part| part["input_audio"]["data"].as_str().map(str::to_owned))
 				.collect();
+			if audio.len() == 2 {
+				assert_eq!(
+					audio[0],
+					base64::engine::general_purpose::STANDARD.encode(&first_audio)
+				);
+				assert_eq!(
+					audio[1],
+					base64::engine::general_purpose::STANDARD.encode(&second_audio)
+				);
+				saw_rejection = true;
+				continue;
+			}
 			if audio.is_empty() {
 				if let Some(prefix) = &leading_text
 					&& body["messages"].to_string().contains(prefix.as_str())
@@ -231,6 +236,10 @@ async fn verify_audio_batches(
 			break;
 		}
 	}
+	assert!(
+		saw_rejection,
+		"the provider must see the complete batch first"
+	);
 	assert_eq!(
 		audio_batches,
 		vec![
@@ -267,7 +276,7 @@ async fn verify_audio_batches(
 	);
 }
 
-async fn verify_attachment_labels_count_toward_admission(
+async fn verify_attachment_labels_do_not_gate_inference(
 	app: &common::TestApplication,
 	f: &Federation,
 	member: &str,
@@ -283,78 +292,20 @@ async fn verify_attachment_labels_count_toward_admission(
 	)
 	.await;
 	let thread = run.thread_id.to_string();
-	let seq = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.map_or(1, |input| input.seq + 1);
 	let short_name = "s.wav";
 	let long_name = format!("{}.wav", "x".repeat(251));
-	let short_label = format!("Run message {seq} attachment: {short_name}");
-	let entry = f
-		.registry
-		.get(
-			&aidash_domain::tenancy::TenantName::new("acme").unwrap(),
-			"model",
-			"1.0.1",
-		)
-		.await
-		.unwrap();
-	let model = serde_json::from_value(entry.config).unwrap();
-	use aidash_domain::provider::{ContentPart, ModelContext, ModelRequest};
-	let request = aidash_application::execution::media::admission_request(
-		&model,
-		json!({"run_message":""}),
-		vec![
-			ContentPart::Text(short_label),
-			ContentPart::Audio {
-				format: "wav".into(),
-				bytes: vec![],
-			},
-		],
-	);
-	let run_request = ModelRequest {
-		context: ModelContext::Native(aidash_domain::projection::native::native_context(
-			&Default::default(),
-			&Value::Null,
-		)),
-		..request.clone()
-	};
-	let framing = request
-		.estimated_total_tokens()
-		.max(run_request.estimated_total_tokens());
-	// Leave a little room for the short label while the 255-byte filename
-	// pushes the same audio beyond the Run batch or the media check budget.
-	let audio_tokens = (f.run_message_limit(&run).await.unwrap() * 4)
-		.checked_sub(framing + 16)
-		.unwrap();
-	let audio = wav_bytes(audio_tokens * 16);
+	let audio = wav_bytes(1_000_000);
 	let long = upload(app, member, &thread, &long_name, "audio/wav", &audio).await;
 	let short = upload(app, member, &thread, short_name, "audio/wav", &audio).await;
 	let path = format!("/api/executions/{}/message", run.id);
-	let (status, rejected) = common::post(
+	let (status, accepted) = common::post(
 		app,
 		member,
 		&path,
 		json!({"content":"", "idempotency_key":Uuid::new_v4(), "attachment_ids":[long["id"]]}),
 	)
 	.await;
-	assert_eq!(status, 400, "{rejected}");
-	assert!(
-		rejected["error"]
-			.as_str()
-			.unwrap()
-			.contains("context window")
-	);
-	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	assert_eq!(status, 200, "{accepted}");
 	let (status, sent) = common::post(
 		app,
 		member,
@@ -369,7 +320,7 @@ async fn verify_attachment_labels_count_toward_admission(
 			.await
 			.unwrap()
 			.len(),
-		1
+		2
 	);
 }
 
@@ -1062,7 +1013,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 	))
 	.await;
 	Box::pin(verify_expired_route_retry(&app, &f, &worker, &member)).await;
-	Box::pin(verify_attachment_labels_count_toward_admission(
+	Box::pin(verify_attachment_labels_do_not_gate_inference(
 		&app, &f, &member,
 	))
 	.await;
@@ -1208,7 +1159,15 @@ fn media_router(
 					.filter(|part| part["type"] == "image_url")
 					.count();
 				let no_tools = body.get("tools").is_none();
+				let audio_count = chat_media_parts(&body)
+					.iter()
+					.filter(|part| part["type"] == "input_audio")
+					.count();
 				sent.send(body).unwrap();
+				if audio_count > 1 {
+					return reinhardt::Response::new(http::StatusCode::PAYLOAD_TOO_LARGE)
+						.with_json(&json!({})).unwrap();
+				}
 				if image_count == 5 && empty_media_observation.swap(false, Ordering::SeqCst) {
 					assert!(no_tools, "media intake must not advertise task tools");
 					return reinhardt::Response::ok().with_json(&json!({"choices":[{"finish_reason":"tool_calls","message":{"content":null,"tool_calls":[{"id":"ignored-media-call","function":{"name":"thread_read","arguments":"{}"}}]}}],"usage":{"prompt_tokens":10,"completion_tokens":2}})).unwrap();
