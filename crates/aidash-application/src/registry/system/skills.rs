@@ -90,7 +90,7 @@ pub fn definitions() -> Result<Vec<Entry>> {
 /// files (`SKILL.md` plus sorted chapter files, each framed as `<name>\0<bytes>\0`).
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.0.0";
 pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
-	"336fdfd17bcdcccf2925feaa66f787c49f43420df13f740a1545a00e048d4436";
+	"9eb31750f1081614c729fad4531d8904ab095b2265d39597efd461031ffc6d61";
 
 pub fn configuring_apps_and_scripts() -> Result<Entry> {
 	let mut files = Vec::new();

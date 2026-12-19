@@ -3,23 +3,69 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from . import records
 from .client import AidashError, AppClient, get_client
 
-_DEFAULT_PAGE_SELECTION = "items total limit offset"
-_DEFAULT_OBJECT_SELECTION = "data"
+_DEFAULT_TASKS_SELECTION = (
+    "items { id threadId node threadTitle cardNumber parentId title status "
+    "kanbanColumn assignedAgent createdBy startedByDuty deadline createdAt updatedAt } "
+    "total limit offset"
+)
+_DEFAULT_RUNS_SELECTION = (
+    "items { id taskId threadId node agentId agentVersion status control "
+    "startedAt endedAt costNanocredits unpricedCalls outputs { kind id } outputsHidden } "
+    "total limit offset"
+)
+_DEFAULT_DRIVE_SELECTION = (
+    "files { id driveId node path version size mediaType digest indexed contentUrl } "
+    "total limit offset "
+    "versions { id driveId node version author taskId createdAt }"
+)
+_DEFAULT_PEOPLE_SELECTION = (
+    "members { subject displayName avatarUrl nodeRoles isTenantAdministrator } "
+    "agents { node id version name description }"
+)
+_DEFAULT_DUTIES_SELECTION = (
+    "items { id node threadId name enabled halt requester "
+    "triggers { id kind fromNode node topic collectionName whileBusy schedule timeZone everySeconds } "
+    "firings { id triggerId source occurredAt outcome taskId runId } } "
+    "total limit offset"
+)
+_DEFAULT_DECISIONS_SELECTION = (
+    "items { id kind node cardThreadId cardNumber waitingSince waitingSeconds link } "
+    "total limit offset"
+)
+_DEFAULT_SPEND_SELECTION = (
+    "items { id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits "
+    "spentNanocredits unpricedCalls standing windowStart nextReset } "
+    "total limit offset"
+)
+_DEFAULT_SETTINGS_SELECTION = (
+    "viewer { subject displayName timeZone locale } "
+    "tenant { name label defaultTimeZone } "
+    "nodes { name label isDefault defaultTimeZone } "
+    "budgets { id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits standing }"
+)
+
+
+def _validate_non_negative_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise AidashError(f"{name} must be a non-negative integer", code="INVALID")
+    return value
 
 
 def _query_kind(
     field: str,
     *,
     node: str | None = None,
+    version: int | None = None,
     filter: dict[str, Any] | None = None,
+    sort: Sequence[dict[str, Any]] | None = None,
     limit: int | None = None,
     offset: int | None = None,
-    selection: str = _DEFAULT_PAGE_SELECTION,
+    selection: str,
     require_node: bool = False,
     client: AppClient | None = None,
 ) -> Any:
@@ -32,10 +78,18 @@ def _query_kind(
         arg_defs.append("$node: String")
         call_args.append("node: $node")
         variables["node"] = resolved_node
+    if version is not None:
+        arg_defs.append("$version: Int")
+        call_args.append("version: $version")
+        variables["version"] = _validate_non_negative_int(version, "version")
     if filter is not None:
         arg_defs.append("$filter: JSON")
         call_args.append("filter: $filter")
         variables["filter"] = filter
+    if sort is not None:
+        arg_defs.append("$sort: [SortSpecInput!]")
+        call_args.append("sort: $sort")
+        variables["sort"] = list(sort)
     if limit is not None:
         arg_defs.append("$limit: Int")
         call_args.append("limit: $limit")
@@ -56,9 +110,10 @@ def tasks(
     *,
     node: str | None = None,
     filter: dict[str, Any] | None = None,
+    sort: Sequence[dict[str, Any]] | None = None,
     limit: int | None = None,
     offset: int | None = None,
-    selection: str = _DEFAULT_PAGE_SELECTION,
+    selection: str = _DEFAULT_TASKS_SELECTION,
     client: AppClient | None = None,
 ) -> Any:
     """Read Tasks and Cards (`aidash:tasks` Declared Effect, #1866)."""
@@ -66,6 +121,7 @@ def tasks(
         "tasks",
         node=node,
         filter=filter,
+        sort=sort,
         limit=limit,
         offset=offset,
         selection=selection,
@@ -77,9 +133,10 @@ def runs(
     *,
     node: str | None = None,
     filter: dict[str, Any] | None = None,
+    sort: Sequence[dict[str, Any]] | None = None,
     limit: int | None = None,
     offset: int | None = None,
-    selection: str = _DEFAULT_PAGE_SELECTION,
+    selection: str = _DEFAULT_RUNS_SELECTION,
     client: AppClient | None = None,
 ) -> Any:
     """Read Run statuses, timings, costs, and output refs (`aidash:runs`, #1866)."""
@@ -87,6 +144,7 @@ def runs(
         "runs",
         node=node,
         filter=filter,
+        sort=sort,
         limit=limit,
         offset=offset,
         selection=selection,
@@ -97,17 +155,21 @@ def runs(
 def drive(
     *,
     node: str | None = None,
+    version: int | None = None,
     filter: dict[str, Any] | None = None,
+    sort: Sequence[dict[str, Any]] | None = None,
     limit: int | None = None,
     offset: int | None = None,
-    selection: str = _DEFAULT_PAGE_SELECTION,
+    selection: str = _DEFAULT_DRIVE_SELECTION,
     client: AppClient | None = None,
 ) -> Any:
     """Read Drive files and Drive Version metadata (`aidash:drive`, #1866)."""
     return _query_kind(
         "drive",
         node=node,
+        version=version,
         filter=filter,
+        sort=sort,
         limit=limit,
         offset=offset,
         selection=selection,
@@ -116,42 +178,37 @@ def drive(
 
 
 def drive_content(
-    version_id: str,
+    path: str,
     *,
     node: str | None = None,
+    version: int | None = None,
     dest: str | Path | None = None,
     client: AppClient | None = None,
 ) -> bytes | dict[str, Any]:
-    """Stream Drive Version content from `GET /api/app/drive/content` (`aidash:drive`).
+    """Stream Drive file content from `GET /api/app/drive/content` (`aidash:drive`).
 
     Pass `dest` to stream directly to disk (handles files larger than 16 MiB).
     """
-    if not version_id:
-        raise AidashError("version_id is required", code="INVALID")
+    if not path:
+        raise AidashError("path is required", code="INVALID")
     c = client or get_client()
-    params: dict[str, Any] = {"version_id": version_id}
-    resolved_node = c.resolve_node(node, required=False)
-    if resolved_node is not None:
-        params["node"] = resolved_node
+    resolved_node = c.resolve_node(node, required=True)
+    params: dict[str, Any] = {"node": resolved_node, "path": path}
+    if version is not None:
+        params["version"] = _validate_non_negative_int(version, "version")
     return c.get_content("/api/app/drive/content", params=params, dest=dest)
 
 
 def people(
     *,
     node: str | None = None,
-    filter: dict[str, Any] | None = None,
-    limit: int | None = None,
-    offset: int | None = None,
-    selection: str = _DEFAULT_PAGE_SELECTION,
+    selection: str = _DEFAULT_PEOPLE_SELECTION,
     client: AppClient | None = None,
 ) -> Any:
     """Read member display info and approved Agents (`aidash:people`, #1866)."""
     return _query_kind(
         "people",
         node=node,
-        filter=filter,
-        limit=limit,
-        offset=offset,
         selection=selection,
         client=client,
     )
@@ -161,9 +218,10 @@ def duties(
     *,
     node: str | None = None,
     filter: dict[str, Any] | None = None,
+    sort: Sequence[dict[str, Any]] | None = None,
     limit: int | None = None,
     offset: int | None = None,
-    selection: str = _DEFAULT_PAGE_SELECTION,
+    selection: str = _DEFAULT_DUTIES_SELECTION,
     client: AppClient | None = None,
 ) -> Any:
     """Read Duty definitions and firings without event payloads (`aidash:duties`, #1866)."""
@@ -171,6 +229,7 @@ def duties(
         "duties",
         node=node,
         filter=filter,
+        sort=sort,
         limit=limit,
         offset=offset,
         selection=selection,
@@ -182,9 +241,10 @@ def decisions(
     *,
     node: str | None = None,
     filter: dict[str, Any] | None = None,
+    sort: Sequence[dict[str, Any]] | None = None,
     limit: int | None = None,
     offset: int | None = None,
-    selection: str = _DEFAULT_PAGE_SELECTION,
+    selection: str = _DEFAULT_DECISIONS_SELECTION,
     client: AppClient | None = None,
 ) -> Any:
     """Read the acting person's pending decisions (`aidash:decisions`, #1866)."""
@@ -192,6 +252,7 @@ def decisions(
         "decisions",
         node=node,
         filter=filter,
+        sort=sort,
         limit=limit,
         offset=offset,
         selection=selection,
@@ -203,9 +264,10 @@ def spend(
     *,
     node: str | None = None,
     filter: dict[str, Any] | None = None,
+    sort: Sequence[dict[str, Any]] | None = None,
     limit: int | None = None,
     offset: int | None = None,
-    selection: str = _DEFAULT_PAGE_SELECTION,
+    selection: str = _DEFAULT_SPEND_SELECTION,
     client: AppClient | None = None,
 ) -> Any:
     """Read spend and Budget use within the reader's view (`aidash:spend`, #1866)."""
@@ -213,6 +275,7 @@ def spend(
         "spend",
         node=node,
         filter=filter,
+        sort=sort,
         limit=limit,
         offset=offset,
         selection=selection,
@@ -223,7 +286,7 @@ def spend(
 def settings(
     *,
     node: str | None = None,
-    selection: str = _DEFAULT_OBJECT_SELECTION,
+    selection: str = _DEFAULT_SETTINGS_SELECTION,
     client: AppClient | None = None,
 ) -> Any:
     """Read allowlisted viewer, Tenant, and Node settings (`aidash:settings`, #1866)."""

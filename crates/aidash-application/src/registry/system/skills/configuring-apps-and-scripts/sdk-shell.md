@@ -37,9 +37,10 @@ Pass either `--collection NAME` or `--collection-id ID`, never both.
 
 ## Read-only Aidash data (`aidash data <kind>`)
 
-- `aidash data <tasks|runs|drive|people|duties|decisions|spend> [--node NODE] [--filter JSON] [--limit N] [--offset N] [--selection GQL]`
-- `aidash data settings [--node NODE] [--selection GQL]`
-- `aidash data drive-content --version-id UUID [--node NODE] [--out PATH]` (also accepts `drive_content`; omit `--out` to stream bytes to stdout, or pass `--out PATH` for files larger than 16 MiB).
+- `aidash data <tasks|runs|duties|decisions|spend> [--node NODE] [--filter JSON] [--sort JSON] [--limit N] [--offset N] [--selection GQL]`
+- `aidash data drive [--node NODE] [--version N] [--filter JSON] [--sort JSON] [--limit N] [--offset N] [--selection GQL]`
+- `aidash data <people|settings> [--node NODE] [--selection GQL]`
+- `aidash data drive-content --path PATH [--node NODE] [--version N] [--out PATH]` (also accepts `drive_content`; omit `--out` to stream bytes to stdout, or pass `--out PATH` for files larger than 16 MiB).
 
 ## Events, tools, models, and Agents
 
