@@ -227,6 +227,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 	model: &ModelConfig,
 ) -> Result<HumanMediaBatch> {
 	let mut parts = Vec::new();
+	let mut documents = Vec::new();
 	let mut accepted: Vec<(i64, Uuid, crate::ports::execution::media::MediaAttachment)> =
 		Vec::new();
 	let mut references = Vec::new();
@@ -257,6 +258,15 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			if format!("{:x}", Sha256::digest(&attachment.content)) != attachment.sha256 {
 				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 			}
+			if !attachment.media_type.starts_with("image/")
+				&& !attachment.media_type.starts_with("audio/")
+			{
+				documents.push(ContentPart::Text(format!(
+					"Run message {seq} attachment: {:?} ({} bytes). Open with file_read attachment_id={}",
+					attachment.filename, attachment.size_bytes, attachment.id
+				)));
+				continue;
+			}
 			// Preserve the domain's MIME and signature error even if no route
 			// accepts this attachment.
 			ContentPart::from_media(&attachment.media_type, attachment.content.clone())?;
@@ -274,7 +284,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 			has_more = true;
 			break;
 		};
-		let mut proposed = Vec::new();
+		let mut proposed = documents.clone();
 		let mut proposed_references = Vec::with_capacity(accepted.len());
 		for (index, (sequence, message_id, attachment)) in accepted.iter().enumerate() {
 			let wav = choice[index];
