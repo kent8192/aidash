@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="htmx-config"
+      content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"409","swap":true,"error":false},{"code":"422","swap":true,"error":false},{"code":"[45]..","swap":true,"error":true}]}'
+    />
+    <title>Reports</title>
+    <link rel="stylesheet" href="/_aidash/theme.css" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script
+      src="https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js"
+      integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"
+      crossorigin="anonymous"
+      defer
+    ></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/htmx-ext-sse@2.2.4/dist/sse.min.js"
+      integrity="sha384-A986SAtodyH8eg8x8irJnYUk7i9inVQqYigD6qZ9evobksGNIXfeFvDwLSHcp31N"
+      crossorigin="anonymous"
+      defer
+    ></script>
+    <script src="/_aidash/bridge.js" defer></script>
+    <script src="/reports.js" defer></script>
+  </head>
+  <body hx-ext="sse" sse-connect="/_aidash/events">
+    <div class="rp-frame">
+      <main
+        id="app-content"
+        class="rp-main"
+        hx-get="/view"
+        hx-trigger="load, sse:data_change, rp-refresh from:body"
+        hx-swap="innerHTML"
+        aria-live="polite"
+      >
+        <section class="rp-skeleton" aria-label="Loading Reports">
+          <div class="rp-skeleton-header">
+            <div class="rp-skel-bar rp-skel-title"></div>
+            <div class="rp-skel-bar rp-skel-pill"></div>
+          </div>
+          <div class="rp-skeleton-surface">
+            <div class="rp-skel-bar rp-skel-row"></div>
+            <div class="rp-skel-bar rp-skel-row"></div>
+            <div class="rp-skel-bar rp-skel-row"></div>
+            <div class="rp-skel-bar rp-skel-row rp-skel-short"></div>
+          </div>
+          <p class="rp-skeleton-caption">Starting Reports...</p>
+        </section>
+      </main>
+      <div id="drawer-slot" class="rp-drawer-slot" aria-live="polite"></div>
+    </div>
+  </body>
+</html>
