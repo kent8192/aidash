@@ -374,7 +374,7 @@ impl Plugin {
 			}
 			ToolConfig::Native { .. } => Err(Error::Invalid("unknown native tool".into())),
 			ToolConfig::Http { secret_owner, .. } | ToolConfig::Mcp { secret_owner, .. } => {
-				let preinstalled = crate::registry::system::is_preinstalled(&self.entry);
+				let preinstalled = crate::registry::system::is_external_preinstalled(&self.entry);
 				let (endpoint, tool_name, kind, secret) = match &self.config {
 					ToolConfig::Mcp {
 						endpoint,

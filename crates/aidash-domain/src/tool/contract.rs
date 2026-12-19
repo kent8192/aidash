@@ -614,6 +614,10 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "thread_read"
 		| "thread_observe"
 		| "thread_search"
+		| "memory_list"
+		| "memory_grep"
+		| "memory_read"
+		| "memory_amend"
 		| "memory_recall"
 		| "memory_reflect"
 		| "memory_repl"
@@ -771,6 +775,19 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		"attachment_copy" => {
 			auth.flag = Some(AgentFlag::WorkspaceRetrieval);
 			auth.core = Some(CorePermission::Files);
+			contract.disclosure = DisclosureBoundary::Local;
+		}
+		op if super::preinstalled::MEMORY_LOOKUP.contains(&op) => {
+			auth.requirements
+				.push(resource("memory.read", "memory", Agent));
+			behavior.effect = ToolEffect::ReadOnly;
+			behavior.concurrency = Concurrency::SharedRead;
+			contract.disclosure = DisclosureBoundary::Local;
+		}
+		super::preinstalled::MEMORY_AMEND => {
+			auth.requirements
+				.push(resource("memory.write", "memory", Agent));
+			behavior.effect = ToolEffect::Idempotent;
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		"memory_mutate" => {
@@ -1069,6 +1086,10 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"thread_read",
 	"thread_observe",
 	"thread_search",
+	"memory_list",
+	"memory_grep",
+	"memory_read",
+	"memory_amend",
 	"memory_recall",
 	"memory_reflect",
 	"memory_repl",
@@ -1401,6 +1422,10 @@ mod tests {
 				"thread_read",
 				"thread_observe",
 				"thread_search",
+				"memory_list",
+				"memory_grep",
+				"memory_read",
+				"memory_amend",
 				"memory_recall",
 				"memory_reflect",
 				"memory_repl",

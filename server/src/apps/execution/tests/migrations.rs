@@ -1013,10 +1013,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(
-		head("registry"),
-		["0128_merge_topology_and_external_agent_descriptor"]
-	);
+	assert_eq!(head("registry"), ["0129_internal_preinstalled_tools"]);
 	assert_eq!(
 		head("identity"),
 		["0181_merge_topology_and_model_relations"]
@@ -11416,6 +11413,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 				"registry",
 				"0128_merge_topology_and_external_agent_descriptor",
 			),
+			("registry", "0129_internal_preinstalled_tools"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -11648,16 +11646,18 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 	.execute(&pool)
 	.await
 	.unwrap();
-	let entries = aidash_application::registry::system::entries(
+	let entries = aidash_application::registry::system::pinned_declarations(
 		&aidash_server::bootstrap::registry_validation(),
 		"aidash://local",
 	)
-	.unwrap();
+	.unwrap()
+	.collect::<Vec<_>>();
 	for (operation, name) in [
 		("playbook_search", "0121_playbook_tools"),
 		("playbook_draft", "0123_playbook_draft_tool"),
 		("event_emit", "0124_event_emit_tools"),
 		("queue_wave_read", "0126_queue_wave_read"),
+		("memory_amend", "0129_internal_preinstalled_tools"),
 	] {
 		let entry = entries
 			.iter()
