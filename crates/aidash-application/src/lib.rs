@@ -3,6 +3,7 @@ pub mod accounts;
 pub mod authorization;
 pub mod browser;
 pub mod catalog;
+pub mod collections;
 pub mod connection_calls;
 pub mod connection_wait;
 pub mod context;

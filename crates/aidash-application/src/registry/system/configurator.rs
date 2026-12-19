@@ -39,6 +39,7 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 		"event_cancel",
 	]
 	.iter()
+	.chain(super::COLLECTION_TOOLS)
 	.chain(aidash_domain::tool::configurator::TOOLS)
 	{
 		bindings.push(
@@ -107,6 +108,7 @@ mod tests {
 			.iter()
 			.chain([&aidash_domain::browser::HANDOVER_TOOL])
 			.chain(["event_emit", "event_cancel"].iter())
+			.chain(super::super::COLLECTION_TOOLS.iter())
 		{
 			assert!(
 				bindings
@@ -122,6 +124,9 @@ mod tests {
 			assert!(text.contains("setting_request"));
 		}
 		assert!(guidance.contains("event_emit") && guidance.contains("event_cancel"));
+		for tool in super::super::COLLECTION_TOOLS {
+			assert!(guidance.contains(tool), "{tool}");
+		}
 		// The fallback is last: the guide asks for a key only after the browser failed.
 		assert!(guidance.contains("Only if creating or saving the key fails"));
 	}
