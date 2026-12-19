@@ -5,7 +5,7 @@ fn the_session_cookie_is_host_only_and_framed_cross_site() {
 	let cookie = session_cookie("secret", 3600);
 	assert_eq!(
 		cookie,
-		"__Host-aidash-preview=secret; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=None"
+		"__Host-aidash-preview=secret; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=None; Partitioned"
 	);
 	assert!(cookie.contains("__Host-"));
 	assert!(!cookie.contains("Domain"));
@@ -13,6 +13,7 @@ fn the_session_cookie_is_host_only_and_framed_cross_site() {
 	assert!(cookie.contains("Secure"));
 	assert!(cookie.contains("HttpOnly"));
 	assert!(cookie.contains("SameSite=None"));
+	assert!(cookie.contains("Partitioned"));
 }
 
 #[test]
@@ -58,6 +59,22 @@ impl Authority for Fake {
 		_: &str,
 		_: bool,
 	) -> aidash_application::Result<Option<aidash_application::preview::Proxy>> {
+		Ok(None)
+	}
+	async fn app(
+		&self,
+		_: &str,
+		_: &str,
+		_: &str,
+		_: &str,
+	) -> aidash_application::Result<Option<aidash_application::preview::AppProxyTarget>> {
+		Ok(None)
+	}
+	async fn app_events(
+		&self,
+		_: &str,
+		_: &str,
+	) -> aidash_application::Result<Option<aidash_application::preview::AppEventStream>> {
 		Ok(None)
 	}
 	async fn served(
@@ -121,6 +138,7 @@ async fn a_ticket_exchange_sets_the_host_only_cookie_and_redirects() {
 	assert!(cookie.contains("SameSite=None"));
 	assert!(cookie.contains("Secure"));
 	assert!(cookie.contains("HttpOnly"));
+	assert!(cookie.contains("Partitioned"));
 	assert!(!cookie.contains("Domain"));
 }
 
@@ -231,8 +249,31 @@ fn a_forwarded_request_never_carries_the_viewer_s_cookies() {
 	] {
 		assert!(!forwarded_request_header(name), "{name}");
 	}
-	for name in ["accept", "content-type", "range", "if-none-match"] {
+	for name in [
+		"accept",
+		"content-type",
+		"range",
+		"if-none-match",
+		"hx-request",
+		"hx-boosted",
+		"hx-current-url",
+		"hx-history-restore-request",
+		"hx-prompt",
+		"hx-target",
+		"hx-trigger",
+		"hx-trigger-name",
+		"last-event-id",
+	] {
 		assert!(forwarded_request_header(name), "{name}");
+	}
+	for name in [
+		"x-aidash-viewer-token",
+		"x-aidash-placement-id",
+		"x-aidash-app-id",
+		"x-aidash-app-version",
+		"x-aidash-node",
+	] {
+		assert!(!forwarded_request_header(name), "{name}");
 	}
 }
 
@@ -246,6 +287,7 @@ fn a_pod_response_may_not_replace_the_confinement_headers() {
 		"cross-origin-resource-policy",
 		"cross-origin-opener-policy",
 		"origin-agent-cluster",
+		"x-aidash-viewer-token",
 	] {
 		assert!(!forwarded_response_header(name), "{name}");
 	}
@@ -491,4 +533,747 @@ async fn a_connection_naming_another_preview_is_misdirected() {
 	let (head, body) = get(&mut viewer, "b.preview.test").await;
 	assert!(head.starts_with("http/1.1 421"), "{head}");
 	assert_eq!(body, "preview_misdirected");
+}
+
+struct AppAuthority {
+	target: Option<aidash_application::preview::AppProxyTarget>,
+	events: Option<aidash_application::preview::AppEventStream>,
+	revoked: bool,
+	live_calls: std::sync::atomic::AtomicUsize,
+	app_calls: std::sync::atomic::AtomicUsize,
+	event_calls: std::sync::atomic::AtomicUsize,
+	served: Mutex<Vec<(String, u64)>>,
+}
+
+impl AppAuthority {
+	fn new(
+		target: Option<aidash_application::preview::AppProxyTarget>,
+		events: Option<aidash_application::preview::AppEventStream>,
+	) -> Self {
+		Self {
+			target,
+			events,
+			revoked: false,
+			live_calls: std::sync::atomic::AtomicUsize::new(0),
+			app_calls: std::sync::atomic::AtomicUsize::new(0),
+			event_calls: std::sync::atomic::AtomicUsize::new(0),
+			served: Mutex::new(Vec::new()),
+		}
+	}
+}
+
+#[async_trait]
+impl Authority for AppAuthority {
+	async fn exchange(&self, _: &str, _: &str) -> aidash_application::Result<Exchange> {
+		Err(aidash_application::Error::Forbidden)
+	}
+	async fn view(&self, _: &str, _: &str, _: &str) -> aidash_application::Result<Page> {
+		Err(aidash_application::Error::NotFound("file".into()))
+	}
+	async fn live(&self, _: &str, _: &str, _: bool) -> aidash_application::Result<Option<Proxy>> {
+		self.live_calls.fetch_add(1, Ordering::Relaxed);
+		Ok(None)
+	}
+	async fn app(
+		&self,
+		_: &str,
+		_: &str,
+		_: &str,
+		_: &str,
+	) -> aidash_application::Result<Option<aidash_application::preview::AppProxyTarget>> {
+		self.app_calls.fetch_add(1, Ordering::Relaxed);
+		if self.revoked {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		Ok(self.target.clone())
+	}
+	async fn app_events(
+		&self,
+		_: &str,
+		_: &str,
+	) -> aidash_application::Result<Option<aidash_application::preview::AppEventStream>> {
+		self.event_calls.fetch_add(1, Ordering::Relaxed);
+		if self.revoked {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		Ok(self.events.clone())
+	}
+	async fn served(
+		&self,
+		tenant: &str,
+		_: uuid::Uuid,
+		bytes: u64,
+	) -> aidash_application::Result<()> {
+		self.served.lock().unwrap().push((tenant.into(), bytes));
+		Ok(())
+	}
+}
+
+fn sample_app_events(frame_ancestor: &str) -> aidash_application::preview::AppEventStream {
+	aidash_application::preview::AppEventStream {
+		preview_id: uuid::Uuid::from_u128(1),
+		placement_id: uuid::Uuid::from_u128(2),
+		app_version_id: uuid::Uuid::from_u128(3),
+		tenant: "acme".into(),
+		session: uuid::Uuid::from_u128(4),
+		frame_ancestor: frame_ancestor.into(),
+		cdn_allowlist: vec!["cdn.jsdelivr.net".into()],
+		subject: "alice".into(),
+		declared_kinds: vec![aidash_domain::app_api::AidashDataKind::Tasks],
+		allowed_nodes: vec![aidash_domain::nodes::NodeName::parse("brave-otter-k3m9q2xa").unwrap()],
+	}
+}
+
+fn sample_app_target(
+	upstream: String,
+	static_asset: Option<aidash_application::preview::AppStaticAsset>,
+) -> aidash_application::preview::AppProxyTarget {
+	aidash_application::preview::AppProxyTarget {
+		preview_id: uuid::Uuid::from_u128(1),
+		placement_id: uuid::Uuid::from_u128(2),
+		app_version_id: uuid::Uuid::from_u128(3),
+		tenant: "acme".into(),
+		session: uuid::Uuid::from_u128(4),
+		frame_ancestor: "https://dashboard.example".into(),
+		cdn_allowlist: vec!["cdn.jsdelivr.net".into()],
+		upstream,
+		viewer_token: "minted-viewer-token".into(),
+		read_only: false,
+		static_asset,
+	}
+}
+
+fn header_map(pairs: &[(&str, &str)]) -> hyper::HeaderMap {
+	let mut map = hyper::HeaderMap::new();
+	for (name, value) in pairs {
+		let name = hyper::header::HeaderName::from_bytes(name.as_bytes()).unwrap();
+		let value = header::HeaderValue::from_str(value).unwrap();
+		map.append(name, value);
+	}
+	map
+}
+
+fn assert_isolation_headers(headers: &hyper::HeaderMap) {
+	assert_eq!(headers["cross-origin-resource-policy"], "same-origin");
+	assert_eq!(headers["cross-origin-opener-policy"], "same-origin");
+	assert_eq!(headers["origin-agent-cluster"], "?1");
+	assert!(!headers.contains_key("x-aidash-viewer-token"));
+}
+
+#[tokio::test]
+async fn cookie_drop_in_iframe_returns_escaped_night_ops_html_fallback() {
+	let authority = AppAuthority::new(None, None);
+	for headers in [
+		header_map(&[("sec-fetch-dest", "iframe")]),
+		header_map(&[("sec-fetch-site", "cross-site")]),
+	] {
+		let response = dispatch_with_headers(
+			&authority,
+			Some("app.aidashusercontent.app"),
+			&hyper::Method::GET,
+			"/items/<script>\"x",
+			"token=secret123",
+			&headers,
+		)
+		.await;
+		let (status, response_headers, bytes) = body(response).await;
+		let html = String::from_utf8(bytes).unwrap();
+		assert_eq!(status, StatusCode::FORBIDDEN);
+		assert_eq!(
+			response_headers[header::CONTENT_TYPE],
+			"text/html; charset=utf-8"
+		);
+		assert_eq!(response_headers[header::CACHE_CONTROL], "no-store");
+		assert_eq!(response_headers["referrer-policy"], "no-referrer");
+		assert_eq!(response_headers["x-content-type-options"], "nosniff");
+		assert!(
+			!response_headers["content-security-policy"]
+				.to_str()
+				.unwrap()
+				.contains("frame-ancestors 'none'")
+		);
+		assert_isolation_headers(&response_headers);
+		assert!(html.contains("#0d0f12"), "{html}");
+		assert!(html.contains("#b5e655"), "{html}");
+		assert!(html.contains("Open in new tab"), "{html}");
+		assert!(html.contains("target=\"_blank\""), "{html}");
+		assert!(html.contains("rel=\"noopener noreferrer\""), "{html}");
+		assert!(
+			html.contains("href=\"https://app.aidashusercontent.app/items/&lt;script&gt;&quot;x\""),
+			"{html}"
+		);
+		assert!(!html.contains("<script>"), "{html}");
+		assert!(!html.contains("secret123"), "{html}");
+	}
+	let response = dispatch_with_headers(
+		&authority,
+		Some("evil.test/@foo"),
+		&hyper::Method::GET,
+		"/items?secret=xyz",
+		"",
+		&header_map(&[("sec-fetch-dest", "iframe")]),
+	)
+	.await;
+	let (_, _, bytes) = body(response).await;
+	let html = String::from_utf8(bytes).unwrap();
+	assert!(html.contains("href=\"/\""), "{html}");
+	assert!(!html.contains("xyz"), "{html}");
+	assert_eq!(authority.app_calls.load(Ordering::Relaxed), 0);
+	assert_eq!(authority.event_calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn app_write_guard_requires_single_same_origin_sec_fetch_site() {
+	for method in [
+		hyper::Method::POST,
+		hyper::Method::PUT,
+		hyper::Method::PATCH,
+		hyper::Method::DELETE,
+	] {
+		let authority =
+			AppAuthority::new(Some(sample_app_target("127.0.0.1:1".into(), None)), None);
+		for bad_headers in [
+			header_map(&[("cookie", "__Host-aidash-preview=session")]),
+			header_map(&[
+				("cookie", "__Host-aidash-preview=session"),
+				("sec-fetch-site", "cross-site"),
+			]),
+			header_map(&[
+				("cookie", "__Host-aidash-preview=session"),
+				("sec-fetch-site", "none"),
+			]),
+			header_map(&[
+				("cookie", "__Host-aidash-preview=session"),
+				("sec-fetch-site", "same-site"),
+			]),
+			header_map(&[
+				("cookie", "__Host-aidash-preview=session"),
+				("sec-fetch-site", "same-origin"),
+				("sec-fetch-site", "cross-site"),
+			]),
+		] {
+			let response = dispatch_with_headers(
+				&authority,
+				Some("app.aidashusercontent.app"),
+				&method,
+				"/records",
+				"",
+				&bad_headers,
+			)
+			.await;
+			assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method}");
+		}
+		assert_eq!(
+			authority.app_calls.load(Ordering::Relaxed),
+			0,
+			"{method} must fail before minting a write token"
+		);
+
+		let ok_response = dispatch_with_headers(
+			&authority,
+			Some("app.aidashusercontent.app"),
+			&method,
+			"/records",
+			"",
+			&header_map(&[
+				("cookie", "__Host-aidash-preview=session"),
+				("sec-fetch-site", " Same-Origin "),
+			]),
+		)
+		.await;
+		let (_, _, bytes) = body(ok_response).await;
+		assert_eq!(
+			String::from_utf8(bytes).unwrap(),
+			"app proxy under test",
+			"{method} with same-origin must reach app authority"
+		);
+		assert_eq!(authority.app_calls.load(Ordering::Relaxed), 1);
+	}
+}
+
+#[tokio::test]
+async fn reserved_theme_and_bridge_routes_bypass_live_and_app_pods() {
+	let events = sample_app_events("https://dashboard.example");
+	let authority = AppAuthority::new(None, Some(events));
+	let expected_csp = aidash_domain::preview::app_content_security_policy(
+		"https://dashboard.example",
+		&["cdn.jsdelivr.net".into()],
+	);
+
+	let theme = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/_aidash/theme.css",
+		"",
+		&header_map(&[("cookie", "__Host-aidash-preview=session")]),
+	)
+	.await;
+	let (status, headers, bytes) = body(theme).await;
+	let css = String::from_utf8(bytes).unwrap();
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(headers[header::CONTENT_TYPE], "text/css; charset=utf-8");
+	assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=60");
+	assert_eq!(headers["content-security-policy"], expected_csp.as_str());
+	assert_isolation_headers(&headers);
+	assert!(css.contains("[data-theme=\"dark\"]"), "{css}");
+	assert!(css.contains("[data-theme=\"light\"]"), "{css}");
+	assert!(css.contains("--color-base-100: #0d0f12;"), "{css}");
+	assert!(css.contains("--color-base-100: #f3f5f7;"), "{css}");
+	assert!(css.contains("--color-primary: #b5e655;"), "{css}");
+
+	let theme_head = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::HEAD,
+		"/_aidash/theme.css",
+		"",
+		&header_map(&[("cookie", "__Host-aidash-preview=session")]),
+	)
+	.await;
+	let (status, head_headers, head_bytes) = body(theme_head).await;
+	assert_eq!(status, StatusCode::OK);
+	assert!(head_bytes.is_empty());
+	assert_eq!(
+		head_headers[header::CONTENT_LENGTH]
+			.to_str()
+			.unwrap()
+			.parse::<usize>()
+			.unwrap(),
+		css.len()
+	);
+
+	let bridge = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/_aidash/bridge.js",
+		"",
+		&header_map(&[("cookie", "__Host-aidash-preview=session")]),
+	)
+	.await;
+	let (status, headers, bytes) = body(bridge).await;
+	let js = String::from_utf8(bytes).unwrap();
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(
+		headers[header::CONTENT_TYPE],
+		"text/javascript; charset=utf-8"
+	);
+	assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=60");
+	assert_eq!(headers["content-security-policy"], expected_csp.as_str());
+	assert_isolation_headers(&headers);
+	assert!(
+		js.contains("const ALLOWED_ORIGIN = \"https://dashboard.example\";"),
+		"{js}"
+	);
+	assert!(js.contains("aidash:context"), "{js}");
+	assert!(js.contains("aidash:navigate"), "{js}");
+	assert!(js.contains("aidash:open"), "{js}");
+	assert!(js.contains("HIDDEN_CLOSE_MS = 5 * 60 * 1000;"), "{js}");
+	assert!(js.contains("placementId"), "{js}");
+	assert!(!js.contains("settings"), "{js}");
+
+	let bad_method = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::POST,
+		"/_aidash/theme.css",
+		"",
+		&header_map(&[
+			("cookie", "__Host-aidash-preview=session"),
+			("sec-fetch-site", "same-origin"),
+		]),
+	)
+	.await;
+	assert_eq!(bad_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+	let unknown = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/_aidash/unknown",
+		"",
+		&header_map(&[("cookie", "__Host-aidash-preview=session")]),
+	)
+	.await;
+	assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+
+	assert_eq!(authority.live_calls.load(Ordering::Relaxed), 0);
+	assert_eq!(authority.app_calls.load(Ordering::Relaxed), 0);
+	assert_eq!(authority.event_calls.load(Ordering::Relaxed), 3);
+
+	let bad_origin = AppAuthority::new(None, Some(sample_app_events("javascript:alert(1)")));
+	let refused_bridge = dispatch_with_headers(
+		&bad_origin,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/_aidash/bridge.js",
+		"",
+		&header_map(&[("cookie", "__Host-aidash-preview=session")]),
+	)
+	.await;
+	assert_eq!(refused_bridge.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event_id() {
+	let authority = AppAuthority::new(None, Some(sample_app_events("https://dashboard.example")));
+	let response = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/_aidash/events",
+		"",
+		&header_map(&[
+			("cookie", "__Host-aidash-preview=session"),
+			("last-event-id", "evt-42"),
+		]),
+	)
+	.await;
+	let (status, headers, bytes) = body(response).await;
+	let text = String::from_utf8(bytes).unwrap();
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(
+		headers[header::CONTENT_TYPE],
+		"text/event-stream; charset=utf-8"
+	);
+	assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+	assert_eq!(headers["x-accel-buffering"], "no");
+	assert_isolation_headers(&headers);
+	assert!(text.contains("id: evt-42\n"), "{text}");
+	assert!(text.contains("event: ready\n"), "{text}");
+	assert!(text.contains("\"kinds\":[\"tasks\"]"), "{text}");
+	assert!(
+		text.contains("\"nodes\":[\"brave-otter-k3m9q2xa\"]"),
+		"{text}"
+	);
+	assert!(text.contains("\"last_event_id\":\"evt-42\""), "{text}");
+	assert!(!text.contains("alice"), "{text}");
+	assert!(!text.contains("acme"), "{text}");
+	assert_eq!(authority.live_calls.load(Ordering::Relaxed), 0);
+	assert_eq!(authority.app_calls.load(Ordering::Relaxed), 0);
+	assert_eq!(authority.event_calls.load(Ordering::Relaxed), 1);
+
+	let injected = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/_aidash/events",
+		"",
+		&header_map(&[
+			("cookie", "__Host-aidash-preview=session"),
+			("last-event-id", "ok\nevent:evil"),
+		]),
+	)
+	.await;
+	let (_, _, bytes) = body(injected).await;
+	let text = String::from_utf8(bytes).unwrap();
+	assert!(!text.contains("event:evil"), "{text}");
+	assert!(!text.contains("\nid: "), "{text}");
+
+	let mut revoked = AppAuthority::new(None, Some(sample_app_events("https://dashboard.example")));
+	revoked.revoked = true;
+	let response = dispatch_with_headers(
+		&revoked,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/_aidash/events",
+		"",
+		&header_map(&[("cookie", "__Host-aidash-preview=session")]),
+	)
+	.await;
+	assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+	let revoked_page = dispatch_with_headers(
+		&revoked,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/records",
+		"",
+		&header_map(&[("cookie", "__Host-aidash-preview=session")]),
+	)
+	.await;
+	assert_eq!(revoked_page.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn static_assets_short_circuit_without_waking_the_app_pod() {
+	let asset_bytes = b"body { color: #b5e655; }".to_vec();
+	let asset = aidash_application::preview::AppStaticAsset {
+		placement_id: uuid::Uuid::from_u128(2),
+		tenant: "acme".into(),
+		session: uuid::Uuid::from_u128(4),
+		frame_ancestor: "https://dashboard.example".into(),
+		cdn_allowlist: vec!["cdn.jsdelivr.net".into()],
+		media_type: "text/css; charset=utf-8".into(),
+		bytes: asset_bytes.clone(),
+	};
+	let authority = AppAuthority::new(
+		Some(sample_app_target("127.0.0.1:1".into(), Some(asset))),
+		None,
+	);
+	let expected_csp = aidash_domain::preview::app_content_security_policy(
+		"https://dashboard.example",
+		&["cdn.jsdelivr.net".into()],
+	);
+
+	let response = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/static/app.css",
+		"",
+		&header_map(&[("cookie", "__Host-aidash-preview=session")]),
+	)
+	.await;
+	let (status, headers, bytes) = body(response).await;
+	assert_eq!(status, StatusCode::OK);
+	assert_eq!(headers[header::CONTENT_TYPE], "text/css; charset=utf-8");
+	assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=60");
+	assert_eq!(headers["content-security-policy"], expected_csp.as_str());
+	assert_isolation_headers(&headers);
+	let etag = headers[header::ETAG].to_str().unwrap().to_owned();
+	assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+	assert_eq!(bytes, asset_bytes);
+	assert_eq!(
+		*authority.served.lock().unwrap(),
+		[("acme".into(), asset_bytes.len() as u64)]
+	);
+
+	let not_modified = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"/static/app.css",
+		"",
+		&header_map(&[
+			("cookie", "__Host-aidash-preview=session"),
+			("if-none-match", &etag),
+		]),
+	)
+	.await;
+	let (status, headers, bytes) = body(not_modified).await;
+	assert_eq!(status, StatusCode::NOT_MODIFIED);
+	assert!(bytes.is_empty());
+	assert_eq!(headers[header::ETAG], etag.as_str());
+	assert_eq!(headers["content-security-policy"], expected_csp.as_str());
+	assert_isolation_headers(&headers);
+
+	let head_response = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::HEAD,
+		"/static/app.css",
+		"",
+		&header_map(&[("cookie", "__Host-aidash-preview=session")]),
+	)
+	.await;
+	let (status, headers, bytes) = body(head_response).await;
+	assert_eq!(status, StatusCode::OK);
+	assert!(bytes.is_empty());
+	assert_eq!(
+		headers[header::CONTENT_LENGTH],
+		asset_bytes.len().to_string().as_str()
+	);
+	assert_eq!(authority.served.lock().unwrap().len(), 1);
+}
+
+fn decode_http_body(head_lower: &str, raw_body: &str) -> String {
+	if !head_lower.contains("transfer-encoding: chunked") {
+		return raw_body.to_owned();
+	}
+	let mut rest = raw_body;
+	let mut out = String::new();
+	while let Some((size_line, tail)) = rest.split_once("\r\n") {
+		let size = usize::from_str_radix(size_line.trim(), 16).unwrap();
+		if size == 0 {
+			break;
+		}
+		out.push_str(&tail[..size]);
+		rest = &tail[size + 2..];
+	}
+	out
+}
+
+#[tokio::test]
+async fn app_proxy_injects_viewer_token_forwards_htmx_and_strips_token_from_response() {
+	let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let upstream_addr = upstream.local_addr().unwrap();
+	let seen_headers = Arc::new(Mutex::new(
+		std::collections::HashMap::<String, String>::new(),
+	));
+	let seen_for_server = seen_headers.clone();
+	let pod_task = tokio::spawn(async move {
+		let (mut stream, _) = upstream.accept().await.unwrap();
+		let head = read_head(&mut stream).await;
+		let mut content_length = 0_usize;
+		let mut parsed = std::collections::HashMap::new();
+		for line in head.lines().skip(1) {
+			if let Some((name, value)) = line.split_once(':') {
+				let lower = name.trim().to_ascii_lowercase();
+				let value = value.trim().to_owned();
+				if lower == "content-length" {
+					content_length = value.parse().unwrap();
+				}
+				parsed.insert(lower, value);
+			}
+		}
+		let mut payload = vec![0_u8; content_length];
+		stream.read_exact(&mut payload).await.unwrap();
+		assert_eq!(&payload, b"name=demo");
+		*seen_for_server.lock().unwrap() = parsed;
+		let body = "<div>saved</div>";
+		let response = format!(
+			"HTTP/1.1 201 Created\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nX-Aidash-Viewer-Token: leaked-back\r\nContent-Security-Policy: default-src *\r\nCross-Origin-Resource-Policy: cross-origin\r\nConnection: close\r\n\r\n{body}",
+			body.len()
+		);
+		stream.write_all(response.as_bytes()).await.unwrap();
+	});
+
+	let authority = Arc::new(AppAuthority::new(
+		Some(sample_app_target(upstream_addr.to_string(), None)),
+		None,
+	));
+	let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+	let gateway_addr = listener.local_addr().unwrap();
+	let (_stop, stopping) = watch::channel(false);
+	let gateway_authority = authority.clone();
+	let gateway_task = tokio::spawn(async move {
+		serve(listener, gateway_authority, stopping).await.unwrap();
+	});
+
+	// Write without Sec-Fetch-Site must be blocked before calling authority.app.
+	let mut blocked = TcpStream::connect(gateway_addr).await.unwrap();
+	blocked
+		.write_all(b"POST /records HTTP/1.1\r\nHost: app.aidashusercontent.app\r\nCookie: __Host-aidash-preview=session\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		.await
+		.unwrap();
+	let mut blocked_raw = Vec::new();
+	tokio::time::timeout(
+		Duration::from_secs(5),
+		blocked.read_to_end(&mut blocked_raw),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert!(
+		String::from_utf8(blocked_raw)
+			.unwrap()
+			.starts_with("HTTP/1.1 403")
+	);
+	assert_eq!(authority.app_calls.load(Ordering::Relaxed), 0);
+
+	let body_payload = "name=demo";
+	let raw_request = format!(
+		"POST /records HTTP/1.1\r\n\
+		Host: app.aidashusercontent.app\r\n\
+		Cookie: __Host-aidash-preview=session\r\n\
+		Authorization: Bearer secret\r\n\
+		Sec-Fetch-Site: same-origin\r\n\
+		Content-Type: application/x-www-form-urlencoded\r\n\
+		Content-Length: {}\r\n\
+		HX-Request: true\r\n\
+		HX-Boosted: true\r\n\
+		HX-Current-URL: https://app.aidashusercontent.app/records\r\n\
+		HX-History-Restore-Request: false\r\n\
+		HX-Prompt: confirm\r\n\
+		HX-Target: #list\r\n\
+		HX-Trigger: save-btn\r\n\
+		HX-Trigger-Name: save\r\n\
+		Last-Event-ID: evt-9\r\n\
+		X-Aidash-Viewer-Token: forged-token\r\n\
+		X-Aidash-App-Id: forged-app\r\n\
+		X-Aidash-Node: forged-node\r\n\
+		Connection: close\r\n\r\n{body_payload}",
+		body_payload.len()
+	);
+	let mut client = TcpStream::connect(gateway_addr).await.unwrap();
+	client.write_all(raw_request.as_bytes()).await.unwrap();
+	let mut raw_response = Vec::new();
+	tokio::time::timeout(
+		Duration::from_secs(5),
+		client.read_to_end(&mut raw_response),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	pod_task.await.unwrap();
+	gateway_task.abort();
+
+	let seen = seen_headers.lock().unwrap();
+	assert_eq!(
+		seen.get("x-aidash-viewer-token").map(String::as_str),
+		Some("minted-viewer-token")
+	);
+	assert_eq!(
+		seen.get("x-aidash-placement-id").map(String::as_str),
+		Some(uuid::Uuid::from_u128(2).to_string().as_str())
+	);
+	assert_eq!(
+		seen.get("x-aidash-app-version").map(String::as_str),
+		Some(uuid::Uuid::from_u128(3).to_string().as_str())
+	);
+	for forbidden in [
+		"cookie",
+		"authorization",
+		"sec-fetch-site",
+		"x-aidash-app-id",
+		"x-aidash-node",
+	] {
+		assert!(!seen.contains_key(forbidden), "{forbidden} reached App Pod");
+	}
+	for (name, expected) in [
+		("hx-request", "true"),
+		("hx-boosted", "true"),
+		(
+			"hx-current-url",
+			"https://app.aidashusercontent.app/records",
+		),
+		("hx-history-restore-request", "false"),
+		("hx-prompt", "confirm"),
+		("hx-target", "#list"),
+		("hx-trigger", "save-btn"),
+		("hx-trigger-name", "save"),
+		("last-event-id", "evt-9"),
+	] {
+		assert_eq!(seen.get(name).map(String::as_str), Some(expected), "{name}");
+	}
+
+	let raw_response = String::from_utf8(raw_response).unwrap();
+	let (head, raw_body) = raw_response.split_once("\r\n\r\n").unwrap();
+	let head_lower = head.to_ascii_lowercase();
+	assert!(head_lower.starts_with("http/1.1 201"), "{head}");
+	assert!(
+		!head_lower.contains("x-aidash-viewer-token"),
+		"viewer token leaked to browser: {head}"
+	);
+	assert!(!raw_body.contains("leaked-back"), "{raw_body}");
+	let expected_csp = aidash_domain::preview::app_content_security_policy(
+		"https://dashboard.example",
+		&["cdn.jsdelivr.net".into()],
+	)
+	.to_ascii_lowercase();
+	assert!(
+		head_lower.contains(&format!("content-security-policy: {expected_csp}")),
+		"{head}"
+	);
+	assert!(
+		head_lower.contains("cross-origin-resource-policy: same-origin"),
+		"{head}"
+	);
+	assert!(
+		head_lower.contains("cross-origin-opener-policy: same-origin"),
+		"{head}"
+	);
+	assert!(head_lower.contains("origin-agent-cluster: ?1"), "{head}");
+	assert!(head_lower.contains("cache-control: no-store"), "{head}");
+	assert!(
+		head_lower.contains("x-content-type-options: nosniff"),
+		"{head}"
+	);
+	assert!(
+		head_lower.contains("referrer-policy: no-referrer"),
+		"{head}"
+	);
+	assert_eq!(decode_http_body(&head_lower, raw_body), "<div>saved</div>");
 }

@@ -1,0 +1,697 @@
+//! Tenant App extensions for the Preview gateway (#1658): cookie-drop fallback,
+//! `Sec-Fetch-Site` write guard, reserved `/_aidash/*` endpoints, `static/`
+//! asset short-circuit, and App Pod HTTP proxying with Viewer Token injection.
+use super::{
+	Body, BoxError, MAX_FORWARD_BYTES, Refusal, body, confine, error_response,
+	forwarded_request_header, forwarded_response_header, plain,
+};
+use aidash_application::preview::{
+	AppEventStream, AppProxyTarget, AppStaticAsset, Authority, MAX_PAGE_BYTES,
+};
+use aidash_domain::{
+	apps::{APP_EVENTS_PATH, APP_RESERVED_PREFIX},
+	preview::{app_content_security_policy, landing_path_is_safe, origin},
+};
+use bytes::Bytes;
+use futures_util::TryStreamExt;
+use http_body_util::{BodyExt, StreamBody};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode, body::Frame, header};
+use sha2::{Digest as _, Sha256};
+
+const APP_THEME_PATH: &str = "/_aidash/theme.css";
+const APP_BRIDGE_PATH: &str = "/_aidash/bridge.js";
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const STATIC_CACHE_CONTROL: &str = "private, max-age=60";
+const FALLBACK_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'";
+const EVENTS_RETRY_MS: u32 = 15_000;
+const MAX_LAST_EVENT_ID_BYTES: usize = 128;
+
+const NIGHT_OPS_THEME_CSS: &str = r#":root,
+[data-theme="dark"] {
+	color-scheme: dark;
+	--color-base-100: #0d0f12;
+	--color-base-200: #14171c;
+	--color-base-300: #1b1f26;
+	--color-base-content: #e7e9ec;
+	--color-primary: #b5e655;
+	--color-primary-content: #0d0f12;
+	--color-secondary: #1b1f26;
+	--color-secondary-content: #e7e9ec;
+	--color-accent: #b5e655;
+	--color-accent-content: #0d0f12;
+	--color-neutral: #262b33;
+	--color-neutral-content: #8b93a1;
+	--color-info: #8b93a1;
+	--color-info-content: #0d0f12;
+	--color-success: #6fbf8f;
+	--color-success-content: #0d0f12;
+	--color-warning: #e0a54a;
+	--color-warning-content: #0d0f12;
+	--color-error: #e5675e;
+	--color-error-content: #0d0f12;
+	--radius-selector: 0.5rem;
+	--radius-field: 0.5rem;
+	--radius-box: 0.625rem;
+	--border: 1px;
+	--aidash-background: #0d0f12;
+	--aidash-foreground: #e7e9ec;
+	--aidash-surface: #14171c;
+	--aidash-raised: #1b1f26;
+	--aidash-border: #262b33;
+	--aidash-border-strong: #323843;
+	--aidash-muted-foreground: #8b93a1;
+	--aidash-faint: #636b78;
+}
+
+[data-theme="light"] {
+	color-scheme: light;
+	--color-base-100: #f3f5f7;
+	--color-base-200: #ffffff;
+	--color-base-300: #eceff3;
+	--color-base-content: #12161b;
+	--color-primary: #b5e655;
+	--color-primary-content: #12161b;
+	--color-secondary: #eceff3;
+	--color-secondary-content: #12161b;
+	--color-accent: #4a7309;
+	--color-accent-content: #ffffff;
+	--color-neutral: #dfe3e8;
+	--color-neutral-content: #556070;
+	--color-info: #556070;
+	--color-info-content: #ffffff;
+	--color-success: #267a4b;
+	--color-success-content: #ffffff;
+	--color-warning: #9a5f0a;
+	--color-warning-content: #ffffff;
+	--color-error: #c23a32;
+	--color-error-content: #ffffff;
+	--radius-selector: 0.5rem;
+	--radius-field: 0.5rem;
+	--radius-box: 0.625rem;
+	--border: 1px;
+	--aidash-background: #f3f5f7;
+	--aidash-foreground: #12161b;
+	--aidash-surface: #ffffff;
+	--aidash-raised: #eceff3;
+	--aidash-border: #dfe3e8;
+	--aidash-border-strong: #cdd3db;
+	--aidash-muted-foreground: #556070;
+	--aidash-faint: #7a8494;
+}
+"#;
+
+pub(super) fn is_reserved_path(path: &str) -> bool {
+	path == "/_aidash" || path.starts_with(APP_RESERVED_PREFIX)
+}
+
+pub(super) fn is_write_method(method: &Method) -> bool {
+	matches!(
+		*method,
+		Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+	)
+}
+
+/// Requires a single `Sec-Fetch-Site: same-origin` header (case-insensitive trim).
+pub(super) fn is_same_origin_fetch(headers: &HeaderMap) -> bool {
+	let mut values = headers.get_all("sec-fetch-site").iter();
+	matches!(
+		(values.next(), values.next()),
+		(Some(value), None)
+			if value
+				.to_str()
+				.is_ok_and(|raw| raw.trim().eq_ignore_ascii_case("same-origin"))
+	)
+}
+
+/// Detects an embedded/cross-site request context when the session cookie was dropped.
+pub(super) fn is_iframe_context(headers: &HeaderMap) -> bool {
+	headers
+		.get("sec-fetch-dest")
+		.and_then(|value| value.to_str().ok())
+		.is_some_and(|value| value.trim().eq_ignore_ascii_case("iframe"))
+		|| headers
+			.get("sec-fetch-site")
+			.and_then(|value| value.to_str().ok())
+			.is_some_and(|value| value.trim().eq_ignore_ascii_case("cross-site"))
+}
+
+fn escape_html(value: &str) -> String {
+	let mut out = String::with_capacity(value.len());
+	for ch in value.chars() {
+		match ch {
+			'&' => out.push_str("&amp;"),
+			'<' => out.push_str("&lt;"),
+			'>' => out.push_str("&gt;"),
+			'"' => out.push_str("&quot;"),
+			'\'' => out.push_str("&#39;"),
+			_ => out.push(ch),
+		}
+	}
+	out
+}
+
+fn cookie_drop_open_url(host: &str, path: &str) -> String {
+	let path_only = path.split(['?', '#']).next().unwrap_or("/");
+	let safe_path = if landing_path_is_safe(path_only) {
+		path_only
+	} else {
+		"/"
+	};
+	if let Ok(base) = url::Url::parse(&format!("https://{host}/"))
+		&& base.scheme() == "https"
+		&& base.host_str().is_some()
+		&& base.username().is_empty()
+		&& base.password().is_none()
+		&& base.path() == "/"
+		&& base.query().is_none()
+		&& base.fragment().is_none()
+	{
+		return format!("{}{safe_path}", base.origin().ascii_serialization());
+	}
+	"/".to_owned()
+}
+
+/// Clean Night Ops HTML fallback returned with `403` when the browser drops the
+/// partitioned session cookie inside an embedded frame (#1658 d30).
+pub(super) fn cookie_drop_fallback(host: &str, path: &str) -> Response<Body> {
+	let open_url = escape_html(&cookie_drop_open_url(host, path));
+	let html = format!(
+		r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Embedded session unavailable</title>
+<style>
+:root {{
+	color-scheme: dark;
+	--bg: #0d0f12;
+	--surface: #14171c;
+	--border: #262b33;
+	--fg: #e7e9ec;
+	--muted: #8b93a1;
+	--primary: #b5e655;
+	--primary-fg: #0d0f12;
+}}
+@media (prefers-color-scheme: light) {{
+	:root {{
+		color-scheme: light;
+		--bg: #f3f5f7;
+		--surface: #ffffff;
+		--border: #dfe3e8;
+		--fg: #12161b;
+		--muted: #556070;
+		--primary: #b5e655;
+		--primary-fg: #12161b;
+	}}
+}}
+* {{ box-sizing: border-box; }}
+body {{
+	margin: 0;
+	min-height: 100vh;
+	display: grid;
+	place-items: center;
+	padding: 24px;
+	background: var(--bg);
+	color: var(--fg);
+	font-family: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+}}
+main {{
+	max-width: 440px;
+	width: 100%;
+	padding: 24px;
+	border: 1px solid var(--border);
+	border-radius: 10px;
+	background: var(--surface);
+}}
+h1 {{
+	margin: 0 0 8px;
+	font-size: 16px;
+	font-weight: 600;
+}}
+p {{
+	margin: 0 0 20px;
+	font-size: 14px;
+	line-height: 1.5;
+	color: var(--muted);
+}}
+a {{
+	display: inline-block;
+	padding: 8px 14px;
+	border-radius: 8px;
+	background: var(--primary);
+	color: var(--primary-fg);
+	font-size: 14px;
+	font-weight: 500;
+	text-decoration: none;
+}}
+</style>
+</head>
+<body>
+<main>
+<h1>Browser blocked the embedded session cookie</h1>
+<p>This browser did not send the embedded app cookie inside the frame. Open the app in a new tab to continue with a first-party session.</p>
+<a href="{open_url}" target="_blank" rel="noopener noreferrer">Open in new tab</a>
+</main>
+</body>
+</html>
+"#
+	);
+	confine(
+		Response::builder()
+			.status(StatusCode::FORBIDDEN)
+			.header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+			.header(header::CACHE_CONTROL, "no-store")
+			.header("content-security-policy", FALLBACK_CSP)
+			.header("referrer-policy", "no-referrer")
+			.header("x-content-type-options", "nosniff")
+			.body(body(Bytes::from(html)))
+			.unwrap(),
+	)
+}
+
+fn bridge_script(frame_ancestor: &str) -> Option<String> {
+	let ancestor = origin(frame_ancestor).ok()?;
+	let ancestor_js = serde_json::to_string(&ancestor).ok()?;
+	Some(format!(
+		r#"(() => {{
+	"use strict";
+	const ALLOWED_ORIGIN = {ancestor_js};
+	const EVENTS_URL = "{APP_EVENTS_PATH}";
+	const HIDDEN_CLOSE_MS = 5 * 60 * 1000;
+	const state = {{ theme: null, locale: null, node: null, placementId: null }};
+	let eventSource = null;
+	let hiddenTimer = null;
+
+	function closeEvents() {{
+		if (hiddenTimer !== null) {{
+			window.clearTimeout(hiddenTimer);
+			hiddenTimer = null;
+		}}
+		if (eventSource !== null) {{
+			eventSource.close();
+			eventSource = null;
+		}}
+	}}
+
+	function connectEvents() {{
+		if (eventSource !== null || typeof EventSource !== "function") return;
+		const source = new EventSource(EVENTS_URL);
+		eventSource = source;
+		const relay = (event) => {{
+			window.dispatchEvent(new CustomEvent("aidash:event", {{
+				detail: {{ event: event.type, data: event.data, lastEventId: event.lastEventId || "" }}
+			}}));
+		}};
+		source.addEventListener("ready", relay);
+		source.addEventListener("message", relay);
+	}}
+
+	window.addEventListener("message", (event) => {{
+		if (event.origin !== ALLOWED_ORIGIN || event.source !== window.parent) return;
+		const data = event.data;
+		if (!data || typeof data !== "object" || data.type !== "aidash:context") return;
+		if (data.theme === "dark" || data.theme === "light") {{
+			state.theme = data.theme;
+			document.documentElement.setAttribute("data-theme", data.theme);
+		}}
+		if (typeof data.locale === "string") {{
+			state.locale = data.locale;
+			document.documentElement.setAttribute("lang", data.locale);
+		}}
+		if (typeof data.node === "string") {{
+			state.node = data.node;
+		}}
+		if (typeof data.placementId === "string") {{
+			state.placementId = data.placementId;
+		}}
+		window.dispatchEvent(new CustomEvent("aidash:context", {{
+			detail: {{
+				theme: state.theme,
+				locale: state.locale,
+				node: state.node,
+				placementId: state.placementId
+			}}
+		}}));
+	}});
+
+	function navigate(path) {{
+		if (typeof path !== "string" || !path.startsWith("/") || path.startsWith("//")) return;
+		window.parent.postMessage({{ type: "aidash:navigate", path }}, ALLOWED_ORIGIN);
+	}}
+
+	function open(target) {{
+		if (!target || typeof target !== "object") return;
+		window.parent.postMessage({{ type: "aidash:open", target }}, ALLOWED_ORIGIN);
+	}}
+
+	window.addEventListener("popstate", () => {{
+		navigate(window.location.pathname + window.location.search + window.location.hash);
+	}});
+
+	document.addEventListener("visibilitychange", () => {{
+		if (document.hidden === true) {{
+			if (hiddenTimer === null) {{
+				hiddenTimer = window.setTimeout(closeEvents, HIDDEN_CLOSE_MS);
+			}}
+		}} else {{
+			if (hiddenTimer !== null) {{
+				window.clearTimeout(hiddenTimer);
+				hiddenTimer = null;
+			}}
+			connectEvents();
+		}}
+	}});
+
+	window.addEventListener("pagehide", closeEvents);
+
+	window.aidashBridge = Object.freeze({{
+		getContext: () => ({{
+			theme: state.theme,
+			locale: state.locale,
+			node: state.node,
+			placementId: state.placementId
+		}}),
+		navigate,
+		open,
+		connectEvents,
+		closeEvents
+	}});
+
+	if (document.hidden !== true) {{
+		connectEvents();
+	}}
+}})();
+"#
+	))
+}
+
+fn sanitize_last_event_id(raw: &str) -> Option<String> {
+	let trimmed = raw.trim();
+	if trimmed.is_empty()
+		|| trimmed.len() > MAX_LAST_EVENT_ID_BYTES
+		|| trimmed.chars().any(char::is_control)
+	{
+		return None;
+	}
+	Some(trimmed.to_owned())
+}
+
+fn app_csp_header(frame_ancestor: &str, cdn_allowlist: &[String]) -> Option<header::HeaderValue> {
+	let policy = app_content_security_policy(frame_ancestor, cdn_allowlist);
+	header::HeaderValue::from_str(&policy).ok()
+}
+
+fn static_asset_body(
+	content_type: &'static str,
+	stream: &AppEventStream,
+	method: &Method,
+	bytes: Bytes,
+) -> Response<Body> {
+	let Some(policy) = app_csp_header(&stream.frame_ancestor, &stream.cdn_allowlist) else {
+		return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
+	};
+	let length = bytes.len();
+	let head = method == Method::HEAD;
+	confine(
+		Response::builder()
+			.status(StatusCode::OK)
+			.header(header::CONTENT_TYPE, content_type)
+			.header(header::CACHE_CONTROL, STATIC_CACHE_CONTROL)
+			.header(header::CONTENT_LENGTH, length.to_string())
+			.header("content-security-policy", policy)
+			.header("x-content-type-options", "nosniff")
+			.header("referrer-policy", "no-referrer")
+			.body(if head {
+				body(Bytes::new())
+			} else {
+				body(bytes)
+			})
+			.unwrap(),
+	)
+}
+
+fn app_events_response(stream: &AppEventStream, request_headers: &HeaderMap) -> Response<Body> {
+	let Some(policy) = app_csp_header(&stream.frame_ancestor, &stream.cdn_allowlist) else {
+		return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
+	};
+	let last_event_id = request_headers
+		.get("last-event-id")
+		.and_then(|value| value.to_str().ok())
+		.and_then(sanitize_last_event_id);
+	let kinds: Vec<&str> = stream
+		.declared_kinds
+		.iter()
+		.map(|kind| kind.as_str())
+		.collect();
+	let nodes: Vec<&str> = stream
+		.allowed_nodes
+		.iter()
+		.map(|node| node.as_str())
+		.collect();
+	let payload = serde_json::json!({
+		"placement_id": stream.placement_id,
+		"app_version_id": stream.app_version_id,
+		"kinds": kinds,
+		"nodes": nodes,
+		"last_event_id": last_event_id,
+	});
+	let mut frame = format!("retry: {EVENTS_RETRY_MS}\n");
+	if let Some(id) = &last_event_id {
+		frame.push_str("id: ");
+		frame.push_str(id);
+		frame.push('\n');
+	}
+	frame.push_str("event: ready\ndata: ");
+	frame.push_str(&payload.to_string());
+	frame.push_str("\n\n");
+	confine(
+		Response::builder()
+			.status(StatusCode::OK)
+			.header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+			.header(header::CACHE_CONTROL, "no-cache")
+			.header("x-accel-buffering", "no")
+			.header("content-security-policy", policy)
+			.header("x-content-type-options", "nosniff")
+			.header("referrer-policy", "no-referrer")
+			.body(body(Bytes::from(frame)))
+			.unwrap(),
+	)
+}
+
+/// Serves reserved `/_aidash/*` paths directly from the gateway without waking
+/// or contacting the App Pod or refreshing its idle timestamp (#1658 d21, d31).
+pub(super) async fn reserved_route(
+	authority: &dyn Authority,
+	host: &str,
+	cookie: &str,
+	method: &Method,
+	path: &str,
+	request_headers: &HeaderMap,
+	admit: impl FnOnce() -> Result<(), Refusal>,
+) -> Response<Body> {
+	match path {
+		APP_THEME_PATH | APP_BRIDGE_PATH => {
+			if method != Method::GET && method != Method::HEAD {
+				return plain(StatusCode::METHOD_NOT_ALLOWED, "preview forbidden");
+			}
+		}
+		APP_EVENTS_PATH => {
+			if method != Method::GET {
+				return plain(StatusCode::METHOD_NOT_ALLOWED, "preview forbidden");
+			}
+		}
+		_ => return plain(StatusCode::NOT_FOUND, "preview unavailable"),
+	}
+	let stream = match authority.app_events(host, cookie).await {
+		Ok(Some(stream)) => stream,
+		Ok(None) => return plain(StatusCode::NOT_FOUND, "preview unavailable"),
+		Err(error) => return error_response(error),
+	};
+	if let Err(refusal) = admit() {
+		return super::refused(refusal);
+	}
+	match path {
+		APP_THEME_PATH => static_asset_body(
+			"text/css; charset=utf-8",
+			&stream,
+			method,
+			Bytes::from_static(NIGHT_OPS_THEME_CSS.as_bytes()),
+		),
+		APP_BRIDGE_PATH => {
+			let Some(script) = bridge_script(&stream.frame_ancestor) else {
+				return plain(StatusCode::FORBIDDEN, "preview forbidden");
+			};
+			static_asset_body(
+				"text/javascript; charset=utf-8",
+				&stream,
+				method,
+				Bytes::from(script),
+			)
+		}
+		APP_EVENTS_PATH => app_events_response(&stream, request_headers),
+		_ => plain(StatusCode::NOT_FOUND, "preview unavailable"),
+	}
+}
+
+fn static_etag(bytes: &[u8]) -> String {
+	let digest = Sha256::digest(bytes);
+	let mut out = String::with_capacity(2 + digest.len() * 2);
+	out.push('"');
+	for byte in digest {
+		out.push(HEX_LOWER[(byte >> 4) as usize] as char);
+		out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
+	}
+	out.push('"');
+	out
+}
+
+fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+	headers
+		.get(header::IF_NONE_MATCH)
+		.and_then(|value| value.to_str().ok())
+		.is_some_and(|raw| {
+			raw.split(',')
+				.map(str::trim)
+				.any(|tag| tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag))
+		})
+}
+
+/// Serves a package `static/` asset directly from the gateway without waking
+/// the App Pod (#1658 d16).
+pub(super) async fn serve_static_asset(
+	authority: &dyn Authority,
+	asset: AppStaticAsset,
+	method: &Method,
+	request_headers: &HeaderMap,
+) -> Response<Body> {
+	let head = method == Method::HEAD;
+	if method != Method::GET && !head {
+		return plain(StatusCode::METHOD_NOT_ALLOWED, "preview forbidden");
+	}
+	if asset.bytes.len() as u64 > MAX_PAGE_BYTES {
+		return plain(StatusCode::PAYLOAD_TOO_LARGE, "file version too large");
+	}
+	let Some(policy) = app_csp_header(&asset.frame_ancestor, &asset.cdn_allowlist) else {
+		return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
+	};
+	let Ok(media_type) = header::HeaderValue::from_str(&asset.media_type) else {
+		return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
+	};
+	let etag = static_etag(&asset.bytes);
+	let Ok(etag_value) = header::HeaderValue::from_str(&etag) else {
+		return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
+	};
+	if etag_matches(request_headers, &etag) {
+		return confine(
+			Response::builder()
+				.status(StatusCode::NOT_MODIFIED)
+				.header(header::ETAG, etag_value)
+				.header(header::CACHE_CONTROL, STATIC_CACHE_CONTROL)
+				.header("content-security-policy", policy)
+				.header("x-content-type-options", "nosniff")
+				.header("referrer-policy", "no-referrer")
+				.body(body(Bytes::new()))
+				.unwrap(),
+		);
+	}
+	let served = asset.bytes.len() as u64;
+	let response = confine(
+		Response::builder()
+			.status(StatusCode::OK)
+			.header(header::CONTENT_TYPE, media_type)
+			.header(header::ETAG, etag_value)
+			.header(header::CACHE_CONTROL, STATIC_CACHE_CONTROL)
+			.header(header::CONTENT_LENGTH, served.to_string())
+			.header("content-security-policy", policy)
+			.header("x-content-type-options", "nosniff")
+			.header("referrer-policy", "no-referrer")
+			.body(if head {
+				body(Bytes::new())
+			} else {
+				body(Bytes::from(asset.bytes))
+			})
+			.unwrap(),
+	);
+	if !head && let Err(error) = authority.served(&asset.tenant, asset.session, served).await {
+		tracing::warn!(%error, "Preview viewing session could not be recorded");
+	}
+	response
+}
+
+/// Proxies one HTTP request to a Tenant App Pod, injecting the request-scoped
+/// Viewer Token and Placement/Version headers strictly towards the Pod and
+/// stripping `X-Aidash-Viewer-Token` from every response (#1658 d4, d8, d29).
+pub(super) async fn app_http(
+	client: &reqwest::Client,
+	target: &AppProxyTarget,
+	request: Request<hyper::body::Incoming>,
+) -> Response<Body> {
+	let path = request
+		.uri()
+		.path_and_query()
+		.map(|value| value.as_str())
+		.unwrap_or("/")
+		.to_owned();
+	let method = match reqwest::Method::from_bytes(request.method().as_str().as_bytes()) {
+		Ok(method) => method,
+		Err(_) => return plain(StatusCode::METHOD_NOT_ALLOWED, "preview forbidden"),
+	};
+	let mut forwarded = client.request(method, format!("http://{}{path}", target.upstream));
+	for (name, value) in request.headers() {
+		if forwarded_request_header(name.as_str())
+			&& let Ok(value) = value.to_str()
+		{
+			forwarded = forwarded.header(name.as_str(), value);
+		}
+	}
+	if !target.viewer_token.is_empty() {
+		if header::HeaderValue::from_str(&target.viewer_token).is_err() {
+			return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
+		}
+		forwarded = forwarded.header("x-aidash-viewer-token", target.viewer_token.as_str());
+	}
+	let placement_id = target.placement_id.to_string();
+	let app_version_id = target.app_version_id.to_string();
+	forwarded = forwarded
+		.header("x-aidash-placement-id", placement_id.as_str())
+		.header("x-aidash-app-version", app_version_id.as_str());
+	let collected = match request.into_body().collect().await {
+		Ok(collected) => collected.to_bytes(),
+		Err(_) => return plain(StatusCode::BAD_REQUEST, "preview forbidden"),
+	};
+	if collected.len() > MAX_FORWARD_BYTES {
+		return plain(StatusCode::PAYLOAD_TOO_LARGE, "preview request too large");
+	}
+	let upstream = match forwarded.body(collected).send().await {
+		Ok(upstream) => upstream,
+		Err(error) => {
+			tracing::warn!(error = %error.without_url(), "Tenant App upstream unreachable");
+			return plain(StatusCode::BAD_GATEWAY, "preview unavailable");
+		}
+	};
+	let Some(policy) = app_csp_header(&target.frame_ancestor, &target.cdn_allowlist) else {
+		return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
+	};
+	let status = upstream.status();
+	let headers = upstream.headers().clone();
+	let stream = upstream
+		.bytes_stream()
+		.map_ok(Frame::data)
+		.map_err(|error| -> BoxError { std::io::Error::other(error.to_string()).into() });
+	let mut builder = Response::builder().status(status);
+	for (name, value) in headers.iter() {
+		if forwarded_response_header(name.as_str()) {
+			builder = builder.header(name.as_str(), value.as_bytes());
+		}
+	}
+	confine(
+		builder
+			.header("content-security-policy", policy)
+			.header("x-content-type-options", "nosniff")
+			.header("referrer-policy", "no-referrer")
+			.header(header::CACHE_CONTROL, "no-store")
+			.body(StreamBody::new(stream).boxed_unsync())
+			.unwrap(),
+	)
+}
