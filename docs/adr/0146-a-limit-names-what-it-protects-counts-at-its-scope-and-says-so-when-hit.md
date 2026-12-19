@@ -35,3 +35,7 @@ The #1168 grilling found that "Make every limit configurable" above was rejected
 ## Amendment for #1512
 
 [ADR 0208](0208-images-the-model-was-shown-stay-in-the-runs-history.md) defines how selected media stay in Run history. The Registry can declare a provider's image count limit. The Run applies that limit and the worker memory limit when it decides which retained media fit.
+
+## Amendment for #1658
+
+[ADR 0229](0229-tenant-apps-and-app-placements.md) adds no new fixed limit on the number of App Pods, no fixed limit on `always_on` apps, no fixed package size limit, and no idle timeout clock for App Pods. App Pod reservations follow use like Task Pods ([ADR 0206](0206-execution-pods-reserve-what-they-use-and-keep-their-capacity-as-the-ceiling.md)). When cluster room runs short, the App Pods idle longest stop first (LRU eviction), and an idle App Pod never keeps a node from being removed. A Tenant Administrator may mark an app `always_on`, which means it is evicted last rather than exempt from eviction. Pod readiness waits reuse Live preview's existing 120-second limit; lifecycle timings are 60 seconds for Serving Version drain and withdrawal stop, and 5 minutes for closing `/_aidash/events` while a tab is hidden.
