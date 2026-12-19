@@ -135,6 +135,68 @@ pub struct Proxy {
 	pub screen_token: Option<String>,
 }
 
+/// Ticket issuance facts for a Tenant App Placement origin (#1658).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppTicket {
+	pub preview_id: Uuid,
+	pub placement_id: Uuid,
+	pub tenant: String,
+	pub subject: String,
+	pub credential_id: Uuid,
+	pub origin: String,
+	pub digest: String,
+	pub expires_at: DateTime<Utc>,
+}
+
+/// A static asset served directly by the Preview gateway without waking an App Pod (#1658).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppStaticAsset {
+	pub placement_id: Uuid,
+	pub tenant: String,
+	pub session: Uuid,
+	pub frame_ancestor: String,
+	pub cdn_allowlist: Vec<String>,
+	pub media_type: String,
+	pub bytes: Vec<u8>,
+}
+
+/// Resolution result for a Tenant App Placement gateway request (#1658).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppProxyTarget {
+	pub preview_id: Uuid,
+	pub placement_id: Uuid,
+	pub app_version_id: Uuid,
+	pub tenant: String,
+	pub session: Uuid,
+	pub frame_ancestor: String,
+	pub cdn_allowlist: Vec<String>,
+	/// `<pod address>:<port>`; only the Preview gateway reaches it.
+	pub upstream: String,
+	/// Short-lived (60 s) Viewer Token minted for this request; read-only for GET/HEAD.
+	/// Never forwarded to the browser.
+	pub viewer_token: String,
+	pub read_only: bool,
+	/// Resolved `static/` asset when the request can be answered without waking the Pod.
+	pub static_asset: Option<AppStaticAsset>,
+}
+
+/// Authorized subscription target for the gateway-hosted `/_aidash/events` SSE stream (#1658).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppEventStream {
+	pub preview_id: Uuid,
+	pub placement_id: Uuid,
+	pub app_version_id: Uuid,
+	pub tenant: String,
+	pub session: Uuid,
+	pub frame_ancestor: String,
+	pub cdn_allowlist: Vec<String>,
+	pub subject: String,
+	/// Declared Aidash data kinds (#1866 d12) the viewer may receive pointer-only notices for.
+	pub declared_kinds: Vec<aidash_domain::app_api::AidashDataKind>,
+	/// Readable local Nodes after applying Placement scope narrowing.
+	pub allowed_nodes: Vec<aidash_domain::nodes::NodeName>,
+}
+
 /// The gateway's authority: exchange a ticket once, then recheck every request.
 #[async_trait]
 pub trait Authority: Send + Sync {
@@ -145,6 +207,23 @@ pub trait Authority: Send + Sync {
 	/// probes authority without extending the idle deadline.
 	/// It stops the preview when authority is gone.
 	async fn live(&self, host: &str, cookie: &str, activity: bool) -> Result<Option<Proxy>>;
+	/// A Tenant App Placement request: recheck viewer authority on every request,
+	/// mint a 60 s Viewer Token (read-only for GET/HEAD), and return either a
+	/// `static/` asset or the App Pod upstream to proxy to (#1658).
+	async fn app(
+		&self,
+		_host: &str,
+		_cookie: &str,
+		_method: &str,
+		_path: &str,
+	) -> Result<Option<AppProxyTarget>> {
+		Err(Error::Forbidden)
+	}
+	/// Authorize a `/_aidash/events` SSE subscription for a Tenant App Placement
+	/// without waking its App Pod (#1658).
+	async fn app_events(&self, _host: &str, _cookie: &str) -> Result<Option<AppEventStream>> {
+		Err(Error::Forbidden)
+	}
 	/// Adds the bytes actually sent to the viewing session's record.
 	async fn served(&self, tenant: &str, session: Uuid, bytes: u64) -> Result<()>;
 }

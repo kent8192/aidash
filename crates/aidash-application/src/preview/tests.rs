@@ -132,3 +132,34 @@ async fn a_handover_ticket_needs_a_scope_that_offers_it() {
 		Err(Error::NotFound(_))
 	));
 }
+
+struct MinimalAuthority;
+
+#[async_trait]
+impl Authority for MinimalAuthority {
+	async fn exchange(&self, _host: &str, _ticket: &str) -> Result<Exchange> {
+		Err(Error::Forbidden)
+	}
+	async fn view(&self, _host: &str, _cookie: &str, _path: &str) -> Result<Page> {
+		Err(Error::Forbidden)
+	}
+	async fn live(&self, _host: &str, _cookie: &str, _activity: bool) -> Result<Option<Proxy>> {
+		Ok(None)
+	}
+	async fn served(&self, _tenant: &str, _session: Uuid, _bytes: u64) -> Result<()> {
+		Ok(())
+	}
+}
+
+#[tokio::test]
+async fn default_app_authority_methods_fail_closed_with_forbidden() {
+	let authority = MinimalAuthority;
+	assert!(matches!(
+		authority.app("app.example", "cookie", "GET", "/").await,
+		Err(Error::Forbidden)
+	));
+	assert!(matches!(
+		authority.app_events("app.example", "cookie").await,
+		Err(Error::Forbidden)
+	));
+}

@@ -1,0 +1,268 @@
+use super::*;
+use crate::nodes::NodeName;
+use serde_json::json;
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+fn default_allowlist() -> Vec<String> {
+	DEFAULT_CDN_ALLOWLIST
+		.iter()
+		.map(|host| (*host).to_owned())
+		.collect()
+}
+
+fn valid_manifest() -> AppManifest {
+	AppManifest {
+		schema_version: MANIFEST_SCHEMA_VERSION,
+		id: "aidash.collection-view".into(),
+		version: "1.0.0".into(),
+		name: "Collection View".into(),
+		description: "Table, board, form, and aggregate view.".into(),
+		source: AppSource::Builtin,
+		entry: "server.ts".into(),
+		static_dir: "static".into(),
+		declared_effects: vec!["records:read".into(), "records:write".into()],
+		bundled_tools: Vec::new(),
+		cdn_dependencies: vec![CdnDependency {
+			name: "htmx.org".into(),
+			version: "2.0.4".into(),
+			url: "https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js".into(),
+			integrity: "sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+"
+				.into(),
+			crossorigin: Some("anonymous".into()),
+		}],
+		duty_templates: Vec::new(),
+		settings_schema: json!({
+			"type": "object",
+			"required": ["view", "collection"],
+			"additionalProperties": false,
+			"properties": {
+				"view": { "type": "string", "enum": ["table", "board", "form", "aggregate"] },
+				"collection": { "type": "string", "minLength": 1 }
+			}
+		}),
+	}
+}
+
+#[test]
+fn valid_manifest_passes_and_computes_effective_effects() {
+	let mut manifest = valid_manifest();
+	manifest.bundled_tools.push(BundledToolManifest {
+		name: "summarize".into(),
+		description: "Summarize rows.".into(),
+		runtime: BundledToolRuntime::Python,
+		entry: "tools/summarize.py".into(),
+		declared_effects: vec!["aidash:tasks".into()],
+		input_schema: json!({ "type": "object" }),
+	});
+	let files = vec![
+		"app.json".into(),
+		"server.ts".into(),
+		"static/app.css".into(),
+		"tools/summarize.py".into(),
+	];
+	validate_app_manifest(&manifest, &files, &default_allowlist()).unwrap();
+	let effective = manifest.effective_declared_effects().unwrap();
+	assert!(effective.allows_records_read());
+	assert!(effective.allows_records_write());
+	assert!(effective.allows_aidash(crate::app_api::AidashDataKind::Tasks));
+}
+
+#[test]
+fn manifest_rejects_graphql_files_in_package() {
+	let manifest = valid_manifest();
+	for bad in ["schema.graphql", "queries/list.gql", "API.GRAPHQL"] {
+		let files = vec!["server.ts".into(), bad.into()];
+		let error = validate_app_manifest(&manifest, &files, &default_allowlist())
+			.unwrap_err()
+			.to_string();
+		assert!(error.contains("GraphQL"), "{bad}: {error}");
+	}
+}
+
+#[test]
+fn manifest_rejects_shell_and_forbidden_bundled_tool_effects() {
+	let mut manifest = valid_manifest();
+	manifest.bundled_tools = vec![
+		BundledToolManifest {
+			name: "shell".into(),
+			description: String::new(),
+			runtime: BundledToolRuntime::Python,
+			entry: "tools/shell.py".into(),
+			declared_effects: Vec::new(),
+			input_schema: json!({ "type": "object" }),
+		},
+		BundledToolManifest {
+			name: "exporter".into(),
+			description: String::new(),
+			runtime: BundledToolRuntime::Deno,
+			entry: "tools/exporter.ts".into(),
+			declared_effects: vec!["external:stripe".into(), "agent:triage".into()],
+			input_schema: json!({ "type": "object" }),
+		},
+	];
+	let files = vec![
+		"server.ts".into(),
+		"tools/shell.py".into(),
+		"tools/exporter.ts".into(),
+	];
+	let error = validate_app_manifest(&manifest, &files, &default_allowlist())
+		.unwrap_err()
+		.to_string();
+	assert!(error.contains("shell"), "{error}");
+	assert!(error.contains("external:stripe"), "{error}");
+	assert!(error.contains("agent:triage"), "{error}");
+}
+
+#[test]
+fn manifest_rejects_unpinned_or_disallowed_cdn_dependencies() {
+	let allowlist = default_allowlist();
+	let files = vec!["server.ts".into()];
+
+	let mut bad_host = valid_manifest();
+	bad_host.cdn_dependencies[0].url =
+		"https://evil.example/npm/htmx.org@2.0.4/dist/htmx.min.js".into();
+	assert!(validate_app_manifest(&bad_host, &files, &allowlist).is_err());
+
+	let mut unpinned = valid_manifest();
+	unpinned.cdn_dependencies[0].url =
+		"https://cdn.jsdelivr.net/npm/htmx.org@latest/dist/htmx.min.js".into();
+	assert!(validate_app_manifest(&unpinned, &files, &allowlist).is_err());
+
+	let mut missing_sri = valid_manifest();
+	missing_sri.cdn_dependencies[0].integrity = String::new();
+	assert!(validate_app_manifest(&missing_sri, &files, &allowlist).is_err());
+
+	let mut bad_algo = valid_manifest();
+	bad_algo.cdn_dependencies[0].integrity = "sha1-2jmj7l5rSw0yVb/vlWAYkK/YBwk=".into();
+	assert!(validate_app_manifest(&bad_algo, &files, &allowlist).is_err());
+
+	let mut version_prefix = valid_manifest();
+	version_prefix.cdn_dependencies[0].url =
+		"https://cdn.jsdelivr.net/npm/htmx.org@2.0.41/dist/htmx.min.js".into();
+	assert!(validate_app_manifest(&version_prefix, &files, &allowlist).is_err());
+}
+
+#[test]
+fn manifest_validates_declared_effects_and_settings_schema() {
+	let allowlist = default_allowlist();
+	let files = vec!["server.ts".into()];
+
+	let mut bad_effect = valid_manifest();
+	bad_effect.declared_effects.push("bogus:effect".into());
+	assert!(validate_app_manifest(&bad_effect, &files, &allowlist).is_err());
+
+	let mut bad_schema = valid_manifest();
+	bad_schema.settings_schema = json!({ "type": "string" });
+	assert!(validate_app_manifest(&bad_schema, &files, &allowlist).is_err());
+}
+
+#[test]
+fn placement_settings_validation_reports_structured_errors() {
+	let schema = valid_manifest().settings_schema;
+	assert!(
+		validate_placement_settings(
+			&schema,
+			&json!({
+				"view": "table",
+				"collection": "invoices"
+			})
+		)
+		.is_empty()
+	);
+
+	let errors =
+		validate_placement_settings(&schema, &json!({ "view": "calendar", "extra": true }));
+	assert!(
+		errors
+			.iter()
+			.any(|e| e.code == "missing_field" && e.path == "/collection")
+	);
+	assert!(
+		errors
+			.iter()
+			.any(|e| e.code == "unknown_field" && e.path == "/extra")
+	);
+	assert!(
+		errors
+			.iter()
+			.any(|e| e.code == "invalid_enum" && e.path == "/view")
+	);
+}
+
+#[test]
+fn narrowing_helpers_only_narrow_and_never_widen() {
+	let alice = "alice".to_owned();
+	let bob = "bob".to_owned();
+	let eng = "eng".to_owned();
+	let ops = "ops".to_owned();
+
+	let approved = ViewerAccess::Restricted {
+		subjects: BTreeSet::from([alice.clone(), bob.clone()]),
+		groups: BTreeSet::from([eng.clone()]),
+	};
+	let narrower = ViewerAccess::Restricted {
+		subjects: BTreeSet::from([alice.clone()]),
+		groups: BTreeSet::new(),
+	};
+	assert_eq!(
+		narrow_viewer_access(&approved, &narrower).unwrap(),
+		narrower
+	);
+	assert!(narrow_viewer_access(&approved, &ViewerAccess::AllMembers).is_err());
+	assert!(
+		narrow_viewer_access(
+			&approved,
+			&ViewerAccess::Restricted {
+				subjects: BTreeSet::from([alice]),
+				groups: BTreeSet::from([ops]),
+			}
+		)
+		.is_err()
+	);
+
+	let alpha = NodeName::parse("calm-river-abcd1234").unwrap();
+	let beta = NodeName::parse("bold-maple-efgh5678").unwrap();
+	let approved_nodes = BTreeSet::from([alpha.clone()]);
+	assert_eq!(
+		narrow_allowed_nodes(Some(&approved_nodes), Some(&approved_nodes)).unwrap(),
+		Some(approved_nodes.clone())
+	);
+	assert!(narrow_allowed_nodes(Some(&approved_nodes), None).is_err());
+	assert!(
+		narrow_allowed_nodes(
+			Some(&approved_nodes),
+			Some(&BTreeSet::from([alpha.clone(), beta.clone()]))
+		)
+		.is_err()
+	);
+	assert_eq!(
+		narrow_allowed_nodes(None, Some(&BTreeSet::from([beta.clone()]))).unwrap(),
+		Some(BTreeSet::from([beta]))
+	);
+}
+
+#[test]
+fn serving_version_decisions_never_fall_back_automatically() {
+	let v1 = Uuid::now_v7();
+	let v2 = Uuid::now_v7();
+	assert!(decide_serving_switch(v1, "1.0.0", false, false).is_err());
+	assert!(decide_serving_switch(v1, "1.0.0", true, true).is_err());
+	assert_eq!(
+		decide_serving_switch(v2, "2.0.0", true, false).unwrap(),
+		ServingVersionDecision::Serve {
+			version_id: v2,
+			version: "2.0.0".into(),
+			drain_seconds: 60,
+		}
+	);
+	assert_eq!(
+		decide_serving_withdrawal(Some(v2), v2, "security recall"),
+		Some(ServingVersionDecision::Unavailable {
+			withdrawn_version_id: v2,
+			reason: "security recall".into(),
+			drain_seconds: 60,
+		})
+	);
+	assert_eq!(decide_serving_withdrawal(Some(v2), v1, "deprecated"), None);
+}

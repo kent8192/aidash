@@ -1,0 +1,48 @@
+//! Tenant Apps: package manifests, CDN pinning, Placement scope narrowing,
+//! JSON Schema settings validation, and Serving Version transitions (#1658).
+//!
+//! # Stage 3 Configurator Tool Wiring
+//!
+//! This module exports [`APP_TOOLS`] (`["app_find", "app_request", "app_place"]`)
+//! without modifying `crates/aidash-domain/src/tool/configurator.rs` or
+//! `crates/aidash-application/src/registry/system/configurator.rs`. When wiring
+//! Stage 3 integration:
+//! 1. Append `"app_find"`, `"app_request"`, `"app_place"` to
+//!    `aidash_domain::tool::configurator::TOOLS` (or extend it from `APP_TOOLS`).
+//! 2. Register tool schemas/dispatchers for those three tools in the Configurator
+//!    system catalog (`crates/aidash-application/src/registry/system/configurator.rs`).
+//! 3. Keep Serving Version selection out of Configurator tools (decision 12).
+
+pub mod cdn;
+pub mod manifest;
+pub mod package;
+pub mod placement;
+pub mod settings;
+
+#[cfg(test)]
+mod tests;
+
+pub use cdn::{
+	CdnDependency, DEFAULT_CDN_ALLOWLIST, normalize_cdn_host, validate_cdn_dependency,
+	validate_cdn_host,
+};
+pub use manifest::{
+	AppManifest, AppSource, BundledToolManifest, BundledToolRuntime, DutyTemplateRef,
+	MANIFEST_SCHEMA_VERSION,
+};
+pub use package::{is_safe_relative_path, validate_app_manifest, validate_package_files};
+pub use placement::{
+	DRAIN_TIMEOUT_SECONDS, PlacementScopeKind, PlacementSpec, ServingVersionDecision,
+	ServingVersionState, ViewerAccess, decide_serving_switch, decide_serving_withdrawal,
+	narrow_allowed_nodes, narrow_viewer_access,
+};
+pub use settings::{
+	SettingsValidationError, validate_placement_settings, validate_settings_schema,
+};
+
+/// Reserved path prefix served by the Preview gateway for every Tenant App.
+pub const APP_RESERVED_PREFIX: &str = "/_aidash/";
+/// Gateway-hosted SSE endpoint carrying pointer-only notices without waking the App Pod.
+pub const APP_EVENTS_PATH: &str = "/_aidash/events";
+/// Configurator tools introduced for Tenant Apps (#1658 decision 34).
+pub const APP_TOOLS: &[&str] = &["app_find", "app_request", "app_place"];
