@@ -1,0 +1,45 @@
+# Reports Built Without a Model as a Tenant App
+
+Decided across grilling sessions from 2026-11-18 to 2026-12-12 and revised on 2026-12-16 (umbrella Issue #1654; #1868 decisions 1 to 22). Teams running many Agents need one glance showing what waits on them, what stopped, what each Duty finished, spend, and whether work moves their KGIs and KPIs. Rather than adding a core Report feature, dedicated subscription tables, or a mail renderer, Aidash ships **Reports** as a built-in Tenant App ([ADR 0229](0229-tenant-apps-and-app-placements.md)) built without a model from records the viewer may read.
+
+## Decisions
+
+- **A Report is built without a model, on open, from the viewer's own view.** Reports is a built-in Tenant App placed in every Tenant. It reads Aidash data (#1866) and Collections ([ADR 0226](0226-versioned-collections-and-the-app-api.md)) through the App API using the viewer's Viewer Token, so each viewer sees only what they may read and nothing leaves the Tenant. It never lists raw tool calls. Sections appear in order:
+  1. pending decisions (the Kanban's "your turn" items plus KGI takeovers and Catalog Approval Requests the reader may decide, linking to their Cards);
+  2. KGIs (progress and change since the previous Report);
+  3. certified KPIs;
+  4. stopped or failed work (the Kanban's "stuck" items, stopped Duties from requester departure, Hard Limit, or repeated time-trigger failure, and failed measurements shown with the last good value and its time);
+  5. each Duty's finished Tasks (count, change, and link to the list);
+  6. Goal judgments per request (met, not yet met, impossible);
+  7. spend against Budget (period total, Budget use within view across Tenant, Node, Duty, and self, the five highest-spending Duties with their change, and Soft and Hard Limit status);
+  8. uncertified KPIs (folded); and
+  9. Duties that serve no KGI.
+
+  Every section folds except pending decisions and KGIs.
+
+- **KGIs, KPIs, measurements, Certifications, and follows are stored as Records.** Each Node keeps `kgi`, `kpi`, `measurement`, and `certification` Collections; Tenant KGIs and follows live in the Tenant's default Node so members who can read the default Node can read them. Indicator fields cover name, unit, direction (higher or lower is better), target, period (week, month, quarter, or cumulative with an optional deadline), aggregation (sum, count, latest, or average), time zone (#1867), measurement method (Aidash records, Marketplace measurement, certified script, manual entry, or self-reported), named successor, pace threshold (default 20%), and (for KPIs) the served KGI. Agents read KGIs and KPIs with `record_query` within their requester's view. Reports Placement settings cap active indicators at 3 Tenant KGIs, 3 KGIs per Node, and 3 KPIs per Duty by default (each configurable from 1 to 10 by Tenant Administrators): the app refuses new ones past the limit, warns about any written past it via `record_write`, and deletes nothing when a limit is lowered.
+- **Model-written values are never counted in KGIs.** The app enforces authority and provenance from the writer Aidash records on each Record Version and the `people` kind: Tenant KGIs are set by Tenant Administrators and Node KGIs by that Node's administrators (a KGI Record written by anyone else shows as "proposed" and counts for nothing). For KGIs, the app counts only measurements whose Aidash-recorded writer is a person or a Script tool version—never a number written by a model. A model-written number may be recorded for a KPI and is shown as self-reported.
+- **Certification is a reference label on a Record Version, never a gate.** An Agent creating a Duty declares a KPI tied to a KGI; it appears immediately as "uncertified (agent-proposed)", and Duty creation is never refused for lacking a KGI (such Duties appear in the unlinked section). A Certification is a Record written by the Duty's Node administrators or Tenant Administrators naming the exact Record Version of the KPI or KGI measurement it certifies. It lapses when the measurement (script version, Marketplace version without Version Carry-over, or measurement method) or the meaning (unit, direction, period, aggregation, or served KGI) changes after that Record Version; a target-only change and the certifier leaving keep it.
+- **Measurement Duties and retention (13 months default, 1–60 months).** A measurement runs as a Duty whose requester is the KGI's setter (or the Duty's requester for a KPI), scheduled using normal Duty time triggers (default daily at 03:00 in the KGI's time zone, at most every 15 minutes). It runs a Marketplace measurement (approved via Catalog Approval; choosing it certifies that KGI's measurement) or a script a person certified; manual entry is a Record written by a person in the app. Measured values are kept for **13 months by default**; Tenant Administrators may configure **1 to 60 months** in Reports Placement settings, applied as the retention period of each Node's `measurement` Collection.
+- **Report Duties live in the Tenant's default Node and use normal member `duty.create`.** Following a Report is a Duty created in the Tenant's default Node whose requester is the follower. Because normal members' default policy already includes `duty.create`, Report Duties need no additional permission policy. Its Router—a Script tool bundled with the app—uses no model: on each firing it compares followed items with the previous firing and calls `notify` only when something changed. The app opens Aidash's "create a Duty from a template" dialog pre-filled for the person to confirm. A person may hold multiple Report Duties with their own trigger and scope (everything followed, or chosen Nodes, Duties, and KGIs), including Duty-triggered Reports that gather completions with a Delayed Event (every time, or 1 minute to 7 days; 60 minutes by default). Each Report Duty also checks followed KGIs daily against pace (`target × elapsed share of the period`, 20% threshold by default, inverted for lower-is-better, skipped for cumulative KGIs without a deadline, and compared against target for latest-value KGIs). By default a person follows Tenant KGIs, KGIs of Nodes they administer, and Duties they request; Tenant Administrators configure new members' defaults in Placement settings.
+- **Notices are bell-only.** `notify` delivers Report and pace notices only to the follower's bell with a link into the app. There is no mail delivery.
+- **Successor takeover when a setter leaves.** Like a Duty, a KGI names a successor. When its setter leaves, the successor takes it over; without a successor, measurement stops, the KGI shows "awaiting takeover", and takeover appears in the pending decisions of Tenant Administrators and the Node's administrators. The leaver's Report Duties stop with them; their Certifications stay.
+- **A KGI is ended, never deleted or reopened.** Ending a KGI preserves its history; its KPIs show "KGI ended", and their Duties appear under Duties that serve no KGI until relinked.
+- **Single-Tenant scope.** Everything stays inside one Tenant.
+
+## Considered Options
+
+- **A Report as a core Aidash feature with separate subscription tables.** Rejected: a built-in Tenant App reading with the viewer's authority and a Duty acting for the follower achieve the same behavior with existing primitives.
+- **Mail delivery.** Rejected: the bell is sufficient, and mail would require a second Report renderer.
+- **Model-written Reports.** Rejected: summaries produced by a model cannot be verified against the underlying records they summarize.
+- **KGIs, KPIs, and Certifications as new core tables.** Rejected: Collection Records already carry write provenance (writer, Run, Script tool version) and Record Versions, which cover both Certification and the model-number rule.
+- **Certification as a blocking gate before a KPI appears.** Rejected: Agents create Duties faster than people can review them.
+- **Sharing a rendered Report page.** Rejected: a rendered page carries the sharer's view; sharing sends the Report Duty's settings instead so each receiver sees a Report built from their own view.
+- **A free-form report builder.** Deferred.
+
+## Consequences
+
+- Reports validates the entire #1654 stack end to end—Tenant Apps (#1658), Aidash data and `notify` (#1866), bundled Script tools (#1657), versioned Collections with provenance ([ADR 0226](0226-versioned-collections-and-the-app-api.md)), and time zones (#1867)—with no new core Report tables, subscription API, or permission policy.
+- KGI integrity relies on server-recorded Record Version provenance rather than UI restrictions, so writes through `record_write` by unauthorized actors or models cannot inflate KGI numbers.
+- Placing Report Duties in the Tenant's default Node lets any ordinary member subscribe via existing `duty.create` permissions, keeping notifications strictly scoped to the follower's bell.
+- Note: the `CONTEXT.md` rewrite for Reports terminology (`Report`, `KGI`, `KPI`, `Certification`, `Measurement`, and removing `Report subscription`) lands separately from this ADR commit.
