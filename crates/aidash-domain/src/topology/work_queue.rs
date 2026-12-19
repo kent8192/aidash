@@ -26,7 +26,7 @@ pub fn valid_queue_name(name: &str) -> bool {
 			.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
 }
 
-/// Validate an item ID safe for independent `/work/queues/<queue>/<item_id>/` paths.
+/// Validate an item ID safe for independent `/work/shared/queues/<wave>/<queue>/<item_id>/` paths.
 pub fn valid_item_id(id: &str) -> bool {
 	!id.is_empty()
 		&& id.len() <= 128
@@ -41,14 +41,18 @@ pub fn valid_item_id(id: &str) -> bool {
 }
 
 /// Host-assigned per-item output prefix inside a child Task's Task Layer.
-pub fn item_output_dir(queue: &str, item_id: &str) -> Result<String, &'static str> {
+pub fn item_output_dir(
+	wave: uuid::Uuid,
+	queue: &str,
+	item_id: &str,
+) -> Result<String, &'static str> {
 	if !valid_queue_name(queue) {
 		return Err("Invalid Work Queue name.");
 	}
 	if !valid_item_id(item_id) {
 		return Err("Invalid Work Queue item_id.");
 	}
-	Ok(format!("/work/queues/{queue}/{item_id}/"))
+	Ok(format!("/work/shared/queues/{wave}/{queue}/{item_id}/"))
 }
 
 /// Normalize shorthand string or structured item input into a full Task item spec.
@@ -695,7 +699,7 @@ impl WorkQueueState {
 					spec.item_id
 				));
 			}
-			let output_dir = item_output_dir(&self.queue, &spec.item_id)
+			let output_dir = item_output_dir(wave_id, &self.queue, &spec.item_id)
 				.map_err(|e| format!("{e} ({:?})", spec.item_id))?;
 			if self.items.contains_key(&spec.item_id) || batch.contains_key(&spec.item_id) {
 				return Err(format!(
@@ -1234,13 +1238,25 @@ mod tests {
 
 	#[test]
 	fn output_dir_sanitizes_and_rejects_traversal() {
-		assert_eq!(
-			item_output_dir("slide-sections", "ch-01").unwrap(),
-			"/work/queues/slide-sections/ch-01/"
+		let wave = uuid::Uuid::new_v4();
+		let output = item_output_dir(wave, "slide-sections", "ch-01").unwrap();
+		let scope =
+			crate::scratch::fold::FoldScope::new(uuid::Uuid::new_v4(), None, std::iter::empty());
+		assert!(scope.includes(&format!(
+			"{}report.txt",
+			output.strip_prefix("/work/").unwrap()
+		)));
+		assert_ne!(
+			output,
+			item_output_dir(uuid::Uuid::new_v4(), "slide-sections", "ch-01").unwrap()
 		);
-		assert!(item_output_dir("BadQueue", "ch-01").is_err());
-		assert!(item_output_dir("slide-sections", "../escape").is_err());
-		assert!(item_output_dir("slide-sections", "a/b").is_err());
+		assert_eq!(
+			item_output_dir(wave, "slide-sections", "ch-01").unwrap(),
+			format!("/work/shared/queues/{wave}/slide-sections/ch-01/")
+		);
+		assert!(item_output_dir(wave, "BadQueue", "ch-01").is_err());
+		assert!(item_output_dir(wave, "slide-sections", "../escape").is_err());
+		assert!(item_output_dir(wave, "slide-sections", "a/b").is_err());
 	}
 
 	fn t(secs: i64) -> DateTime<Utc> {

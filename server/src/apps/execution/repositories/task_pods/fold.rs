@@ -792,6 +792,20 @@ pub(super) async fn child_base(
 	snapshot_of(store, tx, tenant, space, parent, base, false).await
 }
 
+/// Read the enqueuer's current Layer using the same fence and tree as Item admission.
+pub(crate) async fn queue_source(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	source: Uuid,
+) -> Result<SpaceBaseVersion> {
+	lock_space(&mut **tx, tenant, space).await?;
+	let current = base(store, tx, tenant, space).await?;
+	let (_, version, _, _) = snapshot_of(store, tx, tenant, space, source, current, false).await?;
+	Ok(version)
+}
+
 /// A detached version holding `source`'s Layer at this moment, over the Space
 /// ancestor that Layer started from. Without a Layer for `source` the new Layer
 /// starts from `base`. A Work Queue item (`announce`) says where its tree came

@@ -3951,7 +3951,10 @@ async fn work_queue_executes_inline_items_and_reports_summary_on_card(
 		assert_eq!(item["status"], "completed", "{item}");
 		assert_eq!(
 			item["output_dir"],
-			format!("/work/queues/chapters/{expected_id}/"),
+			format!(
+				"/work/shared/queues/{}/chapters/{expected_id}/",
+				item["wave"].as_str().unwrap()
+			),
 			"{item}"
 		);
 		assert!(item["child_task_id"].is_string(), "{item}");
@@ -5208,7 +5211,7 @@ async fn send_event(
 }
 
 /// #1298: a Router or Watcher on a saved team starts exactly one script
-/// invocation and one notice to the first Entry Point, with no model call.
+/// invocation and one notice to its dedicated local Task, with no model call.
 #[rstest::rstest]
 #[case::watcher("watcher")]
 #[case::router("router")]
@@ -5267,8 +5270,10 @@ async fn a_watcher_or_router_on_a_saved_team_dispatches_exactly_once(
 	let tasks = scripts_of(&team, id, role).await;
 	assert_eq!(tasks.len(), 1, "one {role} invocation");
 	let member = tasks[0];
-	// The notice reaches the first Entry Point only, and once: across every
-	// Run there is exactly one team notice, and it is the script Task's.
+	// Both saved seats are research Agents. Neither should execute a script.
+	let script_run = team.run_of(member).await;
+	assert_eq!(script_run.agent_id, "aidash.data-analyst");
+	// Only the dedicated Task receives the notice.
 	assert_eq!(team.notices(member).await, 1);
 	let mut total = 0;
 	for run in team.runtime.store.runs(&TEST_FIXTURE).await.unwrap() {

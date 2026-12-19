@@ -1660,19 +1660,31 @@ pub(crate) async fn waking_run(
 	task: Uuid,
 	run: Uuid,
 ) -> Result<(Uuid, Uuid)> {
-	let card = Query::select()
-		.expr(Func::coalesce(vec![
-			Expr::col(Alias::new("card_thread_id")).into(),
-			Expr::col(Alias::new("id")).into(),
-		]))
-		.from(Alias::new("threads"))
-		.and_where(Expr::col("id").eq(Expr::value(thread)))
-		.to_owned();
+	let card: Uuid = native::query_scalar(
+		&Query::select()
+			.expr(Func::coalesce(vec![
+				Expr::col(Alias::new("card_thread_id")).into(),
+				Expr::col(Alias::new("id")).into(),
+			]))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await?;
+	let conductor = crate::authorization::execution::conductor::journal::read(&mut *tx, card)
+		.await?
+		.and_then(|team| team.conducting_run());
+	let target = match conductor {
+		Some(id) => Expr::col("id").eq(Expr::value(id)),
+		None => Expr::col("thread_id").eq(Expr::value(card)),
+	};
+
 	let row = native::query(
 		&Query::select()
 			.columns(["task_id", "id"].map(Alias::new))
 			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("thread_id").in_subquery(card))
+			.and_where(target)
 			.and_where(Expr::col("agent_id").eq(aidash_domain::tool::conductor::ID))
 			.order_by(Alias::new("created_at"), Order::Asc)
 			.limit(1)
@@ -1682,6 +1694,7 @@ pub(crate) async fn waking_run(
 	.await?;
 	match row {
 		Some(row) => Ok((row.try_get("task_id")?, row.try_get("id")?)),
+		None if conductor.is_some() => Err(Error::NotFound("booked Conductor".into())),
 		None => Ok((task, run)),
 	}
 }

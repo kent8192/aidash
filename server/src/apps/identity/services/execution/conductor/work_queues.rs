@@ -1068,7 +1068,7 @@ pub(crate) async fn enqueue(
 		));
 	}
 	let wave = input.get("wave").and_then(Value::as_str).map(str::to_owned);
-	let specs = parse_enqueue_specs(access, f, card_thread_id, input).await?;
+	let specs = parse_enqueue_specs(access, f, card_thread_id, run.task_id, input).await?;
 	let queue = state
 		.document
 		.load_balancing
@@ -1292,7 +1292,7 @@ pub(crate) async fn handoff_sources(
 		.collect();
 
 	for (queue_name, source, entries) in targets {
-		let mut specs = resolve_source(access, f, task.thread_id, &source).await?;
+		let mut specs = resolve_source(access, f, task.thread_id, None, &source).await?;
 		let queue = state
 			.document
 			.load_balancing
@@ -4376,6 +4376,7 @@ async fn parse_enqueue_specs(
 	access: &mut Access,
 	f: &Federation,
 	thread_id: Uuid,
+	feeder: Uuid,
 	input: &Value,
 ) -> Result<Vec<QueueItemSpec>> {
 	if let Some(items_val) = input.get("items").filter(|v| !v.is_null()) {
@@ -4393,7 +4394,7 @@ async fn parse_enqueue_specs(
 	}
 	if let Some(source_val) = input.get("source").filter(|v| !v.is_null()) {
 		let source: QueueSource = serde_json::from_value(source_val.clone())?;
-		return resolve_source(access, f, thread_id, &source).await;
+		return resolve_source(access, f, thread_id, Some(feeder), &source).await;
 	}
 	Err(Error::Invalid(
 		"Provide either items or source when calling queue_enqueue.".into(),
@@ -4404,6 +4405,7 @@ async fn resolve_source(
 	access: &mut Access,
 	f: &Federation,
 	thread_id: Uuid,
+	feeder: Option<Uuid>,
 	source: &QueueSource,
 ) -> Result<Vec<QueueItemSpec>> {
 	match source {
@@ -4419,9 +4421,9 @@ async fn resolve_source(
 				.map(|(i, item)| normalize_item(item, i))
 				.collect())
 		}
-		QueueSource::Glob { glob } => resolve_glob(access, f, thread_id, glob).await,
+		QueueSource::Glob { glob } => resolve_glob(access, f, thread_id, feeder, glob).await,
 		QueueSource::ManifestPath { manifest_path } => {
-			resolve_manifest_path(access, f, thread_id, manifest_path).await
+			resolve_manifest_path(access, f, thread_id, feeder, manifest_path).await
 		}
 	}
 }
@@ -4430,6 +4432,7 @@ async fn load_space_manifest(
 	access: &mut Access,
 	f: &Federation,
 	thread_id: Uuid,
+	feeder: Option<Uuid>,
 ) -> Result<aidash_domain::scratch::space_base::SpaceBaseManifest> {
 	let tenant = access.identity.tenant.clone();
 	let space = crate::apps::workspaces::repositories::scratch::thread_space_id(
@@ -4438,16 +4441,27 @@ async fn load_space_manifest(
 		thread_id,
 	)
 	.await?;
-	let version = SpaceBaseVersion::objects()
-		.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
-		.filter(SpaceBaseVersion::field_is_current().eq(true))
-		.all_with_executor(&mut **access.tx)
-		.await
-		.map_err(reinhardt::core::exception::Error::from)?
-		.pop()
-		.ok_or_else(|| {
-			Error::Invalid("No Scratch Space files exist for this Work Queue source.".into())
-		})?;
+	let version = if let Some(task) = feeder {
+		crate::apps::execution::repositories::task_pods::fold::queue_source(
+			&f.store,
+			access.tx.native_mut(),
+			&tenant,
+			space,
+			task,
+		)
+		.await?
+	} else {
+		SpaceBaseVersion::objects()
+			.filter(SpaceBaseVersion::field_scratch_space_id().eq(space))
+			.filter(SpaceBaseVersion::field_is_current().eq(true))
+			.all_with_executor(&mut **access.tx)
+			.await
+			.map_err(reinhardt::core::exception::Error::from)?
+			.pop()
+			.ok_or_else(|| {
+				Error::Invalid("No Scratch Space files exist for this Work Queue source.".into())
+			})?
+	};
 	let digest = version
 		.digest
 		.parse()
@@ -4523,10 +4537,11 @@ async fn resolve_glob(
 	access: &mut Access,
 	f: &Federation,
 	thread_id: Uuid,
+	feeder: Option<Uuid>,
 	pattern: &str,
 ) -> Result<Vec<QueueItemSpec>> {
 	let regex = compile_glob(pattern)?;
-	let manifest = load_space_manifest(access, f, thread_id).await?;
+	let manifest = load_space_manifest(access, f, thread_id, feeder).await?;
 	let mut matches: Vec<String> = manifest
 		.files()
 		.filter_map(|(path, _)| {
@@ -4557,14 +4572,20 @@ async fn resolve_manifest_path(
 	access: &mut Access,
 	f: &Federation,
 	thread_id: Uuid,
+	feeder: Option<Uuid>,
 	manifest_path: &str,
 ) -> Result<Vec<QueueItemSpec>> {
 	let trimmed = manifest_path.trim().trim_start_matches('/');
-	let work_prefixed = format!("work/{}", trimmed.strip_prefix("work/").unwrap_or(trimmed));
-	let manifest = load_space_manifest(access, f, thread_id).await?;
+	let relative = trimmed.strip_prefix("work/").unwrap_or(trimmed);
+	let manifest = load_space_manifest(access, f, thread_id, feeder).await?;
 	let digest = manifest
 		.files()
-		.find(|(path, _)| *path == trimmed || *path == work_prefixed)
+		.find(|(path, _)| *path == relative)
+		.or_else(|| {
+			manifest
+				.files()
+				.find(|(path, _)| path.strip_prefix("work/") == Some(relative))
+		})
 		.map(|(_, d)| d)
 		.ok_or_else(|| {
 			let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
