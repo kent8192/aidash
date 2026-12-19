@@ -610,7 +610,9 @@ async fn conduct_inner(
 				&& old.leader.is_none()
 				&& ((same_document
 					&& runtime.queues.is_empty()
-					&& handoff.record.is_none()
+					// A fresh restart records an implicit migration, but has
+					// no explicit handoff that would retain the old members.
+					&& input["migration"].is_null()
 					&& ended_member(management.access, &runtime).await?.is_some())
 					|| old.creator_run_id != run.id)
 			{
