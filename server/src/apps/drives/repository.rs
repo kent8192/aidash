@@ -24,7 +24,7 @@ pub(super) fn col(name: &str) -> Expr {
 	Expr::col(Alias::new(name))
 }
 
-pub(super) async fn rows<T: DeserializeOwned>(
+pub(crate) async fn rows<T: DeserializeOwned>(
 	tx: &mut dyn TransactionExecutor,
 	query: &SelectStatement,
 ) -> Result<Vec<T>> {
@@ -143,7 +143,7 @@ pub struct Drive {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Grant {
+pub(crate) struct Grant {
 	pub tenant: String,
 	pub person: String,
 	pub administrator: bool,
@@ -172,7 +172,7 @@ pub(super) async fn grant(access: &mut Access, node: &NodeName) -> Result<Grant>
 	})
 }
 
-pub(super) async fn drive(
+pub(crate) async fn drive(
 	access: &mut Access,
 	node: &NodeName,
 	write: bool,
@@ -214,7 +214,7 @@ pub(super) async fn by_node(
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub(super) struct Entry {
+pub(crate) struct Entry {
 	pub id: Uuid,
 	#[serde(flatten)]
 	pub file: File,
@@ -222,7 +222,7 @@ pub(super) struct Entry {
 	pub indexed: bool,
 }
 
-pub(super) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<SelectStatement> {
+pub(crate) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<SelectStatement> {
 	if !(0..=drive.head).contains(&version) {
 		return Err(Error::NotFound("Drive version not found".into()));
 	}
@@ -238,7 +238,7 @@ pub(super) fn snapshot(drive: &Drive, tenant: &str, version: i64) -> Result<Sele
 	Ok(query)
 }
 
-pub(super) fn readable(query: &mut SelectStatement, grant: &Grant) {
+pub(crate) fn readable(query: &mut SelectStatement, grant: &Grant) {
 	if !grant.administrator {
 		query.cond_where(Condition::any().add(col("path").not_like("private/%")).add(
 			col("path").like(format!(
@@ -255,7 +255,7 @@ pub(super) fn escape_like(path: &str) -> String {
 		.replace('_', "\\_")
 }
 
-pub(super) async fn file(
+pub(crate) async fn file(
 	access: &mut Access,
 	drive: &Drive,
 	grant: &Grant,
@@ -289,7 +289,7 @@ pub(super) async fn find_file(
 	Ok(Some(entry))
 }
 
-pub(super) async fn versions(
+pub(crate) async fn versions(
 	tx: &mut dyn TransactionExecutor,
 	drive: &Drive,
 	grant: &Grant,
@@ -794,7 +794,7 @@ pub(super) async fn producer_run(
 		.and_then(|row| row.run_id))
 }
 
-pub(super) fn producer_readable<'a>(
+pub(crate) fn producer_readable<'a>(
 	access: &'a mut Access,
 	tenant: &'a str,
 	drive: Uuid,
@@ -968,7 +968,7 @@ pub(crate) async fn source_visible(access: &mut Access, file: Uuid) -> Result<bo
 	}
 }
 
-pub(super) async fn record_reads(
+pub(crate) async fn record_reads(
 	access: &mut Access,
 	run: &aidash_domain::Run,
 	entries: impl IntoIterator<Item = Uuid>,

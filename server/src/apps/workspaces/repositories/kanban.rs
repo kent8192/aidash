@@ -132,6 +132,31 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 	Ok(board)
 }
 
+/// Maps each readable top-level Card Thread in `node` (both regular and Duty
+/// Cards, with no 30-day cutoff) to its exact Kanban column for the viewer.
+pub(crate) async fn card_columns(
+	access: &mut Access,
+	node: NodeName,
+) -> Result<BTreeMap<Uuid, Column>> {
+	access.use_node(node.clone()).await?;
+	let mut q = candidates(access, &node);
+	q.and_where(Expr::col("archived_at").is_null())
+		.order_by(Alias::new("card_number"), Order::Desc);
+	let rows: Vec<Candidate> = native::query_as(&q.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut out = BTreeMap::new();
+	for row in rows {
+		if !access.allowed(row.id, "thread.read").await? {
+			continue;
+		}
+		if let Some(card) = card(access, row, None).await? {
+			out.insert(card.thread_id, card.column);
+		}
+	}
+	Ok(out)
+}
+
 /// One page of the Cards that work in a named Scratch Space (#724), newest
 /// first. It lists exactly the Cards the caller may read with `thread.read`,
 /// skipping any other without a trace. Closed Cards stay until they are

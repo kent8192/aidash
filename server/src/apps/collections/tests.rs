@@ -183,21 +183,21 @@ async fn build_server(
 }
 
 #[derive(Clone)]
-struct BrowserPerson {
-	secret: String,
-	context: String,
-	identity: SubjectIdentity,
+pub(super) struct BrowserPerson {
+	pub(super) secret: String,
+	pub(super) context: String,
+	pub(super) identity: SubjectIdentity,
 }
 
-struct TestEnv {
-	database: DatabaseFixture,
-	federation: Federation,
-	server: Arc<TestServerGuard>,
-	http: reqwest::Client,
+pub(super) struct TestEnv {
+	pub(super) database: DatabaseFixture,
+	pub(super) federation: Federation,
+	pub(super) server: Arc<TestServerGuard>,
+	pub(super) http: reqwest::Client,
 }
 
 impl TestEnv {
-	async fn new(database: DatabaseFixture) -> Self {
+	pub(super) async fn new(database: DatabaseFixture) -> Self {
 		let http = reqwest::Client::new();
 		let (federation, server) = build_server(&database, &database.url, http.clone()).await;
 		Self {
@@ -215,11 +215,11 @@ impl TestEnv {
 		self.server = server;
 	}
 
-	fn driver(&self) -> &sqlx::PgPool {
+	pub(super) fn driver(&self) -> &sqlx::PgPool {
 		self.federation.store.pool.fixture_driver()
 	}
 
-	async fn seed_tenant_with_policy(
+	pub(super) async fn seed_tenant_with_policy(
 		&self,
 		tenant: &str,
 		bundle: Value,
@@ -238,7 +238,7 @@ impl TestEnv {
 		(NodeName::derived(tenant).into_string(), auth)
 	}
 
-	async fn browser_person(
+	pub(super) async fn browser_person(
 		&self,
 		auth: &Authorization,
 		tenant: &str,
@@ -297,7 +297,7 @@ impl TestEnv {
 		}
 	}
 
-	async fn replace_policy(&self, auth: &Authorization, tenant: &str, bundle: Value) {
+	pub(super) async fn replace_policy(&self, auth: &Authorization, tenant: &str, bundle: Value) {
 		let current = auth.snapshot(tenant).await.unwrap();
 		auth.replace(
 			tenant,
@@ -309,7 +309,7 @@ impl TestEnv {
 		.unwrap();
 	}
 
-	async fn create_node(&self, tenant: &str, label: &str) -> String {
+	pub(super) async fn create_node(&self, tenant: &str, label: &str) -> String {
 		let name = NodeName::derived(&format!("{tenant}-{label}-{}", Uuid::new_v4().simple()));
 		sqlx::query(
 			"INSERT INTO node_names (name, tenant, created_at) VALUES ($1, $2, clock_timestamp())",
@@ -332,7 +332,7 @@ impl TestEnv {
 		name.into_string()
 	}
 
-	async fn seed_run(
+	pub(super) async fn seed_run(
 		&self,
 		tenant: &str,
 		node: &str,
@@ -408,7 +408,7 @@ impl TestEnv {
 		(thread_id, run)
 	}
 
-	async fn seed_duty(
+	pub(super) async fn seed_duty(
 		&self,
 		tenant: &str,
 		thread_id: Uuid,
@@ -434,7 +434,11 @@ impl TestEnv {
 		duty_id
 	}
 
-	async fn graphql_raw(&self, person: Option<&BrowserPerson>, raw_body: &str) -> (u16, Value) {
+	pub(super) async fn graphql_raw(
+		&self,
+		person: Option<&BrowserPerson>,
+		raw_body: &str,
+	) -> (u16, Value) {
 		let mut req = self
 			.http
 			.post(format!("{}/api/app", self.server.url))
@@ -454,7 +458,12 @@ impl TestEnv {
 		(status, body)
 	}
 
-	async fn graphql(&self, person: &BrowserPerson, query: &str, variables: Value) -> Value {
+	pub(super) async fn graphql(
+		&self,
+		person: &BrowserPerson,
+		query: &str,
+		variables: Value,
+	) -> Value {
 		let payload = json!({
 			"query": query,
 			"variables": variables,
@@ -466,7 +475,7 @@ impl TestEnv {
 		body
 	}
 
-	async fn count(&self, sql: &str) -> i64 {
+	pub(super) async fn count(&self, sql: &str) -> i64 {
 		sqlx::query_scalar(sql)
 			.fetch_one(self.driver())
 			.await
@@ -474,7 +483,7 @@ impl TestEnv {
 	}
 }
 
-fn full_policy(tenant: &str, subjects: &[&str]) -> Value {
+pub(super) fn full_policy(tenant: &str, subjects: &[&str]) -> Value {
 	let mut map = serde_json::Map::new();
 	for subject in subjects {
 		map.insert((*subject).to_owned(), json!({ "kind": "user" }));

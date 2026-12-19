@@ -2,13 +2,21 @@
 //!
 //! Uses a fully static `async_graphql` schema (no `async_graphql::dynamic` and
 //! no caller-supplied GraphQL schema files, #1655 decision 22).
+use super::aidash_data::{
+	self, AidashApprovedAgentItem, AidashBudgetStandingItem, AidashDecisionItem,
+	AidashDriveFileItem, AidashDriveResult, AidashDriveVersionItem, AidashDutyFiringItem,
+	AidashDutyItem, AidashDutyTriggerItem, AidashPeopleResult, AidashPersonItem, AidashQueryParams,
+	AidashRunItem, AidashRunOutputItem, AidashSettingsBudget, AidashSettingsNode,
+	AidashSettingsResult, AidashSettingsTenant, AidashSettingsViewer, AidashTaskItem,
+	AppNotificationView, TypedPage,
+};
 use super::query_builder::AggregateRowResult;
 use super::repository::{
 	AggregateParams, BatchOp, BatchOpOutcome, CollectionRef, CollectionRuleSpec,
 	CollectionRuleView, CollectionView, CollectionsError, CollectionsErrorCode, RecordQueryParams,
 	RecordRuleViolationView, RecordVersionView, RecordView,
 };
-use super::service::{self, CallContext};
+use super::service::{self, CallContext, open_app_access};
 use crate::{
 	Error,
 	authorization::identity::{Actor, SubjectIdentity},
@@ -16,6 +24,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::collections::RecordWriteOp;
+use aidash_domain::app_api::AppCallerScope;
 use aidash_domain::collections::{
 	AggregateOp, AggregateSpec, ChangeKind, CollectionRuleKind, EvidenceRef, FieldPath,
 	FieldValueType, FilterExpr, GroupBySpec, MAX_VALUE_BYTES, SortDirection, SortSpec,
@@ -36,7 +45,713 @@ pub struct GraphqlContext {
 	pub federation: Federation,
 	pub store: Store,
 	pub identity: SubjectIdentity,
+	pub scope: AppCallerScope,
 	pub call_context: CallContext,
+	pub request_locale: Option<String>,
+}
+
+fn map_app_error(err: Error) -> async_graphql::Error {
+	let code = match err {
+		Error::Forbidden => "FORBIDDEN",
+		Error::Unauthorized => "UNAUTHORIZED",
+		Error::NotFound(_) => "NOT_FOUND",
+		Error::Conflict(_) => "CONFLICT",
+		Error::Invalid(_) => "INVALID",
+		_ => "INTERNAL",
+	};
+	async_graphql::Error::new(err.to_string()).extend_with(|_, e| {
+		e.set("code", code);
+	})
+}
+
+async fn audit_records_denial(gql: &GraphqlContext, kind: &str, node: &str, reason: &str) {
+	let policy_revision = match open_app_access(&gql.store, &gql.identity).await {
+		Ok(access) => {
+			let rev = access.snapshot.revision;
+			let _ = access.finish(Ok(())).await;
+			rev
+		}
+		Err(_) => 0,
+	};
+	aidash_data::audit_denial(
+		&gql.store,
+		&gql.identity.tenant,
+		policy_revision,
+		&gql.identity.subject,
+		gql.scope.app_version_id,
+		kind,
+		node,
+		reason,
+	)
+	.await;
+}
+
+async fn enforce_records_read(gql: &GraphqlContext, node: &str) -> async_graphql::Result<()> {
+	if gql.scope.require_records_read().is_err() {
+		audit_records_denial(gql, "records:read", node, "undeclared_effect").await;
+		return Err(map_app_error(Error::Forbidden));
+	}
+	let node_name = aidash_domain::nodes::NodeName::parse(node)
+		.map_err(|err| invalid_error(err.to_string()))?;
+	if gql.scope.require_node(&node_name).is_err() {
+		audit_records_denial(gql, "records:read", node, "placement_scope").await;
+		return Err(map_app_error(Error::Forbidden));
+	}
+	Ok(())
+}
+
+async fn enforce_records_write(gql: &GraphqlContext, node: &str) -> async_graphql::Result<()> {
+	if gql.scope.require_records_write().is_err() {
+		audit_records_denial(gql, "records:write", node, "undeclared_effect").await;
+		return Err(map_app_error(Error::Forbidden));
+	}
+	let node_name = aidash_domain::nodes::NodeName::parse(node)
+		.map_err(|err| invalid_error(err.to_string()))?;
+	if gql.scope.require_node(&node_name).is_err() {
+		audit_records_denial(gql, "records:write", node, "placement_scope").await;
+		return Err(map_app_error(Error::Forbidden));
+	}
+	Ok(())
+}
+
+fn parse_accept_language(header: Option<&http::HeaderValue>) -> Option<String> {
+	let raw = header?.to_str().ok()?;
+	let primary = raw.split(',').next()?.split(';').next()?.trim();
+	if primary.is_empty()
+		|| primary == "*"
+		|| primary.len() > 32
+		|| !primary
+			.split('-')
+			.all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric()))
+	{
+		return None;
+	}
+	Some(primary.to_owned())
+}
+
+fn parse_sort_specs(sort: Option<Vec<SortSpecInput>>) -> async_graphql::Result<Vec<SortSpec>> {
+	sort.unwrap_or_default()
+		.into_iter()
+		.map(|spec| {
+			Ok(SortSpec {
+				field: parse_field_path(&spec.field)?,
+				value_type: spec.value_type.into(),
+				direction: spec.direction.into(),
+			})
+		})
+		.collect()
+}
+
+fn parse_aidash_params(
+	node: Option<String>,
+	filter: Option<Json<Value>>,
+	sort: Option<Vec<SortSpecInput>>,
+	limit: Option<i32>,
+	offset: Option<i32>,
+) -> async_graphql::Result<AidashQueryParams> {
+	Ok(AidashQueryParams {
+		node,
+		filter: parse_filter(filter)?,
+		sort: parse_sort_specs(sort)?,
+		limit: parse_non_negative(limit, "limit")?,
+		offset: parse_non_negative(offset, "offset")?,
+	})
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashTaskObject {
+	pub id: ID,
+	pub thread_id: ID,
+	pub node: String,
+	pub thread_title: String,
+	pub card_number: Option<i64>,
+	pub parent_id: Option<ID>,
+	pub title: String,
+	pub status: String,
+	pub kanban_column: Option<String>,
+	pub assigned_agent: Option<String>,
+	pub created_by: String,
+	pub started_by_duty: Option<ID>,
+	pub deadline: Option<String>,
+	pub created_at: String,
+	pub updated_at: String,
+}
+
+impl From<AidashTaskItem> for AidashTaskObject {
+	fn from(item: AidashTaskItem) -> Self {
+		Self {
+			id: ID(item.id.to_string()),
+			thread_id: ID(item.thread_id.to_string()),
+			node: item.node,
+			thread_title: item.thread_title,
+			card_number: item.card_number,
+			parent_id: item.parent_id.map(|id| ID(id.to_string())),
+			title: item.title,
+			status: item.status,
+			kanban_column: item.kanban_column,
+			assigned_agent: item.assigned_agent,
+			created_by: item.created_by,
+			started_by_duty: item.started_by_duty.map(|id| ID(id.to_string())),
+			deadline: item.deadline,
+			created_at: item.created_at,
+			updated_at: item.updated_at,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashTaskPageObject {
+	pub items: Vec<AidashTaskObject>,
+	pub total: i64,
+	pub limit: i64,
+	pub offset: i64,
+}
+
+impl From<TypedPage<AidashTaskItem>> for AidashTaskPageObject {
+	fn from(page: TypedPage<AidashTaskItem>) -> Self {
+		Self {
+			items: page.items.into_iter().map(Into::into).collect(),
+			total: i64::try_from(page.total).unwrap_or(i64::MAX),
+			limit: i64::try_from(page.limit).unwrap_or(i64::MAX),
+			offset: i64::try_from(page.offset).unwrap_or(i64::MAX),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashRunOutputObject {
+	pub kind: String,
+	pub id: ID,
+}
+
+impl From<AidashRunOutputItem> for AidashRunOutputObject {
+	fn from(item: AidashRunOutputItem) -> Self {
+		Self {
+			kind: item.kind,
+			id: ID(item.id.to_string()),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashRunObject {
+	pub id: ID,
+	pub task_id: ID,
+	pub thread_id: ID,
+	pub node: String,
+	pub agent_id: String,
+	pub agent_version: String,
+	pub status: String,
+	pub control: String,
+	pub started_at: String,
+	pub ended_at: Option<String>,
+	pub cost_nanocredits: i64,
+	pub unpriced_calls: i64,
+	pub outputs: Vec<AidashRunOutputObject>,
+	pub outputs_hidden: bool,
+}
+
+impl From<AidashRunItem> for AidashRunObject {
+	fn from(item: AidashRunItem) -> Self {
+		Self {
+			id: ID(item.id.to_string()),
+			task_id: ID(item.task_id.to_string()),
+			thread_id: ID(item.thread_id.to_string()),
+			node: item.node,
+			agent_id: item.agent_id,
+			agent_version: item.agent_version,
+			status: item.status,
+			control: item.control,
+			started_at: item.started_at,
+			ended_at: item.ended_at,
+			cost_nanocredits: item.cost_nanocredits,
+			unpriced_calls: item.unpriced_calls,
+			outputs: item.outputs.into_iter().map(Into::into).collect(),
+			outputs_hidden: item.outputs_hidden,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashRunPageObject {
+	pub items: Vec<AidashRunObject>,
+	pub total: i64,
+	pub limit: i64,
+	pub offset: i64,
+}
+
+impl From<TypedPage<AidashRunItem>> for AidashRunPageObject {
+	fn from(page: TypedPage<AidashRunItem>) -> Self {
+		Self {
+			items: page.items.into_iter().map(Into::into).collect(),
+			total: i64::try_from(page.total).unwrap_or(i64::MAX),
+			limit: i64::try_from(page.limit).unwrap_or(i64::MAX),
+			offset: i64::try_from(page.offset).unwrap_or(i64::MAX),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashDriveFileObject {
+	pub id: ID,
+	pub drive_id: ID,
+	pub node: String,
+	pub path: String,
+	pub version: i64,
+	pub size: i64,
+	pub media_type: String,
+	pub digest: String,
+	pub indexed: bool,
+	pub content_url: String,
+}
+
+impl From<AidashDriveFileItem> for AidashDriveFileObject {
+	fn from(item: AidashDriveFileItem) -> Self {
+		Self {
+			id: ID(item.id.to_string()),
+			drive_id: ID(item.drive_id.to_string()),
+			node: item.node,
+			path: item.path,
+			version: item.version,
+			size: item.size,
+			media_type: item.media_type,
+			digest: item.digest,
+			indexed: item.indexed,
+			content_url: item.content_url,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashDriveVersionObject {
+	pub id: ID,
+	pub drive_id: ID,
+	pub node: String,
+	pub version: i64,
+	pub author: String,
+	pub task_id: Option<ID>,
+	pub created_at: String,
+}
+
+impl From<AidashDriveVersionItem> for AidashDriveVersionObject {
+	fn from(item: AidashDriveVersionItem) -> Self {
+		Self {
+			id: ID(item.id.to_string()),
+			drive_id: ID(item.drive_id.to_string()),
+			node: item.node,
+			version: item.version,
+			author: item.author,
+			task_id: item.task_id.map(|id| ID(id.to_string())),
+			created_at: item.created_at,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashDriveObject {
+	pub files: Vec<AidashDriveFileObject>,
+	pub total: i64,
+	pub limit: i64,
+	pub offset: i64,
+	pub versions: Vec<AidashDriveVersionObject>,
+}
+
+impl From<AidashDriveResult> for AidashDriveObject {
+	fn from(res: AidashDriveResult) -> Self {
+		Self {
+			files: res.files.into_iter().map(Into::into).collect(),
+			total: i64::try_from(res.total).unwrap_or(i64::MAX),
+			limit: i64::try_from(res.limit).unwrap_or(i64::MAX),
+			offset: i64::try_from(res.offset).unwrap_or(i64::MAX),
+			versions: res.versions.into_iter().map(Into::into).collect(),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashPersonObject {
+	pub subject: String,
+	pub display_name: Option<String>,
+	pub avatar_url: Option<String>,
+	pub node_roles: Json<Value>,
+	pub is_tenant_administrator: bool,
+}
+
+impl From<AidashPersonItem> for AidashPersonObject {
+	fn from(item: AidashPersonItem) -> Self {
+		let roles = serde_json::to_value(item.node_roles).unwrap_or_else(|_| json!({}));
+		Self {
+			subject: item.subject,
+			display_name: item.display_name,
+			avatar_url: item.avatar_url,
+			node_roles: Json(roles),
+			is_tenant_administrator: item.is_tenant_administrator,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashApprovedAgentObject {
+	pub node: String,
+	pub id: String,
+	pub version: String,
+	pub name: Json<Value>,
+	pub description: Option<Json<Value>>,
+}
+
+impl From<AidashApprovedAgentItem> for AidashApprovedAgentObject {
+	fn from(item: AidashApprovedAgentItem) -> Self {
+		Self {
+			node: item.node,
+			id: item.id,
+			version: item.version,
+			name: Json(item.name),
+			description: item.description.map(Json),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashPeopleObject {
+	pub members: Vec<AidashPersonObject>,
+	pub agents: Vec<AidashApprovedAgentObject>,
+}
+
+impl From<AidashPeopleResult> for AidashPeopleObject {
+	fn from(res: AidashPeopleResult) -> Self {
+		Self {
+			members: res.members.into_iter().map(Into::into).collect(),
+			agents: res.agents.into_iter().map(Into::into).collect(),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashDutyTriggerObject {
+	pub id: Option<ID>,
+	pub kind: String,
+	pub from_node: Option<String>,
+	pub node: Option<String>,
+	pub topic: Option<String>,
+	pub collection_name: Option<String>,
+	pub while_busy: Option<String>,
+	pub schedule: Option<String>,
+	pub time_zone: Option<String>,
+	pub every_seconds: Option<i64>,
+}
+
+impl From<AidashDutyTriggerItem> for AidashDutyTriggerObject {
+	fn from(item: AidashDutyTriggerItem) -> Self {
+		Self {
+			id: item.id.map(|id| ID(id.to_string())),
+			kind: item.kind,
+			from_node: item.from_node,
+			node: item.node,
+			topic: item.topic,
+			collection_name: item.collection_name,
+			while_busy: item.while_busy,
+			schedule: item.schedule,
+			time_zone: item.time_zone,
+			every_seconds: item.every_seconds,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashDutyFiringObject {
+	pub id: ID,
+	pub trigger_id: ID,
+	pub source: String,
+	pub occurred_at: String,
+	pub outcome: String,
+	pub task_id: Option<ID>,
+	pub run_id: Option<ID>,
+}
+
+impl From<AidashDutyFiringItem> for AidashDutyFiringObject {
+	fn from(item: AidashDutyFiringItem) -> Self {
+		Self {
+			id: ID(item.id.to_string()),
+			trigger_id: ID(item.trigger_id.to_string()),
+			source: item.source,
+			occurred_at: item.occurred_at,
+			outcome: item.outcome,
+			task_id: item.task_id.map(|id| ID(id.to_string())),
+			run_id: item.run_id.map(|id| ID(id.to_string())),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashDutyObject {
+	pub id: ID,
+	pub node: String,
+	pub thread_id: ID,
+	pub name: String,
+	pub enabled: bool,
+	pub halt: Option<String>,
+	pub requester: String,
+	pub triggers: Vec<AidashDutyTriggerObject>,
+	pub firings: Vec<AidashDutyFiringObject>,
+}
+
+impl From<AidashDutyItem> for AidashDutyObject {
+	fn from(item: AidashDutyItem) -> Self {
+		Self {
+			id: ID(item.id.to_string()),
+			node: item.node,
+			thread_id: ID(item.thread_id.to_string()),
+			name: item.name,
+			enabled: item.enabled,
+			halt: item.halt,
+			requester: item.requester,
+			triggers: item.triggers.into_iter().map(Into::into).collect(),
+			firings: item.firings.into_iter().map(Into::into).collect(),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashDutyPageObject {
+	pub items: Vec<AidashDutyObject>,
+	pub total: i64,
+	pub limit: i64,
+	pub offset: i64,
+}
+
+impl From<TypedPage<AidashDutyItem>> for AidashDutyPageObject {
+	fn from(page: TypedPage<AidashDutyItem>) -> Self {
+		Self {
+			items: page.items.into_iter().map(Into::into).collect(),
+			total: i64::try_from(page.total).unwrap_or(i64::MAX),
+			limit: i64::try_from(page.limit).unwrap_or(i64::MAX),
+			offset: i64::try_from(page.offset).unwrap_or(i64::MAX),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashDecisionObject {
+	pub id: ID,
+	pub kind: String,
+	pub node: Option<String>,
+	pub card_thread_id: Option<ID>,
+	pub card_number: Option<i64>,
+	pub waiting_since: String,
+	pub waiting_seconds: i64,
+	pub link: String,
+}
+
+impl From<AidashDecisionItem> for AidashDecisionObject {
+	fn from(item: AidashDecisionItem) -> Self {
+		Self {
+			id: ID(item.id.to_string()),
+			kind: item.kind,
+			node: item.node,
+			card_thread_id: item.card_thread_id.map(|id| ID(id.to_string())),
+			card_number: item.card_number,
+			waiting_since: item.waiting_since,
+			waiting_seconds: item.waiting_seconds,
+			link: item.link,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashDecisionPageObject {
+	pub items: Vec<AidashDecisionObject>,
+	pub total: i64,
+	pub limit: i64,
+	pub offset: i64,
+}
+
+impl From<TypedPage<AidashDecisionItem>> for AidashDecisionPageObject {
+	fn from(page: TypedPage<AidashDecisionItem>) -> Self {
+		Self {
+			items: page.items.into_iter().map(Into::into).collect(),
+			total: i64::try_from(page.total).unwrap_or(i64::MAX),
+			limit: i64::try_from(page.limit).unwrap_or(i64::MAX),
+			offset: i64::try_from(page.offset).unwrap_or(i64::MAX),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashBudgetStandingObject {
+	pub id: ID,
+	pub scope_kind: String,
+	pub scope_ref: String,
+	pub period: String,
+	pub soft_limit_nanocredits: Option<i64>,
+	pub hard_limit_nanocredits: Option<i64>,
+	pub spent_nanocredits: i64,
+	pub unpriced_calls: i64,
+	pub standing: String,
+	pub window_start: String,
+	pub next_reset: Option<String>,
+}
+
+impl From<AidashBudgetStandingItem> for AidashBudgetStandingObject {
+	fn from(item: AidashBudgetStandingItem) -> Self {
+		Self {
+			id: ID(item.id.to_string()),
+			scope_kind: item.scope_kind,
+			scope_ref: item.scope_ref,
+			period: item.period,
+			soft_limit_nanocredits: item.soft_limit_nanocredits,
+			hard_limit_nanocredits: item.hard_limit_nanocredits,
+			spent_nanocredits: item.spent_nanocredits,
+			unpriced_calls: item.unpriced_calls,
+			standing: item.standing,
+			window_start: item.window_start,
+			next_reset: item.next_reset,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashSpendPageObject {
+	pub items: Vec<AidashBudgetStandingObject>,
+	pub total: i64,
+	pub limit: i64,
+	pub offset: i64,
+}
+
+impl From<TypedPage<AidashBudgetStandingItem>> for AidashSpendPageObject {
+	fn from(page: TypedPage<AidashBudgetStandingItem>) -> Self {
+		Self {
+			items: page.items.into_iter().map(Into::into).collect(),
+			total: i64::try_from(page.total).unwrap_or(i64::MAX),
+			limit: i64::try_from(page.limit).unwrap_or(i64::MAX),
+			offset: i64::try_from(page.offset).unwrap_or(i64::MAX),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashSettingsViewerObject {
+	pub subject: String,
+	pub display_name: Option<String>,
+	pub time_zone: String,
+	pub locale: Option<String>,
+}
+
+impl From<AidashSettingsViewer> for AidashSettingsViewerObject {
+	fn from(v: AidashSettingsViewer) -> Self {
+		Self {
+			subject: v.subject,
+			display_name: v.display_name,
+			time_zone: v.time_zone,
+			locale: v.locale,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashSettingsTenantObject {
+	pub name: String,
+	pub label: Option<String>,
+	pub default_time_zone: String,
+}
+
+impl From<AidashSettingsTenant> for AidashSettingsTenantObject {
+	fn from(t: AidashSettingsTenant) -> Self {
+		Self {
+			name: t.name,
+			label: t.label,
+			default_time_zone: t.default_time_zone,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashSettingsNodeObject {
+	pub name: String,
+	pub label: String,
+	pub is_default: bool,
+	pub default_time_zone: String,
+}
+
+impl From<AidashSettingsNode> for AidashSettingsNodeObject {
+	fn from(n: AidashSettingsNode) -> Self {
+		Self {
+			name: n.name,
+			label: n.label,
+			is_default: n.is_default,
+			default_time_zone: n.default_time_zone,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashSettingsBudgetObject {
+	pub id: ID,
+	pub scope_kind: String,
+	pub scope_ref: String,
+	pub period: String,
+	pub soft_limit_nanocredits: Option<i64>,
+	pub hard_limit_nanocredits: Option<i64>,
+	pub standing: String,
+}
+
+impl From<AidashSettingsBudget> for AidashSettingsBudgetObject {
+	fn from(b: AidashSettingsBudget) -> Self {
+		Self {
+			id: ID(b.id.to_string()),
+			scope_kind: b.scope_kind,
+			scope_ref: b.scope_ref,
+			period: b.period,
+			soft_limit_nanocredits: b.soft_limit_nanocredits,
+			hard_limit_nanocredits: b.hard_limit_nanocredits,
+			standing: b.standing,
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AidashSettingsObject {
+	pub viewer: AidashSettingsViewerObject,
+	pub tenant: AidashSettingsTenantObject,
+	pub nodes: Vec<AidashSettingsNodeObject>,
+	pub budgets: Vec<AidashSettingsBudgetObject>,
+}
+
+impl From<AidashSettingsResult> for AidashSettingsObject {
+	fn from(res: AidashSettingsResult) -> Self {
+		Self {
+			viewer: res.viewer.into(),
+			tenant: res.tenant.into(),
+			nodes: res.nodes.into_iter().map(Into::into).collect(),
+			budgets: res.budgets.into_iter().map(Into::into).collect(),
+		}
+	}
+}
+
+#[derive(Debug, Clone, SimpleObject)]
+pub struct AppNotificationObject {
+	pub id: ID,
+	pub node: Option<String>,
+	pub title: String,
+	pub body: String,
+	pub link: Option<String>,
+	pub source_kind: String,
+	pub created_at: String,
+	pub read_at: Option<String>,
+}
+
+impl From<AppNotificationView> for AppNotificationObject {
+	fn from(view: AppNotificationView) -> Self {
+		Self {
+			id: ID(view.id.to_string()),
+			node: view.node,
+			title: view.title,
+			body: view.body,
+			link: view.link,
+			source_kind: view.source_kind,
+			created_at: view.created_at.to_rfc3339(),
+			read_at: view.read_at.map(|dt| dt.to_rfc3339()),
+		}
+	}
 }
 
 pub type AppSchema = Schema<QueryRoot, MutationRoot, EmptySubscription>;
@@ -502,6 +1217,7 @@ pub struct WriteProvenanceObject {
 }
 
 #[derive(Debug, Clone, SimpleObject)]
+#[graphql(complex)]
 pub struct RecordVersionObject {
 	pub id: ID,
 	pub record_id: ID,
@@ -512,12 +1228,53 @@ pub struct RecordVersionObject {
 	pub changed_fields: Vec<String>,
 	pub provenance: WriteProvenanceObject,
 	pub evidence: Json<Value>,
+	#[graphql(skip)]
+	pub node: String,
+	#[graphql(skip)]
+	pub parsed_evidence: Vec<EvidenceRef>,
+	#[graphql(skip)]
+	pub run_uuid: Option<Uuid>,
+}
+
+#[ComplexObject]
+impl RecordVersionObject {
+	/// Typed link to the Run recorded in provenance, if declared and readable (#1866 d11).
+	async fn run(&self, ctx: &Context<'_>) -> async_graphql::Result<Option<AidashRunObject>> {
+		let Some(run_id) = self.run_uuid else {
+			return Ok(None);
+		};
+		let gql = ctx.data::<GraphqlContext>()?;
+		let value =
+			aidash_data::load_run_for_version(&gql.federation, &gql.identity, &gql.scope, run_id)
+				.await
+				.map_err(map_app_error)?;
+		Ok(value.map(Into::into))
+	}
+
+	/// Typed links to Drive Versions cited in evidence, if declared and readable (#1866 d11).
+	async fn evidence_drive_versions(
+		&self,
+		ctx: &Context<'_>,
+	) -> async_graphql::Result<Vec<AidashDriveVersionObject>> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let items = aidash_data::load_evidence_drive_versions(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			&self.node,
+			&self.parsed_evidence,
+		)
+		.await
+		.map_err(map_app_error)?;
+		Ok(items.into_iter().map(Into::into).collect())
+	}
 }
 
 impl RecordVersionObject {
-	fn from_view(view: RecordVersionView) -> async_graphql::Result<Self> {
-		let evidence = serde_json::to_value(view.evidence)
+	fn from_view(node: String, view: RecordVersionView) -> async_graphql::Result<Self> {
+		let evidence = serde_json::to_value(&view.evidence)
 			.map_err(|err| async_graphql::Error::new(err.to_string()))?;
+		let run_uuid = view.provenance.run_id;
 		Ok(Self {
 			id: ID(view.id.to_string()),
 			record_id: ID(view.record_id.to_string()),
@@ -529,12 +1286,15 @@ impl RecordVersionObject {
 			provenance: WriteProvenanceObject {
 				changed_by: view.provenance.changed_by,
 				changed_at: view.provenance.changed_at.to_rfc3339(),
-				run_id: view.provenance.run_id.map(|id| ID(id.to_string())),
+				run_id: run_uuid.map(|id| ID(id.to_string())),
 				app_version_id: view.provenance.app_version_id.map(|id| ID(id.to_string())),
 				script_tool_version: view.provenance.script_tool_version,
 				cause_event_id: view.provenance.cause_event_id.map(|id| ID(id.to_string())),
 			},
 			evidence: Json(evidence),
+			node,
+			parsed_evidence: view.evidence,
+			run_uuid,
 		})
 	}
 }
@@ -594,6 +1354,168 @@ impl QueryRoot {
 		})
 	}
 
+	async fn placement_settings(&self, ctx: &Context<'_>) -> async_graphql::Result<Json<Value>> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		Ok(Json(gql.scope.placement_settings.clone()))
+	}
+
+	async fn tasks(
+		&self,
+		ctx: &Context<'_>,
+		node: Option<String>,
+		filter: Option<Json<Value>>,
+		sort: Option<Vec<SortSpecInput>>,
+		limit: Option<i32>,
+		offset: Option<i32>,
+	) -> async_graphql::Result<AidashTaskPageObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let page = aidash_data::list_tasks(&gql.federation, &gql.identity, &gql.scope, &params)
+			.await
+			.map_err(map_app_error)?;
+		Ok(AidashTaskPageObject::from(page))
+	}
+
+	async fn runs(
+		&self,
+		ctx: &Context<'_>,
+		node: Option<String>,
+		filter: Option<Json<Value>>,
+		sort: Option<Vec<SortSpecInput>>,
+		limit: Option<i32>,
+		offset: Option<i32>,
+	) -> async_graphql::Result<AidashRunPageObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let page = aidash_data::list_runs(&gql.federation, &gql.identity, &gql.scope, &params)
+			.await
+			.map_err(map_app_error)?;
+		Ok(AidashRunPageObject::from(page))
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	async fn drive(
+		&self,
+		ctx: &Context<'_>,
+		node: Option<String>,
+		version: Option<i64>,
+		filter: Option<Json<Value>>,
+		sort: Option<Vec<SortSpecInput>>,
+		limit: Option<i32>,
+		offset: Option<i32>,
+	) -> async_graphql::Result<AidashDriveObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let value =
+			aidash_data::list_drive(&gql.federation, &gql.identity, &gql.scope, &params, version)
+				.await
+				.map_err(map_app_error)?;
+		Ok(AidashDriveObject::from(value))
+	}
+
+	async fn people(
+		&self,
+		ctx: &Context<'_>,
+		node: Option<String>,
+	) -> async_graphql::Result<AidashPeopleObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let params = AidashQueryParams {
+			node,
+			..Default::default()
+		};
+		let value = aidash_data::list_people(&gql.federation, &gql.identity, &gql.scope, &params)
+			.await
+			.map_err(map_app_error)?;
+		Ok(AidashPeopleObject::from(value))
+	}
+
+	async fn duties(
+		&self,
+		ctx: &Context<'_>,
+		node: Option<String>,
+		filter: Option<Json<Value>>,
+		sort: Option<Vec<SortSpecInput>>,
+		limit: Option<i32>,
+		offset: Option<i32>,
+	) -> async_graphql::Result<AidashDutyPageObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let page = aidash_data::list_duties(&gql.federation, &gql.identity, &gql.scope, &params)
+			.await
+			.map_err(map_app_error)?;
+		Ok(AidashDutyPageObject::from(page))
+	}
+
+	async fn decisions(
+		&self,
+		ctx: &Context<'_>,
+		node: Option<String>,
+		filter: Option<Json<Value>>,
+		sort: Option<Vec<SortSpecInput>>,
+		limit: Option<i32>,
+		offset: Option<i32>,
+	) -> async_graphql::Result<AidashDecisionPageObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let page = aidash_data::list_decisions(&gql.federation, &gql.identity, &gql.scope, &params)
+			.await
+			.map_err(map_app_error)?;
+		Ok(AidashDecisionPageObject::from(page))
+	}
+
+	async fn spend(
+		&self,
+		ctx: &Context<'_>,
+		node: Option<String>,
+		filter: Option<Json<Value>>,
+		sort: Option<Vec<SortSpecInput>>,
+		limit: Option<i32>,
+		offset: Option<i32>,
+	) -> async_graphql::Result<AidashSpendPageObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let page = aidash_data::list_spend(&gql.federation, &gql.identity, &gql.scope, &params)
+			.await
+			.map_err(map_app_error)?;
+		Ok(AidashSpendPageObject::from(page))
+	}
+
+	async fn settings(
+		&self,
+		ctx: &Context<'_>,
+		node: Option<String>,
+	) -> async_graphql::Result<AidashSettingsObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let value = aidash_data::get_settings(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			node.as_deref(),
+			gql.request_locale.as_deref(),
+		)
+		.await
+		.map_err(map_app_error)?;
+		Ok(AidashSettingsObject::from(value))
+	}
+
+	async fn my_notifications(
+		&self,
+		ctx: &Context<'_>,
+		limit: Option<i32>,
+	) -> async_graphql::Result<Vec<AppNotificationObject>> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let parsed_limit = parse_non_negative(limit, "limit")?;
+		let items = aidash_data::list_my_notifications(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			parsed_limit,
+		)
+		.await
+		.map_err(map_app_error)?;
+		Ok(items.into_iter().map(AppNotificationObject::from).collect())
+	}
+
 	async fn collections(
 		&self,
 		ctx: &Context<'_>,
@@ -601,6 +1523,7 @@ impl QueryRoot {
 		#[graphql(default = false)] include_deleted: bool,
 	) -> async_graphql::Result<Vec<CollectionObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_read(gql, &node).await?;
 		let list =
 			service::list_collections(&gql.federation, &gql.identity, &node, include_deleted)
 				.await
@@ -616,6 +1539,7 @@ impl QueryRoot {
 		name: Option<String>,
 	) -> async_graphql::Result<Option<CollectionObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_read(gql, &node).await?;
 		let col_ref = match (id, name) {
 			(Some(id), None) => CollectionRef::Id(parse_uuid(&id, "id")?),
 			(None, Some(name)) => CollectionRef::Name(name),
@@ -639,6 +1563,7 @@ impl QueryRoot {
 		collection_name: Option<String>,
 	) -> async_graphql::Result<Vec<RuleViolationObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_read(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let violations =
@@ -666,6 +1591,7 @@ impl QueryRoot {
 		include_references: Option<Vec<String>>,
 	) -> async_graphql::Result<RecordPageObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_read(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let parsed_filter = parse_filter(filter)?;
@@ -712,6 +1638,7 @@ impl QueryRoot {
 		#[graphql(default = false)] include_deleted: bool,
 	) -> async_graphql::Result<Option<RecordObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_read(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let record_id = parse_uuid(&id, "id")?;
@@ -743,6 +1670,7 @@ impl QueryRoot {
 		offset: Option<i32>,
 	) -> async_graphql::Result<Vec<RecordVersionObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_read(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let parsed_record_id = parse_uuid(&record_id, "recordId")?;
@@ -759,7 +1687,7 @@ impl QueryRoot {
 		.map_err(map_error)?;
 		versions
 			.into_iter()
-			.map(RecordVersionObject::from_view)
+			.map(|v| RecordVersionObject::from_view(node.clone(), v))
 			.collect()
 	}
 
@@ -775,6 +1703,7 @@ impl QueryRoot {
 		aggregates: Vec<AggregateSpecInput>,
 	) -> async_graphql::Result<Vec<AggregateRowObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_read(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let parsed_filter = parse_filter(filter)?;
@@ -822,6 +1751,41 @@ pub struct MutationRoot;
 
 #[Object]
 impl MutationRoot {
+	/// Sends a notice strictly to the acting person's bell (no recipient argument; #1866 d13).
+	async fn notify(
+		&self,
+		ctx: &Context<'_>,
+		title: String,
+		body: String,
+		link: Option<String>,
+	) -> async_graphql::Result<AppNotificationObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let notice = aidash_data::send_notification(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			&title,
+			&body,
+			link.as_deref(),
+		)
+		.await
+		.map_err(map_app_error)?;
+		Ok(AppNotificationObject::from(notice))
+	}
+
+	/// Marks one of the acting person's notifications as read.
+	async fn mark_notification_read(
+		&self,
+		ctx: &Context<'_>,
+		id: ID,
+	) -> async_graphql::Result<bool> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let notice_id = parse_uuid(&id, "id")?;
+		aidash_data::mark_notification_read(&gql.federation, &gql.identity, &gql.scope, notice_id)
+			.await
+			.map_err(map_app_error)
+	}
+
 	async fn create_collection(
 		&self,
 		ctx: &Context<'_>,
@@ -830,6 +1794,7 @@ impl MutationRoot {
 		retention_days: Option<i32>,
 	) -> async_graphql::Result<CollectionObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
 		let created = service::create_collection(
 			&gql.federation,
 			&gql.identity,
@@ -850,6 +1815,7 @@ impl MutationRoot {
 		name: Option<String>,
 	) -> async_graphql::Result<CollectionObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
 		let col_id = resolve_collection_ref_to_id(gql, &node, id, name).await?;
 		let deleted = service::delete_collection(&gql.federation, &gql.identity, &node, col_id)
 			.await
@@ -864,6 +1830,7 @@ impl MutationRoot {
 		id: ID,
 	) -> async_graphql::Result<CollectionObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
 		let col_id = parse_uuid(&id, "id")?;
 		let restored = service::restore_collection(&gql.federation, &gql.identity, &node, col_id)
 			.await
@@ -885,6 +1852,7 @@ impl MutationRoot {
 		target_collection_name: Option<String>,
 	) -> async_graphql::Result<CollectionRuleObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let spec = match rule_kind {
@@ -964,6 +1932,7 @@ impl MutationRoot {
 		rule_id: ID,
 	) -> async_graphql::Result<bool> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let parsed_rule_id = parse_uuid(&rule_id, "ruleId")?;
@@ -990,6 +1959,7 @@ impl MutationRoot {
 		evidence: Option<Json<Value>>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let parsed_evidence = parse_evidence(evidence)?;
@@ -1027,6 +1997,7 @@ impl MutationRoot {
 		evidence: Option<Json<Value>>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let record_id = parse_uuid(&id, "id")?;
@@ -1067,6 +2038,7 @@ impl MutationRoot {
 		evidence: Option<Json<Value>>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let record_id = parse_uuid(&id, "id")?;
@@ -1102,6 +2074,7 @@ impl MutationRoot {
 		evidence: Option<Json<Value>>,
 	) -> async_graphql::Result<RecordWriteResultObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let record_id = parse_uuid(&id, "id")?;
@@ -1134,6 +2107,7 @@ impl MutationRoot {
 		operations: Json<Value>,
 	) -> async_graphql::Result<Vec<BatchOpOutcomeObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
 		let col_id =
 			resolve_collection_ref_to_id(gql, &node, collection_id, collection_name).await?;
 		let ops = parse_batch_ops(operations)?;
@@ -1220,11 +2194,25 @@ pub async fn graphql(
 			));
 		}
 	};
+	let scope = request
+		.extensions
+		.get::<AppCallerScope>()
+		.unwrap_or_else(AppCallerScope::browser_session);
+	let request_locale = parse_accept_language(request.headers.get("accept-language"));
+	let call_context = CallContext {
+		run_id: scope.run_id,
+		run_task_id: scope.run_task_id,
+		app_version_id: scope.app_version_id,
+		script_tool_version: scope.script_tool_version.clone(),
+		cause_event_id: None,
+	};
 	let gql_ctx = GraphqlContext {
 		store: f.store.clone(),
 		federation: f,
 		identity,
-		call_context: CallContext::default(),
+		scope,
+		call_context,
+		request_locale,
 	};
 	let response = SCHEMA.execute(gql_request.data(gql_ctx)).await;
 	let encoded = match serde_json::to_vec(&response) {

@@ -145,6 +145,25 @@ fn build_write_meta(subject: &str, ctx: &CallContext, evidence: Vec<EvidenceRef>
 	}
 }
 
+/// Opens an authority transaction for an App API caller.
+///
+/// Scoped `aidash_app_` bearer tokens carry `http_session: None` and a nil
+/// `credential_id` because they are short-lived HMAC-signed scopes verified by
+/// `AccessBoundary` rather than rows in `authorization_credentials`. Use
+/// `Access::begin_subject` for those callers so the Tenant policy snapshot is
+/// still locked and `require_live_subject` still fails closed on disabled or
+/// removed subjects.
+pub(crate) async fn open_app_access(
+	store: &crate::store::Store,
+	identity: &SubjectIdentity,
+) -> crate::Result<Access> {
+	if identity.http_session.is_none() && identity.credential_id.is_nil() {
+		Access::begin_subject(store, &identity.tenant, &identity.subject, false).await
+	} else {
+		Access::begin(store, identity).await
+	}
+}
+
 pub async fn create_collection(
 	f: &Federation,
 	identity: &SubjectIdentity,
@@ -153,7 +172,7 @@ pub async fn create_collection(
 	retention_days: Option<i32>,
 ) -> CollectionsResult<CollectionView> {
 	let parsed_name = CollectionName::parse(name)?;
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -183,7 +202,7 @@ pub async fn list_collections(
 	node: &str,
 	include_deleted: bool,
 ) -> CollectionsResult<Vec<CollectionView>> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -207,7 +226,7 @@ pub async fn get_collection(
 	node: &str,
 	collection_ref: &CollectionRef,
 ) -> CollectionsResult<CollectionView> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -231,7 +250,7 @@ pub async fn delete_collection(
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<CollectionView> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -260,7 +279,7 @@ pub async fn restore_collection(
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<CollectionView> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -286,7 +305,7 @@ pub async fn list_rules(
 	node: &str,
 	collection_id: Uuid,
 ) -> CollectionsResult<Vec<CollectionRuleView>> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -307,7 +326,7 @@ pub async fn set_rule(
 	spec: &CollectionRuleSpec,
 ) -> CollectionsResult<CollectionRuleView> {
 	let parsed_path = FieldPath::parse(field_path)?;
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -339,7 +358,7 @@ pub async fn remove_rule(
 	collection_id: Uuid,
 	rule_id: Uuid,
 ) -> CollectionsResult<()> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -368,7 +387,7 @@ pub async fn list_rule_violations(
 	field_path: Option<&str>,
 ) -> CollectionsResult<Vec<RecordRuleViolationView>> {
 	let parsed_path = field_path.map(FieldPath::parse).transpose()?;
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -398,7 +417,7 @@ pub async fn insert_record(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -437,7 +456,7 @@ pub async fn update_record(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -476,7 +495,7 @@ pub async fn delete_record(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -513,7 +532,7 @@ pub async fn restore_record(
 	evidence: Vec<EvidenceRef>,
 	ctx: &CallContext,
 ) -> CollectionsResult<RecordView> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -554,7 +573,7 @@ pub async fn batch_write(
 	let needs_admin = operations
 		.iter()
 		.any(|op| matches!(op, BatchOp::Restore { .. }));
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -595,7 +614,7 @@ pub async fn get_record(
 	record_id: Uuid,
 	include_deleted: bool,
 ) -> CollectionsResult<RecordView> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -622,7 +641,7 @@ pub async fn query_records(
 	collection_id: Uuid,
 	params: &RecordQueryParams,
 ) -> CollectionsResult<RecordPage> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -651,7 +670,7 @@ pub async fn list_record_versions(
 	limit: Option<usize>,
 	offset: Option<usize>,
 ) -> CollectionsResult<Vec<RecordVersionView>> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
@@ -679,7 +698,7 @@ pub async fn aggregate_records(
 	collection_id: Uuid,
 	params: &AggregateParams,
 ) -> CollectionsResult<Vec<AggregateRowResult>> {
-	let mut access = Access::begin(&f.store, identity)
+	let mut access = open_app_access(&f.store, identity)
 		.await
 		.map_err(CollectionsError::from)?;
 	let tenant = access.identity.tenant.clone();
