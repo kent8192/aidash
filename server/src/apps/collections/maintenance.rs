@@ -73,6 +73,7 @@ async fn sweep_tenant(store: &Store, tenant: &str, now: DateTime<Utc>) -> Result
 		.atomic(&scope, async |tx| {
 			purge_expired_collections(&mut *tx, tenant, now).await?;
 			purge_expired_records(&mut *tx, tenant, now).await?;
+			prune_expired_measurement_records(&mut *tx, tenant, now).await?;
 			prune_superseded_versions(&mut *tx, tenant, now).await?;
 			Ok(())
 		})
@@ -212,6 +213,73 @@ async fn purge_expired_records(
 		tx.execute(&del_rec_sql, convert_values(del_rec_vals))
 			.await
 			.map_err(framework)?;
+	}
+	Ok(())
+}
+
+async fn prune_expired_measurement_records(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	// Reports `measurement` collections prune live Records past `retention_days` (#1868 d14).
+	let cols = CollectionRow::objects()
+		.filter(CollectionRow::field_tenant().eq(tenant.to_owned()))
+		.filter(CollectionRow::field_name().eq("measurement".to_owned()))
+		.filter(CollectionRow::field_deleted_at().is_null())
+		.filter(CollectionRow::field_retention_days().is_not_null())
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(framework)?;
+	for col in cols {
+		let Some(days) = col.retention_days else {
+			continue;
+		};
+		if days < 1 {
+			continue;
+		}
+		let cutoff = now - Duration::days(i64::from(days));
+		let expired = RecordRow::objects()
+			.filter(RecordRow::field_tenant().eq(tenant.to_owned()))
+			.filter(RecordRow::field_node().eq(col.node.clone()))
+			.filter(RecordRow::field_collection_id().eq(col.id))
+			.filter(RecordRow::field_deleted_at().is_null())
+			.filter(RecordRow::field_updated_at().lt(cutoff))
+			.order_by(&["updated_at", "id"])
+			.limit(BATCH_LIMIT as usize)
+			.select_for_update()
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(framework)?;
+		for record in expired {
+			let (del_uv_sql, del_uv_vals) = Query::delete()
+				.from_table(Alias::new("collection_unique_values"))
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("node").eq(record.node.clone()))
+				.and_where(Expr::col("record_id").eq(Expr::value(record.id)))
+				.build(PostgresQueryBuilder);
+			tx.execute(&del_uv_sql, convert_values(del_uv_vals))
+				.await
+				.map_err(framework)?;
+			let (del_ver_sql, del_ver_vals) = Query::delete()
+				.from_table(Alias::new("collection_record_versions"))
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("node").eq(record.node.clone()))
+				.and_where(Expr::col("record_id").eq(Expr::value(record.id)))
+				.build(PostgresQueryBuilder);
+			tx.execute(&del_ver_sql, convert_values(del_ver_vals))
+				.await
+				.map_err(framework)?;
+			let (del_rec_sql, del_rec_vals) = Query::delete()
+				.from_table(Alias::new("collection_records"))
+				.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+				.and_where(Expr::col("node").eq(record.node))
+				.and_where(Expr::col("id").eq(Expr::value(record.id)))
+				.build(PostgresQueryBuilder);
+			tx.execute(&del_rec_sql, convert_values(del_rec_vals))
+				.await
+				.map_err(framework)?;
+		}
 	}
 	Ok(())
 }

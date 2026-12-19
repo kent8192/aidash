@@ -2233,6 +2233,10 @@ pub async fn get_settings(
 				let identity_row = native::query(
 					&Query::select()
 						.expr_as(
+							Expr::col((Alias::new("i"), Alias::new("id"))),
+							Alias::new("id"),
+						)
+						.expr_as(
 							Expr::col((Alias::new("i"), Alias::new("display_name"))),
 							Alias::new("display_name"),
 						)
@@ -2266,25 +2270,50 @@ pub async fn get_settings(
 				)
 				.fetch_optional(&mut **access.tx)
 				.await?;
-				let display_name = match identity_row {
+				let (identity_id, display_name) = match identity_row {
 					Some(row) => {
+						let id: Uuid = row.try_get("id")?;
 						let erased: Option<DateTime<Utc>> = row.try_get("display_erased_at")?;
-						if erased.is_some() {
+						let name = if erased.is_some() {
 							None
 						} else {
 							row.try_get("display_name")?
-						}
+						};
+						(Some(id), name)
+					}
+					None => (None, None),
+				};
+				let tenant_tz_stored = crate::apps::identity::repositories::time_zones::tenant(
+					&mut **access.tx,
+					&tenant,
+				)
+				.await?;
+				let own_tz_stored = match identity_id {
+					Some(id) => {
+						crate::apps::identity::repositories::time_zones::person(
+							&mut **access.tx,
+							id,
+						)
+						.await?
 					}
 					None => None,
 				};
+				let tenant_tz = aidash_domain::identity::time_zones::tenant_default(
+					tenant_tz_stored.as_deref(),
+				)
+				.to_owned();
+				let viewer_tz = aidash_domain::identity::time_zones::effective(
+					own_tz_stored.as_deref(),
+					tenant_tz_stored.as_deref(),
+				)
+				.to_owned();
 				let nodes: Vec<AidashSettingsNode> = readable
 					.iter()
 					.map(|node| AidashSettingsNode {
 						name: node.name.as_str().to_owned(),
 						label: node.label.clone(),
 						is_default: node.is_default,
-						// Defaults to UTC until #1867 (`feat/issue-1867-time-zones`) merges in Stage 4 (#1868).
-						default_time_zone: "UTC".to_owned(),
+						default_time_zone: tenant_tz.clone(),
 					})
 					.collect();
 				let budgets: Vec<AidashSettingsBudget> =
@@ -2305,15 +2334,13 @@ pub async fn get_settings(
 					viewer: AidashSettingsViewer {
 						subject: viewer,
 						display_name,
-						// Defaults to UTC until #1867 (`feat/issue-1867-time-zones`) merges in Stage 4 (#1868).
-						time_zone: "UTC".to_owned(),
+						time_zone: viewer_tz,
 						locale,
 					},
 					tenant: AidashSettingsTenant {
 						name: tenant,
 						label: tenant_label,
-						// Defaults to UTC until #1867 (`feat/issue-1867-time-zones`) merges in Stage 4 (#1868).
-						default_time_zone: "UTC".to_owned(),
+						default_time_zone: tenant_tz,
 					},
 					nodes,
 					budgets,

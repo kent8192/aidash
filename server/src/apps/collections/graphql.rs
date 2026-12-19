@@ -1907,6 +1907,29 @@ impl MutationRoot {
 		Ok(CollectionObject::from(restored))
 	}
 
+	async fn update_collection_retention(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+		id: Option<ID>,
+		name: Option<String>,
+		retention_days: Option<i32>,
+	) -> async_graphql::Result<CollectionObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		enforce_records_write(gql, &node).await?;
+		let col_id = resolve_collection_ref_to_id(gql, &node, id, name).await?;
+		let updated = service::update_collection_retention(
+			&gql.federation,
+			&gql.identity,
+			&node,
+			col_id,
+			retention_days,
+		)
+		.await
+		.map_err(map_error)?;
+		Ok(CollectionObject::from(updated))
+	}
+
 	#[allow(clippy::too_many_arguments)]
 	async fn set_collection_rule(
 		&self,

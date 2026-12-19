@@ -299,6 +299,34 @@ pub async fn restore_collection(
 	finish_access(access, result).await
 }
 
+pub async fn update_collection_retention(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	node: &str,
+	collection_id: Uuid,
+	retention_days: Option<i32>,
+) -> CollectionsResult<CollectionView> {
+	let mut access = open_app_access(&f.store, identity)
+		.await
+		.map_err(CollectionsError::from)?;
+	let tenant = access.identity.tenant.clone();
+	let result: CollectionsResult<CollectionView> = async {
+		let node_name = require_node_permission(&mut access, node, NODE_ADMINISTER).await?;
+		let updated = repository::update_collection_retention(
+			&mut **access.tx,
+			&tenant,
+			node_name.as_str(),
+			collection_id,
+			retention_days,
+		)
+		.await?;
+		record_admin_audit(&mut access, &node_name, "collection.retention.update").await?;
+		Ok(updated)
+	}
+	.await;
+	finish_access(access, result).await
+}
+
 pub async fn list_rules(
 	f: &Federation,
 	identity: &SubjectIdentity,

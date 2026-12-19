@@ -810,6 +810,35 @@ pub(crate) async fn restore_collection(
 	collection_view(row)
 }
 
+pub(crate) async fn update_collection_retention(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	node: &str,
+	collection_id: Uuid,
+	retention_days: Option<i32>,
+) -> CollectionsResult<CollectionView> {
+	if let Some(days) = retention_days
+		&& days < 1
+	{
+		return Err(CollectionsError::invalid(
+			"retention_days must be at least 1",
+		));
+	}
+	let Some(mut row) = lock_collection_for_update(&mut *tx, tenant, node, collection_id).await?
+	else {
+		return Err(CollectionsError::not_found("Collection not found"));
+	};
+	if row.deleted_at.is_some() {
+		return Err(CollectionsError::not_found("Collection not found"));
+	}
+	row.retention_days = retention_days;
+	CollectionRow::objects()
+		.save_with_executor(tx, &row)
+		.await
+		.map_err(framework)?;
+	collection_view(row)
+}
+
 pub(crate) async fn list_rules(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

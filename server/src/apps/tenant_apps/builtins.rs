@@ -16,7 +16,7 @@ use uuid::Uuid;
 pub const DEFAULT_BUILTIN_APPS_DIR: &str = "apps/builtin";
 
 /// Known first-wave built-in app directory names.
-pub const BUILTIN_APP_DIRS: &[&str] = &["collection-view"];
+pub const BUILTIN_APP_DIRS: &[&str] = &["collection-view", "reports"];
 
 /// Loaded and validated built-in app package, including its `static/` assets.
 #[derive(Debug, Clone)]

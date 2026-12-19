@@ -947,6 +947,16 @@ Deno.test(
         });
       }
       if (body.query.includes("ReportsContext")) {
+        assert(
+          !body.query.includes("defaultNode"),
+          "tenant must not query removed defaultNode field",
+        );
+        const budgetsBlock =
+          body.query.match(/budgets\s*\{([^}]*)\}/)?.[1] ?? "";
+        assert(
+          !budgetsBlock.includes("spentNanocredits"),
+          "settings.budgets must not query spentNanocredits",
+        );
         return Response.json({
           data: {
             settings: {
@@ -957,21 +967,62 @@ Deno.test(
                 locale: "en",
               },
               tenant: {
-                name: "Acme",
+                name: "acme",
+                label: "Acme",
                 defaultTimeZone: "UTC",
-                defaultNode: "node-default",
               },
-              nodes: [{ name: "node-default" }, { name: "node-eng" }],
+              nodes: [
+                {
+                  name: "node-default",
+                  label: "Default",
+                  isDefault: true,
+                  defaultTimeZone: "UTC",
+                },
+                {
+                  name: "node-eng",
+                  label: "Engineering",
+                  isDefault: false,
+                  defaultTimeZone: "UTC",
+                },
+              ],
+              budgets: [],
             },
-            people: PEOPLE,
-            decisions: [],
-            tasks: [],
-            duties: [],
-            spend: { periodTotal: 0, currency: "USD", budgets: [] },
+            people: {
+              members: [
+                {
+                  subject: "admin-1",
+                  displayName: "Alice Admin",
+                  avatarUrl: null,
+                  nodeRoles: { "node-default": "admin", "node-eng": "admin" },
+                  isTenantAdministrator: true,
+                },
+              ],
+              agents: [
+                {
+                  node: "node-default",
+                  id: "agent-1",
+                  version: "1.0.0",
+                  name: { en: "Worker Agent" },
+                  description: null,
+                },
+              ],
+            },
+            decisions: { items: [], total: 0, limit: 200, offset: 0 },
+            tasks: { items: [], total: 0, limit: 200, offset: 0 },
+            duties: { items: [], total: 0, limit: 200, offset: 0 },
+            spend: { items: [], total: 0, limit: 200, offset: 0 },
           },
         });
       }
       if (body.query.includes("CollectionRecords")) {
+        assert(
+          !body.query.includes("runId"),
+          "RECORDS_QUERY must not select runId",
+        );
+        assert(
+          !body.query.includes("scriptToolVersion"),
+          "RECORDS_QUERY must not select scriptToolVersion",
+        );
         if (vars.collectionName === "kgi" && vars.node === "node-default") {
           return Response.json({
             data: {
@@ -986,6 +1037,25 @@ Deno.test(
         }
         return Response.json({
           data: { records: { records: [], total: 0, limit: 200, offset: 0 } },
+        });
+      }
+      if (body.query.includes("RecordVersions")) {
+        return Response.json({
+          data: {
+            recordVersions: [
+              {
+                version: 1,
+                provenance: {
+                  changedBy: "admin-1",
+                  changedAt: "2026-12-01T00:00:00Z",
+                  runId: null,
+                  appVersionId: null,
+                  scriptToolVersion: null,
+                  causeEventId: null,
+                },
+              },
+            ],
+          },
         });
       }
       if (body.query.includes("insertRecord")) {
@@ -1060,5 +1130,484 @@ Deno.test(
     assertEquals(mutations.length, 1);
     assertEquals(mutations[0].variables.node, "node-default");
     assertEquals(mutations[0].variables.collectionName, "follow");
+  },
+);
+
+Deno.test(
+  "HTTP handler adapts static #1866/#1658 GraphQL schema and enforces recordVersions provenance",
+  async () => {
+    const versionCalls: string[] = [];
+    const mockFetch: typeof globalThis.fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        query: string;
+        variables?: Record<string, unknown>;
+      };
+      const vars = body.variables ?? {};
+      if (body.query.includes("placementSettings")) {
+        return Response.json({
+          data: {
+            placementSettings: {
+              placementId: "p-tenant-reports",
+              node: null,
+              name: "Reports",
+              settings: {},
+            },
+          },
+        });
+      }
+      if (body.query.includes("ReportsContext")) {
+        return Response.json({
+          data: {
+            settings: {
+              viewer: {
+                subject: "admin-1",
+                displayName: null,
+                timeZone: "Asia/Tokyo",
+                locale: "en",
+              },
+              tenant: {
+                name: "acme",
+                label: "Acme Tenant",
+                defaultTimeZone: "UTC",
+              },
+              nodes: [
+                {
+                  name: "node-eng",
+                  label: "Engineering",
+                  isDefault: false,
+                  defaultTimeZone: "UTC",
+                },
+                {
+                  name: "node-default",
+                  label: "Default",
+                  isDefault: true,
+                  defaultTimeZone: "UTC",
+                },
+              ],
+              budgets: [
+                {
+                  id: "b-tenant",
+                  scopeKind: "tenant",
+                  scopeRef: "acme",
+                  period: "monthly",
+                  softLimitNanocredits: 120_000_000_000,
+                  hardLimitNanocredits: 200_000_000_000,
+                  standing: "soft",
+                },
+              ],
+            },
+            people: {
+              members: [
+                {
+                  subject: "admin-1",
+                  displayName: "Alice Admin",
+                  avatarUrl: null,
+                  nodeRoles: { "node-default": "admin", "node-eng": "admin" },
+                  isTenantAdministrator: true,
+                },
+              ],
+              agents: [
+                {
+                  node: "node-eng",
+                  id: "agent-1",
+                  version: "1.0.0",
+                  name: { en: "Worker Agent" },
+                  description: { en: "Runs duties" },
+                },
+              ],
+            },
+            decisions: {
+              items: [
+                {
+                  id: "dec-1",
+                  kind: "human_request",
+                  node: "node-eng",
+                  cardThreadId: "thread-9",
+                  cardNumber: 42,
+                  waitingSince: "2026-12-16T11:00:00Z",
+                  waitingSeconds: 3600,
+                  link: "/collaboration?channel=thread-9",
+                },
+                {
+                  id: "dec-global",
+                  kind: "tool_call_approval",
+                  node: null,
+                  cardThreadId: null,
+                  cardNumber: null,
+                  waitingSince: "2026-12-16T11:30:00Z",
+                  waitingSeconds: 1800,
+                  link: "/trust?approval=dec-global",
+                },
+              ],
+              total: 2,
+              limit: 200,
+              offset: 0,
+            },
+            tasks: {
+              items: [
+                {
+                  id: "task-stuck",
+                  threadId: "thread-1",
+                  node: "node-eng",
+                  threadTitle: "Stuck card",
+                  cardNumber: 10,
+                  parentId: null,
+                  title: "<img src=x onerror=alert(1)>",
+                  status: "BLOCKED",
+                  kanbanColumn: "stuck",
+                  assignedAgent: "agent-1",
+                  createdBy: "admin-1",
+                  startedByDuty: "duty-fail",
+                  deadline: null,
+                  createdAt: "2026-12-10T00:00:00Z",
+                  updatedAt: "2026-12-16T01:00:00Z",
+                },
+                {
+                  id: "task-done-1",
+                  threadId: "thread-2",
+                  node: "node-eng",
+                  threadTitle: "Done card",
+                  cardNumber: 11,
+                  parentId: null,
+                  title: "Shipped task",
+                  status: "COMPLETED",
+                  kanbanColumn: "ended",
+                  assignedAgent: "agent-1",
+                  createdBy: "admin-1",
+                  startedByDuty: "duty-ok",
+                  deadline: null,
+                  createdAt: "2026-12-10T00:00:00Z",
+                  updatedAt: "2026-12-15T01:00:00Z",
+                },
+              ],
+              total: 2,
+              limit: 200,
+              offset: 0,
+            },
+            duties: {
+              items: [
+                {
+                  id: "duty-ok",
+                  node: "node-eng",
+                  threadId: "thread-duty-ok",
+                  name: "Healthy Duty",
+                  enabled: true,
+                  halt: null,
+                  requester: "admin-1",
+                  triggers: [],
+                  firings: [],
+                },
+                {
+                  id: "duty-fail",
+                  node: "node-eng",
+                  threadId: "thread-duty-fail",
+                  name: "Failing Duty",
+                  enabled: false,
+                  halt: "failures",
+                  requester: "admin-1",
+                  triggers: [],
+                  firings: [],
+                },
+                {
+                  id: "duty-paused",
+                  node: "node-eng",
+                  threadId: "thread-duty-paused",
+                  name: "Paused Duty",
+                  enabled: false,
+                  halt: "paused",
+                  requester: "admin-1",
+                  triggers: [],
+                  firings: [],
+                },
+              ],
+              total: 3,
+              limit: 200,
+              offset: 0,
+            },
+            spend: {
+              items: [
+                {
+                  id: "b-tenant",
+                  scopeKind: "tenant",
+                  scopeRef: "acme",
+                  period: "monthly",
+                  softLimitNanocredits: 120_000_000_000,
+                  hardLimitNanocredits: 200_000_000_000,
+                  spentNanocredits: 150_000_000_000,
+                  unpricedCalls: 0,
+                  standing: "soft",
+                  windowStart: "2026-12-01T00:00:00Z",
+                  nextReset: "2027-01-01T00:00:00Z",
+                },
+                {
+                  id: "b-duty",
+                  scopeKind: "duty",
+                  scopeRef: "duty-ok",
+                  period: "monthly",
+                  softLimitNanocredits: null,
+                  hardLimitNanocredits: null,
+                  spentNanocredits: 42_000_000_000,
+                  unpricedCalls: 0,
+                  standing: "hard",
+                  windowStart: "2026-12-01T00:00:00Z",
+                  nextReset: "2027-01-01T00:00:00Z",
+                },
+                {
+                  id: "b-person",
+                  scopeKind: "person",
+                  scopeRef: "admin-1",
+                  period: "monthly",
+                  softLimitNanocredits: null,
+                  hardLimitNanocredits: 100_000_000_000,
+                  spentNanocredits: 10_000_000_000,
+                  unpricedCalls: 0,
+                  standing: "under",
+                  windowStart: "2026-12-01T00:00:00Z",
+                  nextReset: "2027-01-01T00:00:00Z",
+                },
+              ],
+              total: 3,
+              limit: 200,
+              offset: 0,
+            },
+          },
+        });
+      }
+      if (body.query.includes("CollectionRecords")) {
+        if (vars.collectionName === "kgi" && vars.node === "node-default") {
+          return Response.json({
+            data: {
+              records: {
+                records: [
+                  {
+                    id: "kgi-1",
+                    collectionId: "c-kgi",
+                    version: 1,
+                    data: {
+                      scope: "tenant",
+                      name: "Shipped PRs",
+                      unit: "tasks",
+                      direction: "higher_is_better",
+                      target: 100,
+                      period: "month",
+                      aggregation: "sum",
+                      timeZone: "Asia/Tokyo",
+                      measurementMethod: "certified_script",
+                      status: "active",
+                    },
+                    createdBy: "admin-1",
+                    createdAt: "2026-12-01T00:00:00Z",
+                    updatedBy: "admin-1",
+                    updatedAt: "2026-12-01T00:00:00Z",
+                  },
+                  {
+                    id: "kgi-run-proposed",
+                    collectionId: "c-kgi",
+                    version: 1,
+                    data: {
+                      scope: "tenant",
+                      name: "Model Proposed KGI",
+                      unit: "tasks",
+                      direction: "higher_is_better",
+                      target: 50,
+                      period: "month",
+                      aggregation: "sum",
+                      timeZone: "UTC",
+                      measurementMethod: "certified_script",
+                      status: "active",
+                    },
+                    createdBy: "admin-1",
+                    createdAt: "2026-12-01T00:00:00Z",
+                    updatedBy: "admin-1",
+                    updatedAt: "2026-12-01T00:00:00Z",
+                  },
+                ],
+                total: 2,
+                limit: 200,
+                offset: 0,
+              },
+            },
+          });
+        }
+        if (
+          vars.collectionName === "measurement" &&
+          vars.node === "node-default"
+        ) {
+          return Response.json({
+            data: {
+              records: {
+                records: [
+                  {
+                    id: "m-script",
+                    collectionId: "c-meas",
+                    version: 1,
+                    data: {
+                      indicatorId: "kgi-1",
+                      value: 40,
+                      unit: "tasks",
+                      status: "ok",
+                      measuredAt: "2026-12-10T03:00:00Z",
+                    },
+                    createdBy: "admin-1",
+                    createdAt: "2026-12-10T03:00:00Z",
+                    updatedBy: "admin-1",
+                    updatedAt: "2026-12-10T03:00:00Z",
+                  },
+                  {
+                    id: "m-spoof",
+                    collectionId: "c-meas",
+                    version: 1,
+                    data: {
+                      indicatorId: "kgi-1",
+                      value: 999,
+                      unit: "tasks",
+                      status: "ok",
+                      measuredAt: "2026-12-11T03:00:00Z",
+                      source_kind: "script_tool",
+                      script_tool_version: "fake@1.0.0",
+                    },
+                    createdBy: "admin-1",
+                    createdAt: "2026-12-11T03:00:00Z",
+                    updatedBy: "admin-1",
+                    updatedAt: "2026-12-11T03:00:00Z",
+                  },
+                ],
+                total: 2,
+                limit: 200,
+                offset: 0,
+              },
+            },
+          });
+        }
+        return Response.json({
+          data: { records: { records: [], total: 0, limit: 200, offset: 0 } },
+        });
+      }
+      if (body.query.includes("RecordVersions")) {
+        const recordId = String(vars.recordId ?? "");
+        versionCalls.push(recordId);
+        if (recordId === "m-script") {
+          return Response.json({
+            data: {
+              recordVersions: [
+                {
+                  version: 1,
+                  provenance: {
+                    changedBy: "admin-1",
+                    changedAt: "2026-12-10T03:00:00Z",
+                    runId: "run-meas",
+                    appVersionId: null,
+                    scriptToolVersion:
+                      "aidash.reports.measure-throughput@1.0.0",
+                    causeEventId: null,
+                  },
+                },
+              ],
+            },
+          });
+        }
+        if (recordId === "m-spoof" || recordId === "kgi-run-proposed") {
+          return Response.json({
+            data: {
+              recordVersions: [
+                {
+                  version: 1,
+                  provenance: {
+                    changedBy: "admin-1",
+                    changedAt: "2026-12-11T03:00:00Z",
+                    runId: "run-llm",
+                    appVersionId: null,
+                    scriptToolVersion: null,
+                    causeEventId: null,
+                  },
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          data: {
+            recordVersions: [
+              {
+                version: 1,
+                provenance: {
+                  changedBy: "admin-1",
+                  changedAt: "2026-12-01T00:00:00Z",
+                  runId: null,
+                  appVersionId: null,
+                  scriptToolVersion: null,
+                  causeEventId: null,
+                },
+              },
+            ],
+          },
+        });
+      }
+      return Response.json({ data: {} });
+    };
+
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mockFetch,
+      now: () => NOW,
+    });
+    const res = await handler(
+      new Request("http://app.local/view", {
+        headers: { "x-aidash-viewer-token": "vt-live" },
+      }),
+    );
+    assertEquals(res.status, 200);
+    const html = await res.text();
+
+    // Tenant label, defaultNode from nodes[].isDefault, and Asia/Tokyo TZ
+    assert(html.includes("Acme Tenant"), "expected tenant label");
+    assert(
+      html.includes(
+        'data-open-id="reports.follow" data-open-node="node-default"',
+      ),
+      "expected defaultNode from isDefault flag",
+    );
+    assert(html.includes("TZ: Asia/Tokyo"), "expected viewer time zone");
+
+    // Decisions mapped from cardThreadId / cardNumber / waitingSeconds / null node fallback
+    assert(html.includes("human_request #42"), "expected decision card number");
+    assert(html.includes('data-open-id="thread-9"'), "expected cardThreadId");
+    assert(html.includes("tool_call_approval"), "expected global decision");
+
+    // XSS escaping on task title & stuck task shown
+    assert(!html.includes("<img src=x onerror=alert(1)>"));
+    assert(html.includes("&lt;img src=x onerror=alert(1)&gt;"));
+
+    // Duty halt mapping: "failures" reported as stopped; "paused" not mislabeled as failure
+    assert(html.includes("Stopped Duty: Failing Duty"));
+    assert(html.includes("repeated time-trigger failure"));
+    assert(!html.includes("Stopped Duty: Paused Duty"));
+
+    // Hard Limit detected from standing === "hard" even when hardLimitNanocredits is null
+    assert(html.includes("Hard Limit reached: Healthy Duty"));
+    assert(
+      html.includes("Hard Limit reached"),
+      "expected Hard Limit status badge",
+    );
+    // Tenant spend total uses tenant tier (150 USD), not double-counted sum (202 USD)
+    assert(html.includes(">150 <small>USD</small>"));
+    assert(
+      html.includes(">42 USD</td>"),
+      "expected duty spend converted from nanocredits",
+    );
+    assert(
+      html.includes(">self</td>"),
+      "expected person budget mapped to self",
+    );
+
+    // recordVersions provenance enforced: script tool counted (40), spoofed Run excluded (999), Run KGI proposed
+    assert(versionCalls.includes("m-script"));
+    assert(versionCalls.includes("m-spoof"));
+    assert(versionCalls.includes("kgi-run-proposed"));
+    assert(html.includes(">40 <small>tasks</small>"));
+    assert(html.includes("1 model value excluded"));
+    assert(!html.includes(">1039 <small>tasks</small>"));
+    assert(html.includes("Model Proposed KGI"));
+    assert(html.includes("Proposed KGIs"));
   },
 );

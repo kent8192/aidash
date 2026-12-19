@@ -242,6 +242,7 @@ export interface BudgetStanding {
   limit: number | null;
   softLimit?: number | null;
   hardLimit?: number | null;
+  standing?: "under" | "soft" | "hard";
 }
 
 export interface SpendSummary {
@@ -1653,16 +1654,25 @@ export function buildReport(input: ReportInputs): FullReport {
     const soft = b.softLimit ?? null;
     const hard = b.hardLimit ?? b.limit ?? null;
     let status: BudgetStatusRow["status"] = "ok";
-    if (hard !== null && b.spent >= hard) {
+    if (
+      b.standing === "hard" ||
+      (b.standing === undefined && hard !== null && b.spent >= hard)
+    ) {
       status = "hard_limit";
       stoppedWork.push({
         id: `hard-limit:${b.scope}:${b.label}`,
         kind: "hard_limit",
         title: `Hard Limit reached: ${b.label}`,
         node: b.node ?? input.viewer.defaultNode,
-        reason: `Spent ${b.spent} / ${hard} ${input.spend.currency}`,
+        reason:
+          hard !== null
+            ? `Spent ${b.spent} / ${hard} ${input.spend.currency}`
+            : `Spent ${b.spent} ${input.spend.currency} (Hard Limit reached)`,
       });
-    } else if (soft !== null && b.spent >= soft) {
+    } else if (
+      b.standing === "soft" ||
+      (b.standing === undefined && soft !== null && b.spent >= soft)
+    ) {
       status = "soft_limit";
     }
     return {

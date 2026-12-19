@@ -86,72 +86,130 @@ const REPORTS_DATA_QUERY = `
       }
       tenant {
         name
+        label
         defaultTimeZone
-        defaultNode
       }
       nodes {
         name
-        displayName
+        label
+        isDefault
         defaultTimeZone
+      }
+      budgets {
+        id
+        scopeKind
+        scopeRef
+        period
+        softLimitNanocredits
+        hardLimitNanocredits
+        standing
       }
     }
     people {
-      id
-      displayName
-      kind
-      isTenantAdmin
-      nodeRoles
-      left
-    }
-    decisions {
-      id
-      kind
-      title
-      cardId
-      node
-      waitedSeconds
-      link
-    }
-    tasks {
-      id
-      title
-      node
-      cardId
-      dutyId
-      status
-      column
-      goalJudgment
-      assignedAgent
-      deadline
-      completedAt
-      stuck
-      stuckReason
-    }
-    duties {
-      id
-      name
-      node
-      requesterId
-      enabled
-      stoppedReason
-      finishedTasksCount
-      previousFinishedTasksCount
-      spend
-      previousSpend
-    }
-    spend {
-      periodTotal
-      currency
-      budgets {
-        scope
-        label
-        node
-        dutyId
-        spent
-        limit
-        softLimit
-        hardLimit
+      members {
+        subject
+        displayName
+        avatarUrl
+        nodeRoles
+        isTenantAdministrator
       }
+      agents {
+        node
+        id
+        version
+        name
+        description
+      }
+    }
+    decisions(limit: 200, offset: 0) {
+      items {
+        id
+        kind
+        node
+        cardThreadId
+        cardNumber
+        waitingSince
+        waitingSeconds
+        link
+      }
+      total
+      limit
+      offset
+    }
+    tasks(limit: 200, offset: 0) {
+      items {
+        id
+        threadId
+        node
+        threadTitle
+        cardNumber
+        parentId
+        title
+        status
+        kanbanColumn
+        assignedAgent
+        createdBy
+        startedByDuty
+        deadline
+        createdAt
+        updatedAt
+      }
+      total
+      limit
+      offset
+    }
+    duties(limit: 200, offset: 0) {
+      items {
+        id
+        node
+        threadId
+        name
+        enabled
+        halt
+        requester
+        triggers {
+          id
+          kind
+          fromNode
+          node
+          topic
+          collectionName
+          whileBusy
+          schedule
+          timeZone
+          everySeconds
+        }
+        firings {
+          id
+          triggerId
+          source
+          occurredAt
+          outcome
+          taskId
+          runId
+        }
+      }
+      total
+      limit
+      offset
+    }
+    spend(limit: 200, offset: 0) {
+      items {
+        id
+        scopeKind
+        scopeRef
+        period
+        softLimitNanocredits
+        hardLimitNanocredits
+        spentNanocredits
+        unpricedCalls
+        standing
+        windowStart
+        nextReset
+      }
+      total
+      limit
+      offset
     }
   }
 `;
@@ -179,12 +237,38 @@ const RECORDS_QUERY = `
         updatedBy
         updatedAt
         deletedAt
-        runId
-        scriptToolVersion
       }
       total
       limit
       offset
+    }
+  }
+`;
+
+const RECORD_VERSIONS_QUERY = `
+  query RecordVersions(
+    $node: String!
+    $collectionName: String
+    $recordId: ID!
+    $limit: Int
+    $offset: Int
+  ) {
+    recordVersions(
+      node: $node
+      collectionName: $collectionName
+      recordId: $recordId
+      limit: $limit
+      offset: $offset
+    ) {
+      version
+      provenance {
+        changedBy
+        changedAt
+        runId
+        appVersionId
+        scriptToolVersion
+        causeEventId
+      }
     }
   }
 `;
@@ -252,6 +336,20 @@ interface GraphQLPayload<T> {
   errors?: GraphQLErrorItem[];
 }
 
+interface RawProvenance {
+  changedBy?: string | null;
+  changedAt?: string | null;
+  runId?: string | null;
+  appVersionId?: string | null;
+  scriptToolVersion?: string | null;
+  causeEventId?: string | null;
+}
+
+interface RawRecordVersionItem {
+  version: number;
+  provenance?: RawProvenance | null;
+}
+
 interface RawRecordItem {
   id: string;
   collectionId?: string;
@@ -262,41 +360,157 @@ interface RawRecordItem {
   updatedBy: string;
   updatedAt: string;
   deletedAt?: string | null;
-  runId?: string | null;
-  scriptToolVersion?: string | null;
 }
 
 interface PlacementEnvelope {
-  placementId?: string;
-  node: string;
+  placementId?: string | null;
+  node: string | null;
   name?: string;
   settings: ReportsPlacementSettings;
+}
+
+interface RawSettingsBudget {
+  id: string;
+  scopeKind: string;
+  scopeRef: string;
+  period: string;
+  softLimitNanocredits?: number | null;
+  hardLimitNanocredits?: number | null;
+  standing: string;
+}
+
+interface RawPeopleMember {
+  subject: string;
+  displayName?: string | null;
+  avatarUrl?: string | null;
+  nodeRoles?: unknown;
+  isTenantAdministrator?: boolean;
+}
+
+interface RawPeopleAgent {
+  node: string;
+  id: string;
+  version: string;
+  name?: unknown;
+  description?: unknown;
+}
+
+interface RawPeopleResponse {
+  members?: RawPeopleMember[];
+  agents?: RawPeopleAgent[];
+}
+
+interface RawDecisionItem {
+  id: string;
+  kind: string;
+  node?: string | null;
+  cardThreadId?: string | null;
+  cardNumber?: number | null;
+  waitingSince: string;
+  waitingSeconds: number;
+  link?: string | null;
+}
+
+interface RawTaskItem {
+  id: string;
+  threadId: string;
+  node: string;
+  threadTitle: string;
+  cardNumber?: number | null;
+  parentId?: string | null;
+  title: string;
+  status: string;
+  kanbanColumn?: string | null;
+  assignedAgent?: string | null;
+  createdBy: string;
+  startedByDuty?: string | null;
+  deadline?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface RawDutyTriggerItem {
+  id?: string | null;
+  kind: string;
+  fromNode?: string | null;
+  node?: string | null;
+  topic?: string | null;
+  collectionName?: string | null;
+  whileBusy?: string | null;
+  schedule?: string | null;
+  timeZone?: string | null;
+  everySeconds?: number | null;
+}
+
+interface RawDutyFiringItem {
+  id: string;
+  triggerId: string;
+  source: string;
+  occurredAt: string;
+  outcome: string;
+  taskId?: string | null;
+  runId?: string | null;
+}
+
+interface RawDutyItem {
+  id: string;
+  node: string;
+  threadId: string;
+  name: string;
+  enabled: boolean;
+  halt?: string | null;
+  requester: string;
+  triggers?: RawDutyTriggerItem[];
+  firings?: RawDutyFiringItem[];
+}
+
+interface RawBudgetStandingItem {
+  id: string;
+  scopeKind: string;
+  scopeRef: string;
+  period: string;
+  softLimitNanocredits?: number | null;
+  hardLimitNanocredits?: number | null;
+  spentNanocredits: number;
+  unpricedCalls?: number;
+  standing: string;
+  windowStart: string;
+  nextReset?: string | null;
+}
+
+interface TypedPageResponse<T> {
+  items?: T[];
+  total?: number;
+  limit?: number;
+  offset?: number;
 }
 
 interface ReportsDataResponse {
   settings: {
     viewer: {
       subject: string;
-      displayName: string;
+      displayName?: string | null;
       timeZone?: string | null;
       locale?: string | null;
     };
     tenant: {
       name: string;
+      label?: string | null;
       defaultTimeZone?: string | null;
-      defaultNode: string;
     };
     nodes: Array<{
       name: string;
-      displayName?: string | null;
+      label?: string | null;
+      isDefault?: boolean;
       defaultTimeZone?: string | null;
     }>;
+    budgets?: RawSettingsBudget[];
   };
-  people: PersonInfo[];
-  decisions: DecisionItem[];
-  tasks: TaskItem[];
-  duties: DutyItem[];
-  spend: SpendSummary;
+  people?: RawPeopleResponse;
+  decisions?: TypedPageResponse<RawDecisionItem>;
+  tasks?: TypedPageResponse<RawTaskItem>;
+  duties?: TypedPageResponse<RawDutyItem>;
+  spend?: TypedPageResponse<RawBudgetStandingItem>;
 }
 
 interface LoadedState {
@@ -463,25 +677,313 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function toRecordEntry<T>(node: string, raw: RawRecordItem): RecordEntry<T> {
+const NANOCREDITS_PER_CREDIT = 1e9;
+
+function parseNodeRoles(raw: unknown): Record<string, string> {
+  let value = raw;
+  if (typeof value === "string") {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return {};
+    }
+  }
+  if (!isPlainObject(value)) return {};
+  const roles: Record<string, string> = {};
+  for (const [node, role] of Object.entries(value)) {
+    if (typeof role === "string" && role.trim()) {
+      roles[node] = role.trim();
+    }
+  }
+  return roles;
+}
+
+function extractLocalizedText(
+  value: unknown,
+  locale: string,
+  fallback: string,
+): string {
+  if (typeof value === "string" && value.trim()) {
+    return value.trim();
+  }
+  if (isPlainObject(value)) {
+    const baseLocale = locale.split("-")[0];
+    const candidates = [locale, baseLocale, "en"];
+    for (const key of candidates) {
+      if (!key) continue;
+      const entry = value[key];
+      if (typeof entry === "string" && entry.trim()) {
+        return entry.trim();
+      }
+    }
+    for (const entry of Object.values(value)) {
+      if (typeof entry === "string" && entry.trim()) {
+        return entry.trim();
+      }
+    }
+  }
+  return fallback;
+}
+
+function nanocreditsToCredits(raw: number | null | undefined): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 0;
+  return raw / NANOCREDITS_PER_CREDIT;
+}
+
+function optionalNanocreditsToCredits(
+  raw: number | null | undefined,
+): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return raw / NANOCREDITS_PER_CREDIT;
+}
+
+function mapStanding(raw: string): "under" | "soft" | "hard" {
+  if (raw === "hard") return "hard";
+  if (raw === "soft") return "soft";
+  return "under";
+}
+
+function mapDutyHalt(
+  halt: string | null | undefined,
+): DutyItem["stoppedReason"] {
+  if (halt === "requester_left") return "requester_left";
+  if (halt === "hard_limit") return "hard_limit";
+  if (halt === "failures") return "repeated_trigger_failure";
+  return null;
+}
+
+function adaptPeople(
+  raw: RawPeopleResponse | undefined,
+  locale: string,
+): PersonInfo[] {
+  const people: PersonInfo[] = [];
+  const seen = new Set<string>();
+  for (const member of raw?.members ?? []) {
+    if (!member.subject || seen.has(member.subject)) continue;
+    seen.add(member.subject);
+    people.push({
+      id: member.subject,
+      displayName: member.displayName?.trim() || member.subject,
+      kind: "member",
+      isTenantAdmin: Boolean(member.isTenantAdministrator),
+      nodeRoles: parseNodeRoles(member.nodeRoles),
+      left: false,
+    });
+  }
+  for (const agent of raw?.agents ?? []) {
+    if (!agent.id || seen.has(agent.id)) continue;
+    seen.add(agent.id);
+    people.push({
+      id: agent.id,
+      displayName: extractLocalizedText(agent.name, locale, agent.id),
+      kind: "agent",
+      isTenantAdmin: false,
+      nodeRoles: {},
+    });
+  }
+  return people;
+}
+
+function adaptDecisions(
+  items: RawDecisionItem[],
+  defaultNode: string,
+): DecisionItem[] {
+  return items.map((item) => ({
+    id: item.id,
+    kind: item.kind,
+    title:
+      typeof item.cardNumber === "number"
+        ? `${item.kind} #${item.cardNumber}`
+        : undefined,
+    cardId: item.cardThreadId ?? null,
+    node: item.node?.trim() || defaultNode,
+    waitedSeconds: Number.isFinite(item.waitingSeconds)
+      ? item.waitingSeconds
+      : 0,
+    link: item.link ?? null,
+  }));
+}
+
+function adaptTasks(items: RawTaskItem[]): TaskItem[] {
+  return items.map((item) => {
+    const column = item.kanbanColumn ?? "";
+    return {
+      id: item.id,
+      title: item.title,
+      node: item.node,
+      cardId: item.threadId,
+      dutyId: item.startedByDuty ?? null,
+      status: item.status,
+      column,
+      goalJudgment: null,
+      assignedAgent: item.assignedAgent ?? null,
+      deadline: item.deadline ?? null,
+      completedAt:
+        item.status.toUpperCase() === "COMPLETED" ? item.updatedAt : null,
+      stuck: column.toLowerCase() === "stuck",
+      stuckReason: null,
+    };
+  });
+}
+
+function adaptDuties(
+  items: RawDutyItem[],
+  rawTasks: RawTaskItem[],
+  spendItems: RawBudgetStandingItem[],
+): DutyItem[] {
+  const finishedByDuty = new Map<string, number>();
+  for (const task of rawTasks) {
+    if (task.startedByDuty && task.status.toUpperCase() === "COMPLETED") {
+      finishedByDuty.set(
+        task.startedByDuty,
+        (finishedByDuty.get(task.startedByDuty) ?? 0) + 1,
+      );
+    }
+  }
+  const spendByDuty = new Map<string, number>();
+  for (const budget of spendItems) {
+    if (budget.scopeKind !== "duty") continue;
+    const credits = nanocreditsToCredits(budget.spentNanocredits);
+    const prev = spendByDuty.get(budget.scopeRef);
+    spendByDuty.set(
+      budget.scopeRef,
+      prev === undefined ? credits : Math.max(prev, credits),
+    );
+  }
+  return items.map((item) => ({
+    id: item.id,
+    name: item.name,
+    node: item.node,
+    requesterId: item.requester,
+    enabled: Boolean(item.enabled),
+    stoppedReason: mapDutyHalt(item.halt),
+    finishedTasksCount: finishedByDuty.get(item.id) ?? 0,
+    spend: spendByDuty.get(item.id),
+  }));
+}
+
+function computePeriodTotal(items: RawBudgetStandingItem[]): number {
+  for (const tier of ["tenant", "node", "duty", "person"] as const) {
+    const maxByRef = new Map<string, number>();
+    for (const item of items) {
+      if (item.scopeKind !== tier) continue;
+      const credits = nanocreditsToCredits(item.spentNanocredits);
+      const prev = maxByRef.get(item.scopeRef);
+      maxByRef.set(
+        item.scopeRef,
+        prev === undefined ? credits : Math.max(prev, credits),
+      );
+    }
+    if (maxByRef.size > 0) {
+      let total = 0;
+      for (const v of maxByRef.values()) total += v;
+      return total;
+    }
+  }
+  return 0;
+}
+
+function adaptSpend(
+  items: RawBudgetStandingItem[],
+  tenantLabel: string,
+  duties: DutyItem[],
+  people: PersonInfo[],
+): SpendSummary {
+  const dutyById = new Map(duties.map((d) => [d.id, d]));
+  const personById = new Map(people.map((p) => [p.id, p]));
+  return {
+    periodTotal: computePeriodTotal(items),
+    currency: "USD",
+    budgets: items.map((item) => {
+      const scope =
+        item.scopeKind === "tenant"
+          ? "tenant"
+          : item.scopeKind === "node"
+            ? "node"
+            : item.scopeKind === "duty"
+              ? "duty"
+              : "self";
+      const softLimit = optionalNanocreditsToCredits(item.softLimitNanocredits);
+      const hardLimit = optionalNanocreditsToCredits(item.hardLimitNanocredits);
+      const label =
+        scope === "tenant"
+          ? tenantLabel || item.scopeRef
+          : scope === "duty"
+            ? (dutyById.get(item.scopeRef)?.name ?? item.scopeRef)
+            : scope === "self"
+              ? (personById.get(item.scopeRef)?.displayName ?? item.scopeRef)
+              : item.scopeRef;
+      const node =
+        scope === "node"
+          ? item.scopeRef
+          : scope === "duty"
+            ? (dutyById.get(item.scopeRef)?.node ?? null)
+            : null;
+      return {
+        scope,
+        label,
+        node,
+        dutyId: scope === "duty" ? item.scopeRef : null,
+        spent: nanocreditsToCredits(item.spentNanocredits),
+        limit: hardLimit ?? softLimit,
+        softLimit,
+        hardLimit,
+        standing: mapStanding(item.standing),
+      };
+    }),
+  };
+}
+
+function toRecordEntry<T>(
+  node: string,
+  raw: RawRecordItem,
+  latestProvenance?: RawProvenance | null,
+): RecordEntry<T> {
   const dataObj = isPlainObject(raw.data) ? raw.data : {};
-  const explicitKind =
-    dataObj.source_kind === "script_tool" ||
-    dataObj.sourceKind === "script_tool"
-      ? "script_tool"
-      : dataObj.source_kind === "model" || dataObj.sourceKind === "model"
-        ? "model"
-        : undefined;
-  const scriptVersion =
-    typeof raw.scriptToolVersion === "string" && raw.scriptToolVersion.trim()
-      ? raw.scriptToolVersion.trim()
-      : typeof dataObj.script_tool_version === "string" &&
-          dataObj.script_tool_version.trim()
-        ? dataObj.script_tool_version.trim()
-        : typeof dataObj.scriptToolVersion === "string" &&
-            dataObj.scriptToolVersion.trim()
-          ? dataObj.scriptToolVersion.trim()
-          : null;
+  const hasServerProvenance =
+    latestProvenance !== undefined && latestProvenance !== null;
+  const serverRunId =
+    typeof latestProvenance?.runId === "string" && latestProvenance.runId.trim()
+      ? latestProvenance.runId.trim()
+      : null;
+  const serverScriptVersion =
+    typeof latestProvenance?.scriptToolVersion === "string" &&
+    latestProvenance.scriptToolVersion.trim()
+      ? latestProvenance.scriptToolVersion.trim()
+      : null;
+  const dataScriptVersion =
+    typeof dataObj.script_tool_version === "string" &&
+    dataObj.script_tool_version.trim()
+      ? dataObj.script_tool_version.trim()
+      : typeof dataObj.scriptToolVersion === "string" &&
+          dataObj.scriptToolVersion.trim()
+        ? dataObj.scriptToolVersion.trim()
+        : null;
+  const scriptVersion = hasServerProvenance
+    ? serverScriptVersion
+    : dataScriptVersion;
+
+  let explicitKind: "script_tool" | "model" | undefined;
+  if (hasServerProvenance) {
+    if (serverRunId && !serverScriptVersion) {
+      explicitKind = "model";
+    } else if (
+      dataObj.source_kind === "model" ||
+      dataObj.sourceKind === "model"
+    ) {
+      explicitKind = "model";
+    } else if (serverScriptVersion) {
+      explicitKind = "script_tool";
+    }
+  } else {
+    explicitKind =
+      dataObj.source_kind === "script_tool" ||
+      dataObj.sourceKind === "script_tool"
+        ? "script_tool"
+        : dataObj.source_kind === "model" || dataObj.sourceKind === "model"
+          ? "model"
+          : undefined;
+  }
 
   return {
     id: raw.id,
@@ -495,7 +997,7 @@ function toRecordEntry<T>(node: string, raw: RawRecordItem): RecordEntry<T> {
     provenance: {
       writerKind: explicitKind,
       writerId: raw.createdBy,
-      runId: raw.runId ?? null,
+      runId: serverRunId,
       scriptToolVersion: scriptVersion,
     },
   };
@@ -1306,16 +1808,16 @@ export function createHandler(
   ): Promise<PlacementEnvelope> {
     const data = await graphql<{
       placementSettings?: {
-        placementId?: string;
-        node?: string;
+        placementId?: string | null;
+        node?: string | null;
         name?: string;
         settings?: unknown;
-      };
+      } | null;
     }>(viewerToken, PLACEMENT_SETTINGS_QUERY);
     const raw = data.placementSettings;
-    if (!raw || typeof raw.node !== "string" || !raw.node) {
+    if (!raw || !isPlainObject(raw)) {
       throw new AppApiError(
-        "Placement settings missing node identity.",
+        "Placement settings missing from App API.",
         "INVALID",
         502,
       );
@@ -1329,8 +1831,11 @@ export function createHandler(
       }
     }
     return {
-      placementId: raw.placementId,
-      node: raw.node,
+      placementId: raw.placementId ?? null,
+      node:
+        typeof raw.node === "string" && raw.node.trim()
+          ? raw.node.trim()
+          : null,
       name: raw.name,
       settings: normalizeSettings(
         isPlainObject(parsedSettings)
@@ -1338,6 +1843,37 @@ export function createHandler(
           : undefined,
       ),
     };
+  }
+
+  async function fetchLatestProvenance(
+    viewerToken: string,
+    node: string,
+    collectionName: string,
+    recordId: string,
+  ): Promise<RawProvenance | undefined> {
+    try {
+      const data = await graphql<{
+        recordVersions?: RawRecordVersionItem[];
+      }>(viewerToken, RECORD_VERSIONS_QUERY, {
+        node,
+        collectionName,
+        recordId,
+        limit: 1,
+        offset: 0,
+      });
+      if (
+        !Array.isArray(data.recordVersions) ||
+        data.recordVersions.length === 0
+      ) {
+        return undefined;
+      }
+      return data.recordVersions[0]?.provenance ?? undefined;
+    } catch (err) {
+      if (err instanceof AppApiError && err.code === "NOT_FOUND") {
+        return undefined;
+      }
+      throw err;
+    }
   }
 
   async function fetchCollectionRecords<T>(
@@ -1354,9 +1890,23 @@ export function createHandler(
         limit: 200,
         offset: 0,
       });
-      return (data.records?.records ?? [])
-        .filter((r) => !r.deletedAt)
-        .map((r) => toRecordEntry<T>(node, r));
+      const liveRecords = (data.records?.records ?? []).filter(
+        (r) => !r.deletedAt,
+      );
+      if (
+        collectionName === COLLECTIONS.kgi ||
+        collectionName === COLLECTIONS.measurement
+      ) {
+        const provenances = await Promise.all(
+          liveRecords.map((r) =>
+            fetchLatestProvenance(viewerToken, node, collectionName, r.id),
+          ),
+        );
+        return liveRecords.map((r, i) =>
+          toRecordEntry<T>(node, r, provenances[i]),
+        );
+      }
+      return liveRecords.map((r) => toRecordEntry<T>(node, r));
     } catch (err) {
       if (err instanceof AppApiError && err.code === "NOT_FOUND") {
         return [];
@@ -1371,7 +1921,8 @@ export function createHandler(
       viewerToken,
       REPORTS_DATA_QUERY,
     );
-    const people = ctx.people ?? [];
+    const locale = ctx.settings.viewer.locale || "en";
+    const people = adaptPeople(ctx.people, locale);
     const selfPerson = people.find((p) => p.id === ctx.settings.viewer.subject);
     const administeredNodes = Object.entries(selfPerson?.nodeRoles ?? {})
       .filter(([, role]) => {
@@ -1384,27 +1935,44 @@ export function createHandler(
       })
       .map(([node]) => node);
 
-    const readableNodeSet = new Set<string>(
-      (ctx.settings.nodes ?? []).map((n) => n.name),
-    );
-    readableNodeSet.add(ctx.settings.tenant.defaultNode);
+    const settingsNodes = ctx.settings.nodes ?? [];
+    const defaultNode =
+      settingsNodes.find((n) => n.isDefault)?.name ||
+      placement.node ||
+      settingsNodes[0]?.name ||
+      "";
+    const readableNodeSet = new Set<string>(settingsNodes.map((n) => n.name));
+    if (defaultNode) readableNodeSet.add(defaultNode);
     const readableNodes = [...readableNodeSet];
 
+    const tenantName =
+      ctx.settings.tenant.label?.trim() || ctx.settings.tenant.name;
     const viewer: ViewerContext = {
       subject: ctx.settings.viewer.subject,
-      displayName: ctx.settings.viewer.displayName,
+      displayName:
+        ctx.settings.viewer.displayName?.trim() || ctx.settings.viewer.subject,
       timeZone:
         ctx.settings.viewer.timeZone ||
         ctx.settings.tenant.defaultTimeZone ||
         "UTC",
-      locale: ctx.settings.viewer.locale || "en",
-      tenantName: ctx.settings.tenant.name,
+      locale,
+      tenantName,
       tenantDefaultTimeZone: ctx.settings.tenant.defaultTimeZone || "UTC",
-      defaultNode: ctx.settings.tenant.defaultNode,
+      defaultNode,
       readableNodes,
       isTenantAdmin: Boolean(selfPerson?.isTenantAdmin),
       administeredNodes,
     };
+
+    const rawDecisions = ctx.decisions?.items ?? [];
+    const rawTasks = ctx.tasks?.items ?? [];
+    const rawDuties = ctx.duties?.items ?? [];
+    const rawSpendItems = ctx.spend?.items ?? [];
+
+    const decisions = adaptDecisions(rawDecisions, defaultNode);
+    const tasks = adaptTasks(rawTasks);
+    const duties = adaptDuties(rawDuties, rawTasks, rawSpendItems);
+    const spend = adaptSpend(rawSpendItems, tenantName, duties, people);
 
     const kgis: RecordEntry<KgiData>[] = [];
     const kpis: RecordEntry<KpiData>[] = [];
@@ -1432,11 +2000,13 @@ export function createHandler(
       certifications.push(...nCerts);
     }
 
-    const follows = await fetchCollectionRecords<FollowData>(
-      viewerToken,
-      viewer.defaultNode,
-      COLLECTIONS.follow,
-    );
+    const follows = viewer.defaultNode
+      ? await fetchCollectionRecords<FollowData>(
+          viewerToken,
+          viewer.defaultNode,
+          COLLECTIONS.follow,
+        )
+      : [];
 
     const report = buildReport({
       viewer,
@@ -1447,10 +2017,10 @@ export function createHandler(
       kpis,
       measurements,
       certifications,
-      decisions: ctx.decisions ?? [],
-      tasks: ctx.tasks ?? [],
-      duties: ctx.duties ?? [],
-      spend: ctx.spend ?? { periodTotal: 0, currency: "USD", budgets: [] },
+      decisions,
+      tasks,
+      duties,
+      spend,
       previousSnapshot: null,
     });
 
@@ -1463,10 +2033,10 @@ export function createHandler(
       measurements,
       certifications,
       follows,
-      decisions: ctx.decisions ?? [],
-      tasks: ctx.tasks ?? [],
-      duties: ctx.duties ?? [],
-      spend: ctx.spend ?? { periodTotal: 0, currency: "USD", budgets: [] },
+      decisions,
+      tasks,
+      duties,
+      spend,
       previousSnapshot: null,
       report,
     };
