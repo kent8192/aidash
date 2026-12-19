@@ -170,7 +170,7 @@ async fn deliver_one(
 			.pop()
 			.ok_or(Error::Forbidden)?;
 		let pod = TaskPod::objects()
-			.filter(TaskPod::field_id().eq(event.pod_id))
+			.filter(TaskPod::field_layer_id().eq(Some(event.layer_id)))
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(DbError::from)?
@@ -204,6 +204,28 @@ async fn deliver_one(
 				.is_some_and(|(_, status)| status.is_terminal());
 		let same_generation = layer.task_generation == event.task_generation
 			&& pod.generation == event.pod_generation;
+		if event.pod_id != pod.id {
+			// Earlier prune/retake deliveries replaced the generation alone.
+			// Require the original location and the exact ended replacement
+			// before correcting a pending event under its delivery lock.
+			if !ended
+				|| !same_generation
+				|| event.state != "pending"
+				|| event.digest.is_some()
+				|| layer.pruned_generation != Some(layer.task_generation)
+				|| !preservation::history(&mut tx, &layer)
+					.await?
+					.iter()
+					.any(|c| {
+						c.stint_id == event.id
+							&& c.pod_id == event.pod_id
+							&& c.scratch_space_id == layer.scratch_space_id
+							&& c.pod_generation < event.pod_generation
+					}) {
+				return Err(Error::Forbidden);
+			}
+			event.pod_id = pod.id;
+		}
 		let lost = event.state != "uploaded" && !same_generation && pod.state != "stopped";
 		// An ended Task inspects its claim first; a missing volume is preserved, not lost.
 		if lost && !ended {

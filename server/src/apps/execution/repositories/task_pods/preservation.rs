@@ -230,6 +230,40 @@ pub(super) fn record(
 		.finish()
 }
 
+/// Replacing an archive must never combine two different placement fences.
+pub(super) async fn requeue(
+	tx: &mut Transaction,
+	layer: &TaskLayer,
+	pod: &TaskPod,
+	event: &mut LayerCheckpoint,
+) -> Result<()> {
+	if event.digest.is_some() || event.pod_id != pod.id {
+		let mut captures = history(tx, layer).await?;
+		let kind = if event.digest.is_some() {
+			"verified"
+		} else {
+			"uncaptured"
+		};
+		remember(
+			tx,
+			&mut captures,
+			record(event, kind, event.digest.clone(), None),
+		)
+		.await?;
+	}
+	event.digest = None;
+	event.state = "pending".into();
+	event.task_generation = layer.task_generation;
+	event.pod_id = pod.id;
+	event.pod_generation = pod.generation;
+	event.retry_at = Utc::now();
+	LayerCheckpoint::objects()
+		.save_with_executor(&mut **tx, event)
+		.await
+		.map_err(DbError::from)?;
+	Ok(())
+}
+
 pub(super) async fn remember(
 	tx: &mut Transaction,
 	history: &mut Vec<LayerCapture>,
@@ -237,6 +271,8 @@ pub(super) async fn remember(
 ) -> Result<()> {
 	if history.iter().any(|c| {
 		c.stint_id == capture.stint_id
+			&& c.pod_id == capture.pod_id
+			&& c.pod_generation == capture.pod_generation
 			&& c.digest == capture.digest
 			&& c.kind == capture.kind
 			&& (capture.base_version_id.is_none()
@@ -423,6 +459,12 @@ pub(super) async fn reconcile(
 			)
 			.await?;
 		}
+		// The inventory came from the current folder even when the
+		// checkpoint still records the previous placement.
+		let mut current = event.clone();
+		current.pod_id = binding.fence.pod_id;
+		current.pod_generation = binding.fence.pod_generation.get() as i64;
+		let event = &current;
 		if let Some(data) = inventory.data {
 			let digest = if data_durable {
 				data.digest
@@ -495,12 +537,10 @@ pub(super) async fn reconcile(
 				(true, true) => ("marker", None),
 				(true, false) => ("unverified_marker", None),
 			};
-			remember(
-				tx,
-				&mut captures,
-				record(event, kind, Some(digest), versions),
-			)
-			.await?;
+			let mut capture = record(event, kind, Some(digest), versions);
+			capture.pod_id = prior.pod_id;
+			capture.pod_generation = prior.pod_generation;
+			remember(tx, &mut captures, capture).await?;
 		}
 	}
 	if imported {
@@ -614,24 +654,34 @@ fn prior_pods(
 	binding: &TaskPlacement,
 	events: &[LayerCheckpoint],
 	captures: &[LayerCapture],
-) -> std::collections::BTreeMap<Uuid, PriorPod> {
-	let mut prior = std::collections::BTreeMap::new();
-	for (stint, pod_id, pod_generation) in events
-		.iter()
-		.map(|e| (e.id, e.pod_id, e.pod_generation))
-		.chain(
-			captures
-				.iter()
-				.map(|c| (c.stint_id, c.pod_id, c.pod_generation)),
-		) {
-		if pod_id != binding.fence.pod_id {
-			prior.entry(stint).or_insert(PriorPod {
-				pod_id,
-				pod_generation,
-			});
-		}
+) -> Vec<(Uuid, PriorPod)> {
+	// A folder is keyed by Pod and Stint. Older requeues stamped the current
+	// generation on an earlier Pod id. Prefer its original recorded capture.
+	let mut locations = std::collections::BTreeMap::new();
+	for c in captures {
+		locations
+			.entry((c.stint_id, c.pod_id))
+			.and_modify(|g: &mut i64| *g = (*g).min(c.pod_generation))
+			.or_insert(c.pod_generation);
 	}
-	prior
+	for event in events {
+		locations
+			.entry((event.id, event.pod_id))
+			.or_insert(event.pod_generation);
+	}
+	let current = binding.fence.pod_id;
+	locations
+		.into_iter()
+		.filter_map(move |((stint, pod_id), pod_generation)| {
+			(pod_id != current).then_some((
+				stint,
+				PriorPod {
+					pod_id,
+					pod_generation,
+				},
+			))
+		})
+		.collect()
 }
 
 /// A Stint whose saved checkpoint is in the Tenant's storage needs no other

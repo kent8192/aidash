@@ -231,6 +231,32 @@ async fn parent_completion_consumes_children_in_completion_order_and_keeps_confl
 	for d in [a, b] {
 		assert_eq!(files[&format!("files/{d}")], d);
 	}
+	let restored =
+		fold::recovered_version(&f.store, &mut tx, "acme", layer.scratch_space_id, &layer)
+			.await
+			.unwrap()
+			.unwrap();
+	let tree = fold::load_base(
+		&f.store,
+		"acme",
+		&restored.digest,
+		restored.manifest_bytes as u64,
+	)
+	.await
+	.unwrap();
+	assert_eq!(tree.get(&conflict), Some(&a));
+	assert!(!tree.contains_key("index.json"));
+	assert!(!tree.contains_key(&format!("files/{b}")));
+	assert!(matches!(
+		view::task_layer_file_stat(&f.store,&mut tx,"acme",&layer,&conflict).await.unwrap(),
+		view::TaskLayerFileLookup::Found{sha256,..} if sha256 == a.to_string()
+	));
+	assert_eq!(
+		view::task_layer_file_stat(&f.store, &mut tx, "acme", &layer, "index.json")
+			.await
+			.unwrap(),
+		view::TaskLayerFileLookup::Missing
+	);
 	tx.commit().await.unwrap();
 	assert_eq!(f.complete(f.parent.id).await, message);
 	let mut tx = f.store.control_pool.begin(&f.scope).await.unwrap();

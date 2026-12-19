@@ -1092,8 +1092,17 @@ pub(super) async fn recovered_version(
 	space: Uuid,
 	layer: &TaskLayer,
 ) -> Result<Option<SpaceBaseVersion>> {
-	if let Some(id) = layer.result_version_id.or(layer.retained_version_id) {
+	if let Some(id) = layer.result_version_id {
 		return Ok(Some(stint::version(tx, id).await?));
+	}
+	if let Some(id) = layer.retained_version_id {
+		let version = stint::version(tx, id).await?;
+		if layer.retained_bytes.is_none() {
+			return Ok(Some(version));
+		}
+		return Ok(Some(
+			restored_version(store, tx, tenant, space, layer, &version).await?,
+		));
 	}
 	let lower = stint::version(tx, layer.base_version_id).await?;
 	let base_files = load_base(store, tenant, &lower.digest, lower.manifest_bytes as u64).await?;
@@ -2112,6 +2121,48 @@ async fn remote(store: &Store, tx: &mut Transaction, task: Uuid) -> Result<bool>
 		store.deployment.as_str(),
 		&thread_node,
 	))
+}
+
+/// Resolve the private FinalChildren archive without publishing it as a work tree.
+pub(super) async fn restored_files(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	layer: &TaskLayer,
+	files: &Files,
+) -> Result<Files> {
+	let lower = stint::version(tx, layer.base_version_id).await?;
+	let base = load_base(store, tenant, &lower.digest, lower.manifest_bytes as u64).await?;
+	let (mut work, _) = apply_saved_patch(store, tx, tenant, layer, base).await?;
+	final_children::restore(store, tenant, files, &mut work).await?;
+	Ok(work)
+}
+
+pub(super) async fn restored_version(
+	store: &Store,
+	tx: &mut Transaction,
+	tenant: &str,
+	space: Uuid,
+	layer: &TaskLayer,
+	archive: &SpaceBaseVersion,
+) -> Result<SpaceBaseVersion> {
+	let files = load_base(
+		store,
+		tenant,
+		&archive.digest,
+		archive.manifest_bytes as u64,
+	)
+	.await?;
+	let work = restored_files(store, tx, tenant, layer, &files).await?;
+	bases::version(
+		store,
+		tx,
+		tenant,
+		space,
+		&SpaceBaseManifest::new(work)?,
+		false,
+	)
+	.await
 }
 
 #[cfg(test)]

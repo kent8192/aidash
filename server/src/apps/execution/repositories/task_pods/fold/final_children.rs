@@ -75,3 +75,33 @@ pub(super) async fn sizes<'a>(
 	}
 	Ok(sizes)
 }
+
+/// Apply unaccepted edits and the parent's side of conflicts. Child variants
+/// stay rooted in the private archive and never appear as ordinary paths.
+pub(super) async fn restore(
+	store: &Store,
+	tenant: &str,
+	files: &Files,
+	work: &mut Files,
+) -> Result<()> {
+	#[derive(serde::Deserialize)]
+	struct Index {
+		edits: BTreeMap<String, Option<String>>,
+		parent: BTreeMap<String, Option<String>>,
+	}
+	let invalid = || Error::Invalid("invalid retained Task Layer archive".into());
+	let index = files.get("index.json").ok_or_else(invalid)?;
+	let index: Index = serde_json::from_slice(&blob(store, tenant, *index, MAX_BYTES).await?)?;
+	for (path, value) in index.edits.into_iter().chain(index.parent) {
+		if let Some(hash) = value {
+			let digest = files.get(&format!("files/{hash}")).ok_or_else(invalid)?;
+			if digest.to_string() != hash {
+				return Err(invalid());
+			}
+			work.insert(path, *digest);
+		} else {
+			work.remove(&path);
+		}
+	}
+	Ok(())
+}
