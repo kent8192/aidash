@@ -88,7 +88,7 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 				.filter(|name| !aidash_domain::tool::conductor::TOOLS.contains(name)),
 		)
 		.chain(aidash_domain::tool::conductor::TASK_PLAN_TOOLS.iter().copied())
-		.chain(["queue_wave_read"])
+		.chain(["queue_wave_read", aidash_domain::tool::conductor::BREAKER_RESUME])
 		// The Workspace tools the Thread tools replace (#1008): saved Agent
 		// versions pin them, so they stay declared with their original bytes.
 		.chain(aidash_domain::tool::thread_tools::WORKSPACE_TOOLS)

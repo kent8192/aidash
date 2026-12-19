@@ -5,20 +5,23 @@ use aidash_domain::registry::{
 };
 pub use aidash_domain::tool::conductor::{
 	ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, INTAKE_VERSION, MIGRATION_VERSION,
-	PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION, THREADS_VERSION, TOPOLOGY_VERSION,
-	VERSION, WORK_QUEUE_ITEMS_VERSION,
+	PLAYBOOK_VERSION, QUEUE_SIZING_VERSION, REGISTRY_VERSION, SETTLEMENT_VERSION, THREADS_VERSION,
+	TOPOLOGY_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION,
 };
 use aidash_domain::{
 	exposure::ExposurePolicy,
-	tool::conductor::{HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, tools_for},
+	tool::conductor::{
+		BREAKER_RESUME, HANDOFF_VERSION, PLANNING_VERSION, TASK_PLAN_TOOLS, tools_for,
+	},
 };
 use serde_json::json;
 pub const GUIDE: &str = "aidash.conducting-guide";
 
 /// Every pinned Conductor this release declares, newest first. Registry
 /// reads, startup seeding and Run-only subjects all use this list.
-pub(super) const INSTALLED: [&str; 11] = [
+pub(super) const INSTALLED: [&str; 12] = [
 	VERSION,
+	SETTLEMENT_VERSION,
 	MIGRATION_VERSION,
 	ASK_VERIFICATION_VERSION,
 	WORK_QUEUE_ITEMS_VERSION,
@@ -43,24 +46,48 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 	definitions_for_version(node, VERSION)
 }
 
+/// The current guide's replacements for the 0.1.10 text (#1846, #1849).
+/// Item output now lives in the Item Output Folder inside the Item Task's
+/// Thread, and a Breaker Hold replaces the cancelling circuit breaker.
+const ITEM_OUTPUT_REPLACEMENTS: [(&str, &str); 2] = [
+	(
+		"under its own Item Task and `/work/queues/<queue>/<item_id>/`, with Participant Tasks started on demand and reused within the item.",
+		"under its own Item Task, with Participant Tasks started on demand and reused within the item. The item instruction names its Item Output Folder. Results written there Fold with the item, so whoever reads them next finds them there.",
+	),
+	(
+		"you wake when the circuit breaker trips,",
+		"you wake when a Breaker Hold starts,",
+	),
+];
+
 const SETTLEMENT_ANCHOR: &str = "When work returns, compare the exact confirmed results with the current Goal. If the Goal is met, give your final answer with the result and checks. If more work is ready, commit its next group. If a decision requires the person, ask them. Report unresolved conditions as unresolved. When an environment fails, inspect the outcome and the conditions for a safe retry before requesting more work.\n";
 
 pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Result<[Entry; 2]> {
 	let guide_text = include_str!("conducting-guide.md");
 	let mut instructions = if matches!(
 		version,
-		VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION | WORK_QUEUE_ITEMS_VERSION
+		VERSION
+			| SETTLEMENT_VERSION
+			| MIGRATION_VERSION
+			| ASK_VERIFICATION_VERSION
+			| WORK_QUEUE_ITEMS_VERSION
 	) {
 		let guide = include_str!("conducting-guide-0.1.10.txt");
-		if version == VERSION {
+		if matches!(version, VERSION | SETTLEMENT_VERSION) {
 			// Held-work settlement follows the paragraph on returned work (ADR 0216).
 			let (before, after) = guide
 				.split_once(SETTLEMENT_ANCHOR)
 				.expect("the Conducting guide explains returned work");
-			format!(
+			let mut guide = format!(
 				"{before}{SETTLEMENT_ANCHOR}\n{}{after}",
 				include_str!("conducting-settlement.md")
-			)
+			);
+			if version == VERSION {
+				for (old, new) in ITEM_OUTPUT_REPLACEMENTS {
+					guide = guide.replacen(old, new, 1);
+				}
+			}
+			guide
 		} else {
 			guide.to_owned()
 		}
@@ -136,17 +163,21 @@ pub(super) fn definitions_for_version(node: &str, version: &str) -> crate::Resul
 	}
 	if matches!(
 		version,
-		VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+		VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
 	) {
 		instructions.push_str("\n## Check downstream acceptance\nUse queue_wave_read with the queue and the host-assigned wave ID. A completed item can have undecided, held or rejected deliveries. If a later Goal needs specific recipients to accept, declare load_balancing[].acceptance with recipients and optional require_evidence. Never put that condition in the sending item's completion criteria. Only the recipient can use queue_delivery_read and queue_delivery_decide. An answered Ask establishes routing, not correctness. Act on a blocked requirement by revising the plan.\n");
 	}
-	if matches!(version, VERSION | MIGRATION_VERSION) {
+	if matches!(version, VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION) {
 		instructions.push_str(r#"
 ## Plan work migration across Topologies
 Reconsider the team on a material change, blocked work or repeated failure. Weigh handoff cost, time and quality. Let Work Queues scale first.
 Use topology_check to inspect work_pieces. Supply migration with a unique id, reason, new evidence and mappings. Repeat an id only for an identical retry. Map changed work only. Resolve select_holder with empty sources before applying explicit source IDs. Cover all units on splits, explain duplicates with overlap_reason, and give a retire_reason for empty destinations. Retirement never satisfies a Goal.
 Honor Graph View mappings and migration_mode. In automatic mode obtain approval for new rights, disclosures or irreversible loss. In approval_required mode obtain it for each change. Keep a fixed team until the requester permits a change. Only the requester can set approve_migration. Keep private material out of handoffs.
 "#);
+	}
+	if version == VERSION {
+		instructions.push('\n');
+		instructions.push_str(include_str!("conducting-breaker-hold.md"));
 	}
 	let guide = json!({"id":GUIDE,"kind":"skill","version":version,
 		"name":{"en":"Conducting guide"},"description":{"en":"Settle a request, choose its team and judge the result."},
@@ -163,7 +194,7 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 			// discoverable tool beside the Conductor's initial tool set.
 			schema_bytes: if matches!(
 				version,
-				VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+				VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
 			) {
 				56_000
 			} else if matches!(
@@ -180,7 +211,11 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 			},
 			skill_bytes: if matches!(
 				version,
-				VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION | WORK_QUEUE_ITEMS_VERSION
+				VERSION
+					| SETTLEMENT_VERSION
+					| MIGRATION_VERSION
+					| ASK_VERIFICATION_VERSION
+					| WORK_QUEUE_ITEMS_VERSION
 			) {
 				56_000
 			} else {
@@ -202,15 +237,25 @@ Honor Graph View mappings and migration_mode. In automatic mode obtain approval 
 	}
 	let wave_read: &[&str] = if matches!(
 		version,
-		VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+		VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
 	) {
 		&["queue_wave_read"]
 	} else {
 		&[]
 	};
-	for &name in tools_for(version).iter().chain(plan_tools).chain(wave_read) {
+	let breaker: &[&str] = if version == VERSION {
+		&[BREAKER_RESUME]
+	} else {
+		&[]
+	};
+	for &name in tools_for(version)
+		.iter()
+		.chain(plan_tools)
+		.chain(wave_read)
+		.chain(breaker)
+	{
 		let mut target = QualifiedRef::builtin(node, name);
-		if matches!(version, VERSION | MIGRATION_VERSION) {
+		if matches!(version, VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION) {
 			if matches!(name, "topology_check" | "topology_apply") {
 				target.version = "1.3.0".into();
 			}
@@ -319,6 +364,7 @@ mod tests {
 			(WORK_QUEUE_ITEMS_VERSION, "1.3.0", "1.3.0"),
 			(ASK_VERIFICATION_VERSION, "1.3.0", "1.3.0"),
 			(MIGRATION_VERSION, "1.3.0", "1.3.0"),
+			(SETTLEMENT_VERSION, "1.3.0", "1.3.0"),
 			(VERSION, "1.3.0", "1.3.0"),
 		] {
 			let [_, mut agent] = definitions_for_version(node, version).unwrap();
@@ -359,8 +405,10 @@ mod tests {
 		assert!(migration_text.starts_with(ask_text));
 		assert!(!migration_text.contains("## Follow a Participant’s final message"));
 		// The held-work settlement release only inserts its section (ADR 0216).
+		let [settlement, _] = definitions_for_version("aidash://test", SETTLEMENT_VERSION).unwrap();
+		let settlement_text = settlement.config["instructions"].as_str().unwrap();
 		assert_eq!(
-			text,
+			settlement_text,
 			migration_text.replacen(
 				SETTLEMENT_ANCHOR,
 				&format!(
@@ -370,6 +418,20 @@ mod tests {
 				1
 			)
 		);
+		// The current release names the Item Output Folder and explains the
+		// Breaker Hold. Each replaced sentence occurs once in the pinned text.
+		let mut expected = settlement_text.to_owned();
+		for (old, new) in ITEM_OUTPUT_REPLACEMENTS {
+			assert_eq!(expected.matches(old).count(), 1, "{old}");
+			expected = expected.replacen(old, new, 1);
+		}
+		expected.push('\n');
+		expected.push_str(include_str!("conducting-breaker-hold.md"));
+		assert_eq!(text, expected);
+		assert!(!text.contains("/work/queues/"));
+		assert!(!text.contains("circuit breaker"));
+		assert!(text.contains("Item Output Folder"));
+		assert!(text.contains("queue_resume"));
 		assert!(text.contains("`completion_message_id`"));
 		assert!(text.contains("Orphaned Work"));
 		assert!(text.contains("## Plan work migration across Topologies"));
@@ -550,10 +612,20 @@ mod tests {
 			definitions_for_version(node, ASK_VERIFICATION_VERSION).unwrap();
 		let [migration, migration_agent] =
 			definitions_for_version(node, MIGRATION_VERSION).unwrap();
-		let [current, current_agent] = definitions(node).unwrap();
-		assert_eq!(current.version, "0.1.13");
+		let [settlement, settlement_agent] =
+			definitions_for_version(node, SETTLEMENT_VERSION).unwrap();
 		let mut expected = migration_agent.config.clone();
+		expected["bindings"][0]["target"]["version"] = json!(SETTLEMENT_VERSION);
+		assert_eq!(settlement_agent.config, expected);
+		let [current, current_agent] = definitions(node).unwrap();
+		assert_eq!(current.version, "0.1.14");
+		// The current release only adds the Breaker Hold resume.
+		let mut expected = settlement_agent.config.clone();
 		expected["bindings"][0]["target"]["version"] = json!(VERSION);
+		expected["bindings"].as_array_mut().unwrap().push(json!({
+			"kind":"tool","target":QualifiedRef::builtin(node, BREAKER_RESUME),
+			"alias":BREAKER_RESUME,"exposure":"eager"
+		}));
 		assert_eq!(current_agent.config, expected);
 		assert_eq!(
 			previous.config["instructions"],
@@ -634,6 +706,7 @@ mod tests {
 			(work_queue_items, work_queue_items_agent),
 			(ask_verification, ask_verification_agent),
 			(migration, migration_agent),
+			(settlement, settlement_agent),
 			(current, current_agent),
 		] {
 			assert_eq!(

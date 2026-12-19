@@ -2477,7 +2477,7 @@ mod tests {
 			}),
 			[item_id]
 		);
-		q_rt.state.bind_child_task(item_id, child_task);
+		q_rt.state.bind_child_task(item_id, child_task, None);
 		q_rt.state.record_success(item_id, None, None);
 		let delivery_id = Uuid::new_v4();
 		let mut exec = ItemExecution::new(item_id, 1, BTreeSet::from([member.into()]));

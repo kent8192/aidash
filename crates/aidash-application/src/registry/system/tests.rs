@@ -361,6 +361,8 @@ fn seeding_declares_exposure_builtins_beside_the_unchanged_legacy_set() {
 			+ aidash_domain::tool::configurator::TOOLS.len()
 			// The Workspace tools the Thread tools replace stay declared (#1008).
 			+ aidash_domain::tool::thread_tools::WORKSPACE_TOOLS.len()
+			// The Conductor's Breaker Hold resume (#1849).
+			+ 1
 			+ 4
 	);
 	let specifications = validation.node_specifications();
@@ -439,6 +441,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let settlement_conductor =
+		conductor::definitions_for_version(NODE, conductor::SETTLEMENT_VERSION).unwrap();
 	let migration_conductor =
 		conductor::definitions_for_version(NODE, conductor::MIGRATION_VERSION).unwrap();
 	let ask_verification_conductor =
@@ -473,6 +477,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		settlement_conductor.as_slice(),
 		migration_conductor.as_slice(),
 		ask_verification_conductor.as_slice(),
 		work_queue_items_conductor.as_slice(),
@@ -610,6 +615,7 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			(conductor::WORK_QUEUE_ITEMS_VERSION, "1.2.0", true),
 			(conductor::ASK_VERIFICATION_VERSION, "1.2.0", true),
 			(conductor::MIGRATION_VERSION, latest, true),
+			(conductor::SETTLEMENT_VERSION, latest, true),
 			(conductor::VERSION, latest, true),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
@@ -623,8 +629,12 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			let entry = &declarations[&format!("{id}@{expected}")];
 			assert!(builtin_reference(&EntityRef::from(entry)));
 			let description = if name == "topology_apply"
-				&& matches!(version, conductor::VERSION | conductor::MIGRATION_VERSION)
-			{
+				&& matches!(
+					version,
+					conductor::VERSION
+						| conductor::SETTLEMENT_VERSION
+						| conductor::MIGRATION_VERSION
+				) {
 				assert!(entry.description["en"].contains("topology_check ($defs.Topology)"));
 				&declarations["aidash.topology_check@1.3.0"].description["en"]
 			} else {
@@ -682,6 +692,12 @@ fn playbook_versions_are_optional_only_in_the_new_registry_tools() {
 		),
 		(
 			conductor::MIGRATION_VERSION,
+			"1.1.0",
+			"1.3.0",
+			json!(["id"]),
+		),
+		(
+			conductor::SETTLEMENT_VERSION,
 			"1.1.0",
 			"1.3.0",
 			json!(["id"]),

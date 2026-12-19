@@ -101,9 +101,13 @@ pub(super) fn invocation_schema<'a>(
 ) -> &'a serde_json::Value {
 	use aidash_domain::tool::conductor::{
 		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, MIGRATION_VERSION, PLAYBOOK_VERSION,
-		VERSION, WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
+		SETTLEMENT_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
 	};
-	if run.agent_id != ID || matches!(run.agent_version.as_str(), VERSION | MIGRATION_VERSION) {
+	if run.agent_id != ID
+		|| matches!(
+			run.agent_version.as_str(),
+			VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION
+		) {
 		return &tool.schema;
 	}
 	let current_selection = matches!(
@@ -200,7 +204,8 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 			aidash_domain::tool::conductor::TASK_PLAN_TOOLS
 				.iter()
 				.copied(),
-		);
+		)
+		.chain([aidash_domain::tool::conductor::BREAKER_RESUME]);
 	operations.map(|name| {
 		if name == "playbook_draft" {
 			return Builtin {
@@ -236,6 +241,7 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 			"task_plan_reject" => ("Reject the currently reviewed Task Plan proposal and reopen review admission.",json!({"proposal":{"type":"string","format":"uuid"}}),"proposal"),
 			"task_plan_observe" => ("Wait on a matching observation from an authorized Duty of the requester. The observation does not book or consume work delivery.",json!({"duty":{"type":"string","format":"uuid"},"trigger":{"type":"string","format":"uuid"},"condition":{"type":"string"},"matches":{"type":"object"},"observation_only":{"type":"boolean","description":"Stop a Duty created by this Task Plan when its last observation ends."}}),"duty,trigger,condition"),
 			"team_stop" => ("Stop this Thread's own team: cancel its members' Runs, close its Work Queues and stop its Nodes. Use it before starting Task Plan work while the team still runs. The result lists the Runs that have not ended yet.",json!({"reason":{"type":"string","minLength":1}}),"reason"),
+			"queue_resume" => ("Resume one of this Thread's Work Queues from a Breaker Hold once you have found the cause. Held items run first and continue from their failed work. You can resume a queue twice; after that a person decides.",json!({"queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$","description":"Work Queue name."}}),"queue"),
 			_ => unreachable!()
 		};
 		if matches!(name, "task_plan_apply" | "topology_apply") {

@@ -3,7 +3,7 @@
 //! HTTP through the shared `Scenario`.
 #![allow(unused_imports)]
 use super::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 // ---------------------------------------------------------------- helpers
 
@@ -3229,7 +3229,7 @@ async fn a_queued_reviewer_that_could_not_choose_fails_without_passing(
 
 #[rstest::rstest]
 #[tokio::test]
-async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
+async fn the_breaker_holds_the_sixth_review_until_a_person_closes_the_queue(
 	#[future(awt)]
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
@@ -3313,6 +3313,43 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 	)
 	.await;
 	assert_eq!(status, 200, "{result}");
+	// Five initial failures hold the queue: the sixth review waits instead of
+	// being cancelled, and the failures keep their Tasks (#1849).
+	tick_until(&scenario, |c| {
+		let progress = &c["task_plan"]["activity"][0]["queue"];
+		progress["done"] == 5 && progress["left"] == 1 && progress["running"] == 0
+	})
+	.await;
+	let (status, card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card_id}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{card}");
+	let queue = &card["work_queues"][0];
+	assert_eq!(queue["circuit_broken"], true, "{queue}");
+	assert_eq!(
+		(&queue["failed"], &queue["pending"], &queue["cancelled"]),
+		(&json!(5), &json!(1), &json!(0)),
+		"{queue}"
+	);
+	let hold = &queue["breaker_hold"];
+	assert_eq!(hold["failed_items"].as_array().unwrap().len(), 5, "{hold}");
+	assert_eq!(hold["conductor_resumes_left"], 2, "{hold}");
+	assert_eq!(hold["person_required"], false, "{hold}");
+	// A person closes it: the held failures become final and the sixth review
+	// is cancelled without starting its Task.
+	let (status, closed) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"POST",
+		&format!("/api/threads/{card_id}/queues/reviews/close"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{closed}");
+	assert!(closed["breaker_hold"].is_null(), "{closed}");
 	let root = tick_until(&scenario, |c| {
 		c["task_plan"]["activity"][0]["queue"]["done"] == 6
 	})
@@ -3326,14 +3363,17 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 	assert_eq!(status, 200, "{card}");
 	let queue = &card["work_queues"][0];
 	assert_eq!(queue["max_concurrency"], 1);
-	assert_eq!(queue["circuit_broken"], true);
+	assert_eq!(
+		queue["circuit_broken"], false,
+		"a closed queue holds nothing"
+	);
 	assert_eq!(queue["total"], 6);
 	assert_eq!(queue["failed"], 5);
 	assert_eq!(queue["cancelled"], 1);
 	assert_eq!(queue["pending"], 0);
 	assert_eq!(queue["running"], 0);
 	let items = queue["items"].as_array().unwrap();
-	let waves: std::collections::BTreeSet<_> = items
+	let waves: BTreeSet<_> = items
 		.iter()
 		.map(|item| item["wave"].as_str().unwrap())
 		.collect();
@@ -3360,11 +3400,371 @@ async fn the_breaker_releases_the_sixth_review_without_starting_its_task(
 		assert_eq!(status, 200, "{history}");
 		assert_eq!(history["messages"], json!([]), "{history}");
 	}
+	// The close made the five failures final and cancelled the sixth review:
+	// each returned its bound work once.
+	let returned = conductor_notices(&scenario, "queue-fail").await;
+	assert_eq!(returned.len(), 5, "{returned:?}");
+	assert!(returned.values().all(|count| *count == 1), "{returned:?}");
+	let stopped = conductor_notices(&scenario, "queue-stop").await;
+	assert_eq!(stopped.len(), 1, "{stopped:?}");
+	let waves = wave_completions(&scenario, card_id).await;
+	assert_eq!(waves.len(), 6, "{waves:?}");
+	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
 	// A settled queue alone cannot finish a Task while a reviewer still holds work.
 	assert_eq!(
 		root["task_plan"]["plan"]["entries"]["review"]["execution"], "finished",
 		"{root}"
 	);
+}
+
+/// A Task Plan whose leads each pass a draft to their own reviewer in the
+/// `reviews` Work Queue. Each reviewer passes its review to `collect`.
+fn review_plan(leads: &[&str], reviewers: &[&str]) -> Value {
+	let mut links = Vec::new();
+	for (lead, reviewer) in leads.iter().zip(reviewers) {
+		for (from, to) in [(*lead, *reviewer), (*reviewer, "collect")] {
+			links.push(thread(
+				&format!("{from}-{to}"),
+				&[from, to],
+				json!([]),
+				json!([[from, to]]),
+			));
+		}
+	}
+	let mut team = doc(
+		&[leads, reviewers, &["collect"][..]].concat(),
+		json!(links),
+		leads,
+		&["collect"],
+	);
+	team["load_balancing"] = json!([{
+		"queue":"reviews","members":reviewers,"why":"Review the draft independently.",
+		"completion_criteria":"Check the draft against the source."
+	}]);
+	json!({"revision":0,"operations":[{"operation":"append","task":{
+		"id":"review","deliverable":"Review the draft.","completion_criteria":"Check all sources.",
+		"topology":team,"dependencies":[]
+	}}]})
+}
+
+const REVIEW_SOURCE_MISSING: &str = "The review source is missing.";
+
+fn failed_review() -> [Value; 2] {
+	[
+		call(
+			"task_outcome",
+			json!({"outcome":"could_not","reason":REVIEW_SOURCE_MISSING}),
+		),
+		say("I could not review the draft."),
+	]
+}
+
+fn passed_review() -> [Value; 2] {
+	[
+		call("pass", json!({"content":"Reviewed against the source."})),
+		say("The review is done."),
+	]
+}
+
+/// Open the review team: each lead passes one draft, the collector asks the
+/// person once, the Goal Judge accepts every review and the reviewers take
+/// `reviews` in order. Returns the Card, limited to one review at a time.
+async fn open_reviews(
+	fixture: &common::ApplicationFixture,
+	leads: &[&str],
+	reviewers: &[&str],
+	reviews: Vec<Value>,
+) -> (Scenario, String) {
+	let plan = review_plan(leads, reviewers);
+	let scenario = Scenario::open(
+		fixture,
+		false,
+		vec![
+			call("goal_propose", json!({"goal":"Review the draft."})),
+			call("task_plan_apply", json!({"document":plan.to_string()})),
+			ask_user("Can you provide the missing source?"),
+		],
+	)
+	.await;
+	let mut reviews = VecDeque::from(reviews);
+	let mut drafts: HashMap<String, VecDeque<Value>> = leads
+		.iter()
+		.map(|lead| {
+			(
+				(*lead).to_owned(),
+				VecDeque::from([call(
+					"pass",
+					json!({"content": format!("Draft from {lead}.")}),
+				)]),
+			)
+		})
+		.collect();
+	let mut collect = VecDeque::from([ask_user("Can you supply the reviews?")]);
+	let verdict = say(r#"{"verdict":"met","reason":"The review was checked."}"#);
+	let idle = say("Nothing more to do.");
+	scenario.respond_with(move |request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(verdict.clone());
+		}
+		if request["tools"].as_array().is_none_or(Vec::is_empty)
+			|| request["tools"].to_string().contains("goal_propose")
+		{
+			return None;
+		}
+		if let Some(reply) = required_read(request).or_else(|| {
+			catch_up_reply(
+				request,
+				"Check each outstanding team result before completing the task.",
+			)
+		}) {
+			return Some(reply);
+		}
+		let next = match participant_id(&messages) {
+			Some("collect") => collect.pop_front(),
+			Some(lead) if lead.starts_with("lead-") => {
+				drafts.get_mut(lead).and_then(VecDeque::pop_front)
+			}
+			_ => reviews.pop_front(),
+		};
+		Some(next.unwrap_or_else(|| idle.clone()))
+	});
+	let root = tick_until(&scenario, |c| c["task_plan"]["cards"]["review"].is_string()).await;
+	let card_id = root["task_plan"]["cards"]["review"]
+		.as_str()
+		.unwrap()
+		.to_owned();
+	let (status, result) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{card_id}/queues/reviews/limit"),
+		json!({"expected_revision":0,"max_concurrency":1,"why_limit":"Share one source reader."}),
+	)
+	.await;
+	assert_eq!(status, 200, "{result}");
+	(scenario, card_id)
+}
+
+/// The idempotency keys of every Run input of the test, any Run.
+async fn all_input_keys(scenario: &Scenario) -> Vec<String> {
+	let store = &scenario.runtime.store;
+	let mut keys = Vec::new();
+	for run in store.runs(&TEST_FIXTURE).await.unwrap() {
+		keys.extend(
+			store
+				.run_inputs(&TEST_FIXTURE, run.id)
+				.await
+				.unwrap()
+				.into_iter()
+				.map(|input| input.idempotency_key),
+		);
+	}
+	keys
+}
+
+/// The items whose results `queue` delivered to its exit recipients, any Run.
+async fn queue_deliveries(scenario: &Scenario, queue: &str) -> BTreeSet<String> {
+	let prefix = format!("team-notice:queue:{queue}:");
+	all_input_keys(scenario)
+		.await
+		.into_iter()
+		.filter_map(|key| {
+			key.strip_prefix(&prefix)
+				.and_then(|rest| rest.split(':').next())
+				.map(str::to_owned)
+		})
+		.collect()
+}
+
+/// Conductor notices of `event` per Work Queue item of `reviews`.
+async fn conductor_notices(scenario: &Scenario, event: &str) -> BTreeMap<String, usize> {
+	let prefix = format!("team-notice:{event}:");
+	let mut seen = BTreeMap::new();
+	for input in scenario
+		.runtime
+		.store
+		.run_inputs(&TEST_FIXTURE, scenario.run)
+		.await
+		.unwrap()
+	{
+		if let Some(item) = input
+			.idempotency_key
+			.strip_prefix(&prefix)
+			.and_then(|rest| rest.split(":reviews:").nth(1))
+			.and_then(|rest| rest.split(':').next())
+		{
+			*seen.entry(item.to_owned()).or_default() += 1;
+		}
+	}
+	seen
+}
+
+/// How often each wave of the Card announced its completion.
+async fn wave_completions(scenario: &Scenario, card: &str) -> BTreeMap<String, i64> {
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let rows: Vec<(String, i64)> = sqlx::query_as(
+		"SELECT data->>'wave', count(*) FROM events WHERE kind = 'work_queue.wave_completed' AND thread_id = $1::uuid GROUP BY 1",
+	)
+	.bind(card)
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	rows.into_iter().collect()
+}
+
+async fn review_queue(scenario: &Scenario, card: &str) -> Value {
+	let (status, topology) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{topology}");
+	topology
+}
+
+fn items_with(queue: &Value, status: &str) -> Vec<String> {
+	queue["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter(|item| item["status"] == status)
+		.map(|item| item["item_id"].as_str().unwrap().to_owned())
+		.collect()
+}
+
+/// While nothing has succeeded, a pass-fed item's failure may still join a
+/// Breaker Hold and be retried, so neither its asker nor the exit recipients
+/// hear of it (#1849). A person resumes the hold, every review succeeds, and
+/// each one reaches the collector exactly once.
+#[rstest::rstest]
+#[tokio::test]
+async fn a_resumed_breaker_hold_delivers_each_review_once(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let leads = ["lead-a", "lead-b", "lead-c", "lead-d", "lead-e", "lead-f"];
+	let reviewers = ["a", "b", "c", "d", "e", "f"];
+	let reviews = (0..5)
+		.flat_map(|_| failed_review())
+		.chain((0..6).flat_map(|_| passed_review()))
+		.collect();
+	let (scenario, card_id) = open_reviews(&fixture, &leads, &reviewers, reviews).await;
+	tick_until(&scenario, |c| {
+		let progress = &c["task_plan"]["activity"][0]["queue"];
+		progress["done"] == 5 && progress["left"] == 1 && progress["running"] == 0
+	})
+	.await;
+	let (status, resumed) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"POST",
+		&format!("/api/threads/{card_id}/queues/reviews/resume"),
+		json!({}),
+	)
+	.await;
+	assert_eq!(status, 200, "{resumed}");
+	assert!(resumed["breaker_hold"].is_null(), "{resumed}");
+	assert_eq!(resumed["pending"], 6, "{resumed}");
+	// The server's evaluation loop starts the resumed items.
+	aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+		&scenario.runtime,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	tick_until(&scenario, |c| {
+		c["task_plan"]["activity"][0]["queue"]["done"] == 6
+	})
+	.await;
+	let card = review_queue(&scenario, &card_id).await;
+	let queue = &card["work_queues"][0];
+	assert_eq!(
+		(&queue["completed"], &queue["failed"]),
+		(&json!(6), &json!(0)),
+		"{queue}"
+	);
+	// No failure became final, so no asker got a failed manifest and no exit
+	// recipient heard of a missing result.
+	let keys = all_input_keys(&scenario).await;
+	for event in [":queue-fail:", ":missing:", "wq-missing-result:"] {
+		assert!(
+			!keys.iter().any(|key| key.contains(event)),
+			"{event}: {keys:?}"
+		);
+	}
+	// The Conductor heard of each failed attempt as it happened.
+	let failures = conductor_notices(&scenario, "wq-item-fail").await;
+	assert_eq!(failures.values().sum::<usize>(), 5, "{failures:?}");
+	let waves = wave_completions(&scenario, &card_id).await;
+	assert_eq!(waves.len(), 6, "{waves:?}");
+	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
+	// Every review reached the collector, the retried ones included. A retry
+	// reuses its item's delivery key, so the checks above catch a second one.
+	let delivered = queue_deliveries(&scenario, "reviews").await;
+	assert_eq!(delivered.len(), 6, "{delivered:?}");
+}
+
+/// An initial failure that no hold retries still settles, exactly once: when
+/// a later review succeeds, or when the queue runs dry (#1849).
+#[rstest::rstest]
+#[case::a_later_review_succeeds(true)]
+#[case::the_queue_runs_dry(false)]
+#[tokio::test]
+async fn an_initial_review_failure_settles_once_it_is_final(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+	#[case] later_success: bool,
+) {
+	let leads = ["lead-a", "lead-b", "lead-c"];
+	let reviewers = ["a", "b", "c"];
+	let later = if later_success {
+		passed_review()
+	} else {
+		failed_review()
+	};
+	let reviews = failed_review()
+		.into_iter()
+		.chain(later.clone())
+		.chain(later)
+		.collect();
+	let (scenario, card_id) = open_reviews(&fixture, &leads, &reviewers, reviews).await;
+	tick_until(&scenario, |c| {
+		c["task_plan"]["activity"][0]["queue"]["done"] == 3
+	})
+	.await;
+	let card = review_queue(&scenario, &card_id).await;
+	let queue = &card["work_queues"][0];
+	let failed = items_with(queue, "failed");
+	assert_eq!(failed.len(), if later_success { 1 } else { 3 }, "{queue}");
+	assert_eq!(queue["circuit_broken"], false, "{queue}");
+	// Each final failure returned its bound work once and told the
+	// Conductor once. A completed review returned nothing as failed.
+	let returned = conductor_notices(&scenario, "queue-fail").await;
+	let told = conductor_notices(&scenario, "wq-item-fail").await;
+	for item in &failed {
+		assert_eq!(returned.get(item), Some(&1), "{item}: {returned:?}");
+		assert_eq!(told.get(item), Some(&1), "{item}: {told:?}");
+	}
+	assert_eq!(returned.len(), failed.len(), "{returned:?}");
+	let waves = wave_completions(&scenario, &card_id).await;
+	assert_eq!(waves.len(), 3, "{waves:?}");
+	assert!(waves.values().all(|count| *count == 1), "{waves:?}");
 }
 
 #[rstest::rstest]

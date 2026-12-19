@@ -1,6 +1,9 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.13";
+pub const VERSION: &str = "0.1.14";
+/// Settlement through Host Return and Orphaned Work (ADR 0216), before the
+/// Item Output Folder and the Breaker Hold resume (#1846, #1849).
+pub const SETTLEMENT_VERSION: &str = "0.1.13";
 /// Topology Migration planning (ADR 0213), before held-work settlement
 /// through Host Return and Orphaned Work (ADR 0216).
 pub const MIGRATION_VERSION: &str = "0.1.12";
@@ -34,8 +37,9 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 14] = [
+pub const SUPPORTED_VERSIONS: [&str; 15] = [
 	VERSION,
+	SETTLEMENT_VERSION,
 	MIGRATION_VERSION,
 	ASK_VERIFICATION_VERSION,
 	WORK_QUEUE_ITEMS_VERSION,
@@ -62,6 +66,7 @@ pub fn uses_playbooks(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
 			| WORK_QUEUE_ITEMS_VERSION
@@ -75,6 +80,7 @@ pub fn is_intake_version(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
 			| WORK_QUEUE_ITEMS_VERSION
@@ -141,8 +147,13 @@ pub fn allows(operation: &str) -> bool {
 				| "drive_search"
 				| "agent_discover"
 				| "queue_wave_read"
+				| BREAKER_RESUME
 		)
 }
+
+/// The Conductor resumes its own Work Queue's Breaker Hold. Only the current
+/// version binds it, and no other agent may resume a hold.
+pub const BREAKER_RESUME: &str = "queue_resume";
 
 /// Conductor operations unavailable to a receiving team with an agreed Goal.
 pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
@@ -299,9 +310,10 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 				}
 				&& (matches!(
 					version,
-					VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+					VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
 				)
-					|| operation != "queue_wave_read"))
+					|| operation != "queue_wave_read")
+				&& (version == VERSION || operation != BREAKER_RESUME))
 				|| (is_intake_version(version)
 					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
 						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
@@ -309,6 +321,7 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 		!TOOLS.contains(&operation)
 			&& !LEGACY_TOOLS.contains(&operation)
 			&& !TASK_PLAN_TOOLS.contains(&operation)
+			&& operation != BREAKER_RESUME
 	}
 }
 
@@ -439,7 +452,8 @@ mod tests {
 
 	#[test]
 	fn work_queue_items_version_keeps_pinned_playbooks_and_threads_versions_supported() {
-		assert_eq!(VERSION, "0.1.13");
+		assert_eq!(VERSION, "0.1.14");
+		assert_eq!(SETTLEMENT_VERSION, "0.1.13");
 		assert_eq!(MIGRATION_VERSION, "0.1.12");
 		assert_eq!(ASK_VERIFICATION_VERSION, "0.1.11");
 		assert_eq!(WORK_QUEUE_ITEMS_VERSION, "0.1.10");
@@ -449,6 +463,7 @@ mod tests {
 		assert_eq!(THREADS_VERSION, "0.1.6");
 		for version in [
 			VERSION,
+			SETTLEMENT_VERSION,
 			MIGRATION_VERSION,
 			ASK_VERIFICATION_VERSION,
 			WORK_QUEUE_ITEMS_VERSION,
@@ -462,6 +477,7 @@ mod tests {
 		}
 		for version in [
 			VERSION,
+			SETTLEMENT_VERSION,
 			MIGRATION_VERSION,
 			ASK_VERIFICATION_VERSION,
 			WORK_QUEUE_ITEMS_VERSION,
@@ -478,15 +494,17 @@ mod tests {
 				permits(ID, version, "queue_wave_read"),
 				matches!(
 					version,
-					VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+					VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
 				)
 			);
+			assert_eq!(permits(ID, version, BREAKER_RESUME), version == VERSION);
 		}
 		for op in ["queue_delivery_read", "queue_delivery_decide"] {
 			assert!(!permits(ID, VERSION, op), "{op}");
 			assert!(permits("worker", VERSION, op), "{op}");
 		}
 		assert!(permits("worker", VERSION, "queue_wave_read"));
+		assert!(!permits("worker", VERSION, BREAKER_RESUME));
 		for version in [REGISTRY_VERSION, THREADS_VERSION] {
 			assert!(!uses_playbooks(version), "{version}");
 			assert_eq!(tools_for(version), LEGACY_TOOLS, "{version}");

@@ -29,7 +29,9 @@ impl State {
 			| Settled { queue, .. }
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
-			| HoldReleased { queue, .. } => queue,
+			| HoldReleased { queue, .. }
+			| BreakerResumed { queue, .. }
+			| QueueClosed { queue, .. } => queue,
 			_ => return Err(Refusal::UnknownQueue),
 		};
 		let doc = &self.topology.as_ref().ok_or(Refusal::Unlinked)?.document;
@@ -196,6 +198,7 @@ impl State {
 				item,
 				task,
 				budget_refused,
+				thread,
 				..
 			} => {
 				let first = q.state.next_dispatch_item(DispatchAdmission {
@@ -211,12 +214,13 @@ impl State {
 				if !self.used_tasks.insert(*task) {
 					return Err(Refusal::DuplicateTask);
 				}
-				q.state.bind_child_task(item, *task);
+				q.state.bind_child_task(item, *task, *thread);
 				q.last_evaluated_at.get_or_insert(now);
 			}
 			Taken {
 				tasks,
 				budget_refused,
+				thread,
 				..
 			} => {
 				let ids = q.state.next_dispatch_batch(DispatchAdmission {
@@ -233,7 +237,7 @@ impl State {
 					if !self.used_tasks.insert(*task) {
 						return Err(Refusal::DuplicateTask);
 					}
-					q.state.bind_child_task(item, *task);
+					q.state.bind_child_task(item, *task, *thread);
 				}
 				q.last_evaluated_at.get_or_insert(now);
 			}
@@ -279,6 +283,22 @@ impl State {
 				} else {
 					q.state.resume_after_outage();
 				}
+			}
+			BreakerResumed { by, .. } => {
+				let by = match by {
+					LiftBy::Person { subject } if !subject.is_empty() => BreakerResumer::Person,
+					LiftBy::Person { .. } => return Err(Refusal::PersonRequired),
+					LiftBy::Agent => BreakerResumer::Conductor,
+				};
+				q.state
+					.resume_breaker(by)
+					.map_err(|refusal| match refusal {
+						ResumeRefusal::PersonRequired => Refusal::PersonRequired,
+						ResumeRefusal::NotHeld => Refusal::Invalid(refusal.message().into()),
+					})?;
+			}
+			QueueClosed { reason, .. } => {
+				q.state.close(reason);
 			}
 			_ => return Err(Refusal::UnknownQueue),
 		}

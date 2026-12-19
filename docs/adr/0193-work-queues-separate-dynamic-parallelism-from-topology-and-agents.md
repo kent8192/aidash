@@ -4,6 +4,8 @@ status: accepted
 
 # 0193. Work Queues separate dynamic parallelism from Topology structure and Agent definitions
 
+[ADR 0222](0222-a-work-queue-item-writes-to-its-item-output-folder-and-a-failing-queue-holds.md) supersedes in part the output prefix and the circuit breaker below (2026-12-17). An item writes to its Item Output Folder inside its Item Task's Thread, and initial consecutive failures put the queue in a Breaker Hold instead of cancelling the remaining items.
+
 [ADR 0210](0210-task-layer-storage-grows-with-use.md) supersedes the indefinite capacity wait below for Task Layer storage. At the deadline, an item still awaiting initial placement returns to the queue. Work already underway keeps its Task, Layer and conversation.
 
 Amended by ADR 0207 (2026-12-11): a Work Queue is bound to its member Participants in its `load_balancing` entry, not to a `parallel` or `star` position in a shape.

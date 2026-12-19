@@ -1469,6 +1469,9 @@ async fn invoke(
 			let unended = Box::pin(stops::stop_team(access, f, run, run.thread_id, reason)).await?;
 			return Ok(json!({"stopped":true,"unended_runs":unended,"discarded":discarded}));
 		}
+		aidash_domain::tool::conductor::BREAKER_RESUME => {
+			return resume_queue(access, run, &input, key).await;
+		}
 		_ => {}
 	}
 	// An answer to a Node's question is not new work for the Thread's team.
@@ -1498,6 +1501,59 @@ async fn invoke(
 		_ => TeamCall::Tool(op),
 	};
 	team_operation(access, f, run, &task, call, input, key).await
+}
+
+/// The Conductor resumes a Breaker Hold on one of its Work Queues (#1849). It
+/// looks in its own team and in the teams its Task Plan started, preferring a
+/// queue that is held. A refusal, such as a third hold that waits for a
+/// person, returns as a result the Conductor reads rather than an error.
+async fn resume_queue(access: &mut Access, run: &Run, input: &Value, key: &str) -> Result<Value> {
+	let queue = input["queue"]
+		.as_str()
+		.ok_or_else(|| Error::Invalid("Name the Work Queue to resume.".into()))?;
+	let key = format!("breaker-resume:{key}");
+	let mut roots = plan::subnode_threads(&mut **access.tx, run.thread_id).await?;
+	roots.push(run.thread_id);
+	// A replayed call answers from the team it resumed, even once that hold
+	// is gone; otherwise the team whose queue is held.
+	let mut found: Option<(u8, Saved)> = None;
+	for root in roots {
+		let Some(state) = saved(access, root).await? else {
+			continue;
+		};
+		let Some(held) = state
+			.state
+			.queues
+			.get(queue)
+			.map(|q| q.state.breaker_hold().is_some())
+		else {
+			continue;
+		};
+		let rank = if state.state.seen.contains_key(&key) {
+			2
+		} else {
+			u8::from(held)
+		};
+		if found.as_ref().is_none_or(|(best, _)| rank > *best) {
+			found = Some((rank, state));
+		}
+	}
+	let Some((_, mut state)) = found else {
+		return Err(Error::NotFound("queue unavailable".into()));
+	};
+	match work_queues::resume_breaker(
+		&mut **access.tx,
+		&mut state,
+		queue,
+		aidash_domain::topology::journal::LiftBy::Agent,
+		key,
+	)
+	.await
+	{
+		Ok(summary) => Ok(json!({"status":"resumed","queue":summary})),
+		Err(Error::Conflict(reason)) => Ok(json!({"status":"refused","reason":reason})),
+		Err(err) => Err(err),
+	}
 }
 
 async fn check_task_plan(

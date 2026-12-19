@@ -40,6 +40,7 @@ use aidash_domain::{
 	nodes::NodeAddress,
 	registry::EntityRef,
 	role_prompts::Pinned as RolePrompt,
+	scratch::fold::FoldScope,
 	subnodes::Allowance,
 	topology::{
 		Participant, QueueItemInput, QueueItemSpec, QueueSource, Topology,
@@ -48,9 +49,9 @@ use aidash_domain::{
 			note_recipients, queued_slots, source_entries,
 		},
 		work_queue::{
-			AcpItemMetadata, AcpProfileKey, AcpProfileMode, AggregatedManifest, Congestion,
-			CongestionKind, DispatchAdmission, QueueItemStatus, QueueParticipant, ScalingChange,
-			ScalingSignals, WorkQueueState, WorkQueueSummary, normalize_item,
+			AcpItemMetadata, AcpProfileKey, AcpProfileMode, AggregatedManifest, BreakerResumer,
+			Congestion, CongestionKind, DispatchAdmission, QueueItemStatus, QueueParticipant,
+			ScalingChange, ScalingSignals, WorkQueueState, WorkQueueSummary, normalize_item,
 		},
 	},
 };
@@ -244,9 +245,11 @@ impl From<ItemOutcome> for JournalOutcome {
 #[derive(Clone, Debug)]
 pub(crate) struct SettleDecision {
 	pub wave_completed: Option<AggregatedManifest>,
-	pub cancelled_items: Vec<String>,
 	pub emit_sign_in_prompt: bool,
-	pub circuit_broken: bool,
+	/// This settlement started a Breaker Hold (#1849).
+	pub breaker_held: bool,
+	/// The item waits in a Breaker Hold, so its failure is not final yet.
+	pub held: bool,
 	pub should_dispatch_more: bool,
 }
 
@@ -339,49 +342,24 @@ impl WorkQueueRuntime {
 	) -> SettleDecision {
 		let outcome = JournalOutcome::from(outcome);
 		let prior = self.state.sign_in_hold.clone();
+		let prior_trips = self.state.circuit_breaker.trips;
 		let child = self.state.items.get(item).and_then(|rec| rec.child_task_id);
 		let attempts = self.state.items.get(item).map_or(0, |rec| rec.attempts);
-		let cancelled_items = match &outcome {
-			JournalOutcome::Failed(error) => self.state.record_logical_failure(item, error.clone()),
+		match &outcome {
+			JournalOutcome::Failed(error) => {
+				self.state.record_logical_failure(item, error.clone());
+			}
 			JournalOutcome::Retry(error) if attempts >= MAX_ITEM_ATTEMPTS => {
 				let reason = format!("Failed {attempts} times for infrastructure reasons: {error}");
-				self.state.record_logical_failure(item, reason)
+				self.state.record_logical_failure(item, reason);
 			}
-			other => {
-				other.settle_item(&mut self.state, item).unwrap();
-				Vec::new()
-			}
-		};
+			other => other.settle_item(&mut self.state, item).unwrap(),
+		}
 		if let Some(child) = child {
 			self.settled_trees.push((child, now));
 		}
-		settlement_effects(&self.state, item, &outcome, prior.as_ref(), cancelled_items)
+		settlement_effects(&self.state, item, &outcome, prior.as_ref(), prior_trips)
 	}
-}
-
-fn newly_circuit_cancelled(
-	queue_rt: &WorkQueueRuntime,
-	settled_item_id: &str,
-	work: &aidash_domain::topology::team::Work,
-) -> Vec<String> {
-	if !queue_rt.state.circuit_breaker.tripped {
-		return Vec::new();
-	}
-	queue_rt
-		.state
-		.items
-		.iter()
-		.filter(|(id, rec)| {
-			id.as_str() != settled_item_id
-				&& rec.status == QueueItemStatus::Cancelled
-				&& (queue_rt
-					.executions
-					.get(id.as_str())
-					.is_some_and(|exec| !exec.phase.is_terminal())
-					|| work.holds_item(&rec.entry, id))
-		})
-		.map(|(id, _)| id.clone())
-		.collect()
 }
 
 fn settlement_effects(
@@ -389,7 +367,7 @@ fn settlement_effects(
 	item: &str,
 	outcome: &JournalOutcome,
 	prior: Option<&aidash_domain::topology::work_queue::SignInHold>,
-	cancelled_items: Vec<String>,
+	prior_trips: u32,
 ) -> SettleDecision {
 	let record = &queue.items[item];
 	let status = match outcome {
@@ -407,8 +385,8 @@ fn settlement_effects(
 	SettleDecision {
 		emit_sign_in_prompt: matches!(outcome, JournalOutcome::SignIn { .. })
 			&& prior != queue.sign_in_hold.as_ref(),
-		circuit_broken: status == "failed" && queue.circuit_breaker.tripped,
-		cancelled_items,
+		breaker_held: queue.circuit_breaker.trips > prior_trips,
+		held: queue.held(item),
 		wave_completed: queue
 			.wave_complete(&record.wave)
 			.then(|| queue.manifest(&record.wave)),
@@ -687,7 +665,7 @@ pub(crate) fn settled(document: &Topology, runtime: &teams::Runtime) -> bool {
 				.state
 				.items
 				.values()
-				.all(|item| item.status.is_terminal())
+				.all(|item| item.status.is_terminal() && !queue.state.held(&item.item_id))
 				&& queue.executions.values().all(|exec| {
 					exec.phase.is_terminal()
 						&& (exec.phase != ItemPhase::Completed
@@ -1519,13 +1497,18 @@ async fn dispatch_queue_batch_at(
 					SpawnItem {
 						entries,
 						criteria: balancing.effective_criteria(&rec.spec).to_owned(),
+						output_dir: FoldScope::item_output_folder(
+							subnode.thread_id,
+							queue_name,
+							&id,
+						),
 						id,
 						spec: rec.spec.clone(),
-						output_dir: rec.output_dir.clone(),
 						attempts: rec.attempts,
 						capacity_returns: rec.capacity_returns,
 						source_task: rec.source_task_id,
 						existing_item_task: rec.child_task_id,
+						retry_of: rec.retry_of,
 					}
 				})
 			})
@@ -1558,6 +1541,7 @@ async fn dispatch_queue_batch_at(
 		source_task,
 		existing_item_task,
 		criteria,
+		retry_of,
 	} in items_to_spawn
 	{
 		if let Some(exec) = state
@@ -1614,7 +1598,7 @@ async fn dispatch_queue_batch_at(
 				candidate_authority: Some(Allowance::default()),
 				message_limit: 0,
 			};
-			let item_key = item_task_key(key, queue_name, &item_id, capacity_returns);
+			let item_key = item_task_key(key, queue_name, &item_id, capacity_returns, retry_of);
 			let title = format!("{queue_name}/{item_id}");
 			management
 				.create_item_task(
@@ -1630,7 +1614,15 @@ async fn dispatch_queue_batch_at(
 				.await?
 		};
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
-			queue_rt.state.bind_child_task(&item_id, item_task_id);
+			queue_rt
+				.state
+				.bind_child_task(&item_id, item_task_id, Some(subnode.thread_id));
+			if retry_of.is_some()
+				&& let Some(exec) = queue_rt.executions.get_mut(&item_id)
+				&& exec.phase.is_terminal()
+			{
+				exec.retry(state.revision);
+			}
 			let exec = queue_rt
 				.executions
 				.entry(item_id.clone())
@@ -1663,7 +1655,7 @@ async fn dispatch_queue_batch_at(
 						notice.messages.insert(
 							0,
 							format!(
-								"Work Queue: {queue_name}\nItem ID: {item_id}\nOutput Prefix: {output_dir}\nCriteria: {criteria}"
+								"Work Queue: {queue_name}\nItem ID: {item_id}\nItem Output Folder: {output_dir}\nCriteria: {criteria}"
 							),
 						);
 					}
@@ -1735,6 +1727,7 @@ async fn dispatch_queue_batch_at(
 					queue: queue_name.into(),
 					tasks: taken,
 					budget_refused,
+					thread: Some(subnode.thread_id),
 				},
 				taken_key,
 				None,
@@ -1781,10 +1774,20 @@ fn item_notice_key(card: Uuid, queue: &str, item: &str, event: &str, index: usiz
 
 /// A capacity return leaves `attempts` where it was, so the key also carries
 /// the return count to ask for a fresh Item Task (#1503 D11).
-fn item_task_key(key: &str, queue_name: &str, item_id: &str, capacity_returns: u32) -> String {
+/// A Breaker Hold retry keys on the failed Item Task it replaces (#1849).
+fn item_task_key(
+	key: &str,
+	queue_name: &str,
+	item_id: &str,
+	capacity_returns: u32,
+	retry_of: Option<Uuid>,
+) -> String {
+	use std::fmt::Write as _;
 	let mut item_key = format!("{key}:wq:{queue_name}:{item_id}:item");
+	if let Some(failed) = retry_of {
+		write!(item_key, ":r{failed}").expect("writing to a String");
+	}
 	if capacity_returns > 0 {
-		use std::fmt::Write as _;
 		write!(item_key, ":c{capacity_returns}").expect("writing to a String");
 	}
 	item_key
@@ -1801,6 +1804,7 @@ struct SpawnItem {
 	source_task: Option<Uuid>,
 	existing_item_task: Option<Uuid>,
 	criteria: String,
+	retry_of: Option<Uuid>,
 }
 
 /// A revision reaches items that have not started (ADR 0211), so it can add an
@@ -2467,29 +2471,6 @@ fn reset_execution_for_capacity_return(exec: &mut ItemExecution) {
 	);
 }
 
-fn cancel_execution_for_circuit_breaker(exec: &mut ItemExecution) {
-	if exec.phase.is_terminal() {
-		return;
-	}
-	exec.phase = ItemPhase::Cancelled;
-	exec.last_error = Some("Circuit breaker tripped.".into());
-	exec.open_requests.clear();
-	exec.pending_notices.clear();
-	exec.held_outside = Default::default();
-	exec.initial_work = None;
-	if !exec.history.iter().any(|e| e.operation == "cancel") {
-		exec.push_event(
-			"cancel",
-			None,
-			None,
-			None,
-			None,
-			None,
-			Some("Circuit breaker tripped.".into()),
-		);
-	}
-}
-
 fn closes_choice_loop(doc: &Topology, who: &str) -> bool {
 	doc.threads.iter().flat_map(|t| &t.back).any(|back| {
 		back.pair[0] == who && back.control() == aidash_domain::topology::LoopControl::BreakContinue
@@ -2553,148 +2534,6 @@ async fn maybe_finish_card_in_tx(
 			)
 			.await?;
 		}
-	}
-	Ok(())
-}
-
-async fn settle_circuit_cancelled_items_in_tx(
-	store: &Store,
-	tx: &mut crate::database::native::Transaction,
-	state: &mut Saved,
-	root_thread_id: Uuid,
-	queue_name: &str,
-	cancelled_items: &[String],
-	mut seen_waves: BTreeSet<String>,
-) -> Result<()> {
-	if cancelled_items.is_empty() {
-		return Ok(());
-	}
-	let mut max_rounds_cached: Option<u32> = None;
-	for cancelled_id in cancelled_items {
-		let Some((item, waiter, wave_done, manifest)) = state
-			.runtime
-			.queues
-			.get_mut(queue_name)
-			.and_then(|queue_rt| {
-				if let Some(exec) = queue_rt.executions.get_mut(cancelled_id) {
-					cancel_execution_for_circuit_breaker(exec);
-				}
-				let item = queue_rt.state.items.get(cancelled_id)?.clone();
-				let waiter = queue_rt
-					.wave_waiters
-					.get(&item.wave)
-					.cloned()
-					.unwrap_or_else(|| queue_rt.waiter.clone());
-				let wave_done = queue_rt.state.wave_complete(&item.wave);
-				let manifest = queue_rt.state.manifest(&item.wave);
-				Some((item, waiter, wave_done, manifest))
-			})
-		else {
-			continue;
-		};
-
-		if state.runtime.work.holds_item(&item.entry, cancelled_id) {
-			let max_rounds = match max_rounds_cached {
-				Some(r) => r,
-				None => {
-					let tenant: String = if let Some(stream) = state.stream.as_ref() {
-						stream.tenant.clone()
-					} else {
-						native::query_scalar(
-							&Query::select()
-								.column(Alias::new("tenant"))
-								.from(Alias::new("threads"))
-								.and_where(Expr::col("id").eq(Expr::value(root_thread_id)))
-								.to_string(PostgresQueryBuilder),
-						)
-						.scalar_optional(&mut **tx)
-						.await?
-						.ok_or(Error::Forbidden)?
-					};
-					let r = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
-						&mut **tx, &tenant,
-					)
-					.await?;
-					max_rounds_cached = Some(r);
-					r
-				}
-			};
-			let content = manifest_content(&manifest)?;
-			let pass = state
-				.runtime
-				.work
-				.settle_queue(&state.document, &item, &content, u64::from(max_rounds))
-				.map_err(|e| Error::Refused(e.into()))?;
-			state.runtime.work.drop_bound_item(cancelled_id);
-			if state.stream.is_some()
-				&& state.state.work.holds_item(&item.entry, cancelled_id)
-				&& state
-					.state
-					.queues
-					.get(queue_name)
-					.and_then(|q| q.state.items.get(cancelled_id))
-					.is_some_and(|row| row.status.is_terminal())
-			{
-				let _ = state
-					.change(
-						&mut **tx,
-						JournalChange::QueueDelivered {
-							queue: queue_name.to_owned(),
-							item: cancelled_id.clone(),
-							content: content.clone(),
-							max_rounds: u64::from(max_rounds),
-						},
-						format!("queue-delivered:{queue_name}:{cancelled_id}"),
-					)
-					.await?;
-			}
-			outbox::deliver_or_defer_pass_notices(
-				store,
-				tx,
-				state,
-				root_thread_id,
-				queue_name,
-				cancelled_id,
-				pass.notices,
-			)
-			.await?;
-			if wave_done && seen_waves.insert(item.wave.clone()) && !root_thread_id.is_nil() {
-				store
-					.event(
-						tx,
-						Some(root_thread_id),
-						"work_queue.wave_completed",
-						json!(manifest),
-					)
-					.await?;
-			}
-		} else {
-			state.runtime.work.drop_bound_item(cancelled_id);
-			if wave_done && seen_waves.insert(item.wave.clone()) {
-				deliver_manifest_in(store, tx, state, waiter.as_deref(), &manifest).await?;
-				if !root_thread_id.is_nil() {
-					store
-						.event(
-							tx,
-							Some(root_thread_id),
-							"work_queue.wave_completed",
-							json!(manifest),
-						)
-						.await?;
-				}
-			}
-		}
-
-		missing_result(
-			store,
-			tx,
-			state,
-			root_thread_id,
-			queue_name,
-			cancelled_id,
-			"Circuit breaker tripped.",
-		)
-		.await?;
 	}
 	Ok(())
 }
@@ -2829,6 +2668,152 @@ async fn settle_ended_bound_item_in_tx(
 		}
 	}
 	Ok(true)
+}
+
+/// Items of `queue_name` whose failure is not final yet (#1849).
+fn held_items(state: &Saved, queue_name: &str) -> BTreeSet<String> {
+	state
+		.runtime
+		.queues
+		.get(queue_name)
+		.map(|queue| queue.state.held_items())
+		.unwrap_or_default()
+}
+
+/// Failures that were held before a change and are final after it: a success,
+/// the queue running dry or a close settled them without a retry.
+fn released_failures(
+	state: &Saved,
+	queue_name: &str,
+	held_before: &BTreeSet<String>,
+) -> Vec<String> {
+	let Some(queue) = state.runtime.queues.get(queue_name) else {
+		return Vec::new();
+	};
+	let held = queue.state.held_items();
+	held_before
+		.iter()
+		.filter(|id| !held.contains(*id))
+		.filter(|id| {
+			queue
+				.state
+				.items
+				.get(*id)
+				.is_some_and(|item| item.status == QueueItemStatus::Failed)
+		})
+		.cloned()
+		.collect()
+}
+
+fn wave_waiter(state: &Saved, queue_name: &str, wave: &str) -> Option<String> {
+	let queue = state.runtime.queues.get(queue_name)?;
+	queue
+		.wave_waiters
+		.get(wave)
+		.cloned()
+		.unwrap_or_else(|| queue.waiter.clone())
+}
+
+/// Final effects of items whose outcome became final outside their own
+/// settlement (#1849): failures a Breaker Hold no longer covers, and items a
+/// close ended. Their bound work returns to its asker, the waiter of a failed
+/// item and the exit recipients learn it produced nothing, and each wave this
+/// completes sends its manifest. The caller sends the manifest of `reported`.
+/// Boxed so its four callers hold a pointer: in debug builds an inline future
+/// is copied into every enclosing frame, and the queued Node handoff scenario
+/// already needs more than 8 MiB of stack.
+fn finalize_items<'a>(
+	store: &'a Store,
+	tx: &'a mut crate::database::native::Transaction,
+	state: &'a mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &'a str,
+	items: &'a [String],
+	reported: Option<&'a str>,
+) -> futures_util::future::BoxFuture<'a, Result<()>> {
+	Box::pin(async move {
+		// Each wave, and whether settled bound work already carried its manifest.
+		let mut waves = BTreeMap::<String, bool>::new();
+		for item_id in items {
+			let Some((wave, failed, reason)) = state
+				.runtime
+				.queues
+				.get(queue_name)
+				.and_then(|queue| queue.state.items.get(item_id))
+				.map(|item| {
+					(
+						item.wave.clone(),
+						item.status == QueueItemStatus::Failed,
+						item.error.clone().unwrap_or_default(),
+					)
+				})
+			else {
+				continue;
+			};
+			let event = if failed { "queue-fail" } else { "queue-stop" };
+			let carried = settle_ended_bound_item_in_tx(
+				store,
+				tx,
+				state,
+				root_thread_id,
+				queue_name,
+				item_id,
+				event,
+			)
+			.await?;
+			*waves.entry(wave.clone()).or_default() |= carried;
+			if failed
+				&& let Some(run) = wave_waiter(state, queue_name, &wave)
+					.and_then(|waiter| state.runtime.members.get(&waiter))
+					.and_then(|member| member.run)
+			{
+				let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
+				let msg = format!(
+					"Work Queue {queue_name:?} item {item_id:?} (wave {wave}) failed without a result: {reason}"
+				);
+				notify_run_caused(store, tx, run, &msg, key, state.cause()).await?;
+			}
+			missing_result(
+				store,
+				tx,
+				state,
+				root_thread_id,
+				queue_name,
+				item_id,
+				&reason,
+			)
+			.await?;
+		}
+		for (wave, carried) in waves {
+			if reported == Some(wave.as_str()) {
+				continue;
+			}
+			let Some(manifest) = state
+				.runtime
+				.queues
+				.get(queue_name)
+				.filter(|queue| queue.state.wave_complete(&wave))
+				.map(|queue| queue.state.manifest(&wave))
+			else {
+				continue;
+			};
+			if !carried {
+				let waiter = wave_waiter(state, queue_name, &wave);
+				deliver_manifest_in(store, tx, state, waiter.as_deref(), &manifest).await?;
+			}
+			if !root_thread_id.is_nil() {
+				store
+					.event(
+						tx,
+						Some(root_thread_id),
+						"work_queue.wave_completed",
+						json!(manifest),
+					)
+					.await?;
+			}
+		}
+		Ok(())
+	})
 }
 
 /// A missing result is a notice, never a successful piece of work.
@@ -2980,6 +2965,7 @@ pub(crate) async fn fail_item_in_tx(
 		}
 	}
 
+	let held_before = held_items(state, queue_name);
 	let decision = if already_settled_in_state {
 		None
 	} else if state.stream.is_some()
@@ -2992,6 +2978,7 @@ pub(crate) async fn fail_item_in_tx(
 			.and_then(|i| i.child_task_id)
 	{
 		let prior_hold = state.state.queues[queue_name].state.sign_in_hold.clone();
+		let prior_trips = state.state.queues[queue_name].state.circuit_breaker.trips;
 		let settled = JournalOutcome::Failed(reason.to_owned());
 		state
 			.change(
@@ -3008,13 +2995,12 @@ pub(crate) async fn fail_item_in_tx(
 		state.runtime.last_change_at = state.state.last_change_at;
 		sync_queue(state, queue_name)?;
 		let queue_rt = &state.runtime.queues[queue_name];
-		let cancelled_items = newly_circuit_cancelled(queue_rt, item_id, &state.runtime.work);
 		Some(settlement_effects(
 			&queue_rt.state,
 			item_id,
 			&settled,
 			prior_hold.as_ref(),
-			cancelled_items,
+			prior_trips,
 		))
 	} else {
 		state.runtime.queues.get_mut(queue_name).map(|queue_rt| {
@@ -3027,26 +3013,38 @@ pub(crate) async fn fail_item_in_tx(
 			)
 		})
 	};
-	let bound_settled = settle_ended_bound_item_in_tx(
-		store,
-		tx,
-		state,
-		root_thread_id,
-		queue_name,
-		item_id,
-		"queue-fail",
-	)
-	.await?;
+	// A held item may still be retried, so its failure is not final yet.
+	let held = state
+		.runtime
+		.queues
+		.get(queue_name)
+		.is_some_and(|q| q.state.held(item_id));
+	let bound_settled = !held
+		&& settle_ended_bound_item_in_tx(
+			store,
+			tx,
+			state,
+			root_thread_id,
+			queue_name,
+			item_id,
+			"queue-fail",
+		)
+		.await?;
 
 	if let Some(conductor) = state.runtime.conductor {
-		let key = item_notice_key(root_thread_id, queue_name, item_id, "wq-item-fail", 0);
+		// A retry fails as a new Item Task, which needs its own notice.
+		let mut key = item_notice_key(root_thread_id, queue_name, item_id, "wq-item-fail", 0);
+		if let Some(task) = item_task_id {
+			key.push_str(&format!(":{task}"));
+		}
 		let msg = format!(
 			"Work Queue {:?} item {:?} failed (no result produced): {}",
 			queue_name, item_id, reason
 		);
 		notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await?;
 	}
-	if let Some(waiter) = waiter_name
+	if !held
+		&& let Some(waiter) = waiter_name
 		&& let Some(run_id) = state.runtime.members.get(&waiter).and_then(|m| m.run)
 	{
 		let key = format!("wq-missing-result:{root_thread_id}:{queue_name}:{item_id}");
@@ -3057,7 +3055,6 @@ pub(crate) async fn fail_item_in_tx(
 		notify_run_caused(store, tx, run_id, &msg, key, state.cause()).await?;
 	}
 
-	let mut seen_waves = BTreeSet::new();
 	if let Some(decision) = &decision {
 		if let Some(manifest) = &decision.wave_completed {
 			let waiter = state.runtime.queues.get(queue_name).and_then(|q| {
@@ -3080,20 +3077,25 @@ pub(crate) async fn fail_item_in_tx(
 					)
 					.await?;
 			}
-			seen_waves.insert(manifest.wave.clone());
 		}
-		settle_circuit_cancelled_items_in_tx(
-			store,
-			tx,
-			state,
-			root_thread_id,
-			queue_name,
-			&decision.cancelled_items,
-			seen_waves,
-		)
-		.await?;
+		if decision.breaker_held {
+			notify_breaker_hold(store, tx, state, root_thread_id, queue_name).await?;
+		}
 	}
-
+	let released = released_failures(state, queue_name, &held_before);
+	finalize_items(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		&released,
+		Some(&wave_id),
+	)
+	.await?;
+	if held {
+		return Ok(());
+	}
 	missing_result(
 		store,
 		tx,
@@ -3168,6 +3170,7 @@ pub(crate) async fn cancel_item_in_tx(
 				.await?;
 		}
 	}
+	let held_before = held_items(state, queue_name);
 	if state.stream.is_some()
 		&& let Some(rec) = state
 			.state
@@ -3231,6 +3234,18 @@ pub(crate) async fn cancel_item_in_tx(
 		queue_name,
 		item_id,
 		reason,
+	)
+	.await?;
+	// Cancelling the last open item settles the failures that waited on it.
+	let released = released_failures(state, queue_name, &held_before);
+	finalize_items(
+		store,
+		tx,
+		state,
+		root_thread_id,
+		queue_name,
+		&released,
+		Some(&wave_id),
 	)
 	.await
 }
@@ -4346,7 +4361,8 @@ fn item_task_instruction(
 ) -> String {
 	let mut text = format!(
 		"Work Queue: {queue_name}\nItem ID: {item_id}\nParticipant ID: {participant_id}\n\
-		 Write all item outputs under your host-assigned directory prefix: {output_dir}\n\n\
+		 Item Output Folder: {output_dir}\n\
+		 Write this item's results in the Item Output Folder. It Folds with the item, so whoever reads the results next finds them there.\n\n\
 		 Task Instruction:\n{}",
 		spec.instruction
 	);
@@ -5483,6 +5499,14 @@ async fn settle_in_tx_inner(
 		.get(&queue_name)
 		.is_some_and(|q| q.executions.contains_key(&item_id));
 	if !has_execution {
+		let held_before = held_items(&state, &queue_name);
+		let wave = state
+			.runtime
+			.queues
+			.get(&queue_name)
+			.and_then(|q| q.state.items.get(&item_id))
+			.map(|i| i.wave.clone())
+			.unwrap_or_default();
 		let decision = if state.stream.is_some()
 			&& state
 				.state
@@ -5493,6 +5517,7 @@ async fn settle_in_tx_inner(
 					i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
 				}) {
 			let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
+			let prior_trips = state.state.queues[&queue_name].state.circuit_breaker.trips;
 			let settled = JournalOutcome::from(outcome.clone());
 			state
 				.change(
@@ -5509,13 +5534,12 @@ async fn settle_in_tx_inner(
 			state.runtime.last_change_at = state.state.last_change_at;
 			sync_queue(&mut state, &queue_name)?;
 			let queue_rt = &state.runtime.queues[&queue_name];
-			let cancelled_items = newly_circuit_cancelled(queue_rt, &item_id, &state.runtime.work);
 			settlement_effects(
 				&queue_rt.state,
 				&item_id,
 				&settled,
 				prior_hold.as_ref(),
-				cancelled_items,
+				prior_trips,
 			)
 		} else {
 			let queue_rt = state
@@ -5525,20 +5549,12 @@ async fn settle_in_tx_inner(
 				.ok_or(Error::Forbidden)?;
 			queue_rt.on_item_settled(&item_id, outcome, Utc::now())
 		};
+		if decision.breaker_held {
+			notify_breaker_hold(store, tx, &state, root_thread_id, &queue_name).await?;
+		}
 		let mut waves = Vec::new();
 		if let Some(manifest) = decision.wave_completed {
 			waves.push((item_id, manifest));
-		}
-		{
-			let queue = &state.runtime.queues[&queue_name].state;
-			for id in decision.cancelled_items {
-				let item = &queue.items[&id];
-				if state.runtime.work.holds_item(&item.entry, &id)
-					|| queue.wave_complete(&item.wave)
-				{
-					waves.push((id, queue.manifest(&item.wave)));
-				}
-			}
 		}
 		let mut seen_waves = BTreeSet::new();
 		for (w_item_id, manifest) in &waves {
@@ -5669,6 +5685,17 @@ async fn settle_in_tx_inner(
 					.await?;
 			}
 		}
+		let released = released_failures(&state, &queue_name, &held_before);
+		finalize_items(
+			store,
+			tx,
+			&mut state,
+			root_thread_id,
+			&queue_name,
+			&released,
+			Some(&wave),
+		)
+		.await?;
 		teams::complete_draining_members(store, tx, &mut state).await?;
 		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
 		persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
@@ -5698,18 +5725,20 @@ async fn settle_in_tx_inner(
 		return Ok(());
 	}
 
+	let held_before = held_items(&state, &queue_name);
+	let wave = state
+		.runtime
+		.queues
+		.get(&queue_name)
+		.and_then(|q| q.state.items.get(&item_id))
+		.map(|i| i.wave.clone())
+		.unwrap_or_default();
 	let (decision, waiter, cross_queue, held_outside, pinned_doc, entry_primary, had_fold_conflict) = {
 		let queue_rt = state
 			.runtime
 			.queues
 			.get_mut(&queue_name)
 			.ok_or(Error::Forbidden)?;
-		let wave = queue_rt
-			.state
-			.items
-			.get(&item_id)
-			.map(|i| i.wave.clone())
-			.unwrap_or_default();
 		let entry_primary = queue_rt
 			.state
 			.items
@@ -5759,6 +5788,7 @@ async fn settle_in_tx_inner(
 					i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
 				}) {
 			let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
+			let prior_trips = state.state.queues[&queue_name].state.circuit_breaker.trips;
 			let settled = JournalOutcome::from(outcome.clone());
 			state
 				.change(
@@ -5775,13 +5805,12 @@ async fn settle_in_tx_inner(
 			state.runtime.last_change_at = state.state.last_change_at;
 			sync_queue(&mut state, &queue_name)?;
 			let queue_rt = &state.runtime.queues[&queue_name];
-			let cancelled_items = newly_circuit_cancelled(queue_rt, &item_id, &state.runtime.work);
 			settlement_effects(
 				&queue_rt.state,
 				&item_id,
 				&settled,
 				prior_hold.as_ref(),
-				cancelled_items,
+				prior_trips,
 			)
 		} else {
 			let queue_rt = state
@@ -5861,15 +5890,21 @@ async fn settle_in_tx_inner(
 				"queue": queue_name,
 				"item_id": item_id,
 				"task_id": task.id,
-				"circuit_broken": decision.circuit_broken,
+				"breaker_held": decision.breaker_held,
 				"emit_sign_in_prompt": decision.emit_sign_in_prompt,
 				"should_dispatch_more": decision.should_dispatch_more,
 			}),
 		)
 		.await?;
 
+	if decision.breaker_held {
+		notify_breaker_hold(store, tx, &state, root_thread_id, &queue_name).await?;
+	}
 	if let Some(err) = had_fold_conflict {
-		state.runtime.work.drop_bound_item(&item_id);
+		// A held item may still be retried and deliver to its asker.
+		if !decision.held {
+			state.runtime.work.drop_bound_item(&item_id);
+		}
 		if let Some(conductor) = state.runtime.conductor {
 			notify_run_caused(
 				store,
@@ -5879,12 +5914,14 @@ async fn settle_in_tx_inner(
 					"Work Queue {:?} item {:?} did not settle: {err}",
 					queue_name, item_id
 				),
-				format!("wq-fold-fail:{root_thread_id}:{queue_name}:{item_id}"),
+				format!(
+					"wq-fold-fail:{root_thread_id}:{queue_name}:{item_id}:{}",
+					task.id
+				),
 				state.cause(),
 			)
 			.await?;
 		}
-		let mut seen_waves = BTreeSet::new();
 		if let Some(manifest) = &decision.wave_completed {
 			deliver_manifest_in(store, tx, &state, waiter.as_deref(), manifest).await?;
 			store
@@ -5895,26 +5932,28 @@ async fn settle_in_tx_inner(
 					json!(manifest),
 				)
 				.await?;
-			seen_waves.insert(manifest.wave.clone());
 		}
-		settle_circuit_cancelled_items_in_tx(
+		if !decision.held {
+			missing_result(
+				store,
+				tx,
+				&mut state,
+				root_thread_id,
+				&queue_name,
+				&item_id,
+				&err,
+			)
+			.await?;
+		}
+		let released = released_failures(&state, &queue_name, &held_before);
+		finalize_items(
 			store,
 			tx,
 			&mut state,
 			root_thread_id,
 			&queue_name,
-			&decision.cancelled_items,
-			seen_waves,
-		)
-		.await?;
-		missing_result(
-			store,
-			tx,
-			&mut state,
-			root_thread_id,
-			&queue_name,
-			&item_id,
-			&err,
+			&released,
+			Some(&wave),
 		)
 		.await?;
 		maybe_finish_card_in_tx(store, tx, root_thread_id, &mut state).await?;
@@ -6088,6 +6127,19 @@ async fn settle_in_tx_inner(
 			)
 			.await?;
 	}
+
+	// A success makes the failures that waited on it final.
+	let released = released_failures(&state, &queue_name, &held_before);
+	finalize_items(
+		store,
+		tx,
+		&mut state,
+		root_thread_id,
+		&queue_name,
+		&released,
+		Some(&wave),
+	)
+	.await?;
 
 	// Clean up draining members that no active item references anymore.
 	teams::complete_draining_members(store, tx, &mut state).await?;
@@ -6899,6 +6951,293 @@ pub(super) async fn close_loaded_queues(
 	Ok(running_tasks)
 }
 
+/// Tell the Conductor that a queue entered a Breaker Hold, which items
+/// failed and how to go on (#1849). The hold only a person may resume also
+/// goes to the Card's Thread, the person's only notice of it.
+async fn notify_breaker_hold(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	state: &Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+) -> Result<()> {
+	let Some(queue) = state.runtime.queues.get(queue_name).map(|q| &q.state) else {
+		return Ok(());
+	};
+	let Some(hold) = queue.breaker_hold() else {
+		return Ok(());
+	};
+	let trip = queue.circuit_breaker.trips;
+	// A Conductor pinned before `queue_resume` cannot resume, so its holds are
+	// the person's from the start.
+	let pinned = !conductor_may_resume(tx, state.runtime.conductor).await?;
+	let person = hold.person_required || pinned;
+	let failures = hold
+		.failed_items
+		.iter()
+		.map(|id| {
+			let error = queue.items.get(id).and_then(|item| item.error.as_deref());
+			format!("- {id}: {}", error.unwrap_or("no reason recorded"))
+		})
+		.collect::<Vec<_>>()
+		.join("\n");
+	let next = if person {
+		let why = if hold.person_required {
+			"You have used your resumes."
+		} else {
+			"You cannot resume a queue."
+		};
+		format!(
+			"{why} A person resumes or closes this queue from its Card. Tell them what you found and what you would change."
+		)
+	} else {
+		format!(
+			"Read what the failed items wrote in their Item Output Folders. Change the team or the plan first if the failures call for it. Then call queue_resume with this queue to retry the failed items first, from their saved work. Resumes left: {}.",
+			hold.conductor_resumes_left
+		)
+	};
+	let notice = format!(
+		"Work Queue {queue_name:?} is in a Breaker Hold. {}\nNo new item starts. Running items go on, and a success resumes the queue.\nFailed items:\n{failures}\n{next}",
+		hold.reason
+	);
+	if let Some(conductor) = state.runtime.conductor {
+		let key = format!(
+			"{}wq-breaker-hold:{root_thread_id}:{queue_name}:{trip}",
+			aidash_domain::run_input::TEAM_NOTICE_PREFIX
+		);
+		notify_run_caused(store, tx, conductor, &notice, key, state.cause()).await?;
+	}
+	if person && !root_thread_id.is_nil() {
+		let why = if hold.person_required {
+			"the Conductor has used its resumes"
+		} else {
+			"only a person can resume it"
+		};
+		Message::append_caused(
+			&mut **tx,
+			root_thread_id,
+			"system",
+			&format!(
+				"Work Queue {queue_name:?} stopped starting items after repeated failures, and {why}. Resume or close it next to its concurrency limit on this Card.\n{}\nFailed items:\n{failures}",
+				hold.reason
+			),
+			&format!("wq-breaker-person:{root_thread_id}:{queue_name}:{trip}"),
+			None,
+			state.cause(),
+		)
+		.await?;
+	}
+	Ok(())
+}
+
+/// Whether the team's Conductor Run may call `queue_resume`.
+async fn conductor_may_resume(
+	tx: &mut crate::database::native::Transaction,
+	conductor: Option<Uuid>,
+) -> Result<bool> {
+	let Some(run) = conductor else {
+		return Ok(false);
+	};
+	let mut agent = Vec::with_capacity(2);
+	for column in ["agent_id", "agent_version"] {
+		let value: Option<String> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new(column))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		agent.extend(value);
+	}
+	Ok(matches!(agent.as_slice(), [id, version]
+	if aidash_domain::tool::conductor::permits(
+		id,
+		version,
+		aidash_domain::tool::conductor::BREAKER_RESUME
+	)))
+}
+
+/// Resume one queue's Breaker Hold (#1849). The Conductor's `queue_resume`, a
+/// person's Card button and the API all resume through this. The refusal is
+/// checked before the Journal append, so a retried call cannot spend a second
+/// Conductor resume and the caller reads why.
+pub(crate) async fn resume_breaker(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	state: &mut Saved,
+	queue_name: &str,
+	by: aidash_domain::topology::journal::LiftBy,
+	key: String,
+) -> Result<WorkQueueSummary> {
+	if !state.state.seen.contains_key(&key) {
+		let resumer = match by {
+			aidash_domain::topology::journal::LiftBy::Agent => BreakerResumer::Conductor,
+			aidash_domain::topology::journal::LiftBy::Person { .. } => BreakerResumer::Person,
+		};
+		let mut check = state
+			.state
+			.queues
+			.get(queue_name)
+			.ok_or_else(|| Error::NotFound("queue unavailable".into()))?
+			.state
+			.clone();
+		check
+			.resume_breaker(resumer)
+			.map_err(|refusal| Error::Conflict(refusal.message().into()))?;
+		state
+			.change(
+				tx,
+				JournalChange::BreakerResumed {
+					queue: queue_name.to_owned(),
+					by,
+				},
+				key,
+			)
+			.await?;
+	}
+	let queue = sync_queue(state, queue_name)?;
+	emit_queue_gauges(&queue.state);
+	Ok(queue.summary())
+}
+
+/// A person closes one Work Queue, typically one in a Breaker Hold: its
+/// failures become final, pending items are cancelled, the Runs of items under
+/// way are cancelled, bound work returns to its askers and each wave that ends
+/// sends its manifest. The journal records the close, so a re-read keeps the
+/// queue closed.
+pub(crate) async fn close_queue(
+	store: &Store,
+	tx: &mut crate::database::native::Transaction,
+	root_thread_id: Uuid,
+	state: &mut Saved,
+	queue_name: &str,
+	reason: &str,
+	key: String,
+) -> Result<WorkQueueSummary> {
+	let queue_rt = state
+		.runtime
+		.queues
+		.get(queue_name)
+		.ok_or_else(|| Error::NotFound("queue unavailable".into()))?;
+	if queue_rt.state.stopped {
+		return Ok(queue_rt.summary());
+	}
+	let mut ended = queue_rt.state.held_items();
+	ended.extend(
+		queue_rt
+			.state
+			.items
+			.values()
+			.filter(|item| !item.status.is_terminal())
+			.map(|item| item.item_id.clone()),
+	);
+	// The journal refuses every change to a closed queue, delivery included,
+	// so the items that hold bound work end one by one before the close.
+	let bound: Vec<(String, Option<Uuid>, u32, u32)> = queue_rt
+		.state
+		.items
+		.values()
+		.filter(|item| {
+			!item.status.is_terminal() && state.runtime.work.holds_item(&item.entry, &item.item_id)
+		})
+		.map(|item| {
+			(
+				item.item_id.clone(),
+				item.child_task_id,
+				item.attempts,
+				item.capacity_returns,
+			)
+		})
+		.collect();
+	let mut closed = Vec::new();
+	for (item, child, attempts, returns) in bound {
+		closed.extend(child);
+		if state.stream.is_some() {
+			state
+				.change(
+					&mut **tx,
+					JournalChange::Stopped {
+						scope: aidash_domain::topology::journal::Stop::Item {
+							queue: queue_name.to_owned(),
+							item: item.clone(),
+						},
+						reason: reason.into(),
+					},
+					format!("stop-item:{queue_name}:{item}:a{attempts}:c{returns}"),
+				)
+				.await?;
+			sync_queue(state, queue_name)?;
+		} else if let Some(rec) = state
+			.runtime
+			.queues
+			.get_mut(queue_name)
+			.and_then(|queue| queue.state.items.get_mut(&item))
+		{
+			rec.status = QueueItemStatus::Cancelled;
+			rec.error = Some(reason.to_owned());
+		}
+	}
+	let queue_rt = state
+		.runtime
+		.queues
+		.get_mut(queue_name)
+		.ok_or_else(|| Error::NotFound("queue unavailable".into()))?;
+	closed.extend(queue_rt.state.close(reason));
+	let mut running_tasks = closed.clone();
+	for exec in queue_rt.executions.values_mut() {
+		outbox::clear_on_stop(exec);
+		if !exec.phase.is_terminal() {
+			exec.phase = ItemPhase::Cancelled;
+			exec.last_error = Some(reason.to_owned());
+			exec.open_requests.clear();
+			exec.pending_notices.clear();
+			exec.held_outside = Default::default();
+			exec.push_event(
+				"cancel",
+				None,
+				None,
+				None,
+				None,
+				None,
+				Some(reason.to_owned()),
+			);
+		}
+		for part in exec.participants.values_mut() {
+			if !part.status.is_terminal() {
+				part.status = ItemParticipantStatus::Cancelled;
+				part.wait_reason = None;
+				running_tasks.push(part.task);
+			}
+		}
+	}
+	emit_queue_gauges(&queue_rt.state);
+	let ended: Vec<String> = ended.into_iter().collect();
+	finalize_items(store, tx, state, root_thread_id, queue_name, &ended, None).await?;
+	state
+		.change(
+			&mut **tx,
+			JournalChange::QueueClosed {
+				queue: queue_name.to_owned(),
+				reason: reason.to_owned(),
+			},
+			key,
+		)
+		.await?;
+	if !closed.is_empty() {
+		native::query(&cancel_item_tasks_sql(closed))
+			.execute(&mut **tx)
+			.await?;
+	}
+	persist_state_in_tx(&mut **tx, root_thread_id, state).await?;
+	for run in live_runs(&mut **tx, &running_tasks).await? {
+		store
+			.control_in(tx, run, aidash_domain::RunControlAction::Cancel)
+			.await?;
+	}
+	Ok(state.runtime.queues[queue_name].summary())
+}
+
 /// The Runs of `tasks` that are neither ended nor already cancelled.
 pub(crate) async fn live_runs(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
@@ -7099,7 +7438,7 @@ mod tests {
 			.unwrap();
 		assert_eq!(q.state.next_dispatch_batch(admit()), ["first"]);
 		let child = Uuid::new_v4();
-		q.state.bind_child_task("first", child);
+		q.state.bind_child_task("first", child, None);
 		let mut wire = serde_json::to_value(runtime).unwrap();
 		let item = wire["queues"]["sections"]["state"]["items"]["first"]
 			.as_object_mut()
@@ -7151,7 +7490,7 @@ mod tests {
 			let queue = runtime.queues.get_mut("sections").unwrap();
 			assert_eq!(queue.state.next_dispatch_batch(admit()), [expected]);
 			let task = Uuid::new_v4();
-			queue.state.bind_child_task(expected, task);
+			queue.state.bind_child_task(expected, task, None);
 			runtime = serde_json::from_value(serde_json::to_value(runtime).unwrap()).unwrap();
 			let id = participant_for_task(&runtime, task).unwrap();
 			assert_eq!(
@@ -7332,16 +7671,16 @@ mod tests {
 					},
 					t0(),
 				);
-				if q.state.circuit_breaker.tripped {
-					assert!(decision.circuit_broken);
+				if q.state.circuit_breaker.hold.is_some() {
+					assert!(decision.breaker_held);
 					break;
 				}
 			}
-			if q.state.circuit_breaker.tripped {
+			if q.state.circuit_breaker.hold.is_some() {
 				break;
 			}
 		}
-		assert!(q.state.circuit_breaker.tripped);
+		assert!(q.state.breaker_hold().is_some());
 		assert_eq!(q.state.runnable_count(), 0);
 		assert!(q.state.next_dispatch_batch(admit()).is_empty());
 
@@ -7355,8 +7694,8 @@ mod tests {
 		let batch = q2.state.next_dispatch_batch(admit());
 		let t1 = Uuid::new_v4();
 		let t2 = Uuid::new_v4();
-		q2.state.bind_child_task(&batch[0], t1);
-		q2.state.bind_child_task(&batch[1], t2);
+		q2.state.bind_child_task(&batch[0], t1, None);
+		q2.state.bind_child_task(&batch[1], t2, None);
 		let to_cancel = q2.state.close("User clicked Stop this flow");
 		assert_eq!(to_cancel, vec![t1, t2]);
 		assert_eq!(q2.state.items["x3"].status, QueueItemStatus::Cancelled);
@@ -7415,8 +7754,8 @@ mod tests {
 			},
 			t0(),
 		);
-		assert!(!outage.circuit_broken);
-		assert!(!q.state.circuit_breaker.tripped);
+		assert!(!outage.breaker_held);
+		assert!(q.state.circuit_breaker.hold.is_none());
 		let hold = q.state.outage_hold.as_ref().unwrap();
 		assert!(hold.metered_fallback_forbidden);
 		assert_eq!(hold.dependency_scope, "acp:alice:claude_code");
@@ -7428,7 +7767,7 @@ mod tests {
 			},
 			t0(),
 		);
-		assert!(!recon.circuit_broken);
+		assert!(!recon.breaker_held);
 		assert_eq!(
 			q.state.items["c2"].status,
 			QueueItemStatus::NeedsReconciliation
@@ -7541,7 +7880,7 @@ mod tests {
 		for attempt in 1..=MAX_ITEM_ATTEMPTS {
 			assert_eq!(q.state.next_dispatch_batch(admit()), vec!["only"]);
 			assert_eq!(q.state.items["only"].attempts, attempt);
-			q.state.bind_child_task("only", Uuid::new_v4());
+			q.state.bind_child_task("only", Uuid::new_v4(), None);
 			let decision = q.on_item_settled(
 				"only",
 				ItemOutcome::TransientFailure {
@@ -7994,7 +8333,15 @@ mod tests {
 			.enqueue_entries(entries.clone(), None, vec![spec("p1")])
 			.unwrap();
 		assert_eq!(q.state.next_dispatch_batch(admit()), vec!["p1"]);
-		assert_eq!(item_task_key("k", "pages", "p1", 0), "k:wq:pages:p1:item");
+		assert_eq!(
+			item_task_key("k", "pages", "p1", 0, None),
+			"k:wq:pages:p1:item"
+		);
+		let failed = Uuid::from_u128(9);
+		assert_eq!(
+			item_task_key("k", "pages", "p1", 1, Some(failed)),
+			format!("k:wq:pages:p1:item:r{failed}:c1")
+		);
 
 		let mut exec = ItemExecution::new("p1", 1, entries);
 		exec.phase = ItemPhase::Running;
@@ -8027,7 +8374,7 @@ mod tests {
 		assert_eq!(rec.capacity_returns, 1);
 		assert!(rec.child_task_id.is_none());
 		assert_eq!(
-			item_task_key("k", "pages", "p1", rec.capacity_returns),
+			item_task_key("k", "pages", "p1", rec.capacity_returns, None),
 			"k:wq:pages:p1:item:c1"
 		);
 		assert_eq!(exec.phase, ItemPhase::Pending);
@@ -8041,7 +8388,7 @@ mod tests {
 	}
 
 	#[test]
-	fn circuit_breaker_cancels_pending_execution_and_settles_bound_work() {
+	fn a_breaker_hold_keeps_pending_and_held_bound_work_for_a_resume() {
 		let mut doc = queued_doc();
 		doc.threads[0].back[0].control = Some(topology::LoopControl::BreakContinue);
 		doc.exit_points.push("worker".into());
@@ -8067,7 +8414,7 @@ mod tests {
 		for (idx, id) in ids.iter().take(5).enumerate() {
 			let q = runtime.queues.get_mut("sections").unwrap();
 			assert_eq!(q.state.next_dispatch_batch(admit()), vec![id.clone()]);
-			q.state.bind_child_task(id, Uuid::new_v4());
+			q.state.bind_child_task(id, Uuid::new_v4(), None);
 			q.executions.get_mut(id).unwrap().phase = ItemPhase::Failed;
 			let decision = q.on_item_settled(
 				id,
@@ -8076,31 +8423,25 @@ mod tests {
 				},
 				t0(),
 			);
-			runtime.work.drop_bound_item(id);
-			if idx < 4 {
-				assert!(decision.cancelled_items.is_empty());
-			} else {
-				assert!(decision.circuit_broken);
-				assert_eq!(decision.cancelled_items, vec!["review-6".to_owned()]);
-				cancel_execution_for_circuit_breaker(q.executions.get_mut("review-6").unwrap());
-				let manifest =
-					manifest_content(&q.state.manifest(&q.state.items["review-6"].wave)).unwrap();
-				let pass = runtime
-					.work
-					.settle_queue(&doc, &q.state.items["review-6"], &manifest, 1)
-					.unwrap();
-				assert!(pass.destinations.is_empty());
-				assert_eq!(pass.notices.len(), 1);
-				assert!(pass.notices[0].recipient.is_none());
-				runtime.work.drop_bound_item("review-6");
-			}
+			assert_eq!(decision.breaker_held, idx == 4, "{id}");
+			// Nothing has succeeded and review-6 is still open, so every
+			// failure may join the hold: none is final yet.
+			assert!(decision.held, "{id}");
 		}
 
-		let q = &runtime.queues["sections"];
-		assert_eq!(q.state.items["review-6"].status, QueueItemStatus::Cancelled);
-		assert_eq!(q.executions["review-6"].phase, ItemPhase::Cancelled);
-		assert!(!runtime.work.unfinished("worker"));
-		assert!(settled(&doc, &runtime));
+		let q = runtime.queues.get_mut("sections").unwrap();
+		assert_eq!(q.state.items["review-6"].status, QueueItemStatus::Pending);
+		for id in ids.iter().take(5) {
+			assert!(runtime.work.holds_item("worker", id), "{id}");
+		}
+		assert!(!settled(&doc, &runtime));
+		let q = runtime.queues.get_mut("sections").unwrap();
+		q.state.resume_breaker(BreakerResumer::Person).unwrap();
+		assert_eq!(q.state.runnable_count(), 6);
+		for id in ids.iter().take(5) {
+			assert_eq!(q.state.items[id].status, QueueItemStatus::Pending, "{id}");
+			assert!(q.state.items[id].retry_of.is_some(), "{id}");
+		}
 	}
 
 	#[test]
