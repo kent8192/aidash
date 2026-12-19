@@ -16,6 +16,7 @@ pub mod builtins;
 pub mod events_sse;
 pub mod models;
 pub mod openapi;
+pub mod pod_runtime;
 pub mod preview_authority;
 pub mod repository;
 pub mod service;

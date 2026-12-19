@@ -2264,7 +2264,7 @@ pub async fn get_settings(
 						.and_where(
 							Expr::col((Alias::new("i"), Alias::new("disabled_at"))).is_null(),
 						)
-						.order_by((Alias::new("m"), Alias::new("created_at")), Order::Asc)
+						.order_by((Alias::new("m"), Alias::new("id")), Order::Asc)
 						.limit(1)
 						.to_string(PostgresQueryBuilder),
 				)

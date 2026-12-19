@@ -22,6 +22,7 @@ use aidash_domain::registry::EntityRef;
 use aidash_domain::tool::ToolConfig;
 use aidash_domain::tool::providers::ToolDescriptor;
 use aidash_domain::tool::script::parse_declared_effects;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,

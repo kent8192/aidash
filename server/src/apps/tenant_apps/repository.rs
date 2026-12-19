@@ -86,6 +86,9 @@ pub struct StoredAppVersion {
 	/// Optional map of `static/` relative path -> raw bytes (base64 encoded) for Marketplace installs.
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub static_assets_b64: BTreeMap<String, String>,
+	/// Pending bundled Script tool source files registered only after Catalog Approval (#1658 d25, d36).
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	pub bundled_tool_sources: BTreeMap<String, String>,
 	pub created_at: DateTime<Utc>,
 }
 
@@ -1092,6 +1095,50 @@ pub async fn get_app_version_by_id(
 ///
 /// Uses raw `Query` on `registry` directly until Stage 3 adds `DefinitionKind::App`
 /// to `server/src/apps/registry/models/states.rs`.
+/// Marks a Marketplace App version approved/unapproved upon Catalog Approval and
+/// registers its bundled Script tools strictly after approval (#1658 d25, d36).
+/// Returns `Ok(false)` when `(tenant, app_id, version)` is not a `kind = 'app'` entry.
+pub async fn mark_app_version_approved(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	app_id: &str,
+	version: &str,
+	approved: bool,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	let row: Option<Value> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("metadata"))
+			.from(Alias::new("registry"))
+			.and_where(Expr::col("tenant").eq(tenant.to_owned()))
+			.and_where(Expr::col("kind").eq("app"))
+			.and_where(Expr::col("id").eq(app_id.to_owned()))
+			.and_where(Expr::col("version").eq(version.to_owned()))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	let Some(metadata) = row else {
+		return Ok(false);
+	};
+	let mut stored: StoredAppVersion = serde_json::from_value(metadata)?;
+	stored.approved = approved;
+	if approved {
+		stored.approved_at = Some(now);
+	}
+	upsert_app_version(&mut *tx, tenant, &stored).await?;
+	if approved && !stored.manifest.bundled_tools.is_empty() {
+		register_bundled_script_tools(
+			&mut *tx,
+			tenant,
+			&stored.manifest,
+			&stored.bundled_tool_sources,
+		)
+		.await?;
+	}
+	Ok(true)
+}
+
 pub async fn upsert_app_version(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,

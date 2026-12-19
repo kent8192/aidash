@@ -350,6 +350,11 @@ impl EgressGateway {
 			&config.transaction_seed_key,
 		)?
 		.to_vec();
+		let app_api = std::env::var("AIDASH_APP_API_URL")
+			.ok()
+			.filter(|value| !value.trim().is_empty())
+			.and_then(|raw| reqwest::Url::parse(raw.trim()).ok())
+			.map(|base_url| aidash_integrations::egress::AppApiAddress { base_url });
 		Ok(Self {
 			listener: tokio::net::TcpListener::bind(egress.listen).await?,
 			scopes: Arc::new(
@@ -365,7 +370,7 @@ impl EgressGateway {
 			),
 			settings: aidash_integrations::egress::GatewaySettings {
 				attacher: Default::default(),
-				app_api: None,
+				app_api,
 				memory_limit_bytes: egress.memory_limit_bytes,
 				group,
 				tenant_groups: egress.tenant_groups.clone(),

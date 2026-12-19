@@ -30,6 +30,14 @@ def _load_json_arg(raw: str, *, allow_text: bool = False) -> Any:
         raise AidashError(f"invalid JSON argument: {err}", code="INVALID") from err
 
 
+def _load_text_arg(raw: str) -> str:
+    if raw == "-":
+        return sys.stdin.read()
+    if raw.startswith("@"):
+        return Path(raw[1:]).read_text(encoding="utf-8")
+    return raw
+
+
 def _print_json(value: Any) -> None:
     sys.stdout.write(json.dumps(value) + "\n")
     sys.stdout.flush()
@@ -151,21 +159,28 @@ def _build_parser() -> argparse.ArgumentParser:
         p_esl.add_argument("--topic", required=True)
         p_esl.add_argument("--payload", required=True)
         p_esl.add_argument("--delay-seconds", type=int)
-        p_esl.add_argument("--run-at")
+        p_esl.add_argument("--deliver-at")
         p_esl.add_argument("--node")
-        p_esl.add_argument("--key")
+        p_esl.add_argument("--key", required=True)
         p_esl.add_argument("--idempotency-key")
 
     p_ec = ev_sub.add_parser("cancel")
-    p_ec.add_argument("--id", required=True)
+    p_ec.add_argument("--topic", required=True)
+    p_ec.add_argument("--key", required=True)
     p_ec.add_argument("--node")
     p_ec.add_argument("--idempotency-key")
 
-    p_tools = sub.add_parser("tools", help="Call registered Script tools")
+    p_tools = sub.add_parser("tools", help="Inspect or call registered Script tools")
     tools_sub = p_tools.add_subparsers(dest="op", required=True)
+    p_tg = tools_sub.add_parser("get")
+    p_tg.add_argument("--id", required=True)
+    p_tg.add_argument("--version", required=True)
+    p_tg.add_argument("--node")
     p_tc = tools_sub.add_parser("call")
     p_tc.add_argument("--ref", required=True)
     p_tc.add_argument("--input", required=True)
+    p_tc.add_argument("--node")
+    p_tc.add_argument("--call-chain")
     p_tc.add_argument("--idempotency-key")
 
     p_model = sub.add_parser("model", help="Call a catalog-approved model")
@@ -173,7 +188,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mg = model_sub.add_parser("generate")
     p_mg.add_argument("--model", required=True)
     p_mg.add_argument("--input", required=True)
+    p_mg.add_argument("--node")
+    p_mg.add_argument("--instructions")
     p_mg.add_argument("--schema")
+    p_mg.add_argument("--max-output-tokens", type=int)
+    p_mg.add_argument("--retry-key")
     p_mg.add_argument("--idempotency-key")
 
     p_agent = sub.add_parser("agent", help="Run or start an approved Agent")
@@ -181,19 +200,32 @@ def _build_parser() -> argparse.ArgumentParser:
     for op_name in ("run", "start"):
         pa = agent_sub.add_parser(op_name)
         pa.add_argument("--agent")
-        pa.add_argument("--policy")
+        pa.add_argument("--policy-id")
+        pa.add_argument("--reason")
         pa.add_argument("--draft")
-        pa.add_argument("--input")
-        pa.add_argument("--schema")
+        pa.add_argument("--title", required=True)
+        pa.add_argument("--prompt", required=True)
+        pa.add_argument("--output-schema")
+        pa.add_argument("--thread-id")
         pa.add_argument("--node")
         pa.add_argument("--idempotency-key")
         if op_name == "start":
-            pa.add_argument("--key", required=True)
+            pa.add_argument("--event-key", required=True)
+        else:
+            pa.add_argument("--event-key")
+            pa.add_argument("--timeout-secs", type=int)
 
-    p_log = sub.add_parser("log", help="Write structured JSON log to stderr")
-    p_log.add_argument("level", choices=("debug", "info", "warn", "error"))
-    p_log.add_argument("message")
-    p_log.add_argument("--data")
+    p_log = sub.add_parser("log", help="Write structured JSON log to stderr or via writeLog")
+    log_sub = p_log.add_subparsers(dest="level", required=True)
+    for lvl in ("debug", "info", "warn", "error"):
+        pl = log_sub.add_parser(lvl)
+        pl.add_argument("message")
+        pl.add_argument("--data")
+    p_lw = log_sub.add_parser("write", help="Record a structured log via GraphQL writeLog")
+    p_lw.add_argument("log_level", choices=("debug", "info", "warn", "error"))
+    p_lw.add_argument("message")
+    p_lw.add_argument("--invocation-id")
+    p_lw.add_argument("--data")
 
     return parser
 
@@ -213,10 +245,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_json(send_notify(args.title, args.body, link=args.link))
             return 0
         if args.command == "log":
-            fields = _load_json_arg(args.data) if args.data is not None else {}
-            if not isinstance(fields, dict):
+            fields = _load_json_arg(args.data) if args.data is not None else None
+            if fields is not None and not isinstance(fields, dict):
                 raise AidashError("--data must be a JSON object", code="INVALID")
-            getattr(log, args.level)(args.message, **fields)
+            if args.level == "write":
+                _print_json(
+                    log.write(
+                        args.log_level,
+                        args.message,
+                        invocation_id=args.invocation_id,
+                        fields=fields,
+                    )
+                )
+            else:
+                getattr(log, args.level)(args.message, **(fields or {}))
             return 0
         if args.command == "data":
             if args.kind == "records":
@@ -352,7 +394,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         args.topic,
                         _load_json_arg(args.payload),
                         delay_seconds=args.delay_seconds,
-                        run_at=args.run_at,
+                        deliver_at=args.deliver_at,
                         node=args.node,
                         key=args.key,
                         idempotency_key=args.idempotency_key,
@@ -361,20 +403,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 _print_json(
                     events.cancel(
-                        args.id,
+                        args.topic,
+                        args.key,
                         node=args.node,
                         idempotency_key=args.idempotency_key,
                     )
                 )
             return 0
         if args.command == "tools":
-            _print_json(
-                tools.call(
-                    args.ref,
-                    _load_json_arg(args.input),
-                    idempotency_key=args.idempotency_key,
+            if args.op == "get":
+                _print_json(tools.get(args.id, args.version, node=args.node))
+            else:
+                call_chain = _load_json_arg(args.call_chain) if args.call_chain else None
+                if call_chain is not None and (
+                    not isinstance(call_chain, list)
+                    or not all(isinstance(item, str) for item in call_chain)
+                ):
+                    raise AidashError("--call-chain must be a JSON array of strings", code="INVALID")
+                _print_json(
+                    tools.call(
+                        args.ref,
+                        _load_json_arg(args.input),
+                        idempotency_key=args.idempotency_key,
+                        node=args.node,
+                        call_chain=call_chain,
+                    )
                 )
-            )
             return 0
         if args.command == "model":
             _print_json(
@@ -383,34 +437,46 @@ def main(argv: Sequence[str] | None = None) -> int:
                     _load_json_arg(args.input, allow_text=True),
                     schema=_load_json_arg(args.schema) if args.schema else None,
                     idempotency_key=args.idempotency_key,
+                    node=args.node,
+                    instructions=args.instructions,
+                    max_output_tokens=args.max_output_tokens,
+                    retry_key=args.retry_key,
                 )
             )
             return 0
         if args.command == "agent":
             draft = _load_json_arg(args.draft) if args.draft else None
-            payload = _load_json_arg(args.input) if args.input else None
-            schema = _load_json_arg(args.schema) if args.schema else None
+            output_schema = _load_json_arg(args.output_schema) if args.output_schema else None
+            prompt = _load_text_arg(args.prompt)
             if args.op == "run":
                 _print_json(
                     agent.run(
                         args.agent,
-                        policy=args.policy,
+                        policy_id=args.policy_id,
+                        reason=args.reason,
                         draft=draft,
-                        input=payload,
-                        schema=schema,
+                        title=args.title,
+                        prompt=prompt,
+                        output_schema=output_schema,
+                        event_key=args.event_key,
+                        thread_id=args.thread_id,
                         node=args.node,
                         idempotency_key=args.idempotency_key,
+                        timeout_secs=args.timeout_secs,
                     )
                 )
             else:
                 _print_json(
                     agent.start(
                         args.agent,
-                        key=args.key,
-                        policy=args.policy,
+                        event_key=args.event_key,
+                        policy_id=args.policy_id,
+                        reason=args.reason,
                         draft=draft,
-                        input=payload,
-                        schema=schema,
+                        title=args.title,
+                        prompt=prompt,
+                        output_schema=output_schema,
+                        thread_id=args.thread_id,
                         node=args.node,
                         idempotency_key=args.idempotency_key,
                     )

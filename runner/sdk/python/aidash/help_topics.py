@@ -52,24 +52,26 @@ Updates use RFC 7396 Merge Patch. Specify either --collection or --collection-id
     "events": """aidash events — Send, schedule, and cancel events (#1656, #1657)
 
 Python:
-  aidash.events.send(topic, payload, node=..., key=..., idempotency_key=...)
-  aidash.events.send_later(topic, payload, delay_seconds=... | run_at=..., node=..., key=..., idempotency_key=...)
-  aidash.events.cancel(event_id, node=..., idempotency_key=...)
+  aidash.events.send(topic, payload, *, node=None, key=None, idempotency_key=None)
+  aidash.events.send_later(topic, payload, *, delay_seconds=... | deliver_at=..., node=None, key=..., idempotency_key=None)
+  aidash.events.cancel(topic, key, *, node=None, idempotency_key=None)
 
 CLI:
   aidash events send --topic TOPIC --payload JSON [--node NODE] [--key KEY] [--idempotency-key KEY]
-  aidash events send-later --topic TOPIC --payload JSON (--delay-seconds N | --run-at ISO8601)
-  aidash events cancel --id UUID [--node NODE] [--idempotency-key KEY]
+  aidash events send-later --topic TOPIC --payload JSON --key KEY (--delay-seconds N | --deliver-at RFC3339) [--node NODE] [--idempotency-key KEY]
+  aidash events cancel --topic TOPIC --key KEY [--node NODE] [--idempotency-key KEY]
 """,
-    "tools": """aidash tools — Call pinned registered Script tools (#1657)
+    "tools": """aidash tools — Inspect and call pinned registered Script tools (#1657)
 
 Always pin an exact version ref, for example `normalize-invoice@1.2.0`.
 
 Python:
-  aidash.tools.call(ref, input, idempotency_key=None)
+  aidash.tools.get(id, version, *, node=None)
+  aidash.tools.call(ref, input, idempotency_key=None, *, node=None, call_chain=None)
 
 CLI:
-  aidash tools call --ref normalize-invoice@1.2.0 --input '{"raw":"inv 42"}' [--idempotency-key KEY]
+  aidash tools get --id ID --version VERSION [--node NODE]
+  aidash tools call --ref normalize-invoice@1.2.0 --input '{"raw":"inv 42"}' [--node NODE] [--call-chain JSON] [--idempotency-key KEY]
 """,
     "model": """aidash model — Single-shot catalog-approved model call (#1657)
 
@@ -78,10 +80,10 @@ No tools, no history, no Task started. Optional JSON Schema enforces output shap
 When AIDASH_SDK_MOCK_MODELS is set, responses are consumed FIFO with zero network access.
 
 Python:
-  aidash.model.generate(model, input, schema=None, idempotency_key=None)
+  aidash.model.generate(model, input, schema=None, idempotency_key=None, *, node=None, instructions=None, max_output_tokens=None, retry_key=None)
 
 CLI:
-  aidash model generate --model NAME --input TEXT_OR_JSON [--schema JSON] [--idempotency-key KEY]
+  aidash model generate --model NAME --input TEXT_OR_JSON [--node NODE] [--instructions TEXT] [--schema JSON] [--max-output-tokens N] [--retry-key KEY] [--idempotency-key KEY]
 """,
     "agent": """aidash agent — Run or start approved Registry / Generated Agents (#1657)
 
@@ -90,13 +92,13 @@ A Generation Policy requiring human approval is refused.
 Called Runs live under the Script tool call without becoming a Topology Participant.
 
 Python:
-  aidash.agent.run(agent=..., input=..., schema=..., node=..., idempotency_key=...)
-  aidash.agent.run(policy=..., draft={...}, input=..., schema=..., node=..., idempotency_key=...)
-  aidash.agent.start(agent=..., key=..., input=..., schema=..., node=..., idempotency_key=...)
+  aidash.agent.run(agent=..., *, title=..., prompt=..., output_schema=..., event_key=..., thread_id=..., node=..., idempotency_key=..., timeout_secs=...)
+  aidash.agent.run(*, policy_id=..., reason=..., draft=..., title=..., prompt=..., output_schema=..., event_key=..., thread_id=..., node=..., idempotency_key=..., timeout_secs=...)
+  aidash.agent.start(agent=..., *, event_key=..., title=..., prompt=..., output_schema=..., thread_id=..., node=..., idempotency_key=...)
 
 CLI:
-  aidash agent run (--agent REF | --policy NAME --draft JSON) [--input JSON] [--schema JSON]
-  aidash agent start --key KEY (--agent REF | --policy NAME --draft JSON) [--input JSON] [--schema JSON]
+  aidash agent run (--agent REF | --policy-id NAME [--reason TEXT] [--draft JSON]) --title TEXT --prompt TEXT [--output-schema JSON] [--event-key KEY] [--thread-id UUID] [--node NODE] [--idempotency-key KEY] [--timeout-secs N]
+  aidash agent start --event-key KEY (--agent REF | --policy-id NAME [--reason TEXT] [--draft JSON]) --title TEXT --prompt TEXT [--output-schema JSON] [--thread-id UUID] [--node NODE] [--idempotency-key KEY]
 """,
     "notify": """aidash notify — Notify the person this script acts for (#1866)
 
@@ -117,16 +119,18 @@ Python:
 CLI:
   aidash me
 """,
-    "log": """aidash log — Structured JSON logs written to stderr (stdout stays pure JSON)
+    "log": """aidash log — Structured JSON logs to stderr or GraphQL writeLog
 
 Python:
   aidash.log.debug(message, **fields)
   aidash.log.info(message, **fields)
   aidash.log.warn(message, **fields)
   aidash.log.error(message, **fields)
+  aidash.log.write(level, message, *, invocation_id=None, fields=None)
 
 CLI:
   aidash log <debug|info|warn|error> MESSAGE [--data JSON]
+  aidash log write <debug|info|warn|error> MESSAGE [--invocation-id UUID] [--data JSON]
 """,
     "effects": """Declared Effects (unified vocabulary for Script tools and apps, #1657 & #1866)
 
@@ -173,10 +177,10 @@ Usage:
   aidash data records <query|get|versions|aggregate|insert|update|delete|restore|batch> ...
   aidash data <tasks|runs|drive|drive-content|people|duties|decisions|spend|settings> ...
   aidash events <send|send-later|cancel> ...
-  aidash tools call --ref NAME@VERSION --input JSON
-  aidash model generate --model NAME --input TEXT_OR_JSON [--schema JSON]
+  aidash tools <get|call> ...
+  aidash model generate --model NAME --input TEXT_OR_JSON [--node NODE] [--instructions TEXT] [--schema JSON] [--max-output-tokens N] [--retry-key KEY]
   aidash agent <run|start> ...
-  aidash log <debug|info|warn|error> MESSAGE [--data JSON]
+  aidash log <debug|info|warn|error|write> ...
 
 Topics: {topics}
 """

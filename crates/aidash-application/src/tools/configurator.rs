@@ -34,10 +34,15 @@ pub fn route(name: &str) -> Option<Route> {
 			"/api/tenants/{tenant}/subjects/{subject}/groups",
 			"Replace a member's Assignable Groups at the given policy revision.",
 		),
-		"registry_create" | "tool_add" | "mcp_server_add" => (
+		"registry_create" | "mcp_server_add" => (
 			"POST",
 			"/api/registry",
 			"Register an immutable definition. For a tool or MCP server supply its tool definition.",
+		),
+		"tool_add" => (
+			"POST",
+			"/api/registry",
+			"Register an immutable Tool or Script tool version (every Script tool example test must pass). See skill configuring-apps-and-scripts and run `aidash help` in the Pod for SDK usage.",
 		),
 		"catalog_review_approve" => (
 			"POST",
@@ -116,17 +121,17 @@ pub fn route(name: &str) -> Option<Route> {
 		),
 		"app_find" => (
 			"GET",
-			"/api/apps",
+			"/api/tenant-apps",
 			"Find built-in and Marketplace Tenant Apps available in this Tenant.",
 		),
 		"app_request" => (
 			"POST",
-			"/api/apps/requests",
-			"Request Marketplace approval for a Tenant App version.",
+			"/api/tenant-apps/install",
+			"Request Marketplace installation/approval for a Tenant App version.",
 		),
 		"app_place" => (
 			"POST",
-			"/api/apps/placements",
+			"/api/app-placements",
 			"Create, update, or remove an App Placement after validating its settings schema.",
 		),
 		"agent_create" | "agent_plugin_add" | "skill_add" => (

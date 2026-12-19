@@ -228,7 +228,11 @@ pub async fn select_serving_version(
 	let result = async {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::select_serving_version(&runtime, &identity, &loaded, None, &app_id, &input.version)
+		let runtime_adapter = super::pod_runtime::default_runtime();
+		let hook = runtime_adapter
+			.as_deref()
+			.map(|adapter| adapter as &dyn service::AppPodLifecycleHook);
+		service::select_serving_version(&runtime, &identity, &loaded, hook, &app_id, &input.version)
 			.await
 	}
 	.await;
@@ -249,11 +253,15 @@ pub async fn withdraw_version(
 	let result = async {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
+		let runtime_adapter = super::pod_runtime::default_runtime();
+		let hook = runtime_adapter
+			.as_deref()
+			.map(|adapter| adapter as &dyn service::AppPodLifecycleHook);
 		service::withdraw_app_version(
 			&runtime,
 			&identity,
 			&loaded,
-			None,
+			hook,
 			&app_id,
 			&version,
 			input.reason.as_deref(),
@@ -331,7 +339,11 @@ pub async fn warm_placements(
 	let result = async {
 		let identity = require_subject(actor)?;
 		let loaded = builtins::load_default_builtins()?;
-		service::warm_recent_placements(&runtime, &identity, &loaded, None, query.node.as_deref())
+		let runtime_adapter = super::pod_runtime::default_runtime();
+		let hook = runtime_adapter
+			.as_deref()
+			.map(|adapter| adapter as &dyn service::AppPodLifecycleHook);
+		service::warm_recent_placements(&runtime, &identity, &loaded, hook, query.node.as_deref())
 			.await
 			.map(|_| ())
 	}

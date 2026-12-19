@@ -1481,7 +1481,8 @@ export function createHandler(
         method: "POST",
         headers: {
           "content-type": "application/json",
-          [VIEWER_TOKEN_HEADER]: viewerToken,
+          // boundary.rs authenticates POST /api/app only via Authorization: Bearer.
+          authorization: `Bearer ${viewerToken}`,
         },
         body: JSON.stringify({ query, variables }),
       });

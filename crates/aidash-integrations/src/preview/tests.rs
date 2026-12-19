@@ -660,6 +660,17 @@ fn assert_isolation_headers(headers: &hyper::HeaderMap) {
 	assert!(!headers.contains_key("x-aidash-viewer-token"));
 }
 
+async fn next_data_frame(response_body: &mut Body) -> Vec<u8> {
+	tokio::time::timeout(Duration::from_secs(2), response_body.frame())
+		.await
+		.expect("timed out waiting for SSE frame")
+		.expect("SSE stream ended unexpectedly")
+		.expect("SSE frame error")
+		.into_data()
+		.unwrap_or_else(|_| panic!("expected data frame"))
+		.to_vec()
+}
+
 #[tokio::test]
 async fn cookie_drop_in_iframe_returns_escaped_night_ops_html_fallback() {
 	let authority = AppAuthority::new(None, None);
@@ -686,23 +697,30 @@ async fn cookie_drop_in_iframe_returns_escaped_night_ops_html_fallback() {
 		assert_eq!(response_headers[header::CACHE_CONTROL], "no-store");
 		assert_eq!(response_headers["referrer-policy"], "no-referrer");
 		assert_eq!(response_headers["x-content-type-options"], "nosniff");
-		assert!(
-			!response_headers["content-security-policy"]
-				.to_str()
-				.unwrap()
-				.contains("frame-ancestors 'none'")
-		);
+		let csp = response_headers["content-security-policy"]
+			.to_str()
+			.unwrap();
+		assert!(!csp.contains("frame-ancestors 'none'"), "{csp}");
+		assert!(csp.contains("script-src 'sha256-"), "{csp}");
+		assert!(!csp.contains("script-src 'unsafe-inline'"), "{csp}");
 		assert_isolation_headers(&response_headers);
 		assert!(html.contains("#0d0f12"), "{html}");
 		assert!(html.contains("#b5e655"), "{html}");
 		assert!(html.contains("Open in new tab"), "{html}");
-		assert!(html.contains("target=\"_blank\""), "{html}");
-		assert!(html.contains("rel=\"noopener noreferrer\""), "{html}");
+		assert!(html.contains("aidash:cookie-dropped"), "{html}");
+		assert!(html.contains("window.parent.postMessage"), "{html}");
+		assert!(html.contains("Opened outside the dashboard"), "{html}");
+		assert!(html.contains("<noscript>"), "{html}");
 		assert!(
-			html.contains("href=\"https://app.aidashusercontent.app/items/&lt;script&gt;&quot;x\""),
+			html.contains("data-path=\"/items/&lt;script&gt;&quot;x\""),
 			"{html}"
 		);
-		assert!(!html.contains("<script>"), "{html}");
+		assert!(
+			!html.contains("href=\"https://app.aidashusercontent.app"),
+			"{html}"
+		);
+		assert!(!html.contains("target=\"_blank\""), "{html}");
+		assert!(!html.contains("/items/<script>"), "{html}");
 		assert!(!html.contains("secret123"), "{html}");
 	}
 	let response = dispatch_with_headers(
@@ -716,8 +734,22 @@ async fn cookie_drop_in_iframe_returns_escaped_night_ops_html_fallback() {
 	.await;
 	let (_, _, bytes) = body(response).await;
 	let html = String::from_utf8(bytes).unwrap();
-	assert!(html.contains("href=\"/\""), "{html}");
+	assert!(html.contains("data-path=\"/items\""), "{html}");
+	assert!(!html.contains("evil.test"), "{html}");
+	assert!(!html.contains("href="), "{html}");
 	assert!(!html.contains("xyz"), "{html}");
+	let unsafe_path = dispatch_with_headers(
+		&authority,
+		Some("app.aidashusercontent.app"),
+		&hyper::Method::GET,
+		"//evil.example/path",
+		"",
+		&header_map(&[("sec-fetch-dest", "iframe")]),
+	)
+	.await;
+	let (_, _, bytes) = body(unsafe_path).await;
+	let html = String::from_utf8(bytes).unwrap();
+	assert!(html.contains("data-path=\"/\""), "{html}");
 	assert_eq!(authority.app_calls.load(Ordering::Relaxed), 0);
 	assert_eq!(authority.event_calls.load(Ordering::Relaxed), 0);
 }
@@ -871,7 +903,15 @@ async fn reserved_theme_and_bridge_routes_bypass_live_and_app_pods() {
 	assert!(js.contains("aidash:open"), "{js}");
 	assert!(js.contains("HIDDEN_CLOSE_MS = 5 * 60 * 1000;"), "{js}");
 	assert!(js.contains("placementId"), "{js}");
-	assert!(!js.contains("settings"), "{js}");
+	assert!(js.contains("NAMED_EVENTS"), "{js}");
+	assert!(js.contains("\"data_change\""), "{js}");
+	for kind in aidash_domain::app_api::AidashDataKind::ALL {
+		assert!(js.contains(&format!("\"{}\"", kind.as_str())), "{js}");
+	}
+	assert!(js.contains("window.htmx.trigger"), "{js}");
+	assert!(!js.contains("data.settings"), "{js}");
+	assert!(!js.contains("state.settings"), "{js}");
+	assert!(!js.contains("settings:"), "{js}");
 
 	let bad_method = dispatch_with_headers(
 		&authority,
@@ -930,8 +970,11 @@ async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event
 		]),
 	)
 	.await;
-	let (status, headers, bytes) = body(response).await;
-	let text = String::from_utf8(bytes).unwrap();
+	let status = response.status();
+	let headers = response.headers().clone();
+	let mut response_body = response.into_body();
+	let first = next_data_frame(&mut response_body).await;
+	let text = String::from_utf8(first).unwrap();
 	assert_eq!(status, StatusCode::OK);
 	assert_eq!(
 		headers[header::CONTENT_TYPE],
@@ -940,6 +983,7 @@ async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event
 	assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
 	assert_eq!(headers["x-accel-buffering"], "no");
 	assert_isolation_headers(&headers);
+	assert!(text.contains("retry: 15000\n"), "{text}");
 	assert!(text.contains("id: evt-42\n"), "{text}");
 	assert!(text.contains("event: ready\n"), "{text}");
 	assert!(text.contains("\"kinds\":[\"tasks\"]"), "{text}");
@@ -950,6 +994,13 @@ async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event
 	assert!(text.contains("\"last_event_id\":\"evt-42\""), "{text}");
 	assert!(!text.contains("alice"), "{text}");
 	assert!(!text.contains("acme"), "{text}");
+	assert!(
+		tokio::time::timeout(Duration::from_millis(25), response_body.frame())
+			.await
+			.is_err(),
+		"SSE stream must stay open after emitting ready frame"
+	);
+	drop(response_body);
 	assert_eq!(authority.live_calls.load(Ordering::Relaxed), 0);
 	assert_eq!(authority.app_calls.load(Ordering::Relaxed), 0);
 	assert_eq!(authority.event_calls.load(Ordering::Relaxed), 1);
@@ -966,10 +1017,12 @@ async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event
 		]),
 	)
 	.await;
-	let (_, _, bytes) = body(injected).await;
-	let text = String::from_utf8(bytes).unwrap();
+	let mut injected_body = injected.into_body();
+	let first = next_data_frame(&mut injected_body).await;
+	let text = String::from_utf8(first).unwrap();
 	assert!(!text.contains("event:evil"), "{text}");
 	assert!(!text.contains("\nid: "), "{text}");
+	drop(injected_body);
 
 	let mut revoked = AppAuthority::new(None, Some(sample_app_events("https://dashboard.example")));
 	revoked.revoked = true;
@@ -994,6 +1047,42 @@ async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event
 	)
 	.await;
 	assert_eq!(revoked_page.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn app_events_stream_emits_keepalives_and_forwards_events_until_source_closes() {
+	let mut keepalive_body = app::app_events_stream(
+		Bytes::from_static(b"event: ready\n\n"),
+		Duration::from_millis(15),
+		None,
+	);
+	assert_eq!(
+		next_data_frame(&mut keepalive_body).await,
+		b"event: ready\n\n"
+	);
+	assert_eq!(
+		next_data_frame(&mut keepalive_body).await,
+		b": keepalive\n\n"
+	);
+	drop(keepalive_body);
+
+	let (tx, rx) = tokio::sync::mpsc::channel(4);
+	let mut stream_body = app::app_events_stream(
+		Bytes::from_static(b"event: ready\n\n"),
+		Duration::from_secs(5),
+		Some(rx),
+	);
+	assert_eq!(next_data_frame(&mut stream_body).await, b"event: ready\n\n");
+	let event = b"id: evt-9\nevent: tasks\ndata: {\"kind\":\"tasks\"}\n\n";
+	tx.send(Bytes::from_static(event)).await.unwrap();
+	assert_eq!(next_data_frame(&mut stream_body).await, event);
+	drop(tx);
+	assert!(
+		tokio::time::timeout(Duration::from_secs(2), stream_body.frame())
+			.await
+			.expect("timed out waiting for SSE close")
+			.is_none()
+	);
 }
 
 #[tokio::test]

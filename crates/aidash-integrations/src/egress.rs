@@ -1331,7 +1331,17 @@ async fn forward_app_api(
 	scopes: Arc<dyn EgressScopes>,
 	settings: Arc<GatewaySettings>,
 ) -> Response<Body> {
-	let Some(token) = proxy::credential(request.headers()) else {
+	let Some(token) = proxy::credential(request.headers()).or_else(|| {
+		request
+			.headers()
+			.get(hyper::header::AUTHORIZATION)
+			.and_then(|v| v.to_str().ok())
+			.and_then(|s| {
+				s.strip_prefix("Bearer ")
+					.or_else(|| s.strip_prefix("bearer "))
+			})
+			.map(str::to_owned)
+	}) else {
 		return proxy::auth_required();
 	};
 	let (path, query, method, head) = {

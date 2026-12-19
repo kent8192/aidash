@@ -602,12 +602,16 @@ fn run(language: Language, directory: &str) -> String {
 			 rm -rf \"$_aidash_dir\"\n\
 			 exit \"$_aidash_code\""
 		),
-		// Track 2B/2C aligns the Pod image's import map and Deno permission flags.
+		// Offline Deno execution aligned with runner/script_exec.py (#1657 d5, d6).
 		Language::TypeScript => format!(
 			"set +e\n\
 			 _aidash_dir='{directory}'\n\
 			 printf '\\036aidash-duty-script-output\\n'\n\
-			 deno run --no-prompt --ext=ts \"$_aidash_dir/script\" < \"$_aidash_dir/stdin\" 2> \"$_aidash_dir/stderr\"\n\
+			 _aidash_map=\"${{AIDASH_DENO_IMPORT_MAP:-/opt/aidash/sdk/ts/import_map.json}}\"\n\
+			 _aidash_flags=\"--no-remote --no-prompt --cached-only --ext=ts\"\n\
+			 if [ -f \"$_aidash_map\" ]; then _aidash_flags=\"$_aidash_flags --import-map=$_aidash_map\"; fi\n\
+			 if [ -n \"${{AIDASH_APP_API_TOKEN:-}}\" ]; then _aidash_flags=\"$_aidash_flags --allow-net=api.aidash.internal --allow-env=AIDASH_APP_API_TOKEN,AIDASH_APP_API_URL,HTTP_PROXY,HTTPS_PROXY,http_proxy,https_proxy\"; fi\n\
+			 deno run $_aidash_flags \"$_aidash_dir/script\" < \"$_aidash_dir/stdin\" 2> \"$_aidash_dir/stderr\"\n\
 			 _aidash_code=$?\n\
 			 if [ \"$_aidash_code\" -ne 0 ]; then printf '\\n\\036aidash-duty-script-error %s\\n' \"$_aidash_code\"; \
 			 tail -c {STDERR_TAIL} \"$_aidash_dir/stderr\"; fi\n\

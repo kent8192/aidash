@@ -158,6 +158,47 @@ impl RegistryManagement {
 				}
 			}
 		}
+		let script_gate = if entry.kind == "tool"
+			&& let Ok(descriptor) = serde_json::from_value::<
+				aidash_domain::tool::providers::ToolDescriptor,
+			>(entry.config.clone())
+			&& let Some(aidash_domain::tool::ToolConfig::Script {
+				language,
+				source,
+				dependencies,
+				declared_effects,
+				replay,
+				input_schema,
+				output_schema,
+				examples,
+				bundled_app,
+				image,
+			}) = descriptor.transport
+		{
+			let locks = super::script_deps::validate_dependencies(language, &dependencies, &[])?;
+			let script_cfg = aidash_domain::tool::script::ScriptToolConfig {
+				language,
+				source,
+				dependencies,
+				declared_effects,
+				replay,
+				input_schema,
+				output_schema,
+				examples,
+				bundled_app,
+				image,
+			};
+			let report = super::script_tests::run_example_tests(
+				&script_cfg,
+				&identity.tenant,
+				&entry.id,
+				&entry.version,
+			)
+			.await?;
+			Some((locks, report))
+		} else {
+			None
+		};
 		let mut access = Access::begin(&f.store, &identity).await?;
 		let has_source = crate::apps::identity::repositories::catalog_carry::has_source(
 			&mut access.tx,
@@ -175,7 +216,7 @@ impl RegistryManagement {
 			store: &f.store,
 			carry_results: Vec::new(),
 		};
-		let result = aidash_application::registry::register(
+		let mut result = aidash_application::registry::register(
 			&mut scope,
 			&f.registry.validation(),
 			entry,
@@ -191,6 +232,35 @@ impl RegistryManagement {
 			)
 		})
 		.map_err(Into::into);
+		if let (Ok(created), Some((locks, report))) = (&result, script_gate) {
+			let gate_res: Result<()> = async {
+				super::script_tests::enforce_registration_gate(&mut **access.tx, &report).await?;
+				let now = chrono::Utc::now();
+				for lock in locks {
+					super::super::repositories::script_tools::record_dependency(
+						&mut **access.tx,
+						&super::super::repositories::script_tools::ScriptToolDependency {
+							tenant: identity.tenant.clone(),
+							tool_id: created.entry.id.clone(),
+							tool_version: created.entry.version.clone(),
+							ecosystem: lock.ecosystem,
+							lock_digest: lock.lock_digest,
+							bundle_blob_ref: format!(
+								"inline://{}@{}",
+								created.entry.id, created.entry.version
+							),
+							created_at: now,
+						},
+					)
+					.await?;
+				}
+				Ok(())
+			}
+			.await;
+			if let Err(err) = gate_res {
+				result = Err(err);
+			}
+		}
 		access.finish(result).await
 	}
 

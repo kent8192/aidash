@@ -61,4 +61,32 @@ pub(super) fn migration() -> Migration {
 				expression: "watcher IS NULL OR (jsonb_typeof(watcher) = 'object' AND watcher->'script'->>'language' IN ('python', 'shell', 'typescript') AND jsonb_typeof(watcher->'script'->'source') = 'string' AND jsonb_typeof(watcher->'every_seconds') = 'number')".into(),
 			},
 		})
+		.add_operation(Operation::DropConstraintDefinition {
+			table: "duty_script_versions".into(),
+			constraint: Constraint::Check {
+				name: "duty_script_versions_check".into(),
+				expression: "role IN ('router', 'watcher') AND language IN ('python', 'shell') AND octet_length(source) <= 65536 AND (role = 'watcher') = (every_seconds IS NOT NULL)".into(),
+			},
+		})
+		.add_operation(Operation::AddConstraintDefinition {
+			table: "duty_script_versions".into(),
+			constraint: Constraint::Check {
+				name: "duty_script_versions_check".into(),
+				expression: "role IN ('router', 'watcher') AND language IN ('python', 'shell', 'typescript') AND octet_length(source) <= 65536 AND (role = 'watcher') = (every_seconds IS NOT NULL)".into(),
+			},
+		})
+		.add_operation(Operation::DropConstraintDefinition {
+			table: "duty_script_runs".into(),
+			constraint: Constraint::Check {
+				name: "duty_script_runs_check".into(),
+				expression: "role IN ('router', 'watcher') AND language IN ('python', 'shell') AND octet_length(source) <= 65536 AND (role = 'router') = (event_id IS NOT NULL)".into(),
+			},
+		})
+		.add_operation(Operation::AddConstraintDefinition {
+			table: "duty_script_runs".into(),
+			constraint: Constraint::Check {
+				name: "duty_script_runs_check".into(),
+				expression: "role IN ('router', 'watcher') AND language IN ('python', 'shell', 'typescript') AND octet_length(source) <= 65536 AND (role = 'router') = (event_id IS NOT NULL)".into(),
+			},
+		})
 }

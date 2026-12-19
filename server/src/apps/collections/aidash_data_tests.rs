@@ -364,7 +364,7 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
 			placement: Some(PlacementScope::Node {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: None,
 				node: NodeName::parse(&alpha).unwrap(),
 			}),
 			placement_settings: json!({ "theme": "compact" }),
@@ -724,7 +724,7 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
 			placement: Some(PlacementScope::Node {
-				placement_id: Some(Uuid::now_v7()),
+				placement_id: None,
 				node: NodeName::parse(&alpha).unwrap(),
 			}),
 			placement_settings: json!({}),

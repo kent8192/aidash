@@ -9,22 +9,66 @@ use aidash_application::preview::{
 	AppEventStream, AppProxyTarget, AppStaticAsset, Authority, MAX_PAGE_BYTES,
 };
 use aidash_domain::{
+	app_api::AidashDataKind,
 	apps::{APP_EVENTS_PATH, APP_RESERVED_PREFIX},
 	preview::{app_content_security_policy, landing_path_is_safe, origin},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, body::Frame, header};
 use sha2::{Digest as _, Sha256};
+use std::time::Duration;
+use tokio::sync::mpsc;
 
 const APP_THEME_PATH: &str = "/_aidash/theme.css";
 const APP_BRIDGE_PATH: &str = "/_aidash/bridge.js";
+const DATA_CHANGE_EVENT: &str = "data_change";
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const STATIC_CACHE_CONTROL: &str = "private, max-age=60";
-const FALLBACK_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; object-src 'none'";
 const EVENTS_RETRY_MS: u32 = 15_000;
+const EVENTS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+const EVENTS_KEEPALIVE_FRAME: &[u8] = b": keepalive\n\n";
 const MAX_LAST_EVENT_ID_BYTES: usize = 128;
+
+const COOKIE_DROP_SCRIPT: &str = r#"(() => {
+	"use strict";
+	const isEmbedded = window.parent && window.parent !== window;
+	const button = document.getElementById("aidash-open-new-tab");
+	const hint = document.getElementById("aidash-standalone-hint");
+	const main = document.querySelector("main");
+	const rawPath = (main && main.getAttribute("data-path")) || "/";
+	const path = rawPath.startsWith("/") && !rawPath.startsWith("//") && !rawPath.includes("\\") ? rawPath : "/";
+	if (!isEmbedded) {
+		if (button) button.hidden = true;
+		if (hint) hint.hidden = false;
+		return;
+	}
+	let targetOrigin = "*";
+	if (document.referrer) {
+		try {
+			const ref = new URL(document.referrer);
+			if ((ref.protocol === "https:" || ref.protocol === "http:") && ref.origin !== "null" && ref.origin !== window.location.origin) {
+				targetOrigin = ref.origin;
+			}
+		} catch {
+			targetOrigin = "*";
+		}
+	}
+	function notifyParent(reason) {
+		const message = targetOrigin === "*"
+			? { type: "aidash:cookie-dropped", reason }
+			: { type: "aidash:cookie-dropped", reason, path };
+		window.parent.postMessage(message, targetOrigin);
+	}
+	notifyParent("detected");
+	if (button) {
+		button.addEventListener("click", () => {
+			notifyParent("open_new_tab");
+		});
+	}
+})();"#;
 
 const NIGHT_OPS_THEME_CSS: &str = r#":root,
 [data-theme="dark"] {
@@ -150,31 +194,31 @@ fn escape_html(value: &str) -> String {
 	out
 }
 
-fn cookie_drop_open_url(host: &str, path: &str) -> String {
+fn cookie_drop_safe_path(path: &str) -> &str {
 	let path_only = path.split(['?', '#']).next().unwrap_or("/");
-	let safe_path = if landing_path_is_safe(path_only) {
+	if landing_path_is_safe(path_only) {
 		path_only
 	} else {
 		"/"
-	};
-	if let Ok(base) = url::Url::parse(&format!("https://{host}/"))
-		&& base.scheme() == "https"
-		&& base.host_str().is_some()
-		&& base.username().is_empty()
-		&& base.password().is_none()
-		&& base.path() == "/"
-		&& base.query().is_none()
-		&& base.fragment().is_none()
-	{
-		return format!("{}{safe_path}", base.origin().ascii_serialization());
 	}
-	"/".to_owned()
+}
+
+fn fallback_csp() -> String {
+	let hash = BASE64.encode(Sha256::digest(COOKIE_DROP_SCRIPT.as_bytes()));
+	format!(
+		"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{hash}'; base-uri 'none'; form-action 'none'; object-src 'none'"
+	)
 }
 
 /// Clean Night Ops HTML fallback returned with `403` when the browser drops the
 /// partitioned session cookie inside an embedded frame (#1658 d30).
-pub(super) fn cookie_drop_fallback(host: &str, path: &str) -> Response<Body> {
-	let open_url = escape_html(&cookie_drop_open_url(host, path));
+///
+/// Never links to a bare unticketed preview origin URL; instead notifies the
+/// embedding dashboard via `aidash:cookie-dropped` so it can issue a fresh
+/// ticket, and shows standalone recovery guidance when opened directly.
+pub(super) fn cookie_drop_fallback(_host: &str, path: &str) -> Response<Body> {
+	let safe_path = escape_html(cookie_drop_safe_path(path));
+	let csp = fallback_csp();
 	let html = format!(
 		r#"<!doctype html>
 <html lang="en">
@@ -235,24 +279,36 @@ p {{
 	line-height: 1.5;
 	color: var(--muted);
 }}
-a {{
+.hint {{
+	margin: 12px 0 0;
+	font-size: 13px;
+}}
+button {{
 	display: inline-block;
 	padding: 8px 14px;
+	border: 0;
 	border-radius: 8px;
 	background: var(--primary);
 	color: var(--primary-fg);
+	font: inherit;
 	font-size: 14px;
 	font-weight: 500;
-	text-decoration: none;
+	cursor: pointer;
+}}
+button[hidden], p[hidden] {{
+	display: none;
 }}
 </style>
 </head>
 <body>
-<main>
+<main data-path="{safe_path}">
 <h1>Browser blocked the embedded session cookie</h1>
-<p>This browser did not send the embedded app cookie inside the frame. Open the app in a new tab to continue with a first-party session.</p>
-<a href="{open_url}" target="_blank" rel="noopener noreferrer">Open in new tab</a>
+<p>This browser did not send the embedded app cookie inside the frame. Open the app from the dashboard to continue with a fresh ticketed session.</p>
+<button id="aidash-open-new-tab" type="button">Open in new tab</button>
+<p id="aidash-standalone-hint" class="hint" hidden>Opened outside the dashboard. Return to Aidash and reopen this app to issue a fresh ticket.</p>
+<noscript><p class="hint">Return to the Aidash dashboard to reopen this app with a fresh ticket. Direct unticketed links cannot start a session.</p></noscript>
 </main>
+<script>{COOKIE_DROP_SCRIPT}</script>
 </body>
 </html>
 "#
@@ -262,7 +318,7 @@ a {{
 			.status(StatusCode::FORBIDDEN)
 			.header(header::CONTENT_TYPE, "text/html; charset=utf-8")
 			.header(header::CACHE_CONTROL, "no-store")
-			.header("content-security-policy", FALLBACK_CSP)
+			.header("content-security-policy", csp)
 			.header("referrer-policy", "no-referrer")
 			.header("x-content-type-options", "nosniff")
 			.body(body(Bytes::from(html)))
@@ -270,14 +326,23 @@ a {{
 	)
 }
 
+fn named_sse_events() -> Vec<&'static str> {
+	let mut names = Vec::with_capacity(1 + AidashDataKind::ALL.len());
+	names.push(DATA_CHANGE_EVENT);
+	names.extend(AidashDataKind::ALL.iter().map(|kind| kind.as_str()));
+	names
+}
+
 fn bridge_script(frame_ancestor: &str) -> Option<String> {
 	let ancestor = origin(frame_ancestor).ok()?;
 	let ancestor_js = serde_json::to_string(&ancestor).ok()?;
+	let named_events_js = serde_json::to_string(&named_sse_events()).ok()?;
 	Some(format!(
 		r#"(() => {{
 	"use strict";
 	const ALLOWED_ORIGIN = {ancestor_js};
 	const EVENTS_URL = "{APP_EVENTS_PATH}";
+	const NAMED_EVENTS = {named_events_js};
 	const HIDDEN_CLOSE_MS = 5 * 60 * 1000;
 	const state = {{ theme: null, locale: null, node: null, placementId: null }};
 	let eventSource = null;
@@ -299,12 +364,28 @@ fn bridge_script(frame_ancestor: &str) -> Option<String> {
 		const source = new EventSource(EVENTS_URL);
 		eventSource = source;
 		const relay = (event) => {{
-			window.dispatchEvent(new CustomEvent("aidash:event", {{
-				detail: {{ event: event.type, data: event.data, lastEventId: event.lastEventId || "" }}
-			}}));
+			const detail = {{
+				event: event.type,
+				data: event.data,
+				lastEventId: event.lastEventId || ""
+			}};
+			window.dispatchEvent(new CustomEvent("aidash:event", {{ detail }}));
+			if (event.type !== "ready" && event.type !== "message") {{
+				const target = document.body || document.documentElement;
+				if (!target) return;
+				const eventName = "aidash:" + event.type;
+				if (window.htmx && typeof window.htmx.trigger === "function") {{
+					window.htmx.trigger(target, eventName, detail);
+				}} else {{
+					target.dispatchEvent(new CustomEvent(eventName, {{ bubbles: true, detail }}));
+				}}
+			}}
 		}};
 		source.addEventListener("ready", relay);
 		source.addEventListener("message", relay);
+		for (const eventName of NAMED_EVENTS) {{
+			source.addEventListener(eventName, relay);
+		}}
 	}}
 
 	window.addEventListener("message", (event) => {{
@@ -431,6 +512,41 @@ fn static_asset_body(
 	)
 }
 
+/// Builds a long-lived SSE response body emitting `ready_frame` immediately,
+/// forwarding frames from `events` when a live source is attached, and sending
+/// `: keepalive\n\n` comments between events.
+pub(super) fn app_events_stream(
+	ready_frame: Bytes,
+	keepalive_interval: Duration,
+	mut events: Option<mpsc::Receiver<Bytes>>,
+) -> Body {
+	let stream = async_stream::stream! {
+		yield Ok::<_, BoxError>(Frame::data(ready_frame));
+		loop {
+			match events.as_mut() {
+				Some(rx) => {
+					tokio::select! {
+						maybe_event = rx.recv() => {
+							match maybe_event {
+								Some(frame) => yield Ok(Frame::data(frame)),
+								None => break,
+							}
+						}
+						_ = tokio::time::sleep(keepalive_interval) => {
+							yield Ok(Frame::data(Bytes::from_static(EVENTS_KEEPALIVE_FRAME)));
+						}
+					}
+				}
+				None => {
+					tokio::time::sleep(keepalive_interval).await;
+					yield Ok(Frame::data(Bytes::from_static(EVENTS_KEEPALIVE_FRAME)));
+				}
+			}
+		}
+	};
+	StreamBody::new(stream).boxed_unsync()
+}
+
 fn app_events_response(stream: &AppEventStream, request_headers: &HeaderMap) -> Response<Body> {
 	let Some(policy) = app_csp_header(&stream.frame_ancestor, &stream.cdn_allowlist) else {
 		return plain(StatusCode::INTERNAL_SERVER_ERROR, "preview unavailable");
@@ -465,6 +581,8 @@ fn app_events_response(stream: &AppEventStream, request_headers: &HeaderMap) -> 
 	frame.push_str("event: ready\ndata: ");
 	frame.push_str(&payload.to_string());
 	frame.push_str("\n\n");
+	// Authority::app_events does not expose a live receiver yet without changing
+	// the trait signature; keep the stream open with keepalives until wired in.
 	confine(
 		Response::builder()
 			.status(StatusCode::OK)
@@ -474,7 +592,11 @@ fn app_events_response(stream: &AppEventStream, request_headers: &HeaderMap) -> 
 			.header("content-security-policy", policy)
 			.header("x-content-type-options", "nosniff")
 			.header("referrer-policy", "no-referrer")
-			.body(body(Bytes::from(frame)))
+			.body(app_events_stream(
+				Bytes::from(frame),
+				EVENTS_KEEPALIVE_INTERVAL,
+				None,
+			))
 			.unwrap(),
 	)
 }

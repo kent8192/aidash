@@ -65,7 +65,7 @@ impl ResolvedAppVersion {
 		let trimmed = request_path.split(['?', '#']).next().unwrap_or("");
 		let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed);
 		let prefix = format!("{}/", self.static_dir);
-		let rel = trimmed.strip_prefix(&prefix)?;
+		let rel = trimmed.strip_prefix(&prefix).unwrap_or(trimmed);
 		if !is_safe_relative_path(rel)
 			|| rel == "_aidash"
 			|| rel.starts_with("_aidash/")

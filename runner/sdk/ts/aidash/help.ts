@@ -38,28 +38,29 @@ Updates use RFC 7396 Merge Patch.
 `,
   events: `aidash.events — Send, schedule, and cancel events (#1656, #1657)
 
-  events.send(topic, payload, { node, key, idempotencyKey })
-  events.sendLater(topic, payload, { delaySeconds | runAt, node, key, idempotencyKey })
-  events.cancel(eventId, { node, idempotencyKey })
+  events.send(topic, payload, { node?, key?, idempotencyKey? })
+  events.sendLater(topic, payload, { key, delaySeconds | deliverAt, node?, idempotencyKey? })
+  events.cancel(topic, key, { node?, idempotencyKey? })
 `,
-  tools: `aidash.tools — Call pinned registered Script tools (#1657)
+  tools: `aidash.tools — Inspect and call pinned registered Script tools (#1657)
 
-  tools.call("normalize-invoice@1.2.0", input, idempotencyKey?)
+  tools.get(id, version, { node? })
+  tools.call("normalize-invoice@1.2.0", input, idempotencyKey?, { node?, callChain? })
 `,
   model: `aidash.model — Single-shot catalog-approved model call (#1657)
 
 Declared Effect: model:<name> (no default model).
 When AIDASH_SDK_MOCK_MODELS is set, responses are consumed FIFO with zero network access.
 
-  model.generate(modelName, input, schema?, idempotencyKey?)
+  model.generate(modelName, input, schema?, idempotencyKey?, { node?, instructions?, maxOutputTokens?, retryKey? })
 `,
   agent: `aidash.agent — Run or start approved Registry / Generated Agents (#1657)
 
 Declared Effect: agent:<name|policy>
 
-  agent.run({ agent, input, schema, node, idempotencyKey })
-  agent.run({ policy, draft, input, schema, node, idempotencyKey })
-  agent.start({ agent, key, input, schema, node, idempotencyKey })
+  agent.run({ agent, title, prompt, outputSchema?, eventKey?, threadId?, node?, idempotencyKey?, timeoutSecs? })
+  agent.run({ policyId, reason?, draft?, title, prompt, outputSchema?, eventKey?, threadId?, node?, idempotencyKey?, timeoutSecs? })
+  agent.start({ agent, eventKey, title, prompt, outputSchema?, threadId?, node?, idempotencyKey? })
 `,
   notify: `aidash.notify — Notify the person this script acts for (#1866)
 
@@ -71,12 +72,13 @@ Declared Effect: notify (no recipient parameter)
 
   me()
 `,
-  log: `aidash.log — Structured JSON logs written to stderr (stdout stays pure JSON)
+  log: `aidash.log — Structured JSON logs to stderr or GraphQL writeLog
 
   log.debug(message, fields?)
   log.info(message, fields?)
   log.warn(message, fields?)
   log.error(message, fields?)
+  log.write(level, message, { invocationId?, fields? })
 `,
   effects: `Declared Effects (unified vocabulary for Script tools and apps, #1657 & #1866)
 
