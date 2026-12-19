@@ -509,7 +509,11 @@ impl SchedulingScope for Scope {
 		self.state.record("now");
 		Ok(self.state.now)
 	}
-	async fn candidates(&mut self, target: Option<Uuid>, _: RecoveryCursor) -> Result<Vec<RawRun>> {
+	async fn candidates(
+		&mut self,
+		target: Option<Uuid>,
+		cursor: RecoveryCursor,
+	) -> Result<Vec<RawRun>> {
 		self.state.record(format!(
 			"candidates:{}",
 			target.map_or("all".into(), |id| id.to_string())
@@ -523,6 +527,7 @@ impl SchedulingScope for Scope {
 			.unwrap_or_else(|| self.state.run.lock().unwrap().clone().into_iter().collect())
 			.into_iter()
 			.filter(|r| target.is_none_or(|id| r.id == id))
+			.filter(|r| target.is_some() || cursor.is_none_or(|key| (r.updated_at, r.id) > key))
 			.collect())
 	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
@@ -1416,4 +1421,34 @@ async fn a_notification_for_a_held_run_comes_back_after_the_hold(
 		*repository.0.deferred.lock().unwrap(),
 		vec![Some(now + chrono::Duration::seconds(30))]
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_resumed_scan_reaches_the_older_sibling_before_claiming_the_busy_run_again(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	let older = raw(now);
+	let mut busy = older.clone();
+	busy.metadata.id = Uuid::from_u128(4);
+	busy.metadata.updated_at = now + chrono::Duration::seconds(1);
+	let mut cursor = Some((now, busy.metadata.id));
+	*repository.0.rows.lock().unwrap() = Some(vec![older.clone(), busy]);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	let claimed = lease(
+		&mut scope,
+		Uuid::new_v4(),
+		30,
+		None,
+		repository.node_id(),
+		&mut cursor,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	assert_eq!(claimed.id, older.id);
 }
