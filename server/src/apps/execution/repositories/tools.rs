@@ -259,6 +259,16 @@ impl ToolOperations for Operations {
 		.await
 		.map_err(operation_error)
 	}
+	async fn collection(&self, key: &str, name: &str, input: Value) -> Result<Value> {
+		crate::apps::collections::tools::execute(
+			&self.0.home.federation,
+			&self.0.run,
+			key,
+			name,
+			input,
+		)
+		.await
+	}
 
 	async fn connection_person(&self) -> Result<bool> {
 		// A Run executing for another Home has no authority here to look the chain root up;

@@ -291,6 +291,8 @@ fn request_body_limit(method: &http::Method, path: &str) -> usize {
 		|| (method == http::Method::PUT && draft)
 	{
 		12 * 1024 * 1024
+	} else if method == http::Method::POST && path == "/api/app" {
+		aidash_domain::collections::MAX_VALUE_BYTES
 	} else if method == http::Method::PUT
 		&& path.strip_prefix("/api/executions/").is_some_and(|path| {
 			path.split_once("/external-agent-history/")

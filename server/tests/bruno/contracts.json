@@ -64269,7 +64269,8 @@
               "node_event",
               "watcher",
               "topic",
-              "delayed"
+              "delayed",
+              "data_change"
             ],
             "type": "string"
           },
@@ -75333,6 +75334,10 @@
               "offloaded": {
                 "type": "boolean"
               },
+              "preservation_blocked": {
+                "description": "Why preserving the missing volume is blocked, from its last attempt.\nRetries continue; a person may discard the Layer meanwhile (#1710).",
+                "type": ["string", "null"]
+              },
               "readable_version": {
                 "type": ["boolean", "null"]
               },
@@ -75380,6 +75385,7 @@
               "discarded_by",
               "volume_status",
               "volume_reason",
+              "preservation_blocked",
               "readable_version"
             ],
             "type": "object"
@@ -78455,7 +78461,8 @@
               "node_event",
               "watcher",
               "topic",
-              "delayed"
+              "delayed",
+              "data_change"
             ],
             "type": "string"
           },
@@ -78534,5 +78541,35 @@
     },
     "source": "server/src/apps/workspaces/views/duty_events.rs",
     "uuid_parameters": ["event", "id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "app-graphql",
+    "path": "/api/app",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppGraphqlResponse": {
+            "properties": {
+              "data": {},
+              "errors": {
+                "items": {},
+                "type": "array"
+              },
+              "extensions": {}
+            },
+            "required": ["data"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AppGraphqlResponse"
+        }
+      }
+    },
+    "source": "server/src/apps/collections/graphql.rs",
+    "uuid_parameters": []
   }
 ]

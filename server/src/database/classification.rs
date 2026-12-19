@@ -490,6 +490,11 @@ pub const TABLES: &[Table] = &[
 	// workspaces
 	table("workspaces", "channel_attachments", TenantOwned),
 	table("workspaces", "channel_message_context", TenantOwned),
+	table("workspaces", "collections", TenantOwned),
+	table("workspaces", "collection_rules", TenantOwned),
+	table("workspaces", "collection_records", TenantOwned),
+	table("workspaces", "collection_record_versions", TenantOwned),
+	table("workspaces", "collection_unique_values", TenantOwned),
 	table("workspaces", "conversations", TenantOwned),
 	table("workspaces", "duties", TenantOwned),
 	table("workspaces", "duty_ticks", TenantOwned),

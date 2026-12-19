@@ -232,6 +232,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 		"0143_merge_topology_and_task_directive_requirements",
 	),
 	("workspaces", "0144_thread_card_relation"),
+	("workspaces", "0147_collections"),
+	("workspaces", "0148_collections_row_level_security"),
+	("workspaces", "0149_collections_state"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -476,6 +479,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 		"0143_merge_topology_and_task_directive_requirements",
 	),
 	("workspaces", "0144_thread_card_relation"),
+	("workspaces", "0147_collections"),
+	("workspaces", "0148_collections_row_level_security"),
+	("workspaces", "0149_collections_state"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -683,6 +689,9 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 		"0143_merge_topology_and_task_directive_requirements",
 	),
 	("workspaces", "0144_thread_card_relation"),
+	("workspaces", "0147_collections"),
+	("workspaces", "0148_collections_row_level_security"),
+	("workspaces", "0149_collections_state"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -761,6 +770,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 		"0143_merge_topology_and_task_directive_requirements",
 	),
 	("workspaces", "0144_thread_card_relation"),
+	("workspaces", "0147_collections"),
+	("workspaces", "0148_collections_row_level_security"),
+	("workspaces", "0149_collections_state"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -1013,10 +1025,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(
-		head("registry"),
-		["0128_merge_topology_and_external_agent_descriptor"]
-	);
+	assert_eq!(head("registry"), ["0130_collection_tools"]);
 	assert_eq!(
 		head("identity"),
 		["0181_merge_topology_and_model_relations"]
@@ -1026,7 +1035,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		head("knowledge"),
 		["0074_merge_topology_and_model_relations"]
 	);
-	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
+	assert_eq!(head("workspaces"), ["0149_collections_state"]);
 	assert_eq!(
 		head("marketplace"),
 		["0013_merge_topology_and_model_relations"]
@@ -1042,7 +1051,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		180
+		181
 	);
 	let tables = migrations
 		.iter()
@@ -2495,6 +2504,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0147_collections"),
+			("workspaces", "0148_collections_row_level_security"),
+			("workspaces", "0149_collections_state"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2812,10 +2824,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"workspaces".to_owned(),
-			"0144_thread_card_relation".to_owned()
-		)]
+		vec![("workspaces".to_owned(), "0149_collections_state".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -3186,7 +3195,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		180
+		181
 	);
 }
 
@@ -4579,6 +4588,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0147_collections"),
+			("workspaces", "0148_collections_row_level_security"),
+			("workspaces", "0149_collections_state"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -8120,6 +8132,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0147_collections"),
+			("workspaces", "0148_collections_row_level_security"),
+			("workspaces", "0149_collections_state"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -8363,6 +8378,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0147_collections"),
+			("workspaces", "0148_collections_row_level_security"),
+			("workspaces", "0149_collections_state"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -8614,6 +8632,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0147_collections"),
+			("workspaces", "0148_collections_row_level_security"),
+			("workspaces", "0149_collections_state"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -8800,6 +8821,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 				"0143_merge_topology_and_task_directive_requirements",
 			),
 			("workspaces", "0144_thread_card_relation"),
+			("workspaces", "0147_collections"),
+			("workspaces", "0148_collections_row_level_security"),
+			("workspaces", "0149_collections_state"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -11416,6 +11440,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 				"registry",
 				"0128_merge_topology_and_external_agent_descriptor",
 			),
+			("registry", "0130_collection_tools"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),
@@ -11658,6 +11683,10 @@ async fn playbook_tool_rollback_checks_registered_operations_as_a_scoped_role(
 		("playbook_draft", "0123_playbook_draft_tool"),
 		("event_emit", "0124_event_emit_tools"),
 		("queue_wave_read", "0126_queue_wave_read"),
+		("collection_create", "0130_collection_tools"),
+		("collection_rule_set", "0130_collection_tools"),
+		("record_query", "0130_collection_tools"),
+		("record_write", "0130_collection_tools"),
 	] {
 		let entry = entries
 			.iter()
