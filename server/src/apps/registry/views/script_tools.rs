@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 /// Query parameters for paginated Script tool invocation history.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct InvocationsQuery {
 	pub limit: Option<u64>,
 	#[serde(default)]
@@ -35,7 +35,7 @@ pub struct InvocationsQuery {
 }
 
 /// Request payload for directly running a Script tool version ("try it").
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TryScriptToolRequest {
 	pub node: String,
@@ -45,7 +45,7 @@ pub struct TryScriptToolRequest {
 }
 
 /// Response body describing a Script tool version's Declared Effects and schemas.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ScriptEffectsResponse {
 	pub id: String,
 	pub version: String,
@@ -61,7 +61,7 @@ pub struct ScriptEffectsResponse {
 }
 
 /// Response body listing deterministic example test receipts.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ScriptTestsResponse {
 	pub id: String,
 	pub version: String,
@@ -70,7 +70,7 @@ pub struct ScriptTestsResponse {
 }
 
 /// Response body listing invocation audit records.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ScriptInvocationsResponse {
 	pub id: String,
 	pub version: String,
@@ -78,7 +78,7 @@ pub struct ScriptInvocationsResponse {
 }
 
 /// Response body for a direct "try it" Script tool dispatch.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct TryScriptToolResponse {
 	pub invocation_id: Uuid,
 	pub status: String,

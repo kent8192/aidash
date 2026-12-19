@@ -24,7 +24,7 @@ const DEFAULT_INVOCATION_LIMIT: u64 = 50;
 const MAX_INVOCATION_LIMIT: u64 = 200;
 
 /// Pinned dependency lock bundle stored at registration time.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ScriptToolDependency {
 	pub tenant: String,
 	pub tool_id: String,
@@ -36,7 +36,7 @@ pub struct ScriptToolDependency {
 }
 
 /// Deterministic example test receipt stored for a Script tool version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ScriptToolTestReceipt {
 	pub tenant: String,
 	pub tool_id: String,
@@ -49,7 +49,7 @@ pub struct ScriptToolTestReceipt {
 }
 
 /// Lifecycle state of one Script tool invocation (ADR 0106).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum InvocationStatus {
 	Running,
@@ -107,7 +107,7 @@ pub struct NewInvocation<'a> {
 }
 
 /// Stored audit record for one Script tool invocation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct InvocationRecord {
 	pub id: Uuid,
 	pub tenant: String,
