@@ -1,0 +1,501 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  APP_IFRAME_SANDBOX,
+  BRIDGE_OPEN_TARGETS,
+  POD_READY_TIMEOUT_SECONDS,
+  WITHDRAW_UNAVAILABLE_SECONDS,
+  allUnifiedEffects,
+  appTicketErrorKey,
+  buildAppPath,
+  buildBridgeContext,
+  buildOpenTargetRoute,
+  groupDeclaredEffects,
+  hasWriteEffect,
+  isPlacementAccessibleInNode,
+  isSafeAppOrigin,
+  isValidExpectedOrigin,
+  normalizeAppSubPath,
+  parseAppPath,
+  parseSettingsValidationErrors,
+  sortRecentPlacements,
+  validateBridgeMessage,
+} from "../src/tenant-apps/model.ts";
+
+const APP_ORIGIN = "https://plc-abc123.aidashusercontent.app";
+const DASHBOARD_ORIGIN = "https://dashboard.aidash.example";
+
+function makePlacement(overrides = {}) {
+  return {
+    id: "plc-1",
+    app_id: "acme/collection-view",
+    app_name: { en: "Collection view", ja: "コレクションビュー" },
+    source: "builtin",
+    scope: "node",
+    node: "main",
+    allowed_nodes: [],
+    name: "Invoices",
+    origin: APP_ORIGIN,
+    settings: {},
+    viewer_restriction: null,
+    pinned: false,
+    serving_version: "1.0.0",
+    pod_status: "running",
+    last_opened_at: null,
+    updated_at: "2026-12-19T00:00:00Z",
+    revision: 1,
+    ...overrides,
+  };
+}
+
+test("iframe sandbox constant allows required capabilities and forbids top-level navigation", () => {
+  assert.equal(
+    APP_IFRAME_SANDBOX,
+    "allow-scripts allow-same-origin allow-forms allow-popups allow-downloads",
+  );
+  const tokens = APP_IFRAME_SANDBOX.split(" ");
+  assert.equal(tokens.includes("allow-top-navigation"), false);
+  assert.equal(
+    tokens.includes("allow-top-navigation-by-user-activation"),
+    false,
+  );
+  assert.equal(WITHDRAW_UNAVAILABLE_SECONDS, 60);
+  assert.equal(POD_READY_TIMEOUT_SECONDS, 120);
+});
+
+test("buildAppPath and parseAppPath round-trip root, nested paths, and encoded identifiers", () => {
+  const root = buildAppPath("main", "plc-1", "/");
+  assert.equal(root, "/nodes/main/apps/plc-1");
+  assert.deepEqual(parseAppPath(root), {
+    node: "main",
+    placementId: "plc-1",
+    subPath: "/",
+  });
+
+  const nested = buildAppPath("main", "plc-1", "/board/q4");
+  assert.equal(nested, "/nodes/main/apps/plc-1/board/q4");
+  assert.deepEqual(parseAppPath(nested), {
+    node: "main",
+    placementId: "plc-1",
+    subPath: "/board/q4",
+  });
+
+  const withSpaces = buildAppPath("team node", "plc/1", "items/42");
+  assert.deepEqual(parseAppPath(withSpaces), {
+    node: "team node",
+    placementId: "plc/1",
+    subPath: "/items/42",
+  });
+
+  const withQuery = buildAppPath("main", "plc-1", "/items/42?tab=edit#top");
+  assert.equal(withQuery, "/nodes/main/apps/plc-1/items/42?tab=edit");
+
+  assert.throws(() => buildAppPath("", "plc-1", "/"));
+  assert.throws(() => buildAppPath("main", "", "/"));
+  assert.throws(() => buildAppPath("main", "plc-1", "/../../secret"));
+  assert.throws(() => buildAppPath("main", "plc-1", "https://evil.example"));
+  assert.throws(() => buildAppPath("main", "plc-1", "//evil.example"));
+});
+
+test("parseAppPath and normalizeAppSubPath reject traversal, schemes, backslashes, and malformed encoding", () => {
+  assert.equal(parseAppPath("/collaboration"), null);
+  assert.equal(parseAppPath("/nodes/main/apps"), null);
+  assert.equal(parseAppPath("/nodes/../apps/plc-1"), null);
+  assert.equal(parseAppPath("/nodes/main/apps/plc-1/../other"), null);
+  assert.equal(parseAppPath("/nodes/main/apps/%E0%A4%A"), null);
+  assert.equal(parseAppPath("/nodes/main/apps/plc-1/a\\b"), null);
+  assert.equal(parseAppPath("/nodes/main/apps/plc-1/\n"), null);
+
+  assert.equal(normalizeAppSubPath(""), "/");
+  assert.equal(normalizeAppSubPath("."), "/");
+  assert.equal(normalizeAppSubPath("/./items/./1"), "/items/1");
+  assert.equal(normalizeAppSubPath("/items/%2e%2e/secret"), null);
+  assert.equal(normalizeAppSubPath("javascript:alert(1)"), null);
+  assert.equal(normalizeAppSubPath("//evil.example/path"), null);
+});
+
+test("origin helpers enforce canonical isolated origins", () => {
+  assert.equal(isValidExpectedOrigin(APP_ORIGIN), true);
+  assert.equal(isValidExpectedOrigin("http://127.0.0.1:8080"), true);
+  assert.equal(isValidExpectedOrigin("*"), false);
+  assert.equal(isValidExpectedOrigin("null"), false);
+  assert.equal(isValidExpectedOrigin(`${APP_ORIGIN}/`), false);
+  assert.equal(isValidExpectedOrigin("javascript:alert(1)"), false);
+
+  assert.equal(isSafeAppOrigin(APP_ORIGIN, DASHBOARD_ORIGIN), true);
+  assert.equal(isSafeAppOrigin(DASHBOARD_ORIGIN, DASHBOARD_ORIGIN), false);
+  assert.equal(isSafeAppOrigin("null", DASHBOARD_ORIGIN), false);
+});
+
+test("buildBridgeContext sends only theme, locale, node, and placementId (never settings)", () => {
+  const input = {
+    theme: "dark",
+    locale: "ja-JP",
+    node: "main",
+    placementId: "plc-1",
+    settings: { collection: "invoices", adminOverride: true },
+  };
+  const message = buildBridgeContext(input);
+  assert.deepEqual(message, {
+    type: "aidash:context",
+    theme: "dark",
+    locale: "ja-JP",
+    node: "main",
+    placementId: "plc-1",
+  });
+  assert.equal("settings" in message, false);
+});
+
+test("validateBridgeMessage enforces strict origin equality and source matching", () => {
+  const fakeWindow = { id: "iframe-window" };
+  const otherWindow = { id: "other-window" };
+
+  const validNav = validateBridgeMessage(
+    {
+      origin: APP_ORIGIN,
+      source: fakeWindow,
+      data: { type: "aidash:navigate", path: "/board/q4?filter=open" },
+    },
+    APP_ORIGIN,
+    fakeWindow,
+  );
+  assert.deepEqual(validNav, {
+    ok: true,
+    message: { type: "aidash:navigate", path: "/board/q4?filter=open" },
+  });
+
+  const wrongOrigin = validateBridgeMessage(
+    {
+      origin: "https://other.aidashusercontent.app",
+      source: fakeWindow,
+      data: { type: "aidash:navigate", path: "/" },
+    },
+    APP_ORIGIN,
+    fakeWindow,
+  );
+  assert.deepEqual(wrongOrigin, { ok: false, reason: "origin_mismatch" });
+
+  const nullOrigin = validateBridgeMessage(
+    {
+      origin: "null",
+      data: { type: "aidash:navigate", path: "/" },
+    },
+    "null",
+  );
+  assert.deepEqual(nullOrigin, {
+    ok: false,
+    reason: "invalid_expected_origin",
+  });
+
+  const wrongSource = validateBridgeMessage(
+    {
+      origin: APP_ORIGIN,
+      source: otherWindow,
+      data: { type: "aidash:navigate", path: "/" },
+    },
+    APP_ORIGIN,
+    fakeWindow,
+  );
+  assert.deepEqual(wrongSource, { ok: false, reason: "source_mismatch" });
+});
+
+test("validateBridgeMessage rejects settings in bridge payloads and inbound-only context type", () => {
+  const topLevelSettings = validateBridgeMessage(
+    {
+      origin: APP_ORIGIN,
+      data: {
+        type: "aidash:navigate",
+        path: "/",
+        settings: { collection: "evil" },
+      },
+    },
+    APP_ORIGIN,
+  );
+  assert.deepEqual(topLevelSettings, {
+    ok: false,
+    reason: "settings_forbidden_in_bridge",
+  });
+
+  const nestedSettings = validateBridgeMessage(
+    {
+      origin: APP_ORIGIN,
+      data: {
+        type: "aidash:open",
+        target: "card",
+        id: "card-1",
+        params: { settings: "{}" },
+      },
+    },
+    APP_ORIGIN,
+  );
+  assert.deepEqual(nestedSettings, {
+    ok: false,
+    reason: "settings_forbidden_in_bridge",
+  });
+
+  const inboundContext = validateBridgeMessage(
+    {
+      origin: APP_ORIGIN,
+      data: {
+        type: "aidash:context",
+        theme: "light",
+        locale: "en-US",
+        node: "main",
+        placementId: "plc-1",
+      },
+    },
+    APP_ORIGIN,
+  );
+  assert.deepEqual(inboundContext, {
+    ok: false,
+    reason: "unsupported_message_type",
+  });
+});
+
+test("validateBridgeMessage checks all allowed aidash:open targets and rejects unsafe inputs", () => {
+  assert.deepEqual(BRIDGE_OPEN_TARGETS, [
+    "card",
+    "run",
+    "drive_version",
+    "duty_template",
+  ]);
+
+  for (const target of BRIDGE_OPEN_TARGETS) {
+    const result = validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        data: {
+          type: "aidash:open",
+          target,
+          id: `${target}-42`,
+          params: { tab: "details" },
+          extraIgnored: "should-not-pass-through",
+        },
+      },
+      APP_ORIGIN,
+    );
+    assert.deepEqual(result, {
+      ok: true,
+      message: {
+        type: "aidash:open",
+        target,
+        id: `${target}-42`,
+        params: { tab: "details" },
+      },
+    });
+  }
+
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        data: { type: "aidash:open", target: "settings", id: "abc" },
+      },
+      APP_ORIGIN,
+    ),
+    { ok: false, reason: "invalid_open_target" },
+  );
+
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        data: {
+          type: "aidash:open",
+          target: "card",
+          id: "javascript:alert(1)",
+        },
+      },
+      APP_ORIGIN,
+    ),
+    { ok: false, reason: "invalid_open_id" },
+  );
+
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        data: {
+          type: "aidash:open",
+          target: "card",
+          id: "card-1",
+          params: { constructor: "bad" },
+        },
+      },
+      APP_ORIGIN,
+    ),
+    { ok: false, reason: "forbidden_param_key" },
+  );
+
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        data: { type: "aidash:navigate", path: "../escape" },
+      },
+      APP_ORIGIN,
+    ),
+    { ok: false, reason: "unsafe_path" },
+  );
+});
+
+test("buildOpenTargetRoute returns same-origin relative routes for every target", () => {
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "card", id: "th-1" },
+      "main",
+    ),
+    "/collaboration?node=main&channel=th-1",
+  );
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "run", id: "run-9" },
+      "main",
+    ),
+    "/collaboration?node=main&focus=run-9",
+  );
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "drive_version", id: "dv-3" },
+      "main",
+    ),
+    "/collaboration?node=main&view=files&focus=dv-3",
+  );
+  assert.equal(
+    buildOpenTargetRoute(
+      { type: "aidash:open", target: "duty_template", id: "tpl-2" },
+      "main",
+    ),
+    "/settings?node=main&view=schedules&focus=tpl-2",
+  );
+});
+
+test("groupDeclaredEffects, allUnifiedEffects, and hasWriteEffect handle unified effects and bundled tools", () => {
+  const bundledTools = [
+    {
+      name: "export_csv",
+      runtime: "python",
+      declared_effects: ["records:read", "aidash:drive", "external:s3"],
+    },
+    {
+      name: "sync_status",
+      runtime: "typescript",
+      declared_effects: ["records:write", "notify"],
+    },
+  ];
+  const grouped = groupDeclaredEffects(
+    [
+      "records:read",
+      "aidash:tasks",
+      "aidash:runs",
+      "notify",
+      "model:gpt-5",
+      "agent:triage",
+      "custom:flag",
+      "aidash:tasks",
+    ],
+    bundledTools,
+    "acme/ops-app",
+  );
+
+  assert.deepEqual(grouped.records, ["records:read"]);
+  assert.deepEqual(grouped.aidashData, ["aidash:runs", "aidash:tasks"]);
+  assert.equal(grouped.notify, true);
+  assert.deepEqual(grouped.external, []);
+  assert.deepEqual(grouped.models, ["model:gpt-5"]);
+  assert.deepEqual(grouped.agents, ["agent:triage"]);
+  assert.deepEqual(grouped.other, ["custom:flag"]);
+  assert.equal(grouped.bundledTools.length, 2);
+  assert.equal(
+    grouped.bundledTools[0].qualifiedName,
+    "acme/ops-app.export_csv",
+  );
+  assert.equal(grouped.bundledTools[0].runtime, "python");
+  assert.deepEqual(grouped.bundledTools[0].effects.external, ["external:s3"]);
+  assert.equal(
+    grouped.bundledTools[1].qualifiedName,
+    "acme/ops-app.sync_status",
+  );
+  assert.equal(hasWriteEffect(grouped), true);
+
+  const readOnly = groupDeclaredEffects(["records:read", "aidash:people"]);
+  assert.equal(hasWriteEffect(readOnly), false);
+
+  assert.deepEqual(
+    allUnifiedEffects(["records:read", "notify"], bundledTools),
+    ["aidash:drive", "external:s3", "notify", "records:read", "records:write"],
+  );
+});
+
+test("placement filtering, recent sorting, validation error parsing, and ticket error classification", () => {
+  const nodeMain = makePlacement({
+    id: "p-main",
+    scope: "node",
+    node: "main",
+    last_opened_at: "2026-12-18T10:00:00Z",
+  });
+  const nodeOther = makePlacement({
+    id: "p-other",
+    scope: "node",
+    node: "ops",
+    last_opened_at: "2026-12-19T12:00:00Z",
+  });
+  const tenantAll = makePlacement({
+    id: "p-tenant-all",
+    scope: "tenant",
+    node: null,
+    allowed_nodes: [],
+    last_opened_at: "2026-12-19T08:00:00Z",
+  });
+  const tenantRestricted = makePlacement({
+    id: "p-tenant-ops",
+    scope: "tenant",
+    node: null,
+    allowed_nodes: ["ops"],
+    last_opened_at: null,
+  });
+
+  assert.equal(isPlacementAccessibleInNode(nodeMain, "main"), true);
+  assert.equal(isPlacementAccessibleInNode(nodeOther, "main"), false);
+  assert.equal(isPlacementAccessibleInNode(tenantAll, "main"), true);
+  assert.equal(isPlacementAccessibleInNode(tenantRestricted, "main"), false);
+  assert.equal(isPlacementAccessibleInNode(tenantRestricted, "ops"), true);
+
+  const sorted = sortRecentPlacements([
+    nodeMain,
+    nodeOther,
+    tenantAll,
+    tenantRestricted,
+  ]);
+  assert.deepEqual(
+    sorted.map((item) => item.id),
+    ["p-other", "p-tenant-all", "p-main"],
+  );
+
+  assert.deepEqual(
+    parseSettingsValidationErrors({
+      errors: [
+        { path: "/collection", message: "is required" },
+        "additional property not allowed",
+      ],
+    }),
+    [
+      { path: "/collection", message: "is required" },
+      { path: "/", message: "additional property not allowed" },
+    ],
+  );
+  assert.deepEqual(parseSettingsValidationErrors(null), []);
+
+  assert.equal(
+    appTicketErrorKey({ status: 403, detail: { code: "COOKIE_REQUIRED" } }),
+    "cookie_dropped",
+  );
+  assert.equal(
+    appTicketErrorKey({ status: 410, detail: { code: "APP_WITHDRAWN" } }),
+    "withdrawn",
+  );
+  assert.equal(appTicketErrorKey({ status: 403 }), "access_denied");
+  assert.equal(appTicketErrorKey({ status: 404 }), "not_found");
+  assert.equal(appTicketErrorKey({ status: 503 }), "unavailable");
+  assert.equal(appTicketErrorKey(new Error("network")), "generic");
+});

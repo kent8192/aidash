@@ -1,0 +1,407 @@
+import { expect, test, type Page } from "@playwright/test";
+import { installBearerDashboard } from "./auth-fixture";
+import { defaultNode, emptyOrgChart, tenantSubject } from "./registry-fixture";
+
+/**
+ * Mocked Playwright UI tests for Tenant Apps (#1658).
+ *
+ * Stage 3 integration note: register `"tenant-apps.spec.ts"` in
+ * `web/playwright.ui.config.ts` once `main.tsx`, `app-shell.tsx`,
+ * `collaboration/model.ts`, and `approval-review.tsx` wire up the components
+ * under `web/src/tenant-apps/`.
+ */
+
+const APP_ORIGIN = "https://plc-invoice.aidashusercontent.app";
+const NODE_ADDRESS = `aidash://node/${defaultNode.name}`;
+const NODE_FIXTURE = { ...defaultNode, address: NODE_ADDRESS };
+const SANDBOX_VALUE =
+  "allow-scripts allow-same-origin allow-forms allow-popups allow-downloads";
+
+const sampleApps = [
+  {
+    id: "acme/invoice-board",
+    source: "marketplace",
+    name: { en: "Invoice Board", ja: "請求書ボード" },
+    description: { en: "Review and track tenant invoices." },
+    versions: [
+      {
+        id: "acme/invoice-board",
+        version: "1.0.0",
+        source: "marketplace",
+        name: { en: "Invoice Board", ja: "請求書ボード" },
+        description: { en: "Initial release." },
+        declared_effects: ["records:read", "aidash:tasks"],
+        bundled_tools: [],
+        settings_schema: {
+          type: "object",
+          required: ["collection"],
+          properties: { collection: { type: "string" } },
+        },
+        approved: true,
+        withdrawn: false,
+        created_at: "2026-12-18T00:00:00Z",
+      },
+      {
+        id: "acme/invoice-board",
+        version: "2.0.0",
+        source: "marketplace",
+        name: { en: "Invoice Board", ja: "請求書ボード" },
+        description: { en: "Adds write actions and bundled tool." },
+        declared_effects: [
+          "records:read",
+          "records:write",
+          "aidash:tasks",
+          "notify",
+        ],
+        bundled_tools: [
+          {
+            name: "export_csv",
+            runtime: "python",
+            declared_effects: ["records:read", "aidash:drive"],
+          },
+        ],
+        settings_schema: {
+          type: "object",
+          required: ["collection"],
+          properties: { collection: { type: "string" } },
+        },
+        approved: true,
+        withdrawn: false,
+        created_at: "2026-12-19T00:00:00Z",
+      },
+    ],
+    serving: {
+      app_id: "acme/invoice-board",
+      version: "1.0.0",
+      pod_status: "running",
+      always_on: false,
+    },
+    placements: [
+      {
+        id: "plc-invoice",
+        app_id: "acme/invoice-board",
+        app_name: { en: "Invoice Board", ja: "請求書ボード" },
+        source: "marketplace",
+        scope: "node",
+        node: defaultNode.name,
+        allowed_nodes: [],
+        name: "Invoices Queue",
+        origin: APP_ORIGIN,
+        settings: { collection: "invoices" },
+        viewer_restriction: null,
+        pinned: false,
+        serving_version: "1.0.0",
+        pod_status: "running",
+        last_opened_at: "2026-12-19T08:00:00Z",
+        updated_at: "2026-12-19T08:00:00Z",
+        revision: 1,
+      },
+      {
+        id: "plc-directory",
+        app_id: "aidash/collection-view",
+        app_name: { en: "Collection view", ja: "コレクションビュー" },
+        source: "builtin",
+        scope: "tenant",
+        node: null,
+        allowed_nodes: [],
+        name: "Shared Directory",
+        origin: "https://plc-directory.aidashusercontent.app",
+        settings: { collection: "directory" },
+        viewer_restriction: null,
+        pinned: true,
+        serving_version: "1.0.0",
+        pod_status: "running",
+        last_opened_at: "2026-12-19T07:00:00Z",
+        updated_at: "2026-12-19T07:00:00Z",
+        revision: 1,
+      },
+    ],
+  },
+];
+
+async function mockTenantAppsDashboard(
+  page: Page,
+  options: { cookieDropped?: boolean } = {},
+) {
+  const apps = structuredClone(sampleApps);
+  const access = tenantSubject;
+  await installBearerDashboard(page, "fixture", {
+    tenant: "acme",
+    name: "alice",
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem("aidash-locale", "en-US");
+  });
+
+  const mutations: Array<{ method: string; path: string; body: unknown }> = [];
+
+  await page.route(`${APP_ORIGIN}/**`, async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "text/html",
+      body: `<!doctype html><html><body>
+        <main id="app">Embedded Tenant App</main>
+        <script>
+          window.__receivedContext = [];
+          window.addEventListener("message", (event) => {
+            if (event.data && event.data.type === "aidash:context") {
+              window.__receivedContext.push(event.data);
+            }
+          });
+        </script>
+      </body></html>`,
+    });
+  });
+
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const path = url.pathname;
+    const method = request.method();
+
+    if (path === "/api/events/stream") return route.abort();
+    if (path === "/api/session") {
+      return route.fulfill({ json: { access, node_id: NODE_ADDRESS } });
+    }
+    if (path === "/api/tenants/acme/nodes") {
+      return route.fulfill({ json: [NODE_FIXTURE] });
+    }
+    if (path === "/api/state") {
+      return route.fulfill({
+        json: {
+          access,
+          node: { id: NODE_ADDRESS },
+          deployment: {
+            id: NODE_ADDRESS,
+            endpoint: "http://localhost",
+            protocol_version: "0.1",
+            key: null,
+          },
+          registry: [],
+          threads: [],
+          tasks: [],
+          artifacts: [],
+          events: [],
+          runs: [],
+          conversations: [],
+          next_cursors: {
+            threads: null,
+            tasks: null,
+            runs: null,
+            artifacts: null,
+            human_requests: null,
+            conversations: null,
+          },
+          human_requests: [],
+          installations: [],
+        },
+      });
+    }
+    if (path.endsWith("/org-chart")) {
+      return route.fulfill({ json: emptyOrgChart });
+    }
+    if (path === "/api/tenant-apps" && method === "GET") {
+      return route.fulfill({ json: apps });
+    }
+    if (path === "/api/app-placements" && method === "GET") {
+      return route.fulfill({ json: apps.flatMap((app) => app.placements) });
+    }
+    if (path === "/api/app-placements/warm" && method === "POST") {
+      return route.fulfill({ status: 204 });
+    }
+    if (
+      path === "/api/app-placements/plc-invoice/ticket" &&
+      method === "POST"
+    ) {
+      if (options.cookieDropped) {
+        return route.fulfill({
+          status: 403,
+          json: { code: "COOKIE_REQUIRED", error: "Embedded cookie dropped" },
+        });
+      }
+      return route.fulfill({
+        json: {
+          url: `${APP_ORIGIN}/_aidash/ticket?t=one-time`,
+          origin: APP_ORIGIN,
+          expires_at: "2026-12-19T09:00:00Z",
+          pod_status: "running",
+        },
+      });
+    }
+    if (path === "/api/app-placements/plc-invoice/pin" && method === "POST") {
+      apps[0].placements[0].pinned = true;
+      mutations.push({ method, path, body: null });
+      return route.fulfill({ json: apps[0].placements[0] });
+    }
+    if (
+      path === "/api/tenant-apps/acme%2Finvoice-board/serving-version" &&
+      method === "POST"
+    ) {
+      const body = request.postDataJSON() as { version: string };
+      apps[0].serving.version = body.version;
+      mutations.push({ method, path, body });
+      return route.fulfill({ json: apps[0].serving });
+    }
+    if (
+      path === "/api/tenant-apps/acme%2Finvoice-board/always-on" &&
+      method === "PATCH"
+    ) {
+      const body = request.postDataJSON() as { always_on: boolean };
+      apps[0].serving.always_on = body.always_on;
+      mutations.push({ method, path, body });
+      return route.fulfill({ json: apps[0].serving });
+    }
+    if (path.endsWith("/withdraw") && method === "POST") {
+      const body = request.postDataJSON();
+      mutations.push({ method, path, body });
+      return route.fulfill({ status: 204 });
+    }
+
+    return route.fulfill({ json: [] });
+  });
+
+  return { mutations, apps };
+}
+
+test("Apps rail menu lists Node and Tenant placements and toggles pin", async ({
+  page,
+}) => {
+  const { mutations } = await mockTenantAppsDashboard(page);
+  await page.goto("/collaboration");
+
+  await page.getByRole("button", { name: "Apps" }).click();
+  const menu = page.getByRole("dialog", { name: "Apps menu" });
+  await expect(menu.getByText("Node apps")).toBeVisible();
+  await expect(menu.getByText("Tenant apps")).toBeVisible();
+  await expect(menu.getByText("Invoices Queue")).toBeVisible();
+  await expect(menu.getByText("Shared Directory")).toBeVisible();
+
+  await menu.getByRole("button", { name: "Pin: Invoices Queue" }).click();
+  await expect
+    .poll(() =>
+      mutations.some(
+        (entry) => entry.path === "/api/app-placements/plc-invoice/pin",
+      ),
+    )
+    .toBe(true);
+});
+
+test("embedded Tenant App enforces iframe sandbox and syncs theme and locale without settings", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page);
+  await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
+
+  const iframe = page.locator('iframe[title="Invoices Queue"]');
+  await expect(iframe).toBeVisible();
+  await expect(iframe).toHaveAttribute("sandbox", SANDBOX_VALUE);
+  const sandbox = (await iframe.getAttribute("sandbox")) ?? "";
+  expect(sandbox).not.toContain("allow-top-navigation");
+
+  const frame = page.frameLocator('iframe[title="Invoices Queue"]');
+  await expect(frame.locator("#app")).toHaveText("Embedded Tenant App");
+
+  const received = await frame.locator("body").evaluate(() => {
+    return (
+      window as unknown as {
+        __receivedContext?: Array<Record<string, unknown>>;
+      }
+    ).__receivedContext;
+  });
+  expect(received?.length).toBeGreaterThan(0);
+  const latest = received![received!.length - 1];
+  expect(latest).toMatchObject({
+    type: "aidash:context",
+    locale: "en-US",
+    node: defaultNode.name,
+    placementId: "plc-invoice",
+  });
+  expect("settings" in latest).toBe(false);
+
+  // Toggle dashboard theme and verify bridge re-syncs without settings.
+  await page
+    .getByRole("button", { name: /Switch to (light|dark) theme/ })
+    .click();
+  await expect
+    .poll(async () =>
+      frame.locator("body").evaluate(() => {
+        const list =
+          (
+            window as unknown as {
+              __receivedContext?: Array<Record<string, unknown>>;
+            }
+          ).__receivedContext ?? [];
+        return list.length;
+      }),
+    )
+    .toBeGreaterThan(received!.length);
+});
+
+test("deep-link reload restores the same app placement and sub-path", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page);
+  const deepLink = `/nodes/${defaultNode.name}/apps/plc-invoice/board/q4`;
+  await page.goto(deepLink);
+  await expect(page.locator('iframe[title="Invoices Queue"]')).toBeVisible();
+
+  await page.reload();
+  await expect(page).toHaveURL(new RegExp(deepLink));
+  await expect(page.locator('iframe[title="Invoices Queue"]')).toBeVisible();
+});
+
+test("cookie-drop fallback displays warning and offers Open in new tab", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page, { cookieDropped: true });
+  await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
+
+  await expect(
+    page.getByText("Browser dropped the app cookie in the frame"),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Open in new tab" }).first(),
+  ).toBeVisible();
+});
+
+test("Settings Apps switches Serving Version, toggles always_on, and warns on withdraw", async ({
+  page,
+}) => {
+  const { mutations } = await mockTenantAppsDashboard(page);
+  await page.goto("/settings?view=apps");
+
+  await expect(page.getByText("Serving Version")).toBeVisible();
+  await page.locator("#tenant-app-serving-version").selectOption("2.0.0");
+  await page.getByRole("button", { name: "Switch Serving Version" }).click();
+  await expect
+    .poll(() =>
+      mutations.some((entry) => entry.path.endsWith("/serving-version")),
+    )
+    .toBe(true);
+
+  await page.getByRole("checkbox", { name: "Always on" }).check();
+  await expect
+    .poll(() => mutations.some((entry) => entry.path.endsWith("/always-on")))
+    .toBe(true);
+
+  await page.getByRole("button", { name: "Withdraw" }).first().click();
+  await expect(
+    page.getByText("unavailable within 60s, data retained"),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Withdraw version" }).click();
+  await expect
+    .poll(() => mutations.some((entry) => entry.path.endsWith("/withdraw")))
+    .toBe(true);
+});
+
+test("Approval Review displays unified Declared Effects and bundled Script tools", async ({
+  page,
+}) => {
+  await mockTenantAppsDashboard(page);
+  await page.goto("/settings?view=apps");
+
+  await expect(page.getByText("Declared Effects").first()).toBeVisible();
+  await expect(page.getByText("records:write").first()).toBeVisible();
+  await expect(page.getByText("aidash:tasks").first()).toBeVisible();
+  await expect(page.getByText("acme/invoice-board.export_csv")).toBeVisible();
+});
