@@ -1,0 +1,426 @@
+import { buildMergePatch, createHandler, escapeHtml } from "./server.ts";
+
+const RECORD_ID = "11111111-1111-4111-8111-111111111111";
+
+function assert(
+  condition: unknown,
+  message = "expected condition to be truthy",
+): asserts condition {
+  if (!condition) throw new Error(`Assertion failed: ${message}`);
+}
+
+function assertEquals<T>(actual: T, expected: T, message = ""): void {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  if (a !== e) {
+    throw new Error(`${message ? message + ": " : ""}expected ${e}, got ${a}`);
+  }
+}
+
+interface RecordedCall {
+  query: string;
+  variables: Record<string, unknown>;
+  token: string | null;
+}
+
+function makeMockFetch(
+  placement: Record<string, unknown>,
+  resolver: (query: string, variables: Record<string, unknown>) => Response,
+): { calls: RecordedCall[]; fetch: typeof globalThis.fetch } {
+  const calls: RecordedCall[] = [];
+  const fetchFn: typeof globalThis.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.toString();
+    assert(url.endsWith("/api/app"), `expected /api/app call, got ${url}`);
+    const headers = new Headers(init?.headers);
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      query: string;
+      variables?: Record<string, unknown>;
+    };
+    calls.push({
+      query: body.query,
+      variables: body.variables ?? {},
+      token: headers.get("x-aidash-viewer-token"),
+    });
+    if (body.query.includes("placementSettings")) {
+      return Response.json({
+        data: { placementSettings: placement },
+      });
+    }
+    return resolver(body.query, body.variables ?? {});
+  };
+  return { calls, fetch: fetchFn };
+}
+
+Deno.test("escapeHtml neutralizes XSS characters", () => {
+  assertEquals(
+    escapeHtml(`<script>alert("x")</script>'&`),
+    "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;&#39;&amp;",
+  );
+});
+
+Deno.test(
+  "buildMergePatch preserves sibling nested fields and rejects __proto__",
+  () => {
+    assertEquals(buildMergePatch("meta.owner", "alice"), {
+      meta: { owner: "alice" },
+    });
+    let threw = false;
+    try {
+      buildMergePatch("__proto__.polluted", true);
+    } catch {
+      threw = true;
+    }
+    assert(threw, "expected prototype pollution segment to throw");
+  },
+);
+
+Deno.test(
+  "rejects requests without viewer token and never leaks token",
+  async () => {
+    const mock = makeMockFetch(
+      {
+        node: "node-a",
+        name: "Items",
+        settings: { view: "table", collection: "items" },
+      },
+      () => Response.json({ data: {} }),
+    );
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mock.fetch,
+    });
+    const res = await handler(new Request("http://app.local/view"));
+    assertEquals(res.status, 401);
+    assertEquals(mock.calls.length, 0);
+  },
+);
+
+Deno.test(
+  "table view ignores spoofed query settings and escapes Record XSS payloads",
+  async () => {
+    const secretToken = "vt-secret-token-123";
+    const mock = makeMockFetch(
+      {
+        placementId: "p-1",
+        node: "trusted-node",
+        name: "Invoices",
+        settings: {
+          view: "table",
+          collection: "invoices",
+          fields: ["title", "meta.owner"],
+          filter: {
+            condition: {
+              field: "open",
+              value_type: "boolean",
+              op: "exact",
+              value: true,
+            },
+          },
+          sort: [{ field: "title", value_type: "text", direction: "asc" }],
+        },
+      },
+      (query, variables) => {
+        assert(query.includes("CollectionRecords"));
+        assertEquals(variables.node, "trusted-node");
+        assertEquals(variables.collectionName, "invoices");
+        assertEquals(variables.sort, [
+          { field: "title", valueType: "TEXT", direction: "ASC" },
+        ]);
+        return Response.json({
+          data: {
+            records: {
+              records: [
+                {
+                  id: RECORD_ID,
+                  collectionId: "c-1",
+                  version: 3,
+                  data: {
+                    title: `<img src=x onerror="alert(1)">`,
+                    meta: { owner: `Bob & <Team>` },
+                  },
+                  createdBy: "u1",
+                  createdAt: "2026-12-19T00:00:00Z",
+                  updatedBy: "u1",
+                  updatedAt: "2026-12-19T01:00:00Z",
+                },
+              ],
+              total: 1,
+              limit: 25,
+              offset: 0,
+            },
+          },
+        });
+      },
+    );
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mock.fetch,
+    });
+    const req = new Request(
+      `http://app.local/view?node=evil-node&collection=secrets&settings=${encodeURIComponent(
+        JSON.stringify({ view: "form", collection: "secrets" }),
+      )}`,
+      { headers: { "x-aidash-viewer-token": secretToken } },
+    );
+    const res = await handler(req);
+    const html = await res.text();
+    assertEquals(res.status, 200);
+    assertEquals(res.headers.get("x-aidash-viewer-token"), null);
+    assert(!html.includes(secretToken), "viewer token leaked into HTML");
+    assert(html.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"));
+    assert(!html.includes(`<img src=x onerror="alert(1)">`));
+    assert(html.includes("Bob &amp; &lt;Team&gt;"));
+    assert(mock.calls.every((c) => c.token === secretToken));
+  },
+);
+
+Deno.test(
+  "drawer edit posts RFC 7396 Merge Patch with expectedVersion",
+  async () => {
+    let capturedVars: Record<string, unknown> | null = null;
+    const mock = makeMockFetch(
+      {
+        node: "node-a",
+        settings: {
+          view: "table",
+          collection: "items",
+          fields: [
+            { field: "meta.owner", value_type: "text" },
+            { field: "count", value_type: "integer" },
+          ],
+        },
+      },
+      (query, variables) => {
+        assert(query.includes("updateRecord"));
+        capturedVars = variables;
+        return Response.json({
+          data: {
+            updateRecord: {
+              record: {
+                id: RECORD_ID,
+                collectionId: "c-1",
+                version: 5,
+                data: {
+                  meta: { owner: "alice", future_v2: "kept" },
+                  count: 42,
+                },
+                createdBy: "u1",
+                createdAt: "2026-12-19T00:00:00Z",
+                updatedBy: "u2",
+                updatedAt: "2026-12-19T02:00:00Z",
+              },
+              version: 5,
+              changedFields: ["meta.owner", "count"],
+            },
+          },
+        });
+      },
+    );
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mock.fetch,
+    });
+    const form = new FormData();
+    form.set("expected_version", "4");
+    form.set("f_present:meta.owner", "1");
+    form.set("f:meta.owner", "alice");
+    form.set("f_present:count", "1");
+    form.set("f:count", "42");
+    const res = await handler(
+      new Request(`http://app.local/records/${RECORD_ID}`, {
+        method: "POST",
+        headers: { "x-aidash-viewer-token": "vt-1" },
+        body: form,
+      }),
+    );
+    const html = await res.text();
+    assertEquals(res.status, 200);
+    assertEquals(capturedVars, {
+      node: "node-a",
+      collectionName: "items",
+      id: RECORD_ID,
+      expectedVersion: 4,
+      patch: { meta: { owner: "alice" }, count: 42 },
+    });
+    assert(html.includes("future_v2"));
+    assertEquals(res.headers.get("hx-trigger"), "cv-refresh");
+  },
+);
+
+Deno.test(
+  "board move returns 409 conflict banner on VERSION_CONFLICT",
+  async () => {
+    const mock = makeMockFetch(
+      {
+        node: "node-a",
+        settings: {
+          view: "board",
+          collection: "tasks",
+          board: {
+            column_field: "status",
+            columns: ["todo", "doing", "done"],
+          },
+        },
+      },
+      () =>
+        Response.json({
+          errors: [
+            {
+              message: "expected version 2, current is 3",
+              extensions: { code: "VERSION_CONFLICT" },
+            },
+          ],
+        }),
+    );
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mock.fetch,
+    });
+    const body = new URLSearchParams({ expected_version: "2", column: "done" });
+    const res = await handler(
+      new Request(`http://app.local/records/${RECORD_ID}/move`, {
+        method: "POST",
+        headers: {
+          "x-aidash-viewer-token": "vt-1",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body,
+      }),
+    );
+    const html = await res.text();
+    assertEquals(res.status, 409);
+    assert(html.includes('data-conflict="true"'));
+    assert(html.includes("Version conflict"));
+    assert(html.includes('hx-get="/view"'));
+  },
+);
+
+Deno.test("form submit calls insertRecord with coerced types", async () => {
+  let capturedVars: Record<string, unknown> | null = null;
+  const mock = makeMockFetch(
+    {
+      node: "node-a",
+      settings: {
+        view: "form",
+        collection: "experiments",
+        form: {
+          fields: [
+            { field: "name", value_type: "text", required: true },
+            { field: "score", value_type: "number" },
+            { field: "passed", value_type: "boolean", input_type: "checkbox" },
+          ],
+        },
+      },
+    },
+    (_query, variables) => {
+      capturedVars = variables;
+      return Response.json({
+        data: {
+          insertRecord: {
+            record: {
+              id: RECORD_ID,
+              collectionId: "c-1",
+              version: 1,
+              data: variables.data,
+              createdBy: "u1",
+              createdAt: "2026-12-19T00:00:00Z",
+              updatedBy: "u1",
+              updatedAt: "2026-12-19T00:00:00Z",
+            },
+            version: 1,
+            changedFields: ["name", "passed", "score"],
+          },
+        },
+      });
+    },
+  );
+  const handler = createHandler({
+    apiUrl: "http://api.aidash.internal/",
+    fetch: mock.fetch,
+  });
+  const form = new FormData();
+  form.set("f:name", "Run #1");
+  form.set("f:score", "98.5");
+  form.set("f:passed", "true");
+  const res = await handler(
+    new Request("http://app.local/records", {
+      method: "POST",
+      headers: { "x-aidash-viewer-token": "vt-1" },
+      body: form,
+    }),
+  );
+  const html = await res.text();
+  assertEquals(res.status, 200);
+  assertEquals(capturedVars, {
+    node: "node-a",
+    collectionName: "experiments",
+    data: { name: "Run #1", score: 98.5, passed: true },
+  });
+  assert(html.includes(`Created record ${RECORD_ID}`));
+});
+
+Deno.test(
+  "aggregate bars view displays non-zero skipped count explicitly",
+  async () => {
+    const mock = makeMockFetch(
+      {
+        node: "node-a",
+        settings: {
+          view: "aggregate",
+          collection: "ci-runs",
+          aggregate: {
+            group_by: [{ field: "branch", value_type: "text" }],
+            aggregates: [
+              { name: "runs", op: "count" },
+              {
+                name: "avg_ms",
+                op: "avg",
+                field: "duration_ms",
+                value_type: "number",
+              },
+            ],
+            display: "bars",
+          },
+        },
+      },
+      (query, variables) => {
+        assert(query.includes("aggregateRecords"));
+        assertEquals(variables.aggregates, [
+          { name: "runs", op: "COUNT" },
+          {
+            name: "avg_ms",
+            op: "AVG",
+            field: "duration_ms",
+            valueType: "NUMBER",
+          },
+        ]);
+        return Response.json({
+          data: {
+            aggregateRecords: [
+              {
+                groups: { branch: "main" },
+                totalCount: 10,
+                values: { runs: 10, avg_ms: 120.5 },
+                skipped: { runs: 0, avg_ms: 2 },
+              },
+            ],
+          },
+        });
+      },
+    );
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mock.fetch,
+    });
+    const res = await handler(
+      new Request("http://app.local/view", {
+        headers: { "x-aidash-viewer-token": "vt-1" },
+      }),
+    );
+    const html = await res.text();
+    assertEquals(res.status, 200);
+    assert(html.includes("cv-bar-fill"));
+    assert(html.includes("2 skipped"));
+    assert(!html.includes("0 skipped"));
+  },
+);

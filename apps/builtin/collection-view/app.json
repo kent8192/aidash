@@ -1,0 +1,436 @@
+{
+  "schema_version": 1,
+  "id": "aidash.collection-view",
+  "version": "1.0.0",
+  "name": "Collection View",
+  "description": "Built-in table, board, form, and aggregate view over a Node Collection.",
+  "source": "builtin",
+  "entry": "server.ts",
+  "static_dir": "static",
+  "declared_effects": ["records:read", "records:write"],
+  "bundled_tools": [],
+  "cdn_dependencies": [
+    {
+      "name": "htmx.org",
+      "version": "2.0.4",
+      "url": "https://cdn.jsdelivr.net/npm/htmx.org@2.0.4/dist/htmx.min.js",
+      "integrity": "sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+",
+      "crossorigin": "anonymous"
+    },
+    {
+      "name": "htmx-ext-sse",
+      "version": "2.2.4",
+      "url": "https://cdn.jsdelivr.net/npm/htmx-ext-sse@2.2.4/dist/sse.min.js",
+      "integrity": "sha384-A986SAtodyH8eg8x8irJnYUk7i9inVQqYigD6qZ9evobksGNIXfeFvDwLSHcp31N",
+      "crossorigin": "anonymous"
+    }
+  ],
+  "settings_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://aidash.internal/apps/builtin/collection-view/settings.schema.json",
+    "title": "Collection View Placement Settings",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["view", "collection"],
+    "properties": {
+      "view": {
+        "type": "string",
+        "enum": ["table", "board", "form", "aggregate"],
+        "description": "Display mode for this App Placement."
+      },
+      "collection": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_-]{0,127}$",
+        "description": "Target Collection name inside the Placement's Node."
+      },
+      "title": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Optional display heading shown at the top of the view."
+      },
+      "fields": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/fieldConfig"
+        },
+        "description": "Ordered list of Record field paths to display."
+      },
+      "filter": {
+        "$ref": "#/$defs/filterExpr",
+        "description": "Search condition using the #1655 typed query vocabulary."
+      },
+      "sort": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/sortSpec"
+        },
+        "description": "Ordered list of typed sort specifications."
+      },
+      "page_size": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Number of rows per page in table view."
+      },
+      "board": {
+        "$ref": "#/$defs/boardSettings"
+      },
+      "form": {
+        "$ref": "#/$defs/formSettings"
+      },
+      "aggregate": {
+        "$ref": "#/$defs/aggregateSettings"
+      }
+    },
+    "allOf": [
+      {
+        "if": {
+          "properties": {
+            "view": {
+              "const": "board"
+            }
+          }
+        },
+        "then": {
+          "required": ["board"]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "view": {
+              "const": "form"
+            }
+          }
+        },
+        "then": {
+          "required": ["form"]
+        }
+      },
+      {
+        "if": {
+          "properties": {
+            "view": {
+              "const": "aggregate"
+            }
+          }
+        },
+        "then": {
+          "required": ["aggregate"]
+        }
+      }
+    ],
+    "$defs": {
+      "fieldPath": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^[^\\u0000-\\u001f\\u007f.]+(\\.[^\\u0000-\\u001f\\u007f.]+)*$"
+      },
+      "valueType": {
+        "type": "string",
+        "enum": ["text", "number", "integer", "boolean", "datetime"]
+      },
+      "lookupOp": {
+        "type": "string",
+        "enum": [
+          "exact",
+          "iexact",
+          "ne",
+          "contains",
+          "icontains",
+          "startswith",
+          "istartswith",
+          "endswith",
+          "iendswith",
+          "regex",
+          "iregex",
+          "gt",
+          "gte",
+          "lt",
+          "lte",
+          "range",
+          "in",
+          "not_in",
+          "isnull",
+          "isnotnull"
+        ]
+      },
+      "fieldCondition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "op"],
+        "properties": {
+          "field": {
+            "$ref": "#/$defs/fieldPath"
+          },
+          "value_type": {
+            "$ref": "#/$defs/valueType"
+          },
+          "op": {
+            "$ref": "#/$defs/lookupOp"
+          },
+          "value": {},
+          "values": {
+            "type": "array"
+          },
+          "range": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2
+          }
+        }
+      },
+      "filterExpr": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["and"],
+            "properties": {
+              "and": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/filterExpr"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["or"],
+            "properties": {
+              "or": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/filterExpr"
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["not"],
+            "properties": {
+              "not": {
+                "$ref": "#/$defs/filterExpr"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["condition"],
+            "properties": {
+              "condition": {
+                "$ref": "#/$defs/fieldCondition"
+              }
+            }
+          }
+        ]
+      },
+      "sortSpec": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "value_type", "direction"],
+        "properties": {
+          "field": {
+            "$ref": "#/$defs/fieldPath"
+          },
+          "value_type": {
+            "$ref": "#/$defs/valueType"
+          },
+          "direction": {
+            "type": "string",
+            "enum": ["asc", "desc"]
+          }
+        }
+      },
+      "fieldConfig": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/fieldPath"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["field"],
+            "properties": {
+              "field": {
+                "$ref": "#/$defs/fieldPath"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1
+              },
+              "value_type": {
+                "$ref": "#/$defs/valueType"
+              }
+            }
+          }
+        ]
+      },
+      "boardSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["column_field"],
+        "properties": {
+          "column_field": {
+            "$ref": "#/$defs/fieldPath"
+          },
+          "columns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "title_field": {
+            "$ref": "#/$defs/fieldPath"
+          },
+          "subtitle_field": {
+            "$ref": "#/$defs/fieldPath"
+          },
+          "allow_unknown_column": {
+            "type": "boolean"
+          }
+        }
+      },
+      "formFieldConfig": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field"],
+        "properties": {
+          "field": {
+            "$ref": "#/$defs/fieldPath"
+          },
+          "label": {
+            "type": "string",
+            "minLength": 1
+          },
+          "value_type": {
+            "$ref": "#/$defs/valueType"
+          },
+          "input_type": {
+            "type": "string",
+            "enum": [
+              "text",
+              "textarea",
+              "number",
+              "checkbox",
+              "datetime-local",
+              "select"
+            ]
+          },
+          "required": {
+            "type": "boolean"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "placeholder": {
+            "type": "string"
+          },
+          "default_value": {}
+        }
+      },
+      "formSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["fields"],
+        "properties": {
+          "title": {
+            "type": "string"
+          },
+          "submit_label": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/formFieldConfig"
+            }
+          }
+        }
+      },
+      "groupBySpec": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["field", "value_type"],
+        "properties": {
+          "field": {
+            "$ref": "#/$defs/fieldPath"
+          },
+          "value_type": {
+            "$ref": "#/$defs/valueType"
+          }
+        }
+      },
+      "aggregateSpec": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "op"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "op": {
+            "type": "string",
+            "enum": ["count", "sum", "avg", "min", "max"]
+          },
+          "field": {
+            "$ref": "#/$defs/fieldPath"
+          },
+          "value_type": {
+            "$ref": "#/$defs/valueType"
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "op": {
+                  "enum": ["sum", "avg", "min", "max"]
+                }
+              }
+            },
+            "then": {
+              "required": ["field", "value_type"]
+            }
+          }
+        ]
+      },
+      "aggregateSettings": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["aggregates"],
+        "properties": {
+          "group_by": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/groupBySpec"
+            }
+          },
+          "aggregates": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/aggregateSpec"
+            }
+          },
+          "display": {
+            "type": "string",
+            "enum": ["numbers", "bars"]
+          },
+          "include_zero_skipped": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}
