@@ -1418,6 +1418,35 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         self.assertIn("teams.rs:1:", errors[0])
 
 
+class SideEffectStateTests(unittest.TestCase):
+    def test_raw_state_predicates_only_at_targeted_seams(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/execution/repositories/operations.rs", """
+            if op.state == "prepared" {}
+            matches!(operation.state.as_str(), "running" | "submitted");
+            Expr::col(("core_operations", "state")).eq("cancelled");
+            query.from("core_operations").and_where(Expr::col("state")
+                .is_in(["submitted", "cancelling"]));
+        """).write("crates/application/src/approvals.rs", """
+            if record.state != "pending" {}
+            query.from("core_records").and_where(Expr::col("state").eq(Expr::value("approved")));
+            if approval.state == "approved" {}
+            Expr::col(("approvals", "state")).ne("revoked");
+        """).commit()
+        self.assertEqual(len(static_checks.check_side_effect_states(tree.root)), 8)
+        tree.write("server/src/apps/execution/repositories/operations.rs", """
+            if op.state == OperationState::Prepared {}
+            Expr::col(("core_operations", "state")).eq(OperationState::Running.as_str());
+            if pod.state == "running" {}
+            // if op.state == "running" {}
+        """).write("crates/application/src/approvals.rs", """
+            if record.approval_state()? == ApprovalState::Pending {}
+            if task.state == "pending" {}
+        """)
+        self.assertEqual(static_checks.check_side_effect_states(tree.root), [])
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

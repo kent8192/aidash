@@ -1786,7 +1786,51 @@ def check_transient_retries(root):
     return errors
 
 
+def check_side_effect_states(root):
+    """Catch raw predicates at the Operation and Approval persistence seams (#1934)."""
+    errors = []
+    rules = []
+    for table, receiver, variants in [
+        ("core_operations", "op|operation", "prepared|submitted|running|cancelling|completed|failed|cancelled|withdrawn|uncertain"),
+        ("approvals", "approval", "pending|awaiting_home|approved|consumed|denied|revoked|closed|expired|blocked|attempted|active|completed|failed|uncertain"),
+    ]:
+        literal = rf"""["'](?:{variants})["']"""
+        predicate = (
+            r"(?:[!=]=?|,|\.(?:eq|ne|is_in|is_not_in)\s*\(\s*\[?)\s*"
+            rf"(?:(?:\w+::)*Expr::(?:value|val)\(\s*)?{literal}"
+        )
+        field = rf"\b(?:{receiver}|{table})\.state(?:\.as_str\(\))?\s*"
+        column = r'(?:Alias::new\(\s*)?"state"\s*\)*\s*'
+        rules.append((table, re.compile(field + predicate),
+                      re.compile(rf'"{table}"[^;]{{0,1200}}?{column}{predicate}'),
+                      re.compile(rf'(?:\b(?:record|row|self)\.state(?:\.as_str\(\))?\s*|{column}){predicate}')))
+    for rel in tracked(root, "server/src/*.rs", "crates/*/src/*.rs"):
+        if is_test_rs(rel) or "/migrations/" in rel:
+            continue
+        source = (root / rel).read_text()
+        if "state" not in source or not (
+            "core_operations" in source or "approvals" in source
+            or any(name in source for name in ("op.state", "operation.state", "approval.state"))
+            or re.search(r"/(?:operations|approvals)(?:/|\.rs$)", rel)
+        ):
+            continue
+        code = _without_test_module(strip_rust_comments(source))
+        for table, field, query, local in rules:
+            module = table.removeprefix("core_")
+            patterns = [field]
+            if f"/{module}/" in rel or rel.endswith(f"/{module}.rs"):
+                patterns.append(local)
+            else:
+                patterns.append(query)
+            for pattern in patterns:
+                for match in pattern.finditer(code):
+                    line = code.count("\n", 0, match.end()) + 1
+                    errors.append(f"{rel}:{line}: use a typed {table}.state predicate (#1934)")
+    return errors
+
+
 CHECKS = {
+    "side-effect-states": check_side_effect_states,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,
