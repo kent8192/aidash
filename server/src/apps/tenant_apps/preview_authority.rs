@@ -251,9 +251,9 @@ async fn authorize_session_and_placement(
 pub async fn handle_app(
 	store: &Store,
 	domain: &str,
-	signing_key: &[u8; 32],
+	signing_key: Option<&[u8; 32]>,
 	builtins: &[BuiltinAppPackage],
-	pod_resolver: &dyn AppPodResolver,
+	pod_resolver: Option<&dyn AppPodResolver>,
 	cdn_allowlist: &[String],
 	host: &str,
 	cookie: &str,
@@ -293,6 +293,18 @@ pub async fn handle_app(
 		}));
 	}
 
+	let Some(pod_resolver) = pod_resolver else {
+		return Err(Error::Unavailable(
+			"App Pod runtime is not configured for this preview gateway".into(),
+		)
+		.into());
+	};
+	let Some(signing_key) = signing_key else {
+		return Err(Error::Unavailable(
+			"App API signing key is not configured for this preview gateway".into(),
+		)
+		.into());
+	};
 	let upstream = pod_resolver
 		.resolve_upstream(
 			&ctx.tenant,

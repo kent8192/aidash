@@ -197,9 +197,10 @@ mod tests {
 		"event_cancel",
 		"record_query",
 		"record_write",
+		"app_find",
+		"app_request",
+		"app_place",
 	];
-	// Pending registration from #1658 / #1866; move into MENTIONED_TOOLS once merged.
-	const PENDING_APP_TOOLS: &[&str] = &["app_find", "app_request", "app_place"];
 
 	#[test]
 	fn configuring_apps_and_scripts_body_fits_within_2048_bytes() {
@@ -230,9 +231,6 @@ mod tests {
 				aidash_domain::tool::providers::core_provider(tool).is_some(),
 				"tool {tool} referenced by configuring-apps-and-scripts has no core provider"
 			);
-		}
-		for app_tool in PENDING_APP_TOOLS {
-			assert!(all_text.contains(app_tool), "{app_tool}");
 		}
 	}
 

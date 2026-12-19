@@ -15,6 +15,7 @@ import {
   ChevronRight,
   FolderPlus,
   KeyRound,
+  LayoutGrid,
   Menu,
   MessagesSquare,
   Moon,
@@ -62,6 +63,9 @@ import {
 } from "../collaboration/model";
 import { cn } from "../lib/utils";
 import { NotificationBell } from "../notifications";
+import { tenantAppsCopy } from "../tenant-apps/copy";
+import type { AppPlacement } from "../tenant-apps/model";
+import { AppsRailMenu, PinnedAppButtons } from "../tenant-apps/rail-menu";
 import { useNodes } from "../nodes";
 import { apiFetch } from "../transport";
 import type { Theme } from "../theme";
@@ -107,6 +111,7 @@ const settingsIcons: Record<
   approvals: ShieldCheck,
   schedules: CalendarClock,
   siteSignins: LogIn,
+  apps: LayoutGrid,
 };
 const railButton =
   "relative grid size-10 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors duration-150 hover:bg-surface hover:text-foreground aria-expanded:bg-surface aria-expanded:text-foreground [&_svg]:size-[18px]";
@@ -122,6 +127,7 @@ function useSectionLabel() {
     creator: copy.creator,
     trust: copy.trust,
     settings: collaborationCopy[locale].settings,
+    apps: tenantAppsCopy[locale].apps,
   };
   return labels;
 }
@@ -183,7 +189,11 @@ function SettingsLinks({
               onClick={() => select(value)}
             >
               <Icon aria-hidden />
-              {value === "node" ? copy.general : t(value)}
+              {value === "node"
+                ? copy.general
+                : value === "apps"
+                  ? tenantAppsCopy[locale].apps
+                  : t(value)}
             </button>
           );
         })}
@@ -216,6 +226,7 @@ export function AppShell({
   prepareChannel,
   account,
   theme,
+  apps,
   children,
 }: {
   section: Destination;
@@ -246,6 +257,14 @@ export function AppShell({
   prepareChannel: () => void;
   account: Account;
   theme: Theme;
+  apps?: {
+    node: string;
+    placements: readonly AppPlacement[];
+    activePlacementId?: string;
+    onOpenPlacement: (placement: AppPlacement) => void;
+    onTogglePin: (placement: AppPlacement) => Promise<void> | void;
+    onMenuOpen?: () => void;
+  };
   children: ReactNode;
 }) {
   const { locale } = useI18n();
@@ -433,6 +452,32 @@ export function AppShell({
         <nav aria-label={copy.primaryNavigation} className="contents">
           {destinations.map((item) => destinationButton(item, false))}
         </nav>
+        {apps && !deploymentAdministrator && (
+          <>
+            <span aria-hidden className="my-1.5 h-px w-5 bg-border" />
+            <AppsRailMenu
+              placements={apps.placements}
+              node={apps.node}
+              activePlacementId={apps.activePlacementId}
+              onOpenPlacement={(placement) => {
+                closeMenus();
+                apps.onOpenPlacement(placement);
+              }}
+              onTogglePin={apps.onTogglePin}
+              onMenuOpen={apps.onMenuOpen}
+              onManageApps={() => navigate("settings", { settings: "apps" })}
+            />
+            <PinnedAppButtons
+              placements={apps.placements}
+              node={apps.node}
+              activePlacementId={apps.activePlacementId}
+              onOpenPlacement={(placement) => {
+                closeMenus();
+                apps.onOpenPlacement(placement);
+              }}
+            />
+          </>
+        )}
         <div className="mt-auto flex flex-col items-center gap-1">
           <NotificationBell className={railButton} />
           <Popover open={settingsOpen} onOpenChange={setSettingsOpen}>

@@ -32,17 +32,12 @@ use aidash_domain::{
 		origin as canonical_origin,
 	},
 };
-use base64::{
-	Engine,
-	engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Duration, Utc};
-use hmac::{Hmac, Mac};
 use reinhardt::{Response, StatusCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -50,8 +45,6 @@ use uuid::Uuid;
 pub const VIEWER_TOKEN_SECONDS: i64 = 60;
 /// Lookback window for App Pod pre-warming on app list open (#1658 d17).
 pub const RECENT_WARM_DAYS: i64 = 7;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Structured error envelope matching `web/src/tenant-apps/model.ts`.
 #[derive(Debug, thiserror::Error)]
@@ -364,15 +357,14 @@ pub trait AppPodLifecycleHook: Send + Sync {
 	);
 }
 
-/// Derives the HMAC-SHA256 Viewer Token signing key from `core.secret_key` / `transaction_seed_key`.
+/// Derives the HMAC-SHA256 Viewer Token signing key via `collections::scope_token`
+/// so Viewer Tokens, Script tokens, and `boundary.rs` share one key and format.
 pub fn derive_viewer_token_key(seed_key: &[u8; 32]) -> Result<[u8; 32]> {
-	let mut mac = HmacSha256::new_from_slice(seed_key)
-		.map_err(|_| Error::Invalid("invalid viewer token seed key".into()))?;
-	mac.update(b"aidash/viewer-token/1");
-	Ok(mac.finalize().into_bytes().into())
+	crate::apps::collections::scope_token::signing_key_from_seed(seed_key)
 }
 
-/// Strips write/notify effects when minting a read-only GET/HEAD Viewer Token (#1658 d10).
+/// Strips mutating and side-effecting effects when minting a read-only GET/HEAD
+/// Viewer Token (#1658 d10).
 pub fn narrow_effects_for_method(effects: &DeclaredEffects, read_only: bool) -> DeclaredEffects {
 	if !read_only {
 		return effects.clone();
@@ -381,47 +373,52 @@ pub fn narrow_effects_for_method(effects: &DeclaredEffects, read_only: bool) -> 
 		effects
 			.iter()
 			.filter(|effect| {
-				!matches!(
+				matches!(
 					effect,
-					DeclaredEffect::RecordsWrite | DeclaredEffect::Notify
+					DeclaredEffect::None
+						| DeclaredEffect::RecordsRead
+						| DeclaredEffect::AidashData(_)
 				)
 			})
 			.cloned(),
 	)
 }
 
-/// Mints a signed, 60-second Placement-scoped Viewer Token (`<payload>.<sig>`).
+/// Mints a signed, 60-second Placement-scoped Viewer Token using the unified
+/// `aidash_app_` format recognized by `POST /api/app`.
 pub fn mint_viewer_token(signing_key: &[u8; 32], claims: &AppTokenClaims) -> Result<String> {
-	let payload = serde_json::to_vec(claims)?;
-	let encoded_payload = URL_SAFE_NO_PAD.encode(payload);
-	let mut mac = HmacSha256::new_from_slice(signing_key)
-		.map_err(|_| Error::Invalid("invalid viewer token signing key".into()))?;
-	mac.update(encoded_payload.as_bytes());
-	let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-	Ok(format!("{encoded_payload}.{sig}"))
+	crate::apps::collections::scope_token::mint_with_key(signing_key, claims)
 }
 
-/// Verifies a signed Viewer Token and checks its expiration against `now_ts`.
+/// Verifies a signed `aidash_app_` Viewer Token and checks its expiration against `now_ts`.
 pub fn verify_viewer_token(
 	signing_key: &[u8; 32],
 	token: &str,
 	now_ts: i64,
 ) -> Result<AppTokenClaims> {
-	let (encoded_payload, encoded_sig) = token.split_once('.').ok_or(Error::Unauthorized)?;
-	if encoded_sig.contains('.') {
+	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+	use hmac::{Hmac, Mac};
+	type HmacSha256 = Hmac<sha2::Sha256>;
+
+	let Some(rest) = token.strip_prefix(crate::apps::collections::scope_token::TOKEN_PREFIX) else {
+		return Err(Error::Unauthorized);
+	};
+	let (encoded_payload, encoded_tag) = rest.split_once('.').ok_or(Error::Unauthorized)?;
+	if encoded_tag.contains('.') {
 		return Err(Error::Unauthorized);
 	}
-	let sig = URL_SAFE_NO_PAD
-		.decode(encoded_sig)
+	let payload = URL_SAFE_NO_PAD
+		.decode(encoded_payload)
+		.map_err(|_| Error::Unauthorized)?;
+	let tag = URL_SAFE_NO_PAD
+		.decode(encoded_tag)
 		.map_err(|_| Error::Unauthorized)?;
 	let mut mac = HmacSha256::new_from_slice(signing_key)
 		.map_err(|_| Error::Invalid("invalid viewer token signing key".into()))?;
-	mac.update(encoded_payload.as_bytes());
-	mac.verify_slice(&sig).map_err(|_| Error::Unauthorized)?;
-	let bytes = URL_SAFE_NO_PAD
-		.decode(encoded_payload)
-		.map_err(|_| Error::Unauthorized)?;
-	let claims: AppTokenClaims = serde_json::from_slice(&bytes).map_err(|_| Error::Unauthorized)?;
+	mac.update(&payload);
+	mac.verify_slice(&tag).map_err(|_| Error::Unauthorized)?;
+	let claims: AppTokenClaims =
+		serde_json::from_slice(&payload).map_err(|_| Error::Unauthorized)?;
 	if claims.caller_kind != AppCallerKind::ViewerToken || claims.exp <= now_ts {
 		return Err(Error::Unauthorized);
 	}

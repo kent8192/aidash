@@ -1347,6 +1347,14 @@ impl From<BatchOpOutcome> for BatchOpOutcomeObject {
 	}
 }
 
+#[derive(Debug, Clone, SimpleObject)]
+pub struct PlacementSettingsObject {
+	pub placement_id: Option<ID>,
+	pub node: Option<String>,
+	pub name: String,
+	pub settings: Json<Value>,
+}
+
 pub struct QueryRoot;
 
 #[Object]
@@ -1359,9 +1367,45 @@ impl QueryRoot {
 		})
 	}
 
-	async fn placement_settings(&self, ctx: &Context<'_>) -> async_graphql::Result<Json<Value>> {
+	async fn placement_settings(
+		&self,
+		ctx: &Context<'_>,
+	) -> async_graphql::Result<Option<PlacementSettingsObject>> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		Ok(Json(gql.scope.placement_settings.clone()))
+		let Some(placement) = gql.scope.placement.as_ref() else {
+			return Ok(None);
+		};
+		if let Some(placement_id) = placement.placement_id() {
+			let mut access = open_app_access(&gql.store, &gql.identity)
+				.await
+				.map_err(map_app_error)?;
+			let row = crate::apps::tenant_apps::repository::get_placement(
+				&mut **access.tx,
+				&gql.identity.tenant,
+				placement_id,
+			)
+			.await
+			.map_err(map_app_error)?;
+			let _ = access.tx.commit().await;
+			if let Some(row) = row {
+				return Ok(Some(PlacementSettingsObject {
+					placement_id: Some(ID(row.id.to_string())),
+					node: row.node,
+					name: row.name,
+					settings: Json(row.settings),
+				}));
+			}
+		}
+		let node = match placement {
+			aidash_domain::app_api::PlacementScope::Node { node, .. } => Some(node.to_string()),
+			aidash_domain::app_api::PlacementScope::Tenant { .. } => None,
+		};
+		Ok(Some(PlacementSettingsObject {
+			placement_id: placement.placement_id().map(|id| ID(id.to_string())),
+			node,
+			name: String::new(),
+			settings: Json(gql.scope.placement_settings.clone()),
+		}))
 	}
 
 	async fn tasks(

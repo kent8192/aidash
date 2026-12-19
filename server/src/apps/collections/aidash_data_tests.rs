@@ -381,13 +381,16 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	let (st, body) = graphql_token(
 		&env,
 		&alpha_token,
-		r#"query { placementSettings tasks { total } }"#,
+		r#"query { placementSettings { placementId node name settings } tasks { total } }"#,
 		json!({}),
 	)
 	.await;
 	assert_eq!(st, 200);
 	assert!(body["errors"].is_null(), "{body}");
-	assert_eq!(body["data"]["placementSettings"]["theme"], "compact");
+	assert_eq!(
+		body["data"]["placementSettings"]["settings"]["theme"],
+		"compact"
+	);
 	assert_eq!(body["data"]["tasks"]["total"], 1);
 
 	// Explicitly asking for `beta` with a Node Placement token for `alpha` is refused & audited.

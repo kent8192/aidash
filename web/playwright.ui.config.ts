@@ -41,6 +41,7 @@ export default defineConfig({
     "community-sign-in.spec.ts",
     "nodes.spec.ts",
     "approval-modes.spec.ts",
+    "tenant-apps.spec.ts",
   ],
   workers: 1,
   retries: 0,

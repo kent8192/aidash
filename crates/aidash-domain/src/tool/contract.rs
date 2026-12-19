@@ -1045,6 +1045,11 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			behavior.effect = ToolEffect::Idempotent;
 			behavior.continuation = Continuation::Wait;
 		}
+		"app_find" => {
+			behavior.effect = ToolEffect::ReadOnly;
+			behavior.tool_call_approval = false;
+			behavior.authority_change = false;
+		}
 		op if super::configurator::TOOLS.contains(&op) => {
 			behavior.effect = ToolEffect::Unsafe;
 			behavior.tool_call_approval = true;

@@ -239,6 +239,9 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0151_app_aidash_data_row_level_security"),
 	("workspaces", "0152_app_aidash_data_state"),
 	("workspaces", "0153_duty_script_tools"),
+	("workspaces", "0154_tenant_apps"),
+	("workspaces", "0155_tenant_apps_row_level_security"),
+	("workspaces", "0156_tenant_apps_state"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -333,6 +336,8 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
 	("execution", "0303_script_tool_model_calls"),
+	("execution", "0304_app_previews"),
+	("execution", "0305_app_previews_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -491,6 +496,9 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0151_app_aidash_data_row_level_security"),
 	("workspaces", "0152_app_aidash_data_state"),
 	("workspaces", "0153_duty_script_tools"),
+	("workspaces", "0154_tenant_apps"),
+	("workspaces", "0155_tenant_apps_row_level_security"),
+	("workspaces", "0156_tenant_apps_state"),
 	("execution", "0148_threads"),
 	("execution", "0149_threads_state"),
 	("execution", "0150_task_executions"),
@@ -585,6 +593,8 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
 	("execution", "0303_script_tool_model_calls"),
+	("execution", "0304_app_previews"),
+	("execution", "0305_app_previews_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -706,6 +716,9 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0151_app_aidash_data_row_level_security"),
 	("workspaces", "0152_app_aidash_data_state"),
 	("workspaces", "0153_duty_script_tools"),
+	("workspaces", "0154_tenant_apps"),
+	("workspaces", "0155_tenant_apps_row_level_security"),
+	("workspaces", "0156_tenant_apps_state"),
 	("workspaces", "0069_task_goals"),
 	("workspaces", "0070_completion_messages"),
 ];
@@ -791,6 +804,9 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("workspaces", "0151_app_aidash_data_row_level_security"),
 	("workspaces", "0152_app_aidash_data_state"),
 	("workspaces", "0153_duty_script_tools"),
+	("workspaces", "0154_tenant_apps"),
+	("workspaces", "0155_tenant_apps_row_level_security"),
+	("workspaces", "0156_tenant_apps_state"),
 	("execution", "0202_tus_uploads"),
 	("execution", "0203_tus_upload_model_state"),
 	("execution", "0204_drive_copy_contract"),
@@ -854,6 +870,8 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0301_layer_capture_relation"),
 	("execution", "0302_egress_credential_relations"),
 	("execution", "0303_script_tool_model_calls"),
+	("execution", "0304_app_previews"),
+	("execution", "0305_app_previews_state"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1044,17 +1062,17 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0134_script_tools_state"]);
+	assert_eq!(head("registry"), ["0135_app_kind_and_tools"]);
 	assert_eq!(
 		head("identity"),
 		["0181_merge_topology_and_model_relations"]
 	);
-	assert_eq!(head("execution"), ["0303_script_tool_model_calls"]);
+	assert_eq!(head("execution"), ["0305_app_previews_state"]);
 	assert_eq!(
 		head("knowledge"),
 		["0074_merge_topology_and_model_relations"]
 	);
-	assert_eq!(head("workspaces"), ["0153_duty_script_tools"]);
+	assert_eq!(head("workspaces"), ["0156_tenant_apps_state"]);
 	assert_eq!(
 		head("marketplace"),
 		["0013_merge_topology_and_model_relations"]
@@ -1070,7 +1088,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		183
+		185
 	);
 	let tables = migrations
 		.iter()
@@ -2385,15 +2403,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0304_policy_probe")
+		.get_migration("execution", "0306_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"execution".to_owned(),
-			"0303_script_tool_model_calls".to_owned()
-		)]
+		vec![("execution".to_owned(), "0305_app_previews_state".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -2530,6 +2545,9 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_duty_script_tools"),
+			("workspaces", "0154_tenant_apps"),
+			("workspaces", "0155_tenant_apps_row_level_security"),
+			("workspaces", "0156_tenant_apps_state"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -2624,6 +2642,8 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -2848,7 +2868,7 @@ async fn nonempty_generation_reads_sql_assets_and_replays_only_logical_state(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("workspaces".to_owned(), "0153_duty_script_tools".to_owned())]
+		vec![("workspaces".to_owned(), "0156_tenant_apps_state".to_owned())]
 	);
 	assert_eq!(generated.operations.len(), 1);
 	let reinhardt::db::migrations::Operation::AlterColumn {
@@ -3219,7 +3239,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		183
+		185
 	);
 }
 
@@ -4619,6 +4639,9 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_duty_script_tools"),
+			("workspaces", "0154_tenant_apps"),
+			("workspaces", "0155_tenant_apps_row_level_security"),
+			("workspaces", "0156_tenant_apps_state"),
 			("execution", "0148_threads"),
 			("execution", "0149_threads_state"),
 			("execution", "0150_task_executions"),
@@ -4713,6 +4736,8 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8088,6 +8113,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8169,6 +8196,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_duty_script_tools"),
+			("workspaces", "0154_tenant_apps"),
+			("workspaces", "0155_tenant_apps_row_level_security"),
+			("workspaces", "0156_tenant_apps_state"),
 		])
 		.await;
 	fixture.tenant_root("scratch-upgrade").await;
@@ -8339,6 +8369,8 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8420,6 +8452,9 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_duty_script_tools"),
+			("workspaces", "0154_tenant_apps"),
+			("workspaces", "0155_tenant_apps_row_level_security"),
+			("workspaces", "0156_tenant_apps_state"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -8598,6 +8633,8 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8679,6 +8716,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_duty_script_tools"),
+			("workspaces", "0154_tenant_apps"),
+			("workspaces", "0155_tenant_apps_row_level_security"),
+			("workspaces", "0156_tenant_apps_state"),
 		])
 		.await;
 	fixture.tenant_root("scratch-workspace-upgrade").await;
@@ -8872,6 +8912,9 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("workspaces", "0151_app_aidash_data_row_level_security"),
 			("workspaces", "0152_app_aidash_data_state"),
 			("workspaces", "0153_duty_script_tools"),
+			("workspaces", "0154_tenant_apps"),
+			("workspaces", "0155_tenant_apps_row_level_security"),
+			("workspaces", "0156_tenant_apps_state"),
 		])
 		.await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
@@ -9325,6 +9368,8 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9486,6 +9531,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9624,6 +9671,8 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9762,6 +9811,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10012,6 +10063,8 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 		])
 		.await;
 
@@ -10177,6 +10230,8 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10880,6 +10935,8 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0301_layer_capture_relation"),
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_script_tool_model_calls"),
+			("execution", "0304_app_previews"),
+			("execution", "0305_app_previews_state"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -11500,6 +11557,7 @@ async fn saved_topologies_become_one_task_playbooks(#[future] fresh_database: Mi
 			("registry", "0132_script_tools"),
 			("registry", "0133_script_tools_rls"),
 			("registry", "0134_script_tools_state"),
+			("registry", "0135_app_kind_and_tools"),
 			("workspaces", "0097_playbooks"),
 			("workspaces", "0098_duty_playbook_halt"),
 			("workspaces", "0137_merge_webhook_secrets_and_findings"),

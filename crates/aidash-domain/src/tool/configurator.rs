@@ -84,6 +84,9 @@ pub const TOOLS: &[&str] = &[
 	"agent_create",
 	"generation_policy_set",
 	"node_registration",
+	"app_find",
+	"app_request",
+	"app_place",
 ];
 
 /// Match literal path segments before the router decodes parameters. Every

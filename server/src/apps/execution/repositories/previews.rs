@@ -1172,6 +1172,60 @@ impl application::Authority for Gateway {
 			.await
 			.map_err(Into::into)
 	}
+	async fn app(
+		&self,
+		host: &str,
+		cookie: &str,
+		method: &str,
+		path: &str,
+	) -> aidash_application::Result<Option<aidash_application::preview::AppProxyTarget>> {
+		use std::sync::LazyLock;
+		static BUILTINS: LazyLock<Vec<crate::apps::tenant_apps::builtins::BuiltinAppPackage>> =
+			LazyLock::new(|| {
+				crate::apps::tenant_apps::builtins::load_default_builtins().unwrap_or_default()
+			});
+		let signing_key = self.runtime.as_ref().and_then(|f| {
+			crate::apps::collections::scope_token::signing_key_from_seed(
+				&f.config.transaction_seed_key,
+			)
+			.ok()
+		});
+		let cdn_allowlist = crate::apps::tenant_apps::builtins::default_cdn_allowlist();
+		crate::apps::tenant_apps::preview_authority::handle_app(
+			&self.store,
+			&self.domain,
+			signing_key.as_ref(),
+			&BUILTINS,
+			None,
+			&cdn_allowlist,
+			host,
+			cookie,
+			method,
+			path,
+		)
+		.await
+	}
+	async fn app_events(
+		&self,
+		host: &str,
+		cookie: &str,
+	) -> aidash_application::Result<Option<aidash_application::preview::AppEventStream>> {
+		use std::sync::LazyLock;
+		static BUILTINS: LazyLock<Vec<crate::apps::tenant_apps::builtins::BuiltinAppPackage>> =
+			LazyLock::new(|| {
+				crate::apps::tenant_apps::builtins::load_default_builtins().unwrap_or_default()
+			});
+		let cdn_allowlist = crate::apps::tenant_apps::builtins::default_cdn_allowlist();
+		crate::apps::tenant_apps::preview_authority::handle_app_events(
+			&self.store,
+			&self.domain,
+			&BUILTINS,
+			&cdn_allowlist,
+			host,
+			cookie,
+		)
+		.await
+	}
 }
 
 #[cfg(test)]

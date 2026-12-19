@@ -114,6 +114,21 @@ pub fn route(name: &str) -> Option<Route> {
 			"/api/tenants/{tenant}/nodes/{node}/registrations",
 			"Register another Node, or update its Peer Mapping.",
 		),
+		"app_find" => (
+			"GET",
+			"/api/apps",
+			"Find built-in and Marketplace Tenant Apps available in this Tenant.",
+		),
+		"app_request" => (
+			"POST",
+			"/api/apps/requests",
+			"Request Marketplace approval for a Tenant App version.",
+		),
+		"app_place" => (
+			"POST",
+			"/api/apps/placements",
+			"Create, update, or remove an App Placement after validating its settings schema.",
+		),
 		"agent_create" | "agent_plugin_add" | "skill_add" => (
 			"POST",
 			"/api/workbench/drafts",
@@ -258,6 +273,29 @@ fn inputs(name: &str) -> Value {
 		"generation_policy_set" => (
 			json!({"id":string,"expected_revision":integer,"spec":schemas.subschema_for::<aidash_domain::generation::policy::Spec>()}),
 			vec!["id", "expected_revision", "spec"],
+		),
+		"app_find" => (
+			json!({"query":string,"source":{"type":"string","enum":["builtin","marketplace"]}}),
+			vec![],
+		),
+		"app_request" => (
+			json!({"app_id":string,"version":string,"node":string,"reason":string}),
+			vec!["app_id", "version", "node"],
+		),
+		"app_place" => (
+			json!({
+				"action":{"type":"string","enum":["create","update","remove"]},
+				"app_id":string,
+				"scope":{"type":"string","enum":["node","tenant"]},
+				"node":string,
+				"allowed_nodes":{"type":"array","items":string},
+				"placement_id":string,
+				"name":string,
+				"settings":{"type":"object"},
+				"viewer_restriction":{"type":["object","null"]},
+				"expected_revision":integer
+			}),
+			vec!["action"],
 		),
 		_ => unreachable!("undeclared Configurator operation"),
 	};

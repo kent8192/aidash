@@ -360,7 +360,14 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		// Script tool dependency locks and example test receipts belong to the
 		// Tenant's Registry definition version, not to any Node (#1657).
 		| "script_tool_dependencies"
-		| "script_tool_tests" => Shared,
+		| "script_tool_tests"
+		// Tenant App serving versions, placements (node is nullable for Tenant
+		// Placements), audit rows, pins, and recent-open markers (#1658).
+		| "app_serving_versions"
+		| "app_placements"
+		| "app_placement_changes"
+		| "app_pins"
+		| "app_recent_opens" => Shared,
 		_ => {
 			// A reviewed build's canonical DeploymentWide classification itself
 			// proves that this table has no Node owner. New Tenant-owned tables

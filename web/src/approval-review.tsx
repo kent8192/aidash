@@ -1,6 +1,9 @@
 import { reviewDocument } from "./topology/playbook";
 import { PlaybookReading } from "./topology/playbook-view";
 import { registryGet } from "./generated/aidash";
+import { getTenantApp } from "./tenant-apps/api";
+import { AppDeclaredEffects } from "./tenant-apps/app-effects";
+import type { BundledScriptTool } from "./tenant-apps/model";
 import {
   CatalogCarryOptions,
   type ApprovalScope,
@@ -200,6 +203,37 @@ function AgentTaskModelNote({ item }: { item: ReviewItem }) {
       {t("model")}: {t("taskStartModel")}
     </Hint>
   ) : null;
+}
+
+function AppItemEffects({ item }: { item: ReviewItem }) {
+  const extended = item as ReviewItem & {
+    declared_effects?: readonly string[];
+    bundled_tools?: readonly BundledScriptTool[];
+  };
+  const hasDirect =
+    Array.isArray(extended.declared_effects) ||
+    Array.isArray(extended.bundled_tools);
+  const app = useQuery({
+    queryKey: ["tenant-app", item.reference.id],
+    queryFn: ({ signal }) => getTenantApp(item.reference.id, signal),
+    enabled: !hasDirect,
+    retry: false,
+  });
+  const version = app.data?.versions.find(
+    (candidate) => candidate.version === item.reference.version,
+  );
+  const declaredEffects =
+    extended.declared_effects ?? version?.declared_effects;
+  const bundledTools = extended.bundled_tools ?? version?.bundled_tools ?? [];
+  if (declaredEffects === undefined && bundledTools.length === 0) return null;
+  return (
+    <AppDeclaredEffects
+      appId={item.reference.id}
+      declaredEffects={declaredEffects ?? []}
+      bundledTools={bundledTools}
+      compact
+    />
+  );
 }
 
 export function ApprovalReviewPanel({
@@ -660,6 +694,7 @@ export function ApprovalReviewPanel({
               {local(item.description) && (
                 <Hint>{local(item.description)}</Hint>
               )}
+              {String(item.kind) === "app" && <AppItemEffects item={item} />}
               {comparison.previous_version && (
                 <Notice tone="warning" className="approval-consent-changes">
                   <span>
