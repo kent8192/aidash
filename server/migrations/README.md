@@ -1,5 +1,10 @@
 # Aidash native migration history
 
+For #1969, `registry/0129_internal_preinstalled_tools` extends the Registry
+descriptor validator to admit Internal Preinstalled Memory operations.
+Reinhardt has no typed operation for PostgreSQL function bodies. Reversal
+refuses to invalidate registered descriptors across Tenants.
+
 For #1606, `registry/0126_queue_wave_read` extends the PostgreSQL descriptor
 validator after `registry/0125_playbook_definition_lock`. The registered
 `queue_wave_read` operation uses the Conductor provider and the existing

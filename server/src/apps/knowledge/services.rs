@@ -25,3 +25,5 @@ pub mod memory_impact;
 
 pub(crate) mod remote_memory;
 pub(crate) mod remote_memory_models;
+
+pub(crate) mod memory_edit;

@@ -12,3 +12,7 @@ Anonymous calls are made only on Self-hosted and Dedicated Deployments. On Cloud
 
 - Ask on first use for every service. Rejected: it asks for keys a service does not need.
 - Decide per tool whether to ask first. Rejected: one rule is easier to explain and needs no table to keep current.
+
+## Amendment (2026-12-19)
+
+Under the 2026-12-19 amendment to [ADR 0187](0187-preinstalled-tools-reach-outside-and-only-their-effects-need-approval.md), Preinstalled tools include internal Aidash tools as well as external ones. This ADR's refusal-driven sign-in rule and Cloud anonymous-call exception apply only to External Preinstalled tools that authenticate to outside services; Internal Preinstalled tools (such as Built-in Memory tools in [ADR 0217](0217-built-in-memory-uses-versioned-markdown-documents-in-postgresql-navigated-without-rag.md)) use Aidash's internal Run authorization and never request external sign-in.

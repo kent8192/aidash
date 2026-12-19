@@ -23,7 +23,7 @@ pub enum ToolTier {
 	/// Executed inside a model request by its provider.
 	Provider,
 	Integration,
-	/// A Deployment-owned integration whose work reaches outside Aidash.
+	/// A Deployment-owned operation controlled by a Tenant switch (ADR 0187).
 	Preinstalled,
 	Fixture,
 }
@@ -81,6 +81,9 @@ pub fn core_provider(operation: &str) -> Option<&'static str> {
 		"file_search" | "file_read" | "apply_patch" | "attachment_copy" => "core.files@1",
 		"deliverable_note" => "core.deliverables@1",
 		"drive_publish" | "drive_publish_status" | "drive_search" | "drive_copy" => "core.drives@1",
+		op if super::preinstalled::MemoryGroup::operation(op).is_some() => {
+			super::preinstalled::MEMORY_PROVIDER
+		}
 		"memory_mutate"
 		| "memory_recall"
 		| "memory_reflect"
@@ -236,7 +239,9 @@ pub fn requires_runner(operation: &str) -> bool {
 }
 pub fn tier(operation: &str) -> Option<ToolTier> {
 	core_provider(operation)?;
-	if operation == super::preinstalled::WEB_REQUEST_OPERATION {
+	if operation == super::preinstalled::WEB_REQUEST_OPERATION
+		|| super::preinstalled::MemoryGroup::operation(operation).is_some()
+	{
 		return Some(ToolTier::Preinstalled);
 	}
 	Some(
@@ -324,6 +329,8 @@ impl ToolDescriptor {
 		let mut contract = if self.provider.starts_with("core.") {
 			if core_provider(&self.operation) != Some(self.provider.as_str())
 				|| tier(&self.operation) != Some(self.tier)
+				|| (super::preinstalled::MemoryGroup::operation(&self.operation).is_some()
+					&& self.default_alias != self.operation)
 				|| self.transport.is_some()
 			{
 				return Err(Error::Invalid(
@@ -442,6 +449,7 @@ pub fn validate_restrictions(operation: &str, narrow: &Narrowing) -> Result<()> 
 		"outbound_get" => (true, &[], &[]),
 		"workspace_read" | "thread_read" => (false, &["kind", "id"], &["max_chars"]),
 		"workspace_observe" | "thread_observe" => (false, &[], &["limit"]),
+		op if super::preinstalled::MEMORY_LOOKUP.contains(&op) => (false, &["scope"], &[]),
 		"file_search" => (false, &["scope"], &["limit"]),
 		"file_read" => (false, &["file_id", "representation"], &["max_bytes"]),
 		"file_share" => (
@@ -531,6 +539,8 @@ pub fn reserved_aliases() -> BTreeSet<&'static str> {
 		.chain(crate::registry::bindings::DEFAULT_TOOLS)
 		.chain(crate::registry::bindings::EXPOSURE_TOOLS)
 		.chain(DOCUMENT_TOOLS)
+		.chain(super::preinstalled::MEMORY_LOOKUP)
+		.chain([&super::preinstalled::MEMORY_AMEND])
 		.copied()
 		.chain([
 			crate::registry::bindings::SKILL_ASSET_READ,

@@ -1,5 +1,6 @@
 //! Context Journal persistence: the append-only original events behind the
 //! lossy `runs.context` projection, and lease-fenced Compaction Attempts.
+use crate::apps::execution::models::context_journal::RunContextJournal;
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
@@ -17,6 +18,8 @@ use reinhardt::query::{
 	UpdateStatement,
 };
 use uuid::Uuid;
+
+mod retention;
 
 /// A Subnode Run's cross-Run access is limited to the range handed to its
 /// originating Task, including work delegated by its members.
@@ -281,15 +284,8 @@ fn outcome(outcome: Outcome) -> &'static str {
 
 /// Highest journaled sequence of `run`, or 0 before its first entry.
 async fn head(tx: &mut native::Transaction, run: Uuid) -> Result<u64> {
-	let head: i64 = native::query_scalar(
-		&Query::select()
-			.expr(Expr::cust("COALESCE(MAX(seq), 0)"))
-			.from(Alias::new(EVENTS))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **tx)
-	.await?;
+	// journal_advance updates this row once per INSERT, in this transaction.
+	let head = RunContextJournal::require_events(&mut **tx, run, LockType::NoKeyUpdate).await?;
 	u64::try_from(head).map_err(|_| Error::Invalid("context journal head is negative".into()))
 }
 
@@ -500,6 +496,8 @@ impl Store {
 		from: u64,
 		through: u64,
 	) -> Result<Vec<HistoryEntry>> {
+		let mut tx = self.pool.begin(scope).await?;
+		RunContextJournal::require_events(&mut *tx, run, LockType::Share).await?;
 		let rows = native::query(
 			&Query::select()
 				.columns(["seq", "event", "digest"].map(Alias::new))
@@ -510,8 +508,9 @@ impl Store {
 				.order_by(Alias::new("seq"), Order::Asc)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(self.pool.in_scope(scope))
+		.fetch_all(&mut *tx)
 		.await?;
+		tx.commit().await?;
 		let mut entries = Vec::with_capacity(rows.len());
 		for row in rows {
 			let seq: i64 = row.try_get("seq")?;

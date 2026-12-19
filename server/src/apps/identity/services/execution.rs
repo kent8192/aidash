@@ -552,12 +552,25 @@ impl WorkerAuthority {
 			.binding_snapshot
 			.as_ref()
 			.ok_or(Error::Forbidden)?;
+		// capability_search/describe/load reconstruct specifications from the pin.
+		// Apply current Tenant switches even when the alias was already loaded.
+		let disabled = {
+			let mut access = self.access.write().await;
+			let tenant = access.identity.tenant.clone();
+			crate::apps::identity::repositories::execution_settings::get(&mut **access.tx, &tenant)
+				.await?
+				.disabled_preinstalled_tools
+		};
 		let mut contracts = std::collections::BTreeMap::new();
 		for binding in &snapshot.bindings {
 			if let Some(alias) = &binding.alias
 				&& binding.excluded_reason.is_none()
 				&& specs.contains_key(alias)
 			{
+				if aidash_domain::tool::preinstalled::disabled(&binding.identity.id, &disabled) {
+					specs.remove(alias);
+					continue;
+				}
 				let descriptor: ToolDescriptor =
 					serde_json::from_value(binding.definition.config.clone())?;
 				contracts.insert(
@@ -2455,6 +2468,26 @@ impl WorkerAuthority {
 		access.finish(result).await
 	}
 
+	pub(crate) async fn memory_amend(
+		&self,
+		store: &Store,
+		run: &Run,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		let mut access = access_for_run(store, &run.metadata(), true)
+			.await?
+			.ok_or(Error::Forbidden)?;
+		let result = async {
+			memory_run_check(&mut access, &run.metadata()).await?;
+			access
+				.ensure_thread_writable(run.thread_id, "memory.write")
+				.await?;
+			crate::apps::knowledge::services::memory_edit::local(store, &mut access, run, edit)
+				.await
+		}
+		.await;
+		access.finish(result).await
+	}
 	pub async fn memory_mutate(
 		&self,
 		store: &Store,

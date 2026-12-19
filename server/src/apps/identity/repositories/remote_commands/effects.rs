@@ -739,6 +739,23 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		.await;
 		result.map_err(Into::into)
 	}
+	async fn memory_amend(
+		&mut self,
+		grant: Uuid,
+		admission: Uuid,
+		_key: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		crate::apps::knowledge::services::memory_edit::remote(
+			&self.runtime.store,
+			self.access,
+			grant,
+			admission,
+			edit,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	async fn memory_mutate(
 		&mut self,
 		grant: Uuid,
