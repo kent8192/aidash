@@ -389,6 +389,7 @@ pub(crate) async fn withdraw(tx: &mut Tx, tenant: &str, id: Uuid, action: Kind) 
 		}
 		publish::save_locked(tx, &doc).await?;
 	}
+	super::candidates::revoke_for_source(tx, tenant, id, &action, fence.created_at).await?;
 	recovery.withdraw(id, &prior, &action).await?;
 	for owner in indexes.into_values() {
 		publish::index(

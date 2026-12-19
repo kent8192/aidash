@@ -318,3 +318,84 @@ pub struct MemoryDreamingUsage {
 	#[field]
 	pub calls: i64,
 }
+
+#[model(app_label = "knowledge", table_name = "memory_distilled_candidates")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDistilledCandidate {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub candidate_key: String,
+	#[field(field_type = "text")]
+	pub entry_kind: String,
+	#[field(field_type = "text")]
+	pub entry_id: String,
+	#[field(field_type = "text")]
+	pub entry_version: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_distilled_candidates_document_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub document: ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemoryDocument>,
+	#[field]
+	pub document_revision: i64,
+	#[field(field_type = "text")]
+	pub maturity: String,
+	#[field(field_type = "text")]
+	pub verification: String,
+	#[field(field_type = "text")]
+	pub state: String,
+	#[field(field_type = "text", null = true)]
+	pub revocation_kind: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub suspended_reason: Option<String>,
+	#[field]
+	pub admin_notice_required: bool,
+	#[field(field_type = "text", null = true)]
+	pub notice: Option<String>,
+	#[field]
+	pub contributing_nodes: Json<Value>,
+	#[field(field_type = "text")]
+	pub content_digest: String,
+	#[field]
+	pub created_at: DateTime<Utc>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
+
+#[model(
+	app_label = "knowledge",
+	table_name = "memory_distilled_candidate_sources"
+)]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDistilledCandidateSource {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_distilled_candidate_sources_candidate_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub candidate:
+		ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemoryDistilledCandidate>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_distilled_candidate_sources_source_fkey",
+		db_index = false
+	)]
+	pub source: ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemorySource>,
+	#[field]
+	pub source_revision: i64,
+	#[field(null = true)]
+	pub grant_id: Option<Uuid>,
+}

@@ -20,6 +20,17 @@ pub(super) async fn lock(tx: &mut Tx, job: &Job, path: &str) -> Result<()> {
 }
 
 async fn matches_revision(tx: &mut Tx, d: &Document, expected_revision: i64) -> Result<bool> {
+	matches_revision_lock(tx, d, expected_revision, LockType::Update).await
+}
+async fn matches_revision_share(tx: &mut Tx, d: &Document, expected_revision: i64) -> Result<bool> {
+	matches_revision_lock(tx, d, expected_revision, LockType::Share).await
+}
+async fn matches_revision_lock(
+	tx: &mut Tx,
+	d: &Document,
+	expected_revision: i64,
+	lock_type: LockType,
+) -> Result<bool> {
 	Ok(native::query(
 		&Query::select()
 			.column("id")
@@ -27,7 +38,7 @@ async fn matches_revision(tx: &mut Tx, d: &Document, expected_revision: i64) -> 
 			.and_where(Expr::col("tenant").eq(d.tenant.as_str()))
 			.and_where(Expr::col("id").eq(Expr::value(d.id)))
 			.and_where(Expr::col("revision").eq(expected_revision))
-			.lock(LockType::Update)
+			.lock(lock_type)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **tx)
@@ -144,16 +155,22 @@ pub(super) async fn commit(
 	job: &Job,
 	input: Input,
 	pages: Vec<synthesis::Page>,
-) -> Result<Attempt> {
+) -> Result<(Attempt, candidates::DraftStatus)> {
 	if !admit(tx, &job.tenant, &input.read, subject(&job.scope), true).await? {
-		return Ok(Attempt::Withdrawn);
+		return Ok((Attempt::Withdrawn, candidates::DraftStatus::Skipped));
 	}
+	let mut draft_status = candidates::DraftStatus::Skipped;
 	if !job.path.is_empty() {
 		lock(tx, job, &job.path).await?;
+		for d in &input.external_docs {
+			if !matches_revision_share(tx, d, d.revision).await? {
+				return Ok((Attempt::Changed, candidates::DraftStatus::Skipped));
+			}
+		}
 		let mut current = BTreeMap::new();
 		for mut d in input.docs {
 			if !matches_revision(tx, &d, d.revision).await? {
-				return Ok(Attempt::Changed);
+				return Ok((Attempt::Changed, candidates::DraftStatus::Skipped));
 			}
 			if d.revoked {
 				if d.metadata.0["rebuild"] == true {
@@ -184,11 +201,12 @@ pub(super) async fn commit(
 			.scalar_all(&mut **tx)
 			.await?;
 		if live.len() != current.len() || current.values().any(|d| !live.contains(&d.id)) {
-			return Ok(Attempt::Changed);
+			return Ok((Attempt::Changed, candidates::DraftStatus::Skipped));
 		}
 		let split = pages.len() > 1 || current.values().any(|d| d.metadata.0["split"] == true);
 		let digest = aidash_domain::semantic::indexing::content_digest(&job.path);
 		let mut redirects = BTreeMap::new();
+		let nodes_vec: Vec<String> = input.contributing_nodes.iter().cloned().collect();
 		for (i, page) in pages.into_iter().enumerate() {
 			let path = if split {
 				format!("parts/{}-{}.md", &digest[..32], i + 1)
@@ -212,10 +230,57 @@ pub(super) async fn commit(
 			doc.metadata.0["redirects"] = json!(redirects);
 			doc.metadata.0["edits"] = json!(page.edits);
 			doc.metadata.0["independent_evidence"] = json!(page.evidence);
-			doc.maturity = json!(page.maturity()).as_str().unwrap().into();
-			doc.verification = json!(page.verification()).as_str().unwrap().into();
+			let tenant_assessment = if input.tenant_dreaming_active {
+				doc.metadata.0["contributing_nodes"] = json!(nodes_vec);
+				let assessment = aidash_domain::memory::tacit::evaluate_tenant_maturity(
+					page.evidence,
+					&input.contributing_nodes,
+					page.contradiction,
+					input.procedure_like,
+					input.multi_task_like,
+				);
+				let initial_maturity = if assessment.maturity
+					== aidash_domain::memory::documents::KnowledgeMaturity::Candidate
+				{
+					aidash_domain::memory::documents::KnowledgeMaturity::Convention
+				} else {
+					assessment.maturity
+				};
+				doc.maturity = json!(initial_maturity).as_str().unwrap().into();
+				// Host-only Verified comes strictly from this Tenant document's
+				// own confirmed memory_amendments, never from Dreaming or Nodes.
+				let verification = if page.confirmed {
+					aidash_domain::memory::Verification::Verified
+				} else {
+					assessment.verification
+				};
+				doc.verification = json!(verification).as_str().unwrap().into();
+				Some(assessment)
+			} else {
+				doc.maturity = json!(page.maturity()).as_str().unwrap().into();
+				doc.verification = json!(page.verification()).as_str().unwrap().into();
+				None
+			};
 			write(tx, &mut doc).await?;
 			record(tx, &doc, None, &page.sources).await?;
+			if let Some(assessment) = tenant_assessment {
+				let status =
+					candidates::maybe_draft(tx, &job.tenant, &doc, &page.sources, &assessment)
+						.await?;
+				if matches!(
+					status,
+					candidates::DraftStatus::Drafted | candidates::DraftStatus::Reused
+				) {
+					doc.maturity = "candidate".into();
+					save_locked(tx, &doc).await?;
+				}
+				if matches!(status, candidates::DraftStatus::Drafted)
+					|| (matches!(status, candidates::DraftStatus::Reused)
+						&& matches!(draft_status, candidates::DraftStatus::Skipped))
+				{
+					draft_status = status;
+				}
+			}
 		}
 		for mut old in current.into_values() {
 			old.revoked = true;
@@ -224,7 +289,7 @@ pub(super) async fn commit(
 		}
 	}
 	index(tx, job).await?;
-	Ok(Attempt::Published)
+	Ok((Attempt::Published, draft_status))
 }
 
 pub(super) async fn index(tx: &mut Tx, job: &Job) -> Result<()> {

@@ -35,6 +35,7 @@ use reinhardt::{
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+pub(crate) mod candidates;
 pub(crate) mod fences;
 mod publish;
 pub(crate) use fences::{admit, delete_inputs, delivered};
@@ -171,6 +172,7 @@ async fn run_dirty(pool: &Pool, rows: Vec<native::Row>) -> Result<usize> {
 	let mut jobs = BTreeMap::new();
 	for (tenant, ids) in by_tenant {
 		let mut tx = pool.begin(&TenancyScope::tenant(&tenant)?).await?;
+		let tenant_enabled = candidates::tenant_dreaming_enabled(&mut tx, &tenant).await?;
 		for doc in documents(&mut tx, &tenant, ids).await? {
 			let scope = scope(&doc)?;
 			let path = if doc.doc_kind == "index" && doc.metadata.0["topic"].is_null() {
@@ -178,6 +180,24 @@ async fn run_dirty(pool: &Pool, rows: Vec<native::Row>) -> Result<usize> {
 			} else {
 				root(&doc)
 			};
+			if tenant_enabled
+				&& matches!(scope, MemoryScope::Node(_))
+				&& !path.is_empty()
+				&& (!doc.revoked || doc.metadata.0["rebuild"] == true)
+			{
+				jobs.insert(
+					(
+						tenant.clone(),
+						serde_json::to_string(&MemoryScope::Tenant)?,
+						path.clone(),
+					),
+					Job {
+						tenant: tenant.clone(),
+						scope: MemoryScope::Tenant,
+						path: path.clone(),
+					},
+				);
+			}
 			jobs.insert(
 				(tenant.clone(), serde_json::to_string(&scope)?, path.clone()),
 				Job {
@@ -213,6 +233,9 @@ pub(crate) async fn sweep_tenant(pool: &Pool, tenant: &str) -> Result<usize> {
 	run_dirty(pool, rows).await
 }
 async fn run(pool: &Pool, job: Job) -> Result<Attempt> {
+	run_job(pool, job).await.map(|(attempt, _)| attempt)
+}
+async fn run_job(pool: &Pool, job: Job) -> Result<(Attempt, candidates::DraftStatus)> {
 	let tenant = TenancyScope::tenant(&job.tenant)?;
 	let mut tx = pool.begin(&tenant).await?;
 	let mut input = gather(&mut tx, &job).await?;
@@ -223,7 +246,7 @@ async fn run(pool: &Pool, job: Job) -> Result<Attempt> {
 		.map_err(|_| Error::SemanticUnavailable)?;
 	let mut tx = pool.begin(&tenant).await?;
 	let result = publish::commit(&mut tx, &job, input, pages).await?;
-	if matches!(result, Attempt::Published) {
+	if matches!(result.0, Attempt::Published) {
 		tx.commit().await?
 	}
 	Ok(result)
@@ -232,9 +255,14 @@ async fn run(pool: &Pool, job: Job) -> Result<Attempt> {
 #[derive(Default)]
 struct Input {
 	docs: Vec<Document>,
+	external_docs: Vec<Document>,
 	read: Sources,
 	signal: Signal,
 	title: String,
+	contributing_nodes: BTreeSet<String>,
+	procedure_like: bool,
+	multi_task_like: bool,
+	tenant_dreaming_active: bool,
 }
 fn scoped_query(job: &Job) -> reinhardt::query::SelectStatement {
 	let mut q = Query::select();
@@ -274,11 +302,36 @@ fn scoped_query(job: &Job) -> reinhardt::query::SelectStatement {
 	}
 	q
 }
+fn note_text_signals(input: &mut Input, learning: Option<&str>, text: &str) {
+	if learning == Some("procedure") || aidash_domain::memory::tacit::is_procedure_text(text) {
+		input.procedure_like = true;
+	}
+	if aidash_domain::memory::tacit::is_multi_task_text(text) {
+		input.multi_task_like = true;
+	}
+}
+
+fn note_origin_nodes(input: &mut Input, meta: &Value) {
+	if let Some(node) = meta["origin_node"].as_str().filter(|s| !s.is_empty()) {
+		input.contributing_nodes.insert(node.to_owned());
+	}
+	if let Some(nodes) = meta["contributing_nodes"].as_array() {
+		for node in nodes.iter().filter_map(Value::as_str) {
+			if !node.is_empty() {
+				input.contributing_nodes.insert(node.to_owned());
+			}
+		}
+	}
+}
+
 async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 	let mut input = Input::default();
 	if job.path.is_empty() {
 		return Ok(input);
 	}
+	let tenant_dreaming = matches!(job.scope, MemoryScope::Tenant)
+		&& candidates::tenant_dreaming_enabled(tx, &job.tenant).await?;
+	input.tenant_dreaming_active = tenant_dreaming;
 	let mut q = scoped_query(job);
 	q.and_where(Expr::col("doc_kind").is_in(["topic", "episode", "index"]))
 		.and_where(
@@ -348,6 +401,13 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 		}
 		if !doc.revoked {
 			let refs = sources(tx, &doc).await?;
+			if tenant_dreaming
+				&& !candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await?
+			{
+				// Never leak unshared personal, Node-only grant, or restricted
+				// documents into Tenant Dreaming outputs or candidates.
+				continue;
+			}
 			input.read.extend(&refs);
 			if doc.doc_kind == "episode" {
 				input.title = meta["domain"][0]
@@ -355,12 +415,15 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 					.or_else(|| meta["action"].as_str())
 					.unwrap_or(&doc.title)
 					.into();
+				note_origin_nodes(&mut input, meta);
 				let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
 				let run = serde_json::from_value(meta["origin_run_id"].clone())?;
 				if let Some(facts) = meta["facts"].as_array() {
 					for fact in facts {
+						let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
+						note_text_signals(&mut input, fact["learning"].as_str(), text);
 						input.signal.episodes.push(Fact {
-							text: fact["text"].as_str().ok_or(Error::Forbidden)?.into(),
+							text: text.into(),
 							case,
 							run,
 							contradicted: fact["verification"] == "contradicted",
@@ -368,6 +431,7 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 						});
 					}
 				} else {
+					note_text_signals(&mut input, meta["learning"].as_str(), &doc.body);
 					input.signal.episodes.push(Fact {
 						text: doc.body.clone(),
 						case,
@@ -398,7 +462,162 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 		}
 		input.docs.push(doc);
 	}
+	if tenant_dreaming {
+		gather_node_inputs(tx, job, &mut input).await?;
+	}
 	Ok(input)
+}
+
+async fn gather_node_inputs(tx: &mut Tx, job: &Job, input: &mut Input) -> Result<()> {
+	let live_nodes = candidates::live_node_names(tx, &job.tenant).await?;
+	if live_nodes.is_empty() {
+		return Ok(());
+	}
+	let node_ids = native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("memory_documents")
+			.and_where(Expr::col("tenant").eq(job.tenant.as_str()))
+			.and_where(Expr::col("scope_kind").eq("node"))
+			.and_where(Expr::col("revoked").eq(false))
+			.and_where(Expr::col("doc_kind").is_in(["episode", "topic"]))
+			.and_where(
+				metadata("topic")
+					.eq(job.path.as_str())
+					.or(Expr::col("virtual_path").eq(job.path.as_str()))
+					.or(Expr::col("doc_kind")
+						.eq("episode")
+						.and(metadata("topic").is_null())),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **tx)
+	.await?;
+	let node_docs = documents(tx, &job.tenant, node_ids).await?;
+	let mut covered_nodes = BTreeSet::new();
+	let mut deferred_topics = Vec::new();
+	for doc in node_docs {
+		if root(&doc) != job.path {
+			continue;
+		}
+		let Some(node_name) = doc.node.clone().filter(|n| live_nodes.contains(n)) else {
+			continue;
+		};
+		if doc.doc_kind == "topic" {
+			deferred_topics.push((node_name, doc));
+			continue;
+		}
+		let refs = sources(tx, &doc).await?;
+		if !candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await? {
+			continue;
+		}
+		let meta = &doc.metadata.0;
+		if input.title.is_empty() {
+			input.title = meta["domain"][0]
+				.as_str()
+				.or_else(|| meta["action"].as_str())
+				.unwrap_or(&doc.title)
+				.into();
+		}
+		covered_nodes.insert(node_name.clone());
+		input.contributing_nodes.insert(node_name);
+		input.read.extend(&refs);
+		let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
+		let run = serde_json::from_value(meta["origin_run_id"].clone())?;
+		if let Some(facts) = meta["facts"].as_array() {
+			for fact in facts {
+				let text = fact["text"].as_str().ok_or(Error::Forbidden)?;
+				note_text_signals(input, fact["learning"].as_str(), text);
+				input.signal.episodes.push(Fact {
+					text: text.into(),
+					case,
+					run,
+					contradicted: fact["verification"] == "contradicted",
+					sources: refs.clone(),
+				});
+			}
+		} else {
+			note_text_signals(input, meta["learning"].as_str(), &doc.body);
+			input.signal.episodes.push(Fact {
+				text: doc.body.clone(),
+				case,
+				run,
+				contradicted: false,
+				sources: refs,
+			});
+		}
+		input.external_docs.push(doc);
+	}
+	for (node_name, doc) in deferred_topics {
+		let refs = sources(tx, &doc).await?;
+		if !candidates::tenant_shareable(tx, &job.tenant, &doc, &refs).await? {
+			continue;
+		}
+		let meta = &doc.metadata.0;
+		if covered_nodes.contains(&node_name) {
+			if let Some(edits) = meta["edits"].as_array()
+				&& !edits.is_empty()
+			{
+				input.contributing_nodes.insert(node_name);
+				input.read.extend(&refs);
+				for edit in edits {
+					let (_, text, edit_refs): (String, String, Sources) =
+						serde_json::from_value(edit.clone())?;
+					if !candidates::tenant_shareable(tx, &job.tenant, &doc, &edit_refs).await? {
+						continue;
+					}
+					note_text_signals(input, None, &text);
+					input.read.extend(&edit_refs);
+					input.signal.episodes.push(Fact {
+						text,
+						case: doc.id,
+						run: None,
+						contradicted: false,
+						sources: edit_refs,
+					});
+				}
+				input.external_docs.push(doc);
+			}
+			continue;
+		}
+		if input.title.is_empty() {
+			input.title = doc.title.clone();
+		}
+		let case = serde_json::from_value(meta["origin_case_id"].clone()).unwrap_or(doc.id);
+		let run = serde_json::from_value(meta["origin_run_id"].clone())?;
+		let mut pushed = false;
+		// Standalone Node topics contribute unverified extractive facts only;
+		// Node-level Verified amendments never auto-verify Tenant scope.
+		for line in doc.body.lines() {
+			let trimmed = line.trim();
+			if trimmed.is_empty() || trimmed.starts_with("Applies when:") {
+				continue;
+			}
+			let stripped_verified = trimmed.strip_prefix("[Verified] ").map(str::trim);
+			let (clean, contradicted) = match stripped_verified {
+				Some(text) => (text.to_owned(), false),
+				None => aidash_domain::memory::tacit::strip_synthesis_prefix(trimmed),
+			};
+			if clean.is_empty() {
+				continue;
+			}
+			note_text_signals(input, meta["learning"].as_str(), &clean);
+			input.signal.episodes.push(Fact {
+				text: clean,
+				case,
+				run,
+				contradicted,
+				sources: refs.clone(),
+			});
+			pushed = true;
+		}
+		if pushed {
+			input.contributing_nodes.insert(node_name);
+			input.read.extend(&refs);
+			input.external_docs.push(doc);
+		}
+	}
+	Ok(())
 }
 #[cfg(test)]
 mod tests;

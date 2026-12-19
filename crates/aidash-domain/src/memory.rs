@@ -24,6 +24,7 @@ pub mod promotion;
 pub mod recall;
 pub mod recovery;
 pub mod synthesis;
+pub mod tacit;
 
 /// Only an available, successful Tool result can support a memory fact.
 pub fn citable_tool_result(result: &serde_json::Value) -> bool {
