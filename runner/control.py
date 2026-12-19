@@ -6,6 +6,7 @@ from operation UUIDs; recovery observes those objects and never recreates a
 missing object after acceptance. No shell command runs on the controller host.
 """
 import base64
+from contextlib import contextmanager
 from datetime import datetime
 import fcntl
 import hashlib
@@ -15,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import threading
@@ -1914,6 +1916,13 @@ class Runner(AllocationJournal):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def handle_one_request(self):
+        # The peer can reset a keep-alive connection before the next request
+        # line arrives. Don't attribute that reset to the previous request.
+        self.command = None
+        with self.handle_disconnect():
+            super().handle_one_request()
+
     def authorize(self):
         workload_tls.authorize(self.connection, self.command, self.path)
 
@@ -2229,8 +2238,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(encoded)
+        self.finish_response(status, encoded)
 
     def tus_respond(self):
         """tus 1.0 receiver for Space Base blobs. Bodies are raw bytes, never JSON."""
@@ -2306,9 +2314,36 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         if status != 204:
             self.send_header('Content-Length', str(len(body) if length is None else length))
-        self.end_headers()
-        if body:
-            self.wfile.write(body)
+        self.finish_response(status, body)
+
+    def finish_response(self, status, body):
+        # end_headers flushes the buffered status and headers. Stop here on
+        # disconnect so tus_respond never tries to send a second response.
+        with self.handle_disconnect(status):
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+    def send_error(self, code, message=None, explain=None):
+        with self.handle_disconnect(code):
+            super().send_error(code, message, explain)
+
+    def handle_expect_100(self):
+        with self.handle_disconnect(100):
+            return super().handle_expect_100()
+        return False
+
+    @contextmanager
+    def handle_disconnect(self, status=None):
+        try:
+            yield
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError,
+                ssl.SSLEOFError, ssl.SSLZeroReturnError) as error:
+            self.close_connection = True
+            # Protocol errors can precede a valid request line.
+            path = urlsplit(self.path).path if self.command and self.path.startswith('/') else None
+            log.warning('runner_client_disconnected %s', runner_log.logfmt(
+                method=self.command, path=path, status=status, error=type(error).__name__))
 
     def log_request_line(self, path, status, data, started):
         # One logfmt line per request, after the status is known. Logging never fails the request.

@@ -1,7 +1,9 @@
 """Runner request lines, logfmt quoting, traceparent parsing and stale_generation detail (#1428)."""
 import http.client
+import io
 import json
 import logging
+import ssl
 import threading
 import time
 import unittest
@@ -61,7 +63,6 @@ class TraceparentTest(unittest.TestCase):
 
 class ConfigureTest(unittest.TestCase):
     def test_other_lines_carry_the_request_trace_id_and_level_follows_env(self):
-        import io
         import os
         from unittest.mock import patch
         root = logging.getLogger(runner_log.ROOT)
@@ -154,6 +155,58 @@ class DetailTest(unittest.TestCase):
             error = stale_generation('pod_ended', 'Pod ended', pod_id='p', phase=None)
         self.assertEqual(error.detail, {'reason': 'pod_ended', 'pod_id': 'p'})
         self.assertIn('stale_generation refused reason=pod_ended pod_id=p message="Pod ended"', logs.output[0])
+
+
+class ResponseDisconnectTest(unittest.TestCase):
+    def test_reset_waiting_for_next_request_does_not_blame_the_completed_request(self):
+        sock = Mock()
+        sock.makefile.return_value.readline.side_effect = [
+            b'GET /v1/activity HTTP/1.1\r\n', b'Authorization: Bearer t\r\n', b'\r\n', ConnectionResetError()]
+        server = SimpleNamespace(runner=SimpleNamespace(token='t', activity=lambda: {'busy': False}))
+        with self.assertLogs('aidash.runner.control', 'WARNING') as logs:
+            handler = Handler(sock, ('127.0.0.1', 1234), server)
+        self.assertTrue(handler.close_connection)
+        self.assertIn(b'200 OK', sock.sendall.call_args_list[0].args[0])
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn('error=ConnectionResetError', logs.output[0])
+        self.assertNotIn('/v1/activity', logs.output[0])
+        self.assertNotIn('status=', logs.output[0])
+
+    def test_disconnect_stops_writes_and_closes_keep_alive_without_a_traceback(self):
+        task = f'/v3/tasks/{uuid4()}/pods/ensure'
+        blob = f'/v3/spaces/{uuid4()}/base/blobs/{"a" * 64}'
+        pods = Mock()
+        pods.request.return_value = {'ok': True}
+        server = SimpleNamespace(runner=SimpleNamespace(token='t', task_pods=pods))
+        for method, path, status, write, error in (
+            ('POST', task, 200, 1, BrokenPipeError),
+            ('POST', task, 200, 2, ssl.SSLEOFError),
+            ('OPTIONS', blob, 204, 1, ConnectionResetError),
+            ('HEAD', blob, 412, 1, ssl.SSLZeroReturnError),
+            ('PATCH', blob, 412, 2, BrokenPipeError),
+            ('POST', task, 100, 1, ConnectionAbortedError),
+            ('PUT', task, 501, 2, ConnectionResetError),
+        ):
+            with self.subTest(method=method, status=status, write=write, error=error):
+                expect = 'Expect: 100-continue\r\n' if status == 100 else ''
+                # A queued second request exposes accidental keep-alive after a failed write.
+                request = (f'{method} {path}?secret=hidden HTTP/1.1\r\nAuthorization: Bearer t\r\n'
+                           f'{expect}Content-Length: 2\r\n\r\n{{}}GET /v3/health HTTP/1.1\r\n\r\n')
+                sock = Mock()
+                sock.makefile.return_value = io.BytesIO(request.encode())
+                sock.sendall.side_effect = [None] * (write - 1) + [
+                    error('private detail'), AssertionError('wrote again after disconnect')]
+                with self.assertLogs('aidash.runner.control', 'WARNING') as logs:
+                    handler = Handler(sock, ('127.0.0.1', 1234), server)
+                self.assertTrue(handler.close_connection)
+                self.assertEqual(sock.sendall.call_count, write)
+                self.assertEqual(len(logs.records), 1)
+                self.assertEqual(logs.records[0].levelno, logging.WARNING)
+                for field in ('runner_client_disconnected', f'method={method}', f'path={path}',
+                              f'status={status}', f'error={error.__name__}'):
+                    self.assertIn(field, logs.output[0])
+                for text in ('Traceback', 'secret', 'private detail'):
+                    self.assertNotIn(text, logs.output[0])
 
 
 class HandlerTest(unittest.TestCase):
