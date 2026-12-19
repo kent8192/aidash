@@ -121,7 +121,7 @@ const sampleApps = [
 
 async function mockTenantAppsDashboard(
   page: Page,
-  options: { cookieDropped?: boolean } = {},
+  options: { cookieDropped?: boolean; iframeCookieDropHtml?: boolean } = {},
 ) {
   const apps = structuredClone(sampleApps);
   const access = tenantSubject;
@@ -134,8 +134,29 @@ async function mockTenantAppsDashboard(
   });
 
   const mutations: Array<{ method: string; path: string; body: unknown }> = [];
+  const ticketRequests: Array<{ path: string }> = [];
 
-  await page.route(`${APP_ORIGIN}/**`, async (route) => {
+  await page.context().route(`${APP_ORIGIN}/**`, async (route) => {
+    if (options.iframeCookieDropHtml) {
+      await route.fulfill({
+        status: 403,
+        contentType: "text/html; charset=utf-8",
+        body: `<!doctype html><html><body>
+          <main data-path="/board/q4">
+            <button id="aidash-open-new-tab" type="button">Open in new tab</button>
+          </main>
+          <script>
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ type: "aidash:cookie-dropped", reason: "detected" }, "*");
+              document.getElementById("aidash-open-new-tab").addEventListener("click", () => {
+                window.parent.postMessage({ type: "aidash:cookie-dropped", reason: "open_new_tab" }, "*");
+              });
+            }
+          </script>
+        </body></html>`,
+      });
+      return;
+    }
     await route.fulfill({
       status: 200,
       contentType: "text/html",
@@ -213,6 +234,8 @@ async function mockTenantAppsDashboard(
       path === "/api/app-placements/plc-invoice/ticket" &&
       method === "POST"
     ) {
+      const body = request.postDataJSON() as { path?: string } | null;
+      ticketRequests.push({ path: body?.path ?? "/" });
       if (options.cookieDropped) {
         return route.fulfill({
           status: 403,
@@ -260,7 +283,7 @@ async function mockTenantAppsDashboard(
     return route.fulfill({ json: [] });
   });
 
-  return { mutations, apps };
+  return { mutations, apps, ticketRequests };
 }
 
 test("Apps rail menu lists Node and Tenant placements and toggles pin", async ({
@@ -365,6 +388,47 @@ test("cookie-drop fallback displays warning and offers Open in new tab", async (
   await expect(
     page.getByRole("button", { name: "Open in new tab" }).first(),
   ).toBeVisible();
+});
+
+test("iframe aidash:cookie-dropped message surfaces fallback and re-issues ticket on open_new_tab while rejecting spoofed messages", async ({
+  page,
+}) => {
+  const mockOptions = { iframeCookieDropHtml: false };
+  const { ticketRequests } = await mockTenantAppsDashboard(page, mockOptions);
+  await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice`);
+  await expect(page.locator('iframe[title="Invoices Queue"]')).toBeVisible();
+
+  await page.evaluate(() => {
+    window.postMessage(
+      { type: "aidash:cookie-dropped", reason: "detected" },
+      window.location.origin,
+    );
+  });
+  await expect(
+    page.getByText("Browser dropped the app cookie in the frame"),
+  ).toHaveCount(0);
+
+  mockOptions.iframeCookieDropHtml = true;
+  ticketRequests.length = 0;
+  const openedPages: Page[] = [];
+  page.context().on("page", (opened) => {
+    openedPages.push(opened);
+  });
+  await page.goto(`/nodes/${defaultNode.name}/apps/plc-invoice/board/q4`);
+
+  await expect(
+    page.getByText("Browser dropped the app cookie in the frame"),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reload" })).toBeVisible();
+  expect(ticketRequests).toEqual([{ path: "/board/q4" }]);
+
+  const frame = page.frameLocator('iframe[title="Invoices Queue"]');
+  await frame.locator("#aidash-open-new-tab").click();
+  await expect.poll(() => ticketRequests.length).toBe(2);
+  expect(ticketRequests[1]).toEqual({ path: "/board/q4" });
+  for (const opened of openedPages) {
+    await opened.close();
+  }
 });
 
 test("Settings Apps switches Serving Version, toggles always_on, and warns on withdraw", async ({

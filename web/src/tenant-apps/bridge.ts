@@ -2,6 +2,7 @@ import {
   buildBridgeContext,
   isValidExpectedOrigin,
   validateBridgeMessage,
+  type BridgeCookieDroppedMessage,
   type BridgeLocale,
   type BridgeOpenMessage,
   type BridgeTheme,
@@ -19,6 +20,7 @@ export type AppBridgeOptions = {
   expectedOrigin: string;
   onNavigate: (path: string) => void;
   onOpen: (message: BridgeOpenMessage) => void;
+  onCookieDropped?: (message: BridgeCookieDroppedMessage) => void;
   onRejected?: (reason: string, origin: string) => void;
 };
 
@@ -53,6 +55,11 @@ export function createAppBridge(
 
     if (result.message.type === "aidash:navigate") {
       options.onNavigate(result.message.path);
+      return;
+    }
+
+    if (result.message.type === "aidash:cookie-dropped") {
+      options.onCookieDropped?.(result.message);
       return;
     }
 

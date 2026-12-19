@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   APP_IFRAME_SANDBOX,
+  BRIDGE_COOKIE_DROPPED_REASONS,
   BRIDGE_OPEN_TARGETS,
   POD_READY_TIMEOUT_SECONDS,
   WITHDRAW_UNAVAILABLE_SECONDS,
@@ -337,6 +338,217 @@ test("validateBridgeMessage checks all allowed aidash:open targets and rejects u
     ),
     { ok: false, reason: "unsafe_path" },
   );
+});
+
+test("validateBridgeMessage accepts valid aidash:cookie-dropped payloads and rejects spoofed or malformed ones", () => {
+  assert.deepEqual(BRIDGE_COOKIE_DROPPED_REASONS, ["detected", "open_new_tab"]);
+
+  const fakeWindow = { id: "iframe-window" };
+  const otherWindow = { id: "other-window" };
+
+  for (const reason of BRIDGE_COOKIE_DROPPED_REASONS) {
+    assert.deepEqual(
+      validateBridgeMessage(
+        {
+          origin: APP_ORIGIN,
+          source: fakeWindow,
+          data: { type: "aidash:cookie-dropped", reason },
+        },
+        APP_ORIGIN,
+        fakeWindow,
+      ),
+      {
+        ok: true,
+        message: { type: "aidash:cookie-dropped", reason },
+      },
+    );
+  }
+
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        source: fakeWindow,
+        data: {
+          type: "aidash:cookie-dropped",
+          reason: "open_new_tab",
+          path: "/items/./42?tab=info#top",
+          extraIgnored: "should-not-pass-through",
+        },
+      },
+      APP_ORIGIN,
+      fakeWindow,
+    ),
+    {
+      ok: true,
+      message: {
+        type: "aidash:cookie-dropped",
+        reason: "open_new_tab",
+        path: "/items/42?tab=info",
+      },
+    },
+  );
+
+  // Spoofed origin or source.
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: "https://other.aidashusercontent.app",
+        source: fakeWindow,
+        data: { type: "aidash:cookie-dropped", reason: "detected" },
+      },
+      APP_ORIGIN,
+      fakeWindow,
+    ),
+    { ok: false, reason: "origin_mismatch" },
+  );
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: "null",
+        source: fakeWindow,
+        data: { type: "aidash:cookie-dropped", reason: "detected" },
+      },
+      APP_ORIGIN,
+      fakeWindow,
+    ),
+    { ok: false, reason: "origin_mismatch" },
+  );
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        source: fakeWindow,
+        data: { type: "aidash:cookie-dropped", reason: "detected" },
+      },
+      "*",
+      fakeWindow,
+    ),
+    { ok: false, reason: "invalid_expected_origin" },
+  );
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        source: otherWindow,
+        data: { type: "aidash:cookie-dropped", reason: "open_new_tab" },
+      },
+      APP_ORIGIN,
+      fakeWindow,
+    ),
+    { ok: false, reason: "source_mismatch" },
+  );
+
+  // Malformed payloads.
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        source: fakeWindow,
+        data: { type: "aidash:cookie-dropped" },
+      },
+      APP_ORIGIN,
+      fakeWindow,
+    ),
+    { ok: false, reason: "invalid_cookie_dropped_reason" },
+  );
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        source: fakeWindow,
+        data: { type: "aidash:cookie-dropped", reason: "reload" },
+      },
+      APP_ORIGIN,
+      fakeWindow,
+    ),
+    { ok: false, reason: "invalid_cookie_dropped_reason" },
+  );
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        source: fakeWindow,
+        data: { type: "aidash:cookie-dropped", reason: 123 },
+      },
+      APP_ORIGIN,
+      fakeWindow,
+    ),
+    { ok: false, reason: "invalid_cookie_dropped_reason" },
+  );
+  for (const badPath of [null, 123, {}]) {
+    assert.deepEqual(
+      validateBridgeMessage(
+        {
+          origin: APP_ORIGIN,
+          source: fakeWindow,
+          data: {
+            type: "aidash:cookie-dropped",
+            reason: "detected",
+            path: badPath,
+          },
+        },
+        APP_ORIGIN,
+        fakeWindow,
+      ),
+      { ok: false, reason: "invalid_path" },
+    );
+  }
+  for (const unsafePath of [
+    "../escape",
+    "//evil.example",
+    "https://evil.example",
+    "/a\\b",
+    "/\n",
+    "javascript:alert(1)",
+  ]) {
+    assert.deepEqual(
+      validateBridgeMessage(
+        {
+          origin: APP_ORIGIN,
+          source: fakeWindow,
+          data: {
+            type: "aidash:cookie-dropped",
+            reason: "detected",
+            path: unsafePath,
+          },
+        },
+        APP_ORIGIN,
+        fakeWindow,
+      ),
+      { ok: false, reason: "unsafe_path" },
+    );
+  }
+  assert.deepEqual(
+    validateBridgeMessage(
+      {
+        origin: APP_ORIGIN,
+        source: fakeWindow,
+        data: {
+          type: "aidash:cookie-dropped",
+          reason: "detected",
+          settings: {},
+        },
+      },
+      APP_ORIGIN,
+      fakeWindow,
+    ),
+    { ok: false, reason: "settings_forbidden_in_bridge" },
+  );
+  for (const badData of [null, "aidash:cookie-dropped", []]) {
+    assert.deepEqual(
+      validateBridgeMessage(
+        {
+          origin: APP_ORIGIN,
+          source: fakeWindow,
+          data: badData,
+        },
+        APP_ORIGIN,
+        fakeWindow,
+      ),
+      { ok: false, reason: "invalid_payload" },
+    );
+  }
 });
 
 test("buildOpenTargetRoute returns same-origin relative routes for every target", () => {
