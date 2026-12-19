@@ -86,6 +86,10 @@ pub(super) async fn settle(
 	.await
 }
 
+fn release_skill_id(source: &aidash_domain::registry::bindings::QualifiedRef) -> Uuid {
+	Uuid::new_v5(&Uuid::NAMESPACE_URL, source.resource_id().as_bytes())
+}
+
 /// A release Skill is loaded by receipt, outside both deferred exposure and
 /// the mounted Skills record. Keep only identities and digests for successful
 /// loads since the last assistant turn, before source refresh replaces them.
@@ -98,21 +102,40 @@ pub(super) fn release_loads(ctx: &Context) -> Vec<(context::source::CandidateIde
 				if call.name == "skill_load"
 					&& result.get("loaded").and_then(Value::as_bool) == Some(true) =>
 			{
-				let Some(digest) = call
+				if let Some(digest) = call
 					.arguments
 					.get("expected_digest")
 					.and_then(Value::as_str)
-				else {
-					continue;
-				};
-				if result.pointer("/skill/digest").and_then(Value::as_str) != Some(digest) {
-					continue;
-				}
-				for old in &ctx.source_contributions {
-					if old.identity.item.starts_with("registry_skills/")
-						&& old.identity.revision == digest
-					{
-						loads.push((old.identity.clone(), old.fetched_digest.clone()));
+				{
+					if result.pointer("/skill/digest").and_then(Value::as_str) != Some(digest) {
+						continue;
+					}
+					for old in &ctx.source_contributions {
+						if old.identity.item.starts_with("registry_skills/")
+							&& old.identity.revision == digest
+						{
+							loads.push((old.identity.clone(), old.fetched_digest.clone()));
+						}
+					}
+				} else if let Some(skill_id) = call
+					.arguments
+					.get("skill_id")
+					.and_then(Value::as_str)
+					.and_then(|value| Uuid::parse_str(value).ok())
+				{
+					let confirmed = result
+						.pointer("/skill/skill_id")
+						.and_then(Value::as_str)
+						.and_then(|value| Uuid::parse_str(value).ok());
+					if confirmed != Some(skill_id) {
+						continue;
+					}
+					for old in &ctx.source_contributions {
+						if old.identity.item.starts_with("registry_skills/")
+							&& release_skill_id(&old.identity.source) == skill_id
+						{
+							loads.push((old.identity.clone(), old.fetched_digest.clone()));
+						}
 					}
 				}
 			}
@@ -182,6 +205,62 @@ mod tests {
 		ctx.source_contributions[0] = block("r1", "body");
 		assert!(!release_head_changed(&ctx, &refused));
 		assert!(release_head_changed(&ctx, &accepted));
+		assert!(!release_head_changed(&ctx, &release_loads(&ctx)));
+	}
+
+	#[test]
+	fn release_load_by_skill_id_permits_rebuild_only_for_confirmed_matching_block() {
+		let source = QualifiedRef::builtin("aidash://node", "aidash.pdf");
+		let skill_id = release_skill_id(&source);
+		let other_id = release_skill_id(&QualifiedRef::builtin("aidash://node", "aidash.word"));
+		let block = |revision: &str, text: &str| {
+			SourceCandidate {
+				identity: CandidateIdentity {
+					source: source.clone(),
+					item: "registry_skills/aidash.pdf".into(),
+					revision: revision.into(),
+					range: None,
+				},
+				content: json!(text),
+				preview: text.into(),
+				provenance: vec![],
+				dependencies: vec![],
+				completeness: Completeness::Complete,
+				detail: None,
+				mandatory: false,
+			}
+			.into()
+		};
+		let load = |loaded: bool, arg_id: Uuid, result_id: Uuid| {
+			ContextEvent::tool(
+				aidash_domain::provider::ToolCall {
+					id: "call".into(),
+					name: "skill_load".into(),
+					arguments: json!({"skill_id": arg_id.to_string(), "expected_digest": null}),
+				},
+				json!({"loaded": loaded, "skill": {"skill_id": result_id.to_string(), "name": "PDF"}}),
+			)
+		};
+		let mut ctx = Context::default();
+		ctx.source_contributions.push(block("sha256:r1", "summary"));
+		ctx.push(load(false, skill_id, skill_id));
+		ctx.push(load(true, skill_id, other_id));
+		ctx.push(load(true, other_id, other_id));
+		let ignored = release_loads(&ctx);
+		assert!(ignored.is_empty());
+
+		ctx.push(load(true, skill_id, skill_id));
+		let accepted = release_loads(&ctx);
+		assert_eq!(accepted.len(), 1);
+
+		// A definition change (different revision) must still not permit rebuild.
+		ctx.source_contributions[0] = block("sha256:r2", "body");
+		assert!(!release_head_changed(&ctx, &accepted));
+
+		// Same revision, updated body (load receipt applied): permit rebuild once.
+		ctx.source_contributions[0] = block("sha256:r1", "body");
+		assert!(release_head_changed(&ctx, &accepted));
+		// Repeated load with unchanged body does not justify another rebuild.
 		assert!(!release_head_changed(&ctx, &release_loads(&ctx)));
 	}
 }
