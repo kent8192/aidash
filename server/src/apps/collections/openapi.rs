@@ -34,5 +34,17 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts.response::<_, GraphqlResponse>(document, graphql::graphql, 200, json)?;
 	contracts
 		.query::<_, drive_content::AppDriveContentQuery>(document, drive_content::drive_content)?;
+	contracts.binary_response(
+		document,
+		drive_content::drive_content,
+		200,
+		"application/octet-stream",
+	)?;
+	contracts.binary_response(
+		document,
+		drive_content::drive_content,
+		206,
+		"application/octet-stream",
+	)?;
 	Ok(())
 }
