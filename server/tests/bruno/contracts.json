@@ -90815,5 +90815,18 @@
     },
     "source": "server/src/apps/identity/views/time_zones.rs",
     "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "app-drive-content",
+    "path": "/api/app/drive/content",
+    "query_parameters": [
+      "node",
+      "path",
+      "version"
+    ],
+    "source": "server/src/apps/collections/drive_content.rs",
+    "uuid_parameters": []
   }
 ]

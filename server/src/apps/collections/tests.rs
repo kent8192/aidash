@@ -98,13 +98,17 @@ fn test_settings(database_url: &str) -> ProjectSettings {
 async fn build_server(
 	database: &DatabaseFixture,
 	database_url: &str,
+	blob_dir: &std::path::Path,
 	http: reqwest::Client,
 ) -> (Federation, Arc<TestServerGuard>) {
 	let pool = database.pool().await;
 	let deployment = DeploymentId::parse(DEPLOYMENT_ID).unwrap();
-	let store = Store::from_pool(pool.fixture_driver().clone(), deployment.clone())
+	let mut store = Store::from_pool(pool.fixture_driver().clone(), deployment.clone())
 		.await
 		.unwrap();
+	store.capabilities = store.capabilities.clone().with_blob_store(Arc::new(
+		aidash_integrations::blob_store::LocalBlobStore::new(blob_dir).unwrap(),
+	));
 	let registry = Registry::new(pool.fixture_driver().clone(), &deployment).unwrap();
 	registry.seed_system().await.unwrap();
 	let federation = Federation {
@@ -194,23 +198,32 @@ pub(super) struct TestEnv {
 	pub(super) federation: Federation,
 	pub(super) server: Arc<TestServerGuard>,
 	pub(super) http: reqwest::Client,
+	_blobs: Arc<tempfile::TempDir>,
 }
 
 impl TestEnv {
 	pub(super) async fn new(database: DatabaseFixture) -> Self {
 		let http = reqwest::Client::new();
-		let (federation, server) = build_server(&database, &database.url, http.clone()).await;
+		let blobs = Arc::new(tempfile::tempdir().unwrap());
+		let (federation, server) =
+			build_server(&database, &database.url, blobs.path(), http.clone()).await;
 		Self {
 			database,
 			federation,
 			server,
 			http,
+			_blobs: blobs,
 		}
 	}
 
 	async fn reopen_store(&mut self) {
-		let (federation, server) =
-			build_server(&self.database, &self.database.url, self.http.clone()).await;
+		let (federation, server) = build_server(
+			&self.database,
+			&self.database.url,
+			self._blobs.path(),
+			self.http.clone(),
+		)
+		.await;
 		self.federation = federation;
 		self.server = server;
 	}

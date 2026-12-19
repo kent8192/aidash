@@ -7,7 +7,6 @@
 use super::scope_token;
 use super::tests::{BrowserPerson, TestEnv, full_policy};
 use crate::apps::execution::test_database::{DatabaseFuture, database};
-use aidash_application::ports::blob_store::BlobStore as _;
 use aidash_domain::app_api::{
 	AidashDataKind, AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects, PlacementScope,
 };
@@ -54,7 +53,7 @@ async fn graphql_token(env: &TestEnv, token: &str, query: &str, variables: Value
 	(status, body)
 }
 
-fn two_node_policy(tenant: &str, bob_can_read_beta: bool) -> Value {
+fn two_node_policy(tenant: &str, bob_allowed_node: Option<&str>) -> Value {
 	let mut policies = vec![json!({
 		"id": "alice-all",
 		"effect": "allow",
@@ -62,29 +61,32 @@ fn two_node_policy(tenant: &str, bob_can_read_beta: bool) -> Value {
 		"actions": ["*"],
 		"resources": { "kinds": ["*"] }
 	})];
-	if bob_can_read_beta {
-		policies.push(json!({
-			"id": "bob-all-read",
-			"effect": "allow",
-			"subjects": { "ids": ["bob"] },
-			"actions": ["node.read", "thread.read"],
-			"resources": { "kinds": ["*"] }
-		}));
-	} else {
-		policies.push(json!({
-			"id": "bob-alpha-node",
-			"effect": "allow",
-			"subjects": { "ids": ["bob"] },
-			"actions": ["node.read"],
-			"resources": { "kinds": ["node"], "attributes": { "label": "alpha" } }
-		}));
-		policies.push(json!({
-			"id": "bob-alpha-threads",
-			"effect": "allow",
-			"subjects": { "ids": ["bob"] },
-			"actions": ["thread.read"],
-			"resources": { "kinds": ["thread"] }
-		}));
+	match bob_allowed_node {
+		None => {
+			policies.push(json!({
+				"id": "bob-all-read",
+				"effect": "allow",
+				"subjects": { "ids": ["bob"] },
+				"actions": ["node.read", "thread.read", "task.read", "run.read", "memory.read"],
+				"resources": { "kinds": ["*"] }
+			}));
+		}
+		Some(node) => {
+			policies.push(json!({
+				"id": "bob-node-read",
+				"effect": "allow",
+				"subjects": { "ids": ["bob"] },
+				"actions": ["node.read"],
+				"resources": { "kinds": ["node"], "ids": [node] }
+			}));
+			policies.push(json!({
+				"id": "bob-threads-read",
+				"effect": "allow",
+				"subjects": { "ids": ["bob"] },
+				"actions": ["thread.read", "task.read", "run.read", "memory.read"],
+				"resources": { "kinds": ["thread", "task", "run", "memory"] }
+			}));
+		}
 	}
 	json!({
 		"tenant": tenant,
@@ -104,7 +106,7 @@ async fn seed_drive_file(
 	bytes: &[u8],
 	author: &BrowserPerson,
 ) -> (Uuid, Uuid, Uuid) {
-	let digest_hex = format!("sha256:{:x}", Sha256::digest(bytes));
+	let digest_hex = format!("{:x}", Sha256::digest(bytes));
 	let parsed_digest: aidash_domain::capabilities::Digest = digest_hex.parse().unwrap();
 	env.federation
 		.store
@@ -159,6 +161,16 @@ async fn seed_drive_file(
 	.await
 	.unwrap();
 	sqlx::query(
+		"INSERT INTO core_blobs (tenant, digest, size) VALUES ($1, $2, $3) \
+		 ON CONFLICT (tenant, digest) DO NOTHING",
+	)
+	.bind(tenant)
+	.bind(&digest_hex)
+	.bind(bytes.len() as i64)
+	.execute(env.driver())
+	.await
+	.unwrap();
+	sqlx::query(
 		"INSERT INTO drive_entries (id, tenant, drive_id, path, digest, size, media_type, added_in_version, indexed) \
 		 VALUES ($1, $2, $3, $4, $5, $6, 'application/octet-stream', $7, false)",
 	)
@@ -183,10 +195,12 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	let env = TestEnv::new(database.await).await;
 	let tenant = "acme";
 	let (_default_node, auth) = env
-		.seed_tenant_with_policy(tenant, two_node_policy(tenant, false))
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
 		.await;
 	let alpha = env.create_node(tenant, "alpha").await;
 	let beta = env.create_node(tenant, "beta").await;
+	env.replace_policy(&auth, tenant, two_node_policy(tenant, Some(&alpha)))
+		.await;
 	let alice = env.browser_person(&auth, tenant, "alice").await;
 	let bob = env.browser_person(&auth, tenant, "bob").await;
 
@@ -199,11 +213,12 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		.await;
 	let trigger_id = Uuid::now_v7();
 	sqlx::query(
-		"INSERT INTO duty_triggers (id, tenant, thread_id, duty_id, kind, while_busy, allow_own_events, created_by, created_at) \
-		 SELECT $1, $2, thread_id, id, 'topic', 'all', false, 'alice', now() FROM duties WHERE id = $3",
+		"INSERT INTO duty_triggers (id, tenant, thread_id, duty_id, kind, node, topic, while_busy, allow_own_events, created_by, created_at) \
+		 SELECT $1, $2, thread_id, id, 'topic', $3, 'demo.topic', 'all', false, 'alice', now() FROM duties WHERE id = $4",
 	)
 	.bind(trigger_id)
 	.bind(tenant)
+	.bind(&alpha)
 	.bind(duty_id)
 	.execute(env.driver())
 	.await
@@ -496,7 +511,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	let env = TestEnv::new(database.await).await;
 	let tenant = "acme";
 	let (_default_node, auth) = env
-		.seed_tenant_with_policy(tenant, two_node_policy(tenant, true))
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
 		.await;
 	let alpha = env.create_node(tenant, "alpha").await;
 	let beta = env.create_node(tenant, "beta").await;
@@ -565,7 +580,8 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 		.await;
 	assert_eq!(app_reads, 1);
 
-	// Reading Drive under `run_beta` records `"drive_file"` in `authorization_run_reads`.
+	// Reading Drive under `run_beta` records the entry in `drive_run_reads`
+	// (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
 	let (_st, drive_read) = graphql_token(
 		&env,
 		&run_token,
@@ -576,13 +592,13 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	assert!(drive_read["errors"].is_null(), "{drive_read}");
 	let drive_dep_count = env
 		.count(&format!(
-			"SELECT count(*) FROM authorization_run_reads WHERE run_id = '{}' AND resource_kind = 'drive_file' AND resource_id = '{drive_entry_id}'",
+			"SELECT count(*) FROM drive_run_reads WHERE run_id = '{}' AND entry_id = '{drive_entry_id}'",
 			run_beta.id
 		))
 		.await;
 	assert_eq!(
 		drive_dep_count, 1,
-		"Drive reads under a Run must record drive_file provenance"
+		"Drive reads under a Run must record drive_run_reads provenance"
 	);
 
 	// Before revocation, `bob` sees `run_beta`'s output.
@@ -604,39 +620,11 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	assert_eq!(before_beta["outputsHidden"], false);
 
 	// Revoke `bob`'s access to `alpha` while keeping `beta` readable.
-	let bob_beta_only = json!({
-		"tenant": tenant,
-		"subjects": {
-			"alice": { "kind": "user" },
-			"bob": { "kind": "user" }
-		},
-		"policies": [
-			{
-				"id": "alice-all",
-				"effect": "allow",
-				"subjects": { "ids": ["alice"] },
-				"actions": ["*"],
-				"resources": { "kinds": ["*"] }
-			},
-			{
-				"id": "bob-beta-read",
-				"effect": "allow",
-				"subjects": { "ids": ["bob"] },
-				"actions": ["node.read"],
-				"resources": { "kinds": ["node"], "attributes": { "label": "beta" } }
-			},
-			{
-				"id": "bob-threads-read",
-				"effect": "allow",
-				"subjects": { "ids": ["bob"] },
-				"actions": ["thread.read"],
-				"resources": { "kinds": ["thread"] }
-			}
-		]
-	});
+	let bob_beta_only = two_node_policy(tenant, Some(&beta));
 	env.replace_policy(&auth, tenant, bob_beta_only).await;
 
-	// V2: `alpha` tasks disappear AND `run_beta`'s output disappears because `run_beta` read `alpha`!
+	// V2: `alpha` tasks disappear AND `run_beta` (with its output) is hidden from `bob`
+	// because `run_beta` read `alpha` via `app_run_reads`.
 	let after = env
 		.graphql(
 			&bob,
@@ -646,14 +634,31 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 		.await;
 	assert!(after["errors"].is_null(), "{after}");
 	assert_eq!(after["data"]["tasks"]["total"], 1);
-	let after_beta = after["data"]["runs"]["items"]
+	let after_items = after["data"]["runs"]["items"].as_array().unwrap();
+	assert!(
+		after_items
+			.iter()
+			.all(|r| r["id"] != run_beta.id.to_string()),
+		"run_beta must be hidden from bob once its alpha read dependency is revoked: {after_items:?}"
+	);
+
+	// `alice`, who still reads both `alpha` and `beta`, still sees `run_beta` and its output.
+	let alice_after = env
+		.graphql(
+			&alice,
+			r#"query { runs { items { id outputs { id } outputsHidden } } }"#,
+			json!({}),
+		)
+		.await;
+	assert!(alice_after["errors"].is_null(), "{alice_after}");
+	let alice_beta = alice_after["data"]["runs"]["items"]
 		.as_array()
 		.unwrap()
 		.iter()
 		.find(|r| r["id"] == run_beta.id.to_string())
 		.unwrap();
-	assert_eq!(after_beta["outputs"].as_array().unwrap().len(), 0);
-	assert_eq!(after_beta["outputsHidden"], true);
+	assert_eq!(alice_beta["outputs"].as_array().unwrap().len(), 1);
+	assert_eq!(alice_beta["outputsHidden"], false);
 
 	// Viewer Token reads record NO Run reads.
 	let viewer_token = scope_token::mint(
