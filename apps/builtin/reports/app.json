@@ -22,9 +22,9 @@
   "bundled_tools": [
     {
       "name": "report-router",
-      "language": "typescript",
-      "entry": "tools/report_router.ts",
       "description": "Model-free Report Duty router that compares followed snapshots and emits bell-only notices strictly on changes or KGI pace thresholds.",
+      "runtime": "deno",
+      "entry": "tools/report_router.ts",
       "declared_effects": [
         "records:read",
         "aidash:tasks",
@@ -36,8 +36,6 @@
         "aidash:settings",
         "notify"
       ],
-      "replay": "idempotent",
-      "uses_model": false,
       "input_schema": {
         "type": "object",
         "additionalProperties": false,
@@ -82,189 +80,14 @@
             "type": "string"
           }
         }
-      },
-      "output_schema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "should_notify",
-          "notifications",
-          "changes",
-          "pace_alerts",
-          "summary",
-          "uses_model"
-        ],
-        "properties": {
-          "should_notify": { "type": "boolean" },
-          "notifications": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "required": ["channel", "title", "body", "link"],
-              "properties": {
-                "channel": { "const": "bell" },
-                "title": { "type": "string" },
-                "body": { "type": "string" },
-                "link": { "type": "string" }
-              }
-            }
-          },
-          "changes": { "type": "array" },
-          "pace_alerts": { "type": "array" },
-          "summary": { "type": "string" },
-          "uses_model": { "const": false }
-        }
-      },
-      "example_tests": [
-        {
-          "name": "no_change_emits_no_notification",
-          "input": {
-            "previous_snapshot": {
-              "pending_decisions": [],
-              "kgis": [
-                {
-                  "id": "kgi-1",
-                  "node": "default",
-                  "name": "Shipped PRs",
-                  "current": 5,
-                  "target": 10,
-                  "pace_status": "on_track",
-                  "lifecycle": "active",
-                  "last_failed_at": null
-                }
-              ],
-              "kpis": [],
-              "stopped_work": [],
-              "duty_finished_tasks": [],
-              "goal_judgments": [],
-              "spend_total": 10,
-              "budget_statuses": []
-            },
-            "current_snapshot": {
-              "pending_decisions": [],
-              "kgis": [
-                {
-                  "id": "kgi-1",
-                  "node": "default",
-                  "name": "Shipped PRs",
-                  "current": 5,
-                  "target": 10,
-                  "pace_status": "on_track",
-                  "lifecycle": "active",
-                  "last_failed_at": null
-                }
-              ],
-              "kpis": [],
-              "stopped_work": [],
-              "duty_finished_tasks": [],
-              "goal_judgments": [],
-              "spend_total": 10,
-              "budget_statuses": []
-            },
-            "scope": {
-              "mode": "all_followed",
-              "kgi_ids": ["kgi-1"],
-              "node_ids": [],
-              "duty_ids": []
-            },
-            "check_pace": true,
-            "report_link": "/apps/reports"
-          },
-          "expected_output": {
-            "should_notify": false,
-            "notifications": [],
-            "changes": [],
-            "pace_alerts": [],
-            "summary": "No changes in followed items.",
-            "uses_model": false
-          }
-        },
-        {
-          "name": "kgi_change_emits_bell_notification",
-          "input": {
-            "previous_snapshot": {
-              "pending_decisions": [],
-              "kgis": [
-                {
-                  "id": "kgi-1",
-                  "node": "default",
-                  "name": "Shipped PRs",
-                  "current": 5,
-                  "target": 10,
-                  "pace_status": "on_track",
-                  "lifecycle": "active",
-                  "last_failed_at": null
-                }
-              ],
-              "kpis": [],
-              "stopped_work": [],
-              "duty_finished_tasks": [],
-              "goal_judgments": [],
-              "spend_total": 10,
-              "budget_statuses": []
-            },
-            "current_snapshot": {
-              "pending_decisions": [],
-              "kgis": [
-                {
-                  "id": "kgi-1",
-                  "node": "default",
-                  "name": "Shipped PRs",
-                  "current": 7,
-                  "target": 10,
-                  "pace_status": "on_track",
-                  "lifecycle": "active",
-                  "last_failed_at": null
-                }
-              ],
-              "kpis": [],
-              "stopped_work": [],
-              "duty_finished_tasks": [],
-              "goal_judgments": [],
-              "spend_total": 10,
-              "budget_statuses": []
-            },
-            "scope": {
-              "mode": "all_followed",
-              "kgi_ids": ["kgi-1"],
-              "node_ids": [],
-              "duty_ids": []
-            },
-            "check_pace": false,
-            "report_link": "/apps/reports"
-          },
-          "expected_output": {
-            "should_notify": true,
-            "notifications": [
-              {
-                "channel": "bell",
-                "title": "Report updated (1 change)",
-                "body": "KGI Shipped PRs updated (5 -> 7)",
-                "link": "/apps/reports"
-              }
-            ],
-            "changes": [
-              {
-                "kind": "kgi",
-                "id": "kgi-1",
-                "summary": "KGI Shipped PRs updated (5 -> 7)"
-              }
-            ],
-            "pace_alerts": [],
-            "summary": "KGI Shipped PRs updated (5 -> 7)",
-            "uses_model": false
-          }
-        }
-      ]
+      }
     },
     {
       "name": "measure-throughput",
-      "language": "python",
-      "entry": "tools/measure_throughput.py",
       "description": "Deterministic throughput measurement Script tool that computes KGI/KPI values from completed Tasks and emits a measurement Record payload.",
+      "runtime": "python",
+      "entry": "tools/measure_throughput.py",
       "declared_effects": ["records:read", "records:write", "aidash:tasks"],
-      "replay": "idempotent",
-      "uses_model": false,
       "input_schema": {
         "type": "object",
         "additionalProperties": false,
@@ -294,201 +117,20 @@
             }
           }
         }
-      },
-      "output_schema": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "indicator_id",
-          "node",
-          "value",
-          "unit",
-          "sample_count",
-          "status",
-          "measured_at",
-          "period_start",
-          "period_end",
-          "script_tool_version",
-          "record_payload",
-          "uses_model"
-        ],
-        "properties": {
-          "indicator_id": { "type": "string" },
-          "node": { "type": "string" },
-          "value": { "type": ["number", "null"] },
-          "unit": { "type": "string" },
-          "sample_count": { "type": "integer", "minimum": 0 },
-          "status": { "type": "string", "enum": ["ok", "failed"] },
-          "measured_at": { "type": "string" },
-          "period_start": { "type": ["string", "null"] },
-          "period_end": { "type": ["string", "null"] },
-          "script_tool_version": { "type": "string" },
-          "record_payload": { "type": "object" },
-          "uses_model": { "const": false }
-        }
-      },
-      "example_tests": [
-        {
-          "name": "counts_done_tasks_in_period",
-          "input": {
-            "indicator_id": "kgi-throughput",
-            "node": "default",
-            "aggregation": "count",
-            "unit": "tasks",
-            "period_start": "2026-12-01T00:00:00Z",
-            "period_end": "2026-12-31T23:59:59Z",
-            "measured_at": "2026-12-19T03:00:00Z",
-            "tasks": [
-              {
-                "id": "t-1",
-                "status": "done",
-                "completed_at": "2026-12-05T10:00:00Z"
-              },
-              {
-                "id": "t-2",
-                "status": "done",
-                "completed_at": "2026-12-12T10:00:00Z"
-              },
-              {
-                "id": "t-3",
-                "status": "running",
-                "completed_at": null
-              },
-              {
-                "id": "t-4",
-                "status": "done",
-                "completed_at": "2026-11-28T10:00:00Z"
-              }
-            ]
-          },
-          "expected_output": {
-            "indicator_id": "kgi-throughput",
-            "node": "default",
-            "value": 2,
-            "unit": "tasks",
-            "sample_count": 2,
-            "status": "ok",
-            "measured_at": "2026-12-19T03:00:00Z",
-            "period_start": "2026-12-01T00:00:00Z",
-            "period_end": "2026-12-31T23:59:59Z",
-            "script_tool_version": "aidash.reports.measure-throughput@1.0.0",
-            "record_payload": {
-              "indicator_id": "kgi-throughput",
-              "value": 2,
-              "unit": "tasks",
-              "status": "ok",
-              "measured_at": "2026-12-19T03:00:00Z",
-              "sample_count": 2,
-              "source_kind": "script_tool",
-              "script_tool_version": "aidash.reports.measure-throughput@1.0.0"
-            },
-            "uses_model": false
-          }
-        },
-        {
-          "name": "sums_numeric_values",
-          "input": {
-            "indicator_id": "kgi-points",
-            "node": "node-eng",
-            "aggregation": "sum",
-            "unit": "points",
-            "period_start": "2026-12-01T00:00:00Z",
-            "period_end": "2026-12-31T23:59:59Z",
-            "measured_at": "2026-12-19T03:00:00Z",
-            "tasks": [
-              {
-                "id": "t-1",
-                "status": "done",
-                "value": 3,
-                "completed_at": "2026-12-02T00:00:00Z"
-              },
-              {
-                "id": "t-2",
-                "status": "done",
-                "value": 5.5,
-                "completed_at": "2026-12-03T00:00:00Z"
-              }
-            ]
-          },
-          "expected_output": {
-            "indicator_id": "kgi-points",
-            "node": "node-eng",
-            "value": 8.5,
-            "unit": "points",
-            "sample_count": 2,
-            "status": "ok",
-            "measured_at": "2026-12-19T03:00:00Z",
-            "period_start": "2026-12-01T00:00:00Z",
-            "period_end": "2026-12-31T23:59:59Z",
-            "script_tool_version": "aidash.reports.measure-throughput@1.0.0",
-            "record_payload": {
-              "indicator_id": "kgi-points",
-              "value": 8.5,
-              "unit": "points",
-              "status": "ok",
-              "measured_at": "2026-12-19T03:00:00Z",
-              "sample_count": 2,
-              "source_kind": "script_tool",
-              "script_tool_version": "aidash.reports.measure-throughput@1.0.0"
-            },
-            "uses_model": false
-          }
-        }
-      ]
+      }
     }
   ],
   "duty_templates": [
     {
       "id": "reports.measurement",
-      "name": "KGI / KPI Measurement",
-      "description": "Runs the bundled measure-throughput Script tool to record KGI or KPI measurements with Script tool provenance.",
-      "node_policy": "indicator_node",
-      "script_tool": "aidash.reports.measure-throughput@1.0.0",
-      "uses_model": false,
-      "trigger": {
-        "kind": "schedule",
-        "supported_forms": ["preset", "cron", "interval"],
-        "default_schedule": {
-          "kind": "cron",
-          "cron": "0 3 * * *",
-          "time_zone_source": "kgi.time_zone"
-        },
-        "min_interval_minutes": 15
-      },
-      "retention_collection": "measurement"
+      "version": "1.0.0",
+      "path": "duty_templates/measurement.json"
     },
     {
       "id": "reports.follow",
-      "name": "Report Follow Duty",
-      "description": "Created in the Tenant's default Node. Runs the model-free report-router Script tool on Duty completion batches and daily KGI pace checks, delivering bell-only notices.",
-      "node_policy": "tenant_default",
-      "script_tool": "aidash.reports.report-router@1.0.0",
-      "uses_model": false,
-      "triggers": [
-        {
-          "kind": "duty_completed",
-          "batching": {
-            "mode": "delayed_event",
-            "allow_every_time": true,
-            "min_minutes": 1,
-            "max_minutes": 10080,
-            "default_minutes": 60
-          }
-        },
-        {
-          "kind": "schedule",
-          "cron": "0 9 * * *",
-          "time_zone_source": "viewer.time_zone",
-          "purpose": "daily_pace_check",
-          "default_pace_threshold_ratio": 0.2
-        }
-      ],
-      "delivery": {
-        "channel": "bell",
-        "mail": false
-      },
-      "default_scope": "all_followed",
-      "supported_scopes": ["all_followed", "selected"]
+      "version": "1.0.0",
+      "path": "duty_templates/follow.json",
+      "router_script": "tools/report_router.ts"
     }
   ],
   "cdn_dependencies": [

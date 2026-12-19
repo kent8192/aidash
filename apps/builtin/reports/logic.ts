@@ -121,6 +121,7 @@ export interface KgiData {
   measurementMethod: MeasurementMethod;
   scriptToolVersion?: string | null;
   marketplaceVersion?: string | null;
+  marketplaceCarryOver?: boolean;
   successorId?: string | null;
   ownerId?: string | null;
   paceThreshold?: number;
@@ -160,24 +161,29 @@ export interface MeasurementData {
   scriptToolVersion?: string | null;
 }
 
-export interface CertificationSnapshot {
+export interface KgiCertificationSnapshot {
   unit: string;
   direction: Direction;
   period: IndicatorPeriod;
   aggregation: IndicatorAggregation;
-  kgiId: string;
   measurementMethod: MeasurementMethod;
   scriptToolVersion?: string | null;
   marketplaceVersion?: string | null;
 }
 
+export interface CertificationSnapshot extends KgiCertificationSnapshot {
+  kgiId: string;
+}
+
 export interface CertificationData {
-  kpiId: string;
+  targetKind?: "kpi" | "kgi";
+  kpiId?: string;
+  kgiId?: string;
   certifiedVersion: number;
   certifiedBy: string;
   certifiedAt: string;
   certifierRole?: "tenant_admin" | "node_admin";
-  snapshot: CertificationSnapshot;
+  snapshot: CertificationSnapshot | KgiCertificationSnapshot;
 }
 
 export interface FollowData {
@@ -319,6 +325,7 @@ export interface EvaluatedKgi {
   previousValue: number | null;
   delta: number | null;
   pace: PaceEvaluation;
+  certification: CertificationEvaluation;
   excludedModelCount: number;
   lastGoodValue: number | null;
   lastGoodAt: string | null;
@@ -555,6 +562,7 @@ export interface ReportInputs {
   now: Date;
   people: PersonInfo[];
   kgis: RecordEntry<KgiData>[];
+  kgiVersions?: Record<string, Array<{ version: number; data: KgiData }>>;
   kpis: RecordEntry<KpiData>[];
   kpiVersions?: Record<string, Array<{ version: number; data: KpiData }>>;
   measurements: RecordEntry<MeasurementData>[];
@@ -567,7 +575,6 @@ export interface ReportInputs {
 }
 
 const PACE_EPSILON = 1e-9;
-const MS_PER_DAY = 86_400_000;
 
 export function normalizeSettings(
   raw?: Partial<ReportsPlacementSettings> | null,
@@ -677,6 +684,9 @@ export function classifyMeasurementWriter(
   if (prov?.writerKind === "model" || prov?.writerKind === "agent") {
     return "model";
   }
+  if (prov?.writerKind === "unknown") {
+    return "unknown";
+  }
   const scriptVersion = prov?.scriptToolVersion?.trim() || "";
   if (scriptVersion.length > 0 || prov?.writerKind === "script_tool") {
     return "script_tool";
@@ -706,6 +716,7 @@ export function isAuthorizedKgiSetter(
     prov?.writerKind === "model" ||
     prov?.writerKind === "agent" ||
     prov?.writerKind === "script_tool" ||
+    prov?.writerKind === "unknown" ||
     (prov?.runId && prov.runId.trim().length > 0)
   ) {
     return false;
@@ -729,36 +740,205 @@ export function canViewerDecideKgiTakeover(
   return false;
 }
 
+function normalizeTimeZone(raw?: string | null): string {
+  const tz = raw?.trim() || "UTC";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz }).format(new Date(0));
+    return tz;
+  } catch {
+    return "UTC";
+  }
+}
+
+function getZonedDateParts(
+  date: Date,
+  timeZone: string,
+): {
+  year: number;
+  month: number; // 1..12
+  day: number; // 1..31
+  dayOfWeek: number; // 0=Sun..6=Sat
+} {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    weekday: "short",
+  }).formatToParts(date);
+  const map: Record<string, string> = {};
+  for (const part of parts) {
+    if (part.type !== "literal") map[part.type] = part.value;
+  }
+  const weekdayMap: Record<string, number> = {
+    Sun: 0,
+    Mon: 1,
+    Tue: 2,
+    Wed: 3,
+    Thu: 4,
+    Fri: 5,
+    Sat: 6,
+  };
+  return {
+    year: Number(map.year),
+    month: Number(map.month),
+    day: Number(map.day),
+    dayOfWeek: weekdayMap[map.weekday] ?? 0,
+  };
+}
+
+function isLeapYear(year: number): boolean {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+}
+
+function daysInMonth(year: number, month: number): number {
+  switch (month) {
+    case 2:
+      return isLeapYear(year) ? 29 : 28;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+      return 30;
+    default:
+      return 31;
+  }
+}
+
+function shiftCalendarDate(
+  year: number,
+  month: number,
+  day: number,
+  deltaDays: number,
+): { year: number; month: number; day: number } {
+  let y = year;
+  let m = month;
+  let d = day + deltaDays;
+  while (d > daysInMonth(y, m)) {
+    d -= daysInMonth(y, m);
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+  }
+  while (d < 1) {
+    m -= 1;
+    if (m < 1) {
+      m = 12;
+      y -= 1;
+    }
+    d += daysInMonth(y, m);
+  }
+  return { year: y, month: m, day: d };
+}
+
+function shiftCalendarMonth(
+  year: number,
+  month: number,
+  deltaMonths: number,
+): { year: number; month: number } {
+  const zeroBased = year * 12 + (month - 1) + deltaMonths;
+  const nextYear = Math.floor(zeroBased / 12);
+  const nextMonth = zeroBased - nextYear * 12 + 1;
+  return { year: nextYear, month: nextMonth };
+}
+
+function parseGmtOffsetMinutes(timeZone: string, instant: Date): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    timeZoneName: "longOffset",
+  }).formatToParts(instant);
+  const tzPart = parts.find((p) => p.type === "timeZoneName")?.value ?? "GMT";
+  if (tzPart === "GMT" || tzPart === "UTC") return 0;
+  const match = /^GMT([+-])(\d{1,2}):(\d{2})$/.exec(tzPart);
+  if (!match) return 0;
+  const sign = match[1] === "-" ? -1 : 1;
+  return sign * (Number(match[2]) * 60 + Number(match[3]));
+}
+
+function zonedMidnightToUtc(
+  year: number,
+  month: number,
+  day: number,
+  timeZone: string,
+): Date {
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const isoAsUtc = `${String(year).padStart(4, "0")}-${pad2(month)}-${pad2(day)}T00:00:00.000Z`;
+  const naiveMs = Date.parse(isoAsUtc);
+  // Two-pass offset lookup converges across DST transitions.
+  const offset1 = parseGmtOffsetMinutes(timeZone, new Date(naiveMs));
+  let candidateMs = naiveMs - offset1 * 60_000;
+  const offset2 = parseGmtOffsetMinutes(timeZone, new Date(candidateMs));
+  if (offset2 !== offset1) {
+    candidateMs = naiveMs - offset2 * 60_000;
+  }
+  return new Date(candidateMs);
+}
+
+function compareIsoTimestamps(a: string, b: string): number {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  const aValid = !Number.isNaN(ta);
+  const bValid = !Number.isNaN(tb);
+  if (aValid && bValid) {
+    if (ta !== tb) return ta - tb;
+    return a.localeCompare(b);
+  }
+  if (aValid) return 1;
+  if (bValid) return -1;
+  return a.localeCompare(b);
+}
+
 export function resolvePeriodBounds(
   period: IndicatorPeriod,
   now: Date,
   deadline?: string | null,
   createdAt?: string | null,
+  timeZone = "UTC",
 ): { start: Date | null; end: Date | null } {
-  const utcYear = now.getUTCFullYear();
-  const utcMonth = now.getUTCMonth();
-  const utcDate = now.getUTCDate();
+  const tz = normalizeTimeZone(timeZone);
+  const parts = getZonedDateParts(now, tz);
 
   switch (period) {
     case "week": {
-      const dayOfWeek = now.getUTCDay(); // 0=Sun..6=Sat -> Monday start
-      const diffFromMonday = (dayOfWeek + 6) % 7;
-      const start = new Date(
-        Date.UTC(utcYear, utcMonth, utcDate - diffFromMonday),
+      const diffFromMonday = (parts.dayOfWeek + 6) % 7;
+      const startDate = shiftCalendarDate(
+        parts.year,
+        parts.month,
+        parts.day,
+        -diffFromMonday,
       );
-      const end = new Date(start.getTime() + 7 * MS_PER_DAY);
-      return { start, end };
+      const endDate = shiftCalendarDate(
+        startDate.year,
+        startDate.month,
+        startDate.day,
+        7,
+      );
+      return {
+        start: zonedMidnightToUtc(
+          startDate.year,
+          startDate.month,
+          startDate.day,
+          tz,
+        ),
+        end: zonedMidnightToUtc(endDate.year, endDate.month, endDate.day, tz),
+      };
     }
     case "month": {
-      const start = new Date(Date.UTC(utcYear, utcMonth, 1));
-      const end = new Date(Date.UTC(utcYear, utcMonth + 1, 1));
-      return { start, end };
+      const endYm = shiftCalendarMonth(parts.year, parts.month, 1);
+      return {
+        start: zonedMidnightToUtc(parts.year, parts.month, 1, tz),
+        end: zonedMidnightToUtc(endYm.year, endYm.month, 1, tz),
+      };
     }
     case "quarter": {
-      const quarterStartMonth = Math.floor(utcMonth / 3) * 3;
-      const start = new Date(Date.UTC(utcYear, quarterStartMonth, 1));
-      const end = new Date(Date.UTC(utcYear, quarterStartMonth + 3, 1));
-      return { start, end };
+      const quarterStartMonth = Math.floor((parts.month - 1) / 3) * 3 + 1;
+      const endYm = shiftCalendarMonth(parts.year, quarterStartMonth, 3);
+      return {
+        start: zonedMidnightToUtc(parts.year, quarterStartMonth, 1, tz),
+        end: zonedMidnightToUtc(endYm.year, endYm.month, 1, tz),
+      };
     }
     case "cumulative": {
       if (!deadline) {
@@ -772,7 +952,7 @@ export function resolvePeriodBounds(
       const start =
         parsedStart && !Number.isNaN(parsedStart.getTime())
           ? parsedStart
-          : new Date(Date.UTC(utcYear, utcMonth, 1));
+          : zonedMidnightToUtc(parts.year, parts.month, 1, tz);
       return { start, end: parsedEnd };
     }
   }
@@ -786,6 +966,7 @@ export function evaluatePace(params: {
   aggregation: IndicatorAggregation;
   deadline?: string | null;
   createdAt?: string | null;
+  timeZone?: string;
   now: Date;
   threshold?: number;
   lifecycle?: EvaluatedKgi["lifecycle"];
@@ -879,6 +1060,7 @@ export function evaluatePace(params: {
     params.now,
     params.deadline,
     params.createdAt,
+    params.timeZone ?? "UTC",
   );
   if (
     !bounds.start ||
@@ -947,6 +1129,7 @@ export function aggregateMeasurements(params: {
   period: IndicatorPeriod;
   deadline?: string | null;
   createdAt?: string | null;
+  timeZone?: string;
   now: Date;
   measurements: RecordEntry<MeasurementData>[];
   peopleById: ReadonlyMap<string, PersonInfo>;
@@ -956,10 +1139,11 @@ export function aggregateMeasurements(params: {
     params.now,
     params.deadline,
     params.createdAt,
+    params.timeZone ?? "UTC",
   );
   const matching = params.measurements
     .filter((m) => m.data.indicatorId === params.indicatorId)
-    .sort((a, b) => a.data.measuredAt.localeCompare(b.data.measuredAt));
+    .sort((a, b) => compareIsoTimestamps(a.data.measuredAt, b.data.measuredAt));
 
   let excludedModelCount = 0;
   let selfReportedCount = 0;
@@ -977,7 +1161,11 @@ export function aggregateMeasurements(params: {
       (() => {
         const ts = Date.parse(entry.data.measuredAt);
         if (Number.isNaN(ts)) return false;
-        return ts >= bounds.start!.getTime() && ts <= bounds.end!.getTime();
+        const startMs = bounds.start!.getTime();
+        const endMs = bounds.end!.getTime();
+        return params.period === "cumulative"
+          ? ts >= startMs && ts <= endMs
+          : ts >= startMs && ts < endMs;
       })();
 
     if (entry.data.status === "failed") {
@@ -988,7 +1176,16 @@ export function aggregateMeasurements(params: {
       ) {
         continue;
       }
-      if (!latestFailedAt || entry.data.measuredAt >= latestFailedAt) {
+      const entryTs = Date.parse(entry.data.measuredAt);
+      const latestTs = latestFailedAt ? Date.parse(latestFailedAt) : NaN;
+      const isNewer =
+        !latestFailedAt ||
+        (!Number.isNaN(entryTs) &&
+          (Number.isNaN(latestTs) || entryTs >= latestTs)) ||
+        (Number.isNaN(entryTs) &&
+          Number.isNaN(latestTs) &&
+          entry.data.measuredAt >= latestFailedAt);
+      if (isNewer) {
         latestFailedAt = entry.data.measuredAt;
         latestFailedError = entry.data.error ?? "measurement failed";
       }
@@ -1006,6 +1203,7 @@ export function aggregateMeasurements(params: {
         excludedModelCount += 1;
         continue;
       }
+      selfReportedCount += 1;
     }
 
     if (
@@ -1071,6 +1269,173 @@ function buildSnapshotFromKpi(data: KpiData): CertificationSnapshot {
   };
 }
 
+function buildSnapshotFromKgi(data: KgiData): KgiCertificationSnapshot {
+  return {
+    unit: data.unit,
+    direction: data.direction,
+    period: data.period,
+    aggregation: data.aggregation,
+    measurementMethod: data.measurementMethod,
+    scriptToolVersion: data.scriptToolVersion ?? null,
+    marketplaceVersion: data.marketplaceVersion ?? null,
+  };
+}
+
+function isValidCertifier(
+  cert: RecordEntry<CertificationData>,
+  targetNode: string,
+  requireTenantAdmin: boolean,
+  peopleById: ReadonlyMap<string, PersonInfo>,
+): boolean {
+  const prov = cert.provenance;
+  if (
+    prov?.writerKind === "model" ||
+    prov?.writerKind === "agent" ||
+    prov?.writerKind === "script_tool" ||
+    prov?.writerKind === "unknown" ||
+    (prov?.runId && prov.runId.trim().length > 0)
+  ) {
+    return false;
+  }
+  const writerId = (prov?.writerId || cert.createdBy || "").trim();
+  const person = peopleById.get(writerId);
+  // Fail closed when writer is absent from peopleById; never trust certifierRole (#1868 d9).
+  if (!person) {
+    return false;
+  }
+  // Certifier leaving keeps the Certification valid when they held admin authority (#1868 d9, d20).
+  if (requireTenantAdmin) {
+    return isTenantAdmin(person);
+  }
+  return isTenantAdmin(person) || isNodeAdmin(person, targetNode);
+}
+
+export function evaluateKgiCertification(params: {
+  kgi: RecordEntry<KgiData>;
+  kgiVersions?: Array<{ version: number; data: KgiData }>;
+  certifications: RecordEntry<CertificationData>[];
+  peopleById: ReadonlyMap<string, PersonInfo>;
+}): CertificationEvaluation {
+  const requireTenantAdmin = params.kgi.data.scope === "tenant";
+  const candidates = params.certifications
+    .filter(
+      (c) => c.data.targetKind === "kgi" && c.data.kgiId === params.kgi.id,
+    )
+    .filter((c) =>
+      isValidCertifier(
+        c,
+        params.kgi.node,
+        requireTenantAdmin,
+        params.peopleById,
+      ),
+    )
+    .sort((a, b) => {
+      if (a.data.certifiedVersion !== b.data.certifiedVersion) {
+        return b.data.certifiedVersion - a.data.certifiedVersion;
+      }
+      return compareIsoTimestamps(b.data.certifiedAt, a.data.certifiedAt);
+    });
+
+  if (candidates.length === 0) {
+    // Choosing a Marketplace measurement certifies the KGI's measurement (#1868 d13).
+    if (params.kgi.data.measurementMethod === "marketplace_measurement") {
+      const ownerId = params.kgi.data.ownerId || params.kgi.createdBy;
+      const owner = params.peopleById.get(ownerId);
+      return {
+        state: "certified",
+        label: "certified (marketplace measurement)",
+        certifiedVersion: params.kgi.version,
+        reason: null,
+        certifierLeft: Boolean(owner?.left),
+        certifiedBy: ownerId,
+        certifiedAt: params.kgi.createdAt,
+      };
+    }
+    return {
+      state: "uncertified",
+      label: "uncertified",
+      certifiedVersion: null,
+      reason: null,
+      certifierLeft: false,
+      certifiedBy: null,
+      certifiedAt: null,
+    };
+  }
+
+  const cert = candidates[0];
+  const certifierId = (
+    cert.provenance?.writerId ||
+    cert.createdBy ||
+    ""
+  ).trim();
+  const certifier = params.peopleById.get(certifierId);
+  const certifierLeft = Boolean(certifier?.left);
+
+  const versionMatch = params.kgiVersions?.find(
+    (v) => v.version === cert.data.certifiedVersion,
+  );
+  const baseline: KgiCertificationSnapshot = versionMatch
+    ? buildSnapshotFromKgi(versionMatch.data)
+    : cert.data.snapshot;
+  const current = params.kgi.data;
+
+  const meaningChanges: string[] = [];
+  if (baseline.unit !== current.unit) meaningChanges.push("unit");
+  if (baseline.direction !== current.direction) {
+    meaningChanges.push("direction");
+  }
+  if (baseline.period !== current.period) meaningChanges.push("period");
+  if (baseline.aggregation !== current.aggregation) {
+    meaningChanges.push("aggregation");
+  }
+
+  const measurementChanges: string[] = [];
+  if (baseline.measurementMethod !== current.measurementMethod) {
+    measurementChanges.push("measurement method");
+  }
+  if (
+    (baseline.scriptToolVersion ?? null) !== (current.scriptToolVersion ?? null)
+  ) {
+    measurementChanges.push("script version");
+  }
+  if (
+    (baseline.marketplaceVersion ?? null) !==
+      (current.marketplaceVersion ?? null) &&
+    !current.marketplaceCarryOver
+  ) {
+    measurementChanges.push("marketplace version");
+  }
+
+  if (meaningChanges.length > 0 || measurementChanges.length > 0) {
+    const parts: string[] = [];
+    if (meaningChanges.length > 0) {
+      parts.push(`meaning changed (${meaningChanges.join(", ")})`);
+    }
+    if (measurementChanges.length > 0) {
+      parts.push(`measurement changed (${measurementChanges.join(", ")})`);
+    }
+    return {
+      state: "invalidated",
+      label: `certification lapsed (was v${cert.data.certifiedVersion})`,
+      certifiedVersion: cert.data.certifiedVersion,
+      reason: parts.join("; "),
+      certifierLeft,
+      certifiedBy: certifierId,
+      certifiedAt: cert.data.certifiedAt,
+    };
+  }
+
+  return {
+    state: "certified",
+    label: `certified (v${cert.data.certifiedVersion})`,
+    certifiedVersion: cert.data.certifiedVersion,
+    reason: null,
+    certifierLeft,
+    certifiedBy: certifierId,
+    certifiedAt: cert.data.certifiedAt,
+  };
+}
+
 export function evaluateCertification(params: {
   kpi: RecordEntry<KpiData>;
   kpiVersions?: Array<{ version: number; data: KpiData }>;
@@ -1078,27 +1443,19 @@ export function evaluateCertification(params: {
   peopleById: ReadonlyMap<string, PersonInfo>;
 }): CertificationEvaluation {
   const candidates = params.certifications
-    .filter((c) => c.data.kpiId === params.kpi.id)
-    .filter((c) => {
-      const certifierId = c.data.certifiedBy || c.createdBy;
-      const person = params.peopleById.get(certifierId);
-      // Certifier leaving keeps the Certification valid (#1868 d9, d20).
-      if (person?.left) {
-        return true;
-      }
-      if (
-        c.data.certifierRole === "tenant_admin" ||
-        c.data.certifierRole === "node_admin"
-      ) {
-        if (!person) return true;
-      }
-      return isTenantAdmin(person) || isNodeAdmin(person, params.kpi.node);
-    })
+    .filter(
+      (c) =>
+        (c.data.targetKind ?? "kpi") === "kpi" &&
+        c.data.kpiId === params.kpi.id,
+    )
+    .filter((c) =>
+      isValidCertifier(c, params.kpi.node, false, params.peopleById),
+    )
     .sort((a, b) => {
       if (a.data.certifiedVersion !== b.data.certifiedVersion) {
         return b.data.certifiedVersion - a.data.certifiedVersion;
       }
-      return b.data.certifiedAt.localeCompare(a.data.certifiedAt);
+      return compareIsoTimestamps(b.data.certifiedAt, a.data.certifiedAt);
     });
 
   if (candidates.length === 0) {
@@ -1114,7 +1471,11 @@ export function evaluateCertification(params: {
   }
 
   const cert = candidates[0];
-  const certifierId = cert.data.certifiedBy || cert.createdBy;
+  const certifierId = (
+    cert.provenance?.writerId ||
+    cert.createdBy ||
+    ""
+  ).trim();
   const certifier = params.peopleById.get(certifierId);
   const certifierLeft = Boolean(certifier?.left);
 
@@ -1123,7 +1484,7 @@ export function evaluateCertification(params: {
   );
   const baseline: CertificationSnapshot = versionMatch
     ? buildSnapshotFromKpi(versionMatch.data)
-    : cert.data.snapshot;
+    : (cert.data.snapshot as CertificationSnapshot);
   const current = params.kpi.data;
 
   const meaningChanges: string[] = [];
@@ -1329,6 +1690,121 @@ export function defaultFollowTargets(
   return { kgiIds, dutyIds };
 }
 
+export function computePreviousPeriodSnapshot(params: {
+  viewer: ViewerContext;
+  now: Date;
+  people: PersonInfo[];
+  kgis: RecordEntry<KgiData>[];
+  kpis: RecordEntry<KpiData>[];
+  measurements: RecordEntry<MeasurementData>[];
+}): CompactReportSnapshot | null {
+  const readableSet = new Set(params.viewer.readableNodes);
+  readableSet.add(params.viewer.defaultNode);
+  const peopleById = new Map(params.people.map((p) => [p.id, p]));
+  const measurements = params.measurements.filter((m) =>
+    readableSet.has(m.node),
+  );
+
+  const prevKgis: CompactKgiSnapshot[] = [];
+  for (const record of params.kgis) {
+    if (!readableSet.has(record.node)) continue;
+    if (record.data.period === "cumulative") continue;
+    if (!isAuthorizedKgiSetter(record, params.viewer.defaultNode, peopleById)) {
+      continue;
+    }
+    const tz =
+      record.data.timeZone || params.viewer.tenantDefaultTimeZone || "UTC";
+    const currentBounds = resolvePeriodBounds(
+      record.data.period,
+      params.now,
+      record.data.deadline,
+      record.createdAt,
+      tz,
+    );
+    if (!currentBounds.start) continue;
+    const prevNow = new Date(currentBounds.start.getTime() - 1);
+    const agg = aggregateMeasurements({
+      indicatorId: record.id,
+      indicatorKind: "kgi",
+      aggregation: record.data.aggregation,
+      period: record.data.period,
+      deadline: record.data.deadline,
+      createdAt: record.createdAt,
+      timeZone: tz,
+      now: prevNow,
+      measurements,
+      peopleById,
+    });
+    if (agg.sampleCount === 0) continue;
+    prevKgis.push({
+      id: record.id,
+      node: record.node,
+      name: record.data.name,
+      current: agg.currentValue,
+      target: record.data.target,
+      pace_status: "not_applicable",
+      lifecycle: record.data.status === "ended" ? "ended" : "active",
+      last_failed_at: agg.latestFailedAt,
+    });
+  }
+
+  const prevKpis: CompactKpiSnapshot[] = [];
+  for (const record of params.kpis) {
+    if (!readableSet.has(record.node)) continue;
+    if (record.data.period === "cumulative") continue;
+    const tz =
+      record.data.timeZone || params.viewer.tenantDefaultTimeZone || "UTC";
+    const currentBounds = resolvePeriodBounds(
+      record.data.period,
+      params.now,
+      record.data.deadline,
+      record.createdAt,
+      tz,
+    );
+    if (!currentBounds.start) continue;
+    const prevNow = new Date(currentBounds.start.getTime() - 1);
+    const agg = aggregateMeasurements({
+      indicatorId: record.id,
+      indicatorKind: "kpi",
+      aggregation: record.data.aggregation,
+      period: record.data.period,
+      deadline: record.data.deadline,
+      createdAt: record.createdAt,
+      timeZone: tz,
+      now: prevNow,
+      measurements,
+      peopleById,
+    });
+    if (agg.sampleCount === 0) continue;
+    prevKpis.push({
+      id: record.id,
+      node: record.node,
+      kgi_id: record.data.kgiId,
+      duty_id: record.data.dutyId,
+      name: record.data.name,
+      current: agg.currentValue,
+      certification_state: "uncertified",
+      kgi_ended: false,
+      last_failed_at: agg.latestFailedAt,
+    });
+  }
+
+  if (prevKgis.length === 0 && prevKpis.length === 0) {
+    return null;
+  }
+
+  return {
+    pending_decisions: [],
+    kgis: prevKgis,
+    kpis: prevKpis,
+    stopped_work: [],
+    duty_finished_tasks: [],
+    goal_judgments: [],
+    spend_total: 0,
+    budget_statuses: [],
+  };
+}
+
 export function buildReport(input: ReportInputs): FullReport {
   const settings = normalizeSettings(input.settings);
   const readableSet = new Set(input.viewer.readableNodes);
@@ -1399,6 +1875,8 @@ export function buildReport(input: ReportInputs): FullReport {
       }
     }
 
+    const kgiTimeZone =
+      record.data.timeZone || input.viewer.tenantDefaultTimeZone || "UTC";
     const agg = authorized
       ? aggregateMeasurements({
           indicatorId: record.id,
@@ -1407,6 +1885,7 @@ export function buildReport(input: ReportInputs): FullReport {
           period: record.data.period,
           deadline: record.data.deadline,
           createdAt: record.createdAt,
+          timeZone: kgiTimeZone,
           now: input.now,
           measurements: measurementRecords,
           peopleById,
@@ -1439,6 +1918,7 @@ export function buildReport(input: ReportInputs): FullReport {
           aggregation: record.data.aggregation,
           deadline: record.data.deadline,
           createdAt: record.createdAt,
+          timeZone: kgiTimeZone,
           now: input.now,
           threshold:
             record.data.paceThreshold ??
@@ -1454,6 +1934,23 @@ export function buildReport(input: ReportInputs): FullReport {
           reason: "proposed KGI",
         };
 
+    const certification: CertificationEvaluation = authorized
+      ? evaluateKgiCertification({
+          kgi: record,
+          kgiVersions: input.kgiVersions?.[record.id],
+          certifications: certRecords,
+          peopleById,
+        })
+      : {
+          state: "uncertified",
+          label: "uncertified",
+          certifiedVersion: null,
+          reason: null,
+          certifierLeft: false,
+          certifiedBy: null,
+          certifiedAt: null,
+        };
+
     const evaluated: EvaluatedKgi = {
       id: record.id,
       node: record.node,
@@ -1466,8 +1963,7 @@ export function buildReport(input: ReportInputs): FullReport {
       period: record.data.period,
       deadline: record.data.deadline ?? null,
       aggregation: record.data.aggregation,
-      timeZone:
-        record.data.timeZone || input.viewer.tenantDefaultTimeZone || "UTC",
+      timeZone: kgiTimeZone,
       measurementMethod: record.data.measurementMethod,
       authorized,
       authorityLabel: authorized ? "authorized" : "proposed",
@@ -1480,6 +1976,7 @@ export function buildReport(input: ReportInputs): FullReport {
       previousValue,
       delta,
       pace,
+      certification,
       excludedModelCount: agg.excludedModelCount,
       lastGoodValue: agg.lastGoodValue,
       lastGoodAt: agg.lastGoodAt,
@@ -1538,6 +2035,8 @@ export function buildReport(input: ReportInputs): FullReport {
       dutiesWithActiveKgi.add(record.data.dutyId);
     }
 
+    const kpiTimeZone =
+      record.data.timeZone || input.viewer.tenantDefaultTimeZone || "UTC";
     const agg = aggregateMeasurements({
       indicatorId: record.id,
       indicatorKind: "kpi",
@@ -1545,6 +2044,7 @@ export function buildReport(input: ReportInputs): FullReport {
       period: record.data.period,
       deadline: record.data.deadline,
       createdAt: record.createdAt,
+      timeZone: kpiTimeZone,
       now: input.now,
       measurements: measurementRecords,
       peopleById,

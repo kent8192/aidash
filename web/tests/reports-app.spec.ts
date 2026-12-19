@@ -2032,7 +2032,7 @@ test("V4: second user sees only readable rows and model-written values are marke
   await frame
     .locator('details[data-section-id="uncertified_kpis"] summary')
     .click();
-  const kpiCard = frame.locator('[data-kpi-id="kpi-tenant-self"]');
+  const kpiCard = frame.locator('article[data-kpi-id="kpi-tenant-self"]');
   await expect(kpiCard).toContainText("12 units");
   await expect(kpiCard).toContainText("self-reported");
 
@@ -2138,11 +2138,14 @@ test("V5: Pending decisions matches Kanban your_turn and stopped work matches st
     exact: true,
   });
   const stuckRegion = page.getByRole("region", { name: "Stuck", exact: true });
-  await expect(yourTurnRegion).toContainText("T-101 Approve release");
-  await expect(yourTurnRegion).toContainText("T-102 Answer schema question");
-  await expect(yourTurnRegion).not.toContainText("T-301 Background indexing");
-  await expect(stuckRegion).toContainText("T-201 Fix flaking runner");
-  await expect(stuckRegion).not.toContainText("T-301 Background indexing");
+  await expect(yourTurnRegion).toContainText("T-101");
+  await expect(yourTurnRegion).toContainText("Approve release");
+  await expect(yourTurnRegion).toContainText("T-102");
+  await expect(yourTurnRegion).toContainText("Answer schema question");
+  await expect(yourTurnRegion).not.toContainText("T-301");
+  await expect(stuckRegion).toContainText("T-201");
+  await expect(stuckRegion).toContainText("Fix flaking runner");
+  await expect(stuckRegion).not.toContainText("T-301");
 
   const kanbanData = (await page.evaluate(
     (nodeName) =>
@@ -2169,6 +2172,9 @@ test("V5: Pending decisions matches Kanban your_turn and stopped work matches st
   const stoppedSection = frame.locator(
     'details[data-section-id="stopped_work"]',
   );
+  await expect(pendingSection).toBeVisible();
+  await expect(pendingSection.locator("[data-card-id]").first()).toBeVisible();
+  await expect(stoppedSection.locator("[data-card-id]").first()).toBeAttached();
 
   const reportPendingCardIds = await pendingSection
     .locator("[data-card-id]")

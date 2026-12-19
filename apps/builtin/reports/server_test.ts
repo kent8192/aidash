@@ -1,9 +1,12 @@
 import {
+  aggregateMeasurements,
   buildReport,
   type CertificationData,
   type DecisionItem,
   diffSnapshots,
   type DutyItem,
+  evaluateCertification,
+  evaluateKgiCertification,
   evaluatePace,
   type KgiData,
   type KpiData,
@@ -11,13 +14,156 @@ import {
   type PersonInfo,
   REPORT_SECTION_ORDER,
   type RecordEntry,
+  resolvePeriodBounds,
+  retentionMonthsToDays,
   type SpendSummary,
   type TaskItem,
   type ViewerContext,
 } from "./logic.ts";
 import { createHandler, renderReportHtml } from "./server.ts";
 import { routeReport, type ReportRouterInput } from "./tools/report_router.ts";
-import manifest from "./app.json" with { type: "json" };
+
+const REPORT_ROUTER_EXAMPLE_TESTS = [
+  {
+    name: "no_change_emits_no_notification",
+    input: {
+      previous_snapshot: {
+        pending_decisions: [],
+        kgis: [
+          {
+            id: "kgi-1",
+            node: "default",
+            name: "Shipped PRs",
+            current: 5,
+            target: 10,
+            pace_status: "on_track",
+            lifecycle: "active",
+            last_failed_at: null,
+          },
+        ],
+        kpis: [],
+        stopped_work: [],
+        duty_finished_tasks: [],
+        goal_judgments: [],
+        spend_total: 10,
+        budget_statuses: [],
+      },
+      current_snapshot: {
+        pending_decisions: [],
+        kgis: [
+          {
+            id: "kgi-1",
+            node: "default",
+            name: "Shipped PRs",
+            current: 5,
+            target: 10,
+            pace_status: "on_track",
+            lifecycle: "active",
+            last_failed_at: null,
+          },
+        ],
+        kpis: [],
+        stopped_work: [],
+        duty_finished_tasks: [],
+        goal_judgments: [],
+        spend_total: 10,
+        budget_statuses: [],
+      },
+      scope: {
+        mode: "all_followed",
+        kgi_ids: ["kgi-1"],
+        node_ids: [],
+        duty_ids: [],
+      },
+      check_pace: true,
+      report_link: "/apps/reports",
+    },
+    expected_output: {
+      should_notify: false,
+      notifications: [],
+      changes: [],
+      pace_alerts: [],
+      summary: "No changes in followed items.",
+      uses_model: false,
+    },
+  },
+  {
+    name: "kgi_change_emits_bell_notification",
+    input: {
+      previous_snapshot: {
+        pending_decisions: [],
+        kgis: [
+          {
+            id: "kgi-1",
+            node: "default",
+            name: "Shipped PRs",
+            current: 5,
+            target: 10,
+            pace_status: "on_track",
+            lifecycle: "active",
+            last_failed_at: null,
+          },
+        ],
+        kpis: [],
+        stopped_work: [],
+        duty_finished_tasks: [],
+        goal_judgments: [],
+        spend_total: 10,
+        budget_statuses: [],
+      },
+      current_snapshot: {
+        pending_decisions: [],
+        kgis: [
+          {
+            id: "kgi-1",
+            node: "default",
+            name: "Shipped PRs",
+            current: 7,
+            target: 10,
+            pace_status: "on_track",
+            lifecycle: "active",
+            last_failed_at: null,
+          },
+        ],
+        kpis: [],
+        stopped_work: [],
+        duty_finished_tasks: [],
+        goal_judgments: [],
+        spend_total: 10,
+        budget_statuses: [],
+      },
+      scope: {
+        mode: "all_followed",
+        kgi_ids: ["kgi-1"],
+        node_ids: [],
+        duty_ids: [],
+      },
+      check_pace: false,
+      report_link: "/apps/reports",
+    },
+    expected_output: {
+      should_notify: true,
+      notifications: [
+        {
+          channel: "bell",
+          title: "Report updated (1 change)",
+          body: "KGI Shipped PRs updated (5 -> 7)",
+          link: "/apps/reports",
+        },
+      ],
+      changes: [
+        {
+          kind: "kgi",
+          id: "kgi-1",
+          summary: "KGI Shipped PRs updated (5 -> 7)",
+        },
+      ],
+      pace_alerts: [],
+      summary: "KGI Shipped PRs updated (5 -> 7)",
+      uses_model: false,
+    },
+  },
+];
 
 function assert(
   condition: unknown,
@@ -844,13 +990,9 @@ Deno.test(
 );
 
 Deno.test(
-  "report_router passes every app.json example test and emits zero notifications when unchanged",
+  "report_router passes every example test and emits zero notifications when unchanged",
   () => {
-    const routerTool = manifest.bundled_tools.find(
-      (t) => t.name === "report-router",
-    );
-    assert(routerTool, "missing report-router in app.json");
-    for (const example of routerTool.example_tests) {
+    for (const example of REPORT_ROUTER_EXAMPLE_TESTS) {
       const out = routeReport(example.input as unknown as ReportRouterInput);
       assertEquals<unknown>(
         out,
@@ -1609,5 +1751,712 @@ Deno.test(
     assert(!html.includes(">1039 <small>tasks</small>"));
     assert(html.includes("Model Proposed KGI"));
     assert(html.includes("Proposed KGIs"));
+  },
+);
+
+Deno.test(
+  "resolvePeriodBounds computes week/month/quarter bounds in non-UTC time zones",
+  () => {
+    // 2026-11-30T16:00:00Z is 2026-12-01 01:00:00 Tuesday in Asia/Tokyo (UTC+9).
+    const tokyoDecStart = new Date("2026-11-30T16:00:00Z");
+
+    const month = resolvePeriodBounds(
+      "month",
+      tokyoDecStart,
+      null,
+      null,
+      "Asia/Tokyo",
+    );
+    assertEquals(month.start?.toISOString(), "2026-11-30T15:00:00.000Z");
+    assertEquals(month.end?.toISOString(), "2026-12-31T15:00:00.000Z");
+
+    const week = resolvePeriodBounds(
+      "week",
+      tokyoDecStart,
+      null,
+      null,
+      "Asia/Tokyo",
+    );
+    // Monday 2026-11-30 00:00 JST .. Monday 2026-12-07 00:00 JST
+    assertEquals(week.start?.toISOString(), "2026-11-29T15:00:00.000Z");
+    assertEquals(week.end?.toISOString(), "2026-12-06T15:00:00.000Z");
+
+    const quarter = resolvePeriodBounds(
+      "quarter",
+      tokyoDecStart,
+      null,
+      null,
+      "Asia/Tokyo",
+    );
+    // Q4: 2026-10-01 00:00 JST .. 2027-01-01 00:00 JST
+    assertEquals(quarter.start?.toISOString(), "2026-09-30T15:00:00.000Z");
+    assertEquals(quarter.end?.toISOString(), "2026-12-31T15:00:00.000Z");
+
+    // In UTC, the same instant is still November 2026.
+    const utcMonth = resolvePeriodBounds(
+      "month",
+      tokyoDecStart,
+      null,
+      null,
+      "UTC",
+    );
+    assertEquals(utcMonth.start?.toISOString(), "2026-11-01T00:00:00.000Z");
+    assertEquals(utcMonth.end?.toISOString(), "2026-12-01T00:00:00.000Z");
+
+    // America/New_York across DST spring-forward (2026-03-08 EST -> EDT).
+    const nyMarch = new Date("2026-03-10T03:00:00Z"); // 2026-03-09 23:00 EDT
+    const nyWeek = resolvePeriodBounds(
+      "week",
+      nyMarch,
+      null,
+      null,
+      "America/New_York",
+    );
+    assertEquals(nyWeek.start?.toISOString(), "2026-03-09T04:00:00.000Z");
+    assertEquals(nyWeek.end?.toISOString(), "2026-03-16T04:00:00.000Z");
+
+    // Measurements at exact month boundary in Asia/Tokyo fall into December, not November.
+    const peopleById = new Map(PEOPLE.map((p) => [p.id, p]));
+    const novAgg = aggregateMeasurements({
+      indicatorId: "kgi-jst",
+      indicatorKind: "kgi",
+      aggregation: "sum",
+      period: "month",
+      timeZone: "Asia/Tokyo",
+      now: new Date("2026-11-30T14:59:59Z"), // 2026-11-30 23:59:59 JST
+      measurements: [
+        makeMeasurement("m-nov", "node-default", "kgi-jst", 10, {
+          dataOverrides: { measuredAt: "2026-11-30T14:30:00Z" },
+        }),
+        makeMeasurement("m-dec", "node-default", "kgi-jst", 25, {
+          dataOverrides: { measuredAt: "2026-11-30T15:00:00Z" },
+        }),
+      ],
+      peopleById,
+    });
+    assertEquals(novAgg.currentValue, 10);
+
+    const decAgg = aggregateMeasurements({
+      indicatorId: "kgi-jst",
+      indicatorKind: "kgi",
+      aggregation: "sum",
+      period: "month",
+      timeZone: "Asia/Tokyo",
+      now: tokyoDecStart,
+      measurements: [
+        makeMeasurement("m-nov", "node-default", "kgi-jst", 10, {
+          dataOverrides: { measuredAt: "2026-11-30T14:30:00Z" },
+        }),
+        makeMeasurement("m-dec", "node-default", "kgi-jst", 25, {
+          dataOverrides: { measuredAt: "2026-11-30T15:00:00Z" },
+        }),
+      ],
+      peopleById,
+    });
+    assertEquals(decAgg.currentValue, 25);
+  },
+);
+
+Deno.test(
+  "aggregateMeasurements compares latestFailedAt by timestamp and fails closed on unknown KPI writers",
+  () => {
+    const peopleById = new Map(PEOPLE.map((p) => [p.id, p]));
+    const agg = aggregateMeasurements({
+      indicatorId: "kgi-1",
+      indicatorKind: "kgi",
+      aggregation: "sum",
+      period: "month",
+      timeZone: "UTC",
+      now: NOW,
+      measurements: [
+        // 2026-12-10T10:00:00+09:00 is 01:00Z (lexicographically greater than 02:00Z, chronologically earlier!)
+        makeMeasurement("m-fail-earlier", "node-default", "kgi-1", null, {
+          dataOverrides: {
+            status: "failed",
+            measuredAt: "2026-12-10T10:00:00+09:00",
+            error: "earlier failure",
+          },
+        }),
+        makeMeasurement("m-fail-later", "node-default", "kgi-1", null, {
+          dataOverrides: {
+            status: "failed",
+            measuredAt: "2026-12-10T02:00:00Z",
+            error: "later failure",
+          },
+        }),
+      ],
+      peopleById,
+    });
+    assertEquals(agg.latestFailedAt, "2026-12-10T02:00:00Z");
+    assertEquals(agg.latestFailedError, "later failure");
+
+    const kpiAgg = aggregateMeasurements({
+      indicatorId: "kpi-1",
+      indicatorKind: "kpi",
+      aggregation: "sum",
+      period: "month",
+      timeZone: "UTC",
+      now: NOW,
+      measurements: [
+        makeMeasurement("m-unknown", "node-eng", "kpi-1", 7, {
+          createdBy: "admin-1",
+          provenance: {
+            writerKind: "unknown",
+            writerId: "admin-1",
+            runId: null,
+            scriptToolVersion: null,
+          },
+        }),
+      ],
+      peopleById,
+    });
+    assertEquals(kpiAgg.currentValue, 7);
+    assertEquals(kpiAgg.selfReportedCount, 1);
+  },
+);
+
+Deno.test(
+  "evaluateCertification fails closed when writer is absent and supports KGI measurement certification",
+  () => {
+    const peopleById = new Map(PEOPLE.map((p) => [p.id, p]));
+    const kpi = makeKpi("kpi-1", "node-eng", "kgi-1", "duty-1");
+
+    // Absent writer spoofing certifierRole: "tenant_admin" MUST fail closed.
+    const spoofedCert = evaluateCertification({
+      kpi,
+      certifications: [
+        {
+          id: "cert-ghost",
+          node: "node-eng",
+          version: 1,
+          createdBy: "ghost-user",
+          createdAt: "2026-12-02T00:00:00Z",
+          updatedBy: "ghost-user",
+          updatedAt: "2026-12-02T00:00:00Z",
+          data: {
+            targetKind: "kpi",
+            kpiId: "kpi-1",
+            certifiedVersion: 1,
+            certifiedBy: "admin-1",
+            certifiedAt: "2026-12-02T00:00:00Z",
+            certifierRole: "tenant_admin",
+            snapshot: {
+              unit: "tasks",
+              direction: "higher_is_better",
+              period: "month",
+              aggregation: "sum",
+              kgiId: "kgi-1",
+              measurementMethod: "certified_script",
+              scriptToolVersion: "aidash.reports.measure-throughput@1.0.0",
+            },
+          },
+        },
+      ],
+      peopleById,
+    });
+    assertEquals(spoofedCert.state, "uncertified");
+
+    // KGI measurement certification: explicit cert, node-admin rejected for tenant KGI, target-only preserved, marketplace auto-certified.
+    const tenantKgi = makeKgi("kgi-t", "node-default", "admin-1", {
+      scope: "tenant",
+      scriptToolVersion: "aidash.reports.measure-throughput@1.0.0",
+    });
+    const nodeAdminRejected = evaluateKgiCertification({
+      kgi: tenantKgi,
+      certifications: [
+        {
+          id: "cert-kgi-node-admin",
+          node: "node-default",
+          version: 1,
+          createdBy: "node-admin-1",
+          createdAt: "2026-12-02T00:00:00Z",
+          updatedBy: "node-admin-1",
+          updatedAt: "2026-12-02T00:00:00Z",
+          data: {
+            targetKind: "kgi",
+            kgiId: "kgi-t",
+            certifiedVersion: 1,
+            certifiedBy: "node-admin-1",
+            certifiedAt: "2026-12-02T00:00:00Z",
+            certifierRole: "node_admin",
+            snapshot: {
+              unit: "tasks",
+              direction: "higher_is_better",
+              period: "month",
+              aggregation: "sum",
+              measurementMethod: "certified_script",
+              scriptToolVersion: "aidash.reports.measure-throughput@1.0.0",
+            },
+          },
+        },
+      ],
+      peopleById,
+    });
+    assertEquals(nodeAdminRejected.state, "uncertified");
+
+    const kgiTargetEdited = {
+      ...tenantKgi,
+      version: 2,
+      data: { ...tenantKgi.data, target: 200 },
+    };
+    const kgiCert = evaluateKgiCertification({
+      kgi: kgiTargetEdited,
+      certifications: [
+        {
+          id: "cert-kgi-admin",
+          node: "node-default",
+          version: 1,
+          createdBy: "admin-1",
+          createdAt: "2026-12-02T00:00:00Z",
+          updatedBy: "admin-1",
+          updatedAt: "2026-12-02T00:00:00Z",
+          provenance: { writerKind: "person", writerId: "admin-1" },
+          data: {
+            targetKind: "kgi",
+            kgiId: "kgi-t",
+            certifiedVersion: 1,
+            certifiedBy: "admin-1",
+            certifiedAt: "2026-12-02T00:00:00Z",
+            certifierRole: "tenant_admin",
+            snapshot: {
+              unit: "tasks",
+              direction: "higher_is_better",
+              period: "month",
+              aggregation: "sum",
+              measurementMethod: "certified_script",
+              scriptToolVersion: "aidash.reports.measure-throughput@1.0.0",
+            },
+          },
+        },
+      ],
+      peopleById,
+    });
+    assertEquals(kgiCert.state, "certified");
+    assertEquals(kgiCert.certifiedVersion, 1);
+
+    const kgiScriptChanged = {
+      ...tenantKgi,
+      version: 2,
+      data: {
+        ...tenantKgi.data,
+        scriptToolVersion: "aidash.reports.measure-throughput@2.0.0",
+      },
+    };
+    const kgiLapsed = evaluateKgiCertification({
+      kgi: kgiScriptChanged,
+      certifications: [
+        {
+          id: "cert-kgi-admin",
+          node: "node-default",
+          version: 1,
+          createdBy: "admin-1",
+          createdAt: "2026-12-02T00:00:00Z",
+          updatedBy: "admin-1",
+          updatedAt: "2026-12-02T00:00:00Z",
+          provenance: { writerKind: "person", writerId: "admin-1" },
+          data: {
+            targetKind: "kgi",
+            kgiId: "kgi-t",
+            certifiedVersion: 1,
+            certifiedBy: "admin-1",
+            certifiedAt: "2026-12-02T00:00:00Z",
+            certifierRole: "tenant_admin",
+            snapshot: {
+              unit: "tasks",
+              direction: "higher_is_better",
+              period: "month",
+              aggregation: "sum",
+              measurementMethod: "certified_script",
+              scriptToolVersion: "aidash.reports.measure-throughput@1.0.0",
+            },
+          },
+        },
+      ],
+      peopleById,
+    });
+    assertEquals(kgiLapsed.state, "invalidated");
+
+    const marketplaceKgi = makeKgi("kgi-mp", "node-default", "admin-1", {
+      scope: "tenant",
+      measurementMethod: "marketplace_measurement",
+      marketplaceVersion: "1.0.0",
+    });
+    const mpCert = evaluateKgiCertification({
+      kgi: marketplaceKgi,
+      certifications: [],
+      peopleById,
+    });
+    assertEquals(mpCert.state, "certified");
+    assert(mpCert.label.includes("marketplace"));
+  },
+);
+
+Deno.test(
+  "HTTP handler sends Bearer auth, fails closed without provenance, paginates, syncs retention, checks readableNodes, and computes previousSnapshot",
+  async () => {
+    const authChecks: Array<{ auth: string | null; legacy: boolean }> = [];
+    const offsetsSeen: number[] = [];
+    const retentionMutations: Array<Record<string, unknown>> = [];
+    let collectionRetentionDays = 395;
+
+    const mockFetch: typeof globalThis.fetch = async (_input, init) => {
+      const headers = new Headers(init?.headers);
+      authChecks.push({
+        auth: headers.get("authorization"),
+        legacy: headers.has("x-aidash-viewer-token"),
+      });
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        query: string;
+        variables?: Record<string, unknown>;
+      };
+      const vars = body.variables ?? {};
+
+      if (body.query.includes("placementSettings")) {
+        return Response.json({
+          data: {
+            placementSettings: {
+              placementId: "p-reports",
+              node: "node-default",
+              name: "Reports",
+              settings: {
+                measurement_retention_months: 6,
+              },
+            },
+          },
+        });
+      }
+      if (body.query.includes("ReportsContext")) {
+        return Response.json({
+          data: {
+            settings: {
+              viewer: {
+                subject: "admin-1",
+                displayName: "Alice Admin",
+                timeZone: "Asia/Tokyo",
+                locale: "en",
+              },
+              tenant: {
+                name: "acme",
+                label: "Acme",
+                defaultTimeZone: "Asia/Tokyo",
+              },
+              nodes: [
+                {
+                  name: "node-default",
+                  label: "Default",
+                  isDefault: true,
+                  defaultTimeZone: "Asia/Tokyo",
+                },
+              ],
+              budgets: [],
+            },
+            people: {
+              members: [
+                {
+                  subject: "admin-1",
+                  displayName: "Alice Admin",
+                  avatarUrl: null,
+                  nodeRoles: { "node-default": "admin" },
+                  isTenantAdministrator: true,
+                },
+              ],
+              agents: [],
+            },
+            decisions: { items: [], total: 0, limit: 200, offset: 0 },
+            tasks: { items: [], total: 0, limit: 200, offset: 0 },
+            duties: { items: [], total: 0, limit: 200, offset: 0 },
+            spend: { items: [], total: 0, limit: 200, offset: 0 },
+          },
+        });
+      }
+      if (body.query.includes("CollectionRecords")) {
+        if (vars.collectionName === "kgi") {
+          return Response.json({
+            data: {
+              records: {
+                records: [
+                  {
+                    id: "kgi-1",
+                    collectionId: "c-kgi",
+                    version: 1,
+                    data: {
+                      scope: "tenant",
+                      name: "Monthly Output",
+                      unit: "tasks",
+                      direction: "higher_is_better",
+                      target: 100,
+                      period: "month",
+                      aggregation: "sum",
+                      timeZone: "Asia/Tokyo",
+                      measurementMethod: "certified_script",
+                      status: "active",
+                    },
+                    createdBy: "admin-1",
+                    createdAt: "2026-11-01T00:00:00Z",
+                    updatedBy: "admin-1",
+                    updatedAt: "2026-11-01T00:00:00Z",
+                  },
+                ],
+                total: 1,
+                limit: 200,
+                offset: 0,
+              },
+            },
+          });
+        }
+        if (vars.collectionName === "measurement") {
+          const offset = Number(vars.offset ?? 0);
+          offsetsSeen.push(offset);
+          if (offset === 0) {
+            return Response.json({
+              data: {
+                records: {
+                  records: [
+                    // Prior period (November 2026 JST) -> 15
+                    {
+                      id: "m-prev",
+                      collectionId: "c-meas",
+                      version: 1,
+                      data: {
+                        indicatorId: "kgi-1",
+                        value: 15,
+                        unit: "tasks",
+                        status: "ok",
+                        measuredAt: "2026-11-30T14:00:00Z",
+                      },
+                      createdBy: "admin-1",
+                      createdAt: "2026-11-30T14:00:00Z",
+                      updatedBy: "admin-1",
+                      updatedAt: "2026-11-30T14:00:00Z",
+                    },
+                    // Deleted row still counts toward fetched offset/total.
+                    {
+                      id: "m-deleted",
+                      collectionId: "c-meas",
+                      version: 1,
+                      data: { indicatorId: "kgi-1", value: 500 },
+                      createdBy: "admin-1",
+                      createdAt: "2026-12-02T00:00:00Z",
+                      updatedBy: "admin-1",
+                      updatedAt: "2026-12-02T00:00:00Z",
+                      deletedAt: "2026-12-03T00:00:00Z",
+                    },
+                  ],
+                  total: 4,
+                  limit: 2,
+                  offset: 0,
+                },
+              },
+            });
+          }
+          if (offset === 2) {
+            return Response.json({
+              data: {
+                records: {
+                  records: [
+                    // Current period (December 2026 JST) -> 40
+                    {
+                      id: "m-curr",
+                      collectionId: "c-meas",
+                      version: 1,
+                      data: {
+                        indicatorId: "kgi-1",
+                        value: 40,
+                        unit: "tasks",
+                        status: "ok",
+                        measuredAt: "2026-11-30T15:00:00Z",
+                      },
+                      createdBy: "admin-1",
+                      createdAt: "2026-11-30T15:00:00Z",
+                      updatedBy: "admin-1",
+                      updatedAt: "2026-11-30T15:00:00Z",
+                    },
+                    // Lacks recordVersions provenance but claims script_tool in data -> MUST FAIL CLOSED!
+                    {
+                      id: "m-no-prov",
+                      collectionId: "c-meas",
+                      version: 1,
+                      data: {
+                        indicatorId: "kgi-1",
+                        value: 777,
+                        unit: "tasks",
+                        status: "ok",
+                        measuredAt: "2026-12-05T00:00:00Z",
+                        source_kind: "script_tool",
+                        script_tool_version: "fake@1.0.0",
+                      },
+                      createdBy: "admin-1",
+                      createdAt: "2026-12-05T00:00:00Z",
+                      updatedBy: "admin-1",
+                      updatedAt: "2026-12-05T00:00:00Z",
+                    },
+                  ],
+                  total: 4,
+                  limit: 2,
+                  offset: 2,
+                },
+              },
+            });
+          }
+          return Response.json({
+            data: {
+              records: { records: [], total: 4, limit: 2, offset },
+            },
+          });
+        }
+        return Response.json({
+          data: { records: { records: [], total: 0, limit: 200, offset: 0 } },
+        });
+      }
+      if (body.query.includes("RecordVersions")) {
+        const recordId = String(vars.recordId ?? "");
+        if (recordId === "m-no-prov") {
+          return Response.json({ data: { recordVersions: [] } });
+        }
+        if (recordId === "m-prev" || recordId === "m-curr") {
+          return Response.json({
+            data: {
+              recordVersions: [
+                {
+                  version: 1,
+                  provenance: {
+                    changedBy: "admin-1",
+                    changedAt: "2026-12-01T00:00:00Z",
+                    runId: "run-meas",
+                    appVersionId: null,
+                    scriptToolVersion:
+                      "aidash.reports.measure-throughput@1.0.0",
+                    causeEventId: null,
+                  },
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({
+          data: {
+            recordVersions: [
+              {
+                version: 1,
+                provenance: {
+                  changedBy: "admin-1",
+                  changedAt: "2026-11-01T00:00:00Z",
+                  runId: null,
+                  appVersionId: null,
+                  scriptToolVersion: null,
+                  causeEventId: null,
+                },
+              },
+            ],
+          },
+        });
+      }
+      if (body.query.includes("CollectionMeta")) {
+        return Response.json({
+          data: {
+            collection: {
+              id: "c-meas",
+              name: "measurement",
+              retentionDays: collectionRetentionDays,
+            },
+          },
+        });
+      }
+      if (body.query.includes("UpdateCollectionRetention")) {
+        retentionMutations.push(vars);
+        collectionRetentionDays = Number(vars.retentionDays);
+        return Response.json({
+          data: {
+            updateCollectionRetention: {
+              id: "c-meas",
+              name: "measurement",
+              retentionDays: collectionRetentionDays,
+            },
+          },
+        });
+      }
+      return Response.json({ data: {} });
+    };
+
+    const handler = createHandler({
+      apiUrl: "http://api.aidash.internal/",
+      fetch: mockFetch,
+      now: () => NOW,
+    });
+
+    // GET /view checks Bearer header, pagination, fail-closed provenance, previousSnapshot delta, drift banner
+    const viewRes = await handler(
+      new Request("http://app.local/view", {
+        headers: { "x-aidash-viewer-token": "vt-bearer-test" },
+      }),
+    );
+    assertEquals(viewRes.status, 200);
+    const viewHtml = await viewRes.text();
+
+    assert(authChecks.length > 0);
+    for (const check of authChecks) {
+      assertEquals(check.auth, "Bearer vt-bearer-test");
+      assertEquals(check.legacy, false);
+    }
+    assertEquals(offsetsSeen, [0, 2]);
+    // Current Dec JST = 40 (777 unattributed excluded!), previous Nov JST = 15 -> Δ +25
+    assert(viewHtml.includes(">40 <small>tasks</small>"));
+    assert(viewHtml.includes("Δ +25"));
+    assert(viewHtml.includes("1 model value excluded"));
+    assert(!viewHtml.includes("817"));
+    assert(viewHtml.includes("Apply retention (183 d)"));
+
+    // POST /retention/sync calls updateCollectionRetention with retentionMonthsToDays(6) === 183
+    const syncRes = await handler(
+      new Request("http://app.local/retention/sync", {
+        method: "POST",
+        headers: { "x-aidash-viewer-token": "vt-bearer-test" },
+      }),
+    );
+    assertEquals(syncRes.status, 200);
+    assertEquals(retentionMutations.length, 1);
+    assertEquals(retentionMutations[0], {
+      node: "node-default",
+      name: "measurement",
+      retentionDays: retentionMonthsToDays(6),
+    });
+
+    // Second sync is a no-op once retentionDays matches desiredDays
+    const syncAgain = await handler(
+      new Request("http://app.local/retention/sync", {
+        method: "POST",
+        headers: { "x-aidash-viewer-token": "vt-bearer-test" },
+      }),
+    );
+    assertEquals(syncAgain.status, 200);
+    assertEquals(retentionMutations.length, 1);
+
+    // Defensive readableNodes check on POST /kpis and POST /measurements -> 403
+    const badKpiForm = new FormData();
+    badKpiForm.set("node", "node-secret");
+    badKpiForm.set("kgi_id", "kgi-1");
+    badKpiForm.set("duty_id", "duty-1");
+    badKpiForm.set("name", "Forbidden KPI");
+    badKpiForm.set("target", "10");
+    const badKpiRes = await handler(
+      new Request("http://app.local/kpis", {
+        method: "POST",
+        headers: { "x-aidash-viewer-token": "vt-bearer-test" },
+        body: badKpiForm,
+      }),
+    );
+    assertEquals(badKpiRes.status, 403);
+
+    const badMeasForm = new FormData();
+    badMeasForm.set("indicator_ref", "node-secret|kgi-1");
+    badMeasForm.set("value", "5");
+    const badMeasRes = await handler(
+      new Request("http://app.local/measurements", {
+        method: "POST",
+        headers: { "x-aidash-viewer-token": "vt-bearer-test" },
+        body: badMeasForm,
+      }),
+    );
+    assertEquals(badMeasRes.status, 403);
   },
 );

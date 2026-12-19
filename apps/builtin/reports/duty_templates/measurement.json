@@ -1,0 +1,20 @@
+{
+  "id": "reports.measurement",
+  "version": "1.0.0",
+  "name": "KGI / KPI Measurement",
+  "description": "Runs the bundled measure-throughput Script tool to record KGI or KPI measurements with Script tool provenance.",
+  "node_policy": "indicator_node",
+  "script_tool": "aidash.reports.measure-throughput@1.0.0",
+  "uses_model": false,
+  "trigger": {
+    "kind": "schedule",
+    "supported_forms": ["preset", "cron", "interval"],
+    "default_schedule": {
+      "kind": "cron",
+      "cron": "0 3 * * *",
+      "time_zone_source": "kgi.time_zone"
+    },
+    "min_interval_minutes": 15
+  },
+  "retention_collection": "measurement"
+}

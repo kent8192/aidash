@@ -12,6 +12,7 @@ import {
   canViewerDecideKgiTakeover,
   checkLimitForCreate,
   COLLECTIONS,
+  computePreviousPeriodSnapshot,
   defaultFollowTargets,
   type CertificationData,
   type CompactReportSnapshot,
@@ -323,6 +324,34 @@ const UPDATE_RECORD_MUTATION = `
   }
 `;
 
+const COLLECTION_META_QUERY = `
+  query CollectionMeta($node: String!, $name: String) {
+    collection(node: $node, name: $name) {
+      id
+      name
+      retentionDays
+    }
+  }
+`;
+
+const UPDATE_COLLECTION_RETENTION_MUTATION = `
+  mutation UpdateCollectionRetention(
+    $node: String!
+    $name: String
+    $retentionDays: Int
+  ) {
+    updateCollectionRetention(
+      node: $node
+      name: $name
+      retentionDays: $retentionDays
+    ) {
+      id
+      name
+      retentionDays
+    }
+  }
+`;
+
 interface GraphQLErrorItem {
   message: string;
   extensions?: {
@@ -513,6 +542,18 @@ interface ReportsDataResponse {
   spend?: TypedPageResponse<RawBudgetStandingItem>;
 }
 
+interface DriftedRetentionNode {
+  node: string;
+  currentDays: number | null;
+  desiredDays: number;
+}
+
+interface CollectionMeta {
+  id: string;
+  name: string;
+  retentionDays: number | null;
+}
+
 interface LoadedState {
   placement: PlacementEnvelope;
   viewer: ViewerContext;
@@ -527,6 +568,7 @@ interface LoadedState {
   duties: DutyItem[];
   spend: SpendSummary;
   previousSnapshot: CompactReportSnapshot | null;
+  driftedRetentionNodes: DriftedRetentionNode[];
   report: FullReport;
 }
 
@@ -938,10 +980,16 @@ function toRecordEntry<T>(
   node: string,
   raw: RawRecordItem,
   latestProvenance?: RawProvenance | null,
+  provenanceQueried = false,
 ): RecordEntry<T> {
   const dataObj = isPlainObject(raw.data) ? raw.data : {};
   const hasServerProvenance =
     latestProvenance !== undefined && latestProvenance !== null;
+  const serverChangedBy =
+    typeof latestProvenance?.changedBy === "string" &&
+    latestProvenance.changedBy.trim()
+      ? latestProvenance.changedBy.trim()
+      : null;
   const serverRunId =
     typeof latestProvenance?.runId === "string" && latestProvenance.runId.trim()
       ? latestProvenance.runId.trim()
@@ -951,38 +999,27 @@ function toRecordEntry<T>(
     latestProvenance.scriptToolVersion.trim()
       ? latestProvenance.scriptToolVersion.trim()
       : null;
-  const dataScriptVersion =
-    typeof dataObj.script_tool_version === "string" &&
-    dataObj.script_tool_version.trim()
-      ? dataObj.script_tool_version.trim()
-      : typeof dataObj.scriptToolVersion === "string" &&
-          dataObj.scriptToolVersion.trim()
-        ? dataObj.scriptToolVersion.trim()
-        : null;
-  const scriptVersion = hasServerProvenance
-    ? serverScriptVersion
-    : dataScriptVersion;
 
-  let explicitKind: "script_tool" | "model" | undefined;
+  const dataClaimsModel =
+    dataObj.source_kind === "model" || dataObj.sourceKind === "model";
+
+  // Never trust data.source_kind / data.script_tool_version to upgrade provenance.
+  let writerKind: "script_tool" | "model" | "unknown" | undefined;
   if (hasServerProvenance) {
     if (serverRunId && !serverScriptVersion) {
-      explicitKind = "model";
-    } else if (
-      dataObj.source_kind === "model" ||
-      dataObj.sourceKind === "model"
-    ) {
-      explicitKind = "model";
+      writerKind = "model";
+    } else if (dataClaimsModel) {
+      writerKind = "model";
     } else if (serverScriptVersion) {
-      explicitKind = "script_tool";
+      writerKind = "script_tool";
+    } else {
+      writerKind = undefined;
     }
+  } else if (provenanceQueried) {
+    // Fail closed when recordVersions lacks provenance (#1868 d8, d9, d10).
+    writerKind = dataClaimsModel ? "model" : "unknown";
   } else {
-    explicitKind =
-      dataObj.source_kind === "script_tool" ||
-      dataObj.sourceKind === "script_tool"
-        ? "script_tool"
-        : dataObj.source_kind === "model" || dataObj.sourceKind === "model"
-          ? "model"
-          : undefined;
+    writerKind = dataClaimsModel ? "model" : undefined;
   }
 
   return {
@@ -995,10 +1032,12 @@ function toRecordEntry<T>(
     updatedBy: raw.updatedBy,
     updatedAt: raw.updatedAt,
     provenance: {
-      writerKind: explicitKind,
-      writerId: raw.createdBy,
-      runId: serverRunId,
-      scriptToolVersion: scriptVersion,
+      writerKind,
+      writerId: hasServerProvenance
+        ? (serverChangedBy ?? raw.createdBy)
+        : raw.createdBy,
+      runId: hasServerProvenance ? serverRunId : null,
+      scriptToolVersion: hasServerProvenance ? serverScriptVersion : null,
     },
   };
 }
@@ -1061,12 +1100,31 @@ function renderKgiCard(kgi: EvaluatedKgi, viewer: ViewerContext): string {
       `<span class="rp-badge">taken over by ${escapeHtml(kgi.effectiveOwnerId)}</span>`,
     );
   }
+  if (kgi.certification.state === "certified") {
+    badges.push(
+      `<span class="rp-badge rp-badge-success">${escapeHtml(kgi.certification.label)}</span>`,
+    );
+    if (kgi.certification.certifierLeft) {
+      badges.push(`<span class="rp-badge">certifier left (kept)</span>`);
+    }
+  } else if (kgi.certification.state === "invalidated") {
+    badges.push(
+      `<span class="rp-badge rp-badge-warning">${escapeHtml(kgi.certification.label)}</span>`,
+    );
+  } else {
+    badges.push(
+      `<span class="rp-badge">${escapeHtml(kgi.certification.label)}</span>`,
+    );
+  }
   if (kgi.excludedModelCount > 0) {
     badges.push(
       `<span class="rp-badge">${escapeHtml(`${kgi.excludedModelCount} model value${kgi.excludedModelCount === 1 ? "" : "s"} excluded`)}</span>`,
     );
   }
 
+  const certReason = kgi.certification.reason
+    ? `<p class="rp-note">${escapeHtml(kgi.certification.reason)}</p>`
+    : "";
   const failedNote = kgi.latestFailedAt
     ? `<p class="rp-note">Measurement failed at ${escapeHtml(formatInTimeZone(kgi.latestFailedAt, tz, viewer.locale))}: ${escapeHtml(kgi.latestFailedError || "failed")}. Last good: ${escapeHtml(formatNumber(kgi.lastGoodValue))} (${escapeHtml(formatInTimeZone(kgi.lastGoodAt, tz, viewer.locale))}).</p>`
     : "";
@@ -1074,12 +1132,21 @@ function renderKgiCard(kgi: EvaluatedKgi, viewer: ViewerContext): string {
   const canTakeover =
     kgi.lifecycle === "awaiting_takeover" &&
     canViewerDecideKgiTakeover(kgi, viewer);
+  const canCertify =
+    kgi.scope === "tenant"
+      ? viewer.isTenantAdmin
+      : viewer.isTenantAdmin || viewer.administeredNodes.includes(kgi.node);
 
   const actions: string[] = [];
   if (kgi.lifecycle !== "ended") {
     actions.push(
       `<button type="button" class="rp-btn rp-btn-sm" hx-get="/forms/kgi/${encodeURIComponent(kgi.id)}" hx-target="#drawer-slot">Edit</button>`,
       `<button type="button" class="rp-btn rp-btn-sm" data-open-target="duty_template" data-open-id="reports.measurement" data-open-node="${escapeHtml(kgi.node)}" data-open-indicator="${escapeHtml(kgi.id)}">Measurement Duty</button>`,
+      ...(canCertify
+        ? [
+            `<button type="button" class="rp-btn rp-btn-sm rp-btn-primary" hx-post="/kgis/${encodeURIComponent(kgi.id)}/certify" hx-target="#app-content" hx-swap="innerHTML">Certify v${escapeHtml(kgi.version)}</button>`,
+          ]
+        : []),
       `<button type="button" class="rp-btn rp-btn-sm" hx-post="/kgis/${encodeURIComponent(kgi.id)}/end" hx-target="#app-content" hx-swap="innerHTML">End KGI</button>`,
     );
     if (canTakeover) {
@@ -1108,6 +1175,7 @@ function renderKgiCard(kgi: EvaluatedKgi, viewer: ViewerContext): string {
       <span>TZ: ${escapeHtml(tz)}</span>
       <span>v${escapeHtml(kgi.version)}</span>
     </div>
+    ${certReason}
     ${failedNote}
     <div class="rp-card-actions">${actions.join("")}</div>
   </article>`;
@@ -1716,6 +1784,18 @@ function renderFollowDrawer(state: LoadedState): string {
   );
 }
 
+function renderRetentionDriftBanner(nodes: DriftedRetentionNode[]): string {
+  if (nodes.length === 0) return "";
+  const desiredDays = nodes[0].desiredDays;
+  const summary = nodes
+    .map(
+      (n) =>
+        `${n.node} (${n.currentDays === null ? "unset" : `${n.currentDays} d`} → ${n.desiredDays} d)`,
+    )
+    .join(", ");
+  return `<div class="rp-alert rp-alert-warning" role="alert"><span>Measurement retention differs from Placement settings on: ${escapeHtml(summary)}.</span> <button type="button" class="rp-btn rp-btn-sm rp-btn-primary" hx-post="/retention/sync" hx-target="#app-content" hx-swap="innerHTML">Apply retention (${escapeHtml(desiredDays)} d)</button></div>`;
+}
+
 function parseFiniteNumber(
   raw: FormDataEntryValue | null,
   label: string,
@@ -1754,7 +1834,7 @@ export function createHandler(
         method: "POST",
         headers: {
           "content-type": "application/json",
-          [VIEWER_TOKEN_HEADER]: viewerToken,
+          authorization: `Bearer ${viewerToken}`,
         },
         body: JSON.stringify({ query, variables: variables ?? {} }),
       });
@@ -1876,26 +1956,105 @@ export function createHandler(
     }
   }
 
+  async function fetchCollectionMeta(
+    viewerToken: string,
+    node: string,
+    name: string,
+  ): Promise<CollectionMeta | null> {
+    try {
+      const data = await graphql<{
+        collection?: CollectionMeta | null;
+      }>(viewerToken, COLLECTION_META_QUERY, { node, name });
+      if (!data.collection || !isPlainObject(data.collection)) {
+        return null;
+      }
+      return data.collection;
+    } catch (err) {
+      if (err instanceof AppApiError && err.code === "NOT_FOUND") {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  async function syncMeasurementRetention(
+    viewerToken: string,
+    viewer: ViewerContext,
+    settings: ReportsPlacementSettings,
+    nodesOverride?: string[],
+  ): Promise<{ desiredDays: number; updatedNodes: string[] }> {
+    const desiredDays = retentionMonthsToDays(
+      settings.measurement_retention_months,
+    );
+    const candidates = nodesOverride ?? viewer.readableNodes;
+    const updatedNodes: string[] = [];
+    for (const node of candidates) {
+      if (!viewer.readableNodes.includes(node)) continue;
+      if (!viewer.isTenantAdmin && !viewer.administeredNodes.includes(node)) {
+        continue;
+      }
+      const meta = await fetchCollectionMeta(
+        viewerToken,
+        node,
+        COLLECTIONS.measurement,
+      );
+      if (!meta || meta.retentionDays === desiredDays) {
+        continue;
+      }
+      await graphql(viewerToken, UPDATE_COLLECTION_RETENTION_MUTATION, {
+        node,
+        name: COLLECTIONS.measurement,
+        retentionDays: desiredDays,
+      });
+      updatedNodes.push(node);
+    }
+    return { desiredDays, updatedNodes };
+  }
+
   async function fetchCollectionRecords<T>(
     viewerToken: string,
     node: string,
     collectionName: string,
   ): Promise<RecordEntry<T>[]> {
+    const pageLimit = 200;
     try {
-      const data = await graphql<{
-        records: { records: RawRecordItem[] };
-      }>(viewerToken, RECORDS_QUERY, {
-        node,
-        collectionName,
-        limit: 200,
-        offset: 0,
-      });
-      const liveRecords = (data.records?.records ?? []).filter(
-        (r) => !r.deletedAt,
-      );
+      const liveRecords: RawRecordItem[] = [];
+      let offset = 0;
+      let fetched = 0;
+      while (true) {
+        const data = await graphql<{
+          records: {
+            records?: RawRecordItem[];
+            total?: number;
+            limit?: number;
+            offset?: number;
+          };
+        }>(viewerToken, RECORDS_QUERY, {
+          node,
+          collectionName,
+          limit: pageLimit,
+          offset,
+        });
+        const page = data.records?.records ?? [];
+        if (page.length === 0) break;
+        fetched += page.length;
+        for (const r of page) {
+          if (!r.deletedAt) liveRecords.push(r);
+        }
+        const total =
+          typeof data.records?.total === "number" &&
+          Number.isFinite(data.records.total)
+            ? data.records.total
+            : NaN;
+        if (Number.isFinite(total) && fetched >= total) break;
+        if (!Number.isFinite(total) && page.length < pageLimit) break;
+        offset += page.length;
+      }
+
       if (
         collectionName === COLLECTIONS.kgi ||
-        collectionName === COLLECTIONS.measurement
+        collectionName === COLLECTIONS.measurement ||
+        collectionName === COLLECTIONS.certification
       ) {
         const provenances = await Promise.all(
           liveRecords.map((r) =>
@@ -1903,10 +2062,12 @@ export function createHandler(
           ),
         );
         return liveRecords.map((r, i) =>
-          toRecordEntry<T>(node, r, provenances[i]),
+          toRecordEntry<T>(node, r, provenances[i], true),
         );
       }
-      return liveRecords.map((r) => toRecordEntry<T>(node, r));
+      return liveRecords.map((r) =>
+        toRecordEntry<T>(node, r, undefined, false),
+      );
     } catch (err) {
       if (err instanceof AppApiError && err.code === "NOT_FOUND") {
         return [];
@@ -2008,10 +2169,42 @@ export function createHandler(
         )
       : [];
 
+    const desiredDays = retentionMonthsToDays(
+      placement.settings.measurement_retention_months,
+    );
+    const adminNodes = readableNodes.filter(
+      (n) => viewer.isTenantAdmin || viewer.administeredNodes.includes(n),
+    );
+    const driftedRetentionNodes: DriftedRetentionNode[] = [];
+    for (const node of adminNodes) {
+      const meta = await fetchCollectionMeta(
+        viewerToken,
+        node,
+        COLLECTIONS.measurement,
+      );
+      if (meta && meta.retentionDays !== desiredDays) {
+        driftedRetentionNodes.push({
+          node,
+          currentDays: meta.retentionDays ?? null,
+          desiredDays,
+        });
+      }
+    }
+
+    const now = nowFn();
+    const previousSnapshot = computePreviousPeriodSnapshot({
+      viewer,
+      now,
+      people,
+      kgis,
+      kpis,
+      measurements,
+    });
+
     const report = buildReport({
       viewer,
       settings: placement.settings,
-      now: nowFn(),
+      now,
       people,
       kgis,
       kpis,
@@ -2021,7 +2214,7 @@ export function createHandler(
       tasks,
       duties,
       spend,
-      previousSnapshot: null,
+      previousSnapshot,
     });
 
     return {
@@ -2037,7 +2230,8 @@ export function createHandler(
       tasks,
       duties,
       spend,
-      previousSnapshot: null,
+      previousSnapshot,
+      driftedRetentionNodes,
       report,
     };
   }
@@ -2059,7 +2253,12 @@ export function createHandler(
       const state = await loadState(viewerToken);
 
       if (method === "GET" && (pathname === "/" || pathname === "/view")) {
-        return htmlResponse(renderReportHtml(state.report));
+        return htmlResponse(
+          renderReportHtml(
+            state.report,
+            renderRetentionDriftBanner(state.driftedRetentionNodes),
+          ),
+        );
       }
 
       if (method === "GET" && pathname === "/forms/kgi") {
@@ -2096,6 +2295,36 @@ export function createHandler(
           return htmlResponse(renderAlertBanner("KPI not found."), 404);
         }
         return htmlResponse(renderKpiEditDrawer(target));
+      }
+
+      if (method === "POST" && pathname === "/retention/sync") {
+        if (
+          !state.viewer.isTenantAdmin &&
+          state.viewer.administeredNodes.length === 0
+        ) {
+          throw new AppApiError(
+            "Only Tenant Administrators or Node Administrators may update measurement retention.",
+            "FORBIDDEN",
+            403,
+          );
+        }
+        const { desiredDays, updatedNodes } = await syncMeasurementRetention(
+          viewerToken,
+          state.viewer,
+          state.placement.settings,
+        );
+        const refreshed = await loadState(viewerToken);
+        const msg =
+          updatedNodes.length > 0
+            ? `Updated measurement retention to ${desiredDays} days on: ${updatedNodes.join(", ")}.`
+            : `Measurement retention is already set to ${desiredDays} days on all administered Nodes.`;
+        return htmlResponse(
+          renderReportHtml(
+            refreshed.report,
+            renderRetentionDriftBanner(refreshed.driftedRetentionNodes) +
+              renderAlertBanner(msg, "success"),
+          ),
+        );
       }
 
       if (method === "POST" && pathname === "/kgis") {
@@ -2195,6 +2424,14 @@ export function createHandler(
           collectionName: COLLECTIONS.kgi,
           data,
         });
+        if (state.driftedRetentionNodes.length > 0) {
+          await syncMeasurementRetention(
+            viewerToken,
+            state.viewer,
+            state.placement.settings,
+            state.driftedRetentionNodes.map((n) => n.node),
+          );
+        }
         const refreshed = await loadState(viewerToken);
         return htmlResponse(
           renderReportHtml(
@@ -2352,12 +2589,74 @@ export function createHandler(
         );
       }
 
+      const kgiCertifyMatch = /^\/kgis\/([^/]+)\/certify$/.exec(pathname);
+      if (method === "POST" && kgiCertifyMatch) {
+        const id = decodeURIComponent(kgiCertifyMatch[1]);
+        const target = state.kgis.find((k) => k.id === id);
+        if (!target) {
+          return htmlResponse(renderAlertBanner("KGI not found."), 404);
+        }
+        const canCertify =
+          target.data.scope === "tenant"
+            ? state.viewer.isTenantAdmin
+            : state.viewer.isTenantAdmin ||
+              state.viewer.administeredNodes.includes(target.node);
+        if (!canCertify) {
+          throw new AppApiError(
+            "Only Tenant Administrators (or the Node's Administrators for Node KGIs) may certify KGI measurements.",
+            "FORBIDDEN",
+            403,
+          );
+        }
+        const cert: CertificationData = {
+          targetKind: "kgi",
+          kgiId: target.id,
+          certifiedVersion: target.version,
+          certifiedBy: state.viewer.subject,
+          certifiedAt: nowFn().toISOString(),
+          certifierRole: state.viewer.isTenantAdmin
+            ? "tenant_admin"
+            : "node_admin",
+          snapshot: {
+            unit: target.data.unit,
+            direction: target.data.direction,
+            period: target.data.period,
+            aggregation: target.data.aggregation,
+            measurementMethod: target.data.measurementMethod,
+            scriptToolVersion: target.data.scriptToolVersion ?? null,
+            marketplaceVersion: target.data.marketplaceVersion ?? null,
+          },
+        };
+        await graphql(viewerToken, INSERT_RECORD_MUTATION, {
+          node: target.node,
+          collectionName: COLLECTIONS.certification,
+          data: cert,
+        });
+        const refreshed = await loadState(viewerToken);
+        return htmlResponse(
+          renderReportHtml(
+            refreshed.report,
+            renderAlertBanner(
+              `Certified KGI "${target.data.name}" measurement at v${target.version}.`,
+              "success",
+            ),
+          ),
+        );
+      }
+
       if (method === "POST" && pathname === "/kpis") {
         const form = await request.formData();
         const dutyId = String(form.get("duty_id") ?? "").trim();
         const kgiId = String(form.get("kgi_id") ?? "").trim();
         const node =
           String(form.get("node") ?? "").trim() || state.viewer.defaultNode;
+        if (!state.viewer.readableNodes.includes(node)) {
+          throw new AppApiError(
+            "Node is outside your readable view.",
+            "FORBIDDEN",
+            403,
+          );
+        }
         const name = String(form.get("name") ?? "").trim();
         if (!dutyId || !kgiId || !name) {
           throw new AppApiError(
@@ -2499,6 +2798,7 @@ export function createHandler(
           );
         }
         const cert: CertificationData = {
+          targetKind: "kpi",
           kpiId: target.id,
           certifiedVersion: target.version,
           certifiedBy: state.viewer.subject,
@@ -2541,8 +2841,18 @@ export function createHandler(
         if (sep <= 0) {
           throw new AppApiError("Select an indicator.", "INVALID", 422);
         }
-        const node = rawRef.slice(0, sep);
-        const indicatorId = rawRef.slice(sep + 1);
+        const node = rawRef.slice(0, sep).trim();
+        const indicatorId = rawRef.slice(sep + 1).trim();
+        if (!node || !indicatorId) {
+          throw new AppApiError("Select an indicator.", "INVALID", 422);
+        }
+        if (!state.viewer.readableNodes.includes(node)) {
+          throw new AppApiError(
+            "Node is outside your readable view.",
+            "FORBIDDEN",
+            403,
+          );
+        }
         const value = parseFiniteNumber(form.get("value"), "Value");
         const data: MeasurementData = {
           indicatorId,
@@ -2557,6 +2867,17 @@ export function createHandler(
           collectionName: COLLECTIONS.measurement,
           data,
         });
+        await syncMeasurementRetention(
+          viewerToken,
+          state.viewer,
+          state.placement.settings,
+          [
+            ...new Set([
+              node,
+              ...state.driftedRetentionNodes.map((n) => n.node),
+            ]),
+          ],
+        );
         const refreshed = await loadState(viewerToken);
         return htmlResponse(
           renderReportHtml(
