@@ -141,6 +141,7 @@ dependencies = [
  "psl",
  "pulldown-cmark 0.13.4",
  "regex",
+ "regex-automata",
  "rstest",
  "ruzstd",
  "schemars 1.2.2",

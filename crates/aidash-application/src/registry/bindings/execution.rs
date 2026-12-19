@@ -43,11 +43,19 @@ impl BindingResolver for PinnedResolver {
 				"Run Agent differs from its Binding snapshot".into(),
 			));
 		}
+		let agent = snapshot
+			.definitions
+			.iter()
+			.find(|d| d.identity == snapshot.agent)
+			.ok_or_else(|| Error::Invalid("snapshot lacks Agent".into()))?;
+		let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
 		let snapshot_digest = digest(&serde_json::to_value(snapshot)?);
 		self.authority.refresh(run).await?;
 		let mut tools = Tools::new();
 		for binding in &snapshot.bindings {
-			if binding.excluded_reason.is_some() {
+			if binding.excluded_reason.is_some()
+				|| config.excludes_memory_tool(&snapshot.agent, &binding.identity.id)
+			{
 				continue;
 			}
 			if aidash_domain::registry::bindings::sources::is_selection_decider(&binding.definition)
@@ -55,7 +63,9 @@ impl BindingResolver for PinnedResolver {
 				self.authority.check_metadata(run, binding).await?;
 				continue;
 			}
-			if optional_tool(&snapshot.agent, &binding.identity) {
+			if optional_tool(&snapshot.agent, &binding.identity)
+				|| super::super::system::switchable(&binding.definition)
+			{
 				// A disabled page reader or unapproved Runner tool stays out of
 				// the model's tools. Check availability again at the next step.
 				let (check, _) =
@@ -196,6 +206,11 @@ impl ExecutionTool for BoundTool {
 		Ok(input)
 	}
 	async fn dispatch(&self, run: &Run, admitted: Value, key: &str) -> Result<Value> {
+		// A Tool Batch can be admitted before the administrator switches
+		// a loaded tool off. Check again at the actual dispatch boundary.
+		if super::super::system::switchable(&self.binding.definition) {
+			self.authority.check(run, &self.binding).await?;
+		}
 		self.inner.invoke(run, admitted, key).await
 	}
 }

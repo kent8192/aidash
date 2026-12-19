@@ -34,24 +34,36 @@ impl Concurrency {
 }
 
 /// Resources are scoped to the calling Run; calls of different Runs never share a batch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum Resource {
 	/// The Run's current Working Area, including its manifest revision.
 	WorkingArea,
 	/// The Run's pinned Skill record, including its per-Skill loaded markers.
 	PinnedSkills,
+	MemoryDocument {
+		scope: String,
+		path: String,
+	},
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub enum ResourceAccess {
 	Shared,
 	Exclusive,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ResourceClaim {
 	pub resource: Resource,
 	pub access: ResourceAccess,
 }
 impl ResourceClaim {
+	/// ADR 0217 serializes amendments only within a single document.
+	pub fn memory_amend(scope: &str, path: &str) -> Self {
+		Self::exclusive(Resource::MemoryDocument {
+			scope: scope.into(),
+			path: path.into(),
+		})
+	}
+
 	pub fn shared(resource: Resource) -> Self {
 		Self {
 			resource,
@@ -142,13 +154,34 @@ pub fn pod_file_call(operation: &str, input: &Value) -> bool {
 	scratch_file_read(operation, input) || operation == "apply_patch"
 }
 
-/// Derive claims and output bounds for core read operations from validated
+/// Derive claims and output bounds for core operations from validated
 /// arguments. Anything that cannot be derived runs alone on the sequential path.
 pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Option<ConcurrentCall> {
 	if scratch_file_read(operation, input) {
 		return None;
 	}
 	match operation {
+		super::preinstalled::MEMORY_AMEND => {
+			let scope = input["scope"].as_str()?;
+			let path = input["path"].as_str()?;
+			if !matches!(scope, "tenant" | "node" | "personal") || path.is_empty() {
+				return None;
+			}
+			Some(ConcurrentCall {
+				claims: vec![ResourceClaim::memory_amend(scope, path)],
+				output_bytes: ceilings.read_bytes,
+				output: OutputKind::Json,
+			})
+		}
+		op if super::preinstalled::MEMORY_LOOKUP.contains(&op) => Some(ConcurrentCall {
+			claims: vec![],
+			output_bytes: if op == "memory_read" {
+				ceilings.read_bytes
+			} else {
+				ceilings.search_bytes
+			},
+			output: OutputKind::Json,
+		}),
 		"file_read" => {
 			let read = FileRead::deserialize(input).ok()?;
 			let output_bytes = match read.representation {

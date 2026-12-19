@@ -10,7 +10,10 @@ use uuid::Uuid;
 pub mod closing;
 pub mod consolidation;
 pub mod decay;
+pub mod documents;
+pub mod dreaming;
 pub mod enrollment;
+pub mod ere;
 pub mod extraction;
 pub mod graph;
 pub mod impact;
@@ -250,6 +253,41 @@ pub enum Verification {
 	Recorded,
 	Supported,
 	Contradicted,
+	/// Only a host-confirmed human amendment can confer this state.
+	Verified,
+}
+
+/// Writable verification vocabulary. Use this type at model input boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelVerification {
+	Unverified,
+	Recorded,
+	Supported,
+	Contradicted,
+}
+
+impl From<ModelVerification> for Verification {
+	fn from(value: ModelVerification) -> Self {
+		match value {
+			ModelVerification::Unverified => Self::Unverified,
+			ModelVerification::Recorded => Self::Recorded,
+			ModelVerification::Supported => Self::Supported,
+			ModelVerification::Contradicted => Self::Contradicted,
+		}
+	}
+}
+
+impl Verification {
+	pub fn is_host_only(self) -> bool {
+		self == Self::Verified
+	}
+
+	fn from_model<'de, D: serde::Deserializer<'de>>(
+		input: D,
+	) -> std::result::Result<Self, D::Error> {
+		ModelVerification::deserialize(input).map(Into::into)
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -434,7 +472,8 @@ pub struct Content {
 	pub text: String,
 	pub kind: Kind,
 	pub learning: Learning,
-	#[serde(default)]
+	#[serde(default, deserialize_with = "Verification::from_model")]
+	#[schemars(with = "ModelVerification")]
 	pub verification: Verification,
 	pub occurred: Option<TimeRange>,
 	pub entities: Vec<Entity>,
