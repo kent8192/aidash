@@ -480,5 +480,45 @@ impl State {
 	}
 }
 
+/// Local to one queue item's Run. Uses the existing durable timer, which
+/// survives checkpoints and is cleared by step progress and manual resume.
+/// It never joins an outage gate or changes the queue's failure count.
+impl crate::RecoveryState {
+	const ITEM_THROTTLE: &'static str = "Work Queue Item Throttle";
+
+	pub fn clear_item_throttle(&mut self) {
+		self.outage.take_if(|o| o.service == Self::ITEM_THROTTLE);
+	}
+
+	pub fn item_throttle_exhausted(&self, now: Time) -> bool {
+		self.outage.as_ref().is_some_and(|o| {
+			o.service == Self::ITEM_THROTTLE && now - o.started_at >= crate::run_state::OUTAGE_BOUND
+		})
+	}
+
+	pub fn throttle_item(&mut self, now: Time, retry_after: Option<std::time::Duration>) {
+		use crate::run_state::{OUTAGE_BOUND, OutageTracking};
+		let since = self
+			.outage
+			.as_ref()
+			.filter(|o| o.service == Self::ITEM_THROTTLE)
+			.map_or(now, |o| o.started_at);
+		self.outage = Some(OutageTracking {
+			service: Self::ITEM_THROTTLE.into(),
+			started_at: since,
+			short_retries_exhausted: false,
+		});
+		let delay = retry_after
+			.filter(|d| !d.is_zero())
+			.map(|d| Duration::from_std(d).unwrap_or(OUTAGE_BOUND))
+			.unwrap_or(Duration::seconds(30));
+		self.retry = Some(crate::RetryState {
+			count: self.retry.as_ref().map_or(0, |r| r.count),
+			at: (now + delay.min(OUTAGE_BOUND)).min(since + OUTAGE_BOUND),
+			waits: 0,
+		});
+	}
+}
+
 #[cfg(test)]
 mod tests;

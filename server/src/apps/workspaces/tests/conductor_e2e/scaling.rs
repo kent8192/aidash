@@ -985,6 +985,77 @@ async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_with
 
 #[rstest::rstest]
 #[tokio::test]
+async fn a_sustained_throttle_pauses_only_its_item_before_another_send(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::RunControl;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+
+	let mut plan = Plan::default();
+	plan.work
+		.insert("i01".into(), VecDeque::from([http_failure(429, Some(300))]));
+	let (s, plan) = open_queue_with(&fixture, queue_document(8), None, plan).await;
+	let w = worker(&s);
+	for _ in 0..200 {
+		if throttle_rows(&s).await > 0 {
+			break;
+		}
+		tick(&w).await;
+	}
+	assert_eq!(throttle_rows(&s).await, 1);
+	let mut runs = item_runs(&s, &queue(&s).await).await;
+	let waiting = runs.get_mut("i01").unwrap();
+
+	// Move only the persisted item clock and its wakeup. Keep the real
+	// provider receipt and let the worker decide what happens at the bound.
+	let now = Utc::now();
+	waiting.recovery.outage.as_mut().unwrap().started_at = now - Span::hours(24);
+	waiting.recovery.retry.as_mut().unwrap().at = now;
+	exec(
+		&s,
+		&Query::update()
+			.table("task_executions")
+			.value(Alias::new("pending"), waiting.stored_pending().unwrap())
+			.and_where(Expr::col("id").eq(Expr::value(waiting.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.await;
+	for _ in 0..100 {
+		tick(&w).await;
+		if s.runtime
+			.store
+			.run(&TEST_FIXTURE, waiting.id)
+			.await
+			.unwrap()
+			.control == RunControl::Paused
+		{
+			break;
+		}
+	}
+	let runs = item_runs(&s, &queue(&s).await).await;
+	assert_eq!(runs["i01"].control, RunControl::Paused);
+	assert!(runs.len() > 1);
+	assert!(
+		runs.iter()
+			.all(|(id, run)| id == "i01" || run.control != RunControl::Paused)
+	);
+	assert_eq!(plan.lock().unwrap().work_calls["i01"], 1);
+	assert!(
+		s.runtime
+			.store
+			.run(&TEST_FIXTURE, s.run)
+			.await
+			.unwrap()
+			.control != RunControl::Paused
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
 async fn a_503_without_retry_after_is_not_congestion(
 	#[future(awt)]
 	#[from(common::native_application)]

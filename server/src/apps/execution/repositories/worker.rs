@@ -315,6 +315,16 @@ impl WorkerStep for Step {
 		Ok(())
 	}
 	async fn invoke(&mut self, token: Uuid) -> Result<()> {
+		if aidash_harness::recovery::pause_exhausted_item(
+			&self.recovery,
+			&self.run,
+			token,
+			chrono::Utc::now(),
+		)
+		.await?
+		{
+			return Ok(());
+		}
 		if self.run.phase() == aidash_domain::RunPhase::ToolCall
 			&& self.run.is_local(self.federation.store.deployment.as_str())
 			&& let Some(tenant) = self.tenant.as_deref()

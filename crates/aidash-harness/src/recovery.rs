@@ -16,9 +16,32 @@ const DECIDER: &str = "Decider";
 const PLAN_ALLOWANCE: &str = "ChatGPT plan usage limit";
 /// What a Run sleeps on while a Budget is at its Hard Limit (#1012).
 const BUDGET: &str = "Budget";
-/// How long a queue item's Run waits after a Throttle that names no `Retry-After`.
-const THROTTLE_WAIT_SECONDS: i64 = 30;
 
+/// Check at worker entry too. A Retry-After beyond the bound wakes only
+/// to pause, never to send an early request.
+pub async fn pause_exhausted_item(
+	store: &dyn ExecutionRecoveryStore,
+	run: &Run,
+	token: Uuid,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	if run.control != RunControl::Cancelled
+		&& !run.state.failure_delivery()
+		&& run.recovery.item_throttle_exhausted(now)
+	{
+		store
+			.pause(
+				run,
+				token,
+				"Work Queue item throttled for 24 hours",
+				"execution.throttle_exhausted",
+				None,
+			)
+			.await?;
+		return Ok(true);
+	}
+	Ok(false)
+}
 /// Legacy service and semantic waits predate the exhaustion flag.
 pub(crate) fn restore_outage_wait(run: &mut Run, service: &str) {
 	if let RunState::Waiting(wait) = &run.state
@@ -175,6 +198,9 @@ pub async fn recover(
 	let Some(mut current) = store.leased_run(token).await? else {
 		return Ok(false);
 	};
+	if !matches!(failure, ExecutionFailure::Throttle { .. }) {
+		current.recovery.clear_item_throttle();
+	}
 	let attempts = current
 		.recovery
 		.retry
@@ -587,18 +613,10 @@ pub async fn recover(
 		&& !current.state.failure_delivery()
 		&& store.work_queue_item(&current).await?
 	{
-		// A queue item overshoots by waiting, never by failing: the Run waits
-		// for the provider's `Retry-After` (30 s when it gave none), spends no
-		// attempt and has no deadline (#1403 decision 10).
-		let delay = retry_after
-			.and_then(|delay| chrono::Duration::from_std(delay).ok())
-			.filter(|delay| *delay > chrono::Duration::zero())
-			.unwrap_or_else(|| chrono::Duration::seconds(THROTTLE_WAIT_SECONDS));
-		current.recovery.retry = Some(RetryState {
-			count: attempts - 1,
-			at: now + delay,
-			waits: 0,
-		});
+		current.recovery.throttle_item(now, retry_after);
+		if pause_exhausted_item(store, &current, token, now).await? {
+			return Ok(false);
+		}
 		current.causes.wait(
 			WaitKind::Provider,
 			message.clone(),

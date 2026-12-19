@@ -1895,3 +1895,76 @@ async fn a_database_failure_ends_the_run_with_its_own_text(
 		"{causes:?}"
 	);
 }
+
+#[rstest]
+#[tokio::test]
+async fn only_the_continuously_throttled_item_pauses_at_the_bound(
+	mut repository: Repository,
+	now: DateTime<Utc>,
+) {
+	repository.queue_item = true;
+	let throttle = || ExecutionFailure::Throttle {
+		status: 429,
+		retry_after: Some(std::time::Duration::from_secs(100_000)),
+		message: "busy".into(),
+	};
+	let deadline = now + chrono::Duration::hours(24);
+	for time in [now, deadline - chrono::Duration::seconds(1)] {
+		assert!(
+			recover(&repository, repository.token, throttle(), time)
+				.await
+				.unwrap()
+		);
+		let run = repository.run.lock().unwrap().clone().unwrap();
+		assert_eq!(run.recovery.retry.as_ref().unwrap().at, deadline);
+		assert!(
+			!pause_exhausted_item(&repository, &run, repository.token, time)
+				.await
+				.unwrap()
+		);
+		let saved = run.worker_snapshot("execution.retrying").unwrap();
+		let (_, recovery) = aidash_domain::run_state::decode(run.phase(), saved.pending).unwrap();
+		repository.run.lock().unwrap().as_mut().unwrap().recovery = recovery;
+	}
+	let run = repository.run.lock().unwrap().clone().unwrap();
+	let progressed = run.worker_snapshot("model.completed").unwrap();
+	let (_, recovery) = aidash_domain::run_state::decode(run.phase(), progressed.pending).unwrap();
+	assert!(!recovery.item_throttle_exhausted(deadline));
+	assert!(
+		pause_exhausted_item(&repository, &run, repository.token, deadline)
+			.await
+			.unwrap()
+	);
+	assert!(
+		matches!(repository.writes.lock().unwrap().last(),Some(Write::Pause(_,event)) if event=="execution.throttle_exhausted")
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_throttle_report_at_the_deadline_pauses_instead_of_retrying(
+	mut repository: Repository,
+	now: DateTime<Utc>,
+) {
+	repository.queue_item = true;
+	for (hours, retry) in [(0, true), (24, false)] {
+		assert_eq!(
+			recover(
+				&repository,
+				repository.token,
+				ExecutionFailure::Throttle {
+					status: 429,
+					retry_after: None,
+					message: "busy".into()
+				},
+				now + chrono::Duration::hours(hours)
+			)
+			.await
+			.unwrap(),
+			retry
+		);
+	}
+	assert!(
+		matches!(repository.writes.lock().unwrap().last(),Some(Write::Pause(_,event)) if event=="execution.throttle_exhausted")
+	);
+}

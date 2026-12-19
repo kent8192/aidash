@@ -458,14 +458,14 @@ impl ModelProvider for RunProvider {
 			Err(error) => error.provider_throttle().cloned(),
 			Ok(_) => None,
 		};
-		// Bookkeeping must not strand the gate ticket: a failed write only means
-		// the Run is treated as an ordinary one.
+		// Settle the ticket even when bookkeeping fails. Unknown membership
+		// cannot justify opening a tenant-wide gate.
 		let skip_gate = match &throttle {
 			Some(throttle) => match self.note_throttle(throttle).await {
 				Ok(queue_item) => queue_item,
 				Err(error) => {
 					tracing::warn!(run_id = %self.run, %error, "could not record the Throttle");
-					false
+					true
 				}
 			},
 			None => false,
