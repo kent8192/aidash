@@ -155,6 +155,17 @@ async fn one_run_reads_block(
 	{
 		return Ok(Some(block));
 	}
+	if !scope.app_reads_visible(run).await?
+		&& let Some(block) = hold_or_refuse(
+			scope,
+			&mut silent,
+			ReadBlock::Source {
+				kind: "app_aidash".into(),
+				id: run,
+			},
+		) {
+		return Ok(Some(block));
+	}
 	let sources = read_dependencies(scope, run).await?;
 	scope.prepare_sources(&sources).await?;
 	let mut removed = None;
@@ -240,6 +251,9 @@ async fn one_run_reads_invalidity(
 	}
 	if !scope.received_semantic(run).await? {
 		return Ok(Some(Failure::Invalidated));
+	}
+	if !scope.app_reads_visible(run).await? {
+		return Ok(Some(Failure::Authority));
 	}
 	if let Some(reason) = scope.semantic_invalidity(run, pending).await? {
 		return Ok(Some(reason));
