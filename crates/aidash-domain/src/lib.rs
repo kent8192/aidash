@@ -17,6 +17,7 @@ pub mod entities;
 pub mod exposure;
 pub mod external_agent;
 pub mod goal;
+pub mod human_requests;
 pub mod identity;
 pub mod keyless;
 pub mod media;

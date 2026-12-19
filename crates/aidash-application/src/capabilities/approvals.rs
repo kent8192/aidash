@@ -48,7 +48,7 @@ pub const DONT_ASK_HUMAN_REQUEST: &str =
 /// What the system answers a model's question with once the person's Answer
 /// Deadline passed before anyone answered it.
 pub fn answer_deadline_response() -> Value {
-	json!({"answered": false, "reason": "answer_deadline"})
+	aidash_domain::human_requests::HumanRequestState::deadline_response()
 }
 /// What the model reads when its question went unanswered until the person's
 /// Answer Deadline.

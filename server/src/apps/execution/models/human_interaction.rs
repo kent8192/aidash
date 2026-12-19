@@ -1,4 +1,5 @@
 //! Human requests and their answers on caller-owned native transactions.
+use aidash_domain::human_requests::HumanRequestState;
 mod handover;
 #[cfg(test)]
 mod tests;
@@ -59,10 +60,7 @@ impl HumanRequest {
 	pub(crate) async fn close_for_run(tx: &mut dyn TransactionExecutor, run: Uuid) -> Result<()> {
 		let (sql, values) = Query::update()
 			.table(Alias::new(Self::table_name()))
-			.value(
-				Alias::new("response"),
-				serde_json::json!({"answered":false,"reason":"run_ended"}),
-			)
+			.value(Alias::new("response"), HumanRequestState::close_response())
 			.value(Alias::new("answered_by"), "system")
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("response").is_null())
@@ -187,7 +185,9 @@ impl HumanRequest {
 		if request.kind != aidash_domain::setting_requests::KIND || request.run_id != run_id {
 			return Err(Error::Forbidden);
 		}
-		if request.response.is_some() {
+		if HumanRequestState::read(request.response.as_ref(), request.answered_by.as_deref())
+			!= HumanRequestState::Pending
+		{
 			return Err(Error::Conflict("Setting Request already answered.".into()));
 		}
 		let run = super::Run::read_in(tx, run_id, Some(request.thread_id))
@@ -231,9 +231,13 @@ impl HumanRequest {
 			.value_expr(Alias::new("response"), Expr::value(response))
 			.value_expr(Alias::new("answered_by"), Expr::value(actor))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("response").is_null())
 			.returning_all()
 			.build(PostgresQueryBuilder);
-		let row = tx.fetch_one(&sql, convert_values(values)).await?;
+		let row = tx
+			.fetch_optional(&sql, convert_values(values))
+			.await?
+			.ok_or_else(|| Error::Conflict("human request already answered".into()))?;
 		Ok(serde_json::from_value(
 			QueryRow::from_backend_row(row).data,
 		)?)

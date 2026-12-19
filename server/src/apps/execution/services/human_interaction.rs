@@ -1,6 +1,7 @@
 //! Request replay, Home journal approval expiration and answer validation without I/O.
 use crate::apps::execution::serializers::human_requests::HumanRequest;
 use crate::{Error, Result, domain::Run};
+use aidash_domain::human_requests::HumanRequestState;
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
@@ -173,8 +174,8 @@ pub(crate) fn answer(
 ) -> Result<Answer> {
 	validate_response(&response)?;
 	if let Some(existing) = &request.response {
-		if request.answered_by.as_deref() == Some("system")
-			&& existing.get("reason").and_then(Value::as_str) == Some("run_ended")
+		if HumanRequestState::read(Some(existing), request.answered_by.as_deref())
+			== HumanRequestState::Closed
 		{
 			return Err(Error::Conflict(
 				"human request closed because the run ended".into(),

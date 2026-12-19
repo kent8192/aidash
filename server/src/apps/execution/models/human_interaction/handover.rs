@@ -5,6 +5,7 @@ use crate::apps::execution::models::{
 };
 use crate::{Error, Result};
 use aidash_application::capabilities::approvals::answer_for_model;
+use aidash_domain::human_requests::HumanRequestState;
 use aidash_domain::{
 	ReadyState, ResumeState, RunState, WaitingState,
 	context::{Context, ContextEvent},
@@ -155,10 +156,16 @@ pub(super) async fn transfer_questions(
 	};
 
 	for row in &transferable {
+		let transfer = HumanRequestState::read(
+			row.response.as_ref().map(|r| &r.0),
+			row.answered_by.as_deref(),
+		)
+		.transfer(to_run)
+		.ok_or_else(|| Error::Conflict("human request closed during handoff".into()))?;
 		let next_thread = target_thread(row, to.thread_id, to_card);
 		let (sql, values) = Query::update()
 			.table(Alias::new(HumanRequest::table_name()))
-			.value_expr(Alias::new("run_id"), Expr::value(to_run))
+			.value_expr(Alias::new("run_id"), Expr::value(transfer.run))
 			.value_expr(Alias::new("thread_id"), Expr::value(next_thread))
 			.and_where(Expr::col("id").eq(Expr::value(row.id)))
 			.and_where(Expr::col("run_id").eq(Expr::value(from_run)))
@@ -265,11 +272,6 @@ fn kind_name(kind: &HumanRequestKind) -> &'static str {
 	}
 }
 
-fn is_run_ended_closure(answered_by: Option<&str>, response: &Value) -> bool {
-	answered_by == Some("system")
-		&& response.get("reason").and_then(Value::as_str) == Some("run_ended")
-}
-
 fn select_transferable<'a>(
 	rows: &'a [HumanRequest],
 	from_pending_id: Option<Uuid>,
@@ -299,7 +301,9 @@ fn select_transferable<'a>(
 			selected.push(row);
 			continue;
 		};
-		if is_run_ended_closure(row.answered_by.as_deref(), &resp.0) {
+		if HumanRequestState::read(Some(&resp.0), row.answered_by.as_deref())
+			== HumanRequestState::Closed
+		{
 			continue;
 		}
 		if from_pending_id == Some(row.id) {
