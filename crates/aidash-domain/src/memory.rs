@@ -12,6 +12,7 @@ pub mod consolidation;
 pub mod decay;
 pub mod documents;
 pub mod dreaming;
+pub mod edit;
 pub mod enrollment;
 pub mod ere;
 pub mod extraction;

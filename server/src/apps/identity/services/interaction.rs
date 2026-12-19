@@ -607,9 +607,20 @@ async fn answer_request(
 						return Err(Error::Forbidden);
 					}
 				}
-				f.store
+				let answered = f
+					.store
 					.answer_in(access.tx.as_mut(), id, response, &identity.subject)
-					.await
+					.await?;
+				if request.response.is_none() {
+					crate::apps::knowledge::services::memory_edit::confirmed(
+						&f.store,
+						&mut access,
+						&answered,
+						None,
+					)
+					.await?;
+				}
+				Ok(answered)
 			}
 			AnswerInput::Setting(answer) => {
 				answer_setting_locked(f, identity, &mut access, &run, request, answer).await

@@ -938,6 +938,8 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0078_dreaming_state"),
 	("knowledge", "0079_merge_memory_lookup_and_dreaming"),
 	("knowledge", "0077_journal_erasure_fences"),
+	("knowledge", "0077_memory_verification"),
+	("knowledge", "0080_merge_wave2_knowledge"),
 ];
 
 async fn history_size() -> usize {
@@ -1033,7 +1035,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("registry"), ["0129_internal_preinstalled_tools"]);
 	assert_eq!(head("identity"), ["0182_journal_retention"]);
 	assert_eq!(head("execution"), ["0305_journal_maintenance"]);
-	assert_eq!(head("knowledge"), ["0079_merge_memory_lookup_and_dreaming"]);
+	assert_eq!(head("knowledge"), ["0080_merge_wave2_knowledge"]);
 	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
 	assert_eq!(
 		head("marketplace"),

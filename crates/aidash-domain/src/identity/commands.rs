@@ -20,6 +20,7 @@ pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 			| "connection_request"
 			| "outbound_request"
 			| "memory_mutate"
+			| "memory_amend"
 			| "goal_verdict"
 	) && data["key"].as_str().is_none()
 	{
@@ -44,6 +45,7 @@ pub fn prepare(operation: &str, data: &Value) -> Result<Metadata> {
 			| "connection_request"
 			| "outbound_request"
 			| "memory_mutate"
+			| "memory_amend"
 	);
 	let digest = if operation == "run_message_complete" {
 		registry::rules::digest(
@@ -107,6 +109,7 @@ pub fn builtin(operation: &str) -> Option<&'static str> {
 		"memory_grep" => Some("memory_grep"),
 		"memory_recall" => Some("memory_recall"),
 		"memory_reflect" => Some("memory_reflect"),
+		"memory_amend" => Some("memory_amend"),
 		"memory_mutate" => Some("memory_mutate"),
 		_ => None,
 	}
@@ -136,6 +139,7 @@ pub fn requested(operation: &str) -> bool {
 			| "memory_recall"
 			| "memory_reflect"
 			| "memory_mutate"
+			| "memory_amend"
 	)
 }
 pub fn require_input_key(key: &str, run: Uuid) -> Result<()> {

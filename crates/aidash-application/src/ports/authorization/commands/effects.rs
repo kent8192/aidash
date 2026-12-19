@@ -209,6 +209,15 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		Err(crate::Error::Forbidden)
 	}
 	/// A memory write. It goes to the Agent's participant bank only. (ADR 0126, 0139)
+	async fn memory_amend(
+		&mut self,
+		_grant: Uuid,
+		_admission: Uuid,
+		_key: &str,
+		_edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn memory_mutate(
 		&mut self,
 		_grant: Uuid,

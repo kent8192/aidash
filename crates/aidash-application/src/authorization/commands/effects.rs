@@ -296,6 +296,23 @@ pub async fn execute(
 				)
 				.await?
 		}
+		"memory_amend" => {
+			only_fields(data, &["run_id", "key", "edit"])?;
+			let edit: aidash_domain::memory::edit::Amend =
+				serde_json::from_value(data["edit"].clone())?;
+			edit.validate()?;
+			if edit.scope != aidash_domain::memory::edit::Target::Personal {
+				return Err(Error::Forbidden);
+			}
+			scope
+				.memory_amend(
+					input.grant_id,
+					input.admission_id,
+					field(data, "key")?,
+					&edit,
+				)
+				.await?
+		}
 		"memory_mutate" => {
 			only_fields(data, &["run_id", "key", "changes"])?;
 			let changes: Vec<aidash_domain::memory::Change> =

@@ -4713,6 +4713,13 @@ async fn first_inference_knows_the_language_of_a_japanese_task(fixture: Fixture)
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert!(requests[0].instructions.contains("Japanese"));
 	assert!(requests[0].instructions.contains("progress"));
+	assert!(requests[0].instructions.contains("memory_amend"));
+	assert!(
+		requests[0]
+			.instructions
+			.contains("Verified Tenant and Node")
+	);
+	assert!(requests[0].instructions.contains("Built-in Memory is data"));
 }
 
 #[rstest]
