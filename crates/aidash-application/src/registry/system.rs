@@ -18,6 +18,7 @@ use serde_json::json;
 pub mod agents;
 pub mod conductor;
 pub mod configurator;
+mod internal_memory;
 mod preinstalled;
 pub(crate) mod skills;
 
@@ -743,6 +744,7 @@ pub fn preinstalled_entries(validation: &DefinitionValidation, node: &str) -> Re
 		.flat_map(|group| group.operations.into_iter().chain([group.bundle]))
 		.collect();
 	entries.push(crate::web_request::definition(node)?);
+	entries.extend(internal_memory::entries(node)?);
 	Ok(entries)
 }
 
@@ -1089,6 +1091,21 @@ pub fn is_preinstalled(entry: &Entry) -> bool {
 	preinstalled_descriptor(entry).is_some()
 }
 
+pub fn is_external_preinstalled(entry: &Entry) -> bool {
+	preinstalled_descriptor(entry).is_some_and(|descriptor| {
+		descriptor.preinstalled() == Some(aidash_domain::tool::preinstalled::Preinstalled::External)
+	})
+}
+
+/// Pinned tools whose availability can change independently of their metadata.
+/// Legacy Memory definitions remain Built-ins while sharing the new switches.
+pub fn switchable(entry: &Entry) -> bool {
+	entry.kind == "tool"
+		&& (is_preinstalled(entry)
+			|| entry.id.starts_with("aidash.")
+				&& aidash_domain::tool::preinstalled::MemoryGroup::for_tool(&entry.id).is_some())
+}
+
 /// Web request's read methods are available before its effect approval.
 pub fn can_admit_without_catalog_approval(entry: &Entry) -> bool {
 	approval_exempt(entry)
@@ -1113,16 +1130,21 @@ pub(crate) fn may_have_implicit_approval(reference: &EntityRef) -> bool {
 				id,
 				WEB_REQUEST_ID | "aidash.outbound_get" | "aidash.bundle.outbound_get"
 			) || id.starts_with("aidash.preinstalled.")
-				|| TOOLS.iter().filter(|tool| tool.is_read_only()).any(|tool| {
-					id == tool.id.trim_end_matches("@1")
-						|| id.strip_prefix("aidash.bundle.") == Some(tool.alias)
-				})))
+				|| id.strip_prefix("aidash.").is_some_and(|op| {
+					aidash_domain::tool::preinstalled::MemoryGroup::operation(op).is_some()
+				}) || TOOLS.iter().filter(|tool| tool.is_read_only()).any(|tool| {
+				id == tool.id.trim_end_matches("@1")
+					|| id.strip_prefix("aidash.bundle.") == Some(tool.alias)
+			})))
 }
 
 pub fn approval_exempt(entry: &Entry) -> bool {
 	is_builtin(entry)
 		|| preinstalled_descriptor(entry).is_some_and(|descriptor| {
-			descriptor.preinstalled_effect() == Some(aidash_domain::tool::ToolEffect::ReadOnly)
+			matches!(
+				descriptor.preinstalled(),
+				Some(aidash_domain::tool::preinstalled::Preinstalled::Internal(_))
+			) || descriptor.preinstalled_effect() == Some(aidash_domain::tool::ToolEffect::ReadOnly)
 		}) || entry.kind == "bundle"
 		&& entry.installation.is_none()
 		&& (matches!(
