@@ -457,7 +457,7 @@ async fn a_participant_who_does_not_administer_the_space_discards_an_unsaved_lay
 #[tokio::test]
 async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future] pod: Pod) {
 	let p = pod.await;
-	let _capabilities = CapabilityWorker::start(&p);
+	let capabilities = CapabilityWorker::start(&p);
 	let address =
 		aidash_domain::nodes::NodeAddress::derived(p.f.config.deployment.as_str(), "acme");
 	let mut policy = serde_json::from_value(p.policy.clone()).unwrap();
@@ -521,6 +521,8 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		.fetch_one(pool)
 		.await
 		.unwrap();
+	// Start the command deadline after the participant receives its Layer.
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 	loop {
 		let current = p.f.store.run(&TEST_FIXTURE, old_run).await.unwrap();
 		if current.recovery.team_wait {
@@ -551,6 +553,10 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	.fetch_one(pool)
 	.await
 	.unwrap();
+	p.runner
+		.lock()
+		.files
+		.insert("report.txt".into(), b"worker report".to_vec());
 	let url = format!("/api/executions/{old_run}/files/search");
 	let (status, result) = p
 		.post(
@@ -560,6 +566,9 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		.await;
 	assert_eq!(status, 200, "{result}");
 	assert_eq!(result["read"]["source"], "own_task_layer", "{result}");
+	assert_eq!(result["matches"][0]["path"], "report.txt", "{result}");
+	// Exercise the restart before maintenance releases the old volume.
+	capabilities.stop().await;
 	let (status, stopped) = p
 		.post(
 			&format!("/api/executions/{old_run}/control"),
@@ -585,6 +594,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 	aidash_server::apps::workspaces::services::reopening::sweep(&p.f)
 		.await
 		.unwrap();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
 	let owner = loop {
 		let owner: Uuid =
 			sqlx::query_scalar("SELECT task_id FROM execution_task_layers WHERE id = $1")
