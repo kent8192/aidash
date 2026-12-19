@@ -6,6 +6,8 @@ pub(crate) mod candidates;
 pub(crate) mod closing_prefixes;
 pub(crate) mod indexing;
 pub(crate) mod memory_decay;
+#[allow(dead_code)] // Storage API for document-memory consumers during shadow coexistence.
+pub(crate) mod memory_documents;
 pub(crate) mod memory_enrollment;
 pub(crate) mod memory_graph;
 pub(crate) mod reembedding;
@@ -23,6 +25,8 @@ pub(crate) mod journal_proofs;
 #[path = "tests/native_memory/maintenance_schedule.rs"]
 mod maintenance_schedule_tests;
 pub(crate) mod memory_impact;
+pub(crate) mod memory_lookup;
+pub(crate) mod memory_promotion;
 pub(crate) mod memory_reads;
 pub(crate) mod memory_receipts;
 pub(crate) mod memory_scope;
@@ -67,3 +71,5 @@ pub(crate) mod engine_jobs;
 pub(crate) mod learning;
 pub(crate) mod recovery;
 pub(crate) mod unit_origins;
+
+pub(crate) mod memory_edit;

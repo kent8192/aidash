@@ -86,6 +86,7 @@ impl CollaborationManagement {
 					task_model: input.task_model,
 					playbooks,
 					scratch_space_id: input.scratch_space_id,
+					share_intended: input.share_intended,
 				},
 			)
 			.await;
@@ -118,6 +119,7 @@ impl CollaborationManagement {
 						target_kind: target_kind.as_str(),
 						node: input.node.as_ref(),
 						scratch_space_id: input.scratch_space_id,
+						share_intended: input.share_intended,
 					},
 				)
 				.await?

@@ -187,9 +187,31 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 	async fn memory_deletion_notices(&mut self, _grant: Uuid) -> Result<Value> {
 		Ok(serde_json::json!([]))
 	}
+	/// Run-start L0 index fetch for a Remote Grant Run, limited to what the
+	/// grant authorizes on the Home (ADR 0126, 0217, 0218).
+	async fn memory_start_l0(&mut self, _grant: Uuid, _share_intended: bool) -> Result<Value> {
+		Ok(serde_json::Value::Null)
+	}
+	/// Re-check and hydrate only the delivered L0 index entries for a Remote
+	/// Grant Run under live Home authority and disablement.
+	async fn memory_hydrate_l0(
+		&mut self,
+		_grant: Uuid,
+		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<Value> {
+		Ok(serde_json::json!({"status": "empty"}))
+	}
 	/// A memory recall or reflection served from the grant's saved Home bindings: the
 	/// published Thread bank and the Agent's participant bank. The banks come from the
 	/// grant, never from the request. (ADR 0126, 0139)
+	async fn memory_lookup(
+		&mut self,
+		_grant: Uuid,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn memory_recall(
 		&mut self,
 		_grant: Uuid,
@@ -201,6 +223,15 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 		Err(crate::Error::Forbidden)
 	}
 	/// A memory write. It goes to the Agent's participant bank only. (ADR 0126, 0139)
+	async fn memory_amend(
+		&mut self,
+		_grant: Uuid,
+		_admission: Uuid,
+		_key: &str,
+		_edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn memory_mutate(
 		&mut self,
 		_grant: Uuid,

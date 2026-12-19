@@ -1,5 +1,6 @@
 //! Context Journal persistence: the append-only original events behind the
 //! lossy `runs.context` projection, and lease-fenced Compaction Attempts.
+use crate::apps::execution::models::context_journal::RunContextJournal;
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
@@ -17,6 +18,10 @@ use reinhardt::query::{
 	UpdateStatement,
 };
 use uuid::Uuid;
+
+mod archive;
+mod erasure;
+mod retention;
 
 /// A Subnode Run's cross-Run access is limited to the range handed to its
 /// originating Task, including work delegated by its members.
@@ -228,12 +233,19 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 				.await?;
 				tx.commit().await?;
 			}
-			Ok(self
-				.context_journal(scope, target_run, from, through)
-				.await?
-				.iter()
-				.map(Into::into)
-				.collect())
+			// A terminal Run no longer has active-worker authority for
+			// its own archive. Recheck run.read and all current dependencies.
+			let entries = if reader_run == target_run && !reader.phase().is_terminal() {
+				self.context_journal(scope, target_run, from, through)
+					.await?
+			} else {
+				if reader_run == target_run && !access.run_visible(reader.metadata()).await? {
+					return Err(Error::Forbidden);
+				}
+				self.authorized_journal(scope, target_run, from, through)
+					.await?
+			};
+			Ok(entries.iter().map(Into::into).collect())
 		}
 		.await;
 		access.finish(result).await.map_err(Into::into)
@@ -281,15 +293,8 @@ fn outcome(outcome: Outcome) -> &'static str {
 
 /// Highest journaled sequence of `run`, or 0 before its first entry.
 async fn head(tx: &mut native::Transaction, run: Uuid) -> Result<u64> {
-	let head: i64 = native::query_scalar(
-		&Query::select()
-			.expr(Expr::cust("COALESCE(MAX(seq), 0)"))
-			.from(Alias::new(EVENTS))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(&mut **tx)
-	.await?;
+	// journal_advance updates this row once per INSERT, in this transaction.
+	let head = RunContextJournal::require_events(&mut **tx, run, LockType::NoKeyUpdate).await?;
 	u64::try_from(head).map_err(|_| Error::Invalid("context journal head is negative".into()))
 }
 
@@ -492,6 +497,24 @@ async fn settle(
 }
 
 impl Store {
+	async fn authorized_journal(
+		&self,
+		scope: &TenancyScope,
+		run: Uuid,
+		from: u64,
+		through: u64,
+	) -> Result<Vec<HistoryEntry>> {
+		let mut tx = self.pool.begin(scope).await?;
+		if let Some(entries) = self.archived_entries(&mut *tx, run).await? {
+			tx.commit().await?;
+			return Ok(entries
+				.into_iter()
+				.filter(|e| (from..=through).contains(&e.seq))
+				.collect());
+		}
+		self.read_events(tx, run, from, through).await
+	}
+
 	/// Original journal entries of `run` with `from <= seq <= through`, in order.
 	pub(crate) async fn context_journal(
 		&self,
@@ -500,6 +523,18 @@ impl Store {
 		from: u64,
 		through: u64,
 	) -> Result<Vec<HistoryEntry>> {
+		let tx = self.pool.begin(scope).await?;
+		self.read_events(tx, run, from, through).await
+	}
+
+	async fn read_events(
+		&self,
+		mut tx: native::Transaction,
+		run: Uuid,
+		from: u64,
+		through: u64,
+	) -> Result<Vec<HistoryEntry>> {
+		RunContextJournal::require_events(&mut *tx, run, LockType::Share).await?;
 		let rows = native::query(
 			&Query::select()
 				.columns(["seq", "event", "digest"].map(Alias::new))
@@ -510,8 +545,9 @@ impl Store {
 				.order_by(Alias::new("seq"), Order::Asc)
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(self.pool.in_scope(scope))
+		.fetch_all(&mut *tx)
 		.await?;
+		tx.commit().await?;
 		let mut entries = Vec::with_capacity(rows.len());
 		for row in rows {
 			let seq: i64 = row.try_get("seq")?;

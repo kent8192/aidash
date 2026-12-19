@@ -226,6 +226,10 @@ pub struct Context {
 	pub standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role_prompt: Option<crate::role_prompts::Pinned>,
+	/// Caller requested share-intended start mode, omitting Personal L0 so the
+	/// Run carries no Personal read dependencies (ADR 0217).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub share_intended: bool,
 }
 
 /// Stored contexts written before the Context Journal carry bare history
@@ -307,6 +311,8 @@ struct StoredContext {
 	standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
 	#[serde(default)]
 	role_prompt: Option<crate::role_prompts::Pinned>,
+	#[serde(default)]
+	share_intended: bool,
 }
 
 #[derive(Deserialize)]
@@ -415,6 +421,7 @@ impl<'de> Deserialize<'de> for Context {
 			plugin_tools: stored.plugin_tools,
 			standing_instructions: stored.standing_instructions,
 			role_prompt: stored.role_prompt,
+			share_intended: stored.share_intended,
 		})
 	}
 }
@@ -1105,6 +1112,10 @@ pub enum ContextEvent {
 	/// Bounded cross-Run memory recalled from the Task at Run start.
 	MemoryRecall {
 		sources: Vec<crate::memory::Evidence>,
+		/// Delivered L0 Memory Index references (without bodies) for live
+		/// hydration and Read Recheck fidelity (ADR 0217/0218).
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		documents: Vec<crate::memory::l0::DeliveredDocument>,
 		/// Hydrated only for a provider request; never persisted in the Journal.
 		#[serde(skip)]
 		#[schemars(skip)]
@@ -1386,6 +1397,7 @@ pub mod sources;
 
 pub mod journal_export;
 pub mod journal_query;
+pub mod lifecycle;
 pub mod policy;
 pub mod recovery;
 pub mod summary;
@@ -1551,6 +1563,7 @@ mod independent_reading_tests {
 				id: Uuid::nil(),
 				revision: 1,
 			}],
+			documents: vec![],
 			content: Some(json!({"facts": ["peer transcription"]})),
 			legacy_unavailable: Default::default(),
 		});

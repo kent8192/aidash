@@ -74,6 +74,12 @@ pub(crate) async fn retain(
 	request: WireRequest,
 ) -> Result<()> {
 	let mut tx = store.store.pool.begin(&store.scope).await?;
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		&mut *tx,
+		run,
+		reinhardt::query::LockType::Share,
+	)
+	.await?;
 	if !opted_in(&mut *tx, run).await? {
 		return Ok(());
 	}
@@ -150,6 +156,12 @@ pub(crate) async fn load(
 	lease: &mut super::access::Lease<'_>,
 	run: Uuid,
 ) -> Result<Option<WireRequest>> {
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		&mut **lease.tx(),
+		run,
+		reinhardt::query::LockType::Share,
+	)
+	.await?;
 	let latest = Query::select()
 		.column(Alias::new("id"))
 		.from(Alias::new("inference_attempts"))

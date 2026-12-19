@@ -6,6 +6,50 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+/// Durable high-water mark and retention metadata. Deleting events never deletes this row.
+#[model(app_label = "execution", table_name = "run_context_journals")]
+#[derive(Serialize, Deserialize)]
+pub struct RunContextJournal {
+	#[field(primary_key = true)]
+	pub run_id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub journal_state: String,
+	#[field(field_type = "text")]
+	pub extraction_outcome: String,
+	#[field]
+	pub last_seq: i64,
+	#[field(null = true)]
+	pub closed_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub grace_until: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub hard_ttl_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub archived_at: Option<DateTime<Utc>>,
+	#[field(field_type = "text", null = true)]
+	pub archive_location: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub archive_digest: Option<String>,
+	#[field(null = true)]
+	pub archive_bytes: Option<i64>,
+	#[field(null = true)]
+	pub expired_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub erased_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub provider_activity_summary: Option<Json<Value>>,
+	#[field(null = true)]
+	pub maintenance_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub archive_failures: Option<i32>,
+	#[field(null = true)]
+	pub purge_pending: Option<bool>,
+	#[field(null = true)]
+	pub erasure_pending: Option<bool>,
+}
+
 /// One original Context Journal event; `runs.context` may later truncate it.
 #[model(app_label = "execution", table_name = "run_context_events")]
 #[derive(Serialize, Deserialize)]
@@ -78,6 +122,39 @@ pub struct ContextCompactionAttempt {
 	pub settled_at: Option<DateTime<Utc>>,
 }
 
+impl RunContextJournal {
+	/// Keep the state stable until the caller has finished reading raw events.
+	pub(crate) async fn require_events(
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		run: Uuid,
+		lock: reinhardt::query::LockType,
+	) -> crate::Result<i64> {
+		use aidash_domain::context::lifecycle::JournalState;
+		use reinhardt::db::orm::Model;
+		use reinhardt::query::{
+			Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let row = crate::database::native::query(
+			&Query::select()
+				.columns(["journal_state", "last_seq"])
+				.from(Self::table_name())
+				.and_where(Expr::col("run_id").eq(Expr::value(run)))
+				.lock(lock)
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(tx)
+		.await?;
+		let state: JournalState = row.try_get("journal_state")?;
+		if state.expired() {
+			return Err(crate::Error::JournalExpired);
+		}
+		if state == JournalState::Archived {
+			return Err(crate::Error::Unavailable("journal_archived".into()));
+		}
+		row.try_get("last_seq")
+	}
+}
+
 impl RunContextEvent {
 	/// Provider activity stays inspectable after compaction removes its projection.
 	pub(crate) async fn provider_activity_page(
@@ -89,6 +166,7 @@ impl RunContextEvent {
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
+		RunContextJournal::require_events(tx, run, reinhardt::query::LockType::Share).await?;
 		let (sql, values) = Query::select()
 			.columns([Alias::new("seq"), Alias::new("event")])
 			.from(Alias::new(Self::table_name()))

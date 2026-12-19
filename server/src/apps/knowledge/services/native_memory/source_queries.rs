@@ -39,6 +39,15 @@ pub(crate) async fn run_source_query(
 	{
 		return Err(Error::Forbidden);
 	}
+	if crate::apps::knowledge::services::memory_lookup::lookup_disabled(
+		&mut **lease.tx(),
+		&binding.bank.tenant,
+		run.context.binding_snapshot.as_deref(),
+	)
+	.await?
+	{
+		return Err(Error::Forbidden);
+	}
 	let policy = policy(lease, &binding.bank.tenant, &binding.provider).await?;
 	query.validate(&policy.bounds, mode == SourceQueryMode::Semantic)?;
 	if query.max_tokens == 0 {

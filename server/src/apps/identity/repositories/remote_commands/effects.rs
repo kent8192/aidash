@@ -714,6 +714,62 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		.await;
 		result.map_err(Into::into)
 	}
+	async fn memory_start_l0(&mut self, grant: Uuid, share_intended: bool) -> Result<Value> {
+		let memory = crate::apps::knowledge::services::memory_lookup::l0::remote_start_l0(
+			&self.runtime.store,
+			self.access,
+			grant,
+			self.bindings,
+			share_intended,
+		)
+		.await?;
+		Ok(serde_json::to_value(memory)?)
+	}
+	async fn memory_hydrate_l0(
+		&mut self,
+		grant: Uuid,
+		documents: &[aidash_domain::memory::l0::DeliveredDocument],
+	) -> Result<Value> {
+		let content = crate::apps::knowledge::services::memory_lookup::l0::remote_hydrate_l0(
+			&self.runtime.store,
+			self.access,
+			grant,
+			self.bindings,
+			documents,
+		)
+		.await?;
+		Ok(content)
+	}
+	async fn memory_lookup(
+		&mut self,
+		grant: Uuid,
+		operation: &str,
+		mut input: Value,
+	) -> Result<Value> {
+		let pin = self.bindings.ok_or(aidash_application::Error::Forbidden)?;
+		let binding = pin.operation(operation)?;
+		let agent = pin
+			.definitions
+			.iter()
+			.find(|entry| entry.identity == pin.agent)
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let config: aidash_domain::registry::bindings::AgentBindings =
+			serde_json::from_value(agent.definition.config.clone())?;
+		if config.excludes_memory_tool(&pin.agent, &binding.identity.id) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		binding.narrow.apply(&mut input)?;
+		let (request, ere) = aidash_domain::memory::lookup::Lookup::parse(operation, input)?;
+		let data = crate::apps::knowledge::services::memory_lookup::remote(
+			&self.runtime.store,
+			self.access,
+			grant,
+			request,
+			ere,
+		)
+		.await?;
+		Ok(serde_json::to_value(data)?)
+	}
 	async fn memory_recall(
 		&mut self,
 		grant: Uuid,
@@ -738,6 +794,23 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		}
 		.await;
 		result.map_err(Into::into)
+	}
+	async fn memory_amend(
+		&mut self,
+		grant: Uuid,
+		admission: Uuid,
+		_key: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		crate::apps::knowledge::services::memory_edit::remote(
+			&self.runtime.store,
+			self.access,
+			grant,
+			admission,
+			edit,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	async fn memory_mutate(
 		&mut self,

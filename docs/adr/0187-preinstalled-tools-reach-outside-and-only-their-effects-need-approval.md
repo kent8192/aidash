@@ -16,3 +16,12 @@ No fixed size or time cap applies to Web request (ADR 0146, ADR 0150). Responses
 
 - Keep a Catalog Approval for every outside-reaching tool. Rejected: a new Tenant could not read a page until an administrator acted, and the approval says nothing about what the call changes.
 - Trust only a list Aidash keeps of read operations. Rejected for MCP servers, whose operations change without notice; the server's own hint, with a missing hint read as an effect, is the safer default.
+
+## Amendment (2026-12-19): Preinstalled tools are not limited to outside-reaching tools
+
+"Preinstalled tool" does not inherently mean "reaches outside the Deployment". A Preinstalled tool is any tool the Deployment seeds into every Tenant Registry so it is available by default (unless specified otherwise), cannot be deleted by a Tenant, and can be switched off and back on by a Tenant Administrator (`disabled_preinstalled_tools`) without Deployment re-seeding overriding that choice.
+
+Preinstalled tools therefore divide into two classes:
+
+- **External Preinstalled tools** (such as Page reading, `outbound_get`, Web request, OpenRouter Provider tools and connectors): keep the outside-reaching approval rules above (read-only operations need no approval; operations with effects need Catalog Approval and Tool call approval) and the refusal-driven sign-in rule in [ADR 0188](0188-a-preinstalled-tool-asks-for-sign-in-only-when-a-call-is-refused.md).
+- **Internal Preinstalled tools** (such as the Built-in Memory `Memory Lookup` and `Memory Edit` tools in [ADR 0217](0217-built-in-memory-uses-versioned-markdown-documents-in-postgresql-navigated-without-rag.md)): act inside Aidash, expose under `deferred@1`, respect `disabled_preinstalled_tools` before any Built-in fast path (so a Built-in classification never bypasses Tenant disablement), do not fall back to external MCP `readOnlyHint` classification, and define their own confirmation and authorization contracts in their governing ADR.

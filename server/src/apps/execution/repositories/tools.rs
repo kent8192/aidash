@@ -600,6 +600,27 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(Into::into)
 	}
+	async fn memory_amend(
+		&self,
+		key: &str,
+		edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		let ctx = &self.0;
+		if !ctx.run.is_local(ctx.store.deployment.as_str()) {
+			return ctx
+				.home
+				.forward_memory_amend(key, edit)
+				.await
+				.map_err(operation_error);
+		}
+		ctx.home
+			.authority
+			.as_ref()
+			.ok_or(aidash_application::Error::Forbidden)?
+			.memory_amend(&ctx.store, &ctx.run, edit)
+			.await
+			.map_err(operation_error)
+	}
 	async fn memory_mutate(
 		&self,
 		key: &str,
@@ -629,6 +650,29 @@ impl ToolOperations for Operations {
 		} else {
 			Err(aidash_application::Error::Forbidden)
 		}
+	}
+	async fn memory_lookup(
+		&self,
+		request: aidash_domain::memory::lookup::Lookup,
+		ere: Option<aidash_domain::memory::ere::Ere>,
+	) -> Result<aidash_domain::memory::lookup::Data> {
+		use aidash_domain::memory::lookup::Lookup;
+		let ctx = &self.0;
+		if !ctx.home.local() {
+			let (op, input) = match request {
+				Lookup::List(p) => ("memory_list", json!(p)),
+				Lookup::Grep(p) => ("memory_grep", json!(p)),
+				Lookup::Read(p) => ("memory_read", json!(p)),
+			};
+			return ctx
+				.home
+				.command(op, json!({"run_id":ctx.run.id,"input":input}))
+				.await
+				.map_err(Into::into);
+		}
+		crate::apps::knowledge::services::memory_lookup::local(&ctx.store, &ctx.run, request, ere)
+			.await
+			.map_err(Into::into)
 	}
 	async fn memory_recall(
 		&self,

@@ -415,6 +415,15 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 	.scalar_optional(&mut **access.tx)
 	.await?;
 	let semantic: Binding = serde_json::from_value(semantic.ok_or(Error::Forbidden)?)?;
+	if !crate::apps::knowledge::services::memory_lookup::visible(
+		access,
+		super::memory_lookup::Reader::Grant(grant),
+		semantic.native().map(|b| b.write_bank()),
+	)
+	.await?
+	{
+		return Err(Error::RemoteSemantic(Failure::Authority));
+	}
 	let home = access.node_id.clone();
 	let mut lease = Lease::Inherited(access);
 	let Some(binding) = semantic.native() else {
