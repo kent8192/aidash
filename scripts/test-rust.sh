@@ -8,6 +8,7 @@ export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
 # This non-secret token belongs only to the owned test process and its HTTP stub.
 export AIDASH_COMMAND_CLEANUP_TEST_TOKEN=aidash-command-cleanup-fixture
 coverage=false
+archive_mode=
 partition=all
 shard=
 capability_test_root=
@@ -19,12 +20,26 @@ cleanup() {
 trap cleanup EXIT
 while (($#)); do
   case "$1" in
+    --build-archive|--run-archive) archive_mode=${1#--}; shift ;;
     --coverage) coverage=true; shift ;;
     --partition) partition="${2:?a partition name is required}"; shift 2 ;;
     --shard) shard="${2:?a shard number is required}"; shift 2 ;;
-    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--partition NAME] [--shard 1|2]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/test-rust.sh [--coverage] [--build-archive|--run-archive] [--partition NAME] [--shard 1|2]' >&2; exit 2 ;;
   esac
 done
+if [[ -n "$archive_mode" ]]; then
+  if ! "$coverage" || [[ "$partition" == all ]] ||
+     [[ "$archive_mode" == build-archive && -n "$shard" ]] ||
+     [[ "$archive_mode" == run-archive && -z "$shard" ]]; then
+    echo "Archive builds require a coverage partition and only runs take a shard" >&2
+    exit 2
+  fi
+  export CARGO_TARGET_DIR="${AIDASH_COVERAGE_TARGET_DIR:-$PWD/target/llvm-cov}"
+  export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
+  coverage_env=$(cargo llvm-cov show-env --sh)
+  eval "$coverage_env"
+  archive="$PWD/rust-tests-$partition.tar.gz"
+fi
 # Instrumented semantic outage and queued Node handoff cases nest worker turns.
 if "$coverage" && [[ "$partition" == knowledge-marketplace || "$partition" == collaboration ]]; then
   export RUST_MIN_STACK="${RUST_MIN_STACK:-16777216}"
@@ -39,6 +54,8 @@ fi
 if [[ -n "$shard" ]]; then
   [[ "$shard" == 1 || "$shard" == 2 ]] || { echo 'Rust test shard must be 1 or 2' >&2; exit 2; }
   export AIDASH_RUST_TEST_SHARD="$shard"
+fi
+if [[ -n "$shard" && -z "$archive_mode" ]]; then
   export AIDASH_RUST_TEST_SHARD_RUNNER="$PWD/scripts/rust-test-shard.py"
   # Cargo runner strings split on spaces. An owned wrapper in /tmp also handles
   # workspace paths containing spaces without changing user Cargo configuration.
@@ -53,15 +70,19 @@ SHARD_RUNNER
   export "$runner_key=$shard_runner"
 fi
 test_args=(--workspace --all-targets)
-if [[ "$partition" != all ]]; then
+if [[ "$partition" != all && "$archive_mode" != run-archive ]]; then
   test_args=()
   partition_args=(--partition "$partition")
-  "$coverage" && partition_args+=(--coverage)
+  "$coverage" && [[ -z "$archive_mode" ]] && partition_args+=(--coverage)
   while IFS= read -r argument; do
     test_args+=("$argument")
   done < <(python3 scripts/rust-test-partitions.py "${partition_args[@]}")
   # A process-substitution failure must never fall back to unscoped cargo test.
   ((${#test_args[@]})) || exit 2
+fi
+if [[ "$archive_mode" == build-archive ]]; then
+  python3 scripts/rust-test-archive.py build "$archive" "${test_args[@]}"
+  exit 0
 fi
 if [[ "$partition" != foundation ]]; then
   # Default file Tools and explicit Host packages need an admitted deployment.
@@ -85,7 +106,13 @@ if "$coverage"; then
     coverage_file=coverage/rust.lcov
     [[ "$partition" == all ]] || coverage_file="coverage/rust-$partition.lcov"
     [[ -z "$shard" ]] || coverage_file="${coverage_file%.lcov}-$shard.lcov"
-    CARGO_TARGET_DIR="$coverage_target_dir" cargo llvm-cov --locked "${test_args[@]}" --lcov \
+    if [[ "$archive_mode" == run-archive ]]; then
+      python3 scripts/rust-test-archive.py run "$archive"
+      test_args=(report)
+    else
+      test_args=(--locked "${test_args[@]}")
+    fi
+    CARGO_TARGET_DIR="$coverage_target_dir" cargo llvm-cov "${test_args[@]}" --lcov \
       --ignore-filename-regex '(/tests/|/migrations/|/([^/]*_)?tests\.rs$)' --output-path "$coverage_file"
     test -s "$coverage_file"
 else

@@ -62,7 +62,17 @@ artifacts. It submits all reports together with `flags: rust`; Codecov combines
 execution counts for shared source files. An absent or failed shard prevents
 the upload. `CI Success` also requires every partition and the upload separately.
 
-Coverage commands select `--workspace` and restrict execution with
+In CI, each partition builds once with `--coverage --build-archive`. The build
+uses `cargo llvm-cov show-env` and Cargo's package selection with `test --no-run`.
+It archives the instrumented test executables, package working directories and
+application binaries used by `CARGO_BIN_EXE_*`. Both shards download that partition's
+archive from the same run. Each uses `--coverage --run-archive --shard N` at the
+same absolute workspace path with an empty coverage target, runs the usual
+shard selector and generates its own workspace report with `cargo llvm-cov report`.
+Build archives expire after one day. Rerun the partition build if its archive
+has expired.
+
+Local single-step coverage commands select `--workspace` and restrict execution with
 `--exclude-from-test`, while ordinary test commands retain their package selection.
 This instruments shared application and harness code called by server integration
 tests without repeating their unit suites. With package-only coverage, the

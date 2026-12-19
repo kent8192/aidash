@@ -1,0 +1,90 @@
+name: Rust partition
+on:
+  workflow_call:
+    inputs:
+      partition:
+        type: string
+        required: true
+permissions:
+  contents: read
+env:
+  RUSTC_WRAPPER: ""
+  CARGO_TERM_COLOR: always
+  # Retry crates.io downloads and avoid HTTP/2 framing errors on runners (#878).
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  AIDASH_COVERAGE_TARGET_DIR: ${{ github.workspace }}/target/llvm-cov
+jobs:
+  build:
+    name: Build ${{ inputs.partition }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk for instrumented builds and test databases
+        run: scripts/free-ci-runner-disk.sh
+      - name: Install the native gRPC build prerequisite
+        run: scripts/install-ci-protoc.sh
+      - run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+        with:
+          shared-key: rust-coverage
+          key: ${{ inputs.partition }}
+          workspaces: ". -> target/llvm-cov"
+      - name: Install coverage tool
+        run: command -v cargo-llvm-cov || cargo install cargo-llvm-cov --version 0.8.7 --locked
+      - name: Verify cross-crate coverage collection
+        if: inputs.partition == 'foundation'
+        run: python3 scripts/test_rust_test_partitions.py
+      - run: cp "$(command -v cargo-llvm-cov)" ./cargo-llvm-cov
+      - name: Build instrumented tests once for both shards
+        run: scripts/test-rust.sh --coverage --partition '${{ inputs.partition }}' --build-archive
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-tests-${{ inputs.partition }}
+          path: |
+            rust-tests-${{ inputs.partition }}.tar.gz
+            cargo-llvm-cov
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+  test:
+    name: Rust tests (${{ inputs.partition }}, ${{ matrix.shard }}/2)
+    needs: build
+    runs-on: ubuntu-latest
+    # Identity reached 57/87 serial scoped_remote_execution cases at 180 min
+    # in run 49480695102. Collaboration shards hit 180 min in run 49699160027
+    # with every reported case passing, after #1789 serialized the two-node
+    # conducted_scenarios fixtures. Allow both the same budget.
+    timeout-minutes: ${{ (inputs.partition == 'identity' || inputs.partition == 'collaboration') && 270 || 180 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free runner disk for instrumented builds and test databases
+        run: scripts/free-ci-runner-disk.sh
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: rust-tests-${{ inputs.partition }}
+          path: ${{ runner.temp }}/rust-partition
+      - name: Restore the matching coverage tool and test archive
+        run: |
+          install -m 755 "$RUNNER_TEMP/rust-partition/cargo-llvm-cov" "$HOME/.cargo/bin/cargo-llvm-cov"
+          mv "$RUNNER_TEMP"/rust-partition/*.tar.gz .
+      - name: Test the selected partition with disposable services and collect LCOV
+        run: scripts/test-rust.sh --coverage --run-archive --partition '${{ inputs.partition }}' --shard '${{ matrix.shard }}'
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: rust-coverage-${{ inputs.partition }}-${{ matrix.shard }}
+          path: coverage/rust-${{ inputs.partition }}-${{ matrix.shard }}.lcov
+          if-no-files-found: error
