@@ -537,6 +537,29 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 			tokio::time::sleep(Duration::from_millis(50)).await;
 		}
 	}
+	// Only the participant has a Layer. Its nested Thread has no number.
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let number: i64 = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("card_number"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(root)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	let url = format!("/api/executions/{old_run}/files/search");
+	let (status, result) = p
+		.post(
+			&url,
+			json!({"scope":"scratch","mode":"path","query":"","task":format!("#{number}")}),
+		)
+		.await;
+	assert_eq!(status, 200, "{result}");
+	assert_eq!(result["read"]["source"], "own_task_layer", "{result}");
 	let (status, stopped) = p
 		.post(
 			&format!("/api/executions/{old_run}/control"),
