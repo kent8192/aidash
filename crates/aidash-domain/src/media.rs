@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod handle;
+pub use handle::{MediaHandle, MediaRendition, MediaSource, encoded_base64_len, valid_sha256_hex};
+
 /// Metadata disclosed with a visible Thread message; attachment bytes are never included.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ThreadAttachment {

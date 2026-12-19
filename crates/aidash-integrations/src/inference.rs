@@ -22,6 +22,7 @@ pub mod cache_salt;
 pub use cache_salt::{CacheSaltKey, CacheSaltKeys};
 mod provider_activity;
 pub mod responses;
+pub(crate) mod streaming_body;
 
 pub struct OpenRouterProvider {
 	pub clients: crate::keyless::Clients,
@@ -30,6 +31,8 @@ pub struct OpenRouterProvider {
 	pub context: Context,
 	/// This node's Cache Salt Keys; `None` rejects every salted request.
 	pub cache_salt: Option<CacheSaltKeys>,
+	/// Optional opener for streaming [`aidash_domain::media::MediaHandle`] parts (ADR 0228).
+	pub media_opener: Option<Arc<dyn aidash_application::ports::execution::media::MediaOpener>>,
 }
 
 impl OpenRouterProvider {
@@ -205,12 +208,7 @@ async fn verified_media_routes(
 	let formats: Vec<&str> = request
 		.content_parts
 		.iter()
-		.filter_map(|part| match part {
-			ContentPart::Image { media_type, .. }
-			| ContentPart::EncodedImage { media_type, .. } => Some(media_type.as_str()),
-			ContentPart::Audio { format, .. } => Some(format.as_str()),
-			ContentPart::Text(_) => None,
-		})
+		.filter_map(|part| part.route_format())
 		.collect();
 	if formats.is_empty() && config.provider_route.is_none() {
 		return Ok(Vec::new());
@@ -302,9 +300,11 @@ async fn verified_media_routes(
 	}
 	for part in &request.content_parts {
 		let modality = match part {
+			ContentPart::Handle(handle) if handle.is_image() => "image",
+			ContentPart::Handle(handle) if handle.is_audio() => "audio",
 			ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => "image",
 			ContentPart::Audio { .. } => "audio",
-			ContentPart::Text(_) => continue,
+			_ => continue,
 		};
 		if !modalities.is_some_and(|values| values.iter().any(|value| value == modality)) {
 			return Err(Error::Invalid(format!(
@@ -462,6 +462,18 @@ pub fn salted_provider(
 	context: Context,
 	cache_salt: Option<CacheSaltKeys>,
 ) -> Result<Arc<dyn ModelProvider>> {
+	salted_provider_with_media(clients, config, access, context, cache_salt, None)
+}
+
+/// A salted provider wired with a [`MediaOpener`] for streaming media handles (ADR 0228).
+pub fn salted_provider_with_media(
+	clients: crate::keyless::Clients,
+	config: ModelConfig,
+	access: Arc<dyn ProviderAccess>,
+	context: Context,
+	cache_salt: Option<CacheSaltKeys>,
+	media_opener: Option<Arc<dyn aidash_application::ports::execution::media::MediaOpener>>,
+) -> Result<Arc<dyn ModelProvider>> {
 	config.validate_provider_route_structure()?;
 	config.validate_model_variant()?;
 
@@ -489,6 +501,7 @@ pub fn salted_provider(
 				access,
 				context,
 				cache_salt,
+				media_opener,
 			}))
 		}
 		"openrouter" if !config.uses_plan_connection() => {
@@ -504,6 +517,7 @@ pub fn salted_provider(
 					access,
 					context,
 					cache_salt,
+					media_opener,
 				}));
 			}
 			Ok(Arc::new(OpenRouterProvider {
@@ -512,6 +526,7 @@ pub fn salted_provider(
 				access,
 				context,
 				cache_salt,
+				media_opener,
 			}))
 		}
 		// ChatGPT plan usage reaches only the Responses API (ADR 0007).
@@ -525,6 +540,7 @@ pub fn salted_provider(
 				access,
 				context,
 				cache_salt,
+				media_opener,
 			}))
 		}
 		_ => Err(Error::Invalid("unsupported model provider".into())),
@@ -571,9 +587,11 @@ impl ModelProvider for OpenRouterProvider {
 				.transpose()?;
 			let session = routing_session(self.cache_salt.as_ref(), &request)?;
 			for modality in request.content_parts.iter().filter_map(|part| match part {
+				ContentPart::Handle(handle) if handle.is_image() => Some("image"),
+				ContentPart::Handle(handle) if handle.is_audio() => Some("audio"),
 				ContentPart::Image { .. } | ContentPart::EncodedImage { .. } => Some("image"),
 				ContentPart::Audio { .. } => Some("audio"),
-				ContentPart::Text(_) => None,
+				_ => None,
 			}) {
 				if !self
 					.config
@@ -610,26 +628,65 @@ impl ModelProvider for OpenRouterProvider {
 				&request,
 			)
 			.await?;
-			let mut body = request_body(
-				&self.config,
-				&request,
-				media_routes,
-				salt.as_deref(),
-				session.as_deref(),
-				context.data_protection.requirement(),
-			);
-			validate_provider_tools(&body, &request)?;
-			if streaming {
-				body["stream"] = json!(true);
-				body["stream_options"] = json!({"include_usage": true});
-			}
-			let (body, session) = closing_replay(
+			let preferences = self.config.is_openrouter().then(|| {
+				provider_preferences(
+					&self.config,
+					media_routes,
+					context.data_protection.requirement(),
+				)
+			});
+			let controls_envelope =
+				chat_controls_envelope(&self.config, &request, preferences.as_ref(), streaming);
+			validate_provider_tools(&controls_envelope, &request)?;
+			let replayed = closing_replay_opt(
 				&self.config,
 				aidash_domain::model::WireApi::Chat,
-				body,
-				session,
+				&controls_envelope,
+				session.clone(),
 				progress,
 			)?;
+			let (wire_body, session, parts_for_stream) = match replayed {
+				Some((body, replay_session)) => (
+					aidash_domain::provider::wire::WireBody::from_json_value(&body)?,
+					replay_session,
+					Vec::new(),
+				),
+				None => {
+					let wire_body = aidash_domain::provider::wire::build_chat_wire_body(
+						&request,
+						&aidash_domain::provider::wire::ChatWireControls {
+							model: &self.config.model_id,
+							salt: salt.as_deref(),
+							is_openrouter: self.config.is_openrouter(),
+							reasoning_effort: self.config.reasoning_effort,
+							provider_preferences: preferences.as_ref(),
+							session_id: session.as_deref(),
+							explicit_cache_only: self.config.explicit_cache_only(),
+							streaming,
+						},
+					)?;
+					(wire_body, session, request.content_parts)
+				}
+			};
+			let content_length = wire_body.content_length(&parts_for_stream)?;
+			let prepared_media = streaming_body::prepare_media(
+				&wire_body,
+				&parts_for_stream,
+				self.media_opener.as_deref(),
+			)
+			.await?;
+			let capture_sink = if wire_body.is_text_only()
+				&& content_length <= aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64
+			{
+				progress.begin_request_capture(
+					aidash_domain::model::WireApi::Chat,
+					&self.config.provider,
+					session.as_deref(),
+					content_length,
+				)
+			} else {
+				None
+			};
 			let access = self
 				.access
 				.resolve(
@@ -638,40 +695,44 @@ impl ModelProvider for OpenRouterProvider {
 					&Source::configured(&self.config.provider_credential, &None),
 				)
 				.await?;
+			// Drop request-side buffers before constructing and awaiting the response stream.
+			let (body, upload_progress) = streaming_body::build_streaming_body(
+				wire_body,
+				content_length,
+				prepared_media,
+				capture_sink,
+				stall,
+			);
+			drop(parts_for_stream);
+			drop(controls_envelope);
+			drop(preferences);
 			let mut call = self
-			.clients
-			.select(&access)?
-			.post(format!(
-				"{}/chat/completions",
-				access.endpoint.trim_end_matches('/')
-			))
-			// Override only inference, including response-body reads. Other HTTP
-			// traffic retains the shared client's timeout and connection policy.
-			.timeout(deadline)
-			.json(&body);
+				.clients
+				.select(&access)?
+				.post(format!(
+					"{}/chat/completions",
+					access.endpoint.trim_end_matches('/')
+				))
+				// Override only inference, including response-body reads. Other HTTP
+				// traffic retains the shared client's timeout and connection policy.
+				.timeout(deadline);
 			if !access.bearer.expose_secret().is_empty() {
 				call = call.bearer_auth(access.bearer.expose_secret());
 			}
-			progress.offer_request(
-				aidash_domain::model::WireApi::Chat,
-				&self.config.provider,
-				&body,
-				session.as_deref(),
-			);
+			let call = streaming_body::apply_streaming_body(call, content_length, body);
 			let started = std::time::Instant::now();
-			let response = if streaming {
-				// Response headers are the first sign of life of a streamed call.
-				tokio::time::timeout(stall, call.send())
-					.await
-					.map_err(|_| Error::InferenceStalled)?
-			} else {
-				call.send().await
-			}
-			.map_err(crate::keyless::send_error)?;
+			let response =
+				streaming_body::send_with_timeouts(call, upload_progress, streaming, stall, stall)
+					.await?;
 			metrics::histogram!("aidash_model_response_headers_seconds")
 				.record(started.elapsed().as_secs_f64());
 			if !response.status().is_success() {
-				return Err(model_rejection(response, &self.config, &request).await);
+				return Err(model_rejection_for_exposure(
+					response,
+					&self.config,
+					request.in_history_exposure,
+				)
+				.await);
 			}
 			let result = if streaming {
 				read_stream(response, progress, stall).await
@@ -747,17 +808,75 @@ pub(crate) fn routing_session(
 /// reasoning settings match the Duty's request. Otherwise send the request
 /// rebuilt from the Journal, and fall back to the ordinary provider path only
 /// when no rebuild is available (#1205 decisions 3 and the reasoning question).
-fn closing_replay(
+/// Lightweight control-only JSON envelope for `provider_tools::authorize` and
+/// Closing Extraction compatibility checks (excludes messages/input and media bytes).
+fn chat_controls_envelope(
+	config: &ModelConfig,
+	request: &ModelRequest,
+	preferences: Option<&Value>,
+	streaming: bool,
+) -> Value {
+	let mut body = json!({"model": config.model_id});
+	if !request.tools.is_empty() {
+		body["tools"] = Value::Array(
+			request
+				.tools
+				.iter()
+				.map(|t| {
+					json!({
+						"type": "function",
+						"function": {
+							"name": t.name,
+							"description": t.description,
+							"parameters": t.parameters,
+						}
+					})
+				})
+				.collect(),
+		);
+	}
+	if let Some(cap) = request.max_output_tokens {
+		body["max_tokens"] = json!(cap);
+	}
+	aidash_domain::tool::provider_tools::append(&mut body, &request.provider_tools);
+	if !config.is_openrouter() {
+		if let Some(effort) = config.reasoning_effort {
+			body["reasoning_effort"] = json!(effort);
+		}
+	} else {
+		body["transforms"] = json!([]);
+		body["plugins"] = aidash_domain::tool::provider_tools::compression_disabled();
+		if let Some(prefs) = preferences {
+			body["provider"] = prefs.clone();
+		}
+		if let Some(effort) = config.reasoning_effort {
+			body["reasoning"] = if matches!(effort, aidash_domain::model::ReasoningEffort::None) {
+				json!({"enabled": false})
+			} else {
+				json!({"effort": effort})
+			};
+		}
+	}
+	if streaming {
+		body["stream"] = json!(true);
+		body["stream_options"] = json!({"include_usage": true});
+	}
+	body
+}
+
+/// Returns `Some((body, session))` only when Closing Extraction reuses a stored
+/// prefix or rebuilds from the Journal; returns `None` for ordinary streaming sends.
+fn closing_replay_opt(
 	config: &ModelConfig,
 	wire: aidash_domain::model::WireApi,
-	fallback: Value,
-	session: Option<String>,
+	fallback: &Value,
+	_session: Option<String>,
 	progress: &dyn InferenceProgressSink,
-) -> Result<(Value, Option<String>)> {
+) -> Result<Option<(Value, Option<String>)>> {
 	let Some(replay) = progress.replay_request(wire, &config.provider, &config.model_id)? else {
 		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
-			Some(rebuilt) => Ok((rebuilt_body(rebuilt.body, &fallback), None)),
-			None => Ok((fallback, session)),
+			Some(rebuilt) => Ok(Some((rebuilt_body(rebuilt.body, fallback), None))),
+			None => Ok(None),
 		};
 	};
 	let same_requirements = [
@@ -785,11 +904,25 @@ fn closing_replay(
 		.all(|key| replay.body.get(key) == fallback.get(key));
 	if !same_requirements || !local_tools || !same_limit {
 		return match progress.rebuilt_request(wire, &config.provider, &config.model_id)? {
-			Some(rebuilt) => Ok((rebuilt_body(rebuilt.body, &fallback), None)),
-			None => Ok((fallback, session)),
+			Some(rebuilt) => Ok(Some((rebuilt_body(rebuilt.body, fallback), None))),
+			None => Ok(None),
 		};
 	}
-	Ok((replay.body, replay.session))
+	Ok(Some((replay.body, replay.session)))
+}
+
+#[allow(dead_code)]
+fn closing_replay(
+	config: &ModelConfig,
+	wire: aidash_domain::model::WireApi,
+	fallback: Value,
+	session: Option<String>,
+	progress: &dyn InferenceProgressSink,
+) -> Result<(Value, Option<String>)> {
+	Ok(
+		closing_replay_opt(config, wire, &fallback, session.clone(), progress)?
+			.unwrap_or((fallback, session)),
+	)
 }
 
 /// A request rebuilt from the retained Journal. It carries the original
@@ -932,15 +1065,15 @@ fn mark_previous_step(messages: &mut [Value]) {
 	aidash_domain::projection::native::mark_last_text(&mut messages[1..assistant]);
 }
 
-async fn model_rejection(
+pub(crate) async fn model_rejection_for_exposure(
 	response: reqwest::Response,
 	config: &ModelConfig,
-	request: &ModelRequest,
+	in_history_exposure: bool,
 ) -> Error {
 	let status = response.status().as_u16();
 	let retry_after = crate::tools::tool_retry_after(response.headers());
 	let body = crate::response::json::<Value>(response, 16_384).await.ok();
-	exposure_rejection(status, body.as_ref(), request).unwrap_or_else(|| {
+	exposure_rejection_flag(status, body.as_ref(), in_history_exposure).unwrap_or_else(|| {
 		rejection_after(
 			status,
 			retry_after,
@@ -958,17 +1091,12 @@ fn rejection(status: u16, body: Option<&Value>, config: &ModelConfig) -> Error {
 	)
 }
 
-/// A `400` of an in-history request whose body names the appended tool items
-/// (`additional_tools` on Responses, the `capability_call` dispatcher on Chat)
-/// is a refusal of Exposure Entries. The Harness reads the reason prefix and
-/// lets the Run fall back to head rebuild (ADR 0188). The upstream text never
-/// leaves this function.
-pub(crate) fn exposure_rejection(
+pub(crate) fn exposure_rejection_flag(
 	status: u16,
 	body: Option<&Value>,
-	request: &ModelRequest,
+	in_history_exposure: bool,
 ) -> Option<Error> {
-	if !request.in_history_exposure || !matches!(status, 400 | 422) {
+	if !in_history_exposure || !matches!(status, 400 | 422) {
 		return None;
 	}
 	let text = body?.to_string().to_ascii_lowercase();
@@ -982,6 +1110,15 @@ pub(crate) fn exposure_rejection(
 				aidash_domain::exposure::EXPOSURE_ENTRIES_REJECTED
 			),
 		})
+}
+
+#[cfg(test)]
+pub(crate) fn exposure_rejection(
+	status: u16,
+	body: Option<&Value>,
+	request: &ModelRequest,
+) -> Option<Error> {
+	exposure_rejection_flag(status, body, request.in_history_exposure)
 }
 
 /// The Credential Broker sends only this classification across the trust
@@ -1445,8 +1582,14 @@ mod stream;
 mod tests;
 
 fn validate_provider_tools(body: &Value, request: &ModelRequest) -> Result<()> {
-	let signed = request
-		.provider_tools
+	validate_provider_tools_slice(body, &request.provider_tools)
+}
+
+fn validate_provider_tools_slice(
+	body: &Value,
+	tools: &[aidash_domain::tool::provider_tools::PinnedTool],
+) -> Result<()> {
+	let signed = tools
 		.iter()
 		.map(|tool| {
 			(

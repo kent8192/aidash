@@ -105,7 +105,7 @@ impl Envelope {
 
 	/// Envelope text around content that is already canonical JSON text, kept
 	/// byte for byte so its key order survives.
-	fn raw_text(source: Source, provenance: Value, content: &str) -> String {
+	pub(crate) fn raw_text(source: Source, provenance: Value, content: &str) -> String {
 		let head = Self::data(source, provenance, None, Value::Null).text();
 		let head = head
 			.strip_suffix("null}")
@@ -202,6 +202,12 @@ pub struct NativeContext {
 	/// in the step state.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub harness: Option<String>,
+}
+
+impl RunMessageSummary {
+	pub(crate) fn envelopes(&self) -> impl Iterator<Item = &Envelope> {
+		std::iter::once(&self.data).chain(&self.order)
+	}
 }
 
 /// Data and platform-owned ordering guidance are separate trust domains.
@@ -1379,6 +1385,14 @@ pub(crate) fn media_part(part: Value) -> Value {
 }
 
 impl NativeMessage {
+	pub(crate) fn anchored_media(&self) -> &[crate::media::AnchoredMedia] {
+		self.media()
+	}
+
+	pub(crate) fn chat_value(&self) -> Value {
+		self.chat()
+	}
+
 	fn media(&self) -> &[crate::media::AnchoredMedia] {
 		match self {
 			Self::Tool { media, .. } | Self::Data { media, .. } => media,

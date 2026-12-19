@@ -705,6 +705,7 @@ async fn responses_stream_liveness_phases(
 		access: Arc::new(PlanAccess(server.url.clone())),
 		context: Default::default(),
 		cache_salt: None,
+		media_opener: None,
 	};
 	let result = provider.infer(request(false), &NoProgress).await;
 	if completes {

@@ -601,10 +601,15 @@ impl Store {
 			pool.usage().max as usize,
 		)?;
 		let tool_slots = aidash_application::ports::execution::ToolSlots::new(ceiling);
-		let step_admission = std::sync::Arc::new(crate::database::admission::StepAdmission::new(
-			pool.usage().max as usize,
-			ceiling,
-		));
+		let working_memory = aidash_application::worker_budget::WorkingMemoryBudget::from_env()?;
+		let worker_spool = aidash_application::worker_budget::WorkerSpool::from_env()?;
+		let step_admission =
+			std::sync::Arc::new(crate::database::admission::StepAdmission::with_budgets(
+				pool.usage().max as usize,
+				ceiling,
+				working_memory,
+				worker_spool,
+			));
 		let memory_recovery = std::env::var_os("AIDASH_MEMORY_RECOVERY_DIR")
 			.map(|directory| {
 				crate::semantic::repositories::recovery::FileRecovery::from_env(
@@ -870,10 +875,14 @@ impl Store {
 			recovery_cursors: self.recovery_cursors.clone(),
 			tenancies: self.tenancies.clone(),
 			tool_slots: self.tool_slots.clone(),
-			step_admission: std::sync::Arc::new(crate::database::admission::StepAdmission::new(
-				worker_pool_connections(self.tool_slots.ceiling()),
-				self.tool_slots.ceiling(),
-			)),
+			step_admission: std::sync::Arc::new(
+				crate::database::admission::StepAdmission::with_budgets(
+					worker_pool_connections(self.tool_slots.ceiling()),
+					self.tool_slots.ceiling(),
+					self.step_admission.memory().clone(),
+					self.step_admission.spool().clone(),
+				),
+			),
 			cache_salt: self.cache_salt.clone(),
 			usage: self.usage.clone(),
 			admission: self.admission.clone(),

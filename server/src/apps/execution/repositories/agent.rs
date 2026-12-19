@@ -1640,6 +1640,10 @@ impl ExecutionEnvironment for Environment<'_> {
 		.flatten()
 	}
 
+	fn worker_spool(&self) -> Arc<aidash_application::worker_budget::WorkerSpool> {
+		self.federation.store.step_admission.spool().clone()
+	}
+
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>> {
 		// Carries this node's Cache Salt Keys for Native Runs.
 		// The Provider Credential pin is read in the step's own Tenant scope
@@ -1649,12 +1653,27 @@ impl ExecutionEnvironment for Environment<'_> {
 				.as_ref()
 				.map(|authority| authority.guard.tenancy()),
 		);
-		let inner = crate::bootstrap::admitted_model_provider(
+		let media_opener = (!tenant.is_empty()).then(|| {
+			Arc::new(
+				crate::apps::workspaces::repositories::media::handle_opener::StoreMediaOpener {
+					store: self.federation.store.clone(),
+					run: self.step_run.clone(),
+					tenant: tenant.clone(),
+					home: self
+						.authority
+						.as_ref()
+						.filter(|authority| authority.guard.is_remote())
+						.map(|_| self.native_home()),
+				},
+			) as Arc<dyn aidash_application::ports::execution::media::MediaOpener>
+		});
+		let inner = crate::bootstrap::admitted_model_provider_with_media(
 			&self.federation.store,
 			model.clone(),
 			Some(self.step_run.id),
 			tenant.clone(),
 			None,
+			media_opener,
 		)?;
 		if tenant.is_empty() {
 			return Ok(inner);
