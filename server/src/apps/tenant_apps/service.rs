@@ -1,0 +1,2049 @@
+//! Authorized service layer and Viewer Token codec for Tenant Apps (#1658).
+use super::{
+	builtins::{self, BuiltinAppPackage},
+	repository::{
+		self, ServingVersionRecord, StoredAppVersion, StoredPlacement, StoredPlacementChange,
+	},
+};
+use crate::{
+	Error, Result,
+	authorization::{access::Access, identity::SubjectIdentity},
+	federation::Federation,
+};
+use aidash_application::{
+	apps::{PlacementAuditAction, format_settings_errors, validate_package_bundle},
+	preview::ticket_url,
+};
+use aidash_domain::{
+	app_api::{AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects},
+	apps::{
+		AppManifest, AppSource, BundledToolRuntime, DRAIN_TIMEOUT_SECONDS, PlacementScopeKind,
+		PlacementSpec, ServingVersionDecision, SettingsValidationError, ViewerAccess,
+		decide_serving_switch, decide_serving_withdrawal, is_safe_relative_path,
+		narrow_allowed_nodes, narrow_viewer_access, validate_placement_settings,
+	},
+	identity::tenant_administration::{
+		CATALOG_APPROVE, COLLECTION, MARKETPLACE_INSTALL, NODE_ADMINISTER, NODE_READ,
+		POLICY_UPDATE, REGISTRY_CREATE,
+	},
+	nodes::NodeName,
+	preview::{
+		PreviewLabel, PreviewSecret, TICKET_SECONDS, landing_path_is_safe,
+		origin as canonical_origin,
+	},
+};
+use base64::{
+	Engine,
+	engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use chrono::{DateTime, Duration, Utc};
+use hmac::{Hmac, Mac};
+use reinhardt::{Response, StatusCode};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+/// Lifetime of every request-scoped Viewer Token (#1658 d8, d37).
+pub const VIEWER_TOKEN_SECONDS: i64 = 60;
+/// Lookback window for App Pod pre-warming on app list open (#1658 d17).
+pub const RECENT_WARM_DAYS: i64 = 7;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Structured error envelope matching `web/src/tenant-apps/model.ts`.
+#[derive(Debug, thiserror::Error)]
+pub enum TenantAppsError {
+	#[error("placement settings failed schema validation")]
+	SettingsValidation(Vec<SettingsValidationError>),
+	#[error("{message}")]
+	Code {
+		status: StatusCode,
+		code: &'static str,
+		message: String,
+	},
+	#[error(transparent)]
+	Server(#[from] Error),
+}
+
+impl TenantAppsError {
+	pub fn withdrawn(message: impl Into<String>) -> Self {
+		Self::Code {
+			status: StatusCode::GONE,
+			code: "APP_WITHDRAWN",
+			message: message.into(),
+		}
+	}
+
+	pub fn cookie_required(message: impl Into<String>) -> Self {
+		Self::Code {
+			status: StatusCode::FORBIDDEN,
+			code: "COOKIE_REQUIRED",
+			message: message.into(),
+		}
+	}
+
+	pub fn preview_unavailable(message: impl Into<String>) -> Self {
+		Self::Code {
+			status: StatusCode::SERVICE_UNAVAILABLE,
+			code: "PREVIEW_UNAVAILABLE",
+			message: message.into(),
+		}
+	}
+
+	pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+		Self::Code {
+			status: StatusCode::CONFLICT,
+			code,
+			message: message.into(),
+		}
+	}
+
+	pub fn invalid(code: &'static str, message: impl Into<String>) -> Self {
+		Self::Code {
+			status: StatusCode::BAD_REQUEST,
+			code,
+			message: message.into(),
+		}
+	}
+
+	pub fn http_response(self) -> Response {
+		match self {
+			Self::SettingsValidation(errors) => {
+				let summary = format_settings_errors(&errors);
+				let body = json!({
+					"code": "INVALID_SETTINGS",
+					"message": summary,
+					"errors": errors,
+				});
+				Response::new(StatusCode::BAD_REQUEST)
+					.with_header("Content-Type", "application/json")
+					.with_body(
+						serde_json::to_vec(&body).expect("settings error envelope serializes"),
+					)
+			}
+			Self::Code {
+				status,
+				code,
+				message,
+			} => {
+				let body = json!({
+					"code": code,
+					"message": message,
+				});
+				Response::new(status)
+					.with_header("Content-Type", "application/json")
+					.with_body(
+						serde_json::to_vec(&body).expect("tenant app error envelope serializes"),
+					)
+			}
+			Self::Server(err) => err.http_response(),
+		}
+	}
+}
+
+pub type TenantAppsResult<T> = std::result::Result<T, TenantAppsError>;
+
+/// DTO matching `BundledScriptTool` in `web/src/tenant-apps/model.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BundledScriptToolDto {
+	pub name: String,
+	pub runtime: String,
+	pub description: BTreeMap<String, String>,
+	pub declared_effects: Vec<String>,
+}
+
+/// DTO matching `AppVersion` in `web/src/tenant-apps/model.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AppVersionDto {
+	pub id: Uuid,
+	pub version: String,
+	pub source: AppSource,
+	pub name: BTreeMap<String, String>,
+	pub description: BTreeMap<String, String>,
+	pub declared_effects: Vec<String>,
+	pub bundled_tools: Vec<BundledScriptToolDto>,
+	pub settings_schema: Option<Value>,
+	pub approved: bool,
+	pub approved_at: Option<DateTime<Utc>>,
+	pub withdrawn: bool,
+	pub withdrawn_at: Option<DateTime<Utc>>,
+	pub created_at: DateTime<Utc>,
+	pub cdn_urls: Vec<String>,
+}
+
+/// DTO matching `ServingVersion` in `web/src/tenant-apps/model.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ServingVersionDto {
+	pub app_id: String,
+	pub version: String,
+	pub selected_by: Option<String>,
+	pub selected_at: Option<DateTime<Utc>>,
+	pub previous_version: Option<String>,
+	pub pod_status: String,
+	pub always_on: bool,
+}
+
+/// DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ViewerRestrictionDto {
+	#[serde(default)]
+	pub subjects: Vec<String>,
+	#[serde(default)]
+	pub groups: Vec<String>,
+}
+
+impl ViewerRestrictionDto {
+	pub fn into_viewer_access(self) -> ViewerAccess {
+		ViewerAccess::Restricted {
+			subjects: self.subjects.into_iter().collect(),
+			groups: self.groups.into_iter().collect(),
+		}
+	}
+
+	pub fn from_viewer_access(access: &ViewerAccess) -> Option<Self> {
+		match access {
+			ViewerAccess::AllMembers => None,
+			ViewerAccess::Restricted { subjects, groups } => Some(Self {
+				subjects: subjects.iter().cloned().collect(),
+				groups: groups.iter().cloned().collect(),
+			}),
+		}
+	}
+}
+
+/// DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AppPlacementDto {
+	pub id: Uuid,
+	pub app_id: String,
+	pub app_name: BTreeMap<String, String>,
+	pub source: AppSource,
+	pub scope: PlacementScopeKind,
+	pub node: Option<String>,
+	pub allowed_nodes: Vec<String>,
+	pub name: String,
+	pub origin: String,
+	pub settings: Value,
+	pub viewer_restriction: Option<ViewerRestrictionDto>,
+	pub pinned: bool,
+	pub serving_version: Option<String>,
+	pub pod_status: String,
+	pub last_opened_at: Option<DateTime<Utc>>,
+	pub updated_at: DateTime<Utc>,
+	pub updated_by: Option<String>,
+	pub revision: i64,
+}
+
+/// DTO matching `PlacementAuditEntry` in `web/src/tenant-apps/model.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PlacementAuditEntryDto {
+	pub id: Uuid,
+	pub placement_id: Uuid,
+	pub actor: String,
+	pub changed_at: DateTime<Utc>,
+	pub summary: String,
+	pub settings_changed: bool,
+	pub restriction_changed: bool,
+}
+
+/// DTO matching `TenantAppSummary` in `web/src/tenant-apps/model.ts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TenantAppSummaryDto {
+	pub id: String,
+	pub source: AppSource,
+	pub name: BTreeMap<String, String>,
+	pub description: BTreeMap<String, String>,
+	pub versions: Vec<AppVersionDto>,
+	pub serving: Option<ServingVersionDto>,
+	pub placements: Vec<AppPlacementDto>,
+}
+
+/// DTO matching `AppTicketResponse` in `web/src/tenant-apps/model.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AppTicketResponseDto {
+	pub url: String,
+	pub origin: String,
+	pub expires_at: DateTime<Utc>,
+	pub pod_status: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePlacementRequest {
+	pub app_id: String,
+	pub scope: PlacementScopeKind,
+	#[serde(default)]
+	pub node: Option<String>,
+	#[serde(default)]
+	pub allowed_nodes: Vec<String>,
+	pub name: String,
+	pub settings: Value,
+	#[serde(default)]
+	pub viewer_restriction: Option<ViewerRestrictionDto>,
+}
+
+fn deserialize_double_option<'de, D, T>(
+	deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+	D: serde::Deserializer<'de>,
+	T: Deserialize<'de>,
+{
+	Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePlacementRequest {
+	#[serde(default)]
+	pub name: Option<String>,
+	#[serde(default)]
+	pub allowed_nodes: Option<Vec<String>>,
+	#[serde(default)]
+	pub settings: Option<Value>,
+	#[serde(default, deserialize_with = "deserialize_double_option")]
+	pub viewer_restriction: Option<Option<ViewerRestrictionDto>>,
+	#[serde(default)]
+	pub expected_revision: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectServingVersionRequest {
+	pub version: String,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawVersionRequest {
+	#[serde(default)]
+	pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetAlwaysOnRequest {
+	pub always_on: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IssueTicketRequest {
+	#[serde(default = "default_ticket_path")]
+	pub path: String,
+}
+
+fn default_ticket_path() -> String {
+	"/".to_owned()
+}
+
+/// JSON package envelope accepted by `POST /api/tenant-apps/install`.
+///
+/// File values may be plain UTF-8 text or prefixed with `base64:` for binary assets.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarketplacePackageBundle {
+	pub manifest: AppManifest,
+	pub files: BTreeMap<String, String>,
+}
+
+/// Optional lifecycle callback connecting Serving Version changes, withdrawals,
+/// and 7-day warm requests to `aidash-runtime`'s App Pod manager in Stage 3.
+#[async_trait::async_trait]
+pub trait AppPodLifecycleHook: Send + Sync {
+	async fn pre_warm(&self, tenant: &str, app_id: &str, version_id: Uuid, version: &str);
+	async fn drain_and_stop(
+		&self,
+		tenant: &str,
+		app_id: &str,
+		version_id: Uuid,
+		drain_seconds: i64,
+	);
+}
+
+/// Derives the HMAC-SHA256 Viewer Token signing key from `core.secret_key` / `transaction_seed_key`.
+pub fn derive_viewer_token_key(seed_key: &[u8; 32]) -> Result<[u8; 32]> {
+	let mut mac = HmacSha256::new_from_slice(seed_key)
+		.map_err(|_| Error::Invalid("invalid viewer token seed key".into()))?;
+	mac.update(b"aidash/viewer-token/1");
+	Ok(mac.finalize().into_bytes().into())
+}
+
+/// Strips write/notify effects when minting a read-only GET/HEAD Viewer Token (#1658 d10).
+pub fn narrow_effects_for_method(effects: &DeclaredEffects, read_only: bool) -> DeclaredEffects {
+	if !read_only {
+		return effects.clone();
+	}
+	DeclaredEffects::new(
+		effects
+			.iter()
+			.filter(|effect| {
+				!matches!(
+					effect,
+					DeclaredEffect::RecordsWrite | DeclaredEffect::Notify
+				)
+			})
+			.cloned(),
+	)
+}
+
+/// Mints a signed, 60-second Placement-scoped Viewer Token (`<payload>.<sig>`).
+pub fn mint_viewer_token(signing_key: &[u8; 32], claims: &AppTokenClaims) -> Result<String> {
+	let payload = serde_json::to_vec(claims)?;
+	let encoded_payload = URL_SAFE_NO_PAD.encode(payload);
+	let mut mac = HmacSha256::new_from_slice(signing_key)
+		.map_err(|_| Error::Invalid("invalid viewer token signing key".into()))?;
+	mac.update(encoded_payload.as_bytes());
+	let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+	Ok(format!("{encoded_payload}.{sig}"))
+}
+
+/// Verifies a signed Viewer Token and checks its expiration against `now_ts`.
+pub fn verify_viewer_token(
+	signing_key: &[u8; 32],
+	token: &str,
+	now_ts: i64,
+) -> Result<AppTokenClaims> {
+	let (encoded_payload, encoded_sig) = token.split_once('.').ok_or(Error::Unauthorized)?;
+	if encoded_sig.contains('.') {
+		return Err(Error::Unauthorized);
+	}
+	let sig = URL_SAFE_NO_PAD
+		.decode(encoded_sig)
+		.map_err(|_| Error::Unauthorized)?;
+	let mut mac = HmacSha256::new_from_slice(signing_key)
+		.map_err(|_| Error::Invalid("invalid viewer token signing key".into()))?;
+	mac.update(encoded_payload.as_bytes());
+	mac.verify_slice(&sig).map_err(|_| Error::Unauthorized)?;
+	let bytes = URL_SAFE_NO_PAD
+		.decode(encoded_payload)
+		.map_err(|_| Error::Unauthorized)?;
+	let claims: AppTokenClaims = serde_json::from_slice(&bytes).map_err(|_| Error::Unauthorized)?;
+	if claims.caller_kind != AppCallerKind::ViewerToken || claims.exp <= now_ts {
+		return Err(Error::Unauthorized);
+	}
+	Ok(claims)
+}
+
+fn localized(text: &str) -> BTreeMap<String, String> {
+	let mut map = BTreeMap::new();
+	map.insert("en".to_owned(), text.to_owned());
+	map
+}
+
+fn bundled_tool_dtos(manifest: &AppManifest) -> Vec<BundledScriptToolDto> {
+	manifest
+		.bundled_tools
+		.iter()
+		.map(|tool| BundledScriptToolDto {
+			name: tool.name.clone(),
+			runtime: match tool.runtime {
+				BundledToolRuntime::Python => "python".to_owned(),
+				BundledToolRuntime::Deno => "typescript".to_owned(),
+			},
+			description: localized(&tool.description),
+			declared_effects: tool.declared_effects.clone(),
+		})
+		.collect()
+}
+
+fn builtin_version_dto(pkg: &BuiltinAppPackage) -> AppVersionDto {
+	AppVersionDto {
+		id: pkg.version_id,
+		version: pkg.manifest.version.clone(),
+		source: AppSource::Builtin,
+		name: localized(&pkg.manifest.name),
+		description: localized(&pkg.manifest.description),
+		declared_effects: pkg.manifest.declared_effects.clone(),
+		bundled_tools: bundled_tool_dtos(&pkg.manifest),
+		settings_schema: Some(pkg.manifest.settings_schema.clone()),
+		approved: true,
+		approved_at: None,
+		withdrawn: false,
+		withdrawn_at: None,
+		created_at: Utc::now(),
+		cdn_urls: pkg
+			.manifest
+			.cdn_dependencies
+			.iter()
+			.map(|dep| dep.url.clone())
+			.collect(),
+	}
+}
+
+fn stored_version_dto(stored: &StoredAppVersion) -> AppVersionDto {
+	AppVersionDto {
+		id: stored.version_id,
+		version: stored.manifest.version.clone(),
+		source: stored.source,
+		name: localized(&stored.manifest.name),
+		description: localized(&stored.manifest.description),
+		declared_effects: stored.manifest.declared_effects.clone(),
+		bundled_tools: bundled_tool_dtos(&stored.manifest),
+		settings_schema: Some(stored.manifest.settings_schema.clone()),
+		approved: stored.approved,
+		approved_at: stored.approved_at,
+		withdrawn: stored.withdrawn,
+		withdrawn_at: stored.withdrawn_at,
+		created_at: stored.created_at,
+		cdn_urls: stored
+			.manifest
+			.cdn_dependencies
+			.iter()
+			.map(|dep| dep.url.clone())
+			.collect(),
+	}
+}
+
+pub(crate) fn subject_groups_of(access: &Access, subject: &str) -> BTreeSet<String> {
+	access
+		.snapshot
+		.bundle
+		.subjects
+		.get(subject)
+		.map(|entry| entry.groups.clone())
+		.unwrap_or_default()
+}
+
+pub(crate) async fn readable_local_nodes(access: &mut Access) -> Result<Vec<NodeName>> {
+	let tenant = access.identity.tenant.clone();
+	let nodes = crate::apps::identity::repositories::nodes::list_live(
+		&mut **access.tx.native_mut(),
+		&tenant,
+	)
+	.await?;
+	let mut readable = Vec::new();
+	for node in nodes {
+		let resource = access.resource(
+			"node",
+			node.name.as_str(),
+			crate::apps::identity::repositories::nodes::policy_attributes(
+				&node.label,
+				node.default,
+			),
+		);
+		if access.decide(&resource, NODE_READ).await? {
+			readable.push(node.name);
+		}
+	}
+	Ok(readable)
+}
+
+async fn require_tenant_admin(access: &mut Access) -> Result<()> {
+	let resource = access.resource("policy", COLLECTION, json!({}));
+	access.require(&resource, POLICY_UPDATE).await
+}
+
+pub(crate) async fn require_manage_placement(
+	access: &mut Access,
+	scope: PlacementScopeKind,
+	node: Option<&NodeName>,
+) -> Result<()> {
+	match scope {
+		PlacementScopeKind::Node => {
+			let node_name =
+				node.ok_or_else(|| Error::Invalid("node placement requires a node name".into()))?;
+			let resource = access.node_resource(node_name).await?;
+			access.require(&resource, NODE_ADMINISTER).await
+		}
+		PlacementScopeKind::Tenant => require_tenant_admin(access).await,
+	}
+}
+
+async fn require_catalog_approver(
+	access: &mut Access,
+	app_id: &str,
+	version: &str,
+	source: AppSource,
+) -> Result<()> {
+	let source_label = match source {
+		AppSource::Builtin => "builtin",
+		AppSource::Marketplace => "marketplace",
+	};
+	let resource = access.resource(
+		"registry",
+		format!("app/{app_id}@{version}"),
+		json!({ "kind": "app", "id": app_id, "version": version, "source": source_label }),
+	);
+	access.require(&resource, CATALOG_APPROVE).await
+}
+
+async fn require_marketplace_install(access: &mut Access) -> Result<()> {
+	let resource = access.resource(
+		"registry",
+		format!("app/{COLLECTION}"),
+		json!({ "kind": "app" }),
+	);
+	access.require(&resource, MARKETPLACE_INSTALL).await?;
+	access.require(&resource, REGISTRY_CREATE).await
+}
+
+pub(crate) fn can_view_placement_in_node(
+	placement: &StoredPlacement,
+	viewer: &str,
+	viewer_groups: &BTreeSet<String>,
+	readable_nodes: &BTreeSet<NodeName>,
+	filter_node: Option<&NodeName>,
+) -> bool {
+	if !placement.spec.viewer_access.allows(viewer, viewer_groups) {
+		return false;
+	}
+	match placement.spec.scope {
+		PlacementScopeKind::Node => {
+			let Some(node) = &placement.spec.node else {
+				return false;
+			};
+			if !readable_nodes.contains(node) {
+				return false;
+			}
+			filter_node.is_none_or(|target| target == node)
+		}
+		PlacementScopeKind::Tenant => {
+			let matches_filter = match filter_node {
+				None => true,
+				Some(target) => {
+					readable_nodes.contains(target)
+						&& placement
+							.spec
+							.allowed_nodes
+							.as_ref()
+							.is_none_or(|set| set.contains(target))
+				}
+			};
+			if !matches_filter {
+				return false;
+			}
+			match &placement.spec.allowed_nodes {
+				None => !readable_nodes.is_empty(),
+				Some(set) => set.iter().any(|node| readable_nodes.contains(node)),
+			}
+		}
+	}
+}
+
+pub(crate) fn preview_origin_for(f: &Federation, label: Option<&PreviewLabel>) -> String {
+	let (Some(preview), Some(label)) = (&f.config.preview, label) else {
+		return String::new();
+	};
+	let port = preview
+		.public_port
+		.map(|port| format!(":{port}"))
+		.unwrap_or_default();
+	format!("https://{}{port}", label.host(&preview.domain))
+}
+
+fn serving_dto_for_app(
+	app_id: &str,
+	builtin: Option<&BuiltinAppPackage>,
+	record: Option<&ServingVersionRecord>,
+) -> Option<ServingVersionDto> {
+	if let Some(pkg) = builtin {
+		return Some(ServingVersionDto {
+			app_id: app_id.to_owned(),
+			version: pkg.manifest.version.clone(),
+			selected_by: None,
+			selected_at: None,
+			previous_version: None,
+			pod_status: record
+				.map(|r| r.pod_status.clone())
+				.unwrap_or_else(|| "stopped".to_owned()),
+			always_on: record.is_some_and(|r| r.always_on),
+		});
+	}
+	let record = record?;
+	let version = record.version.clone()?;
+	Some(ServingVersionDto {
+		app_id: app_id.to_owned(),
+		version,
+		selected_by: record.selected_by.clone(),
+		selected_at: record.selected_at,
+		previous_version: record.previous_version.clone(),
+		pod_status: record.pod_status.clone(),
+		always_on: record.always_on,
+	})
+}
+
+fn placement_dto(
+	f: &Federation,
+	placement: &StoredPlacement,
+	app_name: &str,
+	label: Option<&PreviewLabel>,
+	pinned: bool,
+	last_opened_at: Option<DateTime<Utc>>,
+	serving: Option<&ServingVersionDto>,
+	raw_serving_status: Option<&str>,
+) -> AppPlacementDto {
+	let pod_status = serving
+		.map(|s| s.pod_status.clone())
+		.or_else(|| raw_serving_status.map(str::to_owned))
+		.unwrap_or_else(|| "stopped".to_owned());
+	AppPlacementDto {
+		id: placement.spec.id,
+		app_id: placement.spec.app_id.clone(),
+		app_name: localized(app_name),
+		source: placement.source,
+		scope: placement.spec.scope,
+		node: placement.spec.node.as_ref().map(|n| n.as_str().to_owned()),
+		allowed_nodes: placement
+			.spec
+			.allowed_nodes
+			.as_ref()
+			.map(|set| set.iter().map(|n| n.as_str().to_owned()).collect())
+			.unwrap_or_default(),
+		name: placement.spec.name.clone(),
+		origin: preview_origin_for(f, label),
+		settings: placement.spec.settings.clone(),
+		viewer_restriction: ViewerRestrictionDto::from_viewer_access(&placement.spec.viewer_access),
+		pinned,
+		serving_version: serving.map(|s| s.version.clone()),
+		pod_status,
+		last_opened_at,
+		updated_at: placement.updated_at,
+		updated_by: Some(placement.updated_by.clone()),
+		revision: placement.revision,
+	}
+}
+
+pub(crate) struct ResolvedAppEnvelope {
+	pub source: AppSource,
+	pub name: String,
+	pub settings_schema: Value,
+	pub viewer_access: ViewerAccess,
+	pub allowed_nodes: Option<BTreeSet<NodeName>>,
+	pub approved: bool,
+	pub withdrawn: bool,
+}
+
+pub(crate) async fn resolve_app_envelope(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	builtins: &[BuiltinAppPackage],
+	app_id: &str,
+) -> Result<ResolvedAppEnvelope> {
+	if let Some(pkg) = builtins::find_builtin(builtins, app_id) {
+		return Ok(ResolvedAppEnvelope {
+			source: AppSource::Builtin,
+			name: pkg.manifest.name.clone(),
+			settings_schema: pkg.manifest.settings_schema.clone(),
+			viewer_access: ViewerAccess::AllMembers,
+			allowed_nodes: None,
+			approved: true,
+			withdrawn: false,
+		});
+	}
+	let serving = repository::get_serving_version(tx, tenant, app_id).await?;
+	let versions = repository::list_app_versions(tx, tenant, app_id).await?;
+	if versions.is_empty() {
+		return Err(Error::NotFound(format!("tenant app '{app_id}' not found")));
+	}
+	let selected = serving
+		.as_ref()
+		.and_then(|s| s.version_id)
+		.and_then(|id| versions.iter().find(|v| v.version_id == id))
+		.or_else(|| versions.iter().rev().find(|v| v.approved && !v.withdrawn))
+		.or_else(|| versions.last())
+		.ok_or_else(|| Error::NotFound(format!("tenant app '{app_id}' not found")))?;
+	Ok(ResolvedAppEnvelope {
+		source: selected.source,
+		name: selected.manifest.name.clone(),
+		settings_schema: selected.manifest.settings_schema.clone(),
+		viewer_access: selected.viewer_access.clone(),
+		allowed_nodes: selected.allowed_nodes.clone(),
+		approved: selected.approved,
+		withdrawn: selected.withdrawn,
+	})
+}
+
+async fn finish_result<T>(access: Access, result: TenantAppsResult<T>) -> TenantAppsResult<T> {
+	match result {
+		Ok(value) => access
+			.finish(Ok(value))
+			.await
+			.map_err(TenantAppsError::Server),
+		Err(err) => {
+			let _ = access
+				.finish::<()>(Err(Error::Invalid("aborted".into())))
+				.await;
+			Err(err)
+		}
+	}
+}
+
+fn parse_allowed_nodes_opt(raw: &[String]) -> Result<Option<BTreeSet<NodeName>>> {
+	if raw.is_empty() {
+		return Ok(None);
+	}
+	let mut out = BTreeSet::new();
+	for item in raw {
+		out.insert(NodeName::parse(item)?);
+	}
+	Ok(Some(out))
+}
+
+fn summarize_change(
+	action: PlacementAuditAction,
+	settings_changed: bool,
+	restriction_changed: bool,
+	name_changed: bool,
+) -> String {
+	match action {
+		PlacementAuditAction::Created => "Created placement".to_owned(),
+		PlacementAuditAction::Removed => "Removed placement".to_owned(),
+		PlacementAuditAction::Updated => {
+			let mut parts = Vec::new();
+			if name_changed {
+				parts.push("name");
+			}
+			if settings_changed {
+				parts.push("settings");
+			}
+			if restriction_changed {
+				parts.push("access restrictions");
+			}
+			if parts.is_empty() {
+				"Updated placement".to_owned()
+			} else {
+				format!("Updated {}", parts.join(", "))
+			}
+		}
+	}
+}
+
+pub async fn list_tenant_apps(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	node: Option<&str>,
+) -> TenantAppsResult<Vec<TenantAppSummaryDto>> {
+	let filter_node = node.map(NodeName::parse).transpose().map_err(Error::from)?;
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let viewer = access.identity.subject.clone();
+	let result: TenantAppsResult<Vec<TenantAppSummaryDto>> = async {
+		let viewer_groups = subject_groups_of(&access, &viewer);
+		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
+			.await?
+			.into_iter()
+			.collect();
+		let serving_rows = repository::list_serving_versions(&mut **access.tx, &tenant).await?;
+		let serving_map: BTreeMap<String, ServingVersionRecord> = serving_rows
+			.into_iter()
+			.map(|row| (row.app_id.clone(), row))
+			.collect();
+		let marketplace_versions =
+			repository::list_all_app_versions(&mut **access.tx, &tenant).await?;
+		let placements = repository::list_placements_for_tenant(&mut **access.tx, &tenant).await?;
+		let labels = repository::list_app_preview_labels(access.tx.native_mut(), &tenant).await?;
+		let pinned = repository::list_pinned_ids(&mut **access.tx, &tenant, &viewer).await?;
+		let last_opened =
+			repository::list_last_opened_map(&mut **access.tx, &tenant, &viewer).await?;
+
+		let mut app_ids = BTreeSet::new();
+		for pkg in builtins {
+			app_ids.insert(pkg.manifest.id.clone());
+		}
+		for v in &marketplace_versions {
+			app_ids.insert(v.manifest.id.clone());
+		}
+
+		let mut summaries = Vec::with_capacity(app_ids.len());
+		for app_id in app_ids {
+			let builtin = builtins::find_builtin(builtins, &app_id);
+			let m_versions: Vec<&StoredAppVersion> = marketplace_versions
+				.iter()
+				.filter(|v| v.manifest.id == app_id)
+				.collect();
+			let source = if builtin.is_some() {
+				AppSource::Builtin
+			} else {
+				AppSource::Marketplace
+			};
+			let (name, description) = if let Some(pkg) = builtin {
+				(pkg.manifest.name.clone(), pkg.manifest.description.clone())
+			} else if let Some(latest) = m_versions.last() {
+				(
+					latest.manifest.name.clone(),
+					latest.manifest.description.clone(),
+				)
+			} else {
+				(app_id.clone(), String::new())
+			};
+			let mut version_dtos = Vec::new();
+			if let Some(pkg) = builtin {
+				version_dtos.push(builtin_version_dto(pkg));
+			}
+			for v in m_versions {
+				version_dtos.push(stored_version_dto(v));
+			}
+			let serving_row = serving_map.get(&app_id);
+			let serving = serving_dto_for_app(&app_id, builtin, serving_row);
+			let app_placements: Vec<AppPlacementDto> = placements
+				.iter()
+				.filter(|p| p.spec.app_id == app_id)
+				.filter(|p| {
+					can_view_placement_in_node(
+						p,
+						&viewer,
+						&viewer_groups,
+						&readable,
+						filter_node.as_ref(),
+					)
+				})
+				.map(|p| {
+					placement_dto(
+						f,
+						p,
+						&name,
+						labels.get(&p.spec.id),
+						pinned.contains(&p.spec.id),
+						last_opened.get(&p.spec.id).copied(),
+						serving.as_ref(),
+						serving_row.map(|r| r.pod_status.as_str()),
+					)
+				})
+				.collect();
+			summaries.push(TenantAppSummaryDto {
+				id: app_id,
+				source,
+				name: localized(&name),
+				description: localized(&description),
+				versions: version_dtos,
+				serving,
+				placements: app_placements,
+			});
+		}
+		Ok(summaries)
+	}
+	.await;
+	finish_result(access, result).await
+}
+
+pub async fn get_tenant_app(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	app_id: &str,
+) -> TenantAppsResult<TenantAppSummaryDto> {
+	let apps = list_tenant_apps(f, identity, builtins, None).await?;
+	apps.into_iter()
+		.find(|app| app.id == app_id)
+		.ok_or_else(|| {
+			TenantAppsError::Server(Error::NotFound(format!("tenant app '{app_id}' not found")))
+		})
+}
+
+pub async fn select_serving_version(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	hook: Option<&dyn AppPodLifecycleHook>,
+	app_id: &str,
+	version_str: &str,
+) -> TenantAppsResult<ServingVersionDto> {
+	if builtins::find_builtin(builtins, app_id).is_some() {
+		return Err(TenantAppsError::invalid(
+			"BUILTIN_VERSION_FIXED",
+			"built-in app serving version follows the Deployment release",
+		));
+	}
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let actor = access.identity.subject.clone();
+	let now = Utc::now();
+	let outcome: TenantAppsResult<(ServingVersionDto, Uuid, String)> = async {
+		let target =
+			repository::get_app_version(access.tx.native_mut(), &tenant, app_id, version_str)
+				.await?
+				.ok_or_else(|| {
+					Error::NotFound(format!("app version '{app_id}@{version_str}' not found"))
+				})?;
+		require_catalog_approver(&mut access, app_id, version_str, target.source).await?;
+		let decision = decide_serving_switch(
+			target.version_id,
+			&target.manifest.version,
+			target.approved,
+			target.withdrawn,
+		)
+		.map_err(Error::from)?;
+		let ServingVersionDecision::Serve {
+			version_id,
+			version,
+			..
+		} = decision
+		else {
+			return Err(TenantAppsError::Server(Error::Invalid(
+				"unexpected serving decision".into(),
+			)));
+		};
+		let existing = repository::get_serving_version(&mut **access.tx, &tenant, app_id).await?;
+		let previous_version = existing.as_ref().and_then(|e| e.version.clone());
+		let always_on = existing.as_ref().is_some_and(|e| e.always_on);
+		let next = ServingVersionRecord {
+			tenant: tenant.clone(),
+			app_id: app_id.to_owned(),
+			source: target.source,
+			version_id: Some(version_id),
+			version: Some(version.clone()),
+			previous_version: previous_version.clone(),
+			selected_by: Some(actor.clone()),
+			selected_at: Some(now),
+			withdrawn_reason: None,
+			withdrawn_at: None,
+			always_on,
+			pod_status: "starting".to_owned(),
+			updated_at: now,
+		};
+		repository::upsert_serving_version(&mut **access.tx, &next).await?;
+		Ok((
+			ServingVersionDto {
+				app_id: app_id.to_owned(),
+				version: version.clone(),
+				selected_by: Some(actor),
+				selected_at: Some(now),
+				previous_version,
+				pod_status: "starting".to_owned(),
+				always_on,
+			},
+			version_id,
+			version,
+		))
+	}
+	.await;
+	let (dto, version_id, version) = finish_result(access, outcome).await?;
+	if let Some(hook) = hook {
+		hook.pre_warm(&tenant, app_id, version_id, &version).await;
+	}
+	Ok(dto)
+}
+
+pub async fn withdraw_app_version(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	hook: Option<&dyn AppPodLifecycleHook>,
+	app_id: &str,
+	version_str: &str,
+	reason: Option<&str>,
+) -> TenantAppsResult<()> {
+	if builtins::find_builtin(builtins, app_id).is_some() {
+		return Err(TenantAppsError::invalid(
+			"BUILTIN_CANNOT_WITHDRAW",
+			"built-in apps cannot be withdrawn; hide or restrict their Placements instead",
+		));
+	}
+	let reason = reason
+		.map(str::trim)
+		.filter(|s| !s.is_empty())
+		.unwrap_or("Withdrawn by administrator")
+		.to_owned();
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let now = Utc::now();
+	let outcome: TenantAppsResult<Option<(Uuid, i64)>> = async {
+		let mut target =
+			repository::get_app_version(access.tx.native_mut(), &tenant, app_id, version_str)
+				.await?
+				.ok_or_else(|| {
+					Error::NotFound(format!("app version '{app_id}@{version_str}' not found"))
+				})?;
+		require_catalog_approver(&mut access, app_id, version_str, target.source).await?;
+		target.withdrawn = true;
+		target.withdrawn_at = Some(now);
+		target.withdrawn_reason = Some(reason.clone());
+		repository::upsert_app_version(&mut **access.tx, &tenant, &target).await?;
+		repository::delete_bundled_script_tools(
+			access.tx.native_mut(),
+			&tenant,
+			app_id,
+			version_str,
+		)
+		.await?;
+		let existing = repository::get_serving_version(&mut **access.tx, &tenant, app_id).await?;
+		let decision = decide_serving_withdrawal(
+			existing.as_ref().and_then(|e| e.version_id),
+			target.version_id,
+			&reason,
+		);
+		if let Some(ServingVersionDecision::Unavailable {
+			withdrawn_version_id,
+			drain_seconds,
+			..
+		}) = decision
+		{
+			let always_on = existing.as_ref().is_some_and(|e| e.always_on);
+			let previous_version = existing.as_ref().and_then(|e| e.version.clone());
+			let next = ServingVersionRecord {
+				tenant: tenant.clone(),
+				app_id: app_id.to_owned(),
+				source: target.source,
+				version_id: None,
+				version: None,
+				previous_version,
+				selected_by: None,
+				selected_at: None,
+				withdrawn_reason: Some(reason),
+				withdrawn_at: Some(now),
+				always_on,
+				pod_status: "withdrawn".to_owned(),
+				updated_at: now,
+			};
+			repository::upsert_serving_version(&mut **access.tx, &next).await?;
+			Ok(Some((withdrawn_version_id, drain_seconds as i64)))
+		} else {
+			Ok(None)
+		}
+	}
+	.await;
+	let stop_target = finish_result(access, outcome).await?;
+	if let (Some(hook), Some((version_id, drain_seconds))) = (hook, stop_target) {
+		hook.drain_and_stop(
+			&tenant,
+			app_id,
+			version_id,
+			drain_seconds.min(DRAIN_TIMEOUT_SECONDS),
+		)
+		.await;
+	}
+	Ok(())
+}
+
+pub async fn set_app_always_on(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	app_id: &str,
+	always_on: bool,
+) -> TenantAppsResult<ServingVersionDto> {
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let now = Utc::now();
+	let outcome: TenantAppsResult<ServingVersionDto> = async {
+		require_tenant_admin(&mut access).await?;
+		let builtin = builtins::find_builtin(builtins, app_id);
+		let existing = repository::get_serving_version(&mut **access.tx, &tenant, app_id).await?;
+		let next = match (builtin, existing) {
+			(Some(pkg), existing) => ServingVersionRecord {
+				tenant: tenant.clone(),
+				app_id: app_id.to_owned(),
+				source: AppSource::Builtin,
+				version_id: Some(pkg.version_id),
+				version: Some(pkg.manifest.version.clone()),
+				previous_version: existing.as_ref().and_then(|e| e.previous_version.clone()),
+				selected_by: None,
+				selected_at: None,
+				withdrawn_reason: None,
+				withdrawn_at: None,
+				always_on,
+				pod_status: existing
+					.map(|e| e.pod_status)
+					.unwrap_or_else(|| "stopped".to_owned()),
+				updated_at: now,
+			},
+			(None, Some(mut row)) => {
+				row.always_on = always_on;
+				row.updated_at = now;
+				row
+			}
+			(None, None) => {
+				return Err(TenantAppsError::Server(Error::NotFound(format!(
+					"tenant app '{app_id}' has no serving version"
+				))));
+			}
+		};
+		repository::upsert_serving_version(&mut **access.tx, &next).await?;
+		Ok(ServingVersionDto {
+			app_id: app_id.to_owned(),
+			version: next.version.unwrap_or_default(),
+			selected_by: next.selected_by,
+			selected_at: next.selected_at,
+			previous_version: next.previous_version,
+			pod_status: next.pod_status,
+			always_on: next.always_on,
+		})
+	}
+	.await;
+	finish_result(access, outcome).await
+}
+
+pub async fn install_marketplace_package(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	cdn_allowlist: &[String],
+	bundle: MarketplacePackageBundle,
+) -> TenantAppsResult<TenantAppSummaryDto> {
+	let files: Vec<String> = bundle.files.keys().cloned().collect();
+	let validated = validate_package_bundle(
+		&bundle.manifest,
+		&files,
+		cdn_allowlist,
+		AppSource::Marketplace,
+	)
+	.map_err(|error| TenantAppsError::invalid("INVALID_PACKAGE", error.to_string()))?;
+
+	let static_prefix = format!("{}/", validated.manifest.static_dir);
+	let mut static_assets_b64 = BTreeMap::new();
+	let mut tool_sources = BTreeMap::new();
+	for (path, raw_content) in &bundle.files {
+		if !is_safe_relative_path(path) {
+			return Err(TenantAppsError::invalid(
+				"INVALID_PACKAGE",
+				format!("unsafe package file path '{path}'"),
+			));
+		}
+		if let Some(rel) = path.strip_prefix(&static_prefix) {
+			let bytes = if let Some(b64) = raw_content.strip_prefix("base64:") {
+				STANDARD.decode(b64.trim()).map_err(|_| {
+					TenantAppsError::invalid(
+						"INVALID_PACKAGE",
+						format!("invalid base64 payload for static asset '{path}'"),
+					)
+				})?
+			} else {
+				raw_content.as_bytes().to_vec()
+			};
+			static_assets_b64.insert(rel.to_owned(), STANDARD.encode(bytes));
+		}
+		if validated
+			.manifest
+			.bundled_tools
+			.iter()
+			.any(|tool| tool.entry == *path)
+		{
+			let text = if let Some(b64) = raw_content.strip_prefix("base64:") {
+				let bytes = STANDARD.decode(b64.trim()).map_err(|_| {
+					TenantAppsError::invalid(
+						"INVALID_PACKAGE",
+						format!("invalid base64 payload for tool entry '{path}'"),
+					)
+				})?;
+				String::from_utf8(bytes).map_err(|_| {
+					TenantAppsError::invalid(
+						"INVALID_PACKAGE",
+						format!("bundled tool entry '{path}' must be valid UTF-8"),
+					)
+				})?
+			} else {
+				raw_content.clone()
+			};
+			tool_sources.insert(path.clone(), text);
+		}
+	}
+
+	let app_id = validated.manifest.id.clone();
+	let now = Utc::now();
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let outcome: TenantAppsResult<()> = async {
+		require_marketplace_install(&mut access).await?;
+		let existing = repository::get_app_version(
+			access.tx.native_mut(),
+			&tenant,
+			&validated.manifest.id,
+			&validated.manifest.version,
+		)
+		.await?;
+		if existing.is_some() {
+			return Err(TenantAppsError::conflict(
+				"VERSION_EXISTS",
+				format!(
+					"app version '{}@{}' is already installed",
+					validated.manifest.id, validated.manifest.version
+				),
+			));
+		}
+		let stored = StoredAppVersion {
+			version_id: Uuid::now_v7(),
+			source: AppSource::Marketplace,
+			manifest: validated.manifest.clone(),
+			approved: false,
+			approved_at: None,
+			withdrawn: false,
+			withdrawn_at: None,
+			withdrawn_reason: None,
+			viewer_access: ViewerAccess::AllMembers,
+			allowed_nodes: None,
+			package_ref: format!(
+				"marketplace-file://{}@{}",
+				validated.manifest.id, validated.manifest.version
+			),
+			manifest_digest: validated.manifest_digest,
+			static_assets_b64,
+			created_at: now,
+		};
+		repository::upsert_app_version(&mut **access.tx, &tenant, &stored).await?;
+		repository::register_bundled_script_tools(
+			&mut **access.tx,
+			&tenant,
+			&stored.manifest,
+			&tool_sources,
+		)
+		.await?;
+		Ok(())
+	}
+	.await;
+	finish_result(access, outcome).await?;
+	get_tenant_app(f, identity, builtins, &app_id).await
+}
+
+pub async fn list_placements(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	node: Option<&str>,
+) -> TenantAppsResult<Vec<AppPlacementDto>> {
+	let filter_node = node.map(NodeName::parse).transpose().map_err(Error::from)?;
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let viewer = access.identity.subject.clone();
+	let outcome: TenantAppsResult<Vec<AppPlacementDto>> = async {
+		let viewer_groups = subject_groups_of(&access, &viewer);
+		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
+			.await?
+			.into_iter()
+			.collect();
+		let placements = repository::list_placements_for_tenant(&mut **access.tx, &tenant).await?;
+		let labels = repository::list_app_preview_labels(access.tx.native_mut(), &tenant).await?;
+		let pinned = repository::list_pinned_ids(&mut **access.tx, &tenant, &viewer).await?;
+		let last_opened =
+			repository::list_last_opened_map(&mut **access.tx, &tenant, &viewer).await?;
+		let serving_rows = repository::list_serving_versions(&mut **access.tx, &tenant).await?;
+		let serving_map: BTreeMap<String, ServingVersionRecord> = serving_rows
+			.into_iter()
+			.map(|row| (row.app_id.clone(), row))
+			.collect();
+		let marketplace_versions =
+			repository::list_all_app_versions(&mut **access.tx, &tenant).await?;
+		let mut out = Vec::new();
+		for placement in placements {
+			if !can_view_placement_in_node(
+				&placement,
+				&viewer,
+				&viewer_groups,
+				&readable,
+				filter_node.as_ref(),
+			) {
+				continue;
+			}
+			let builtin = builtins::find_builtin(builtins, &placement.spec.app_id);
+			let app_name = builtin
+				.map(|pkg| pkg.manifest.name.as_str())
+				.or_else(|| {
+					marketplace_versions
+						.iter()
+						.rev()
+						.find(|v| v.manifest.id == placement.spec.app_id)
+						.map(|v| v.manifest.name.as_str())
+				})
+				.unwrap_or(placement.spec.app_id.as_str());
+			let serving_row = serving_map.get(&placement.spec.app_id);
+			let serving = serving_dto_for_app(&placement.spec.app_id, builtin, serving_row);
+			out.push(placement_dto(
+				f,
+				&placement,
+				app_name,
+				labels.get(&placement.spec.id),
+				pinned.contains(&placement.spec.id),
+				last_opened.get(&placement.spec.id).copied(),
+				serving.as_ref(),
+				serving_row.map(|r| r.pod_status.as_str()),
+			));
+		}
+		Ok(out)
+	}
+	.await;
+	finish_result(access, outcome).await
+}
+
+pub async fn get_placement(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	placement_id: Uuid,
+) -> TenantAppsResult<AppPlacementDto> {
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let viewer = access.identity.subject.clone();
+	let outcome: TenantAppsResult<AppPlacementDto> = async {
+		let placement = repository::get_placement(&mut **access.tx, &tenant, placement_id)
+			.await?
+			.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+		let viewer_groups = subject_groups_of(&access, &viewer);
+		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
+			.await?
+			.into_iter()
+			.collect();
+		if !can_view_placement_in_node(&placement, &viewer, &viewer_groups, &readable, None) {
+			return Err(TenantAppsError::Server(Error::Forbidden));
+		}
+		let envelope = resolve_app_envelope(
+			access.tx.native_mut(),
+			&tenant,
+			builtins,
+			&placement.spec.app_id,
+		)
+		.await?;
+		let label =
+			repository::get_app_preview_label(access.tx.native_mut(), &tenant, placement_id)
+				.await?
+				.map(|(_, label)| label);
+		let pinned = repository::list_pinned_ids(&mut **access.tx, &tenant, &viewer)
+			.await?
+			.contains(&placement_id);
+		let last_opened = repository::list_last_opened_map(&mut **access.tx, &tenant, &viewer)
+			.await?
+			.get(&placement_id)
+			.copied();
+		let serving_row =
+			repository::get_serving_version(&mut **access.tx, &tenant, &placement.spec.app_id)
+				.await?;
+		let builtin = builtins::find_builtin(builtins, &placement.spec.app_id);
+		let serving = serving_dto_for_app(&placement.spec.app_id, builtin, serving_row.as_ref());
+		Ok(placement_dto(
+			f,
+			&placement,
+			&envelope.name,
+			label.as_ref(),
+			pinned,
+			last_opened,
+			serving.as_ref(),
+			serving_row.as_ref().map(|r| r.pod_status.as_str()),
+		))
+	}
+	.await;
+	finish_result(access, outcome).await
+}
+
+pub async fn create_placement(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	input: CreatePlacementRequest,
+) -> TenantAppsResult<AppPlacementDto> {
+	let node = match (input.scope, input.node.as_deref()) {
+		(PlacementScopeKind::Node, Some(raw)) => Some(NodeName::parse(raw).map_err(Error::from)?),
+		(PlacementScopeKind::Node, None) => {
+			return Err(TenantAppsError::invalid(
+				"MISSING_NODE",
+				"node placement requires a node name",
+			));
+		}
+		(PlacementScopeKind::Tenant, Some(_)) => {
+			return Err(TenantAppsError::invalid(
+				"UNEXPECTED_NODE",
+				"tenant placement must not specify a node name",
+			));
+		}
+		(PlacementScopeKind::Tenant, None) => None,
+	};
+	let requested_allowed = match input.scope {
+		PlacementScopeKind::Node => {
+			if !input.allowed_nodes.is_empty() {
+				return Err(TenantAppsError::invalid(
+					"UNEXPECTED_ALLOWED_NODES",
+					"node placement must not specify allowed_nodes",
+				));
+			}
+			None
+		}
+		PlacementScopeKind::Tenant => {
+			parse_allowed_nodes_opt(&input.allowed_nodes).map_err(TenantAppsError::Server)?
+		}
+	};
+	let requested_access = input
+		.viewer_restriction
+		.map(ViewerRestrictionDto::into_viewer_access)
+		.unwrap_or(ViewerAccess::AllMembers);
+
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let actor = access.identity.subject.clone();
+	let now = Utc::now();
+	let outcome: TenantAppsResult<AppPlacementDto> = async {
+		require_manage_placement(&mut access, input.scope, node.as_ref()).await?;
+		let envelope =
+			resolve_app_envelope(access.tx.native_mut(), &tenant, builtins, &input.app_id).await?;
+		if envelope.withdrawn {
+			return Err(TenantAppsError::withdrawn(format!(
+				"app '{}' has been withdrawn",
+				input.app_id
+			)));
+		}
+		if envelope.source == AppSource::Marketplace && !envelope.approved {
+			return Err(TenantAppsError::conflict(
+				"APP_NOT_APPROVED",
+				format!("marketplace app '{}' is not approved", input.app_id),
+			));
+		}
+		let viewer_access = narrow_viewer_access(&envelope.viewer_access, &requested_access)
+			.map_err(Error::from)?;
+		let allowed_nodes = match input.scope {
+			PlacementScopeKind::Node => None,
+			PlacementScopeKind::Tenant => {
+				narrow_allowed_nodes(envelope.allowed_nodes.as_ref(), requested_allowed.as_ref())
+					.map_err(Error::from)?
+			}
+		};
+		let settings_errors =
+			validate_placement_settings(&envelope.settings_schema, &input.settings);
+		if !settings_errors.is_empty() {
+			return Err(TenantAppsError::SettingsValidation(settings_errors));
+		}
+		let spec = PlacementSpec {
+			id: Uuid::now_v7(),
+			tenant: tenant.clone(),
+			app_id: input.app_id.clone(),
+			scope: input.scope,
+			node,
+			name: input.name,
+			pinned: false,
+			always_on: false,
+			settings: input.settings,
+			viewer_access,
+			allowed_nodes,
+		};
+		spec.validate().map_err(Error::from)?;
+		let stored = StoredPlacement {
+			spec: spec.clone(),
+			source: envelope.source,
+			revision: 1,
+			created_by: actor.clone(),
+			created_at: now,
+			updated_by: actor.clone(),
+			updated_at: now,
+		};
+		repository::insert_placement(&mut **access.tx, &stored).await?;
+		let (_, label) =
+			repository::ensure_app_preview_origin(access.tx.native_mut(), &tenant, spec.id, &actor)
+				.await?;
+		let change = StoredPlacementChange {
+			id: Uuid::now_v7(),
+			placement_id: spec.id,
+			app_id: spec.app_id.clone(),
+			action: "created".to_owned(),
+			actor,
+			changed_at: now,
+			summary: summarize_change(PlacementAuditAction::Created, true, true, true),
+			settings_changed: true,
+			restriction_changed: !matches!(spec.viewer_access, ViewerAccess::AllMembers)
+				|| spec.allowed_nodes.is_some(),
+			before_spec: None,
+			after_spec: Some(serde_json::to_value(&spec).map_err(Error::from)?),
+		};
+		repository::insert_placement_change(&mut **access.tx, &tenant, &change).await?;
+		let serving_row =
+			repository::get_serving_version(&mut **access.tx, &tenant, &spec.app_id).await?;
+		let builtin = builtins::find_builtin(builtins, &spec.app_id);
+		let serving = serving_dto_for_app(&spec.app_id, builtin, serving_row.as_ref());
+		Ok(placement_dto(
+			f,
+			&stored,
+			&envelope.name,
+			Some(&label),
+			false,
+			None,
+			serving.as_ref(),
+			serving_row.as_ref().map(|r| r.pod_status.as_str()),
+		))
+	}
+	.await;
+	finish_result(access, outcome).await
+}
+
+pub async fn update_placement(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	placement_id: Uuid,
+	input: UpdatePlacementRequest,
+) -> TenantAppsResult<AppPlacementDto> {
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let actor = access.identity.subject.clone();
+	let now = Utc::now();
+	let outcome: TenantAppsResult<AppPlacementDto> = async {
+		let existing =
+			repository::get_placement_for_update(&mut **access.tx, &tenant, placement_id)
+				.await?
+				.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+		require_manage_placement(
+			&mut access,
+			existing.spec.scope,
+			existing.spec.node.as_ref(),
+		)
+		.await?;
+		if let Some(expected) = input.expected_revision
+			&& expected != existing.revision
+		{
+			return Err(TenantAppsError::conflict(
+				"REVISION_CONFLICT",
+				format!(
+					"expected revision {expected}, but current revision is {}",
+					existing.revision
+				),
+			));
+		}
+		let envelope = resolve_app_envelope(
+			access.tx.native_mut(),
+			&tenant,
+			builtins,
+			&existing.spec.app_id,
+		)
+		.await?;
+		if envelope.withdrawn {
+			return Err(TenantAppsError::withdrawn(format!(
+				"app '{}' has been withdrawn",
+				existing.spec.app_id
+			)));
+		}
+		let mut after = existing.spec.clone();
+		let mut name_changed = false;
+		let mut settings_changed = false;
+		let mut restriction_changed = false;
+		if let Some(name) = input.name
+			&& name != after.name
+		{
+			after.name = name;
+			name_changed = true;
+		}
+		if let Some(settings) = input.settings {
+			let errors = validate_placement_settings(&envelope.settings_schema, &settings);
+			if !errors.is_empty() {
+				return Err(TenantAppsError::SettingsValidation(errors));
+			}
+			settings_changed = settings != after.settings;
+			after.settings = settings;
+		}
+		if let Some(restriction_opt) = input.viewer_restriction {
+			let requested = restriction_opt
+				.map(ViewerRestrictionDto::into_viewer_access)
+				.unwrap_or(ViewerAccess::AllMembers);
+			let narrowed =
+				narrow_viewer_access(&envelope.viewer_access, &requested).map_err(Error::from)?;
+			restriction_changed |= narrowed != after.viewer_access;
+			after.viewer_access = narrowed;
+		}
+		if let Some(raw_allowed) = input.allowed_nodes {
+			let parsed = parse_allowed_nodes_opt(&raw_allowed)?;
+			let narrowed = match after.scope {
+				PlacementScopeKind::Node => {
+					if parsed.is_some() {
+						return Err(TenantAppsError::invalid(
+							"UNEXPECTED_ALLOWED_NODES",
+							"node placement must not specify allowed_nodes",
+						));
+					}
+					None
+				}
+				PlacementScopeKind::Tenant => {
+					narrow_allowed_nodes(envelope.allowed_nodes.as_ref(), parsed.as_ref())
+						.map_err(Error::from)?
+				}
+			};
+			restriction_changed |= narrowed != after.allowed_nodes;
+			after.allowed_nodes = narrowed;
+		}
+		after.validate().map_err(Error::from)?;
+		let updated = StoredPlacement {
+			spec: after.clone(),
+			source: existing.source,
+			revision: existing.revision + 1,
+			created_by: existing.created_by,
+			created_at: existing.created_at,
+			updated_by: actor.clone(),
+			updated_at: now,
+		};
+		repository::update_placement(&mut **access.tx, &updated).await?;
+		let change = StoredPlacementChange {
+			id: Uuid::now_v7(),
+			placement_id: after.id,
+			app_id: after.app_id.clone(),
+			action: "updated".to_owned(),
+			actor: actor.clone(),
+			changed_at: now,
+			summary: summarize_change(
+				PlacementAuditAction::Updated,
+				settings_changed,
+				restriction_changed,
+				name_changed,
+			),
+			settings_changed,
+			restriction_changed,
+			before_spec: Some(serde_json::to_value(&existing.spec).map_err(Error::from)?),
+			after_spec: Some(serde_json::to_value(&after).map_err(Error::from)?),
+		};
+		repository::insert_placement_change(&mut **access.tx, &tenant, &change).await?;
+		let (_, label) = repository::ensure_app_preview_origin(
+			access.tx.native_mut(),
+			&tenant,
+			after.id,
+			&actor,
+		)
+		.await?;
+		let pinned = repository::list_pinned_ids(&mut **access.tx, &tenant, &actor)
+			.await?
+			.contains(&after.id);
+		let last_opened = repository::list_last_opened_map(&mut **access.tx, &tenant, &actor)
+			.await?
+			.get(&after.id)
+			.copied();
+		let serving_row =
+			repository::get_serving_version(&mut **access.tx, &tenant, &after.app_id).await?;
+		let builtin = builtins::find_builtin(builtins, &after.app_id);
+		let serving = serving_dto_for_app(&after.app_id, builtin, serving_row.as_ref());
+		Ok(placement_dto(
+			f,
+			&updated,
+			&envelope.name,
+			Some(&label),
+			pinned,
+			last_opened,
+			serving.as_ref(),
+			serving_row.as_ref().map(|r| r.pod_status.as_str()),
+		))
+	}
+	.await;
+	finish_result(access, outcome).await
+}
+
+pub async fn delete_placement(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	placement_id: Uuid,
+) -> TenantAppsResult<()> {
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let actor = access.identity.subject.clone();
+	let now = Utc::now();
+	let outcome: TenantAppsResult<()> = async {
+		let existing =
+			repository::get_placement_for_update(&mut **access.tx, &tenant, placement_id)
+				.await?
+				.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+		require_manage_placement(
+			&mut access,
+			existing.spec.scope,
+			existing.spec.node.as_ref(),
+		)
+		.await?;
+		let change = StoredPlacementChange {
+			id: Uuid::now_v7(),
+			placement_id: existing.spec.id,
+			app_id: existing.spec.app_id.clone(),
+			action: "removed".to_owned(),
+			actor,
+			changed_at: now,
+			summary: summarize_change(PlacementAuditAction::Removed, false, false, false),
+			settings_changed: false,
+			restriction_changed: false,
+			before_spec: Some(serde_json::to_value(&existing.spec).map_err(Error::from)?),
+			after_spec: None,
+		};
+		repository::insert_placement_change(&mut **access.tx, &tenant, &change).await?;
+		repository::delete_placement(&mut **access.tx, &tenant, placement_id).await?;
+		Ok(())
+	}
+	.await;
+	finish_result(access, outcome).await
+}
+
+pub async fn list_placement_audit(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	placement_id: Uuid,
+) -> TenantAppsResult<Vec<PlacementAuditEntryDto>> {
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let viewer = access.identity.subject.clone();
+	let outcome: TenantAppsResult<Vec<PlacementAuditEntryDto>> = async {
+		if let Some(placement) =
+			repository::get_placement(&mut **access.tx, &tenant, placement_id).await?
+		{
+			let groups = subject_groups_of(&access, &viewer);
+			let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
+				.await?
+				.into_iter()
+				.collect();
+			if !can_view_placement_in_node(&placement, &viewer, &groups, &readable, None) {
+				return Err(TenantAppsError::Server(Error::Forbidden));
+			}
+		} else {
+			require_tenant_admin(&mut access).await?;
+		}
+		let rows =
+			repository::list_placement_changes(&mut **access.tx, &tenant, placement_id).await?;
+		Ok(rows
+			.into_iter()
+			.map(|row| PlacementAuditEntryDto {
+				id: row.id,
+				placement_id: row.placement_id,
+				actor: row.actor,
+				changed_at: row.changed_at,
+				summary: row.summary,
+				settings_changed: row.settings_changed,
+				restriction_changed: row.restriction_changed,
+			})
+			.collect())
+	}
+	.await;
+	finish_result(access, outcome).await
+}
+
+pub async fn issue_placement_ticket(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	placement_id: Uuid,
+	sub_path: &str,
+	request_origin: &str,
+) -> TenantAppsResult<AppTicketResponseDto> {
+	let sub_path = if sub_path.trim().is_empty() {
+		"/"
+	} else {
+		sub_path.trim()
+	};
+	if !landing_path_is_safe(sub_path) {
+		return Err(TenantAppsError::invalid(
+			"INVALID_PATH",
+			"app ticket landing path must be a safe relative path",
+		));
+	}
+	let origin = canonical_origin(request_origin).map_err(Error::from)?;
+	let preview_cfg =
+		f.config.preview.as_ref().ok_or_else(|| {
+			TenantAppsError::preview_unavailable("preview domain is not configured")
+		})?;
+
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let viewer = access.identity.subject.clone();
+	let credential_id = access.identity.credential_id;
+	let now = Utc::now();
+	let outcome: TenantAppsResult<AppTicketResponseDto> = async {
+		let placement = repository::get_placement(&mut **access.tx, &tenant, placement_id)
+			.await?
+			.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+		let viewer_groups = subject_groups_of(&access, &viewer);
+		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
+			.await?
+			.into_iter()
+			.collect();
+		if !can_view_placement_in_node(&placement, &viewer, &viewer_groups, &readable, None) {
+			return Err(TenantAppsError::Server(Error::Forbidden));
+		}
+		let builtin = builtins::find_builtin(builtins, &placement.spec.app_id);
+		let serving_row =
+			repository::get_serving_version(&mut **access.tx, &tenant, &placement.spec.app_id)
+				.await?;
+		let pod_status = if builtin.is_some() {
+			serving_row
+				.as_ref()
+				.map(|r| r.pod_status.clone())
+				.unwrap_or_else(|| "stopped".to_owned())
+		} else {
+			match serving_row.as_ref() {
+				Some(row) if row.version_id.is_some() => row.pod_status.clone(),
+				Some(row) if row.pod_status == "withdrawn" => {
+					return Err(TenantAppsError::withdrawn(
+						"this app version has been withdrawn and is unavailable",
+					));
+				}
+				_ => {
+					return Err(TenantAppsError::withdrawn(
+						"no serving version is selected for this app",
+					));
+				}
+			}
+		};
+		let (preview_id, label) = repository::ensure_app_preview_origin(
+			access.tx.native_mut(),
+			&tenant,
+			placement_id,
+			&viewer,
+		)
+		.await?;
+		let secret = PreviewSecret::generate().map_err(Error::from)?;
+		let expires_at = now + Duration::seconds(TICKET_SECONDS);
+		repository::insert_app_preview_ticket(
+			access.tx.native_mut(),
+			&tenant,
+			preview_id,
+			&viewer,
+			credential_id,
+			&origin,
+			&secret.digest(),
+			expires_at,
+		)
+		.await?;
+		repository::record_recent_open(
+			&mut **access.tx,
+			&tenant,
+			&viewer,
+			placement_id,
+			&placement.spec.app_id,
+			now,
+		)
+		.await?;
+		let host = label.host(&preview_cfg.domain);
+		let app_origin = preview_origin_for(f, Some(&label));
+		let landing = (sub_path != "/").then_some(sub_path);
+		Ok(AppTicketResponseDto {
+			url: ticket_url(&host, preview_cfg.public_port, &secret, landing),
+			origin: app_origin,
+			expires_at,
+			pod_status,
+		})
+	}
+	.await;
+	finish_result(access, outcome).await
+}
+
+pub async fn set_placement_pin(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	placement_id: Uuid,
+	pinned: bool,
+) -> TenantAppsResult<AppPlacementDto> {
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let viewer = access.identity.subject.clone();
+	let now = Utc::now();
+	let outcome: TenantAppsResult<()> = async {
+		let placement = repository::get_placement(&mut **access.tx, &tenant, placement_id)
+			.await?
+			.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+		let viewer_groups = subject_groups_of(&access, &viewer);
+		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
+			.await?
+			.into_iter()
+			.collect();
+		if !can_view_placement_in_node(&placement, &viewer, &viewer_groups, &readable, None) {
+			return Err(TenantAppsError::Server(Error::Forbidden));
+		}
+		if pinned {
+			repository::set_pin(&mut **access.tx, &tenant, &viewer, placement_id, now).await?;
+		} else {
+			repository::clear_pin(&mut **access.tx, &tenant, &viewer, placement_id).await?;
+		}
+		Ok(())
+	}
+	.await;
+	finish_result(access, outcome).await?;
+	get_placement(f, identity, builtins, placement_id).await
+}
+
+/// Pre-warms App Pods for apps opened by `identity.subject` within the last 7 days (#1658 d17).
+pub async fn warm_recent_placements(
+	f: &Federation,
+	identity: &SubjectIdentity,
+	builtins: &[BuiltinAppPackage],
+	hook: Option<&dyn AppPodLifecycleHook>,
+	node: Option<&str>,
+) -> TenantAppsResult<Vec<(String, Uuid, String)>> {
+	let filter_node = node.map(NodeName::parse).transpose().map_err(Error::from)?;
+	let mut access = Access::begin(&f.store, identity).await?;
+	let tenant = access.identity.tenant.clone();
+	let viewer = access.identity.subject.clone();
+	let since = Utc::now() - Duration::days(RECENT_WARM_DAYS);
+	let outcome: TenantAppsResult<Vec<(String, Uuid, String)>> = async {
+		let viewer_groups = subject_groups_of(&access, &viewer);
+		let readable: BTreeSet<NodeName> = readable_local_nodes(&mut access)
+			.await?
+			.into_iter()
+			.collect();
+		let recents =
+			repository::list_recent_opens_since(&mut **access.tx, &tenant, &viewer, since).await?;
+		let mut seen_apps = BTreeSet::new();
+		let mut targets = Vec::new();
+		for recent in recents {
+			if !seen_apps.insert(recent.app_id.clone()) {
+				continue;
+			}
+			let Some(placement) =
+				repository::get_placement(&mut **access.tx, &tenant, recent.placement_id).await?
+			else {
+				continue;
+			};
+			if !can_view_placement_in_node(
+				&placement,
+				&viewer,
+				&viewer_groups,
+				&readable,
+				filter_node.as_ref(),
+			) {
+				continue;
+			}
+			if let Some(pkg) = builtins::find_builtin(builtins, &placement.spec.app_id) {
+				targets.push((
+					pkg.manifest.id.clone(),
+					pkg.version_id,
+					pkg.manifest.version.clone(),
+				));
+				continue;
+			}
+			if let Some(serving) =
+				repository::get_serving_version(&mut **access.tx, &tenant, &placement.spec.app_id)
+					.await? && let (Some(version_id), Some(version)) =
+				(serving.version_id, serving.version)
+			{
+				targets.push((placement.spec.app_id, version_id, version));
+			}
+		}
+		Ok(targets)
+	}
+	.await;
+	let targets = finish_result(access, outcome).await?;
+	if let Some(hook) = hook {
+		for (app_id, version_id, version) in &targets {
+			hook.pre_warm(&tenant, app_id, *version_id, version).await;
+		}
+	}
+	Ok(targets)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use aidash_domain::app_api::PlacementScope;
+
+	#[test]
+	fn viewer_token_round_trips_and_strips_write_effects_for_reads() {
+		let key = derive_viewer_token_key(&[7_u8; 32]).unwrap();
+		let full = DeclaredEffects::new([
+			DeclaredEffect::RecordsRead,
+			DeclaredEffect::RecordsWrite,
+			DeclaredEffect::Notify,
+		]);
+		let narrowed = narrow_effects_for_method(&full, true);
+		assert!(narrowed.allows_records_read());
+		assert!(!narrowed.allows_records_write());
+		assert!(!narrowed.allows_notify());
+
+		let now = 1_700_000_000;
+		let claims = AppTokenClaims {
+			tenant: "acme".into(),
+			subject: "alice".into(),
+			caller_kind: AppCallerKind::ViewerToken,
+			app_version_id: Some(Uuid::nil()),
+			placement: Some(PlacementScope::Node {
+				placement_id: Some(Uuid::nil()),
+				node: NodeName::parse("alpha").unwrap(),
+			}),
+			placement_settings: Value::Object(Default::default()),
+			declared_effects: narrowed,
+			run_id: None,
+			run_task_id: None,
+			duty_id: None,
+			script_tool_version: None,
+			exp: now + VIEWER_TOKEN_SECONDS,
+		};
+		let token = mint_viewer_token(&key, &claims).unwrap();
+		let decoded = verify_viewer_token(&key, &token, now).unwrap();
+		assert_eq!(decoded, claims);
+		assert!(verify_viewer_token(&key, &token, now + VIEWER_TOKEN_SECONDS).is_err());
+	}
+}

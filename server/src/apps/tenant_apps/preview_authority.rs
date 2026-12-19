@@ -1,0 +1,365 @@
+//! Preview gateway authority helpers for Tenant App Placement origins (#1658 d8, d9, d10, d16, d21, d37).
+//!
+//! Stage 3 wires `Gateway::app` and `Gateway::app_events` in
+//! `server/src/apps/execution/repositories/previews.rs` to call [`handle_app`]
+//! and [`handle_app_events`]. Both return `Ok(None)` for non-app or unknown
+//! hosts so Live preview and Handover routing remain untouched.
+use super::{
+	builtins::BuiltinAppPackage,
+	repository::{self, StoredAppVersion},
+	service::{
+		VIEWER_TOKEN_SECONDS, can_view_placement_in_node, mint_viewer_token,
+		narrow_effects_for_method, readable_local_nodes, subject_groups_of,
+	},
+};
+use crate::{
+	Error, Result,
+	authorization::{access::Access, identity::SubjectIdentity},
+	store::Store,
+};
+use aidash_application::preview::{AppEventStream, AppProxyTarget, AppStaticAsset};
+use aidash_domain::{
+	app_api::{AidashDataKind, AppCallerKind, AppTokenClaims, DeclaredEffect, DeclaredEffects},
+	apps::is_safe_relative_path,
+	nodes::NodeName,
+	preview::{PreviewLabel, PreviewSecret, Session, label_of},
+};
+use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use chrono::Utc;
+use serde_json::Value;
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+/// Resolves the reachable `<host>:<port>` address of a running App Pod for Stage 3.
+#[async_trait]
+pub trait AppPodResolver: Send + Sync {
+	async fn resolve_upstream(
+		&self,
+		tenant: &str,
+		app_id: &str,
+		version_id: Uuid,
+		version: &str,
+	) -> Result<String>;
+}
+
+struct ResolvedAppVersion {
+	version_id: Uuid,
+	version: String,
+	static_dir: String,
+	effective_effects: DeclaredEffects,
+	builtin_index: Option<usize>,
+	stored_marketplace: Option<StoredAppVersion>,
+}
+
+impl ResolvedAppVersion {
+	fn resolve_static(
+		&self,
+		builtins: &[BuiltinAppPackage],
+		request_path: &str,
+	) -> Option<(String, Vec<u8>)> {
+		if let Some(idx) = self.builtin_index {
+			return builtins.get(idx)?.static_asset(request_path);
+		}
+		let stored = self.stored_marketplace.as_ref()?;
+		let trimmed = request_path.split(['?', '#']).next().unwrap_or("");
+		let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed);
+		let prefix = format!("{}/", self.static_dir);
+		let rel = trimmed.strip_prefix(&prefix)?;
+		if !is_safe_relative_path(rel)
+			|| rel == "_aidash"
+			|| rel.starts_with("_aidash/")
+			|| rel == "__aidash"
+			|| rel.starts_with("__aidash/")
+		{
+			return None;
+		}
+		let encoded = stored.static_assets_b64.get(rel)?;
+		let bytes = STANDARD.decode(encoded).ok()?;
+		let media_type = mime_guess::from_path(rel)
+			.first_or_octet_stream()
+			.essence_str()
+			.to_owned();
+		Some((media_type, bytes))
+	}
+}
+
+fn declared_kinds_of(effects: &DeclaredEffects) -> Vec<AidashDataKind> {
+	effects
+		.iter()
+		.filter_map(|effect| match effect {
+			DeclaredEffect::Aidash(kind) => Some(*kind),
+			_ => None,
+		})
+		.collect()
+}
+
+fn is_read_only_method(method: &str) -> bool {
+	method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+}
+
+async fn resolve_serving_version(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	builtins: &[BuiltinAppPackage],
+	app_id: &str,
+) -> Result<ResolvedAppVersion> {
+	if let Some((idx, pkg)) = builtins
+		.iter()
+		.enumerate()
+		.find(|(_, pkg)| pkg.manifest.id == app_id)
+	{
+		return Ok(ResolvedAppVersion {
+			version_id: pkg.version_id,
+			version: pkg.manifest.version.clone(),
+			static_dir: pkg.manifest.static_dir.clone(),
+			effective_effects: pkg.effective_effects.clone(),
+			builtin_index: Some(idx),
+			stored_marketplace: None,
+		});
+	}
+	let serving = repository::get_serving_version(&mut *tx, tenant, app_id)
+		.await?
+		.ok_or_else(|| Error::Conflict("APP_WITHDRAWN".into()))?;
+	let Some(version_id) = serving.version_id else {
+		return Err(Error::Conflict("APP_WITHDRAWN".into()));
+	};
+	let stored = repository::get_app_version_by_id(tx, tenant, version_id)
+		.await?
+		.ok_or_else(|| Error::Conflict("APP_WITHDRAWN".into()))?;
+	if stored.withdrawn || !stored.approved {
+		return Err(Error::Conflict("APP_WITHDRAWN".into()));
+	}
+	let effective_effects = stored.manifest.effective_declared_effects()?;
+	Ok(ResolvedAppVersion {
+		version_id: stored.version_id,
+		version: stored.manifest.version.clone(),
+		static_dir: stored.manifest.static_dir.clone(),
+		effective_effects,
+		builtin_index: None,
+		stored_marketplace: Some(stored),
+	})
+}
+
+async fn resolve_app_host(
+	store: &Store,
+	domain: &str,
+	host: &str,
+) -> Result<Option<repository::AppPreviewRecord>> {
+	let Some(raw_label) = label_of(host, domain) else {
+		return Ok(None);
+	};
+	let Ok(label) = PreviewLabel::parse(raw_label) else {
+		return Ok(None);
+	};
+	repository::resolve_app_preview_by_label(&store.pool, &label).await
+}
+
+struct VerifiedViewerContext {
+	preview_id: Uuid,
+	placement_id: Uuid,
+	tenant: String,
+	session_id: Uuid,
+	frame_ancestor: String,
+	subject: String,
+	placement_spec: aidash_domain::apps::PlacementSpec,
+	resolved_version: ResolvedAppVersion,
+	readable_allowed_nodes: Vec<NodeName>,
+}
+
+async fn authorize_session_and_placement(
+	store: &Store,
+	builtins: &[BuiltinAppPackage],
+	preview: repository::AppPreviewRecord,
+	cookie: &str,
+) -> Result<VerifiedViewerContext> {
+	let secret = PreviewSecret::parse(cookie).map_err(|_| Error::Forbidden)?;
+	let session = repository::get_active_app_preview_session(
+		&store.pool,
+		&preview.tenant,
+		preview.preview_id,
+		&secret.digest(),
+	)
+	.await?
+	.ok_or(Error::Forbidden)?;
+	if (Session {
+		expires_at: session.expires_at,
+	})
+	.accept(Utc::now())
+	.is_err()
+	{
+		return Err(Error::Forbidden);
+	}
+	crate::database::authority_change::enter(&store.pool, &preview.tenant).await;
+	let identity = SubjectIdentity {
+		http_session: None,
+		credential_id: session.credential_id,
+		tenant: preview.tenant.clone(),
+		subject: session.subject.clone(),
+	};
+	let mut access = Access::begin(store, &identity).await?;
+	let outcome: Result<VerifiedViewerContext> = async {
+		let placement =
+			repository::get_placement(&mut **access.tx, &preview.tenant, preview.placement_id)
+				.await?
+				.ok_or_else(|| Error::NotFound("app placement not found".into()))?;
+		let viewer_groups = subject_groups_of(&access, &session.subject);
+		let readable_list = readable_local_nodes(&mut access).await?;
+		let readable_set: BTreeSet<NodeName> = readable_list.iter().cloned().collect();
+		if !can_view_placement_in_node(
+			&placement,
+			&session.subject,
+			&viewer_groups,
+			&readable_set,
+			None,
+		) {
+			return Err(Error::Forbidden);
+		}
+		let resolved_version = resolve_serving_version(
+			access.tx.native_mut(),
+			&preview.tenant,
+			builtins,
+			&placement.spec.app_id,
+		)
+		.await?;
+		let scope = placement.spec.to_placement_scope()?;
+		let readable_allowed_nodes = scope.narrow_nodes(&readable_list);
+		Ok(VerifiedViewerContext {
+			preview_id: preview.preview_id,
+			placement_id: preview.placement_id,
+			tenant: preview.tenant,
+			session_id: session.id,
+			frame_ancestor: session.origin,
+			subject: session.subject,
+			placement_spec: placement.spec,
+			resolved_version,
+			readable_allowed_nodes,
+		})
+	}
+	.await;
+	access.finish(outcome).await
+}
+
+/// Implements `aidash_application::preview::Authority::app` for Tenant App origins.
+///
+/// Returns `Ok(None)` when `host` is unknown or does not belong to a `kind = 'app'`
+/// `core_previews` row. Rechecks live viewer authority on every request, short-circuits
+/// `static/` assets without waking the App Pod, and mints a 60 s Placement-scoped
+/// Viewer Token (with `read_only = true` and `records:write` / `notify` stripped for
+/// `GET` and `HEAD`).
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_app(
+	store: &Store,
+	domain: &str,
+	signing_key: &[u8; 32],
+	builtins: &[BuiltinAppPackage],
+	pod_resolver: &dyn AppPodResolver,
+	cdn_allowlist: &[String],
+	host: &str,
+	cookie: &str,
+	method: &str,
+	path: &str,
+) -> aidash_application::Result<Option<AppProxyTarget>> {
+	let Some(preview) = resolve_app_host(store, domain, host).await? else {
+		return Ok(None);
+	};
+	let ctx = authorize_session_and_placement(store, builtins, preview, cookie).await?;
+	let read_only = is_read_only_method(method);
+
+	// Serve `static/` assets directly from the gateway without waking the App Pod (#1658 d16).
+	if read_only
+		&& let Some((media_type, bytes)) = ctx.resolved_version.resolve_static(builtins, path)
+	{
+		return Ok(Some(AppProxyTarget {
+			preview_id: ctx.preview_id,
+			placement_id: ctx.placement_id,
+			app_version_id: ctx.resolved_version.version_id,
+			tenant: ctx.tenant.clone(),
+			session: ctx.session_id,
+			frame_ancestor: ctx.frame_ancestor.clone(),
+			cdn_allowlist: cdn_allowlist.to_vec(),
+			upstream: String::new(),
+			viewer_token: String::new(),
+			read_only: true,
+			static_asset: Some(AppStaticAsset {
+				placement_id: ctx.placement_id,
+				tenant: ctx.tenant,
+				session: ctx.session_id,
+				frame_ancestor: ctx.frame_ancestor,
+				cdn_allowlist: cdn_allowlist.to_vec(),
+				media_type,
+				bytes,
+			}),
+		}));
+	}
+
+	let upstream = pod_resolver
+		.resolve_upstream(
+			&ctx.tenant,
+			&ctx.placement_spec.app_id,
+			ctx.resolved_version.version_id,
+			&ctx.resolved_version.version,
+		)
+		.await?;
+	let placement_scope = ctx.placement_spec.to_placement_scope()?;
+	let declared_effects =
+		narrow_effects_for_method(&ctx.resolved_version.effective_effects, read_only);
+	let claims = AppTokenClaims {
+		tenant: ctx.tenant.clone(),
+		subject: ctx.subject,
+		caller_kind: AppCallerKind::ViewerToken,
+		app_version_id: Some(ctx.resolved_version.version_id),
+		placement: Some(placement_scope),
+		// Settings are read live from the App API, never embedded in the token (#1658 d37).
+		placement_settings: Value::Object(serde_json::Map::new()),
+		declared_effects,
+		run_id: None,
+		run_task_id: None,
+		duty_id: None,
+		script_tool_version: None,
+		exp: Utc::now().timestamp() + VIEWER_TOKEN_SECONDS,
+	};
+	let viewer_token = mint_viewer_token(signing_key, &claims)?;
+	Ok(Some(AppProxyTarget {
+		preview_id: ctx.preview_id,
+		placement_id: ctx.placement_id,
+		app_version_id: ctx.resolved_version.version_id,
+		tenant: ctx.tenant,
+		session: ctx.session_id,
+		frame_ancestor: ctx.frame_ancestor,
+		cdn_allowlist: cdn_allowlist.to_vec(),
+		upstream,
+		viewer_token,
+		read_only,
+		static_asset: None,
+	}))
+}
+
+/// Implements `aidash_application::preview::Authority::app_events` for `/_aidash/events`,
+/// `/_aidash/theme.css`, and `/_aidash/bridge.js` without waking any App Pod (#1658 d21, d31).
+pub async fn handle_app_events(
+	store: &Store,
+	domain: &str,
+	builtins: &[BuiltinAppPackage],
+	cdn_allowlist: &[String],
+	host: &str,
+	cookie: &str,
+) -> aidash_application::Result<Option<AppEventStream>> {
+	let Some(preview) = resolve_app_host(store, domain, host).await? else {
+		return Ok(None);
+	};
+	let ctx = authorize_session_and_placement(store, builtins, preview, cookie).await?;
+	let declared_kinds = declared_kinds_of(&ctx.resolved_version.effective_effects);
+	Ok(Some(AppEventStream {
+		preview_id: ctx.preview_id,
+		placement_id: ctx.placement_id,
+		app_version_id: ctx.resolved_version.version_id,
+		tenant: ctx.tenant,
+		session: ctx.session_id,
+		frame_ancestor: ctx.frame_ancestor,
+		cdn_allowlist: cdn_allowlist.to_vec(),
+		subject: ctx.subject,
+		declared_kinds,
+		allowed_nodes: ctx.readable_allowed_nodes,
+	}))
+}
