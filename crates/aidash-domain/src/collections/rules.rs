@@ -91,7 +91,7 @@ pub fn validate_record(data: &Value, rules: &[CollectionRule]) -> Vec<RuleViolat
 			CollectionRuleKind::Reference { .. } => {
 				if !is_empty_value(val)
 					&& let Some(actual) = val
-					&& !actual.as_str().is_some_and(|s| Uuid::parse_str(s).is_ok())
+					&& actual.as_str().is_none_or(|s| Uuid::parse_str(s).is_err())
 				{
 					violations.push(RuleViolation {
 						rule_id: rule.id,
