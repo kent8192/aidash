@@ -678,7 +678,7 @@ async fn publish_exchange(
 		return Err(Error::Forbidden);
 	}
 	let result = db::publish_checked(
-		access.tx.as_mut(),
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&job.plan.base,
@@ -1032,7 +1032,7 @@ fn process(
 				.await?;
 			evidence.append(&mut prepared.evidence);
 			let mut result = db::publish_checked(
-				access.tx.as_mut(),
+				access.tx.native_mut(),
 				&drive,
 				&grant,
 				&prepared.base,

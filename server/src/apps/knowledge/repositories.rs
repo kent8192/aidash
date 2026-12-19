@@ -6,6 +6,8 @@ pub(crate) mod candidates;
 pub(crate) mod closing_prefixes;
 pub(crate) mod indexing;
 pub(crate) mod memory_decay;
+#[allow(dead_code)] // Storage API for document-memory consumers during shadow coexistence.
+pub(crate) mod memory_documents;
 pub(crate) mod memory_enrollment;
 pub(crate) mod memory_graph;
 pub(crate) mod reembedding;

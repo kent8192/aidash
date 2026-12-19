@@ -14,6 +14,7 @@ pub enum Root {
 	Area,
 	Request,
 	Bank,
+	MemoryDocument,
 	Unit,
 	Entry,
 	Grant,
@@ -79,6 +80,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "subnode_journal_participants"
 		| "subnodes"
 		| "node_instructions"
+		| "memory_documents"
 		| "memory_learning_enrollments"
 		| "scratch_spaces"
 		| "egress_scope_state"
@@ -166,6 +168,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "run_provider_credentials"
 		| "run_plan_connections"
 		| "run_context_events"
+		| "run_context_journals"
 		| "run_activations"
 		| "inference_progress"
 		| "memory_closing_prefixes"
@@ -204,6 +207,9 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"semantic_remote_attempts" => Link("operation_id", SemanticOperation),
 		"semantic_remote_receipts" => Link("run_id", Run),
 		"semantic_points" => Link("entry_id", Entry),
+		"memory_document_versions" | "memory_document_sources" | "memory_amendments" => Link("document_id", MemoryDocument),
+		// Canonical identities, grants and fences must survive removal of a target Node.
+		"memory_dreaming_routes" | "memory_dreaming_usage" | "memory_sources" | "memory_sharing_grants" | "memory_revocation_fences" => Shared,
 		"memory_bank_decay"
 		| "memory_bank_settings"
 		| "memory_units"

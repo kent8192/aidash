@@ -710,3 +710,62 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 	);
 	c.close().await;
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn journal_lifecycle_expiration_is_not_an_empty_tool_result(
+	#[future] capability_fixture: CoreFixture,
+) {
+	let mut c = Box::pin(capability_fixture).await;
+	let run = admit(&c).await;
+	let mut profile = (*c.f.store.capabilities.0).clone();
+	set_runner(&mut profile, "https://127.0.0.1:9");
+	c.f.store.capabilities = Runtime::new(profile).unwrap();
+	let context = aidash_server::tool::ToolContext {
+		home: aidash_server::federation::Home::new(c.f.clone(), run.clone()),
+		store: c.f.store.clone(),
+		run: run.clone(),
+		scope: TEST_FIXTURE,
+	};
+	let tools = aidash_server::tool::builtins();
+	let search = json!({"query":"not-present-in-this-journal"});
+	let read = json!({"from_seq":999,"through_seq":999});
+	let empty = tools["journal_search"]
+		.invoke(&context, search.clone(), "empty")
+		.await
+		.unwrap();
+	assert_eq!(empty["results"], json!([]));
+	let empty = tools["journal_read"]
+		.invoke(&context, read.clone(), "empty-read")
+		.await
+		.unwrap();
+	assert_eq!(empty["text"], "");
+	let pool = c.f.store.pool.fixture_driver();
+	sqlx::query("UPDATE run_context_journals SET journal_state='Closed' WHERE run_id=$1")
+		.bind(run.id)
+		.execute(pool)
+		.await
+		.unwrap();
+	for state in ["Expired", "Erased"] {
+		sqlx::query("UPDATE run_context_journals SET journal_state=$2 WHERE run_id=$1")
+			.bind(run.id)
+			.bind(state)
+			.execute(pool)
+			.await
+			.unwrap();
+		for (name, input) in [
+			("journal_search", search.clone()),
+			("journal_read", read.clone()),
+			("journal_query", json!({"code":"journal()"})),
+		] {
+			let response = tools[name].invoke(&context, input, name).await.unwrap();
+			assert_eq!(
+				response["error"]["code"], "journal_expired",
+				"{name}: {response}"
+			);
+			assert_eq!(response["error"]["retryable"], false);
+			assert!(response.get("results").is_none() && response.get("text").is_none());
+		}
+	}
+	c.close().await;
+}
