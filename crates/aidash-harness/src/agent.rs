@@ -2740,8 +2740,7 @@ impl<'a> Executor<'a> {
 							.as_ref()
 							.is_some_and(|snapshot| snapshot.remote),
 				)?;
-				let source_request_digest =
-					aidash_domain::registry::rules::digest(&serde_json::to_value(&request)?);
+				let source_request_digest = request.source_request_digest()?;
 				let mut delivered_page_images = media_history::accepted_page_images(&request);
 				let evidence_pin = if !delivered_page_images.is_empty() && model_cfg.is_openrouter()
 				{
@@ -2765,7 +2764,6 @@ impl<'a> Executor<'a> {
 				} else {
 					None
 				};
-				let goal_transcript = Box::new(request.context.clone());
 				let provider_tools_enabled = !request.provider_tools.is_empty();
 				// Tool result quotas start afresh for each accepted provider turn.
 				let tool_context_tokens = 0;
@@ -2817,8 +2815,17 @@ impl<'a> Executor<'a> {
 				}
 				let started = tokio::time::Instant::now();
 				let capture = store.closing_prefix_enabled(run).await.unwrap_or(false);
+				let capture_tenant = request
+					.cache_scope
+					.as_ref()
+					.map(|scope| scope.tenant.clone())
+					.unwrap_or_default();
 				let progress = progress::ProgressBuffer::withholding_text(started, false)
-					.with_request_capture(capture);
+					.with_spool_capture(
+						capture,
+						self.environment.worker_spool(),
+						capture_tenant,
+					);
 				// Summary text may depend on a source revoked while the provider
 				// runs, and stored progress is served live and on replay. Such a
 				// Run's progress is held until the sources are rechecked after
@@ -3109,7 +3116,14 @@ impl<'a> Executor<'a> {
 				}
 				// Keys of an older response can never match the new one's.
 				run.recovery.declined_calls.clear();
-				context.goal_transcript = result.tool_calls.is_empty().then_some(goal_transcript);
+				// Rebuild goal_transcript lazily only when the model stops without tool calls,
+				// avoiding cloning and holding ModelContext across every inference wait (ADR 0228).
+				context.goal_transcript = result.tool_calls.is_empty().then(|| {
+					let isolated_ctx =
+						isolated.then(|| context.isolated_for_independent_reading());
+					let effective = isolated_ctx.as_ref().unwrap_or(&context);
+					Box::new(budget.request(effective, &pinned).context)
+				});
 				if !result.tool_calls.is_empty() || !result.provider_activity.is_empty() {
 					context.goal_judging.consecutive_not_yet = 0;
 					run.recovery.plan_not_started_told = false;
@@ -3158,7 +3172,9 @@ impl<'a> Executor<'a> {
 					run.context.accepted_page_images = previous_accepted_page_images;
 					return Err(error);
 				}
-				if let Some(request) = progress.take_request()
+				if let Some(captured) = progress.take_captured_request()
+					&& let Ok(Some(request)) =
+						captured.into_wire_request(std::time::Instant::now())
 					&& store.retain_closing_prefix(run, attempt, request).await.is_err()
 				{
 					tracing::debug!(run_id = %run.id, "closing extraction prefix is unavailable");
@@ -4252,11 +4268,6 @@ impl<'a> Executor<'a> {
 							)
 							.await;
 					}
-					let mut selected = run.state.tool()?.selected_media.clone();
-					let deferred_count = run.state.tool()?.deferred_selected_media.len();
-					selected.push(selection);
-					let mut selections = run.state.tool()?.deferred_selected_media.clone();
-					selections.extend(selected.iter().cloned());
 					let Some(guard) = guard else {
 						return self
 							.tool_invocation_error(
@@ -4269,19 +4280,66 @@ impl<'a> Executor<'a> {
 							)
 							.await;
 					};
-					let mut parts = tool_step!(*call, Box::pin(guard.model_media(MediaRequest::Selected(&selections))), unfinished_key);
+					// Validate ONLY the newly selected item's 12-byte header signature and
+					// metadata; never reload previously selected items 1..=k (eliminates O(N^2)
+					// BlobStore reads per turn, ADR 0228).
+					let mut selected_item = selection;
+					let mut new_parts = tool_step!(
+						*call,
+						Box::pin(guard.model_media(MediaRequest::Selected(std::slice::from_ref(&selected_item)))),
+						unfinished_key
+					);
 					let model_entry = self.environment.catalog().get_for_run(&*run, &agent.model.id, &agent.model.version).await?;
-					let model = run_model_config(run,model_entry.config)?;
-					if let Some(adjusted) = aidash_application::execution::media::route_selected_renditions(&model, &selections, &parts)
-						&& adjusted != selections {
-						parts = tool_step!(*call, Box::pin(guard.model_media(MediaRequest::Selected(&adjusted))), unfinished_key);
-						selections = adjusted;
+					let model = run_model_config(run, model_entry.config)?;
+					if let Some(adjusted) = aidash_application::execution::media::route_selected_renditions(
+						&model,
+						std::slice::from_ref(&selected_item),
+						&new_parts,
+					) && adjusted.first() != Some(&selected_item)
+						&& let Some(switched) = adjusted.into_iter().next()
+					{
+						selected_item = switched;
+						new_parts = tool_step!(
+							*call,
+							Box::pin(guard.model_media(MediaRequest::Selected(std::slice::from_ref(&selected_item)))),
+							unfinished_key
+						);
 					}
-					anchor = selections.last().cloned().map(|selection| {
-						Box::new(media_history::reference(selection, &parts))
-					});
+					anchor = Some(Box::new(media_history::reference(
+						selected_item.clone(),
+						&new_parts,
+					)));
 					tool_step!(*call, async {
-						validate_selected_media(parts, &model)
+						validate_selected_media(new_parts, &model)?;
+						if let Some(cap) = model.max_images_per_request {
+							let tool_state = run.state.tool()?;
+							let prior_is_image = |item: &aidash_domain::media::ModelMedia| {
+								if let Some(reference) = run
+									.context
+									.history
+									.iter()
+									.rev()
+									.flat_map(|entry| entry.media())
+									.find(|m| m.reference.selection.same_source(item))
+								{
+									return !reference.reference.audio;
+								}
+								!matches!(item, aidash_domain::media::ModelMedia::ThreadAttachment(_))
+							};
+							let existing_images = tool_state
+								.deferred_selected_media
+								.iter()
+								.chain(tool_state.selected_media.iter())
+								.filter(|item| prior_is_image(item))
+								.count();
+							let added = usize::from(anchor.as_ref().is_some_and(|r| !r.audio));
+							if existing_images.saturating_add(added) > cap as usize {
+								return Err(Error::Invalid(
+									"run media batch exceeds the model's image count limit".into(),
+								));
+							}
+						}
+						Ok(())
 					}, unfinished_key);
 					if let Some(reference) = anchor.as_ref()
 						&& run.context.rejected_media.contains(&media_history::reread_key(
@@ -4294,8 +4352,7 @@ impl<'a> Executor<'a> {
 							.await;
 					}
 					let progress = run.state.tool_mut()?;
-					progress.deferred_selected_media = selections[..deferred_count].to_vec();
-					progress.selected_media = selections[deferred_count..].to_vec();
+					progress.selected_media.push(selected_item);
 				}
 				// A call made again under its approval's own key that raises the same approval waits on
 				// an answer nothing on this Node gives: the Home's person's, for a Run executing for

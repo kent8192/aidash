@@ -830,6 +830,7 @@ fn provider(url: &str, refresh_succeeds: bool) -> (ResponsesProvider, Arc<FakeAc
 				..Context::default()
 			},
 			cache_salt: None,
+			media_opener: None,
 		},
 		access,
 	)

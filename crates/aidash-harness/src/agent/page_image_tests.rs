@@ -74,6 +74,8 @@ struct HarnessState {
 	inputs: Mutex<Vec<RunInput>>,
 	human_images: Mutex<BTreeMap<Uuid, MediaReference>>,
 	journal: Mutex<Vec<(Uuid, aidash_domain::context::HistoryEntry)>>,
+	tools_map: Mutex<Tools>,
+	model_media_batch_sizes: Mutex<Vec<usize>>,
 }
 
 impl HarnessBackend {
@@ -114,6 +116,8 @@ impl HarnessBackend {
 			inputs: Mutex::new(vec![]),
 			human_images: Mutex::new(BTreeMap::new()),
 			journal: Mutex::new(vec![]),
+			tools_map: Mutex::new(BTreeMap::new()),
+			model_media_batch_sizes: Mutex::new(vec![]),
 		}))
 	}
 
@@ -167,7 +171,7 @@ impl ExecutionVisibility for NoVisibility {
 #[async_trait]
 impl BindingResolver for HarnessBackend {
 	async fn tools(&self, _: &Run) -> Result<Tools> {
-		Ok(BTreeMap::new())
+		Ok(self.0.tools_map.lock().unwrap().clone())
 	}
 }
 
@@ -275,7 +279,14 @@ impl ExecutionStore for HarnessBackend {
 		_: &Value,
 		_: bool,
 	) -> Result<InvocationOutcome> {
-		unreachable!()
+		Ok(InvocationOutcome {
+			agent_refusal: false,
+			status: "STARTED".into(),
+			result: None,
+			uncertain_reason: None,
+			retrying: false,
+			unexecuted: true,
+		})
 	}
 	async fn invocation_start_batch(
 		&self,
@@ -505,6 +516,11 @@ impl ExecutionAuthority for HarnessBackend {
 		Ok(true)
 	}
 	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+		self.0
+			.model_media_batch_sizes
+			.lock()
+			.unwrap()
+			.push(request.selections().len());
 		let mut parts = Vec::new();
 		for selection in request.selections() {
 			let label = match selection {
@@ -1485,5 +1501,148 @@ async fn singleton_guard_survives_acceptance_and_another_anchor_but_permits_chan
 			);
 			assert!(run.state.tool().unwrap().inferred_selected_media.is_empty());
 		}
+	}
+}
+
+struct FakePageReadTool;
+
+#[async_trait]
+impl ExecutionTool for FakePageReadTool {
+	fn specification(&self) -> aidash_domain::provider::ToolSpec {
+		aidash_domain::provider::ToolSpec {
+			name: "file_read".into(),
+			description: "Read page image".into(),
+			parameters: json!({
+				"type": "object",
+				"properties": {
+					"path": {"type": "string"},
+					"page": {"type": "integer"},
+					"representation": {"type": "string"}
+				},
+				"required": ["path", "page", "representation"]
+			}),
+		}
+	}
+
+	fn contract(&self) -> aidash_domain::tool::ToolContract {
+		use aidash_domain::tool::{
+			Concurrency, Continuation, DisclosureBoundary, ToolAuthorization, ToolBehavior,
+			ToolContract, ToolEffect, ToolIdentity, ToolReach,
+		};
+		ToolContract {
+			provider_owned: false,
+			identity: ToolIdentity::Builtin("builtin:file_read".into()),
+			authorization: ToolAuthorization {
+				flag: None,
+				core: None,
+				requirements: vec![],
+			},
+			behavior: ToolBehavior {
+				connection_request: false,
+				effect: ToolEffect::ReadOnly,
+				fitting: None,
+				continuation: Continuation::Ordinary,
+				catch_up: false,
+				media_pending: true,
+				yields_model_media: true,
+				tool_call_approval: false,
+				read_only_operation: false,
+				concurrency: Concurrency::Sequential,
+				exposure_update: false,
+				authority_change: false,
+			},
+			disclosure: DisclosureBoundary::Local,
+			reach: ToolReach::ReceiverMaterial,
+		}
+	}
+
+	fn replay_safe(&self) -> bool {
+		true
+	}
+
+	async fn invoke(&self, _: &Run, input: Value, _: &str) -> Result<Value> {
+		let path = input["path"].as_str().unwrap_or("book.pdf");
+		let p = input["page"].as_u64().unwrap_or(1) as u32;
+		Ok(json!({
+			"status": "completed",
+			"selection": page(path, p, "src-v1", &format!("img-{p}")),
+		}))
+	}
+}
+
+#[tokio::test]
+async fn twenty_sequential_media_selections_resolve_o_n_not_o_n_squared() {
+	let (mut run, backend) = fixture_run(vec![]);
+	backend
+		.0
+		.tools_map
+		.lock()
+		.unwrap()
+		.insert("file_read".into(), Arc::new(FakePageReadTool));
+	let calls: Vec<ToolCall> = (1..=20)
+		.map(|p| ToolCall {
+			id: format!("read-{p}"),
+			name: "file_read".into(),
+			arguments: json!({
+				"path": "book.pdf",
+				"page": p,
+				"representation": "page_image"
+			}),
+		})
+		.collect();
+	run.state = RunState::ToolCall(Box::new(ToolCallState {
+		wait_result: None,
+		connection: None,
+		response: ModelResponse {
+			tool_calls: calls,
+			..Default::default()
+		},
+		response_epoch: 1,
+		cursor: 0,
+		included_input_seq: 0,
+		request_window: 272_000,
+		request_tokens: 1_000,
+		finalizing: false,
+		abandoning: vec![],
+		media_inferred_seq_before_response: 0,
+		observed_input_seq_before_response: 0,
+		inferred_selected_media: vec![],
+		deferred_selected_media: vec![],
+		selected_media: vec![],
+		deferred_human_media: false,
+		media_inferred_through_seq: None,
+		media_intake_through_seq: 0,
+		required_run_message_reads: vec![],
+		references_read_at_inference: false,
+		run_message_catchup: false,
+		run_message_summary_end_seq: 0,
+		run_message_summary_limit: 0,
+		deferred_reads: ThinkingState::default(),
+		thread_read_plan: None,
+		skill_read_plan: None,
+		workspace_observation_plan: None,
+		home_approval: None,
+		approval: None,
+		batch_end: None,
+		mcp: None,
+	}));
+	let token = run.lease_owner.unwrap();
+	let mut steps = 0usize;
+	while matches!(run.state, RunState::ToolCall(_)) {
+		steps += 1;
+		assert!(steps <= 25, "tool execution did not converge");
+		Executor::new(&backend)
+			.advance(&mut run, token, &mut NoVisibility)
+			.await
+			.unwrap();
+	}
+	let batch_sizes = backend.0.model_media_batch_sizes.lock().unwrap().clone();
+	// Tool-time selection MUST resolve only the newly selected item on each
+	// tool call: 20 calls of size 1 (total 20), never 1+2+...+20 (210).
+	assert_eq!(batch_sizes, vec![1; 20]);
+	assert_eq!(batch_sizes.iter().sum::<usize>(), 20);
+	match &run.state {
+		RunState::Thinking(state) => assert_eq!(state.selected_media.len(), 20),
+		other => panic!("expected Thinking after 20 tool calls, got {other:?}"),
 	}
 }

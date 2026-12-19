@@ -167,6 +167,18 @@ fn build(
 	Ok(body)
 }
 
+pub(crate) fn tool_list_value(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	tool_list(specs, namespaced)
+}
+
+pub(crate) fn additional_tools_value(specs: &[super::ToolSpec], namespaced: bool) -> Value {
+	additional_tools(specs, namespaced)
+}
+
+pub(crate) fn text_format_value(format: &Value) -> Result<Value> {
+	text_format(format)
+}
+
 /// Function tools in the Responses shape, in the Aidash namespace for the
 /// plan route and flat for OpenRouter.
 fn tool_list(specs: &[super::ToolSpec], namespaced: bool) -> Value {

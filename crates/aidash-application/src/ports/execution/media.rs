@@ -1,7 +1,21 @@
 //! Run attachments are read under the existing caller-owned transaction.
 use crate::Result;
+use aidash_domain::media::MediaHandle;
 use async_trait::async_trait;
 use uuid::Uuid;
+
+/// Lightweight metadata for a Thread Attachment without loading its bytes.
+#[derive(Clone)]
+pub struct MediaAttachmentMeta {
+	pub id: Uuid,
+	pub filename: String,
+	pub media_type: String,
+	pub sha256: String,
+	pub size_bytes: i64,
+	pub header: Vec<u8>,
+	pub source: aidash_domain::media::MediaSource,
+}
+
 #[derive(Clone)]
 pub struct MediaAttachment {
 	pub id: Uuid,
@@ -11,15 +25,63 @@ pub struct MediaAttachment {
 	pub size_bytes: i64,
 	pub content: Vec<u8>,
 }
+
+/// Outcome of resolving a single `ModelMedia` selection to a [`MediaHandle`].
+pub enum HandleResolution {
+	Handle(String, MediaHandle),
+	Unavailable,
+	Unsupported,
+}
+
+/// Opened verified media stream held alive for the duration of HTTP upload.
+pub struct OpenedMedia {
+	pub reader: crate::ports::blob_store::BlobReader,
+	pub size_bytes: u64,
+	pub sha256: String,
+	/// Keeps any disk-backed spool file alive and its capacity reserved until dropped.
+	pub _guard: Option<Box<dyn Send + Sync>>,
+}
+
+/// Reopens [`MediaHandle`]s at HTTP dispatch and on retry after rechecking authority (ADR 0228).
+#[async_trait]
+pub trait MediaOpener: Send + Sync {
+	/// Recheck current execution authority for `handle` on initial send, 401 retry,
+	/// history replay, and worker restart.
+	async fn recheck_authority(&self, handle: &MediaHandle) -> Result<()>;
+
+	/// Open a stream for `handle`. When `handle.requires_pre_egress_spool()` is true,
+	/// implementations MUST copy to the disk-backed worker spool and verify exact
+	/// byte length and SHA-256 BEFORE returning (zero bytes sent upstream on corruption).
+	async fn open(&self, handle: &MediaHandle) -> Result<OpenedMedia>;
+}
+
 #[async_trait]
 pub trait MediaAttachments: Send {
 	async fn attachments(&mut self, thread: Uuid, message: Uuid) -> Result<Vec<MediaAttachment>>;
+	/// Return lightweight metadata + 12-byte magic header without loading full bytes.
+	/// Returns `Ok(None)` when the adapter does not provide handle-mode reads.
+	async fn attachment_metas(
+		&mut self,
+		_thread: Uuid,
+		_message: Uuid,
+	) -> Result<Option<Vec<MediaAttachmentMeta>>> {
+		Ok(None)
+	}
 	/// Return a cached or newly generated immutable WAV representation.
 	async fn wav_rendition(
 		&mut self,
 		thread: Uuid,
 		attachment: &MediaAttachment,
 	) -> Result<Vec<u8>>;
+	/// Return a [`MediaHandle`] for a cached or disk-spooled WAV rendition.
+	async fn wav_rendition_handle(
+		&mut self,
+		_thread: Uuid,
+		_meta: &MediaAttachmentMeta,
+		_message_id: Uuid,
+	) -> Result<Option<MediaHandle>> {
+		Ok(None)
+	}
 }
 #[async_trait]
 pub trait AuthorizedMediaScope: MediaAttachments {
@@ -30,6 +92,15 @@ pub trait AuthorizedMediaScope: MediaAttachments {
 #[async_trait]
 pub trait SelectedMediaScope: Send {
 	async fn current_files(&mut self) -> Result<Vec<aidash_domain::media::SelectedFile>>;
+	/// Resolve a single selection to a lightweight [`MediaHandle`] by validating
+	/// authority, metadata, and the first 12 header bytes only (ADR 0228).
+	async fn resolve_handle(
+		&mut self,
+		_selection: &aidash_domain::media::ModelMedia,
+		_files: &[aidash_domain::media::SelectedFile],
+	) -> Result<HandleResolution> {
+		Ok(HandleResolution::Unsupported)
+	}
 	/// Return the verified digest and bytes of a single complete snapshot.
 	async fn scratch_snapshot(
 		&mut self,

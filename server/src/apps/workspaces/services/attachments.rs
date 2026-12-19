@@ -68,6 +68,33 @@ pub(crate) async fn render_wav(media_type: &str, bytes: &[u8]) -> Result<Vec<u8>
 	let bytes = bytes.to_vec();
 	decode(move || aidash_integrations::media::render_wav(&media_type, &bytes)).await
 }
+
+/// Transcode audio from disk into a dedicated disk-backed worker spool file
+/// (`AIDASH_WORKER_SPOOL_DIR`, never memory-backed `/tmp`, ADR 0228).
+pub(crate) async fn render_wav_to_spool(
+	spool: &Arc<aidash_application::worker_budget::WorkerSpool>,
+	tenant: &str,
+	media_type: &str,
+	input_path: std::path::PathBuf,
+) -> Result<(
+	aidash_application::worker_budget::SpoolFile,
+	aidash_integrations::media::RenderedWav,
+)> {
+	let output_file = spool
+		.try_create(
+			tenant,
+			aidash_integrations::media::MAX_WAV_BYTES,
+			"audio_transcode",
+		)
+		.map_err(aidash_application::Error::from)?;
+	let output_path = output_file.path().to_path_buf();
+	let media_type = media_type.to_owned();
+	let rendered = decode(move || {
+		aidash_integrations::media::render_wav_to_spool(&media_type, &input_path, &output_path)
+	})
+	.await?;
+	Ok((output_file, rendered))
+}
 /// Media this large is attached without measuring it. Decoding reads it whole
 /// into API memory, whose basis is one tus part per request (ADR 0168); a
 /// provider that cannot take it says so when it is sent (decision 12 of #1168).

@@ -39,7 +39,9 @@ pub(super) fn reference(selection: ModelMedia, parts: &[ContentPart]) -> MediaRe
 	MediaReference {
 		selection,
 		name,
-		audio: matches!(parts.last(), Some(ContentPart::Audio { .. })),
+		audio: parts
+			.last()
+			.is_some_and(|part| part.route_format().is_some() && !part.is_image()),
 	}
 }
 
@@ -296,13 +298,6 @@ pub(super) async fn replay(
 					} else {
 						vec![reference.omission(MediaOmission::Unsupported)]
 					}
-				}
-				Err(Error::Invalid(reason)) if reason.starts_with("MEDIA_MEMORY:") => {
-					replay.omit_through(
-						residents[eviction_start(residents.len(), index)].0.key,
-						pending,
-					);
-					break;
 				}
 				Err(Error::Invalid(reason)) if reason.starts_with("this model cannot read") => {
 					vec![reference.omission(MediaOmission::Unsupported)]
