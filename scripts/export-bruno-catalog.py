@@ -105,6 +105,10 @@ ADDITIONS = {
     ("GET", "/api/authorization/{tenant}/catalog/requests/pending/count"): ("authorization-catalog-requests-pending-count", "policies"),
     ("GET", "/api/tenants/{tenant}/approval-request-mail/mine"): ("catalog-mail-preference", "policies"),
     ("POST", "/api/tenants/{tenant}/approval-request-mail/mine"): ("catalog-set-mail-preference", "policies"),
+    # A person's and a Tenant's time zone (#1867).
+    ("GET", "/api/tenants/{tenant}/time-zone/mine"): ("time-zone-mine", "time_zones"),
+    ("POST", "/api/tenants/{tenant}/time-zone/mine"): ("time-zone-set-mine", "time_zones"),
+    ("PUT", "/api/tenants/{tenant}/time-zone"): ("tenants-time-zone", "time_zones"),
     ("GET", "/api/tenants/{tenant}/memory-scope"): ("tenant-memory-scope", "memory_scope"),
     ("PUT", "/api/tenants/{tenant}/memory-scope"): ("tenant-memory-scope-update", "memory_scope"),
     ("GET", "/api/tenants/{tenant}/instructions"): ("tenant-instructions", "standing_instructions"),
