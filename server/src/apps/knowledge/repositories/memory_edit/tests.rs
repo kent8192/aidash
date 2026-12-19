@@ -36,7 +36,7 @@ async fn memory_amend_inherits_restricted_l0_provenance_even_in_own_personal_ind
 		let mut inputs = Inputs::default();
 		inputs.record_delivery("alice", own.clone(), vec![reference]);
 		assert!(inputs.refs.contains(&reference));
-		inputs.source(tx, "acme", "alice", reference).await?;
+		inputs.source(tx, "acme", "alice", reference, None).await?;
 		inputs.admit(&own)?;
 		assert!(inputs.admit(&node).is_err());
 		assert!(inputs.admit(&MemoryScope::Tenant).is_err());
@@ -65,7 +65,7 @@ async fn memory_amend_inherits_restricted_l0_provenance_even_in_own_personal_ind
 		};
 		let mut published = Inputs::default();
 		published.record_delivery("alice", node.clone(), vec![shared]);
-		published.source(tx, "acme", "alice", shared).await?;
+		published.source(tx, "acme", "alice", shared, None).await?;
 		published.admit(&node)?;
 		assert!(published.admit(&MemoryScope::Tenant).is_err());
 		assert!(
@@ -77,7 +77,8 @@ async fn memory_amend_inherits_restricted_l0_provenance_even_in_own_personal_ind
 					ProvenanceRef {
 						source_revision: 6,
 						..shared
-					}
+					},
+					None,
 				)
 				.await
 				.is_err()

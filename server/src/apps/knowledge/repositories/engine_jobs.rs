@@ -20,7 +20,10 @@ pub(crate) mod closing;
 mod completion;
 mod consolidation;
 mod discovery;
+#[cfg(not(test))]
 mod episodes;
+#[cfg(test)]
+pub(crate) mod episodes;
 mod managed;
 pub(crate) mod offloads;
 

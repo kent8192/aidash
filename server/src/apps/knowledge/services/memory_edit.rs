@@ -185,6 +185,7 @@ async fn apply(
 		thread,
 		grant,
 	};
+	let recovery = access.tx.try_native_mut()?.pool().memory_recovery();
 	let tx = &mut **access.tx;
 	let address = Address {
 		tenant,
@@ -196,7 +197,7 @@ async fn apply(
 	let mut doc = existing
 		.unwrap_or_else(|| address.new_document(DocumentKind::Topic, edit.path.as_str(), ""));
 	let active = repo::active(tx, &doc).await?;
-	let inputs = repo::inputs(tx, &reader, &scope, &doc, &active).await?;
+	let inputs = repo::inputs(tx, &reader, &scope, &doc, &active, recovery.as_deref()).await?;
 	let key = digest(&json!(edit.idempotency_key));
 	let receipt = &doc.metadata.0["receipts"][&key];
 	let section = edit.section();
@@ -325,6 +326,7 @@ pub(crate) async fn confirmed(
 		thread: request.thread_id,
 		grant,
 	};
+	let recovery = access.tx.try_native_mut()?.pool().memory_recovery();
 	let tx = &mut **access.tx;
 	let edit = &preview.edit;
 	let address = Address {
@@ -348,7 +350,7 @@ pub(crate) async fn confirmed(
 		return Err(Error::Forbidden);
 	}
 	let active = repo::active(tx, &doc).await?;
-	let inputs = repo::inputs(tx, &reader, scope, &doc, &active).await?;
+	let inputs = repo::inputs(tx, &reader, scope, &doc, &active, recovery.as_deref()).await?;
 	let protected = active.iter().any(|a| a.stable_section_id == edit.section());
 	let body = edit.preview(&doc.body, protected, Utc::now().date_naive())?;
 	if edit.wording(&doc.body)? != preview.before || edit.wording(&body)? != preview.exact_wording {

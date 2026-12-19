@@ -286,7 +286,11 @@ impl Inputs {
 		tenant: &str,
 		subject: &str,
 		r: ProvenanceRef,
+		recovery: Option<&dyn aidash_application::ports::memory::MemoryRecovery>,
 	) -> Result<()> {
+		if let Some(recovery) = recovery {
+			recovery.require_serving()?;
+		}
 		let s = Source::objects()
 			.filter(Source::field_tenant().eq(tenant))
 			.filter(Source::field_id().eq(r.source_id))
@@ -306,16 +310,39 @@ impl Inputs {
 			} {
 			return Err(Error::Forbidden);
 		}
-		for fence in Fence::objects()
+		let subjects = [subject.to_owned()];
+		let mut logged = Vec::new();
+		for (index, fence) in Fence::objects()
+			.filter(Fence::field_tenant().eq(tenant))
 			.filter(Fence::field_source_id().eq(s.id))
+			.order_by(&["fence_epoch"])
 			.all_with_executor(tx)
 			.await
 			.map_err(FrameworkError::from)?
+			.into_iter()
+			.enumerate()
 		{
-			match fence.revocation_kind.as_str() {
-				"access_loss" if fence.subject.as_deref() != Some(subject) => {}
-				"unshare" if fence.grant_id != r.grant_id => {}
-				_ => return Err(Error::Forbidden),
+			if fence.fence_epoch != index as i64 + 1 {
+				return Err(Error::Forbidden);
+			}
+			let decoded = super::memory_documents::phase2::fences::decode_kind(
+				&fence.revocation_kind,
+				fence.grant_id,
+				fence.subject.as_deref(),
+			)?;
+			if super::memory_documents::phase2::fences::denies_any(&decoded, &r, &subjects) {
+				return Err(Error::Forbidden);
+			}
+			logged.push(decoded);
+		}
+		if let Some(recovery) = recovery {
+			let external = recovery.withdrawals(r.source_id)?;
+			if s.fence_epoch != logged.len() as i64
+				|| logged != external
+				|| external.iter().any(|entry| {
+					super::memory_documents::phase2::fences::denies_any(entry, &r, &subjects)
+				}) {
+				return Err(Error::Forbidden);
 			}
 		}
 		let boundary = if let Some(id) = r.grant_id {
@@ -375,7 +402,11 @@ pub(crate) async fn inputs(
 	target: &MemoryScope,
 	doc: &Document,
 	active: &[Amendment],
+	recovery: Option<&dyn aidash_application::ports::memory::MemoryRecovery>,
 ) -> Result<Inputs> {
+	if let Some(recovery) = recovery {
+		recovery.require_serving()?;
+	}
 	let mut inputs = Inputs::default();
 	// Confirmed wording can survive snapshot retention and a document rebuild.
 	for amendment in active {
@@ -409,6 +440,69 @@ pub(crate) async fn inputs(
 					.await?
 					.is_empty()
 			{
+				inputs.boundaries.push(Publication::Restricted);
+			}
+			// Drive reads are recorded in `drive_run_reads` / `drive_read_dependencies`,
+			// never in `authorization_run_reads`. Enforce uniform non-escalation and
+			// walk any producing Run transitively (ADR 0217 / ADR 0218).
+			let drive_reads = native::query(
+				&Query::select()
+					.column(Alias::new("entry_id"))
+					.from(Alias::new("drive_run_reads"))
+					.and_where(Expr::col("tenant").eq(tenant))
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_all(&mut *tx)
+			.await?;
+			for row in drive_reads {
+				let entry_id: Uuid = row.try_get("entry_id")?;
+				inputs.boundaries.push(Publication::Restricted);
+				inputs.direct(tx, tenant, "drive", entry_id).await?;
+				inputs.direct(tx, tenant, "drive_file", entry_id).await?;
+				if let Some(entry) = native::query(
+					&Query::select()
+						.columns(["drive_id", "added_in_version"].map(Alias::new))
+						.from(Alias::new("drive_entries"))
+						.and_where(Expr::col("tenant").eq(tenant))
+						.and_where(Expr::col("id").eq(Expr::value(entry_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut *tx)
+				.await?
+				{
+					let drive_id: Uuid = entry.try_get("drive_id")?;
+					let version: i64 = entry.try_get("added_in_version")?;
+					if let Some(producer) = native::query_scalar::<Option<Uuid>>(
+						&Query::select()
+							.column(Alias::new("run_id"))
+							.from(Alias::new("drive_versions"))
+							.and_where(Expr::col("tenant").eq(tenant))
+							.and_where(Expr::col("drive_id").eq(Expr::value(drive_id)))
+							.and_where(Expr::col("version").eq(version))
+							.to_string(PostgresQueryBuilder),
+					)
+					.scalar_optional(&mut *tx)
+					.await?
+					.flatten()
+					{
+						runs.push(producer);
+					}
+				}
+			}
+			let has_drive_prefix = native::query_scalar::<Uuid>(
+				&Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("drive_read_dependencies"))
+					.and_where(Expr::col("tenant").eq(tenant))
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+			.is_some();
+			if has_drive_prefix {
 				inputs.boundaries.push(Publication::Restricted);
 			}
 			for (thread, kind, id) in AuthorizationRunRead::for_run(tx, run).await? {
@@ -452,7 +546,7 @@ pub(crate) async fn inputs(
 	let mut refs: Vec<_> = inputs.refs.iter().copied().collect();
 	refs.sort_by_key(|r| r.source_id);
 	for r in refs {
-		inputs.source(tx, tenant, subject, r).await?;
+		inputs.source(tx, tenant, subject, r, recovery).await?;
 	}
 	inputs.admit(target)?;
 	Ok(inputs)

@@ -279,6 +279,10 @@ async fn fetch_and_pack(
 	shape: &RunMemoryShape,
 ) -> Result<aidash_domain::memory::l0::PackedL0> {
 	let tenant = access.identity.tenant.clone();
+	let recovery = access.tx.try_native_mut()?.pool().memory_recovery();
+	if let Some(recovery) = &recovery {
+		recovery.require_serving()?;
+	}
 	let mut candidates = Vec::new();
 	for scope in shape.scopes() {
 		if let MemoryScope::Node(node) = &scope
@@ -293,7 +297,16 @@ async fn fetch_and_pack(
 		let mut entries = Vec::new();
 		for entry in parse_index_entries(&doc.body) {
 			let proofs = entry_provenance(&entry, &rows);
-			if db::authorized(&mut **access.tx, &tenant, &access.subjects, &scope, &proofs).await? {
+			if db::authorized(
+				&mut **access.tx,
+				&tenant,
+				&access.subjects,
+				&scope,
+				&proofs,
+				recovery.as_deref(),
+			)
+			.await?
+			{
 				entries.push((entry, proofs));
 			}
 		}
@@ -335,6 +348,10 @@ async fn hydrate_documents(
 	documents: &[DeliveredDocument],
 ) -> Result<Value> {
 	let tenant = access.identity.tenant.clone();
+	let recovery = access.tx.try_native_mut()?.pool().memory_recovery();
+	if let Some(recovery) = &recovery {
+		recovery.require_serving()?;
+	}
 	let mut candidates = Vec::new();
 	let mut prior_truncated = false;
 	for delivered in documents {
@@ -375,6 +392,7 @@ async fn hydrate_documents(
 				&access.subjects,
 				&delivered.scope,
 				&proofs,
+				recovery.as_deref(),
 			)
 			.await?
 			{

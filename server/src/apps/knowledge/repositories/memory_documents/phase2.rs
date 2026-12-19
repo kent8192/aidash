@@ -401,4 +401,38 @@ async fn gather(tx: &mut Tx, job: &Job) -> Result<Input> {
 	Ok(input)
 }
 #[cfg(test)]
+pub(crate) async fn run_with_midflight_hook<F, Fut>(
+	pool: &Pool,
+	tenant: &str,
+	scope: MemoryScope,
+	path: &str,
+	on_gathered: F,
+) -> Result<Attempt>
+where
+	F: FnOnce() -> Fut,
+	Fut: std::future::Future<Output = Result<()>>,
+{
+	let job = Job {
+		tenant: tenant.into(),
+		scope,
+		path: path.into(),
+	};
+	let tenancy = TenancyScope::tenant(tenant)?;
+	let mut tx = pool.begin(&tenancy).await?;
+	let mut input = gather(&mut tx, &job).await?;
+	tx.commit().await?;
+	let signal = std::mem::take(&mut input.signal);
+	let pages = tokio::task::spawn_blocking(move || signal.consolidate())
+		.await
+		.map_err(|_| Error::SemanticUnavailable)?;
+	on_gathered().await?;
+	let mut tx = pool.begin(&tenancy).await?;
+	let result = publish::commit(&mut tx, &job, input, pages).await?;
+	if matches!(result, Attempt::Published) {
+		tx.commit().await?;
+	}
+	Ok(result)
+}
+
+#[cfg(test)]
 mod tests;

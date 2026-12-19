@@ -324,6 +324,8 @@ async fn optimistic_retry_rebuild_preserves_confirmation_and_restore_fails_close
 		confirmed_by: "alice".into(),
 		confirmed_at: Utc::now(),
 		superseded_by: None,
+		cleared_at: None,
+		cleared_by: None,
 		inherited_provenance: vec![kept].into(),
 		erased_at: None,
 	};

@@ -3,19 +3,36 @@
 //! affected-revision scan or observes the new fence.
 use super::*;
 
-fn kind(f: &Fence) -> Result<Kind> {
-	Ok(match f.revocation_kind.as_str() {
+pub(crate) fn decode_kind(
+	revocation_kind: &str,
+	grant_id: Option<Uuid>,
+	subject: Option<&str>,
+) -> Result<Kind> {
+	Ok(match revocation_kind {
 		"unshare" => Kind::Unshare {
-			grant_id: f.grant_id.ok_or(Error::Forbidden)?,
+			grant_id: grant_id.ok_or(Error::Forbidden)?,
 		},
 		"access_loss" => Kind::AccessLoss {
-			subject: f.subject.clone().ok_or(Error::Forbidden)?,
+			subject: subject.ok_or(Error::Forbidden)?.to_owned(),
 		},
 		"deletion" => Kind::Deletion,
 		"erasure" => Kind::Erasure,
 		_ => return Err(Error::Forbidden),
 	})
 }
+
+fn kind(f: &Fence) -> Result<Kind> {
+	decode_kind(f.revocation_kind.as_str(), f.grant_id, f.subject.as_deref())
+}
+
+pub(crate) fn denies_any(k: &Kind, r: &ProvenanceRef, subjects: &[String]) -> bool {
+	match k {
+		Kind::Unshare { grant_id } => Some(*grant_id) == r.grant_id,
+		Kind::AccessLoss { subject } => subjects.contains(subject),
+		Kind::Deletion | Kind::Erasure => true,
+	}
+}
+
 fn denies(k: &Kind, r: &ProvenanceRef, reader: Option<&str>) -> bool {
 	match k {
 		Kind::Unshare { grant_id } => Some(*grant_id) == r.grant_id,

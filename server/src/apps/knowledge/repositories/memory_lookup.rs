@@ -260,12 +260,23 @@ pub(crate) async fn authorized(
 	subjects: &[String],
 	scope: &MemoryScope,
 	sources: &[ProvenanceRef],
+	recovery: Option<&dyn aidash_application::ports::memory::MemoryRecovery>,
 ) -> Result<bool> {
+	if let Some(recovery) = recovery {
+		recovery.require_serving()?;
+	}
 	for source in sources {
 		let row = native::query(
 			&Query::select()
 				.columns(
-					["do_not_relearn", "status", "revocation_kind", "grant_id"].map(Alias::new),
+					[
+						"do_not_relearn",
+						"status",
+						"revocation_kind",
+						"grant_id",
+						"fence_epoch",
+					]
+					.map(Alias::new),
 				)
 				.from(Alias::new("memory_sources"))
 				.and_where(Expr::col("tenant").eq(tenant))
@@ -279,6 +290,7 @@ pub(crate) async fn authorized(
 		let Some(row) = row else { return Ok(false) };
 		let kind = row.try_get::<Option<String>>("revocation_kind")?;
 		let revoked = row.try_get::<String>("status")? == "revoked";
+		let fence_epoch = row.try_get::<i64>("fence_epoch")?;
 		if row.try_get::<bool>("do_not_relearn")?
 			|| match kind.as_deref() {
 				Some("unshare") => source.grant_id == row.try_get::<Option<Uuid>>("grant_id")?,
@@ -316,19 +328,42 @@ pub(crate) async fn authorized(
 		}
 		let fences = native::query(
 			&Query::select()
-				.columns(["revocation_kind", "grant_id", "subject"].map(Alias::new))
+				.columns(["revocation_kind", "grant_id", "subject", "fence_epoch"].map(Alias::new))
 				.from(Alias::new("memory_revocation_fences"))
 				.and_where(Expr::col("tenant").eq(tenant))
 				.and_where(Expr::col("source_id").eq(Expr::value(source.source_id)))
+				.order_by(Alias::new("fence_epoch"), Order::Asc)
 				.to_string(PostgresQueryBuilder),
 		)
 		.fetch_all(&mut *tx)
 		.await?;
-		for fence in fences {
-			match fence.try_get::<String>("revocation_kind")?.as_str() {
-				"access_loss" if !subjects.contains(&fence.try_get("subject")?) => {}
-				"unshare" if Some(fence.try_get("grant_id")?) != source.grant_id => {}
-				_ => return Ok(false),
+		let mut logged = Vec::with_capacity(fences.len());
+		for (index, fence) in fences.into_iter().enumerate() {
+			let epoch = fence.try_get::<i64>("fence_epoch")?;
+			if epoch != index as i64 + 1 {
+				return Ok(false);
+			}
+			let revocation_kind = fence.try_get::<String>("revocation_kind")?;
+			let grant_id = fence.try_get::<Option<Uuid>>("grant_id")?;
+			let subject = fence.try_get::<Option<String>>("subject")?;
+			let decoded = super::memory_documents::phase2::fences::decode_kind(
+				&revocation_kind,
+				grant_id,
+				subject.as_deref(),
+			)?;
+			if super::memory_documents::phase2::fences::denies_any(&decoded, source, subjects) {
+				return Ok(false);
+			}
+			logged.push(decoded);
+		}
+		if let Some(recovery) = recovery {
+			let external = recovery.withdrawals(source.source_id)?;
+			if fence_epoch != logged.len() as i64
+				|| logged != external
+				|| external.iter().any(|entry| {
+					super::memory_documents::phase2::fences::denies_any(entry, source, subjects)
+				}) {
+				return Ok(false);
 			}
 		}
 	}

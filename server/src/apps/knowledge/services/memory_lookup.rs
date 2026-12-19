@@ -206,6 +206,7 @@ pub(crate) async fn visible(
 	remote: Option<&aidash_domain::memory::Bank>,
 ) -> Result<bool> {
 	let tenant = access.identity.tenant.clone();
+	let recovery = access.tx.try_native_mut()?.pool().memory_recovery();
 	for (scope, id, revision, sources) in db::reads(&mut **access.tx, &tenant, reader).await? {
 		if !scope_allowed(access, reader, remote, &scope).await?
 			|| !db::active(&mut **access.tx, &tenant, &scope, id, revision).await?
@@ -215,6 +216,7 @@ pub(crate) async fn visible(
 				&access.subjects,
 				&scope,
 				&sources,
+				recovery.as_deref(),
 			)
 			.await?
 		{
@@ -323,6 +325,7 @@ pub(crate) async fn execute(
 	} else {
 		(Utc::now(), None)
 	};
+	let recovery = access.tx.try_native_mut()?.pool().memory_recovery();
 	let tx = &mut **access.tx;
 	let docs = db::candidates(
 		tx,
@@ -350,7 +353,16 @@ pub(crate) async fn execute(
 			_ => doc.revision,
 		};
 		let sources = db::provenance(tx, &tenant, doc.id, revision).await?;
-		if !db::authorized(tx, &tenant, &access.subjects, &scope, &sources).await? {
+		if !db::authorized(
+			tx,
+			&tenant,
+			&access.subjects,
+			&scope,
+			&sources,
+			recovery.as_deref(),
+		)
+		.await?
+		{
 			last = Some(doc.id);
 			continue;
 		}
