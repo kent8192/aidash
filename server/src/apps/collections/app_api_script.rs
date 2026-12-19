@@ -254,6 +254,7 @@ pub struct ScriptCallResultObject {
 	pub deduplicated: bool,
 	pub replay: String,
 	pub image_digest: String,
+	pub output: Option<Json<Value>>,
 	pub error: Option<String>,
 	pub logs: Json<Value>,
 }
@@ -574,6 +575,88 @@ pub async fn call_script_tool(
 				)));
 			}
 		};
+		let mut run_id = record.run_id;
+		let mut task_id = record.task_id;
+		if !deduplicated {
+			// Dispatch execution via the model-less `aidash.script-runner` built-in agent
+			// so the invocation never stalls in `running` without a worker Run (#1657 d9).
+			let runner_ref = EntityRef {
+				id: aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID.to_owned(),
+				version: aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_VERSION
+					.to_owned(),
+			};
+			let title = format!("Script tool {id}@{version}");
+			let thread_key = format!("script-call:{}", record.id);
+			let target_thread = match resolve_thread_for_agent_call(
+				&mut **access.tx,
+				&tenant,
+				scope,
+				None,
+			)
+			.await
+			{
+				Ok(thread) => thread,
+				Err(_) => {
+					let mut thread_scope =
+						crate::bootstrap::thread_mutations(&mut access, &f.store);
+					thread_scope.scratch_policy = Some(&f.config.scratch_policy);
+					aidash_application::threads::mutations::create(
+						&mut thread_scope,
+						record.id,
+						&title,
+						Some(&node_name),
+					)
+					.await?
+					.id
+				}
+			};
+			let mut thread_scope = crate::bootstrap::thread_mutations(&mut access, &f.store);
+			thread_scope.scratch_policy = Some(&f.config.scratch_policy);
+			let task = aidash_application::threads::mutations::create_task(
+				&mut thread_scope,
+				target_thread,
+				&aidash_domain::NewTask {
+					task_model: None,
+					title: title.clone(),
+					description: serde_json::to_string(&json!({
+						"script_tool": tool_ref_raw,
+						"invocation_id": record.id,
+						"input": input,
+					}))?,
+					goal: Some(format!("Execute Script tool {id}@{version} once.")),
+					requirements: json!({
+						"script_invocation_id": record.id,
+						"script_tool_id": id,
+						"script_tool_version": version,
+						"script_output_schema": loaded.output_schema,
+					}),
+					dependencies: vec![],
+					parent_id: scope.run_task_id,
+				},
+				Some(&thread_key),
+			)
+			.await?;
+			crate::authorization::execution::delegate_in(&f, &mut access, task.id, &runner_ref)
+				.await?;
+			let run = crate::apps::execution::capabilities::services::endpoints::run_of_task(
+				&mut access,
+				task.id,
+			)
+			.await?;
+			run_id = Some(run.id);
+			task_id = Some(task.id);
+			native::query(
+				&Query::update()
+					.table(Alias::new("script_tool_invocations"))
+					.value_expr(Alias::new("run_id"), Expr::value(run_id))
+					.value_expr(Alias::new("task_id"), Expr::value(task_id))
+					.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
+					.and_where(Expr::col("id").eq(Expr::value(record.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **access.tx)
+			.await?;
+		}
 		Ok(ScriptCallResultObject {
 			invocation_id: ID(record.id.to_string()),
 			tool: tool_ref_raw.to_owned(),
@@ -581,6 +664,7 @@ pub async fn call_script_tool(
 			deduplicated,
 			replay: record.replay.as_str().to_owned(),
 			image_digest: record.image_digest,
+			output: None,
 			error: record.error,
 			logs: Json(record.logs),
 		})
@@ -601,6 +685,7 @@ pub async fn emit_event(
 	key: Option<&str>,
 	deliver_at: Option<DateTime<Utc>>,
 ) -> Result<EmitEventResultObject> {
+	require_not_inline(scope, "emitEvent")?;
 	let topic = topic.trim();
 	if topic.is_empty() || topic.len() > duty_events::MAX_TOPIC_BYTES {
 		return Err(Error::Invalid(format!(
@@ -784,6 +869,7 @@ pub async fn cancel_event(
 	topic: &str,
 	key: &str,
 ) -> Result<CancelEventResultObject> {
+	require_not_inline(scope, "cancelEvent")?;
 	let topic = topic.trim();
 	if topic.is_empty() || topic.len() > duty_events::MAX_TOPIC_BYTES {
 		return Err(Error::Invalid(
@@ -1317,10 +1403,35 @@ pub async fn run_agent(
 					.store
 					.pool
 					.atomic(&cancel_scope, async |tx| {
+						native::query_scalar::<String>(
+							&Query::select()
+								.expr(Expr::cust(
+									"set_config('aidash.input_ledger_worker', 'true', true)",
+								))
+								.to_string(PostgresQueryBuilder),
+						)
+						.scalar_one(&mut *tx)
+						.await?;
 						native::query(
 							&Query::update()
 								.table(Alias::new("task_executions"))
 								.value_expr(Alias::new("control"), Expr::value("CANCELLED"))
+								.value_expr(
+									Alias::new("control_source"),
+									Expr::value("script_agent_timeout"),
+								)
+								.value_expr(
+									Alias::new("control_revision"),
+									Expr::col("control_revision").add(Expr::value(1_i64)),
+								)
+								.value_expr(
+									Alias::new("revision"),
+									Expr::col("revision").add(Expr::value(1_i64)),
+								)
+								.value_expr(
+									Alias::new("updated_at"),
+									Expr::cust("CURRENT_TIMESTAMP"),
+								)
 								.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
 								.and_where(Expr::col("id").eq(Expr::value(run_id)))
 								.to_string(PostgresQueryBuilder),

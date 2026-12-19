@@ -292,7 +292,7 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 			// Tenant Registry (#1356); the newest definition sorts first.
 			assert_eq!(
 				body.as_array().unwrap().len(),
-				1 + aidash_domain::registry::bindings::builtin_agents::IDS.len(),
+				2 + aidash_domain::registry::bindings::builtin_agents::IDS.len(),
 				"{subject}: {body}"
 			);
 			assert_eq!(body[0]["id"], "research");
@@ -339,6 +339,7 @@ async fn inbound_discovery_requires_exact_mapping_and_current_local_authority(
 		.collect::<Vec<_>>();
 	ids.sort();
 	let mut builtin = aidash_domain::registry::bindings::builtin_agents::IDS.to_vec();
+	builtin.push(aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID);
 	builtin.sort();
 	assert_eq!(ids, builtin);
 	aidash_server::authorization::Authorization {

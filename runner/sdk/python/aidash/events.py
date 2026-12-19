@@ -2,71 +2,37 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .client import AidashError, AppClient, get_client
 
-_MUTATION_SEND_EVENT = """
-mutation SendEvent(
-  $node: String,
+_MUTATION_EMIT_EVENT = """
+mutation EmitEvent(
+  $node: String!,
   $topic: String!,
   $payload: JSON!,
   $key: String,
-  $idempotencyKey: String
+  $deliverAt: String
 ) {
-  sendEvent(
+  emitEvent(
     node: $node,
     topic: $topic,
     payload: $payload,
     key: $key,
-    idempotencyKey: $idempotencyKey
+    deliverAt: $deliverAt
   ) {
-    id
-    topic
-    status
-  }
-}
-"""
-
-_MUTATION_SEND_EVENT_LATER = """
-mutation SendEventLater(
-  $node: String,
-  $topic: String!,
-  $payload: JSON!,
-  $delaySeconds: Int,
-  $runAt: String,
-  $key: String,
-  $idempotencyKey: String
-) {
-  sendEventLater(
-    node: $node,
-    topic: $topic,
-    payload: $payload,
-    delaySeconds: $delaySeconds,
-    runAt: $runAt,
-    key: $key,
-    idempotencyKey: $idempotencyKey
-  ) {
-    id
-    topic
-    status
-    runAt
+    eventId
+    delayed
+    deliverAt
+    receivers
   }
 }
 """
 
 _MUTATION_CANCEL_EVENT = """
-mutation CancelEvent(
-  $node: String,
-  $id: ID!,
-  $idempotencyKey: String
-) {
-  cancelEvent(
-    node: $node,
-    id: $id,
-    idempotencyKey: $idempotencyKey
-  ) {
-    id
+mutation CancelEvent($node: String!, $topic: String!, $key: String!) {
+  cancelEvent(node: $node, topic: $topic, key: $key) {
     cancelled
   }
 }
@@ -82,22 +48,21 @@ def send(
     idempotency_key: str | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
-    """Emit an event to `topic` immediately."""
-    if not topic:
+    """Emit an event to `topic` immediately via GraphQL `emitEvent`."""
+    if not topic or not topic.strip():
         raise AidashError("topic is required", code="INVALID")
     c = client or get_client()
-    variables = {
-        "node": c.resolve_node(node, required=False),
+    variables: dict[str, Any] = {
+        "node": c.resolve_node(node, required=True),
         "topic": topic,
         "payload": payload,
         "key": key,
-        "idempotencyKey": idempotency_key,
     }
     return c.graphql(
-        _MUTATION_SEND_EVENT,
+        _MUTATION_EMIT_EVENT,
         variables,
         idempotency_key=idempotency_key,
-    )["sendEvent"]
+    )["emitEvent"]
 
 
 def send_later(
@@ -105,54 +70,65 @@ def send_later(
     payload: Any,
     *,
     delay_seconds: int | None = None,
-    run_at: str | None = None,
+    deliver_at: str | None = None,
     node: str | None = None,
-    key: str | None = None,
+    key: str,
     idempotency_key: str | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
-    """Schedule an event for future delivery by `delay_seconds` or ISO-8601 `run_at`."""
-    if not topic:
+    """Schedule a delayed event via GraphQL `emitEvent(deliverAt: ...)`."""
+    if not topic or not topic.strip():
         raise AidashError("topic is required", code="INVALID")
-    if (delay_seconds is None) == (run_at is None):
+    if not key or not isinstance(key, str) or not key.strip() or "\0" in key:
+        raise AidashError("key is required for delayed events", code="INVALID")
+    if (delay_seconds is None) == (deliver_at is None):
         raise AidashError(
-            "specify exactly one of delay_seconds or run_at",
+            "specify exactly one of delay_seconds or deliver_at",
             code="INVALID",
         )
-    if delay_seconds is not None and delay_seconds < 0:
-        raise AidashError("delay_seconds must be non-negative", code="INVALID")
+    if delay_seconds is not None:
+        if isinstance(delay_seconds, bool) or not isinstance(delay_seconds, int) or delay_seconds < 0:
+            raise AidashError("delay_seconds must be a non-negative integer", code="INVALID")
+        resolved_deliver_at = (
+            (datetime.now(timezone.utc) + timedelta(seconds=delay_seconds))
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    else:
+        resolved_deliver_at = deliver_at
     c = client or get_client()
-    variables = {
-        "node": c.resolve_node(node, required=False),
+    variables: dict[str, Any] = {
+        "node": c.resolve_node(node, required=True),
         "topic": topic,
         "payload": payload,
-        "delaySeconds": delay_seconds,
-        "runAt": run_at,
         "key": key,
-        "idempotencyKey": idempotency_key,
+        "deliverAt": resolved_deliver_at,
     }
     return c.graphql(
-        _MUTATION_SEND_EVENT_LATER,
+        _MUTATION_EMIT_EVENT,
         variables,
         idempotency_key=idempotency_key,
-    )["sendEventLater"]
+    )["emitEvent"]
 
 
 def cancel(
-    event_id: str,
+    topic: str,
+    key: str,
     *,
     node: str | None = None,
     idempotency_key: str | None = None,
     client: AppClient | None = None,
 ) -> dict[str, Any]:
-    """Cancel a previously scheduled event by ID."""
-    if not event_id:
-        raise AidashError("event_id is required", code="INVALID")
+    """Cancel a previously scheduled delayed event by `(topic, key)` via GraphQL `cancelEvent`."""
+    if not topic or not topic.strip():
+        raise AidashError("topic is required", code="INVALID")
+    if not key or not isinstance(key, str) or not key.strip() or "\0" in key:
+        raise AidashError("key is required", code="INVALID")
     c = client or get_client()
     variables = {
-        "node": c.resolve_node(node, required=False),
-        "id": event_id,
-        "idempotencyKey": idempotency_key,
+        "node": c.resolve_node(node, required=True),
+        "topic": topic,
+        "key": key,
     }
     return c.graphql(
         _MUTATION_CANCEL_EVENT,

@@ -28,6 +28,7 @@ aidash.notify("Run finished", "Summary is ready.", link="/nodes/main/apps/report
 
 - `aidash.me(*, client=None)` — Returns the acting Tenant and subject.
 - `aidash.log.{debug,info,warn,error}(message, **fields)` — Emits structured JSON to **stderr** so stdout stays pure JSON.
+- `aidash.log.write(level, message, *, invocation_id=None, fields=None, client=None)` — Records a structured log via GraphQL `writeLog(input: WriteLogInput!)` returning `{recorded, timestamp}`. `level` is `debug`, `info`, `warn`, or `error`; `message` is 1..=8192 UTF-8 bytes without NUL.
 - `aidash.notify(title, body, link=None, *, client=None)` — Sends a notice to the acting person's bell. There is no recipient parameter. Requires Declared Effect `notify`.
 
 ## `aidash.data`
@@ -56,17 +57,18 @@ Each kind requires its matching `aidash:<kind>` Declared Effect. None of them ca
 
 ## `aidash.events`
 
-- `aidash.events.send(topic, payload, *, node=None, key=None, idempotency_key=None, client=None)` — Emits an event immediately.
-- `aidash.events.send_later(topic, payload, *, delay_seconds=None, run_at=None, node=None, key=None, idempotency_key=None, client=None)` — Schedules a Delayed Event; specify exactly one of `delay_seconds` (non-negative int) or ISO-8601 `run_at`.
-- `aidash.events.cancel(event_id, *, node=None, idempotency_key=None, client=None)` — Cancels a previously scheduled event by ID.
+- `aidash.events.send(topic, payload, *, node=None, key=None, idempotency_key=None, client=None)` — Emits an event immediately via GraphQL `emitEvent(node, topic, payload, key, deliverAt)`. Returns `{eventId, delayed, deliverAt, receivers}`.
+- `aidash.events.send_later(topic, payload, *, delay_seconds=None, deliver_at=None, node=None, key, idempotency_key=None, client=None)` — Schedules a Delayed Event via GraphQL `emitEvent(deliverAt: ...)`. Requires a non-empty `key` and exactly one of `delay_seconds` (non-negative int converted to UTC RFC 3339) or RFC 3339 `deliver_at`. Returns `{eventId, delayed, deliverAt, receivers}`.
+- `aidash.events.cancel(topic, key, *, node=None, idempotency_key=None, client=None)` — Cancels a previously scheduled delayed event via GraphQL `cancelEvent(node, topic, key)`. Returns `{cancelled}`.
 
 ## `aidash.tools`
 
-- `aidash.tools.call(ref, input, idempotency_key=None, *, client=None)` — Calls a registered Script tool pinned to an exact version, e.g. `normalize-invoice@1.2.0`. Returns the tool's `output` field.
+- `aidash.tools.get(id, version, *, node=None, client=None)` — Reads metadata for a registered Script tool via GraphQL `scriptTool(node, id, version)`. Returns `{id, version, language, replay, declaredEffects, pure, inputSchema, outputSchema, image, bundledApp, dependencies, tests}`.
+- `aidash.tools.call(ref, input, idempotency_key=None, *, node=None, call_chain=None, client=None)` — Calls a registered Script tool pinned to an exact version (e.g. `normalize-invoice@1.2.0`) via GraphQL `callScriptTool(node, toolRef, input, idempotencyKey, callChain)`. Returns `output` when present (or `None` when `status == "completed"` and `error` is `None`); otherwise returns the full `{invocationId, tool, status, deduplicated, replay, imageDigest, output, error, logs}` object.
 
 ## `aidash.model`
 
-- `aidash.model.generate(model, input, schema=None, idempotency_key=None, *, client=None)` — Single-shot question to a catalog-approved model (no default model, no tools, no history, no Task started). Requires Declared Effect `model:<name>`. Recorded in `model_calls`, charged to the caller's Budget, and checked by Data Protection. When `schema` (JSON Schema) is provided, the output is validated against it.
+- `aidash.model.generate(model, input, schema=None, idempotency_key=None, *, node=None, instructions=None, max_output_tokens=None, retry_key=None, client=None)` — Single-shot question to a catalog-approved model via GraphQL `generateWithModel(input: GenerateWithModelInput!)` (no default model, no tools, no history, no Task started). `GenerateWithModelInput` fields are `{node, model, instructions?, input, schema?, maxOutputTokens?, retryKey?}`; `retry_key` defaults to `idempotency_key` when omitted. Server response fields are `{modelCallId, model, text, structuredOutput, inputTokens, outputTokens}`. Returns `structuredOutput` (validated against `schema`) when `schema` is provided, or `text` otherwise.
 
 ### Offline mocking in example tests
 
@@ -80,10 +82,10 @@ Envelope objects may use `output`, `response`, `text`, or `error` (and optional 
 
 ## `aidash.agent`
 
-- `aidash.agent.run(agent=None, *, policy=None, draft=None, input=None, schema=None, node=None, idempotency_key=None, client=None)` — Runs an approved Registry Agent or a Generated Agent (`policy` + `draft`) and waits for the result. If the script stops, the child Run stops.
-- `aidash.agent.start(agent=None, *, key, policy=None, draft=None, input=None, schema=None, node=None, idempotency_key=None, client=None)` — Starts an Agent Run asynchronously; completion emits `agent.completed` under `key`.
+- `aidash.agent.run(agent=None, *, policy_id=None, reason=None, draft=None, title, prompt, output_schema=None, event_key=None, thread_id=None, node=None, idempotency_key=None, timeout_secs=None, client=None)` — Runs an approved Registry Agent or a Generated Agent (`policy_id`, optional `reason` and `draft`) via GraphQL `runAgent(input: ScriptAgentCallInput!, timeoutSecs)` and waits for the result. If the script stops, the child Run stops.
+- `aidash.agent.start(agent=None, *, event_key, policy_id=None, reason=None, draft=None, title, prompt, output_schema=None, thread_id=None, node=None, idempotency_key=None, client=None)` — Starts an Agent Run asynchronously via GraphQL `startAgent(input: ScriptAgentCallInput!)`; completion emits `agent.completed` under `event_key`.
 
-Specify exactly one of `agent` or `policy`; `draft` is required with `policy` and rejected with `agent`. Requires Declared Effect `agent:<name|policy>`. A Generation Policy that requires human approval is refused. The child Run lives under the Script tool call and never becomes a Topology Participant. If `schema` is given, the Agent's Task repeats until its final answer conforms (bounded by Budget).
+Both return `{taskId, runId, status, eventTopic, eventKey, output, outputText, topologyParticipantAdded}`. Specify exactly one of `agent` or `policy_id`; `draft` is only valid with `policy_id`. `title` and `prompt` are required; `event_key` is required for `start`. Requires Declared Effect `agent:<name|policy>`. A Generation Policy that requires human approval is refused. The child Run lives under the Script tool call and never becomes a Topology Participant. If `output_schema` is given, the Agent's Task repeats until its final answer conforms (bounded by Budget).
 
 ## Errors and client customization
 

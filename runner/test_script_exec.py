@@ -315,7 +315,7 @@ class ScriptExecTest(unittest.TestCase):
         )
         self.assertIn("--allow-net=api.aidash.internal,proxy.internal:3128", with_effects)
         self.assertIn(
-            "--allow-env=HTTP_PROXY,NO_PROXY,AIDASH_API_URL,AIDASH_APP_TOKEN,AIDASH_SDK_MOCK_MODELS",
+            "--allow-env=HTTP_PROXY,NO_PROXY,AIDASH_API_URL,AIDASH_APP_TOKEN,AIDASH_NODE,AIDASH_SDK_MOCK_MODELS",
             with_effects,
         )
 
