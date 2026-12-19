@@ -1,0 +1,5 @@
+{
+  "imports": {
+    "aidash": "./aidash/mod.ts"
+  }
+}

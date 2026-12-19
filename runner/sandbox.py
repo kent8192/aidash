@@ -25,12 +25,15 @@ resource.setrlimit(resource.RLIMIT_NPROC, (request["processes"], request["proces
 environment = {key: value for key, value in os.environ.items() if key in {
     "PATH", "HOME", "LANG", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE",
     "MPLCONFIGDIR", "OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
-    "UV_PYTHON_DOWNLOADS", "UV_PYTHON", "NODE_PATH"
+    "UV_PYTHON_DOWNLOADS", "UV_PYTHON", "NODE_PATH", "DENO_DIR"
 }}
 if request["kind"] in ("python", "journal"):
     if request["kind"] == "journal":
         environment["AIDASH_JOURNAL"] = "1"
     os.execve("/usr/local/bin/python", ["python", "-I", "/opt/aidash/kernel.py"], environment)
+if request["kind"] == "script":
+    import script_exec
+    raise SystemExit(script_exec.run_sandbox_request(request, environment))
 process = subprocess.Popen(["/bin/sh", "-c", request["code"]], start_new_session=True, env=environment)
 result = process.wait()
 # PID 1 adopts orphaned descendants. Background jobs retain the operation's
