@@ -64,6 +64,10 @@ pub(crate) struct Saved {
 }
 
 impl Saved {
+	pub(crate) fn conducting_run(&self) -> Option<Uuid> {
+		self.runtime.conductor
+	}
+
 	pub(crate) fn migration_signature(&self, id: &str) -> Option<&str> {
 		self.state
 			.migrations

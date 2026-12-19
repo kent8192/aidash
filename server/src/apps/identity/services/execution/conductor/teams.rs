@@ -781,7 +781,7 @@ async fn conduct_inner(
 	// stored limit for each queue is what the scaler dispatches under.
 	let limits = crate::apps::workspaces::repositories::queue_limits::caps(
 		&mut **management.access.tx,
-		run.thread_id,
+		task.thread_id,
 	)
 	.await?;
 	work_queues::sync_queues(&doc, &limits, &mut runtime)?;

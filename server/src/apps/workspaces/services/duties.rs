@@ -982,6 +982,42 @@ pub(crate) async fn start_with(
 	}
 	let access = lease.access_mut();
 	let (document, seat_instructions) = match &definition.playbook {
+		Some(reference) if script.is_some() => {
+			use aidash_domain::{duties::scripts::Role, registry::bindings::builtin_agents};
+			conductor::validated_playbook(access, &f.store, reference).await?;
+			// A Playbook may have only Node seats. Its Entry Points receive
+			// business work only after routing, never the script invocation.
+			let language = match script {
+				Some(Role::Router) => definition.router.as_ref().map(|r| r.language),
+				Some(Role::Watcher) => definition.watcher.as_ref().map(|w| w.script.language),
+				None => None,
+			}
+			.ok_or(Error::Forbidden)?;
+			let id = builtin_agents::IDS
+				.into_iter()
+				.find(|id| {
+					builtin_agents::sandbox_tools(id)
+						.iter()
+						.any(|(tool, _)| *tool == language.operation())
+				})
+				.ok_or(Error::Forbidden)?;
+			let agent = EntityRef {
+				id: id.into(),
+				version: builtin_agents::VERSION.into(),
+			};
+			(
+				Some(
+					conductor::agent_document(
+						access,
+						&agent,
+						definition.task_model.as_ref(),
+						"Run the Duty script locally for its Requester.",
+					)
+					.await?,
+				),
+				Default::default(),
+			)
+		}
 		Some(reference) => {
 			let (playbook, _) = conductor::pin(access, f, thread, reference).await?;
 			let document = playbook.single_topology();

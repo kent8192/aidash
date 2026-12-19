@@ -231,20 +231,19 @@ fn source_plan() -> Value {
 
 /// A Conductor with an agreed Goal, parked on a question to the requester, so
 /// a test can drive its tools through `StepAuthority`.
+fn parked_script() -> Vec<Value> {
+	vec![
+		call("goal_propose", json!({"goal":"Check the report."})),
+		call("task_plan_read", json!({})),
+		call(
+			"human_request",
+			json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
+		),
+	]
+}
+
 async fn parked_conductor(fixture: &common::ApplicationFixture) -> (Scenario, Run) {
-	let scenario = Scenario::open(
-		fixture,
-		false,
-		vec![
-			call("goal_propose", json!({"goal":"Check the report."})),
-			call("task_plan_read", json!({})),
-			call(
-				"human_request",
-				json!({"kind":"QUESTION","prompt":"Anything else to add?"}),
-			),
-		],
-	)
-	.await;
+	let scenario = Scenario::open(fixture, false, parked_script()).await;
 	let root = scenario.until(RunPhase::Waiting).await;
 	(scenario, root)
 }
@@ -407,7 +406,9 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	let (scenario, root) = parked_conductor(&fixture).await;
+	enable_duty_webhooks(&fixture.application).await;
+	let scenario = Scenario::open_in_named_space(&fixture, parked_script()).await;
+	let root = scenario.until(RunPhase::Waiting).await;
 	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
 	let (status, mode) = admin
 		.send(
@@ -434,6 +435,17 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 	let card: Uuid =
 		serde_json::from_value(scenario.card().await["task_plan"]["cards"]["source"].clone())
 			.unwrap();
+	let (status, detail) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{card}"),
+	)
+	.await;
+	assert_eq!(status, 200, "{detail}");
+	assert_eq!(
+		detail["thread"]["scratch_space_id"],
+		json!(scenario.space.unwrap())
+	);
 	assert_eq!(mode_of(&scenario, card).await.as_deref(), Some("dont_ask"));
 	let members: Vec<Uuid> =
 		sqlx::query_scalar("SELECT id FROM threads WHERE card_thread_id = $1 AND id <> $1")
@@ -442,6 +454,50 @@ async fn a_task_plan_card_inherits_the_parent_cards_approval_mode(
 			.await
 			.unwrap();
 	assert!(!members.is_empty(), "the Task's team has a member Thread");
+	// A planned worker has an intermediate Card without its own Conductor.
+	// Its booking must address the root Run, even if the worker ends first.
+	let (status,duty)=common::post(&scenario.app,&scenario.token,&format!("/api/threads/{}/duties",scenario.thread),
+        json!({"title":"Plan updates","mission":"Check the report.","procedure":"Read the report.","goal":"Check the report.","agent":{"id":"research","version":"1.0.0"},"trigger":{"kind":"interval","every_seconds":3600}})).await;
+	assert_eq!(status, 200, "{duty}");
+	let (status, trigger) = common::post(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/duties/{}/triggers", duty["id"].as_str().unwrap()),
+		json!({"kind":"webhook"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{trigger}");
+	let trigger: Uuid = serde_json::from_value(trigger["id"].clone()).unwrap();
+	let worker = scenario
+		.runtime
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|r| members.contains(&r.thread_id))
+		.unwrap();
+	aidash_server::apps::workspaces::services::duty_events::book(
+		&scenario.runtime.store,
+		&worker,
+		trigger,
+	)
+	.await
+	.unwrap();
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+	let target: (Uuid, Uuid) = sqlx::query_as(
+		&Query::select()
+			.columns(["task_id", "run_id"].map(Alias::new))
+			.from(Alias::new("duty_bookings"))
+			.and_where(Expr::col("trigger_id").eq(Expr::value(trigger)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(scenario.runtime.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(target, (root.task_id, root.id));
 	for member in members {
 		assert_eq!(
 			mode_of(&scenario, member).await.as_deref(),

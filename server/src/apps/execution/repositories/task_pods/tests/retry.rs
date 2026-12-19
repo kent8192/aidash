@@ -344,6 +344,11 @@ async fn a_host_owned_item_pins_its_input_for_later_participants(
 		.insert_with_executor(&mut *tx, &source)
 		.await
 		.unwrap();
+	let source_tree = fold::queue_source(&f.store, &mut tx, "acme", space, feeder.id)
+		.await
+		.unwrap();
+	assert_eq!(source_tree.id, initial.id);
+	assert_ne!(source_tree.id, lower.id);
 	record_layer_source(&mut tx, "acme", item.id, feeder.id)
 		.await
 		.unwrap();
