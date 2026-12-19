@@ -26,4 +26,13 @@ Implemented in #151: bootstrap tags broker service accounts and an IAM deny poli
 
 ## Amendment (2026-12-19, #1933)
 
-[ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) splits a Capability Token's output limit into two explicit variants: `Capped(n)` (wire limit strictly required and bounded by `1..=n`, used for MCP Sampling, probes and explicitly capped calls) and `ModelDefault` (explicitly signed to omit wire output limits on ordinary inference, rejecting any injected cap). A finite `Capped(n)` token never permits wire omission.
+[ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) updates Broker Capability Token output limits **for generative inference (`Chat` / `Responses`) only** and adds normalized rejection classification:
+
+| Operation                               | Output-limit claim & wire rule                                                                                                                                                                                                      |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Chat` / `Responses` (`Capped(n)`)      | Wire limit strictly required in `1..=n` across all alternate output fields (`max_tokens`, `max_completion_tokens`, `max_output_tokens`). Legacy finite claims always decode as `Capped(n)` and never permit omission.               |
+| `Chat` / `Responses` (`ModelDefault`)   | Explicitly signed to omit wire output limits; any injected output cap is rejected. Missing, `null`, unknown or conflicting claims never coerce into `ModelDefault`.                                                                 |
+| `Decision` / `Discovery` / `Embeddings` | Existing operation-specific contracts are unchanged (`Decision` = `0`; `Discovery` = `GET` with empty body; `Embeddings` = non-completion). Provider Tool internal approved `max_completion_tokens` (ADR 0103) also stays enforced. |
+
+- **Residual risk & rollout**: Because Broker tokens are stateless and replayable until expiry and Money Budgets are post-hoc ledgers (ADR 0143), `ModelDefault` explicitly removes Broker's per-call finite output ceiling during token misuse; residual risk is bounded by short expiry, Credential rate limits, model/ZDR pinning and audit logs. Deploy Broker support before Workers mint `ModelDefault`.
+- **Rejection normalization**: Broker classifies recognized rejection causes (`provider_context_overflow`, `provider_payload_too_large`, `broker_request_body_too_large`, `capability_violation`, uncertain failure) without leaking raw upstream error bodies.

@@ -1,10 +1,10 @@
 ---
-status: superseded by ADR-0227
+status: partially superseded by ADR-0227
 ---
 
 # 0169. Keep Reply Room and record actual inference usage
 
-> Superseded on 2026-12-19 by [ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) (#1933): Reply Room and `fit_output` (`window - estimated_input`) are retired; ordinary inference omits `max_output_tokens`, `provider_max_output_tokens` stays catalog metadata, and actual usage and Money Budgets continue to govern spend.
+> Partially superseded on 2026-12-19 by [ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) (#1933): Reply Room and `fit_output` (`window - estimated_input`) are retired; ordinary inference omits `max_output_tokens`, and `provider_max_output_tokens` stays catalog-fetched metadata (optional for Keyless). Surviving rules of this ADR remain in force: MCP Sampling honors `maxTokens` and disables reasoning, Memory uses the Agent's reasoning effort, BYOK/Plan/Federation record actual provider usage without worst-case token reservations, Workbench retains its limits, and timeouts and Money Budgets continue to bound execution.
 
 Accepted on 2026-11-29.
 

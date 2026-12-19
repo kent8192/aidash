@@ -681,7 +681,7 @@ One Accepted Response together with every tool call it made and the result of ea
 _Avoid_: round trip, step (a step can contain no Model Turn)
 
 **Stable Prefix**:
-The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, only a Head Rebase, compaction or replacing earlier media with Media Omission does.
+The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, only a Head Rebase, compaction, redaction, lost source access, rendition change or replacing earlier media with Media Omission does.
 _Avoid_: system prompt (it is only part of the Stable Prefix), cached prompt
 
 **Request Head**:
@@ -765,7 +765,7 @@ One model request made for a purpose other than a step of a Run: a compaction su
 _Avoid_: Call (unqualified; a Call is a tool call), auxiliary request, side call, Inference Attempt
 
 **Accepted Response**:
-The single complete model response of an Inference Attempt that passed the same validation as a non-streamed response and ended with an accepted finish reason. Only an Accepted Response enters ToolCall state or accepted context. A final Accepted Response without tool calls can trigger Goal judgment.
+The single complete model response of an Inference Attempt that passed the same validation as a non-streamed response and ended with an accepted finish reason. Output truncation, mid-generation context-window exhaustion, refusals and provider rejections are not Accepted Responses. Only an Accepted Response enters ToolCall state, accepted context or Media Delivery evidence. A final Accepted Response without tool calls can trigger Goal judgment.
 _Avoid_: final delta, completed stream
 
 **Inference Progress**:
@@ -817,7 +817,7 @@ The view of the Context Journal a Run sends to its model. It can include recent 
 _Avoid_: Context (unqualified), saved context, prompt history
 
 **Context Policy**:
-The versioned rule, fixed with a Run's Binding snapshot, that governs proactive Context Projection reduction and recovery after a provider-reported Context Overflow or oversized-input rejection: first by Offloaded Results and Media Omission, then by the Summary Stage. A Run pauses for unreducible context only when the provider still rejects the minimal request. No model decides what is kept.
+The versioned rule, fixed with a Run's Binding snapshot, that governs proactive Context Projection reduction and recovery after provider rejections. Proactive reduction uses Offloaded Results and optional Summary Stage without permanently omitting unrejected current-turn Agent media; Context Overflow recovery reduces older history and older media, allowed summaries, and then current-turn Agent media prefixes; payload-size rejection reduces bytes and media without running summaries; human-sent Run Message media keep deferral and delivery guarantees. A Run pauses with `context_unreducible` only when the provider confirms rejection of the minimal mandatory request. No model decides what is kept.
 _Avoid_: Compaction settings, compactor config
 
 **Registered Context Window**:
@@ -1079,12 +1079,16 @@ An image of one PDF page, drawn for the Run's model when it reads that page. It 
 _Avoid_: screenshot, rendering, scan.
 
 **Media Delivery**:
-Confirmed inclusion of a media item in an inference request that produced an Accepted Response. Only a Media Delivery establishes visual or audio evidence for a Run or Work Queue Item.
+Confirmed inclusion of a media item in an inference request that produced an Accepted Response. Only a Media Delivery establishes visual or audio evidence for a Run or Work Queue Item, and a later Media Omission of that item in subsequent projections never erases its past Media Delivery record.
 _Avoid_: media read, selected media (selection does not establish delivery)
 
 **Media Omission**:
-Replacement of a media item at its original history position with text stating why the model did not receive it: provider size or context limits, lost source access, or an unsupported model modality. An omitted item is not a Media Delivery and does not silently reappear in later inferences.
+Replacement of a media item at its original history position in a Context Projection with text stating why the model did not receive it in that request: provider size or context limits, lost source access, or an unsupported model modality. An omitted item does not establish a new Media Delivery and does not silently reappear in later inferences.
 _Avoid_: dropped media, evicted media, deferred media
+
+**Deferred Media**:
+Accepted media—such as human-sent Run Message attachments—queued for delivery in a subsequent inference turn rather than omitted from the Run.
+_Avoid_: omitted media, dropped media
 
 **Thread Attachment**:
 A file posted with a message in a Thread, including a file a Participant sends to another Participant while their work is underway. Its content belongs to the message, and a Run reads it under its own authority.
