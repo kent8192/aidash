@@ -68,6 +68,12 @@ impl Address<'_> {
 		body: &str,
 		audit: Audit<'_>,
 	) -> Result<Document> {
+		let row = self.row(kind, title, body);
+		Document::objects().create_with_conn(tx, &row).await?;
+		snapshot(tx, &row, audit).await?;
+		Ok(row)
+	}
+	pub(crate) fn row(&self, kind: DocumentKind, title: &str, body: &str) -> Document {
 		let now = Utc::now();
 		let mut row = Document {
 			id: Uuid::new_v4(),
@@ -127,9 +133,7 @@ impl Address<'_> {
 				row.owner_id = Some(id);
 			}
 		}
-		Document::objects().create_with_conn(tx, &row).await?;
-		snapshot(tx, &row, audit).await?;
-		Ok(row)
+		row
 	}
 }
 
@@ -148,19 +152,7 @@ pub(crate) async fn snapshot(
 	audit: Audit<'_>,
 ) -> Result<()> {
 	const SNAPSHOTS: i64 = 32;
-	let version = Version {
-		id: Uuid::new_v4(),
-		tenant: row.tenant.clone(),
-		document: ForeignKeyField::new(),
-		document_id: row.id,
-		revision: row.revision,
-		body: row.body.clone(),
-		metadata: row.metadata.clone(),
-		editor_kind: audit.editor_kind.into(),
-		reason: audit.reason.into(),
-		idempotency_key: audit.idempotency_key.into(),
-		created_at: row.updated_at,
-	};
+	let version = version(row, audit);
 	Version::objects().create_with_conn(tx, &version).await?;
 	if row.revision > SNAPSHOTS {
 		Version::objects()
@@ -197,3 +189,19 @@ pub(crate) async fn revoke(tx: &mut AtomicTransaction, row: &Document) -> Result
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn version(row: &Document, audit: Audit<'_>) -> Version {
+	Version {
+		id: Uuid::new_v4(),
+		tenant: row.tenant.clone(),
+		document: ForeignKeyField::new(),
+		document_id: row.id,
+		revision: row.revision,
+		body: row.body.clone(),
+		metadata: row.metadata.clone(),
+		editor_kind: audit.editor_kind.into(),
+		reason: audit.reason.into(),
+		idempotency_key: audit.idempotency_key.into(),
+		created_at: row.updated_at,
+	}
+}

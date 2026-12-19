@@ -929,6 +929,8 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0074_merge_topology_and_model_relations"),
 	("knowledge", "0075_memory_documents"),
 	("knowledge", "0076_memory_documents_state"),
+	("knowledge", "0077_dreaming"),
+	("knowledge", "0078_dreaming_state"),
 ];
 
 async fn history_size() -> usize {
@@ -1027,7 +1029,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0181_merge_topology_and_model_relations"]
 	);
 	assert_eq!(head("execution"), ["0304_context_journals_state"]);
-	assert_eq!(head("knowledge"), ["0076_memory_documents_state"]);
+	assert_eq!(head("knowledge"), ["0078_dreaming_state"]);
 	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
 	assert_eq!(
 		head("marketplace"),
@@ -1044,7 +1046,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		182
+		183
 	);
 	let tables = migrations
 		.iter()
@@ -3190,7 +3192,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		182
+		183
 	);
 }
 

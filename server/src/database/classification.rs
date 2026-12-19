@@ -420,6 +420,8 @@ pub const TABLES: &[Table] = &[
 	table("knowledge", "memory_documents", TenantOwned),
 	table("knowledge", "memory_document_versions", TenantOwned),
 	table("knowledge", "memory_amendments", TenantOwned),
+	table("knowledge", "memory_dreaming_routes", TenantOwned),
+	table("knowledge", "memory_dreaming_usage", TenantOwned),
 	table("knowledge", "memory_sources", TenantOwned),
 	table("knowledge", "memory_sharing_grants", TenantOwned),
 	table("knowledge", "memory_document_sources", TenantOwned),

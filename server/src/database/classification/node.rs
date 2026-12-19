@@ -209,7 +209,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"semantic_points" => Link("entry_id", Entry),
 		"memory_document_versions" | "memory_document_sources" | "memory_amendments" => Link("document_id", MemoryDocument),
 		// Canonical identities, grants and fences must survive removal of a target Node.
-		"memory_sources" | "memory_sharing_grants" | "memory_revocation_fences" => Shared,
+		"memory_dreaming_routes" | "memory_dreaming_usage" | "memory_sources" | "memory_sharing_grants" | "memory_revocation_fences" => Shared,
 		"memory_bank_decay"
 		| "memory_bank_settings"
 		| "memory_units"
