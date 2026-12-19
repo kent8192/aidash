@@ -2611,6 +2611,132 @@ impl Store {
 		if t.status != crate::domain::TaskStatus::Running {
 			return Err(Error::Conflict("only a running task can complete".into()));
 		}
+		if !impossible
+			&& (t
+				.requirements
+				.get("script_output_schema")
+				.is_some_and(serde_json::Value::is_object)
+				|| t.requirements
+					.get("script_event_key")
+					.and_then(serde_json::Value::as_str)
+					.is_some())
+		{
+			let schema = t
+				.requirements
+				.get("script_output_schema")
+				.filter(|value| value.is_object());
+			match crate::apps::collections::app_api_script::verify_agent_completion_output(
+				&completion.text,
+				schema,
+			) {
+				crate::apps::collections::app_api_script::CompletionCheck::Accepted(value) => {
+					if let Some(event_key) = t
+						.requirements
+						.get("script_event_key")
+						.and_then(serde_json::Value::as_str)
+					{
+						use crate::apps::workspaces::repositories::{
+							duties as duty_repo, duty_events as duty_event_repo,
+						};
+						use aidash_domain::duties::events::{DutyEvent, EventOutcome, EventSource};
+						let thread_row = crate::database::native::query(
+							&reinhardt::query::Query::select()
+								.columns(["tenant", "node"].map(reinhardt::query::Alias::new))
+								.from(reinhardt::query::Alias::new("threads"))
+								.and_where(
+									reinhardt::query::Expr::col("id")
+										.eq(reinhardt::query::Expr::value(t.thread_id)),
+								)
+								.to_string(reinhardt::query::PostgresQueryBuilder),
+						)
+						.fetch_optional(&mut **tx)
+						.await?;
+						if let Some(row) = thread_row {
+							let tenant: String = row.try_get("tenant")?;
+							let node: String = row.try_get("node")?;
+							let cause =
+								duty_event_repo::resolve_cause(&mut **tx, &tenant, t.id).await?;
+							let too_deep =
+								cause.chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
+							let event_id = Uuid::new_v5(
+								&Uuid::NAMESPACE_OID,
+								format!("agent.completed:{}:{event_key}", t.id).as_bytes(),
+							);
+							let now = chrono::Utc::now();
+							let payload = serde_json::json!({
+								"task_id": t.id,
+								"event_key": event_key,
+								"output": value,
+							});
+							for sub in duty_event_repo::topic_subscribers(
+								&mut **tx,
+								&tenant,
+								&node,
+								"agent.completed",
+							)
+							.await?
+							{
+								let Some(duty) =
+									duty_repo::load(&mut **tx, &tenant, sub.duty_id, true).await?
+								else {
+									continue;
+								};
+								if duty_event_repo::has_event_id(
+									&mut **tx, &tenant, duty.id, event_id,
+								)
+								.await?
+								{
+									continue;
+								}
+								let event = DutyEvent {
+									id: Uuid::now_v7(),
+									duty_id: duty.id,
+									trigger_id: sub.trigger_id,
+									seq: 0,
+									source: EventSource::Topic,
+									topic: Some("agent.completed".to_owned()),
+									event_key: Some(event_key.to_owned()),
+									event_id,
+									cause_task_id: cause.cause_task_id,
+									cause_duty_id: cause.cause_duty_id,
+									chain_depth: cause.chain_depth,
+									redelivered_from: None,
+									attempts: 0,
+									next_retry_at: None,
+									received_at: now,
+									payload: payload.clone(),
+									payload_visible: false,
+									outcome: if too_deep {
+										EventOutcome::Skipped
+									} else {
+										EventOutcome::Pending
+									},
+									reason: too_deep.then(|| {
+										aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()
+									}),
+									task_id: None,
+									router: None,
+								};
+								duty_event_repo::insert_event(
+									&mut **tx,
+									&tenant,
+									duty.thread_id,
+									&event,
+									None,
+									duty_event_repo::StorageCheck::Refuse,
+								)
+								.await?;
+							}
+						}
+					}
+				}
+				crate::apps::collections::app_api_script::CompletionCheck::Mismatch {
+					feedback,
+				} => {
+					return Err(Error::Unprocessable(feedback));
+				}
+			}
+		}
 		// After the key replay above, so a replayed completion abandons nothing.
 		// A child handed over since the Run looked is kept and then blocks the
 		// completion below, which rolls these abandonments back with it.

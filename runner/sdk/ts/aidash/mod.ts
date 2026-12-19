@@ -18,9 +18,7 @@ import {
 import { getHelp, HELP_TOPICS } from "./help.ts";
 import type {
   AgentCallOptions,
-  AgentRunResult,
   AgentStartOptions,
-  AgentStartResult,
   AggregateRow,
   AggregateSpec,
   AidashDataQueryOptions,
@@ -30,12 +28,14 @@ import type {
   DriveContentOptions,
   EventCancelOptions,
   EventCancelResult,
-  EventScheduleResult,
+  EventEmitResult,
   EventSendLaterOptions,
   EventSendOptions,
-  EventSendResult,
+  GenerateModelOptions,
+  GenerateWithModelResult,
   JsonObject,
   JsonSchema,
+  LogLevel,
   MeInfo,
   NotifyResult,
   RecordAggregateOptions,
@@ -48,6 +48,13 @@ import type {
   RecordVersionsOptions,
   RecordWriteOptions,
   RecordWriteResult,
+  ScriptAgentResult,
+  ScriptCallResult,
+  ScriptToolInfo,
+  ToolCallOptions,
+  ToolGetOptions,
+  WriteLogOptions,
+  WriteLogResult,
 } from "./types.ts";
 
 export {
@@ -569,136 +576,138 @@ export const data = {
     queryDataKind("settings", options, DEFAULT_OBJECT_SELECTION),
 };
 
-/** Event publishing and scheduling operations. */
+/** Event publishing and scheduling operations matching `emitEvent` / `cancelEvent`. */
 export const events = {
   async send(
     topic: string,
     payload: unknown,
     options: EventSendOptions = {},
-  ): Promise<EventSendResult> {
-    if (!topic) {
+  ): Promise<EventEmitResult> {
+    if (!topic.trim()) {
       throw new AidashError("topic is required", { code: "INVALID" });
     }
     const client = getClient();
-    const res = await client.graphql<{ sendEvent: EventSendResult }>(
-      `mutation SendEvent(
-        $node: String,
+    const res = await client.graphql<{ emitEvent: EventEmitResult }>(
+      `mutation EmitEvent(
+        $node: String!,
         $topic: String!,
         $payload: JSON!,
         $key: String,
-        $idempotencyKey: String
+        $deliverAt: String
       ) {
-        sendEvent(
+        emitEvent(
           node: $node,
           topic: $topic,
           payload: $payload,
           key: $key,
-          idempotencyKey: $idempotencyKey
+          deliverAt: $deliverAt
         ) {
-          id
-          topic
-          status
+          eventId
+          delayed
+          deliverAt
+          receivers
         }
       }`,
       {
-        node: client.resolveNode(options.node, false),
+        node: client.resolveNode(options.node, true),
         topic,
         payload,
         key: options.key,
-        idempotencyKey: options.idempotencyKey,
       },
       options.idempotencyKey,
     );
-    return res.sendEvent;
+    return res.emitEvent;
   },
 
   async sendLater(
     topic: string,
     payload: unknown,
-    options: EventSendLaterOptions = {},
-  ): Promise<EventScheduleResult> {
-    if (!topic) {
+    options: EventSendLaterOptions,
+  ): Promise<EventEmitResult> {
+    if (!topic.trim()) {
       throw new AidashError("topic is required", { code: "INVALID" });
     }
-    const hasDelay = options.delaySeconds !== undefined;
-    const hasRunAt = options.runAt !== undefined;
-    if (hasDelay === hasRunAt) {
-      throw new AidashError("specify exactly one of delaySeconds or runAt", {
+    if (!options.key || !options.key.trim() || options.key.includes("\0")) {
+      throw new AidashError("key is required for delayed events", {
         code: "INVALID",
       });
     }
-    if (hasDelay && (options.delaySeconds as number) < 0) {
-      throw new AidashError("delaySeconds must be non-negative", {
-        code: "INVALID",
-      });
+    const hasDelay = options.delaySeconds !== undefined;
+    const hasDeliverAt = options.deliverAt !== undefined;
+    if (hasDelay === hasDeliverAt) {
+      throw new AidashError(
+        "specify exactly one of delaySeconds or deliverAt",
+        { code: "INVALID" },
+      );
+    }
+    let resolvedDeliverAt: string;
+    if (hasDelay) {
+      const secs = options.delaySeconds as number;
+      if (!Number.isInteger(secs) || secs < 0) {
+        throw new AidashError("delaySeconds must be a non-negative integer", {
+          code: "INVALID",
+        });
+      }
+      resolvedDeliverAt = new Date(Date.now() + secs * 1000).toISOString();
+    } else {
+      resolvedDeliverAt = options.deliverAt as string;
     }
     const client = getClient();
-    const res = await client.graphql<{ sendEventLater: EventScheduleResult }>(
-      `mutation SendEventLater(
-        $node: String,
+    const res = await client.graphql<{ emitEvent: EventEmitResult }>(
+      `mutation EmitEvent(
+        $node: String!,
         $topic: String!,
         $payload: JSON!,
-        $delaySeconds: Int,
-        $runAt: String,
         $key: String,
-        $idempotencyKey: String
+        $deliverAt: String
       ) {
-        sendEventLater(
+        emitEvent(
           node: $node,
           topic: $topic,
           payload: $payload,
-          delaySeconds: $delaySeconds,
-          runAt: $runAt,
           key: $key,
-          idempotencyKey: $idempotencyKey
+          deliverAt: $deliverAt
         ) {
-          id
-          topic
-          status
-          runAt
+          eventId
+          delayed
+          deliverAt
+          receivers
         }
       }`,
       {
-        node: client.resolveNode(options.node, false),
+        node: client.resolveNode(options.node, true),
         topic,
         payload,
-        delaySeconds: options.delaySeconds,
-        runAt: options.runAt,
         key: options.key,
-        idempotencyKey: options.idempotencyKey,
+        deliverAt: resolvedDeliverAt,
       },
       options.idempotencyKey,
     );
-    return res.sendEventLater;
+    return res.emitEvent;
   },
 
   async cancel(
-    id: string,
+    topic: string,
+    key: string,
     options: EventCancelOptions = {},
   ): Promise<EventCancelResult> {
-    if (!id) {
-      throw new AidashError("event id is required", { code: "INVALID" });
+    if (!topic.trim()) {
+      throw new AidashError("topic is required", { code: "INVALID" });
+    }
+    if (!key || !key.trim() || key.includes("\0")) {
+      throw new AidashError("key is required", { code: "INVALID" });
     }
     const client = getClient();
     const res = await client.graphql<{ cancelEvent: EventCancelResult }>(
-      `mutation CancelEvent(
-        $node: String,
-        $id: ID!,
-        $idempotencyKey: String
-      ) {
-        cancelEvent(
-          node: $node,
-          id: $id,
-          idempotencyKey: $idempotencyKey
-        ) {
-          id
+      `mutation CancelEvent($node: String!, $topic: String!, $key: String!) {
+        cancelEvent(node: $node, topic: $topic, key: $key) {
           cancelled
         }
       }`,
       {
-        node: client.resolveNode(options.node, false),
-        id,
-        idempotencyKey: options.idempotencyKey,
+        node: client.resolveNode(options.node, true),
+        topic,
+        key,
       },
       options.idempotencyKey,
     );
@@ -706,12 +715,53 @@ export const events = {
   },
 };
 
-/** Invoke pinned registered Script tools. */
+/** Inspect and invoke pinned registered Script tools (`scriptTool`, `callScriptTool`). */
 export const tools = {
+  async get(
+    id: string,
+    version: string,
+    options: ToolGetOptions = {},
+  ): Promise<ScriptToolInfo> {
+    if (!id) {
+      throw new AidashError("script tool id is required", { code: "INVALID" });
+    }
+    if (!version) {
+      throw new AidashError("script tool version is required", {
+        code: "INVALID",
+      });
+    }
+    const client = getClient();
+    const res = await client.graphql<{ scriptTool: ScriptToolInfo }>(
+      `query ScriptTool($node: String!, $id: String!, $version: String!) {
+        scriptTool(node: $node, id: $id, version: $version) {
+          id
+          version
+          language
+          replay
+          declaredEffects
+          pure
+          inputSchema
+          outputSchema
+          image
+          bundledApp
+          dependencies
+          tests
+        }
+      }`,
+      {
+        node: client.resolveNode(options.node, true),
+        id,
+        version,
+      },
+    );
+    return res.scriptTool;
+  },
+
   async call(
     ref: string,
     input: unknown,
     idempotencyKey?: string,
+    options: ToolCallOptions = {},
   ): Promise<unknown> {
     if (!ref) {
       throw new AidashError("tool ref is required (e.g. name@version)", {
@@ -719,45 +769,81 @@ export const tools = {
       });
     }
     const client = getClient();
-    const res = await client.graphql<{ callTool: Record<string, unknown> }>(
-      `mutation CallTool(
-        $ref: String!,
+    const res = await client.graphql<{ callScriptTool: ScriptCallResult }>(
+      `mutation CallScriptTool(
+        $node: String!,
+        $toolRef: String!,
         $input: JSON!,
-        $idempotencyKey: String
+        $idempotencyKey: String,
+        $callChain: [String!]!
       ) {
-        callTool(
-          ref: $ref,
+        callScriptTool(
+          node: $node,
+          toolRef: $toolRef,
           input: $input,
-          idempotencyKey: $idempotencyKey
+          idempotencyKey: $idempotencyKey,
+          callChain: $callChain
         ) {
-          output
-          version
           invocationId
+          tool
+          status
+          deduplicated
+          replay
+          imageDigest
+          output
+          error
+          logs
         }
       }`,
-      { ref, input, idempotencyKey },
+      {
+        node: client.resolveNode(options.node, true),
+        toolRef: ref,
+        input,
+        idempotencyKey,
+        callChain: options.callChain ?? [],
+      },
       idempotencyKey,
     );
-    const result = res.callTool;
-    return result && typeof result === "object" && "output" in result
-      ? result.output
-      : result;
+    const result = res.callScriptTool;
+    if (result && typeof result === "object") {
+      if (result.output !== null && result.output !== undefined) {
+        return result.output;
+      }
+      if (
+        "output" in result &&
+        result.status === "completed" &&
+        result.error === null
+      ) {
+        return null;
+      }
+    }
+    return result;
   },
 };
 
-/** Single-shot catalog-approved model invocation with deterministic mock support. */
+/** Single-shot catalog-approved model invocation (`generateWithModel`) with mock support. */
 export const model = {
   async generate(
     modelName: string,
     input: unknown,
     schema?: JsonSchema,
     idempotencyKey?: string,
+    options: GenerateModelOptions = {},
   ): Promise<unknown> {
     if (!modelName) {
       throw new AidashError(
         "model name is required (there is no default model)",
         { code: "INVALID" },
       );
+    }
+    if (
+      options.maxOutputTokens !== undefined &&
+      (!Number.isInteger(options.maxOutputTokens) ||
+        options.maxOutputTokens <= 0)
+    ) {
+      throw new AidashError("maxOutputTokens must be a positive integer", {
+        code: "INVALID",
+      });
     }
     const mock = tryConsumeMockModel(modelName);
     if (mock.mocked) {
@@ -767,155 +853,173 @@ export const model = {
       return mock.value;
     }
     const client = getClient();
+    const gqlInput: Record<string, unknown> = {
+      node: client.resolveNode(options.node, true),
+      model: modelName,
+      input,
+    };
+    if (options.instructions !== undefined) {
+      gqlInput.instructions = options.instructions;
+    }
+    if (schema !== undefined) {
+      gqlInput.schema = schema;
+    }
+    if (options.maxOutputTokens !== undefined) {
+      gqlInput.maxOutputTokens = options.maxOutputTokens;
+    }
+    const effectiveRetryKey = options.retryKey ?? idempotencyKey;
+    if (effectiveRetryKey !== undefined) {
+      gqlInput.retryKey = effectiveRetryKey;
+    }
     const res = await client.graphql<{
-      generateModel: Record<string, unknown>;
+      generateWithModel: GenerateWithModelResult;
     }>(
-      `mutation GenerateModel(
-        $model: String!,
-        $input: JSON!,
-        $schema: JSON,
-        $idempotencyKey: String
-      ) {
-        generateModel(
-          model: $model,
-          input: $input,
-          schema: $schema,
-          idempotencyKey: $idempotencyKey
-        ) {
-          output
+      `mutation GenerateWithModel($input: GenerateWithModelInput!) {
+        generateWithModel(input: $input) {
+          modelCallId
           model
-          callId
+          text
+          structuredOutput
+          inputTokens
+          outputTokens
         }
       }`,
-      { model: modelName, input, schema, idempotencyKey },
-      idempotencyKey,
+      { input: gqlInput },
+      idempotencyKey ?? options.retryKey,
     );
-    const result = res.generateModel;
-    const output =
-      result && typeof result === "object" && "output" in result
-        ? result.output
-        : result;
+    const result = res.generateWithModel;
     if (schema !== undefined) {
+      const output =
+        result && typeof result === "object" ? result.structuredOutput : null;
       validateJsonSchema(output, schema);
+      return output;
     }
-    return output;
+    if (result && typeof result === "object") {
+      if (
+        result.structuredOutput !== null &&
+        result.structuredOutput !== undefined
+      ) {
+        return result.structuredOutput;
+      }
+      if ("text" in result) {
+        return result.text;
+      }
+    }
+    return result;
   },
 };
 
+const AGENT_RESULT_FIELDS = `
+taskId
+runId
+status
+eventTopic
+eventKey
+output
+outputText
+topologyParticipantAdded
+`;
+
 function validateAgentTarget(options: AgentCallOptions): void {
   const hasAgent = options.agent !== undefined;
-  const hasPolicy = options.policy !== undefined;
+  const hasPolicy = options.policyId !== undefined;
   if (hasAgent === hasPolicy) {
-    throw new AidashError("specify either agent or policy, not both", {
+    throw new AidashError("specify either agent or policyId, not both", {
       code: "INVALID",
     });
-  }
-  if (hasPolicy && options.draft === undefined) {
-    throw new AidashError(
-      "draft is required when running a Generated Agent via policy",
-      { code: "INVALID" },
-    );
   }
   if (hasAgent && options.draft !== undefined) {
-    throw new AidashError("draft is only valid with policy, not with agent", {
+    throw new AidashError("draft is only valid with policyId, not with agent", {
       code: "INVALID",
     });
+  }
+  if (!options.title) {
+    throw new AidashError("title is required", { code: "INVALID" });
+  }
+  if (!options.prompt) {
+    throw new AidashError("prompt is required", { code: "INVALID" });
   }
 }
 
-/** Run or start approved Registry Agents and Generated Agents. */
-export const agent = {
-  async run(options: AgentCallOptions): Promise<AgentRunResult> {
-    validateAgentTarget(options);
-    const client = getClient();
-    const res = await client.graphql<{ runAgent: AgentRunResult }>(
-      `mutation RunAgent(
-        $agent: String,
-        $policy: String,
-        $draft: JSON,
-        $input: JSON,
-        $schema: JSON,
-        $node: String,
-        $idempotencyKey: String
-      ) {
-        runAgent(
-          agent: $agent,
-          policy: $policy,
-          draft: $draft,
-          input: $input,
-          schema: $schema,
-          node: $node,
-          idempotencyKey: $idempotencyKey
-        ) {
-          runId
-          output
-          status
-        }
-      }`,
-      {
-        agent: options.agent,
-        policy: options.policy,
-        draft: options.draft,
-        input: options.input,
-        schema: options.schema,
-        node: client.resolveNode(options.node, false),
-        idempotencyKey: options.idempotencyKey,
-      },
-      options.idempotencyKey,
-    );
-    if (
-      options.schema !== undefined &&
-      res.runAgent &&
-      "output" in res.runAgent
-    ) {
-      validateJsonSchema(res.runAgent.output, options.schema);
-    }
-    return res.runAgent;
-  },
+function buildAgentInput(
+  node: string,
+  options: AgentCallOptions,
+): Record<string, unknown> {
+  const gqlInput: Record<string, unknown> = {
+    node,
+    title: options.title,
+    prompt: options.prompt,
+  };
+  if (options.agent !== undefined) gqlInput.agent = options.agent;
+  if (options.policyId !== undefined) gqlInput.policyId = options.policyId;
+  if (options.reason !== undefined) gqlInput.reason = options.reason;
+  if (options.draft !== undefined) gqlInput.draft = options.draft;
+  if (options.outputSchema !== undefined) {
+    gqlInput.outputSchema = options.outputSchema;
+  }
+  if (options.eventKey !== undefined) gqlInput.eventKey = options.eventKey;
+  if (options.threadId !== undefined) gqlInput.threadId = options.threadId;
+  if (options.idempotencyKey !== undefined) {
+    gqlInput.idempotencyKey = options.idempotencyKey;
+  }
+  return gqlInput;
+}
 
-  async start(options: AgentStartOptions): Promise<AgentStartResult> {
+/** Run or start approved Registry Agents and Generated Agents (`runAgent`, `startAgent`). */
+export const agent = {
+  async run(options: AgentCallOptions): Promise<ScriptAgentResult> {
     validateAgentTarget(options);
-    if (!options.key) {
-      throw new AidashError("key is required for agent.start", {
+    if (
+      options.timeoutSecs !== undefined &&
+      (!Number.isInteger(options.timeoutSecs) || options.timeoutSecs <= 0)
+    ) {
+      throw new AidashError("timeoutSecs must be a positive integer", {
         code: "INVALID",
       });
     }
     const client = getClient();
-    const res = await client.graphql<{ startAgent: AgentStartResult }>(
-      `mutation StartAgent(
-        $agent: String,
-        $policy: String,
-        $draft: JSON,
-        $key: String!,
-        $input: JSON,
-        $schema: JSON,
-        $node: String,
-        $idempotencyKey: String
-      ) {
-        startAgent(
-          agent: $agent,
-          policy: $policy,
-          draft: $draft,
-          key: $key,
-          input: $input,
-          schema: $schema,
-          node: $node,
-          idempotencyKey: $idempotencyKey
-        ) {
-          runId
-          key
-          status
+    const res = await client.graphql<{ runAgent: ScriptAgentResult }>(
+      `mutation RunAgent($input: ScriptAgentCallInput!, $timeoutSecs: Int) {
+        runAgent(input: $input, timeoutSecs: $timeoutSecs) {
+          ${AGENT_RESULT_FIELDS}
         }
       }`,
       {
-        agent: options.agent,
-        policy: options.policy,
-        draft: options.draft,
-        key: options.key,
-        input: options.input,
-        schema: options.schema,
-        node: client.resolveNode(options.node, false),
-        idempotencyKey: options.idempotencyKey,
+        input: buildAgentInput(client.resolveNode(options.node, true), options),
+        timeoutSecs: options.timeoutSecs,
+      },
+      options.idempotencyKey,
+    );
+    if (
+      options.outputSchema !== undefined &&
+      res.runAgent &&
+      "output" in res.runAgent
+    ) {
+      validateJsonSchema(res.runAgent.output, options.outputSchema);
+    }
+    return res.runAgent;
+  },
+
+  async start(options: AgentStartOptions): Promise<ScriptAgentResult> {
+    validateAgentTarget(options);
+    if (
+      !options.eventKey ||
+      !options.eventKey.trim() ||
+      options.eventKey.includes("\0")
+    ) {
+      throw new AidashError("eventKey is required for agent.start", {
+        code: "INVALID",
+      });
+    }
+    const client = getClient();
+    const res = await client.graphql<{ startAgent: ScriptAgentResult }>(
+      `mutation StartAgent($input: ScriptAgentCallInput!) {
+        startAgent(input: $input) {
+          ${AGENT_RESULT_FIELDS}
+        }
+      }`,
+      {
+        input: buildAgentInput(client.resolveNode(options.node, true), options),
       },
       options.idempotencyKey,
     );
@@ -955,7 +1059,7 @@ export async function me(): Promise<MeInfo> {
 }
 
 function emitLog(
-  level: "debug" | "info" | "warn" | "error",
+  level: LogLevel,
   message: string,
   fields?: Record<string, unknown>,
 ): void {
@@ -968,7 +1072,10 @@ function emitLog(
   console.error(JSON.stringify(record));
 }
 
-/** Structured JSON logs written to stderr (stdout stays pure JSON). */
+const MAX_LOG_MESSAGE_BYTES = 8192;
+const textEncoder = new TextEncoder();
+
+/** Structured JSON logs written to stderr or recorded via GraphQL `writeLog`. */
 export const log = {
   debug: (message: string, fields?: Record<string, unknown>) =>
     emitLog("debug", message, fields),
@@ -978,4 +1085,38 @@ export const log = {
     emitLog("warn", message, fields),
   error: (message: string, fields?: Record<string, unknown>) =>
     emitLog("error", message, fields),
+  async write(
+    level: LogLevel,
+    message: string,
+    options: WriteLogOptions = {},
+  ): Promise<WriteLogResult> {
+    if (
+      !message ||
+      textEncoder.encode(message).length > MAX_LOG_MESSAGE_BYTES ||
+      message.includes("\0")
+    ) {
+      throw new AidashError(
+        `log message must be 1..=${MAX_LOG_MESSAGE_BYTES} bytes without NUL`,
+        { code: "INVALID" },
+      );
+    }
+    const gqlInput: Record<string, unknown> = { level, message };
+    if (options.invocationId !== undefined) {
+      gqlInput.invocationId = options.invocationId;
+    }
+    if (options.fields !== undefined) {
+      gqlInput.fields = options.fields;
+    }
+    const client = getClient();
+    const res = await client.graphql<{ writeLog: WriteLogResult }>(
+      `mutation WriteLog($input: WriteLogInput!) {
+        writeLog(input: $input) {
+          recorded
+          timestamp
+        }
+      }`,
+      { input: gqlInput },
+    );
+    return res.writeLog;
+  },
 };

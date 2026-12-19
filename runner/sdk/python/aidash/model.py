@@ -19,22 +19,15 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
 _ENVELOPE_KEYS = frozenset({"model", "output", "response", "text", "error"})
 _MOCK_STATE: dict[str, Any] = {"raw": None, "index": 0, "by_model": {}}
 
-_MUTATION_GENERATE_MODEL = """
-mutation GenerateModel(
-  $model: String!,
-  $input: JSON!,
-  $schema: JSON,
-  $idempotencyKey: String
-) {
-  generateModel(
-    model: $model,
-    input: $input,
-    schema: $schema,
-    idempotencyKey: $idempotencyKey
-  ) {
-    output
+_MUTATION_GENERATE_WITH_MODEL = """
+mutation GenerateWithModel($input: GenerateWithModelInput!) {
+  generateWithModel(input: $input) {
+    modelCallId
     model
-    callId
+    text
+    structuredOutput
+    inputTokens
+    outputTokens
   }
 }
 """
@@ -396,6 +389,10 @@ def generate(
     schema: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
     *,
+    node: str | None = None,
+    instructions: str | None = None,
+    max_output_tokens: int | None = None,
+    retry_key: str | None = None,
     client: AppClient | None = None,
 ) -> Any:
     """Ask a named catalog-approved model one question with no tools or history (#1657).
@@ -406,6 +403,10 @@ def generate(
     """
     if not model or not isinstance(model, str):
         raise AidashError("model name is required (there is no default model)", code="INVALID")
+    if max_output_tokens is not None and (
+        not _is_int(max_output_tokens) or max_output_tokens <= 0
+    ):
+        raise AidashError("max_output_tokens must be a positive integer", code="INVALID")
 
     mock_raw = os.environ.get("AIDASH_SDK_MOCK_MODELS")
     if mock_raw is not None:
@@ -415,18 +416,32 @@ def generate(
         return output
 
     c = client or get_client()
-    variables = {
+    gql_input: dict[str, Any] = {
+        "node": c.resolve_node(node, required=True),
         "model": model,
         "input": input,
-        "schema": schema,
-        "idempotencyKey": idempotency_key,
     }
-    result = c.graphql(
-        _MUTATION_GENERATE_MODEL,
-        variables,
-        idempotency_key=idempotency_key,
-    )["generateModel"]
-    output = result.get("output") if isinstance(result, dict) and "output" in result else result
+    if instructions is not None:
+        gql_input["instructions"] = instructions
     if schema is not None:
+        gql_input["schema"] = schema
+    if max_output_tokens is not None:
+        gql_input["maxOutputTokens"] = max_output_tokens
+    effective_retry_key = retry_key if retry_key is not None else idempotency_key
+    if effective_retry_key is not None:
+        gql_input["retryKey"] = effective_retry_key
+    result = c.graphql(
+        _MUTATION_GENERATE_WITH_MODEL,
+        {"input": gql_input},
+        idempotency_key=idempotency_key or retry_key,
+    )["generateWithModel"]
+    if schema is not None:
+        output = result.get("structuredOutput") if isinstance(result, dict) else None
         validate_json_schema(output, schema)
-    return output
+        return output
+    if isinstance(result, dict):
+        if result.get("structuredOutput") is not None:
+            return result["structuredOutput"]
+        if "text" in result:
+            return result["text"]
+    return result

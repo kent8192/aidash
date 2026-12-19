@@ -38,6 +38,7 @@ ALLOWED_DENO_ENV_VARS = (
     "NO_PROXY",
     "AIDASH_API_URL",
     "AIDASH_APP_TOKEN",
+    "AIDASH_NODE",
     "AIDASH_SDK_MOCK_MODELS",
 )
 SUPPORTED_LANGUAGES = frozenset({"python", "shell", "typescript"})

@@ -142,37 +142,78 @@ export interface NotifyResult {
   createdAt: string;
 }
 
-/** Result returned by `events.send(...)`. */
-export interface EventSendResult {
-  id: string;
-  topic: string;
-  status: string;
+/** Result returned by `events.send(...)` and `events.sendLater(...)` (`emitEvent`). */
+export interface EventEmitResult {
+  eventId: string;
+  delayed: boolean;
+  deliverAt: string | null;
+  receivers: number;
 }
 
-/** Result returned by `events.sendLater(...)`. */
-export interface EventScheduleResult extends EventSendResult {
-  runAt: string | null;
-}
-
-/** Result returned by `events.cancel(...)`. */
+/** Result returned by `events.cancel(...)` (`cancelEvent`). */
 export interface EventCancelResult {
-  id: string;
   cancelled: boolean;
 }
 
-/** Result returned by `agent.run(...)`. */
-export interface AgentRunResult {
-  runId: string;
-  output: unknown;
-  status: string;
+/** Metadata returned by `tools.get(...)` (`scriptTool`). */
+export interface ScriptToolInfo {
+  id: string;
+  version: string;
+  language: string;
+  replay: string;
+  declaredEffects: string[];
+  pure: boolean;
+  inputSchema: JsonValue;
+  outputSchema: JsonValue;
+  image: string | null;
+  bundledApp: string | null;
+  dependencies: JsonValue;
+  tests: JsonValue;
 }
 
-/** Result returned by `agent.start(...)`. */
-export interface AgentStartResult {
-  runId: string;
-  key: string;
+/** Result returned by `callScriptTool`. */
+export interface ScriptCallResult {
+  invocationId: string;
+  tool: string;
   status: string;
+  deduplicated: boolean;
+  replay: string;
+  imageDigest: string;
+  output: JsonValue | null;
+  error: string | null;
+  logs: JsonValue;
 }
+
+/** Result returned by `generateWithModel`. */
+export interface GenerateWithModelResult {
+  modelCallId: string;
+  model: string;
+  text: string;
+  structuredOutput: JsonValue | null;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+/** Result returned by `agent.run(...)` and `agent.start(...)` (`ScriptAgentResultObject`). */
+export interface ScriptAgentResult {
+  taskId: string;
+  runId: string | null;
+  status: string;
+  eventTopic: string | null;
+  eventKey: string | null;
+  output: JsonValue | null;
+  outputText: string | null;
+  topologyParticipantAdded: boolean;
+}
+
+/** Result returned by `log.write(...)` (`writeLog`). */
+export interface WriteLogResult {
+  recorded: boolean;
+  timestamp: string;
+}
+
+/** Log level accepted by `writeLog`. */
+export type LogLevel = "debug" | "info" | "warn" | "error";
 
 /** Options shared by Collection Record operations. */
 export interface CollectionTargetOptions {
@@ -247,10 +288,13 @@ export interface EventSendOptions {
   idempotencyKey?: string;
 }
 
-/** Options for `events.sendLater`. */
-export interface EventSendLaterOptions extends EventSendOptions {
+/** Options for `events.sendLater` (`emitEvent` with `deliverAt`). */
+export interface EventSendLaterOptions {
+  node?: string;
+  key: string;
   delaySeconds?: number;
-  runAt?: string;
+  deliverAt?: string;
+  idempotencyKey?: string;
 }
 
 /** Options for `events.cancel`. */
@@ -259,23 +303,55 @@ export interface EventCancelOptions {
   idempotencyKey?: string;
 }
 
-/** Target specification for `agent.run` and `agent.start`. */
-export interface AgentCallOptions {
-  /** Registry Agent ref (mutually exclusive with `policy`). */
-  agent?: string;
-  /** Generation Policy name for a Generated Agent (mutually exclusive with `agent`). */
-  policy?: string;
-  /** Draft instructions/model/tools required when `policy` is set. */
-  draft?: JsonObject;
-  input?: unknown;
-  schema?: JsonSchema;
+/** Options for `tools.get`. */
+export interface ToolGetOptions {
   node?: string;
-  idempotencyKey?: string;
 }
 
-/** Options for `agent.start` (adds required event correlation `key`). */
-export interface AgentStartOptions extends AgentCallOptions {
-  key: string;
+/** Options for `tools.call`. */
+export interface ToolCallOptions {
+  node?: string;
+  callChain?: string[];
+}
+
+/** Options for `model.generate` (`GenerateWithModelInput`). */
+export interface GenerateModelOptions {
+  node?: string;
+  instructions?: string;
+  maxOutputTokens?: number;
+  retryKey?: string;
+}
+
+/** Target specification for `agent.run` (`ScriptAgentCallInput`). */
+export interface AgentCallOptions {
+  /** Registry Agent pin (`<id>@<version>`, mutually exclusive with `policyId`). */
+  agent?: string;
+  /** Generation Policy id for a Generated Agent (mutually exclusive with `agent`). */
+  policyId?: string;
+  /** Required explanation when requesting a Generated Agent. */
+  reason?: string;
+  /** Optional Generation Policy draft JSON (valid only with `policyId`). */
+  draft?: JsonObject;
+  title: string;
+  prompt: string;
+  outputSchema?: JsonSchema;
+  eventKey?: string;
+  threadId?: string;
+  node?: string;
+  idempotencyKey?: string;
+  timeoutSecs?: number;
+}
+
+/** Options for `agent.start` (requires `eventKey` for `agent.completed`). */
+export interface AgentStartOptions
+  extends Omit<AgentCallOptions, "timeoutSecs"> {
+  eventKey: string;
+}
+
+/** Options for `log.write` (`WriteLogInput`). */
+export interface WriteLogOptions {
+  invocationId?: string;
+  fields?: JsonObject;
 }
 
 /** Client configuration overrides for `AppClient`. */

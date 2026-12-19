@@ -3334,7 +3334,11 @@ async fn tenant_admin_cannot_issue_credentials_for_builtin_agent_subjects(
 	#[from(common::runtime)] runtime: common::RuntimeFuture,
 ) {
 	let t = Team::new(runtime).await;
-	for id in aidash_domain::registry::bindings::builtin_agents::IDS {
+	for id in aidash_domain::registry::bindings::builtin_agents::IDS
+		.into_iter()
+		.chain(std::iter::once(
+			aidash_domain::registry::bindings::builtin_agents::SCRIPT_RUNNER_ID,
+		)) {
 		let subject = format!("aidash://{}/agents/{id}@1.0.0", t.node);
 		let (status, body) = t
 			.alice("POST", "/credentials", json!({"subject": subject}))

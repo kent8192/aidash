@@ -9,7 +9,7 @@ For live reference inside a Pod, run `aidash help <topic>` or call `help("topic"
 - Namespaces: `data`, `records`, `events`, `tools`, `model`, `agent`, `log`
 - Functions: `me`, `notify`, `help`, `getClient`, `validateJsonSchema`
 - Classes & constants: `AppClient`, `DEFAULT_API_URL`, `HELP_TOPICS`, `AidashError`, `GraphQLError`, `SchemaValidationError`
-- Types: exported via `export type * from "./types.ts"` (`JsonValue`, `JsonObject`, `JsonSchema`, `FieldValueType`, `SortDirection`, `AggregateOp`, `ChangeKind`, `SortSpec`, `GroupBySpec`, `AggregateSpec`, `EvidenceRef`, `RecordObject`, `RecordPage`, `WriteProvenance`, `RecordVersion`, `AggregateRow`, `RecordWriteResult`, `BatchOpOutcome`, `MeInfo`, `NotifyResult`, `EventSendResult`, `EventScheduleResult`, `EventCancelResult`, `AgentRunResult`, `AgentStartResult`, and option types).
+- Types: exported via `export type * from "./types.ts"` (`JsonValue`, `JsonObject`, `JsonSchema`, `FieldValueType`, `SortDirection`, `AggregateOp`, `ChangeKind`, `SortSpec`, `GroupBySpec`, `AggregateSpec`, `EvidenceRef`, `RecordObject`, `RecordPage`, `WriteProvenance`, `RecordVersion`, `AggregateRow`, `RecordWriteResult`, `BatchOpOutcome`, `MeInfo`, `NotifyResult`, `EventEmitResult`, `EventCancelResult`, `ScriptToolInfo`, `ScriptCallResult`, `GenerateWithModelResult`, `ScriptAgentResult`, `WriteLogResult`, `LogLevel`, and option types).
 
 ## Identity, logging, and notifications
 
@@ -27,6 +27,7 @@ await notify(
 
 - `me(): Promise<MeInfo>` — Returns `{ tenant, subject }`.
 - `log.{debug,info,warn,error}(message: string, fields?: Record<string, unknown>): void` — Writes structured JSON lines to **stderr** so stdout stays pure JSON.
+- `log.write(level: LogLevel, message: string, { invocationId?, fields? }?): Promise<WriteLogResult>` — Records a structured log via GraphQL `writeLog(input: WriteLogInput!)` returning `{ recorded, timestamp }`.
 - `notify(title: string, body: string, link?: string): Promise<NotifyResult>` — Notifies the acting person's bell (effect: `notify`). No recipient parameter exists.
 
 ## `data`
@@ -54,25 +55,26 @@ The 8 read-only Aidash data kinds sit beside `records` under `data`:
 
 ## `events`
 
-- `events.send(topic, payload, { node?, key?, idempotencyKey? }): Promise<EventSendResult>`
-- `events.sendLater(topic, payload, { delaySeconds? | runAt?, node?, key?, idempotencyKey? }): Promise<EventScheduleResult>` — Specify exactly one of `delaySeconds` or `runAt`.
-- `events.cancel(id, { node?, idempotencyKey? }): Promise<EventCancelResult>`
+- `events.send(topic, payload, { node?, key?, idempotencyKey? }): Promise<EventEmitResult>` — Calls GraphQL `emitEvent(node, topic, payload, key, deliverAt)` returning `{ eventId, delayed, deliverAt, receivers }`.
+- `events.sendLater(topic, payload, { key, delaySeconds? | deliverAt?, node?, idempotencyKey? }): Promise<EventEmitResult>` — Requires non-empty `key` and exactly one of `delaySeconds` or RFC 3339 `deliverAt`.
+- `events.cancel(topic, key, { node?, idempotencyKey? }): Promise<EventCancelResult>` — Calls GraphQL `cancelEvent(node, topic, key)` returning `{ cancelled }`.
 
 ## `tools`
 
-- `tools.call(ref, input, idempotencyKey?): Promise<unknown>` — Always pin an exact version ref such as `"normalize-invoice@1.2.0"`.
+- `tools.get(id, version, { node? }?): Promise<ScriptToolInfo>` — Calls GraphQL `scriptTool(node, id, version)` returning `{ id, version, language, replay, declaredEffects, pure, inputSchema, outputSchema, image, bundledApp, dependencies, tests }`.
+- `tools.call(ref, input, idempotencyKey?, { node?, callChain? }?): Promise<unknown>` — Always pin an exact version ref such as `"normalize-invoice@1.2.0"`. Calls GraphQL `callScriptTool(node, toolRef, input, idempotencyKey, callChain)` and selects `{ invocationId, tool, status, deduplicated, replay, imageDigest, output, error, logs }`. Returns `output` when present (or `null` if `status === "completed"` and `error === null`); otherwise returns the full `ScriptCallResult`.
 
 ## `model`
 
-- `model.generate(modelName, input, schema?, idempotencyKey?): Promise<unknown>` — Single-shot call to a catalog-approved model (effect: `model:<name>`, no default model). Validates the response against `schema` when supplied.
+- `model.generate(modelName, input, schema?, idempotencyKey?, { node?, instructions?, maxOutputTokens?, retryKey? }?): Promise<unknown>` — Single-shot call to a catalog-approved model via GraphQL `generateWithModel(input: GenerateWithModelInput!)` (effect: `model:<name>`, no default model). `retryKey` defaults to `idempotencyKey`. Returns `structuredOutput` (validated against `schema`) when `schema` is supplied, or `text` otherwise.
 - When `AIDASH_SDK_MOCK_MODELS` is set (JSON array or `{ [model]: [...] }` map, optional envelope keys `model`, `output`, `response`, `text`, `error`), responses are consumed FIFO with zero network access and validated against `schema`.
 
 ## `agent`
 
-- `agent.run({ agent | (policy, draft), input?, schema?, node?, idempotencyKey? }): Promise<AgentRunResult>`
-- `agent.start({ key, agent | (policy, draft), input?, schema?, node?, idempotencyKey? }): Promise<AgentStartResult>` — Completion emits `agent.completed` under `key`.
+- `agent.run({ agent | policyId, reason?, draft?, title, prompt, outputSchema?, eventKey?, threadId?, node?, idempotencyKey?, timeoutSecs? }): Promise<ScriptAgentResult>` — Calls GraphQL `runAgent(input: ScriptAgentCallInput!, timeoutSecs)`.
+- `agent.start({ eventKey, agent | policyId, reason?, draft?, title, prompt, outputSchema?, threadId?, node?, idempotencyKey? }): Promise<ScriptAgentResult>` — Calls GraphQL `startAgent(input: ScriptAgentCallInput!)`; completion emits `agent.completed` under `eventKey`.
 
-Specify exactly one of `agent` or `policy` (`draft` is required with `policy` and disallowed with `agent`). Requires Declared Effect `agent:<name|policy>`. Human-approval Generation Policies are refused.
+Both return `{ taskId, runId, status, eventTopic, eventKey, output, outputText, topologyParticipantAdded }`. Specify exactly one of `agent` or `policyId` (`draft` is only valid with `policyId`). Requires Declared Effect `agent:<name|policy>`. Human-approval Generation Policies are refused.
 
 ## Environment variables
 
