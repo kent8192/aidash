@@ -798,6 +798,10 @@ _Avoid_: Tool selection, prompt policy
 A capability in a Run's Binding snapshot that current authority still permits the Run's model to find and describe. Being discoverable does not place its definition in a model request. A default capability whose prerequisite the Binding snapshot lacks, such as memory tools without a memory provider, is excluded from the snapshot and is never discoverable, so it can cause neither a call nor an Authority Pause.
 _Avoid_: Eligible binding, available tool
 
+**Pinned Skill**:
+A Skill copied for one Run when it starts; the Run reads only this copy. The Run's model names it by its Skill ID alone.
+_Avoid_: Skill snapshot
+
 **Exposure set**:
 The capability definitions and Skill bodies carried by one model request. Only a capability in the Exposure set can be invoked by its Model alias.
 _Avoid_: Active tools, visible tools, tool list
