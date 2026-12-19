@@ -23,58 +23,35 @@ async fn verify_dependencies(p: &Pair, deadline: std::time::Duration) -> reqwest
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn spent_home_memory_budget_pauses_the_remote_run_with_only_a_follow_up(
 	#[future(awt)]
-	#[with(true, false, false, true, (false, false, 32), true)]
+	#[with(true, false, false, true)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
 	p.step().await;
 	let semantic = p.semantic.as_ref().unwrap();
-	// This fixture retrieves native banks only. Fail the first bank's embedding;
-	// two attempts per cycle spend four durable calls across two manual retries.
-	for _ in 0..2 {
-		for _ in 0..2 {
-			semantic
-				.failure_at
-				.store(semantic.requests.lock().await.len() + 1, Ordering::Release);
-			p.step().await;
-			assert_eq!(
-				p.run().await.recovery.semantic_reason,
-				Some(aidash_domain::semantic::Failure::Unavailable)
-			);
-			advance_semantic_retry(&p).await;
-			sqlx::query(
-				&Query::update()
-					.table(Alias::new("memory_model_attempts"))
-					.value(
-						Alias::new("created_at"),
-						chrono::Utc::now() - chrono::Duration::hours(1),
-					)
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(p.a.store.pool.fixture_driver())
-			.await
-			.unwrap();
-		}
-		p.step().await;
-		assert_eq!(
-			p.run().await.recovery.semantic_reason,
-			Some(aidash_domain::semantic::Failure::RetriesExhausted)
-		);
-		let (status, body) = request(
-			&p.aa,
-			&p.token,
-			"POST",
-			&format!("/api/tasks/{}/remote-grants/{}/control", p.task, p.grant),
-			json!({"action":"resume"}),
-		)
-		.await;
-		assert_eq!(status, 200, "{body}");
-	}
-	// The provider is healthy, but the unchanged operation has no durable budget.
+	// Keyword recall has no embedding charge. Model an already exhausted
+	// Home ledger on the retry boundary, after losing its first peer reply.
+	*p.drop_reply.lock().await = Some("semantic.query".into());
+	p.step().await;
+	assert_eq!(p.run().await.recovery.retry.unwrap().count, 1);
+	let spent = sqlx::query(
+		&Query::update()
+			.table(Alias::new("semantic_remote_operations"))
+			.value(Alias::new("state"), "PAUSED")
+			.value(Alias::new("error"), "durable_memory_budget")
+			.value(Alias::new("receipt"), Option::<Value>::None)
+			.and_where(Expr::col("grant_id").eq(Expr::value(p.grant)))
+			.and_where(Expr::col("state").eq("READY"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(spent.rows_affected(), 1);
+	advance_semantic_retry(&p).await;
 	let before = semantic.requests.lock().await.len();
 	p.step().await;
 	let stopped = p.run().await;
@@ -191,11 +168,10 @@ async fn first_native_context(p: &Pair) -> Value {
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visible(
 	#[future(awt)]
-	#[with(true, false, false, true, (false, false, 2))]
+	#[with(true, false, false, true)]
 	scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
@@ -207,8 +183,12 @@ async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visibl
 			.unwrap()
 			.thread_id;
 	let route = format!("/api/threads/{thread}/memory/units/mutate");
+	// Each edge to a fact and its Journal costs two visits. Two distinct
+	// Journal ranges on the root bring the total to exactly 64.
 	let mut evidence = vec![];
-	for name in ["First exact-bound support", "Second exact-bound support"] {
+	for n in 0..31 {
+		let name = format!("Support {n}");
+		evidence.push(fixture["provenance"].clone());
 		let (status, body) = request(
 			&p.aa,
 			&p.token,
@@ -218,7 +198,7 @@ async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visibl
 				"operation_id":Uuid::now_v7(),"provider":fixture["provider"],"bank":fixture["bank"],
 				"changes":[{"operation":"add","id":Uuid::now_v7(),"content":{
 					"text":name,"kind":"world","learning":"fact","verification":"unverified",
-					"occurred":null,"entities":[],"evidence":[],"links":[]
+					"occurred":null,"entities":[],"evidence":evidence,"links":[]
 				}}]
 			}),
 		)
@@ -226,12 +206,14 @@ async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visibl
 		assert_eq!(status, 200, "{body}");
 		let saved: aidash_domain::memory::Mutated =
 			serde_json::from_value(body[0].clone()).unwrap();
-		evidence.push(saved.unit.evidence());
+		evidence = vec![serde_json::to_value(saved.unit.evidence()).unwrap()];
 	}
+	evidence.push(fixture["provenance"].clone());
+	evidence.push(json!({"kind":"journal_range","run_id":fixture["provenance"]["run_id"],"from_seq":2,"through_seq":2}));
 	let (status, body) = request(&p.aa, &p.token, "POST", &route, json!({
 		"operation_id":Uuid::now_v7(),"provider":fixture["provider"],"bank":fixture["bank"],
 		"changes":[{"operation":"correct","id":fixture["private"],"expected_revision":1,"content":{
-			"text":"Native private claim with exactly two provenance visits","kind":"world","learning":"fact",
+			"text":format!("Native private research claim with exactly 64 provenance visits {}",fixture["topic"].as_str().unwrap()),"kind":"world","learning":"fact",
 			"verification":"unverified","occurred":null,"entities":[],"evidence":evidence,"links":[]
 		}}]
 	})).await;
@@ -287,7 +269,6 @@ async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visibl
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn native_receipt_finalization_failure_rolls_back_all_grant_dependencies(
 	#[future(awt)]
@@ -407,7 +388,6 @@ async fn assert_receiver_native_cache_erased(p: &Pair) {
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn native_remote_context_cache_expiry_retries_physical_failure_after_adapter_recreation(
 	#[future(awt)]
@@ -543,9 +523,8 @@ async fn native_remote_context_cache_expiry_retries_physical_failure_after_adapt
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
-async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_inference(
+async fn ordinary_native_remote_context_uses_home_units_and_correction_stops_inference(
 	#[future(awt)]
 	#[with(true, false, false, true)]
 	scoped_pair: Pair,
@@ -567,7 +546,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 		assert_eq!(units.len(), 1);
 		assert_eq!(units[0]["id"], fixture[key]);
 		assert_eq!(units[0]["bank"], bank["bank"]);
-		assert_eq!(units[0]["content"]["verification"], "unverified");
+		assert_eq!(units[0]["content"]["verification"], "recorded");
 	}
 	assert_eq!(
 		receipt["binding"]["native"]["participant"]["bank"],
@@ -623,7 +602,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 		status, 200,
 		"an index rebuild must preserve canonical native context: {body}"
 	);
-	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/memory/units/mutate"), json!({"operation_id":Uuid::new_v4(), "provider":fixture["provider"], "bank":banks[1]["bank"], "changes":[{"operation":"delete", "id":fixture["shared"], "expected_revision":1}]})).await;
+	let (status, body) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/memory/units/mutate"), json!({"operation_id":Uuid::new_v4(), "provider":fixture["provider"], "bank":banks[1]["bank"], "changes":[{"operation":"correct", "id":fixture["shared"], "expected_revision":1,"content":corrected_shared(fixture)}]})).await;
 	assert_eq!(status, 200, "{body}");
 	p.step().await;
 	assert_eq!(
@@ -658,7 +637,11 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 	.await;
 	assert_eq!(status, 200, "{management}");
 	assert_eq!(management["semantic_reason"], "invalidated", "{management}");
-	sqlx::query(
+	// Correction invalidates the remote read immediately. Physical
+	// erasure is scheduled only by deletion of the current revision.
+	let (status,deleted) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/memory/units/mutate"), json!({"operation_id":Uuid::new_v4(),"provider":fixture["provider"],"bank":banks[1]["bank"],"changes":[{"operation":"delete","id":fixture["shared"],"expected_revision":2}]})).await;
+	assert_eq!(status, 200, "{deleted}");
+	let scheduled = sqlx::query(
 		&Query::update()
 			.table(Alias::new("memory_purge_jobs"))
 			.value(Alias::new("purge_after"), chrono::Utc::now())
@@ -671,6 +654,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 	.execute(p.a.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	assert_eq!(scheduled.rows_affected(), 1);
 	aidash_server::semantic::worker::sweep(&p.a.store)
 		.await
 		.unwrap();
@@ -693,9 +677,8 @@ async fn ordinary_native_remote_context_uses_home_units_and_deletion_stops_infer
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
-async fn generated_native_remote_context_has_fresh_home_identity_and_committed_origin_usage(
+async fn generated_native_remote_context_has_fresh_home_identity_and_no_keyword_charge(
 	#[future(awt)]
 	#[with(true, true, false, true)]
 	scoped_pair: Pair,
@@ -737,15 +720,9 @@ async fn generated_native_remote_context_has_fresh_home_identity_and_committed_o
 		.await
 		.unwrap();
 		assert!(
-			!usage.is_empty(),
-			"native recall must debit {}",
+			usage.is_empty(),
+			"keyword recall must not debit {}: {usage:?}",
 			node.config.deployment
-		);
-		assert!(
-			usage
-				.iter()
-				.all(|(state, reported)| state == "SETTLED" && *reported == Some(1)),
-			"{usage:?}"
 		);
 	}
 	let thread =
@@ -756,7 +733,7 @@ async fn generated_native_remote_context_has_fresh_home_identity_and_committed_o
 			.thread_id;
 	let (status,body) = request(&p.aa,&p.token,"POST",&format!("/api/threads/{thread}/memory/units/mutate"),
 		json!({"operation_id":Uuid::now_v7(),"provider":p.native.as_ref().unwrap()["provider"],"bank":banks[1]["bank"],
-			"changes":[{"operation":"delete","id":p.native.as_ref().unwrap()["shared"],"expected_revision":1}]})).await;
+			"changes":[{"operation":"correct","id":p.native.as_ref().unwrap()["shared"],"expected_revision":1,"content":corrected_shared(p.native.as_ref().unwrap())}]})).await;
 	assert_eq!(status, 200, "{body}");
 	p.step().await;
 	assert_eq!(p.run().await.control.as_str(), "PAUSED");
@@ -770,11 +747,10 @@ async fn generated_native_remote_context_has_fresh_home_identity_and_committed_o
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
-async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
+async fn native_remote_run_reads_reject_provenance_beyond_the_builtin_limit(
 	#[future(awt)]
-	#[with(true, false, false, true, (true, false, 32))]
+	#[with(true, false, false, true)]
 	scoped_pair: Pair,
 ) {
 	use aidash_domain::memory::{
@@ -782,8 +758,6 @@ async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 	};
 	let p = scoped_pair;
 	first_native_context(&p).await;
-	// This case isolates the declared provenance bound. Coverage makes its
-	// deliberate 1596-visit graph slower than the normal HTTP/peer deadlines.
 	let deadline = std::time::Duration::from_secs(180);
 	p.aa.context
 		.set_singleton(reinhardt::di::KeyedFactoryOutput::<
@@ -806,16 +780,16 @@ async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 		revision: 1,
 	};
 	let mut support = vec![original];
+	// With one Journal per fact this DAG costs 1, 3, 7, 13, 23, 39, 65.
 	let mut last = Uuid::nil();
-	// A Fibonacci DAG stays within the 16-unit bank while requiring 1596 visits.
-	for _ in 0..14 {
-		last = Uuid::now_v7();
+	for level in 1..=6 {
+		let next = Uuid::now_v7();
 		let mutation = Mutation {
 			operation_id: Uuid::now_v7(),
 			provider: provider.clone(),
 			bank: bank.clone(),
 			changes: vec![Change::Add {
-				id: last,
+				id: next,
 				content: Content {
 					text: "Current bounded Run provenance".into(),
 					kind: Kind::World,
@@ -824,7 +798,11 @@ async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 					mental_model: None,
 					occurred: None,
 					entities: vec![],
-					evidence: support.clone(),
+					evidence: support
+						.iter()
+						.cloned()
+						.chain([serde_json::from_value(fixture["provenance"].clone()).unwrap()])
+						.collect(),
 					links: vec![],
 				},
 			}],
@@ -837,6 +815,12 @@ async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 			serde_json::to_value(mutation).unwrap(),
 		)
 		.await;
+		if level == 6 {
+			assert_eq!(status, 400, "{body}");
+			assert!(body.to_string().contains("traversal"), "{body}");
+			break;
+		}
+		last = next;
 		assert_eq!(status, 200, "{body}");
 		let saved: Vec<aidash_domain::memory::Mutated> = serde_json::from_value(body).unwrap();
 		support.push(saved[0].unit.evidence());
@@ -862,8 +846,6 @@ async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 	.execute(p.a.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	// Exercise the Home peer verifier directly: a deliberate >1024-visit DAG
-	// isolates the policy boundary from the receiver's ten-second transport cap.
 	let response = verify_dependencies(&p, deadline)
 		.await
 		.send()
@@ -874,20 +856,19 @@ async fn native_remote_run_reads_use_the_pinned_provenance_limit_above_1024(
 	assert_eq!(status.as_u16(), 200, "{body}");
 	assert_eq!(
 		body["visible"], true,
-		"a valid graph above 1024 must remain disclosable at the Home boundary: {body}"
+		"the last admitted graph must remain disclosable at the Home boundary: {body}"
 	);
 	p.close().await;
 }
 
 #[rstest::rstest]
-#[ignore = "fixture registers retired native memory roles; see #1277"]
 #[tokio::test]
 async fn native_remote_journal_validates_admitted_reads_above_1024_and_checks_later_pages(
 	#[future(awt)]
 	#[with(true, false, false, true, (false, true, 32))]
 	scoped_pair: Pair,
 ) {
-	use aidash_domain::memory::{Bank, Change, Content, Mutation, Unit};
+	use aidash_domain::memory::{Bank, Change, Content, Mutation};
 	use aidash_server::apps::knowledge::services::native_memory as memory;
 	let p = scoped_pair;
 	// Isolate the lifetime read bound from the ordinary HTTP/peer deadlines,
@@ -913,7 +894,7 @@ async fn native_remote_journal_validates_admitted_reads_above_1024_and_checks_la
 	let bank: Bank = serde_json::from_value(fixture["bank"].clone()).unwrap();
 	let provider: aidash_domain::registry::EntityRef =
 		serde_json::from_value(fixture["provider"].clone()).unwrap();
-	let selected: Vec<_> = memory::list(
+	let last = memory::list(
 		&p.a.store,
 		&actor,
 		memory::ReadBank {
@@ -924,20 +905,19 @@ async fn native_remote_journal_validates_admitted_reads_above_1024_and_checks_la
 	.await
 	.unwrap()
 	.into_iter()
-	.filter(|unit| (1000..2025).contains(&unit.id.as_u128()))
-	.collect();
-	assert_eq!(selected.len(), 1025);
+	.find(|unit| unit.id == Uuid::from_u128(2024))
+	.unwrap();
 	// Model a grant's previous Runs through the same durable dependency schema.
 	let mut tx = p.a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	let mut insert = Query::insert();
 	insert
 		.into_table(Alias::new("memory_remote_reads"))
 		.columns(["grant_id", "unit_id", "revision", "tenant"].map(Alias::new));
-	for unit in &selected {
+	for id in 1000..2025 {
 		insert.values_panic([
 			reinhardt::query::IntoValue::into_value(p.grant),
-			reinhardt::query::IntoValue::into_value(unit.id),
-			reinhardt::query::IntoValue::into_value(unit.revision),
+			reinhardt::query::IntoValue::into_value(Uuid::from_u128(id)),
+			reinhardt::query::IntoValue::into_value(1_i64),
 			reinhardt::query::IntoValue::into_value("acme"),
 		]);
 	}
@@ -970,7 +950,7 @@ async fn native_remote_journal_validates_admitted_reads_above_1024_and_checks_la
 		.await
 		.unwrap();
 	assert_eq!(body["visible"], true, "{body}");
-	let last: &Unit = selected.last().unwrap();
+
 	memory::mutate(
 		&p.a.store,
 		&actor,
@@ -1003,4 +983,8 @@ async fn native_remote_journal_validates_admitted_reads_above_1024_and_checks_la
 		"a corrected later-page revision invalidates the grant: {body}"
 	);
 	p.close().await;
+}
+
+fn corrected_shared(fixture: &Value) -> Value {
+	json!({"text":"Revised Home research", "kind":"world","learning":"fact","verification":"recorded","occurred":null,"entities":[],"evidence":[fixture["provenance"]],"links":[]})
 }

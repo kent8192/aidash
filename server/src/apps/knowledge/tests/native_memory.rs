@@ -1487,7 +1487,6 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 }
 
 #[rstest]
-#[ignore = "synthetic Run lacks its execution context; see #1277"]
 #[tokio::test]
 async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results(
 	#[future] database: DatabaseFixture,
@@ -1633,7 +1632,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	.fetch_one(store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let context = json!({"binding_snapshot": probe_context["binding_snapshot"]});
+	let context = probe_context;
 	let id = Uuid::now_v7();
 	let pending = aidash_domain::run_state::encode(
 		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
@@ -1860,10 +1859,12 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 		bank: participant.bank.clone(),
 		action: memory::Action::Learn { run: proof.clone() },
 	};
+	let rejection = memory::operate(&store, &administrator(&store).await, operation)
+		.await
+		.unwrap_err();
 	assert!(
-		memory::operate(&store, &administrator(&store).await, operation.clone())
-			.await
-			.is_err()
+		matches!(&rejection,aidash_server::Error::Conflict(detail) if detail.contains("uncertain effects")),
+		"{rejection:?}"
 	);
 	assert!(
 		captured.lock().unwrap().is_empty(),
@@ -1899,12 +1900,114 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	};
 	let billed_before = spend("alice", None).await;
 
-	let outcome = memory::operate(&store, &administrator(&store).await, operation)
+	// Built-in Memory extracts offloaded Journal ranges automatically.
+	// Persist the complete result, including its tail, and the task as it
+	// was observed. Neither the UI preview nor a subsequent edit is input.
+	let canonical = async |table: &str, column: &str| {
+		sqlx::query_scalar::<_, serde_json::Value>(
+			&Query::select()
+				.column(Alias::new(column))
+				.from(Alias::new(table))
+				.and_where(Expr::col("run_id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(store.pool.fixture_driver())
+		.await
+		.unwrap()
+	};
+	let mut result = canonical("invocations", "result").await;
+	result["observed_task"] = canonical("run_task_snapshots", "body").await;
+	let event = json!({"kind":"tool","call":{"id":"canonical","name":"echo","arguments":{"input":"complete"}},"result":result});
+	let digest = aidash_domain::registry::rules::digest(&event);
+	let job = Uuid::now_v7();
+	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("run_context_events"))
+			.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(id))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value("appended"))
+					.expr(Expr::value(event))
+					.expr(Expr::value(digest))
+					.expr(Expr::value("acme"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let now = chrono::Utc::now();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("memory_engine_jobs"))
+			.columns(
+				[
+					"id",
+					"bank_id",
+					"provider_id",
+					"provider_version",
+					"kind",
+					"input",
+					"authority",
+					"state",
+					"attempts",
+					"next_attempt",
+					"created_at",
+					"updated_at",
+					"tenant",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(job))
+					.column(Alias::new("bank_id"))
+					.expr(Expr::value(builtin_memory().id))
+					.expr(Expr::value(builtin_memory().version))
+					.expr(Expr::value("learn"))
+					.expr(Expr::value(
+						json!({"kind":"offloaded_range","run":id,"from":1,"through":1}),
+					))
+					.expr(Expr::value(json!({"tenant":"acme","credential":credential.credential.id,"subject":"alice","subjects":["alice",claimant]})))
+					.expr(Expr::value("pending"))
+					.expr(Expr::value(0_i32))
+					.expr(Expr::value(now))
+					.expr(Expr::value(now))
+					.expr(Expr::value(now))
+					.expr(Expr::value("acme"))
+					.from(Alias::new("memory_units"))
+					.and_where(Expr::col("id").eq(Expr::value(source_id)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	aidash_server::semantic::worker::sweep(&store)
 		.await
 		.unwrap();
-	let memory::Outcome::Candidates(candidates) = outcome else {
-		panic!("learning must return review candidates")
-	};
+	let (state, error): (String, Option<String>) = sqlx::query_as(
+		&Query::select()
+			.columns(["state", "last_error_detail"].map(Alias::new))
+			.from(Alias::new("memory_engine_jobs"))
+			.and_where(Expr::col("id").eq(Expr::value(job)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		state,
+		"complete",
+		"{error:?}, requests={}",
+		captured.lock().unwrap().len()
+	);
 	let attribution: (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
 		&Query::select()
 			.columns(["node", "run_id", "stint_id"])
@@ -1927,106 +2030,53 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	assert_eq!(spend("alice", None).await, billed_before);
 	assert!(spend("", Some(&attribution.0)).await > 0);
 
-	assert_eq!(candidates.len(), 2);
-	assert_eq!(candidates[0].content.verification, Verification::Unverified);
 	let extracted: serde_json::Value =
 		serde_json::from_str(captured.lock().unwrap()[0]["text"].as_str().unwrap()).unwrap();
+	assert_eq!(extracted[0]["result"]["body"], full_result);
 	assert_eq!(
-		extracted["journal"]["invocations"][0]["result"]["body"],
-		full_result
-	);
-	assert_eq!(
-		extracted["journal"]["observed_tasks"][0]["body"]["description"],
+		extracted[0]["result"]["observed_task"]["description"],
 		"Read complete results"
 	);
-	assert!(
-		!captured.lock().unwrap()[0]["text"]
-			.as_str()
-			.unwrap()
-			.contains("Edited after execution")
-	);
-
 	assert!(
 		full_result.len() > 1024,
 		"fixture must exceed the UI preview limit"
 	);
-	assert!(
-		memory::list(
-			&store,
-			&administrator(&store).await,
-			memory::ReadBank {
-				provider: builtin_memory(),
-				bank: participant.bank.clone()
-			}
-		)
-		.await
-		.unwrap()
-		.len() == 1,
-		"only the original source is admitted; Run extraction remains a candidate"
-	);
-	let reviewed_id = Uuid::now_v7();
 	let actor = authorization.authenticate(&credential.token).await.unwrap();
-	let mut review = memory::Operation {
-		operation_id: Uuid::now_v7(),
-		provider: builtin_memory(),
-		bank: participant.bank.clone(),
-		action: memory::Action::Review {
-			id: candidates[0].id,
-			expected_revision: candidates[0].revision,
-			mutation: Some(mutation(
-				&participant.bank,
-				Change::Add {
-					id: reviewed_id,
-					content: candidates[0].content.clone(),
-				},
-			)),
+	let learned = memory::list(
+		&store,
+		&actor,
+		memory::ReadBank {
+			provider: builtin_memory(),
+			bank: participant.bank.clone(),
 		},
-	};
-	if let memory::Action::Review {
-		mutation: Some(mutation),
-		..
-	} = &review.action
-	{
-		review.operation_id = mutation.operation_id;
+	)
+	.await
+	.unwrap()
+	.into_iter()
+	.filter(|unit| unit.id != source_id)
+	.collect::<Vec<_>>();
+	assert_eq!(learned.len(), 2);
+	for unit in &learned {
+		assert_eq!(unit.content.verification, Verification::Recorded);
+		assert_eq!(
+			unit.content.evidence,
+			vec![Evidence::JournalRange {
+				run_id: id,
+				from_seq: 1,
+				through_seq: 1
+			}]
+		);
 	}
-	let mut changed_kind = review.clone();
-	changed_kind.operation_id = Uuid::now_v7();
-	if let memory::Action::Review {
-		mutation: Some(mutation),
-		..
-	} = &mut changed_kind.action
-	{
-		mutation.operation_id = changed_kind.operation_id;
-		let Change::Add { content, .. } = &mut mutation.changes[0] else {
-			panic!("new reviewed Unit")
-		};
-		content.kind = Kind::World;
-	}
-	assert!(
-		matches!(
-			memory::operate(&store, &actor, changed_kind).await,
-			Err(aidash_server::Error::Invalid(_))
-		),
-		"Experience candidate cannot be admitted as World"
-	);
-	let memory::Outcome::Reviewed(Some(admitted)) = memory::operate(&store, &actor, review.clone())
-		.await
+	let learned_id = learned
+		.iter()
+		.find(|unit| unit.content.learning == Learning::Fact)
 		.unwrap()
-	else {
-		panic!("human must admit one reviewed unit");
-	};
-	assert_eq!(admitted.id, reviewed_id);
-	let memory::Outcome::Reviewed(Some(replayed)) =
-		memory::operate(&store, &actor, review).await.unwrap()
-	else {
-		panic!("review replay must preserve the admitted result");
-	};
-	assert_eq!(replayed, admitted);
+		.id;
 	let origins: Vec<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("run_id"))
 			.from(Alias::new("memory_unit_run_origins"))
-			.and_where(Expr::col("unit_id").eq(Expr::value(reviewed_id)))
+			.and_where(Expr::col("unit_id").eq(Expr::value(learned_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_all(store.pool.in_scope(&TEST_FIXTURE))
@@ -2035,34 +2085,40 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	assert_eq!(
 		origins,
 		vec![id],
-		"human admission preserves the Run's origin instead of Deployment Administrator credit"
+		"automatic admission preserves the originating Run"
 	);
+	let correction_run = completed_run(&store, &participant.bank).await;
+	let mut correction = content("Human correction / 人による修正");
+	correction.evidence = vec![journal_range(&store, correction_run).await];
 	memory::mutate(
 		&store,
 		&actor,
 		mutation(
 			&participant.bank,
 			Change::Correct {
-				id: reviewed_id,
+				id: learned_id,
 				expected_revision: 1,
-				content: content("Human correction / 人による修正"),
+				content: correction,
 			},
 		),
 	)
 	.await
 	.unwrap();
-	let after: Vec<Uuid> = native::query_scalar(
+	let mut after: Vec<Uuid> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("run_id"))
 			.from(Alias::new("memory_unit_run_origins"))
-			.and_where(Expr::col("unit_id").eq(Expr::value(reviewed_id)))
+			.and_where(Expr::col("unit_id").eq(Expr::value(learned_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.scalar_all(store.pool.in_scope(&TEST_FIXTURE))
 	.await
 	.unwrap();
+	let mut expected = vec![id, correction_run];
+	expected.sort_unstable();
+	after.sort_unstable();
 	assert_eq!(
-		after, origins,
+		after, expected,
 		"later human edits cannot erase origin-owned budget lineage"
 	);
 	memory::mutate(
@@ -2079,77 +2135,48 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	)
 	.await
 	.unwrap();
-	assert!(
-		memory::operate(
-			&store,
-			&administrator(&store).await,
-			memory::Operation {
-				operation_id: Uuid::now_v7(),
-				provider: builtin_memory(),
-				bank: participant.bank.clone(),
-				action: memory::Action::Learn { run: proof }
-			}
-		)
-		.await
-		.is_err(),
-		"a Run's consumed unit revision remains a learning dependency even for Deployment Administrator extraction"
-	);
-	assert_eq!(
-		captured.lock().unwrap().len(),
-		1,
-		"withdrawn Run provenance must be rejected before another model call"
-	);
-	let memory::Outcome::Candidates(hidden) = memory::operate(
+	let withdrawn = memory::operate(
 		&store,
 		&administrator(&store).await,
 		memory::Operation {
 			operation_id: Uuid::now_v7(),
 			provider: builtin_memory(),
 			bank: participant.bank.clone(),
+			action: memory::Action::Learn { run: proof },
+		},
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(
+			&withdrawn,
+			aidash_server::Error::Forbidden | aidash_server::Error::Conflict(_)
+		),
+		"withdrawn source must reject extraction before model dispatch: {withdrawn:?}"
+	);
+	assert_eq!(
+		captured.lock().unwrap().len(),
+		1,
+		"withdrawn Run provenance must be rejected before another model call"
+	);
+	let memory::Outcome::Candidates(pending) = memory::operate(
+		&store,
+		&administrator(&store).await,
+		memory::Operation {
+			operation_id: Uuid::now_v7(),
+			provider: builtin_memory(),
+			bank: participant.bank,
 			action: memory::Action::Candidates,
 		},
 	)
 	.await
 	.unwrap() else {
-		panic!("candidate review")
+		panic!("candidate listing")
 	};
-	assert_eq!(
-		hidden.len(),
-		1,
-		"admitted candidates leave the pending queue"
+	assert!(
+		pending.is_empty(),
+		"automatic learning creates no review work"
 	);
-	assert_eq!(hidden[0].id, candidates[1].id);
-	assert_eq!(hidden[0].state, CandidateState::Invalidated);
-	assert!(hidden[0].content.text.is_empty());
-	let rejection = memory::Operation {
-		operation_id: Uuid::now_v7(),
-		provider: builtin_memory(),
-		bank: participant.bank,
-		action: memory::Action::Review {
-			id: hidden[0].id,
-			expected_revision: hidden[0].revision,
-			mutation: None,
-		},
-	};
-	for _ in 0..2 {
-		assert!(matches!(
-			memory::operate(&store, &actor, rejection.clone())
-				.await
-				.unwrap(),
-			memory::Outcome::Reviewed(None)
-		));
-	}
-	let mut reused = rejection;
-	if let memory::Action::Review {
-		expected_revision, ..
-	} = &mut reused.action
-	{
-		*expected_revision += 1;
-	}
-	assert!(matches!(
-		memory::operate(&store, &actor, reused).await,
-		Err(aidash_server::Error::Conflict(_))
-	));
 	drop(server);
 }
 
@@ -2329,7 +2356,7 @@ fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results_route
             let result = extraction::ExtractedFact { text: "Learned from a complete journal. 完全な記録からの候補。".into(), kind: extraction::ExtractedKind::Experience, learning: Learning::Fact, occurred: None, entities: vec![], evidence: all };
             let mut pending = result.clone();
             pending.learning = Learning::Procedure;
-            pending.text = "Pending procedure from the same journal / 同じ記録に基づく未承認の手順".into();
+            pending.text = "Procedure from the same journal / 同じ記録に基づく手順".into();
             capture.lock().unwrap().push(input);
             reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":serde_json::to_string(&json!({"facts":[result,pending],"causal":[]})).unwrap()}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
         }
