@@ -104,7 +104,7 @@ pub async fn record_run_aidash_read(
 ///
 /// Returns `false` if any Node read recorded for `run` is deleted, missing, or no longer
 /// readable (`node.read`) by the caller.
-pub async fn app_reads_visible(access: &mut Access, run_id: Uuid) -> Result<bool> {
+pub(crate) async fn app_reads_visible(access: &mut Access, run_id: Uuid) -> Result<bool> {
 	let tenant = access.identity.tenant.clone();
 	let (sql, values) = Query::select()
 		.column(Alias::new("node"))
