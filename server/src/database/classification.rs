@@ -239,6 +239,8 @@ pub const TABLES: &[Table] = &[
 	// a team-wide stop's effect left for the Card Writer (#1847)
 	table("execution", "card_effects", TenantOwned),
 	// a finishing Run's request to have its Card's held work settled (#1847)
+	table("execution", "run_interventions", TenantOwned),
+	table("execution", "card_intervention_requests", TenantOwned),
 	table("execution", "settle_requests", TenantOwned),
 	// Safety Stop audit and replay receipts; no key to a Run (ADR 0101)
 	audit("execution", "run_safety_stops"),

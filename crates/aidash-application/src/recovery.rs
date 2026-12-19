@@ -19,7 +19,54 @@ pub enum AuthorityFailure {
 	Denied(Option<AuthorityRefusal>),
 }
 
+/// Pause intent stays typed across the worker port. Only the event log uses names.
+#[derive(Debug, Clone, Copy)]
+pub enum Pause {
+	Authority,
+	IdentityUnavailable,
+	AccountSuspended(u64),
+	Budget,
+	MediaRoute,
+	Service,
+	PlanAllowance,
+	Node,
+}
+
+impl Pause {
+	pub fn kind(self) -> aidash_domain::intervention::Kind {
+		use aidash_domain::intervention::Kind;
+		match self {
+			Self::Authority => Kind::AuthorityPause,
+			Self::IdentityUnavailable => Kind::IdentityStatusUnavailable,
+			Self::AccountSuspended(_) => Kind::AccountSuspended,
+			Self::Budget => Kind::BudgetStop,
+			Self::MediaRoute => Kind::MediaRoute,
+			Self::Service | Self::PlanAllowance | Self::Node => Kind::OutageExhausted,
+		}
+	}
+	pub fn event(self) -> &'static str {
+		match self {
+			Self::Authority | Self::IdentityUnavailable | Self::AccountSuspended(_) => {
+				"execution.authorization_blocked"
+			}
+			Self::Budget => "execution.budget_exhausted",
+			Self::MediaRoute => "execution.media_route_blocked",
+			Self::Service => "execution.service_unavailable",
+			Self::PlanAllowance => "execution.plan_allowance_exhausted",
+			Self::Node => "execution.node_unreachable",
+		}
+	}
+}
+
 impl AuthorityFailure {
+	pub fn pause(&self) -> Pause {
+		match self {
+			Self::IdentityUnavailable => Pause::IdentityUnavailable,
+			Self::AccountSuspended { epoch } => Pause::AccountSuspended(*epoch),
+			Self::Denied(_) => Pause::Authority,
+		}
+	}
+
 	/// The sentence a paused Run shows as its `error`.
 	pub fn reason(&self) -> String {
 		match self {

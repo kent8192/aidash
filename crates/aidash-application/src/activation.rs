@@ -77,10 +77,7 @@ pub async fn due(
 				..
 			} = wait.as_ref()
 			{
-				let observed = match resume {
-					aidash_domain::ResumeState::ToolCall(state) => state.included_input_seq,
-					_ => m.observed_input_seq,
-				};
+				let observed = resume.wait_input_cursor(m.observed_input_seq, recovery.team_wait);
 				// A team wait ends only for what can end it (#1418 decision 4): moving the
 				// read cursor past other events never schedules the Run again.
 				let input = if recovery.team_wait {

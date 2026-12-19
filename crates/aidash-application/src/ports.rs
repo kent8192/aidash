@@ -219,7 +219,7 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 		run: &aidash_domain::Run,
 		token: uuid::Uuid,
 		reason: &str,
-		event: &str,
+		event: crate::recovery::Pause,
 		refusal: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()>;
 	async fn pause_semantic(

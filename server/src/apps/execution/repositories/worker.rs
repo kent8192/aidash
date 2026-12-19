@@ -504,7 +504,7 @@ impl FailureScope for Failure {
 				&self.record.metadata,
 				self.token,
 				&failure.reason(),
-				"execution.authorization_blocked",
+				failure.pause(),
 				failure.refusal(),
 			)
 			.await

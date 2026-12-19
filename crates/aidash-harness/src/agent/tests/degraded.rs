@@ -43,7 +43,7 @@ impl aidash_application::ports::ExecutionRecoveryStore for Backend {
 		_: &Run,
 		_: Uuid,
 		_: &str,
-		_: &str,
+		_: aidash_application::recovery::Pause,
 		_: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		unexpected("ExecutionRecoveryStore.pause")

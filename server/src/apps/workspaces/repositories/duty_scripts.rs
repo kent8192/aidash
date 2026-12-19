@@ -229,7 +229,7 @@ pub(crate) async fn cancel_open(
 	tenant: &str,
 	duty: Uuid,
 ) -> Result<()> {
-	native::query(
+	let cancelled = native::query_scalar::<Uuid>(
 		&Query::update()
 			.table(Alias::new("task_executions"))
 			.value(Alias::new("control"), "CANCELLED")
@@ -256,10 +256,20 @@ pub(crate) async fn cancel_open(
 			)
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
 			.and_where(Expr::col("control").ne("CANCELLED"))
+			.returning(["id"])
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(&mut *tx)
+	.scalar_all(&mut *tx)
 	.await?;
+	for run in cancelled {
+		crate::apps::execution::repositories::interventions::transition(
+			tx,
+			run,
+			aidash_domain::intervention::Recovery::Automatic,
+			"",
+		)
+		.await?;
+	}
 	Ok(())
 }
 

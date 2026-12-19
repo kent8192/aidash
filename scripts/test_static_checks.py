@@ -1418,6 +1418,41 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         self.assertIn("teams.rs:1:", errors[0])
 
 
+class InterventionTests(unittest.TestCase):
+    def test_only_run_transitions_and_card_delivery_can_write_their_own_state(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        base = "server/src/apps/execution/repositories/"
+        sql = "server/migrations/execution/sql/forward/0317_run_interventions.sql"
+        for path in (sql, "server/src/database/classification.rs", "server/src/database/classification/node.rs",
+                     "server/src/apps/execution/models/run_interventions.rs", base + "interventions.rs",
+                     base + "settle/interventions.rs"):
+            tree.write(path, (ROOT / path).read_text())
+        tree.commit()
+        self.assertEqual(static_checks.check_interventions(tree.root), [])
+        for name, statement, fragment in [
+            ("worker.rs", 'Query::update().table("run_interventions");', "unauthorized write"),
+            ("worker.rs", 'CardInterventionRequest::objects().delete_with_conn(tx);', "unauthorized write"),
+            ("worker.rs", 'Query::insert().into_table("card_intervention_requests").on_conflict(card_id);', "never upsert"),
+            ("settle/interventions.rs", 'Query::update().table("run_interventions");', "unauthorized write"),
+            ("settle/interventions.rs", 'Query::select().from("task_executions").lock(LockType::Update);', "source Runs"),
+            ("kanban.rs", 'Query::select().from("run_interventions").lock(LockType::Update);', "MVCC"),
+            ("conductor/plan.rs", 'async fn member_details(){ RunInput::locked_run(tx, id); }', "MVCC"),
+        ]:
+            with self.subTest(statement=statement):
+                path = base + name
+                original = (tree.root / path).read_text() if (tree.root / path).exists() else ""
+                tree.write(path, statement).commit()
+                self.assertIn(fragment, str(static_checks.check_interventions(tree.root)))
+                tree.write(path, original)
+        for original, violation in [("FORCE ROW LEVEL SECURITY", "NO FORCE ROW LEVEL SECURITY"),
+                                    ("REFERENCES public.task_executions", "REFERENCES public.card_heads"),
+                                    ("UNIQUE (tenant, intervention_id, generation, change_kind)", "UNIQUE (card_id)")]:
+            with self.subTest(violation=violation):
+                tree.write(sql, (ROOT / sql).read_text().replace(original, violation))
+                self.assertTrue(static_checks.check_interventions(tree.root))
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)
