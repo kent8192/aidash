@@ -593,11 +593,20 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<TaskPlanSn
 	let now = chrono::Utc::now();
 	let activity = task_activities(&mut **access.tx, &state, now).await?;
 	let mut unended = BTreeMap::new();
+	let mut reasons = BTreeMap::new();
 	for (id, entry) in &state.plan.entries {
-		if entry.execution == Execution::Stopping
-			&& let Some(subnode) = state.subnodes.get(id)
+		if matches!(
+			entry.execution,
+			Execution::Failed | Execution::Stopped | Execution::Stopping
+		) && let Some(subnode) = state.subnodes.get(id)
 		{
 			let team = read_team(&mut **access.tx, *subnode).await?;
+			if let Some(reason) = team.state.stopped {
+				reasons.insert(id.clone(), reason);
+			}
+			if entry.execution != Execution::Stopping {
+				continue;
+			}
 			unended.insert(
 				id.clone(),
 				Box::pin(stops::unended_runs(&mut **access.tx, &team.runtime)).await?,
@@ -626,6 +635,16 @@ pub(crate) async fn view(access: &mut Access, thread: Uuid) -> Result<TaskPlanSn
 			{
 				entry["members"] = members;
 			}
+		}
+	}
+	// Only enrich entries retained by the reader's projection.
+	for (id, reason) in reasons {
+		if let Some(entry) = projection
+			.fields
+			.get_mut("plan")
+			.and_then(|plan| plan["entries"].get_mut(&id))
+		{
+			entry["execution_reason"] = json!(reason);
 		}
 	}
 	// A stopping entry names the Runs it still waits for (#1408).

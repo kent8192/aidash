@@ -544,6 +544,10 @@ async fn an_active_task_plan_refuses_team_work_and_a_local_stop_ends_its_member(
 		read["plan"]["entries"]["source"]["execution"], "stopped",
 		"{read}"
 	);
+	assert_eq!(
+		read["plan"]["entries"]["source"]["execution_reason"], "The report was withdrawn.",
+		"{read}"
+	);
 	let tasks: Vec<String> = sqlx::query_scalar(
 		"SELECT tk.status::text FROM tasks tk JOIN threads t ON t.id = tk.thread_id \
 		 WHERE t.card_thread_id = $1 AND t.id <> $1",
