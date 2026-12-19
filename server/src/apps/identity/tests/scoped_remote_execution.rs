@@ -432,7 +432,7 @@ mod scoped_pair_composition {
 		let _ba = receiver.application.application;
 		let _aserver = source.server;
 		let _bserver = receiver.server;
-		let (large_native_graph, large_native_journal, native_graph_visits) = large_native;
+		let (_, large_native_journal, _) = large_native;
 		let _ = tracing_subscriber::fmt()
 			.with_env_filter("aidash=debug")
 			.with_test_writer()
@@ -534,12 +534,8 @@ mod scoped_pair_composition {
 				&aa,
 				&ba,
 				&token,
-				thread,
-				(
-					large_native_graph,
-					large_native_journal,
-					native_graph_visits,
-				),
+				(thread, task),
+				large_native_journal,
 			)
 			.await;
 			source_policy["subjects"]
@@ -1401,17 +1397,9 @@ async fn native_remote_fixture(
 	aa: &common::TestApplication,
 	ba: &common::TestApplication,
 	token: &str,
-	thread: Uuid,
-	(large_graph, large_journal, graph_visits): (bool, bool, usize),
+	(thread, task): (Uuid, Uuid),
+	large_journal: bool,
 ) -> Value {
-	let (_, home_agent) = request(
-		aa,
-		&common::tenant_token(&a.store, "acme").await,
-		"GET",
-		"/api/registry/research/1.0.0",
-		Value::Null,
-	)
-	.await;
 	let (_, embedding) = request(
 		aa,
 		&common::tenant_token(&a.store, "acme").await,
@@ -1421,40 +1409,15 @@ async fn native_remote_fixture(
 	)
 	.await;
 	let reference = |id: &str| json!({"id":id,"version":"1.0.0"});
-	let zero = json!({"input_per_million":0,"output_per_million":0});
-	let provider = reference("native-memory");
-	let mut policy = json!({"engine":"hindsight_rust","policy":{
-        "extraction":home_agent["config"]["model"],"derivation":home_agent["config"]["model"],"reflection":home_agent["config"]["model"],
-        "embedding":reference("home-embedding"),"reranker":reference("native-reranker"),"tokenizer":reference("native-tokenizer"),
-        "prices":{"extraction":zero,"derivation":zero,"reflection":zero,"embedding":zero,"reranker":zero},
-        "retention":{"unit_max_age_days":null,"candidate_days":7,"history_days":30,"history_versions":16,"model_result_days":7,"backup_days":7,"purge_after_seconds":60,"purge_batch":32,"max_unit_records":128,"max_model_operations":1024},
-        "bounds":{"max_unit_bytes":8192,"max_input_bytes":8192,"max_units":16,"max_candidates":8,"max_entities":8,"max_evidence":8,"max_links":8,"max_graph_hops":3,"max_graph_visits":32,"max_results":4,"max_context_tokens":8192,"max_model_calls":4,"max_retries":2,"max_call_seconds":30},
-        "semantic_link_min_similarity_millionths":700000,"learn_from_runs":false,"maintain_observations":false,"refresh_mental_models":false}});
-	policy["policy"]["bounds"]["max_graph_visits"] = json!(graph_visits);
-	if large_graph {
-		policy["policy"]["bounds"]["max_graph_visits"] = json!(4096);
-	}
-	if large_journal {
-		policy["policy"]["bounds"]["max_units"] = json!(2048);
-		policy["policy"]["bounds"]["max_candidates"] = json!(256);
-		policy["policy"]["retention"]["max_unit_records"] = json!(2048);
-	}
+	let provider = reference(aidash_domain::registry::bindings::memory_defaults::MEMORY_ID);
 	for (runtime, app) in [(a, aa), (b, ba)] {
-		let mut roles = vec![
-			("reranker", "native-reranker", json!({"provider":"rrf"})),
-			(
-				"tokenizer",
-				"native-tokenizer",
-				json!({"provider":"utf8_upper_bound"}),
-			),
-			("memory", "native-memory", policy.clone()),
-			(
-				"source",
-				"native-shared",
-				json!({"memory":provider,"scope":"thread","max_tokens":8192}),
-			),
-		];
+		let mut roles = vec![];
 		if runtime.config.deployment == b.config.deployment {
+			roles.push((
+				"source",
+				"home-context",
+				json!({"schema_version":1,"source":{"adapter":"semantic_memory"}}),
+			));
 			roles.insert(
 				0,
 				("embedding", "home-embedding", embedding["config"].clone()),
@@ -1493,8 +1456,8 @@ async fn native_remote_fixture(
 		});
 		let bindings = agent["config"]["bindings"].as_array_mut().unwrap();
 		bindings.retain(|binding| binding["kind"] != "memory");
-		for (kind, id) in [("memory", "native-memory"), ("source", "native-shared")] {
-			bindings.push(json!({"kind":kind,"target":{"registry_deployment":runtime.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}}));
+		if runtime.config.deployment == b.config.deployment {
+			bindings.push(json!({"kind":"source","target":{"registry_deployment":runtime.config.deployment,"id":"home-context","version":"1.0.0"},"narrow":{}}));
 		}
 		let id = agent["id"].as_str().unwrap().to_owned();
 		let (status, body) = request(
@@ -1548,25 +1511,26 @@ async fn native_remote_fixture(
 	)
 	.await;
 	assert_eq!(status, 200, "{participant}");
+	let provenance = home_journal(a, task, thread).await;
 	let private = Uuid::new_v4();
 	let shared = Uuid::new_v4();
 	for (id, bank, text) in [
 		(
 			private,
 			participant["bank"].clone(),
-			"Native private claim: 日本の研究手順 is durably attributed.",
+			"Native private claim: research 日本の研究手順 is durably attributed.",
 		),
 		(
 			shared,
 			json!({"home":aidash_domain::nodes::NodeAddress::derived(a.config.deployment.as_str(),"acme").to_string(),"tenant":"acme","workspace":thread,"participant":null}),
-			"Native shared claim: 自転車の設計 uses reciprocal rank fusion.",
+			"Native shared claim: research 自転車の設計 uses reciprocal rank fusion.",
 		),
 	] {
 		if id == shared {
 			let (status,body)=request(aa,token,"POST",&format!("/api/threads/{thread}/memory/operate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"action":{"action":"configure_bank","expected_revision":0}})).await;
 			assert_eq!(status, 200, "{body}");
 		}
-		let (status,body)=request(aa,token,"POST",&format!("/api/threads/{thread}/memory/units/mutate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"changes":[{"operation":"add","id":id,"content":{"text":text,"kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[],"links":[]}}]})).await;
+		let (status,body)=request(aa,token,"POST",&format!("/api/threads/{thread}/memory/units/mutate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"changes":[{"operation":"add","id":id,"content":{"text":text,"kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[provenance],"links":[]}}]})).await;
 		assert_eq!(status, 200, "{body}");
 	}
 	if large_journal {
@@ -1583,92 +1547,57 @@ async fn native_remote_fixture(
 		let bank: Bank = serde_json::from_value(participant["bank"].clone()).unwrap();
 		let provider: aidash_domain::registry::EntityRef =
 			serde_json::from_value(provider.clone()).unwrap();
-		// Model loss of the disposable index after valid bank admission. Canonical
-		// grant dependencies must remain readable across projection reconstruction,
-		// independently of the HTTP index's maximum 1,024 projected sources.
-		let mut tx = a.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-		aidash_server::database::native::query(
-			&Query::delete()
-				.from_table(Alias::new("semantic_points"))
-				.and_where(
-					Expr::col("entry_id").in_subquery(
-						Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("semantic_entries"))
-							.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-							.to_owned(),
-					),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-		for table in [
-			"semantic_entries",
-			"semantic_collections",
-			"semantic_indexes",
-		] {
-			aidash_server::database::native::query(
-				&Query::delete()
-					.from_table(Alias::new(table))
-					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-					.to_string(PostgresQueryBuilder),
-			)
-			.execute(&mut *tx)
-			.await
-			.unwrap();
-		}
-		tx.commit().await.unwrap();
-		for batch in 0..5 {
-			let changes = (0..if batch == 4 { 1 } else { 256 })
-				.map(|offset| Change::Add {
-					id: Uuid::from_u128(1000 + batch * 256 + offset),
+		// Lifetime reads can exceed the live bank bound. Retire earlier pages
+		// through person deletion, whose durable notices keep prior reads valid.
+		for batch in 0..=32_u128 {
+			let count = if batch == 32 { 1 } else { 32 };
+			let ids = (0..count)
+				.map(|offset| Uuid::from_u128(1000 + batch * 32 + offset))
+				.collect::<Vec<_>>();
+			let changes = ids
+				.iter()
+				.map(|&id| Change::Add {
+					id,
 					content: Content {
-						text: "Admitted long-lived grant dependency".into(),
+						text: format!("Admitted long-lived grant dependency {id}"),
 						kind: Kind::World,
 						learning: Learning::Fact,
-						verification: Verification::Unverified,
+						verification: Verification::Recorded,
 						occurred: None,
 						mental_model: None,
 						entities: vec![],
-						evidence: vec![],
+						evidence: vec![serde_json::from_value(provenance.clone()).unwrap()],
 						links: vec![],
 					},
 				})
 				.collect();
-			memory::mutate(
-				&a.store,
-				&actor,
-				Mutation {
-					operation_id: Uuid::now_v7(),
-					provider: provider.clone(),
-					bank: bank.clone(),
-					changes,
-				},
-			)
-			.await
-			.unwrap();
+			let write = async |changes| {
+				memory::mutate(
+					&a.store,
+					&actor,
+					Mutation {
+						operation_id: Uuid::now_v7(),
+						provider: provider.clone(),
+						bank: bank.clone(),
+						changes,
+					},
+				)
+				.await
+				.unwrap()
+			};
+			write(changes).await;
+			if batch < 32 {
+				write(
+					ids.into_iter()
+						.map(|id| Change::Delete {
+							id,
+							expected_revision: 1,
+						})
+						.collect(),
+				)
+				.await;
+			}
 		}
-		// Thread indexes take the Tenant embedding over HTTP; this fixture pins
-		// its own model through the service, as the semantic tests do.
-		let actor = aidash_server::authorization::Authorization {
-			pool: a.store.pool.clone(),
-		}
-		.authenticate(&common::tenant_token(&a.store, "acme").await)
-		.await
-		.unwrap();
-		let configured = aidash_server::semantic::service::configure(
-			&a.store,
-			&actor,
-			thread,
-			serde_json::from_value(json!({"expected_revision":0,"spec":{
-			"embedding":embedding["config"],"vector":{"provider":"postgres","endpoint":"local","credential_env":null},
-			"enabled":true,"auto_context":false,"max_sources":100,"max_results":10,"max_result_tokens":32768,"max_input_bytes":32768
-		}})).unwrap(),
-		)
-		.await;
-		assert!(configured.is_ok(), "{configured:?}");
 	}
 	if !large_journal {
 		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -1694,7 +1623,86 @@ async fn native_remote_fixture(
 		}
 	}
 
-	json!({"selection":{"participant":participant["id"],"expected_revision":participant["revision"],"provider":provider},"bank":participant["bank"],"provider":provider,"private":private,"shared":shared})
+	json!({"provenance":provenance,"selection":{"participant":participant["id"],"expected_revision":participant["revision"],"provider":provider},"bank":participant["bank"],"provider":provider,"private":private,"shared":shared})
+}
+
+async fn home_journal(f: &Federation, task: Uuid, thread: Uuid) -> Value {
+	use aidash_domain::run_state::{RecoveryState, RunState, TerminalState};
+	use aidash_server::database::native;
+	let run = Uuid::now_v7();
+	let pending = aidash_domain::run_state::encode(
+		&RunState::Completed(TerminalState {}),
+		&RecoveryState::default(),
+	)
+	.unwrap();
+	let mut row = Query::select();
+	for value in [
+		Expr::value(run),
+		Expr::value(task),
+		Expr::value(thread),
+		Expr::value(
+			aidash_domain::nodes::NodeAddress::derived(f.store.deployment.as_str(), "acme")
+				.to_string(),
+		),
+		Expr::value(aidash_domain::nodes::NodeName::derived("acme").to_string()),
+		Expr::value("research"),
+		Expr::value("1.0.0"),
+		Expr::value("COMPLETED"),
+		Expr::value(pending),
+		Expr::value(1_i64),
+		Expr::value("acme"),
+	] {
+		row.expr(value);
+	}
+	let event = json!({"source":"Home memory fixture"});
+	let digest = aidash_domain::registry::rules::digest(&event);
+	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(
+				[
+					"id",
+					"task_id",
+					"thread_id",
+					"home_node",
+					"node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"pending",
+					"revision",
+					"tenant",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(row)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	native::query(
+		&Query::insert()
+			.into_table(Alias::new("run_context_events"))
+			.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(run))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value("appended"))
+					.expr(Expr::value(event))
+					.expr(Expr::value(digest))
+					.expr(Expr::value("acme"))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	json!({"kind":"journal_range","run_id":run,"from_seq":1,"through_seq":1})
 }
 
 // Each Home input stays an explicit argument.

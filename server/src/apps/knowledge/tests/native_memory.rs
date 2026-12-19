@@ -1487,7 +1487,6 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 }
 
 #[rstest]
-#[ignore = "synthetic Run lacks its execution context; see #1277"]
 #[tokio::test]
 async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results(
 	#[future] database: DatabaseFixture,
@@ -1633,7 +1632,7 @@ async fn learning_rejects_uncertain_effects_and_reads_complete_canonical_results
 	.fetch_one(store.pool.fixture_driver())
 	.await
 	.unwrap();
-	let context = json!({"binding_snapshot": probe_context["binding_snapshot"]});
+	let context = probe_context;
 	let id = Uuid::now_v7();
 	let pending = aidash_domain::run_state::encode(
 		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
