@@ -110,6 +110,15 @@ impl HarnessManagement {
 		)
 		.await
 		.map_err(Into::into);
+		let result = match result {
+			Ok(mut page) => crate::apps::execution::repositories::interventions::listed(
+				&mut **access.tx,
+				&mut page.items,
+			)
+			.await
+			.map(|()| page),
+			Err(error) => Err(error),
+		};
 		access.finish(result).await
 	}
 	pub(crate) async fn task_runs(
@@ -143,6 +152,15 @@ impl HarnessManagement {
 		)
 		.await
 		.map_err(Into::into);
+		let result = match result {
+			Ok(mut page) => crate::apps::execution::repositories::interventions::listed(
+				&mut **access.tx,
+				&mut page.items,
+			)
+			.await
+			.map(|()| page),
+			Err(error) => Err(error),
+		};
 		access.finish(result).await
 	}
 	pub(crate) async fn human_requests(

@@ -452,11 +452,18 @@ pub(crate) async fn restart(
 			.and_where(Expr::col("revision").eq(run.revision))
 			.to_string(PostgresQueryBuilder),
 	)
-	.execute(tx)
+	.execute(&mut *tx)
 	.await?;
 	if changed.rows_affected() != 1 {
 		return Err(Error::Conflict("Execution changed".into()));
 	}
+	crate::apps::execution::repositories::interventions::transition(
+		tx,
+		run.id,
+		aidash_domain::intervention::Recovery::Automatic,
+		"",
+	)
+	.await?;
 	run.step = next;
 	run.revision += 1;
 	run.control = aidash_domain::RunControl::Active;

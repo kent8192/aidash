@@ -140,8 +140,8 @@ impl Run {
 			.collect())
 	}
 
-	pub(crate) async fn mark_identity_disabled<E: OrmExecutor>(
-		db: &mut E,
+	pub(crate) async fn mark_identity_disabled(
+		db: &mut dyn reinhardt::db::backends::TransactionExecutor,
 		ids: Vec<Uuid>,
 	) -> Result<()> {
 		if ids.is_empty() {
@@ -150,8 +150,10 @@ impl Run {
 		let rows = Self::objects()
 			.filter(Self::field_id().is_in(ids))
 			.filter(Self::field_control().eq(RunControl::Paused))
-			.all_with_db(db)
-			.await?;
+			.select_for_update()
+			.all_with_executor(db)
+			.await
+			.map_err(FrameworkError::from)?;
 		for mut row in rows.into_iter().filter(Self::waits_for_identity) {
 			// A disabled identity does not come back by itself: a person decides.
 			let mut causes = row.run_causes();
@@ -161,9 +163,40 @@ impl Run {
 				None,
 			);
 			row.causes = Json(serde_json::to_value(causes)?);
-			Self::objects().update_with_conn(db, &row).await?;
+			use reinhardt::query::{
+				Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			};
+			crate::database::native::query(
+				&Query::update()
+					.table("task_executions")
+					.value("causes", row.causes.0)
+					.and_where(Expr::col("id").eq(Expr::value(row.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut *db)
+			.await?;
+			crate::apps::execution::repositories::interventions::transition(
+				db,
+				row.id,
+				aidash_domain::intervention::Recovery::NeedsDecision(
+					aidash_domain::intervention::Kind::IdentityDisabled,
+				),
+				"external identity disabled",
+			)
+			.await?;
 		}
 		Ok(())
+	}
+
+	pub(crate) fn resume_recovery(&self) -> Result<aidash_domain::intervention::Recovery> {
+		if self.phase != RunPhase::Waiting {
+			return Ok(aidash_domain::intervention::Recovery::Automatic);
+		}
+		let (state, _) = aidash_domain::run_state::decode(
+			aidash_domain::RunPhase::Waiting,
+			self.pending.0.clone(),
+		)?;
+		Ok(aidash_domain::intervention::Recovery::waiting(&state))
 	}
 
 	/// The caller retains its credential and policy lease through this commit.
@@ -191,6 +224,9 @@ impl Run {
 			row.revision += 1;
 			row.updated_at = Utc::now();
 			Self::objects().update_with_conn(tx, &row).await?;
+			let recovery = row.resume_recovery()?;
+			crate::apps::execution::repositories::interventions::transition(tx, id, recovery, "")
+				.await?;
 			Ok(true)
 		})
 		.await

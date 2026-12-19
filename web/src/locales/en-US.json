@@ -299,6 +299,7 @@
   "kanban_ended": "Ended",
   "kanbanRequester": "Requester",
   "kanbanQuestions": "Open questions",
+  "kanbanInterventions": "Open interventions",
   "kanbanApprovals": "Open approvals",
   "kanbanClosesAt": "Closes unless someone writes",
   "kanbanCapacityWait": "Waiting for Task Pod room",

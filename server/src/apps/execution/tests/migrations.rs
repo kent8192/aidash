@@ -345,6 +345,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0314_settle_requests"),
 	("execution", "0315_trigger_locks"),
 	("execution", "0316_card_effects"),
+	("execution", "0317_run_interventions"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -609,6 +610,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0314_settle_requests"),
 	("execution", "0315_trigger_locks"),
 	("execution", "0316_card_effects"),
+	("execution", "0317_run_interventions"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -891,6 +893,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0314_settle_requests"),
 	("execution", "0315_trigger_locks"),
 	("execution", "0316_card_effects"),
+	("execution", "0317_run_interventions"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1092,7 +1095,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
-	assert_eq!(head("execution"), ["0316_card_effects"]);
+	assert_eq!(head("execution"), ["0317_run_interventions"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0146_scratch_space_heartbeats"]);
 	assert_eq!(
@@ -2425,12 +2428,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0317_policy_probe")
+		.get_migration("execution", "0318_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0316_card_effects".to_owned())]
+		vec![("execution".to_owned(), "0317_run_interventions".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -2673,6 +2676,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -4936,6 +4940,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8328,6 +8333,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8591,6 +8597,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8862,6 +8869,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9596,6 +9604,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9774,6 +9783,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9929,6 +9939,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -10084,6 +10095,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10351,6 +10363,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 		])
 		.await;
 
@@ -10533,6 +10546,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11253,6 +11267,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0314_settle_requests"),
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
+			("execution", "0317_run_interventions"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -13138,7 +13153,15 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 			.unwrap();
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(history.clone());
-	// 0316 depends on 0315, so it goes back first.
+	// Reverse the two Card Writer migrations before the trigger locks.
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
+			"0317_run_interventions",
+		)])
+		.await
+		.unwrap();
 	executor
 		.rollback_migrations(&[migration_in(&history, "execution", "0316_card_effects")])
 		.await
@@ -13300,7 +13323,15 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 			.unwrap();
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(history.clone());
-	// 0316 depends on 0315, so it goes back first.
+	// Reverse the two Card Writer migrations before the trigger locks.
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
+			"0317_run_interventions",
+		)])
+		.await
+		.unwrap();
 	executor
 		.rollback_migrations(&[migration_in(&history, "execution", "0316_card_effects")])
 		.await

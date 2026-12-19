@@ -264,6 +264,13 @@ impl Store {
 		}
 		crate::apps::execution::models::RunLease::release(tx.as_mut(), m.id, worker).await?;
 		if state.phase().is_terminal() {
+			super::super::interventions::transition(
+				&mut *tx,
+				m.id,
+				aidash_domain::intervention::Recovery::Automatic,
+				"",
+			)
+			.await?;
 			// Before the first event; see `lock_end`.
 			crate::apps::execution::repositories::subnodes::lock_for_end(&mut tx, m.id).await?;
 			InferenceUsage::abandon_at_end(tx.as_mut(), m.id).await?;

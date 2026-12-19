@@ -140,6 +140,7 @@ pub(crate) async fn unended_runs(
 		.map(|member| member.task)
 		.chain(work_queues::collect_unended_item_tasks(runtime))
 		.chain(draining)
+		.chain(team.state.deferred_stops.tasks())
 		.collect();
 	if tasks.is_empty() {
 		return Ok(Vec::new());
@@ -249,7 +250,7 @@ pub(crate) async fn stop_thread_and_planned_subnodes(
 	.await?;
 	for thread in threads {
 		if let Some(mut subnode) = super::journal::read(tx, thread).await?
-			&& subnode.state.stopped.is_none()
+			&& (subnode.state.stopped.is_none() || !subnode.state.deferred_stops.is_empty())
 		{
 			// A parent cancellation can arrive after its own Run was locked.
 			// Do not wait for a simultaneous Participant completion.
