@@ -164,16 +164,45 @@ impl StepAdmission {
 		memory_bytes: u64,
 	) -> Result<StepPermitGuard, BudgetRefusal> {
 		let started = Instant::now();
+		if memory_bytes > self.memory.ceiling_bytes() {
+			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
+				.increment(1);
+			return Err(BudgetRefusal::ExceedsCeiling {
+				resource: "worker_working_memory",
+				requested: memory_bytes,
+				ceiling: self.memory.ceiling_bytes(),
+			});
+		}
+		if aidash_application::worker_budget::is_holding_lock() {
+			return Err(BudgetRefusal::NeedsReleaseAndReadmit {
+				resource: "worker_working_memory",
+				requested: memory_bytes,
+				used: self.memory.snapshot().used_bytes,
+				ceiling: self.memory.ceiling_bytes(),
+				reason: "step",
+			});
+		}
 		let mut wait_reason = "none";
 		loop {
-			let mem_started = Instant::now();
-			let memory_permit = self.memory.acquire(tenant, memory_bytes, "step").await?;
-			if mem_started.elapsed().as_millis() > 0 {
-				wait_reason = "working_memory";
+			// Wait on the fair FIFO Work-pool semaphore while holding NO memory permit.
+			// Never drop-and-re-try a FIFO semaphore permit when other waiters exist:
+			// dropping passes the permit straight to the next waiter and starves
+			// `try_acquire_many_owned` in a busy livelock ring.
+			let work_started = Instant::now();
+			let work_permit = self
+				.permits
+				.clone()
+				.acquire_many_owned(self.weight)
+				.await
+				.expect("the step admission semaphore is never closed");
+			if work_started.elapsed().as_millis() > 0 {
+				wait_reason = "work_pool";
 			}
-			// Zero hold-and-wait: never hold `memory_permit` while waiting on the Work pool.
-			match self.permits.clone().try_acquire_many_owned(self.weight) {
-				Ok(work_permit) => {
+			// Zero hold-and-wait: attempt non-blocking memory acquisition while
+			// holding `work_permit`, and drop `work_permit` immediately if memory
+			// is saturated.
+			match self.memory.try_acquire_probe(tenant, memory_bytes, "step") {
+				Ok(memory_permit) => {
 					metrics::histogram!(
 						"aidash_step_admission_wait_seconds",
 						"reason" => wait_reason
@@ -184,18 +213,35 @@ impl StepAdmission {
 						memory: memory_permit,
 					});
 				}
-				Err(_) => {
-					drop(memory_permit);
-					wait_reason = "work_pool";
-					// Wait until Work pool capacity becomes available, then release and
-					// re-run the loop so both permits are acquired without hold-and-wait.
-					let probe = self
-						.permits
-						.clone()
-						.acquire_many_owned(self.weight)
-						.await
-						.expect("the step admission semaphore is never closed");
-					drop(probe);
+				Err(BudgetRefusal::Exhausted { .. }) => {
+					drop(work_permit);
+					wait_reason = "working_memory";
+					let memory_permit = self.memory.acquire(tenant, memory_bytes, "step").await?;
+					match self.permits.clone().try_acquire_many_owned(self.weight) {
+						Ok(work_permit) => {
+							metrics::histogram!(
+								"aidash_step_admission_wait_seconds",
+								"reason" => wait_reason
+							)
+							.record(started.elapsed().as_secs_f64());
+							return Ok(StepPermitGuard {
+								_work: work_permit,
+								memory: memory_permit,
+							});
+						}
+						Err(_) => {
+							drop(memory_permit);
+							wait_reason = "work_pool";
+							// Both pools are simultaneously contended; pause briefly
+							// before re-entering the FIFO Work-pool queue so waiters
+							// cannot spin-loop against each other.
+							tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+						}
+					}
+				}
+				Err(other) => {
+					drop(work_permit);
+					return Err(other);
 				}
 			}
 		}
@@ -289,6 +335,74 @@ mod tests {
 		let escalated = admission.admit_for("t2", 8 * 1024 * 1024).await.unwrap();
 		assert_eq!(escalated.memory_bytes(), 8 * 1024 * 1024);
 		drop(escalated);
+		assert_eq!(memory.snapshot().used_bytes, 0);
+	}
+
+	#[tokio::test]
+	async fn many_concurrent_slots_make_progress_without_semaphore_probe_livelock() {
+		let admission = Arc::new(StepAdmission::new(8, 1));
+		assert_eq!(admission.work_steps(), 2);
+
+		// Hold both Work-pool slots while 16 additional slots queue up (mimicking
+		// worker_count=64 > work_steps in production).
+		let first = admission.admit().await;
+		let second = admission.admit().await;
+
+		let mut tasks = Vec::new();
+		for _ in 0..16 {
+			let admission = admission.clone();
+			tasks.push(tokio::spawn(async move {
+				let permit = admission.admit().await;
+				tokio::task::yield_now().await;
+				drop(permit);
+			}));
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		drop(first);
+		drop(second);
+
+		tokio::time::timeout(std::time::Duration::from_secs(2), async {
+			for task in tasks {
+				task.await.unwrap();
+			}
+		})
+		.await
+		.expect("all queued worker slots must be admitted without semaphore probe livelock");
+		assert_eq!(admission.memory().snapshot().used_bytes, 0);
+	}
+
+	#[tokio::test]
+	async fn simultaneous_memory_and_work_pool_contention_makes_progress_without_deadlock() {
+		let memory = WorkingMemoryBudget::new(8 * 1024 * 1024);
+		let spool = WorkerSpool::disabled();
+		let admission = Arc::new(StepAdmission::with_budgets(8, 1, memory.clone(), spool));
+		assert_eq!(admission.work_steps(), 2);
+		assert_eq!(admission.steps(), 2);
+
+		let first = admission.admit_for("t1", 4 * 1024 * 1024).await.unwrap();
+		let second = admission.admit_for("t2", 4 * 1024 * 1024).await.unwrap();
+
+		let mut tasks = Vec::new();
+		for i in 0..12 {
+			let admission = admission.clone();
+			let tenant = format!("t{}", i % 3);
+			tasks.push(tokio::spawn(async move {
+				let permit = admission.admit_for(&tenant, 4 * 1024 * 1024).await.unwrap();
+				tokio::task::yield_now().await;
+				drop(permit);
+			}));
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		drop(first);
+		drop(second);
+
+		tokio::time::timeout(std::time::Duration::from_secs(3), async {
+			for task in tasks {
+				task.await.unwrap();
+			}
+		})
+		.await
+		.expect("all waiters must complete under simultaneous memory and work-pool contention");
 		assert_eq!(memory.snapshot().used_bytes, 0);
 	}
 }

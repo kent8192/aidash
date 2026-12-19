@@ -295,6 +295,30 @@ impl WorkingMemoryBudget {
 		bytes: u64,
 		reason: &'static str,
 	) -> std::result::Result<MemoryPermit, BudgetRefusal> {
+		self.try_acquire_inner(tenant, bytes, reason, true)
+	}
+
+	/// Non-blocking acquire probe for multi-resource admission (`StepAdmission`).
+	///
+	/// Identical to [`Self::try_acquire`] except that transient `Exhausted`
+	/// probes do not increment `aidash_worker_memory_refusals_total` before the
+	/// caller falls back to fair waiting in [`Self::acquire`].
+	pub fn try_acquire_probe(
+		self: &Arc<Self>,
+		tenant: &str,
+		bytes: u64,
+		reason: &'static str,
+	) -> std::result::Result<MemoryPermit, BudgetRefusal> {
+		self.try_acquire_inner(tenant, bytes, reason, false)
+	}
+
+	fn try_acquire_inner(
+		self: &Arc<Self>,
+		tenant: &str,
+		bytes: u64,
+		reason: &'static str,
+		record_exhausted_metric: bool,
+	) -> std::result::Result<MemoryPermit, BudgetRefusal> {
 		if bytes > self.ceiling_bytes {
 			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => "exceeds_ceiling")
 				.increment(1);
@@ -323,24 +347,29 @@ impl WorkingMemoryBudget {
 		}
 		let used = state.used_bytes;
 		drop(state);
-		metrics::counter!("aidash_worker_memory_refusals_total", "reason" => reason).increment(1);
-		Err(if is_holding_lock() {
-			BudgetRefusal::NeedsReleaseAndReadmit {
+		if is_holding_lock() {
+			metrics::counter!("aidash_worker_memory_refusals_total", "reason" => reason)
+				.increment(1);
+			Err(BudgetRefusal::NeedsReleaseAndReadmit {
 				resource: "worker_working_memory",
 				requested: bytes,
 				used,
 				ceiling: self.ceiling_bytes,
 				reason,
-			}
+			})
 		} else {
-			BudgetRefusal::Exhausted {
+			if record_exhausted_metric {
+				metrics::counter!("aidash_worker_memory_refusals_total", "reason" => reason)
+					.increment(1);
+			}
+			Err(BudgetRefusal::Exhausted {
 				resource: "worker_working_memory",
 				requested: bytes,
 				used,
 				ceiling: self.ceiling_bytes,
 				reason,
-			}
-		})
+			})
+		}
 	}
 
 	/// Acquire a permit, waiting fairly until capacity is available.
@@ -433,6 +462,10 @@ impl WorkingMemoryBudget {
 
 		loop {
 			let notified = self.notify.notified();
+			tokio::pin!(notified);
+			// Register in Notify's waiter list before locking so concurrent
+			// `notify_waiters()` calls cannot be missed between unlock and `.await`.
+			notified.as_mut().enable();
 			{
 				let mut state = self.lock();
 				if let Some(pos) = state.waiters.iter().position(|w| w.id == waiter_id)
@@ -805,6 +838,10 @@ impl WorkerSpool {
 		let started = Instant::now();
 		loop {
 			let notified = self.notify.notified();
+			tokio::pin!(notified);
+			// Register before `try_create` so a concurrent `release()` cannot
+			// fire `notify_waiters()` between state check and `.await`.
+			notified.as_mut().enable();
 			match self.try_create(tenant, reserved_bytes, purpose) {
 				Ok(file) => {
 					metrics::histogram!("aidash_worker_spool_wait_seconds", "reason" => purpose)
