@@ -70,3 +70,72 @@ fn draws_each_wait_within_its_ceiling() {
 		assert!(jitter(Duration::from_millis(80)) <= Duration::from_millis(80));
 	}
 }
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn transient_bounded_recovers_and_stops_at_max_attempts_or_non_transient() {
+	let policy = Bounded {
+		max_attempts: 4,
+		first: Duration::from_millis(25),
+		cap: Duration::from_millis(100),
+		budget: Duration::from_millis(200),
+	};
+
+	let attempts = AtomicU32::new(0);
+	let value = transient_bounded("recover", policy, |_| async {
+		match attempts.fetch_add(1, Ordering::Relaxed) {
+			0 | 1 => Err(Error::SweepBusy("busy row")),
+			_ => Ok(11),
+		}
+	})
+	.await
+	.unwrap();
+	assert_eq!(value, 11);
+	assert_eq!(attempts.load(Ordering::Relaxed), 3);
+
+	let attempts = AtomicU32::new(0);
+	let started = tokio::time::Instant::now();
+	let err = transient_bounded::<(), _, _>("exhaust", policy, |_| async {
+		attempts.fetch_add(1, Ordering::Relaxed);
+		Err(Error::SweepBusy("busy row"))
+	})
+	.await
+	.unwrap_err();
+	assert!(matches!(err, Error::SweepBusy("busy row")));
+	assert_eq!(attempts.load(Ordering::Relaxed), 4);
+	// Equal jitter across 25, 50, and 100 ms waits at least 87 ms and at most 175 ms.
+	assert!(started.elapsed() >= Duration::from_millis(87));
+	assert!(started.elapsed() <= Duration::from_millis(175));
+
+	let attempts = AtomicU32::new(0);
+	let err = transient_bounded::<(), _, _>("fatal", policy, |_| async {
+		attempts.fetch_add(1, Ordering::Relaxed);
+		Err(Error::Invalid("not temporary".into()))
+	})
+	.await
+	.unwrap_err();
+	assert!(matches!(err, Error::Invalid(_)));
+	assert_eq!(attempts.load(Ordering::Relaxed), 1);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn transient_bounded_stops_once_budget_is_spent() {
+	let policy = Bounded {
+		max_attempts: 4,
+		first: Duration::from_millis(25),
+		cap: Duration::from_millis(100),
+		budget: Duration::from_millis(200),
+	};
+	let attempts = &AtomicU32::new(0);
+	let err = transient_bounded::<(), _, _>("budget", policy, |remaining| async move {
+		assert_eq!(remaining, Duration::from_millis(200));
+		attempts.fetch_add(1, Ordering::Relaxed);
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		Err(Error::SweepBusy("busy row"))
+	})
+	.await
+	.unwrap_err();
+	assert!(matches!(err, Error::SweepBusy("busy row")));
+	assert_eq!(attempts.load(Ordering::Relaxed), 1);
+}
