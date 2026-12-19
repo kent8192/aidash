@@ -22,3 +22,7 @@ Decided on 2026-11-26 in the Tenant Configurator grilling (Issues #1154 and #115
 - A Tenant Administrator who runs the Tenant Configurator in Bypass delegates their whole administrative authority, except purges, to it for that Thread.
 - Change records name the Tenant Configurator and the person it acted for through the Run's delegation chain.
 - ADR 0143's brake 4 now reads "except the Tenant Configurator (ADR 0151)".
+
+## Amendment (2026-12-19, #1657)
+
+ADR 0228: the Tenant Configurator keeps its authority to author, test and self-approve Tenant-authored Script tools (#1654 decision 8), including tools that write Collection Records or call External services. This is an accepted risk of running the Configurator in Bypass as a Tenant Administrator so single-administrator Tenants are not blocked; requiring a second approver was rejected. Every registration still requires passing example tests, and every approval and invocation records the Configurator, the acting person and the exact version.

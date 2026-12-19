@@ -1,0 +1,33 @@
+# Duties, Routers, Watchers, and Events
+
+A **Duty** always acts for its Requester (ADR 0142). An event is input, never a Requester, and never grants authority.
+
+## Inline Routers and Watchers
+
+- A Router or Watcher script can stay inline on the Duty (no version approval of its own) or reference a registered Script tool version (e.g. `normalize-invoice@1.2.0`).
+- **Inline scripts may read Records only** via `aidash.data.records` (plus pure computation). They may **not** call Aidash data kinds, `aidash.model.generate`, or `aidash.agent.*` directly.
+- To let a Router or Watcher invoke a model, an Agent, or an External service, register that logic as a Script tool, approve it for the Duty's Node, and list its exact version in the Duty's `allowed_script_tools`.
+- An inline Router or Watcher may call only the Script tool versions listed in `allowed_script_tools`, each approved for the Duty's Node.
+
+## Duty Triggers and event intake
+
+Every event is recorded in the unified intake before delivery (ADR 0214). Attach triggers with `duty_create` or `duty_update`:
+
+- **`topic` trigger:** Subscribes to events sent to a topic on a Node (requires `node.read` on that Node at setup and delivery).
+- **`data_change` trigger:** Subscribes to pointer-only Record change events for a Collection on a Node. Include a `filter` search condition so busy Collections filter at delivery (`EventOutcome::Filtered`) instead of waking a Router Pod for every write.
+- **`while_busy` policy:**
+  - `"skip"` (default) — Skips overlapping events when no Router is set.
+  - `"all"` — Processes every accepted event in recorded order (waits while paused, stopped, or over Budget).
+  - `"latest_per_key"` — A newer event with the same `key` supersedes an unstarted waiting event (the superseded record stays visible).
+- **`allow_own_events`:** Off by default so a Duty does not wake from its own Tasks. Chains of causes across Duties (including Delayed Events) stop at depth 8; the ninth event is skipped with reason `"chain too deep"`.
+
+## Sending, scheduling, and cancelling events
+
+- From Agents/Configurator: call `event_emit` (requires `node.use`; pass optional `key`, and optional RFC 3339 `deliver_at` + `key` for a Delayed Event) and `event_cancel`. For cross-Node or cross-Tenant trigger notifications, use `duty_notify`.
+- From Script tools or inline scripts: call `aidash.events.send`, `aidash.events.send_later` (with `delay_seconds` or `run_at`), and `aidash.events.cancel` (by event ID).
+- Delayed Events have 15-second delivery granularity and join the Duty's event order at their delivery time.
+- Remember: an Agent or Script tool running in a Duty cannot write raw Collection SQL; use `record_query` / `record_write` or `aidash.data.records.*`.
+
+## Retries and redelivery
+
+Aidash retries failures **before** a Task starts (growing intervals, no attempt cap). Failures **after** a Task starts are never automatically retried (ADR 0106); inspect them in the Duty's Events panel and redeliver manually under the same event ID so downstream idempotency keys remain valid.

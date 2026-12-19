@@ -1,0 +1,82 @@
+# Script SDK for TypeScript / Deno (`aidash`)
+
+TypeScript Script tools run under Deno with the preinstalled `aidash` module mapped via `import_map.json` (`"aidash": "./aidash/mod.ts"`). The module reads environment variables lazily inside each call, so a `pure` Script tool can import from `"aidash"` and run with **zero Deno permissions** (no `--allow-*` flags).
+
+For live reference inside a Pod, run `aidash help <topic>` or call `help("topic")` (`data`, `records`, `events`, `tools`, `model`, `agent`, `notify`, `me`, `log`, `effects`, `examples`).
+
+## Exports from `"aidash"`
+
+- Namespaces: `data`, `records`, `events`, `tools`, `model`, `agent`, `log`
+- Functions: `me`, `notify`, `help`, `getClient`, `validateJsonSchema`
+- Classes & constants: `AppClient`, `DEFAULT_API_URL`, `HELP_TOPICS`, `AidashError`, `GraphQLError`, `SchemaValidationError`
+- Types: exported via `export type * from "./types.ts"` (`JsonValue`, `JsonObject`, `JsonSchema`, `FieldValueType`, `SortDirection`, `AggregateOp`, `ChangeKind`, `SortSpec`, `GroupBySpec`, `AggregateSpec`, `EvidenceRef`, `RecordObject`, `RecordPage`, `WriteProvenance`, `RecordVersion`, `AggregateRow`, `RecordWriteResult`, `BatchOpOutcome`, `MeInfo`, `NotifyResult`, `EventSendResult`, `EventScheduleResult`, `EventCancelResult`, `AgentRunResult`, `AgentStartResult`, and option types).
+
+## Identity, logging, and notifications
+
+```ts
+import { log, me, notify } from "aidash";
+
+const identity = await me(); // { tenant, subject }
+log.info("started", { subject: identity.subject }); // JSON line on stderr
+await notify(
+  "Build report ready",
+  "Open the report to review.",
+  "/nodes/main/apps/reports",
+);
+```
+
+- `me(): Promise<MeInfo>` — Returns `{ tenant, subject }`.
+- `log.{debug,info,warn,error}(message: string, fields?: Record<string, unknown>): void` — Writes structured JSON lines to **stderr** so stdout stays pure JSON.
+- `notify(title: string, body: string, link?: string): Promise<NotifyResult>` — Notifies the acting person's bell (effect: `notify`). No recipient parameter exists.
+
+## `data`
+
+`data.records` (also re-exported as top-level `records`) manages versioned Collection Records (`records:read` / `records:write`):
+
+- `data.records.query(collection?, { node?, collectionId?, filter?, sort?, limit?, offset?, includeDeleted?, includeReferences? }): Promise<RecordPage>`
+- `data.records.get(collection, id, { node?, collectionId?, includeDeleted? }): Promise<RecordObject | null>`
+- `data.records.versions(collection, recordId, { node?, collectionId?, limit?, offset? }): Promise<RecordVersion[]>`
+- `data.records.aggregate(collection, aggregates, { node?, collectionId?, filter?, groupBy? }): Promise<AggregateRow[]>`
+- `data.records.insert(collection, recordData, { node?, collectionId?, evidence?, idempotencyKey? }): Promise<RecordWriteResult>`
+- `data.records.update(collection, id, expectedVersion, patch, { node?, collectionId?, evidence?, idempotencyKey? }): Promise<RecordWriteResult>` — RFC 7396 JSON Merge Patch.
+- `data.records.delete(collection, id, expectedVersion, { node?, collectionId?, evidence?, idempotencyKey? }): Promise<RecordWriteResult>`
+- `data.records.restore(collection, id, { node?, collectionId?, evidence?, idempotencyKey? }): Promise<RecordWriteResult>`
+- `data.records.batch(collection, operations, { node?, collectionId?, idempotencyKey? }): Promise<BatchOpOutcome[]>`
+
+Pass either `collection` or `collectionId`, never both. Explicit type literals in `SortSpec`, `GroupBySpec`, and `AggregateSpec` are `"TEXT" | "NUMBER" | "INTEGER" | "BOOLEAN" | "DATETIME"`.
+
+The 8 read-only Aidash data kinds sit beside `records` under `data`:
+
+- `data.tasks(options?)`, `data.runs(options?)`, `data.drive(options?)`, `data.people(options?)`, `data.duties(options?)`, `data.decisions(options?)`, `data.spend(options?)` — Accept `{ node?, filter?, limit?, offset?, selection? }`.
+- `data.driveContent(versionId, { node? }?): Promise<Uint8Array>` — Fetches bytes from `/api/app/drive/content` (effect: `aidash:drive`).
+- `data.driveContentStream(versionId, { node? }?): Promise<ReadableStream<Uint8Array>>` — Streams Drive bytes without buffering > 16 MiB in memory (effect: `aidash:drive`).
+- `data.settings({ node?, selection? }?)` — Allowlisted settings (effect: `aidash:settings`).
+
+## `events`
+
+- `events.send(topic, payload, { node?, key?, idempotencyKey? }): Promise<EventSendResult>`
+- `events.sendLater(topic, payload, { delaySeconds? | runAt?, node?, key?, idempotencyKey? }): Promise<EventScheduleResult>` — Specify exactly one of `delaySeconds` or `runAt`.
+- `events.cancel(id, { node?, idempotencyKey? }): Promise<EventCancelResult>`
+
+## `tools`
+
+- `tools.call(ref, input, idempotencyKey?): Promise<unknown>` — Always pin an exact version ref such as `"normalize-invoice@1.2.0"`.
+
+## `model`
+
+- `model.generate(modelName, input, schema?, idempotencyKey?): Promise<unknown>` — Single-shot call to a catalog-approved model (effect: `model:<name>`, no default model). Validates the response against `schema` when supplied.
+- When `AIDASH_SDK_MOCK_MODELS` is set (JSON array or `{ [model]: [...] }` map, optional envelope keys `model`, `output`, `response`, `text`, `error`), responses are consumed FIFO with zero network access and validated against `schema`.
+
+## `agent`
+
+- `agent.run({ agent | (policy, draft), input?, schema?, node?, idempotencyKey? }): Promise<AgentRunResult>`
+- `agent.start({ key, agent | (policy, draft), input?, schema?, node?, idempotencyKey? }): Promise<AgentStartResult>` — Completion emits `agent.completed` under `key`.
+
+Specify exactly one of `agent` or `policy` (`draft` is required with `policy` and disallowed with `agent`). Requires Declared Effect `agent:<name|policy>`. Human-approval Generation Policies are refused.
+
+## Environment variables
+
+- `AIDASH_API_URL` (defaults to `http://api.aidash.internal/`)
+- `AIDASH_APP_TOKEN`
+- `AIDASH_NODE`
+- `AIDASH_SDK_MOCK_MODELS`
