@@ -1436,7 +1436,22 @@ impl Home {
 					abandon,
 				)
 				.await?;
-			if let Err(error) =
+			if let Some(authority) = &self.authority {
+				authority
+					.outside_transaction(&self.federation.store, self.execution.as_ref(), async {
+						if let Err(error) =
+							crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+								&self.federation,
+								&scope,
+								task.thread_id,
+							)
+							.await
+						{
+							tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+						}
+					})
+					.await?;
+			} else if let Err(error) =
 				crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
 					&self.federation,
 					&scope,

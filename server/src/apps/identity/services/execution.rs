@@ -4357,6 +4357,39 @@ mod plugin_stdio;
 pub(crate) mod subnodes;
 
 impl WorkerAuthority {
+	/// Commit and release this authority's transaction around work that may
+	/// call a model or embedding provider (ADR 0224), then restore it.
+	/// Does not run `work` if the transaction cannot be suspended.
+	pub(crate) async fn outside_transaction<F, T>(
+		&self,
+		store: &Store,
+		run: Option<&Run>,
+		work: F,
+	) -> Result<T>
+	where
+		F: std::future::Future<Output = T>,
+	{
+		let mut lease = self.access.write().await;
+		let was_active = lease.tx.is_active();
+		let suspended = if was_active {
+			lease.suspend().await
+		} else {
+			Ok(())
+		};
+		drop(lease);
+		suspended.map_err(authority_gone_after_effect)?;
+		let output = work.await;
+		if was_active {
+			let mut lease = self.access.write().await;
+			let restored = match run {
+				Some(run) => refresh_access_for_run(&mut lease, store, run).await,
+				None => lease.rejoin(store).await,
+			};
+			restored.map_err(authority_gone_after_effect)?;
+		}
+		Ok(output)
+	}
+
 	pub(crate) async fn goal_attachments(
 		&self,
 		store: &Store,

@@ -1192,19 +1192,24 @@ impl WorkerAuthority {
 			}
 		}
 		if participant && matches!(op, "pass" | "work_return") {
-			// The tool receipt is already committed. Recovery must never turn a
+			// The tool receipt is already committed. Release the authority
+			// transaction before settling the queue, which may call the Goal
+			// Judge model provider (ADR 0224). Recovery must never turn a
 			// successful transfer into a retry of the originating operation.
 			let scope = lease.tenancy()?;
 			drop(lease);
-			if let Err(error) = Box::pin(work_queues::dispatch_pending_for_thread(
-				f,
-				&scope,
-				run.thread_id,
-			))
-			.await
-			{
-				tracing::warn!(task = %run.task_id, %error, "Work Queue settlement deferred until the next evaluation");
-			}
+			self.outside_transaction(&f.store, Some(run), async {
+				if let Err(error) = Box::pin(work_queues::dispatch_pending_for_thread(
+					f,
+					&scope,
+					run.thread_id,
+				))
+				.await
+				{
+					tracing::warn!(task = %run.task_id, %error, "Work Queue settlement deferred until the next evaluation");
+				}
+			})
+			.await?;
 		}
 		Ok(output)
 	}

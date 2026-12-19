@@ -7258,6 +7258,7 @@ async fn dispatch_pending_for_thread_inner(
 	scope: &aidash_application::tenancy::TenancyScope,
 	thread_id: Uuid,
 ) -> Result<()> {
+	crate::database::provider_io::require_no_transaction("work queue dispatch");
 	let (card_thread, subnode_creator): (Option<Uuid>, Option<Uuid>) = {
 		let mut tx = f.store.pool.begin(scope).await?;
 		let card: Option<Uuid> = native::query_scalar(
