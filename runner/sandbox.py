@@ -31,7 +31,10 @@ if request["kind"] in ("python", "journal"):
     if request["kind"] == "journal":
         environment["AIDASH_JOURNAL"] = "1"
     os.execve("/usr/local/bin/python", ["python", "-I", "/opt/aidash/kernel.py"], environment)
-process = subprocess.Popen(["/bin/sh", "-c", request["code"]], start_new_session=True, env=environment)
+# Same selector as sandbox_v2.SHELL_SELECTOR (#1851); this image lacks that module.
+SHELL_SELECTOR = 'if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; fi; exec /bin/sh -c "$1"'
+process = subprocess.Popen(["/bin/sh", "-c", SHELL_SELECTOR, "aidash-shell", request["code"]],
+                           start_new_session=True, env=environment)
 result = process.wait()
 # PID 1 adopts orphaned descendants. Background jobs retain the operation's
 # identity and deadline until they exit, are cancelled, or the container dies.
