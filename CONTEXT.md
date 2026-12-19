@@ -1491,24 +1491,24 @@ _Avoid_: anonymous agent, subagent
 ### Reports
 
 **KGI**:
-A business result a person sets for a Tenant or a Node, with a target. Its number comes only from Aidash's records, a Marketplace measurement, a certified script or a person's entry, never from a number a model wrote. A Tenant and each Node hold only as many as the Tenant's limit allows.
+A business result a person sets for a Tenant or a Node, with a target, kept as a Record in that Node's `kgi` Collection (Tenant KGIs live in the Tenant's default Node). Its number comes only from Aidash's records, a Marketplace measurement, a certified script or a person's entry, never from a number a model wrote. A Tenant and each Node hold only as many as the Tenant's limit allows.
 _Avoid_: Goal (a Task's completion condition), objective, OKR, metric (unqualified)
 
 **KPI**:
-A measure declared for one Duty, by the Agent that created it or by a person, naming the KGI it serves. It shows as uncertified until it is Certified, and a number the Agent itself wrote is shown as self-reported.
+A measure declared for one Duty, by the Agent that created it or by a person, naming the KGI it serves and kept as a Record in its Node's `kpi` Collection. It shows as uncertified until it is Certified, and a number the Agent itself wrote is shown as self-reported.
 _Avoid_: metric (unqualified), key result, goal
 
 **Certification**:
-A permitted person's label on a KPI or a KGI's measurement saying it measures what it claims. It never blocks anything; changing how the number is taken removes it.
+A permitted person's label on a KPI or a KGI's measurement saying it measures what it claims, kept as a Record in that Node's `certification` Collection naming the Record Version it certifies. It never blocks anything; changing the measurement or meaning after that version removes it (a target-only change and the certifier leaving keep it).
 _Avoid_: approval (a Catalog Approval gates use; Certification only labels), endorsement, verification
 
 **Measurement**:
-How one KGI or KPI gets its number: Aidash's own records, a Marketplace measurement, a script, a person's entry, or the Agent's own statement (self-reported).
+How one KGI or KPI gets its number: Aidash's own records, a Marketplace measurement, a script, a person's entry, or the Agent's own statement (self-reported). Measured values are kept as Records in each Node's `measurement` Collection.
 _Avoid_: data source, connector, integration
 
 **Report**:
-A summary Aidash builds for one person without a model, from the records that person may see, compared with the previous Report they received: their pending decisions, KGIs, KPIs, stopped work, each Duty's finished Tasks, Goal judgments, spend, and Duties that serve no KGI. It never lists tool calls.
-_Avoid_: digest, dashboard, status report (a message an Agent writes)
+A summary built without a model by the built-in Reports app (#1868), reading as the viewer from records they may see when they open it, compared with the previous snapshot: their pending decisions, KGIs, certified KPIs, stopped work, each Duty's finished Tasks, Goal judgments, spend, uncertified KPIs (folded) and Duties that serve no KGI. It never lists tool calls. People follow changes through Report Duties created in the Tenant's default Node—backed by `follow` Records there—that emit bell-only `notify` notices (no mail), replacing the retired Report subscription.
+_Avoid_: digest, dashboard, Report subscription (retired; use a Report Duty), status report (a message an Agent writes)
 
 **Atomic Transaction**:
 A set of Thread, Task and Run changes on one or more Nodes that a coordinator Node commits on all of them or on none. The submitter's manifest names every change; only the coordinator holds it.
