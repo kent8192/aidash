@@ -661,6 +661,10 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "duty_notify"
 		| "event_emit"
 		| "event_cancel"
+		| "collection_create"
+		| "collection_rule_set"
+		| "record_query"
+		| "record_write"
 		| "playbook_draft"
 		| "node_create"
 		| "node_delete"
@@ -1044,6 +1048,12 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 		"event_emit" | "event_cancel" => {
 			behavior.effect = ToolEffect::Unsafe;
 		}
+		"record_query" => {
+			behavior.effect = ToolEffect::ReadOnly;
+		}
+		"record_write" | "collection_create" | "collection_rule_set" => {
+			behavior.effect = ToolEffect::Unsafe;
+		}
 		_ => return None,
 	}
 	Some(contract)
@@ -1126,6 +1136,10 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"duty_notify",
 	"event_emit",
 	"event_cancel",
+	"collection_create",
+	"collection_rule_set",
+	"record_query",
+	"record_write",
 	"node_create",
 	"node_delete",
 	"aidash_api",
@@ -1513,6 +1527,10 @@ mod tests {
 					"duty_notify",
 					"event_emit",
 					"event_cancel",
+					"collection_create",
+					"collection_rule_set",
+					"record_query",
+					"record_write",
 					"playbook_draft",
 					"node_create",
 					"setting_request",

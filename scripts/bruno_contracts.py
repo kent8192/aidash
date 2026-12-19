@@ -1743,6 +1743,19 @@ def render():
             add(endpoint, "Invalid Thread IDs cannot reach the enrollment reader", 400,
                 path="/api/threads/not-a-uuid/memory/learning", headers=SUBJECT)
             continue
+        if endpoint == "POST /api/app":
+            query = json.dumps({"query": "{ me { tenant subject } }"})
+            add(endpoint, "Anonymous GraphQL request is rejected", 401, body=query)
+            add(endpoint, "Deployment Administrator cannot query collections", 403,
+                headers=DEPLOYMENT_ADMINISTRATOR, body=query)
+            add(endpoint, "Malformed JSON cannot reach the GraphQL schema", 400,
+                headers=SUBJECT, body="{")
+            add(endpoint, "Missing query field is rejected", 400,
+                headers=SUBJECT, body="{}")
+            add(endpoint, "Authenticated subject queries me", 200,
+                headers=SUBJECT, body=query,
+                checks='expect(res.getBody().data.me.tenant).to.equal(bru.getEnvVar("tenant"));expect(res.getBody().data.me.subject).to.be.a("string");')
+            continue
         if route["json"]:
             add(
                 endpoint,

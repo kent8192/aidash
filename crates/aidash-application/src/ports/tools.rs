@@ -424,6 +424,13 @@ pub trait ToolOperations: Send + Sync {
 			"Nodes are unavailable to this Run".into(),
 		))
 	}
+	/// A Versioned Collections tool call (#1655). The Home enforces Tenant/Node
+	/// scope and collection permissions for the calling Run.
+	async fn collection(&self, _key: &str, _name: &str, _input: Value) -> Result<Value> {
+		Err(crate::Error::Invalid(
+			"Collections are unavailable to this Run".into(),
+		))
+	}
 	async fn memory_mutate(
 		&self,
 		key: &str,

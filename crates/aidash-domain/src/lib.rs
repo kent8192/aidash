@@ -6,6 +6,7 @@ pub mod browser;
 pub mod budgets;
 pub mod capacity;
 pub mod catalog;
+pub mod collections;
 pub mod context;
 pub mod data_protection;
 pub mod decision;

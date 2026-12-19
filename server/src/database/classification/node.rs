@@ -143,7 +143,12 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"duty_script_versions" | "duty_script_runs" | "duty_deliveries" => {
 			Link("duty_id", Duty)
 		}
-		"duty_delayed_events" => Node("node"),
+		"duty_delayed_events"
+		| "collections"
+		| "collection_rules"
+		| "collection_records"
+		| "collection_record_versions"
+		| "collection_unique_values" => Node("node"),
 		"task_plan_node_stops" => Link("card_id", Thread),
 		"duty_plan_waits" => Either("thread_id", Thread, "duty_id", Duty),
 		"core_operations" => Link("area_id", Area),
