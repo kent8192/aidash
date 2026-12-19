@@ -551,6 +551,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 					service: "Scratch Space".into(),
 					reason: outage.message.clone(),
 					asked: None,
+					outage_id: None,
 					started_at: now,
 					next_try: now + chrono::Duration::seconds(10),
 				}),
@@ -566,6 +567,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 						.into(),
 						reason: outage.message.clone(),
 						asked: None,
+						outage_id: None,
 						started_at: now,
 						next_try: now + chrono::Duration::seconds(10),
 					})

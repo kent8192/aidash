@@ -1664,6 +1664,7 @@ mod tests {
 						service: "Provider".into(),
 						reason: "plan_allowance".into(),
 						asked: None,
+						outage_id: None,
 						started_at: Utc::now(),
 						next_try: Utc::now() + chrono::Duration::hours(1),
 					}))

@@ -4756,9 +4756,12 @@ connection: None,
 						run.recovery.home_poll.observe(true);
 						resume.into_state()
 					}
-					WaitingState::Outage { service, resume, .. } => {
-						crate::recovery::restore_outage_wait(run, &service);
-						resume.into_state()
+					waiting @ WaitingState::Outage { .. } => {
+						match crate::recovery::resume_outage_wait(store, run, token, waiting).await?
+						{
+							crate::recovery::OutageResume::Resume(state) => state,
+							crate::recovery::OutageResume::StayParked => return Ok(()),
+						}
 					}
 					WaitingState::Timer { resume, .. } | WaitingState::Human { resume, .. } => {
 						resume.into_state()

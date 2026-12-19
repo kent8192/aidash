@@ -1,8 +1,13 @@
 //! Durable worker recovery. Retrying an outbox never repeats a failed tool.
 use aidash_application::{
-	Result, authorization::refusal_note, ports::ExecutionRecoveryStore, recovery::ExecutionFailure,
+	Error, Result,
+	authorization::refusal_note,
+	ports::{ExecutionRecoveryStore, activation::OutageTurn, execution::ExecutionStore},
+	recovery::{DependencyWait, ExecutionFailure},
 };
-use aidash_domain::run_state::{OutageCadence, OutageTracking, SEMANTIC_CONTEXT_OUTAGE};
+use aidash_domain::run_state::{
+	OUTAGE_BOUND, OutageCadence, OutageTracking, SEMANTIC_CONTEXT_OUTAGE,
+};
 use aidash_domain::semantic::{Failure as SemanticFailure, OUTAGE_RETRIES, PENDING_REPLAY_SECONDS};
 use aidash_domain::{FailureTarget, RetryState, Run, RunControl, RunPhase, RunState, WaitingState};
 use chrono::{DateTime, Utc};
@@ -102,6 +107,7 @@ async fn wait_outage(
 			cadence: every,
 			cause: current_cause,
 			asked: current_asked,
+			outage_id: current_outage_id,
 			..
 		} = wait.as_mut()
 		{
@@ -111,6 +117,7 @@ async fn wait_outage(
 			*every = cadence;
 			*current_cause = cause;
 			*current_asked = asked;
+			*current_outage_id = None;
 		} else {
 			// Activation wakes a wait no earlier than its retry (`activation::due`).
 			run.recovery.retry = Some(RetryState {
@@ -127,6 +134,7 @@ async fn wait_outage(
 			cadence,
 			cause,
 			asked,
+			outage_id: None,
 		})?;
 	}
 	store.save(run, token, "execution.outage_waiting").await?;
@@ -408,15 +416,22 @@ pub async fn recover(
 				cadence: current_cadence,
 				cause,
 				asked,
+				outage_id,
 				..
 			} = existing.as_mut()
 			{
+				let same_outage = outage_id.is_some() && *outage_id == wait.outage_id;
+				if same_outage && at <= *wake_at {
+					store.release_lease(&current, token).await?;
+					return Ok(false);
+				}
 				*waiting_for = service.into();
 				*started_at = wait.started_at;
 				*wake_at = at;
 				*current_cadence = cadence;
 				*cause = Some(wait.reason.clone());
 				*asked = wait.asked.clone();
+				*outage_id = wait.outage_id.clone();
 			} else {
 				current.recovery.retry = Some(RetryState { count: 0, at });
 			}
@@ -429,6 +444,7 @@ pub async fn recover(
 				cadence,
 				cause: Some(wait.reason.clone()),
 				asked: wait.asked.clone(),
+				outage_id: wait.outage_id.clone(),
 			})?;
 		}
 		store
@@ -716,6 +732,86 @@ pub async fn recover(
 			.await?;
 	}
 	Ok(false)
+}
+
+/// Outcome of waking a Run parked on `WaitingState::Outage`.
+pub(crate) enum OutageResume {
+	Resume(RunState),
+	StayParked,
+}
+
+/// Evaluate whether an Outage-parked Run may resume or remain parked without
+/// spending a revision or emitting a spurious wait event.
+pub(crate) async fn resume_outage_wait(
+	store: &dyn ExecutionStore,
+	run: &mut Run,
+	token: Uuid,
+	waiting: WaitingState,
+) -> Result<OutageResume> {
+	let WaitingState::Outage {
+		service,
+		started_at,
+		wake_at,
+		cadence,
+		cause,
+		asked,
+		outage_id,
+		resume,
+	} = waiting
+	else {
+		return Err(Error::Invalid("expected Outage wait state".into()));
+	};
+	let Some(id) = outage_id else {
+		restore_outage_wait(run, &service);
+		return Ok(OutageResume::Resume(resume.into_state()));
+	};
+	let now = Utc::now();
+	let next = match store.outage_turn(run.id, &id, now).await? {
+		OutageTurn::Now => {
+			restore_outage_wait(run, &service);
+			return Ok(OutageResume::Resume(resume.into_state()));
+		}
+		OutageTurn::At { due, .. } => Some(due),
+		OutageTurn::Wait { kind } => {
+			metrics::counter!("aidash_outage_futile_wakes_total", "kind" => kind).increment(1);
+			None
+		}
+	};
+	let deadline = started_at + OUTAGE_BOUND;
+	if now >= deadline {
+		return Err(Error::Port(Box::new(DependencyWait {
+			service,
+			reason: cause.unwrap_or_else(|| "unavailable".to_owned()),
+			asked,
+			outage_id: Some(id),
+			started_at,
+			next_try: now,
+		})));
+	}
+	let next_wake = match next {
+		Some(due) => due.min(deadline),
+		None => cadence
+			.safety_net_wake(&service, started_at, now)
+			.unwrap_or(deadline),
+	};
+	if next_wake > wake_at {
+		run.state = RunState::Waiting(Box::new(WaitingState::Outage {
+			service,
+			started_at,
+			wake_at: next_wake,
+			cadence,
+			cause,
+			asked,
+			outage_id: Some(id),
+			resume,
+		}));
+		store
+			.save_run(run, token, "execution.outage_waiting")
+			.await?;
+	} else {
+		store.release_lease(run.id, token).await?;
+	}
+	Ok(OutageResume::StayParked)
 }
 
 #[cfg(test)]

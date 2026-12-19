@@ -649,6 +649,69 @@ fn outage_wakes_at_cadence_and_never_after_its_bound() {
 		OutageCadence::Service.next_wake(start, start + Duration::hours(24)),
 		None
 	);
+
+	// Safety-net intervals follow ADR 0184 with ±20% jitter and 24-hour bound.
+	for _ in 0..16 {
+		let pod = OutageCadence::Service
+			.safety_net_wake("Execution Pod", start, start)
+			.unwrap();
+		assert!(
+			(start + Duration::seconds(24)..=start + Duration::seconds(36)).contains(&pod),
+			"{pod}"
+		);
+		let provider = OutageCadence::Service
+			.safety_net_wake("Provider", start, start)
+			.unwrap();
+		assert!(
+			(start + Duration::seconds(240)..=start + Duration::seconds(360)).contains(&provider),
+			"{provider}"
+		);
+		let plan = OutageCadence::PlanAllowance
+			.safety_net_wake("ChatGPT plan usage limit", start, start)
+			.unwrap();
+		assert!(
+			(start + Duration::seconds(2880)..=start + Duration::seconds(4320)).contains(&plan),
+			"{plan}"
+		);
+	}
+	assert_eq!(
+		OutageCadence::Service.safety_net_wake("Provider", start, start + Duration::hours(24)),
+		None
+	);
+}
+
+#[test]
+fn outage_wait_with_optional_outage_id_keeps_legacy_capability() {
+	let date = "2030-01-01T00:00:00Z";
+	let resume = json!({"phase":"READY","data":{}});
+	let legacy = json!({
+		"state_version": 1,
+		"data": {
+			"reason": "outage",
+			"service": "Provider",
+			"started_at": date,
+			"wake_at": date,
+			"cadence": "service",
+			"resume": resume
+		},
+		"recovery": {"retry": null},
+		"requires": ["outage_wait"]
+	});
+	let (state, recovery) = decode(RunPhase::Waiting, legacy.clone()).unwrap();
+	assert!(matches!(
+		&state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { outage_id: None, .. })
+	));
+	assert_eq!(encode(&state, &recovery).unwrap(), legacy);
+
+	let mut coordinated = legacy;
+	coordinated["data"]["outage_id"] = json!("outage-abc");
+	let (state, recovery) = decode(RunPhase::Waiting, coordinated.clone()).unwrap();
+	assert!(matches!(
+		&state,
+		RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { outage_id: Some(id), .. } if id == "outage-abc")
+	));
+	assert_eq!(encode(&state, &recovery).unwrap(), coordinated);
 }
 
 /// `pending` as 9a387f8372 wrote it, before the Workspace became the Thread

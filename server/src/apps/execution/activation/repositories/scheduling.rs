@@ -4,7 +4,9 @@ use crate::apps::execution::{
 	repositories::store::run_state::run_unblocked,
 };
 use crate::{Error, Result};
-use aidash_application::ports::activation::{Approval, RecoveryCursor, SchedulingScope};
+use aidash_application::ports::activation::{
+	Approval, OutageTurn, RecoveryCursor, SchedulingScope,
+};
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus,
 	run_state::{PersistedCapability, RawRun},
@@ -506,6 +508,36 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.map(approval)
 			.transpose()
 			.map_err(|e: Error| e.into())
+	}
+	async fn outage_turn(
+		&mut self,
+		run: Uuid,
+		outage_id: &str,
+		now: DateTime<Utc>,
+	) -> aidash_application::Result<OutageTurn> {
+		let (sql, values) = Query::select()
+			.columns([Alias::new("kind"), Alias::new("state")])
+			.from(Alias::new("dependency_outages"))
+			.and_where(Expr::col("id").eq(Expr::value(outage_id)))
+			.build(PostgresQueryBuilder);
+		let row = self
+			.tx
+			.executor()
+			.fetch_optional(&sql, convert_values(values))
+			.await
+			.map_err(Error::from)?;
+		let Some(row) = row else {
+			return Ok(OutageTurn::Now);
+		};
+		let data = QueryRow::from_backend_row(row).data;
+		let kind = data["kind"].as_str().unwrap_or("");
+		crate::apps::execution::repositories::outages::turn_for_state(
+			&data["state"],
+			kind,
+			run,
+			now,
+		)
+		.map_err(Into::into)
 	}
 	async fn dependencies_ready(&mut self, task: Uuid) -> aidash_application::Result<bool> {
 		let mut dependencies = Query::select()

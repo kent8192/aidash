@@ -3984,6 +3984,34 @@ impl Store {
 		tx.commit().await?;
 		Ok(())
 	}
+	pub(crate) async fn outage_turn(
+		&self,
+		scope: &TenancyScope,
+		run: Uuid,
+		outage_id: &str,
+		now: chrono::DateTime<chrono::Utc>,
+	) -> Result<aidash_application::ports::activation::OutageTurn> {
+		use reinhardt::db::orm::QueryRow;
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
+		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
+		let (sql, values) = Query::select()
+			.columns([Alias::new("kind"), Alias::new("state")])
+			.from(Alias::new("dependency_outages"))
+			.and_where(Expr::col("id").eq(Expr::value(outage_id)))
+			.build(PostgresQueryBuilder);
+		let row = tx
+			.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await?;
+		tx.commit().await?;
+		let Some(row) = row else {
+			return Ok(aidash_application::ports::activation::OutageTurn::Now);
+		};
+		let data = QueryRow::from_backend_row(row).data;
+		let kind = data["kind"].as_str().unwrap_or("");
+		super::outages::turn_for_state(&data["state"], kind, run, now)
+	}
 	pub(crate) async fn pause_for_execution(
 		&self,
 		run: impl Into<RunMetadata>,

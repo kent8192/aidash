@@ -118,6 +118,12 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 			metrics::gauge!("aidash_outage_sample_available").set(0.0);
 			continue;
 		};
+		let parked_by_kind = crate::apps::execution::repositories::outages::parked_counts(
+			&pool,
+			DeploymentScopeReason::UsageSampling,
+		)
+		.await
+		.unwrap_or_default();
 		metrics::gauge!("aidash_outage_sample_available").set(1.0);
 		let now = chrono::Utc::now();
 		for kind in [
@@ -138,6 +144,8 @@ async fn sample_outages(pool: Option<crate::database::native::Pool>) {
 			}
 			metrics::gauge!("aidash_outages_open", "kind"=>kind).set(incidents as f64);
 			metrics::gauge!("aidash_outage_oldest_seconds", "kind"=>kind).set(oldest as f64);
+			metrics::gauge!("aidash_outage_parked_runs", "kind"=>kind)
+				.set(*parked_by_kind.get(kind).unwrap_or(&0) as f64);
 			for reason in [
 				"timeout",
 				"transport",

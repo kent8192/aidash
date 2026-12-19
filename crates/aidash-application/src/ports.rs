@@ -197,6 +197,10 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 	}
 	async fn leased_run(&self, token: uuid::Uuid) -> Result<Option<aidash_domain::Run>>;
 	async fn save(&self, run: &aidash_domain::Run, token: uuid::Uuid, event: &str) -> Result<()>;
+	/// Release the worker lease without bumping revision or emitting an event.
+	async fn release_lease(&self, _run: &aidash_domain::Run, _token: uuid::Uuid) -> Result<()> {
+		Ok(())
+	}
 	async fn pause(
 		&self,
 		run: &aidash_domain::Run,

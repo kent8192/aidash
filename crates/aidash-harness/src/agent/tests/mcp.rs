@@ -69,6 +69,7 @@ impl ExecutionTool for Remote {
 					service: "MCP endpoint".into(),
 					reason: "the endpoint did not answer".into(),
 					asked: None,
+					outage_id: None,
 					started_at: chrono::Utc::now(),
 					next_try: chrono::Utc::now(),
 				},
