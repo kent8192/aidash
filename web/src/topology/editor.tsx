@@ -55,6 +55,9 @@ export function ThreadEditor({
     [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(false),
     [limits, setLimits] = useState<QueueLimit[]>(snapshot.queue_limits ?? []);
+  const [revisions, setRevisions] = useState(
+    snapshot.cleared_queue_revisions ?? {},
+  );
   const parsedDoc = editableDocument(text) ?? base?.document ?? emptyDocument;
   const migrationErrors = draftMigration
     ? validateMigrationDraft(draftMigration, baseWorkPieces, parsedDoc)
@@ -73,6 +76,7 @@ export function ThreadEditor({
           queue,
           limit ? { expected_revision, ...limit } : { expected_revision },
         );
+        setRevisions((current) => ({ ...current, [queue]: applied.revision }));
         setLimits((current) => [
           ...current.filter((entry) => entry.queue !== queue),
           ...(applied.limit ? [applied.limit] : []),
@@ -212,7 +216,7 @@ export function ThreadEditor({
       <DocumentField
         text={text}
         change={updateText}
-        limit={{ limits, save: saveLimit }}
+        limit={{ limits, revisions, save: saveLimit }}
         maxRounds={snapshot.rounds_cap}
       />
       <MigrationEditorSection
