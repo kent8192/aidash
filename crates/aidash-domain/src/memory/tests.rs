@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 #[test]
 fn tenant_memory_scope_widens_only_for_the_same_agent_and_tenant() {
@@ -766,6 +766,20 @@ fn aliases_require_distinct_nonempty_bounded_source_names() {
 	assert!(content.validate(&bounds()).is_err());
 	content.entities[0].aliases = vec![" ".into()];
 	assert!(content.validate(&bounds()).is_err());
+}
+
+fn decay_policy() -> Decay {
+	Decay {
+		half_life_days: 30,
+		prior_floor_millionths: 100_000,
+		dormancy: Some(Dormancy {
+			threshold_millionths: 100_000,
+			interval_hours: 24,
+			batch: 16,
+			include_preferences: false,
+			include_procedures: false,
+		}),
+	}
 }
 
 #[test]
