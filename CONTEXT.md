@@ -1078,6 +1078,14 @@ The participant in a Task's work history that performs delegated work through an
 An image of one PDF page, drawn for the Run's model when it reads that page. It stays in the Run's history like the read's other results.
 _Avoid_: screenshot, rendering, scan.
 
+**Provider File**:
+A temporary copy of one exact media rendition held by a provider for a single Run under a specific Tenant, credential and route. Its presence alone does not establish Media Delivery.
+_Avoid_: attachment, delivered media
+
+**Upload Intent**:
+The durable record made before uploading a Provider File that identifies its owner, retention deadline and cleanup authority. It lets Aidash locate and remove the copy even if the provider's reply is lost.
+_Avoid_: upload receipt, delivery confirmation
+
 **Media Delivery**:
 Confirmed inclusion of a media item in an inference request that produced an Accepted Response. Only a Media Delivery establishes visual or audio evidence for a Run or Work Queue Item, and a later Media Omission of that item in subsequent projections never erases its past Media Delivery record.
 _Avoid_: media read, selected media (selection does not establish delivery)
