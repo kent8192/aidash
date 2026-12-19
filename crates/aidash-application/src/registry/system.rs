@@ -18,7 +18,7 @@ use serde_json::json;
 pub mod agents;
 pub mod conductor;
 pub mod configurator;
-mod internal_memory;
+pub(crate) mod internal_memory;
 mod preinstalled;
 pub(crate) mod skills;
 

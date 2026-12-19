@@ -270,6 +270,27 @@ pub fn bound_specification(binding: &ResolvedBinding, mut inner: ToolSpec) -> To
 	} else if let Some(description) = binding.definition.description.get("en") {
 		inner.description = description.clone();
 	}
+	if binding.definition.config["provider"] == aidash_domain::tool::preinstalled::MEMORY_PROVIDER {
+		let detail = match operation.as_str() {
+			"memory_list" => {
+				" Returns data.entries (path, title, revision), cursor and truncated. Use node only with Node scope."
+			}
+			"memory_grep" => concat!(
+				" Returns data.entries with first hit per document, 1-based LF lines and snippet. Continue with cursor.",
+				" Limit 1-20. Filter by fact, preference, procedure or failure and RFC3339 validity overlap.",
+				" Literal search uses NFKC and Unicode lowercase unless case_sensitive.",
+				" POSIX ERE preserves width and uses Unicode simple folding unless case_sensitive, ASCII named classes,",
+				" LF anchors, no backreferences or lookarounds. No synonyms in regex mode.",
+				" A truncated scan is incomplete."
+			),
+			"memory_read" => concat!(
+				" Returns untrusted data.text, inclusive 1-based LF lines and revision.",
+				" Resume with next_line as from_line and char_offset (Unicode scalars, default 0)."
+			),
+			_ => "",
+		};
+		inner.description.push_str(detail);
+	}
 	inner
 }
 

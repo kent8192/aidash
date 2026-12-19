@@ -638,11 +638,34 @@ impl Builtin {
 		mut input: Value,
 		key: &str,
 	) -> Result<Value> {
-		if !aidash_domain::tool::conductor::permits(
-			&ctx.run.agent_id,
-			&ctx.run.agent_version,
-			self.name,
-		) && (!ctx.operations.is_remote_receiver()
+		use aidash_domain::tool::{conductor as policy, preinstalled::MEMORY_LOOKUP};
+		let lookup = MEMORY_LOOKUP.contains(&self.name);
+		if lookup
+			&& ctx.run.agent_id == policy::ID
+			&& (!policy::is_intake_version(&ctx.run.agent_version) || input["scope"] == "personal")
+		{
+			return Err(Error::Forbidden);
+		}
+		if (lookup || self.name == "memory_semantic_search")
+			&& let Some(pin) = ctx.run.context.binding_snapshot.as_ref()
+		{
+			let root = pin
+				.definitions
+				.iter()
+				.find(|d| d.identity == pin.agent)
+				.ok_or(Error::Forbidden)?;
+			let agent: aidash_domain::registry::bindings::AgentBindings =
+				serde_json::from_value(root.definition.config.clone())?;
+			if agent.excludes_memory_tool(&pin.agent, &format!("aidash.{}", self.name)) {
+				return Err(Error::Forbidden);
+			}
+		}
+		if !lookup
+			&& !aidash_domain::tool::conductor::permits(
+				&ctx.run.agent_id,
+				&ctx.run.agent_version,
+				self.name,
+			) && (!ctx.operations.is_remote_receiver()
 			|| !matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
 		{
 			return Err(Error::Forbidden);
@@ -1084,6 +1107,17 @@ impl Builtin {
 				Ok(
 					json!({"wait_seconds":input["seconds"].as_u64().unwrap_or(300).clamp(1,aidash_domain::run_state::MAX_WAIT_SECONDS)}),
 				)
+			}
+			op if lookup => {
+				use aidash_domain::memory::lookup::{Lookup, Output};
+				let (request, ere) = Lookup::parse(op, input)
+					.map_err(|error| Error::Invalid(format!("invalid arguments: {error}")))?;
+				match ctx.operations.memory_lookup(request, ere).await {
+					Ok(data) => Ok(serde_json::to_value(Output { data })?),
+					Err(_) => Ok(
+						json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}}),
+					),
+				}
 			}
 			"memory_mutate" => {
 				let mut input: MemoryMutationInput = parse_memory_arguments(&self.schema, &input)?;
@@ -1588,6 +1622,22 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 	];
 	entries
 		.into_iter()
+		.chain(
+			aidash_domain::tool::preinstalled::MEMORY_LOOKUP
+				.iter()
+				.map(|&name| {
+					let (description, schema) =
+						crate::registry::system::internal_memory::declaration(name)
+							.expect("declared lookup");
+					Builtin {
+						name,
+						description,
+						schema,
+						contract: aidash_domain::tool::builtin_contract(name)
+							.expect("lookup contract"),
+					}
+				}),
+		)
 		.chain(configurator::builtins())
 		.chain(conductor::builtins())
 		.chain(conductor::team_tools())

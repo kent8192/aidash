@@ -84,7 +84,10 @@ async fn restore_outer<T>(
 	result
 }
 
-async fn memory_run_check(access: &mut Access, run: &crate::domain::RunMetadata) -> Result<()> {
+pub(crate) async fn memory_run_check(
+	access: &mut Access,
+	run: &crate::domain::RunMetadata,
+) -> Result<()> {
 	let mark = access.call_mark();
 	match access.run_invalidity(run).await? {
 		None => Ok(()),
@@ -2549,6 +2552,17 @@ impl WorkerAuthority {
 				.await?
 				.ok_or(Error::Forbidden)?;
 			memory_run_check(&mut access, &run.metadata()).await?;
+			let tenant = access.identity.tenant.clone();
+			let switches = crate::apps::identity::repositories::execution_settings::get(
+				&mut **access.tx,
+				&tenant,
+			)
+			.await?;
+			if aidash_domain::tool::preinstalled::MemoryGroup::Lookup
+				.disabled(&switches.disabled_preinstalled_tools, &[])
+			{
+				return Err(Error::Forbidden);
+			}
 			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
 			lease.lists();
 			let result = crate::semantic::native_memory::run_source_query(

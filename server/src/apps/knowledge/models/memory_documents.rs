@@ -236,6 +236,51 @@ pub struct MemoryRevocationFence {
 	pub created_at: DateTime<Utc>,
 }
 
+#[model(app_label = "knowledge", table_name = "memory_document_reads")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDocumentRead {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
+	#[field(primary_key = true)]
+	pub run_id: Uuid,
+	#[field(primary_key = true)]
+	pub document_id: Uuid,
+	#[field(primary_key = true)]
+	pub revision: i64,
+	#[field]
+	pub scope: Json<aidash_domain::memory::documents::MemoryScope>,
+	#[field]
+	pub provenance: Json<Vec<ProvenanceRef>>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_remote_document_reads")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryRemoteDocumentRead {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
+	#[field(primary_key = true)]
+	pub grant_id: Uuid,
+	#[field(primary_key = true)]
+	pub document_id: Uuid,
+	#[field(primary_key = true)]
+	pub revision: i64,
+	#[field]
+	pub scope: Json<aidash_domain::memory::documents::MemoryScope>,
+	#[field]
+	pub provenance: Json<Vec<ProvenanceRef>>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_synonyms")]
+#[derive(Serialize, Deserialize)]
+pub struct MemorySynonym {
+	#[field(primary_key = true, field_type = "text")]
+	pub tenant: String,
+	#[field(primary_key = true, field_type = "text")]
+	pub term: String,
+	#[field]
+	pub synonyms: Vec<String>,
+}
+
 #[model(app_label = "knowledge", table_name = "memory_dreaming_routes")]
 #[derive(Serialize, Deserialize)]
 pub struct MemoryDreamingRoutes {

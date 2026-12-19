@@ -13,7 +13,7 @@ pub(super) fn entries(node: &str) -> crate::Result<Vec<Entry>> {
 		.collect()
 }
 
-fn entry(node: &str, operation: &str) -> crate::Result<Entry> {
+pub(crate) fn declaration(operation: &str) -> crate::Result<(&'static str, serde_json::Value)> {
 	let (description, required, mut fields) = match operation {
 		"memory_list" => (
 			"List authorized Memory documents by path prefix.",
@@ -67,6 +67,14 @@ fn entry(node: &str, operation: &str) -> crate::Result<Entry> {
 	if MemoryGroup::operation(operation) == Some(MemoryGroup::Lookup) {
 		fields["node"] = json!({"type":"string"});
 	}
+	Ok((
+		description,
+		json!({"type":"object","required":required,"properties":fields,"additionalProperties":false}),
+	))
+}
+
+fn entry(node: &str, operation: &str) -> crate::Result<Entry> {
+	let (description, schema) = declaration(operation)?;
 	let target = QualifiedRef::builtin(node, operation);
 	Ok(Entry {
 		id: target.id,
@@ -77,7 +85,7 @@ fn entry(node: &str, operation: &str) -> crate::Result<Entry> {
 		tags: vec!["preinstalled".into()],
 		languages: vec![],
 		capabilities: vec![operation.into()],
-		schema: json!({"type":"object","required":required,"properties":fields,"additionalProperties":false}),
+		schema,
 		config: serde_json::to_value(core_descriptor(node, operation)?)?,
 		installation: None,
 		binding_normalization: None,
