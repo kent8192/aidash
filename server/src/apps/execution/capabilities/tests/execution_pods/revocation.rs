@@ -158,6 +158,10 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.await
 			.unwrap();
 		assert_eq!(updated.rows_affected(), 1);
+		p.runner
+			.lock()
+			.files
+			.insert("report.txt".into(), b"replacement".to_vec());
 		advance.await
 	})
 	.await
@@ -169,7 +173,14 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 	});
 	if during_read {
 		assert!(!judged);
-		assert_eq!(p.runner.calls("/v2/files/read"), 1);
+		assert_eq!(
+			p.runner.calls("/v2/files/read"),
+			if change == DuringAttachmentRead::ReplacePod {
+				2
+			} else {
+				1
+			}
+		);
 		// An upload staged for a later completion is still absent from history.
 		let staged = Query::select()
 			.column(Alias::new("id"))
@@ -191,13 +202,33 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 			.await,
 			200,
 		);
-		for message in history["messages"].as_array().unwrap() {
-			assert!(
-				message["attachments"].as_array().unwrap().is_empty(),
-				"{message}"
-			);
+		let attachments: Vec<_> = history["messages"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.flat_map(|message| message["attachments"].as_array().unwrap())
+			.collect();
+		if change == DuringAttachmentRead::ReplacePod {
+			assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.error);
+			assert_eq!(attachments.len(), 1, "{history}");
+			let id = attachments[0]["id"].as_str().unwrap();
+			let download = p
+				.app
+				.api_http
+				.request(
+					http::Method::GET,
+					&format!("/api/threads/{}/attachments/{id}", run.thread_id),
+				)
+				.header("Authorization", format!("Bearer {}", p.token))
+				.send()
+				.await
+				.unwrap();
+			assert_eq!(download.status_code(), 200);
+			assert_eq!(download.body().as_ref(), b"replacement");
+		} else {
+			assert!(attachments.is_empty(), "{history}");
+			assert_eq!(current.control, RunControl::Paused, "{:?}", current.error);
 		}
-		assert_eq!(current.control, RunControl::Paused, "{:?}", current.error);
 	} else if change == DuringAttachmentRead::RevokeMembership {
 		assert_eq!(current.control, RunControl::Paused, "{:?}", current.error);
 		assert_eq!(p.runner.calls("/v2/files/manifest"), 2);
