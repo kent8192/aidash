@@ -128,6 +128,7 @@ impl Drop for Supervisor {
 	}
 }
 
+pub mod app_pods;
 pub mod background;
 
 pub mod generation;
