@@ -231,6 +231,17 @@ pub(crate) async fn stamp(
 			aidash_domain::semantic::Failure::Configuration,
 		));
 	}
+	// Lock each referenced Thread for share in deterministic order before taking
+	// `memory_banks` share locks, matching the `threads` -> `memory_banks` order
+	// of memory writers and later recall calls in the same transaction (#1932).
+	let threads: std::collections::BTreeSet<Uuid> = binding
+		.banks
+		.iter()
+		.map(|declared| declared.bank.thread)
+		.collect();
+	for thread in threads {
+		repository::lock_thread(lease, thread, false).await?;
+	}
 	let mut revisions = vec![];
 	for declared in &binding.banks {
 		let revision = if let Some(id) = repository::bank_id(lease, &declared.bank, false).await? {
