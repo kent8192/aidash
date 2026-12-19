@@ -276,6 +276,22 @@ pub async fn execute(
 			only_fields(data, &["run_id"])?;
 			scope.memory_deletion_notices(input.grant_id).await?
 		}
+		"memory_start_l0" => {
+			only_fields(data, &["run_id", "share_intended"])?;
+			let share_intended = data
+				.get("share_intended")
+				.and_then(Value::as_bool)
+				.unwrap_or(false);
+			scope
+				.memory_start_l0(input.grant_id, share_intended)
+				.await?
+		}
+		"memory_hydrate_l0" => {
+			only_fields(data, &["run_id", "documents"])?;
+			let documents: Vec<aidash_domain::memory::l0::DeliveredDocument> =
+				serde_json::from_value(data["documents"].clone())?;
+			scope.memory_hydrate_l0(input.grant_id, &documents).await?
+		}
 		op if aidash_domain::tool::preinstalled::MEMORY_LOOKUP.contains(&op) => {
 			only_fields(data, &["run_id", "input"])?;
 			scope

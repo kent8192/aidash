@@ -3264,5 +3264,7 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 	);
 }
 
+#[path = "read_recheck_tests/memory_l0.rs"]
+mod memory_l0;
 #[path = "read_recheck_tests/memory_lookup.rs"]
 mod memory_lookup;

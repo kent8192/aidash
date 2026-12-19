@@ -15,6 +15,7 @@ use aidash_domain::{
 		lookup::{Data, Entry, Hit, Lookup, PAGE, Page, SCAN, Scope},
 	},
 	nodes::{NodeAddress, NodeName},
+	registry::bindings::{AgentBindings, BindingSnapshot},
 	tool::preinstalled::MemoryGroup,
 };
 use chrono::{DateTime, Utc};
@@ -22,6 +23,36 @@ use serde_json::json;
 use std::time::Instant;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
+
+pub(crate) mod l0;
+
+/// Live check covering both Tenant `disabled_preinstalled_tools` and Agent
+/// `remove_default` exclusions for Internal Preinstalled `Memory Lookup`
+/// (which also gates L0 auto-injection and optional `Memory Semantic Search`).
+pub(crate) async fn lookup_disabled(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	snapshot: Option<&BindingSnapshot>,
+) -> Result<bool> {
+	let disabled = execution_settings::get(tx, tenant)
+		.await?
+		.disabled_preinstalled_tools;
+	if MemoryGroup::Lookup.disabled(&disabled, &[]) {
+		return Ok(true);
+	}
+	if let Some(snapshot) = snapshot
+		&& let Some(agent) = snapshot
+			.definitions
+			.iter()
+			.find(|d| d.identity == snapshot.agent)
+	{
+		let config: AgentBindings = serde_json::from_value(agent.definition.config.clone())?;
+		if config.memory_lookup_disabled(&disabled) {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
 
 pub(crate) async fn local(
 	store: &Store,
@@ -34,6 +65,15 @@ pub(crate) async fn local(
 		.ok_or(Error::Forbidden)?;
 	let result = async {
 		execution::memory_run_check(&mut access, &run.metadata()).await?;
+		if lookup_disabled(
+			&mut **access.tx,
+			&access.identity.tenant,
+			run.context.binding_snapshot.as_deref(),
+		)
+		.await?
+		{
+			return Err(Error::Forbidden);
+		}
 		let personal = if request.target().0 == Scope::Personal {
 			Some(owner(&mut access, run.thread_id).await?)
 		} else {
@@ -65,19 +105,20 @@ async fn owner(access: &mut Access, thread: Uuid) -> Result<PersonalOwner> {
 	.await?
 	.ok_or(Error::Forbidden)?;
 	Ok(match current.duty_id {
-		// A Duty keeps its Thread across a transfer and gets a fresh UUID on
-		// replacement. Its mutable configuration revision is not a generation.
-		Some(duty_id) => PersonalOwner::Duty {
-			duty_id,
-			thread_generation: thread_generation(thread),
-		},
+		// A Duty keeps its own Thread across handover (ADR 0142) and gets a
+		// fresh Thread UUID on replacement (ADR 0145), even when individual
+		// invocations open separate Card Threads (ADR 0173).
+		Some(duty_id) => {
+			let duty_thread = db::duty_thread_id(&mut **access.tx, &account.tenant, duty_id)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			PersonalOwner::Duty {
+				duty_id,
+				thread_generation: PersonalOwner::duty_thread_generation(duty_thread),
+			}
+		}
 		None => PersonalOwner::Subject(account.subject.clone()),
 	})
-}
-fn thread_generation(thread: Uuid) -> i64 {
-	use sha2::{Digest, Sha256};
-	let bytes = Sha256::digest(thread.as_bytes());
-	i64::from_be_bytes(bytes[..8].try_into().expect("digest prefix")) & i64::MAX
 }
 
 fn participant(bank: &aidash_domain::memory::Bank) -> Result<PersonalOwner> {
@@ -132,6 +173,33 @@ async fn node_allowed(access: &mut Access, node: &NodeName) -> Result<bool> {
 		.await
 }
 
+pub(crate) async fn scope_allowed(
+	access: &mut Access,
+	reader: Reader,
+	remote: Option<&aidash_domain::memory::Bank>,
+	scope: &MemoryScope,
+) -> Result<bool> {
+	let tenant = access.identity.tenant.clone();
+	Ok(match scope {
+		MemoryScope::Tenant => true,
+		MemoryScope::Node(node) => node_allowed(access, node).await?,
+		MemoryScope::Personal(owner_key) => match (owner_key, remote) {
+			(_, Some(bank)) => participant(bank)? == *owner_key,
+			(PersonalOwner::Subject(subject), None) => {
+				matches!(reader, Reader::Run(_)) && subject == &access.identity.subject
+			}
+			(PersonalOwner::Duty { .. }, None) => {
+				let Some(run) = access.read_run else {
+					return Ok(false);
+				};
+				let thread = db::run_thread(&mut **access.tx, &tenant, run).await?;
+				owner(access, thread).await? == *owner_key
+			}
+			_ => false,
+		},
+	})
+}
+
 pub(crate) async fn visible(
 	access: &mut Access,
 	reader: Reader,
@@ -139,25 +207,7 @@ pub(crate) async fn visible(
 ) -> Result<bool> {
 	let tenant = access.identity.tenant.clone();
 	for (scope, id, revision, sources) in db::reads(&mut **access.tx, &tenant, reader).await? {
-		let allowed = match &scope {
-			MemoryScope::Tenant => true,
-			MemoryScope::Node(node) => node_allowed(access, node).await?,
-			MemoryScope::Personal(owner_key) => match (owner_key, remote) {
-				(_, Some(bank)) => participant(bank)? == *owner_key,
-				(PersonalOwner::Subject(subject), None) => {
-					matches!(reader, Reader::Run(_)) && subject == &access.identity.subject
-				}
-				(PersonalOwner::Duty { .. }, None) => {
-					let Some(run) = access.read_run else {
-						return Ok(false);
-					};
-					let thread = db::run_thread(&mut **access.tx, &tenant, run).await?;
-					owner(access, thread).await? == *owner_key
-				}
-				_ => false,
-			},
-		};
-		if !allowed
+		if !scope_allowed(access, reader, remote, &scope).await?
 			|| !db::active(&mut **access.tx, &tenant, &scope, id, revision).await?
 			|| !db::authorized(
 				&mut **access.tx,

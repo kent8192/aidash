@@ -3,7 +3,7 @@ use crate::{Error, Result, nodes::NodeName};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryScope {
 	Personal(PersonalOwner),
@@ -11,7 +11,7 @@ pub enum MemoryScope {
 	Tenant,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PersonalOwner {
 	Subject(String),
@@ -23,6 +23,17 @@ pub enum PersonalOwner {
 		home_node: String,
 		participant: String,
 	},
+}
+
+impl PersonalOwner {
+	/// Stable non-negative generation derived from a Duty's own Thread UUID.
+	/// Handover keeps the Thread UUID (ADR 0142); deleting and replacing it
+	/// assigns a new UUID and rotates the partition (ADR 0145).
+	pub fn duty_thread_generation(thread: Uuid) -> i64 {
+		use sha2::{Digest, Sha256};
+		let bytes = Sha256::digest(thread.as_bytes());
+		i64::from_be_bytes(bytes[..8].try_into().expect("digest prefix")) & i64::MAX
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
