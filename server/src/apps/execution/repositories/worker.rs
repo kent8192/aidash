@@ -354,23 +354,8 @@ impl WorkerStep for Step {
 		} else {
 			result
 		};
-		if result.is_ok() && !self.offloaded.is_empty() {
-			let queue = std::sync::Arc::new(
-				crate::apps::knowledge::repositories::engine_jobs::offloads::OffloadQueue {
-					store: self.federation.store.clone(),
-				},
-			);
-			// The extraction runs detached after the commit; the step does not wait for it.
-			drop(
-				crate::apps::knowledge::repositories::engine_jobs::offloads::schedule(
-					queue,
-					self.run.id,
-					std::mem::take(&mut self.offloaded),
-				),
-			);
-		} else {
-			self.offloaded.clear();
-		}
+		// Closing Extraction reads the retained Journal after the terminal commit.
+		self.offloaded.clear();
 		result
 	}
 	async fn resume_visibility(&mut self) -> Result<()> {

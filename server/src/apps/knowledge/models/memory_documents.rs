@@ -280,3 +280,41 @@ pub struct MemorySynonym {
 	#[field]
 	pub synonyms: Vec<String>,
 }
+
+#[model(app_label = "knowledge", table_name = "memory_dreaming_routes")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDreamingRoutes {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub owner: String,
+	#[field]
+	pub revision: i64,
+	#[field]
+	pub enabled: bool,
+	#[field(null = true)]
+	pub selection: Option<Json<Value>>,
+	#[field(null = true)]
+	pub payer: Option<Json<Value>>,
+	#[field]
+	pub daily_calls: i64,
+	#[field(field_type = "text", null = true)]
+	pub deferral: Option<String>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_dreaming_usage")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDreamingUsage {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub owner: String,
+	#[field]
+	pub day_number: i64,
+	#[field]
+	pub calls: i64,
+}
