@@ -40,6 +40,14 @@ pub struct RunContextJournal {
 	pub erased_at: Option<DateTime<Utc>>,
 	#[field(null = true)]
 	pub provider_activity_summary: Option<Json<Value>>,
+	#[field(null = true)]
+	pub maintenance_at: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub archive_failures: Option<i32>,
+	#[field(null = true)]
+	pub purge_pending: Option<bool>,
+	#[field(null = true)]
+	pub erasure_pending: Option<bool>,
 }
 
 /// One original Context Journal event; `runs.context` may later truncate it.

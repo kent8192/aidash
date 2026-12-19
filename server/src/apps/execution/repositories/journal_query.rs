@@ -61,6 +61,13 @@ async fn lock_active(access: &mut Access, run: Uuid) -> Result<()> {
 	)
 	.scalar_optional(&mut **access.tx)
 	.await?;
+	// A cached kernel result cannot bypass an already committed tombstone.
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		&mut **access.tx,
+		run,
+		LockType::KeyShare,
+	)
+	.await?;
 	if phase.is_none_or(|phase| matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")) {
 		return Err(Error::Conflict("RUN_NOT_ACTIVE".into()));
 	}

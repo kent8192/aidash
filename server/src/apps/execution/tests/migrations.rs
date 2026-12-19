@@ -327,6 +327,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0302_egress_credential_relations"),
 	("execution", "0303_context_journals"),
 	("execution", "0304_context_journals_state"),
+	("execution", "0305_journal_maintenance"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -573,6 +574,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0302_egress_credential_relations"),
 	("execution", "0303_context_journals"),
 	("execution", "0304_context_journals_state"),
+	("execution", "0305_journal_maintenance"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -647,6 +649,7 @@ const GOAL_MIGRATIONS: &[(&str, &str)] = &[
 	("identity", "0179_cell_node_copies"),
 	("identity", "0180_cell_generation"),
 	("identity", "0181_merge_topology_and_model_relations"),
+	("identity", "0182_journal_retention"),
 	("workspaces", "0074_conducted_threads"),
 	("workspaces", "0075_thread_card_number_index"),
 	("workspaces", "0076_thread_topology"),
@@ -829,6 +832,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0302_egress_credential_relations"),
 	("execution", "0303_context_journals"),
 	("execution", "0304_context_journals_state"),
+	("execution", "0305_journal_maintenance"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -933,6 +937,7 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0077_dreaming"),
 	("knowledge", "0078_dreaming_state"),
 	("knowledge", "0079_merge_memory_lookup_and_dreaming"),
+	("knowledge", "0077_journal_erasure_fences"),
 ];
 
 async fn history_size() -> usize {
@@ -1026,11 +1031,8 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
 	assert_eq!(head("registry"), ["0129_internal_preinstalled_tools"]);
-	assert_eq!(
-		head("identity"),
-		["0181_merge_topology_and_model_relations"]
-	);
-	assert_eq!(head("execution"), ["0304_context_journals_state"]);
+	assert_eq!(head("identity"), ["0182_journal_retention"]);
+	assert_eq!(head("execution"), ["0305_journal_maintenance"]);
 	assert_eq!(head("knowledge"), ["0079_merge_memory_lookup_and_dreaming"]);
 	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
 	assert_eq!(
@@ -2363,14 +2365,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0305_policy_probe")
+		.get_migration("execution", "0306_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0304_context_journals_state".to_owned()
+			"0305_journal_maintenance".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2596,6 +2598,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -4718,6 +4721,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8094,6 +8098,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8339,6 +8344,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8592,6 +8598,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9306,6 +9313,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9468,6 +9476,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9607,6 +9616,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9746,6 +9756,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -9997,6 +10008,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 		])
 		.await;
 
@@ -10163,6 +10175,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -10867,6 +10880,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0302_egress_credential_relations"),
 			("execution", "0303_context_journals"),
 			("execution", "0304_context_journals_state"),
+			("execution", "0305_journal_maintenance"),
 		])
 		.await;
 	let tenant = "call-owner";

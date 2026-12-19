@@ -65,6 +65,12 @@ fn eligible_terminal(state: &RunState) -> bool {
 }
 
 async fn events(lease: &mut Lease<'_>, run: Uuid) -> Result<Vec<HistoryEntry>> {
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		&mut **lease.tx(),
+		run,
+		reinhardt::query::LockType::Share,
+	)
+	.await?;
 	let mut entries = Vec::new();
 	let mut after = 0i64;
 	loop {

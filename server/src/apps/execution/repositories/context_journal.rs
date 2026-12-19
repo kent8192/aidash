@@ -19,6 +19,8 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
+mod archive;
+mod erasure;
 mod retention;
 
 /// A Subnode Run's cross-Run access is limited to the range handed to its
@@ -231,12 +233,19 @@ impl aidash_application::ports::journal_export::JournalSource for Store {
 				.await?;
 				tx.commit().await?;
 			}
-			Ok(self
-				.context_journal(scope, target_run, from, through)
-				.await?
-				.iter()
-				.map(Into::into)
-				.collect())
+			// A terminal Run no longer has active-worker authority for
+			// its own archive. Recheck run.read and all current dependencies.
+			let entries = if reader_run == target_run && !reader.phase().is_terminal() {
+				self.context_journal(scope, target_run, from, through)
+					.await?
+			} else {
+				if reader_run == target_run && !access.run_visible(reader.metadata()).await? {
+					return Err(Error::Forbidden);
+				}
+				self.authorized_journal(scope, target_run, from, through)
+					.await?
+			};
+			Ok(entries.iter().map(Into::into).collect())
 		}
 		.await;
 		access.finish(result).await.map_err(Into::into)
@@ -488,6 +497,24 @@ async fn settle(
 }
 
 impl Store {
+	async fn authorized_journal(
+		&self,
+		scope: &TenancyScope,
+		run: Uuid,
+		from: u64,
+		through: u64,
+	) -> Result<Vec<HistoryEntry>> {
+		let mut tx = self.pool.begin(scope).await?;
+		if let Some(entries) = self.archived_entries(&mut *tx, run).await? {
+			tx.commit().await?;
+			return Ok(entries
+				.into_iter()
+				.filter(|e| (from..=through).contains(&e.seq))
+				.collect());
+		}
+		self.read_events(tx, run, from, through).await
+	}
+
 	/// Original journal entries of `run` with `from <= seq <= through`, in order.
 	pub(crate) async fn context_journal(
 		&self,
@@ -496,7 +523,17 @@ impl Store {
 		from: u64,
 		through: u64,
 	) -> Result<Vec<HistoryEntry>> {
-		let mut tx = self.pool.begin(scope).await?;
+		let tx = self.pool.begin(scope).await?;
+		self.read_events(tx, run, from, through).await
+	}
+
+	async fn read_events(
+		&self,
+		mut tx: native::Transaction,
+		run: Uuid,
+		from: u64,
+		through: u64,
+	) -> Result<Vec<HistoryEntry>> {
 		RunContextJournal::require_events(&mut *tx, run, LockType::Share).await?;
 		let rows = native::query(
 			&Query::select()

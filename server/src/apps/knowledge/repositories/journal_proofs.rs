@@ -23,6 +23,12 @@ pub(crate) async fn record(
 	if load(lease, run, from, through).await?.is_some() {
 		return Ok(());
 	}
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		&mut **lease.tx(),
+		run,
+		LockType::KeyShare,
+	)
+	.await?;
 	let start =
 		i64::try_from(from).map_err(|_| Error::Invalid("Journal sequence overflow".into()))?;
 	let end =
@@ -90,6 +96,14 @@ pub(crate) async fn load(
 			Query::select()
 				.columns(["run_id", "from_seq", "through_seq"].map(Alias::new))
 				.from(Alias::new("memory_journal_proofs"))
+				.and_where(Expr::not_exists(
+					Query::select()
+						.column("run_id")
+						.from("run_context_journals")
+						.and_where(Expr::col("run_id").eq(Expr::value(run)))
+						.and_where(Expr::col("journal_state").eq("Erased"))
+						.to_owned(),
+				))
 				.and_where(Expr::col("id").eq(Expr::value(id(run, from, through)?)))
 				.to_owned(),
 			LockType::Share,

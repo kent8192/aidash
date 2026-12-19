@@ -30,6 +30,28 @@ struct Scope<'a> {
 	federation: &'a Federation,
 	access: Held<'a>,
 	state_preload: bool,
+	// Both detail fields use the same authorized snapshot and transaction.
+	journal: Option<(Uuid, Option<Vec<aidash_domain::context::HistoryEntry>>)>,
+}
+
+impl Scope<'_> {
+	async fn archive(
+		&mut self,
+		id: Uuid,
+	) -> Result<Option<&[aidash_domain::context::HistoryEntry]>> {
+		if self.journal.as_ref().is_none_or(|(run, _)| *run != id) {
+			let entries = self
+				.federation
+				.store
+				.archived_entries(&mut **self.access.get().tx, id)
+				.await?;
+			self.journal = Some((id, entries));
+		}
+		Ok(self
+			.journal
+			.as_ref()
+			.and_then(|(_, entries)| entries.as_deref()))
+	}
 }
 /// The authorization transaction a scope reads through: its own, which it
 /// finishes, or a caller's, which the caller goes on using and finishes.
@@ -59,6 +81,7 @@ impl RunDetailsRepository for Details<'_> {
 			federation: self.federation,
 			access: Held::Own(Box::new(access)),
 			state_preload: false,
+			journal: None,
 		}))
 	}
 }
@@ -94,6 +117,7 @@ pub(crate) async fn visible_many_within_state(
 		federation,
 		access: Held::Borrowed(&mut *access),
 		state_preload: true,
+		journal: None,
 	};
 	let result =
 		aidash_application::authorization::run_details::visible_many_counted_in(&mut scope, runs)
@@ -113,6 +137,7 @@ async fn visible_within_mode(
 		federation,
 		access: Held::Borrowed(&mut *access),
 		state_preload,
+		journal: None,
 	};
 	let result = aidash_application::authorization::run_details::visible_in(&mut scope, run).await;
 	scope.access.get().context = context;
@@ -321,6 +346,14 @@ impl RunDetailsScope for Scope<'_> {
 		.map_err(Into::into)
 	}
 	async fn memory_notice_received(&mut self, id: Uuid) -> Result<bool> {
+		if let Some(entries) = self.archive(id).await? {
+			return Ok(entries.iter().any(|entry| {
+				matches!(
+					entry.event,
+					aidash_domain::context::ContextEvent::MemoryDeletionNotice { .. }
+				)
+			}));
+		}
 		crate::apps::execution::repositories::context_journal::has_memory_notice(
 			&mut **self.access.get().tx,
 			id,
@@ -333,6 +366,27 @@ impl RunDetailsScope for Scope<'_> {
 		id: Uuid,
 		offset: u64,
 	) -> Result<Vec<aidash_domain::tool::provider_tools::Activity>> {
+		if let Some(entries) = self.archive(id).await? {
+			use aidash_domain::{context::ContextEvent, tool::provider_tools::Activity};
+			return Ok(entries
+				.iter()
+				.rev()
+				.filter_map(|entry| match &entry.event {
+					ContextEvent::Assistant {
+						epoch,
+						provider_activity,
+						..
+					} if !provider_activity.is_empty() => Some(Activity::inspect(
+						entry.seq,
+						*epoch,
+						provider_activity.clone(),
+					)),
+					_ => None,
+				})
+				.skip(offset as usize)
+				.take(100)
+				.collect());
+		}
 		crate::apps::execution::models::context_journal::RunContextEvent::provider_activity_page(
 			&mut **self.access.get().tx,
 			id,

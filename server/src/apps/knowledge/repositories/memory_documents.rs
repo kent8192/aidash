@@ -206,3 +206,139 @@ pub(crate) fn version(row: &Document, audit: Audit<'_>) -> Version {
 	}
 }
 pub(crate) mod phase2;
+
+/// Journal sources are identified by the Run UUID, across all grants and
+/// document revisions. Retain the source identity as a do-not-relearn fence.
+pub(crate) async fn erase_journal(
+	tx: &mut crate::database::native::Transaction,
+	tenant: &str,
+	run: Uuid,
+) -> Result<()> {
+	use crate::database::native;
+	use reinhardt::query::{
+		BinOper, Expr, ExprTrait, IntoIden as _, LockType, PostgresQueryBuilder, Query,
+		QueryStatementBuilder, SimpleExpr, types::PgBinOper,
+	};
+	use serde_json::json;
+	let rows = native::query(
+		&Query::select()
+			.columns(["id", "source_revision", "fence_epoch"])
+			.from("memory_sources")
+			.and_where(Expr::col("tenant").eq(tenant))
+			.and_where(Expr::col("source_kind").is_in(["run", "context_journal"]))
+			.and_where(
+				SimpleExpr::FunctionCall("lower".into_iden(), vec![Expr::col("source_key").into()])
+					.eq(run.to_string()),
+			)
+			.lock(LockType::Update)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **tx)
+	.await?;
+	for row in rows {
+		let source: Uuid = row.try_get("id")?;
+		let revision: i64 = row.try_get("source_revision")?;
+		let epoch = row
+			.try_get::<i64>("fence_epoch")?
+			.checked_add(1)
+			.ok_or_else(|| Error::Conflict("memory fence overflow".into()))?;
+		native::query(
+			&Query::update()
+				.table("memory_sources")
+				.value("status", "revoked")
+				.value("revocation_kind", "erasure")
+				.value("do_not_relearn", true)
+				.value("metadata", json!({}))
+				.value("fence_epoch", epoch)
+				.and_where(Expr::col("id").eq(Expr::value(source)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+		native::query(
+			&Query::insert()
+				.into_table("memory_revocation_fences")
+				.columns([
+					"id",
+					"tenant",
+					"source_id",
+					"source_revision",
+					"revocation_kind",
+					"fence_epoch",
+					"created_at",
+				])
+				.values_panic([
+					Expr::value(Uuid::new_v4()),
+					Expr::value(tenant),
+					Expr::value(source),
+					Expr::value(revision),
+					Expr::value("erasure"),
+					Expr::value(epoch),
+					Expr::value(Utc::now()),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+		native::query(
+			&Query::update()
+				.table("memory_sharing_grants")
+				.value("revoked_at", Utc::now())
+				.and_where(Expr::col("source_id").eq(Expr::value(source)))
+				.and_where(Expr::col("revoked_at").is_null())
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+		let mut docs: Vec<Uuid> = native::query_scalar(
+			&Query::select()
+				.column("document_id")
+				.from("memory_document_sources")
+				.and_where(Expr::col("source_id").eq(Expr::value(source)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **tx)
+		.await?;
+		let inherited: Vec<Uuid> = native::query_scalar(
+			&Query::update()
+				.table("memory_amendments")
+				.value("exact_wording", "")
+				.value("applicability", "")
+				.value("erased_at", Utc::now())
+				.and_where(Expr::col("inherited_provenance").binary(
+					BinOper::PgOperator(PgBinOper::Contains),
+					Expr::value(json!([{"source_id":source}])),
+				))
+				.returning(["document_id"])
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **tx)
+		.await?;
+		docs.extend(inherited);
+		if !docs.is_empty() {
+			native::query(
+				&Query::update()
+					.table("memory_documents")
+					.value("revoked", true)
+					.value("body", "")
+					.value("title", "")
+					.value("categories", Option::<serde_json::Value>::None)
+					.value("metadata", json!({}))
+					.value("updated_at", Utc::now())
+					.and_where(Expr::col("id").is_in(docs.iter().copied().map(Expr::value)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+			native::query(
+				&Query::delete()
+					.from_table("memory_document_versions")
+					.and_where(Expr::col("document_id").is_in(docs.into_iter().map(Expr::value)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.execute(&mut **tx)
+			.await?;
+		}
+	}
+	Ok(())
+}
