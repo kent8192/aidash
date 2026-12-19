@@ -141,7 +141,10 @@ pub async fn reserve(
 	for job in jobs {
 		transaction.lock_budget(&job).await?;
 		if let Some(previous) = transaction.existing(&job, usage).await? {
-			if previous.digest != digest || previous.state != "RESERVED" {
+			if previous.digest != digest
+				|| previous.state
+					!= aidash_domain::generation::lifecycle::ReservationState::Reserved
+			{
 				return Err(Error::Conflict(
 					"provider attempt already has a different or final reservation".into(),
 				));

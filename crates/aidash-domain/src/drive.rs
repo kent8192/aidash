@@ -215,3 +215,5 @@ mod tests {
 		assert!(!BaseVersion::New(NewFile::New).matches(Some(5), true));
 	}
 }
+
+pub mod pipeline;

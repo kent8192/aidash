@@ -1,4 +1,5 @@
 //! Durable generation_remote_usage rows.
+use crate::apps::execution::generation::models::states::ReservationState;
 use reinhardt::model;
 use serde::{Deserialize, Serialize};
 
@@ -25,8 +26,8 @@ pub struct GenerationRemoteUsage {
 	pub digest: String,
 	#[field]
 	pub reported_tokens: Option<i64>,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: ReservationState,
 	#[field]
 	pub created_at: chrono::DateTime<chrono::Utc>,
 }

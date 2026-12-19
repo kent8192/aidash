@@ -78,7 +78,7 @@ struct Job {
 	task_id: Uuid,
 	author: String,
 	plan: Plan,
-	state: String,
+	state: PublicationState,
 	result: Option<String>,
 	attempts: i64,
 }
@@ -237,7 +237,7 @@ pub(super) async fn publish(
 			run.task_id.into(),
 			grant.person.into(),
 			serde_json::to_value(&plan)?.into(),
-			"pending".into(),
+			PublicationState::Pending.as_str().into(),
 			chrono::Utc::now().into(),
 		],
 	)
@@ -526,7 +526,7 @@ pub(crate) async fn archive_exchange(
 			run.task_id.into(),
 			grant.person.into(),
 			serde_json::to_value(plan)?.into(),
-			"pending".into(),
+			PublicationState::Pending.as_str().into(),
 			chrono::Utc::now().into(),
 		],
 	)
@@ -548,7 +548,8 @@ pub(crate) async fn require_exchange_archives(
 		.await?
 	{
 		let id: Uuid = job.try_get("id")?;
-		let state: String = job.try_get("state")?;
+		let state: PublicationState = job.try_get("state")?;
+		let state = state.as_str();
 		let sender: Uuid = job.try_get("run_id")?;
 		let plan: Plan = serde_json::from_value(job.try_get("plan")?)?;
 		for change in &plan.changes {
@@ -826,7 +827,7 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 	let query = Query::select()
 		.columns(["tenant", "id"].map(Alias::new))
 		.from(Alias::new("drive_jobs"))
-		.and_where(db::col("state").eq(Expr::value("pending")))
+		.and_where(db::col("state").eq(Expr::value(PublicationState::Pending.as_str())))
 		.and_where(db::due())
 		.order_by(Alias::new("created_at"), Order::Asc)
 		.order_by(Alias::new("id"), Order::Asc)
@@ -842,7 +843,7 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 		.await?;
 	for job in jobs {
 		if let Err(error) = process(store, &job.tenant, job.id).await {
-			tracing::warn!(job = %job.id, %error, "Drive publication will retry");
+			tracing::warn!(job = %job.id, %error, "Drive publication attempt failed");
 		}
 	}
 	Ok(())
@@ -1134,7 +1135,7 @@ pub(crate) async fn publication_attempts(
 	#[derive(Deserialize)]
 	struct Attempt {
 		destination: Option<String>,
-		state: String,
+		state: PublicationState,
 		result: Option<String>,
 		created_at: chrono::DateTime<chrono::Utc>,
 	}
@@ -1176,7 +1177,7 @@ pub(crate) async fn publication_attempts(
 							.take(300)
 							.collect(),
 					}),
-					_ if attempt.state == "failed" => Some(PublishFailure {
+					_ if attempt.state == PublicationState::Failed => Some(PublishFailure {
 						code: result["error_code"]
 							.as_str()
 							.unwrap_or("drive_publish_failed")
@@ -1197,3 +1198,5 @@ pub(crate) async fn publication_attempts(
 		})
 		.collect()
 }
+
+use aidash_domain::drive::pipeline::PublicationState;

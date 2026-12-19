@@ -119,7 +119,7 @@ fn scope() -> Scope {
 	job.agent_id = "agent".into();
 	job.agent_version = "1.0.0".into();
 	job.prepared = true;
-	job.status = "QUEUED".into();
+	job.status = aidash_domain::generation::lifecycle::GenerationRequestStatus::Queued;
 	job.expires_at = intent.expires_at;
 	job.foreign_intent = Some(json!(intent));
 	job.grant_id = None;
@@ -232,7 +232,7 @@ impl ForeignGenerationBinding for Scope {
 		Ok(())
 	}
 	async fn activate(&mut self, job: &Request) -> Result<()> {
-		assert_eq!(job.status, "QUEUED");
+		assert_eq!(job.status.as_str(), "QUEUED");
 		self.point("activate").await?;
 		self.activations.push(job.id);
 		Ok(())
@@ -253,7 +253,8 @@ async fn prepared_executor_inspection_returns_only_its_exact_foreign_intent(
 	mut scope: Scope,
 	#[case] status: &str,
 ) {
-	scope.job.as_mut().unwrap().status = status.into();
+	scope.job.as_mut().unwrap().status =
+		aidash_domain::generation::lifecycle::GenerationRequestStatus::parse(status).unwrap();
 	let expected = json!(scope.intent);
 	let task = scope.task.id;
 	assert_eq!(
@@ -286,7 +287,9 @@ async fn each_executor_authority_or_liveness_change_is_forbidden(
 		"credential" => job.credential_id = Uuid::from_u128(99),
 		"chain" => job.subject_chain.reverse(),
 		"prepared" => job.prepared = false,
-		"status" => job.status = "COMPLETED".into(),
+		"status" => {
+			job.status = aidash_domain::generation::lifecycle::GenerationRequestStatus::Completed
+		}
 		"expiry" => job.expires_at = scope.now,
 		_ => panic!("case"),
 	}
@@ -327,7 +330,8 @@ async fn admission_binding_is_exact_and_activates_only_a_queued_request(
 	#[case] activate: bool,
 	#[case] transitioned: bool,
 ) {
-	scope.job.as_mut().unwrap().status = status.into();
+	scope.job.as_mut().unwrap().status =
+		aidash_domain::generation::lifecycle::GenerationRequestStatus::parse(status).unwrap();
 	let description = scope.description.clone();
 	bind(&mut scope, &description, Uuid::from_u128(6), activate)
 		.await
@@ -375,7 +379,10 @@ async fn foreign_binding_fences_precede_every_mutation(mut scope: Scope, #[case]
 		"grant" => job.grant_id = Some(Uuid::from_u128(99)),
 		"admission" => job.admission_id = Some(Uuid::from_u128(99)),
 		"prepared" => job.prepared = false,
-		"status" => job.status = "PENDING_APPROVAL".into(),
+		"status" => {
+			job.status =
+				aidash_domain::generation::lifecycle::GenerationRequestStatus::PendingApproval
+		}
 		"expiry" => job.expires_at = scope.now,
 		_ => panic!("case"),
 	}

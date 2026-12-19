@@ -3,6 +3,7 @@ use crate::{
 	generation::test_support, ports::generation::assignment::GenerationAssignmentSession,
 	ports::registry::CoreToolCatalog,
 };
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	approval_rules::{ApprovalKind, ApprovalMode, ApprovalRule, RuleEffect, RuleTarget, Settings},
 	capabilities::CoreCapabilities,
@@ -287,7 +288,7 @@ impl GenerationCreationScope for Scope {
 		job.agent_id = input.definition.id.clone();
 		job.agent_version = input.definition.version.clone();
 		job.definition = json!(input.definition);
-		job.status = input.status.into();
+		job.status = input.status;
 		job.reason = input.reason.into();
 		job.depth = input.depth;
 		job.foreign_intent = input.foreign_intent.clone();
@@ -321,7 +322,7 @@ impl GenerationCreationScope for Scope {
 			.push(format!("budget:{}", allowances.embedding_calls));
 		Ok(())
 	}
-	async fn history(&mut self, id: Uuid, status: &str, reason: &str) -> Result<()> {
+	async fn history(&mut self, id: Uuid, status: GenerationStatus, reason: &str) -> Result<()> {
 		assert_eq!(id, Uuid::from_u128(1));
 		self.point("history").await?;
 		self.state.lock().unwrap().reasons.push(reason.into());
@@ -478,7 +479,7 @@ async fn local_creation_locks_before_reservation_and_notifies_after_commit(
 			.await
 			.unwrap(),
 	);
-	assert_eq!(job.status, "PENDING_APPROVAL");
+	assert_eq!(job.status.as_str(), "PENDING_APPROVAL");
 	assert_eq!(job.depth, 1);
 	assert_eq!(job.agent_id, "generated-00000000000000000000000000000001");
 	assert_eq!(job.definition["tags"], json!(["generated"]));
@@ -1058,7 +1059,7 @@ async fn approval_free_policy_is_queued_and_generated_tag_is_not_duplicated(
 		.await
 		.unwrap(),
 	);
-	assert_eq!(job.status, "QUEUED");
+	assert_eq!(job.status.as_str(), "QUEUED");
 	assert_eq!(job.definition["tags"], json!(["generated"]));
 }
 #[rstest]
@@ -1172,7 +1173,7 @@ async fn a_rule_or_mode_never_approves_a_generated_definition(
 		.unwrap(),
 	);
 
-	assert_eq!(job.status, "PENDING_APPROVAL");
+	assert_eq!(job.status.as_str(), "PENDING_APPROVAL");
 	assert_eq!(scope.state.lock().unwrap().reasons, ["work".to_owned()]);
 	assert_eq!(&scope.effects[3..], ["history:PENDING_APPROVAL", "event"]);
 }
@@ -1206,7 +1207,7 @@ async fn an_allow_rule_beyond_the_ceiling_leaves_the_request_pending(
 		.unwrap(),
 	);
 
-	assert_eq!(job.status, "PENDING_APPROVAL");
+	assert_eq!(job.status.as_str(), "PENDING_APPROVAL");
 }
 #[rstest]
 #[case::deny_rule(ApprovalMode::Bypass, vec![policy_rule(RuleEffect::Deny)])]
@@ -1254,7 +1255,7 @@ async fn auto_leaves_a_generation_request_to_a_person_as_it_has_no_step_to_judge
 		.unwrap(),
 	);
 
-	assert_eq!(job.status, "PENDING_APPROVAL");
+	assert_eq!(job.status.as_str(), "PENDING_APPROVAL");
 }
 #[rstest]
 #[tokio::test]
@@ -1276,7 +1277,7 @@ async fn a_request_without_a_person_of_the_tenant_is_never_covered(
 		.unwrap(),
 	);
 
-	assert_eq!(job.status, "PENDING_APPROVAL");
+	assert_eq!(job.status.as_str(), "PENDING_APPROVAL");
 }
 
 #[rstest]

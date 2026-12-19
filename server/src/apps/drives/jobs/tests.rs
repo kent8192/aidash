@@ -83,7 +83,7 @@ async fn drive_job_releases_its_claim_connection_before_reading_the_run(database
 		.expect("Drive job waited for its own connection")
 		.unwrap();
 	let job = saved(&database, id).await;
-	assert_eq!(job.state, "failed");
+	assert_eq!(job.state.as_str(), "failed");
 	let result: Value = serde_json::from_str(&job.result.unwrap()).unwrap();
 	assert_eq!(result["job_id"], json!(id));
 	assert_eq!(result["error_code"], "not_found");
@@ -108,7 +108,7 @@ async fn drive_job_rechecks_due_time_after_another_worker_defers(database: Datab
 		"stale scan ran the job: {outcome:?}"
 	);
 	let job = saved(&database, id).await;
-	assert_eq!(job.state, "pending");
+	assert_eq!(job.state.as_str(), "pending");
 	assert!(job.result.is_none());
 	assert_eq!(job.attempts, 1);
 }
@@ -157,8 +157,8 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 		.await
 		.unwrap()
 		.unwrap();
-	assert_eq!(saved(&database, busy).await.state, "pending");
-	assert_eq!(saved(&database, independent).await.state, "failed");
+	assert_eq!(saved(&database, busy).await.state.as_str(), "pending");
+	assert_eq!(saved(&database, independent).await.state.as_str(), "failed");
 	held.rollback().await.unwrap();
 
 	let mut held = database.begin_fixture().await;
@@ -174,7 +174,7 @@ async fn drive_job_skips_contended_owners_and_revisits_after_release(database: D
 	held.rollback().await.unwrap();
 	assert_eq!(saved(&database, busy).await.attempts, 0);
 	tick(&store).await.unwrap();
-	assert_eq!(saved(&database, busy).await.state, "failed");
+	assert_eq!(saved(&database, busy).await.state.as_str(), "failed");
 }
 
 async fn heartbeat(store: &Store, owner: &mut Claim<'_>) -> Result<()> {
@@ -264,7 +264,7 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 		.await;
 	assert!(matches!(transient, Err(Error::Unavailable(_))));
 	let deferred = saved(&database, id).await;
-	assert_eq!(deferred.state, "pending");
+	assert_eq!(deferred.state.as_str(), "pending");
 	assert_eq!(deferred.attempts, 1);
 	assert!(deferred.result.is_none());
 	assert!(
@@ -277,7 +277,7 @@ async fn drive_job_restart_fences_late_failure_and_backoff(database: DatabaseFut
 	let failure = process(&restarted, TENANT, id).await.unwrap().unwrap();
 	assert_eq!(failure["error_code"], "not_found");
 	let terminal = saved(&database, id).await;
-	assert_eq!(terminal.state, "failed");
+	assert_eq!(terminal.state.as_str(), "failed");
 	assert_eq!(
 		serde_json::from_str::<Value>(&terminal.result.unwrap()).unwrap(),
 		failure
@@ -406,7 +406,7 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 	.unwrap_err();
 	assert!(blocked.has_database_code("55P03"), "{blocked:?}");
 	busy.rollback().await.unwrap();
-	assert_eq!(saved(&database, job.id).await.state, "pending");
+	assert_eq!(saved(&database, job.id).await.state.as_str(), "pending");
 	assert!(store.run_inputs(&scope, root.id).await.unwrap().is_empty());
 
 	let failure = owner
@@ -432,7 +432,7 @@ async fn drive_job_exchange_notice_belongs_to_the_committed_failure(database: Da
 			job.id
 		)
 	);
-	assert_eq!(saved(&database, job.id).await.state, "failed");
+	assert_eq!(saved(&database, job.id).await.state.as_str(), "failed");
 }
 
 struct Publication {
@@ -642,7 +642,7 @@ async fn drive_job_takeover_fences_staging_and_late_success(database: DatabaseFu
 		None
 	);
 	assert_eq!(f.inspect().await, (0, vec![f.digest.clone()]));
-	assert_eq!(saved(&database, f.id).await.state, "pending");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "pending");
 
 	let receipt = f.publish(&staging, &mut active).await.unwrap();
 	assert_eq!(receipt["status"], "published");
@@ -679,7 +679,7 @@ async fn drive_job_rechecks_permission_after_upload_before_adoption(database: Da
 	assert_eq!(f.inspect().await, (0, vec![]));
 	let result = owner.settle_error(&f.store, error).await.unwrap().unwrap();
 	assert_eq!(result["error_code"], "forbidden");
-	assert_eq!(saved(&database, f.id).await.state, "failed");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "failed");
 }
 
 #[rstest::rstest]
@@ -714,7 +714,7 @@ async fn drive_job_cancel_stops_renewal_and_restart_cleans_staged_refs(database:
 	tick(&f.store).await.unwrap();
 	assert_eq!(f.inspect().await, (0, vec![]));
 	let job = saved(&database, f.id).await;
-	assert_eq!(job.state, "failed");
+	assert_eq!(job.state.as_str(), "failed");
 	let result: Value = serde_json::from_str(&job.result.unwrap()).unwrap();
 	assert_eq!(result["error_code"], "conflict");
 }
@@ -747,5 +747,5 @@ async fn drive_job_control_change_fences_a_plan_without_dependencies(database: D
 	let result = owner.settle_error(&f.store, error).await.unwrap().unwrap();
 	assert_eq!(result["error_code"], "conflict");
 	assert_eq!(f.inspect().await, (0, vec![]));
-	assert_eq!(saved(&database, f.id).await.state, "failed");
+	assert_eq!(saved(&database, f.id).await.state.as_str(), "failed");
 }

@@ -18,6 +18,7 @@ use aidash_domain::{
 	federation::execution::{Description, Inspection, home::HomeBinding},
 	generation::{
 		dispatch::{FinalizeInput, Record as DispatchRecord},
+		lifecycle::DispatchState,
 		remote::{Finalization, Reserved, Usage},
 	},
 	semantic::{
@@ -26,7 +27,7 @@ use aidash_domain::{
 		mutations::{Entry, Index},
 		remote::{
 			Boundary, InputRead, Provider, SourceRead,
-			journal::{Attempt, Record as JournalRecord},
+			journal::{Attempt, OperationState, Record as JournalRecord},
 		},
 		results::SearchResult,
 	},
@@ -53,7 +54,13 @@ impl GenerationDispatchRepository for NoEffects {
 	async fn admit(&self, _: &Input, _: &[Reserved]) -> Result<u64> {
 		panic!("unexpected admit effect in disclosure scenario")
 	}
-	async fn finalize(&self, _: Uuid, _: &str, _: &str, _: &Value) -> Result<u64> {
+	async fn finalize(
+		&self,
+		_: Uuid,
+		_: DispatchState,
+		_: DispatchState,
+		_: &Value,
+	) -> Result<u64> {
 		panic!("unexpected finalize effect in disclosure scenario")
 	}
 	async fn begin_visibility(&self) -> Result<Box<dyn DispatchVisibility>> {
@@ -353,7 +360,7 @@ impl Journal {
 				admission_id: op.admission_id,
 				digest: operation_digest,
 				binding: json!({"operation":operation(),"semantic":binding()}),
-				state: "WAITING".into(),
+				state: OperationState::Waiting,
 				cycle: 0,
 				failures: 0,
 				attempt_id: None,
@@ -392,7 +399,7 @@ impl JournalRepository for Journal {
 		assert_eq!(id, operation().id);
 		self.trace.lock().unwrap().push("expire_cache");
 		let mut record = self.record.lock().unwrap();
-		record.state = "WAITING".into();
+		record.state = OperationState::Waiting;
 		record.receipt = None;
 		Ok(())
 	}
@@ -422,7 +429,7 @@ impl JournalScope for JournalLease {
 		_: Uuid,
 		_: i32,
 		_: Option<i64>,
-		_: &str,
+		_: OperationState,
 		_: &str,
 	) -> Result<()> {
 		panic!("unexpected wait_expired effect in disclosure scenario")
@@ -430,7 +437,7 @@ impl JournalScope for JournalLease {
 	async fn activate(&mut self, _: Uuid, attempt: &Attempt, _: &JournalRecord) -> Result<()> {
 		self.trace.lock().unwrap().push("claim");
 		let r = &mut self.working;
-		r.state = "ACTIVE".into();
+		r.state = OperationState::Active;
 		r.attempt_id = Some(attempt.id);
 		r.fence = attempt.fence;
 		Ok(())
@@ -462,7 +469,7 @@ impl JournalScope for JournalLease {
 		assert_eq!(corpus_digest, "home-corpus");
 		self.trace.lock().unwrap().push("complete");
 		let r = &mut self.working;
-		r.state = "READY".into();
+		r.state = OperationState::Ready;
 		r.receipt = Some(json!(receipt));
 		Ok(())
 	}
@@ -483,17 +490,17 @@ impl JournalScope for JournalLease {
 		_: &JournalRecord,
 		failures: i32,
 		delay: Option<i64>,
-		state: &str,
+		state: OperationState,
 		error: &str,
 	) -> Result<()> {
 		if error == "context_budget" {
-			assert_eq!(state, "PAUSED");
+			assert_eq!(state, OperationState::Failed);
 		} else {
 			assert!(["unavailable", "pending"].contains(&error), "{error}");
-			assert_eq!(state, "WAITING");
+			assert_eq!(state, OperationState::Waiting);
 		}
 		let r = &mut self.working;
-		r.state = state.into();
+		r.state = state;
 		r.failures = failures;
 		r.error = Some(error.into());
 		r.next_attempt = delay.map(|secs| Utc.timestamp_opt(secs, 0).unwrap());
@@ -557,7 +564,7 @@ impl Repository {
 	}
 	fn cached(&self, candidate: &str) {
 		let mut r = self.journal.record.lock().unwrap();
-		r.state = "READY".into();
+		r.state = OperationState::Ready;
 		r.receipt = Some(json!(cached_receipt(candidate)));
 	}
 }
@@ -927,7 +934,7 @@ async fn native_finalization_failures_rollback_dependencies_and_receipt(
 	);
 	let record = repo.journal.record.lock().unwrap();
 	assert!(record.receipt.is_none());
-	assert_eq!(record.state, "WAITING");
+	assert_eq!(record.state, OperationState::Waiting);
 }
 
 /// A native memory model attempt still inside its call deadline leaves the
@@ -990,7 +997,7 @@ async fn a_live_native_memory_attempt_waits_without_spending_an_outage_retry(
 		"{result:?}"
 	);
 	let record = repo.journal.record.lock().unwrap();
-	assert_eq!(record.state, "WAITING");
+	assert_eq!(record.state, OperationState::Waiting);
 	assert_eq!(record.failures, 0, "a live attempt spends no outage retry");
 	assert_eq!(record.error.as_deref(), Some("pending"));
 	assert_eq!(

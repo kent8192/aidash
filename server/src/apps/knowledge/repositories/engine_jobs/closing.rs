@@ -486,7 +486,7 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 			revision: run.revision,
 			ranges,
 		},
-		"pending",
+		aidash_domain::memory::pipeline::EngineState::Pending,
 		None,
 	)
 	.await

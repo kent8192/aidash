@@ -89,7 +89,7 @@ impl GenerationSettlementScope for Session {
 		&mut self,
 		id: Uuid,
 		attempt: Uuid,
-		state: &str,
+		state: aidash_domain::generation::lifecycle::ReservationState,
 		reported: Option<i64>,
 	) -> Result<()> {
 		self.scope()
@@ -174,14 +174,15 @@ impl GenerationSettlementScope for NativeSettlementScope<'_> {
 			.fetch_all(&mut **tx)
 			.await?
 		};
-		Ok(rows
-			.into_iter()
-			.map(|(request_id, state, reported_tokens)| ReservedCharge {
-				request_id,
-				state,
-				reported_tokens,
+		rows.into_iter()
+			.map(|(request_id, state, reported_tokens)| {
+				aidash_application::generation::settlement::restored_charge(
+					request_id,
+					&state,
+					reported_tokens,
+				)
 			})
-			.collect())
+			.collect()
 	}
 	async fn record_usage(
 		&mut self,
@@ -262,14 +263,14 @@ impl GenerationSettlementScope for NativeSettlementScope<'_> {
 		&mut self,
 		id: Uuid,
 		attempt: Uuid,
-		state: &str,
+		state: aidash_domain::generation::lifecycle::ReservationState,
 		reported: Option<i64>,
 	) -> Result<()> {
 		let tx = &mut *self.transaction;
 		{
 			let query_bind_1 = id;
 			let query_bind_2 = attempt;
-			let query_bind_3 = state;
+			let query_bind_3 = state.as_str();
 			let query_bind_4 = reported;
 			crate::database::native::query(
 				&Query::update()

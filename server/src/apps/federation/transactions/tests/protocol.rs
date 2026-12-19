@@ -273,7 +273,8 @@ async fn two_node_commit_hides_partial_application_and_releases_only_after_all_a
 			)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"COMMITTED"
 		);
 		assert_eq!(updates(node, thread_id).await, 1);
@@ -310,7 +311,8 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 			)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"ABORTED"
 		);
 		assert_eq!(
@@ -322,7 +324,8 @@ async fn stale_prepare_aborts_every_node_and_delayed_reserve_cannot_resurrect_it
 			)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"ABORTED"
 		);
 	}

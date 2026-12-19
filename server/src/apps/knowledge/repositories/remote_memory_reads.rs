@@ -55,10 +55,16 @@ pub(super) async fn erase_receiver_body(
 	let scope = store.run_tenancy(run.id).await?;
 	let mut tx = store.pool.begin(&scope).await?;
 	let gate = super::receiver_caches::lock(&mut tx, run.id).await?;
-	if gate.as_ref().is_none_or(|gate| gate.state == "purged") {
+	if gate
+		.as_ref()
+		.is_none_or(|gate| gate.state == aidash_domain::memory::pipeline::CleanupState::Purged)
+	{
 		return tx.rollback().await;
 	}
-	if gate.as_ref().is_some_and(|gate| gate.state == "failed") {
+	if gate
+		.as_ref()
+		.is_some_and(|gate| gate.state == aidash_domain::memory::pipeline::CleanupState::Failed)
+	{
 		return Err(Error::Conflict(
 			"receiver cache cleanup allowance exhausted".into(),
 		));

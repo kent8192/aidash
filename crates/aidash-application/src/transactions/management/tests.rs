@@ -191,13 +191,13 @@ impl ManagementRepository for Repository {
 		Ok((
 			vec![Vote {
 				node_id: "aidash://peer/airy-hawk-2lu4as22".into(),
-				phase: "PREPARED".into(),
+				phase: aidash_domain::transactions::coordination::VotePhase::Prepared,
 			}],
 			vec![History {
 				sequence: 3,
 				transaction_id: id,
 				role: "coordinator".into(),
-				phase: "COMMIT".into(),
+				phase: aidash_domain::transactions::management::HistoryPhase::Commit,
 				detail: "".into(),
 				created_at: "2030-01-01T00:00:00Z".parse().unwrap(),
 			}],
@@ -336,7 +336,7 @@ async fn authorized_details_preserve_vote_and_audit_facts(
 		details.participants,
 		[Vote {
 			node_id: "aidash://peer/airy-hawk-2lu4as22".into(),
-			phase: "PREPARED".into()
+			phase: aidash_domain::transactions::coordination::VotePhase::Prepared
 		}]
 	);
 	assert_eq!(details.history[0].transaction_id, id);

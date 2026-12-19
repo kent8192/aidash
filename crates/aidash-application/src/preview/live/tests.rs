@@ -58,7 +58,7 @@ impl Scope for Fake {
 		Ok(self
 			.rows
 			.values()
-			.filter(|preview| !preview.state.is_stopped() || preview.needs_termination())
+			.filter(|preview| !preview.state().is_stopped() || preview.needs_termination())
 			.cloned()
 			.collect())
 	}
@@ -137,7 +137,7 @@ async fn the_idle_limit_stops_it_and_waits_for_termination_proof() {
 		.await
 		.unwrap();
 	assert_eq!(sweep.terminate.len(), 1);
-	assert_eq!(sweep.terminate[0].stop_reason, Some(StopReason::Idle));
+	assert_eq!(sweep.terminate[0].stop_reason(), Some(StopReason::Idle));
 	assert!(settled(&mut scope, preview.id).await.unwrap().is_some());
 }
 
@@ -161,7 +161,7 @@ async fn the_absolute_limit_stops_it_even_with_fresh_requests() {
 	let sweep = sweep(&mut scope, started_at + chrono::TimeDelta::seconds(601))
 		.await
 		.unwrap();
-	assert_eq!(sweep.terminate[0].stop_reason, Some(StopReason::Absolute));
+	assert_eq!(sweep.terminate[0].stop_reason(), Some(StopReason::Absolute));
 }
 
 #[tokio::test]
@@ -176,9 +176,9 @@ async fn stopping_is_idempotent_and_keeps_the_first_reason() {
 	let stopped = stop(&mut scope, preview.id, StopReason::RunCancelled)
 		.await
 		.unwrap();
-	assert_eq!(stopped.stop_reason, Some(StopReason::RunCancelled));
+	assert_eq!(stopped.stop_reason(), Some(StopReason::RunCancelled));
 	let again = stop(&mut scope, preview.id, StopReason::Idle)
 		.await
 		.unwrap();
-	assert_eq!(again.stop_reason, Some(StopReason::RunCancelled));
+	assert_eq!(again.stop_reason(), Some(StopReason::RunCancelled));
 }

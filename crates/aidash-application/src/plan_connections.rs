@@ -1047,28 +1047,24 @@ impl Service {
 				_ => {}
 			}
 		}
-		if intents.is_empty() && replacements.is_empty() && pinned_exists {
-			return Ok(false);
-		}
-		// Terminal cleanup may remove the pin and older uncertainty records
-		// before this matching receipt. A missing pin must remain evidence of
-		// unconfirmed revocation, so recovery cannot replace it with a new pin.
-		if pinned_exists
-			&& intents.len() == 1
-			&& replacements.len() == 1
-			&& replacements[0].1.intent_version == intents[0]
-		{
-			let (version, replacement) = replacements.pop().expect("one replacement");
-			row.pinned_version = Some(version);
-			row.access_expires_at = replacement.access_expires_at;
-			row.earliest_refresh_at = replacement.earliest_refresh_at;
-			row.refresh_expires_at = replacement.refresh_expires_at;
-			row.refreshed_at = Some(replacement.refreshed_at);
-			row.revision += 1;
-			scope
-				.save(row, "plan_connection.refreshed", SYSTEM_ACTOR)
-				.await?;
-			return Ok(true);
+		use aidash_domain::rotation::Recovery;
+		match Recovery::plan(pinned_exists, &intents, replacements, |(_, r)| {
+			&r.intent_version
+		}) {
+			Recovery::Current => return Ok(false),
+			Recovery::Reconnect => {}
+			Recovery::Commit((version, replacement)) => {
+				row.pinned_version = Some(version);
+				row.access_expires_at = replacement.access_expires_at;
+				row.earliest_refresh_at = replacement.earliest_refresh_at;
+				row.refresh_expires_at = replacement.refresh_expires_at;
+				row.refreshed_at = Some(replacement.refreshed_at);
+				row.revision += 1;
+				scope
+					.save(row, "plan_connection.refreshed", SYSTEM_ACTOR)
+					.await?;
+				return Ok(true);
+			}
 		}
 		row.state = State::NeedsReconnection;
 		row.revision += 1;
@@ -1097,6 +1093,7 @@ impl Service {
 				.seal(),
 			)
 			.await?;
+		let rotation = aidash_domain::rotation::Intent::written(&intent_version);
 		let issued = match self
 			.authorization
 			.refresh(&row.client_id, &tokens.refresh)
@@ -1161,9 +1158,10 @@ impl Service {
 		});
 		// Store the rotated pair before anything else: the old refresh token
 		// is already spent.
+		let receipt = rotation.received(replacement);
 		let version = match self
 			.store
-			.add_version(&row.tenant, &row.secret_resource, &replacement.seal())
+			.add_version(&row.tenant, &row.secret_resource, &receipt.value().seal())
 			.await
 		{
 			Ok(version) => version,
@@ -1174,7 +1172,8 @@ impl Service {
 					.await);
 			}
 		};
-		row.pinned_version = Some(version);
+		let version = receipt.persisted(version);
+		row.pinned_version = Some(version.pin().to_owned());
 		row.access_expires_at = now + lifetime;
 		row.earliest_refresh_at = earliest_refresh(&issued, row.access_expires_at);
 		row.refresh_expires_at = now + domain::refresh_lifetime();
@@ -1187,6 +1186,7 @@ impl Service {
 			.save(&row, "plan_connection.refreshed", SYSTEM_ACTOR)
 			.await?;
 		scope.commit().await?;
+		let _ = version.committed();
 		for version in stale {
 			self.destroy_quietly(&row.tenant, &version).await;
 		}

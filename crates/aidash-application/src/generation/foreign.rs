@@ -74,7 +74,9 @@ pub async fn bind(
 		return Err(Error::Forbidden);
 	}
 	scope.bind(job.id, description.grant_id, admission).await?;
-	if activate && job.status == "QUEUED" {
+	if activate
+		&& job.status == aidash_domain::generation::lifecycle::GenerationRequestStatus::Queued
+	{
 		scope.activate(&job).await?;
 	}
 	Ok(())

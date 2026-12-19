@@ -107,7 +107,11 @@ pub trait SemanticIndexingSession: Send {
 	) -> Result<Vec<f32>>;
 	async fn record_digest(&mut self, point: Uuid, digest: &str) -> Result<()>;
 	async fn ready(&mut self, id: Uuid) -> Result<()>;
-	async fn failed(&mut self, id: Uuid, attempts: i32, delay: f64) -> Result<()>;
+	async fn failed(
+		&mut self,
+		id: Uuid,
+		failure: aidash_domain::semantic::indexing::IndexFailure,
+	) -> Result<()>;
 	async fn finish(self: Box<Self>, result: Result<bool>) -> Result<bool>;
 }
 

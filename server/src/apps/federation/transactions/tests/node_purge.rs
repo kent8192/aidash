@@ -536,7 +536,7 @@ async fn node_purge_terminal_reply_retries_after_physical_erasure_audit_expiry_a
 	)
 	.await
 	.unwrap();
-	assert_eq!(terminal.phase, phase);
+	assert_eq!(terminal.phase.as_str(), phase);
 	retired_admission(&b, &a, &decision_claims, &next_b, &[], after)
 		.await
 		.unwrap();

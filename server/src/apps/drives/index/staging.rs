@@ -28,7 +28,7 @@ struct Pin {
 	digest: String,
 	embedding_key: String,
 	passage_count: Option<i64>,
-	state: String,
+	state: FileState,
 }
 
 pub(super) struct Claim {
@@ -199,7 +199,7 @@ impl Snapshot {
 				continue;
 			}
 			if let Some(count) = pin.passage_count {
-				if count < 1 || !matches!(pin.state.as_str(), "indexed" | "not_indexed") {
+				if count < 1 || !pin.state.complete() {
 					return Err(changed());
 				}
 				complete.insert(content, (pin.id, count));
@@ -240,7 +240,7 @@ async fn pin(
 				entry.file.added_in_version.into(),
 				entry.file.digest.clone().into(),
 				cache_key(&claim.target, &entry.file).into(),
-				"pending".into(),
+				FileState::Pending.as_str().into(),
 			]
 		})
 		.collect();
@@ -536,11 +536,7 @@ impl Parts {
 				)
 				.await?;
 				if let Batch::Complete(reason) = batch {
-					let state = if reason.is_some() {
-						"not_indexed"
-					} else {
-						"indexed"
-					};
+					let state = FileState::extracted(reason.is_some());
 					db::update(
 						tx,
 						INPUTS,
@@ -548,7 +544,7 @@ impl Parts {
 						op.input,
 						[
 							("passage_count", Expr::value(self.count).into()),
-							("state", Expr::value(state).into()),
+							("state", Expr::value(state.as_str()).into()),
 							("reason", Expr::value(reason.map(str::to_owned)).into()),
 						],
 					)
@@ -578,7 +574,7 @@ pub(super) async fn waiting(
 					tenant,
 					file.id,
 					[
-						("state", Expr::value("waiting").into()),
+						("state", Expr::value(FileState::Waiting.as_str()).into()),
 						("reason", Expr::value(reason).into()),
 					],
 				)
@@ -771,7 +767,7 @@ pub(super) async fn waits(
 		.filter_map(|wait| {
 			Some(FileIndexState {
 				path: paths.get(&wait.entry_id)?.clone(),
-				state: "waiting".into(),
+				state: FileState::Waiting,
 				reason: wait.reason,
 			})
 		})

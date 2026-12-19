@@ -134,8 +134,8 @@ pub struct DriveJobsRow {
 	pub author: String,
 	#[field]
 	pub plan: Json<Value>,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: PublicationState,
 	#[field(field_type = "text", null = true)]
 	pub result: Option<String>,
 	#[field]
@@ -200,8 +200,8 @@ pub struct DriveIndexRequestsRow {
 	pub requester: String,
 	#[field(null = true)]
 	pub estimated_micros: Option<i64>,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: IndexState,
 	/// Failed attempts since the last success; the next try waits for `retry_at`.
 	#[field(default = 0)]
 	pub attempts: i64,
@@ -222,8 +222,8 @@ pub struct DriveIndexFilesRow {
 	pub digest: String,
 	#[field(field_type = "text")]
 	pub embedding_key: String,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: FileState,
 	#[field(field_type = "text", null = true)]
 	pub reason: Option<String>,
 }
@@ -371,8 +371,8 @@ pub struct DriveIndexInput {
 	pub digest: String,
 	#[field(field_type = "text")]
 	pub embedding_key: String,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: FileState,
 	#[field(field_type = "text", null = true)]
 	pub reason: Option<String>,
 	#[field(null = true)]
@@ -404,4 +404,97 @@ pub struct DriveIndexPart {
 	pub body: Option<String>,
 	#[field]
 	pub vector: Json<Value>,
+}
+
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	Default,
+	reinhardt::ModelEnum,
+)]
+#[model_enum(repr = "string")]
+pub enum PublicationState {
+	#[default]
+	#[model_enum(value = "pending")]
+	#[serde(rename = "pending")]
+	Pending,
+	#[model_enum(value = "finished")]
+	#[serde(rename = "finished")]
+	Finished,
+	#[model_enum(value = "failed")]
+	#[serde(rename = "failed")]
+	Failed,
+}
+
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	Default,
+	reinhardt::ModelEnum,
+)]
+#[model_enum(repr = "string")]
+pub enum IndexState {
+	#[default]
+	#[model_enum(value = "pending")]
+	#[serde(rename = "pending")]
+	Pending,
+	#[model_enum(value = "confirmed")]
+	#[serde(rename = "confirmed")]
+	Confirmed,
+	#[model_enum(value = "awaiting_confirmation")]
+	#[serde(rename = "awaiting_confirmation")]
+	AwaitingConfirmation,
+	#[model_enum(value = "ready")]
+	#[serde(rename = "ready")]
+	Ready,
+	#[model_enum(value = "declined")]
+	#[serde(rename = "declined")]
+	Declined,
+	#[model_enum(value = "access_lost")]
+	#[serde(rename = "access_lost")]
+	AccessLost,
+	#[model_enum(value = "failed")]
+	#[serde(rename = "failed")]
+	Failed,
+}
+
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	Default,
+	reinhardt::ModelEnum,
+)]
+#[model_enum(repr = "string")]
+pub enum FileState {
+	#[default]
+	#[model_enum(value = "pending")]
+	#[serde(rename = "pending")]
+	Pending,
+	#[model_enum(value = "waiting")]
+	#[serde(rename = "waiting")]
+	Waiting,
+	#[model_enum(value = "indexed")]
+	#[serde(rename = "indexed")]
+	Indexed,
+	#[model_enum(value = "not_indexed")]
+	#[serde(rename = "not_indexed")]
+	NotIndexed,
 }

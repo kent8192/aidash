@@ -3,11 +3,13 @@ use super::*;
 use reinhardt::query::SimpleExpr;
 use selectors::{col, json};
 
-async fn refuse(
+use aidash_domain::nodes::purge::{Gate, Preflight};
+async fn verify(
+	check: &mut Preflight,
 	tx: &mut dyn TransactionExecutor,
 	table: &str,
 	predicate: SimpleExpr,
-	reason: &str,
+	gate: Gate,
 ) -> Result<()> {
 	let (sql, values) = Query::select()
 		.expr(Expr::value(1_i32))
@@ -15,13 +17,11 @@ async fn refuse(
 		.and_where(predicate)
 		.limit(1)
 		.build(PostgresQueryBuilder);
-	if tx
+	let blocked = tx
 		.fetch_optional(&sql, convert_values(values))
 		.await?
-		.is_some()
-	{
-		return Err(Error::Conflict(format!("Node purge {reason}")));
-	}
+		.is_some();
+	check.observe(gate, !blocked)?;
 	Ok(())
 }
 pub(super) async fn check(
@@ -29,35 +29,37 @@ pub(super) async fn check(
 	owners: &Owners<'_>,
 	snapshot: &Snapshot,
 ) -> Result<()> {
+	let mut check = Preflight::default();
 	// Every durable job fences erasure, including jobs reserved for a future retry.
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"node_cancellation_jobs",
 		owners.predicate("node_cancellation_jobs")?,
-		"awaits durable cancellation settlement",
+		Gate::Cancellation,
 	)
 	.await?;
 	let mut policy = snapshot.bundle.clone();
 	policy
 		.subjects
 		.retain(|name, _| !owners.subjects.contains(name));
-	if policy.validate().is_err() {
-		return Err(Error::Conflict("Node purge blocked by surviving policy delegation; repair the delegating Subject before retrying".into()));
-	}
+	check.observe(Gate::Policy, policy.validate().is_ok())?;
 	// Atomic journals have no verified Node owner. A conservative global barrier
 	// may delay an unrelated Node, but never destroys decided recovery anchors.
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"atomic_coordinators",
 		Expr::col("complete").eq(Expr::value(false)),
-		"awaits incomplete atomic recovery",
+		Gate::Coordinator,
 	)
 	.await?;
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"atomic_participants",
 		Expr::col("phase").is_not_in(["COMMITTED", "ABORTED"]),
-		"awaits nonterminal atomic participant recovery",
+		Gate::Participant,
 	)
 	.await?;
 	let now = database_time(tx).await?;
@@ -71,7 +73,8 @@ pub(super) async fn check(
 			classification::node::Root::Area,
 		)?)
 		.to_owned();
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"task_executions",
 		owners
@@ -96,28 +99,31 @@ pub(super) async fn check(
 							.to_owned(),
 					)),
 			),
-		"awaits Run cancellation and worker lease drain",
+		Gate::RunDrain,
 	)
 	.await?;
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"generation_requests",
 		owners
 			.predicate("generation_requests")?
 			.and(Expr::col("quota_released").eq(Expr::value(false))),
-		"awaits generation quota settlement",
+		Gate::Quota,
 	)
 	.await?;
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"generation_remote_usage",
 		owners
 			.predicate("generation_remote_usage")?
 			.and(Expr::col("state").eq(Expr::value("RESERVED"))),
-		"awaits remote generation settlement",
+		Gate::RemoteUsage,
 	)
 	.await?;
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"generation_remote_dispatches",
 		owners.predicate("generation_remote_dispatches")?.and(
@@ -125,39 +131,43 @@ pub(super) async fn check(
 				.is_not_in(["ABORTED", "SETTLED"])
 				.or(Expr::col("peer_finalized").ne(Expr::value(true))),
 		),
-		"awaits peer generation finalization",
+		Gate::Dispatch,
 	)
 	.await?;
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"generation_remote_finalizations",
 		owners
 			.predicate("generation_remote_finalizations")?
 			.and(Expr::col("result").is_null()),
-		"awaits durable generation finalization",
+		Gate::Finalization,
 	)
 	.await?;
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"semantic_remote_operations",
 		owners
 			.predicate("semantic_remote_operations")?
 			.and(Expr::col("lease_until").gt(Expr::value(now))),
-		"awaits the semantic journal worker lease drain",
+		Gate::SemanticLease,
 	)
 	.await?;
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"semantic_remote_attempts",
 		owners
 			.predicate("semantic_remote_attempts")?
 			.and(Expr::col("state").is_in(["RESERVING", "DISPATCHED"])),
-		"awaits semantic attempt settlement",
+		Gate::SemanticAttempt,
 	)
 	.await?;
 	// A Live preview Pod serves without a core operation. Erasing its row would
 	// drop the handle the stop sweep retries termination with.
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"core_live_previews",
 		owners.predicate("core_live_previews")?.and(
@@ -165,7 +175,7 @@ pub(super) async fn check(
 				.ne("stopped")
 				.or(Expr::col("termination_confirmed").eq(false)),
 		),
-		"awaits Live preview termination proof",
+		Gate::Preview,
 	)
 	.await?;
 	let terminal = Expr::col("state").is_in(["completed", "cancelled", "failed", "withdrawn"]);
@@ -186,14 +196,15 @@ pub(super) async fn check(
 	let safe = terminal
 		.and(stopped.clone().or(never))
 		.or(Expr::col("state").eq(Expr::value("uncertain")).and(stopped));
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"core_operations",
 		owners
 			.predicate("core_operations")?
 			.or(owners.root("core_operations", "run_id", classification::node::Root::Run)?)
 			.and(selectors::not_true(safe)),
-		"awaits confirmed command termination, output drain and runner acknowledgement",
+		Gate::Runner,
 	)
 	.await?;
 	// An `initial` session that never admitted an operation has no interpreter
@@ -219,14 +230,16 @@ pub(super) async fn check(
 	let transfer = Expr::col("kind")
 		.eq(Expr::value("transfer_out"))
 		.and(Expr::col("state").is_in(["transferring", "committing"]));
-	refuse(
+	verify(
+		&mut check,
 		tx,
 		"core_records",
 		owners
 			.predicate("core_records")?
 			.and(python.or(extractor).or(outbound).or(transfer)),
-		"awaits Python/extractor/outbound writer shutdown or transfer settlement",
+		Gate::Writers,
 	)
 	.await?;
+	check.finish()?;
 	Ok(())
 }

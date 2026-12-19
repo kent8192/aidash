@@ -3,6 +3,7 @@ use crate::{Error, Result, federation::Federation};
 use aidash_application::{
 	authorization::Snapshot, ports::generation::lifecycle::GenerationLifecycleScope,
 };
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::generation::requests::{Control, Request};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -313,7 +314,7 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 		};
 		// A prepared or active version may have only its subject retired,
 		// including foreign versions previously published without Catalog Approval.
-		if revision.is_some() || job.prepared || job.status == "ACTIVE" {
+		if revision.is_some() || job.prepared || job.status == GenerationStatus::Active {
 			retirement_cleanup::enqueue(tx, job.id).await?;
 		}
 		Ok(revision)
@@ -404,12 +405,12 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 	async fn update_status(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 	) -> aidash_application::Result<Request> {
 		let tx = &mut *self.transaction;
 		Ok({
 			let query_bind_1 = job.id;
-			let query_bind_2 = status;
+			let query_bind_2 = status.as_str();
 			crate::database::query_as(
 				&reinhardt::query::Query::update()
 					.table(reinhardt::query::Alias::new("generation_requests"))
@@ -435,14 +436,14 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 	async fn history(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> aidash_application::Result<()> {
 		let tx = &mut *self.transaction;
 
 		let query_bind_1 = job.id;
-		let query_bind_2 = status;
+		let query_bind_2 = status.as_str();
 		let query_bind_3 = actor;
 		let query_bind_4 = reason;
 		crate::database::native::query(
@@ -505,14 +506,14 @@ impl GenerationLifecycleScope for NativeLifecycle<'_> {
 	async fn replay(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		input: &Control,
 	) -> aidash_application::Result<bool> {
 		let tx = &mut *self.transaction;
 		let replay: bool = {
 			let query_bind_1 = job.id;
-			let query_bind_2 = status;
+			let query_bind_2 = status.as_str();
 			let query_bind_3 = actor;
 			let query_bind_4 = &input.reason;
 			crate::database::native::query_scalar(&Query::select().expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM generation_history WHERE request_id = ? AND status = ? AND actor = ? AND reason = ?))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_4.to_owned()).into()])).to_string(PostgresQueryBuilder)).scalar_one(&mut **tx).await?

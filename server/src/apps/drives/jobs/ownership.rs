@@ -7,6 +7,9 @@
 //! (including inline calls) before cutover or rollback. They can ignore a
 //! future retry time after an earlier scan and write an unfenced failure.
 use super::*;
+use aidash_domain::drive::pipeline::{
+	PublicationOutcome, PublicationStep, publication as transition,
+};
 use chrono::{DateTime, Utc};
 use reinhardt::{
 	db::orm::execution::convert_values,
@@ -222,9 +225,20 @@ impl<'a> Claim<'a> {
 		publication: db::Publication,
 	) -> Result<Value> {
 		// Conflict evidence can still refer to the staged proposal.
-		let release = matches!(publication, db::Publication::Published { .. });
+		let outcome = if matches!(publication, db::Publication::Published { .. }) {
+			PublicationOutcome::Published
+		} else {
+			PublicationOutcome::Conflict
+		};
+		let PublicationStep::Finish {
+			state,
+			release_blobs,
+		} = transition(outcome, self.job.attempts)
+		else {
+			return Err(Error::Conflict("missing Drive publication result".into()));
+		};
 		let result = serde_json::to_value(publication)?;
-		self.finish(tx, "finished", &result, release).await?;
+		self.finish(tx, state, &result, release_blobs).await?;
 		Ok(result)
 	}
 
@@ -233,13 +247,13 @@ impl<'a> Claim<'a> {
 	async fn finish(
 		&self,
 		tx: &mut dyn TransactionExecutor,
-		state: &str,
+		state: PublicationState,
 		result: &Value,
 		release_blobs: bool,
 	) -> Result<()> {
 		let (sql, values) = Query::update()
 			.table("drive_jobs")
-			.value("state", state)
+			.value("state", state.as_str())
 			.value("result", result.to_string())
 			.value_expr("retry_at", Expr::null())
 			.and_where(self.live())
@@ -275,25 +289,41 @@ impl<'a> Claim<'a> {
 			tx.rollback().await?;
 			return Ok(None);
 		}
-		if permanent_failure(&error) {
-			report_exchange_issue(store.deployment.as_str(), tx.as_mut(), job).await?;
-			let result = failed_publication(job.id, &error);
-			self.finish(tx.as_mut(), "failed", &result, true).await?;
-			tx.commit().await?;
-			return Ok(Some(result));
-		}
-		if crate::database::sweep::busy(&error) || matches!(error, Error::PlacementContention(_)) {
-			// The next pass re-evaluates the job without consuming backoff.
-			db::update(
-				tx.as_mut(),
-				"drive_jobs",
-				&job.tenant,
-				job.id,
-				[("retry_at", clock())],
-			)
-			.await?;
+		let outcome = if permanent_failure(&error) {
+			PublicationOutcome::PermanentFailure
+		} else if crate::database::sweep::busy(&error)
+			|| matches!(error, Error::PlacementContention(_))
+		{
+			PublicationOutcome::Contention
 		} else {
-			db::defer(tx.as_mut(), "drive_jobs", &job.tenant, job.id, job.attempts).await?;
+			PublicationOutcome::TransientFailure
+		};
+		match transition(outcome, job.attempts) {
+			PublicationStep::Finish {
+				state,
+				release_blobs,
+			} => {
+				report_exchange_issue(store.deployment.as_str(), tx.as_mut(), job).await?;
+				let result = failed_publication(job.id, &error);
+				self.finish(tx.as_mut(), state, &result, release_blobs)
+					.await?;
+				tx.commit().await?;
+				return Ok(Some(result));
+			}
+			PublicationStep::Yield => {
+				// The next pass re-evaluates the job without consuming backoff.
+				db::update(
+					tx.as_mut(),
+					"drive_jobs",
+					&job.tenant,
+					job.id,
+					[("retry_at", clock())],
+				)
+				.await?;
+			}
+			PublicationStep::Retry => {
+				db::defer(tx.as_mut(), "drive_jobs", &job.tenant, job.id, job.attempts).await?;
+			}
 		}
 		tx.commit().await?;
 		Err(error)

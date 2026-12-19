@@ -1031,7 +1031,7 @@ impl Service {
 			pin: row.pinned_version.clone(),
 		};
 		let mut intent = false;
-		let mut receipt = None;
+		let mut receipts = Vec::new();
 		for pin in self
 			.store
 			.versions(&row.tenant, &row.secret_resource)
@@ -1043,26 +1043,30 @@ impl Service {
 			match self.read(row, &pin).await? {
 				Journal::Intent { refresh_intent } if refresh_intent == base => intent = true,
 				Journal::Tokens(s) if s.replacement.as_ref() == Some(&base) => {
-					receipt = Some((pin, s))
+					receipts.push((pin, s))
 				}
 				_ => {}
 			}
 		}
-		let changed = receipt.is_some() || intent;
-		if let Some((pin, s)) = receipt {
-			row.pinned_version = pin;
-			row.access_expires_at = s.expires_at;
-			row.scopes = s.scope;
-			row.updated_at = Utc::now();
-			row.revision += 1;
-			scope.save_refresh(row).await?;
-		} else if intent {
-			row.state = ConnectionState::NeedsReconnection;
-			row.updated_at = Utc::now();
-			row.revision += 1;
-			scope.save_refresh(row).await?;
+		use aidash_domain::rotation::Recovery;
+		match Recovery::oauth(intent, receipts) {
+			Recovery::Current => return Ok(false),
+			Recovery::Commit((pin, s)) => {
+				row.pinned_version = pin;
+				row.access_expires_at = s.expires_at;
+				row.scopes = s.scope;
+				row.updated_at = Utc::now();
+				row.revision += 1;
+				scope.save_refresh(row).await?;
+			}
+			Recovery::Reconnect => {
+				row.state = ConnectionState::NeedsReconnection;
+				row.updated_at = Utc::now();
+				row.revision += 1;
+				scope.save_refresh(row).await?;
+			}
 		}
-		Ok(changed)
+		Ok(true)
 	}
 	async fn active_scope(
 		&self,
@@ -1169,6 +1173,7 @@ impl Service {
 				})?,
 			)
 			.await?;
+		let rotation = aidash_domain::rotation::Intent::written(&intent_pin);
 		let issued = match self
 			.tokens
 			.refresh(
@@ -1215,9 +1220,10 @@ impl Service {
 				return Err(error);
 			}
 		};
+		let receipt = rotation.received(stored);
 		let pin = match self
 			.store
-			.add_version(&row.tenant, &row.secret_resource, &seal(&stored)?)
+			.add_version(&row.tenant, &row.secret_resource, &seal(receipt.value())?)
 			.await
 		{
 			Ok(pin) => pin,
@@ -1236,13 +1242,16 @@ impl Service {
 				return Err(error);
 			}
 		};
-		row.pinned_version = pin;
+		let version = receipt.persisted(pin);
+		let stored = version.value();
+		row.pinned_version = version.pin().to_owned();
 		row.access_expires_at = stored.expires_at;
 		row.scopes = stored.scope.clone();
 		row.updated_at = Utc::now();
 		row.revision += 1;
 		scope.save_refresh(&row).await?;
 		scope.commit().await?;
+		let (_, stored) = version.committed();
 
 		Ok(Bearer {
 			connection: row.id,

@@ -410,7 +410,9 @@ async fn current_worker_checks_deny_each_stale_or_unbound_generation(
 	let mut job = test_support::request(1);
 	match defect {
 		"tenant" => job.tenant = "other".into(),
-		"status" => job.status = "QUEUED".into(),
+		"status" => {
+			job.status = aidash_domain::generation::lifecycle::GenerationRequestStatus::Queued
+		}
 		"expiry" => job.expires_at = live.now,
 		"disabled_policy" => live.enabled = false,
 		"task" => job.task_id = Uuid::from_u128(9),
@@ -444,7 +446,7 @@ async fn ancestor_task_binding_is_distinct_from_the_executing_generated_agent(mu
 async fn any_revoked_ancestor_stops_the_whole_worker_chain(mut live: Live) {
 	let mut ancestor = test_support::request(5);
 	ancestor.agent_id = "ancestor".into();
-	ancestor.status = "STOPPED".into();
+	ancestor.status = aidash_domain::generation::lifecycle::GenerationRequestStatus::Stopped;
 	live.jobs = [ancestor, test_support::request(1)].into();
 	assert!(matches!(check(&mut live).await, Err(Error::Forbidden)));
 	assert_eq!(live.calls.len(), 2);

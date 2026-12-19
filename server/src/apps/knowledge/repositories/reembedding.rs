@@ -19,7 +19,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
-use aidash_domain::semantic::indexing::IndexingSpec;
+use aidash_domain::semantic::indexing::{EntryState, IndexingSpec, SwitchReadiness};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
@@ -169,15 +169,14 @@ async fn prepare(store: &Store, tenant: &str, revision: i64) -> Result<Option<Pr
 }
 
 async fn ready(tx: &mut dyn TransactionExecutor, claim: &SwitchClaim) -> Result<bool> {
-	Ok(
-		!paid::blocked(tx, &claim.tenant, paid::Build::Switch(claim.revision)).await?
-			&& embedding_settings::drive_reembedding_ready(tx, &claim.tenant, &claim.target)
-				.await?,
-	)
+	let blocked = paid::blocked(tx, &claim.tenant, paid::Build::Switch(claim.revision)).await?;
+	let drives_ready = !blocked
+		&& embedding_settings::drive_reembedding_ready(tx, &claim.tenant, &claim.target).await?;
+	Ok(SwitchReadiness::observe(blocked, drives_ready) == SwitchReadiness::Ready)
 }
 
 fn needs_vector(spec: &IndexingSpec, source: &SwitchSource) -> Result<bool> {
-	if !spec.enabled || source.entry.state != "READY" {
+	if !spec.enabled || EntryState::parse(&source.entry.state)? != EntryState::Ready {
 		return Ok(false);
 	}
 	let input: aidash_domain::semantic::Source =
@@ -423,12 +422,12 @@ async fn publish(tx: &mut dyn TransactionExecutor, plan: Generation) -> Result<(
 	for Point { source, id, digest } in plan.points {
 		let mut entry = source.entry;
 		entry.point_id = id;
-		let state = if digest.is_some() { "READY" } else { "PENDING" };
+		let state = EntryState::reembedded(digest.is_some());
 		let sql = Query::update()
 			.table(Alias::new("semantic_entries"))
 			.value_expr(Alias::new("point_id"), Expr::value(id))
 			.value_expr(Alias::new("index_revision"), Expr::value(plan.revision))
-			.value_expr(Alias::new("state"), Expr::value(state))
+			.value_expr(Alias::new("state"), Expr::value(state.as_str()))
 			.value_expr(Alias::new("attempts"), Expr::value(0))
 			.value_expr(Alias::new("next_attempt"), Expr::cust("clock_timestamp()"))
 			.value_expr(Alias::new("updated_at"), Expr::cust("clock_timestamp()"))

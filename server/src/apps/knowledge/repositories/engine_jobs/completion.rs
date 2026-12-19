@@ -36,7 +36,7 @@ pub(crate) async fn completion_ready(store: &Store, job: &Request) -> Result<boo
 	// A persisted claim arbitrates with the independent janitor. Provider I/O
 	// holds neither the retirement transaction nor the generation request lock.
 	process(store, run.id).await?;
-	let state: String = native::query_scalar(
+	let state: aidash_domain::memory::pipeline::EngineState = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("state"))
 			.from(Alias::new("memory_engine_jobs"))
@@ -45,8 +45,8 @@ pub(crate) async fn completion_ready(store: &Store, job: &Request) -> Result<boo
 	)
 	.scalar_one(store.pool.in_scope(&scope))
 	.await?;
-	if state != "complete" {
-		return Ok(!matches!(state.as_str(), "pending" | "running"));
+	if state != aidash_domain::memory::pipeline::EngineState::Complete {
+		return Ok(!state.in_progress());
 	}
 	// Human review and its admitted-unit indexing use the same reserved origin
 	// while it is live. The original expiry and explicit stop/delete controls

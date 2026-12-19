@@ -257,21 +257,19 @@ async fn resolve_admitted_subnode(
 	})
 }
 
-#[derive(Clone, Debug)]
-struct ExecutionRow {
-	id: Uuid,
-	phase: String,
-	control: String,
-	control_source: String,
-	lease_owner: Option<Uuid>,
-}
-
+use domain::Execution as ExecutionRow;
 async fn locked_participant_executions(
 	tx: &mut dyn TransactionExecutor,
 	local_thread: Uuid,
 	admission_id: Uuid,
 ) -> Result<Vec<ExecutionRow>> {
-	let rows: Vec<(Uuid, String, String, String, Option<Uuid>)> = native::query_as(
+	let rows: Vec<(
+		Uuid,
+		aidash_domain::RunPhase,
+		aidash_domain::RunControl,
+		aidash_domain::ControlSource,
+		Option<Uuid>,
+	)> = native::query_as(
 		&Query::select()
 			.columns(["id", "phase", "control", "control_source", "lease_owner"].map(Alias::new))
 			.from(Alias::new("task_executions"))
@@ -328,27 +326,12 @@ async fn check_participant_work_settled(
 				.iter()
 				.any(|end| end.kind == domain_journal::EndKind::Node)
 		});
-	if pending_stop {
-		return Ok(false);
-	}
-	if executions.iter().any(|row| row.lease_owner.is_some()) {
-		return Ok(false);
-	}
-	let root = executions.iter().find(|row| row.id == admission_id);
-	let root_terminal_or_cancelled = match root {
-		Some(row) => {
-			matches!(row.phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
-				|| (row.control == "CANCELLED" && admission_cancelled)
-		}
-		None => admission_cancelled,
-	};
-	if !root_terminal_or_cancelled {
-		return Ok(false);
-	}
-	Ok(executions.iter().all(|row| {
-		matches!(row.phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
-			|| row.control == "CANCELLED"
-	}))
+	Ok(domain::handoff_ready(
+		executions,
+		admission_id,
+		admission_cancelled,
+		pending_stop,
+	))
 }
 
 async fn check_participant_local_stop(
@@ -375,9 +358,7 @@ async fn check_participant_local_stop(
 	if !matches!(thread_flags, Some((None, None))) {
 		return Ok(true);
 	}
-	Ok(executions
-		.iter()
-		.any(|row| row.control == "PAUSED" || row.control_source == "deployment_administrator"))
+	Ok(executions.iter().any(ExecutionRow::protected))
 }
 
 async fn check_local_confirmation(

@@ -38,6 +38,7 @@ fn usage() -> Usage {
 	}
 }
 struct State {
+	first_receipt: Option<(String, Option<i64>)>,
 	attempt: Attempt,
 	rows: Vec<ReservedCharge>,
 	jobs: Vec<Request>,
@@ -59,6 +60,7 @@ fn repository(usage: Usage) -> Repository {
 	second.id = Uuid::from_u128(22);
 	second.quota_released = true;
 	Repository(Arc::new(Mutex::new(State {
+		first_receipt: None,
 		attempt: Attempt {
 			digest: usage.digest().unwrap(),
 			result: None,
@@ -67,7 +69,7 @@ fn repository(usage: Usage) -> Repository {
 			.into_iter()
 			.map(|request_id| ReservedCharge {
 				request_id,
-				state: "RESERVED".into(),
+				state: aidash_domain::generation::lifecycle::ReservationState::Reserved,
 				reported_tokens: None,
 			})
 			.collect(),
@@ -157,7 +159,11 @@ impl GenerationSettlementScope for Session {
 	async fn reservations(&mut self, _: Uuid, digest: &str) -> Result<Vec<ReservedCharge>> {
 		point(&self.state, "rows").await?;
 		assert_eq!(digest, self.state.lock().unwrap().attempt.digest);
-		Ok(self.rows.clone())
+		let mut rows = self.rows.clone();
+		if let Some((state, reported)) = &self.state.lock().unwrap().first_receipt {
+			rows[0] = restored_charge(rows[0].request_id, state, *reported)?;
+		}
+		Ok(rows)
 	}
 	async fn record_usage(
 		&mut self,
@@ -204,7 +210,7 @@ impl GenerationSettlementScope for Session {
 		&mut self,
 		id: Uuid,
 		_: Uuid,
-		state: &str,
+		state: aidash_domain::generation::lifecycle::ReservationState,
 		reported: Option<i64>,
 	) -> Result<()> {
 		point(&self.state, "settle").await?;
@@ -213,10 +219,10 @@ impl GenerationSettlementScope for Session {
 			.iter_mut()
 			.find(|row| row.request_id == id)
 			.unwrap();
-		row.state = state.into();
+		row.state = state;
 		row.reported_tokens = reported;
 		self.effects
-			.push(format!("settle:{id}:{state}:{reported:?}"));
+			.push(format!("settle:{id}:{}:{reported:?}", state.as_str()));
 		Ok(())
 	}
 	async fn save_finalization(&mut self, _: Uuid, result: &Value) -> Result<()> {
@@ -349,7 +355,11 @@ async fn policy_refund_failure_rolls_back_preceding_request_refunds(
 	);
 	assert_eq!(state.calls.last().unwrap(), "rollback");
 	assert!(state.committed.is_empty());
-	assert!(state.rows.iter().all(|row| row.state == "RESERVED"));
+	assert!(
+		state.rows.iter().all(
+			|row| row.state == aidash_domain::generation::lifecycle::ReservationState::Reserved
+		)
+	);
 }
 
 #[rstest]
@@ -396,8 +406,7 @@ async fn conflicting_reservation_replay_cannot_refund(
 ) {
 	{
 		let mut state = repository.0.lock().unwrap();
-		state.rows[0].state = old.into();
-		state.rows[0].reported_tokens = reported;
+		state.first_receipt = Some((old.to_owned(), reported));
 	}
 	let error = finalize(&repository, &usage, &Finalization::Aborted {})
 		.await
@@ -424,7 +433,7 @@ async fn exact_replay_never_refunds_twice(
 		let mut state = repository.0.lock().unwrap();
 		state.attempt.result = Some(json!(result));
 		for row in &mut state.rows {
-			row.state = decision.state.into();
+			row.state = decision.state;
 			row.reported_tokens = decision.reported;
 		}
 	}
@@ -478,7 +487,11 @@ async fn adapter_failure_rolls_back_the_entire_settlement(
 	assert_eq!(state.active, 0);
 	assert!(state.committed.is_empty());
 	assert!(state.attempt.result.is_none());
-	assert!(state.rows.iter().all(|row| row.state == "RESERVED"));
+	assert!(
+		state.rows.iter().all(
+			|row| row.state == aidash_domain::generation::lifecycle::ReservationState::Reserved
+		)
+	);
 	assert_eq!(state.calls.last().unwrap(), "rollback");
 }
 
@@ -505,7 +518,11 @@ async fn cancellation_rolls_back_refunds_and_releases_owned_transaction(
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.active, 0);
 	assert!(state.committed.is_empty());
-	assert!(state.rows.iter().all(|row| row.state == "RESERVED"));
+	assert!(
+		state.rows.iter().all(
+			|row| row.state == aidash_domain::generation::lifecycle::ReservationState::Reserved
+		)
+	);
 	assert!(state.attempt.result.is_none());
 }
 

@@ -209,7 +209,10 @@ pub async fn verify(
 		let run = repository.run(input.usage.admission_id).await?;
 		let boundary: StepBoundary =
 			serde_json::from_value(input.boundary.clone()).map_err(|_| Error::Forbidden)?;
-		if record.peer_node != source || record.state != "PREPARING" || boundary.step != run.step {
+		if record.peer_node != source
+			|| record.state != aidash_domain::generation::lifecycle::DispatchState::Preparing
+			|| boundary.step != run.step
+		{
 			return Err(Error::Forbidden);
 		}
 		if description.semantic.disabled() {

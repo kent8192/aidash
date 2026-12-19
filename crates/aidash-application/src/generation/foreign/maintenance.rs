@@ -1,5 +1,6 @@
 //! Foreign cancellation remains durable across lost RPCs and worker restarts.
 use crate::{Error, Result, ports::generation::foreign::maintenance::ForeignGenerationMaintenance};
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::generation::{intent::Intent, requests::Request};
 use uuid::Uuid;
 
@@ -25,15 +26,12 @@ pub async fn deliver_cancel(
 pub async fn terminate(
 	repository: &dyn ForeignGenerationMaintenance,
 	requested: &Request,
-	status: &str,
+	status: GenerationStatus,
 ) -> Result<()> {
 	let mut scope = repository.begin_terminal(requested).await?;
 	let result = async {
 		let job = scope.load(&requested.tenant, requested.id).await?;
-		if matches!(
-			job.status.as_str(),
-			"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-		) {
+		if job.active() {
 			scope
 				.transition(
 					&job,
@@ -57,7 +55,7 @@ pub async fn cancel_at(
 	id: Uuid,
 ) -> Result<bool> {
 	if let Some(job) = repository.cancel_job(source, id).await? {
-		terminate(repository, &job, "STOPPED").await?;
+		terminate(repository, &job, GenerationStatus::Stopped).await?;
 	}
 	Ok(true)
 }
@@ -76,15 +74,15 @@ pub async fn reconcile(repository: &dyn ForeignGenerationMaintenance) -> Result<
 	let _visibility = repository.begin_visibility().await?;
 	for job in repository.jobs().await? {
 		let status = if job.expires_at <= repository.now() {
-			"EXPIRED"
+			GenerationStatus::Expired
 		} else if let Some(id) = job.admission_id {
 			match repository.run_phase(id).await?.as_str() {
-				"COMPLETED" => "COMPLETED",
-				"CANCELLED" => "STOPPED",
-				_ => "FAILED",
+				"COMPLETED" => GenerationStatus::Completed,
+				"CANCELLED" => GenerationStatus::Stopped,
+				_ => GenerationStatus::Failed,
 			}
 		} else {
-			"EXPIRED"
+			GenerationStatus::Expired
 		};
 		// A busy Tenant waits for the next pass, without holding up other Tenants' jobs.
 		match terminate(repository, &job, status).await {

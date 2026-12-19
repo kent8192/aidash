@@ -114,7 +114,7 @@ async fn enqueue(
 	policy: &Policy,
 	id: Uuid,
 	mut input: Input,
-	state: &str,
+	state: pipeline::EngineState,
 	error: Option<&str>,
 ) -> Result<()> {
 	let bank_id = repository::bank_id(lease, bank, false)
@@ -155,15 +155,15 @@ async fn enqueue(
 			input,
 			Input::VersionedSource { .. } | Input::ClosingRun { .. }
 		) && previous == input
-			&& state == "pending"
-			&& existing.try_get::<String>("state")? == "blocked"
+			&& state == pipeline::EngineState::Pending
+			&& existing.try_get::<pipeline::EngineState>("state")? == pipeline::EngineState::Blocked
 		{
 			// Discovery has verified the same enrollment and source again.
 			// Keep the job and model-operation IDs so completed calls replay.
 			native::query(
 				&Query::update()
 					.table(Alias::new("memory_engine_jobs"))
-					.value(Alias::new("state"), state)
+					.value(Alias::new("state"), state.as_str())
 					.value(Alias::new("claim"), None::<Uuid>)
 					.value(Alias::new("attempts"), 0_i32)
 					.value(Alias::new("next_attempt"), Utc::now())
@@ -178,7 +178,8 @@ async fn enqueue(
 		}
 		if matches!(input, Input::MentalModel { .. })
 			&& previous != input
-			&& existing.try_get::<String>("state")? != "complete"
+			&& existing.try_get::<pipeline::EngineState>("state")?
+				!= pipeline::EngineState::Complete
 		{
 			// Revoke any obsolete claim. A source revision changes the work identity
 			// even when the already-stale question's revision stays the same.
@@ -187,7 +188,7 @@ async fn enqueue(
 					.table(Alias::new("memory_engine_jobs"))
 					.value(Alias::new("input"), serde_json::to_value(&input)?)
 					.value(Alias::new("authority"), lease.saved()?)
-					.value(Alias::new("state"), state)
+					.value(Alias::new("state"), state.as_str())
 					.value(Alias::new("claim"), None::<Uuid>)
 					.value(Alias::new("attempts"), 0_i32)
 					.value(Alias::new("next_attempt"), Utc::now())
@@ -242,7 +243,7 @@ async fn enqueue(
 					.expr(Expr::value(input.kind()))
 					.expr(Expr::value(serde_json::to_value(input)?))
 					.expr(Expr::value(authority))
-					.expr(Expr::value(state))
+					.expr(Expr::value(state.as_str()))
 					.expr(Expr::value(0_i32))
 					.expr(Expr::value(None::<Uuid>))
 					.expr(Expr::value(now))
@@ -305,7 +306,7 @@ pub(crate) async fn changed(
 						origin_run,
 					}
 				},
-				"pending",
+				aidash_domain::memory::pipeline::EngineState::Pending,
 				None,
 			)
 			.await?;
@@ -386,7 +387,7 @@ pub(crate) async fn changed(
 					sources,
 					origin_run,
 				},
-				"pending",
+				aidash_domain::memory::pipeline::EngineState::Pending,
 				None,
 			)
 			.await?;
@@ -448,7 +449,11 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 				run: run.id,
 				revision: run.revision,
 			},
-			if enabled { "pending" } else { "blocked" },
+			if enabled {
+				pipeline::EngineState::Pending
+			} else {
+				pipeline::EngineState::Blocked
+			},
 			(!enabled).then_some("learning_disabled_at_completion"),
 		)
 		.await?;
@@ -558,7 +563,7 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 		native::query(
 			&Query::update()
 				.table(Alias::new("memory_engine_jobs"))
-				.value(Alias::new("state"), "failed")
+				.value(Alias::new("state"), pipeline::EngineState::Failed.as_str())
 				.value(Alias::new("last_error"), "retry_limit_exhausted")
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.to_string(PostgresQueryBuilder),
@@ -580,7 +585,7 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	native::query(
 		&Query::update()
 			.table(Alias::new("memory_engine_jobs"))
-			.value(Alias::new("state"), "running")
+			.value(Alias::new("state"), pipeline::EngineState::Running.as_str())
 			.value(Alias::new("claim"), claim)
 			.value(Alias::new("attempts"), (attempts + 1) as i32)
 			.value(
@@ -614,7 +619,7 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 		let written = native::query(
 			&Query::update()
 				.table(Alias::new("memory_engine_jobs"))
-				.value(Alias::new("state"), state)
+				.value(Alias::new("state"), state.as_str())
 				.value(Alias::new("last_error"), error)
 				.value(Alias::new("last_error_detail"), detail.clone())
 				.value(
@@ -635,7 +640,7 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 		.await?
 		.rows_affected();
 		if written == 1
-			&& state != "pending"
+			&& state != pipeline::EngineState::Pending
 			&& let Input::ClosingRun { run, .. } = &input
 		{
 			super::closing_prefixes::discard(&mut *tx, *run).await?;
@@ -679,26 +684,30 @@ fn error_detail(error: &Error) -> String {
 
 /// The job state and error an execution outcome leaves, and whether it used up
 /// one of the job's model attempts. `last` is true on the job's final attempt.
-fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static str>, bool) {
-	match outcome {
-		Ok(()) => ("complete", None, true),
+fn settled(
+	outcome: &Result<()>,
+	last: bool,
+) -> (pipeline::EngineState, Option<&'static str>, bool) {
+	use aidash_domain::memory::pipeline::EngineOutcome as Outcome;
+	let (result, error, consumed) = match outcome {
+		Ok(()) => (Outcome::Completed, None, true),
 		// Waiting for human review does not consume a model failure attempt.
 		Err(Error::Conflict(message)) if message == super::candidates::QUEUE_FULL => {
-			("pending", Some("candidate_queue_full"), false)
+			(Outcome::Waiting, Some("candidate_queue_full"), false)
 		}
 		// An earlier model attempt is still inside its call deadline. Waiting
 		// for it makes no provider call, so it does not consume one either.
 		Err(Error::RemoteSemantic(crate::semantic::remote::Failure::Pending)) => {
-			("pending", Some("model_call_pending"), false)
+			(Outcome::Waiting, Some("model_call_pending"), false)
 		}
 		// A Budget at its Hard Limit refused the model call before it was
 		// sent (#1012): the job waits for the Budget without using an attempt.
-		Err(Error::BudgetExhausted { .. }) => ("pending", Some("budget_exhausted"), false),
+		Err(Error::BudgetExhausted { .. }) => (Outcome::Waiting, Some("budget_exhausted"), false),
 		Err(Error::Conflict(message)) if message == DUTY_AUTHORITY_UNAVAILABLE => {
-			("blocked", Some(DUTY_AUTHORITY_UNAVAILABLE), false)
+			(Outcome::Blocked, Some(DUTY_AUTHORITY_UNAVAILABLE), false)
 		}
 		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
-			("blocked", Some("authority_or_source_changed"), true)
+			(Outcome::Blocked, Some("authority_or_source_changed"), true)
 		}
 		// A model call whose retry ledger is spent cannot succeed on a later claim.
 		Err(
@@ -707,24 +716,24 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 				crate::semantic::remote::Failure::RetriesExhausted
 				| crate::semantic::remote::Failure::DurableMemoryBudget,
 			),
-		) => ("failed", Some("invalid_or_exhausted_work"), true),
+		) => (
+			Outcome::PermanentFailure,
+			Some("invalid_or_exhausted_work"),
+			true,
+		),
 		// The embedding model cannot meet the Tenant's Data Protection Level:
 		// no retry helps until the model is switched or the level lowered (#963).
 		Err(Error::RemoteSemantic(crate::semantic::remote::Failure::DataProtection)) => {
-			("failed", Some("data_protection"), true)
+			(Outcome::PermanentFailure, Some("data_protection"), true)
 		}
 		// The database, not the engine, stopped this attempt (#728).
 		Err(error) if error.is_transient_database() => {
-			("pending", Some("database_unavailable"), false)
+			(Outcome::Waiting, Some("database_unavailable"), false)
 		}
-		Err(_) => (
-			if last { "failed" } else { "pending" },
-			Some("engine_unavailable"),
-			true,
-		),
-	}
+		Err(_) => (Outcome::Unavailable, Some("engine_unavailable"), true),
+	};
+	(result.settle(last), error, consumed)
 }
-
 async fn execute(
 	store: &Store,
 	bank: &Bank,

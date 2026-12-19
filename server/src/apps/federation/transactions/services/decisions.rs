@@ -38,7 +38,7 @@ impl CoordinatorTransition {
 			Self::Complete => DomainTransition::Complete,
 		}
 	}
-	pub(crate) fn phase(&self) -> &'static str {
+	pub(crate) fn phase(&self) -> aidash_domain::transactions::CoordinatorPhase {
 		self.domain().phase()
 	}
 	pub(crate) fn apply(&self, state: &mut AtomicCoordinator) -> Result<bool> {

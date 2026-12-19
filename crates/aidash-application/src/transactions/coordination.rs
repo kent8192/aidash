@@ -109,9 +109,9 @@ impl Coordinator {
 					validate_acknowledgement(&share, &state, operation, &response)?;
 					self.repository.fault(id, "coordinator.vote.before").await?;
 					self.repository
-						.settle_authority(id, &vote.node_id, &response.phase)
+						.settle_authority(id, &vote.node_id, response.phase)
 						.await?;
-					scope.acknowledge(&vote.node_id, &response.phase).await?;
+					scope.acknowledge(&vote.node_id, response.phase).await?;
 					self.repository.fault(id, "coordinator.vote.after").await?;
 				}
 				Err(error) => {

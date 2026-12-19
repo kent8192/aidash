@@ -160,7 +160,9 @@ impl GenerationPublication for NativePublication<'_> {
 		use reinhardt::db::orm::Model;
 		Ok(GenerationHistory::objects()
 			.filter(GenerationHistory::field_request_id().eq(job.id))
-			.filter(GenerationHistory::field_status().eq("QUEUED".to_owned()))
+			.filter(GenerationHistory::field_status().eq(
+				crate::apps::execution::generation::models::states::GenerationRequestStatus::Queued,
+			))
 			.order_by(&["-sequence"])
 			.all_with_executor(&mut **self.access.tx)
 			.await

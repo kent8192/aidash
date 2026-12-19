@@ -139,7 +139,12 @@ pub async fn request(
 	if prepared.intent_id != input.id || prepared.node_id != input.node_id {
 		return Err(Error::Forbidden);
 	}
-	if prepared.prepared {
+	if prepared.prepared
+		&& matches!(
+			prepared.status.phase(true),
+			aidash_domain::generation::lifecycle::Phase::Prepared
+				| aidash_domain::generation::lifecycle::Phase::Active
+		) {
 		let (mut scope, intent) = lease(repository, &input.node_id, input.id, true).await?;
 		let result = async {
 			let subject = aidash_domain::agent_subject(

@@ -215,15 +215,19 @@ fn aborted_decisions_can_complete_without_publishing_visible_effects() {
 		}
 	);
 	assert_eq!(
-		CoordinatorTransition::Decide(CoordinatorDecision::Commit).phase(),
+		CoordinatorTransition::Decide(CoordinatorDecision::Commit)
+			.phase()
+			.as_str(),
 		"COMMIT"
 	);
 	assert_eq!(
-		CoordinatorTransition::Decide(CoordinatorDecision::Abort).phase(),
+		CoordinatorTransition::Decide(CoordinatorDecision::Abort)
+			.phase()
+			.as_str(),
 		"ABORT"
 	);
-	assert_eq!(CoordinatorTransition::Publish.phase(), "VISIBLE");
-	assert_eq!(CoordinatorTransition::Complete.phase(), "COMPLETE");
+	assert_eq!(CoordinatorTransition::Publish.phase().as_str(), "VISIBLE");
+	assert_eq!(CoordinatorTransition::Complete.phase().as_str(), "COMPLETE");
 }
 const GOLDEN: &str = r#"{"id":"00000000-0000-0000-0000-000000000001","coordinator":"aidash://alpha/airy-hawk-2lu4as22","isolation":"serializable","deadline":"2030-01-01T00:00:00Z","participants":[{"node_id":"aidash://alpha/airy-hawk-2lu4as22","mutations":[{"kind":"thread_title","thread_id":"00000000-0000-0000-0000-000000000002","expected_revision":0,"title":"Count"}]}]}"#;
 // The Thread title mutation replaced `workspace_state` (#1008).

@@ -36,8 +36,8 @@ pub struct EmbeddingAttempt {
 	pub head: bool,
 	#[field(null = true)]
 	pub approval: Option<Uuid>,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: super::states::EmbeddingState,
 	#[field]
 	pub started_at: DateTime<Utc>,
 	#[field(field_type = "text", null = true)]

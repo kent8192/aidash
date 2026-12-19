@@ -250,12 +250,12 @@ pub(crate) async fn decide(
 	answer: &Answer,
 ) -> Result<()> {
 	let (state, decision) = match answer.decision {
-		Decision::Approve => ("approved", "approve"),
-		Decision::Decline => ("declined", "decline"),
+		Decision::Approve => (EmbeddingState::decision(true), "approve"),
+		Decision::Decline => (EmbeddingState::decision(false), "decline"),
 	};
 	let sql = Query::update()
 		.table(Alias::new(TABLE))
-		.value_expr(Alias::new("state"), Expr::value(state))
+		.value_expr(Alias::new("state"), Expr::value(state.as_str()))
 		.value_expr(Alias::new("decision"), Expr::value(decision))
 		.value_expr(Alias::new("decided_by"), Expr::value(actor))
 		.value_expr(Alias::new("decided_at"), Expr::cust("clock_timestamp()"))
@@ -328,13 +328,10 @@ impl DispatchAttempt {
 							Expr::value(serde_json::to_value(vector)?),
 						);
 				} else {
-					let state = if saved(tx, tenant, key).await?.is_some() {
-						"reconciled"
-					} else {
-						"uncertain"
-					};
+					let state =
+						EmbeddingState::lost_response(saved(tx, tenant, key).await?.is_some());
 					update
-						.value_expr(Alias::new("state"), Expr::value(state))
+						.value_expr(Alias::new("state"), Expr::value(state.as_str()))
 						.and_where(Expr::col("state").eq("sending"));
 				}
 				let (sql, values) = update.build(PostgresQueryBuilder);
@@ -509,3 +506,5 @@ pub(crate) async fn retain_vectors(tx: &mut dyn TransactionExecutor, tenant: &st
 	}
 	Ok(())
 }
+
+use aidash_domain::semantic::embedding_attempt::EmbeddingState;

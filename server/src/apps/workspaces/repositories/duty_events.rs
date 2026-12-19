@@ -1,6 +1,7 @@
 //! Duty Triggers other than the clock, the events they bring and the bookings
 //! a Task makes for the next event of a trigger (#1011, ADR 0142).
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::duties::delivery;
 use aidash_domain::duties::events::{
 	DutyEvent, DutyTrigger, EventOutcome, EventSource, TriggerKind, WhileBusy,
 };
@@ -721,7 +722,7 @@ pub(crate) async fn enqueue(
 	let id = Uuid::now_v7();
 	let event_id = event_id.unwrap_or(id);
 	let chain_depth = cause.map_or(0, |c| c.chain_depth);
-	let too_deep = chain_depth > aidash_domain::duties::events::MAX_CHAIN_DEPTH;
+	let (outcome, reason) = delivery::initial_outcome(chain_depth);
 	let event = DutyEvent {
 		id,
 		duty_id: duty,
@@ -740,12 +741,8 @@ pub(crate) async fn enqueue(
 		received_at,
 		payload,
 		payload_visible: true,
-		outcome: if too_deep {
-			EventOutcome::Skipped
-		} else {
-			EventOutcome::Pending
-		},
-		reason: too_deep.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
+		outcome,
+		reason,
 		task_id: None,
 		router: None,
 	};
@@ -846,10 +843,13 @@ pub(crate) async fn reschedule_retry(
 	else {
 		return Ok(());
 	};
-	row.attempts = row.attempts.saturating_add(1);
-	let shift = (row.attempts - 1).clamp(0, 9) as u32;
-	let delay_secs = (1_i64 << shift).min(300);
-	row.next_retry_at = Some(now + chrono::Duration::seconds(delay_secs));
+	let Some((attempts, retry)) =
+		delivery::missed_start(EventOutcome::parse(&row.outcome)?, row.attempts, now)
+	else {
+		return Ok(());
+	};
+	row.attempts = attempts;
+	row.next_retry_at = Some(retry);
 	DutyEventRecord::objects()
 		.save_with_executor(tx, &row)
 		.await
@@ -874,7 +874,13 @@ pub(crate) async fn mark_task_failed(
 		.await
 		.map_err(framework)?;
 	for mut row in rows {
-		row.outcome = EventOutcome::Failed.as_str().to_owned();
+		row.outcome = delivery::transition(
+			EventOutcome::parse(&row.outcome)?,
+			EventOutcome::Failed,
+			Some(task_id),
+		)?
+		.as_str()
+		.to_owned();
 		if row.reason.is_none() {
 			row.reason = Some("the started Task failed".into());
 		}
@@ -1469,7 +1475,13 @@ pub(crate) async fn update_event(
 	else {
 		return Ok(());
 	};
-	row.outcome = event.outcome.as_str().to_owned();
+	row.outcome = delivery::transition(
+		EventOutcome::parse(&row.outcome)?,
+		event.outcome,
+		event.task_id,
+	)?
+	.as_str()
+	.to_owned();
 	row.reason = event.reason.clone();
 	row.task_id = event.task_id;
 	row.run_id = run;
@@ -1636,7 +1648,9 @@ pub(crate) async fn conclude(
 	else {
 		return Ok(());
 	};
-	row.outcome = outcome.as_str().to_owned();
+	row.outcome = delivery::transition(EventOutcome::parse(&row.outcome)?, outcome, task)?
+		.as_str()
+		.to_owned();
 	row.reason = reason;
 	row.task_id = task;
 	row.run_id = run;

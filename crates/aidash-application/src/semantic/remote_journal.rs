@@ -7,7 +7,9 @@ use aidash_domain::semantic::{
 	Failure,
 	remote::{
 		Binding, Operation, Receipt,
-		journal::{Attempt, Claim, ClaimPlan, Record, claim_plan, retry},
+		journal::{
+			Attempt, Claim, ClaimPlan, OperationState as JournalState, Record, claim_plan, retry,
+		},
 	},
 };
 use serde_json::{Value, json};
@@ -79,7 +81,7 @@ pub async fn claim(repository: &dyn JournalRepository, id: Uuid) -> Result<Claim
 			} else {
 				Failure::RetriesExhausted
 			};
-			let state = if delay.is_some() { "WAITING" } else { "PAUSED" };
+			let state = JournalState::after_failure(delay);
 			scope
 				.wait_expired(id, failures, delay, state, &code(failure)?)
 				.await?;
@@ -164,13 +166,13 @@ pub async fn resume(
 	actor: &str,
 ) -> Result<()> {
 	for record in scope.resume_records(grant, admission).await? {
-		if record.state == "INVALIDATED" {
+		if record.state == JournalState::Invalidated {
 			return Err(Error::RemoteSemantic(Failure::Invalidated));
 		};
-		if record.state == "CANCELLED" {
+		if record.state == JournalState::Cancelled {
 			return Err(Error::RemoteSemantic(Failure::Authority));
 		};
-		if !matches!(record.state.as_str(), "PAUSED" | "WAITING") {
+		if !record.state.can_retry() {
 			continue;
 		};
 		scope.resume_record(&record).await?;

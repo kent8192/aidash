@@ -649,7 +649,9 @@ async fn write_manifest(
 				drive.id.into(),
 				version.into(),
 				provenance.requester.to_owned().into(),
-				"pending".into(),
+				aidash_domain::drive::pipeline::IndexState::Pending
+					.as_str()
+					.into(),
 			],
 		)
 		.await?;

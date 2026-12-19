@@ -93,7 +93,7 @@ fn repository() -> Repository {
 	job.task_id = intent.task.id;
 	job.home_node = intent.home_node.clone();
 	job.foreign_intent = Some(serde_json::json!({}));
-	job.status = "QUEUED".into();
+	job.status = aidash_domain::generation::lifecycle::GenerationRequestStatus::Queued;
 	job.prepared = false;
 	job.foreign_intent = Some(json!(intent));
 	job.subject_chain = vec!["mapped".into()];
@@ -273,7 +273,7 @@ async fn prepared_foreign_executor_is_published_once_inside_its_scope(repository
 	.unwrap();
 	assert!(prepared.prepared);
 	assert_eq!(prepared.request_id, Uuid::from_u128(9));
-	assert_eq!(prepared.status, "QUEUED");
+	assert_eq!(prepared.status.as_str(), "QUEUED");
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 1);
 	assert_eq!(w.leases, 0);
@@ -413,7 +413,8 @@ async fn idempotent_pending_and_prepared_replies_skip_publication(
 	{
 		let mut w = repository.0.lock().unwrap();
 		let mut job = w.job.clone();
-		job.status = status.into();
+		job.status =
+			aidash_domain::generation::lifecycle::GenerationRequestStatus::parse(status).unwrap();
 		job.prepared = prepared;
 		w.existing = Some(job);
 	}
@@ -424,7 +425,7 @@ async fn idempotent_pending_and_prepared_replies_skip_publication(
 	)
 	.await
 	.unwrap();
-	assert_eq!(reply.status, status);
+	assert_eq!(reply.status.as_str(), status);
 	assert_eq!(reply.prepared, prepared);
 	let w = repository.0.lock().unwrap();
 	assert_eq!(w.committed, 1);

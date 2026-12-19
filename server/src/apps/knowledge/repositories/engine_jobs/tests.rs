@@ -19,7 +19,7 @@ fn a_live_model_attempt_waits_without_consuming_a_job_attempt(
 	// Act
 	let actual = settled(&outcome, last);
 	// Assert
-	assert_eq!(actual, expected);
+	assert_eq!((actual.0.as_str(), actual.1, actual.2), expected);
 }
 
 fn pool_timeout() -> Error {

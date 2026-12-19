@@ -98,7 +98,7 @@ pub(super) async fn repairs(
 				source: source.evidence(),
 				origin_run,
 			},
-			"pending",
+			aidash_domain::memory::pipeline::EngineState::Pending,
 			None,
 		)
 		.await?;

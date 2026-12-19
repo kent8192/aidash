@@ -241,6 +241,13 @@ fn activation_carries_a_context_pause_reason_only_when_present() {
 		summary_exhaustion: None,
 		declinable_call: None,
 	};
+	assert!(activation.requires_attention());
+	activation.phase = RemoteExecutionPhase::Completed;
+	assert!(!activation.requires_attention());
+	activation.phase = RemoteExecutionPhase::Thinking;
+	activation.control = RemoteExecutionControlState::Cancelled;
+	assert!(!activation.requires_attention());
+	activation.control = RemoteExecutionControlState::Paused;
 	// Peers without the field keep their exact wire shape.
 	let legacy = serde_json::to_value(&activation).unwrap();
 	assert!(legacy.get("context_reason").is_none());
@@ -417,4 +424,28 @@ fn activation_carries_summary_exhaustion_alongside_context_reason() {
 	assert_eq!(wire["summary_exhaustion"]["scope"], json!("until_accepted"));
 	let decoded: Activation = serde_json::from_value(wire).unwrap();
 	assert_eq!(decoded.summary_exhaustion, Some(exhaustion));
+}
+
+#[test]
+fn a_receiver_safety_stop_cannot_be_replaced_or_lifted_from_home() {
+	for action in [
+		RemoteExecutionControl::Pause,
+		RemoteExecutionControl::Resume,
+		RemoteExecutionControl::ResumeGoal {
+			message_id: Uuid::nil(),
+		},
+		RemoteExecutionControl::Recompact {
+			pause_id: Uuid::nil(),
+		},
+	] {
+		assert!(action.command().authorize(true).is_err());
+		assert!(action.command().authorize(false).is_ok());
+	}
+	assert!(HomeCommand::Decline.authorize(true).is_err());
+	assert!(
+		RemoteExecutionControl::Cancel
+			.command()
+			.authorize(true)
+			.is_ok()
+	);
 }

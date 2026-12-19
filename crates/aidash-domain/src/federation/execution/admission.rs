@@ -64,7 +64,33 @@ pub enum RemoteExecutionControl {
 	ResumeGoal { message_id: Uuid },
 	Recompact { pause_id: Uuid },
 }
+/// A Home can never clear a receiver Safety Stop through a continuation.
+/// Cancellation uses the separate admission/receipt transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeCommand {
+	Pause,
+	Resume,
+	Decline,
+	Cancel,
+}
+impl HomeCommand {
+	pub fn authorize(self, safety_paused: bool) -> crate::Result<()> {
+		if safety_paused && self != Self::Cancel {
+			return Err(crate::Error::Conflict(
+				"the receiving Node's Safety Stop holds the remote Run".into(),
+			));
+		}
+		Ok(())
+	}
+}
 impl RemoteExecutionControl {
+	pub fn command(&self) -> HomeCommand {
+		match self {
+			Self::Pause => HomeCommand::Pause,
+			Self::Cancel => HomeCommand::Cancel,
+			Self::Resume | Self::ResumeGoal { .. } | Self::Recompact { .. } => HomeCommand::Resume,
+		}
+	}
 	pub fn action(&self) -> crate::RunControlAction {
 		match self {
 			Self::Pause => crate::RunControlAction::Pause,
@@ -218,6 +244,10 @@ pub struct Activation {
 	pub declinable_call: Option<crate::run_state::DeclinableCall>,
 }
 impl Activation {
+	/// Home must synchronize the receiver's Intervention only for a live pause.
+	pub fn requires_attention(&self) -> bool {
+		self.recoverable() && self.control == RemoteExecutionControlState::Paused
+	}
 	/// Whether the remote Run can still continue: neither cancelled nor finished.
 	/// A semantic cause stays reportable afterwards, but no recovery applies.
 	pub fn recoverable(&self) -> bool {

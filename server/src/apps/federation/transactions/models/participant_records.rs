@@ -74,7 +74,7 @@ impl AtomicParticipant {
 			tx,
 			id,
 			"participant",
-			next.as_str(),
+			aidash_domain::transactions::coordination::ParticipantPhase::from(next).into(),
 			"durable participant transition",
 		)
 		.await?;

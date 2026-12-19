@@ -48,7 +48,7 @@ fn row(share: &Share, phase: &str) -> LocalStatus {
 		coordinator: share.coordinator.clone(),
 		digest: share.digest().unwrap(),
 		manifest: json!(share),
-		phase: phase.into(),
+		phase: serde_json::from_value(serde_json::json!(phase)).unwrap(),
 		updated_at: "2030-01-01T00:00:00Z".parse().unwrap(),
 	}
 }
@@ -175,7 +175,7 @@ impl ParticipantScope for Scope {
 		self.adapter
 			.event(format!("transition:{}", phase.as_str()))?;
 		let row = self.working.row.as_mut().unwrap();
-		row.phase = phase.as_str().into();
+		row.phase = phase;
 		Ok(row.clone())
 	}
 	async fn reservation_history(&mut self, _id: Uuid) -> Result<()> {
@@ -332,7 +332,12 @@ impl CoordinatorRepository for Adapter {
 	async fn issue_authority(&self, _state: &Status, _node: &str) -> Result<()> {
 		unexpected()
 	}
-	async fn settle_authority(&self, _id: Uuid, _node: &str, _phase: &str) -> Result<()> {
+	async fn settle_authority(
+		&self,
+		_id: Uuid,
+		_node: &str,
+		_phase: aidash_domain::transactions::coordination::ParticipantPhase,
+	) -> Result<()> {
 		unexpected()
 	}
 	async fn scoped(&self, _id: Uuid) -> Result<bool> {
@@ -369,7 +374,7 @@ async fn existing_reservation_survives_live_grant_revocation(manifest: Manifest)
 		.reserve(&manifest.coordinator, &share(&manifest))
 		.await
 		.unwrap();
-	assert_eq!(result.phase, "RESERVED");
+	assert_eq!(result.phase.as_str(), "RESERVED");
 	assert_eq!(adapter.log(), ["begin", "lock", "commit"]);
 }
 
@@ -444,11 +449,14 @@ async fn prepare_rechecks_its_deadline_after_waiting_for_the_gate(manifest: Mani
 		.prepare(&manifest.coordinator, &share(&manifest))
 		.await
 		.unwrap();
-	assert_eq!(result.phase, "ABORTED");
+	assert_eq!(result.phase.as_str(), "ABORTED");
 	let state = adapter.0.lock().unwrap();
 	assert!(!state.log.contains(&"validate_mutations".into()));
 	assert_eq!(state.persisted.gate, None);
-	assert_eq!(state.persisted.row.as_ref().unwrap().phase, "ABORTED");
+	assert_eq!(
+		state.persisted.row.as_ref().unwrap().phase.as_str(),
+		"ABORTED"
+	);
 }
 
 #[rstest]
@@ -467,7 +475,8 @@ async fn abandoned_reserved_participant_releases_gate_and_keeps_abort_tombstone(
 			.reserve(&manifest.coordinator, &share(&manifest))
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 		"ABORTED"
 	);
 }
@@ -481,7 +490,10 @@ async fn expired_prepared_participant_retains_its_durable_obligation(mut manifes
 	assert_eq!(adapter.participant().recover_once().await.unwrap(), 0);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.gate, Some(manifest.id));
-	assert_eq!(state.persisted.row.as_ref().unwrap().phase, "PREPARED");
+	assert_eq!(
+		state.persisted.row.as_ref().unwrap().phase.as_str(),
+		"PREPARED"
+	);
 }
 
 #[rstest]
@@ -551,13 +563,13 @@ async fn prepare_validates_without_applying_mutations(manifest: Manifest, #[case
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.applied, 0);
 	assert_eq!(
-		state.persisted.row.as_ref().unwrap().phase,
+		state.persisted.row.as_ref().unwrap().phase.as_str(),
 		if fails { "RESERVED" } else { "PREPARED" }
 	);
 	if fails {
 		assert!(matches!(result, Err(Error::Internal(message)) if message == "validate_mutations"));
 	} else {
-		assert_eq!(result.unwrap().phase, "PREPARED");
+		assert_eq!(result.unwrap().phase.as_str(), "PREPARED");
 	}
 }
 
@@ -574,7 +586,8 @@ async fn apply_and_visibility_release_are_separate_idempotent_commits(manifest: 
 				.finish(&manifest.coordinator, &share(&manifest))
 				.await
 				.unwrap()
-				.phase,
+				.phase
+				.as_str(),
 			"APPLIED"
 		);
 	}
@@ -590,7 +603,8 @@ async fn apply_and_visibility_release_are_separate_idempotent_commits(manifest: 
 				.finish(&manifest.coordinator, &share(&manifest))
 				.await
 				.unwrap()
-				.phase,
+				.phase
+				.as_str(),
 			"COMMITTED"
 		);
 	}
@@ -618,7 +632,8 @@ async fn abort_tombstone_prevents_a_delayed_reservation(manifest: Manifest) {
 			.finish(&manifest.coordinator, &share(&manifest))
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 		"ABORTED"
 	);
 	adapter.0.lock().unwrap().deny_admission = true;
@@ -627,7 +642,8 @@ async fn abort_tombstone_prevents_a_delayed_reservation(manifest: Manifest) {
 			.reserve(&manifest.coordinator, &share(&manifest))
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 		"ABORTED"
 	);
 	assert_eq!(adapter.0.lock().unwrap().persisted.gate, None);
@@ -654,7 +670,8 @@ async fn durable_commit_cannot_be_aborted(manifest: Manifest, #[case] phase: &st
 			.row
 			.as_ref()
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 		phase
 	);
 	assert!(!adapter.log().contains(&"release_gate:false".into()));
@@ -682,7 +699,7 @@ async fn apply_faults_preserve_the_durable_commit_boundary(
 	);
 	let state = adapter.0.lock().unwrap();
 	assert_eq!(state.persisted.applied, applied);
-	assert_eq!(state.persisted.row.as_ref().unwrap().phase, phase);
+	assert_eq!(state.persisted.row.as_ref().unwrap().phase.as_str(), phase);
 	assert_eq!(state.persisted.gate, Some(manifest.id));
 	assert!(!state.log.contains(&"wake".into()));
 }
@@ -752,7 +769,8 @@ async fn recovery_rechecks_the_durable_decision_before_finalization(manifest: Ma
 			.row
 			.as_ref()
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 		"APPLIED"
 	);
 }

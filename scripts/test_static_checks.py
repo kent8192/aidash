@@ -68,6 +68,24 @@ class Tree:
         self._dir.cleanup()
 
 
+class Tier2ProtocolTests(unittest.TestCase):
+    def test_storage_and_wire_projections_cannot_reintroduce_string_states(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        for path, field in (
+            ("crates/aidash-domain/src/transactions/coordination.rs", "phase"),
+            ("server/src/apps/drives/models.rs", "state"),
+            ("server/src/apps/execution/models/generation_remote_dispatches.rs", "state"),
+            ("server/src/apps/execution/models/generation_remote_usage.rs", "state"),
+            ("server/src/apps/execution/generation/models/generation_history.rs", "status"),
+        ):
+            tree.write(path, f"pub struct Row {{\n pub {field}: Option<String>,\n}}")
+            errors = list(static_checks.check_tier2_protocols(tree.root))
+            self.assertEqual([error.split(":")[0] for error in errors], [path])
+            tree.write(path, f"// pub {field}: String,\n pub {field}: TypedState,")
+            self.assertEqual(list(static_checks.check_tier2_protocols(tree.root)), [])
+
+
 class EventWriterTests(unittest.TestCase):
     def test_only_the_shared_writer_can_insert_or_reserve_public_sequences(self):
         tree = Tree()

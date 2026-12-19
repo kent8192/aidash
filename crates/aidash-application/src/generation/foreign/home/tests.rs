@@ -511,7 +511,8 @@ async fn pending_approval_does_not_register_executor(repository: Repository) {
 		request(&repository, Uuid::from_u128(1), input())
 			.await
 			.unwrap()
-			.status,
+			.status
+			.as_str(),
 		"PENDING_APPROVAL"
 	);
 	let w = repository.world.lock().unwrap();

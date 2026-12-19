@@ -816,10 +816,13 @@ impl Models {
 		.await?;
 		let last = attempts.first();
 		let last_state = last
-			.map(|attempt| attempt.try_get::<String>("state"))
+			.map(|attempt| attempt.try_get::<ModelAttempt>("state"))
 			.transpose()?;
 		if matches!(step, ModelStep::ThreadIndexEmbedding) && exists {
-			let without_embedding = !matches!(last_state.as_deref(), Some("complete" | "purged"));
+			let without_embedding = !matches!(
+				last_state,
+				Some(ModelAttempt::Complete | ModelAttempt::Purged)
+			);
 			let replay_fallback = native::query(
 				&Query::select()
 					.column(Alias::new("id"))
@@ -849,7 +852,7 @@ impl Models {
 					"memory model request changed during replay".into(),
 				));
 			}
-			if last_state.as_deref() == Some("purged")
+			if last_state == Some(ModelAttempt::Purged)
 				|| op.try_get::<chrono::DateTime<Utc>>("created_at")?
 					+ Duration::days(i64::from(self.policy.retention.model_result_days))
 					<= Utc::now()
@@ -858,7 +861,7 @@ impl Models {
 					"memory model result expired or was purged; use a new operation".into(),
 				));
 			}
-			if last_state.as_deref() == Some("complete") {
+			if last_state == Some(ModelAttempt::Complete) {
 				let output: Value = last.try_get("output")?;
 				tx.commit().await?;
 				return Ok(Prepared::Cached(serde_json::from_value(output)?));
@@ -1002,13 +1005,13 @@ impl Models {
 		.fetch_one(&mut *tx)
 		.await?;
 		let encoded = serde_json::to_value(output)?;
-		if attempt.try_get::<String>("state")? == "complete" {
+		if attempt.try_get::<ModelAttempt>("state")? == ModelAttempt::Complete {
 			if attempt.try_get::<Value>("output")? != encoded {
 				return Err(Error::Conflict("memory attempt settlement changed".into()));
 			}
 			return tx.commit().await;
 		}
-		if attempt.try_get::<String>("state")? != "pending" {
+		if !attempt.try_get::<ModelAttempt>("state")?.accepts_receipt() {
 			return Err(Error::Conflict("memory attempt reservation changed".into()));
 		}
 		let tokens = op
@@ -1654,3 +1657,5 @@ impl MemoryModels for Models {
 		}
 	}
 }
+
+use aidash_domain::memory::pipeline::ModelAttempt;

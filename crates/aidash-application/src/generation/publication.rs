@@ -77,7 +77,7 @@ pub async fn require_live(
 	for job in jobs {
 		let enabled = scope.policy_enabled(&job).await?;
 		if job.tenant != scope.tenant()
-			|| job.status != "ACTIVE"
+			|| job.status != aidash_domain::generation::lifecycle::GenerationRequestStatus::Active
 			|| job.expires_at <= scope.now()
 			|| !enabled
 			|| (job.agent_id == agent.id

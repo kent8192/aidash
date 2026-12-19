@@ -311,7 +311,7 @@ async fn enqueue_range(
 				part,
 				version: Some(version.clone()),
 			},
-			"pending",
+			aidash_domain::memory::pipeline::EngineState::Pending,
 			None,
 		)
 		.await?;

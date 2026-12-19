@@ -1,5 +1,6 @@
 //! Provisioning sessions own the original authority locks and transaction boundaries.
 use crate::{Result, ports::generation::publication::GenerationPublication};
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	generation::{policy::Policy, requests::Request},
 	registry::{EntityRef, Entry},
@@ -30,7 +31,7 @@ pub trait GenerationActivationScope: GenerationPublication {
 	async fn transition(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> Result<()>;
@@ -56,7 +57,7 @@ pub trait GenerationTerminalSession: Send {
 	async fn transition(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> Result<()>;

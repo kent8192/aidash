@@ -212,7 +212,8 @@ async fn prepared_completion_rolls_back_outputs_and_commit_retains_source_revoca
 			)
 			.await
 			.unwrap()
-			.phase,
+			.phase
+			.as_str(),
 			"COMMITTED"
 		);
 	}

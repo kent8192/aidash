@@ -810,7 +810,7 @@ pub async fn emit(
 		let cause = repository::resolve_cause(&mut **access.tx, &tenant, run.task_id).await?;
 		let subscribers =
 			repository::topic_subscribers(&mut **access.tx, &tenant, &node, topic).await?;
-		let too_deep = cause.chain_depth > events::MAX_CHAIN_DEPTH;
+		use aidash_domain::duties::delivery::Intake;
 		let mut delivered_count = 0_usize;
 		for sub in subscribers {
 			if cause.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
@@ -822,10 +822,13 @@ pub async fn emit(
 			else {
 				continue;
 			};
-			if repository::has_event_id(&mut **access.tx, &tenant, duty.id, event_id).await? {
+			let Intake::Record { outcome, reason } = Intake::observe(
+				repository::has_event_id(&mut **access.tx, &tenant, duty.id, event_id).await?,
+				cause.chain_depth,
+			) else {
 				delivered_count += 1;
 				continue;
-			}
+			};
 			let row = DutyEvent {
 				id: Uuid::now_v7(),
 				duty_id: duty.id,
@@ -844,12 +847,8 @@ pub async fn emit(
 				received_at: now,
 				payload: input.payload.clone(),
 				payload_visible: false,
-				outcome: if too_deep {
-					EventOutcome::Skipped
-				} else {
-					EventOutcome::Pending
-				},
-				reason: too_deep.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
+				outcome,
+				reason,
 				task_id: None,
 				router: None,
 			};
@@ -863,7 +862,7 @@ pub async fn emit(
 			)
 			.await?;
 			delivered_count += 1;
-			if !too_deep {
+			if outcome == EventOutcome::Pending {
 				wake_duties.push(duty.id);
 			}
 		}
@@ -960,7 +959,7 @@ async fn fire_delayed_event(
 			let subscribers =
 				repository::topic_subscribers(&mut **tx, tenant, &delayed.node, &delayed.topic)
 					.await?;
-			let too_deep = delayed.chain_depth > events::MAX_CHAIN_DEPTH;
+			use aidash_domain::duties::delivery::Intake;
 			let mut delivered_count = 0_usize;
 			for sub in subscribers {
 				if delayed.cause_duty_id == Some(sub.duty_id) && !sub.allow_own_events {
@@ -972,10 +971,13 @@ async fn fire_delayed_event(
 				else {
 					continue;
 				};
-				if repository::has_event_id(&mut **tx, tenant, duty.id, delayed.event_id).await? {
+				let Intake::Record { outcome, reason } = Intake::observe(
+					repository::has_event_id(&mut **tx, tenant, duty.id, delayed.event_id).await?,
+					delayed.chain_depth,
+				) else {
 					delivered_count += 1;
 					continue;
-				}
+				};
 				let row = DutyEvent {
 					id: Uuid::now_v7(),
 					duty_id: duty.id,
@@ -994,13 +996,8 @@ async fn fire_delayed_event(
 					received_at: delayed.deliver_at,
 					payload: delayed.payload.0.clone(),
 					payload_visible: false,
-					outcome: if too_deep {
-						EventOutcome::Skipped
-					} else {
-						EventOutcome::Pending
-					},
-					reason: too_deep
-						.then(|| aidash_domain::duties::skip::CHAIN_TOO_DEEP.to_owned()),
+					outcome,
+					reason,
 					task_id: None,
 					router: None,
 				};
@@ -1481,6 +1478,7 @@ async fn resolve_trigger(
 	}
 	Ok(repository::trigger_for(tx, tenant, event.trigger_id)
 		.await?
+		.filter(|trigger| trigger.duty_id == duty.id && event.duty_id == duty.id)
 		.map(|trigger| (trigger.kind, trigger.while_busy)))
 }
 
@@ -1649,13 +1647,21 @@ async fn advance_head_event(
 			repository::update_event(lease.tx(), tenant, &event, None).await?;
 			return Ok(HeadStep::ProcessedContinue);
 		}
-		let Some((kind, while_busy)) = resolve_trigger(lease.tx(), tenant, &duty, &event).await?
-		else {
-			event.outcome = EventOutcome::Skipped;
-			event.reason = Some(aidash_domain::duties::skip::TRIGGER_REMOVED.into());
-			repository::update_event(lease.tx(), tenant, &event, None).await?;
-			return Ok(HeadStep::ProcessedContinue);
-		};
+		use aidash_domain::duties::delivery::{Delivery, subscription};
+		let trigger = resolve_trigger(lease.tx(), tenant, &duty, &event).await?;
+		let hold_when_blocked =
+			match subscription(event.outcome, trigger.as_ref().map(|(_, policy)| *policy)) {
+				Delivery::Cancelled => {
+					event.outcome = EventOutcome::Skipped;
+					event.reason = Some(aidash_domain::duties::skip::TRIGGER_REMOVED.into());
+					repository::update_event(lease.tx(), tenant, &event, None).await?;
+					return Ok(HeadStep::ProcessedContinue);
+				}
+				Delivery::Duplicate => return Ok(HeadStep::Continue),
+				Delivery::Dispatch { hold_when_blocked } => hold_when_blocked,
+			};
+		let (kind, while_busy) = trigger.ok_or(Error::Forbidden)?;
+
 		// Section C: enforce latest_per_key under the Duty's lock when an
 		// event reaches head and before the Router sees it.
 		if while_busy == WhileBusy::LatestPerKey
@@ -1700,7 +1706,7 @@ async fn advance_head_event(
 		if run.is_none() {
 			// Section D (1): halted
 			if duty.halt.is_some() {
-				if while_busy != WhileBusy::Skip {
+				if hold_when_blocked {
 					return Ok(HeadStep::Hold);
 				}
 				event.outcome = EventOutcome::Skipped;
@@ -1710,7 +1716,7 @@ async fn advance_head_event(
 				if repository::has_routing_event(lease.tx(), tenant, duty.id).await? {
 					return Ok(HeadStep::Hold);
 				}
-				if while_busy != WhileBusy::Skip
+				if hold_when_blocked
 					&& super::duties::budget_skip(&mut lease, tenant, &duty, now)
 						.await?
 						.is_some()
@@ -1731,7 +1737,7 @@ async fn advance_head_event(
 				next_step = HeadStep::ProcessedHold;
 			// Section D (3): busy
 			} else if duty_repository::running(lease.tx(), tenant, duty.id).await? {
-				if while_busy != WhileBusy::Skip {
+				if hold_when_blocked {
 					return Ok(HeadStep::Hold);
 				}
 				event.outcome = EventOutcome::Skipped;
@@ -1740,7 +1746,7 @@ async fn advance_head_event(
 			} else if let Some(reason) =
 				super::duties::budget_skip(&mut lease, tenant, &duty, now).await?
 			{
-				if while_busy != WhileBusy::Skip {
+				if hold_when_blocked {
 					return Ok(HeadStep::Hold);
 				}
 				event.outcome = EventOutcome::Skipped;

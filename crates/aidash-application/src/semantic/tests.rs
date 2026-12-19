@@ -74,7 +74,7 @@ impl Default for Fixture {
 				source: json!({"kind":"memory","text":"source text"}),
 				revision: 3,
 				point_id: Uuid::from_u128(4),
-				state: "PENDING".into(),
+				state: aidash_domain::semantic::indexing::EntryState::Pending,
 				attempts: 0,
 			},
 			old: None,
@@ -305,7 +305,7 @@ impl SemanticIndexingSession for Session {
 		s.next_point = Some(point);
 		s.entry.point_id = point;
 		s.entry.revision += 1;
-		s.entry.state = "PENDING".into();
+		s.entry.state = aidash_domain::semantic::indexing::EntryState::Pending;
 		Ok(s.entry.clone())
 	}
 	async fn schedule_point(&mut self, _: &str) -> Result<()> {
@@ -346,9 +346,20 @@ impl SemanticIndexingSession for Session {
 	async fn ready(&mut self, _: Uuid) -> Result<()> {
 		self.fixture.record("ready")
 	}
-	async fn failed(&mut self, _: Uuid, attempts: i32, delay: f64) -> Result<()> {
+	async fn failed(
+		&mut self,
+		_: Uuid,
+		failure: aidash_domain::semantic::indexing::IndexFailure,
+	) -> Result<()> {
 		self.fixture.record("failed")?;
-		self.fixture.0.lock().unwrap().retry = Some((attempts, delay));
+		match failure {
+			aidash_domain::semantic::indexing::IndexFailure::Retry { attempts, delay } => {
+				self.fixture.0.lock().unwrap().retry = Some((attempts, delay))
+			}
+			aidash_domain::semantic::indexing::IndexFailure::Failed { .. } => {
+				self.fixture.record("exhausted")?
+			}
+		}
 		Ok(())
 	}
 	async fn finish(mut self: Box<Self>, result: Result<bool>) -> Result<bool> {
@@ -604,7 +615,7 @@ async fn repeated_revocation_keeps_tombstones_without_duplicate_history() {
 	{
 		let mut s = f.0.lock().unwrap();
 		s.text = None;
-		s.entry.state = "REVOKED".into();
+		s.entry.state = aidash_domain::semantic::indexing::EntryState::Revoked;
 	}
 	assert!(process(&f, &f, f.id()).await.unwrap());
 	assert!(f.has("retire"));
@@ -616,7 +627,7 @@ async fn an_acknowledged_current_point_is_deferred_without_embedding() {
 	let f = Fixture::default();
 	{
 		let mut s = f.0.lock().unwrap();
-		s.entry.state = "READY".into();
+		s.entry.state = aidash_domain::semantic::indexing::EntryState::Ready;
 		s.old = Some((Some(indexing::content_digest("source text")), false));
 		s.present = true;
 	}
@@ -678,7 +689,7 @@ async fn a_present_check_failure_rewrites_the_current_point_under_the_same_autho
 	f.fault("present");
 	{
 		let mut s = f.0.lock().unwrap();
-		s.entry.state = "READY".into();
+		s.entry.state = aidash_domain::semantic::indexing::EntryState::Ready;
 		s.old = Some((Some(indexing::content_digest("source text")), false));
 	}
 	assert!(process(&f, &f, f.id()).await.unwrap());
@@ -972,4 +983,14 @@ async fn a_retired_working_image_is_never_embedded() {
 	assert!(fixture.has("retire"));
 	assert!(!fixture.has("image"));
 	assert!(!fixture.has("embed_image"));
+}
+
+#[tokio::test]
+async fn exhausted_indexing_commits_the_failure_without_another_automatic_retry() {
+	let f = Fixture::default();
+	f.fault("embed");
+	f.0.lock().unwrap().entry.attempts = 9;
+	assert!(process(&f, &f, f.id()).await.unwrap());
+	assert!(f.has("exhausted") && f.has("history:ERROR") && f.has("commit"));
+	assert!(f.0.lock().unwrap().retry.is_none());
 }

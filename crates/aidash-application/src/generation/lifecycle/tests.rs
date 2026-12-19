@@ -4,6 +4,7 @@ use crate::{
 	authorization::Snapshot, generation::test_support,
 	ports::generation::lifecycle::GenerationControlScope,
 };
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::policy::{PolicyBundle, Subject, SubjectKind};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -281,10 +282,10 @@ impl GenerationLifecycleScope for Scope {
 		self.effects.push(format!("retirement:{revision}:{actor}"));
 		Ok(())
 	}
-	async fn update_status(&mut self, job: &Request, status: &str) -> Result<Request> {
+	async fn update_status(&mut self, job: &Request, status: GenerationStatus) -> Result<Request> {
 		self.point("status").await?;
 		let mut updated = job.clone();
-		updated.status = status.into();
+		updated.status = status;
 		updated.quota_released |= self.effects.contains(&"quota.mark".into());
 		self.job = Some(updated.clone());
 		self.effects.push(format!("status:{status}"));
@@ -293,7 +294,7 @@ impl GenerationLifecycleScope for Scope {
 	async fn history(
 		&mut self,
 		_job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> Result<()> {
@@ -313,7 +314,7 @@ impl GenerationLifecycleScope for Scope {
 	async fn replay(
 		&mut self,
 		_job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		input: &Control,
 	) -> Result<bool> {
@@ -355,7 +356,7 @@ async fn authorized_control_preserves_transition_and_action_mapping(
 	#[case] permission: &str,
 ) {
 	let repo = Repository::new(true);
-	repo.state.lock().unwrap().job.status = previous.into();
+	repo.state.lock().unwrap().job.status = GenerationStatus::parse(previous).unwrap();
 	let job = control(
 		&repo,
 		"tenant",
@@ -367,7 +368,7 @@ async fn authorized_control_preserves_transition_and_action_mapping(
 	)
 	.await
 	.unwrap();
-	assert_eq!(job.status, expected);
+	assert_eq!(job.status.as_str(), expected);
 	assert!(repo.calls().contains(&permission.into()));
 	let calls = repo.calls();
 	assert_eq!(&calls[calls.len() - 2..], ["finish", "notify"]);
@@ -398,7 +399,7 @@ async fn only_approval_needs_catalog_approve_on_the_published_version(
 	let repo = Repository::new(true);
 	{
 		let mut state = repo.state.lock().unwrap();
-		state.job.status = "PENDING_APPROVAL".into();
+		state.job.status = GenerationStatus::PendingApproval;
 		state.catalog = false;
 	}
 	let result = control(
@@ -412,7 +413,7 @@ async fn only_approval_needs_catalog_approve_on_the_published_version(
 	)
 	.await;
 	match expected {
-		Ok(status) => assert_eq!(result.unwrap().status, status),
+		Ok(status) => assert_eq!(result.unwrap().status.as_str(), status),
 		Err(()) => {
 			assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
 			let state = repo.state.lock().unwrap();
@@ -430,7 +431,7 @@ async fn only_approval_needs_catalog_approve_on_the_published_version(
 #[tokio::test]
 async fn a_deployment_administrator_cannot_control_a_generation_request(#[case] action: Action) {
 	let repo = Repository::new(false);
-	repo.state.lock().unwrap().job.status = "PENDING_APPROVAL".into();
+	repo.state.lock().unwrap().job.status = GenerationStatus::PendingApproval;
 	let result = control(
 		&repo,
 		"tenant",
@@ -490,7 +491,7 @@ async fn invalid_transition_keeps_conflict_category_without_effects(
 	#[case] previous: &str,
 ) {
 	let repo = Repository::new(true);
-	repo.state.lock().unwrap().job.status = previous.into();
+	repo.state.lock().unwrap().job.status = GenerationStatus::parse(previous).unwrap();
 	assert!(
 		matches!(control(&repo,"tenant",Uuid::from_u128(1),&Control {action,reason:"decision".into()}).await,Err(Error::Conflict(message)) if message=="invalid generation state transition")
 	);
@@ -503,7 +504,7 @@ async fn expiry_is_checked_after_replay_lookup_against_the_current_clock() {
 	let repo = Repository::new(true);
 	{
 		let mut state = repo.state.lock().unwrap();
-		state.job.status = "PENDING_APPROVAL".into();
+		state.job.status = GenerationStatus::PendingApproval;
 		state.after_replay = Some(DateTime::from_timestamp(1000, 0).unwrap());
 	}
 	assert!(
@@ -517,7 +518,7 @@ async fn exact_saved_replay_reloads_without_second_retirement_history_or_event()
 	let repo = Repository::new(true);
 	{
 		let mut state = repo.state.lock().unwrap();
-		state.job.status = "STOPPED".into();
+		state.job.status = GenerationStatus::Stopped;
 		state.job.quota_released = true;
 		state.replay = true;
 	}
@@ -525,7 +526,8 @@ async fn exact_saved_replay_reloads_without_second_retirement_history_or_event()
 		control(&repo, "tenant", Uuid::from_u128(1), &stop())
 			.await
 			.unwrap()
-			.status,
+			.status
+			.as_str(),
 		"STOPPED"
 	);
 	let state = repo.state.lock().unwrap();
@@ -540,7 +542,7 @@ async fn exact_saved_replay_reloads_without_second_retirement_history_or_event()
 #[tokio::test]
 async fn same_status_without_exact_replay_keeps_its_distinct_conflict() {
 	let repo = Repository::new(true);
-	repo.state.lock().unwrap().job.status = "STOPPED".into();
+	repo.state.lock().unwrap().job.status = GenerationStatus::Stopped;
 	assert!(
 		matches!(control(&repo,"tenant",Uuid::from_u128(1),&stop()).await,Err(Error::Conflict(message)) if message=="generation decision already recorded")
 	);
@@ -564,7 +566,7 @@ async fn later_failure_rolls_back_quota_authority_retirement_history_and_outbox(
 	);
 	let state = repo.state.lock().unwrap();
 	assert!(state.effects.is_empty());
-	assert_eq!(state.job.status, "ACTIVE");
+	assert_eq!(state.job.status.as_str(), "ACTIVE");
 	assert!(!state.job.quota_released);
 	assert_eq!(state.authority.revision, 7);
 	assert_eq!(
@@ -594,7 +596,7 @@ async fn cancellation_discards_all_staged_lifecycle_effects(#[case] pause: &'sta
 	);
 	let state = repo.state.lock().unwrap();
 	assert!(state.effects.is_empty());
-	assert_eq!(state.job.status, "ACTIVE");
+	assert_eq!(state.job.status.as_str(), "ACTIVE");
 	assert_eq!(state.authority.revision, 7);
 	assert_eq!(
 		(
@@ -632,7 +634,7 @@ async fn already_retired_request_does_not_release_or_retire_a_second_time() {
 	let repo = Repository::new(true);
 	{
 		let mut state = repo.state.lock().unwrap();
-		state.job.status = "COMPLETED".into();
+		state.job.status = GenerationStatus::Completed;
 		state.job.quota_released = true;
 		state.retirement = None;
 		for subject in state.authority.bundle.subjects.values_mut() {

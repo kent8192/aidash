@@ -96,7 +96,7 @@ impl Adapter {
 				},
 				votes: vec![Vote {
 					node_id: "aidash://home/airy-hawk-2lu4as22".into(),
-					phase: "PENDING".into(),
+					phase: aidash_domain::transactions::coordination::VotePhase::Pending,
 				}],
 				log: vec![],
 				transport_failure: None,
@@ -142,8 +142,13 @@ impl RecoveryScope for Scope {
 		self.connection = true;
 		self.adapter.event("touch")
 	}
-	async fn acknowledge(&mut self, node: &str, phase: &str) -> Result<()> {
-		self.adapter.event(format!("ack:{node}:{phase}"))?;
+	async fn acknowledge(
+		&mut self,
+		node: &str,
+		phase: aidash_domain::transactions::coordination::ParticipantPhase,
+	) -> Result<()> {
+		self.adapter
+			.event(format!("ack:{node}:{}", phase.as_str()))?;
 		let mut state = self.adapter.state.lock().unwrap();
 		state
 			.votes
@@ -228,7 +233,7 @@ impl CoordinatorRepository for Adapter {
 		change: CoordinatorTransition,
 		detail: &str,
 	) -> Result<()> {
-		self.event(format!("transition:{}", change.phase()))?;
+		self.event(format!("transition:{}", change.phase().as_str()))?;
 		let mut state = self.state.lock().unwrap();
 		let mut domain = CoordinatorState {
 			decision: state.status.decision.as_deref().map(|decision| {
@@ -279,8 +284,13 @@ impl CoordinatorRepository for Adapter {
 		}
 		Ok(())
 	}
-	async fn settle_authority(&self, _id: Uuid, _node: &str, phase: &str) -> Result<()> {
-		self.event(format!("settle:{phase}"))
+	async fn settle_authority(
+		&self,
+		_id: Uuid,
+		_node: &str,
+		phase: aidash_domain::transactions::coordination::ParticipantPhase,
+	) -> Result<()> {
+		self.event(format!("settle:{}", phase.as_str()))
 	}
 	async fn scoped(&self, _id: Uuid) -> Result<bool> {
 		self.event("scoped")?;
@@ -325,7 +335,7 @@ impl ParticipantTransport for Adapter {
 			coordinator: share.coordinator.clone(),
 			digest: state.status.digest.clone(),
 			manifest: json!(share),
-			phase: operation.expected_phase(&state.status).into(),
+			phase: operation.expected_phase(&state.status),
 			updated_at: state.status.created_at,
 		}))
 	}
@@ -346,7 +356,7 @@ async fn committed_protocol_uses_one_ordered_step_per_advance(manifest: Manifest
 		"COMMITTED",
 	] {
 		coordinator.advance(manifest.id).await.unwrap();
-		assert_eq!(adapter.state.lock().unwrap().votes[0].phase, phase);
+		assert_eq!(adapter.state.lock().unwrap().votes[0].phase.as_str(), phase);
 	}
 	let state = adapter.state.lock().unwrap();
 	assert_eq!(state.status.decision.as_deref(), Some("COMMIT"));
@@ -439,7 +449,10 @@ async fn unknown_outcome_is_retained_without_a_decision_or_acknowledgement(manif
 	let state = adapter.coordinator().advance(manifest.id).await.unwrap();
 	assert_eq!(state.decision, None);
 	assert_eq!(state.last_error.as_deref(), Some("outcome unknown"));
-	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "PENDING");
+	assert_eq!(
+		adapter.state.lock().unwrap().votes[0].phase.as_str(),
+		"PENDING"
+	);
 	let log = adapter.log();
 	assert_eq!(
 		&log[log.len() - 2..],
@@ -467,7 +480,10 @@ async fn failed_settlement_cannot_acknowledge_the_vote(manifest: Manifest, #[cas
 	assert!(
 		matches!(adapter.coordinator().advance(manifest.id).await, Err(Error::Internal(message)) if message == failure)
 	);
-	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "PENDING");
+	assert_eq!(
+		adapter.state.lock().unwrap().votes[0].phase.as_str(),
+		"PENDING"
+	);
 	let log = adapter.log();
 	assert_eq!(
 		&log[log.len() - 2..],
@@ -497,11 +513,10 @@ async fn invalid_acknowledgement_releases_lease_without_settlement(
 			digest: state.status.digest.clone(),
 			manifest: json!(manifest.share(SEED, HOME).unwrap()),
 			phase: if changed == "phase" {
-				"COMMITTED"
+				aidash_domain::transactions::coordination::ParticipantPhase::Committed
 			} else {
-				"RESERVED"
-			}
-			.into(),
+				aidash_domain::transactions::coordination::ParticipantPhase::Reserved
+			},
 			updated_at: state.status.created_at,
 		});
 	}
@@ -514,7 +529,10 @@ async fn invalid_acknowledgement_releases_lease_without_settlement(
 			.iter()
 			.any(|event| event.starts_with("settle:"))
 	);
-	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "PENDING");
+	assert_eq!(
+		adapter.state.lock().unwrap().votes[0].phase.as_str(),
+		"PENDING"
+	);
 	let log = adapter.log();
 	assert_eq!(
 		&log[log.len() - 2..],
@@ -617,7 +635,10 @@ async fn cancelling_peer_io_drops_connection_before_recovery_lease(manifest: Man
 async fn recovery_keeps_the_batch_alive_and_continues_after_a_failed_id(manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
 	adapter.coordinator().recover_kind(false).await.unwrap();
-	assert_eq!(adapter.state.lock().unwrap().votes[0].phase, "RESERVED");
+	assert_eq!(
+		adapter.state.lock().unwrap().votes[0].phase.as_str(),
+		"RESERVED"
+	);
 	let log = adapter.log();
 	assert_eq!(log.first().map(String::as_str), Some("batch:false"));
 	assert_eq!(log.last().map(String::as_str), Some("batch.drop"));
@@ -698,7 +719,7 @@ async fn each_participant_receives_only_its_own_share(mut manifest: Manifest) {
 	let adapter = Adapter::new(&manifest);
 	adapter.state.lock().unwrap().votes.push(Vote {
 		node_id: PEER.into(),
-		phase: "PENDING".into(),
+		phase: aidash_domain::transactions::coordination::VotePhase::Pending,
 	});
 	let coordinator = adapter.coordinator();
 	for _ in 0..6 {

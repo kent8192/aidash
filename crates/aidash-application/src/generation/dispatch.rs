@@ -35,7 +35,7 @@ pub async fn prepare(
 	{
 		return Err(Error::Conflict("provider admission binding changed".into()));
 	}
-	if record.state != "PREPARING" {
+	if record.state != aidash_domain::generation::lifecycle::DispatchState::Preparing {
 		return Err(Error::RemoteSemantic(Failure::Pending));
 	}
 	preparation.commit().await
@@ -74,10 +74,7 @@ pub async fn finish(
 	result: Finalization,
 ) -> Result<()> {
 	let record = bound(repository, input).await?;
-	let (from, state) = match result {
-		Finalization::Aborted {} => ("PREPARING", "ABORTED"),
-		Finalization::Settled { .. } => ("DISPATCHED", "SETTLED"),
-	};
+	let (from, state) = aidash_domain::generation::lifecycle::DispatchState::finalization(&result);
 	let value = json!(result);
 	if repository
 		.finalize(input.usage.attempt_id, from, state, &value)
@@ -105,6 +102,13 @@ pub async fn deliver(
 		usage: serde_json::from_value(record.usage)?,
 		result: serde_json::from_value(record.finalization.ok_or(Error::Forbidden)?)?,
 	};
+	if record.state
+		!= aidash_domain::generation::lifecycle::DispatchState::finalization(&input.result).1
+	{
+		return Err(Error::Conflict(
+			"dispatch receipt does not match finalization".into(),
+		));
+	}
 	let local = settlement.local(&input.usage, &input.result).await;
 	drop(visibility);
 	if !record.peer_finalized {

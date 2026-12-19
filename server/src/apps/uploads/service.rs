@@ -525,6 +525,15 @@ async fn assembly_transaction(
 	Ok(tx)
 }
 
+use aidash_domain::uploads::{Action, Assembly};
+fn assembly(row: &Row) -> Assembly {
+	Assembly::observe(
+		row.received == row.length,
+		row.digest.is_some() || row.claim.is_some(),
+		row.expires_at,
+		Utc::now(),
+	)
+}
 /// A fully received upload is durable work, independent of the request.
 /// Admission leaves its original parts in place across a replica failure.
 async fn assemble_once(store: &Store, tenant: &str, id: Uuid) -> Result<Step> {
@@ -541,18 +550,20 @@ async fn assemble_once(store: &Store, tenant: &str, id: Uuid) -> Result<Step> {
 			_ => Step::Gone,
 		});
 	};
-	if row.expires_at <= Utc::now() {
-		tx.rollback().await?;
-		return Ok(Step::Gone);
+	let state = assembly(&row);
+	match state {
+		Assembly::Expired => {
+			tx.rollback().await?;
+			return Ok(Step::Gone);
+		}
+		Assembly::Verified => {
+			tx.rollback().await?;
+			return Ok(Step::Verified(row));
+		}
+		Assembly::Receiving => return Err(Error::Conflict("UPLOAD_INCOMPLETE".into())),
+		Assembly::Ready => {}
 	}
-	if row.digest.is_some() || row.claim.is_some() {
-		tx.rollback().await?;
-		return Ok(Step::Verified(row));
-	}
-	if row.received != row.length {
-		return Err(Error::Conflict("UPLOAD_INCOMPLETE".into()));
-	}
-	if db::transferring(tx.as_mut(), tenant, id).await? {
+	if state.resume(db::transferring(tx.as_mut(), tenant, id).await?) != Action::Copy {
 		tx.rollback().await?;
 		return Ok(Step::Busy);
 	}
@@ -598,11 +609,14 @@ async fn assemble_once(store: &Store, tenant: &str, id: Uuid) -> Result<Step> {
 		return Ok(Step::Busy);
 	};
 	let locked = Instant::now();
-	if current.expires_at <= Utc::now() {
+	let state = assembly(&current);
+	if state == Assembly::Expired {
 		tx.rollback().await?;
 		return Ok(Step::Gone);
 	}
-	if current != row || db::parts(tx.as_mut(), tenant, id).await? != parts {
+	if state.copied(current == row && db::parts(tx.as_mut(), tenant, id).await? == parts)
+		!= Action::Publish
+	{
 		return Err(transfer::busy());
 	}
 	let step = if let Some(stored) = stored {

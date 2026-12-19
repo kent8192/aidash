@@ -161,7 +161,7 @@ pub fn project(
 		return Ok(result);
 	}
 	if let Some(record) = record {
-		result.state = record.state.to_lowercase();
+		result.state = record.state.as_str().to_lowercase();
 		result.operation_id = Some(record.id);
 		result.retry_count = record.failures.min(5);
 		result.retry_at = record.next_attempt;

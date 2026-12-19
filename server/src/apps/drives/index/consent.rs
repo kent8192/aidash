@@ -139,8 +139,8 @@ pub(crate) async fn decide(
 	)
 	.await?;
 	let state = match answer.decision {
-		paid::Decision::Decline => "declined",
-		paid::Decision::Approve => &request.state,
+		paid::Decision::Decline => request.state.transition(IndexEvent::Decline)?,
+		paid::Decision::Approve => request.state,
 	};
 	db::update(
 		tx,
@@ -148,7 +148,7 @@ pub(crate) async fn decide(
 		&grant.tenant,
 		id,
 		[
-			("state", Expr::value(state).into()),
+			("state", Expr::value(state.as_str()).into()),
 			("retry_at", Expr::null().into()),
 			("attempts", Expr::value(0_i64).into()),
 		],
@@ -179,10 +179,13 @@ async fn check(access: &mut Access, request: &Pending) -> Result<Option<String>>
 async fn end(tx: &mut dyn TransactionExecutor, request: &Pending) -> Result<()> {
 	let (sql, values) = Query::update()
 		.table(Alias::new("drive_index_requests"))
-		.value_expr(Alias::new("state"), Expr::value("access_lost"))
+		.value_expr(
+			Alias::new("state"),
+			Expr::value(request.state.transition(IndexEvent::AccessLost)?.as_str()),
+		)
 		.and_where(db::col("tenant").eq(Expr::value(&request.tenant)))
 		.and_where(db::col("id").eq(Expr::value(request.id)))
-		.and_where(db::col("state").eq(Expr::value(&request.state)))
+		.and_where(db::col("state").eq(Expr::value(request.state.as_str())))
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
 		.await?;

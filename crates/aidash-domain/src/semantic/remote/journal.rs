@@ -3,6 +3,106 @@ use super::super::{Failure, PENDING_REPLAY_SECONDS};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
+/// Failed ends the current retry cycle. PAUSED is the original storage
+/// spelling for remote manual recovery (ADR 0057), independent of Run control.
+
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	schemars::JsonSchema,
+)]
+pub enum OperationState {
+	#[serde(rename = "PENDING")]
+	Pending,
+	#[serde(rename = "ACTIVE")]
+	Active,
+	#[serde(rename = "WAITING")]
+	Waiting,
+	#[serde(rename = "READY")]
+	Ready,
+	#[serde(rename = "PAUSED")]
+	Failed,
+	#[serde(rename = "INVALIDATED")]
+	Invalidated,
+	#[serde(rename = "CANCELLED")]
+	Cancelled,
+}
+impl OperationState {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pending => "PENDING",
+			Self::Active => "ACTIVE",
+			Self::Waiting => "WAITING",
+			Self::Ready => "READY",
+			Self::Failed => "PAUSED",
+			Self::Invalidated => "INVALIDATED",
+			Self::Cancelled => "CANCELLED",
+		}
+	}
+}
+
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	PartialEq,
+	Eq,
+	Hash,
+	serde::Serialize,
+	serde::Deserialize,
+	schemars::JsonSchema,
+)]
+pub enum RemoteAttempt {
+	#[serde(rename = "RESERVING")]
+	Reserving,
+	#[serde(rename = "DISPATCHED")]
+	Dispatched,
+	#[serde(rename = "COMPLETED")]
+	Completed,
+	#[serde(rename = "ABORTED")]
+	Aborted,
+	#[serde(rename = "UNCERTAIN")]
+	Uncertain,
+}
+impl RemoteAttempt {
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Reserving => "RESERVING",
+			Self::Dispatched => "DISPATCHED",
+			Self::Completed => "COMPLETED",
+			Self::Aborted => "ABORTED",
+			Self::Uncertain => "UNCERTAIN",
+		}
+	}
+}
+
+impl OperationState {
+	pub fn after_failure(delay: Option<i64>) -> Self {
+		if delay.is_some() {
+			Self::Waiting
+		} else {
+			Self::Failed
+		}
+	}
+	pub fn can_retry(self) -> bool {
+		matches!(self, Self::Failed | Self::Waiting)
+	}
+}
+impl RemoteAttempt {
+	pub fn interrupted(self) -> Self {
+		match self {
+			Self::Reserving => Self::Aborted,
+			Self::Dispatched => Self::Uncertain,
+			other => other,
+		}
+	}
+}
 #[derive(Debug, Clone)]
 pub struct Record {
 	pub id: Uuid,
@@ -11,7 +111,7 @@ pub struct Record {
 	pub admission_id: Uuid,
 	pub digest: String,
 	pub binding: Value,
-	pub state: String,
+	pub state: OperationState,
 	pub cycle: i32,
 	pub failures: i32,
 	pub attempt_id: Option<Uuid>,
@@ -51,20 +151,20 @@ pub enum ClaimPlan {
 	Fresh,
 }
 pub fn claim_plan(record: &Record, now: DateTime<Utc>) -> ClaimPlan {
-	match record.state.as_str() {
-		"READY" => return ClaimPlan::Ready,
-		"PAUSED" => return ClaimPlan::Rejected(reason(record.error.as_deref())),
-		"INVALIDATED" => return ClaimPlan::Rejected(Failure::Invalidated),
-		"CANCELLED" => return ClaimPlan::Rejected(Failure::Authority),
-		_ => {}
+	match record.state {
+		OperationState::Ready => return ClaimPlan::Ready,
+		OperationState::Failed => return ClaimPlan::Rejected(reason(record.error.as_deref())),
+		OperationState::Invalidated => return ClaimPlan::Rejected(Failure::Invalidated),
+		OperationState::Cancelled => return ClaimPlan::Rejected(Failure::Authority),
+		OperationState::Pending | OperationState::Active | OperationState::Waiting => {}
 	}
 	if record.next_attempt.is_some_and(|due| due > now)
 		|| record.lease_until.is_some_and(|until| until > now)
 	{
 		return ClaimPlan::Rejected(Failure::Pending);
 	}
-	if record.state == "ACTIVE" {
-		let failures = record.failures + 1;
+	if record.state == OperationState::Active {
+		let failures = record.failures.saturating_add(1);
 		ClaimPlan::Expired {
 			failures,
 			delay: retry_delay(failures),
@@ -77,7 +177,7 @@ pub struct Retry {
 	pub failures: i32,
 	pub delay: Option<i64>,
 	pub failure: Failure,
-	pub state: &'static str,
+	pub state: OperationState,
 }
 pub fn retry(record: &Record, failure: Failure) -> Retry {
 	// An earlier call may still answer, such as a native memory model attempt
@@ -91,10 +191,12 @@ pub fn retry(record: &Record, failure: Failure) -> Retry {
 			failures: record.failures,
 			delay: Some(if repeated { PENDING_REPLAY_SECONDS } else { 1 }),
 			failure,
-			state: "WAITING",
+			state: OperationState::Waiting,
 		};
 	}
-	let failures = record.failures + i32::from(failure.transient());
+	let failures = record
+		.failures
+		.saturating_add(i32::from(failure.transient()));
 	let delay = failure.transient().then(|| retry_delay(failures)).flatten();
 	let failure = if failure.transient() && delay.is_none() {
 		Failure::RetriesExhausted
@@ -102,11 +204,11 @@ pub fn retry(record: &Record, failure: Failure) -> Retry {
 		failure
 	};
 	let state = if failure == Failure::Invalidated {
-		"INVALIDATED"
+		OperationState::Invalidated
 	} else if delay.is_some() {
-		"WAITING"
+		OperationState::Waiting
 	} else {
-		"PAUSED"
+		OperationState::Failed
 	};
 	Retry {
 		failures,

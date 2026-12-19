@@ -469,18 +469,11 @@ async fn stop_generation(f: &Federation, job: &NodeCancellationJob) -> Result<bo
 	if request.node.as_str() != job.node {
 		return Err(Error::Forbidden);
 	}
-	if !request.quota_released
-		|| matches!(
-			request.status.as_str(),
-			"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-		) {
-		let status = if matches!(
-			request.status.as_str(),
-			"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-		) {
-			"STOPPED"
+	if !request.quota_released || request.active() {
+		let status = if request.active() {
+			aidash_domain::generation::lifecycle::GenerationRequestStatus::Stopped
 		} else {
-			&request.status
+			request.status
 		};
 		crate::generation::lifecycle::transition(
 			f,

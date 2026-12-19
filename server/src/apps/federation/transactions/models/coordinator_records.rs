@@ -57,7 +57,7 @@ pub(crate) async fn transition_in(
 		.save_with_executor(tx, &state)
 		.await
 		.map_err(FrameworkError::from)?;
-	AtomicHistory::append(tx, id, "coordinator", change.phase(), detail).await?;
+	AtomicHistory::append(tx, id, "coordinator", change.phase().into(), detail).await?;
 	Ok(true)
 }
 
@@ -96,7 +96,7 @@ pub(crate) async fn votes<E: OrmExecutor>(db: &mut E, id: Uuid) -> Result<Vec<Vo
 		.into_iter()
 		.map(|vote| Vote {
 			node_id: vote.node_id,
-			phase: vote.phase.as_str().to_owned(),
+			phase: vote.phase.into(),
 		})
 		.collect())
 }
@@ -158,7 +158,7 @@ pub(crate) async fn admit_in(
 		tx,
 		manifest.id,
 		"coordinator",
-		"PENDING",
+		aidash_domain::transactions::CoordinatorPhase::Pending.into(),
 		"immutable manifest admitted",
 	)
 	.await?;
@@ -315,7 +315,7 @@ pub(crate) async fn audit<E: OrmExecutor>(db: &mut E, id: Uuid) -> Result<Vec<Tr
 				AtomicHistoryRole::Trust => "trust",
 			}
 			.to_owned(),
-			phase: row.phase,
+			phase: row.phase.into(),
 			detail: row.detail,
 			created_at: row.created_at,
 		})

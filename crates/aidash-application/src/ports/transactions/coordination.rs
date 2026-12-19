@@ -16,7 +16,11 @@ pub trait RecoveryScope: Send {
 	/// Retain the persistence connection until this scope is released or dropped.
 	async fn touch(&mut self) -> Result<()>;
 	/// Update exactly this participant and clear the coordinator error atomically.
-	async fn acknowledge(&mut self, node: &str, phase: &str) -> Result<()>;
+	async fn acknowledge(
+		&mut self,
+		node: &str,
+		phase: aidash_domain::transactions::coordination::ParticipantPhase,
+	) -> Result<()>;
 	async fn record_error(&mut self, error: &str) -> Result<()>;
 	/// Release the persistence connection before committing the recovery lease.
 	/// Called even when an advance returns an error; a release error takes priority.
@@ -41,7 +45,12 @@ pub trait CoordinatorRepository: Send + Sync {
 	async fn acquire_recovery(&self, id: Uuid) -> Result<Box<dyn RecoveryScope>>;
 	async fn recovery_batch(&self, aborted: bool) -> Result<Box<dyn RecoveryBatch>>;
 	async fn issue_authority(&self, state: &Status, node: &str) -> Result<()>;
-	async fn settle_authority(&self, id: Uuid, node: &str, phase: &str) -> Result<()>;
+	async fn settle_authority(
+		&self,
+		id: Uuid,
+		node: &str,
+		phase: aidash_domain::transactions::coordination::ParticipantPhase,
+	) -> Result<()>;
 	async fn scoped(&self, id: Uuid) -> Result<bool>;
 	async fn fault(&self, id: Uuid, point: &str) -> Result<()>;
 }

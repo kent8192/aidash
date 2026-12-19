@@ -217,7 +217,7 @@ fn persisted_semantic_decode_errors_keep_the_internal_error_boundary(#[case] sou
 				source: serde_json::json!({"kind":"memory","private":"saved source diagnostic"}),
 				revision: 1,
 				point_id: uuid::Uuid::nil(),
-				state: "PENDING".into(),
+				state: aidash_domain::semantic::indexing::EntryState::Pending,
 				attempts: 0,
 			},
 		)

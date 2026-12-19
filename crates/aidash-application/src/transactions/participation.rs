@@ -59,7 +59,7 @@ impl Participant {
 		share: &Share,
 		existing: &LocalStatus,
 	) -> Result<Option<LocalStatus>> {
-		if existing.phase != "RESERVED" || share.deadline > scope.now().await? {
+		if existing.phase != ParticipantPhase::Reserved || share.deadline > scope.now().await? {
 			return Ok(None);
 		}
 		if scope.gate_exclusive().await? != Some(share.id) {
@@ -159,7 +159,7 @@ impl Participant {
 			.await?
 			.ok_or_else(|| Error::Conflict("participant was not reserved".into()))?;
 		Self::check(&existing, share)?;
-		if existing.phase != "RESERVED" {
+		if existing.phase != ParticipantPhase::Reserved {
 			return scope.finish(Ok(existing)).await;
 		}
 		if scope.gate_exclusive().await? != Some(share.id) {
@@ -204,7 +204,7 @@ impl Participant {
 				if !abortable(&existing) {
 					return Err(Error::Conflict("commit cannot be aborted".into()));
 				}
-				if existing.phase == "ABORTED" {
+				if existing.phase == ParticipantPhase::Aborted {
 					return scope.finish(Ok(existing)).await;
 				}
 				if scope.gate_exclusive().await? != Some(share.id) {
@@ -231,7 +231,7 @@ impl Participant {
 		}
 		let existing = existing
 			.ok_or_else(|| Error::Conflict("commit requires a prepared participant".into()))?;
-		if existing.phase == "COMMITTED" {
+		if existing.phase == ParticipantPhase::Committed {
 			return scope.finish(Ok(existing)).await;
 		}
 		if !commit_ready(&existing) {
@@ -244,7 +244,7 @@ impl Participant {
 				"participant lost its visibility barrier".into(),
 			));
 		}
-		if existing.phase == "PREPARED" {
+		if existing.phase == ParticipantPhase::Prepared {
 			scope.apply_mutations(share).await?;
 			scope
 				.transition(share.id, ParticipantPhase::Applied)
@@ -282,7 +282,7 @@ impl Participant {
 		let mut completed = 0;
 		for row in pending.rows() {
 			let share: Share = serde_json::from_value(row.manifest.clone())?;
-			if row.phase == "RESERVED" {
+			if row.phase == ParticipantPhase::Reserved {
 				let mut scope = self.repository.begin().await?;
 				if let Some(existing) = scope.lock(share.id).await? {
 					Self::check(&existing, &share)?;

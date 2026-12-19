@@ -5,6 +5,7 @@ use crate::{
 	ports::generation::provisioning::{GenerationActivationScope, GenerationProvisioning},
 	registry::DefinitionValidation,
 };
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	generation::{policy::Spec, requests::Request},
 	registry::{EntityRef, Entry},
@@ -48,7 +49,7 @@ pub async fn activate_in(
 	validation: &DefinitionValidation,
 ) -> Result<()> {
 	let job = scope.load(&requested.tenant, requested.id).await?;
-	if job.status != "QUEUED" {
+	if job.status != GenerationStatus::Queued {
 		return Ok(());
 	}
 	if job.expires_at <= scope.now() {
@@ -91,7 +92,7 @@ pub async fn activate_in(
 	scope
 		.transition(
 			&job,
-			"ACTIVE",
+			GenerationStatus::Active,
 			"generation-service",
 			"registered approved definition",
 		)
@@ -110,7 +111,7 @@ pub async fn activate_in(
 pub async fn terminal(
 	repository: &dyn GenerationProvisioning,
 	requested: &Request,
-	status: &str,
+	status: GenerationStatus,
 	reason: &str,
 ) -> Result<()> {
 	crate::subnode_journal::retry(|| terminal_once(repository, requested, status, reason)).await
@@ -119,13 +120,13 @@ pub async fn terminal(
 async fn terminal_once(
 	repository: &dyn GenerationProvisioning,
 	requested: &Request,
-	status: &str,
+	status: GenerationStatus,
 	reason: &str,
 ) -> Result<()> {
 	// Do not release reserved quotas or retire the subject while bounded,
 	// explicitly opted-in completion work still uses that exact live origin.
 	// This occurs before acquiring authority/request locks used by retirement.
-	if requested.status == "ACTIVE"
+	if requested.status == GenerationStatus::Active
 		&& requested.expires_at > repository.now()
 		&& !repository.completion_ready(requested).await?
 	{
@@ -134,24 +135,21 @@ async fn terminal_once(
 	let mut scope = repository.begin_terminal(requested).await?;
 	let result = async {
 		let job = scope.load(&requested.tenant, requested.id).await?;
-		if matches!(
-			job.status.as_str(),
-			"PENDING_APPROVAL" | "QUEUED" | "ACTIVE"
-		) {
+		if job.active() {
 			// A reconciler may have completed this Run while waiting for the lock.
 			let phase = scope.run_phase(&job).await?;
 			let terminal = match phase.as_deref() {
-				Some("COMPLETED") => Some("COMPLETED"),
-				Some("FAILED") => Some("FAILED"),
-				Some("CANCELLED") => Some("STOPPED"),
+				Some("COMPLETED") => Some(GenerationStatus::Completed),
+				Some("FAILED") => Some(GenerationStatus::Failed),
+				Some("CANCELLED") => Some(GenerationStatus::Stopped),
 				_ => None,
 			};
 			// A generated agent outlives the Run it was generated for while
 			// another chain of the same root person uses it, a Duty included;
 			// its lifetime, when one is set, still ends it (#1012 decision 49).
 			if terminal.is_some()
-				&& status != "EXPIRED"
-				&& job.status == "ACTIVE"
+				&& status != GenerationStatus::Expired
+				&& job.status == GenerationStatus::Active
 				&& scope.in_use(&job).await?
 			{
 				return Ok(());
@@ -196,8 +194,14 @@ async fn reconcile_jobs(
 		drop(visibility);
 		visibility = repository.begin_read().await?;
 		let result = if job.expires_at <= repository.now() {
-			terminal(repository, &job, "EXPIRED", "generation lifetime elapsed").await
-		} else if job.status == "QUEUED" {
+			terminal(
+				repository,
+				&job,
+				GenerationStatus::Expired,
+				"generation lifetime elapsed",
+			)
+			.await
+		} else if job.status == GenerationStatus::Queued {
 			match activate(repository, &job, validation).await {
 				Err(Error::NodeUnreachable { node, .. }) => {
 					// Nothing was refused: the job stays queued for the next tick,
@@ -206,22 +210,34 @@ async fn reconcile_jobs(
 					Ok(())
 				}
 				Err(error) if admission_rejected(&error) => {
-					terminal(repository, &job, "FAILED", &error.to_string()).await
+					terminal(
+						repository,
+						&job,
+						GenerationStatus::Failed,
+						&error.to_string(),
+					)
+					.await
 				}
 				result => result,
 			}
-		} else if job.status == "PENDING_APPROVAL" {
+		} else if job.status == GenerationStatus::PendingApproval {
 			// No Run exists before approval, so only its ended Task selects a
 			// pending request: the request is withdrawn (#1408).
 			terminal(
 				repository,
 				&job,
-				"STOPPED",
+				GenerationStatus::Stopped,
 				"its Task ended before approval",
 			)
 			.await
 		} else {
-			terminal(repository, &job, "FAILED", "run reached terminal state").await
+			terminal(
+				repository,
+				&job,
+				GenerationStatus::Failed,
+				"run reached terminal state",
+			)
+			.await
 		};
 		next_pass_if_busy(result)?;
 	}

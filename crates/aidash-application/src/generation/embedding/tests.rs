@@ -541,7 +541,10 @@ async fn rejected_authority_or_provider_pins_never_charge_ancestors(
 			"ancestor_expired" => {
 				state.jobs[1].expires_at = DateTime::from_timestamp(1500, 0).unwrap()
 			}
-			"ancestor_terminal" => state.jobs[1].status = "STOPPED".into(),
+			"ancestor_terminal" => {
+				state.jobs[1].status =
+					aidash_domain::generation::lifecycle::GenerationRequestStatus::Stopped
+			}
 			"policy_disabled" => {
 				state.enabled.insert(Uuid::from_u128(22), false);
 			}

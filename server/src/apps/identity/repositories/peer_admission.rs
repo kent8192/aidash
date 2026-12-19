@@ -1298,16 +1298,9 @@ impl PeerAdmissionRepository for Repository<'_> {
 				crate::transactions::gate::read_in(tx).await?;
 				if let Some(ask) = tool_ask {
 					require_home_ask(&mut **tx, id, &ask.call, &ask.key).await?;
-				} else if matches!(
-					action,
-					RemoteExecutionControl::Pause
-						| RemoteExecutionControl::Resume
-						| RemoteExecutionControl::ResumeGoal { .. }
-						| RemoteExecutionControl::Recompact { .. }
-				) {
-					// A Home pause would overwrite the control source that protects the Safety Stop.
-					require_no_safety_stop(&mut **tx, id, LockType::NoKeyUpdate).await?;
 				}
+				require_home_control(&mut **tx, id, LockType::NoKeyUpdate, action.command())
+					.await?;
 				let run = match action {
 					RemoteExecutionControl::ResumeGoal { message_id } => {
 						use crate::apps::workspaces::repositories::goals;
@@ -1341,9 +1334,8 @@ impl PeerAdmissionRepository for Repository<'_> {
 		crate::transactions::gate::read_in(&mut tx).await?;
 		if let Some(key) = tool_ask_key {
 			require_home_ask(&mut *tx, id, call, key).await?;
-		} else {
-			require_no_safety_stop(&mut *tx, id, LockType::Update).await?;
 		}
+		require_home_control(&mut *tx, id, LockType::Update, HomeCommand::Decline).await?;
 		// The receiver's event says the Home declined it, and never names the Home's person.
 		let declined = store
 			.decline_call_in(&mut tx, id, call, "home", rest_of_run)
@@ -1385,17 +1377,16 @@ impl PeerAdmissionRepository for Repository<'_> {
 	}
 }
 
-async fn require_no_safety_stop(
+use aidash_domain::federation::execution::admission::HomeCommand;
+async fn require_home_control(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run: Uuid,
 	lock: LockType,
+	command: HomeCommand,
 ) -> Result<()> {
-	if crate::apps::execution::repositories::subnodes::safety_paused(tx, run, lock).await? {
-		return Err(aidash_application::Error::Conflict(
-			"the receiving Node's Safety Stop holds the remote Run".into(),
-		));
-	}
-	Ok(())
+	let stopped =
+		crate::apps::execution::repositories::subnodes::safety_paused(tx, run, lock).await?;
+	command.authorize(stopped).map_err(Into::into)
 }
 
 async fn require_home_ask(

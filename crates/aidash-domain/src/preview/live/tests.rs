@@ -94,7 +94,7 @@ fn a_preview_must_declare_a_non_privileged_port() {
 #[test]
 fn a_start_is_not_serving_until_the_runner_confirms_the_port() {
 	let preview = preview();
-	assert_eq!(preview.state, State::Starting);
+	assert_eq!(preview.state(), State::Starting);
 	assert!(!preview.admits(now()));
 	assert!(!preview.start_expired(now() + TimeDelta::seconds(START_SECONDS)));
 	assert!(preview.start_expired(now() + TimeDelta::seconds(START_SECONDS + 30)));
@@ -103,7 +103,7 @@ fn a_start_is_not_serving_until_the_runner_confirms_the_port() {
 #[test]
 fn a_serving_preview_admits_until_its_idle_limit() {
 	let mut preview = running();
-	assert_eq!(preview.state, State::Running);
+	assert_eq!(preview.state(), State::Running);
 	assert!(preview.admits(now()));
 	assert!(!preview.admits(now() + TimeDelta::seconds(preview.limits.idle_seconds + 1)));
 	assert_eq!(
@@ -129,13 +129,13 @@ fn a_stop_request_stops_admission_and_waits_for_the_pod_proof() {
 	let mut preview = running();
 	assert!(!preview.needs_termination());
 	preview.stopping(StopReason::RunCancelled);
-	assert_eq!(preview.state, State::Stopped);
-	assert_eq!(preview.stop_reason, Some(StopReason::RunCancelled));
+	assert_eq!(preview.state(), State::Stopped);
+	assert_eq!(preview.stop_reason(), Some(StopReason::RunCancelled));
 	assert!(!preview.admits(now()));
 	assert!(preview.needs_termination());
 	preview.stopped(StopReason::RunCancelled);
 	assert!(!preview.needs_termination());
-	assert_eq!(preview.stop_reason, Some(StopReason::RunCancelled));
+	assert_eq!(preview.stop_reason(), Some(StopReason::RunCancelled));
 }
 
 #[test]
@@ -173,4 +173,30 @@ fn an_unanswered_node_is_its_own_stop_reason() {
 	let reason = StopReason::NodeUnreachable;
 	assert_eq!(StopReason::parse(reason.as_str()).unwrap(), reason);
 	assert_ne!(reason, StopReason::RunAuthorityRevoked);
+}
+
+#[test]
+fn stopped_pairs_and_late_dispatch_keep_the_first_stop() {
+	for state in [State::Starting, State::Running, State::Stale] {
+		assert!(Lifecycle::restore(state, Some(StopReason::TenantDeleted)).is_err());
+	}
+	assert!(Lifecycle::restore(State::Stopped, None).is_err());
+	let mut p = preview();
+	p.stopping(StopReason::TenantDeleted);
+	p.confirm_termination();
+	p.stopping(StopReason::RunCancelled);
+	assert!(!p.needs_termination());
+	p.serving("late", now());
+	assert!(p.needs_termination());
+	assert_eq!(p.stop_reason(), Some(StopReason::TenantDeleted));
+	assert!(!p.admits(now()));
+}
+#[test]
+fn delayed_gateway_activity_cannot_resurrect_an_expired_preview() {
+	let mut p = running();
+	let idle = p.idle_deadline().unwrap();
+	p.touched(idle);
+	assert!(p.tick(idle));
+	assert_eq!(p.stop_reason(), Some(StopReason::Idle));
+	assert!(!p.tick(p.expires_at));
 }

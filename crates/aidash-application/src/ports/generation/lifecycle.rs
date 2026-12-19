@@ -1,6 +1,7 @@
 //! Lifecycle scopes retain budget, authority, retirement, history and outbox atomicity.
 use crate::tenancy::TenancyScope;
 use crate::{Result, authorization::Snapshot};
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	generation::{
 		policy::Allowances,
@@ -30,11 +31,11 @@ pub trait GenerationLifecycleScope: Send {
 	) -> Result<()>;
 	async fn retire_catalog(&mut self, job: &Request) -> Result<Option<i64>>;
 	async fn record_retirement(&mut self, job: &Request, revision: i64, actor: &str) -> Result<()>;
-	async fn update_status(&mut self, job: &Request, status: &str) -> Result<Request>;
+	async fn update_status(&mut self, job: &Request, status: GenerationStatus) -> Result<Request>;
 	async fn history(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		reason: &str,
 	) -> Result<()>;
@@ -42,7 +43,7 @@ pub trait GenerationLifecycleScope: Send {
 	async fn replay(
 		&mut self,
 		job: &Request,
-		status: &str,
+		status: GenerationStatus,
 		actor: &str,
 		input: &Control,
 	) -> Result<bool>;

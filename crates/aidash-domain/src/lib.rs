@@ -35,6 +35,8 @@ pub mod projection;
 pub mod provenance;
 pub mod provider;
 pub mod provider_credentials;
+pub mod retry;
+pub mod rotation;
 pub mod run_input;
 pub mod run_state;
 pub mod safety_stop;
@@ -42,6 +44,7 @@ pub mod scratch;
 pub mod site_signins;
 pub mod subnodes;
 pub mod unassigned;
+pub mod uploads;
 
 pub mod semantic;
 pub mod setting_requests;

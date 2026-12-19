@@ -83,7 +83,7 @@ struct Pending {
 	tenant: String,
 	drive_id: Uuid,
 	version: i64,
-	state: String,
+	state: IndexState,
 	attempts: i64,
 }
 
@@ -93,7 +93,7 @@ struct Pending {
 #[schemars(rename = "DriveFileIndexState")]
 pub struct FileIndexState {
 	pub path: String,
-	pub state: String,
+	pub state: FileState,
 	pub reason: Option<String>,
 }
 
@@ -114,7 +114,7 @@ pub(super) async fn file_states(
 	struct Row {
 		digest: String,
 		embedding_key: String,
-		state: String,
+		state: FileState,
 		reason: Option<String>,
 	}
 	let query = db::select("drive_index_files", tenant)
@@ -146,7 +146,7 @@ pub(super) async fn file_states(
 		{
 			states.push(FileIndexState {
 				path: file.path.clone(),
-				state: row.state.clone(),
+				state: row.state,
 				reason: row.reason.clone(),
 			});
 		}
@@ -173,7 +173,7 @@ pub(super) async fn confirmations(
 	query
 		.and_where(db::col("drive_id").eq(Expr::value(drive)))
 		.and_where(db::col("requester").eq(Expr::value(&grant.person)))
-		.and_where(db::col("state").eq(Expr::value("awaiting_confirmation")));
+		.and_where(db::col("state").is_in(["awaiting_confirmation", "failed"]));
 	db::rows(tx, &query).await
 }
 
@@ -183,19 +183,28 @@ pub(super) async fn confirm(
 	grant: &db::Grant,
 	id: Uuid,
 ) -> Result<()> {
-	if !confirmations(tx, drive, grant)
+	let query = db::select("drive_index_requests", &grant.tenant)
+		.and_where(db::col("drive_id").eq(Expr::value(drive)))
+		.and_where(db::col("requester").eq(Expr::value(&grant.person)))
+		.and_where(db::col("id").eq(Expr::value(id)))
+		.and_where(db::col("state").is_in(["awaiting_confirmation", "failed"]))
+		.lock(LockType::Update)
+		.to_owned();
+	let request = db::rows::<Pending>(tx, &query)
 		.await?
-		.iter()
-		.any(|request| request.id == id)
-	{
-		return Err(Error::NotFound("index confirmation not found".into()));
-	}
+		.pop()
+		.ok_or_else(|| Error::NotFound("index confirmation not found".into()))?;
+	let next = request.state.transition(IndexEvent::Confirm)?;
 	db::update(
 		tx,
 		"drive_index_requests",
 		&grant.tenant,
 		id,
-		[("state", Expr::value("confirmed").into())],
+		[
+			("state", Expr::value(next.as_str()).into()),
+			("attempts", Expr::value(0_i64).into()),
+			("retry_at", Expr::null().into()),
+		],
 	)
 	.await
 }
@@ -224,7 +233,7 @@ pub(super) async fn tick(store: &Store) -> Result<()> {
 	futures_util::stream::iter(requests)
 		.for_each_concurrent(2, |request| async move {
 			if let Err(error) = process(store, &request).await {
-				tracing::warn!(request = %request.id, %error, "Drive indexing will retry");
+				tracing::warn!(request = %request.id, %error, "Drive indexing attempt failed");
 				let deferred = defer(store, &request).await;
 				if let Err(error) = deferred {
 					tracing::warn!(request = %request.id, %error, "Drive indexing retry not recorded");
@@ -240,8 +249,34 @@ async fn defer(store: &Store, request: &Pending) -> Result<()> {
 	store
 		.pool
 		.atomic(&scope, async |tx| {
-			if !lock_request_in(tx, request).await? || staging::owned(tx, request).await? {
+			// A paid dispatch awaiting consent must remain visible to the
+			// requester, even when the last automatic attempt lost its reply.
+			if !lock_request_in(tx, request).await?
+				|| staging::owned(tx, request).await?
+				|| paid::blocked(tx, &request.tenant, paid::Build::Drive(request.id)).await?
+			{
 				return Ok(());
+			}
+			if request
+				.state
+				.transition(IndexEvent::Failure(request.attempts))?
+				== IndexState::Failed
+			{
+				return db::update(
+					tx,
+					"drive_index_requests",
+					&request.tenant,
+					request.id,
+					[
+						("state", Expr::value(IndexState::Failed.as_str()).into()),
+						(
+							"attempts",
+							Expr::value(request.attempts.saturating_add(1)).into(),
+						),
+						("retry_at", Expr::null().into()),
+					],
+				)
+				.await;
 			}
 			db::defer(
 				tx,
@@ -288,7 +323,8 @@ async fn lock_request_in(tx: &mut dyn TransactionExecutor, pending: &Pending) ->
 		.and_where(db::col("version").eq(pending.version))
 		.and_where(db::col("drive_id").eq(Expr::value(pending.drive_id)))
 		.and_where(db::col("requester").eq(Expr::value(&pending.requester)))
-		.and_where(db::col("state").eq(Expr::value(&pending.state)))
+		.and_where(db::col("state").eq(Expr::value(pending.state.as_str())))
+		.and_where(db::col("attempts").eq(pending.attempts))
 		.lock(LockType::Update)
 		.to_owned();
 	if db::rows::<Pending>(tx, &request).await?.is_empty() {
@@ -408,7 +444,7 @@ async fn confirmed(
 	prepared: &[Prepared],
 ) -> Result<bool> {
 	let tenant = &request.tenant;
-	let estimate = if request.state == "pending" {
+	let estimate = if request.state == IndexState::Pending {
 		estimate_indexing(store, tenant, prepared).await?
 	} else {
 		0
@@ -429,7 +465,16 @@ async fn confirmed(
 				tenant,
 				request.id,
 				[
-					("state", Expr::value("awaiting_confirmation").into()),
+					(
+						"state",
+						Expr::value(
+							request
+								.state
+								.transition(IndexEvent::EstimateTooHigh)?
+								.as_str(),
+						)
+						.into(),
+					),
 					(
 						"estimated_micros",
 						Expr::value(i64::try_from(estimate).unwrap_or(i64::MAX)).into(),
@@ -479,7 +524,10 @@ async fn publish(store: &Store, request: &Pending, claim: &staging::Claim) -> Re
 			tenant,
 			request.id,
 			[
-				("state", Expr::value("ready").into()),
+				(
+					"state",
+					Expr::value(request.state.transition(IndexEvent::Publish)?.as_str()).into(),
+				),
 				("attempts", Expr::value(0_i64).into()),
 				("retry_at", Expr::null().into()),
 			],
@@ -1422,3 +1470,5 @@ pub(crate) async fn memory_text(
 
 #[cfg(test)]
 mod tests;
+
+use aidash_domain::drive::pipeline::{FileState, IndexEvent, IndexState};

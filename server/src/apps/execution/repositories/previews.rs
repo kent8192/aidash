@@ -362,7 +362,7 @@ impl application::Scope for Scope<'_> {
 			.pop()
 			.ok_or_else(|| NativeError::NotFound("live preview unavailable".into()))?;
 		let live = super::live_previews::domain(row)?;
-		if !matches!(live.state, LiveState::Running | LiveState::Stale) {
+		if !matches!(live.state(), LiveState::Running | LiveState::Stale) {
 			return Err(NativeError::NotFound("live preview unavailable".into()).into());
 		}
 		authorize_live(self.access, live.run_id)
@@ -931,7 +931,6 @@ impl Gateway {
 				(sender, receiver, source, run_id),
 			)
 			.await?;
-		let now = Utc::now();
 		// A stop the gateway decides is committed before the request is refused:
 		// returning the refusal as an error would roll the stop back with it.
 		let outcome: NativeResult<Gate> = async {
@@ -944,11 +943,11 @@ impl Gateway {
 				.pop()
 				.ok_or(NativeError::Forbidden)?;
 			let mut live = super::live_previews::domain(row)?;
-			if !matches!(live.state, LiveState::Running | LiveState::Stale) {
+			if !matches!(live.state(), LiveState::Running | LiveState::Stale) {
 				return Err(NativeError::Forbidden);
 			}
-			if let Some(reason) = live.expired(now) {
-				live.stopping(reason);
+			let now = Utc::now();
+			if live.tick(now) {
 				CoreLivePreviews::objects()
 					.save_with_executor(&mut **access.tx, &super::live_previews::to_row(&live))
 					.await
@@ -983,7 +982,7 @@ impl Gateway {
 				Err(error) => return Err(error),
 			}
 			if activity && now - live.last_request_at >= chrono::Duration::seconds(60) {
-				live.last_request_at = now;
+				live.touched(now);
 				CoreLivePreviews::objects()
 					.save_with_executor(&mut **access.tx, &super::live_previews::to_row(&live))
 					.await

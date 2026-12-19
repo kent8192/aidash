@@ -79,7 +79,7 @@ async fn copies_share_passages_but_unsupported_files_do_not_inherit_text(
 	];
 	let request = f.commit_files(access, drive, grant, changes).await;
 	tick(&f.store).await.unwrap();
-	assert_eq!(f.request(request.version).await.state, "ready");
+	assert_eq!(f.request(request.version).await.state.as_str(), "ready");
 	assert_eq!(log.lock().unwrap().as_slice(), &["shared"]);
 	let hits = f.hits("alice").await;
 	assert_eq!(
@@ -101,7 +101,7 @@ async fn copies_share_passages_but_unsupported_files_do_not_inherit_text(
 		.unwrap();
 	assert_eq!(states.len(), 3);
 	let raw = states.iter().find(|row| row.path == "raw.bin").unwrap();
-	assert_eq!(raw.state, "not_indexed");
+	assert_eq!(raw.state.as_str(), "not_indexed");
 	assert!(raw.reason.as_deref().unwrap().contains("not indexed"));
 	let later = f
 		.commit_files(access, drive, grant, vec![copy("later.txt", "text/plain")])
@@ -153,12 +153,12 @@ async fn slow_provider_releases_business_rows_and_another_tenant_finishes(
 		}
 		tx.commit().await.unwrap();
 		loop {
-			if f.request_in("neighbor", other.version).await.state == "ready" {
+			if f.request_in("neighbor", other.version).await.state == IndexState::Ready {
 				break;
 			}
 			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 		}
-		assert_eq!(f.request(first.version).await.state, "pending");
+		assert_eq!(f.request(first.version).await.state.as_str(), "pending");
 		assert!(f.records("drive_passages").await.is_empty());
 		pause.resume.notify_one();
 	};
@@ -168,7 +168,7 @@ async fn slow_provider_releases_business_rows_and_another_tenant_finishes(
 	.await
 	.expect("the slow provider blocked the neighboring Tenant");
 	worker.unwrap();
-	assert_eq!(f.request(first.version).await.state, "ready");
+	assert_eq!(f.request(first.version).await.state.as_str(), "ready");
 	assert_eq!(log.lock().unwrap().len(), 2);
 	assert_idle(&f.store).await;
 }
@@ -230,8 +230,8 @@ async fn last_file_failure_then_restart_publishes_only_surviving_versions(
 	.await
 	.unwrap();
 	process(&restarted, &batch).await.unwrap();
-	assert_eq!(f.request(batch.version).await.state, "ready");
-	assert_eq!(f.request(next.version).await.state, "pending");
+	assert_eq!(f.request(batch.version).await.state.as_str(), "ready");
+	assert_eq!(f.request(next.version).await.state.as_str(), "pending");
 	let hits = f.hits("alice").await;
 	assert_eq!(hits.len(), 3);
 	assert!(
@@ -297,7 +297,7 @@ async fn final_passage_loss_keeps_a_private_prefix_and_reuses_every_saved_input(
 	let calls = log.lock().unwrap().clone();
 	assert_eq!(calls.len(), 34);
 	assert_eq!(calls[33], first[32]);
-	assert_eq!(f.request(request.version).await.state, "ready");
+	assert_eq!(f.request(request.version).await.state.as_str(), "ready");
 	let mut tx = f
 		.store
 		.pool
@@ -392,7 +392,7 @@ async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_with
 	assert_eq!(log.lock().unwrap().len(), 2);
 	assert!(f.records("drive_passages").await.is_empty());
 	assert!(publish(&f.store, &request, &first.claim).await.is_err());
-	assert_eq!(f.request(request.version).await.state, "pending");
+	assert_eq!(f.request(request.version).await.state.as_str(), "pending");
 	expire(&f, &second.claim).await;
 	let third = f.claim(&request).await;
 	assert!(third.missing.is_empty());
@@ -456,7 +456,7 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 	assert_eq!(hits.len(), 1);
 	assert_eq!(hits[0].path, "library-2.txt");
 	process(&f.store, &next).await.unwrap();
-	assert_eq!(f.request(next.version).await.state, "ready");
+	assert_eq!(f.request(next.version).await.state.as_str(), "ready");
 	let scope = TenancyScope::tenant(TENANT).unwrap();
 	let mut tx = f.store.pool.begin(&scope).await.unwrap();
 	embedding_settings::lock_tenant(tx.as_mut(), TENANT, LockType::Update)
@@ -558,8 +558,11 @@ async fn publication_revalidates_the_requester_and_search_checks_current_private
 	.await
 	.unwrap();
 	publish(&f.store, &request, &plan.claim).await.unwrap();
-	assert_eq!(f.request(request.version).await.state, "access_lost");
-	assert_eq!(f.request(previous.version).await.state, "ready");
+	assert_eq!(
+		f.request(request.version).await.state.as_str(),
+		"access_lost"
+	);
+	assert_eq!(f.request(previous.version).await.state.as_str(), "ready");
 	assert_eq!(f.records("drive_passages").await.len(), 1);
 	assert!(f.hits("bob").await.is_empty());
 	assert_eq!(log.lock().unwrap().len(), 2);
@@ -619,10 +622,10 @@ async fn new_model_invalidates_the_personal_owner_even_before_the_first_send(
 	);
 	publish(&f.store, &request, &first.claim).await.unwrap();
 	assert!(f.records("embedding_attempts").await.is_empty());
-	assert_eq!(f.request(request.version).await.state, "pending");
+	assert_eq!(f.request(request.version).await.state.as_str(), "pending");
 	tick(&f.store).await.unwrap();
 	assert_eq!(log.lock().unwrap().len(), 1);
-	assert_eq!(f.request(request.version).await.state, "ready");
+	assert_eq!(f.request(request.version).await.state.as_str(), "ready");
 	assert_eq!(
 		f.records("drive_passages").await[0]["embedding_key"],
 		embedding_key(&target)

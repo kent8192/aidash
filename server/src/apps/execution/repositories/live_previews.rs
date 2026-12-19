@@ -3,14 +3,16 @@
 //! Persist start and stop state independently of Runner dispatch.
 use crate::{
 	Error as NativeError, Result as NativeResult,
-	apps::execution::capabilities::models::{CoreLivePreviews, CorePreviewLimits},
+	apps::execution::capabilities::models::{
+		CoreLivePreviews, CorePreviewLimits, LivePreviewState,
+	},
 	authorization::{access::Access, identity::SubjectIdentity},
 	domain::Run,
 	store::Store,
 };
 use aidash_application::preview::live::{self as application, RunFacts, Start, Started, Status};
 use aidash_application::tenancy::TenancyScope;
-use aidash_domain::preview::live::{Limits, LivePreview, State, StopReason};
+use aidash_domain::preview::live::{Lifecycle, Limits, LivePreview, State, StopReason};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Model;
@@ -26,12 +28,13 @@ pub(crate) fn domain(row: Row) -> NativeResult<LivePreview> {
 		tenant: row.tenant,
 		run_id: row.run_id,
 		port,
-		state: State::parse(&row.state)?,
-		stop_reason: row
-			.stop_reason
-			.as_deref()
-			.map(StopReason::parse)
-			.transpose()?,
+		lifecycle: Lifecycle::restore(
+			row.state.into(),
+			row.stop_reason
+				.as_deref()
+				.map(StopReason::parse)
+				.transpose()?,
+		)?,
 		limits: Limits {
 			idle_seconds: row.idle_seconds,
 			absolute_seconds: row.absolute_seconds,
@@ -51,8 +54,12 @@ pub(crate) fn to_row(preview: &LivePreview) -> Row {
 		.tenant(preview.tenant.clone())
 		.run(preview.run_id)
 		.port(i32::from(preview.port))
-		.state(preview.state.as_str().to_owned())
-		.stop_reason(preview.stop_reason.map(|reason| reason.as_str().to_owned()))
+		.state(LivePreviewState::from(preview.state()))
+		.stop_reason(
+			preview
+				.stop_reason()
+				.map(|reason| reason.as_str().to_owned()),
+		)
 		.idle_seconds(preview.limits.idle_seconds)
 		.absolute_seconds(preview.limits.absolute_seconds)
 		.started_at(preview.started_at)
@@ -75,14 +82,7 @@ pub(crate) struct Scope<'a> {
 
 impl Scope<'_> {
 	async fn load(&mut self, id: Uuid) -> NativeResult<Option<LivePreview>> {
-		let row = Row::objects()
-			.filter(Row::field_id().eq(id))
-			.all_with_executor(&mut **self.access.tx)
-			.await
-			.map_err(reinhardt::core::exception::Error::from)
-			.map_err(NativeError::from)?
-			.pop();
-		row.map(domain).transpose()
+		load_locked(&mut **self.access.tx, id).await
 	}
 }
 
@@ -159,6 +159,7 @@ impl application::Scope for Scope<'_> {
 	async fn unsettled(&mut self) -> aidash_application::Result<Vec<LivePreview>> {
 		let rows = Row::objects()
 			.filter(Row::field_id().ne(Uuid::nil()))
+			.select_for_update()
 			.all_with_executor(&mut **self.access.tx)
 			.await
 			.map_err(reinhardt::core::exception::Error::from)
@@ -166,8 +167,9 @@ impl application::Scope for Scope<'_> {
 		rows.into_iter()
 			.map(domain)
 			.filter(|row| {
-				row.as_ref()
-					.is_ok_and(|preview| !preview.state.is_stopped() || preview.needs_termination())
+				row.as_ref().is_ok_and(|preview| {
+					!preview.state().is_stopped() || preview.needs_termination()
+				})
 			})
 			.collect::<NativeResult<Vec<_>>>()
 			.map_err(Into::into)
@@ -222,11 +224,11 @@ pub(crate) async fn finish_start(
 	let mut current = load_locked(&mut **scope.access.tx, id)
 		.await?
 		.ok_or_else(|| NativeError::NotFound("live preview".into()))?;
-	if current.state.is_stopped() {
+	if current.state().is_stopped() {
 		if current.termination_confirmed && !matches!(dispatched, Dispatch::NotDispatched) {
 			// Dispatch may have reached the Runner after the earlier termination
 			// proof. Re-arm the row for the sweep.
-			current.termination_confirmed = false;
+			current.late_dispatch();
 			application::Scope::save(&mut scope, &current).await?;
 		}
 		return Ok(Started {
@@ -359,13 +361,19 @@ pub(crate) async fn mark_stopped(
 	filter: reinhardt::query::SimpleExpr,
 ) -> NativeResult<()> {
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
+	// Every eligible (non-stopped) row has the same transition. Keep
+	// the predicate and write atomic for concurrent Run and Tenant stops.
+	let (next, confirmed) = Lifecycle::request_stop(reason);
 	let (sql, values) = Query::update()
 		.table(Alias::new("core_live_previews"))
-		.value_expr(Alias::new("state"), Expr::value("stopped"))
-		.value_expr(Alias::new("stop_reason"), Expr::value(reason.as_str()))
-		.value_expr(Alias::new("termination_confirmed"), Expr::value(false))
+		.value_expr(Alias::new("state"), Expr::value(next.state().as_str()))
+		.value_expr(
+			Alias::new("stop_reason"),
+			Expr::value(next.reason().map(|r| r.as_str())),
+		)
+		.value_expr(Alias::new("termination_confirmed"), Expr::value(confirmed))
 		.value_expr(Alias::new("updated_at"), Expr::cust("CURRENT_TIMESTAMP"))
-		.and_where(Expr::col(Alias::new("state")).ne("stopped"))
+		.and_where(Expr::col(Alias::new("state")).ne(State::Stopped.as_str()))
 		.and_where(filter)
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, reinhardt::db::orm::execution::convert_values(values))
@@ -385,7 +393,7 @@ pub(crate) async fn serving(store: &Store) -> NativeResult<Vec<Uuid>> {
 	let mut ids = vec![];
 	for state in [State::Running, State::Stale] {
 		let rows = Row::objects()
-			.filter(Row::field_state().eq(state.as_str()))
+			.filter(Row::field_state().eq(LivePreviewState::from(state)))
 			.all_with_executor(&mut *tx)
 			.await
 			.map_err(reinhardt::core::exception::Error::from)
@@ -556,7 +564,7 @@ pub(crate) async fn set_unconfirmed(
 		tx.commit().await?;
 		return Ok(None);
 	};
-	if !matches!(preview.state, State::Running | State::Stale) {
+	if !matches!(preview.state(), State::Running | State::Stale) {
 		tx.commit().await?;
 		return Ok(None);
 	}
@@ -600,8 +608,7 @@ pub(crate) async fn stop_serving(store: &Store, id: Uuid, reason: StopReason) ->
 		.map_err(NativeError::from)?;
 	tx.commit().await?;
 	if terminate(store, &preview).await.unwrap_or(false) {
-		preview.termination_confirmed = true;
-		settle_row(store, &tenant, &mut preview).await?;
+		settle_row(store, &tenant, preview.id).await?;
 	}
 	Ok(())
 }
@@ -627,29 +634,34 @@ pub(crate) async fn sweep(store: &Store) -> NativeResult<()> {
 	};
 	for stored in rows {
 		let tenant = stored.tenant.clone();
-		let mut preview = match domain(stored) {
+		let id = stored.id;
+		let candidate = match domain(stored) {
 			Ok(preview) => preview,
-			Err(_) => continue,
+			Err(error) => {
+				tracing::warn!(%id,%error,"invalid Live preview left unsettled");
+				continue;
+			}
 		};
-		let Some(reason) = preview.expired(now).or_else(|| {
-			preview
-				.start_expired(now)
-				.then_some(StopReason::StartFailed)
-		}) else {
+		if candidate.timeout(now).is_none() {
+			continue;
+		}
+		let mut tx = store.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
+		let Some(mut preview) = load_locked(&mut *tx, candidate.id).await? else {
+			tx.commit().await?;
 			continue;
 		};
-		preview.stopping(reason);
-		{
-			let mut tx = store.pool.begin(&TenancyScope::tenant(&tenant)?).await?;
-			Row::objects()
-				.save_with_executor(&mut *tx, &to_row(&preview))
-				.await
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(NativeError::from)?;
+		if !preview.tick(now) {
 			tx.commit().await?;
+			continue;
 		}
+		Row::objects()
+			.save_with_executor(&mut *tx, &to_row(&preview))
+			.await
+			.map_err(reinhardt::core::exception::Error::from)
+			.map_err(NativeError::from)?;
+		tx.commit().await?;
 		if terminate(store, &preview).await.unwrap_or(false) {
-			settle_row(store, &tenant, &mut preview).await?;
+			settle_row(store, &tenant, preview.id).await?;
 		}
 	}
 	// Rows whose Pod proof arrived late, and stops a cancellation hook asked for.
@@ -665,7 +677,7 @@ async fn sweep_stopping(store: &Store) -> NativeResult<()> {
 			))
 			.await?;
 		let rows = Row::objects()
-			.filter(Row::field_state().eq("stopped"))
+			.filter(Row::field_state().eq(LivePreviewState::Stopped))
 			.filter(Row::field_termination_confirmed().eq(false))
 			.all_with_executor(&mut *tx)
 			.await
@@ -676,22 +688,28 @@ async fn sweep_stopping(store: &Store) -> NativeResult<()> {
 	};
 	for stored in rows {
 		let tenant = stored.tenant.clone();
-		let Ok(mut preview) = domain(stored) else {
+		let Ok(preview) = domain(stored) else {
 			continue;
 		};
 		if !terminate(store, &preview).await.unwrap_or(false) {
 			continue;
 		}
-		preview.termination_confirmed = true;
-		settle_row(store, &tenant, &mut preview).await?;
+		settle_row(store, &tenant, preview.id).await?;
 	}
 	Ok(())
 }
 
-async fn settle_row(store: &Store, tenant: &str, preview: &mut LivePreview) -> NativeResult<()> {
+async fn settle_row(store: &Store, tenant: &str, id: Uuid) -> NativeResult<()> {
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+	let Some(mut preview) = load_locked(&mut *tx, id).await? else {
+		return tx.commit().await;
+	};
+	if !preview.needs_termination() {
+		return tx.commit().await;
+	}
+	preview.confirm_termination();
 	Row::objects()
-		.save_with_executor(&mut *tx, &to_row(preview))
+		.save_with_executor(&mut *tx, &to_row(&preview))
 		.await
 		.map_err(reinhardt::core::exception::Error::from)
 		.map_err(NativeError::from)?;

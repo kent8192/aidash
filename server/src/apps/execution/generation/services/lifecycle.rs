@@ -3,12 +3,13 @@ use super::Request;
 pub(crate) use crate::apps::execution::generation::repositories::lifecycle::load;
 pub use crate::apps::execution::generation::serializers::lifecycle::{Action, Control, History};
 use crate::{Result, federation::Federation};
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 
 pub(crate) async fn transition(
 	f: &Federation,
 	tx: &mut crate::database::native::Transaction,
 	job: &Request,
-	status: &str,
+	status: GenerationStatus,
 	actor: &str,
 	reason: &str,
 ) -> Result<Request> {

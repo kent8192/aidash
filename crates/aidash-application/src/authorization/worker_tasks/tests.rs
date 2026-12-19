@@ -81,7 +81,7 @@ fn generated() -> Request {
 		agent_id: "generated".into(),
 		agent_version: "1".into(),
 		definition: json!({}),
-		status: "PENDING_APPROVAL".into(),
+		status: aidash_domain::generation::lifecycle::GenerationRequestStatus::PendingApproval,
 		reason: "reason".into(),
 		depth: 1,
 		quota_released: false,

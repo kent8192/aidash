@@ -240,17 +240,16 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 				} else {
 					attempts
 				};
-				let state = if max_retries.is_none_or(|limit| (attempt as usize) < limit) {
-					"pending"
-				} else {
-					"failed"
-				};
+				let state = aidash_domain::memory::pipeline::CleanupState::retry(
+					attempt as usize,
+					max_retries,
+				);
 				let mut tx = store.pool.begin(&MAINTENANCE).await?;
 				native::query(
 					&Query::update()
 						.table(Alias::new("memory_purge_jobs"))
 						.value(Alias::new("attempts"), attempt)
-						.value(Alias::new("state"), state)
+						.value(Alias::new("state"), state.as_str())
 						.value(Alias::new("last_error"), code)
 						.value(Alias::new("updated_at"), Utc::now())
 						.value(

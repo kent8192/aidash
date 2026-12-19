@@ -1,7 +1,7 @@
 //! Native coordinator storage preserves row locks, audits and recovery ownership.
 use super::transport;
 use crate::apps::federation::transactions::{
-	models::{coordinator_records, states::AtomicVotePhase},
+	models::coordinator_records,
 	serializers::contracts as native,
 	services::{authority, fault, participant},
 };
@@ -22,7 +22,7 @@ use aidash_domain::transactions::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
-use serde_json::json;
+
 use uuid::Uuid;
 
 pub(crate) struct Repository {
@@ -55,11 +55,19 @@ impl RecoveryScope for Recovery {
 			.map_err(Into::into)
 	}
 
-	async fn acknowledge(&mut self, node: &str, phase: &str) -> ApplicationResult<()> {
-		let phase: AtomicVotePhase = serde_json::from_value(json!(phase))?;
-		coordinator_records::acknowledge(&self.runtime.store.control_pool, self.id, node, phase)
-			.await
-			.map_err(Into::into)
+	async fn acknowledge(
+		&mut self,
+		node: &str,
+		phase: aidash_domain::transactions::coordination::ParticipantPhase,
+	) -> ApplicationResult<()> {
+		coordinator_records::acknowledge(
+			&self.runtime.store.control_pool,
+			self.id,
+			node,
+			phase.into(),
+		)
+		.await
+		.map_err(Into::into)
 	}
 
 	async fn record_error(&mut self, error: &str) -> ApplicationResult<()> {
@@ -122,7 +130,10 @@ impl CoordinatorRepository for Repository {
 		change: CoordinatorTransition,
 		detail: &str,
 	) -> ApplicationResult<()> {
-		let point = format!("coordinator.{}", change.phase().to_ascii_lowercase());
+		let point = format!(
+			"coordinator.{}",
+			change.phase().as_str().to_ascii_lowercase()
+		);
 		fault::cut(id, &format!("{point}.before")).await?;
 		coordinator_records::transition(
 			&self.runtime.store.control_pool,
@@ -159,8 +170,13 @@ impl CoordinatorRepository for Repository {
 			.map_err(Into::into)
 	}
 
-	async fn settle_authority(&self, id: Uuid, node: &str, phase: &str) -> ApplicationResult<()> {
-		authority::settle(&self.runtime, id, node, phase)
+	async fn settle_authority(
+		&self,
+		id: Uuid,
+		node: &str,
+		phase: aidash_domain::transactions::coordination::ParticipantPhase,
+	) -> ApplicationResult<()> {
+		authority::settle(&self.runtime, id, node, phase.as_str())
 			.await
 			.map_err(Into::into)
 	}

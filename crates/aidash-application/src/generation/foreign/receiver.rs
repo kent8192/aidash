@@ -74,10 +74,10 @@ pub async fn prepare(
 			};
 			*generation
 		};
-		if job.status == "QUEUED" && !job.prepared {
+		if job.phase() == aidash_domain::generation::lifecycle::Phase::Queued {
 			scope.publish(&job, &spec).await?;
 			scope.mark_prepared(job.id).await?;
-			job.prepared = true;
+			job.mark_prepared()?;
 		}
 		Ok(Prepared {
 			intent_id: id,

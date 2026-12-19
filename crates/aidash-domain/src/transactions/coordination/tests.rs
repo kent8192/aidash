@@ -42,7 +42,7 @@ fn votes(phases: &[&str]) -> Vec<Vote> {
 		.enumerate()
 		.map(|(index, phase)| Vote {
 			node_id: format!("aidash://node-{index}"),
-			phase: (*phase).into(),
+			phase: serde_json::from_value(json!((*phase))).unwrap(),
 		})
 		.collect()
 }
@@ -91,11 +91,15 @@ fn acknowledgements_require_the_exact_protocol_phase(
 		coordinator: manifest.coordinator.clone(),
 		digest: state.digest.clone(),
 		manifest: json!(share(&manifest)),
-		phase: expected.into(),
+		phase: serde_json::from_value(json!(expected)).unwrap(),
 		updated_at: state.created_at,
 	};
 	validate_acknowledgement(&share(&manifest), &state, operation, &response).unwrap();
-	response.phase = "PENDING".into();
+	response.phase = if response.phase == ParticipantPhase::Reserved {
+		ParticipantPhase::Aborted
+	} else {
+		ParticipantPhase::Reserved
+	};
 	assert!(matches!(
 		validate_acknowledgement(&share(&manifest), &state, operation, &response),
 		Err(Error::Conflict(message)) if message == "participant returned an unexpected phase"
@@ -117,7 +121,7 @@ fn acknowledgements_are_bound_to_all_immutable_manifest_facts(
 		coordinator: manifest.coordinator.clone(),
 		digest: state.digest.clone(),
 		manifest: json!(share(&manifest)),
-		phase: "RESERVED".into(),
+		phase: ParticipantPhase::Reserved,
 		updated_at: state.created_at,
 	};
 	match changed {
@@ -183,7 +187,10 @@ fn durable_transition_keeps_the_original_audit_detail(
 ) {
 	let state = state(&manifest, decision, visible);
 	let (change, detail) = next_transition(&state, &votes(phases)).unwrap();
-	assert_eq!((change.phase(), detail), (expected_phase, expected_detail));
+	assert_eq!(
+		(change.phase().as_str(), detail),
+		(expected_phase, expected_detail)
+	);
 }
 
 #[rstest]
@@ -213,7 +220,7 @@ fn participant_phase_preserves_abort_and_commit_preconditions(
 		coordinator: manifest.coordinator.clone(),
 		digest: state.digest,
 		manifest: json!(share(&manifest)),
-		phase: phase.into(),
+		phase: serde_json::from_value(json!(phase)).unwrap(),
 		updated_at: state.created_at,
 	};
 	assert_eq!(
@@ -225,4 +232,106 @@ fn participant_phase_preserves_abort_and_commit_preconditions(
 		&share(&manifest).digest().unwrap(),
 		&existing
 	));
+}
+
+/// A crash can discard any reply after a participant's durable write. The
+/// coordinator rebuilds its next action from votes, never from a sent request.
+#[rstest]
+fn recover_commit_barriers(manifest: Manifest) {
+	use crate::transactions::CoordinatorState;
+	use stateright::{Checker, Model, Property};
+	struct Recovery(Status);
+	#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+	struct Journal {
+		coordinator: CoordinatorState,
+		votes: [VotePhase; 2],
+		participants: [ParticipantPhase; 2],
+		lost: bool,
+	}
+	impl Model for Recovery {
+		type State = Journal;
+		type Action = bool;
+		fn init_states(&self) -> Vec<Journal> {
+			vec![Journal {
+				coordinator: CoordinatorState {
+					decision: None,
+					visible: false,
+					complete: false,
+				},
+				votes: [VotePhase::Prepared; 2],
+				participants: [ParticipantPhase::Prepared; 2],
+				lost: false,
+			}]
+		}
+		fn actions(&self, j: &Journal, out: &mut Vec<bool>) {
+			if !j.coordinator.complete {
+				out.extend([false, true]);
+			}
+		}
+		fn next_state(&self, old: &Journal, lose_reply: bool) -> Option<Journal> {
+			let mut j = old.clone();
+			let mut status = self.0.clone();
+			status.decision = j.coordinator.decision.map(|_| "COMMIT".into());
+			status.visible = j.coordinator.visible;
+			let votes: Vec<_> = j
+				.votes
+				.iter()
+				.enumerate()
+				.map(|(i, &phase)| Vote {
+					node_id: i.to_string(),
+					phase,
+				})
+				.collect();
+			if let Some((vote, operation)) = next_participant(&status, &votes) {
+				assert!(next_transition(&status, &votes).is_err());
+				assert_eq!(operation, ParticipantOperation::Finish);
+				let i = vote.node_id.parse::<usize>().unwrap();
+				let phase = operation.expected_phase(&status);
+				assert!(
+					matches!(
+						(j.participants[i], phase),
+						(ParticipantPhase::Prepared, ParticipantPhase::Applied)
+							| (ParticipantPhase::Applied, ParticipantPhase::Committed)
+					) || j.participants[i] == phase
+				);
+				j.participants[i] = phase;
+				if lose_reply {
+					j.lost = true;
+				} else {
+					j.votes[i] = phase.into();
+				}
+			} else {
+				let (change, _) = next_transition(&status, &votes).unwrap();
+				assert!(change.apply(&mut j.coordinator).unwrap());
+				if lose_reply {
+					assert!(!change.apply(&mut j.coordinator).unwrap());
+				}
+			}
+			Some(j)
+		}
+		fn properties(&self) -> Vec<Property<Self>> {
+			vec![
+				Property::<Self>::always("no early visibility", |_, j| {
+					!j.coordinator.visible
+						|| j.participants.iter().all(|p| {
+							matches!(p, ParticipantPhase::Applied | ParticipantPhase::Committed)
+						})
+				}),
+				Property::<Self>::always("complete only after all final replies", |_, j| {
+					!j.coordinator.complete
+						|| (j.coordinator.visible
+							&& j.votes == [VotePhase::Committed; 2]
+							&& j.participants == [ParticipantPhase::Committed; 2])
+				}),
+				Property::<Self>::sometimes("recovery after a lost reply", |_, j| {
+					j.lost && j.coordinator.complete
+				}),
+			]
+		}
+	}
+	Recovery(state(&manifest, None, false))
+		.checker()
+		.spawn_bfs()
+		.join()
+		.assert_properties();
 }

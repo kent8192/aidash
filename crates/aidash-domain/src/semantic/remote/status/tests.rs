@@ -79,7 +79,7 @@ fn record(receipt: Receipt) -> Record {
 		admission_id: receipt.admission_id,
 		digest: receipt.operation_digest.clone(),
 		binding: Value::Null,
-		state: "READY".into(),
+		state: crate::semantic::remote::journal::OperationState::Ready,
 		cycle: 2,
 		failures: 9,
 		attempt_id: None,
@@ -155,7 +155,7 @@ fn permanent_journal_errors_block_claims_and_receipt_disclosure(
 	#[case] code: &str,
 	#[case] expected: Failure,
 ) {
-	record.state = "PAUSED".into();
+	record.state = crate::semantic::remote::journal::OperationState::Failed;
 	record.error = Some(code.into());
 	record.receipt = Some(json!({"private":"a receipt must not be decoded"}));
 	assert!(

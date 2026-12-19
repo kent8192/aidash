@@ -15,8 +15,8 @@ pub struct SemanticRemoteAttempts {
 	pub fence: i64,
 	#[field]
 	pub cycle: i32,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: super::states::RemoteAttempt,
 	#[field]
 	pub reservations: reinhardt::db::orm::Json<serde_json::Value>,
 	#[field(field_type = "text")]

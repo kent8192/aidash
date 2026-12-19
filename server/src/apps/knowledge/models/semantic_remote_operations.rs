@@ -19,8 +19,8 @@ pub struct SemanticRemoteOperations {
 	pub digest: String,
 	#[field]
 	pub binding: reinhardt::db::orm::Json<serde_json::Value>,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: super::states::RemoteOperation,
 	#[field]
 	pub cycle: i32,
 	#[field]

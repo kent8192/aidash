@@ -1,6 +1,7 @@
 //! Disposable receiver quotations have a Home-pinned deadline and durable cleanup intent.
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::memory::pipeline::CleanupState;
 use aidash_domain::{RunMetadata, semantic::remote::Receipt};
 use chrono::{Duration, Utc};
 use reinhardt::query::{
@@ -11,7 +12,7 @@ use uuid::Uuid;
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 pub struct CleanupStatus {
-	pub state: String,
+	pub state: CleanupState,
 	pub invalidated: bool,
 	pub expires_at: chrono::DateTime<Utc>,
 	pub attempts: i32,
@@ -48,7 +49,7 @@ pub(crate) async fn status(
 }
 
 pub(super) struct Gate {
-	pub state: String,
+	pub state: CleanupState,
 	pub invalidated: bool,
 	pub expires_at: chrono::DateTime<Utc>,
 }
@@ -85,9 +86,11 @@ pub(crate) async fn readable(tx: &mut native::Transaction, run: Uuid) -> Result<
 	.fetch_optional(&mut **tx)
 	.await?;
 	let Some(row) = row else { return Ok(true) };
-	Ok(row.try_get::<String>("state")? == "pending"
-		&& !row.try_get::<bool>("invalidated")?
-		&& row.try_get::<chrono::DateTime<Utc>>("expires_at")? > Utc::now())
+	Ok(
+		row.try_get::<CleanupState>("state")? == CleanupState::Pending
+			&& !row.try_get::<bool>("invalidated")?
+			&& row.try_get::<chrono::DateTime<Utc>>("expires_at")? > Utc::now(),
+	)
 }
 
 pub(crate) async fn available(store: &Store, run: Uuid) -> Result<bool> {
@@ -165,7 +168,7 @@ pub(crate) async fn record(
 	.execute(&mut **tx)
 	.await?;
 	let gate = lock(tx, run).await?.ok_or(Error::Forbidden)?;
-	if gate.invalidated || gate.state != "pending" || gate.expires_at <= Utc::now() {
+	if gate.invalidated || gate.state != CleanupState::Pending || gate.expires_at <= Utc::now() {
 		return Err(Error::RemoteSemantic(
 			aidash_domain::semantic::Failure::Invalidated,
 		));
@@ -231,11 +234,11 @@ pub(super) async fn purge(store: &Store, run: &RunMetadata) -> Result<()> {
 						.value(Alias::new("invalidated"), true)
 						.value(
 							Alias::new("state"),
-							if attempts >= maximum {
-								"failed"
-							} else {
-								"pending"
-							},
+							aidash_domain::memory::pipeline::CleanupState::retry(
+								attempts as usize,
+								Some(maximum as usize),
+							)
+							.as_str(),
 						)
 						.value(Alias::new("last_error"), "receiver_storage_unavailable")
 						.value(

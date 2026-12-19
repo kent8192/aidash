@@ -36,8 +36,13 @@ pub trait GenerationDispatchRepository: Send + Sync {
 	/// Change exactly the matching digest's PREPARING row to DISPATCHED.
 	async fn admit(&self, input: &Input, receipts: &[Reserved]) -> Result<u64>;
 	/// Persist the decision only when the existing state matches the expected state.
-	async fn finalize(&self, attempt: Uuid, from: &str, state: &str, result: &Value)
-	-> Result<u64>;
+	async fn finalize(
+		&self,
+		attempt: Uuid,
+		from: aidash_domain::generation::lifecycle::DispatchState,
+		state: aidash_domain::generation::lifecycle::DispatchState,
+		result: &Value,
+	) -> Result<u64>;
 	async fn begin_visibility(&self) -> Result<Box<dyn DispatchVisibility>>;
 	async fn mark_peer_finalized(&self, attempt: Uuid) -> Result<()>;
 }

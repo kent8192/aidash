@@ -157,7 +157,7 @@ impl StatusScope for Scope {
 			agent_id: "agent".into(),
 			agent_version: "1.0.0".into(),
 			definition: json!({}),
-			status: "ACTIVE".into(),
+			status: aidash_domain::generation::lifecycle::GenerationRequestStatus::Active,
 			reason: "work".into(),
 			depth: 1,
 			quota_released: false,

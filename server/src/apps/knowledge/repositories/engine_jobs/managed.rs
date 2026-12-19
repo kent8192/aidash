@@ -743,7 +743,7 @@ async fn enqueue_source(
 					partition: partition.clone(),
 					priority,
 				},
-				"pending",
+				aidash_domain::memory::pipeline::EngineState::Pending,
 				None,
 			)
 			.await?;
@@ -782,11 +782,13 @@ async fn already_queued(lease: &mut Lease<'_>, bank: &Bank, key: &str) -> Result
 	.await?;
 	let mut batches = BTreeMap::<(Uuid, i64), (Option<OffloadVersion>, BTreeSet<usize>)>::new();
 	for row in rows {
-		let state: String = row.try_get("state")?;
-		if matches!(state.as_str(), "pending" | "running") {
+		let state: aidash_domain::memory::pipeline::EngineState = row.try_get("state")?;
+		if state.in_progress() {
 			return Ok(true);
 		}
-		if state != "complete" || row.try_get::<i32>("dropped_facts")? != 0 {
+		if state != aidash_domain::memory::pipeline::EngineState::Complete
+			|| row.try_get::<i32>("dropped_facts")? != 0
+		{
 			continue;
 		}
 		if let Input::VersionedSource {

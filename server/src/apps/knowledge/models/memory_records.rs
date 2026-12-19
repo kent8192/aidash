@@ -17,8 +17,8 @@ pub struct MemoryReceiverCache {
 	pub expires_at: DateTime<Utc>,
 	#[field]
 	pub invalidated: bool,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: super::states::CleanupState,
 	#[field]
 	pub attempts: i32,
 	#[field]
@@ -184,8 +184,8 @@ pub struct MemoryCandidate {
 	pub evidence: Json<Value>,
 	#[field]
 	pub links: Json<Value>,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: super::states::CandidateState,
 	#[field]
 	pub created_at: DateTime<Utc>,
 	#[field]
@@ -260,8 +260,8 @@ pub struct MemoryModelAttempt {
 	pub cycle: i32,
 	#[field(field_type = "text")]
 	pub digest: String,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: super::states::ModelAttempt,
 	#[field]
 	pub tokens: i64,
 	#[field]
@@ -411,8 +411,8 @@ pub struct MemoryPurgeJob {
 	pub purge_after: DateTime<Utc>,
 	#[field]
 	pub backup_until: DateTime<Utc>,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: super::states::CleanupState,
 	#[field]
 	pub updated_at: DateTime<Utc>,
 	#[field(default = 0)]
@@ -468,8 +468,8 @@ pub struct MemoryEngineJob {
 	pub input: Json<Value>,
 	#[field]
 	pub authority: Json<Value>,
-	#[field(field_type = "text")]
-	pub state: String,
+	#[field(field_type = "text", max_length = 64)]
+	pub state: super::states::EngineState,
 	#[field]
 	pub attempts: i32,
 	#[field(null = true)]

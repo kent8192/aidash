@@ -1,5 +1,6 @@
 //! Admission ports retain the caller's authority, policy lock and atomic reservation.
 use crate::Result;
+use aidash_domain::generation::lifecycle::GenerationRequestStatus as GenerationStatus;
 use aidash_domain::{
 	Task,
 	approval_rules::Settings,
@@ -21,7 +22,7 @@ pub struct Creation<'a> {
 	pub task: &'a Task,
 	pub policy: &'a Policy,
 	pub definition: &'a Entry,
-	pub status: &'a str,
+	pub status: GenerationStatus,
 	/// Typed provenance of an approval given in advance; never a human label.
 	pub given_by: Option<aidash_domain::approval_rules::GivenBy>,
 	pub reason: &'a str,
@@ -51,7 +52,7 @@ pub trait GenerationCreationScope: Send {
 	async fn insert(&mut self, creation: &Creation<'_>) -> Result<Request>;
 	async fn allocate(&mut self, policy: &Policy, allowances: &Allowances) -> Result<()>;
 	async fn budget(&mut self, id: Uuid, allowances: &Allowances) -> Result<()>;
-	async fn history(&mut self, id: Uuid, status: &str, reason: &str) -> Result<()>;
+	async fn history(&mut self, id: Uuid, status: GenerationStatus, reason: &str) -> Result<()>;
 	async fn event(&mut self, thread: Uuid, kind: &str, data: Value) -> Result<()>;
 	async fn visible(&mut self, job: &Request) -> Result<bool>;
 	/// The Approval Mode and Approval Rules of the person the chain starts at.

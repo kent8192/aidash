@@ -137,6 +137,40 @@ pub struct ParticipantRecord {
 	pub phase: ParticipantPhase,
 }
 
+/// Locked physical facts for a remote handoff. A missing root needs a
+/// durable admission cancellation. No elapsed time can stand in for a stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Execution {
+	pub id: Uuid,
+	pub phase: crate::RunPhase,
+	pub control: crate::RunControl,
+	pub control_source: crate::ControlSource,
+	pub lease_owner: Option<Uuid>,
+}
+impl Execution {
+	pub fn protected(&self) -> bool {
+		self.control == crate::RunControl::Paused
+			|| self.control_source == crate::ControlSource::DeploymentAdministrator
+	}
+}
+pub fn handoff_ready(
+	executions: &[Execution],
+	admission: Uuid,
+	cancelled: bool,
+	pending_stop: bool,
+) -> bool {
+	!pending_stop
+		&& (cancelled
+			|| executions
+				.iter()
+				.any(|r| r.id == admission && r.phase.is_terminal()))
+		&& executions.iter().all(|r| {
+			!r.protected()
+				&& r.lease_owner.is_none()
+				&& (r.phase.is_terminal() || r.control == crate::RunControl::Cancelled)
+		})
+}
+
 /// Host-verified local authority, consent, budget and stop state.
 ///
 /// Intentionally does not implement `Deserialize`: governance checks may only
@@ -330,8 +364,16 @@ impl State {
 				}
 			}
 			Event::ParticipantRecorded(record) => {
+				if !matches!(
+					record.phase,
+					ParticipantPhase::Prepared { .. } | ParticipantPhase::Refused { .. }
+				) {
+					return Err("A participant must prepare or refuse before a decision.".into());
+				}
 				if let Some(existing) = self.participant.get(&record.migration_id) {
-					if existing.plan_digest != record.plan_digest
+					if matches!(existing.phase, ParticipantPhase::Refused { .. })
+						!= matches!(record.phase, ParticipantPhase::Refused { .. })
+						|| existing.plan_digest != record.plan_digest
 						|| existing.coordinator != record.coordinator
 						|| existing.participant != record.participant
 						|| existing.grant_id != record.grant_id
@@ -598,7 +640,8 @@ impl ParticipantRecord {
 			return Err("Authenticated host does not match migration coordinator.".into());
 		}
 		if let Some(prior) = existing {
-			if prior.plan_digest != req.plan_digest
+			if prior.migration_id != req.migration_id
+				|| prior.plan_digest != req.plan_digest
 				|| prior.coordinator != req.coordinator
 				|| prior.participant != req.participant
 				|| prior.grant_id != req.grant_id
@@ -1082,6 +1125,24 @@ mod tests {
 		);
 		assert!(!part.can_execute_committed_work(false));
 		assert!(part.is_piece_paused("p1"));
+		// A replay without the stop cannot unstick it, and a terminal phase
+		// cannot be smuggled into a new journal as a preparation.
+		assert!(
+			!part
+				.apply_outcome(
+					&node("coord"),
+					&Outcome::Committed { decided_at: t },
+					false,
+					t
+				)
+				.unwrap()
+		);
+		assert!(!part.can_execute_committed_work(false));
+		assert!(
+			State::default()
+				.apply(&Event::ParticipantRecorded(part))
+				.is_err()
+		);
 	}
 
 	#[test]
@@ -1192,5 +1253,33 @@ mod tests {
 				)
 				.is_err()
 		);
+	}
+}
+
+#[test]
+fn handoff_requires_stop_and_drain_even_after_admission_cancellation() {
+	use crate::{ControlSource, RunControl, RunPhase};
+	let id = Uuid::nil();
+	let mut row = Execution {
+		id,
+		phase: RunPhase::Ready,
+		control: RunControl::Cancelled,
+		control_source: ControlSource::System,
+		lease_owner: None,
+	};
+	assert!(handoff_ready(&[row], id, true, false));
+	assert!(!handoff_ready(&[row], id, false, false));
+	assert!(!handoff_ready(&[row], id, true, true));
+	row.lease_owner = Some(id);
+	assert!(!handoff_ready(&[row], id, true, false));
+	row.lease_owner = None;
+	row.phase = RunPhase::Completed;
+	for source in [
+		ControlSource::Tenant,
+		ControlSource::DeploymentAdministrator,
+	] {
+		row.control = RunControl::Paused;
+		row.control_source = source;
+		assert!(!handoff_ready(&[row], id, true, false));
 	}
 }

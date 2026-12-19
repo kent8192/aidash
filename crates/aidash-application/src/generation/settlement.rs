@@ -7,6 +7,23 @@ use aidash_domain::generation::remote::{Attempt, Finalization, Settlement, Usage
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+/// Decode only after taking the attempt lock. A corrupt or newer receipt
+/// is a conflicting decision, never an unspent reservation to refund.
+pub fn restored_charge(
+	request_id: Uuid,
+	state: &str,
+	reported_tokens: Option<i64>,
+) -> Result<aidash_domain::generation::remote::ReservedCharge> {
+	use aidash_domain::generation::{lifecycle::ReservationState, remote::ReservedCharge};
+	let state = ReservationState::parse(state)
+		.map_err(|_| Error::Conflict("provider attempt already finalized differently".into()))?;
+	Ok(ReservedCharge {
+		request_id,
+		state,
+		reported_tokens,
+	})
+}
+
 /// Reservation and settlement use the same attempt lock and digest binding.
 pub async fn lock_attempt(
 	scope: &mut dyn GenerationSettlementScope,
@@ -60,7 +77,7 @@ async fn finalize_in(
 		));
 	}
 	for row in scope.reservations(usage.attempt_id, digest).await? {
-		if row.state != "RESERVED" {
+		if row.state != aidash_domain::generation::lifecycle::ReservationState::Reserved {
 			if row.state != decision.state || row.reported_tokens != decision.reported {
 				return Err(Error::Conflict(
 					"provider attempt already finalized differently".into(),
