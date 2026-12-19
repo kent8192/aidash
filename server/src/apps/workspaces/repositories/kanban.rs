@@ -138,7 +138,20 @@ pub(crate) async fn card_columns(
 	access: &mut Access,
 	node: NodeName,
 ) -> Result<BTreeMap<Uuid, Column>> {
-	access.use_node(node.clone()).await?;
+	let resource = access
+		.node_resource(&node)
+		.await
+		.map_err(|error| match error {
+			crate::Error::NotFound(_) => crate::Error::Forbidden,
+			other => other,
+		})?;
+	access
+		.require(
+			&resource,
+			aidash_domain::identity::tenant_administration::NODE_READ,
+		)
+		.await?;
+	access.set_node(node.clone());
 	let mut q = candidates(access, &node);
 	q.and_where(Expr::col("archived_at").is_null())
 		.order_by(Alias::new("card_number"), Order::Desc);

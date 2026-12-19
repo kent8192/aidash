@@ -9,7 +9,7 @@
 //!    and existing inbox/budget eligibility checks).
 //! 4. Read Coalescing audit for allowed reads and unconditional rows for denials.
 //! 5. Run Read dependency recording when executed under a Run (`scope.run_id`),
-//!    including `"drive_file"` entries in `authorization_run_reads`.
+//!    including `drive_run_reads` (projected as `"drive_file"` by `AuthorizationRunRead::for_run`).
 use super::aidash_audit::{record_app_read, record_run_aidash_read};
 use super::service::open_app_access;
 use crate::{
@@ -108,9 +108,9 @@ pub async fn audit_denial(
 		.await;
 }
 
-/// Records a Drive entry read dependency in both `drive_run_reads` and
-/// `authorization_run_reads` (`kind = "drive_file"`) so single-file privacy or
-/// producer withdrawal hides the calling Run's outputs (#1866 d4, d14).
+/// Records a Drive entry read dependency in `drive_run_reads` (projected as
+/// `"drive_file"` by `AuthorizationRunRead::for_run`) so single-file privacy
+/// or producer withdrawal hides the calling Run's outputs (#1866 d4, d14).
 pub async fn record_drive_entry_read(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -149,13 +149,6 @@ pub async fn record_drive_entry_read(
 	tx.execute(&sql, convert_values(values))
 		.await
 		.map_err(framework)?;
-	AuthorizationRunRead::record_sources(
-		tx,
-		run_id,
-		thread_id,
-		&[("drive_file".to_owned(), entry_id)],
-	)
-	.await?;
 	Ok(())
 }
 
@@ -801,26 +794,6 @@ pub async fn list_tasks(
 					.fetch_all(&mut **access.tx)
 					.await?;
 
-				let mut updated_map: BTreeMap<Uuid, DateTime<Utc>> = BTreeMap::new();
-				if !tasks.is_empty() {
-					let upd_rows = native::query(
-						&Query::select()
-							.columns(["id", "updated_at"].map(Alias::new))
-							.from(Alias::new("tasks"))
-							.and_where(Expr::col("tenant").eq(tenant.clone()))
-							.and_where(
-								Expr::col("thread_id")
-									.is_in(thread_ids.iter().copied().map(Expr::value)),
-							)
-							.to_string(PostgresQueryBuilder),
-					)
-					.fetch_all(&mut **access.tx)
-					.await?;
-					for row in upd_rows {
-						updated_map.insert(row.try_get("id")?, row.try_get("updated_at")?);
-					}
-				}
-
 				// Identify the latest root task per Card Thread so only that row gets `kanbanColumn`.
 				let mut latest_root_by_thread: BTreeMap<Uuid, Uuid> = BTreeMap::new();
 				for task in &tasks {
@@ -849,10 +822,7 @@ pub async fn list_tasks(
 					} else {
 						None
 					};
-					let updated_at = updated_map
-						.get(&task.id)
-						.copied()
-						.unwrap_or(task.created_at);
+					let updated_at = task.created_at;
 					items.push(AidashTaskItem {
 						id: task.id,
 						thread_id: task.thread_id,
@@ -1812,7 +1782,6 @@ pub async fn list_decisions(
 									"data",
 									"revision",
 									"expires_at",
-									"created_at",
 								]
 								.map(Alias::new),
 							)
@@ -1826,7 +1795,6 @@ pub async fn list_decisions(
 					.fetch_all(&mut **access.tx)
 					.await?;
 					for raw_row in approval_rows {
-						let created_at: DateTime<Utc> = raw_row.try_get("created_at")?;
 						let row = CapRecord {
 							id: raw_row.try_get("id")?,
 							tenant: raw_row.try_get("tenant")?,
@@ -1838,6 +1806,13 @@ pub async fn list_decisions(
 							data: raw_row.try_get("data")?,
 							expires_at: raw_row.try_get("expires_at")?,
 						};
+						let created_at = row
+							.data
+							.get("created_at")
+							.or_else(|| row.data.get("requested_at"))
+							.and_then(Value::as_str)
+							.and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+							.map_or(now, |dt| dt.with_timezone(&Utc));
 						let reader = cap_approvals::reader(access, &row).await?;
 						if !reader.approver {
 							continue;
@@ -2069,7 +2044,7 @@ async fn visible_budgets(
 				} else if budget_admin {
 					true
 				} else {
-					let is_admin = match node_admin_cache.get(node).copied() {
+					match node_admin_cache.get(node).copied() {
 						Some(v) => v,
 						None => {
 							let v = match node_repo::get_live(access.tx.as_mut(), &tenant, node)
@@ -2087,8 +2062,7 @@ async fn visible_budgets(
 							node_admin_cache.insert(node.clone(), v);
 							v
 						}
-					};
-					is_admin
+					}
 				}
 			}
 			Scope::Duty { duty_id } => {
