@@ -348,6 +348,35 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		)?;
 		contracts.path(document, views::tenants::relabel, &["String"])?;
 		{
+			use super::time_zones as tz;
+			contracts.response::<_, tz::TimeZones>(
+				document,
+				views::time_zones::mine,
+				200,
+				"application/json",
+			)?;
+			contracts.path(document, views::time_zones::mine, &["String"])?;
+			contracts.request::<_, tz::TimeZoneChange>(document, views::time_zones::set_mine)?;
+			contracts.response::<_, tz::TimeZones>(
+				document,
+				views::time_zones::set_mine,
+				200,
+				"application/json",
+			)?;
+			contracts.path(document, views::time_zones::set_mine, &["String"])?;
+			contracts.request::<_, tz::TenantTimeZoneUpdate>(
+				document,
+				views::time_zones::set_tenant_default,
+			)?;
+			contracts.response::<_, tz::TenantTimeZone>(
+				document,
+				views::time_zones::set_tenant_default,
+				200,
+				"application/json",
+			)?;
+			contracts.path(document, views::time_zones::set_tenant_default, &["String"])?;
+		}
+		{
 			use super::nodes as n;
 			contracts.response::<_, Vec<n::NodeRecord>>(
 				document,
