@@ -1172,7 +1172,7 @@ Standing directions for every Agent working in one Node, which only that Node's 
 _Avoid_: system prompt, department prompt, Node goal
 
 **Duty Trigger** (#1656; ADR 0214):
-A Duty's subscription to events, narrowed by where they come from, which also says what happens to an event that arrives while the Duty is busy. The sources are a time, a request arriving at its webhook, a Watcher's finding, an event sent in a Node or from another Node, the completion of another Duty's Task and a Delayed Event.
+A Duty's subscription to events, narrowed by where they come from, which also says what happens to an event that arrives while the Duty is busy. The sources are a time, a request arriving at its webhook, a Watcher's finding, an event sent in a Node or from another Node, the completion of another Duty's Task, a Delayed Event and committed data changes (`data_change`, #1655; ADR 0226). A `data_change` trigger may carry one search condition evaluated at delivery as the Duty's Requester; a non-matching event is recorded as filtered and starts nothing.
 _Avoid_: Schedule (now one kind of Duty Trigger), cron job, hook, subscription (as a thing apart from a Duty)
 
 **Watcher**:
@@ -1202,6 +1202,26 @@ _Avoid_: Working Area File, Thread Attachment, Reference File
 **Drive Version**:
 The contents of a Drive after one publication, with its author and the Task when one published it. A Deliverable names its Task's Drive Versions and the paths it changed.
 _Avoid_: Working Area revision, Outside Version
+
+**Collection** (#1655; ADR 0226):
+A named store of versioned JSON Records inside one Node, created with no pre-declared schema and no migration, with optional Collection Rules and an optional version-retention period. Deleting a Collection hides it immediately and removes its content after 30 days, until which a Node Administrator can restore it.
+_Avoid_: table, database, Drive, Library, Memory
+
+**Record** (#1655; ADR 0226):
+One JSON document inside a Collection, carrying an id, a monotonically increasing version number, who changed it and when, and its Record Versions. Updates apply RFC 7396 JSON Merge Patch checked against an expected version; a deleted Record leaves a `"deleted"` Record Version and can be restored for 90 days.
+_Avoid_: row, document, item, Drive File
+
+**Record Version** (#1655; ADR 0226):
+An immutable snapshot of a Record after one insert, update, delete or restore, storing its data, changed fields, actor, time, provenance (Run, Tenant App version, Script tool version and causing event) and optional evidence references (a Drive Version, an event or a URL). Readable under the caller's current access; every version of a live Record is kept unless its Collection sets a retention period.
+_Avoid_: revision (when referring to the stored snapshot), audit log, Drive Version
+
+**Collection Rule** (#1655; ADR 0226):
+An optional constraint on one field path of a Collection: `unique`, `required`, `type` (`text`, `number`, `integer`, `boolean` or `datetime`) or same-Node `reference`. Rules apply to new writes without rewriting existing data; existing violations can be listed, and adding a `unique` rule is refused while duplicates exist.
+_Avoid_: schema, migration, SQL constraint, foreign key
+
+**App API** (#1655; ADR 0226):
+The single server-owned static GraphQL endpoint (`POST /api/app`) through which code acting for a person reaches Aidash: the dashboard's browser session (#1655), a Run command through the Egress gateway (#1657) or a Viewer Token (#1658). #1655 delivers Record reads, writes, atomic batches, Record Versions, aggregates and `me`; #1657 and #1866 extend it with Script tools, events, logs, model calls, Agent requests, read-only Aidash data and `notify`.
+_Avoid_: REST data API, dynamic GraphQL schema, internal admin API
 
 **Instruction precedence** (supersedes the earlier entry, #1010):
 The order in which a model resolves conflicting directions: the Harness Contract, then human answers, then Tenant Instructions, then Node Instructions, then the Agent definition's instructions and Skills, then a Duty's mission and procedure, then the task and its messages, then Repository rules, then data, which never directs. It shapes only how work is done; runtime authorization alone decides what may execute.
