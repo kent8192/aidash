@@ -61,6 +61,9 @@ jobs:
       - name: Test the static checks
         if: steps.scope.outputs.mode == 'full'
         run: python3 -m unittest scripts/test_static_checks.py
+      - name: Verify the offline Native cache protocol
+        if: steps.scope.outputs.mode == 'full'
+        run: python3 -m unittest discover -s scripts -p test_native_cache_evaluation.py
       - name: Check migrations, crate boundaries and file rules without a build or database
         if: steps.scope.outputs.mode == 'full'
         run: python3 scripts/static_checks.py all

@@ -852,6 +852,14 @@ impl From<aidash_application::Error> for Error {
 				Self::ProviderThrottle(*error.downcast().expect("checked ProviderThrottle type"))
 			}
 			ApplicationError::Port(error)
+				if error.is::<aidash_application::recovery::ProviderAdmissionWait>() =>
+			{
+				let wait = error
+					.downcast::<aidash_application::recovery::ProviderAdmissionWait>()
+					.expect("checked ProviderAdmissionWait type");
+				Self::DependencyWait(wait.0)
+			}
+			ApplicationError::Port(error)
 				if error.is::<aidash_application::recovery::DependencyWait>() =>
 			{
 				Self::DependencyWait(*error.downcast().expect("checked DependencyWait type"))

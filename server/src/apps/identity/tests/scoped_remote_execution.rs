@@ -324,6 +324,8 @@ struct PeerActivity {
 	origin: std::time::Instant,
 	served: AtomicUsize,
 	attachment_fetches: AtomicUsize,
+	/// Opt in for the two-Node privacy check only. Never print peer payloads.
+	exchange: std::sync::OnceLock<std::sync::Mutex<String>>,
 	/// Milliseconds after `origin` of the last served response.
 	last: AtomicU64,
 }
@@ -333,11 +335,19 @@ impl PeerActivity {
 			origin: std::time::Instant::now(),
 			served: AtomicUsize::new(0),
 			attachment_fetches: AtomicUsize::new(0),
+			exchange: std::sync::OnceLock::new(),
 			last: AtomicU64::new(0),
 		}
 	}
 	fn served(&self) -> usize {
 		self.served.load(Ordering::Acquire)
+	}
+	fn observe(&self, body: &[u8]) {
+		if let Some(exchange) = self.exchange.get() {
+			let mut wire = exchange.lock().unwrap();
+			wire.push_str(&String::from_utf8_lossy(body));
+			wire.push('\n');
+		}
 	}
 	/// Time since the later of `since` and the last served response.
 	fn idle(&self, since: std::time::Instant) -> std::time::Duration {
@@ -356,11 +366,17 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 		next: Arc<dyn reinhardt::Handler>,
 	) -> reinhardt::Result<reinhardt::Response> {
 		let federation = request.uri.path().starts_with("/federation/");
+		if federation {
+			self.0.observe(request.body());
+		}
 		if request.uri.path() == "/federation/v0.1/thread-attachment/1/fetch" {
 			self.0.attachment_fetches.fetch_add(1, Ordering::AcqRel);
 		}
 		let response = next.handle(request).await;
 		if federation {
+			if let Ok(reply) = &response {
+				self.0.observe(&reply.body);
+			}
 			let at = self.0.origin.elapsed().as_millis() as u64;
 			self.0.last.fetch_max(at, Ordering::AcqRel);
 			self.0.served.fetch_add(1, Ordering::AcqRel);
@@ -3431,6 +3447,7 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
+	let exchange = p.peers.exchange.get_or_init(Default::default);
 	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(replay["run_id"], p.admission.to_string());
@@ -3528,6 +3545,42 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(replay["phase"], "COMPLETED");
+	// ADR 0203. Exercise actual delivery before checking for absent data.
+	// A provider request, an executing-Node witness and a peer completion
+	// must all exist. A disabled recorder cannot pass this test.
+	assert!(input.contains("aidash-cache-scope:"));
+	let sql = Query::select()
+		.column(Alias::new("body"))
+		.from(Alias::new("cache_diagnostics"))
+		.and_where(Expr::col("run_id").eq(Expr::value(p.admission)))
+		.to_string(PostgresQueryBuilder);
+	let local: Vec<Value> = sqlx::query_scalar(&sql)
+		.fetch_all(p.b.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(!local.is_empty());
+	let home: Vec<Value> = sqlx::query_scalar(&sql)
+		.fetch_all(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(home.is_empty());
+	{
+		let wire = exchange.lock().unwrap();
+		assert!(wire.contains("Scoped remote result"));
+		for marker in [
+			"aidash-cache-scope:",
+			"cache_diagnostic",
+			"tail_digest",
+			"eligible_upper_bound",
+		] {
+			assert!(!wire.contains(marker), "peer received {marker}");
+		}
+		for witness in &local {
+			let digest = &witness["snapshot"]["instructions"]["digest"];
+			assert_eq!(digest.as_array().unwrap().len(), 32);
+			assert!(!wire.contains(&digest.to_string()));
+		}
+	}
 	p.close().await;
 }
 

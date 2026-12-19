@@ -26,6 +26,7 @@ REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # Only reviewed dispatch metadata for source-defined additions.
 # These entries cannot include a route absent from the saved native inventory.
 ADDITIONS = {
+    ("GET", "/api/tenants/{tenant}/cache-diagnostics"): ("tenant-cache-diagnostics", "server/src/apps/identity/views/tenant_administration.rs"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/prepare"): ("peer-topology-migration-prepare", "execution"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/apply"): ("peer-topology-migration-apply", "execution"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/outcome"): ("peer-topology-migration-outcome", "execution"),

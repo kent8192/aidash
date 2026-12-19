@@ -836,6 +836,7 @@ impl PeerAdmissionScope for Owned {
 					)
 				});
 			let mut context = crate::context::Context::admitted(snapshot, standing);
+			self.runtime.store.pin_native_cache(&mut context);
 			context.role_prompt = role_prompt;
 			crate::database::native::query(&format!(
 				"{} ON CONFLICT DO NOTHING",

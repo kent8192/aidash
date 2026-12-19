@@ -671,135 +671,167 @@ impl Executor<'_> {
 		)?
 		.with_retry_key(key);
 		let provider = self.environment.provider(model.clone())?;
-		let attempt = InferenceAttemptId::new();
-		let reservation = call.guard.admit_inference(attempt.0, &request).await?;
-		let dispatched = store
-			.record_usage_dispatch(
-				run,
-				token,
-				&UsageDispatch {
-					attempt: attempt.0,
-					lease: token,
-					response_epoch: run.state.tool()?.response_epoch,
-					model_id: call.agent.model.id.clone(),
-					model_version: call.agent.model.version.clone(),
-					projection_version: request.context.projection_version().number(),
-					harness_contract: call.agent.harness_contract.number(),
-					upstream_model: model.model_id.clone(),
-					purpose: UsagePurpose::Main,
-					model_call: Some(model_call),
-					requested_route: model.provider_route.as_ref().map(|route| route.tag.clone()),
-					// Sampling does not render the Run's context projection.
-					shadow_estimates: Vec::new(),
-					estimate: request.request_estimate(),
-					calibration_sample: false,
-					cache_identity: None,
-				},
-			)
-			.await;
-		if let Err(error) = dispatched {
-			if let Some(reservation) = reservation {
-				reservation.abort().await?;
-			}
-			return Err(error);
-		}
-		let preparing = async {
-			call.guard.suspend().await?;
-			call.visibility.suspend().await?;
-			store.start_inference(run, token, attempt).await
-		}
-		.await;
-		if let Err(error) = preparing {
-			store
-				.complete_model_call(
+		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
+		let (attempt, result) = loop {
+			let attempt = InferenceAttemptId::new();
+			let scope = self.environment.cache_scope(run).await.ok();
+			let reservation = call.guard.admit_inference(attempt.0, &request).await?;
+			let dispatched = store
+				.record_usage_dispatch(
 					run,
-					attempt.0,
-					&UsageOutcome::Rejected {
-						class: "not_dispatched".into(),
+					token,
+					&UsageDispatch {
+						attempt: attempt.0,
+						lease: token,
+						response_epoch: run.state.tool()?.response_epoch,
+						model_id: call.agent.model.id.clone(),
+						model_version: call.agent.model.version.clone(),
+						projection_version: request.context.projection_version().number(),
+						harness_contract: call.agent.harness_contract.number(),
+						upstream_model: model.model_id.clone(),
+						purpose: UsagePurpose::Main,
+						model_call: Some(model_call.clone()),
+						requested_route: model
+							.provider_route
+							.as_ref()
+							.map(|route| route.tag.clone()),
+						// Sampling does not render the Run's context projection.
+						shadow_estimates: Vec::new(),
+						estimate: request.request_estimate(),
+						calibration_sample: false,
+						cache_identity: None,
 					},
-					aidash_domain::model_call::Outcome::Refused,
 				)
-				.await?;
-			if let Some(reservation) = reservation {
-				reservation.abort().await?;
-			}
-			return Err(error);
-		}
-		let progress =
-			progress::ProgressBuffer::withholding_text(tokio::time::Instant::now(), true);
-		let result = tokio::select! {
-			// Sampling has no turn in which the model could correct broken arguments (#1193).
-			result = provider.infer(request, &progress) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
-			_ = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
-			error = wait_for_inference_refusal(call.guard) => Err(error),
-		};
-		let outcome = match &result {
-			Ok(response) => UsageOutcome::Completed(response.reported.clone()),
-			Err(error) => match error.terminal_usage() {
-				Some(response) => UsageOutcome::Completed(response.reported.clone()),
-				None if error.provider_refused()
-					|| matches!(error, Error::ContextOverflow | Error::Plan(_)) =>
-				{
-					UsageOutcome::Rejected {
-						class: "provider_rejected".into(),
-					}
+				.await;
+			if let Err(error) = dispatched {
+				if let Some(reservation) = reservation {
+					reservation.abort().await?;
 				}
-				None => UsageOutcome::Unknown,
-			},
-		};
-		store
-			.complete_model_call(
+				return Err(error);
+			}
+			let preparing = async {
+				call.guard.suspend().await?;
+				call.visibility.suspend().await?;
+				store.start_inference(run, token, attempt).await
+			}
+			.await;
+			if let Err(error) = preparing {
+				store
+					.complete_model_call(
+						run,
+						attempt.0,
+						&UsageOutcome::not_dispatched(),
+						aidash_domain::model_call::Outcome::Refused,
+					)
+					.await?;
+				if let Some(reservation) = reservation {
+					reservation.abort().await?;
+				}
+				return Err(error);
+			}
+			let mut progress =
+				progress::ProgressBuffer::withholding_text(tokio::time::Instant::now(), true);
+			progress.cache = cache::prepare(
+				store,
 				run,
 				attempt.0,
-				&outcome,
-				if matches!(
-					&result,
-					Err(Error::TerminalResponse(
-						aidash_domain::context::recovery::Failure::OutputTruncated,
-						_
-					))
-				) {
-					aidash_domain::model_call::Outcome::Accepted
-				} else {
-					aidash_application::model_calls::outcome(&result)
+				scope,
+				UsagePurpose::Auxiliary,
+				Some(aidash_domain::model_call::Purpose::McpSampling),
+			)
+			.await;
+			let result = tokio::select! {
+				// Sampling has no turn in which the model could correct broken arguments (#1193).
+				result = provider.infer_attempt(request, &progress, &mut plan_retry) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
+				_ = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
+				error = wait_for_inference_refusal(call.guard) => Err(error),
+			};
+			let outcome = match &result {
+				Ok(response) => UsageOutcome::Completed(response.reported.clone()),
+				Err(error) => match error.terminal_usage() {
+					Some(response) => UsageOutcome::Completed(response.reported.clone()),
+					None if error.provider_dispatch_blocked() => UsageOutcome::not_dispatched(),
+					None if error.provider_refused()
+						|| matches!(error, Error::ContextOverflow | Error::Plan(_)) =>
+					{
+						UsageOutcome::Rejected {
+							class: "provider_rejected".into(),
+						}
+					}
+					None => UsageOutcome::Unknown,
 				},
+			};
+			cache::settle(
+				store,
+				run,
+				attempt.0,
+				progress.cache.as_ref(),
+				&outcome,
+				store.complete_model_call(
+					run,
+					attempt.0,
+					&outcome,
+					if matches!(
+						&result,
+						Err(Error::TerminalResponse(
+							aidash_domain::context::recovery::Failure::OutputTruncated,
+							_
+						))
+					) {
+						aidash_domain::model_call::Outcome::Accepted
+					} else {
+						aidash_application::model_calls::outcome(&result)
+					},
+				),
 			)
 			.await?;
-		if let Some(reservation) = reservation {
-			match &result {
-				Ok(response) => reservation.settle(response).await?,
-				Err(error) => match error.terminal_usage() {
-					Some(response) => reservation.settle(response).await?,
-					None if matches!(outcome, UsageOutcome::Rejected { .. }) => {
-						reservation.abort().await?
-					}
-					None => {}
-				},
+			if let Some(reservation) = reservation {
+				match &result {
+					Ok(response) => reservation.settle(response).await?,
+					Err(error) => match error.terminal_usage() {
+						Some(response) => reservation.settle(response).await?,
+						None if matches!(outcome, UsageOutcome::Rejected { .. }) => {
+							reservation.abort().await?
+						}
+						None => {}
+					},
+				}
 			}
-		}
-		let resumed = async {
-			call.visibility
-				.resume()
-				.await
-				.map_err(|error| (InterruptionReason::StreamError, error))?;
-			call.guard
-				.resume()
-				.await
-				.map_err(|error| (InterruptionReason::Revoked, error))?;
-			call.guard
-				.inference()
-				.await
-				.map_err(|error| (InterruptionReason::Revoked, error))
-		}
-		.await;
-		if let Err((reason, error)) = resumed {
-			self.close_inference(run, token, attempt, ProgressOutcome::Interrupted(reason))
-				.await?;
-			store
-				.invocation_finish(run, token, key, &json!({"mcp_error":"provider"}))
-				.await?;
-			return Err(error);
-		}
+			let resumed = async {
+				call.visibility
+					.resume()
+					.await
+					.map_err(|error| (InterruptionReason::StreamError, error))?;
+				call.guard
+					.resume()
+					.await
+					.map_err(|error| (InterruptionReason::Revoked, error))?;
+				call.guard
+					.inference()
+					.await
+					.map_err(|error| (InterruptionReason::Revoked, error))
+			}
+			.await;
+			if let Err((reason, error)) = resumed {
+				self.close_inference(run, token, attempt, ProgressOutcome::Interrupted(reason))
+					.await?;
+				store
+					.invocation_finish(run, token, key, &json!({"mcp_error":"provider"}))
+					.await?;
+				return Err(error);
+			}
+			let Some(again) = plan_retry.take() else {
+				break (attempt, result);
+			};
+			self.close_inference(
+				run,
+				token,
+				attempt,
+				ProgressOutcome::Interrupted(InterruptionReason::StreamError),
+			)
+			.await?;
+			request = again;
+		};
 		let (response, stop_reason) = match result {
 			Ok(response) => (response, "endTurn"),
 			Err(Error::TerminalResponse(

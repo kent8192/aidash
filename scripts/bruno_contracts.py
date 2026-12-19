@@ -29,7 +29,7 @@ ADMIN_ADMITTED = {
     "session", "state", "execution-management-get", "execution-management-control",
     "authorization-snapshot", "authorization-replace", "authorization-evaluate",
     "transaction_revocations", "transaction-participants",
-    "tenant-administration", "tenant-invitation-approvals", "tenant-registrations", "tenant-registration-approve",
+    "tenant-administration", "tenant-cache-diagnostics", "tenant-invitation-approvals", "tenant-registrations", "tenant-registration-approve",
     "tenant-registration-reject", "tenant-mappings", "tenant-mapping-disable",
     "tenant-invitations-issue", "tenant-invitations", "tenant-invitations-revoke",
     "tenants-label", "tenants-delete", "tenants-list", "tenants-purge",
@@ -1602,6 +1602,9 @@ def render():
         if route["source"] == "server/src/apps/identity/views/tenant_administration.rs":
             # Only a browser Mapping context can be a Tenant Administrator.
             uri = path.replace("{subject}", "alice")
+            if route["name"] == "tenant-cache-diagnostics":
+                add(endpoint, "Cache report rejects an invalid Run ID", 400,
+                    path=uri + "?run=invalid", headers=actor)
             body = (
                 json.dumps({"remote_runs_may_create": False})
                 if method == "PUT" and path.endswith("/subnode-limits")
@@ -1631,7 +1634,7 @@ def render():
                 add(endpoint, "Typed resource IDs reject invalid UUIDs", 400,
                     path=uri.replace("{id}", "not-a-uuid"), headers=actor,
                     body=body, immutable=method != "GET")
-            elif route["query_parameters"]:
+            elif route["query_parameters"] and route["name"] != "tenant-cache-diagnostics":
                 add(endpoint, "Paging rejects nonnumeric offsets", 400,
                     path=uri + "?offset=invalid", headers=actor)
             continue
