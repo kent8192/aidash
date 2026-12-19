@@ -5,7 +5,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub mod estimate;
 pub mod reasoning;
 pub mod responses;
 pub mod usage;
@@ -244,7 +243,9 @@ pub struct ModelRequest {
 	pub tools: Vec<ToolSpec>,
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub provider_tools: Vec<crate::tool::provider_tools::PinnedTool>,
-	pub max_output_tokens: u32,
+	/// Only explicit protocol limits, such as MCP Sampling.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub max_output_tokens: Option<u32>,
 	/// Structured-output schema for non-tool requests such as the Summary
 	/// Stage. Absent for ordinary inference, whose body stays unchanged.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,17 +281,6 @@ pub struct ModelRequest {
 	/// serialized, so the request metadata and inference digest keep their bytes.
 	#[serde(skip)]
 	pub routing_run: Option<uuid::Uuid>,
-	/// Set for Agents that opted into a Context Policy, whose recovery alone
-	/// may reduce context: OpenRouter then receives `transforms: []`. Prune-only
-	/// requests keep the provider default; omitted when false, so their
-	/// request metadata and inference digests keep their bytes.
-	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
-	pub disable_provider_transforms: bool,
-	/// The Run step's Estimate Snapshot (ADR 0017). Requests built outside a
-	/// Run step keep the conservative byte estimate. Never serialized, so the
-	/// request metadata and inference digest keep their bytes.
-	#[serde(skip)]
-	pub estimate: estimate::EstimateSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -607,7 +597,7 @@ impl ContentPart {
 
 	/// Transport framing of this part with any encoded media payload left
 	/// empty, so estimates keep the array shape without counting base64 bytes.
-	fn estimate_frame(&self) -> Value {
+	fn part_frame(&self) -> Value {
 		match self {
 			Self::Text(_) => self.openrouter(),
 			Self::Image { media_type, .. } | Self::EncodedImage { media_type, .. } => {
@@ -718,74 +708,14 @@ pub fn generated_file_media_type(path: &str, prefix: &[u8]) -> Option<&'static s
 	})
 }
 
-/// Conservative provider-side image token estimate shared by inference and embeddings.
-pub fn image_token_allowance(byte_len: usize) -> Option<usize> {
-	4096usize.checked_add(byte_len.div_ceil(256))
-}
-
 /// A five-minute provider cache breakpoint, the provider default (ADR 0019).
 pub fn cache_control() -> Value {
 	json!({"type":"ephemeral"})
 }
 
 impl ModelRequest {
-	fn media_tokens(parts: &[ContentPart]) -> usize {
-		parts.iter().fold(0_usize, |total, part| {
-			total.saturating_add(match part {
-				ContentPart::Text(_) => 0,
-				ContentPart::Image { bytes, .. } => {
-					image_token_allowance(bytes.len()).unwrap_or(usize::MAX)
-				}
-				ContentPart::EncodedImage { size, .. } => {
-					image_token_allowance(*size).unwrap_or(usize::MAX)
-				}
-				ContentPart::Audio { bytes, .. } => {
-					1024_usize.saturating_add(bytes.len().div_ceil(16))
-				}
-			})
-		})
-	}
-
-	/// Space added to a media-free Native request by these parts,
-	/// including text labels, media part framing, and the conservative
-	/// provider-side media token allowance.
-	pub fn content_parts_reservation(
-		parts: &[ContentPart],
-		input_format: InputFormat,
-	) -> Result<usize> {
-		if parts.is_empty() {
-			return Ok(0);
-		}
-		if input_format == InputFormat::Responses {
-			let request = Self {
-				input_format,
-				context: ModelContext::Native(crate::projection::native::native_context(
-					&crate::context::Context::default(),
-					&Value::Null,
-				)),
-				..Self::default()
-			};
-			let before = request.estimate_body(&[])?;
-			let after = request.estimate_body(parts)?;
-			return Ok(after
-				.to_string()
-				.len()
-				.saturating_sub(before.to_string().len())
-				.saturating_add(Self::media_tokens(parts)));
-		}
-		let mut reserved = 64_usize.saturating_add(Self::media_tokens(parts));
-		// Array/text framing replaces a plain context string; media parts keep
-		// their framing but not their encoded payload bytes. Native sends text
-		// labels inside a data envelope, escaped once more.
-		for part in parts {
-			let frame = crate::projection::native::media_part(part.estimate_frame());
-			reserved = reserved.saturating_add(frame.to_string().len().saturating_add(1));
-		}
-		Ok(reserved)
-	}
-
 	/// Canonical Chat payload, shared by Chat transport and accounting.
-	/// Responses accounting measures [`responses::estimate_input_body`], which
+	/// Responses accounting measures [`responses::projection_input_body`], which
 	/// covers both Responses transports.
 	/// Context is encoded as message text, including its JSON escaping. A salted
 	/// request's Tenant Cache Salt is prepended by the transport adapter only.
@@ -812,11 +742,10 @@ impl ModelRequest {
 		body
 	}
 
-	fn estimate_body(&self, parts: &[ContentPart]) -> Result<Value> {
+	fn projection_frame(&self, parts: &[ContentPart]) -> Result<Value> {
 		let mut body = match self.input_format {
 			InputFormat::Chat => {
-				let mut body =
-					self.body(parts.iter().map(ContentPart::estimate_frame), true, false);
+				let mut body = self.body(parts.iter().map(ContentPart::part_frame), true, false);
 				for message in body["messages"].as_array_mut().into_iter().flatten() {
 					if let Some(object) = message.as_object_mut() {
 						object.remove(crate::projection::native::EXPOSURE_KEY);
@@ -825,7 +754,7 @@ impl ModelRequest {
 				body
 			}
 			InputFormat::Responses => {
-				responses::estimate_input_body(self, parts.iter().map(ContentPart::estimate_frame))?
+				responses::projection_input_body(self, parts.iter().map(ContentPart::part_frame))?
 			}
 		};
 		// The durable id is resolved only at send time; reserve its maximum wire size now.
@@ -896,86 +825,11 @@ impl ModelRequest {
 		body
 	}
 
-	/// The Request Estimate under this request's Estimate Snapshot. It is
-	/// never above the byte estimate and never the provider's own count.
-	/// Completion tokens and framing are reserved in the same unit at every gate.
-	pub fn estimated_total_tokens(&self) -> usize {
-		self.estimate.tokens(&self.byte_estimate())
-	}
-
-	pub fn estimated_total_tokens_with_parts(&self, parts: &[ContentPart]) -> usize {
-		self.estimate.tokens(&self.byte_estimate_with_parts(parts))
-	}
-
-	/// The labeled Request Estimate recorded with the Inference Attempt.
-	pub fn request_estimate(&self) -> usage::RequestEstimate {
-		self.estimate.request_estimate(&self.byte_estimate())
-	}
-
-	/// Measure this same request with a separate, frozen snapshot without
-	/// changing execution estimates, prompts, fitting or compaction decisions.
-	pub fn request_estimate_with_snapshot(
-		&self,
-		snapshot: &estimate::EstimateSnapshot,
-	) -> Option<usage::RequestEstimate> {
-		snapshot.usable().then(|| {
-			snapshot
-				.request_estimate(&self.byte_estimate_for_snapshot(&self.content_parts, snapshot))
-		})
-	}
-
-	/// Conservative UTF-8 byte estimate, split by unit.
-	pub fn byte_estimate(&self) -> estimate::ByteEstimate {
-		self.byte_estimate_with_parts(&self.content_parts)
-	}
-
-	pub fn byte_estimate_with_parts(&self, parts: &[ContentPart]) -> estimate::ByteEstimate {
-		self.byte_estimate_for_snapshot(parts, &self.estimate)
-	}
-
-	fn byte_estimate_for_snapshot(
-		&self,
-		parts: &[ContentPart],
-		snapshot: &estimate::EstimateSnapshot,
-	) -> estimate::ByteEstimate {
-		// Infallible fitting rejects malformed input even under calibration.
-		// Admission and validation return the original serialization error.
-		self.checked_byte_estimate(parts, snapshot)
-			.unwrap_or(estimate::ByteEstimate {
-				media: usize::MAX,
-				..Default::default()
-			})
-	}
-
-	fn checked_byte_estimate(
-		&self,
-		parts: &[ContentPart],
-		snapshot: &estimate::EstimateSnapshot,
-	) -> Result<estimate::ByteEstimate> {
-		// Base64 is a transport encoding, not text for the model tokenizer.
-		// Keep the transmitted array framing, excluding only encoded media
-		// payload bytes, and reserve a bounded media estimate.
-		// Chat estimates always count cache breakpoint framing, so whether a
-		// step carries breakpoints never changes a fitting decision (ADR 0019).
-		let body = self.estimate_body(parts)?;
-		let salt = if self.cache_scope.is_some() {
-			crate::projection::CACHE_SALT_LINE_RESERVE
-		} else {
-			0
-		};
-		// A tokenized snapshot counts the same body, so the count covers
-		// exactly the text the byte basis measures (ADR 0017).
-		let tokenized = snapshot
-			.encoding()
-			.and_then(|encoding| encoding.count_body(&body))
-			.map(|tokens| tokens.saturating_add(salt));
-		Ok(estimate::ByteEstimate {
-			basis: body.to_string().len().saturating_add(salt),
-			media: Self::media_tokens(parts),
-			output: self.max_output_tokens as usize,
-			framing: estimate::FRAMING_RESERVE,
-			tokenized,
-		})
+	/// UTF-8 projection size, excluding binary payloads and output capacity.
+	pub fn projection_bytes(&self) -> usize {
+		self.projection_frame(&self.content_parts)
+			.map(|body| body.to_string().len())
+			.unwrap_or(usize::MAX)
 	}
 
 	pub fn validate(&self) -> Result<()> {
@@ -987,7 +841,7 @@ impl ModelRequest {
 			}
 		}
 		if self.input_format == InputFormat::Responses {
-			self.estimate_body(&self.content_parts)?;
+			self.projection_frame(&self.content_parts)?;
 		}
 		if self.cache_breakpoints && !self.context.caches() {
 			return Err(Error::Invalid(
@@ -1000,43 +854,6 @@ impl ModelRequest {
 		// Run admission enforces the model's declared limits and the worker budget.
 		for part in &self.content_parts {
 			part.validate()?;
-		}
-		Ok(())
-	}
-}
-
-impl ModelRequest {
-	pub fn ensure_fits(&self, window: usize) -> Result<()> {
-		self.ensure_fits_with_parts(window, &self.content_parts)
-	}
-	/// Fit the provider's maximum output to the space left after the estimated input.
-	/// Sampling also supplies the MCP server's requested maximum.
-	pub fn fit_output(&mut self, window: usize, cap: usize) -> Result<usize> {
-		self.max_output_tokens = 0;
-		// Surface an oversized or malformed input with the estimator's own error.
-		self.ensure_fits(window)?;
-		let room = window.saturating_sub(self.estimated_total_tokens());
-		let output = cap.min(room).min(u32::MAX as usize);
-		if output == 0 {
-			return Err(Error::Invalid(
-				"model input leaves no room for a response in the context window".into(),
-			));
-		}
-		self.max_output_tokens = output as u32;
-		self.ensure_fits(window)?;
-		Ok(output)
-	}
-	pub fn ensure_fits_with_parts(&self, window: usize, parts: &[ContentPart]) -> Result<()> {
-		let bytes = self.checked_byte_estimate(parts, &self.estimate)?;
-		Self::check_estimate(window, self.max_output_tokens, self.estimate.tokens(&bytes))
-	}
-	fn check_estimate(window: usize, max_output_tokens: u32, estimated: usize) -> Result<()> {
-		if estimated > window {
-			return Err(Error::Invalid(format!(
-				"model request exceeds context window: estimated total {estimated}, window {window}, output reserve {}, framing reserve {}",
-				max_output_tokens,
-				estimate::FRAMING_RESERVE
-			)));
 		}
 		Ok(())
 	}
@@ -1120,8 +937,7 @@ mod admission_tests;
 mod cache_breakpoint_tests;
 #[cfg(test)]
 mod encoded_image_tests;
-#[cfg(test)]
-mod fit_output_tests;
+
 #[cfg(test)]
 mod in_history_tests;
 #[cfg(test)]

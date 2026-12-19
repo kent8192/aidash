@@ -428,7 +428,11 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 	) -> aidash_application::Result<Option<DateTime<Utc>>> {
 		// Terminal statuses the harness treats as ending a team wait.
 		const ENDING: [&str; 5] = ["COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "BLOCKED"];
-		let mut reasons = Condition::any().add(Expr::col("reason").like("duty_event:%"));
+		// Retry Interventions are already routed to this task's creator or
+		// delegator. A Work Queue item need not be in the plan wait set.
+		let mut reasons = Condition::any()
+			.add(Expr::col("reason").like("context_retry_exhausted:%"))
+			.add(Expr::col("reason").like("duty_event:%"));
 		for task in tasks {
 			for status in ENDING {
 				reasons =
@@ -472,6 +476,7 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.cond_where(
 				Condition::any()
 					.add(Expr::col("reason").like("thread_task:%"))
+					.add(Expr::col("reason").like("context_retry_exhausted:%"))
 					.add(Expr::col("reason").like("duty_event:%")),
 			)
 			.order_by(Alias::new("generation"), Order::Asc)

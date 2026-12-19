@@ -65,6 +65,28 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 		.unwrap();
 	let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
 	match value.get("test").and_then(Value::as_str) {
+		Some("context") => {
+			return (
+				StatusCode::BAD_REQUEST,
+				Json(json!({"error":{"code":"context_length_exceeded", "message":CANARY}})),
+			)
+				.into_response();
+		}
+		Some("payload") => {
+			return (
+				StatusCode::BAD_REQUEST,
+				Json(json!({"error":{"message":format!("Image too large {CANARY}")}})),
+			)
+				.into_response();
+		}
+		Some("bare") => return (StatusCode::PAYLOAD_TOO_LARGE, CANARY).into_response(),
+		Some("uncertain") => {
+			return (
+				StatusCode::BAD_GATEWAY,
+				Json(json!({"error":{"code":"context_length_exceeded","message":CANARY}})),
+			)
+				.into_response();
+		}
 		Some("error") => {
 			return (
 				StatusCode::BAD_REQUEST,
@@ -199,7 +221,8 @@ impl Fixture {
 			},
 			ops: vec![Operation::Chat, Operation::Discovery, Operation::Embeddings],
 			model: "author/model".into(),
-			max_output_tokens: 10,
+			output_limit: None,
+			max_output_tokens: Some(10),
 			cache_breakpoints: false,
 			hosts: vec![],
 		}
@@ -284,7 +307,7 @@ async fn memory_retention_discovery_returns_only_the_signed_model() {
 	let uri = "/api/v1/models/user";
 	let mut claims = f.claims();
 	claims.ops = vec![Operation::Discovery];
-	claims.max_output_tokens = 1;
+	claims.max_output_tokens = Some(1);
 	let refused = f.request(&claims, "GET", uri, Value::Null).await;
 	assert_eq!(refused.status(), 403);
 	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
@@ -320,7 +343,7 @@ async fn discovery_without_a_model_fails_closed_before_key_lookup() {
 }
 
 #[tokio::test]
-async fn chat_rejects_provider_executed_tools_and_plugins_but_preserves_function_tools() {
+async fn chat_rejects_unsigned_tools_and_plugin_overrides_but_preserves_function_tools() {
 	let f = Fixture::new().await;
 	for (field, value) in [
 		("tools", json!([{"type":"openrouter:web_search"}])),
@@ -334,6 +357,25 @@ async fn chat_rejects_provider_executed_tools_and_plugins_but_preserves_function
 		("tools", json!({"type":"function"})),
 		("tools", Value::Null),
 		("plugins", json!([{"id":"web"}])),
+		("plugins", json!([{"id":"context-compression"}])),
+		(
+			"plugins",
+			json!([{"id":"context-compression","enabled":true}]),
+		),
+		(
+			"plugins",
+			json!([{"id":"context-compression","enabled":false,"other":false}]),
+		),
+		(
+			"plugins",
+			json!([{"id":"context-compression","enabled":false},{"id":"web"}]),
+		),
+		(
+			"plugins",
+			json!([{"id":"context-compression","enabled":false},{"id":"context-compression","enabled":false}]),
+		),
+		("transforms", json!(["middle-out"])),
+		("truncation", json!("auto")),
 		("plugins", json!([])),
 		("plugins", Value::Null),
 	] {
@@ -1443,6 +1485,31 @@ async fn sanitized_errors_and_audits_omit_canary_and_disconnects_are_audited() {
 }
 
 #[tokio::test]
+async fn known_size_rejections_are_classified_without_exposing_provider_errors() {
+	let f = Fixture::new().await;
+	for (mode, status, class) in [
+		("context", 400, "provider_context_overflow"),
+		("payload", 413, "provider_payload_too_large"),
+		("bare", 413, "provider_payload_too_large"),
+		("uncertain", 502, "uncertain_failure"),
+	] {
+		let mut request = chat();
+		request["test"] = json!(mode);
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", request)
+			.await;
+		assert_eq!(response.status(), status);
+		let body = json_body(response).await;
+		assert!(!body.to_string().contains(CANARY));
+		assert_eq!(body["error"]["class"], class);
+		if class != "uncertain_failure" {
+			assert_eq!(body["error"]["code"], class);
+		}
+	}
+	assert!(!f.logs.0.lock().unwrap().join("").contains(CANARY));
+}
+
+#[tokio::test]
 async fn unavailable_version_and_body_limits_fail_closed() {
 	let f = Fixture::new().await;
 	f.source.unavailable.store(true, Ordering::SeqCst);
@@ -1450,7 +1517,9 @@ async fn unavailable_version_and_body_limits_fail_closed() {
 		.request(&f.claims(), "POST", "/api/v1/chat/completions", chat())
 		.await;
 	assert_eq!(r.status(), 403);
-	assert_eq!(json_body(r).await["error"]["code"], "capability_credential");
+	let denial = json_body(r).await;
+	assert_eq!(denial["error"]["code"], "capability_credential");
+	assert_eq!(denial["error"]["class"], "capability_violation");
 	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
 	f.source.unavailable.store(false, Ordering::SeqCst);
 	let mut body = chat();
@@ -1458,11 +1527,22 @@ async fn unavailable_version_and_body_limits_fail_closed() {
 	let r = f
 		.request(&f.claims(), "POST", "/api/v1/chat/completions", body)
 		.await;
-	assert_eq!(r.status(), 403);
+	assert_eq!(r.status(), 413);
 	assert_eq!(
 		json_body(r).await["error"]["code"],
-		"capability_claim_violation"
+		"broker_request_body_too_large"
 	);
+	let broken = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+		std::io::Error::other(CANARY),
+	)]));
+	let r = f
+		.request_body(&f.claims(), "POST", "/api/v1/chat/completions", broken)
+		.await;
+	assert_eq!(r.status(), 502);
+	let body = json_body(r).await;
+	assert_eq!(body["error"]["class"], "uncertain_failure");
+	assert!(!body.to_string().contains(CANARY));
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
 	let mut body = chat();
 	body["input"] = json!("x".repeat(REQUEST_LIMIT));
 	let r = f
@@ -1510,7 +1590,8 @@ async fn cache_expiry_and_token_bucket_refill_are_bounded() {
 		},
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
-		max_output_tokens: 10,
+		output_limit: None,
+		max_output_tokens: Some(10),
 		cache_breakpoints: false,
 		hosts: vec![],
 	};
@@ -1550,7 +1631,7 @@ fn decision_claims(f: &Fixture) -> Claims {
 	let mut claims = f.claims();
 	claims.ops = vec![Operation::Decision];
 	claims.model = "typesafe/jev-1.13".into();
-	claims.max_output_tokens = 0;
+	claims.max_output_tokens = Some(0);
 	claims
 }
 fn decision() -> Value {
@@ -2328,8 +2409,9 @@ async fn warning_child_and_search_caps_are_checked_before_forwarding() {
 			max_tool_calls: 3,
 		});
 		let mut body = chat();
-		let cap = body.as_object_mut().unwrap().remove("max_tokens").unwrap();
-		body["max_output_tokens"] = cap;
+		claims.output_limit = Some(aidash_capability::OutputLimit::ModelDefault);
+		claims.max_output_tokens = None;
+		body.as_object_mut().unwrap().remove("max_tokens");
 		body["input"] = json!([]);
 		aidash_domain::tool::provider_tools::append(&mut body, &[pinned]);
 		let mut changed = body.clone();
@@ -2353,5 +2435,81 @@ async fn warning_child_and_search_caps_are_checked_before_forwarding() {
 				.status(),
 			200
 		);
+	}
+}
+
+#[tokio::test]
+async fn signed_limits_require_exactly_the_authorized_wire_mode() {
+	use aidash_capability::OutputLimit;
+	let f = Fixture::new().await;
+	for (path, field) in [
+		("/api/v1/chat/completions", "max_tokens"),
+		("/api/v1/responses", "max_output_tokens"),
+	] {
+		let mut claims = f.claims();
+		let mut ordinary = chat();
+		ordinary.as_object_mut().unwrap().remove("max_tokens");
+		ordinary["plugins"] = json!([{"id":"context-compression","enabled":false}]);
+		if field == "max_output_tokens" {
+			ordinary["input"] = json!([]);
+			ordinary["truncation"] = json!("disabled");
+		} else {
+			ordinary["transforms"] = json!([]);
+		}
+		// A pre-upgrade token with only the numeric claim must still enforce
+		// the original finite limit on both APIs.
+		for (limit, status) in [(None, 403), (Some(10), 200), (Some(11), 403)] {
+			let mut body = ordinary.clone();
+			if let Some(n) = limit {
+				body[field] = json!(n);
+			}
+			assert_eq!(
+				f.request(&claims, "POST", path, body).await.status(),
+				status
+			);
+		}
+		claims.ops = vec![Operation::Chat];
+		claims.max_output_tokens = None;
+		for alias in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+			if alias == field {
+				continue;
+			}
+			for mode in [OutputLimit::Capped(10), OutputLimit::ModelDefault] {
+				claims.output_limit = Some(mode);
+				let mut bad = ordinary.clone();
+				if mode == OutputLimit::Capped(10) {
+					bad[field] = json!(1);
+				}
+				bad[alias] = json!(1);
+				assert_eq!(
+					f.request(&claims, "POST", path, bad).await.status(),
+					403,
+					"{path} {mode:?} {alias}"
+				);
+			}
+		}
+		for (mode, value, allowed) in [
+			(OutputLimit::ModelDefault, None, true),
+			(OutputLimit::ModelDefault, Some(json!(1)), false),
+			(OutputLimit::ModelDefault, Some(Value::Null), false),
+			(OutputLimit::Capped(10), None, false),
+			(OutputLimit::Capped(10), Some(json!(0)), false),
+			(OutputLimit::Capped(10), Some(json!(1)), true),
+			(OutputLimit::Capped(10), Some(json!(10)), true),
+			(OutputLimit::Capped(10), Some(json!(11)), false),
+		] {
+			claims.output_limit = Some(mode);
+			let mut input = ordinary.clone();
+			if let Some(limit) = value {
+				input[field] = limit;
+			}
+			let response = f.request(&claims, "POST", path, input).await;
+			assert_eq!(
+				response.status().as_u16(),
+				if allowed { 200 } else { 403 },
+				"{path} {:?}",
+				claims.output_limit
+			);
+		}
 	}
 }

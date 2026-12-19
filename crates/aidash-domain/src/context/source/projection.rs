@@ -167,7 +167,7 @@ pub(crate) fn fit(request: &mut ModelRequest, contributions: &[SourceContributio
 		.iter()
 		.filter(|item| declared_present(request, item))
 		.collect::<Vec<_>>();
-	if candidates.is_empty() || request.estimated_total_tokens() <= window {
+	if candidates.is_empty() || request.projection_bytes() <= window {
 		return;
 	}
 	let original = request.clone();
@@ -182,7 +182,7 @@ pub(crate) fn fit(request: &mut ModelRequest, contributions: &[SourceContributio
 		proposal.insert(item.identity.key());
 		let mut candidate = original.clone();
 		retain(&mut candidate, &proposal);
-		if candidate.estimated_total_tokens() <= window {
+		if candidate.projection_bytes() <= window {
 			selected = proposal;
 			*request = candidate;
 		}

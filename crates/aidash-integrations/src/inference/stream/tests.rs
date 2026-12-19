@@ -281,6 +281,11 @@ fn streamed_rejections_require_context_evidence_for_recovery(
 	// Assert: transport size alone never proves context exhaustion.
 	if overflow {
 		assert!(matches!(result, Err(Error::ContextOverflow)));
+	} else if status == 413 {
+		assert!(matches!(
+			result,
+			Err(Error::ProviderInputTooLarge { status: 413, .. })
+		));
 	} else {
 		assert!(
 			matches!(result, Err(Error::ProviderRejected { status: actual, .. }) if actual == status)
@@ -912,7 +917,42 @@ fn a_reused_reasoning_index_with_another_type_is_a_new_entry() {
 fn a_size_refusal_inside_a_stream_is_kept_for_the_provider_to_name() {
 	let error = rejected(&json!({"message":"Image file size exceeds the maximum allowed size"}));
 	assert!(
-		matches!(&error, Error::ProviderRejected { reason, .. } if reason.starts_with("provider_input_too_large")),
+		matches!(&error, Error::ProviderInputTooLarge { reason, .. } if reason=="Image file size exceeds the maximum allowed size"),
 		"{error:?}"
 	);
+}
+
+#[rstest::rstest]
+#[case::terminal_only(true, false)]
+#[case::accounting_only(false, true)]
+fn native_window_exhaustion_bills_a_partial_stream_without_accepting_calls(
+	#[case] on_terminal: bool,
+	#[case] on_accounting: bool,
+) {
+	let mut end = finish("length");
+	let mut totals = accounting("length");
+	if on_terminal {
+		end["choices"][0]["native_finish_reason"] = json!("model_context_window_exceeded");
+	}
+	if on_accounting {
+		totals["choices"][0]["native_finish_reason"] = json!("model_context_window_exceeded");
+	}
+	let chunks = [
+		delta(json!({"content":"partial"})),
+		delta(
+			json!({"tool_calls":[{"index":0,"id":"cut","function":{"name":"write","arguments":"{"}}]}),
+		),
+		end,
+		totals,
+	];
+	let error = assemble(&sse(&chunks, true), 7, 1_048_576).0.unwrap_err();
+	let response = error.terminal_usage().unwrap();
+	assert_eq!(response.text, "partial");
+	assert_eq!(response.reported.input_tokens, Some(12));
+	assert_eq!(response.reported.output_tokens, Some(7));
+	assert!(response.tool_calls.is_empty());
+	assert!(matches!(
+		error.settled(),
+		Error::Context(aidash_domain::context::recovery::Failure::ModelContextWindowExceeded)
+	));
 }

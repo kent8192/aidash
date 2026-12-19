@@ -6470,7 +6470,16 @@ async fn card_pass(
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
 	batch::retry!(async {
-		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+		// Item judgment can re-enter settlement during a tool call. Keep
+		// that future out of the surrounding journal and worker frames.
+		Box::pin(subnode_pass_once(
+			f,
+			scope,
+			root_thread_id,
+			creator_run_id,
+			evaluate_at,
+		))
+		.await
 	})
 	.await
 }
@@ -6565,7 +6574,13 @@ async fn subnode_pass_once(
 	for (key, delivery) in dispatches {
 		dispatch_node(f, &creator_run, root_thread_id, key, delivery).await?;
 	}
-	judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await?;
+	Box::pin(judge::settle_ready_items(
+		f,
+		scope,
+		root_thread_id,
+		evaluate_at.is_some(),
+	))
+	.await?;
 	Ok(())
 }
 

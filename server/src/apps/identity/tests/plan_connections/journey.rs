@@ -105,7 +105,7 @@ fn projected_request(run: &aidash_domain::Run) -> ModelRequest {
 			description: "Read a file".into(),
 			parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
 		}],
-		max_output_tokens: 1024,
+		max_output_tokens: None,
 		cache_scope: Some(aidash_domain::projection::CacheScope {
 			tenant: "alpha".into(),
 			key_version: 1,

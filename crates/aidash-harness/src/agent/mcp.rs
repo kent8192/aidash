@@ -484,8 +484,10 @@ impl Executor<'_> {
 					.get_for_run(run, &call.agent.model.id, &call.agent.model.version)
 					.await?;
 				let model = super::run_model_config(run, model_entry.config)?;
-				let sample =
-					SamplingRequest::parse(&request.params, model.provider_max_output_tokens)?;
+				let sample = SamplingRequest::parse(
+					&request.params,
+					model.provider_max_output_tokens.unwrap_or(u32::MAX),
+				)?;
 				if let Some(saved) = self
 					.environment
 					.store()
@@ -652,19 +654,15 @@ impl Executor<'_> {
 		}
 		call.guard.inference().await?;
 		model.reasoning_effort = Some(aidash_domain::model::ReasoningEffort::None);
-		let mut request = ModelRequest {
+		let request = ModelRequest {
 			instructions: sample.system_prompt,
 			input_format: aidash_domain::provider::InputFormat::for_model(&model),
 			context: ModelContext::Sampling(SamplingContext {
 				sampling_messages: sample.messages,
 			}),
-			max_output_tokens: sample.max_tokens,
-			disable_provider_transforms: true,
+			max_output_tokens: Some(sample.max_tokens),
 			..Default::default()
 		};
-		request
-			.fit_output(model.context_window, sample.max_tokens as usize)
-			.map_err(|_| Error::Invalid("MCP_SAMPLING_REQUEST_LIMIT".into()))?;
 		let model_call = aidash_domain::model_call::Dispatch::new(
 			aidash_domain::model_call::Purpose::McpSampling,
 			&request,
@@ -690,9 +688,6 @@ impl Executor<'_> {
 					model_call: Some(model_call),
 					requested_route: model.provider_route.as_ref().map(|route| route.tag.clone()),
 					// Sampling does not render the Run's context projection.
-					shadow_estimates: Vec::new(),
-					estimate: request.request_estimate(),
-					calibration_sample: false,
 					cache_identity: None,
 				},
 			)

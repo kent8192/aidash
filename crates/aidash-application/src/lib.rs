@@ -233,9 +233,14 @@ pub enum Error {
 	/// transport and never answered by a Provider Credential.
 	#[error("{0}")]
 	Plan(#[from] aidash_domain::plan_connections::Failure),
-	/// Provider-proven Context Overflow. Only this enters compact-and-retry.
+	/// A provider-proven input overflow may require a Summary.
 	#[error("the provider reported that the request exceeded its context window")]
 	ContextOverflow,
+	#[error("The Enterprise Broker rejected the request body before sending it to the provider")]
+	BrokerRequestBodyTooLarge,
+	/// A payload-size rejection requires fewer bytes and skips the Summary Stage.
+	#[error("{reason}")]
+	ProviderInputTooLarge { status: u16, reason: String },
 	/// A stored Binding snapshot pins a retired Projection Version or Harness Contract.
 	#[error("PROJECTION_RETIRED: {0}")]
 	ProjectionRetired(String),
@@ -353,9 +358,23 @@ impl Error {
 		}
 	}
 
+	/// Pre-inference size refusals release the reservation and carry no usage.
+	pub fn input_rejection(&self) -> Option<aidash_domain::context::recovery::InputRejection> {
+		use aidash_domain::context::recovery::InputRejection;
+		match self {
+			Self::ProviderInputTooLarge { .. } => Some(InputRejection::ProviderInputTooLarge),
+			Self::BrokerRequestBodyTooLarge => Some(InputRejection::BrokerRequestBodyTooLarge),
+			Self::ContextOverflow => Some(InputRejection::ContextOverflow),
+			_ => None,
+		}
+	}
+
 	/// The provider answered with a refusal, including a Throttle.
 	pub fn provider_refused(&self) -> bool {
-		matches!(self, Self::ProviderRejected { .. }) || self.provider_throttle().is_some()
+		matches!(
+			self,
+			Self::ProviderRejected { .. } | Self::ProviderInputTooLarge { .. }
+		) || self.provider_throttle().is_some()
 	}
 
 	/// Billable usage of a completed provider call, including a terminal one.

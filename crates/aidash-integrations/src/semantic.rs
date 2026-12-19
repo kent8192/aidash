@@ -124,7 +124,7 @@ pub async fn embed_input(
 		provider_tools: vec![],
 		model: config.model.clone(),
 		operations: vec![Operation::Embeddings],
-		max_output_tokens: 1,
+		max_output_tokens: Some(1),
 		cache_breakpoints: false,
 		call: None,
 		hosts: vec![],

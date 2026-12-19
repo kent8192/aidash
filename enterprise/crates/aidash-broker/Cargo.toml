@@ -25,6 +25,7 @@ async-stream = "0.3"
 axum = "0.8"
 base64 = "0.22"
 futures-util.workspace = true
+http-body-util = "0.1"
 percent-encoding = "2"
 reqwest = { version = "0.13", default-features = false, features = [
   "json",

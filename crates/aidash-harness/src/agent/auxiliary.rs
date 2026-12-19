@@ -71,9 +71,7 @@ impl Executor<'_> {
 						.provider_route
 						.as_ref()
 						.map(|route| route.tag.clone()),
-					estimate: request.request_estimate(),
-					shadow_estimates: Vec::new(),
-					calibration_sample: false,
+
 					cache_identity: None,
 				},
 			)

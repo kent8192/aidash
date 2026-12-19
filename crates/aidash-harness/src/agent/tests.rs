@@ -9,13 +9,14 @@ use aidash_domain::context::sources::{RetrievalKey, RetrievalScope};
 use aidash_domain::exposure::{
 	CapabilityKind, DirectSkill, ExposureState, ExposureUpdate, Loaded, SkillOriginKind,
 };
+use aidash_domain::projection::ProjectionVersion;
 use aidash_domain::provider::ModelContext;
 use aidash_domain::provider::progress::{
 	FLUSH_INTERVAL, InferenceProgress, MAX_PENDING_BYTES, MAX_PROGRESS_ITEM_BYTES,
 };
 use aidash_domain::provider::{
 	ContentPart, ModelRequest, ModelResponse, ToolCall, ToolSpec,
-	usage::{EstimateConfidence, ReportedUsage, UsageDispatch, UsageOutcome},
+	usage::{ReportedUsage, UsageDispatch, UsageOutcome},
 };
 use aidash_domain::registry::bindings::{
 	BindingOrigin, DEFAULT_TOOLS, EXPOSURE_TOOLS, Narrowing, QualifiedRef, REQUIRED_TOOLS,
@@ -195,7 +196,6 @@ struct State {
 	compaction_threshold: Option<Value>,
 	/// Attempt identifiers of summary reservations, one per physical call.
 	summary_reservations: Mutex<Vec<Uuid>>,
-	summary_estimate_diagnostics: Option<Value>,
 	/// Provider scripts consumed one per inference; an empty queue answers at once.
 	scripts: Mutex<VecDeque<Vec<Step>>>,
 	attempts: Mutex<Vec<(InferenceAttemptId, Vec<ProgressOutcome>)>>,
@@ -256,8 +256,6 @@ struct State {
 	goal_verdicts: Mutex<Vec<aidash_domain::goal::VerdictRecord>>,
 	/// Input tokens the provider reports; 200 when unset.
 	reported_input_tokens: Option<u64>,
-	/// Calibration samples the store returns, newest first.
-	calibration: Mutex<Vec<aidash_domain::provider::estimate::CalibrationSample>>,
 	/// URL intents recorded beside the Run's Task and inputs.
 	url_intents: Vec<aidash_domain::research::intent::UrlIntent>,
 	/// What the environment lists for a Run's Agent Plugins; `None` means it has no plugin support.
@@ -384,11 +382,6 @@ impl Backend {
 		if self.0.plan_connection && id != "summarizer" {
 			config["plan_connection"] = json!("chatgpt");
 		}
-		if id == "summarizer"
-			&& let Some(diagnostics) = &self.0.summary_estimate_diagnostics
-		{
-			config["estimate_diagnostics"] = diagnostics.clone();
-		}
 		if self.0.explicit_cache_model {
 			// Only an OpenRouter route reached with a Provider Credential takes
 			// breakpoints; `openrouter` without a grant reads as a Keyless
@@ -473,14 +466,6 @@ impl ExecutionStore for Backend {
 				.collect(),
 			dropped: self.0.events_dropped.load(Ordering::Acquire),
 		})
-	}
-	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.estimate_pinned")
-			.await?;
-		// Native persistence returns the saved projection, whose Research
-		// history contains immutable references rather than provider payloads.
-		*run = serde_json::from_value(serde_json::to_value(&*run)?)?;
-		Ok(())
 	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
 		assert_eq!(token, self.0.token);
@@ -758,18 +743,6 @@ impl ExecutionStore for Backend {
 		}
 		usage.push((dispatch.clone(), None));
 		Ok(())
-	}
-	async fn calibration_samples(
-		&self,
-		upstream_model: &str,
-		_projection: aidash_domain::projection::ProjectionVersion,
-	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		assert_eq!(
-			self.entry("model").config["model_id"].as_str(),
-			Some(upstream_model)
-		);
-		self.record("calibration.samples");
-		Ok(self.0.calibration.lock().unwrap().clone())
 	}
 	async fn complete_usage_record(
 		&self,
@@ -1316,7 +1289,7 @@ impl ExecutionAuthority for Backend {
 	}
 	async fn human_message_media(
 		&self,
-		messages: &[(i64, Uuid, usize)],
+		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch> {
 		let _ = model;
@@ -1326,7 +1299,7 @@ impl ExecutionAuthority for Backend {
 		Ok(HumanMediaBatch {
 			references: Vec::new(),
 			parts: vec![],
-			through_seq: messages.first().map(|(seq, _, _)| *seq),
+			through_seq: messages.first().map(|(seq, _)| *seq),
 			has_more: true,
 		})
 	}
@@ -1591,10 +1564,6 @@ impl ExecutionEnvironment for Backend {
 		let _ = run;
 		Ok(16000)
 	}
-	async fn run_request_headroom(&self, run: &Run) -> Result<usize> {
-		let _ = run;
-		Ok(16000)
-	}
 	async fn url_intents(
 		&self,
 		_run: &Run,
@@ -1760,7 +1729,7 @@ impl ModelProvider for Backend {
 			});
 		}
 		if request.response_format.is_some() {
-			request.ensure_fits(1_000_000).unwrap();
+			request.validate().unwrap();
 			assert!(request.tools.is_empty());
 			self.record("summarizer.infer");
 			self.0.requests.lock().unwrap().push(request);
@@ -1802,7 +1771,7 @@ impl ModelProvider for Backend {
 				},
 			});
 		}
-		request.ensure_fits(self.0.summarizer_window).unwrap();
+		request.validate().unwrap();
 		self.record("provider.infer");
 		self.0.requests.lock().unwrap().push(request);
 		if self.0.stall_provider.load(Ordering::SeqCst) {
@@ -1997,7 +1966,6 @@ fn fixture() -> Fixture {
 		summarizer_window: 128_000,
 		compaction_threshold: None,
 		summary_reservations: Mutex::new(vec![]),
-		summary_estimate_diagnostics: None,
 		scripts: Mutex::new(VecDeque::new()),
 		attempts: Mutex::new(vec![]),
 		progress: Mutex::new(vec![]),
@@ -2053,7 +2021,6 @@ fn fixture() -> Fixture {
 		goal_replies: Mutex::new(VecDeque::new()),
 		goal_verdicts: Mutex::new(Vec::new()),
 		reported_input_tokens: None,
-		calibration: Mutex::new(vec![]),
 		url_intents: vec![],
 		plugin_listing: None,
 		plugin_listings: Default::default(),
@@ -2569,7 +2536,6 @@ async fn inference_rechecks_authority_and_settles_usage_before_accepting_output(
 		boundary,
 		[
 			"authority.inference",
-			"save",
 			"authority.auto_judging",
 			"save",
 			"authority.inference",
@@ -2612,15 +2578,9 @@ async fn successful_inference_completes_its_usage_record(mut fixture: Fixture) {
 		("model", "1.0.0")
 	);
 	assert_eq!(dispatch.projection_version, 3);
-	assert_eq!(dispatch.estimate.estimator, "bytes");
-	assert_eq!(
-		dispatch.estimate.confidence,
-		EstimateConfidence::Conservative
-	);
 	let RunState::ToolCall(state) = &fixture.run.state else {
 		panic!("inference must produce a tool-call state")
 	};
-	assert_eq!(dispatch.estimate.tokens, state.request_tokens as u64);
 	assert_eq!(dispatch.response_epoch, state.response_epoch);
 	assert_eq!(
 		*outcome,
@@ -2632,20 +2592,9 @@ async fn successful_inference_completes_its_usage_record(mut fixture: Fixture) {
 		}))
 	);
 }
-/// The durable context written after incomplete usage must stay readable by
-/// workers whose `ContextUsage` decoder rejects unknown fields.
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct PreviousContextUsage {
-	input_tokens: u64,
-	output_tokens: u64,
-	context_window: usize,
-	compactions: u32,
-}
 #[rstest]
 #[tokio::test]
-async fn incomplete_usage_keeps_the_durable_context_readable_by_older_workers(
+async fn incomplete_usage_keeps_missing_counts_unknown_in_the_durable_context(
 	mut fixture: Fixture,
 ) {
 	// Arrange
@@ -2658,8 +2607,7 @@ async fn incomplete_usage_keeps_the_durable_context_readable_by_older_workers(
 	// Assert
 	let writes = fixture.backend.0.writes.lock().unwrap();
 	let usage = serde_json::to_value(&writes.last().unwrap().1.context).unwrap()["usage"].clone();
-	serde_json::from_value::<PreviousContextUsage>(usage)
-		.expect("older workers decode the context usage");
+	assert_eq!(usage["output_tokens"], Value::Null);
 	let recorded = fixture.backend.0.usage.lock().unwrap();
 	let [(_, Some(UsageOutcome::Completed(reported)))] = recorded.as_slice() else {
 		panic!("one completed Usage Record")
@@ -2770,10 +2718,10 @@ async fn rejected_authority_never_accepts_or_persists_provider_output(
 			.lock()
 			.unwrap()
 			.iter()
-			.all(|(event, saved)| matches!(
-				event.as_str(),
-				"execution.estimate_pinned" | "execution.sources_observed"
-			) && saved.phase() == RunPhase::Thinking)
+			.all(
+				|(event, saved)| matches!(event.as_str(), "execution.sources_observed")
+					&& saved.phase() == RunPhase::Thinking
+			)
 	);
 	let calls = fixture.backend.0.calls.lock().unwrap();
 	assert_eq!(calls.contains(&"provider.infer"), resumed);
@@ -2977,7 +2925,6 @@ async fn ready_inference_and_completion_use_the_same_durable_executor(mut fixtur
 			.collect::<Vec<_>>(),
 		[
 			"execution.started",
-			"execution.estimate_pinned",
 			"execution.sources_observed",
 			"model.completed",
 			"execution.completed"
@@ -3373,7 +3320,7 @@ async fn long_model_windows_compact_at_the_harness_limit(
 	#[case] should_offload: bool,
 ) {
 	let mut fixture = fixture_with(|state| state.summarizer_window = model_window);
-	thinking_with_history(&mut fixture, 8);
+	thinking_with_history(&mut fixture, 32);
 	fixture.run.context.offload_reads.summary_pending = false;
 	for entry in &mut fixture.run.context.history {
 		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
@@ -3392,13 +3339,13 @@ async fn long_model_windows_compact_at_the_harness_limit(
 
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
-	let estimated = requests[0].estimated_total_tokens();
+	let estimated = requests[0].projection_bytes().div_ceil(4);
 	assert!(
 		estimated <= model_window.min(400_000),
 		"sent {estimated} estimated tokens"
 	);
 	if !should_offload {
-		assert!(estimated > 391_808, "sent {estimated} estimated tokens");
+		assert!(estimated > 380_000, "sent {estimated} estimated tokens");
 	}
 	assert_eq!(
 		fixture.run.context.usage.as_ref().unwrap().context_window,
@@ -3420,7 +3367,7 @@ async fn registered_compaction_threshold_leaves_the_provider_window_intact(
 		state.summarizer_window = 872_000;
 		state.compaction_threshold = threshold;
 	});
-	thinking_with_history(&mut fixture, 8);
+	thinking_with_history(&mut fixture, 32);
 	fixture.run.context.offload_reads.summary_pending = false;
 	for entry in &mut fixture.run.context.history {
 		if let ContextEvent::Tool { call, result, .. } = &mut entry.event
@@ -3439,7 +3386,7 @@ async fn registered_compaction_threshold_leaves_the_provider_window_intact(
 	}
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
-	assert_eq!(requests[0].estimated_total_tokens() > 400_000, !offloads);
+	assert_eq!(requests[0].projection_bytes() > 1_600_000, !offloads);
 	assert_eq!(
 		fixture.run.context.usage.as_ref().unwrap().context_window,
 		872_000
@@ -3460,7 +3407,7 @@ async fn manual_recompaction_truncation_needs_a_fresh_grant_for_a_smaller_turn_p
 	fixture.run.context.offload_reads.summary_pending = false;
 	for entry in &mut fixture.run.context.history {
 		match &mut entry.event {
-			ContextEvent::Assistant { text, .. } => *text = "a".repeat(2200),
+			ContextEvent::Assistant { text, .. } => *text = "a".repeat(8800),
 			ContextEvent::Tool { result, .. } => *result = json!("ok"),
 			_ => {}
 		}
@@ -3504,7 +3451,7 @@ async fn manual_recompaction_truncation_needs_a_fresh_grant_for_a_smaller_turn_p
 /// estimator puts the request far above 400,000 tokens, so every long-window
 /// model must prune it while a narrower model keeps its own fitting window.
 const LEDGER_BIG_PAGES: [usize; 5] = [1, 15, 30, 45, 60];
-const LEDGER_BIG_BYTES: usize = 150_000;
+const LEDGER_BIG_BYTES: usize = 600_000;
 const LEDGER_SMALL_BYTES: usize = 1_200;
 const LEDGER_CORRECTION: &str = "Correction: the budget is now BUDGET-USD=300. Keep EXCLUDE-VENDOR=Northwind and also EXCLUDE-VENDOR=Contoso.";
 
@@ -3597,7 +3544,7 @@ async fn long_cache_ledger_request_is_pruned_at_the_harness_limit(
 
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 1);
-	let estimated = requests[0].estimated_total_tokens();
+	let estimated = requests[0].projection_bytes().div_ceil(4);
 	assert!(
 		estimated <= fitting_window,
 		"sent {estimated} estimated tokens for a {model_window}-token window"
@@ -3615,8 +3562,8 @@ async fn long_cache_ledger_request_is_pruned_at_the_harness_limit(
 
 #[rstest]
 #[case::under_threshold(0, 0, false, false)]
-#[case::older_results_offload_first(3, 0, true, false)]
-#[case::newest_result_offloads_if_necessary(0, 270_000, true, true)]
+#[case::older_results_offload_first(15, 0, true, false)]
+#[case::rejected_request_offloads_newest_result(0, 1_470_000, true, true)]
 #[tokio::test]
 async fn long_context_preserves_the_newest_tool_result_when_it_fits(
 	#[case] old_turns: usize,
@@ -3647,7 +3594,19 @@ async fn long_context_preserves_the_newest_tool_result_when_it_fits(
 		}
 	}
 	let latest = fixture.run.context.history.last().unwrap().clone();
-
+	if newest_is_offloaded {
+		use context::recovery::{InputRejection, InputShape, RejectedInput};
+		let recovery = &mut fixture.run.context.recovery;
+		recovery.input_seq = fixture.run.observed_input_seq;
+		recovery.retry_limit = 2;
+		recovery.rejected.push(RejectedInput {
+			cause: InputRejection::ContextOverflow,
+			shape: InputShape {
+				text_bytes: 1_700_000,
+				..Default::default()
+			},
+		});
+	}
 	let token = fixture.backend.0.token;
 	let window = fixture.run.state.tool().unwrap().request_window;
 	Executor::new(&fixture.backend)
@@ -3676,7 +3635,7 @@ async fn long_context_preserves_the_newest_tool_result_when_it_fits(
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	assert_eq!(requests.len(), 2);
 	let request = &requests[1];
-	assert!(request.estimated_total_tokens() <= 400_000);
+	assert!(request.projection_bytes() <= 1_600_000);
 	assert_eq!(
 		serde_json::to_string(request)
 			.unwrap()
@@ -3711,7 +3670,7 @@ fn events(fixture: &Fixture) -> Vec<String> {
 
 #[rstest]
 #[tokio::test]
-async fn provider_overflow_retries_with_a_smaller_window_without_dispatching(mut fixture: Fixture) {
+async fn provider_overflow_never_resends_the_same_minimal_projection(mut fixture: Fixture) {
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.context_policy = Some(recovery_policy(false));
 	*state.overflows.lock().unwrap() = 2;
@@ -3719,8 +3678,8 @@ async fn provider_overflow_retries_with_a_smaller_window_without_dispatching(mut
 	advance_sources(&mut fixture).await.unwrap();
 	// The overflow saved only recovery state; no response or tool call exists.
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
-	assert_eq!(fixture.run.context.recovery.window_permille, 750);
-	assert_eq!(fixture.run.context.recovery.overflow_attempts, 1);
+	assert_eq!(fixture.run.context.recovery.rejected[0].shape.selected, 0);
+	assert_eq!(fixture.run.context.recovery.rejected.len(), 1);
 	assert_eq!(
 		events(&fixture).last().unwrap(),
 		"execution.context_overflow"
@@ -3729,17 +3688,12 @@ async fn provider_overflow_retries_with_a_smaller_window_without_dispatching(mut
 	assert!(matches!(
 		advance_sources(&mut fixture).await,
 		Err(Error::Context(
-			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted
+			aidash_domain::context::recovery::Failure::ContextUnreducible
 		))
 	));
 	let requests = fixture.backend.0.requests.lock().unwrap();
-	assert_eq!(requests.len(), 2);
-	// Only the Context Policy reduces context, never OpenRouter transforms.
-	assert!(
-		requests
-			.iter()
-			.all(|request| request.disable_provider_transforms)
-	);
+	assert_eq!(requests.len(), 1);
+	assert!(requests[0].max_output_tokens.is_none());
 	drop(requests);
 	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
 }
@@ -3752,7 +3706,12 @@ async fn provider_overflow_releases_its_reservation_before_the_reduced_retry(mut
 	state.scoped = true;
 	state.context_policy = Some(recovery_policy(false));
 	*state.overflows.lock().unwrap() = 1;
-	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	thinking_with_history(&mut fixture, 0);
+	if let ContextEvent::Tool { result, .. } =
+		&mut fixture.run.context.history.last_mut().unwrap().event
+	{
+		*result = json!("x".repeat(5000));
+	}
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert: the rejected attempt's charge is released before the retry
@@ -3772,6 +3731,9 @@ async fn provider_overflow_releases_its_reservation_before_the_reduced_retry(mut
 	);
 	// The reduced retry reserves once more and settles its own response.
 	advance_sources(&mut fixture).await.unwrap();
+	if events(&fixture).last().unwrap() == "context.offloaded" {
+		advance_sources(&mut fixture).await.unwrap();
+	}
 	let calls = calls(&fixture);
 	let count = |name| calls.iter().filter(|call| **call == name).count();
 	assert_eq!(count("reservation.admit"), 2);
@@ -3786,8 +3748,12 @@ async fn default_policy_retries_overflow_but_not_unrelated_rejections(mut fixtur
 	*fixture.backend.0.overflows.lock().unwrap() = 1;
 	fixture.run.state = RunState::Thinking(ThinkingState::default());
 	advance_sources(&mut fixture).await.unwrap();
-	assert_eq!(fixture.run.context.recovery.overflow_attempts, 1);
-	assert!(fixture.backend.0.requests.lock().unwrap()[0].disable_provider_transforms);
+	assert_eq!(fixture.run.context.recovery.rejected.len(), 1);
+	assert!(
+		fixture.backend.0.requests.lock().unwrap()[0]
+			.max_output_tokens
+			.is_none()
+	);
 
 	let mut rejected = fixture_with(|state| {
 		state.context_policy = Some(recovery_policy(false));
@@ -3834,7 +3800,6 @@ async fn summary_stage_reduces_history_and_keeps_the_journal(mut fixture: Fixtur
 		assert_eq!(usage.len(), 1);
 		assert_eq!(usage[0].0.attempt, attempts[0].0.id);
 		assert_eq!(usage[0].0.purpose, UsagePurpose::Summary);
-		assert!(!usage[0].0.calibration_sample);
 		assert!(
 			matches!(&usage[0].1, Some(UsageOutcome::Completed(reported)) if reported.input_tokens == Some(100) && reported.cost.unwrap().nanocredits == 123)
 		);
@@ -3887,9 +3852,9 @@ async fn invalid_summary_leaves_the_saved_context_unchanged(mut fixture: Fixture
 	// Repeated reads asked for this summary while the request fits, so its
 	// failure drops the request instead of pausing the Run (ADR 0125).
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	assert!(matches!(fixture.run.state, RunState::ToolCall(_)));
 	assert!(!fixture.run.context.offload_reads.summary_pending);
-	assert_eq!(events(&fixture).last().unwrap(), "context.summary_skipped");
+	assert_eq!(events(&fixture).last().unwrap(), "model.completed");
 	assert_history_preserved(&fixture.run.context.history, &before);
 	assert!(fixture.run.context.execution_summary.is_none());
 	assert!(!events(&fixture).contains(&"context.compacted".to_owned()));
@@ -3898,7 +3863,7 @@ async fn invalid_summary_leaves_the_saved_context_unchanged(mut fixture: Fixture
 		Some(Outcome::Invalid)
 	);
 	let usage = fixture.backend.0.usage.lock().unwrap();
-	assert_eq!(usage.len(), 1);
+	assert_eq!(usage.len(), 2);
 	assert_eq!(usage[0].0.purpose, UsagePurpose::Summary);
 	assert!(
 		matches!(&usage[0].1, Some(UsageOutcome::Completed(reported)) if reported.cost.unwrap().nanocredits == 123)
@@ -4391,7 +4356,7 @@ async fn imported_history_is_journaled_whole_before_summary(mut fixture: Fixture
 #[case(512)]
 #[case(8192)]
 #[tokio::test]
-async fn summary_and_main_inference_use_the_registered_provider_maximum(
+async fn summary_and_main_inference_omit_output_caps_regardless_of_provider_maximum(
 	mut fixture: Fixture,
 	#[case] expected: u32,
 ) {
@@ -4418,7 +4383,7 @@ async fn summary_and_main_inference_use_the_registered_provider_maximum(
 			.iter()
 			.find(|request| request.response_format.is_some())
 			.unwrap();
-		assert_eq!(summary.max_output_tokens, expected);
+		assert_eq!(summary.max_output_tokens, None);
 		let configs = fixture.backend.0.provider_configs.lock().unwrap();
 		let config = configs.last().unwrap();
 		assert_eq!(
@@ -4454,7 +4419,7 @@ async fn truncated_summary_retries_once_with_a_smaller_range(
 	// a retry that is truncated again does not pause the Run (ADR 0125).
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(
-		events(&fixture).last().unwrap() == "context.summary_skipped",
+		events(&fixture).last().unwrap() == "model.completed",
 		!succeeds
 	);
 	let attempts = fixture.backend.0.compaction_attempts.lock().unwrap();
@@ -4476,14 +4441,14 @@ async fn truncated_summary_retries_once_with_a_smaller_range(
 			.iter()
 			.filter(|call| **call == "reservation.admit")
 			.count(),
-		2
+		if succeeds { 2 } else { 3 }
 	);
 	assert_eq!(
 		calls
 			.iter()
 			.filter(|call| **call == "reservation.settle")
 			.count(),
-		2
+		if succeeds { 2 } else { 3 }
 	);
 	// Each physical summary call is reserved under its own attempt, never
 	// under the lease shared by the step.
@@ -5138,7 +5103,7 @@ async fn native_thinking_advertises_the_bound_tools(
 			.collect::<Vec<_>>(),
 		sorted
 	);
-	assert!(request.disable_provider_transforms);
+	assert!(request.max_output_tokens.is_none());
 }
 
 #[rstest]
@@ -7871,7 +7836,6 @@ mod approvals;
 mod batch;
 mod decider;
 mod degraded;
-mod estimate;
 mod handover;
 mod mcp;
 mod media;
@@ -8089,7 +8053,7 @@ async fn changed_skill_record_revision_reloads_only_the_skill_context(mut canoni
 async fn oversized_fixed_content_truncates_the_snapshot_to_fit(mut canonical: Fixture) {
 	Arc::get_mut(&mut canonical.backend.0).unwrap().instructions = "x".repeat(100_000);
 	// Smaller than the Run-stable quota, larger than the remaining headroom.
-	let quota = context::stable_snapshot_quota(128_000, 4096);
+	let quota = context::stable_snapshot_quota(128_000);
 	canonical.backend.0.task.lock().unwrap().description = "d".repeat(quota - 4096);
 	assert!(matches!(
 		advance_sources(&mut canonical).await,
@@ -8098,7 +8062,7 @@ async fn oversized_fixed_content_truncates_the_snapshot_to_fit(mut canonical: Fi
 	let requests = canonical.backend.0.requests.lock().unwrap();
 	let content = requests[0].input_body().to_string();
 	assert!(content.contains("snapshot_truncated"));
-	assert!(requests[0].ensure_fits(128_000).is_ok());
+	assert!(requests[0].projection_bytes() <= 128_000);
 }
 
 /// URL intents render beside the bounded snapshot, so the snapshot leaves
@@ -8121,7 +8085,7 @@ async fn url_intents_are_reserved_before_the_snapshot_is_bounded(mut canonical: 
 	let error = advance_sources(&mut canonical).await.unwrap_err();
 	assert!(matches!(error, Error::ProviderRejected { .. }), "{error:?}");
 	let requests = canonical.backend.0.requests.lock().unwrap();
-	assert!(requests[0].ensure_fits(128_000).is_ok());
+	assert!(requests[0].projection_bytes() <= 128_000);
 	assert!(
 		requests[0]
 			.input_body()
@@ -8148,7 +8112,7 @@ async fn semantic_budget_never_exceeds_the_remaining_headroom(mut canonical: Fix
 		Err(Error::ProviderRejected { .. })
 	));
 	let requests = canonical.backend.0.requests.lock().unwrap();
-	assert!(requests[0].ensure_fits(128_000).is_ok());
+	assert!(requests[0].projection_bytes() <= 128_000);
 	assert!(requests[0].input_body().to_string().contains("mmmm"));
 }
 
@@ -8269,14 +8233,14 @@ async fn catch_up_steps_carry_no_breakpoints() {
 	assert!(!catch_up.cache_breakpoints);
 	assert!(!catch_up.input_body().to_string().contains("cache_control"));
 	assert_eq!(
-		catch_up.estimated_total_tokens(),
+		catch_up.projection_bytes(),
 		ModelRequest {
 			cache_breakpoints: true,
 			tool_choice_none: false,
 			in_history_exposure: false,
 			..catch_up.clone()
 		}
-		.estimated_total_tokens()
+		.projection_bytes()
 	);
 }
 
@@ -9284,6 +9248,68 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 		});
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.recovery.handoff_task, None);
+	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+#[rstest]
+#[case::handoff(false)]
+#[case::team_queue_item(true)]
+#[tokio::test]
+async fn context_retry_intervention_wakes_a_waiting_conductor_without_a_return(
+	mut fixture: Fixture,
+	#[case] team: bool,
+) {
+	let child = Uuid::new_v4();
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	// An individual Work Queue item is absent from the Task Plan wait set.
+	fixture.run.recovery.team_wait = team;
+	fixture.run.recovery.handoff_task = (!team).then_some(child);
+	let wait = |cursor| {
+		RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+			cursor,
+			resume: ResumeState::Thinking(ThinkingState::default()),
+		}))
+	};
+	fixture.run.state = wait(0);
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.push(ThreadEvent {
+			thread_id: None,
+			completion_message_id: None,
+			generation: 7,
+			task_id: child,
+			status: "context_retry_exhausted".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: None,
+		});
+
+	advance_sources(&mut fixture).await.unwrap();
+
+	let (_, saved) = last_write(&fixture);
+	assert!(matches!(saved.state, RunState::Thinking(_)));
+	assert_eq!(saved.recovery.handoff_task, (!team).then_some(child));
+	assert_eq!(saved.recovery.thread_event_cursor, Some(7));
+	assert!(saved.context.events().any(|event| matches!(event,
+		ContextEvent::Evidence { items } if items.iter().any(|item|
+			item.key == "thread_events"
+				&& item.content[0]["task_id"] == json!(child)
+				&& item.content[0]["status"] == "context_retry_exhausted"
+				&& item.content[0]["completion_message_id"].is_null())
+	)));
+
+	// The same event is still in the store when the next worker enters
+	// another wait with the saved cursor.
+	fixture.run = saved;
+	fixture.run.recovery.team_wait = team;
+	fixture.run.state = wait(fixture.run.recovery.thread_event_cursor.unwrap());
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Waiting(_)));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
