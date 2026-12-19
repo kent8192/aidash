@@ -1,5 +1,6 @@
 //! Native retain/recall/derived-memory/reflect orchestration adapted from Hindsight.
 pub mod dreaming;
+pub mod synthesis;
 use crate::{Error, Result, ports::memory::*};
 use aidash_domain::{memory::*, registry::EntityRef};
 use std::collections::{BTreeMap, BTreeSet};

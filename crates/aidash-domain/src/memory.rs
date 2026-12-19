@@ -21,6 +21,7 @@ pub mod journal_coverage;
 pub mod learning_roles;
 pub mod recall;
 pub mod recovery;
+pub mod synthesis;
 
 /// Only an available, successful Tool result can support a memory fact.
 pub fn citable_tool_result(result: &serde_json::Value) -> bool {

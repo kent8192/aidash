@@ -1,0 +1,289 @@
+use super::*;
+use reinhardt::query::{IntoIden, SimpleExpr};
+
+pub(super) async fn lock(tx: &mut Tx, job: &Job, path: &str) -> Result<()> {
+	let identity = serde_json::to_string(&(&job.tenant, &job.scope, path))?;
+	native::query(
+		&Query::select()
+			.expr(SimpleExpr::FunctionCall(
+				"pg_advisory_xact_lock".into_iden(),
+				vec![SimpleExpr::FunctionCall(
+					"hashtextextended".into_iden(),
+					vec![Expr::value(identity).into(), Expr::value(1976_i64).into()],
+				)],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await?;
+	Ok(())
+}
+
+async fn matches_revision(tx: &mut Tx, d: &Document, expected_revision: i64) -> Result<bool> {
+	Ok(native::query(
+		&Query::select()
+			.column("id")
+			.from("memory_documents")
+			.and_where(Expr::col("tenant").eq(d.tenant.as_str()))
+			.and_where(Expr::col("id").eq(Expr::value(d.id)))
+			.and_where(Expr::col("revision").eq(expected_revision))
+			.lock(LockType::Update)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_optional(&mut **tx)
+	.await?
+	.is_some())
+}
+pub(super) async fn save_locked(tx: &mut Tx, d: &Document) -> Result<()> {
+	if !matches_revision(tx, d, d.revision).await? {
+		return Err(Error::Conflict("memory revision changed".into()));
+	}
+	Document::objects()
+		.save_with_executor(&mut **tx, d)
+		.await
+		.map_err(FrameworkError::from)?;
+	Ok(())
+}
+
+pub(crate) async fn record(
+	tx: &mut Tx,
+	doc: &Document,
+	key: Option<&str>,
+	refs: &Sources,
+) -> Result<()> {
+	for r in refs {
+		Link::objects()
+			.insert_with_executor(
+				&mut **tx,
+				&Link {
+					id: Uuid::new_v4(),
+					tenant: doc.tenant.clone(),
+					document: ForeignKeyField::new(),
+					document_id: doc.id,
+					document_revision: doc.revision,
+					index_entry_key: key.map(str::to_owned),
+					source: ForeignKeyField::new(),
+					source_id: r.source_id,
+					source_revision: r.source_revision,
+					grant_id: r.grant_id,
+				},
+			)
+			.await
+			.map_err(FrameworkError::from)?;
+	}
+	Ok(())
+}
+
+async fn write(tx: &mut Tx, d: &mut Document) -> Result<()> {
+	d.metadata.0["processed"] = json!(d.revision);
+	d.updated_at = Utc::now();
+	if d.revision == 1 {
+		Document::objects()
+			.insert_with_executor(&mut **tx, d)
+			.await
+			.map_err(FrameworkError::from)?;
+	} else {
+		if !matches_revision(tx, d, d.revision - 1).await? {
+			return Err(Error::Conflict("memory revision changed".into()));
+		}
+		Document::objects()
+			.save_with_executor(&mut **tx, d)
+			.await
+			.map_err(FrameworkError::from)?;
+	}
+	let v = version(
+		d,
+		Audit {
+			editor_kind: "dreaming",
+			reason: "Phase 2 synthesis",
+			idempotency_key: &format!("phase2:{}", d.revision),
+		},
+	);
+	Version::objects()
+		.insert_with_executor(&mut **tx, &v)
+		.await
+		.map_err(FrameworkError::from)?;
+	if d.revision > 32 {
+		native::query(
+			&Query::delete()
+				.from_table("memory_document_versions")
+				.and_where(Expr::col("tenant").eq(d.tenant.as_str()))
+				.and_where(Expr::col("document_id").eq(Expr::value(d.id)))
+				.and_where(Expr::col("revision").lte(d.revision - 32))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+	}
+	Ok(())
+}
+fn next(
+	job: &Job,
+	current: &mut BTreeMap<String, Document>,
+	path: &str,
+	kind: DocumentKind,
+	title: &str,
+	body: String,
+) -> Result<Document> {
+	if let Some(mut existing) = current.remove(path) {
+		existing.revision += 1;
+		existing.title = title.into();
+		existing.body = body;
+		return Ok(existing);
+	}
+	Ok(Address {
+		tenant: &job.tenant,
+		scope: &job.scope,
+		path: &DocumentPath::parse(path)?,
+	}
+	.row(kind, title, &body))
+}
+
+pub(super) async fn commit(
+	tx: &mut Tx,
+	job: &Job,
+	input: Input,
+	pages: Vec<synthesis::Page>,
+) -> Result<Attempt> {
+	if !admit(tx, &job.tenant, &input.read, subject(&job.scope), true).await? {
+		return Ok(Attempt::Withdrawn);
+	}
+	if !job.path.is_empty() {
+		lock(tx, job, &job.path).await?;
+		let mut current = BTreeMap::new();
+		for mut d in input.docs {
+			if !matches_revision(tx, &d, d.revision).await? {
+				return Ok(Attempt::Changed);
+			}
+			if d.revoked {
+				if d.metadata.0["rebuild"] == true {
+					d.metadata.0["rebuild"] = json!(false);
+					save_locked(tx, &d).await?;
+				}
+			} else if d.doc_kind == "episode" {
+				if d.metadata.0["processed"] != d.revision {
+					d.metadata.0["processed"] = json!(d.revision);
+					d.metadata.0["topic"] = json!(job.path);
+					save_locked(tx, &d).await?;
+				}
+			} else if d.doc_kind == "topic" {
+				current.insert(d.virtual_path.clone(), d);
+			}
+		}
+		// A second worker may have created the first revision while this one
+		// synthesized. Compare the complete live path set, including split pages.
+		let mut q = scoped_query(job);
+		q.and_where(Expr::col("doc_kind").eq("topic"))
+			.and_where(Expr::col("revoked").eq(false))
+			.and_where(
+				metadata("topic")
+					.eq(job.path.as_str())
+					.or(Expr::col("virtual_path").eq(job.path.as_str())),
+			);
+		let live = native::query_scalar::<Uuid>(&q.to_string(PostgresQueryBuilder))
+			.scalar_all(&mut **tx)
+			.await?;
+		if live.len() != current.len() || current.values().any(|d| !live.contains(&d.id)) {
+			return Ok(Attempt::Changed);
+		}
+		let split = pages.len() > 1 || current.values().any(|d| d.metadata.0["split"] == true);
+		let digest = aidash_domain::semantic::indexing::content_digest(&job.path);
+		let mut redirects = BTreeMap::new();
+		for (i, page) in pages.into_iter().enumerate() {
+			let path = if split {
+				format!("parts/{}-{}.md", &digest[..32], i + 1)
+			} else {
+				job.path.clone()
+			};
+			if split && i == 0 {
+				redirects.insert(job.path.clone(), path.clone());
+				synthesis::resolve(&job.path, &redirects)?;
+			}
+			let mut doc = next(
+				job,
+				&mut current,
+				&path,
+				DocumentKind::Topic,
+				&input.title,
+				page.body.clone(),
+			)?;
+			doc.metadata.0["topic"] = json!(job.path);
+			doc.metadata.0["split"] = json!(split);
+			doc.metadata.0["redirects"] = json!(redirects);
+			doc.metadata.0["edits"] = json!(page.edits);
+			doc.metadata.0["independent_evidence"] = json!(page.evidence);
+			doc.maturity = json!(page.maturity()).as_str().unwrap().into();
+			doc.verification = json!(page.verification()).as_str().unwrap().into();
+			write(tx, &mut doc).await?;
+			record(tx, &doc, None, &page.sources).await?;
+		}
+		for mut old in current.into_values() {
+			old.revoked = true;
+			old.metadata.0["topic"] = json!(job.path);
+			save_locked(tx, &old).await?;
+		}
+	}
+	index(tx, job).await?;
+	Ok(Attempt::Published)
+}
+
+pub(super) async fn index(tx: &mut Tx, job: &Job) -> Result<()> {
+	lock(tx, job, "").await?;
+	let mut q = scoped_query(job);
+	q.and_where(Expr::col("revoked").eq(false))
+		.and_where(Expr::col("doc_kind").is_in(["topic", "index"]));
+	let ids = native::query_scalar(&q.to_string(PostgresQueryBuilder))
+		.scalar_all(&mut **tx)
+		.await?;
+	let mut links = vec![];
+	let mut current = BTreeMap::new();
+	for mut doc in documents(tx, &job.tenant, ids).await? {
+		if doc.doc_kind == "topic" {
+			let refs = sources(tx, &doc).await?;
+			if admit(tx, &job.tenant, &refs, subject(&job.scope), false).await? {
+				links.push(Entry {
+					title: doc.title,
+					path: doc.virtual_path,
+					sources: refs,
+				});
+			}
+		} else if doc.metadata.0["processed"] != doc.revision {
+			// Rotate the edited index and queue its trail for normal topic compression.
+			// The original ID still owns the durable human amendments.
+			doc.revoked = true;
+			doc.metadata.0["topic"] = json!(format!("index-notes/{}.md", doc.id));
+			doc.metadata.0["rebuild"] = json!(true);
+			save_locked(tx, &doc).await?;
+		} else if doc.virtual_path == "INDEX.md" || doc.metadata.0["navigation"] == true {
+			current.insert(doc.virtual_path.clone(), doc);
+		}
+	}
+	for (i, page) in synthesis::indexes(&job.scope, links)
+		.into_iter()
+		.enumerate()
+	{
+		let path = if i == 0 {
+			"INDEX.md".into()
+		} else {
+			format!("indexes/{i}.md")
+		};
+		let mut doc = next(
+			job,
+			&mut current,
+			&path,
+			DocumentKind::Index,
+			"Memory Index",
+			page.body,
+		)?;
+		doc.metadata.0["navigation"] = json!(true);
+		write(tx, &mut doc).await?;
+		for (key, refs) in page.entries {
+			record(tx, &doc, Some(&key), &refs).await?;
+		}
+	}
+	for mut old in current.into_values() {
+		old.revoked = true;
+		save_locked(tx, &old).await?;
+	}
+	Ok(())
+}

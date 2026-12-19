@@ -333,6 +333,12 @@ impl Batching {
 		};
 		f.store.capabilities = Runtime::new(profile).unwrap();
 		f.store.tool_slots = ToolSlots::new(slots);
+		f.store = aidash_server::semantic::services::memory_recovery::initialize(
+			&f.store,
+			root.path().join("recovery"),
+		)
+		.await
+		.unwrap();
 		let app = common::application(f.clone()).await;
 		let (mut policy, token, task) =
 			common::bootstrap_unassigned(&f, &app, &endpoint, false, true).await;
@@ -1684,7 +1690,9 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 	assert!(body.contains(fact));
 	assert_eq!(status, "complete");
 	assert_eq!(outcome, status);
-	assert_eq!(metadata, snapshot);
+	let mut audited = metadata.clone();
+	audited.as_object_mut().unwrap().remove("processed");
+	assert_eq!(&audited, snapshot);
 	assert_eq!(metadata["origin_case_id"], json!(task.thread_id));
 	let evidence_count:i64=sqlx::query_scalar("SELECT count(DISTINCT metadata->>'origin_case_id') FROM memory_documents WHERE doc_kind='episode' AND metadata->>'origin_run_id'=$1").bind(run.id.to_string()).fetch_one(pool).await.unwrap();
 	assert_eq!(evidence_count, 1);
@@ -1905,6 +1913,12 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 		.await
 		.unwrap()
 		.with_cache_salt(b.f.store.cache_salt.clone());
+	worker = aidash_server::semantic::services::memory_recovery::attach(
+		worker,
+		b.root.path().join("recovery"),
+	)
+	.await
+	.unwrap();
 	worker.capabilities = b.f.store.capabilities.clone();
 	worker.keyless = b.f.store.keyless.clone();
 	{
@@ -1967,6 +1981,10 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	// Model usage and Unit admission are durable before the worker settles a
 	// claim. Recreate that crash boundary and let the normal sweep reclaim it.
 	let pool = b.f.store.pool.fixture_driver();
+	let synthesized = || {
+		sqlx::query_scalar::<_,i64>("SELECT count(*) FROM memory_documents WHERE doc_kind='topic' AND NOT revoked AND position($1 in body)>0").bind(fact).fetch_one(pool)
+	};
+	assert_eq!(synthesized().await.unwrap(), 1);
 	let (job,): (Uuid,) = sqlx::query_as(
 		"UPDATE memory_engine_jobs SET state = 'running', next_attempt = now() \
 		 WHERE input->>'kind' = 'versioned_source' AND input->'source'->>'kind' = 'drive_file' \
@@ -2040,6 +2058,11 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	.await;
 	assert_eq!(status, 200, "{trashed}");
 	assert_eq!(trashed["status"], "published", "{trashed}");
+	assert_eq!(
+		synthesized().await.unwrap(),
+		0,
+		"a deletion must hide the topic before another worker sweep"
+	);
 	let (status, after) = common::post(&b.app, &b.token, &list_path, bank).await;
 	assert_eq!(status, 200, "{after}");
 	assert!(

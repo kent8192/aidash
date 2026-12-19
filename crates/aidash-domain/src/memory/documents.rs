@@ -77,7 +77,7 @@ impl TryFrom<String> for DocumentPath {
 	}
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ProvenanceRef {
 	pub source_id: Uuid,
 	pub source_revision: i64,

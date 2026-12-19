@@ -519,6 +519,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 		.buffer_unordered(aidash_application::memory::dreaming::PARALLELISM)
 		.collect::<Vec<_>>()
 		.await;
+	super::memory_documents::phase2::sweep(&store.pool).await?;
 	Ok(outcomes
 		.into_iter()
 		.collect::<Result<Vec<_>>>()?

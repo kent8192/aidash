@@ -1,17 +1,12 @@
 //! Phase 1 receipts and publication share the worker's fenced transaction.
-use super::super::memory_documents::{Address, Audit, version};
+use super::super::memory_documents::{Address, Audit, phase2, version};
 use super::*;
-use crate::apps::knowledge::models::memory_documents::{
-	MemoryDocument, MemoryDocumentSource, MemoryDocumentVersion,
-};
+use crate::apps::knowledge::models::memory_documents::{MemoryDocument, MemoryDocumentVersion};
 use aidash_domain::memory::{
-	documents::{DocumentKind, DocumentPath, MemoryScope, PersonalOwner},
+	documents::{DocumentKind, DocumentPath, MemoryScope, PersonalOwner, ProvenanceRef},
 	dreaming::{Episode, Origin, Rationale, destination},
 };
-use reinhardt::{
-	core::exception::Error as FrameworkError,
-	db::{associations::ForeignKeyField, orm::Model},
-};
+use reinhardt::{core::exception::Error as FrameworkError, db::orm::Model};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -337,6 +332,7 @@ impl Source {
 					rationale,
 				)
 				.into();
+			doc.metadata.0["topic"] = json!(phase2::topic(&doc.metadata.0));
 			let mut categories = episode
 				.facts
 				.iter()
@@ -363,18 +359,25 @@ impl Source {
 					idempotency_key: &self.id.to_string(),
 				},
 			);
-			let proof = MemoryDocumentSource {
-				id: Uuid::new_v4(),
-				tenant: bank.tenant.clone(),
-				document: ForeignKeyField::new(),
-				document_id: doc.id,
-				document_revision: 1,
-				index_entry_key: None,
-				source: ForeignKeyField::new(),
+			let mut refs = if let Some(run) = self.origin.origin_run_id {
+				phase2::delivered(lease.tx(), &bank.tenant, run, &self.origin.scope).await?
+			} else {
+				Default::default()
+			};
+			refs.insert(ProvenanceRef {
 				source_id: self.id,
 				source_revision: self.revision,
 				grant_id: None,
-			};
+			});
+			let subject = lease
+				.access()
+				.ok_or(Error::Forbidden)?
+				.identity
+				.subject
+				.clone();
+			if !phase2::admit(lease.tx(), &bank.tenant, &refs, Some(&subject), true).await? {
+				return Err(Error::Forbidden);
+			}
 			MemoryDocument::objects()
 				.insert_with_executor(&mut **lease.tx(), &doc)
 				.await
@@ -383,10 +386,7 @@ impl Source {
 				.insert_with_executor(&mut **lease.tx(), &snapshot)
 				.await
 				.map_err(FrameworkError::from)?;
-			MemoryDocumentSource::objects()
-				.insert_with_executor(&mut **lease.tx(), &proof)
-				.await
-				.map_err(FrameworkError::from)?;
+			phase2::record(lease.tx(), &doc, None, &refs).await?;
 		}
 		native::query(
 			&Query::update()
