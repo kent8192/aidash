@@ -3044,7 +3044,7 @@ class DeterministicTest(unittest.TestCase):
             identity = mock.patch.object(evaluation, "source_identity", side_effect=source_identity) \
                 if source_identity else contextlib.nullcontext()
             with mock.patch.object(cli, "checked", side_effect=fake_checked), mock.patch.object(cli, "prepare_services"), identity, \
-                    mock.patch.object(cli.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)), \
+                    mock.patch.object(cli.subprocess, "run", side_effect=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "--identity --migrations-dir" if "--help" in cmd else None)), \
                     mock.patch.object(cli, "DEFAULT_OUTPUT", Path(directory)), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 status = cli.deterministic(args)
