@@ -1,28 +1,14 @@
-//! Unit-level memory routes. There is no whole-bank replacement endpoint.
+//! Memory participant, learning, and Episode Promotion routes (legacy Hindsight unit routes retired under ADR 0217/0218).
 use crate::{
 	apps::knowledge::services::native_memory::{
-		CreateParticipant, NativeMemory, Operation, ReadBank, UpgradeParticipant,
+		CreateParticipant, NativeMemory, UpgradeParticipant,
 	},
 	authorization::identity::Actor,
 	http::json::Json,
 };
-use aidash_domain::memory::Mutation;
 use reinhardt::{Depends, Path, Response, http::ViewResult, post};
 use uuid::Uuid;
 
-#[post(
-	"/api/threads/{thread}/memory/operate",
-	name = "memory-operate",
-	auth = "protected"
-)]
-pub async fn operate(
-	#[inject] service: Depends<NativeMemory>,
-	#[inject] actor: Actor,
-	Path(thread): Path<Uuid>,
-	Json(input): Json<Operation>,
-) -> ViewResult<Response> {
-	crate::http::json(service.operate(actor, thread, input).await)
-}
 #[post(
 	"/api/threads/{thread}/memory/participants/{participant}/upgrade",
 	name = "memory-participant-upgrade",
@@ -37,47 +23,6 @@ pub async fn upgrade(
 	crate::http::json(service.upgrade(actor, thread, participant, input).await)
 }
 
-#[post(
-	"/api/threads/{thread}/memory/units/query",
-	name = "memory-units",
-	auth = "protected"
-)]
-pub async fn units(
-	#[inject] service: Depends<NativeMemory>,
-	#[inject] actor: Actor,
-	Path(thread): Path<Uuid>,
-	Json(input): Json<ReadBank>,
-) -> ViewResult<Response> {
-	crate::http::json(service.list(actor, thread, input).await)
-}
-#[post(
-	"/api/threads/{thread}/memory/units/mutate",
-	name = "memory-mutate",
-	auth = "protected"
-)]
-pub async fn mutate(
-	#[inject] service: Depends<NativeMemory>,
-	#[inject] actor: Actor,
-	Path(thread): Path<Uuid>,
-	Json(input): Json<Mutation>,
-) -> ViewResult<Response> {
-	crate::http::json(service.mutate(actor, thread, input).await)
-}
-/// Content-free preview and post-change view of the visible Runs and derived
-/// Units that depend on the given Units.
-#[post(
-	"/api/threads/{thread}/memory/units/impact",
-	name = "memory-impact",
-	auth = "protected"
-)]
-pub async fn impact(
-	#[inject] service: Depends<NativeMemory>,
-	#[inject] actor: Actor,
-	Path(thread): Path<Uuid>,
-	Json(input): Json<aidash_domain::memory::impact::ImpactQuery>,
-) -> ViewResult<Response> {
-	crate::http::json(service.impact(actor, thread, input).await)
-}
 #[post(
 	"/api/threads/{thread}/memory/participants",
 	name = "memory-participant",

@@ -37,8 +37,6 @@ pub trait MemoryRecovery: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
 	pub units: Vec<Unit>,
-	/// Disposable edges are separate from canonical unit content/digests.
-	pub graph: Vec<graph::Edge>,
 	pub authority_revision: String,
 }
 

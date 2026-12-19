@@ -7,7 +7,7 @@ use aidash_domain::{
 	agent_plugin::{AgentPluginRef, PinnedAgentPlugin},
 	registry::{Entry, bindings::*},
 	tool::providers::{
-		ToolDescriptor, memory_exclusion, remote_exclusion, reserved_aliases, validate_concurrency,
+		ToolDescriptor, remote_exclusion, reserved_aliases, validate_concurrency,
 		validate_restrictions,
 	},
 };
@@ -260,6 +260,15 @@ pub async fn resolve_with_model(
 			}
 		};
 		if kind == BindingKind::Memory {
+			if target.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+				|| target.version != aidash_domain::registry::bindings::memory_defaults::VERSION
+			{
+				if aidash_domain::registry::bindings::memory_provider(&entry.kind, &entry.config) {
+					return Err(Error::Invalid(
+						"non-built-in memory provider bindings are retired".into(),
+					));
+				}
+			}
 			memory_provider |=
 				aidash_domain::registry::bindings::memory_provider(&entry.kind, &entry.config);
 		} else {
@@ -502,7 +511,7 @@ pub async fn resolve_with_model(
 			{
 				return Err(Error::Forbidden);
 			}
-			excluded_reason = memory_exclusion(origin, &descriptor.operation, memory_provider)?;
+			excluded_reason = None;
 			if remote
 				&& agent.id == aidash_domain::tool::conductor::ID
 				&& let Some(reason) =
@@ -888,10 +897,6 @@ fn validate_memory_sources(
 				"an Agent's memory providers require compatible embedding configurations".into(),
 			));
 		}
-		aidash_domain::memory::graph::validate_capacity(
-			&provider.policy.bounds,
-			configuration.dimensions,
-		)?;
 		embedding = Some(configuration);
 	}
 	Ok(())

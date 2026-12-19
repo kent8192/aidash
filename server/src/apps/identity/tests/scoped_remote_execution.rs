@@ -12,8 +12,6 @@ mod common;
 mod connections;
 #[path = "scoped_remote_execution/knowledge_e2e.rs"]
 mod knowledge_e2e;
-#[path = "scoped_remote_execution/native_memory.rs"]
-mod native_memory;
 #[path = "scoped_remote_execution/previews.rs"]
 mod previews;
 #[path = "scoped_remote_execution/queue_deliveries.rs"]
@@ -116,7 +114,6 @@ struct ModelScript {
 	entered: Arc<Notify>,
 	release: Arc<Notify>,
 	reservations: Arc<Mutex<Option<ReservationCheck>>>,
-	force_memory_mutate: Arc<AtomicBool>,
 	selected_attachment: Arc<Mutex<Option<String>>>,
 	/// Tool-call responses after the first, for Runs that need several inferences.
 	extra_tool_rounds: Arc<AtomicUsize>,
@@ -8920,46 +8917,6 @@ async fn generated_remote_prerequisites_stop_before_embedding_dispatch(
 	p.close().await;
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn remote_memory_mutate_cannot_write_a_receiver_substitute(
-	#[future(awt)]
-	#[with(true)]
-	scoped_pair: Pair,
-) {
-	let p = scoped_pair;
-	p.model.force_memory_mutate.store(true, Ordering::Release);
-	p.step().await;
-	p.step().await;
-	p.step().await;
-	assert_eq!(p.requests.lock().await.len(), 1);
-	let run = p.run().await;
-	// memory_mutate is now a candidate a remote Run is offered (ADR 0139); a write it cannot
-	// make still answers an explicit tool error and leaves no Unit on either Node.
-	assert!(
-		first_result(&serde_json::to_value(&run.context).unwrap())["event"]["result"]["error"]
-			.as_str()
-			.is_some_and(|error| !error.is_empty()),
-		"unsupported remote writes must return an explicit tool error"
-	);
-	for node in [&p.a, &p.b] {
-		let count: i64 = sqlx::query_scalar(
-			&Query::select()
-				.expr(Expr::cust("COUNT(*)"))
-				.from(Alias::new("memory_units"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(node.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		assert_eq!(
-			count, 0,
-			"remote writes cannot use either node's local memory"
-		);
-	}
-	p.close().await;
-}
-
 impl Drop for Pair {
 	fn drop(&mut self) {
 		// Preserve task ownership if a contract assertion fails or is cancelled.
@@ -9012,7 +8969,6 @@ fn model_script(
 	#[from(signal_state)] entered: Arc<Notify>,
 	#[from(signal_state)] release: Arc<Notify>,
 	#[from(reservation_state)] reservations: Arc<Mutex<Option<ReservationCheck>>>,
-	#[from(bool_state)] force_memory_mutate: Arc<AtomicBool>,
 ) -> ModelScript {
 	ModelScript {
 		requests,
@@ -9020,7 +8976,6 @@ fn model_script(
 		entered,
 		release,
 		reservations,
-		force_memory_mutate,
 		selected_attachment: Arc::new(Mutex::new(None)),
 		extra_tool_rounds: Arc::new(AtomicUsize::new(0)),
 		material_calls: Default::default(),
@@ -9047,7 +9002,7 @@ fn model_router(model_script: ModelScript) -> Arc<Router> {
         } else if let Some(id)=selected.filter(|_| count <= 2) {
             let (name, arguments) = if count == 1 { ("thread_observe", json!({})) } else { ("thread_read", json!({"kind":"attachment", "id":id, "representation":"model_input"})) };
             json!({"role":"assistant","content":if count == 2 { Some("Image selected") } else { None },"tool_calls":[{"id":format!("media-{count}"),"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]})
-        } else if count==1 && script.force_memory_mutate.load(Ordering::Acquire) {json!({"role":"assistant","content":null,"tool_calls":[{"id":"forbidden-write","type":"function","function":{"name":"memory_mutate","arguments":"{\"data\":{\"forbidden\":true}}"}}]})} else if count<=1+script.extra_tool_rounds.load(Ordering::Acquire) {json!({"role":"assistant","content":null,"tool_calls":[{"id":if count==1 {"note".to_owned()} else {format!("note-{count}")},"type":"function","function":{"name":"thread_message","arguments":"{\"content\":\"Scoped remote progress\"}"}}]})} else {json!({"role":"assistant","content":"Scoped remote result"})};
+        } else if count<=1+script.extra_tool_rounds.load(Ordering::Acquire) {json!({"role":"assistant","content":null,"tool_calls":[{"id":if count==1 {"note".to_owned()} else {format!("note-{count}")},"type":"function","function":{"name":"thread_message","arguments":"{\"content\":\"Scoped remote progress\"}"}}]})} else {json!({"role":"assistant","content":"Scoped remote result"})};
         reinhardt::Response::ok().with_json(&json!({"choices":[{"index":0,"finish_reason":if message.get("tool_calls").is_some(){"tool_calls"}else{"stop"},"message":message}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).unwrap()
     }}}))
 .into_server_router();

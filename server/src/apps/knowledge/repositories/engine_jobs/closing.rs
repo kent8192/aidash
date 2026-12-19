@@ -213,37 +213,6 @@ pub(super) async fn learn(
 		let partial = merge_parallel(work).await?;
 		merged.merge(partial.facts, partial.incomplete);
 	}
-	if scope.models.shadow_units() {
-		for (index, chunk) in merged.facts.chunks(bounds.max_units.max(1)).enumerate() {
-			let operation = crate::semantic::native_memory::request_id(
-				scope.models.operation,
-				&format!("closing:{index}"),
-			)?;
-			let mut changes = vec![];
-			for content in chunk {
-				let id = crate::semantic::native_memory::request_id(
-					operation,
-					&format!("fact:{}", changes.len()),
-				)?;
-				changes.push(Change::Add {
-					id,
-					content: content.clone(),
-				});
-			}
-			repository::mutate_versioned(
-				scope.lease,
-				&Mutation {
-					operation_id: operation,
-					provider: scope.models.provider.clone(),
-					bank: bank.clone(),
-					changes,
-				},
-				bounds,
-				duty,
-			)
-			.await?;
-		}
-	}
 	Ok(merged)
 }
 
@@ -465,7 +434,6 @@ async fn prepare(store: &Store, lease: &mut Lease<'_>, id: Uuid, duty: DutyPin) 
 		participant: None,
 		..binding.bank
 	};
-	super::super::bank_settings::ensure(lease, &bank, &binding.provider).await?;
 	crate::semantic::native_memory::scope(store, lease, &bank, "memory.write").await?;
 	let episode = episodes::describe(lease, &bank, Some(id), None).await?;
 	if !episode.pending(lease, &bank, None).await? {

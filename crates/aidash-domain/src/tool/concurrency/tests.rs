@@ -45,9 +45,10 @@ fn only_provider_verified_reads_declare_shared_read() {
 		"task_delegate",
 		"deliverable_note",
 		"workspace_message",
-		"memory_mutate",
-		"memory_recall",
-		"memory_reflect",
+		"memory_list",
+		"memory_grep",
+		"memory_read",
+		"memory_amend",
 		"human_request",
 		"agent_discover",
 		"workspace_read",
@@ -87,7 +88,7 @@ fn only_provider_verified_reads_declare_shared_read() {
 
 #[test]
 fn sequential_contracts_keep_their_pinned_serialization() {
-	let mut behavior = builtin_contract("memory_recall").unwrap().behavior;
+	let mut behavior = builtin_contract("memory_read").unwrap().behavior;
 	assert!(
 		serde_json::to_value(&behavior)
 			.unwrap()

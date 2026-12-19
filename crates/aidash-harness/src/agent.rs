@@ -2094,30 +2094,18 @@ impl<'a> Executor<'a> {
 					)
 					.await?
 				};
-				if !isolated {
-					let notices = self.environment.memory_deletion_notices(run).await?;
-					if !notices.is_empty() {
-						for notice in notices {
-							run.context.push(ContextEvent::MemoryDeletionNotice { notice });
-						}
-						store.checkpoint_memory_notices(run, token).await?;
-					}
-				}
 				let mut context = run.context.clone();
 				if !isolated {
 					for entry in &mut context.history {
 						if let context::ContextEvent::MemoryRecall {
-							sources,
 							documents,
 							content,
 							..
 						} = &mut entry.event {
 							*content = Some(if !documents.is_empty() {
 								self.environment.hydrate_start_l0(run, documents).await?
-							} else if sources.is_empty() {
-								json!({"status":"empty"})
 							} else {
-								self.environment.hydrate_start_memory(run, sources).await?
+								json!({"status":"empty"})
 							});
 						}
 					}

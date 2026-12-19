@@ -183,10 +183,6 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 	async fn thread_search(&mut self, _thread: Uuid, _input: &Value) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
-	/// Pending platform notices scoped to the executing grant.
-	async fn memory_deletion_notices(&mut self, _grant: Uuid) -> Result<Value> {
-		Ok(serde_json::json!([]))
-	}
 	/// Run-start L0 index fetch for a Remote Grant Run, limited to what the
 	/// grant authorizes on the Home (ADR 0126, 0217, 0218).
 	async fn memory_start_l0(&mut self, _grant: Uuid, _share_intended: bool) -> Result<Value> {
@@ -212,32 +208,14 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn memory_recall(
-		&mut self,
-		_grant: Uuid,
-		_admission: Uuid,
-		_key: &str,
-		_query: &aidash_domain::memory::RecallQuery,
-		_reflect: bool,
-	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
-	}
-	/// A memory write. It goes to the Agent's participant bank only. (ADR 0126, 0139)
+	/// A memory write via Internal Preinstalled `Memory Edit`. It goes to the
+	/// Agent's participant scope only. (ADR 0126, 0139, 0217, 0218)
 	async fn memory_amend(
 		&mut self,
 		_grant: Uuid,
 		_admission: Uuid,
 		_key: &str,
 		_edit: &aidash_domain::memory::edit::Amend,
-	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
-	}
-	async fn memory_mutate(
-		&mut self,
-		_grant: Uuid,
-		_admission: Uuid,
-		_key: &str,
-		_changes: &[aidash_domain::memory::Change],
 	) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}

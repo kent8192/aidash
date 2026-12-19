@@ -1,16 +1,11 @@
 //! Home-issued native memory mappings retain current participant, role and disclosure authority.
-use super::{memory_models::Models, native_memory as memory};
-use crate::apps::knowledge::repositories::{
-	access::Lease, memory_scope::Scope, native_memory as repository,
-};
-use crate::{Error, Result, database::native, federation::Federation, store::Store};
+use super::native_memory as memory;
+use crate::apps::knowledge::repositories::{access::Lease, native_memory as repository};
+use crate::{Error, Result, database::native, store::Store};
 use aidash_domain::{
 	memory::*,
 	registry::{EntityRef, Entry},
-	semantic::remote::{
-		NativeBank, NativeBinding, NativeContext, NativeOrigin, NativeRecall, NativeRequest,
-		Operation, Provider,
-	},
+	semantic::remote::{NativeBinding, NativeOrigin, NativeRequest, Provider},
 };
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
@@ -211,6 +206,8 @@ pub(crate) async fn bind(
 	})
 }
 
+use aidash_domain::semantic::remote::NativeBank;
+
 pub(crate) async fn stamp(
 	store: &Store,
 	lease: &mut Lease<'_>,
@@ -252,100 +249,4 @@ pub(crate) async fn stamp(
 	Ok(aidash_domain::registry::rules::digest(
 		&json!({"binding":binding,"revisions":revisions,"authority":lease.saved()?}),
 	))
-}
-
-pub(crate) async fn retrieve(
-	runtime: &Federation,
-	lease: &mut Lease<'_>,
-	receiver: &str,
-	binding: &NativeBinding,
-	operation: &Operation,
-	cycle: i32,
-	budget: usize,
-) -> Result<NativeContext> {
-	stamp(&runtime.store, lease, binding).await?;
-	let mut context = NativeContext { banks: vec![] };
-	for declared in &binding.banks {
-		let policy = memory::policy(lease, &declared.bank.tenant, &declared.provider.entry).await?;
-		let placeholder = NativeRecall {
-			bank: declared.bank.clone(),
-			provider: declared.provider.entry.clone(),
-			recall: Recall::NoSpace,
-		};
-		let mut trial = context.clone();
-		trial.banks.push(placeholder.clone());
-		let overhead = serde_json::to_vec(&trial)?.len();
-		if overhead > budget {
-			return Err(Error::RemoteSemantic(
-				aidash_domain::semantic::Failure::ContextBudget,
-			));
-		}
-		let available = (budget - overhead).min(declared.max_context_tokens);
-		let recall = if available == 0 {
-			Recall::NoSpace
-		} else if repository::bank_id(lease, &declared.bank, false)
-			.await?
-			.is_none()
-		{
-			Recall::Empty
-		} else {
-			let query = RecallQuery {
-				text: aidash_domain::semantic::remote::bounded_query(
-					&operation.query,
-					policy.bounds.max_input_bytes,
-				)
-				.0,
-				time: None,
-				kinds: vec![],
-				max_tokens: available,
-			};
-			let digest = aidash_domain::registry::rules::digest(
-				&json!({"operation":operation,"bank":declared.bank,"provider":declared.provider,"query":query}),
-			);
-			let id = memory::request_id(operation.id, &digest)?;
-			let mut models = Models::resolve(
-				&runtime.store,
-				lease,
-				declared.provider.entry.clone(),
-				declared.bank.clone(),
-				policy.clone(),
-				id,
-				digest,
-				None,
-			)
-			.await?;
-			// A resume keeps the remote operation ID but opens a new journal
-			// cycle, which renews this Home's memory retry ledger (ADR 0057).
-			models.cycle = cycle;
-			models.remote = Some(super::remote_memory_models::Origin {
-				runtime: runtime.clone(),
-				receiver: receiver.into(),
-				operation: operation.clone(),
-				binding: binding.clone(),
-			});
-			let engine = aidash_application::memory::Engine {
-				provider: &declared.provider.entry,
-				policy: &policy,
-				models: &models,
-			};
-			let mut scope = Scope {
-				store: &runtime.store,
-				lease,
-				models: &models,
-				delivered: &mut Vec::new(),
-				start_keyword_scores: None,
-			};
-			engine.recall(&mut scope, &declared.bank, &query).await?
-		};
-		context.banks.push(NativeRecall {
-			recall,
-			..placeholder
-		});
-		if serde_json::to_vec(&context)?.len() > budget {
-			return Err(Error::RemoteSemantic(
-				aidash_domain::semantic::Failure::ContextBudget,
-			));
-		}
-	}
-	Ok(context)
 }

@@ -1035,7 +1035,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 	assert_eq!(head("registry"), ["0129_internal_preinstalled_tools"]);
 	assert_eq!(head("identity"), ["0182_journal_retention"]);
 	assert_eq!(head("execution"), ["0305_journal_maintenance"]);
-	assert_eq!(head("knowledge"), ["0080_merge_wave2_knowledge"]);
+	assert_eq!(head("knowledge"), ["0082_retire_legacy_hindsight_state"]);
 	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
 	assert_eq!(
 		head("marketplace"),
@@ -1052,7 +1052,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		183
+		184
 	);
 	let tables = migrations
 		.iter()
@@ -1475,8 +1475,8 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.unwrap();
 	sqlx::query("INSERT INTO memory_banks (id,home,tenant,thread_id,revision) VALUES ($1,'aidash://manage-fixture','acme',$2,1)")
 		.bind(bank).bind(thread).execute(&mut *tx).await.unwrap();
-	sqlx::query("INSERT INTO memory_units (id,tenant,bank_id,revision,text,kind,learning,verification,entities,evidence,links,learned_at,updated_at,deleted,stale) VALUES ($1,'acme',$2,1,'cellverification','world','fact','supported','[]','[]','[]',now(),now(),false,false)")
-		.bind(unit).bind(bank).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO memory_documents (id,tenant,node,scope_kind,virtual_path,doc_kind,title,body,maturity,verification,revision,revoked,metadata,created_at,updated_at) VALUES ($1,'acme',$2,'node','notes/cellverification.md','topic','cellverification','cellverification','established','recorded',1,false,'{}'::jsonb,now(),now())")
+		.bind(unit).bind(&node).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 
 	let mut settings = settings::settings_for(&first_db.server_url);
@@ -1577,7 +1577,7 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 			"task_executions",
 			"run_activations",
 			"thread_queue_limits",
-			"memory_units",
+			"memory_documents",
 		] {
 			let entry = report.iter().find(|entry| entry["table"] == table).unwrap();
 			assert_eq!(
@@ -1599,14 +1599,14 @@ async fn cell_migrations_apply_to_both_groups_and_startup_names_the_lagging_cell
 		.execute(&mut *tx)
 		.await
 		.unwrap();
-	let search = "SELECT id FROM memory_units WHERE text &@ 'cellverification'";
+	let search = "SELECT id FROM memory_documents WHERE body &@ 'cellverification' OR title &@ 'cellverification'";
 	let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {search}"))
 		.fetch_all(&mut *tx)
 		.await
 		.unwrap();
 	assert!(
 		plan.iter()
-			.any(|line| line.contains("memory_units_full_text")),
+			.any(|line| line.contains("memory_documents_full_text")),
 		"{plan:?}"
 	);
 	let found: Vec<Uuid> = sqlx::query_scalar(search)
@@ -3199,7 +3199,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		183
+		184
 	);
 }
 
@@ -6817,11 +6817,14 @@ async fn binding_memory_merge_preserves_native_packages_and_restores_legacy_desc
 		)
 		.await
 	);
-	let current = serde_json::to_value(
-		aidash_domain::tool::providers::core_descriptor("aidash://fixture", "memory_mutate")
-			.unwrap(),
-	)
-	.unwrap();
+	let current = json!({
+		"registry_deployment": "aidash://fixture",
+		"provider": "core.memory@1",
+		"operation": "memory_mutate",
+		"default_alias": "memory_mutate",
+		"tier": "builtin",
+		"narrow": {},
+	});
 	let mut legacy = current.clone();
 	legacy["operation"] = json!("memory_write");
 	legacy["default_alias"] = json!("memory_write");
@@ -9132,12 +9135,19 @@ async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
 	let fixture = fresh_database.await;
 	fixture.migrate().await;
 	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let legacy_descriptor = |operation: &str| {
+		json!({
+			"registry_deployment": "aidash://fixture",
+			"provider": "core.memory@1",
+			"operation": operation,
+			"default_alias": operation,
+			"tier": "builtin",
+			"narrow": {},
+		})
+	};
 	let operations = ["memory_repl", "memory_semantic_search"];
 	for operation in operations {
-		let descriptor = serde_json::to_value(
-			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
-		)
-		.unwrap();
+		let descriptor = legacy_descriptor(operation);
 		assert!(
 			contract_accepts(
 				&pool,
@@ -9154,11 +9164,7 @@ async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
 			"{operation}"
 		);
 	}
-	let recall = serde_json::to_value(
-		aidash_domain::tool::providers::core_descriptor("aidash://fixture", "memory_recall")
-			.unwrap(),
-	)
-	.unwrap();
+	let recall = legacy_descriptor("memory_recall");
 	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall.clone()]).await);
 	let migration =
 		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
@@ -9172,10 +9178,7 @@ async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
 		.await
 		.unwrap();
 	for operation in operations {
-		let descriptor = serde_json::to_value(
-			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
-		)
-		.unwrap();
+		let descriptor = legacy_descriptor(operation);
 		assert!(
 			!contract_accepts(
 				&pool,
@@ -9189,10 +9192,7 @@ async fn memory_query_descriptor_migration_accepts_both_tools_and_reverses(
 	assert!(contract_accepts(&pool, "aidash_descriptor_is_valid", vec![recall.clone()]).await);
 	executor.apply_migrations(&[migration]).await.unwrap();
 	for operation in operations {
-		let descriptor = serde_json::to_value(
-			aidash_domain::tool::providers::core_descriptor("aidash://fixture", operation).unwrap(),
-		)
-		.unwrap();
+		let descriptor = legacy_descriptor(operation);
 		assert!(
 			contract_accepts(&pool, "aidash_descriptor_is_valid", vec![descriptor]).await,
 			"{operation} after re-applying its migration"

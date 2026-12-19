@@ -14,12 +14,8 @@ use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
 impl SemanticDisclosureScope for NativeReads<'_> {
-	async fn unit(&mut self, id: Uuid, thread: Uuid) -> Result<Option<String>> {
-		let mut lease = crate::semantic::service::Lease::Inherited(self.access);
-		match crate::apps::knowledge::repositories::units::text(&mut lease, id, thread).await {
-			Err(crate::Error::Forbidden | crate::Error::Conflict(_)) => Ok(None),
-			result => result.map_err(Into::into),
-		}
+	async fn unit(&mut self, _id: Uuid, _thread: Uuid) -> Result<Option<String>> {
+		Ok(None)
 	}
 
 	fn scoped(&self) -> bool {

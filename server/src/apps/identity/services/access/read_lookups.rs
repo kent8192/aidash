@@ -1177,7 +1177,7 @@ impl Access {
 		memory_ids
 			.distinct()
 			.column(Alias::new("run_id"))
-			.from(Alias::new("memory_run_reads"))
+			.from(Alias::new("memory_document_reads"))
 			.and_where(Expr::col("run_id").is_in(run_ids.iter().copied().map(Expr::value)));
 		let mut memory_query = Query::select();
 		memory_query

@@ -55,7 +55,7 @@ fn scope() -> Scope {
 	agent.config["remove_default"] = json!(
 		aidash_domain::registry::bindings::DEFAULT_TOOLS
 			.iter()
-			.filter(|name| **name != "memory_recall")
+			.filter(|name| **name != "memory_read")
 			.collect::<Vec<_>>()
 	);
 	agent.config["bindings"] = json!([

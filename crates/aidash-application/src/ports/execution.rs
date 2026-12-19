@@ -854,14 +854,6 @@ pub trait ExecutionEnvironment: Send + Sync {
 	async fn external_services(&self, _run: &Run) -> Result<Vec<ExternalServiceLine>> {
 		Ok(Vec::new())
 	}
-	/// Recheck and hydrate only the exact Units recalled at Run start.
-	async fn hydrate_start_memory(
-		&self,
-		_run: &Run,
-		_sources: &[aidash_domain::memory::Evidence],
-	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
-	}
 	/// Recheck and hydrate only the exact L0 index entries delivered at Run
 	/// start, returning disabled status immediately if Memory Lookup was turned
 	/// off before the next inference (ADR 0217/0218).
@@ -871,13 +863,6 @@ pub trait ExecutionEnvironment: Send + Sync {
 		_documents: &[aidash_domain::memory::l0::DeliveredDocument],
 	) -> Result<Value> {
 		Ok(serde_json::json!({"status": "empty"}))
-	}
-	/// Pending deletion notices under the Run's current Home authority.
-	async fn memory_deletion_notices(
-		&self,
-		_run: &Run,
-	) -> Result<Vec<aidash_domain::memory::DeletionNotice>> {
-		Ok(Vec::new())
 	}
 	/// The process's Tool Parallelism ceiling. `None` keeps every call sequential.
 	fn tool_slots(&self) -> Option<&ToolSlots> {

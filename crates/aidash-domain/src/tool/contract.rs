@@ -113,20 +113,10 @@ impl AgentFlag {
 			Self::Delegation => ["task_delegate", "task_assign"]
 				.iter()
 				.any(|name| config.operations.contains(*name)),
-			Self::MemoryWrite => {
-				config.memory.is_some() && config.operations.contains("memory_mutate")
-			}
-			Self::MemoryRead => {
-				config.memory.is_some()
-					&& [
-						"memory_recall",
-						"memory_reflect",
-						"memory_repl",
-						"memory_semantic_search",
-					]
-					.iter()
-					.any(|name| config.operations.contains(*name))
-			}
+			Self::MemoryWrite => config.operations.contains("memory_amend"),
+			Self::MemoryRead => ["memory_list", "memory_grep", "memory_read"]
+				.iter()
+				.any(|name| config.operations.contains(*name)),
 			Self::WorkspaceRetrieval => config.operations.contains("thread_read"),
 		}
 	}
@@ -607,24 +597,9 @@ pub fn builtin_reach(name: &str) -> Option<ToolReach> {
 		| "capability_unload"
 		| "task_wait"
 		| "task_outcome" => ToolReach::Run,
-		"task_create"
-		| "task_assign"
-		| "deliverable_note"
-		| "thread_message"
-		| "thread_read"
-		| "thread_observe"
-		| "thread_search"
-		| "memory_list"
-		| "memory_grep"
-		| "memory_read"
-		| "memory_amend"
-		| "memory_recall"
-		| "memory_reflect"
-		| "memory_repl"
-		| "memory_semantic_search"
-		| "memory_mutate"
-		| "file_share"
-		| "attachment_copy" => ToolReach::HomeWorkspace,
+		"task_create" | "task_assign" | "deliverable_note" | "thread_message" | "thread_read"
+		| "thread_observe" | "thread_search" | "memory_list" | "memory_grep" | "memory_read"
+		| "memory_amend" | "file_share" | "attachment_copy" => ToolReach::HomeWorkspace,
 		// A remote Run discovers through its Home and hands a Task on through
 		// it: the Home serves both commands and grants every onward hop under
 		// the whole chain (#654, #1013), so they reach the Home's Thread.
@@ -790,27 +765,6 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 				.push(resource("memory.write", "memory", Agent));
 			behavior.effect = ToolEffect::Idempotent;
 			contract.disclosure = DisclosureBoundary::Local;
-		}
-		"memory_mutate" => {
-			auth.flag = Some(AgentFlag::MemoryWrite);
-			auth.requirements
-				.push(resource("memory.write", "memory", Agent));
-		}
-		"memory_recall" | "memory_reflect" | "memory_repl" | "memory_semantic_search" => {
-			auth.flag = Some(AgentFlag::MemoryRead);
-			auth.requirements.push(resource(
-				if name == "memory_reflect" {
-					"memory.reflect"
-				} else {
-					"memory.read"
-				},
-				"memory",
-				Agent,
-			));
-			behavior.effect = ToolEffect::ReadOnly;
-			if matches!(name, "memory_repl" | "memory_semantic_search") {
-				contract.disclosure = DisclosureBoundary::Local;
-			}
 		}
 		"human_request" | "connection_request" | "setting_request" => {
 			auth.requirements
@@ -1091,11 +1045,6 @@ pub const ALL_BUILTINS: &[&str] = &[
 	"memory_grep",
 	"memory_read",
 	"memory_amend",
-	"memory_recall",
-	"memory_reflect",
-	"memory_repl",
-	"memory_semantic_search",
-	"memory_mutate",
 	"file_share",
 	"attachment_copy",
 	"skill_read",
@@ -1278,7 +1227,7 @@ mod tests {
 	#[test]
 	fn native_memory_contracts_require_explicit_policy_and_stay_at_home() {
 		let mut config: AgentConfig = serde_json::from_value(serde_json::json!({
-			"instructions":"Use native memory", "remove_default":["memory_mutate"], "model": {"id":"model", "version":"1.0.0"}
+			"instructions":"Use native memory", "remove_default":["memory_amend"], "model": {"id":"model", "version":"1.0.0"}
 		}))
 		.unwrap();
 		assert!(!AgentFlag::MemoryWrite.permitted(&config));
@@ -1289,15 +1238,17 @@ mod tests {
 		});
 		assert!(AgentFlag::MemoryRead.permitted(&config));
 		assert!(!AgentFlag::MemoryWrite.permitted(&config));
-		config.operations.insert("memory_mutate".into());
+		config.operations.insert("memory_amend".into());
 		assert!(AgentFlag::MemoryWrite.permitted(&config));
-		config.operations.remove("memory_recall");
-		config.operations.remove("memory_reflect");
+		config.operations.remove("memory_list");
+		config.operations.remove("memory_grep");
+		config.operations.remove("memory_read");
 		assert!(!AgentFlag::MemoryRead.permitted(&config));
 		for (name, action, effect) in [
-			("memory_mutate", "memory.write", ToolEffect::Idempotent),
-			("memory_recall", "memory.read", ToolEffect::ReadOnly),
-			("memory_reflect", "memory.reflect", ToolEffect::ReadOnly),
+			("memory_amend", "memory.write", ToolEffect::Idempotent),
+			("memory_list", "memory.read", ToolEffect::ReadOnly),
+			("memory_grep", "memory.read", ToolEffect::ReadOnly),
+			("memory_read", "memory.read", ToolEffect::ReadOnly),
 		] {
 			let contract = builtin_contract(name).unwrap();
 			assert_eq!(contract.disclosure, DisclosureBoundary::Home);
@@ -1427,11 +1378,6 @@ mod tests {
 				"memory_grep",
 				"memory_read",
 				"memory_amend",
-				"memory_recall",
-				"memory_reflect",
-				"memory_repl",
-				"memory_semantic_search",
-				"memory_mutate",
 				"file_share",
 				"attachment_copy",
 				"agent_discover",
@@ -1585,9 +1531,10 @@ mod tests {
 			"task_delegate",
 			"deliverable_note",
 			"workspace_message",
-			"memory_mutate",
-			"memory_recall",
-			"memory_reflect",
+			"memory_amend",
+			"memory_list",
+			"memory_grep",
+			"memory_read",
 			"human_request",
 			"agent_discover",
 			"workspace_read",
@@ -1708,9 +1655,10 @@ mod tests {
 			"task_delegate",
 			"deliverable_note",
 			"workspace_message",
-			"memory_mutate",
-			"memory_recall",
-			"memory_reflect",
+			"memory_amend",
+			"memory_list",
+			"memory_grep",
+			"memory_read",
 			"human_request",
 			"agent_discover",
 			"workspace_read",

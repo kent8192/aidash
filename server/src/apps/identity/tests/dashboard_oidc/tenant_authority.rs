@@ -2064,7 +2064,7 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 	for id in ["aidash.memory_lookup", "aidash.memory_edit"] {
 		assert_eq!(options.iter().filter(|tool| tool["id"] == id).count(), 1);
 	}
-	let legacy = "/api/registry/aidash.memory_recall/1.0.0";
+	let list = "/api/registry/aidash.memory_list/1.0.0";
 	let read = "/api/registry/aidash.memory_read/1.0.0";
 	let edit = "/api/registry/aidash.memory_amend/1.0.0";
 	for (revision, disabled, lookup_status, edit_status) in [
@@ -2073,7 +2073,7 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 		(2, json!([]), 200, 200),
 	] {
 		if revision == 0 {
-			assert_eq!(get(legacy).await.0, 200);
+			assert_eq!(get(list).await.0, 200);
 			assert_eq!(get(read).await.0, 200);
 		}
 		let (status, saved) = t.d.as_person(&t.alice,"PUT",&settings,Some(&t.alice_context),
@@ -2091,12 +2091,9 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 				.unwrap();
 		}
 		for (path, expected) in [
-			(legacy, lookup_status),
+			(list, lookup_status),
 			(read, lookup_status),
-			(
-				"/api/registry/aidash.memory_semantic_search/1.0.0",
-				lookup_status,
-			),
+			("/api/registry/aidash.memory_grep/1.0.0", lookup_status),
 			(edit, edit_status),
 		] {
 			let (status, body) = get(path).await;
@@ -2108,8 +2105,6 @@ async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseed
 			"aidash.memory_list",
 			"aidash.memory_grep",
 			"aidash.memory_read",
-			"aidash.memory_recall",
-			"aidash.memory_semantic_search",
 			"aidash.memory_amend",
 		] {
 			let expected = if id == "aidash.memory_amend" {

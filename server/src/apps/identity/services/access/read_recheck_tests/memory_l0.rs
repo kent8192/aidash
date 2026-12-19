@@ -662,10 +662,16 @@ async fn l0_stops_when_memory_lookup_is_disabled_by_tenant_or_agent(
 	)
 	.unwrap();
 	assert!(local(&f.store, &active, read_req, ere).await.is_err());
-	assert!(aidash_domain::tool::preinstalled::disabled(
-		"aidash.memory_semantic_search",
-		&["aidash.memory_lookup".into()],
-	));
+	for tool in [
+		"aidash.memory_list",
+		"aidash.memory_grep",
+		"aidash.memory_read",
+	] {
+		assert!(aidash_domain::tool::preinstalled::disabled(
+			tool,
+			&["aidash.memory_lookup".into()],
+		));
+	}
 	assert_eq!(
 		hydrate_l0(&f.store, &active, &l0.documents).await.unwrap()["status"],
 		"disabled"

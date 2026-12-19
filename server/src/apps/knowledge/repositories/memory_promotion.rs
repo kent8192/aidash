@@ -766,24 +766,7 @@ pub(crate) async fn inspect_run_dependencies(
 			}
 		}
 
-		// 5. Legacy Hindsight unit reads (fail-closed during shadow coexistence).
-		let has_legacy = native::query_scalar::<Uuid>(
-			&Query::select()
-				.column("unit_id")
-				.from("memory_run_reads")
-				.and_where(Expr::col("tenant").eq(tenant))
-				.and_where(Expr::col("run_id").eq(Expr::value(cur_run_id)))
-				.limit(1)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut **tx)
-		.await?
-		.is_some();
-		if has_legacy {
-			blocked.insert(PromotionBlockReason::LegacyMemoryRead);
-		}
-
-		// 6. Semantic index reads.
+		// 5. Semantic index reads.
 		let has_semantic = native::query_scalar::<Uuid>(
 			&Query::select()
 				.column("entry_id")

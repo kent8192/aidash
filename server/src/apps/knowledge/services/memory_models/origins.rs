@@ -1,8 +1,7 @@
 //! Durable source lineage retains every origin's live authority and ancestor budget.
 use super::{Models, definition};
-use crate::apps::knowledge::repositories::{access::Lease, unit_origins};
 use crate::{Error, Result, authorization::access::Access};
-use aidash_domain::{memory::Unit, registry::EntityRef, semantic::EmbeddingConfig};
+use aidash_domain::{registry::EntityRef, semantic::EmbeddingConfig};
 use reinhardt::query::{
 	Alias, ColumnRef, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -32,42 +31,6 @@ impl Authorities {
 }
 
 impl Models {
-	pub(super) async fn add_source_origins<'a>(
-		&self,
-		units: impl Iterator<Item = &'a Unit> + Send,
-	) -> Result<()> {
-		if self.managed_pin().is_some() {
-			// The managed Requester already holds current read authority on the
-			// selected Units and pays for the consolidation with their Duty.
-			return Ok(());
-		}
-		let mut lease = Lease::within(
-			&self.store,
-			&aidash_application::tenancy::TenancyScope::tenant(&self.bank.tenant)?,
-		)
-		.await?;
-		let result = async {
-			let mut runs = BTreeSet::new();
-			for unit in units {
-				let origin = unit_origins::load(&mut lease, unit.id)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				if origin.revision != unit.revision {
-					return Err(Error::Forbidden);
-				}
-				runs.extend(origin.runs);
-				if runs.len() > self.policy.bounds.max_graph_visits {
-					return Err(Error::Conflict(
-						"memory origin lineage exceeds its allowance".into(),
-					));
-				}
-			}
-			Ok(runs)
-		}
-		.await;
-		let runs = lease.finish(result).await?;
-		self.add_origins(runs).await
-	}
 	pub(super) async fn add_origins(&self, runs: BTreeSet<Uuid>) -> Result<()> {
 		let mut authorities = self.inference.lock().await;
 		if authorities.runs.union(&runs).count() > self.policy.bounds.max_graph_visits {

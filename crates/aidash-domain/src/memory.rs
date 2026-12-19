@@ -9,21 +9,17 @@ use uuid::Uuid;
 
 pub mod closing;
 pub mod consolidation;
-pub mod decay;
 pub mod documents;
 pub mod dreaming;
 pub mod edit;
 pub mod enrollment;
 pub mod ere;
 pub mod extraction;
-pub mod graph;
-pub mod impact;
 pub mod journal_coverage;
 pub mod l0;
 pub mod learning_roles;
 pub mod lookup;
 pub mod promotion;
-pub mod recall;
 pub mod recovery;
 pub mod synthesis;
 

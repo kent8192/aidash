@@ -1392,14 +1392,6 @@ impl ExecutionEnvironment for Backend {
 			content: content.clone(),
 		}))
 	}
-	async fn hydrate_start_memory(
-		&self,
-		_run: &Run,
-		_sources: &[aidash_domain::memory::Evidence],
-	) -> Result<Value> {
-		self.record("memory.hydrate");
-		self.0.start_memory.clone().ok_or(Error::Forbidden)
-	}
 	async fn hydrate_start_l0(
 		&self,
 		_run: &Run,

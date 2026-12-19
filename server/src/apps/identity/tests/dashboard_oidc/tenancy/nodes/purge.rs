@@ -845,13 +845,6 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	);
 	assert_eq!(
 		d.count(&format!(
-			"SELECT count(*) FROM memory_units WHERE id='{source_unit}'"
-		))
-		.await,
-		0
-	);
-	assert_eq!(
-		d.count(&format!(
 			"SELECT count(*) FROM semantic_remote_operations WHERE id='{sibling_journal}'"
 		))
 		.await,
@@ -860,13 +853,6 @@ async fn node_purge_erases_owned_files_and_rows_and_preserves_sibling_and_tenant
 	assert_eq!(
 		d.count(&format!(
 			"SELECT count(*) FROM semantic_remote_reads WHERE entry_id='{source_entry}' AND grant_id<>(SELECT grant_id FROM semantic_remote_operations WHERE id='{entry_journal}')"
-		))
-		.await,
-		1
-	);
-	assert_eq!(
-		d.count(&format!(
-			"SELECT count(*) FROM memory_remote_reads WHERE unit_id='{source_unit}'"
 		))
 		.await,
 		1
@@ -1192,7 +1178,6 @@ async fn sibling_reads(
 	.execute(d.federation.store.pool.fixture_driver())
 	.await
 	.unwrap();
-	sqlx::query("INSERT INTO memory_units (id,tenant,bank_id,revision,text,kind,learning,verification,entities,evidence,links,learned_at,updated_at,deleted,stale) VALUES ($1,$2,$3,1,'target knowledge','world','fact','supported','[]','[]','[]',clock_timestamp(),clock_timestamp(),false,false)").bind(unit).bind(tenant).bind(bank).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 	let path = format!("/api/threads/{target_thread}/semantic");
 	let spec = json!({"vector":{"provider":"postgres","endpoint":"local","credential_env":null},"enabled":true,"auto_context":false,"max_sources":10,"max_results":5,"max_result_tokens":128,"max_input_bytes":256});
 	// Semantic indexes are Tenant content (#484): a Tenant member writes them.
@@ -1229,16 +1214,6 @@ async fn sibling_reads(
 		.to_string();
 	sqlx::query("INSERT INTO semantic_remote_operations (id,tenant,home_node,grant_id,admission_id,digest,binding,state) VALUES ($1,$2,$3,$4,$5,'fixture','{}','READY')").bind(operation).bind(tenant).bind(home).bind(grant).bind(admission).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
 	sqlx::query("INSERT INTO semantic_remote_reads (grant_id,tenant,admission_id,entry_id,revision,content_digest) VALUES ($1,$2,$3,$4,1,'fixture')").bind(grant).bind(tenant).bind(admission).bind(entry).execute(d.federation.store.pool.fixture_driver()).await.unwrap();
-
-	sqlx::query(
-		"INSERT INTO memory_remote_reads (grant_id,tenant,unit_id,revision) VALUES ($1,$2,$3,1)",
-	)
-	.bind(grant)
-	.bind(tenant)
-	.bind(unit)
-	.execute(d.federation.store.pool.fixture_driver())
-	.await
-	.unwrap();
 	sqlx::query("UPDATE semantic_remote_operations SET receipt=$2 WHERE id=$1")
 		.bind(operation)
 		.bind(json!({"memory":{"banks":[{"recall":{"units":[{"text":"target knowledge"}]}}]}}))
@@ -1706,37 +1681,12 @@ async fn node_purge_drains_mutual_reads_and_invalidates_body_caches_while_preser
 			.unwrap(),
 		fixture_bytes(work[1].1)
 	);
-	assert_eq!(
-		d.count(&format!(
-			"SELECT count(*) FROM memory_remote_reads WHERE unit_id='{target_unit}'"
-		))
-		.await,
-		1
-	);
-	assert_eq!(
-		d.count(&format!(
-			"SELECT count(*) FROM memory_units WHERE id='{target_unit}'"
-		))
-		.await,
-		0
-	);
-	assert_eq!(
-		d.count(&format!(
-			"SELECT count(*) FROM memory_units WHERE id='{sibling_unit}'"
-		))
-		.await,
-		1
-	);
 	assert_eq!(d.count(&format!("SELECT count(*) FROM semantic_remote_operations WHERE id='{sibling_journal}' AND state='INVALIDATED' AND receipt IS NULL")).await, 1);
 	node_purge::purge_node(&d.federation.store, claimed.pop().unwrap())
 		.await
 		.unwrap();
 	assert!(!blob_path(storage.path(), &tenant, work[1].1).exists());
-	for table in [
-		"memory_remote_reads",
-		"memory_units",
-		"semantic_remote_operations",
-	] {
+	for table in ["semantic_remote_operations"] {
 		assert_eq!(
 			d.count(&format!(
 				"SELECT count(*) FROM {table} WHERE tenant='{tenant}'"

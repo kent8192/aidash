@@ -178,7 +178,7 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 		"aidash://node-a",
 		"file_read",
 	)));
-	agent.remove_default.push("memory_mutate".into());
+	agent.remove_default.push("memory_amend".into());
 	let normalized = agent.normalize("aidash://node-a").unwrap();
 	assert_eq!(
 		normalized
@@ -205,35 +205,10 @@ fn normalization_records_trusted_origins_and_keeps_required_tools() {
 	assert!(
 		!normalized
 			.iter()
-			.any(|b| b.binding.target.id == "aidash.memory_mutate")
+			.any(|b| b.binding.target.id == "aidash.memory_amend")
 	);
 	agent.remove_default.push("workspace_read".into());
 	assert!(agent.normalize("aidash://node-a").is_err());
-}
-
-/// Each memory_mutate schema stays bindable after a newer one: 1.2.0 is the
-/// Topology's (#1271), 1.3.0 adds the versioned learning sources (#1205).
-#[test]
-fn memory_mutate_keeps_an_explicit_pin_on_each_earlier_schema() {
-	let node = "aidash://node-a";
-	let versions = |config: &AgentBindings| {
-		config
-			.normalize(node)
-			.unwrap()
-			.into_iter()
-			.filter(|b| b.binding.target.id == "aidash.memory_mutate")
-			.map(|b| b.binding.target.version)
-			.collect::<Vec<_>>()
-	};
-	assert_eq!(versions(&agent()), ["1.3.0"]);
-	for version in ["1.0.0", "1.1.0", "1.2.0"] {
-		let mut config = agent();
-		config.bindings.push(Binding::tool(QualifiedRef {
-			version: version.into(),
-			..QualifiedRef::builtin(node, "memory_mutate")
-		}));
-		assert_eq!(versions(&config), [version]);
-	}
 }
 
 /// Saved 1.0.0 pins that resolve as 1.1.0 because that version only adds inputs.
@@ -345,16 +320,17 @@ fn an_explicit_source_does_not_restore_removed_memory_tools() {
 		members: vec![],
 		exposure: None,
 	});
+	let built_in_memory = ["memory_list", "memory_grep", "memory_read", "memory_amend"];
 	config
 		.remove_default
-		.extend(MEMORY_TOOLS.iter().map(|tool| (*tool).to_owned()));
+		.extend(built_in_memory.iter().map(|tool| (*tool).to_owned()));
 	let normalized = config.normalize(node).unwrap();
 	assert!(
 		normalized
 			.iter()
 			.any(|binding| binding.binding.target.id == "retrieval")
 	);
-	for tool in MEMORY_TOOLS {
+	for tool in built_in_memory {
 		assert!(
 			!normalized
 				.iter()
@@ -366,29 +342,29 @@ fn an_explicit_source_does_not_restore_removed_memory_tools() {
 
 #[test]
 fn memory_builtins_stay_default_bindings_and_may_be_explicit() {
+	let built_in_memory = ["memory_list", "memory_grep", "memory_read", "memory_amend"];
 	let memory_tools = |agent: &AgentBindings| -> Vec<BindingOrigin> {
 		agent
 			.normalize("aidash://node-a")
 			.unwrap()
 			.into_iter()
 			.filter(|b| {
-				MEMORY_TOOLS
+				built_in_memory
 					.iter()
 					.any(|tool| b.binding.target.id == format!("aidash.{tool}"))
 			})
 			.map(|b| b.origin)
 			.collect()
 	};
-	// They are offered with the built-in provider by default.
 	let mut agent = agent();
-	assert_eq!(memory_tools(&agent), vec![BindingOrigin::Default; 3]);
-	let explicit = Binding::tool(QualifiedRef::builtin("aidash://node-a", "memory_recall"));
+	assert_eq!(memory_tools(&agent), vec![BindingOrigin::Default; 4]);
+	let explicit = Binding::tool(QualifiedRef::builtin("aidash://node-a", "memory_read"));
 	agent.bindings.push(explicit.clone());
 	agent.validate().unwrap();
 	assert!(memory_tools(&agent).contains(&BindingOrigin::Explicit));
 	agent.bindings.clear();
-	agent.remove_default.push("memory_recall".into());
-	assert_eq!(memory_tools(&agent).len(), 2);
+	agent.remove_default.push("memory_read".into());
+	assert_eq!(memory_tools(&agent).len(), 3);
 }
 #[test]
 fn only_a_memory_definition_without_schema_version_is_a_memory_provider() {
@@ -407,24 +383,6 @@ fn only_a_memory_definition_without_schema_version_is_a_memory_provider() {
 		"source",
 		&json!({"memory":{"id":"m","version":"1.0.0"}})
 	));
-}
-#[test]
-fn memory_exclusion_applies_only_to_memory_tools_without_a_memory() {
-	use crate::tool::providers::memory_exclusion;
-	assert!(
-		memory_exclusion(BindingOrigin::Default, "memory_recall", false)
-			.unwrap()
-			.is_some()
-	);
-	assert!(memory_exclusion(BindingOrigin::Explicit, "memory_mutate", false).is_err());
-	assert_eq!(
-		memory_exclusion(BindingOrigin::Default, "memory_reflect", true).unwrap(),
-		None
-	);
-	assert_eq!(
-		memory_exclusion(BindingOrigin::Default, "file_read", false).unwrap(),
-		None
-	);
 }
 #[test]
 fn bound_skills_require_support_tools() {
@@ -631,7 +589,7 @@ fn legacy_agent_json_round_trips_byte_identically() {
 			"alias": "read",
 			"narrow": {}
 		}],
-		"remove_default": ["memory_mutate"]
+		"remove_default": ["memory_amend"]
 	});
 	let parsed: AgentBindings = serde_json::from_value(input.clone()).unwrap();
 	assert_eq!(parsed.exposure, None);
@@ -970,36 +928,33 @@ fn an_agent_from_before_image_retrieval_binds_thread_message_1_1_0() {
 }
 
 #[test]
-fn preinstalled_memory_exclusions_survive_the_legacy_to_deferred_transition() {
+fn preinstalled_memory_exclusions_apply_to_lookup_and_edit_switches() {
 	use crate::tool::preinstalled::{MemoryGroup, disabled};
 	let id = QualifiedRef::builtin("aidash://node-a", "agent");
 	let mut config = agent();
 	assert!(!config.memory_lookup_disabled(&[]));
 	assert!(!config.memory_edit_disabled(&[]));
 	for (name, lookup) in [
-		("memory_recall", true),
-		("memory_reflect", true),
-		("memory_mutate", false),
 		("aidash.memory_lookup", true),
 		("memory_read", true),
 		("aidash.memory_edit", false),
 		("memory_amend", false),
 	] {
-		config.exposure = None;
+		config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
 		config.remove_default = vec![name.into()];
 		config.validate().unwrap();
 		assert_eq!(config.memory_lookup_disabled(&[]), lookup);
 		assert_eq!(config.memory_edit_disabled(&[]), !lookup);
-		assert!(config.internal_memory_defaults(&id).is_empty());
 		assert_eq!(
-			config.exposure_policy().memory_group("memory_mutate"),
+			config.exposure_policy().memory_group("memory_amend"),
 			Some(MemoryGroup::Edit)
 		);
 		assert_eq!(
-			config.exposure_policy().memory_group("memory_recall"),
+			config.exposure_policy().memory_group("memory_read"),
 			Some(MemoryGroup::Lookup)
 		);
-		config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+		assert_eq!(config.exposure_policy().memory_group("memory_recall"), None);
+		assert_eq!(config.exposure_policy().memory_group("memory_mutate"), None);
 		let defaults = config.internal_memory_defaults(&id);
 		assert_eq!(defaults.len(), if lookup { 1 } else { 3 });
 		assert!(
@@ -1017,8 +972,9 @@ fn preinstalled_memory_exclusions_survive_the_legacy_to_deferred_transition() {
 		let tenant = [switch.to_string()];
 		assert!(agent().memory_lookup_disabled(&tenant));
 		assert!(!agent().memory_edit_disabled(&tenant));
-		assert!(disabled("aidash.memory_semantic_search", &tenant));
-		assert!(disabled("aidash.memory_recall", &tenant));
-		assert!(!disabled("aidash.memory_mutate", &tenant));
+		assert!(disabled("aidash.memory_list", &tenant));
+		assert!(disabled("aidash.memory_grep", &tenant));
+		assert!(disabled("aidash.memory_read", &tenant));
+		assert!(!disabled("aidash.memory_amend", &tenant));
 	}
 }

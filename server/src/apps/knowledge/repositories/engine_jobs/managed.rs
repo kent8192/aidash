@@ -279,22 +279,6 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 		}
 		let enrollment = super::super::memory_enrollment::read(&mut access, &node).await?;
 		memory_learning::dreaming::ensure(&mut access, store, &node, &enrollment).await?;
-		if !pin.duty.is_nil() {
-			let consolidation = DutyPin {
-				stage: LearningStage::Consolidation,
-				..pin.clone()
-			};
-			match memory_learning::authorize_duty(store, &mut access, &node, &consolidation).await {
-				Ok(_) => resume_consolidation(&mut access, &consolidation).await?,
-				Err(
-					Error::Forbidden
-					| Error::CredentialForbidden(_)
-					| Error::BudgetExhausted { .. }
-					| Error::Plan(_),
-				) => {}
-				Err(error) => return Err(error),
-			}
-		}
 		let sources = candidates(
 			&mut access,
 			&node,
@@ -361,38 +345,6 @@ async fn scan(store: &Store, row: &native::Row) -> Result<()> {
 	.execute(&mut *tx)
 	.await?;
 	tx.commit().await
-}
-
-/// Resume only work blocked by a previously missing Duty prerequisite. Source
-/// failures remain blocked and completed provider requests keep their ledger.
-async fn resume_consolidation(access: &mut Access, duty: &DutyPin) -> Result<()> {
-	use reinhardt::query::{BinOper, types::PgBinOper};
-	let recorded = Expr::col("input").binary(
-		BinOper::PgOperator(PgBinOper::JsonGetByIndex),
-		Expr::value("duty"),
-	);
-	let field = |key: &'static str| {
-		recorded.clone().binary(
-			BinOper::PgOperator(PgBinOper::JsonGetAsText),
-			Expr::value(key).into(),
-		)
-	};
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_engine_jobs"))
-			.value(Alias::new("state"), "pending")
-			.value(Alias::new("next_attempt"), Utc::now())
-			.value(Alias::new("updated_at"), Utc::now())
-			.and_where(Expr::col("state").eq("blocked"))
-			.and_where(Expr::col("last_error").eq(DUTY_AUTHORITY_UNAVAILABLE))
-			.and_where(Expr::col("kind").eq("observation"))
-			.and_where(field("duty").eq(duty.duty.to_string()))
-			.and_where(field("revision").eq(duty.revision.to_string()))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *access.tx)
-	.await?;
-	Ok(())
 }
 
 enum Candidate {
@@ -840,7 +792,6 @@ async fn enqueue_source(
 			Candidate::File(file) => (Evidence::DriveFile { file }, false),
 		};
 		repository::lock_thread(&mut lease, thread, true).await?;
-		super::super::bank_settings::ensure(&mut lease, &bank, &provider).await?;
 		crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 		let policy =
 			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, &provider).await?;

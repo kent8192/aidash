@@ -113,10 +113,11 @@ fn a_tools_own_fallback_shaped_result_never_becomes_a_control_outcome() {
 #[case::assign("task_assign", "task_assign", true)]
 #[case::goal_edit("child_goal", "task_delegate", true)]
 #[case::request("connection_request", "connection_request", true)]
-#[case::mutate("memory_mutate", "memory_mutate", true)]
+#[case::amend("memory_amend", "memory_amend", true)]
 #[case::search("thread_search", "thread_search", false)]
-#[case::recall("memory_recall", "memory_recall", false)]
-#[case::reflect("memory_reflect", "memory_reflect", false)]
+#[case::list("memory_list", "memory_list", false)]
+#[case::grep("memory_grep", "memory_grep", false)]
+#[case::read("memory_read", "memory_read", false)]
 fn home_forwarded_tools_check_their_own_tool_and_only_writes_enter_the_journal(
 	#[case] operation: &str,
 	#[case] tool: &str,
@@ -134,7 +135,7 @@ fn home_forwarded_tools_check_their_own_tool_and_only_writes_enter_the_journal(
 #[case::assign("task_assign")]
 #[case::goal_edit("child_goal")]
 #[case::request("connection_request")]
-#[case::mutate("memory_mutate")]
+#[case::amend("memory_amend")]
 fn home_forwarded_writes_require_an_explicit_string_key(#[case] operation: &str) {
 	assert!(
 		matches!(prepare(operation,&json!({})),Err(Error::Invalid(message)) if message=="missing command key")

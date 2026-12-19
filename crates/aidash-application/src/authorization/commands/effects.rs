@@ -272,10 +272,6 @@ pub async fn execute(
 				.await?
 				.value
 		}
-		"memory_deletion_notices" => {
-			only_fields(data, &["run_id"])?;
-			scope.memory_deletion_notices(input.grant_id).await?
-		}
 		"memory_start_l0" => {
 			only_fields(data, &["run_id", "share_intended"])?;
 			let share_intended = data
@@ -298,20 +294,6 @@ pub async fn execute(
 				.memory_lookup(input.grant_id, op, data["input"].clone())
 				.await?
 		}
-		"memory_recall" | "memory_reflect" => {
-			only_fields(data, &["run_id", "key", "query"])?;
-			let query: aidash_domain::memory::RecallQuery =
-				serde_json::from_value(data["query"].clone())?;
-			scope
-				.memory_recall(
-					input.grant_id,
-					input.admission_id,
-					field(data, "key")?,
-					&query,
-					input.operation == "memory_reflect",
-				)
-				.await?
-		}
 		"memory_amend" => {
 			only_fields(data, &["run_id", "key", "edit"])?;
 			let edit: aidash_domain::memory::edit::Amend =
@@ -326,19 +308,6 @@ pub async fn execute(
 					input.admission_id,
 					field(data, "key")?,
 					&edit,
-				)
-				.await?
-		}
-		"memory_mutate" => {
-			only_fields(data, &["run_id", "key", "changes"])?;
-			let changes: Vec<aidash_domain::memory::Change> =
-				serde_json::from_value(data["changes"].clone())?;
-			scope
-				.memory_mutate(
-					input.grant_id,
-					input.admission_id,
-					field(data, "key")?,
-					&changes,
 				)
 				.await?
 		}

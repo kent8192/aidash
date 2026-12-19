@@ -702,18 +702,6 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 			.await
 			.map_err(Into::into)
 	}
-	async fn memory_deletion_notices(&mut self, grant: Uuid) -> Result<Value> {
-		let result: NativeResult<Value> = async {
-			let mut lease = crate::semantic::service::Lease::Inherited(self.access);
-			let notices = crate::apps::knowledge::repositories::deletion_marks::remote_notices(
-				&mut lease, grant,
-			)
-			.await?;
-			Ok(serde_json::to_value(notices)?)
-		}
-		.await;
-		result.map_err(Into::into)
-	}
 	async fn memory_start_l0(&mut self, grant: Uuid, share_intended: bool) -> Result<Value> {
 		let memory = crate::apps::knowledge::services::memory_lookup::l0::remote_start_l0(
 			&self.runtime.store,
@@ -770,31 +758,6 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		.await?;
 		Ok(serde_json::to_value(data)?)
 	}
-	async fn memory_recall(
-		&mut self,
-		grant: Uuid,
-		admission: Uuid,
-		key: &str,
-		query: &aidash_domain::memory::RecallQuery,
-		reflect: bool,
-	) -> Result<Value> {
-		let result: NativeResult<Value> = async {
-			let mut lease = crate::semantic::service::Lease::Inherited(self.access);
-			lease.lists();
-			crate::apps::knowledge::services::remote_memory::tools::recall(
-				&self.runtime.store,
-				&mut lease,
-				grant,
-				admission,
-				key,
-				query.clone(),
-				reflect,
-			)
-			.await
-		}
-		.await;
-		result.map_err(Into::into)
-	}
 	async fn memory_amend(
 		&mut self,
 		grant: Uuid,
@@ -811,28 +774,5 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		)
 		.await
 		.map_err(Into::into)
-	}
-	async fn memory_mutate(
-		&mut self,
-		grant: Uuid,
-		admission: Uuid,
-		key: &str,
-		changes: &[aidash_domain::memory::Change],
-	) -> Result<Value> {
-		let result: NativeResult<Value> = async {
-			let mut lease = crate::semantic::service::Lease::Inherited(self.access);
-			let units = crate::apps::knowledge::services::remote_memory::tools::mutate(
-				&self.runtime.store,
-				&mut lease,
-				grant,
-				admission,
-				key,
-				changes,
-			)
-			.await?;
-			Ok(serde_json::to_value(units)?)
-		}
-		.await;
-		result.map_err(Into::into)
 	}
 }

@@ -221,7 +221,6 @@ pub(crate) async fn persist_reply_in(
 		_ => return Err(Error::RemoteSemantic(Failure::Pending)),
 	}
 
-	crate::apps::knowledge::repositories::receiver_caches::record(tx, run, receipt).await?;
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("semantic_remote_receipts"))

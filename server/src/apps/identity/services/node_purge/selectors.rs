@@ -38,7 +38,6 @@ impl Owners<'_> {
 			Request => ("generation_requests", "id"),
 			Bank => ("memory_banks", "id"),
 			MemoryDocument => ("memory_documents", "id"),
-			Unit => ("memory_units", "id"),
 			Entry => ("semantic_entries", "id"),
 			Grant => ("authorization_remote_grants", "id"),
 			Admission => ("authorization_remote_admissions", "id"),

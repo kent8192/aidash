@@ -95,9 +95,6 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.path(document, views::memory::assignment, &["Uuid", "Uuid"])?;
 
-	contracts.response::<_, Outcome>(document, views::memory::operate, 200, "application/json")?;
-	contracts.request::<_, Operation>(document, views::memory::operate)?;
-	contracts.path(document, views::memory::operate, &["Uuid"])?;
 	contracts.response::<_, Participant>(
 		document,
 		views::memory::upgrade,
@@ -106,33 +103,6 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	contracts.request::<_, UpgradeParticipant>(document, views::memory::upgrade)?;
 	contracts.path(document, views::memory::upgrade, &["Uuid", "Uuid"])?;
-	contracts.response::<_, super::super::services::native_memory::UnitList>(
-		document,
-		views::memory::units,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, ReadBank>(document, views::memory::units)?;
-	contracts.path(document, views::memory::units, &["Uuid"])?;
-	contracts.response::<_, Vec<aidash_domain::memory::Mutated>>(
-		document,
-		views::memory::mutate,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, Mutation>(document, views::memory::mutate)?;
-	contracts.path(document, views::memory::mutate, &["Uuid"])?;
-	contracts.response::<_, aidash_domain::memory::impact::Impact>(
-		document,
-		views::memory::impact,
-		200,
-		"application/json",
-	)?;
-	contracts.request::<_, aidash_domain::memory::impact::ImpactQuery>(
-		document,
-		views::memory::impact,
-	)?;
-	contracts.path(document, views::memory::impact, &["Uuid"])?;
 	contracts.response::<_, Participant>(
 		document,
 		views::memory::participant,

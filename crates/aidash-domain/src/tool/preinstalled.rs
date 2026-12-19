@@ -61,15 +61,10 @@ impl MemoryGroup {
 		}
 	}
 
-	/// The legacy read/write adapter also closes the optional semantic route.
+	/// Resolve a Tenant switch or operation name to its Internal Preinstalled
+	/// Memory group (legacy Hindsight adapters are retired under ADR 0217/0218).
 	pub fn for_tool(name: &str) -> Option<Self> {
-		match name.strip_prefix("aidash.").unwrap_or(name) {
-			"memory_recall" | "memory_reflect" | "memory_repl" | "memory_semantic_search" => {
-				Some(Self::Lookup)
-			}
-			"memory_mutate" => Some(Self::Edit),
-			_ => Self::switch(name),
-		}
+		Self::switch(name)
 	}
 
 	/// Lookup gates L0 and optional semantic search. Edit never gates Dreaming.

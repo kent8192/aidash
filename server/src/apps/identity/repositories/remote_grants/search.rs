@@ -230,27 +230,12 @@ impl SemanticSearchScope for Scope {
 	}
 	async fn native_context(
 		&mut self,
-		node: &str,
-		binding: &aidash_domain::semantic::remote::Binding,
-		operation: &Operation,
-		cycle: i32,
-		budget: usize,
+		_node: &str,
+		_binding: &aidash_domain::semantic::remote::Binding,
+		_operation: &Operation,
+		_cycle: i32,
+		_budget: usize,
 	) -> Result<Option<aidash_domain::semantic::remote::NativeContext>> {
-		if let Some(native) = binding.native() {
-			Ok(Some(
-				crate::apps::knowledge::services::remote_memory::retrieve(
-					&self.runtime,
-					&mut self.lease,
-					node,
-					native,
-					operation,
-					cycle,
-					budget,
-				)
-				.await?,
-			))
-		} else {
-			Ok(None)
-		}
+		Ok(None)
 	}
 }
