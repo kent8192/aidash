@@ -85,9 +85,15 @@ pub(crate) async fn readable(tx: &mut native::Transaction, run: Uuid) -> Result<
 	.fetch_optional(&mut **tx)
 	.await?;
 	let Some(row) = row else { return Ok(true) };
-	Ok(row.try_get::<String>("state")? == "pending"
+	let valid = row.try_get::<String>("state")? == "pending"
 		&& !row.try_get::<bool>("invalidated")?
-		&& row.try_get::<chrono::DateTime<Utc>>("expires_at")? > Utc::now())
+		&& row.try_get::<chrono::DateTime<Utc>>("expires_at")? > Utc::now();
+	if !valid {
+		return Ok(false);
+	}
+	let tenant: String = row.try_get("tenant")?;
+	super::memory_replication::verify_run_documents_freshness(&mut **tx, &tenant, run).await?;
+	Ok(true)
 }
 
 pub(crate) async fn available(store: &Store, run: Uuid) -> Result<bool> {

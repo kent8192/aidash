@@ -190,6 +190,14 @@ pub trait RemoteCommandEffects: RemoteCommandScope {
 	/// A memory recall or reflection served from the grant's saved Home bindings: the
 	/// published Thread bank and the Agent's participant bank. The banks come from the
 	/// grant, never from the request. (ADR 0126, 0139)
+	async fn memory_lookup(
+		&mut self,
+		_grant: Uuid,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn memory_recall(
 		&mut self,
 		_grant: Uuid,

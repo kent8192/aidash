@@ -42,7 +42,7 @@ output; if the window has advanced past an older offset, the reply starts at the
 available window. When nothing has changed they omit `output` and set
 `output_unchanged`.
 
-The Deployment seeds the existing Tool definitions for Page reading, `outbound_get` and OpenRouter Provider tools as Preinstalled tools (ADR 0187). Their saved IDs and versions remain usable. Bind Preinstalled tools under `deferred@1` and load each alias before calling it. A read-only operation skips Catalog Approval and Tool call approval. An operation with effects needs both. Preinstalled MCP tools use the service's positive `readOnlyHint`, checked again before a read dispatch. [MCP tool annotations](https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/)
+The Deployment seeds the existing Tool definitions for Page reading, `outbound_get` and OpenRouter Provider tools as External Preinstalled tools (ADR 0187); internal tools seeded with Tenant enable/disable controls (such as Built-in Memory tools under ADR 0217) are Internal Preinstalled tools. Their saved IDs and versions remain usable. Bind Preinstalled tools under `deferred@1` and load each alias before calling it. For External Preinstalled tools, a read-only operation skips Catalog Approval and Tool call approval, while an operation with effects needs both; Internal Preinstalled tools follow the confirmation and authorization rules in their governing ADR rather than external MCP hints. Preinstalled MCP tools use the service's positive `readOnlyHint`, checked again before a read dispatch. [MCP tool annotations](https://blog.modelcontextprotocol.io/posts/2026-03-16-tool-annotations/)
 
 Page reading is `aidash.research.page.fetch@2.0.0`, exposed as `research_fetch`. It takes `url` and an optional 1-based `part`, reads the page again on each call and returns one bounded part of its text. The Deployment can configure its page reader with `[research_providers].page_reading`. Deferred `outbound_get` keeps its Deployment origin allowlist and destination policy checks. Saved Agents on legacy Exposure retain the historical outbound authorization flow.
 
@@ -103,7 +103,7 @@ configuration cannot replace the adapter or its pinned references; private
 documents remain separately stored and must be available with the exact digest
 on the installing Node.
 
-Memory reads require a Memory provider Binding and the admitted recall/reflect
+For historical Hindsight-backed Agents (superseded across Stages 2–4 by the Internal Preinstalled `Memory Lookup` and `Memory Edit` tools in ADR 0217), memory reads require a Memory provider Binding and the admitted recall/reflect
 operations. An Agent whose only memory Binding is a native conversation or
 semantic memory source is not offered `memory_recall`, `memory_reflect` or
 `memory_mutate`; that memory reaches the model only as automatic context.
@@ -779,9 +779,9 @@ resume old software against new-contract Runs. Runtime acceptance is per
 architecture and deployment; portable tests and hosted CI do not certify a
 production isolation profile.
 
-## Native Memory providers
+## Native Memory providers (historical; superseded by ADR 0217–0218)
 
-A `memory` Binding may target the immutable Rust Hindsight provider. Its exact extraction, derivation, reflection, embedding, reranker and tokenizer dependencies join the admitted closure. Native thread `source` Bindings must share one exact provider, use compatible embedding configuration and fit its policy bounds; participant Sources must use the Agent's Memory provider. The Agent schema remains Binding-only. The `memory_mutate`, `memory_recall` and `memory_reflect` operations replace the historical `memory_write` operation. Cached native memory observations recheck current visibility before restart recovery uses them.
+A `memory` Binding may target the immutable Rust Hindsight provider during the transitional stages before Stage 4 removal (ADR 0217). Its exact extraction, derivation, reflection, embedding, reranker and tokenizer dependencies join the admitted closure. Native thread `source` Bindings must share one exact provider, use compatible embedding configuration and fit its policy bounds; participant Sources must use the Agent's Memory provider. The Agent schema remains Binding-only. The `memory_mutate`, `memory_recall` and `memory_reflect` operations replace the historical `memory_write` operation. Cached native memory observations recheck current visibility before restart recovery uses them.
 
 A `memory` descriptor's configuration is the `ProviderConfig` in `crates/aidash-domain/src/memory.rs`: the engine and its policy only. It rejects unknown fields, so do not add operation, pinning, disclosure or binding controls to it. Those are separate Registry and admission controls: the memory operations are their own builtin Tool descriptors, the admitted Binding snapshot pins exact versions, authorization governs disclosure, and the Agent's Binding list selects the provider. Private memory bodies and credentials are not part of a descriptor: they stay in authorized provider storage, and catalog metadata never exposes them (see [Registry boundary](../architecture.md#registry-boundary)). The memory contracts that these providers serve are described in [architecture](../architecture.md#memory-contracts).
 

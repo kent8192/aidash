@@ -254,11 +254,13 @@ impl Cells {
 		// One unavailable Cell must not consume every other Node's five-second
 		// lease. Poll the independent renewals together and bound each attempt.
 		let mut renewals = futures_util::stream::FuturesUnordered::new();
+		let mut sync_targets = std::collections::BTreeSet::<(String, String, String)>::new();
 		for row in rows {
 			let tenant: String = row.try_get("tenant")?;
 			let node: String = row.try_get("name")?;
 			let home: String = row.try_get("home_cell")?;
 			let cell: String = row.try_get("cell")?;
+			let sync_memory = sync_targets.insert((tenant.clone(), home.clone(), cell.clone()));
 			renewals.push(async move {
 				let update = async {
 					// Named sources use recovery capacity. Opposite moves
@@ -273,7 +275,61 @@ impl Cells {
 					crate::apps::identity::services::node_purge::copy::shared::refresh(
 						&from, &to, &tenant, &node,
 					)
-					.await
+					.await?;
+					if sync_memory {
+						let sources =
+							crate::apps::knowledge::repositories::memory_replication::source_cells(
+								&from, &tenant,
+							)
+							.await
+							.unwrap_or_else(|error| {
+								tracing::warn!(%error, %tenant, "memory source cell discovery failed");
+								Vec::new()
+							});
+						for source_cell in sources {
+							let source_pool = if source_cell == home {
+								Ok(from.clone())
+							} else if source_cell == "default" {
+								Ok(directory.clone())
+							} else {
+								self.named(&source_cell)
+									.await
+									.map(|pools| pools.recovery.clone())
+							};
+							match source_pool {
+								Ok(src) => {
+									let attempt = tokio::time::timeout(
+										std::time::Duration::from_millis(500),
+										crate::apps::knowledge::repositories::memory_replication::refresh_sources(
+											&from, &home, &tenant, &source_cell, &src,
+										),
+									)
+									.await;
+									match attempt {
+										Ok(Ok(())) => {}
+										Ok(Err(error)) => {
+											tracing::warn!(%error, %tenant, %source_cell, "memory source watermark refresh failed")
+										}
+										Err(_) => {
+											tracing::warn!(%tenant, %source_cell, "memory source watermark refresh timed out")
+										}
+									}
+								}
+								Err(error) => {
+									tracing::warn!(%error, %tenant, %source_cell, "memory source cell unavailable");
+								}
+							}
+						}
+						if let Err(error) =
+							crate::apps::knowledge::repositories::memory_replication::pull(
+								&from, &home, &to, &cell, &tenant,
+							)
+							.await
+						{
+							tracing::warn!(%error, %tenant, %cell, "memory replica pull failed");
+						}
+					}
+					Ok::<_, Error>(())
 				};
 				match tokio::time::timeout(std::time::Duration::from_secs(2), update).await {
 					Ok(Ok(())) => {}
