@@ -60,7 +60,7 @@ jobs:
           persist-credentials: false
       - name: Test the static checks
         if: steps.scope.outputs.mode == 'full'
-        run: python3 -m unittest scripts/test_static_checks.py
+        run: python3 -m unittest scripts/test_static_checks.py scripts/test_pre_push_integration.py
       - name: Check migrations, crate boundaries and file rules without a build or database
         if: steps.scope.outputs.mode == 'full'
         run: python3 scripts/static_checks.py all
