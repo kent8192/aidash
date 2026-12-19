@@ -59,6 +59,12 @@ pub(crate) fn terminal(run: &Run) -> bool {
 }
 
 async fn events(lease: &mut Lease<'_>, run: Uuid) -> Result<Vec<HistoryEntry>> {
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		&mut **lease.tx(),
+		run,
+		reinhardt::query::LockType::Share,
+	)
+	.await?;
 	let rows = native::query(
 		&Query::select()
 			.columns(["seq", "event"].map(Alias::new))

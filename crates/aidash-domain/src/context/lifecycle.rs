@@ -50,9 +50,56 @@ impl ExtractionOutcome {
 	}
 }
 
+/// Tenant execution setting. Optional archives may fall back to expiration
+/// only at the hard deadline. Mandatory ones must keep retrying.
+#[derive(
+	Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveMode {
+	#[default]
+	Disabled,
+	Optional,
+	Mandatory,
+}
+
+impl ExtractionOutcome {
+	pub fn after_grace(self, hard_deadline: bool) -> Option<Self> {
+		match self {
+			Self::Pending | Self::Partial => hard_deadline.then_some(Self::UnextractedExpired),
+			other => Some(other),
+		}
+	}
+}
+
+impl ArchiveMode {
+	pub fn may_expire_without_archive(self, hard_deadline: bool) -> bool {
+		self == Self::Disabled || (self == Self::Optional && hard_deadline)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn journal_lifecycle_hard_deadline_never_overrides_mandatory_archive() {
+		for hard in [false, true] {
+			assert!(!ArchiveMode::Mandatory.may_expire_without_archive(hard));
+			assert_eq!(ArchiveMode::Optional.may_expire_without_archive(hard), hard);
+			assert!(ArchiveMode::Disabled.may_expire_without_archive(hard));
+			use ExtractionOutcome::*;
+			for outcome in [Pending, Partial] {
+				assert_eq!(
+					outcome.after_grace(hard),
+					hard.then_some(UnextractedExpired)
+				);
+			}
+			for outcome in [NotApplicable, CompleteEmpty, Complete] {
+				assert_eq!(outcome.after_grace(hard), Some(outcome));
+			}
+		}
+	}
 
 	#[test]
 	fn journal_lifecycle_never_restores_removed_events() {
