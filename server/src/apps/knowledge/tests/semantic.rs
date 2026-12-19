@@ -2315,16 +2315,6 @@ async fn deployment_and_other_tenant_authority_never_reaches_semantic_index_or_k
 			format!("/api/threads/{thread}/semantic/cleanup"),
 			Value::Null,
 		),
-		(
-			"POST",
-			format!("/api/threads/{thread}/memory/operate"),
-			json!({}),
-		),
-		(
-			"POST",
-			format!("/api/threads/{thread}/memory/units/mutate"),
-			json!({}),
-		),
 	];
 
 	// Act and Assert

@@ -1678,28 +1678,36 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 		.unwrap();
 	worker.control_pool.close().await;
 	worker.pool.close().await;
-	let list_path = format!("/api/threads/{thread}/memory/units/query");
-	let bank = json!({
-		"provider":{"id":"aidash.memory","version":"1.0.0"},
-		"bank":{"home":b.f.config.deployment.node(node).to_string(),"tenant":"acme","workspace":thread}
-	});
-	let (status, listed) = common::post(&b.app, &b.token, &list_path, bank.clone()).await;
-	assert_eq!(status, 200, "{listed}");
-	let fact_unit = listed["units"]
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|unit| unit["content"]["text"] == fact)
-		.expect("the Drive fact is available without any originating Run");
-	let source = &fact_unit["content"]["evidence"][0];
+	let pool = b.f.store.pool.fixture_driver();
+	let active_episodes = || {
+		sqlx::query_as::<_, (Uuid, i64, String, Value)>(
+			"SELECT d.id, d.revision, d.body, s.metadata \
+			 FROM memory_documents d \
+			 JOIN memory_document_sources l \
+			   ON l.tenant = d.tenant AND l.document_id = d.id AND l.document_revision = d.revision \
+			 JOIN memory_sources s \
+			   ON s.tenant = l.tenant AND s.id = l.source_id \
+			 WHERE d.doc_kind = 'episode' AND NOT d.revoked AND position($1 in d.body) > 0 \
+			   AND s.source_kind = 'drive' \
+			 ORDER BY d.id",
+		)
+		.bind(fact)
+		.fetch_all(pool)
+	};
+	let listed = active_episodes().await.unwrap();
+	assert_eq!(
+		listed.len(),
+		1,
+		"expected one active Drive episode: {listed:?}"
+	);
+	let source = &listed[0].3["source"];
 	assert_eq!(source["kind"], "drive_file", "{source}");
 	assert_eq!(source["file"]["drive_id"], published["version"]["drive_id"]);
 	assert_eq!(source["file"]["version"], published["version"]["version"]);
 	assert!(b.f.store.runs(&TEST_FIXTURE).await.unwrap().is_empty());
 
-	// Model usage and Unit admission are durable before the worker settles a
+	// Model usage and episode publication are durable before the worker settles a
 	// claim. Recreate that crash boundary and let the normal sweep reclaim it.
-	let pool = b.f.store.pool.fixture_driver();
 	let synthesized = || {
 		sqlx::query_scalar::<_,i64>("SELECT count(*) FROM memory_documents WHERE doc_kind='topic' AND NOT revoked AND position($1 in body)>0").bind(fact).fetch_one(pool)
 	};
@@ -1741,9 +1749,8 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	assert_eq!(retried, ("complete".into(), 2));
 	assert_eq!(b.requests.lock().unwrap().len(), request_count);
 	assert_eq!(charges().await.unwrap(), charged);
-	let (status, replayed) = common::post(&b.app, &b.token, &list_path, bank.clone()).await;
-	assert_eq!(status, 200, "{replayed}");
-	assert_eq!(replayed["units"], listed["units"]);
+	let replayed = active_episodes().await.unwrap();
+	assert_eq!(replayed, listed);
 
 	let mut policy = common::policy(b.f.config.deployment.as_str());
 	policy["subjects"]["reader"] = json!({"kind":"user"});
@@ -1757,16 +1764,6 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 	let (status, private_thread) =
 		common::get(&b.app, &reader, &format!("/api/threads/{thread}")).await;
 	assert!(matches!(status, 403 | 404), "{private_thread}");
-	let (status, shared) = common::post(&b.app, &reader, &list_path, bank.clone()).await;
-	assert_eq!(status, 200, "{shared}");
-	assert!(
-		shared["units"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.any(|unit| unit["id"] == fact_unit["id"]),
-		"{shared}"
-	);
 
 	let (status, trashed) = common::post(
 		&b.app,
@@ -1782,15 +1779,10 @@ async fn memory_duty_learns_a_drive_publication_without_a_run_and_follows_deleti
 		0,
 		"a deletion must hide the topic before another worker sweep"
 	);
-	let (status, after) = common::post(&b.app, &b.token, &list_path, bank).await;
-	assert_eq!(status, 200, "{after}");
+	let after = active_episodes().await.unwrap();
 	assert!(
-		after["units"]
-			.as_array()
-			.unwrap()
-			.iter()
-			.all(|unit| unit["id"] != fact_unit["id"]),
-		"{after}"
+		after.is_empty(),
+		"a deletion must revoke the episode before another worker sweep: {after:?}"
 	);
 	b.close().await;
 }

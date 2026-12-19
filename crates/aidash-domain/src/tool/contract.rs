@@ -1232,10 +1232,7 @@ mod tests {
 		.unwrap();
 		assert!(!AgentFlag::MemoryWrite.permitted(&config));
 		assert!(!AgentFlag::MemoryRead.permitted(&config));
-		config.memory = Some(EntityRef {
-			id: "memory".into(),
-			version: "1".into(),
-		});
+		config.operations.insert("memory_read".into());
 		assert!(AgentFlag::MemoryRead.permitted(&config));
 		assert!(!AgentFlag::MemoryWrite.permitted(&config));
 		config.operations.insert("memory_amend".into());
@@ -1244,17 +1241,38 @@ mod tests {
 		config.operations.remove("memory_grep");
 		config.operations.remove("memory_read");
 		assert!(!AgentFlag::MemoryRead.permitted(&config));
-		for (name, action, effect) in [
-			("memory_amend", "memory.write", ToolEffect::Idempotent),
-			("memory_list", "memory.read", ToolEffect::ReadOnly),
-			("memory_grep", "memory.read", ToolEffect::ReadOnly),
-			("memory_read", "memory.read", ToolEffect::ReadOnly),
+		for (name, action, effect, concurrency) in [
+			(
+				"memory_amend",
+				"memory.write",
+				ToolEffect::Idempotent,
+				Concurrency::MemoryEdit,
+			),
+			(
+				"memory_list",
+				"memory.read",
+				ToolEffect::ReadOnly,
+				Concurrency::SharedRead,
+			),
+			(
+				"memory_grep",
+				"memory.read",
+				ToolEffect::ReadOnly,
+				Concurrency::SharedRead,
+			),
+			(
+				"memory_read",
+				"memory.read",
+				ToolEffect::ReadOnly,
+				Concurrency::SharedRead,
+			),
 		] {
 			let contract = builtin_contract(name).unwrap();
-			assert_eq!(contract.disclosure, DisclosureBoundary::Home);
+			assert_eq!(contract.disclosure, DisclosureBoundary::Local);
 			assert_eq!(contract.reach, ToolReach::HomeWorkspace);
 			assert!(contract.replay_safe());
 			assert_eq!(contract.behavior.effect, effect);
+			assert_eq!(contract.behavior.concurrency, concurrency);
 			assert_eq!(
 				contract.authorization.requirements,
 				vec![AuthorizationRequirement::Resource {
@@ -1691,12 +1709,19 @@ mod tests {
 			assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{name}");
 			// Shared-read builtins also encode their concurrency; `pinned` keeps
 			// Runs admitted before that declaration on their Sequential digest.
-			let concurrent = usize::from(!contract.behavior.concurrency.is_sequential());
-			assert_eq!(
-				behavior.contains(r#""concurrency":"shared_read""#),
-				concurrent == 1,
-				"{name}"
-			);
+			let expected_concurrency = match contract.behavior.concurrency {
+				Concurrency::Sequential => None,
+				Concurrency::SharedRead => Some(r#""concurrency":"shared_read""#),
+				Concurrency::MemoryEdit => Some(r#""concurrency":"memory_edit""#),
+			};
+			let concurrent = usize::from(expected_concurrency.is_some());
+			match expected_concurrency {
+				Some(field) => assert!(behavior.contains(field), "{name}: {behavior}"),
+				None => assert!(
+					!behavior.contains(r#""concurrency":"#),
+					"{name}: {behavior}"
+				),
+			}
 			assert_eq!(
 				behavior.matches("\":").count(),
 				legacy_keys.len() + 1 + concurrent,

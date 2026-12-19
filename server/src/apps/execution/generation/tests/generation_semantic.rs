@@ -748,13 +748,6 @@ fn standalone_derivation(request: &Value) -> Option<Value> {
 	serde_json::from_str(text).ok()
 }
 
-/// Built-in Memory, which every Agent has and the Node composes without a
-/// Registry row (ADR 0126).
-fn builtin_memory() -> Value {
-	use aidash_domain::registry::bindings::memory_defaults;
-	json!({"id":memory_defaults::MEMORY_ID,"version":memory_defaults::VERSION})
-}
-
 /// The first Context Journal entry of the generated Run calling the model, as
 /// `journal_range` evidence. That Run is the only one neither paused nor
 /// terminal: nested scenarios pause the parent before the child remembers, and
@@ -788,91 +781,6 @@ async fn current_journal(pool: &sqlx::PgPool) -> Option<Value> {
 	.await
 	.unwrap();
 	seq.map(|seq| json!({"kind":"journal_range","run_id":run,"from_seq":seq,"through_seq":seq}))
-}
-
-/// A person's Built-in Memory fact must cite a Context Journal range (ADR 0126:
-/// "Each fact names its Run and Context Journal range"). Records a completed Run
-/// of the bootstrap Task with one Journal entry, as the Run that learned the
-/// fact would have, and returns that range as evidence. The Run never updates
-/// again, so it sorts last in `Store::runs` (newest `updated_at` first).
-async fn journal_provenance(f: &Federation, task: Uuid, thread: Uuid) -> Value {
-	use aidash_domain::run_state::{RecoveryState, RunState, TerminalState};
-	use aidash_server::database::native;
-	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query};
-	let run = Uuid::now_v7();
-	let pending = aidash_domain::run_state::encode(
-		&RunState::Completed(TerminalState {}),
-		&RecoveryState::default(),
-	)
-	.unwrap();
-	let mut row = Query::select();
-	for value in [
-		Expr::value(run),
-		Expr::value(task),
-		Expr::value(thread),
-		Expr::value(
-			aidash_domain::nodes::NodeAddress::derived(f.store.deployment.as_str(), "acme")
-				.to_string(),
-		),
-		Expr::value(aidash_domain::nodes::NodeName::derived("acme").to_string()),
-		Expr::value("research"),
-		Expr::value("1.0.0"),
-		Expr::value("COMPLETED"),
-		Expr::value(pending),
-		Expr::value(1_i64),
-		Expr::value("acme"),
-	] {
-		row.expr(value);
-	}
-	let event = json!({"source":"generation semantic fixture"});
-	let digest = aidash_domain::registry::rules::digest(&event);
-	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("task_executions"))
-			.columns(
-				[
-					"id",
-					"task_id",
-					"thread_id",
-					"home_node",
-					"node",
-					"agent_id",
-					"agent_version",
-					"phase",
-					"pending",
-					"revision",
-					"tenant",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(row)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("run_context_events"))
-			.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(run))
-					.expr(Expr::value(1_i64))
-					.expr(Expr::value("appended"))
-					.expr(Expr::value(event))
-					.expr(Expr::value(digest))
-					.expr(Expr::value("acme"))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	tx.commit().await.unwrap();
-	json!({"kind":"journal_range","run_id":run,"from_seq":1,"through_seq":1})
 }
 
 #[rstest::fixture]
@@ -991,15 +899,14 @@ mod semantic_fixture_composition {
 	// Keep the distinct scenario inputs and owned infrastructure visible in this fixture graph.
 	#![allow(clippy::too_many_arguments)]
 	use super::*;
-	// `maintenance` still chooses the seed: a plain Thread index entry, or a
-	// person's fact in the Thread bank that Built-in Memory recalls.
-	// `learning` and `maintenance` no longer change any memory policy: Built-in
-	// Memory always learns from Runs and maintains observations (ADR 0126).
+	// Legacy Hindsight unit routes are retired (ADR 0217/0218, #1981); seed
+	// the Thread semantic index entry directly until #1276 migrates these
+	// ignored tests off the retired Source.
 	#[rstest::fixture]
 	pub(super) fn semantic_fixture(
 		#[default(None)] allowance: Option<i64>,
 		#[default(None)] _usage: Option<u64>,
-		#[default(false)] maintenance: bool,
+		#[default(false)] _maintenance: bool,
 		#[default(false)] _learning: bool,
 		#[from(semantic_provider_state)] _state: SemanticProviderState,
 		recovery_directory: Arc<tempfile::TempDir>,
@@ -1080,17 +987,7 @@ mod semantic_fixture_composition {
 			"the index must take the Tenant's fixture embedding: {index}"
 		);
 
-		if maintenance {
-			assert_eq!(common::post(&app, &token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":"reference","expected_revision":0,"source":{"kind":"memory","text":"A car carries passengers."},"metadata":{}})).await.0,200);
-		} else {
-			let bank = json!({"home":aidash_domain::nodes::NodeAddress::derived(f.store.deployment.as_str(),"acme").to_string(),"tenant":"acme","workspace":thread,"participant":null});
-			let (status,response)=common::post(&app, &token, &format!("/api/threads/{thread}/memory/operate"), json!({"operation_id":Uuid::now_v7(),"provider":builtin_memory(),"bank":bank,"action":{"action":"configure_bank","expected_revision":0}})).await;
-			assert_eq!(status, 200, "{response}");
-			// A person's Built-in Memory fact cites the Journal of the Run that learned it.
-			let provenance = journal_provenance(&f, original_task, thread).await;
-			let (status,response)=common::post(&app, &token, &format!("/api/threads/{thread}/memory/units/mutate"), json!({"operation_id":Uuid::now_v7(),"provider":builtin_memory(),"bank":bank,"changes":[{"operation":"add","id":Uuid::now_v7(),"content":{"text":"A car carries passengers.","kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[provenance],"links":[]}}]})).await;
-			assert_eq!(status, 200, "{response}");
-		}
+		assert_eq!(common::post(&app, &token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":"reference","expected_revision":0,"source":{"kind":"memory","text":"A car carries passengers."},"metadata":{}})).await.0,200);
 
 		semantic::worker::sweep(&f.store).await.unwrap();
 		let projections = aidash_server::database::native::query(

@@ -357,14 +357,16 @@ fn memory_builtins_stay_default_bindings_and_may_be_explicit() {
 			.collect()
 	};
 	let mut agent = agent();
-	assert_eq!(memory_tools(&agent), vec![BindingOrigin::Default; 4]);
+	// Internal Preinstalled memory tools (ADR 0217) are seeded via the Tenant
+	// Registry / MemoryGroup rather than DEFAULT_TOOLS in AgentBindings::normalize.
+	assert_eq!(memory_tools(&agent), vec![]);
 	let explicit = Binding::tool(QualifiedRef::builtin("aidash://node-a", "memory_read"));
 	agent.bindings.push(explicit.clone());
 	agent.validate().unwrap();
-	assert!(memory_tools(&agent).contains(&BindingOrigin::Explicit));
+	assert_eq!(memory_tools(&agent), vec![BindingOrigin::Explicit]);
 	agent.bindings.clear();
 	agent.remove_default.push("memory_read".into());
-	assert_eq!(memory_tools(&agent).len(), 3);
+	assert_eq!(memory_tools(&agent), vec![]);
 }
 #[test]
 fn only_a_memory_definition_without_schema_version_is_a_memory_provider() {
