@@ -121,17 +121,28 @@ impl ExecutionStore for RunStore {
 		Ok(activity)
 	}
 	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents> {
+		use crate::apps::execution::activation::repositories::scheduling;
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{
 			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
-		let task_events = match run.recovery.handoff_task {
-			Some(task) => format!("thread_task:{task}:%"),
-			None => "thread_task:%".to_owned(),
+		// Mirror `activation::due` (#1418 decision 4, #2008): `team_wait` takes
+		// precedence over `handoff_task`, and both the window query and the
+		// `dropped` count query share the exact same `reasons` predicate.
+		let reasons = if run.recovery.team_wait {
+			scheduling::team_wait_event_condition(&run.recovery.team_tasks)
+		} else {
+			let task_events = match run.recovery.handoff_task {
+				Some(task) => format!("thread_task:{task}:%"),
+				None => "thread_task:%".to_owned(),
+			};
+			reinhardt::query::Condition::any()
+				.add(
+					Expr::col((Alias::new("run_activations"), Alias::new("reason")))
+						.like(task_events),
+				)
+				.add(scheduling::deliverable_duty_event_condition())
 		};
-		let reasons = reinhardt::query::Condition::any()
-			.add(Expr::col("reason").like(task_events))
-			.add(Expr::col("reason").like("duty_event:%"));
 		let mut query = Query::select();
 		query
 			.columns([Alias::new("generation"), Alias::new("reason")])
@@ -148,6 +159,8 @@ impl ExecutionStore for RunStore {
 			.fetch_all(&sql, convert_values(values))
 			.await
 			.map_err(crate::Error::from)?;
+		let window_full = rows.len() as u64 == THREAD_EVENT_WINDOW;
+		let mut oldest_generation = None;
 		let mut events = Vec::with_capacity(rows.len());
 		// A Task may be reopened and fail again before this wake. Only its
 		// newest activation can refer to the Task's current completion key.
@@ -157,6 +170,7 @@ impl ExecutionStore for RunStore {
 				.get("generation")
 				.map_err(reinhardt::core::exception::Error::from)
 				.map_err(crate::Error::from)?;
+			oldest_generation = Some(generation);
 			let reason: String = row
 				.get("reason")
 				.map_err(reinhardt::core::exception::Error::from)
@@ -247,9 +261,7 @@ impl ExecutionStore for RunStore {
 		// event returned is never delivered, so count exactly that: an event
 		// committed since the first query is newer and comes with the next wake.
 		let mut dropped = 0;
-		if events.len() as u64 == THREAD_EVENT_WINDOW
-			&& let Some(oldest) = events.first()
-		{
+		if window_full && let Some(oldest) = oldest_generation {
 			let (sql, values) = Query::select()
 				.expr_as(
 					Func::count(Expr::col("generation").into()),
@@ -258,7 +270,7 @@ impl ExecutionStore for RunStore {
 				.from(Alias::new("run_activations"))
 				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
 				.and_where(Expr::col("generation").gt(Expr::value(after)))
-				.and_where(Expr::col("generation").lt(Expr::value(oldest.generation)))
+				.and_where(Expr::col("generation").lt(Expr::value(oldest)))
 				.cond_where(reasons)
 				.build(PostgresQueryBuilder);
 			let row = tx

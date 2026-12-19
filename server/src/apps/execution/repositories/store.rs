@@ -6785,6 +6785,10 @@ impl Store {
 mod targeted_leases;
 
 #[cfg(test)]
+#[path = "../tests/team_wait_events.rs"]
+mod team_wait_events;
+
+#[cfg(test)]
 #[path = "../tests/lease_races.rs"]
 mod lease_races;
 
