@@ -1,0 +1,237 @@
+//! Versioned Built-in Memory. Provenance and confirmed amendments outlive snapshots.
+use aidash_domain::memory::documents::ProvenanceRef;
+use chrono::{DateTime, Utc};
+use reinhardt::{
+	db::{associations::ForeignKeyField, orm::Json},
+	model,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+#[model(app_label = "knowledge", table_name = "memory_documents")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDocument {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text", null = true)]
+	pub node: Option<String>,
+	#[field(field_type = "text")]
+	pub scope_kind: String,
+	#[field(field_type = "text", null = true)]
+	pub owner_kind: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub owner_id: Option<String>,
+	#[field(field_type = "text", null = true)]
+	pub home_node: Option<String>,
+	#[field(null = true)]
+	pub thread_generation: Option<i64>,
+	#[field(field_type = "text")]
+	pub virtual_path: String,
+	#[field(field_type = "text")]
+	pub doc_kind: String,
+	#[field(field_type = "text")]
+	pub title: String,
+	#[field(field_type = "text")]
+	pub body: String,
+	#[field(null = true)]
+	pub categories: Option<Json<Value>>,
+	#[field(null = true)]
+	pub time_from: Option<DateTime<Utc>>,
+	#[field(null = true)]
+	pub time_through: Option<DateTime<Utc>>,
+	#[field(field_type = "text")]
+	pub maturity: String,
+	#[field(field_type = "text")]
+	pub verification: String,
+	#[field]
+	pub revision: i64,
+	#[field]
+	pub revoked: bool,
+	#[field]
+	pub metadata: Json<Value>,
+	#[field]
+	pub created_at: DateTime<Utc>,
+	#[field]
+	pub updated_at: DateTime<Utc>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_document_versions")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDocumentVersion {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_document_versions_document_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub document: ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemoryDocument>,
+	#[field]
+	pub revision: i64,
+	#[field(field_type = "text")]
+	pub body: String,
+	#[field]
+	pub metadata: Json<Value>,
+	#[field(field_type = "text")]
+	pub editor_kind: String,
+	#[field(field_type = "text")]
+	pub reason: String,
+	#[field(field_type = "text")]
+	pub idempotency_key: String,
+	#[field]
+	pub created_at: DateTime<Utc>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_amendments")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryAmendment {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_amendments_document_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub document: ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemoryDocument>,
+	#[field(field_type = "text")]
+	pub stable_section_id: String,
+	#[field(field_type = "text")]
+	pub exact_wording: String,
+	#[field(field_type = "text")]
+	pub applicability: String,
+	#[field(field_type = "text")]
+	pub author_subject: String,
+	#[field(field_type = "text")]
+	pub confirmed_by: String,
+	#[field]
+	pub confirmed_at: DateTime<Utc>,
+	#[field(null = true)]
+	pub superseded_by: Option<Uuid>,
+	#[field]
+	pub inherited_provenance: Json<Vec<ProvenanceRef>>,
+	#[field(null = true)]
+	pub erased_at: Option<DateTime<Utc>>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_sources")]
+#[derive(Serialize, Deserialize)]
+pub struct MemorySource {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field(field_type = "text")]
+	pub source_kind: String,
+	#[field(field_type = "text")]
+	pub source_key: String,
+	#[field]
+	pub source_revision: i64,
+	#[field(field_type = "text")]
+	pub scope_kind: String,
+	#[field(field_type = "text")]
+	pub status: String,
+	#[field(field_type = "text", null = true)]
+	pub revocation_kind: Option<String>,
+	#[field(null = true)]
+	pub grant_id: Option<Uuid>,
+	#[field]
+	pub do_not_relearn: bool,
+	#[field]
+	pub fence_epoch: i64,
+	#[field]
+	pub metadata: Json<Value>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_sharing_grants")]
+#[derive(Serialize, Deserialize)]
+pub struct MemorySharingGrant {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_sharing_grants_source_fkey",
+		db_index = false
+	)]
+	pub source: ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemorySource>,
+	#[field]
+	pub source_revision: i64,
+	#[field(field_type = "text")]
+	pub scope_kind: String,
+	#[field(field_type = "text", null = true)]
+	pub node: Option<String>,
+	#[field(field_type = "text")]
+	pub granted_by: String,
+	#[field]
+	pub granted_at: DateTime<Utc>,
+	#[field(null = true)]
+	pub revoked_at: Option<DateTime<Utc>>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_document_sources")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryDocumentSource {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_document_sources_document_fkey",
+		db_index = false,
+		on_delete = Cascade
+	)]
+	pub document: ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemoryDocument>,
+	#[field]
+	pub document_revision: i64,
+	#[field(field_type = "text", null = true)]
+	pub index_entry_key: Option<String>,
+	#[rel(
+		foreign_key,
+		shared_fields = ["tenant"],
+		db_constraint = "memory_document_sources_source_fkey",
+		db_index = false
+	)]
+	pub source: ForeignKeyField<crate::apps::knowledge::models::memory_documents::MemorySource>,
+	#[field]
+	pub source_revision: i64,
+	#[field(null = true)]
+	pub grant_id: Option<Uuid>,
+}
+
+#[model(app_label = "knowledge", table_name = "memory_revocation_fences")]
+#[derive(Serialize, Deserialize)]
+pub struct MemoryRevocationFence {
+	#[field(primary_key = true)]
+	pub id: Uuid,
+	#[field(field_type = "text")]
+	pub tenant: String,
+	#[field]
+	pub source_id: Uuid,
+	#[field]
+	pub source_revision: i64,
+	#[field(field_type = "text")]
+	pub revocation_kind: String,
+	#[field(null = true)]
+	pub grant_id: Option<Uuid>,
+	#[field(field_type = "text", null = true)]
+	pub subject: Option<String>,
+	#[field]
+	pub fence_epoch: i64,
+	#[field]
+	pub created_at: DateTime<Utc>,
+}

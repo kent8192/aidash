@@ -416,6 +416,13 @@ pub const TABLES: &[Table] = &[
 	table("knowledge", "memory_journal_proofs", TenantOwned),
 	// the learning discovery cursor
 	table("knowledge", "memory_learning_discovery", DeploymentWide),
+	table("knowledge", "memory_documents", TenantOwned),
+	table("knowledge", "memory_document_versions", TenantOwned),
+	table("knowledge", "memory_amendments", TenantOwned),
+	table("knowledge", "memory_sources", TenantOwned),
+	table("knowledge", "memory_sharing_grants", TenantOwned),
+	table("knowledge", "memory_document_sources", TenantOwned),
+	table("knowledge", "memory_revocation_fences", TenantOwned),
 	table("knowledge", "memory_learning_enrollments", TenantOwned),
 	table("knowledge", "memory_model_attempts", TenantOwned),
 	table("knowledge", "memory_model_operations", TenantOwned),

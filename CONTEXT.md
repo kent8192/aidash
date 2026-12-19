@@ -115,7 +115,7 @@ The recorded outcome of one policy check: who asked to do what to which resource
 _Avoid_: access log, audit row, Decision Evidence (an Approval Judge record), decision (unqualified)
 
 **Read Recheck**:
-The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everyone on the Run's delegation chain may still read everything the Run has read and everything the Runs it read from have read, including the sources of the Built-in Memory facts those Runs recalled. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
+The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everyone on the Run's delegation chain may still read everything the Run has read and everything the Runs it read from have read, including the Built-in Memory documents (and their scopes) those Runs read. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
 _Avoid_: read walk, provenance walk, revalidation
 
 **Continuation Check**:
@@ -477,12 +477,12 @@ The definitions of agents, models, tools, skills and other components that belon
 _Avoid_: shared registry, global registry, catalog
 
 **Built-in definition**:
-A definition the Deployment provides to every Tenant, one Aidash itself defines and that works inside Aidash or inside an Execution Pod. No Tenant can change it, no Tenant definition can take its identifier, and it may be used without a Catalog Approval unless it is Sandboxed. A tool whose work is to reach something outside, such as reading a Web page, is a Preinstalled tool instead.
+A definition the Deployment provides to every Tenant that Aidash itself defines and that works inside Aidash or inside an Execution Pod. No Tenant can change it, no Tenant definition can take its identifier, and it may be used without a Catalog Approval unless it is Sandboxed. A tool seeded into every Tenant's Registry so a Tenant Administrator can switch it on or off is a Preinstalled tool.
 _Avoid_: system entry, core definition, host package
 
 **Preinstalled tool**:
-A tool Aidash provides in every Tenant's Registry whose work is to reach something outside the Deployment, such as a Web page, a search service, a model provider's own tool or a service like GitHub. It is not a Built-in definition. Its operations that only read need no approval; an operation with effects needs a Catalog Approval and a Tool call approval. It calls its service without a sign-in first and asks the person to connect only when the service refuses. A Tenant Administrator can switch one off; no Tenant can delete one.
-_Avoid_: built-in tool (works inside Aidash), default tool (bound implicitly), bundled tool, stock tool, Marketplace Listing
+A tool Aidash seeds into every Tenant's Registry, whether internal to Aidash (such as Built-in Memory tools) or reaching outside the Deployment (such as Web request, Page reading, a model provider's tool or a connector like GitHub). A Tenant Administrator can switch it off and back on without Deployment re-seeding overriding that choice, and no Tenant can delete it. When a Preinstalled tool reaches an external service, read-only operations need no approval, operations with effects need a Catalog Approval and a Tool call approval, and sign-in is asked only when the service refuses.
+_Avoid_: default tool (bound implicitly), bundled tool, stock tool, Marketplace Listing
 
 **Tenant Configurator**:
 The Built-in agent that changes a Tenant's settings to fit what a Tenant Administrator says they want. Only a Tenant Administrator starts it, and it acts as that person: it may do whatever they may, including approvals and policy changes no other Agent makes, except purging a Tenant or a Node.
@@ -713,7 +713,7 @@ A versioned, node-configured secret from which Tenant Cache Salts are derived. I
 _Avoid_: cache key, salt secret, Master Key
 
 **Retrieval Key**:
-The inputs that determine one Run's semantic retrieval: query inputs, the Run-fixed retrieval budget, binding digest, authorization scope and the authority, index and memory-binding revisions. While it is unchanged and current authority still permits the result, later steps reuse the same Source observation.
+The inputs that determine one Run's semantic retrieval: query inputs, the Run-fixed retrieval budget, binding digest, authorization scope and the authority and index revisions. While it is unchanged and current authority still permits the result, later steps reuse the same Source observation.
 _Avoid_: cache key, retrieval cache key, boundary
 
 **Outage**:
@@ -739,7 +739,7 @@ A Run pause after three consecutive identical calls return the same Agent-fixabl
 A harmless adjustment the tool makes when the intended input is clear. The tool reports what it changed.
 
 **Degraded context**:
-Optional Workspace semantic context that a local Run step went without, wholly or in part, because its retrieval stayed unavailable after the bounded retry or its index was not yet complete, and no source feeding it chose to wait instead; a typed unavailable marker naming the cause stands in for what is missing. A later step never reuses it. Required-Home semantic context and native memory never degrade.
+Optional Workspace semantic context that a local Run step went without, wholly or in part, because its retrieval stayed unavailable after the bounded retry or its index was not yet complete, and no source feeding it chose to wait instead; a typed unavailable marker naming the cause stands in for what is missing. A later step never reuses it. Required-Home semantic context never degrades.
 _Avoid_: Fallback, skipped context, partial context
 
 **Retry Cycle**:
@@ -795,7 +795,7 @@ The versioned rule, fixed with a Run's Binding snapshot, that decides which boun
 _Avoid_: Tool selection, prompt policy
 
 **Discoverable capability**:
-A capability in a Run's Binding snapshot that current authority still permits the Run's model to find and describe. Being discoverable does not place its definition in a model request. A default capability whose prerequisite the Binding snapshot lacks, such as memory tools without a memory provider, is excluded from the snapshot and is never discoverable, so it can cause neither a call nor an Authority Pause.
+A capability in a Run's Binding snapshot that current authority still permits the Run's model to find and describe. Being discoverable does not place its definition in a model request. A default or Preinstalled capability that a Tenant Administrator disabled or whose prerequisite the Binding snapshot lacks is excluded from the snapshot and is never discoverable, so it can cause neither a call nor an Authority Pause.
 _Avoid_: Eligible binding, available tool
 
 **Exposure set**:
@@ -821,7 +821,7 @@ _Avoid_: Pinned tool, preloaded tool
 ### Context recovery
 
 **Context Journal**:
-The append-only, sequence-numbered record of every context event in a Run. It is the authoritative history; compaction never edits or removes from it.
+The append-only, sequence-numbered record of every context event in a Run. Compaction never edits or removes from it; after a Run reaches a terminal state, it follows a five-state lifecycle (`Active`, `Closed`, `Archived`, `Expired`, `Erased`) while preserving finalized execution proofs and its last committed sequence independently (ADR 0219).
 _Avoid_: History log, transcript
 
 **Context Projection**:
@@ -868,33 +868,69 @@ A tool result that the Context Projection shows only as a marker naming its plac
 _Avoid_: pruned result, truncated result, elided result, cleared result
 
 **Closing Extraction**:
-The background learning pass for a completed or failed Run. It extracts facts from eligible Context Journal evidence that earlier extraction has not covered. When the last accepted provider request is still available and compatible with the authorized route, the pass replays its prefix with one appended user message. Otherwise it rebuilds the input from the Journal.
+The Phase 1 Dreaming pass for a completed or failed Run. It extracts a Memory Episode from the Run's eligible Context Journal (reading offloaded ranges in bounded slices when needed) without a separate offload-time extraction pass. When the last accepted provider request is still available and compatible with the authorized route, the pass may replay its prefix as an optimization.
 
 **Built-in Memory**:
-The Tenant's collection of source-backed facts, preferences, decisions and observations available to Agents and people under their current authority. Shared facts are available within their Node and restricted facts follow the visibility of their sources. Recall reaches the model as data. A person's deletion of a fact puts a Deletion Mark on the facts learned from Runs that recalled it and tells the running Runs that read it. Ordinary eviction, correction and reconciliation do not create a Deletion Mark or notify Runs.
-_Avoid_: default memory, preinstalled memory, Hindsight (the upstream project)
+The Tenant's collection of versioned Memory Documents maintained by Dreaming and Agent Memory Edits across three Memory Scopes (Personal, Node and Tenant), navigated progressively through Memory Indexes and Memory Lookup. Each document preserves optional category tags (`Fact`, `Preference`, `Procedure`, `Failure`), temporal validity, durable human-confirmed amendments and conflicting evidence, and is immediately revoked and regenerated from surviving Memory Episodes, amendments and current sources when a contributing source is deleted, unshared or loses access.
+_Avoid_: default memory, preinstalled memory, Dreaming Memory, Hindsight (the upstream project)
 
-**Node-shared Memory**:
-Built-in Memory backed by material shared with one Node and available to users authorized to use that Node. A fact from restricted material retains that material's reader boundary.
+**Node-shared Memory** (superseded by Memory Scope):
+The former name for the Node-scoped portion of Built-in Memory, now one of the three Memory Scopes (Personal, Node and Tenant).
 _Avoid_: Tenant-public memory, Agent-private memory (for this scope)
 
-**Memory REPL**:
-Read-only code an Agent writes to list and inspect Built-in Memory using source and identity filters.
+**Dreaming**:
+Background extraction, synthesis, compression and pruning that distills eligible sources into Memory Episodes and maintains Memory Indexes, Memory Topics and Skill or Playbook candidates within each Memory Scope.
+_Avoid_: memory consolidation, background synthesis
+
+**Memory Scope**:
+One of the three visibility boundaries for Memory Documents — Personal (partitioned per individual subject across their Agents, per Duty Thread generation, or per Home Remote Grant participant), Node or Tenant — governing bodies, indexes, snippets and candidates, with no separate restricted scope.
+_Avoid_: memory bank, restricted memory
+
+**Memory Document**:
+A versioned Markdown record addressed by a virtual path within a Memory Scope: a Memory Index, Memory Topic or Memory Episode.
+_Avoid_: memory file, memory note, memory unit
+
+**Memory Index**:
+A compact Memory Document held within a strict size cap that maps a Memory Scope or domain to its Memory Topics; Run-eligible top-level indexes load at Run start in fixed order (Tenant, Node, Personal) based on the Run's sharing shape.
+_Avoid_: MEMORY.md, memory summary
+
+**Memory Topic**:
+A synthesized Memory Document holding consolidated knowledge, conventions or procedures for one domain or subject, rebuilt from surviving Memory Episodes, confirmed amendments and current sources when a contributing source is deleted, unshared or loses access.
+_Avoid_: observation, mental model, derived fact
+
+**Memory Episode**:
+A structured summary of one Run or source revision produced during Dreaming's extraction pass, serving as the compact input for synthesis and regeneration even after a Context Journal expires or is archived.
+_Avoid_: rollout summary, raw memory
+
+**Memory Lookup**:
+The Internal Preinstalled read-only progressive navigation tools (`memory_list`, bounded POSIX Extended Regular Expression subset `memory_grep` with cursor pagination, and line-range `memory_read`) an Agent uses in parallel `Tool Batch` calls to inspect authorized Memory Documents.
+_Avoid_: Recall (collides with Marketplace Recall), Memory REPL, Journal Query
+
+**Memory Edit**:
+The Internal Preinstalled structured editing interface an Agent uses within its authorized Memory Scope (and non-escalating source boundary, serialized per document path) to create, amend, replace sections, mark superseded entries or propose verification in Memory Documents, keeping bounded snapshots and durable host-verified human amendments rather than destructive deletion; humans update Memory Document text through Agents rather than direct editing.
+_Avoid_: retain, direct user edit
+
+**Episode Promotion**:
+A person's opt-in action to grant a previewed and optionally edited Memory Episode from a Personal Run into the Node or Tenant Memory Scope under a distinct sharing grant, forbidden when the Run read third-party restricted sources and immediately reversible through a host unshare control.
+_Avoid_: memory publish, raw journal sharing
+
+**Memory REPL** (superseded by Memory Lookup):
+Former single-expression string-parsed interface (`list()`, `keyword()`, `inspect()`) for inspecting Hindsight-based Built-in Memory units.
 _Avoid_: Journal Query, REPL (unqualified)
 
 **Memory Semantic Search**:
-The tool for finding authorized Built-in Memory by meaning. It uses the same source and identity filters as Memory REPL.
+Optional, default-off embedding search over synthesized Memory Topics, retained provisionally until non-RAG Memory Lookup is benchmarked at tenant scale.
 
-**Derived Fact**:
-A memory fact that reconciling other facts produces: an observation or a mental model. It may cite only facts the memory already holds, and learning from a Run or a retain request never produces one; such learning yields only world facts and experiences.
+**Derived Fact** (retired):
+Former Hindsight concept for reconciled observations and mental models; replaced by synthesized Memory Topics.
 _Avoid_: summary fact, inferred fact, consolidated fact
 
-**Deletion Mark**:
-A note on a Built-in Memory fact saying that a Run it was learned from had recalled a fact a person later deleted, quoting the deleted fact. A marked fact stays recallable, ranks below unmarked ones and asks the model to rely on it only if it does not depend on the deleted fact. The mark spreads to facts learned from Runs that recalled a marked fact and to observations reconciled from it, and a new revision with new evidence clears it. Adding or clearing it is not a change for Memory Invalidation.
+**Deletion Mark** (retired):
+Former recursive propagation mark on Hindsight units derived from Runs that recalled a deleted fact; replaced by flattened document-source inheritance, document-revision revocation and regeneration from surviving inputs.
 _Avoid_: stale (for this), withdrawn, unverified
 
-**Memory Invalidation**:
-What stops a Run whose read memory changed: a memory Unit it read gained a new revision, was withdrawn, deleted or expired, or its candidate's source did. Any real change counts, metadata included, and no writer's label exempts one; a Deletion Mark does not count. A write identical to the current revision is not a change. An invalidated Run cannot continue, not even with fresh context; the only way forward is a Follow-up Task.
+**Memory Invalidation** (retired):
+Former rule for explicit memory bindings (and pre-document Built-in Memory revocation checks) that stopped an active Run when read memory changed or lost authority; superseded by Read Recheck on document scopes and document-level revocation on source deletion, unshare or access loss.
 _Avoid_: stale Run, source changed (unqualified)
 
 **Follow-up Task**:
@@ -1102,7 +1138,7 @@ A text written for one image in a Thread Attachment, by the person who posted it
 _Avoid_: alt text, caption, generated description
 
 **Tenant Embedding Model**:
-The exact Registry embedding version used by a Tenant's Thread indexes, Built-in Memory and Drive indexes. A new Tenant starts on the built-in default.
+The exact Registry embedding version used by a Tenant's Thread indexes, Drive indexes and optional Memory Semantic Search. A new Tenant starts on the built-in default.
 _Avoid_: per-Agent embedding role, Thread embedding setting
 
 **Embedding Switch**:
