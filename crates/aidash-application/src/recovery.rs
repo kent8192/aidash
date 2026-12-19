@@ -75,17 +75,7 @@ pub struct ProviderThrottle {
 	pub reason: String,
 }
 
-/// A real retry is already scheduled for this authorized dependency.
-#[derive(Clone, Debug, thiserror::Error)]
-#[error("{service} is waiting for recovery ({reason})")]
-pub struct DependencyWait {
-	pub service: String,
-	pub reason: String,
-	/// The manager or operator the representative asked for help, if any.
-	pub asked: Option<String>,
-	pub started_at: chrono::DateTime<chrono::Utc>,
-	pub next_try: chrono::DateTime<chrono::Utc>,
-}
+pub use aidash_domain::outages::DependencyWait;
 
 /// The shared provider gate parked this attempt before entering the adapter.
 /// A wait returned after an HTTP failure has no such guarantee.

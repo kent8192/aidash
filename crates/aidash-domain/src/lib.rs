@@ -28,6 +28,7 @@ pub mod model_call;
 pub mod nodes;
 pub mod oauth_connections;
 pub mod offering;
+pub mod outages;
 pub mod plan_connections;
 pub mod playbook;
 pub mod policy;

@@ -3,134 +3,19 @@
 use super::super::models::dependency_outages::DependencyOutage;
 use crate::{Result, store::Store};
 use aidash_application::{recovery::DependencyWait, tenancy::TenancyScope};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{Duration, Utc};
 use reinhardt::{
 	core::exception::Error as FrameworkError,
 	db::orm::{Model, execution::convert_values},
 	query::{Alias, IntoValue, OnConflict, PostgresQueryBuilder, Query, QueryStatementBuilder},
 };
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-type Time = DateTime<Utc>;
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct Open {
-	started: Time,
-	reason: String,
-	attempt: u32,
-	due: Time,
-	representative: Uuid,
-	lease: Option<(Uuid, Time)>,
-	members: BTreeSet<Uuid>,
-	#[serde(default)]
-	joined: BTreeMap<Uuid, Time>,
-	#[serde(default)]
-	asked: Option<String>,
-}
-
-/// Members stay parked until their first resumed call ends, or their slot
-/// expires when no call started.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-struct ProviderRelease {
-	since: Time,
-	members: BTreeSet<Uuid>,
-	// A fixed cohort. A lost worker lease allows only the same member to retry.
-	cohort: BTreeMap<Uuid, Option<(Uuid, Time)>>,
-	#[serde(default)]
-	confirmed: BTreeSet<Uuid>,
-	/// When a cohort slot was granted but its member has not called yet.
-	#[serde(default)]
-	idle: BTreeMap<Uuid, Time>,
-}
-
-impl ProviderRelease {
-	fn new(since: Time, members: BTreeSet<Uuid>) -> Self {
-		let mut release = Self {
-			since,
-			members,
-			cohort: BTreeMap::new(),
-			confirmed: BTreeSet::new(),
-			idle: BTreeMap::new(),
-		};
-		release.select_cohort(since);
-		release
-	}
-
-	fn select_cohort(&mut self, now: Time) {
-		if self.cohort.is_empty() {
-			for id in self.members.iter().take(5) {
-				self.cohort.insert(*id, None);
-				self.idle.insert(*id, now);
-			}
-		}
-	}
-
-	fn remove(&mut self, run: Uuid, now: Time) {
-		self.members.remove(&run);
-		self.cohort.remove(&run);
-		self.idle.remove(&run);
-		self.select_cohort(now);
-	}
-
-	/// A slot may not hold the next group for more than a minute without a call.
-	fn expire(&mut self, now: Time) {
-		let expired: Vec<Uuid> = self
-			.cohort
-			.iter()
-			.filter_map(|(run, slot)| match slot {
-				Some((_, until)) => (*until <= now).then_some(*run),
-				None => (*self.idle.get(run).unwrap_or(&self.since) + Duration::seconds(60) <= now)
-					.then_some(*run),
-			})
-			.collect();
-		for run in expired {
-			self.members.remove(&run);
-			self.cohort.remove(&run);
-			self.idle.remove(&run);
-		}
-		self.select_cohort(now);
-	}
-
-	fn holds(&self, run: Uuid, lease: Uuid) -> bool {
-		matches!(self.cohort.get(&run), Some(Some((id, _))) if *id == lease)
-	}
-}
-
-// Read release rows written by the earlier time-window implementation.
-fn read_release<'de, D: serde::Deserializer<'de>>(
-	d: D,
-) -> std::result::Result<Option<ProviderRelease>, D::Error> {
-	#[derive(Deserialize)]
-	#[serde(untagged)]
-	enum Stored {
-		Cohort(ProviderRelease),
-		Window((Time, u8, BTreeSet<Uuid>)),
-	}
-	Ok(
-		Option::<Stored>::deserialize(d)?.map(|stored| match stored {
-			Stored::Cohort(release) => release,
-			Stored::Window((since, _, members)) => ProviderRelease::new(since, members),
-		}),
-	)
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-struct State {
-	generation: u64,
-	open: Option<Open>,
-	#[serde(default, deserialize_with = "read_release")]
-	release: Option<ProviderRelease>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Ticket {
-	generation: u64,
-	lease: Option<Uuid>,
-}
-
+pub(super) use aidash_domain::outages::Ticket;
+use aidash_domain::outages::{Probe, State};
+#[cfg(test)]
+use std::collections::BTreeSet;
 pub(crate) struct Gate {
 	pool: crate::database::native::Pool,
 	tenant: String,
@@ -210,33 +95,13 @@ impl Gate {
 		Ok(result)
 	}
 
-	fn wait(
-		&self,
-		reason: &str,
-		started_at: Time,
-		next_try: Time,
-		asked: Option<&str>,
-	) -> DependencyWait {
-		DependencyWait {
-			service: self.kind.into(),
-			reason: reason.to_owned(),
-			asked: asked.map(str::to_owned),
-			started_at,
-			next_try,
+	fn probe(&self) -> Probe<'_> {
+		Probe {
+			kind: self.kind,
+			run: self.run,
+			now: Utc::now(),
 		}
 	}
-
-	/// How long a representative lease survives without a renewal. The probe
-	/// renews it while it runs, so a crashed representative frees the others after
-	/// three cadences instead of the whole probe timeout.
-	fn lease_span(&self) -> Duration {
-		if matches!(self.kind, "Execution Pod" | "Runner") {
-			Duration::seconds(90)
-		} else {
-			Duration::minutes(15)
-		}
-	}
-
 	pub(super) async fn admit(&self, timeout: Duration) -> aidash_application::Result<Ticket> {
 		self.admit_with(timeout, |wait| {
 			aidash_application::Error::Port(Box::new(wait))
@@ -250,88 +115,7 @@ impl Gate {
 		on_wait: fn(DependencyWait) -> aidash_application::Error,
 	) -> aidash_application::Result<Ticket> {
 		let decision = self
-			.change(|state| {
-				let now = Utc::now();
-				if let Some(open) = &mut state.open {
-					let since = *open.joined.entry(self.run).or_insert(
-						if open.members.contains(&self.run) {
-							open.started
-						} else {
-							now
-						},
-					);
-					open.members.insert(self.run);
-					let due = open.lease.map_or(open.due, |(_, expiry)| expiry);
-					// Give the elected Run two seconds to claim a due retry. A cancelled
-					// or stopped worker cannot strand the other Runs.
-					let eligible = if open.representative == self.run {
-						due
-					} else {
-						due + Duration::seconds(2)
-					};
-					if now < eligible {
-						return Err(self.wait(
-							&open.reason,
-							since,
-							eligible.min(now + Duration::seconds(30)),
-							open.asked.as_deref(),
-						));
-					}
-					let lease = Uuid::new_v4();
-					let span = if self.kind == "Provider" {
-						// The configured request may outlast the normal recovery lease.
-						self.lease_span().max(timeout + Duration::seconds(5))
-					} else {
-						self.lease_span()
-					};
-					open.lease = Some((lease, now + span));
-					open.representative = self.run;
-					return Ok(Ticket {
-						generation: state.generation,
-						lease: Some(lease),
-					});
-				}
-				if let Some(release) = &mut state.release {
-					release.expire(now);
-					if release.members.is_empty() {
-						state.release = None;
-						return Ok(Ticket {
-							generation: state.generation,
-							lease: None,
-						});
-					}
-					if release.confirmed.contains(&self.run) {
-						return Ok(Ticket {
-							generation: state.generation,
-							lease: None,
-						});
-					}
-					release.members.insert(self.run);
-					release.select_cohort(now);
-					if let Some(slot) = release.cohort.get_mut(&self.run)
-						&& slot.is_none_or(|(_, until)| until <= now)
-					{
-						let lease = Uuid::new_v4();
-						*slot = Some((lease, now + timeout + Duration::seconds(5)));
-						release.idle.remove(&self.run);
-						return Ok(Ticket {
-							generation: state.generation,
-							lease: Some(lease),
-						});
-					}
-					// Wake on the next group change, or after ten seconds.
-					return Err(self.wait(
-						"resuming",
-						release.since,
-						now + Duration::seconds(10),
-						None,
-					));
-				}
-				Ok(Ticket {
-					generation: state.generation,
-					lease: None,
-				})
-			})
+			.change(|state| self.probe().admit(state, timeout, Uuid::new_v4()))
 			.await?;
 		decision.map_err(on_wait)
 	}
@@ -353,139 +137,18 @@ impl Gate {
 		asked: Option<&str>,
 	) -> Result<Option<DependencyWait>> {
 		self.change(|state| {
-			let now = Utc::now();
-			if state.open.is_none() {
-				if ticket.generation != state.generation {
-					return None;
-				}
-				if let Some(lease) = ticket.lease
-					&& !state
-						.release
-						.as_ref()
-						.is_some_and(|release| release.holds(self.run, lease))
-				{
-					return None;
-				}
-				let members = state
-					.release
-					.take()
-					.map(|release| release.members)
-					.unwrap_or_default();
-				state.generation += 1;
-				state.open = Some(Open {
-					started: now,
-					reason: reason.to_owned(),
-					attempt: 0,
-					due: now,
-					representative: self.run,
-					lease: None,
-					members,
-					joined: BTreeMap::new(),
-					asked: None,
-				});
-			}
-			let open = state.open.as_mut().expect("outage opened");
-			let elected = ticket.generation == state.generation
-				&& ticket.lease.is_some()
-				&& ticket.lease == open.lease.map(|(id, _)| id);
-			// An in-flight first attempt may supply a later Retry-After for the
-			// outage it witnessed. A fenced probe cannot change its successor.
-			if open.attempt > 0
-				&& !elected && (ticket.lease.is_some()
-				|| ticket.generation.checked_add(1) != Some(state.generation))
-			{
-				return None;
-			}
-			let since =
-				*open
-					.joined
-					.entry(self.run)
-					.or_insert(if open.members.contains(&self.run) {
-						open.started
-					} else {
-						now
-					});
-			open.members.insert(self.run);
-			if open.attempt == 0 || elected {
-				open.attempt = open.attempt.saturating_add(1);
-				open.lease = None;
-				open.reason = reason.to_owned();
-				let threshold = match (self.kind, reason) {
-					("Runner", "version_skew") => Some(Duration::minutes(30)),
-					("Runner", "timeout" | "transport" | "runner_unavailable") => {
-						Some(Duration::minutes(10))
-					}
-					_ => None,
-				};
-				open.asked = asked
-					.or_else(|| {
-						threshold
-							.filter(|limit| now >= open.started + *limit)
-							.map(|_| "operator")
-					})
-					.map(str::to_owned);
-				let seconds = if reason == "plan_allowance" {
-					3600
-				} else if open.attempt <= 5 {
-					1_i64 << open.attempt
-				} else if matches!(self.kind, "Execution Pod" | "Runner") {
-					30
-				} else {
-					300
-				};
-				let permille = 800 + (Uuid::new_v4().as_u128() % 401) as i64;
-				open.due = now + minimum.max(Duration::milliseconds(seconds * permille));
-			} else if minimum > Duration::zero() {
-				open.due = open.due.max(now + minimum);
-			}
-			Some(
-				self.wait(
-					&open.reason,
-					since,
-					if open.representative == self.run {
-						open.due
-					} else {
-						open.due.min(now + Duration::seconds(30))
-					}
-					.max(now + Duration::milliseconds(100)),
-					open.asked.as_deref(),
-				),
-			)
+			self.probe()
+				.failed(state, ticket, reason, minimum, asked, Uuid::new_v4())
 		})
 		.await
 	}
 
 	pub(super) async fn answered(&self, ticket: Ticket) {
-		let Some(lease) = ticket.lease else { return };
+		if ticket.lease.is_none() {
+			return;
+		}
 		let result = self
-			.change(|state| {
-				if state.generation != ticket.generation {
-					return;
-				}
-				if let Some(release) = &mut state.release {
-					if release.holds(self.run, lease) {
-						// The first resumed call answered: this member leaves the
-						// confirmation group whether or not it succeeded.
-						release.confirmed.insert(self.run);
-						release.remove(self.run, Utc::now());
-						if release.members.is_empty() {
-							state.release = None;
-						}
-					}
-					return;
-				}
-				if state.open.as_ref().and_then(|o| o.lease).map(|v| v.0) != Some(lease) {
-					return;
-				}
-				let mut open = state.open.take().expect("lease matched");
-				state.generation += 1;
-				open.members.remove(&self.run);
-				if self.kind == "Provider" && !open.members.is_empty() {
-					let mut release = ProviderRelease::new(Utc::now(), open.members);
-					release.confirmed.insert(self.run);
-					state.release = Some(release);
-				}
-			})
+			.change(|state| self.probe().answered(state, ticket))
 			.await;
 		if let Err(error) = result {
 			// The caller must keep its actual successful receipt. Lease expiry
@@ -644,29 +307,9 @@ impl Gate {
 	// A different dependency or a personal refusal prevented the real retry.
 	// Leave the circuit open, allowing a different Run to take over.
 	pub(super) async fn yield_retry(&self, ticket: Ticket) {
-		if let Some(lease) = ticket.lease {
+		if ticket.lease.is_some() {
 			let result = self
-				.change(|state| {
-					if state.generation == ticket.generation
-						&& let Some(release) = &mut state.release
-						&& release.holds(self.run, lease)
-					{
-						// No provider call happened, so this member does not confirm
-						// the stage and does not hold its slot for the next group.
-						release.remove(self.run, Utc::now());
-						if release.members.is_empty() {
-							state.release = None;
-						}
-						return;
-					}
-					if let Some(open) = &mut state.open
-						&& state.generation == ticket.generation
-						&& open.lease.map(|(id, _)| id) == Some(lease)
-					{
-						open.lease = None;
-						open.due = Utc::now() + Duration::seconds(2);
-					}
-				})
+				.change(|state| self.probe().yield_retry(state, ticket))
 				.await;
 			if let Err(error) = result {
 				tracing::warn!(%error, "could not release dependency retry");
@@ -676,17 +319,10 @@ impl Gate {
 
 	/// Keep the representative lease alive while its probe still runs.
 	pub(super) async fn renew(&self, ticket: Ticket) {
-		let Some(lease) = ticket.lease else { return };
-		let result = self
-			.change(|state| {
-				if state.generation == ticket.generation
-					&& let Some(open) = &mut state.open
-					&& open.lease.map(|(id, _)| id) == Some(lease)
-				{
-					open.lease = Some((lease, Utc::now() + self.lease_span()));
-				}
-			})
-			.await;
+		if ticket.lease.is_none() {
+			return;
+		}
+		let result = self.change(|state| self.probe().renew(state, ticket)).await;
 		if let Err(error) = result {
 			tracing::warn!(%error, "could not renew dependency retry lease");
 		}
@@ -694,33 +330,8 @@ impl Gate {
 
 	/// Open or join the shared Outage for a refusal raised before a probe.
 	pub(super) async fn refused(&self, reason: &str) -> Result<DependencyWait> {
-		self.change(|state| {
-			let now = Utc::now();
-			if state.open.is_none() {
-				let members = state
-					.release
-					.take()
-					.map(|release| release.members)
-					.unwrap_or_default();
-				state.generation += 1;
-				state.open = Some(Open {
-					started: now,
-					reason: reason.to_owned(),
-					attempt: 1,
-					due: now + Duration::seconds(30),
-					representative: self.run,
-					lease: None,
-					members,
-					joined: BTreeMap::new(),
-					asked: None,
-				});
-			}
-			let open = state.open.as_mut().expect("outage opened");
-			open.members.insert(self.run);
-			let since = *open.joined.entry(self.run).or_insert(now);
-			self.wait(&open.reason, since, open.due, open.asked.as_deref())
-		})
-		.await
+		self.change(|state| self.probe().refused(state, reason))
+			.await
 	}
 }
 
@@ -1022,25 +633,7 @@ pub(super) async fn detach(
 		.await?;
 	for (id, value) in rows {
 		let mut state: State = serde_json::from_value(value)?;
-		if let Some(open) = &mut state.open {
-			open.members.remove(&run);
-			open.joined.remove(&run);
-			if let Some(next) = open.members.first().copied() {
-				if open.representative == run {
-					open.representative = next;
-					open.lease = None;
-				}
-			} else {
-				state.open = None;
-				state.generation += 1;
-			}
-		}
-		if let Some(release) = &mut state.release {
-			release.remove(run, Utc::now());
-			if release.members.is_empty() {
-				state.release = None;
-			}
-		}
+		state.detach(run, Utc::now());
 		save_state(tx, &id, serde_json::to_value(state)?).await?;
 	}
 	Ok(())
