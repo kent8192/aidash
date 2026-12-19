@@ -681,6 +681,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::Connection(_)
 		| NativeError::Invalid(_)
 		| NativeError::InvalidDocument(_)
+		| NativeError::JournalExpired
 		| NativeError::ScratchSettings(_)
 		| NativeError::Conflict(_)
 		| NativeError::ApprovalDecided { .. }

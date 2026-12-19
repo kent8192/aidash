@@ -2,6 +2,7 @@
 pub(crate) mod cleanup;
 mod index_configuration;
 mod memory_decay;
+pub(crate) mod memory_documents;
 mod memory_journal_proof;
 pub(crate) mod memory_records;
 mod memory_tenant_scope;

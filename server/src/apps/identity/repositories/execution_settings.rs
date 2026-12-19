@@ -19,6 +19,8 @@ pub(crate) struct Stored {
 	pub lease_recovery_limit: u32,
 	pub task_pod: PodCapacityOverride,
 	pub archived_thread_retention_days: u32,
+	pub journal_archive: aidash_domain::context::lifecycle::ArchiveMode,
+	pub journal_archive_days: u32,
 	pub topology_max_rounds: u32,
 	pub disabled_preinstalled_tools: Vec<String>,
 	pub revision: i64,
@@ -32,6 +34,8 @@ impl Default for Stored {
 			lease_recovery_limit: LEASE_RECOVERY_LIMIT,
 			task_pod: PodCapacityOverride::default(),
 			archived_thread_retention_days: 365,
+			journal_archive: Default::default(),
+			journal_archive_days: 365,
 			topology_max_rounds: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
 			disabled_preinstalled_tools: vec![],
 			revision: 0,
@@ -64,6 +68,8 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 			[
 				"lease_recovery_limit",
 				"archived_thread_retention_days",
+				"journal_archive",
+				"journal_archive_days",
 				"topology_max_rounds",
 				"task_pod",
 				"disabled_preinstalled_tools",
@@ -78,6 +84,15 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 		.to_string(PostgresQueryBuilder);
 	Ok(match native::query(&query).fetch_optional(tx).await? {
 		Some(row) => Stored {
+			journal_archive: row
+				.try_get::<Option<aidash_domain::context::lifecycle::ArchiveMode>>(
+					"journal_archive",
+				)?
+				.unwrap_or_default(),
+			journal_archive_days: row
+				.try_get::<Option<i32>>("journal_archive_days")?
+				.unwrap_or(365)
+				.clamp(1, 365) as u32,
 			task_pod: decode_task_pod(row.try_get("task_pod")?)?,
 			archived_thread_retention_days: row.try_get::<i32>("archived_thread_retention_days")?
 				as u32,
@@ -101,6 +116,23 @@ async fn read(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> 
 pub(crate) async fn get(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<Stored> {
 	lock_tenant(tx, tenant, LockType::KeyShare).await?;
 	read(tx, tenant).await
+}
+
+/// Read current switches in the caller's Tenant and transaction, including
+/// for historical Built-in declarations that share a Memory switch.
+pub(crate) async fn tool_disabled(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	entry: &aidash_domain::registry::Entry,
+) -> Result<bool> {
+	if !aidash_application::registry::system::switchable(entry) {
+		return Ok(false);
+	}
+	let settings = get(tx, tenant).await?;
+	Ok(aidash_domain::tool::preinstalled::disabled(
+		&entry.id,
+		&settings.disabled_preinstalled_tools,
+	))
 }
 
 /// The Tenant rounds ceiling for bounded and unbounded Back Passes.
@@ -179,6 +211,15 @@ pub(crate) async fn set(
 	lock_tenant(tx, tenant, LockType::Update).await?;
 	let stored = read(tx, tenant).await?;
 	let current = stored.revision;
+	let archive = update.journal_archive.unwrap_or(stored.journal_archive);
+	let days = update
+		.journal_archive_days
+		.unwrap_or(stored.journal_archive_days);
+	if !(1..=365).contains(&days) {
+		return Err(Error::Invalid(
+			"journal_archive_days must be from 1 to 365".into(),
+		));
+	}
 	let retention_days = update
 		.archived_thread_retention_days
 		.unwrap_or(stored.archived_thread_retention_days);
@@ -218,6 +259,8 @@ pub(crate) async fn set(
 					"tenant",
 					"lease_recovery_limit",
 					"archived_thread_retention_days",
+					"journal_archive",
+					"journal_archive_days",
 					"topology_max_rounds",
 					"task_pod",
 					"disabled_preinstalled_tools",
@@ -231,6 +274,12 @@ pub(crate) async fn set(
 				Expr::value(tenant),
 				Expr::value(lease_recovery_limit as i32),
 				Expr::value(retention_days as i32),
+				Expr::value(
+					serde_json::to_value(archive)?
+						.as_str()
+						.expect("unit variant"),
+				),
+				Expr::value(days as i32),
 				Expr::value(max_rounds as i32),
 				Expr::value(serde_json::to_value(task_pod)?),
 				Expr::value(serde_json::to_value(disabled)?),
@@ -244,6 +293,8 @@ pub(crate) async fn set(
 						[
 							"lease_recovery_limit",
 							"archived_thread_retention_days",
+							"journal_archive",
+							"journal_archive_days",
 							"topology_max_rounds",
 							"task_pod",
 							"disabled_preinstalled_tools",

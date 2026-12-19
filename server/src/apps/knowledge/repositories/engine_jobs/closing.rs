@@ -59,6 +59,12 @@ pub(crate) fn terminal(run: &Run) -> bool {
 }
 
 async fn events(lease: &mut Lease<'_>, run: Uuid) -> Result<Vec<HistoryEntry>> {
+	crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+		&mut **lease.tx(),
+		run,
+		reinhardt::query::LockType::Share,
+	)
+	.await?;
 	let rows = native::query(
 		&Query::select()
 			.columns(["seq", "event"].map(Alias::new))
@@ -332,6 +338,15 @@ pub(super) async fn schedule_run(store: &Store, id: Uuid) -> Result<()> {
 						Expr::col(("task_executions", "node"))
 							.equals(("memory_learning_enrollments", "node")),
 					),
+			)
+			.inner_join(
+				Alias::new("run_context_journals"),
+				Expr::col(("run_context_journals", "run_id")).equals(("task_executions", "id")),
+			)
+			.and_where(Expr::col(("run_context_journals", "journal_state")).eq("Closed"))
+			.and_where(
+				Expr::col(("run_context_journals", "extraction_outcome"))
+					.is_in(["pending", "partial"]),
 			)
 			.inner_join(
 				Alias::new("authorization_execution"),
