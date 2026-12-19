@@ -391,6 +391,16 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			json!({"instruction":"Ask each spoke for its file."}),
 		),
 	]);
+	let conductor_id = aidash_domain::tool::conductor::ID;
+	let discovery = participant_tool_result(&p, &harness, conductor_id, "agent_discover", 0).await;
+	assert!(
+		discovery["agents"].as_array().is_some_and(|agents| agents
+			.iter()
+			.any(|a| a["entity"]["id"] == "research" && a["node_id"] == sibling_address)),
+		"{discovery}"
+	);
+	let applied = participant_tool_result(&p, &harness, conductor_id, "topology_apply", 0).await;
+	assert_eq!(applied["revision"], 1, "{applied}");
 	let advance = |test: fn(&[aidash_server::domain::Run]) -> bool| {
 		let harness = &harness;
 		let store = &p.f.store;
@@ -482,7 +492,12 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 		p.runner.script_for("hub", [ask]);
 		p.runner
 			.script_for(seat, shell.into_iter().chain([response]));
-		let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+		// Each scripted call is a separate step. Bound the wait for each
+		// one, including the final delivery. Background polls cannot
+		// extend this deadline because they consume no scripted reply.
+		let remaining = || p.runner.remaining_replies("hub") + p.runner.remaining_replies(seat);
+		let mut pending = remaining();
+		let mut deadline = tokio::time::Instant::now() + Duration::from_secs(90);
 		let (attachment, sha256, thread): (Uuid, String, String) = loop {
 			let found = sqlx::query_as(
 				"SELECT a.id, a.sha256, t.title FROM channel_attachments a JOIN run_inputs i ON i.message_id = a.message_id JOIN threads t ON t.id = a.thread_id WHERE i.run_id = $1 AND a.filename = $2",
@@ -495,10 +510,31 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			if let Some(found) = found {
 				break found;
 			}
-			assert!(
-				tokio::time::Instant::now() < deadline,
-				"The hub did not receive {filename}."
-			);
+			let left = remaining();
+			if left < pending {
+				pending = left;
+				deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+			}
+			if tokio::time::Instant::now() >= deadline {
+				let runs = p.f.store.runs(&TEST_FIXTURE).await.unwrap();
+				panic!(
+					"The hub did not receive {filename} ({pending} replies left): {:?}",
+					runs.iter()
+						.filter(|r| r.agent_id != conductor_id)
+						.map(|run| (
+							&run.agent_id,
+							run.phase(),
+							&run.control,
+							run.recovery.team_wait,
+							&run.error,
+							tool_results(run)
+								.into_iter()
+								.filter(|(name, _)| name != "task_wait")
+								.collect::<Vec<_>>()
+						))
+						.collect::<Vec<_>>()
+				);
+			}
 			if !harness.worker_once().await.unwrap() {
 				tokio::time::sleep(Duration::from_millis(30)).await;
 			}
@@ -520,9 +556,12 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			if tokio::time::Instant::now() >= deadline {
 				let run = p.f.store.run(&TEST_FIXTURE, hub_run).await.unwrap();
 				panic!(
-					"The hub did not import {filename}. Phase: {:?}. Last tool: {:?}",
+					"The hub did not import {filename}. Phase: {:?}. Tools: {:?}",
 					run.phase(),
-					tool_results(&run).last()
+					tool_results(&run)
+						.into_iter()
+						.filter(|(tool, _)| tool != "task_wait")
+						.collect::<Vec<_>>()
 				);
 			}
 			if !harness.worker_once().await.unwrap() {

@@ -213,6 +213,13 @@ impl FakeRunner {
 		self.state.lock().unwrap()
 	}
 
+	pub fn remaining_replies(&self, seat: &str) -> usize {
+		self.lock()
+			.participant_scripts
+			.get(seat)
+			.map_or(0, VecDeque::len)
+	}
+
 	/// A busy spoke must not consume the hub's next tool call.
 	pub fn script_for(&self, seat: &str, replies: impl IntoIterator<Item = Value>) {
 		self.lock()
@@ -401,10 +408,9 @@ impl FakeRunner {
 					});
 				match seat.and_then(|id| state.participant_scripts.get_mut(id)) {
 					Some(queue) => queue.pop_front().or_else(|| {
-						// Keep the hub live while the test obtains the new attachment id.
-						(seat == Some("hub")).then(|| {
-							super::call("capability_search", json!({"query":"attachment_copy"}))
-						})
+						// Let the spoke run. Delivery wakes the hub to import the file.
+						(seat == Some("hub"))
+							.then(|| super::call("task_wait", json!({"seconds":30})))
 					}),
 					None => state.script.pop_front(),
 				}
