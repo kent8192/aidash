@@ -209,11 +209,11 @@ async fn remote_native_provenance_at_exact_admitted_bound_keeps_the_grant_visibl
 		evidence = vec![serde_json::to_value(saved.unit.evidence()).unwrap()];
 	}
 	evidence.push(fixture["provenance"].clone());
-	evidence.push(home_journal(&p.a, p.task, thread).await);
+	evidence.push(json!({"kind":"journal_range","run_id":fixture["provenance"]["run_id"],"from_seq":2,"through_seq":2}));
 	let (status, body) = request(&p.aa, &p.token, "POST", &route, json!({
 		"operation_id":Uuid::now_v7(),"provider":fixture["provider"],"bank":fixture["bank"],
 		"changes":[{"operation":"correct","id":fixture["private"],"expected_revision":1,"content":{
-			"text":"Native private research claim with exactly 64 provenance visits","kind":"world","learning":"fact",
+			"text":format!("Native private research claim with exactly 64 provenance visits {}",fixture["topic"].as_str().unwrap()),"kind":"world","learning":"fact",
 			"verification":"unverified","occurred":null,"entities":[],"evidence":evidence,"links":[]
 		}}]
 	})).await;
@@ -637,7 +637,11 @@ async fn ordinary_native_remote_context_uses_home_units_and_correction_stops_inf
 	.await;
 	assert_eq!(status, 200, "{management}");
 	assert_eq!(management["semantic_reason"], "invalidated", "{management}");
-	sqlx::query(
+	// Correction invalidates the remote read immediately. Physical
+	// erasure is scheduled only by deletion of the current revision.
+	let (status,deleted) = request(&p.aa, &p.token, "POST", &format!("/api/threads/{thread}/memory/units/mutate"), json!({"operation_id":Uuid::new_v4(),"provider":fixture["provider"],"bank":banks[1]["bank"],"changes":[{"operation":"delete","id":fixture["shared"],"expected_revision":2}]})).await;
+	assert_eq!(status, 200, "{deleted}");
+	let scheduled = sqlx::query(
 		&Query::update()
 			.table(Alias::new("memory_purge_jobs"))
 			.value(Alias::new("purge_after"), chrono::Utc::now())
@@ -650,6 +654,7 @@ async fn ordinary_native_remote_context_uses_home_units_and_correction_stops_inf
 	.execute(p.a.store.pool.fixture_driver())
 	.await
 	.unwrap();
+	assert_eq!(scheduled.rows_affected(), 1);
 	aidash_server::semantic::worker::sweep(&p.a.store)
 		.await
 		.unwrap();

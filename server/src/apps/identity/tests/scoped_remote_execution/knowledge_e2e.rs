@@ -493,7 +493,7 @@ async fn e2e_knowledge_task_participant_changes_require_the_observed_assignment(
 		&p.token,
 		"POST",
 		&format!("/api/threads/{thread}/tasks"),
-		json!({"title":"Assigned research","description":"Use the participant memory"}),
+		json!({"parent_id":p.task,"title":"Assigned research","description":"Use the participant memory"}),
 	)
 	.await;
 	assert_eq!(status, 200, "{open}");

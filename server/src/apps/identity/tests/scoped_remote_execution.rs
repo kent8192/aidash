@@ -220,7 +220,6 @@ struct SemanticFixture {
 	response: Arc<Mutex<Option<Value>>>,
 	entry: Uuid,
 	failing: Arc<AtomicBool>,
-	failure_at: Arc<AtomicUsize>,
 	reservations: Arc<Mutex<Option<ReservationCheck>>>,
 }
 impl Pair {
@@ -1416,7 +1415,7 @@ async fn native_remote_fixture(
 			roles.push((
 				"source",
 				"home-context",
-				json!({"schema_version":1,"source":{"adapter":"semantic_memory"}}),
+				json!({"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":"pause"}}),
 			));
 			roles.insert(
 				0,
@@ -1512,6 +1511,10 @@ async fn native_remote_fixture(
 	.await;
 	assert_eq!(status, 200, "{participant}");
 	let provenance = home_journal(a, task, thread).await;
+	// Remote Built-in Memory uses keyword search, so both claims must
+	// match the full query formed from the Task title and description.
+	let subject = a.store.task(&TEST_FIXTURE, task).await.unwrap();
+	let topic = format!("{} {}", subject.title, subject.description);
 	let private = Uuid::new_v4();
 	let shared = Uuid::new_v4();
 	for (id, bank, text) in [
@@ -1530,7 +1533,7 @@ async fn native_remote_fixture(
 			let (status,body)=request(aa,token,"POST",&format!("/api/threads/{thread}/memory/operate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"action":{"action":"configure_bank","expected_revision":0}})).await;
 			assert_eq!(status, 200, "{body}");
 		}
-		let (status,body)=request(aa,token,"POST",&format!("/api/threads/{thread}/memory/units/mutate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"changes":[{"operation":"add","id":id,"content":{"text":text,"kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[provenance],"links":[]}}]})).await;
+		let (status,body)=request(aa,token,"POST",&format!("/api/threads/{thread}/memory/units/mutate"),json!({"operation_id":Uuid::new_v4(),"provider":provider,"bank":bank,"changes":[{"operation":"add","id":id,"content":{"text":format!("{text} {topic}"),"kind":"world","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[provenance],"links":[]}}]})).await;
 		assert_eq!(status, 200, "{body}");
 	}
 	if large_journal {
@@ -1623,7 +1626,7 @@ async fn native_remote_fixture(
 		}
 	}
 
-	json!({"provenance":provenance,"selection":{"participant":participant["id"],"expected_revision":participant["revision"],"provider":provider},"bank":participant["bank"],"provider":provider,"private":private,"shared":shared})
+	json!({"topic":topic,"provenance":provenance,"selection":{"participant":participant["id"],"expected_revision":participant["revision"],"provider":provider},"bank":participant["bank"],"provider":provider,"private":private,"shared":shared})
 }
 
 async fn home_journal(f: &Federation, task: Uuid, thread: Uuid) -> Value {
@@ -1654,8 +1657,6 @@ async fn home_journal(f: &Federation, task: Uuid, thread: Uuid) -> Value {
 	] {
 		row.expr(value);
 	}
-	let event = json!({"source":"Home memory fixture"});
-	let digest = aidash_domain::registry::rules::digest(&event);
 	let mut tx = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
 	native::query(
 		&Query::insert()
@@ -1682,25 +1683,31 @@ async fn home_journal(f: &Federation, task: Uuid, thread: Uuid) -> Value {
 	.execute(&mut *tx)
 	.await
 	.unwrap();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("run_context_events"))
-			.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(run))
-					.expr(Expr::value(1_i64))
-					.expr(Expr::value("appended"))
-					.expr(Expr::value(event))
-					.expr(Expr::value(digest))
-					.expr(Expr::value("acme"))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
+	// One execution per Home Task. Supply two distinct ranges for the
+	// exact-bound provenance scenario.
+	for seq in 1..=2_i64 {
+		let event = json!({"kind":"human","request":"Research","request_kind":"input","response":format!("Home memory source {seq}")});
+		let digest = aidash_domain::registry::rules::digest(&event);
+		native::query(
+			&Query::insert()
+				.into_table(Alias::new("run_context_events"))
+				.columns(["run_id", "seq", "origin", "event", "digest", "tenant"].map(Alias::new))
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value(seq))
+						.expr(Expr::value("appended"))
+						.expr(Expr::value(event))
+						.expr(Expr::value(digest))
+						.expr(Expr::value("acme"))
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	}
 	tx.commit().await.unwrap();
 	json!({"kind":"journal_range","run_id":run,"from_seq":1,"through_seq":1})
 }
@@ -1725,7 +1732,6 @@ async fn configure_semantic(
 	let EmbeddingProvider {
 		requests,
 		failing,
-		failure_at,
 		reservations,
 		response,
 		server,
@@ -1828,7 +1834,6 @@ async fn configure_semantic(
 			requests,
 			entry: first,
 			failing,
-			failure_at,
 		},
 		server,
 	)
@@ -9113,7 +9118,6 @@ fn scoped_runtime(
 struct EmbeddingProvider {
 	requests: Arc<Mutex<Vec<Value>>>,
 	failing: Arc<AtomicBool>,
-	failure_at: Arc<AtomicUsize>,
 	reservations: Arc<Mutex<Option<ReservationCheck>>>,
 	response: Arc<Mutex<Option<Value>>>,
 	server: Arc<reinhardt::test::fixtures::server::TestServerGuard>,
@@ -9122,17 +9126,16 @@ struct EmbeddingProvider {
 fn embedding_router(
 	#[from(values_state)] requests: Arc<Mutex<Vec<Value>>>,
 	#[from(bool_state)] failing: Arc<AtomicBool>,
-	#[from(count_state)] failure_at: Arc<AtomicUsize>,
 	#[from(reservation_state)] reservations: Arc<Mutex<Option<ReservationCheck>>>,
 	#[from(response_state)] response: Arc<Mutex<Option<Value>>>,
 ) -> Arc<Router> {
 	let embedding_app = reinhardt::test::stub::StubRouter::new()
-.route("/v1/embeddings", http::Method::POST, reply(move |request:reinhardt::Request| {let requests=requests.clone();let failing=failing.clone();let failure_at=failure_at.clone();let reservations=reservations.clone();let response=response.clone();let headers=request.headers.clone();let body=request.json::<Value>().unwrap();async move {
+.route("/v1/embeddings", http::Method::POST, reply(move |request:reinhardt::Request| {let requests=requests.clone();let failing=failing.clone();let reservations=reservations.clone();let response=response.clone();let headers=request.headers.clone();let body=request.json::<Value>().unwrap();async move {
 		assert!(!headers.contains_key(http::header::AUTHORIZATION), "an unsigned provider must not receive the subject or peer bearer");
         let check=reservations.lock().await.clone();
         if let Some(check)=check {check.before_http().await;}
-		let call = { let mut calls = requests.lock().await; calls.push(body.clone()); calls.len() };
-        if failing.load(Ordering::Acquire) || failure_at.load(Ordering::Acquire) == call {
+		requests.lock().await.push(body.clone());
+        if failing.load(Ordering::Acquire) {
             return reinhardt::Response::new(http::StatusCode::SERVICE_UNAVAILABLE).with_json(&json!({"error":"fixture outage"})).unwrap();
         }
 		if let Some(value) = response.lock().await.clone() { return reinhardt::Response::ok().with_json(&value).unwrap(); }
@@ -9144,11 +9147,10 @@ fn embedding_router(
 fn embedding_provider(
 	#[from(values_state)] requests: Arc<Mutex<Vec<Value>>>,
 	#[from(bool_state)] failing: Arc<AtomicBool>,
-	#[from(count_state)] failure_at: Arc<AtomicUsize>,
 	#[from(reservation_state)] reservations: Arc<Mutex<Option<ReservationCheck>>>,
 	#[from(response_state)] response: Arc<Mutex<Option<Value>>>,
 	#[from(embedding_router)]
-	#[with(requests.clone(),failing.clone(),failure_at.clone(),reservations.clone(),response.clone())]
+	#[with(requests.clone(),failing.clone(),reservations.clone(),response.clone())]
 	_router: Arc<Router>,
 	#[from(upstream_fixtures::async_upstream)]
 	#[with(futures_util::future::ready(_router.clone()).boxed().shared())]
@@ -9158,7 +9160,6 @@ fn embedding_provider(
 		EmbeddingProvider {
 			requests,
 			failing,
-			failure_at,
 			reservations,
 			response,
 			server: server.await,
