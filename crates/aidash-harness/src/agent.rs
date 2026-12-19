@@ -3201,7 +3201,7 @@ connection: None,
 					// already ran under the Run's authority. Keep that outcome at
 					// the original call without admitting the rest of the response.
 					} else if let Some(result) = &pending.wait_result
-						&& result["kind"] == "shell"
+						&& matches!(result["kind"].as_str(), Some("shell" | "code_interpreter"))
 						&& matches!(
 							result["status"].as_str(),
 							Some("completed" | "failed" | "cancelled" | "withdrawn" | "uncertain")
