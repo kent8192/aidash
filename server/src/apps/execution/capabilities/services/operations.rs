@@ -15,27 +15,71 @@ pub(in crate::apps::execution) async fn request_files(
 /// Includes Task Pod lease renewal and Stint-end checkpoints. Production
 /// supervises the same loops separately in bootstrap.
 pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
+	use super::reclamation::{IsolatedLoop, join_isolated};
 	use aidash_application::ports::capabilities::processing::CapabilityBackgroundJobs as _;
-	let repository = crate::bootstrap::operation_processing_repository(&store);
-	let jobs = crate::bootstrap::capability_background_jobs(&store);
-	tokio::try_join!(
-		Box::pin(aidash_runtime::capabilities::execution_loop(
-			&repository,
-			stopping.clone()
-		)),
-		Box::pin(aidash_runtime::capabilities::read_recheck_loop(
-			&repository,
-			stopping.clone()
-		)),
-		Box::pin(read_recheck_maintenance(&store, stopping.clone())),
-		Box::pin(task_pod_leases(&store, stopping.clone())),
-		Box::pin(task_layer_checkpoints(&store, stopping.clone())),
-		Box::pin(jobs.network(stopping.clone())),
-		Box::pin(jobs.references(stopping.clone())),
-		Box::pin(jobs.reclamation(stopping)),
-	)
-	.map_err(crate::Error::from)?;
-	Ok(())
+
+	let execution_store = store.clone();
+	let execution_stopping = stopping.clone();
+	let recheck_store = store.clone();
+	let recheck_stopping = stopping.clone();
+	let maintenance_store = store.clone();
+	let maintenance_stopping = stopping.clone();
+	let leases_store = store.clone();
+	let leases_stopping = stopping.clone();
+	let checkpoints_store = store.clone();
+	let checkpoints_stopping = stopping.clone();
+	let network_store = store.clone();
+	let network_stopping = stopping.clone();
+	let references_store = store.clone();
+	let references_stopping = stopping.clone();
+	join_isolated([
+		Box::pin(async move {
+			let repository = crate::bootstrap::operation_processing_repository(&execution_store);
+			aidash_runtime::capabilities::execution_loop(&repository, execution_stopping)
+				.await
+				.map_err(crate::Error::from)
+		}) as IsolatedLoop,
+		Box::pin(async move {
+			let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
+			aidash_runtime::capabilities::read_recheck_loop(&repository, recheck_stopping)
+				.await
+				.map_err(crate::Error::from)
+		}),
+		Box::pin(async move {
+			read_recheck_maintenance(&maintenance_store, maintenance_stopping)
+				.await
+				.map_err(crate::Error::from)
+		}),
+		Box::pin(async move {
+			task_pod_leases(&leases_store, leases_stopping)
+				.await
+				.map_err(crate::Error::from)
+		}),
+		Box::pin(async move {
+			task_layer_checkpoints(&checkpoints_store, checkpoints_stopping)
+				.await
+				.map_err(crate::Error::from)
+		}),
+		Box::pin(async move {
+			crate::bootstrap::capability_background_jobs(&network_store)
+				.network(network_stopping)
+				.await
+				.map_err(crate::Error::from)
+		}),
+		Box::pin(async move {
+			crate::bootstrap::capability_background_jobs(&references_store)
+				.references(references_stopping)
+				.await
+				.map_err(crate::Error::from)
+		}),
+		Box::pin(async move {
+			crate::bootstrap::capability_background_jobs(&store)
+				.reclamation(stopping)
+				.await
+				.map_err(crate::Error::from)
+		}),
+	])
+	.await
 }
 
 pub(crate) async fn read_recheck_maintenance(
@@ -53,10 +97,11 @@ pub(crate) async fn read_recheck_maintenance(
 		tokio::select! {
 			_ = stopping.changed() => break,
 			() = passes.run(async {
-				let (recheck, wipe) = tokio::join!(
-					repository.maintain_read_recheck_targets(),
-					crate::apps::workspaces::repositories::scratch::wipe_pending_space(store),
-				);
+				// Run sequentially on this task so the two sweeps never open
+				// concurrent database transactions on one task (ADR 0220, #1928).
+				let recheck = repository.maintain_read_recheck_targets().await;
+				let wipe =
+					crate::apps::workspaces::repositories::scratch::wipe_pending_space(store).await;
 				recheck?;
 				wipe?;
 				crate::apps::workspaces::repositories::scratch::wipe_pending_thread(store)
