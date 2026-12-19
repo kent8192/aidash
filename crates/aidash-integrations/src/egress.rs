@@ -1,8 +1,8 @@
 //! Internal HTTP streaming adapter. The dashboard framework buffers incoming
 //! bodies, so this listener uses Hyper directly; it has no public API routes.
 use aidash_application::egress::{
-	Admission, Direction, EgressScopes, ExternalAdmission, ExternalAgentGatewayAdmission, Meter,
-	RequestTimes, ServiceRefusal,
+	Admission, AppApiAdmission, Direction, EgressScopes, ExternalAdmission,
+	ExternalAgentGatewayAdmission, Meter, RequestTimes, ServiceRefusal,
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
@@ -978,10 +978,17 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWr
 	}
 }
 
+/// Internal server address serving the App API behind `api.aidash.internal` (#1657).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppApiAddress {
+	pub base_url: Url,
+}
+
 /// Operator settings for one gateway process.
 #[derive(Clone, Debug, Default)]
 pub struct GatewaySettings {
 	pub attacher: attachment::ServerAddress,
+	pub app_api: Option<AppApiAddress>,
 	pub memory_limit_bytes: Option<u64>,
 	/// The default group is named `shared`; absent Tenants belong to it.
 	pub group: Option<String>,
@@ -1198,6 +1205,8 @@ async fn serve_with_manager(
 								// is not counted, allowlisted or resolved as one (#738).
 								let mut response = if is_services_host(&request) {
 									if connect { refuse(StatusCode::BAD_REQUEST, "external_service_requires_http") } else { forward_service(request, client, public, scopes, tunnels, settings, connection_lease).await }
+								} else if is_api_host(&request) {
+									if connect { refuse(StatusCode::BAD_REQUEST, "app_api_requires_http") } else { forward_app_api(request, client, scopes, settings).await }
 								} else { proxy::forward(request, scopes, tunnels, &settings, connection_lease, proxy::public_addresses).await };
 								if !connect || response.status() != StatusCode::OK { response.headers_mut().insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close")); }
 								response
@@ -1270,6 +1279,238 @@ fn is_services_host(request: &Request<hyper::body::Incoming>) -> bool {
 		.uri()
 		.host()
 		.is_some_and(|host| host.eq_ignore_ascii_case(aidash_domain::egress::SERVICES_HOST))
+}
+
+/// A proxied request whose target is the reserved App API host (#1657).
+fn is_api_host(request: &Request<hyper::body::Incoming>) -> bool {
+	request
+		.uri()
+		.host()
+		.is_some_and(|host| host.eq_ignore_ascii_case(aidash_domain::egress::API_HOST))
+}
+
+fn app_api_target(base: &Url, path: &str, query: Option<&str>) -> Result<Url, BoxError> {
+	if !matches!(base.scheme(), "http" | "https")
+		|| base.host_str().is_none()
+		|| !base.username().is_empty()
+		|| base.password().is_some()
+		|| path.contains('\\')
+		|| path.chars().any(char::is_control)
+		|| path.split('/').any(|segment| segment == "..")
+	{
+		return Err(io_error("invalid_egress_route"));
+	}
+	let base_path = base.path().trim_end_matches('/');
+	let suffix = path.trim_start_matches('/');
+	let mut url = base.clone();
+	if suffix.is_empty() {
+		url.set_path(if base_path.is_empty() { "/" } else { base_path });
+	} else {
+		url.set_path(&format!("{base_path}/{suffix}"));
+	}
+	if url.origin() != base.origin()
+		|| (!base_path.is_empty()
+			&& url.path() != base_path
+			&& !url.path().starts_with(&format!("{base_path}/")))
+		|| !url.username().is_empty()
+		|| url.password().is_some()
+	{
+		return Err(io_error("invalid_egress_route"));
+	}
+	url.set_query(query);
+	url.set_fragment(None);
+	Ok(url)
+}
+
+/// Forwards `http://api.aidash.internal/...` from a Script Execution Pod (or
+/// App Pod) to the configured App API endpoint using the bearer token returned
+/// by [`EgressScopes::admit_app_api`] (#1657).
+async fn forward_app_api(
+	request: Request<hyper::body::Incoming>,
+	client: reqwest::Client,
+	scopes: Arc<dyn EgressScopes>,
+	settings: Arc<GatewaySettings>,
+) -> Response<Body> {
+	let Some(token) = proxy::credential(request.headers()) else {
+		return proxy::auth_required();
+	};
+	let (path, query, method, head) = {
+		let uri = request.uri();
+		if uri.scheme_str() != Some("http")
+			|| uri.port_u16().is_some_and(|port| port != 80)
+			|| uri.authority().is_some_and(|a| a.as_str().contains('@'))
+			|| token.len() > 512
+		{
+			return refuse(StatusCode::BAD_REQUEST, "invalid_egress_route");
+		}
+		let method = request.method().clone();
+		let head = method == hyper::Method::HEAD;
+		(
+			uri.path().to_owned(),
+			uri.query().map(str::to_owned),
+			method,
+			head,
+		)
+	};
+	let admission: AppApiAdmission =
+		match scopes.admit_app_api(&token, method.as_str(), &path).await {
+			Ok(admission) => admission,
+			Err(aidash_application::Error::Unauthorized) => return proxy::auth_required(),
+			Err(
+				aidash_application::Error::Forbidden
+				| aidash_application::Error::AuthorityRefused(_),
+			) => {
+				return refuse(StatusCode::FORBIDDEN, "app_api_script_only");
+			}
+			Err(error) => {
+				let cause = without(
+					without(error.to_string(), &token, "[token]"),
+					&path,
+					"[path]",
+				);
+				tracing::error!(method = %method, %cause, "App API admission failed");
+				return refuse(
+					StatusCode::SERVICE_UNAVAILABLE,
+					aidash_domain::egress::UNAVAILABLE,
+				);
+			}
+		};
+	if !settings.accepts(&admission.tenant) {
+		return refuse(StatusCode::FORBIDDEN, "egress_wrong_ip_group");
+	}
+	let remaining = (admission.expires_at - chrono::Utc::now())
+		.to_std()
+		.unwrap_or_default();
+	if remaining.is_zero() {
+		return refuse(StatusCode::FORBIDDEN, "operation_expired");
+	}
+	let Some(app_api) = &settings.app_api else {
+		return refuse(StatusCode::SERVICE_UNAVAILABLE, "app_api_unavailable");
+	};
+	let upstream_url = match app_api_target(&app_api.base_url, &path, query.as_deref()) {
+		Ok(url) => url,
+		Err(_) => return refuse(StatusCode::BAD_REQUEST, "invalid_egress_route"),
+	};
+	if admission.bearer_token.is_empty() {
+		return refuse(StatusCode::SERVICE_UNAVAILABLE, "app_api_unavailable");
+	}
+	let Ok(mut bearer_header) =
+		hyper::header::HeaderValue::from_str(&format!("Bearer {}", admission.bearer_token))
+	else {
+		return refuse(StatusCode::SERVICE_UNAVAILABLE, "app_api_unavailable");
+	};
+	bearer_header.set_sensitive(true);
+	let connection = request
+		.headers()
+		.get("connection")
+		.and_then(|v| v.to_str().ok())
+		.unwrap_or("")
+		.split(',')
+		.map(|s| s.trim().to_ascii_lowercase())
+		.collect::<Vec<_>>();
+	let mut upstream = client.request(method.clone(), upstream_url);
+	for (name, value) in request.headers() {
+		let lower = name.as_str();
+		if forwarded_header(lower, &connection) && lower != "proxy-connection" {
+			upstream = upstream.header(name, value);
+		}
+	}
+	upstream = upstream.header(hyper::header::AUTHORIZATION, bearer_header);
+	let label = Label {
+		service: "app_api".to_owned(),
+		method: method.to_string(),
+	};
+	let deadline = tokio::time::Instant::now() + remaining;
+	let mut incoming = request.into_body().into_data_stream();
+	let upload = async_stream::try_stream! {
+		loop {
+			let frame = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, incoming.next()))
+				.await
+				.map_err(|_| io_error("operation_expired"))?
+				.map_err(|_| io_error("egress_idle_timeout"))?;
+			let Some(frame) = frame else { break; };
+			yield frame.map_err(|_| io_error("egress_upload_interrupted"))?;
+		}
+	}
+	.map_err(|error: BoxError| error);
+	let response = match tokio::time::timeout_at(
+		deadline,
+		upstream.body(reqwest::Body::wrap_stream(upload)).send(),
+	)
+	.await
+	{
+		Ok(Ok(response)) => response,
+		Ok(Err(error)) => {
+			upstream_failed(&label, &upstream_cause(error));
+			return failure(StatusCode::BAD_GATEWAY, "EGRESS_UNAVAILABLE");
+		}
+		Err(_) => return refuse(StatusCode::FORBIDDEN, "operation_expired"),
+	};
+	let mut headers = response.headers().clone();
+	let resp_connection = headers
+		.get("connection")
+		.and_then(|v| v.to_str().ok())
+		.unwrap_or("")
+		.split(',')
+		.map(|s| s.trim().to_ascii_lowercase())
+		.collect::<Vec<_>>();
+	for name in headers.keys().cloned().collect::<Vec<_>>() {
+		let lower = name.as_str();
+		if !forwarded_header(lower, &resp_connection) || lower == "proxy-connection" {
+			headers.remove(name);
+		}
+	}
+	headers.insert("cache-control", "no-store".parse().unwrap());
+	let status = response.status();
+	if head || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
+		let mut result = Response::new(
+			Full::new(Bytes::new())
+				.map_err(|never| match never {})
+				.boxed_unsync(),
+		);
+		*result.status_mut() = status;
+		*result.headers_mut() = headers;
+		return result;
+	}
+	let mut downstream = response.bytes_stream();
+	let output = async_stream::try_stream! {
+		loop {
+			let next = tokio::time::timeout_at(deadline, tokio::time::timeout(IDLE, downstream.next())).await;
+			let next = match next {
+				Ok(Ok(next)) => next,
+				_ => {
+					upstream_failed(&label, "timed out");
+					Err(io_error("egress_timeout"))?;
+					unreachable!()
+				}
+			};
+			let Some(bytes) = next else { break; };
+			match bytes {
+				Ok(bytes) => yield Frame::data(bytes),
+				Err(error) => {
+					upstream_failed(&label, &upstream_cause(error));
+					Err(io_error("upstream_interrupted"))?;
+					unreachable!()
+				}
+			}
+		}
+	};
+	let (sender, receiver) = tokio::sync::mpsc::channel(1);
+	tokio::spawn(async move {
+		let mut output = Box::pin(output);
+		while let Some(frame) = output.next().await {
+			if sender.send(frame).await.is_err() {
+				break;
+			}
+		}
+	});
+	let output = futures_util::stream::unfold(receiver, |mut receiver| async move {
+		receiver.recv().await.map(|frame| (frame, receiver))
+	});
+	let mut result = Response::new(StreamBody::new(output).boxed_unsync());
+	*result.status_mut() = status;
+	*result.headers_mut() = headers;
+	result
 }
 
 /// A refusal that names why the service cannot be used and which services the

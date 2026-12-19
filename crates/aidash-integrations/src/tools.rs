@@ -459,6 +459,9 @@ impl ToolTransport for HttpTools {
 					value => value,
 				}
 			}
+			ToolConfig::Script { .. } => Err(Error::Invalid(
+				"script tools execute through the Script tool runner".into(),
+			)),
 			_ => Err(Error::Invalid(
 				"tool configuration has no external transport".into(),
 			)),

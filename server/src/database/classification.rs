@@ -484,6 +484,9 @@ pub const TABLES: &[Table] = &[
 	table("registry", "registry_agent_resource_refs", TenantOwned),
 	table("registry", "registry_memory_role_refs", TenantOwned),
 	table("registry", "registry_requests", TenantOwned),
+	table("registry", "script_tool_dependencies", TenantOwned),
+	table("registry", "script_tool_tests", TenantOwned),
+	table("registry", "script_tool_invocations", TenantOwned),
 	// reinhardt
 	// the migration ledger
 	table("reinhardt", "reinhardt_migrations", DeploymentWide),

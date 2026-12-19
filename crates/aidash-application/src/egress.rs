@@ -43,7 +43,7 @@ pub enum ExternalAdmission {
 
 /// One admitted request from an Execution Pod (or App Pod) to the App API
 /// (`http://api.aidash.internal/...`) through the Egress gateway (#1657).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppApiAdmission {
 	pub tenant: String,
 	pub node: String,
@@ -51,7 +51,23 @@ pub struct AppApiAdmission {
 	pub operation_id: Option<Uuid>,
 	pub tool: Option<aidash_domain::registry::EntityRef>,
 	pub declared_effects: aidash_domain::app_api::DeclaredEffects,
+	pub bearer_token: String,
 	pub expires_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for AppApiAdmission {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("AppApiAdmission")
+			.field("tenant", &self.tenant)
+			.field("node", &self.node)
+			.field("run_id", &self.run_id)
+			.field("operation_id", &self.operation_id)
+			.field("tool", &self.tool)
+			.field("declared_effects", &self.declared_effects)
+			.field("bearer_token", &"<redacted>")
+			.field("expires_at", &self.expires_at)
+			.finish()
+	}
 }
 
 /// One admitted request from an External Agent Pod to the Anthropic API gateway.
