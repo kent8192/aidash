@@ -71,6 +71,7 @@ const copy = {
     failed: "タスクが失敗しました",
     duty_stopped: "職務が止まりました",
     joined: "招待による参加",
+    app: "アプリからの通知",
     updates: (count: number) => `${count}件の更新があります`,
     view: "通知を確認",
     close: "通知を閉じる",
@@ -87,6 +88,7 @@ const copy = {
     failed: "Task failed",
     duty_stopped: "Duty stopped",
     joined: "Invitation accepted",
+    app: "App notice",
     updates: (count: number) => `${count} updates`,
     view: "View notifications",
     close: "Dismiss notification",
@@ -99,6 +101,7 @@ const icons = {
   failed: TriangleAlert,
   duty_stopped: CalendarX2,
   joined: CheckCircle2,
+  app: Bell,
 };
 const iconTone = {
   approval: "text-warning",
@@ -107,7 +110,48 @@ const iconTone = {
   failed: "text-destructive",
   duty_stopped: "text-warning",
   joined: "text-success",
+  app: "text-brand",
 };
+type AppNotificationItem = {
+  id: string;
+  node: string | null;
+  title: string;
+  body: string;
+  link: string | null;
+  sourceKind: string;
+  createdAt: string;
+  readAt: string | null;
+};
+async function fetchAppNotifications(): Promise<AppNotificationItem[]> {
+  try {
+    const payload = await apiFetch<{
+      data?: { myNotifications?: AppNotificationItem[] };
+    }>("/api/app", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        query:
+          "query { myNotifications(limit: 50) { id node title body link sourceKind createdAt readAt } }",
+      }),
+    });
+    return Array.isArray(payload?.data?.myNotifications)
+      ? payload.data.myNotifications
+      : [];
+  } catch {
+    return [];
+  }
+}
+function markAppNotificationRead(id: string) {
+  void apiFetch("/api/app", {
+    method: "POST",
+    keepalive: true,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query: "mutation($id: ID!) { markNotificationRead(id: $id) }",
+      variables: { id },
+    }),
+  }).catch(() => undefined);
+}
 type InvitationApprovalNotice = {
   id: string;
   identity: { display_name: string | null; verified_email: string | null };
@@ -121,6 +165,7 @@ function frame(
   schedules: DutyNotices | undefined,
   administration: TenantAdministration | undefined,
   joins: InvitationApprovalNotice[] | undefined,
+  appNotices: AppNotificationItem[] | undefined,
   ja: boolean,
 ): NoticeFrame | null {
   if (!data) return null;
@@ -313,6 +358,33 @@ function frame(
       });
     }
   }
+  if (appNotices && data.access.kind === "subject") {
+    const scope = JSON.stringify([
+      data.deployment.id,
+      data.access.tenant,
+      "app-notifications",
+    ]);
+    scopes.push(scope);
+    for (const notice of appNotices) {
+      entries.push({
+        key: JSON.stringify([scope, notice.id]),
+        scope,
+        signature: notice.readAt ? `${notice.id}:read` : `${notice.id}:unread`,
+        kind: "app",
+        quiet: notice.readAt !== null,
+        detail: notice.body.slice(0, 180),
+        threadTitle: notice.title,
+        occurredAt: notice.createdAt,
+        target: {
+          kind: "app",
+          id: notice.id,
+          node: notice.node ?? data.deployment.id,
+          thread: "",
+          link: notice.link ?? undefined,
+        },
+      });
+    }
+  }
   return {
     scopes,
     entries,
@@ -393,6 +465,13 @@ export function NotificationProvider({
       !!administration.data?.actions?.includes("registration.read"),
     refetchInterval: 60_000,
   });
+  const appNotices = useQuery({
+    queryKey: ["app-notifications", tenant],
+    queryFn: fetchAppNotifications,
+    enabled: tenant !== null,
+    refetchInterval: 30_000,
+    retry: false,
+  });
   const [store] = useState(
     () =>
       new NoticeStore(
@@ -420,6 +499,9 @@ export function NotificationProvider({
       const current = store.getCurrent(item.id);
       if (!current) return;
       store.markRead(current.id);
+      if (current.target.kind === "app") {
+        markAppNotificationRead(current.target.id);
+      }
       setCenterOpen(false);
       toast.dismiss(toastId);
       select.current(current.target);
@@ -435,6 +517,7 @@ export function NotificationProvider({
         schedules,
         administration.isError ? undefined : administration.data,
         joins.isError ? undefined : joins.data,
+        appNotices.isError ? undefined : appNotices.data,
         locale === "ja-JP",
       ),
     );
@@ -519,6 +602,8 @@ export function NotificationProvider({
     administration.isError,
     joins.data,
     joins.isError,
+    appNotices.data,
+    appNotices.isError,
     locale,
     store,
     toastId,

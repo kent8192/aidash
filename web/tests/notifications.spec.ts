@@ -403,3 +403,73 @@ test("recent updates and throttled requests survive a temporary state outage", a
   ).toBeVisible();
   expect(errors).toEqual([]);
 });
+
+test("app notifications appear in the bell, mark read on click, and follow relative links", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  const markedRead: string[] = [];
+  await page.route("**/api/app", async (route) => {
+    const body = route.request().postDataJSON() as {
+      query: string;
+      variables?: { id?: string };
+    };
+    if (body.query.includes("markNotificationRead")) {
+      if (body.variables?.id) markedRead.push(body.variables.id);
+      return route.fulfill({ json: { data: { markNotificationRead: true } } });
+    }
+    return route.fulfill({
+      json: {
+        data: {
+          myNotifications: [
+            {
+              id: "app-note-1",
+              node: null,
+              title: "Reports App",
+              body: "KGI pace dropped below target.",
+              link: "/collaboration?channel=thread-two",
+              sourceKind: "viewer_token",
+              createdAt: new Date().toISOString(),
+              readAt: null,
+            },
+          ],
+        },
+      },
+    });
+  });
+  await page.goto("/collaboration?channel=thread-one");
+  await expect(
+    page.getByRole("textbox", { name: "Message", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  const center = page.locator(".intent-notifications");
+  const row = center.getByRole("button", {
+    name: /App notice.*KGI pace dropped below target.*Reports App/,
+  });
+  await expect(row).toBeVisible();
+  await row.click();
+  await expect.poll(() => markedRead).toEqual(["app-note-1"]);
+  await expect(page).toHaveURL(/\/collaboration\?channel=thread-two/);
+  expect(errors).toEqual([]);
+});
+
+test("app notifications stay empty when another user has none", async ({
+  page,
+}) => {
+  const { errors } = await setup(page, { subject: true, locale: "en-US" });
+  await page.route("**/api/app", (route) =>
+    route.fulfill({ json: { data: { myNotifications: [] } } }),
+  );
+  await page.goto("/collaboration?channel=thread-one");
+  await expect(
+    page.getByRole("textbox", { name: "Message", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Notifications", exact: true })
+    .click();
+  const center = page.locator(".intent-notifications");
+  await expect(center.getByText(/KGI pace dropped/)).toHaveCount(0);
+  expect(errors).toEqual([]);
+});

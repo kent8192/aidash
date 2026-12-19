@@ -1158,6 +1158,24 @@ function Dashboard({
     if (target.kind === "approval") return setQueueOpen(true);
     if (target.kind === "administration")
       return window.location.assign("/trust?view=authorization");
+    // An App API notice opens its validated relative link inside the dashboard (#1866 d13).
+    if (target.kind === "app") {
+      const link = target.link;
+      if (
+        link &&
+        link.startsWith("/") &&
+        !link.startsWith("//") &&
+        !link.includes("\\") &&
+        !/%5c/i.test(link) &&
+        ![...link].some((char) => {
+          const code = char.charCodeAt(0);
+          return code <= 0x1f || code === 0x7f;
+        })
+      ) {
+        return window.location.assign(link);
+      }
+      return;
+    }
     // A stopped Schedule is resumed or handed over among the person's Schedules.
     if (target.kind === "duty")
       return go("settings", { settings: "schedules" });

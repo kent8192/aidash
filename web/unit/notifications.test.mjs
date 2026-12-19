@@ -553,3 +553,71 @@ test("each Node's task events have their own baseline, seeded silently", () => {
     ["b3"],
   );
 });
+
+function appNotice(id, quiet, scope = "home:acme:app-notifications") {
+  return {
+    ...entry(id, "app", scope, quiet ? `${id}:read` : `${id}:unread`),
+    quiet,
+    occurredAt: "2026-12-19T00:00:00Z",
+    target: {
+      kind: "app",
+      node: "home",
+      id,
+      thread: "",
+      link: "/collaboration?channel=thread-two",
+    },
+  };
+}
+
+test("an app notice marks unread only when not quiet on initial load and polls", () => {
+  const scope = "home:acme:app-notifications";
+
+  const initialRead = new NoticeStore();
+  initialRead.observe(frame([appNotice("read-initial", true, scope)], [scope]));
+  assert.equal(initialRead.getSnapshot().unread, false);
+  assert.equal(initialRead.getSnapshot().recent.length, 1);
+  assert.deepEqual(initialRead.takeBatch(0), []);
+
+  const initialUnread = new NoticeStore();
+  initialUnread.observe(
+    frame([appNotice("unread-initial", false, scope)], [scope]),
+  );
+  assert.equal(initialUnread.getSnapshot().unread, true);
+  assert.equal(initialUnread.getSnapshot().recent.length, 1);
+  assert.deepEqual(initialUnread.takeBatch(0), []);
+
+  const polled = new NoticeStore();
+  polled.observe(frame([], [scope]));
+  polled.observe(frame([appNotice("read-poll", true, scope)], [scope]));
+  assert.equal(polled.getSnapshot().unread, false);
+  assert.equal(polled.getSnapshot().recent.length, 1);
+  assert.deepEqual(polled.takeBatch(0), []);
+
+  polled.observe(
+    frame(
+      [
+        appNotice("read-poll", true, scope),
+        appNotice("unread-poll", false, scope),
+      ],
+      [scope],
+    ),
+  );
+  assert.equal(polled.getSnapshot().unread, true);
+  assert.equal(polled.getSnapshot().recent.length, 2);
+  assert.deepEqual(
+    polled.takeBatch(0).map((item) => item.target.id),
+    ["unread-poll"],
+  );
+});
+
+test("a quiet task completion marks the bell unread without toasting", () => {
+  const store = new NoticeStore();
+  store.observe(frame([entry("duty-task", null, "home:one", "RUNNING")]));
+  store.observe(frame([{ ...entry("duty-task", "completed"), quiet: true }]));
+  assert.deepEqual(store.takeBatch(0), []);
+  assert.equal(store.getSnapshot().unread, true);
+  assert.deepEqual(
+    store.getSnapshot().recent.map((item) => item.target.id),
+    ["duty-task"],
+  );
+});

@@ -856,6 +856,17 @@ export async function setup(
       uploads.set(body.upload_id, attachment);
       return route.fulfill({ json: attachment });
     }
+    if (path === "/api/app" && request.method() === "POST") {
+      const body = request.postDataJSON() as { query?: unknown } | null;
+      if (typeof body?.query === "string" && /^\s*query\b/.test(body.query)) {
+        return route.fulfill({ json: { data: { myNotifications: [] } } });
+      }
+      submissions.push({
+        path,
+        body: (body ?? {}) as Record<string, unknown>,
+      });
+      return route.fulfill({ json: { data: { markNotificationRead: true } } });
+    }
     if (request.method() === "POST") {
       const body = request.postDataJSON();
       submissions.push({ path, body });
