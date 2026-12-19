@@ -927,6 +927,8 @@ const DRIVE_MIGRATIONS: &[(&str, &str)] = &[
 	("knowledge", "0073_merge_topology_and_memory_learning"),
 	("knowledge", "0073_model_relations"),
 	("knowledge", "0074_merge_topology_and_model_relations"),
+	("knowledge", "0075_memory_documents"),
+	("knowledge", "0076_memory_documents_state"),
 ];
 
 async fn history_size() -> usize {
@@ -1025,10 +1027,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0181_merge_topology_and_model_relations"]
 	);
 	assert_eq!(head("execution"), ["0304_context_journals_state"]);
-	assert_eq!(
-		head("knowledge"),
-		["0074_merge_topology_and_model_relations"]
-	);
+	assert_eq!(head("knowledge"), ["0076_memory_documents_state"]);
 	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
 	assert_eq!(
 		head("marketplace"),
@@ -1045,7 +1044,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		181
+		182
 	);
 	let tables = migrations
 		.iter()
@@ -3191,7 +3190,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		181
+		182
 	);
 }
 
@@ -3500,6 +3499,31 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 		.unwrap();
 	fixture.migrate().await;
 
+	// Physical extension indexes and forced policies must survive migration replay.
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	assert_tenant_policies(
+		&pool,
+		&[
+			"memory_documents",
+			"memory_document_versions",
+			"memory_amendments",
+			"memory_sources",
+			"memory_sharing_grants",
+			"memory_document_sources",
+			"memory_revocation_fences",
+		],
+	)
+	.await;
+	let index = Query::select()
+		.column(Alias::new("indexdef"))
+		.from(Alias::new("pg_indexes"))
+		.and_where(Expr::col("schemaname").eq("public"))
+		.and_where(Expr::col("tablename").eq("memory_documents"))
+		.and_where(Expr::col("indexname").eq("memory_documents_full_text"))
+		.to_string(PostgresQueryBuilder);
+	let index: String = sqlx::query_scalar(&index).fetch_one(&pool).await.unwrap();
+	assert!(index.contains("USING pgroonga (body, title)"), "{index}");
+
 	// Assert: every generated app migration was applied exactly once and data survived.
 	let applied = recorder.get_applied_migrations().await.unwrap();
 	let expected: BTreeSet<_> = migrations
@@ -3523,11 +3547,19 @@ async fn native_migrations_build_a_fresh_schema_and_preserve_records_on_replay(
 }
 
 async fn assert_image_policies(pool: &PgPool) {
-	for table_name in [
-		"agent_knowledge_images",
-		"semantic_image_ledgers",
-		"semantic_image_publications",
-	] {
+	assert_tenant_policies(
+		pool,
+		&[
+			"agent_knowledge_images",
+			"semantic_image_ledgers",
+			"semantic_image_publications",
+		],
+	)
+	.await;
+}
+
+async fn assert_tenant_policies(pool: &PgPool, tables: &[&str]) {
+	for &table_name in tables {
 		let table = Query::select()
 			.columns([
 				Alias::new("relrowsecurity"),
