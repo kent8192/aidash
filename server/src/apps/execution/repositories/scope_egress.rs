@@ -67,6 +67,7 @@ pub struct DurableScopes {
 	store: Store,
 	authority: Arc<dyn ScopeAuthority>,
 	prices: EgressPrices,
+	app_api_signing_key: Vec<u8>,
 	/// Scopes whose state row this process has made sure of, so that a new
 	/// connection writes nothing before it holds a Host connection limit (#845).
 	/// A row that is gone again (Node purged) fails the scope's next charge.
@@ -78,12 +79,18 @@ impl DurableScopes {
 			store,
 			authority,
 			prices: EgressPrices::default(),
+			app_api_signing_key: Vec::new(),
 			initialized: Arc::default(),
 		}
 	}
 
 	pub(crate) fn with_prices(mut self, prices: EgressPrices) -> Self {
 		self.prices = prices;
+		self
+	}
+
+	pub(crate) fn with_app_api_signing_key(mut self, key: Vec<u8>) -> Self {
+		self.app_api_signing_key = key;
 		self
 	}
 
@@ -890,6 +897,22 @@ impl EgressScopes for DurableScopes {
 		tenant: &str,
 	) -> aidash_application::Result<()> {
 		super::egress::external_agent_gateway_active(&self.store, operation_id, tenant).await
+	}
+	async fn admit_app_api(
+		&self,
+		credential: &str,
+		method: &str,
+		path: &str,
+	) -> aidash_application::Result<aidash_application::egress::AppApiAdmission> {
+		super::tools::script::admit_app_api(
+			&self.store,
+			&self.app_api_signing_key,
+			credential,
+			method,
+			path,
+		)
+		.await
+		.map_err(application_error)
 	}
 }
 /// What one side of a debit has taken ahead of a charge both sides have

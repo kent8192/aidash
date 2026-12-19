@@ -7,10 +7,11 @@
 //!
 //! [`admit_app_api`] strictly refuses normal `RUN`, `BROWSER`, `PREPARATION`,
 //! and `EXTERNAL` credentials (`Error::Forbidden`), and mints a short-lived
-//! HMAC-SHA256 signed [`AppTokenClaims`] bearer token guaranteed to fit under
-//! the gateway's 512-byte ceiling.
+//! HMAC-SHA256 signed `aidash_app_` bearer token using
+//! `crate::apps::collections::scope_token` so there is one token format.
 
 use super::super::egress_credentials::{self, BROWSER, EXTERNAL, Owner, PREPARATION, RUN};
+use crate::apps::collections::scope_token;
 use crate::database::native;
 use crate::store::Store;
 use crate::{Error, Result};
@@ -21,9 +22,7 @@ use aidash_domain::registry::EntityRef;
 use aidash_domain::tool::ToolConfig;
 use aidash_domain::tool::providers::ToolDescriptor;
 use aidash_domain::tool::script::parse_declared_effects;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, TimeDelta, Utc};
-use hmac::{Hmac, Mac};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 };
@@ -31,8 +30,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use uuid::Uuid;
-
-type HmacSha256 = Hmac<Sha256>;
 
 /// Credential prefix for a registered Script tool command running inside a Pod.
 pub const SCRIPT_COMMAND: &str = "aidash-script-v1";
@@ -155,64 +152,20 @@ pub(crate) async fn revoke_invocation_credentials(
 	Ok(affected)
 }
 
-/// Signs [`AppTokenClaims`] into a compact `<payload>.<sig>` HMAC-SHA256 bearer
-/// token and enforces the 512-byte ceiling required by the Egress gateway.
+/// Signs [`AppTokenClaims`] using the unified `aidash_app_` token format.
 pub fn sign_app_token(signing_key: &[u8], claims: &AppTokenClaims) -> Result<String> {
-	if signing_key.is_empty() {
-		return Err(Error::Unavailable(
-			"App API token signing key is not configured".into(),
-		));
-	}
-	let payload = serde_json::to_vec(claims)?;
-	let encoded_payload = URL_SAFE_NO_PAD.encode(payload);
-	let mut mac = HmacSha256::new_from_slice(signing_key)
-		.map_err(|_| Error::Internal("invalid HMAC signing key".into()))?;
-	mac.update(encoded_payload.as_bytes());
-	let encoded_sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-	let token = format!("{encoded_payload}.{encoded_sig}");
-	if token.len() > MAX_APP_API_TOKEN_BYTES {
-		return Err(Error::Invalid(format!(
-			"signed App API bearer token is {} bytes, exceeding {MAX_APP_API_TOKEN_BYTES} bytes",
-			token.len()
-		)));
-	}
-	Ok(token)
+	scope_token::mint_with_key(signing_key, claims)
 }
 
-/// Verifies an HMAC-SHA256 signed [`AppTokenClaims`] bearer token in constant
-/// time and enforces expiration.
-pub fn verify_app_token(signing_key: &[u8], token: &str) -> Result<AppTokenClaims> {
-	if signing_key.is_empty() {
-		return Err(Error::Unavailable(
-			"App API token signing key is not configured".into(),
-		));
-	}
-	if token.len() > MAX_APP_API_TOKEN_BYTES {
-		return Err(Error::Unauthorized);
-	}
-	let Some((encoded_payload, encoded_sig)) = token.split_once('.') else {
-		return Err(Error::Unauthorized);
-	};
-	if encoded_sig.contains('.') {
-		return Err(Error::Unauthorized);
-	}
-	let sig_bytes = URL_SAFE_NO_PAD
-		.decode(encoded_sig)
-		.map_err(|_| Error::Unauthorized)?;
-	let mut mac = HmacSha256::new_from_slice(signing_key)
-		.map_err(|_| Error::Internal("invalid HMAC signing key".into()))?;
-	mac.update(encoded_payload.as_bytes());
-	mac.verify_slice(&sig_bytes)
-		.map_err(|_| Error::Unauthorized)?;
-	let payload_bytes = URL_SAFE_NO_PAD
-		.decode(encoded_payload)
-		.map_err(|_| Error::Unauthorized)?;
-	let claims: AppTokenClaims =
-		serde_json::from_slice(&payload_bytes).map_err(|_| Error::Unauthorized)?;
-	if Utc::now().timestamp() >= claims.exp {
-		return Err(Error::Unauthorized);
-	}
-	Ok(claims)
+/// Verifies an `aidash_app_` bearer token signed with the derived App API key.
+pub fn verify_app_token(
+	signing_key: &[u8],
+	token: &str,
+) -> Result<(
+	crate::authorization::identity::SubjectIdentity,
+	aidash_domain::app_api::AppCallerScope,
+)> {
+	scope_token::verify_with_key(signing_key, token)
 }
 
 async fn resolve_subject(

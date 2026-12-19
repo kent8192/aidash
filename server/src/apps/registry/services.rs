@@ -16,3 +16,5 @@ pub mod core;
 pub use core::*;
 
 pub mod marketplace_recalls;
+pub mod script_deps;
+pub mod script_tests;

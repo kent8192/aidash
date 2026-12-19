@@ -1461,3 +1461,5 @@ wrapper delegates every operation it does not own to the validator it
 replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
+
+`registry/0131_script_tools_descriptor` extends the PostgreSQL descriptor validator for `transport = "script"` (#1657); validation function bodies have no typed Reinhardt operation. `registry/0132_script_tools`, `registry/0133_script_tools_rls`, and `registry/0134_script_tools_state` add Script tool dependency, test receipt, and invocation tables with Row-Level Security policies (`sql/{forward,backward}/0133_script_tools_rls.sql`). `execution/0303_script_tool_model_calls` records Script tool model-call attribution. `workspaces/0153_duty_script_tools` adds pinned Script tool bindings for Duties.

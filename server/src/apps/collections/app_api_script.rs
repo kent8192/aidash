@@ -7,6 +7,7 @@
 //! explicitly refuses `AppCallerKind::InlineScript` on model, Agent, notify,
 //! and Aidash data operations (#1657 d23, #1866 d6).
 
+use crate::apps::collections::service::open_app_access;
 use crate::apps::execution::repositories::model_calls::{
 	Attribution, Auxiliary, finish_auxiliary, reported, start_auxiliary,
 };
@@ -17,7 +18,7 @@ use crate::apps::registry::repositories::script_tools::{
 };
 use crate::apps::workspaces::repositories::{duties as duty_repo, duty_events as duty_event_repo};
 use crate::apps::workspaces::services::duty_events as duty_event_service;
-use crate::authorization::{access::Access, catalog, identity::SubjectIdentity};
+use crate::authorization::{catalog, identity::SubjectIdentity};
 use crate::database::native;
 use crate::federation::Federation;
 use crate::{Error, Result};
@@ -435,7 +436,7 @@ pub async fn script_tool(
 	let node_name = NodeName::parse(node)?;
 	require_node_allowed(scope, &node_name)?;
 	let tenant = identity.tenant.clone();
-	let mut access = Access::begin(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity).await?;
 	let res = async {
 		let node_res = access.node_resource(&node_name).await?;
 		access.require(&node_res, NODE_READ).await?;
@@ -500,7 +501,7 @@ pub async fn call_script_tool(
 	let node_name = NodeName::parse(node)?;
 	require_node_allowed(scope, &node_name)?;
 	let tenant = identity.tenant.clone();
-	let mut access = Access::begin(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity).await?;
 	let res = async {
 		let node_res = access.node_resource(&node_name).await?;
 		access.require(&node_res, NODE_USE).await?;
@@ -623,7 +624,7 @@ pub async fn emit_event(
 		_ => Uuid::now_v7(),
 	};
 	let now = Utc::now();
-	let mut access = Access::begin(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity).await?;
 
 	if let Some(deliver_at) = deliver_at {
 		let delay_key = normalized_key
@@ -794,7 +795,7 @@ pub async fn cancel_event(
 	let node_name = NodeName::parse(node)?;
 	require_node_allowed(scope, &node_name)?;
 	let tenant = identity.tenant.clone();
-	let mut access = Access::begin(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity).await?;
 	let res = async {
 		let node_res = access.node_resource(&node_name).await?;
 		access.require(&node_res, NODE_USE).await?;
@@ -858,7 +859,7 @@ pub async fn generate_with_model(
 		..Default::default()
 	};
 
-	let mut access = Access::begin(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity).await?;
 	let admitted = async {
 		let node_res = access.node_resource(&node_name).await?;
 		access.require(&node_res, NODE_USE).await?;
@@ -1081,7 +1082,7 @@ async fn dispatch_script_agent(
 	};
 
 	let tenant = identity.tenant.clone();
-	let mut access = Access::begin(&f.store, identity).await?;
+	let mut access = open_app_access(&f.store, identity).await?;
 	let res = async {
 		let node_res = access.node_resource(&node_name).await?;
 		access.require(&node_res, NODE_USE).await?;

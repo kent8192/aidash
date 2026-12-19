@@ -346,6 +346,10 @@ impl EgressGateway {
 		if let Err(error) = aidash_runtime::open_files::raise_soft_limit() {
 			tracing::warn!(%error, "could not raise the Egress gateway soft open-file limit");
 		}
+		let app_api_signing_key = crate::apps::collections::scope_token::signing_key_from_seed(
+			&config.transaction_seed_key,
+		)?
+		.to_vec();
 		Ok(Self {
 			listener: tokio::net::TcpListener::bind(egress.listen).await?,
 			scopes: Arc::new(
@@ -356,10 +360,12 @@ impl EgressGateway {
 						config.scratch_policy.clone(),
 					)),
 				)
-				.with_prices(config.egress_prices),
+				.with_prices(config.egress_prices)
+				.with_app_api_signing_key(app_api_signing_key),
 			),
 			settings: aidash_integrations::egress::GatewaySettings {
 				attacher: Default::default(),
+				app_api: None,
 				memory_limit_bytes: egress.memory_limit_bytes,
 				group,
 				tenant_groups: egress.tenant_groups.clone(),

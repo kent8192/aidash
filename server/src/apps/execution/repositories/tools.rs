@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 mod configurator;
+pub(crate) mod script;
 pub(crate) struct Operations(pub(crate) crate::tool::ToolContext);
 fn operation_error(error: crate::Error) -> aidash_application::Error {
 	match error {

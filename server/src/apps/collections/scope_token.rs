@@ -17,11 +17,21 @@ const MAX_TOKEN_BYTES: usize = 64 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
-fn signing_key(f: &Federation) -> Result<[u8; 32]> {
-	let mut mac = HmacSha256::new_from_slice(&f.config.transaction_seed_key)
+/// Derives the HMAC-SHA256 signing key from a 32-byte seed key.
+pub fn signing_key_from_seed(seed: &[u8]) -> Result<[u8; 32]> {
+	if seed.is_empty() {
+		return Err(Error::Unavailable(
+			"App API token signing key is not configured".into(),
+		));
+	}
+	let mut mac = HmacSha256::new_from_slice(seed)
 		.map_err(|_| Error::Invalid("invalid signing key".into()))?;
 	mac.update(KEY_LABEL);
 	Ok(mac.finalize().into_bytes().into())
+}
+
+fn signing_key(f: &Federation) -> Result<[u8; 32]> {
+	signing_key_from_seed(&f.config.transaction_seed_key)
 }
 
 /// Returns whether a bearer token uses the App API scoped-token format.
@@ -29,16 +39,20 @@ pub fn recognizes(token: &str) -> bool {
 	token.starts_with(TOKEN_PREFIX)
 }
 
-/// Mints a signed bearer token carrying the caller's Placement and Declared Effects.
-pub fn mint(f: &Federation, claims: &AppTokenClaims) -> Result<String> {
+/// Mints a signed bearer token using an already-derived signing key.
+pub fn mint_with_key(key: &[u8], claims: &AppTokenClaims) -> Result<String> {
+	if key.is_empty() {
+		return Err(Error::Unavailable(
+			"App API token signing key is not configured".into(),
+		));
+	}
 	if claims.tenant.trim().is_empty() || claims.subject.trim().is_empty() {
 		return Err(Error::Invalid(
 			"App API token requires non-empty tenant and subject".into(),
 		));
 	}
 	let payload = serde_json::to_vec(claims)?;
-	let key = signing_key(f)?;
-	let mut mac = HmacSha256::new_from_slice(&key)
+	let mut mac = HmacSha256::new_from_slice(key)
 		.map_err(|_| Error::Invalid("invalid signing key".into()))?;
 	mac.update(&payload);
 	let tag = mac.finalize().into_bytes();
@@ -51,8 +65,19 @@ pub fn mint(f: &Federation, claims: &AppTokenClaims) -> Result<String> {
 	Ok(token)
 }
 
-/// Verifies signature and expiration, returning the acting subject identity and caller scope.
-pub fn verify(f: &Federation, token: &str) -> Result<(SubjectIdentity, AppCallerScope)> {
+/// Mints a signed bearer token carrying the caller's Placement and Declared Effects.
+pub fn mint(f: &Federation, claims: &AppTokenClaims) -> Result<String> {
+	let key = signing_key(f)?;
+	mint_with_key(&key, claims)
+}
+
+/// Verifies signature and expiration using an already-derived signing key.
+pub fn verify_with_key(key: &[u8], token: &str) -> Result<(SubjectIdentity, AppCallerScope)> {
+	if key.is_empty() {
+		return Err(Error::Unavailable(
+			"App API token signing key is not configured".into(),
+		));
+	}
 	if token.len() > MAX_TOKEN_BYTES {
 		return Err(Error::Unauthorized);
 	}
@@ -71,8 +96,7 @@ pub fn verify(f: &Federation, token: &str) -> Result<(SubjectIdentity, AppCaller
 	let tag = URL_SAFE_NO_PAD
 		.decode(encoded_tag)
 		.map_err(|_| Error::Unauthorized)?;
-	let key = signing_key(f)?;
-	let mut mac = HmacSha256::new_from_slice(&key).map_err(|_| Error::Unauthorized)?;
+	let mut mac = HmacSha256::new_from_slice(key).map_err(|_| Error::Unauthorized)?;
 	mac.update(&payload);
 	mac.verify_slice(&tag).map_err(|_| Error::Unauthorized)?;
 
@@ -92,4 +116,10 @@ pub fn verify(f: &Federation, token: &str) -> Result<(SubjectIdentity, AppCaller
 	};
 	let scope = claims.into_scope();
 	Ok((identity, scope))
+}
+
+/// Verifies signature and expiration, returning the acting subject identity and caller scope.
+pub fn verify(f: &Federation, token: &str) -> Result<(SubjectIdentity, AppCallerScope)> {
+	let key = signing_key(f)?;
+	verify_with_key(&key, token)
 }

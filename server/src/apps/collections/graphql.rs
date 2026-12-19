@@ -10,6 +10,11 @@ use super::aidash_data::{
 	AidashSettingsResult, AidashSettingsTenant, AidashSettingsViewer, AidashTaskItem,
 	AppNotificationView, TypedPage,
 };
+use super::app_api_script::{
+	self, CancelEventResultObject, EmitEventResultObject, GenerateWithModelInput,
+	GenerateWithModelResultObject, ScriptAgentCallInput, ScriptAgentResultObject,
+	ScriptCallResultObject, ScriptToolInfoObject, WriteLogInput, WriteLogResultObject,
+};
 use super::query_builder::AggregateRowResult;
 use super::repository::{
 	AggregateParams, BatchOp, BatchOpOutcome, CollectionRef, CollectionRuleSpec,
@@ -1745,6 +1750,26 @@ impl QueryRoot {
 			.map(AggregateRowObject::from_result)
 			.collect()
 	}
+
+	async fn script_tool(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+		id: String,
+		version: String,
+	) -> async_graphql::Result<ScriptToolInfoObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		app_api_script::script_tool(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			&node,
+			&id,
+			&version,
+		)
+		.await
+		.map_err(app_api_script::gql_error)
+	}
 }
 
 pub struct MutationRoot;
@@ -2126,6 +2151,138 @@ impl MutationRoot {
 			.into_iter()
 			.map(BatchOpOutcomeObject::from)
 			.collect())
+	}
+
+	async fn call_script_tool(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+		tool_ref: String,
+		input: Json<Value>,
+		idempotency_key: Option<String>,
+		#[graphql(default)] call_chain: Vec<String>,
+	) -> async_graphql::Result<ScriptCallResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		app_api_script::call_script_tool(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			&node,
+			&tool_ref,
+			input.0,
+			idempotency_key.as_deref(),
+			&call_chain,
+		)
+		.await
+		.map_err(app_api_script::gql_error)
+	}
+
+	async fn emit_event(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+		topic: String,
+		payload: Json<Value>,
+		key: Option<String>,
+		deliver_at: Option<String>,
+	) -> async_graphql::Result<EmitEventResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let deliver_at = match deliver_at {
+			Some(raw) => Some(
+				chrono::DateTime::parse_from_rfc3339(&raw)
+					.map(|dt| dt.with_timezone(&chrono::Utc))
+					.map_err(|err| {
+						app_api_script::gql_error(Error::Invalid(format!(
+							"invalid RFC 3339 deliverAt timestamp: {err}"
+						)))
+					})?,
+			),
+			None => None,
+		};
+		app_api_script::emit_event(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			&node,
+			&topic,
+			payload.0,
+			key.as_deref(),
+			deliver_at,
+		)
+		.await
+		.map_err(app_api_script::gql_error)
+	}
+
+	async fn cancel_event(
+		&self,
+		ctx: &Context<'_>,
+		node: String,
+		topic: String,
+		key: String,
+	) -> async_graphql::Result<CancelEventResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		app_api_script::cancel_event(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			&node,
+			&topic,
+			&key,
+		)
+		.await
+		.map_err(app_api_script::gql_error)
+	}
+
+	async fn generate_with_model(
+		&self,
+		ctx: &Context<'_>,
+		input: GenerateWithModelInput,
+	) -> async_graphql::Result<GenerateWithModelResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		app_api_script::generate_with_model(&gql.federation, &gql.identity, &gql.scope, input)
+			.await
+			.map_err(app_api_script::gql_error)
+	}
+
+	async fn start_agent(
+		&self,
+		ctx: &Context<'_>,
+		input: ScriptAgentCallInput,
+	) -> async_graphql::Result<ScriptAgentResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		app_api_script::start_agent(&gql.federation, &gql.identity, &gql.scope, input)
+			.await
+			.map_err(app_api_script::gql_error)
+	}
+
+	async fn run_agent(
+		&self,
+		ctx: &Context<'_>,
+		input: ScriptAgentCallInput,
+		timeout_secs: Option<i64>,
+	) -> async_graphql::Result<ScriptAgentResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		let secs = timeout_secs.unwrap_or(600).clamp(1, 600) as u64;
+		app_api_script::run_agent(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			input,
+			std::time::Duration::from_secs(secs),
+		)
+		.await
+		.map_err(app_api_script::gql_error)
+	}
+
+	async fn write_log(
+		&self,
+		ctx: &Context<'_>,
+		input: WriteLogInput,
+	) -> async_graphql::Result<WriteLogResultObject> {
+		let gql = ctx.data::<GraphqlContext>()?;
+		app_api_script::write_log(&gql.federation, &gql.identity, &gql.scope, input)
+			.await
+			.map_err(app_api_script::gql_error)
 	}
 }
 

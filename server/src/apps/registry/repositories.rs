@@ -766,6 +766,7 @@ async fn private_documents<E: OrmExecutor>(
 }
 
 pub mod marketplace_recalls;
+pub mod script_tools;
 
 #[cfg(test)]
 #[path = "repositories/system_declarations_tests.rs"]
