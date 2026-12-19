@@ -963,6 +963,18 @@ async fn a_conductor_waits_out_a_provider_outage_without_losing_its_team(
 	scenario.until(RunPhase::Completed).await;
 }
 
+// An assignment still held at cancellation would stop the whole team (ADR 0216).
+pub(super) async fn wait_for_return(s: &Scenario, task: Uuid) {
+	ticks_until(s, "the worker returned its assignment", || async {
+		let member = run_of(s, task).await;
+		member.recovery.team_wait
+			&& results(&member, "work_return")
+				.iter()
+				.any(|r| r.get("error").is_none())
+	})
+	.await;
+}
+
 async fn cancel_member(scenario: &Scenario, task: Uuid) {
 	let old_run = run_of(scenario, task).await;
 	let (status, stopped) = common::post(
@@ -1096,6 +1108,7 @@ async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
 			call("goal_propose", json!({"goal":"Check the report."})),
 			call("topology_apply", json!({"document":team.to_string()})),
 			call("work_handoff", json!({"instruction":"Check the report."})),
+			call("work_return", json!({"content":"First pass complete."})),
 			call(
 				"topology_apply",
 				json!({"document":team.to_string(),"revision":1,"from":"fresh"}),
@@ -1112,6 +1125,7 @@ async fn a_fresh_restart_replaces_the_stopped_worker_with_a_new_task(
 	.await;
 	let first = scenario.advance_until(|r| r.recovery.team_wait).await;
 	let old_task = first.recovery.team_tasks[0];
+	wait_for_return(&scenario, old_task).await;
 	cancel_member(&scenario, old_task).await;
 	scenario
 		.followup("The worker stopped. Start it again from scratch.")
