@@ -1242,7 +1242,19 @@ impl Work {
 			|p: &Piece| ready(p) && request_id.is_none_or(|id| p.request_id.as_deref() == Some(id));
 		if !self.pieces.iter().any(held) {
 			return Err(if request_id.is_some() {
-				"No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
+				let has_unkeyed_ready = self
+					.pieces
+					.iter()
+					.any(|p| ready(p) && p.request_id.is_none());
+				let has_keyed_ready = self
+					.pieces
+					.iter()
+					.any(|p| ready(p) && p.request_id.is_some());
+				if has_unkeyed_ready && !has_keyed_ready {
+					"No matching request is ready for this return. This Ask has no request_id header. Retry work_return with request_id omitted or set to null, and question set to null."
+				} else {
+					"No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
+				}
 			} else {
 				"No matching handoff is ready for this return."
 			});

@@ -154,7 +154,7 @@ pub fn with_selector_rule(operation: &str, parameters: &mut Value) {
 			}}}
 		]});
 		parameters["properties"]["request_id"]["description"] = serde_json::json!(
-			"For an ordinary Ask copy its current request_id (req-…) here and set question to null. Use null for a receiving Node question."
+			"Pass request_id only when the current Ask message starts with [request_id: ...] (copy only its identifier, e.g. req-…), and set question to null. Omit request_id or set it to null when the Ask has no [request_id: ...] header (such as a plain Team Ask) or for a receiving Node question."
 		);
 		parameters["properties"]["question"]["description"] = serde_json::json!(
 			"Only for an open question from a receiving Node. Copy its exact task, grant and request UUIDs. Use null for an ordinary Ask."

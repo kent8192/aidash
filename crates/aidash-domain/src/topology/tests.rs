@@ -862,3 +862,80 @@ fn the_derived_schemas_accept_what_serde_accepts() {
 		.is_err()
 	);
 }
+
+#[test]
+fn plain_team_ask_rejects_stray_request_id_without_header_guidance() {
+	let doc = flow(
+		&["writer", "reader"],
+		&["writer"],
+		&["writer"],
+		&[("writer", "reader")],
+		&[],
+	);
+	let mut work = team::Work::default();
+	work.handoff(&doc, "start").unwrap();
+	work.ask(&doc, "writer", "link-0", "reader", "read pages")
+		.unwrap();
+
+	let refusal = work
+		.answer_request(&doc, "reader", "stray-run-id", "done")
+		.unwrap_err();
+	assert!(refusal.contains("no request_id header"), "{refusal}");
+	assert!(refusal.contains("omitted or set to null"), "{refusal}");
+	assert!(refusal.contains("question set to null"), "{refusal}");
+	assert!(!refusal.contains("[request_id: ...]"), "{refusal}");
+	assert_eq!(work.waiting_for("writer"), ["reader"]);
+
+	let reply = work.answer(&doc, "reader", "done").unwrap();
+	assert_eq!(
+		reply,
+		[team::Notice {
+			recipient: Some("writer".into()),
+			messages: vec!["done".into()],
+		}]
+	);
+	assert!(work.waiting_for("writer").is_empty());
+}
+
+#[test]
+fn keyed_and_mixed_ready_asks_keep_request_id_header_refusal() {
+	const KEYED_REFUSAL: &str = "No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier.";
+
+	// Keyed ask_request only.
+	let doc = flow(
+		&["lead", "r1", "r2", "expert"],
+		&["lead"],
+		&["r1", "r2"],
+		&[("r1", "expert"), ("r2", "expert")],
+		&[("lead", "r1"), ("lead", "r2")],
+	);
+	let mut keyed = team::Work::default();
+	keyed.handoff(&doc, "start").unwrap();
+	keyed.pass(&doc, "lead", "branch", None, 32).unwrap();
+	keyed
+		.ask_request(&doc, "r1", "link-0", "expert", "q1", "req-1")
+		.unwrap();
+	assert_eq!(
+		keyed
+			.answer_request(&doc, "expert", "wrong-id", "ans")
+			.unwrap_err(),
+		KEYED_REFUSAL
+	);
+
+	// Mixed: one plain Team ask (request_id: None) and one keyed ask_request (request_id: Some).
+	let mut mixed = team::Work::default();
+	mixed.handoff(&doc, "start").unwrap();
+	mixed.pass(&doc, "lead", "branch", None, 32).unwrap();
+	mixed
+		.ask(&doc, "r1", "link-0", "expert", "plain question")
+		.unwrap();
+	mixed
+		.ask_request(&doc, "r2", "link-1", "expert", "keyed question", "req-2")
+		.unwrap();
+	assert_eq!(
+		mixed
+			.answer_request(&doc, "expert", "wrong-id", "ans")
+			.unwrap_err(),
+		KEYED_REFUSAL
+	);
+}

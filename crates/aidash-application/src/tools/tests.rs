@@ -2262,6 +2262,22 @@ async fn work_return_keeps_local_asks_separate_from_node_questions(fixture: Fixt
 	let spec = tool.specification();
 	assert!(spec.description.contains("question = null"));
 	assert!(spec.description.contains("current Ask"));
+	assert!(spec.description.contains("[request_id: ...]"));
+	assert!(
+		spec.description
+			.contains("omit request_id or set it to null")
+	);
+	let request_id_desc = spec.parameters["properties"]["request_id"]["description"]
+		.as_str()
+		.unwrap();
+	assert!(
+		request_id_desc.contains("[request_id: ...]"),
+		"{request_id_desc}"
+	);
+	assert!(
+		request_id_desc.contains("Omit request_id or set it to null"),
+		"{request_id_desc}"
+	);
 	assert!(
 		spec.parameters["properties"]["question"]["description"]
 			.as_str()

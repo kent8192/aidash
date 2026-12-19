@@ -599,7 +599,7 @@ impl Builtin {
 		arguments::with_selector_rule(self.name, &mut parameters);
 		let description = if self.name == "work_return" {
 			format!(
-				"{} For an ordinary reply use question = null. Copy request_id from the current Ask, even when the same participant asks again. Never reuse a previous reply address.",
+				"{} For an ordinary reply use question = null. When the current Ask message starts with [request_id: ...], copy only that identifier into request_id, even when the same participant asks again; if it has no [request_id: ...] header, omit request_id or set it to null. Never reuse a previous reply address.",
 				self.description
 			)
 		} else {
