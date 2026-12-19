@@ -34,11 +34,18 @@ if [[ -n "$archive_mode" ]]; then
     echo "Archive builds require a coverage partition and only runs take a shard" >&2
     exit 2
   fi
+  archive="$PWD/rust-tests-$partition.tar.gz"
+  # A failed-job rerun can outlive the successful producer's artifact.
+  if [[ "$archive_mode" == run-archive && ! -e "$archive" && ${GITHUB_RUN_ATTEMPT:-1} -gt 1 ]]; then
+    echo "Archive expired. Rebuilding $partition for shard $shard with locked dependencies."
+    archive_mode=
+  fi
+fi
+if [[ -n "$archive_mode" ]]; then
   export CARGO_TARGET_DIR="${AIDASH_COVERAGE_TARGET_DIR:-$PWD/target/llvm-cov}"
   export CARGO_BUILD_BUILD_DIR="$CARGO_TARGET_DIR"
   coverage_env=$(cargo llvm-cov show-env --sh)
   eval "$coverage_env"
-  archive="$PWD/rust-tests-$partition.tar.gz"
 fi
 # Instrumented semantic outage and queued Node handoff cases nest worker turns.
 if "$coverage" && [[ "$partition" == knowledge-marketplace || "$partition" == collaboration ]]; then

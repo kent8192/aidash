@@ -56,6 +56,7 @@ else:
         with tempfile.TemporaryDirectory(prefix="aidash-coverage-contract-", dir="/tmp") as temporary:
             root = Path(temporary).resolve() / "fixture with spaces"
             root.mkdir()
+            shutil.copy(ROOT / "rust-toolchain.toml", root)
             sources = {
                 "Cargo.toml": '[workspace]\nmembers = ["business", "server"]\nresolver = "3"\n',
                 "business/Cargo.toml": '[package]\nname = "aidash-domain"\nversion = "0.0.0"\nedition = "2024"\n',
@@ -238,9 +239,13 @@ fn subprocess_helper() { panic!("ignored helpers must remain ignored"); }
             env["AIDASH_COVERAGE_TARGET_DIR"] = str(shared)
             command = [scripts / "test-rust.sh", "--coverage", "--partition", "identity"]
             subprocess.run([*command, "--build-archive"], cwd=root, env=env, check=True)
-            for shard in PARTITIONS.SHARDS:
+            for attempt, shard in [(1, n) for n in PARTITIONS.SHARDS] + [(2, 1)]:
+                env["GITHUB_RUN_ATTEMPT"] = str(attempt)
+                if attempt == 2:
+                    (root / "rust-tests-identity.tar.gz").unlink()
+                    (root / "coverage" / "rust-identity-1.lcov").unlink()
                 shutil.rmtree(shared)
-                trace = root / f"shared-{shard}.log"
+                trace = root / f"shared-{attempt}-{shard}.log"
                 env["AIDASH_SHARD_TRACE"] = str(trace)
                 subprocess.run([*command, "--run-archive", "--shard", str(shard)],
                                cwd=root, env=env, check=True)

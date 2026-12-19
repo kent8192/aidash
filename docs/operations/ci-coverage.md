@@ -69,8 +69,11 @@ application binaries used by `CARGO_BIN_EXE_*`. Both shards download that partit
 archive from the same run. Each uses `--coverage --run-archive --shard N` at the
 same absolute workspace path with an empty coverage target, runs the usual
 shard selector and generates its own workspace report with `cargo llvm-cov report`.
-Build archives expire after one day. Rerun the partition build if its archive
-has expired.
+Build archives expire after one day. If the archive has expired, rerun failed
+jobs on the unchanged head as usual. The retried shard installs its build
+prerequisites and runs the locked single-step coverage command for its original
+partition and shard. A missing archive on the first attempt, a partial download
+or an unreadable archive still fails the job.
 
 Local single-step coverage commands select `--workspace` and restrict execution with
 `--exclude-from-test`, while ordinary test commands retain their package selection.
