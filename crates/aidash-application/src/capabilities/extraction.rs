@@ -630,10 +630,19 @@ pub async fn render_once(
 	};
 	let observed = run(&mut port, original, &request).await?;
 	let result = async {
-		let summary = (observed["status"] == "completed")
-			.then(|| rules::summary::<RenderSummary>(&observed))
-			.flatten()
-			.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
+		if observed["status"] != "completed" {
+            if observed["deadline_expired"] == true {
+                return Err(page_timeout());
+            }
+            let cause = &observed["error"];
+            let code = cause["code"].as_str().unwrap_or("UNKNOWN");
+            let diagnostic = cause["message"].as_str().unwrap_or("No Runner diagnostic");
+            let detail: String = format!("{code:.64}: {diagnostic:.512}").chars()
+                .map(|c| if c.is_control() { ' ' } else { c }).collect();
+            return Err(Error::Conflict(format!("PAGE_IMAGE_FAILED: {detail}")));
+        }
+        let summary = rules::summary::<RenderSummary>(&observed)
+            .ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
 		match summary.state.as_str() {
 			"sheets" if target.visual.list_sheets => return Ok(summary),
             "text" if target.text_only => return Ok(summary),
@@ -654,12 +663,8 @@ pub async fn render_once(
 			}
 			"revisions_unavailable" => return Err(Error::Invalid("The document could not be displayed with revisions applied".into())),
             "office_timeout" => return Err(Error::Invalid("OFFICE_TIMEOUT: exporting the document exceeded 90 s".into())),
-			"page_timeout" => {
-				return Err(Error::Invalid(
-					"PAGE_TIMEOUT: the page took longer than 30 s to draw".into(),
-				));
-			}
-			_ => return Err(Error::Conflict("PAGE_IMAGE_FAILED".into())),
+			"page_timeout" => return Err(page_timeout()),
+            _ => return Err(Error::Conflict("PAGE_IMAGE_FAILED".into())),
 		}
 		let file = rules::output_file(&observed, rules::PAGE_IMAGE_OUTPUT)
 			.ok_or_else(|| Error::Conflict("PAGE_IMAGE_FAILED".into()))?;
@@ -697,6 +702,10 @@ impl OutputSink for Collected {
 		self.digest = Some(digest.to_owned());
 		Ok(())
 	}
+}
+
+fn page_timeout() -> Error {
+	Error::Invalid("PAGE_TIMEOUT: the page took longer than 30 s to draw".into())
 }
 
 #[cfg(test)]
