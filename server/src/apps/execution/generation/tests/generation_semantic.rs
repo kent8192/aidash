@@ -51,12 +51,22 @@ struct Fixture {
 	remember: Arc<AtomicUsize>,
 	advance_query: Arc<AtomicBool>,
 	derivations: Arc<AtomicUsize>,
-	maintenance_origins: Arc<AtomicUsize>,
 	embedding_started: Arc<tokio::sync::Notify>,
 	server: Arc<reinhardt::test::fixtures::server::TestServerGuard>,
 	memory_recovery_directory: Arc<tempfile::TempDir>,
 }
 impl Fixture {
+	async fn generated_run(&self) -> aidash_domain::Run {
+		self.f
+			.store
+			.runs(&TEST_FIXTURE)
+			.await
+			.unwrap()
+			.into_iter()
+			.find(|run| run.agent_id == self.job["agent_id"].as_str().unwrap())
+			.unwrap()
+	}
+
 	async fn drive_with_new_queries(&self) {
 		self.advance_query.store(true, Ordering::SeqCst);
 		self.drive().await;
@@ -73,15 +83,7 @@ impl Fixture {
 			let mut last_query_turn = None;
 			loop {
 				worker.worker_once().await.unwrap();
-				let run = self
-					.f
-					.store
-					.runs(&TEST_FIXTURE)
-					.await
-					.unwrap()
-					.into_iter()
-					.find(|run| run.agent_id == self.job["agent_id"].as_str().unwrap())
-					.unwrap();
+				let run = self.generated_run().await;
 				let turn = self.inference.load(Ordering::SeqCst);
 				if self.advance_query.load(Ordering::SeqCst)
 					&& waiting_for_query_input(&run)
@@ -247,7 +249,6 @@ fn waiting_for_query_input(run: &aidash_domain::Run) -> bool {
 
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 async fn generated_semantic_context_without_embedding_approval_never_calls_provider(
 	#[future(awt)]
 	#[from(semantic_fixture)]
@@ -270,7 +271,6 @@ async fn generated_semantic_context_without_embedding_approval_never_calls_provi
 
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 async fn generated_embeddings_are_pinned_reserved_and_limited_with_reported_usage(
 	#[future(awt)]
 	#[from(semantic_fixture)]
@@ -320,7 +320,6 @@ async fn generated_embeddings_are_pinned_reserved_and_limited_with_reported_usag
 
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 async fn missing_embedding_usage_records_no_tokens_and_expired_agents_make_no_call(
 	#[future(awt)]
 	#[from(semantic_fixture)]
@@ -364,7 +363,6 @@ async fn missing_embedding_usage_records_no_tokens_and_expired_agents_make_no_ca
 // A Thread index no longer names its embedding: the Tenant's embedding
 // settings choose it, so the former "index" case has nothing to change.
 #[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 async fn generated_embedding_catalog_policy_and_provider_changes_cannot_increase_authority(
 	#[case] reason: &str,
 	#[future(awt)]
@@ -421,7 +419,6 @@ async fn generated_embedding_catalog_policy_and_provider_changes_cannot_increase
 
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_overspend(
 	#[future(awt)]
 	#[from(semantic_fixture)]
@@ -603,7 +600,6 @@ async fn background_indexing_retains_failed_charges_across_recovery_and_cannot_o
 #[case(false)]
 #[case(true)]
 #[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 async fn background_indexing_uses_generated_authority_and_checks_expiry_before_http(
 	#[case] expired: bool,
 	#[future]
@@ -688,9 +684,7 @@ async fn background_indexing_uses_generated_authority_and_checks_expiry_before_h
 }
 
 #[rstest::rstest]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 #[case("unapproved")]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 #[case("approved")]
 #[tokio::test]
 async fn nested_embeddings_intersect_pinned_providers_and_charge_each_ancestor(
@@ -703,7 +697,7 @@ async fn nested_embeddings_intersect_pinned_providers_and_charge_each_ancestor(
 	let approved = case == "approved";
 	let mut fixture = semantic_fixture_1;
 	let parent = fixture.job.clone();
-	let parent_run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let parent_run = fixture.generated_run().await;
 	fixture
 		.f
 		.store
@@ -877,7 +871,6 @@ fn embedding_worker_configuration(
 
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_new_attempt(
 	uncertain_embedding: SemanticFuture,
 	#[from(embedding_worker_configuration)]
@@ -955,7 +948,7 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 	tokio::time::timeout(std::time::Duration::from_secs(90), async {
 		let mut sent = false;
 		loop {
-			let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+			let run = fixture.generated_run().await;
 			if waiting_for_query_input(&run) && !sent {
 				fixture.send_query_input(run.id, 1).await;
 				sent = true;
@@ -969,8 +962,7 @@ async fn killed_embedding_worker_retains_uncertain_usage_and_restart_reserves_a_
 	.await
 	.expect("new worker must recover the original run and enforce the retained call limit");
 	drop(worker);
-	// Recovery resumes the generated Run instead of starting another. The
-	// fixture's completed Run, whose Journal the shared fact cites, is not it.
+	// Recovery resumes the generated Run instead of starting another.
 	let generated = fixture.job["agent_id"].as_str().unwrap();
 	assert_eq!(
 		fixture
@@ -1103,23 +1095,23 @@ async fn native_maintenance_retains_generated_origin_budgets_and_rechecks_expiry
 #[case("current")]
 #[case("expired")]
 #[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
-async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_budgets(
+async fn shared_journal_fact_unions_nested_embedding_budgets(
 	#[case] mode: &str,
 	#[future(awt)]
 	#[from(semantic_fixture)]
-	#[with(Some(8), Some(2), false, false)]
+	#[with(Some(8), Some(2), false, true)]
 	semantic_fixture_1: Fixture,
 ) {
-	use aidash_domain::{memory::*, registry::EntityRef};
-	use aidash_server::semantic::services::native_memory as memory;
+	use aidash_domain::{memory::Bank, registry::EntityRef};
+
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 
 	let mut fixture = semantic_fixture_1;
+	let parent_job = fixture.job.clone();
 	let first = fixture.remember().await;
-	let parent = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let parent = fixture.generated_run().await;
 	let parent_request: Uuid = fixture.job["id"].as_str().unwrap().parse().unwrap();
 	fixture
 		.f
@@ -1194,25 +1186,27 @@ async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_b
 		.await
 		.unwrap();
 	let second = fixture.remember_source(2).await;
-	let child_run = fixture
-		.f
-		.store
-		.runs(&TEST_FIXTURE)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|run| run.id != parent.id)
-		.unwrap();
+	let child_run = fixture.generated_run().await;
+	assert_ne!(child_run.id, parent.id);
+	// A fact is visible to a different Run only after the author has ended.
+	// Finish both authors without replacing their generated delegation chains.
+	fixture.remember.store(usize::MAX, Ordering::SeqCst);
+	fixture.drive().await;
+	assert_eq!(fixture.generated_run().await.phase().as_str(), "COMPLETED");
+	fixture.job = parent_job;
 	fixture
 		.f
 		.store
 		.control(
 			&TEST_FIXTURE,
-			child_run.id,
-			aidash_server::domain::RunControlAction::Pause,
+			parent.id,
+			aidash_server::domain::RunControlAction::Resume,
 		)
 		.await
 		.unwrap();
+	fixture.drive().await;
+	assert_eq!(fixture.generated_run().await.phase().as_str(), "COMPLETED");
+	semantic::worker::sweep(&fixture.f.store).await.unwrap();
 	let provider = EntityRef {
 		id: aidash_domain::registry::bindings::memory_defaults::MEMORY_ID.into(),
 		version: aidash_domain::registry::bindings::memory_defaults::VERSION.into(),
@@ -1227,83 +1221,44 @@ async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_b
 		thread: fixture.thread,
 		participant: None,
 	};
-	let mut published = vec![];
+	// A Publication alone cannot prove a Built-in Memory fact. Cite the two
+	// original Journal ranges and verify the stored lineage before indexing.
+	let pool = fixture.f.store.pool.fixture_driver();
+	let mut evidence = vec![];
 	for (source, run) in [(first, parent.id), (second, child_run.id)] {
-		let participant: Uuid = sqlx::query_scalar(
-			&Query::select()
-				.column(Alias::new("participant_id"))
-				.from(Alias::new("memory_run_bindings"))
-				.and_where(Expr::col("run_id").eq(Expr::value(run)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_one(fixture.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		let private = Bank {
-			participant: Some(participant),
-			..shared.clone()
-		};
-		let unit = memory::list(
-			&fixture.f.store,
-			&subject_actor(&fixture).await,
-			memory::ReadBank {
-				provider: provider.clone(),
-				bank: private,
-			},
-		)
-		.await
-		.unwrap()
-		.into_iter()
-		.find(|unit| unit.id == source)
-		.unwrap();
-		let operation = Uuid::now_v7();
-		let destination = Uuid::now_v7();
-		let (status, result) = common::post(
-			&fixture.app,
-			&fixture.token,
-			&format!("/api/threads/{}/memory/operate", fixture.thread),
-			serde_json::to_value(memory::Operation {
-				operation_id: operation,
-				provider: provider.clone(),
-				bank: shared.clone(),
-				action: memory::Action::Publish {
-					source: unit.evidence(),
-					mutation: Mutation {
-						operation_id: operation,
-						provider: provider.clone(),
-						bank: shared.clone(),
-						changes: vec![Change::Add {
-							id: destination,
-							content: unit.content,
-						}],
-					},
-				},
-			})
-			.unwrap(),
-		)
-		.await;
-		assert_eq!(status, 200, "{mode}: {result}");
-		let memory::Outcome::Units(mut result) = serde_json::from_value(result).unwrap() else {
-			panic!("publication")
-		};
-		let result = result.remove(0);
-		let origins: Vec<Uuid> = sqlx::query_scalar(
+		let recorded: Uuid = sqlx::query_scalar(
 			&Query::select()
 				.column(Alias::new("run_id"))
 				.from(Alias::new("memory_unit_run_origins"))
-				.and_where(Expr::col("unit_id").eq(Expr::value(destination)))
+				.and_where(Expr::col("unit_id").eq(Expr::value(source)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.fetch_all(fixture.f.store.pool.fixture_driver())
+		.fetch_one(pool)
 		.await
 		.unwrap();
-		assert_eq!(
-			origins,
-			vec![run],
-			"explicit publication preserves its generated origin"
-		);
-		published.push(result);
+		assert_eq!(recorded, run);
+		evidence.push(journal_for_run(pool, run).await.unwrap());
 	}
+	let target = Uuid::now_v7();
+	let (status,result)=common::post(&fixture.app,&fixture.token,
+        &format!("/api/threads/{}/memory/units/mutate", fixture.thread),
+        json!({"operation_id":Uuid::now_v7(),"provider":provider,"bank":shared,"changes":[{"operation":"add","id":target,
+        "content":{"kind":"world","learning":"fact","verification":"recorded","text":"Shared vehicle research","entities":[],"evidence":evidence,"links":[]}}]})).await;
+	assert_eq!(status, 200, "{result}");
+	let mut origins: Vec<Uuid> = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("run_id"))
+			.from(Alias::new("memory_unit_run_origins"))
+			.and_where(Expr::col("unit_id").eq(Expr::value(target)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(pool)
+	.await
+	.unwrap();
+	origins.sort_unstable();
+	let mut expected = vec![parent.id, child_run.id];
+	expected.sort_unstable();
+	assert_eq!(origins, expected);
 	let budget_query = || {
 		Query::select()
 			.columns(["request_id", "used_tokens"].map(Alias::new))
@@ -1330,119 +1285,58 @@ async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_b
 		.fetch_all(fixture.f.store.pool.fixture_driver())
 		.await
 		.unwrap();
-	fixture.maintenance_origins.store(2, Ordering::SeqCst);
-	let operation = Uuid::now_v7();
-	let target = Uuid::now_v7();
-	let input = memory::Operation {
-		operation_id: operation,
-		provider: provider.clone(),
-		bank: shared.clone(),
-		action: memory::Action::Derive {
-			mutation: Mutation {
-				operation_id: operation,
-				provider: provider.clone(),
-				bank: shared.clone(),
-				changes: vec![Change::Add {
-					id: target,
-					content: Content {
-						mental_model: None,
-						text: String::new(),
-						kind: Kind::Observation,
-						learning: Learning::Fact,
-						verification: Verification::Unverified,
-						occurred: None,
-						entities: vec![],
-						evidence: vec![],
-						links: vec![],
-					},
-				}],
-			},
-			kind: Kind::Observation,
-			sources: published.iter().map(Unit::evidence).collect(),
-		},
-	};
-	let (status, result) = common::post(
-		&fixture.app,
-		&fixture.token,
-		&format!("/api/threads/{}/memory/operate", fixture.thread),
-		serde_json::to_value(input).unwrap(),
-	)
-	.await;
+	let calls = fixture.embeddings.load(Ordering::SeqCst);
+	semantic::worker::sweep(&fixture.f.store).await.unwrap();
 	let after: Vec<(Uuid, i64)> = sqlx::query_as(&budget_query())
-		.fetch_all(fixture.f.store.pool.fixture_driver())
+		.fetch_all(pool)
 		.await
 		.unwrap();
+	let state: String = sqlx::query_scalar(
+		&Query::select()
+			.column(Alias::new("state"))
+			.from(Alias::new("semantic_entries"))
+			.and_where(Expr::col("id").eq(Expr::value(target)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	let mut charged: Vec<(Uuid, Uuid, Option<i64>)> = sqlx::query_as(
+		&Query::select()
+			.columns(["request_id", "attempt_id", "reported_tokens"].map(Alias::new))
+			.from(Alias::new("generation_embedding_usage"))
+			.and_where(Expr::col("entry_id").eq(Expr::value(target)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(pool)
+	.await
+	.unwrap();
 	if mode == "current" {
-		assert_eq!(status, 200, "{result}");
-		let memory::Outcome::Units(result) = serde_json::from_value(result).unwrap() else {
-			panic!("synthesis")
-		};
-		assert_eq!(result.len(), 1);
-		assert_eq!(
-			result[0].content.evidence,
-			published.iter().map(Unit::evidence).collect::<Vec<_>>()
-		);
-		let mut origins: Vec<Uuid> = sqlx::query_scalar(
-			&Query::select()
-				.column(Alias::new("run_id"))
-				.from(Alias::new("memory_unit_run_origins"))
-				.and_where(Expr::col("unit_id").eq(Expr::value(target)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(fixture.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		origins.sort_unstable();
-		let mut expected = vec![parent.id, child_run.id];
-		expected.sort_unstable();
-		assert_eq!(origins, expected);
+		assert_eq!(state, "READY");
+		assert_eq!(fixture.embeddings.load(Ordering::SeqCst), calls + 1);
 		assert_eq!(before.len(), 2);
 		assert_eq!(after.len(), 2);
 		for ((id, before), (after_id, after)) in before.iter().zip(&after) {
 			assert_eq!(id, after_id);
 			assert_eq!(*after - *before, 2, "the common ancestor is charged once");
 		}
-		let attempts = Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("memory_model_attempts"))
-			.and_where(Expr::col("operation_id").eq(Expr::value(operation)))
-			.to_owned();
-		let mut charged: Vec<Uuid> = sqlx::query_scalar(
-			&Query::select()
-				.column(Alias::new("request_id"))
-				.from(Alias::new("generation_usage"))
-				.and_where(Expr::col("attempt_id").in_subquery(attempts))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(fixture.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
 		charged.sort_unstable();
-		let mut expected = vec![parent_request, child_request];
+		assert_eq!(charged.len(), 2);
+		let attempt = charged[0].1;
+		let mut expected = vec![
+			(parent_request, attempt, Some(2)),
+			(child_request, attempt, Some(2)),
+		];
 		expected.sort_unstable();
 		assert_eq!(charged, expected);
 	} else {
-		assert_ne!(status, 200, "{mode}: {result}");
-		assert_eq!(
-			fixture.derivations.load(Ordering::SeqCst),
-			0,
-			"no provider call after a contributing origin loses allowance"
-		);
+		assert_eq!(state, "ERROR");
+		assert_eq!(fixture.embeddings.load(Ordering::SeqCst), calls);
 		assert_eq!(
 			before, after,
 			"a failed late reservation never partially charges an ancestor"
 		);
-		let units: Vec<Uuid> = sqlx::query_scalar(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("memory_units"))
-				.and_where(Expr::col("id").eq(Expr::value(target)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_all(fixture.f.store.pool.fixture_driver())
-		.await
-		.unwrap();
-		assert!(units.is_empty());
+		assert!(charged.is_empty(), "{charged:?}");
 	}
 	fixture.dispose().await;
 }
@@ -1452,14 +1346,14 @@ async fn native_shared_synthesis_preserves_published_origins_and_unions_nested_b
 async fn model_memory_mutations_preserve_existing_human_verification(
 	#[future(awt)]
 	#[from(semantic_fixture)]
-	#[with(Some(2), Some(2), false, false)]
+	#[with(Some(2), Some(2), false, true)]
 	semantic_fixture_1: Fixture,
 ) {
 	use aidash_domain::memory::{Bank, Change, Content, Kind, Learning, Mutation, Verification};
 	use aidash_server::{database::native, semantic::native_memory as memory};
 	use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let fixture = semantic_fixture_1;
-	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = fixture.generated_run().await;
 	let participant: Uuid = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("participant_id"))
@@ -1598,7 +1492,6 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 
 #[rstest::rstest]
 #[tokio::test]
-#[ignore = "#1276: generation_semantic still tests the retired native memory Source"]
 async fn completed_learning_origin_remains_live_through_failed_index_retry(
 	#[future(awt)]
 	#[from(semantic_fixture)]
@@ -1612,7 +1505,7 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 	semantic::worker::sweep(&fixture.f.store).await.unwrap();
 	fixture.remember.store(usize::MAX, Ordering::SeqCst);
 	fixture.drive().await;
-	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
+	let run = fixture.generated_run().await;
 	assert_eq!(run.phase().as_str(), "COMPLETED");
 	// Reindex an admitted generated unit after its Run completes, then fail one
 	// provider attempt. Completion must preserve the scheduled retry's authority.
@@ -1735,7 +1628,7 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 			.table(Alias::new("memory_model_attempts"))
 			.value(
 				Alias::new("created_at"),
-				chrono::Utc::now() - chrono::Duration::seconds(32),
+				chrono::Utc::now() - chrono::Duration::seconds(181),
 			)
 			.and_where(Expr::col("state").eq("pending"))
 			.to_string(PostgresQueryBuilder),
@@ -1782,7 +1675,23 @@ async fn completed_learning_origin_remains_live_through_failed_index_retry(
 		.clone();
 	let mut unrelated = source.content.clone();
 	unrelated.text = "Unrelated prior knowledge".into();
-	unrelated.evidence.clear();
+	let prior = fixture
+		.f
+		.store
+		.runs(&TEST_FIXTURE)
+		.await
+		.unwrap()
+		.into_iter()
+		.find(|other| other.agent_id == "research" && other.thread_id == fixture.thread)
+		.unwrap();
+	unrelated.evidence = vec![
+		serde_json::from_value(
+			journal_for_run(fixture.f.store.pool.fixture_driver(), prior.id)
+				.await
+				.unwrap(),
+		)
+		.unwrap(),
+	];
 	unrelated.links.clear();
 	let other = aidash_server::semantic::native_memory::mutate(
 		&fixture.f.store,
@@ -1899,11 +1808,6 @@ fn semantic_remember() -> Arc<AtomicUsize> {
 #[rstest::fixture]
 fn semantic_derivations() -> Arc<AtomicUsize> {
 	Arc::new(AtomicUsize::new(0))
-}
-
-#[rstest::fixture]
-fn semantic_maintenance_origins() -> Arc<AtomicUsize> {
-	Arc::new(AtomicUsize::new(1))
 }
 
 #[rstest::fixture]
@@ -2087,7 +1991,6 @@ fn semantic_router(
 		remember,
 		advance_query,
 		derivations,
-		maintenance_origins: _,
 		embedding_started,
 	} = _state;
 	async move {let f = runtime.await.federation;
@@ -2168,7 +2071,7 @@ let embedding_calls = embeddings.clone();
                         // Run's Context Journal range (ADR 0126). Observe once more
                         // while that Run has recorded no Journal entry yet.
                         match current_journal(&pool).await {
-                            Some(provenance) => ("memory_mutate", serde_json::to_string(&json!({"changes":[{"operation":"add","id":id,"content":{"text":"Generated vehicle findings","kind":"experience","learning":"fact","verification":"unverified","occurred":null,"entities":[],"evidence":[provenance],"links":[]}}]})).unwrap()),
+                            Some(provenance) => ("memory_mutate", serde_json::to_string(&json!({"changes":[{"operation":"add","id":id,"content":{"text":"Generated vehicle findings","kind":"experience","learning":"fact","verification":"recorded","occurred":null,"entities":[],"evidence":[provenance],"links":[]}}]})).unwrap()),
                             None => ("thread_observe", "{}".to_owned()),
                         }
                     } else if query_turns.load(Ordering::SeqCst) {
@@ -2198,7 +2101,7 @@ mod semantic_fixture_composition {
 		#[default(None)] allowance: Option<i64>,
 		#[default(None)] _usage: Option<u64>,
 		#[default(false)] maintenance: bool,
-		#[default(false)] _learning: bool,
+		#[default(false)] memory_only: bool,
 		#[from(semantic_provider_state)] _state: SemanticProviderState,
 		recovery_directory: Arc<tempfile::TempDir>,
 		#[from(recovery_runtime)]
@@ -2221,7 +2124,6 @@ mod semantic_fixture_composition {
 			remember,
 			advance_query,
 			derivations,
-			maintenance_origins,
 			embedding_started,
 		} = _state;
 		async move {let application=application.await;let (f,url,schema)=application.runtime.parts();let app=application.application;let server=server.await;let endpoint=server.url.clone();let memory_recovery_directory=recovery_directory;
@@ -2263,11 +2165,19 @@ mod semantic_fixture_composition {
 				"{selected}"
 			);
 		}
-		// Memory, reranker and tokenizer are no longer Registry kinds (#1022):
-		// every Agent has Built-in Memory, which recalls its Thread bank once at
-		// Run start, so the template binds no memory provider or memory Source.
-		template["config"]["bindings"] = json!([]);
-		let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":2,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600},"embedding":allowance.map(|calls| json!({"provider":{"id":"embedding","version":"1.0.0"},"calls_per_agent":calls,"call_budget":calls*2}))});
+		// Built-in Memory recalls once per Run. A required Workspace Retrieval
+        // Source makes each new query exercise the generated embedding grant.
+        template["config"]["bindings"] = if maintenance || memory_only {
+            json!([])
+        } else {
+            let id = "generated-retrieval";
+            let (status, body) = common::post(&app,&token,"/api/registry",json!({"id":id,"version":"1.0.0","kind":"source","name":{"en":"Required research context"},"description":{"en":"Workspace query fixture"},"config":{"schema_version":1,"source":{"adapter":"workspace_retrieval","on_unavailable":"pause"}}})).await;
+            assert_eq!(status,200,"{body}");
+            let (status, body) = common::post(&app,&token,"/api/authorization/acme/catalog",json!({"node":aidash_domain::nodes::NodeName::derived("acme"),"entry":{"id":id,"version":"1.0.0"},"expected_revision":0,"enabled":true})).await;
+            assert_eq!(status,200,"{body}");
+            json!([{"kind":"source","target":{"registry_deployment":f.config.deployment,"id":id,"version":"1.0.0"},"narrow":{}}])
+        };
+        let spec = json!({"enabled":true,"template":template,"permissions":{"roles":[],"groups":[],"attributes":{}},"approval_required":false,"limits":{"max_agents":2,"max_concurrent":2,"max_depth":2,"lifetime_seconds":3600},"embedding":allowance.map(|calls| json!({"provider":{"id":"embedding","version":"1.0.0"},"calls_per_agent":calls,"call_budget":calls*2}))});
 		let (status, response) = common::post(&app, &token, "/api/generation/acme/policies/semantic", json!({"expected_revision":0,"spec":spec}))
 		.await;
 		assert_eq!(status, 200, "{response}");
@@ -2278,7 +2188,7 @@ mod semantic_fixture_composition {
 			"the index must take the Tenant's fixture embedding: {index}"
 		);
 
-		if maintenance {
+		if !memory_only {
 			assert_eq!(common::post(&app, &token, &format!("/api/threads/{thread}/semantic/entries"), json!({"key":"reference","expected_revision":0,"source":{"kind":"memory","text":"A car carries passengers."},"metadata":{}})).await.0,200);
 		} else {
 			let bank = json!({"home":aidash_domain::nodes::NodeAddress::derived(f.store.deployment.as_str(),"acme").to_string(),"tenant":"acme","workspace":thread,"participant":null});
@@ -2345,7 +2255,6 @@ mod semantic_fixture_composition {
 			remember,
 			advance_query,
 			derivations,
-			maintenance_origins,
 			embedding_started,
 			server,
 			memory_recovery_directory,
@@ -2363,7 +2272,6 @@ struct SemanticProviderState {
 	remember: Arc<AtomicUsize>,
 	advance_query: Arc<AtomicBool>,
 	derivations: Arc<AtomicUsize>,
-	maintenance_origins: Arc<AtomicUsize>,
 	embedding_started: Arc<tokio::sync::Notify>,
 }
 #[rstest::fixture]
@@ -2373,7 +2281,6 @@ fn semantic_provider_state(
 	#[from(semantic_response_mode)] response_mode: Arc<AtomicUsize>,
 	#[from(semantic_remember)] remember: Arc<AtomicUsize>,
 	#[from(semantic_derivations)] derivations: Arc<AtomicUsize>,
-	#[from(semantic_maintenance_origins)] maintenance_origins: Arc<AtomicUsize>,
 	#[from(semantic_embedding_started)] embedding_started: Arc<tokio::sync::Notify>,
 ) -> SemanticProviderState {
 	SemanticProviderState {
@@ -2383,7 +2290,6 @@ fn semantic_provider_state(
 		remember,
 		advance_query: Arc::new(AtomicBool::new(false)),
 		derivations,
-		maintenance_origins,
 		embedding_started,
 	}
 }
