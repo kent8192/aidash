@@ -57,7 +57,10 @@ pub(crate) fn raw(row: Row) -> Result<RawRun> {
 
 fn approval(row: Row) -> Result<Approval> {
 	Ok(Approval {
-		state: row.get("state").map_err(FrameworkError::from)?,
+		state: row
+			.get::<String>("state")
+			.map_err(FrameworkError::from)?
+			.parse()?,
 		expires_at: if matches!(row.data.get("expires_at"), Some(QueryValue::Null)) {
 			None
 		} else {

@@ -1,4 +1,5 @@
 //! Approved HTTPS targets and durable outbound state transitions contain no I/O.
+use super::approvals::ApprovalEvent;
 use super::{
 	operations::{FileScope, MountedFile},
 	records::Record,
@@ -54,10 +55,11 @@ pub fn public_ip(ip: IpAddr) -> bool {
 		}
 	}
 }
-pub fn attempted(record: &mut Record, at: DateTime<Utc>, deadline: DateTime<Utc>) {
-	record.state = "attempted".into();
+pub fn attempted(record: &mut Record, at: DateTime<Utc>, deadline: DateTime<Utc>) -> Result<()> {
+	record.apply_approval(ApprovalEvent::Attempt)?;
 	record.data["attempted_at"] = json!(at);
 	record.data["attempt_deadline"] = json!(deadline);
+	Ok(())
 }
 pub fn completed(
 	record: &mut Record,
@@ -66,7 +68,7 @@ pub fn completed(
 	status: u16,
 	bytes: &[u8],
 	final_url: &str,
-) {
+) -> Result<()> {
 	let entry = MountedFile {
 		file_id,
 		path: format!("outbound-{}.bin", record.id),
@@ -76,10 +78,11 @@ pub fn completed(
 		scope: FileScope::Working,
 		provenance: json!({"kind":"outbound","operation_id":record.id}),
 	};
-	record.state = "completed".into();
+	record.apply_approval(ApprovalEvent::Complete)?;
 	record.data["output_file"] = json!(entry);
 	record.data["http_status"] = json!(status);
 	record.data["final_url"] = json!(final_url);
+	Ok(())
 }
 pub fn failure_disclosure(code: &str) -> Value {
 	json!({"error":{"code":code,"message":"Outbound execution stopped; earlier effects may have occurred.","retryable":false}})

@@ -7,6 +7,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::approvals::{ApprovalScope, Creation},
 };
+use aidash_domain::capabilities::approvals::{ApprovalEvent, ApprovalState};
 use aidash_domain::{
 	RunControl, RunMetadata as Run,
 	approval_rules::{
@@ -149,11 +150,11 @@ impl Advice {
 	/// The state of a new record: `approved` for what is given, `denied` for
 	/// what is refused, `pending` for what the Decider is to judge, `None` when a
 	/// person has yet to decide.
-	fn state(&self, approved: &'static str) -> Option<&'static str> {
+	fn state(&self) -> Option<ApprovalState> {
 		match self {
-			Self::Approve { .. } => Some(approved),
-			Self::Refuse { .. } => Some("denied"),
-			Self::Judge => Some("pending"),
+			Self::Approve { .. } => Some(ApprovalState::Approved),
+			Self::Refuse { .. } => Some(ApprovalState::Denied),
+			Self::Judge => Some(ApprovalState::Pending),
 			Self::Ask => None,
 		}
 	}
@@ -497,7 +498,7 @@ pub async fn reader(scope: &mut dyn ApprovalScope, record: &Record) -> Result<Re
 		// Anyone who may approve its kind for its destination now may revoke a
 		// Run grant (ADR 0135).
 		eligible_for_all(scope, &principal, &record.owner, &targets)
-	} else if record.state == "pending" {
+	} else if record.approval_state()? == ApprovalState::Pending {
 		(record.data["requester_only"] != true || principal == record.owner)
 			&& decides(scope, &principal, &record.owner, &targets)
 	} else {
@@ -599,7 +600,7 @@ async fn prepare_outbound(
 		advise(scope, run, ApprovalKind::Outbound, &origin, &target).await?
 	};
 	let state = approvals::requested_state(direct, grant.is_some(), approvable);
-	let state = advice.state("approved").unwrap_or(state);
+	let state = advice.state().unwrap_or(state);
 	let mut data = json!({"run_id":run.id,"agent_id":run.agent_id,"agent_version":run.agent_version,"requester":scope.principal(),"credential_id":scope.credential(),"subjects":scope.subjects(),"url":input.url,"targets":[origin],"action":"network.get","digest":digest,"policy_revision":scope.policy_revision(),"approver":given,"grant_id":grant.map(|g|g.id),"ordinary":direct});
 	if preinstalled_read {
 		data["preinstalled_read"] = json!(true);
@@ -630,7 +631,7 @@ async fn prepare_outbound(
 /// The state of an outbound read that waits for the Home's person (ADR 0139, decision 22). The
 /// receiving Node's people cannot decide it, and no worker takes it: only the Home's answer
 /// moves it to `approved` or `denied`.
-pub const AWAITING_HOME: &str = "awaiting_home";
+pub const AWAITING_HOME: &str = ApprovalState::AwaitingHome.as_str();
 /// What the Home's person is asked about an outbound read of a Run executing for another Home.
 pub struct HomeAsk {
 	pub record: Uuid,
@@ -674,7 +675,7 @@ pub async fn home_begin(
 	if let Some(previous) = scope.cached(input.idempotency_key, &digest).await? {
 		let id: Uuid = serde_json::from_value(previous["operation_id"].clone())?;
 		let record = scope.load(id, OUTBOUND).await?;
-		if record.state == AWAITING_HOME {
+		if record.approval_state()? == ApprovalState::AwaitingHome {
 			return Ok(HomeOutbound::Ask(HomeAsk {
 				record: id,
 				home_request: serde_json::from_value::<Option<Uuid>>(
@@ -707,7 +708,7 @@ pub async fn home_begin(
 			id,
 			area: Some(area),
 			kind: OUTBOUND,
-			state: AWAITING_HOME,
+			state: ApprovalState::AwaitingHome,
 			data,
 			expires: Some(Utc::now() + Duration::seconds(limits.approval_seconds as i64)),
 		})
@@ -741,7 +742,7 @@ pub async fn home_settle(
 ) -> Result<Value> {
 	use aidash_domain::capabilities::approvals::HomeVerdict;
 	let mut record = scope.load(record, OUTBOUND).await?;
-	if record.state != AWAITING_HOME {
+	if record.approval_state()? != ApprovalState::AwaitingHome {
 		return view(scope, run, &record).await;
 	}
 	if record.data["run_id"] != json!(run.id) {
@@ -782,17 +783,17 @@ pub async fn home_settle(
 				record.data["url"].as_str().ok_or(Error::Forbidden)?,
 				&limits.origins,
 			)?;
-			record.state = "approved".into();
+			record.apply_approval(ApprovalEvent::Allow)?;
 			record.data["approver"] = json!(by.as_deref().unwrap_or("home"));
 			record.data["decided_by"] = json!(by.as_deref().unwrap_or("home"));
 		}
 		HomeVerdict::Declined => {
-			record.state = "denied".into();
+			record.apply_approval(ApprovalEvent::Deny)?;
 			record.data["error"] = json!("OUTBOUND_HOME_DECLINED");
 			record.data["decided_by"] = json!("home");
 		}
 		HomeVerdict::Expired => {
-			record.state = "denied".into();
+			record.apply_approval(ApprovalEvent::Deny)?;
 			record.data["error"] = json!("OUTBOUND_HOME_EXPIRED");
 			record.data["decided_by"] = json!("home");
 		}
@@ -806,7 +807,7 @@ pub async fn view(scope: &mut dyn ApprovalScope, run: &Run, record: &Record) -> 
 		return Err(Error::NotFound("operation unavailable".into()));
 	}
 	let expired = record.expires_at.is_some_and(|t| t < Utc::now());
-	let mut result = approvals::projection(record, expired);
+	let mut result = approvals::projection(record, expired)?;
 	if matches!(record.kind.as_str(), TOOL_CALL | SAMPLING) {
 		// What the approver is asked to allow: the exact call.
 		for field in [
@@ -882,7 +883,7 @@ pub async fn can_allow_always(
 	record: &Record,
 ) -> Result<bool> {
 	let owner = scope.principal().to_owned();
-	if record.state != "pending"
+	if record.approval_state()? != ApprovalState::Pending
 		|| !KINDS.contains(&record.kind.as_str())
 		|| record.data["subjects"][0].as_str() != Some(owner.as_str())
 		// Only a requester deciding their own approval; the ceiling below
@@ -934,13 +935,14 @@ pub async fn decide(
 	// may decide it now gets this far. Every state after a decision counts,
 	// including an allowed outbound read its worker has since completed or left
 	// uncertain, and one an Approval Rule, mode or the Auto Decider settled.
+	let current = record.approval_state()?;
 	if let Some(by) = record.data["decided_by"]
 		.as_str()
-		.filter(|_| record.state != "pending")
+		.filter(|_| current != ApprovalState::Pending)
 	{
 		return Err(Error::ApprovalDecided {
 			decided_by: by.into(),
-			outcome: if record.state == "denied" {
+			outcome: if current == ApprovalState::Denied {
 				approvals::DecidedOutcome::Denied
 			} else {
 				approvals::DecidedOutcome::Allowed
@@ -948,7 +950,7 @@ pub async fn decide(
 		});
 	}
 	if record.revision != input.expected_revision
-		|| record.state != "pending"
+		|| current != ApprovalState::Pending
 		|| record.expires_at.is_none_or(|t| t <= Utc::now())
 	{
 		return Err(Error::Conflict("APPROVAL_STALE_OR_EXPIRED".into()));
@@ -958,7 +960,7 @@ pub async fn decide(
 		// end did not already close is closed now, with the reason, instead of
 		// failing forever.
 		if record.kind != OUTBOUND {
-			record.state = "closed".into();
+			record.apply_approval(ApprovalEvent::Close)?;
 			record.data["closed_reason"] = json!("run_ended");
 			scope.update(&mut record).await?;
 			let result = json!({"approval_id":id,"state":record.state,"revision":record.revision,"grant_id":Value::Null});
@@ -978,12 +980,12 @@ pub async fn decide(
 		)?;
 	}
 	match input.choice {
-		ApprovalChoice::Deny => record.state = "denied".into(),
+		ApprovalChoice::Deny => record.apply_approval(ApprovalEvent::Deny)?,
 		ApprovalChoice::AllowOnce => {
 			if input.targets.is_some() || input.expires_at.is_some() {
 				return Err(Error::Invalid("allow_once has no reusable scope".into()));
 			}
-			record.state = "approved".into();
+			record.apply_approval(ApprovalEvent::Allow)?;
 			record.data["approval_mode"] = json!("allow_once");
 		}
 		ApprovalChoice::AllowAlways => {
@@ -1009,7 +1011,7 @@ pub async fn decide(
 			// Two pending approvals can name one rule. Record the rule the
 			// store actually holds, which an equal one may already be.
 			record.data["rule_id"] = json!(scope.create_rule(&owner, rule).await?);
-			record.state = "approved".into();
+			record.apply_approval(ApprovalEvent::Allow)?;
 			record.data["approval_mode"] = json!("allow_once");
 		}
 		ApprovalChoice::AllowRun if record.data["requester_only"] == true => {
@@ -1053,7 +1055,7 @@ pub async fn decide(
 					id: Uuid::new_v4(),
 					area: record.area_id,
 					kind: "grant",
-					state: "active",
+					state: ApprovalState::Active,
 					data,
 					expires: Some(expires),
 				})
@@ -1061,7 +1063,7 @@ pub async fn decide(
 			scope.transfer_owner(grant.id, &record.owner).await?;
 			record.data["grant_id"] = json!(grant.id);
 			record.data["approval_mode"] = json!("allow_run");
-			record.state = "approved".into();
+			record.apply_approval(ApprovalEvent::Allow)?;
 		}
 	}
 	record.data["decided_by"] = json!(scope.principal());
@@ -1100,9 +1102,9 @@ pub async fn revoke(
 	if record.revision != input.expected_revision {
 		return Err(Error::Conflict("GRANT_CHANGED".into()));
 	}
-	record.state = "revoked".into();
+	record.apply_approval(ApprovalEvent::Revoke)?;
 	scope.update(&mut record).await?;
-	let result = json!({"id":id,"state":"revoked","revision":record.revision,"effects_may_have_occurred":true});
+	let result = json!({"id":id,"state":record.state,"revision":record.revision,"effects_may_have_occurred":true});
 	scope.cache(input.idempotency_key, &digest, &result).await?;
 	Ok(result)
 }
@@ -1114,7 +1116,7 @@ pub async fn authorize(scope: &mut dyn ApprovalScope, record: &Record) -> Result
 	let id = serde_json::from_value(record.data["run_id"].clone())?;
 	scope.replace_subjects(serde_json::from_value(record.data["subjects"].clone())?);
 	let run = scope.interaction_run(id).await?;
-	if record.state != "attempted"
+	if record.approval_state()? != ApprovalState::Attempted
 		|| record.expires_at.is_some_and(|t| t <= Utc::now())
 		|| record.owner != scope.principal()
 		|| run.control == RunControl::Cancelled
@@ -1148,7 +1150,7 @@ pub async fn authorize(scope: &mut dyn ApprovalScope, record: &Record) -> Result
 			let grant = scope
 				.load(grant.parse().map_err(|_| Error::Forbidden)?, "grant")
 				.await?;
-			if grant.state != "active"
+			if grant.approval_state()? != ApprovalState::Active
 				|| grant.expires_at.is_none_or(|t| t <= Utc::now())
 				|| grant.data["run_id"] != json!(id)
 				|| !grant.data["actions"]
@@ -1213,7 +1215,7 @@ async fn still_approved(scope: &mut dyn ApprovalScope, run: &Run, record: &Recor
 		Err(Error::NotFound(_)) => return Ok(false),
 		other => other?,
 	};
-	Ok(grant.state == "active"
+	Ok(grant.approval_state()? == ApprovalState::Active
 		&& grant.expires_at.is_some_and(|t| t > Utc::now())
 		&& grant.data["run_id"] == json!(run.id)
 		&& grant.data["targets"]
@@ -1336,7 +1338,7 @@ pub async fn tool_call(
 		}
 	};
 	let state = approvals::requested_state(direct, grant.is_some(), approvable);
-	let state = advice.state("approved").unwrap_or(state);
+	let state = advice.state().unwrap_or(state);
 	let id = Uuid::new_v4();
 	let mut data = json!({"run_id":run.id,"agent_id":run.agent_id,"agent_version":run.agent_version,"requester":scope.principal(),"credential_id":scope.credential(),"subjects":scope.subjects(),
 		"operation":request.operation,"call":request.call,"invocation_key":request.key,"targets":[destination],"action":CALL_UNAPPROVED,"context_revision":request.context_revision,
@@ -1354,11 +1356,7 @@ pub async fn tool_call(
 			area: request.area,
 			kind: TOOL_CALL,
 			// A direct or granted call is consumed by this call.
-			state: if state == "approved" {
-				"consumed"
-			} else {
-				state
-			},
+			state: state.for_new_call(),
 			data,
 			expires: Some(Utc::now() + Duration::seconds(limits.approval_seconds as i64)),
 		})
@@ -1388,18 +1386,25 @@ fn refusal_of(record: &Record) -> Refusal {
 /// What a recorded approval says about its call, once nothing is left to decide
 /// or consume. An `approved` record is not settled: see [`recorded_tool_call`].
 fn settled_tool_call(record: &Record) -> ToolCallApproval {
-	match (record.state.as_str(), record.expires_at) {
-		("consumed", _) => ToolCallApproval::Approved {
+	let Ok(state) = record.approval_state() else {
+		return ToolCallApproval::Refused(Refusal::Blocked);
+	};
+	match (state, record.expires_at) {
+		(ApprovalState::Consumed, _) => ToolCallApproval::Approved {
 			approval_id: (record.data["ordinary"] != true).then_some(record.id),
 		},
-		("pending", Some(expires_at)) if expires_at > Utc::now() => ToolCallApproval::Pending {
-			approval_id: record.id,
-			expires_at,
-		},
-		("pending", _) => ToolCallApproval::Refused(Refusal::Expired),
-		("denied", _) => ToolCallApproval::Refused(refusal_of(record)),
-		("revoked", _) => ToolCallApproval::Refused(Refusal::Revoked),
-		("closed", _) => ToolCallApproval::Refused(Refusal::Closed),
+		(ApprovalState::Pending, Some(expires_at)) if expires_at > Utc::now() => {
+			ToolCallApproval::Pending {
+				approval_id: record.id,
+				expires_at,
+			}
+		}
+		(ApprovalState::Pending | ApprovalState::Expired, _) => {
+			ToolCallApproval::Refused(Refusal::Expired)
+		}
+		(ApprovalState::Denied, _) => ToolCallApproval::Refused(refusal_of(record)),
+		(ApprovalState::Revoked, _) => ToolCallApproval::Refused(Refusal::Revoked),
+		(ApprovalState::Closed, _) => ToolCallApproval::Refused(Refusal::Closed),
 		_ => ToolCallApproval::Refused(Refusal::Blocked),
 	}
 }
@@ -1412,19 +1417,21 @@ async fn recorded_tool_call(
 	run: &Run,
 	mut record: Record,
 ) -> Result<ToolCallApproval> {
-	if record.state != "approved" {
+	if record.approval_state()? != ApprovalState::Approved {
 		return Ok(settled_tool_call(&record));
 	}
-	if !still_approved(scope, run, &record).await? {
-		let expired = record.expires_at.is_none_or(|t| t <= Utc::now());
-		return Ok(ToolCallApproval::Refused(if expired {
-			Refusal::Expired
-		} else {
-			Refusal::Revoked
-		}));
+	let authorized = still_approved(scope, run, &record).await?;
+	let now = Utc::now();
+	record.apply_approval(ApprovalEvent::Consume {
+		now,
+		expires_at: record.expires_at,
+		authorized,
+	})?;
+	// Expiry and loss of authority are observations, not a new request or a write.
+	if record.approval_state()? != ApprovalState::Consumed {
+		return Ok(settled_tool_call(&record));
 	}
-	record.state = "consumed".into();
-	record.data["consumed_at"] = json!(Utc::now());
+	record.data["consumed_at"] = json!(now);
 	match scope.update(&mut record).await {
 		Ok(()) => Ok(settled_tool_call(&record)),
 		// The approval changed since it was loaded: it was closed meanwhile
@@ -1473,7 +1480,7 @@ pub async fn judgement(
 	};
 	if record.data["run_id"] != json!(run.id)
 		|| record.data["judge"] != true
-		|| record.state != "pending"
+		|| record.approval_state()? != ApprovalState::Pending
 		|| record.expires_at.is_none_or(|t| t <= Utc::now())
 		|| !judged_now(scope, run, &record).await?
 	{
@@ -1513,14 +1520,14 @@ pub async fn settle(
 		return Err(Error::NotFound("approval unavailable".into()));
 	}
 	let person = scope.chain_root().ok_or(Error::Forbidden)?.to_owned();
-	let (advice, state, evidence) = match settlement {
+	let (advice, event, evidence) = match settlement {
 		Settlement::Shadow { .. } => return Ok(false),
 		Settlement::Allowed { evidence } => (
 			Advice::Approve {
 				by: GivenBy::Auto(evidence),
 				person,
 			},
-			"approved",
+			ApprovalEvent::Allow,
 			evidence,
 		),
 		Settlement::Blocked { reason, evidence } => (
@@ -1528,16 +1535,18 @@ pub async fn settle(
 				by: RefusedBy::Auto(reason),
 				person,
 			},
-			"denied",
+			ApprovalEvent::Deny,
 			evidence,
 		),
 	};
-	if record.state != "pending" || !judged_now(scope, run, &record).await? {
+	if record.approval_state()? != ApprovalState::Pending
+		|| !judged_now(scope, run, &record).await?
+	{
 		return Ok(false);
 	}
 	advice.record(&mut record.data);
 	record.data["decision"] = json!(evidence);
-	record.state = state.into();
+	record.apply_approval(event)?;
 	match scope.update(&mut record).await {
 		Ok(()) => {}
 		// A person decided it, or its Run ended, since it was loaded.

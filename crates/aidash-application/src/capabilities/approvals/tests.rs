@@ -135,7 +135,7 @@ impl ApprovalScope for Fake {
 			owner: self.principal.clone(),
 			area_id: creation.area,
 			kind: creation.kind.into(),
-			state: creation.state.into(),
+			state: creation.state.as_str().into(),
 			revision: 1,
 			data: creation.data,
 			expires_at: creation.expires,

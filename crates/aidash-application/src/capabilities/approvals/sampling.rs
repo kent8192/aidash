@@ -38,7 +38,9 @@ pub async fn request(
 				SAMPLING,
 			)
 			.await?;
-		if record.state == "consumed" && !still_approved(scope, run, &record).await? {
+		if record.approval_state()? == ApprovalState::Consumed
+			&& !still_approved(scope, run, &record).await?
+		{
 			return Ok(ToolCallApproval::Refused(Refusal::Revoked));
 		}
 		let target = resource(scope, &request.target, run.id);
@@ -89,13 +91,11 @@ pub async fn request(
 	} else {
 		advise(scope, run, ApprovalKind::Sampling, &destination, &target).await?
 	};
-	let state = advice
-		.state("approved")
-		.unwrap_or(approvals::requested_state(
-			direct,
-			grant.is_some(),
-			approvable,
-		));
+	let state = advice.state().unwrap_or(approvals::requested_state(
+		direct,
+		grant.is_some(),
+		approvable,
+	));
 	let mut data = json!({"run_id":run.id,"agent_id":run.agent_id,"agent_version":run.agent_version,
 		"requester":scope.principal(),"credential_id":scope.credential(),"subjects":scope.subjects(),
 		"targets":[destination],"action":SAMPLE_UNAPPROVED,"operation":"sampling/createMessage",
@@ -109,11 +109,7 @@ pub async fn request(
 			id,
 			area: request.area,
 			kind: SAMPLING,
-			state: if state == "approved" {
-				"consumed"
-			} else {
-				state
-			},
+			state: state.for_new_call(),
 			data,
 			expires: Some(
 				request

@@ -17,6 +17,7 @@ use aidash_application::{
 		AuthorizedRun, FetchPolicy, OutboundRepository, OutboundScope,
 	},
 };
+use aidash_domain::capabilities::approvals::ApprovalState;
 use aidash_domain::capabilities::records::Record;
 use async_trait::async_trait;
 use reinhardt::query::{
@@ -57,15 +58,17 @@ impl OutboundRepository for Repository<'_> {
 					.and_where(
 						Condition::any()
 							.add(
-								Expr::col(Alias::new("state"))
-									.eq(reinhardt::query::Expr::value("approved")),
+								Expr::col(Alias::new("state")).eq(reinhardt::query::Expr::value(
+									ApprovalState::Approved.as_str(),
+								)),
 							)
 							.add(
 								Condition::all()
-									.add(
-										Expr::col(Alias::new("state"))
-											.eq(reinhardt::query::Expr::value("attempted")),
-									)
+									.add(Expr::col(Alias::new("state")).eq(
+										reinhardt::query::Expr::value(
+											ApprovalState::Attempted.as_str(),
+										),
+									))
 									.add(Expr::cust(
 										"(data->>'attempt_deadline')::timestamptz < CURRENT_TIMESTAMP",
 									)),
@@ -128,7 +131,10 @@ impl OutboundRepository for Repository<'_> {
 				crate::database::native::query(
 					&Query::update()
 						.table(Alias::new("core_records"))
-						.value_expr(Alias::new("state"), Expr::val("uncertain"))
+						.value_expr(
+							Alias::new("state"),
+							Expr::val(ApprovalState::Uncertain.as_str()),
+						)
 						.value_expr(
 							Alias::new("data"),
 							SimpleExpr::CustomWithExpr(
@@ -143,7 +149,10 @@ impl OutboundRepository for Repository<'_> {
 						.and_where(
 							Expr::col(Alias::new("id")).eq(Expr::value(query_bind_1.to_owned())),
 						)
-						.and_where(Expr::col(Alias::new("state")).is_in(["approved", "attempted"]))
+						.and_where(Expr::col(Alias::new("state")).is_in([
+							ApprovalState::Approved.as_str(),
+							ApprovalState::Attempted.as_str(),
+						]))
 						.to_string(PostgresQueryBuilder),
 				)
 				.execute(self.store.pool.in_scope(&MAINTENANCE))

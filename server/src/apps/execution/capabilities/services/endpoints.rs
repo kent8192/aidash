@@ -7,6 +7,7 @@ use crate::{
 	federation::Federation,
 	registry::EntityRef,
 };
+use aidash_domain::capabilities::approvals::ApprovalState as DomainApproval;
 use aidash_domain::capabilities::operations::OperationState;
 use reinhardt::query::{Alias, Expr, Order, PostgresQueryBuilder};
 use serde_json::{Value, json};
@@ -621,7 +622,8 @@ pub(crate) async fn outbound_history(
 /// Approval records that end with their Run, so a pending one whose Run has
 /// ended is closed rather than left to be decided.
 fn ends_with_run(row: &super::records::Record) -> bool {
-	matches!(row.kind.as_str(), "tool_call" | "sampling") && row.state == "pending"
+	matches!(row.kind.as_str(), "tool_call" | "sampling")
+		&& row.state == DomainApproval::Pending.as_str()
 }
 /// The most cards one page of approvals holds.
 const APPROVAL_PAGE: usize = 50;
@@ -653,10 +655,11 @@ pub(crate) async fn approval_list(
 						&& person.attributes["capability_approver"] == true
 				});
 		let (kinds, state): (&[&str], _) = match query.state {
-			Some(ApprovalState::Pending) => {
-				(&["outbound", "tool_call", "sampling"], Some("pending"))
-			}
-			Some(ApprovalState::Active) => (&["grant"], Some("active")),
+			Some(ApprovalState::Pending) => (
+				&["outbound", "tool_call", "sampling"],
+				Some(DomainApproval::Pending.as_str()),
+			),
+			Some(ApprovalState::Active) => (&["grant"], Some(DomainApproval::Active.as_str())),
 			None => (&["outbound", "grant", "tool_call", "sampling"], None),
 		};
 		let mut cursor = query.cursor.unwrap_or(Uuid::nil());
@@ -774,28 +777,30 @@ async fn approval_card(
 	let run_ended = ends_with_run(row) && ended.contains(&run);
 	// A Run grant past its `expires_at` no longer admits anything, so
 	// it reads as expired rather than active and revocable.
-	let expired = matches!(row.state.as_str(), "pending" | "active")
-		&& row.expires_at.is_some_and(|t| t < chrono::Utc::now());
+	let expired = matches!(
+		row.state.parse::<DomainApproval>()?,
+		DomainApproval::Pending | DomainApproval::Active
+	) && row.expires_at.is_some_and(|t| t < chrono::Utc::now());
 	let data = &row.data;
 	let state = if run_ended {
-		"closed"
+		DomainApproval::Closed
 	} else if expired {
-		"expired"
+		DomainApproval::Expired
 	} else {
-		&row.state
+		row.state.parse()?
 	};
 	// A rule can name an outbound read or a tool call, and
 	// only the person the Run's delegation chain starts at may make one. Only
 	// someone who may decide it can, which also skips a record whose Thread
 	// is no longer live, as its Run's context no longer loads.
-	let allow_always = state == "pending"
+	let allow_always = state == DomainApproval::Pending
 		&& reader.approver
 		&& matches!(row.kind.as_str(), "outbound" | "tool_call" | "sampling")
 		&& data["subjects"][0] == json!(subject)
 		&& super::approvals::can_allow_always(&f.store, access, row).await?;
 	// The Thread offers a pending card inline only when the reader decides it
 	// as the requester at the root of the Run's delegation chain (#896).
-	let decide_inline = state == "pending"
+	let decide_inline = state == DomainApproval::Pending
 		&& matches!(row.kind.as_str(), "outbound" | "tool_call")
 		&& reader.approver
 		&& row.owner == subject

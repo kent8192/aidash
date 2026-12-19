@@ -3,6 +3,7 @@ use crate::{
 	Error, Result,
 	ports::capabilities::outbound::{OutboundRepository, OutboundTransport},
 };
+use aidash_domain::capabilities::approvals::ApprovalState;
 use aidash_domain::capabilities::{
 	outbound::{attempted, completed},
 	records::Record,
@@ -45,16 +46,16 @@ pub async fn drive(
 	id: Uuid,
 ) -> Result<()> {
 	let snapshot = repository.snapshot(id).await?;
-	if snapshot.state == "attempted" {
+	if snapshot.approval_state()? == ApprovalState::Attempted {
 		return repository.fail(id, "OUTBOUND_EFFECT_UNCERTAIN").await;
 	}
 	let mut scope = repository.begin(&snapshot).await?;
 	let accepted = async {
 		let mut record = scope.load(id).await?;
-		if record.state != "approved" {
+		if record.approval_state()? != ApprovalState::Approved {
 			return Ok(None);
 		}
-		attempted(&mut record, Utc::now(), Utc::now() + Duration::seconds(90));
+		attempted(&mut record, Utc::now(), Utc::now() + Duration::seconds(90))?;
 		scope.authorize(&record).await?;
 		scope.update(&mut record).await?;
 		Ok(Some(record))
@@ -84,7 +85,7 @@ pub async fn drive(
 		let mut record = scope.load(id).await?;
 		let run = scope.authorize(&record).await?;
 		let (file_id, digest) = scope.put(record.area_id, &bytes).await?;
-		completed(&mut record, file_id, digest, status, &bytes, &final_url);
+		completed(&mut record, file_id, digest, status, &bytes, &final_url)?;
 		scope.update(&mut record).await?;
 		scope.event(&run, id, status).await?;
 		Ok(None)

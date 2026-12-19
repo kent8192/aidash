@@ -7,7 +7,7 @@ use rstest::rstest;
 #[case::expiring(Some(DateTime::from_timestamp(1_800_000_000, 0).unwrap()))]
 fn approval_projection_preserves_nullable_expiry(#[case] expires_at: Option<DateTime<Utc>>) {
 	let mut row = Row::new();
-	row.insert("state".into(), QueryValue::String("APPROVED".into()));
+	row.insert("state".into(), QueryValue::String("approved".into()));
 	row.insert(
 		"expires_at".into(),
 		expires_at.map_or(QueryValue::Null, QueryValue::Timestamp),
@@ -15,7 +15,7 @@ fn approval_projection_preserves_nullable_expiry(#[case] expires_at: Option<Date
 
 	let decoded = approval(row).unwrap();
 
-	assert_eq!(decoded.state, "APPROVED");
+	assert_eq!(decoded.state.as_str(), "approved");
 	assert_eq!(decoded.expires_at, expires_at);
 }
 
@@ -27,7 +27,7 @@ fn approval_projection_rejects_missing_or_invalid_expiry(
 	#[case] kind: DatabaseErrorKind,
 ) {
 	let mut row = Row::new();
-	row.insert("state".into(), QueryValue::String("APPROVED".into()));
+	row.insert("state".into(), QueryValue::String("approved".into()));
 	if let Some(value) = expires_at {
 		row.insert("expires_at".into(), value);
 	}

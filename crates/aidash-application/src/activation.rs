@@ -1,5 +1,6 @@
 //! Database-owned execution responsibility is independent of transport delivery.
 use crate::{Result, ports::activation::*};
+use aidash_domain::capabilities::approvals::ApprovalState;
 use aidash_domain::{
 	FailureTarget, Run, RunControl, RunState, WaitingState,
 	activation::{Envelope, QuarantineReason},
@@ -138,15 +139,17 @@ pub async fn due(
 			} = wait.as_ref()
 			{
 				match scope.approval(*approval_id).await? {
-					Some(Approval { state, expires_at }) if state == "pending" => expires_at,
+					Some(Approval {
+						state: ApprovalState::Pending,
+						expires_at,
+					}) => expires_at,
 					// Only the Run asks the Home whether its person answered an outbound read of a
 					// Run executing for that Home, so it wakes to ask, as for a person's answer
 					// there, and never at once: nothing on this Node decides the record.
-					Some(Approval { state, .. })
-						if state == crate::capabilities::approvals::AWAITING_HOME =>
-					{
-						Some(m.updated_at + recovery.home_poll.delay())
-					}
+					Some(Approval {
+						state: ApprovalState::AwaitingHome,
+						..
+					}) => Some(m.updated_at + recovery.home_poll.delay()),
 					_ => Some(now),
 				}
 			} else if m.is_local(node) && matches!(wait.as_ref(), WaitingState::Dependencies { .. })

@@ -25,7 +25,7 @@ pub struct Creation {
 	pub id: Uuid,
 	pub area: Option<Uuid>,
 	pub kind: &'static str,
-	pub state: &'static str,
+	pub state: aidash_domain::capabilities::approvals::ApprovalState,
 	pub data: Value,
 	pub expires: Option<DateTime<Utc>>,
 }

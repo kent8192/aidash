@@ -101,7 +101,7 @@ fn record() -> Record {
 fn durable_intent_retains_the_exact_attempt_and_deadline_fields(mut record: Record) {
 	let at = Utc.timestamp_opt(1000, 0).unwrap();
 	let deadline = at + chrono::Duration::seconds(90);
-	attempted(&mut record, at, deadline);
+	attempted(&mut record, at, deadline).unwrap();
 	assert_eq!(record.state, "attempted");
 	assert_eq!(record.data["attempted_at"], json!(at));
 	assert_eq!(record.data["attempt_deadline"], json!(deadline));
@@ -111,6 +111,7 @@ fn durable_intent_retains_the_exact_attempt_and_deadline_fields(mut record: Reco
 
 #[rstest]
 fn completed_network_output_preserves_the_existing_file_contract(mut record: Record) {
+	record.state = "attempted".into();
 	let file_id = Uuid::from_u128(3);
 	completed(
 		&mut record,
@@ -119,7 +120,8 @@ fn completed_network_output_preserves_the_existing_file_contract(mut record: Rec
 		201,
 		b"hello",
 		"https://example.com/final",
-	);
+	)
+	.unwrap();
 	assert_eq!(record.state, "completed");
 	assert_eq!(record.data["http_status"], 201);
 	assert_eq!(record.data["final_url"], "https://example.com/final");

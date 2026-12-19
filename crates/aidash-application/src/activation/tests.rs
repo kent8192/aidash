@@ -347,7 +347,7 @@ async fn an_approval_awaiting_the_home_is_polled_not_rerun_at_once(
 	)
 	.unwrap();
 	*repository.0.approval.lock().unwrap() = Some(Approval {
-		state: state.into(),
+		state: state.parse().unwrap(),
 		expires_at: Some(now + chrono::Duration::seconds(600)),
 	});
 	let mut scope = Scope {
@@ -563,7 +563,7 @@ impl SchedulingScope for Scope {
 			.unwrap()
 			.as_ref()
 			.map(|approval| Approval {
-				state: approval.state.clone(),
+				state: approval.state,
 				expires_at: approval.expires_at,
 			}))
 	}
