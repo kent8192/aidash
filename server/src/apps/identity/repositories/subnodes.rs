@@ -1063,6 +1063,12 @@ impl Management<'_> {
 					"invalid journal range".into(),
 				));
 			}
+			crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+				&mut **self.access.tx.native_mut(),
+				run.id,
+				LockType::Share,
+			)
+			.await?;
 			let count: i64 = crate::database::native::query_scalar(
 				&Query::select()
 					.expr(Expr::cust("COUNT(*)"))
