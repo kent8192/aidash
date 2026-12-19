@@ -146,14 +146,17 @@ pub fn available(state: &str) -> Result<()> {
 #[cfg(test)]
 mod tests;
 
+mod lifecycle;
+pub use lifecycle::{OperationEvent, OperationState, OperationTransition};
+
 /// The polling boundary discloses only operations belonging to the same active scope.
 #[derive(Clone)]
-pub struct OperationState {
+pub struct OperationScope {
 	pub area_id: Uuid,
 	pub run_id: Uuid,
 	pub principal: String,
 	pub kind: String,
-	pub state: String,
+	pub state: OperationState,
 	/// Runs in the Execution Pod of the Run's Scratch Space and holds no
 	/// Working Area writer, so its cancellation leaves the Area alone (#745).
 	pub pod: bool,
@@ -169,11 +172,11 @@ pub fn runs_in_pod(input: &Value) -> bool {
 pub const POD_EPOCH: i64 = -1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cancellation {
-	pub state: &'static str,
+	pub state: OperationState,
 	pub result: Option<Value>,
 	pub never_dispatched: bool,
 }
-impl OperationState {
+impl OperationScope {
 	pub fn visible_to(&self, area: Uuid, run: Uuid, principal: &str, kind: &str) -> bool {
 		self.area_id == area
 			&& self.run_id == run
@@ -181,19 +184,10 @@ impl OperationState {
 			&& self.kind == kind
 	}
 	pub fn cancellation(&self) -> Option<Cancellation> {
-		if matches!(
-			self.state.as_str(),
-			"completed" | "cancelled" | "failed" | "withdrawn"
-		) {
-			return None;
-		}
-		let never_dispatched = self.state == "prepared";
+		let transition = self.state.next(OperationEvent::Cancel).ok()?;
+		let never_dispatched = transition.never_dispatched;
 		Some(Cancellation {
-			state: if never_dispatched {
-				"cancelled"
-			} else {
-				"cancelling"
-			},
+			state: transition.state,
 			result: never_dispatched
 				.then(|| json!({"termination_confirmed":true,"effects_may_have_occurred":false})),
 			never_dispatched,

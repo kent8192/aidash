@@ -29,6 +29,7 @@ use aidash_application::{
 	},
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
+use aidash_domain::capabilities::operations::{OperationEvent, OperationState};
 use aidash_domain::{RunMetadata, scratch::ScratchSpace};
 use async_trait::async_trait;
 use reinhardt::query::{
@@ -76,7 +77,7 @@ pub(crate) async fn has_prepared_command(
 					.to_owned(),
 			),
 		)
-		.and_where(Expr::col("state").eq("prepared"))
+		.and_where(Expr::col("state").eq(OperationState::Prepared.as_str()))
 		.and_where(Expr::cust(POD_ROWS))
 		.limit(1)
 		.to_string(PostgresQueryBuilder);
@@ -461,7 +462,7 @@ async fn scan_after(store: &Store, after: Option<Uuid>) -> NativeResult<Vec<Uuid
 		.from(Alias::new("core_operations"))
 		.and_where(
 			Condition::any()
-				.add(Expr::col("state").is_in(["prepared", "submitted", "running", "cancelling"]))
+				.add(Expr::col("state").is_in(OperationState::ACTIVE.map(OperationState::as_str)))
 				.add(
 					Condition::all()
 						.add(Expr::cust("result->>'left_running' IS NOT NULL"))
@@ -593,7 +594,7 @@ impl PodOperationRepository for Repository<'_> {
 	}
 
 	async fn context(&self, operation: &PodOperation) -> Result<PodContext> {
-		if operation.state == "prepared"
+		if operation.state == OperationState::Prepared
 			&& (operation.result.get("placement_wait").is_some()
 				|| operation.result.get("placement_recheck").is_some())
 		{
@@ -632,12 +633,12 @@ impl PodOperationRepository for Repository<'_> {
 		let defer_for_storage = !operation.run_finished
 			&& !operation.run_cancelled
 			&& !operation.admission_disabled
-			&& (operation.state == "prepared"
+			&& (operation.state == OperationState::Prepared
 				|| aidash_application::capabilities::pod::is_pre_dispatch_refused(operation));
 		if defer_for_storage {
 			require_writable_storage(self.store, &operation.tenant, task).await?;
 		}
-		if operation.state == "prepared" {
+		if operation.state == OperationState::Prepared {
 			// This background attempt has released its read transaction.
 			task_pods::cluster::largest_free_bytes(self.store).await;
 		}
@@ -648,7 +649,7 @@ impl PodOperationRepository for Repository<'_> {
 			&operation.tenant,
 			operation.run_id,
 			task,
-			operation.state == "prepared",
+			operation.state == OperationState::Prepared,
 		)
 		.await?;
 		Ok(result)
@@ -672,10 +673,10 @@ impl PodOperationRepository for Repository<'_> {
 	async fn save_attempt(
 		&self,
 		operation: &PodOperation,
-		state: &str,
+		state: OperationState,
 		result: &Value,
 	) -> Result<bool> {
-		if operation.state == "prepared" && state == "submitted" {
+		if operation.state == OperationState::Prepared && state == OperationState::Submitted {
 			let wait = placement::command_wait(&operation.result)?;
 			if let Some(ticket) = placement::command_ticket(&operation.result, wait.as_ref())? {
 				// Ensure and Running observations happen outside Access. Repeat
@@ -691,15 +692,21 @@ impl PodOperationRepository for Repository<'_> {
 		}
 		self.save_pod(
 			operation.id,
-			&operation.state,
+			operation.state,
 			state,
 			result,
-			(operation.state == "prepared").then_some(operation),
+			(operation.state == OperationState::Prepared).then_some(operation),
 		)
 		.await
 	}
 
-	async fn save(&self, id: Uuid, expected: &str, state: &str, result: &Value) -> Result<bool> {
+	async fn save(
+		&self,
+		id: Uuid,
+		expected: OperationState,
+		state: OperationState,
+		result: &Value,
+	) -> Result<bool> {
 		self.save_pod(id, expected, state, result, None).await
 	}
 }
@@ -720,7 +727,7 @@ impl Repository<'_> {
 			|| snapshot.generation != op.generation
 			|| snapshot.kind != op.kind
 			|| snapshot.input != op.input
-			|| snapshot.state != "prepared"
+			|| snapshot.state != OperationState::Prepared
 			|| snapshot.result != op.result
 		{
 			return Err(NativeError::Conflict("stale prepared command".into()));
@@ -788,7 +795,13 @@ impl Repository<'_> {
 			let changed = crate::database::native::query(
 				&Query::update()
 					.table("core_operations")
-					.value(Alias::new("state"), "submitted")
+					.value(
+						Alias::new("state"),
+						OperationState::Prepared
+							.next(OperationEvent::Dispatch)?
+							.state
+							.as_str(),
+					)
 					.value(Alias::new("result"), result.clone())
 					.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 					.cond_where(placement::command_identity(op))
@@ -805,8 +818,8 @@ impl Repository<'_> {
 	async fn save_pod(
 		&self,
 		id: Uuid,
-		expected: &str,
-		state: &str,
+		expected: OperationState,
+		state: OperationState,
 		result: &Value,
 		observed: Option<&PodOperation>,
 	) -> Result<bool> {
@@ -814,7 +827,7 @@ impl Repository<'_> {
 		// Concurrent submit/reconcile workers may observe the same queued command.
 		// Keep the first refusal and emit one observation on the first actual receipt.
 		if let Some(op) = observed
-			&& state == "submitted"
+			&& state == OperationState::Submitted
 			&& !active_command_run(tx.as_mut(), op).await?
 		{
 			tx.rollback().await?;
@@ -825,7 +838,7 @@ impl Repository<'_> {
 			.column(Alias::new("result"))
 			.from(Alias::new("core_operations"))
 			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("state").eq(expected.to_owned()))
+			.and_where(Expr::col("state").eq(expected.as_str()))
 			.and_where(Expr::cust(POD_ROWS))
 			.lock(reinhardt::query::LockType::NoKeyUpdate);
 		// An empty `Condition::all()` renders as `AND  AND` (#1821), so the
@@ -841,7 +854,18 @@ impl Repository<'_> {
 			tx.commit().await?;
 			return Ok(false);
 		};
-		if state == "prepared" && prior["pod_status"].is_string() {
+		let state = if state == OperationState::Prepared && expected == OperationState::Submitted {
+			// Only a first-send refusal can return this writer to placement. The
+			// committed intent must still be the same, with no subsequent receipt.
+			if prior["dispatch_pending"] != true || prior["pod_status"].is_string() {
+				tx.commit().await?;
+				return Ok(false);
+			}
+			expected.next(OperationEvent::PlacementRefused)?.state
+		} else {
+			expected.observed(state, false)?
+		};
+		if state == OperationState::Prepared && prior["pod_status"].is_string() {
 			tx.commit().await?;
 			return Ok(false);
 		}
@@ -859,7 +883,7 @@ impl Repository<'_> {
 		}
 		// A late refusal may update a pending dispatch. Once the durable
 		// pending flag has cleared, the same refusal cannot re-arm it.
-		if expected == "submitted"
+		if expected == OperationState::Submitted
 			&& result["dispatch_pending"] == true
 			&& prior["dispatch_pending"] != true
 		{
@@ -895,7 +919,7 @@ impl Repository<'_> {
 				NativeError::Conflict("prepared command result must be an object".into())
 			})?;
 			fields.remove("placement_wait");
-			if state == "prepared" {
+			if state == OperationState::Prepared {
 				fields.insert(
 					"placement_recheck".into(),
 					Value::String(prior_ticket.to_string()),
@@ -907,7 +931,7 @@ impl Repository<'_> {
 				fields.remove("waiting_reason");
 			}
 		}
-		if state == "uncertain" && result["dispatch_pending"] == true {
+		if state == OperationState::Uncertain && result["dispatch_pending"] == true {
 			// Losing the placement ends the original dispatch. Keep the intent
 			// through the receipt checks above, then retire its retry markers.
 			if prior["dispatch_pending"] != true
@@ -927,7 +951,10 @@ impl Repository<'_> {
 		} else if result["dispatch_pending"] == true && prior["runner_acknowledged"] == true {
 			// The dispatch intent already exists. Update only pre-dispatch
 			// metadata while the row is still pending, preserving any receipt.
-			if expected != "submitted" || state != expected || prior["dispatch_pending"] != true {
+			if expected != OperationState::Submitted
+				|| state != expected
+				|| prior["dispatch_pending"] != true
+			{
 				tx.commit().await?;
 				return Ok(false);
 			}
@@ -956,11 +983,11 @@ impl Repository<'_> {
 		let run: Option<Uuid> = crate::database::native::query_scalar(
 			&Query::update()
 				.table(Alias::new("core_operations"))
-				.value(Alias::new("state"), state.to_owned())
+				.value(Alias::new("state"), state.as_str())
 				.value(Alias::new("result"), result.clone())
 				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
-				.and_where(Expr::col(Alias::new("state")).eq(Expr::value(expected.to_owned())))
+				.and_where(Expr::col(Alias::new("state")).eq(Expr::value(expected.as_str())))
 				.and_where(Expr::cust(POD_ROWS))
 				.returning([Alias::new("run_id")])
 				.to_string(PostgresQueryBuilder),
@@ -1156,13 +1183,18 @@ async fn work_begun(
 			.and_where(Expr::col(("task_executions", "task_id")).eq(Expr::value(task)))
 			.cond_where(
 				Condition::any()
-					.add(Expr::col(("core_operations", "state")).is_in([
-						"running",
-						"completed",
-						"failed",
-						"cancelled",
-						"uncertain",
-					]))
+					.add(
+						Expr::col(("core_operations", "state")).is_in(
+							[
+								OperationState::Running,
+								OperationState::Completed,
+								OperationState::Failed,
+								OperationState::Cancelled,
+								OperationState::Uncertain,
+							]
+							.map(OperationState::as_str),
+						),
+					)
 					.add(
 						Expr::col(("core_operations", "result"))
 							.binary(

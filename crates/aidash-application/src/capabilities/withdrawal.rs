@@ -19,13 +19,13 @@ pub async fn withdraw(
 		return Ok(());
 	}
 	if snapshot.never_dispatched() {
-		return scope.commit(snapshot.change(WriterStop::Confirmed)).await;
+		return scope.commit(snapshot.change(WriterStop::Confirmed)?).await;
 	}
 	if snapshot.marked_withdrawn() {
 		scope.finish_read().await?;
 	} else {
 		scope
-			.commit(snapshot.change(WriterStop::Unconfirmed))
+			.commit(snapshot.change(WriterStop::Unconfirmed)?)
 			.await?;
 	}
 	let reply = repository
@@ -42,7 +42,7 @@ pub async fn withdraw(
 		// A pass of the sweep ended it while the Runner was being asked.
 		return Ok(());
 	}
-	let mut change = settled.change(stop);
+	let mut change = settled.change(stop)?;
 	if settled.kind == aidash_domain::external_agent::TOOL {
 		if reply["history_truncated"] == true {
 			change.result["history_truncated"] = serde_json::json!(true);
@@ -66,7 +66,7 @@ pub async fn stop_captured_writer(
 	let scope = repository.lock(area, operation).await?;
 	let snapshot = scope.snapshot();
 	if aidash_domain::capabilities::operations::withdrawal::safe_to_erase(
-		&snapshot.state,
+		snapshot.state,
 		&snapshot.result,
 		snapshot.runner_instance.as_deref(),
 	) {
@@ -107,7 +107,7 @@ pub async fn stop_captured_writer(
 		(current, stop)
 	};
 	let mut change = if snapshot.active() {
-		snapshot.change(stop)
+		snapshot.change(stop)?
 	} else {
 		snapshot.confirm_terminal_stop(stop != WriterStop::Unconfirmed)
 	};

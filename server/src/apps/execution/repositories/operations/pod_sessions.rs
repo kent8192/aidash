@@ -8,6 +8,7 @@ use aidash_application::{
 	capabilities::pod::PYTHON,
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use reinhardt::query::{
 	Alias, BinOper, Expr, ExprTrait as _, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, types::PgBinOper,
@@ -107,7 +108,16 @@ pub(super) async fn python_targets(store: &Store) -> Result<Vec<Uuid>> {
 			.column(Alias::new("id"))
 			.from(Alias::new("core_operations"))
 			.and_where(Expr::col("kind").eq(PYTHON))
-			.and_where(Expr::col("state").is_not_in(["prepared", "submitted", "running"]))
+			.and_where(
+				Expr::col("state").is_not_in(
+					[
+						OperationState::Prepared,
+						OperationState::Submitted,
+						OperationState::Running,
+					]
+					.map(OperationState::as_str),
+				),
+			)
 			.and_where(
 				Expr::col("input")
 					.binary(

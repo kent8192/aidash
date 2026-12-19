@@ -1,4 +1,5 @@
 use super::*;
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	RunControl, RunPhase,
 	capabilities::operations::{AdmissionLimits, AreaSnapshot, MountedFile},
@@ -9,7 +10,7 @@ use rstest::{fixture, rstest};
 use uuid::Uuid;
 
 struct Control {
-	operation: aidash_domain::capabilities::operations::OperationState,
+	operation: aidash_domain::capabilities::operations::OperationScope,
 	result: Value,
 	calls: Vec<&'static str>,
 	failure: Option<&'static str>,
@@ -18,12 +19,12 @@ struct Control {
 #[fixture]
 fn control() -> Control {
 	Control {
-		operation: aidash_domain::capabilities::operations::OperationState {
+		operation: aidash_domain::capabilities::operations::OperationScope {
 			area_id: Uuid::from_u128(11),
 			run_id: Uuid::from_u128(12),
 			principal: "subject".into(),
 			kind: "code_interpreter".into(),
-			state: "prepared".into(),
+			state: OperationState::Prepared,
 			pod: false,
 		},
 		result: json!({"prior":"unchanged"}),
@@ -55,7 +56,7 @@ impl crate::ports::capabilities::OperationControlScope for Control {
 	async fn load(
 		&mut self,
 		id: Uuid,
-	) -> Result<aidash_domain::capabilities::operations::OperationState> {
+	) -> Result<aidash_domain::capabilities::operations::OperationScope> {
 		assert_eq!(id, Uuid::from_u128(13));
 		self.record("load")?;
 		Ok(self.operation.clone())
@@ -65,7 +66,7 @@ impl crate::ports::capabilities::OperationControlScope for Control {
 		change: aidash_domain::capabilities::operations::Cancellation,
 	) -> Result<()> {
 		self.record("change")?;
-		self.operation.state = change.state.into();
+		self.operation.state = change.state;
 		if let Some(result) = change.result {
 			self.result = result;
 		}
@@ -108,13 +109,13 @@ async fn cancelling_prepared_operations_releases_the_area_before_persisting_a_sa
 #[rstest]
 #[case::submitted("submitted")]
 #[case::running("running")]
-#[case::unknown("unknown")]
+#[case::uncertain("uncertain")]
 #[tokio::test]
 async fn dispatched_cancellation_preserves_saved_results_and_leaves_writer_reconciliation_pending(
 	mut control: Control,
 	#[case] state: &str,
 ) {
-	control.operation.state = state.into();
+	control.operation.state = state.parse().unwrap();
 	assert_eq!(
 		poll(
 			&mut control,
@@ -140,7 +141,7 @@ async fn terminal_operations_only_project_the_saved_result_even_on_cancel(
 	mut control: Control,
 	#[case] state: &str,
 ) {
-	control.operation.state = state.into();
+	control.operation.state = state.parse().unwrap();
 	assert_eq!(
 		poll(
 			&mut control,

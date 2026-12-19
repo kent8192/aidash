@@ -4,6 +4,7 @@ use super::*;
 use crate::apps::execution::models::task_pods::LayerStintEnd;
 use crate::database::sweep;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::scratch::lifecycle::WAIT_WARNING;
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait as _, Func, JoinType, Order, PostgresQueryBuilder, Query,
@@ -14,7 +15,6 @@ use reinhardt::query::{
 pub(super) const BATCH: u64 = 32;
 const ENDED_TASKS: [&str; 4] = ["COMPLETED", "CANCELLED", "ABANDONED", "FAILED"];
 /// Background processes that still run.
-const ACTIVE_OPERATIONS: [&str; 4] = ["prepared", "submitted", "running", "cancelling"];
 
 fn scope() -> TenancyScope {
 	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance)
@@ -219,7 +219,9 @@ pub(super) async fn stop_at(
 				Expr::col(("r", "id")).equals(("o", "run_id")),
 			)
 			.and_where(Expr::col(("r", "task_id")).eq(Expr::value(task)))
-			.and_where(Expr::col(("o", "state")).is_in(ACTIVE_OPERATIONS))
+			.and_where(
+				Expr::col(("o", "state")).is_in(OperationState::ACTIVE.map(OperationState::as_str)),
+			)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_all(&mut *tx)

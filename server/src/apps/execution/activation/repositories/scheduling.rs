@@ -6,6 +6,7 @@ use crate::apps::execution::{
 };
 use crate::{Error, Result};
 use aidash_application::ports::activation::{Approval, RecoveryCursor, SchedulingScope};
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus,
 	run_state::{PersistedCapability, RawRun, TerminalCause, TerminalKind, WaitKind},
@@ -455,7 +456,7 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.from(Alias::new("core_operations"))
 			.and_where(Expr::col("id").eq(Expr::value(operation)))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("state").is_in(["prepared", "submitted", "running", "cancelling"]))
+			.and_where(Expr::col("state").is_in(OperationState::ACTIVE.map(OperationState::as_str)))
 			.to_owned();
 		Ok(!exists(self.tx.executor(), active)
 			.await

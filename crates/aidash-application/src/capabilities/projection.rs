@@ -1,5 +1,6 @@
 //! Complete durable output is paged without losing writer-stop or uncertain-effect evidence.
 use crate::{Error, Result, ports::capabilities::projection::OutputReader};
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::capabilities::operations::{
 	MountedFile as FileEntry,
 	projection::{OperationResult, OperationView},
@@ -67,10 +68,7 @@ pub async fn result(
 		end -= 1;
 	}
 	let output = String::from_utf8_lossy(&bytes[start..end]).into_owned();
-	let active = matches!(
-		operation.state,
-		"prepared" | "submitted" | "running" | "cancelling"
-	);
+	let active = operation.state.active();
 	let output_unchanged = output.is_empty() && (active || offset > 0);
 	let cursor = base
 		.checked_add(end)
@@ -79,7 +77,7 @@ pub async fn result(
 	Ok(OperationResult {
 		operation_id: operation.id,
 		kind: operation.kind.to_owned(),
-		status: operation.state.to_owned(),
+		status: operation.state.as_str().to_owned(),
 		area_id: operation.area_id,
 		generation: operation.generation,
 		revision: operation.revision,
@@ -110,7 +108,7 @@ pub async fn result(
 		next_offset,
 		operation_deadline: operation.command_deadline(),
 		truncated: operation.result["truncated"] == true,
-		effects_may_have_occurred: operation.state != "prepared"
+		effects_may_have_occurred: operation.state != OperationState::Prepared
 			&& operation.result["effects_may_have_occurred"] != false,
 		error: aidash_domain::capabilities::errors::CapabilityError::stored(
 			&operation.result["error"],
@@ -125,13 +123,16 @@ pub async fn result(
 		left_running: operation.result["left_running"].as_str().map(str::to_owned),
 		stop_reason: operation.result["stop_reason"].as_str().map(str::to_owned),
 		// Only a command that has not started has a reason to wait.
-		waiting_reason: matches!(operation.state, "prepared" | "submitted")
-			.then(|| {
-				operation.result["waiting_reason"]
-					.as_str()
-					.map(str::to_owned)
-			})
-			.flatten(),
+		waiting_reason: matches!(
+			operation.state,
+			OperationState::Prepared | OperationState::Submitted
+		)
+		.then(|| {
+			operation.result["waiting_reason"]
+				.as_str()
+				.map(str::to_owned)
+		})
+		.flatten(),
 	})
 }
 #[cfg(test)]

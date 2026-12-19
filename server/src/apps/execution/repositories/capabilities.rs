@@ -14,6 +14,7 @@ use aidash_application::{
 	Result,
 	ports::capabilities::{AcceptedOperation, OperationAdmissionScope},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::capabilities::operations::{
 	AdmissionLimits, AreaSnapshot, MountedFile, ShellRequest,
 };
@@ -165,7 +166,7 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 		if operation.kind == aidash_domain::external_agent::TOOL {
 			return Ok(aidash_application::external_agent::view(
 				operation.id,
-				&operation.state,
+				operation.state,
 				&operation.result,
 			));
 		}
@@ -226,7 +227,7 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 				"External Agent continuation requires the latest confirmed exchange".into(),
 			)
 		};
-		if operation.state != "completed"
+		if operation.state != OperationState::Completed
 			|| operation.result["termination_confirmed"] != true
 			|| operation.result["prompt_queued"] != true
 			|| operation.result["exchange_id"] != json!(exchange)
@@ -257,7 +258,10 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			.and_where(json_field("input", "continuation_of").eq(exchange.to_string()))
 			.and_where(
 				Expr::col("state")
-					.is_not_in(["failed", "cancelled"])
+					.is_not_in([
+						OperationState::Failed.as_str(),
+						OperationState::Cancelled.as_str(),
+					])
 					.or(json_field("result", "prompt_queued")
 						.is_null()
 						.or(json_field("result", "prompt_queued").ne("false"))),
@@ -374,7 +378,7 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 		.bind(&key)
 		.bind(&digest)
 		.bind(kind)
-		.bind("prepared")
+		.bind(OperationState::Prepared.as_str())
 		// A Shell writer has already moved the Area to this epoch; a Pod
 		// operation records one no Area epoch can equal (#745).
 		.bind(epoch)
@@ -438,14 +442,14 @@ impl aidash_application::ports::capabilities::OperationControlScope for Control<
 	async fn load(
 		&mut self,
 		id: Uuid,
-	) -> Result<aidash_domain::capabilities::operations::OperationState> {
+	) -> Result<aidash_domain::capabilities::operations::OperationScope> {
 		let operation = operations::get(self.access, id).await?;
-		let state = aidash_domain::capabilities::operations::OperationState {
+		let state = aidash_domain::capabilities::operations::OperationScope {
 			area_id: operation.area_id,
 			run_id: operation.run_id,
 			principal: operation.principal.clone(),
 			kind: operation.kind.clone(),
-			state: operation.state.clone(),
+			state: operation.state,
 			pod: aidash_domain::capabilities::operations::runs_in_pod(&operation.input),
 		};
 		self.operation = Some(operation);
@@ -456,7 +460,7 @@ impl aidash_application::ports::capabilities::OperationControlScope for Control<
 		change: aidash_domain::capabilities::operations::Cancellation,
 	) -> Result<()> {
 		let operation = self.operation.as_mut().ok_or(Error::Forbidden)?;
-		operation.state = change.state.into();
+		operation.state = change.state;
 		if let Some(result) = change.result {
 			operation.result = result;
 		}

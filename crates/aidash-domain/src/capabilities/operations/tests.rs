@@ -2,13 +2,13 @@ use super::*;
 use rstest::{fixture, rstest};
 
 #[fixture]
-fn operation() -> OperationState {
-	OperationState {
+fn operation() -> OperationScope {
+	OperationScope {
 		area_id: Uuid::from_u128(1),
 		run_id: Uuid::from_u128(2),
 		principal: "saved-subject".into(),
 		kind: "code_interpreter".into(),
-		state: "prepared".into(),
+		state: OperationState::Prepared,
 		pod: false,
 	}
 }
@@ -19,7 +19,7 @@ fn operation() -> OperationState {
 #[case::principal(1, 2, "other-subject", "code_interpreter", false)]
 #[case::kind(1, 2, "saved-subject", "shell", false)]
 fn operation_disclosure_requires_same_area_run_principal_and_kind(
-	operation: OperationState,
+	operation: OperationScope,
 	#[case] area: u128,
 	#[case] run: u128,
 	#[case] principal: &str,
@@ -36,20 +36,20 @@ fn operation_disclosure_requires_same_area_run_principal_and_kind(
 #[case::submitted("submitted", Some("cancelling"), false)]
 #[case::running("running", Some("cancelling"), false)]
 #[case::cancelling("cancelling", Some("cancelling"), false)]
-#[case::unknown("unknown", Some("cancelling"), false)]
+#[case::uncertain("uncertain", Some("cancelling"), false)]
 #[case::completed("completed", None, false)]
 #[case::cancelled("cancelled", None, false)]
 #[case::failed("failed", None, false)]
 #[case::withdrawn("withdrawn", None, false)]
 fn cancellation_never_marks_a_dispatched_or_unknown_writer_as_safely_terminated(
-	mut operation: OperationState,
+	mut operation: OperationScope,
 	#[case] state: &str,
 	#[case] next: Option<&str>,
 	#[case] never_dispatched: bool,
 ) {
-	operation.state = state.into();
+	operation.state = state.parse().unwrap();
 	let change = operation.cancellation();
-	assert_eq!(change.as_ref().map(|change| change.state), next);
+	assert_eq!(change.as_ref().map(|change| change.state.as_str()), next);
 	if let Some(change) = change {
 		assert_eq!(change.never_dispatched, never_dispatched);
 		assert_eq!(
@@ -203,7 +203,7 @@ fn mounted_inputs_preserve_quota_boundaries_and_collision_precedence(
 #[case::active("active", None)]
 #[case::running("running", Some("AREA_BUSY"))]
 #[case::uncertain("uncertain", Some("AREA_UNAVAILABLE"))]
-#[case::unknown("unknown", Some("AREA_UNAVAILABLE"))]
+#[case::uncertain("uncertain", Some("AREA_UNAVAILABLE"))]
 fn area_availability_keeps_busy_distinct_from_unavailable(
 	#[case] state: &str,
 	#[case] code: Option<&str>,
@@ -237,4 +237,31 @@ fn only_a_recorded_pod_runtime_marks_a_pod_operation() {
 	assert!(runs_in_pod(&json!({"runtime": "pod", "command": "ls"})));
 	assert!(!runs_in_pod(&json!({"command": "ls"})));
 	assert!(!runs_in_pod(&json!({"runtime": "runner"})));
+}
+
+#[test]
+fn stored_states_round_trip_and_only_a_prepared_writer_can_dispatch() {
+	for state in OperationState::ACTIVE
+		.into_iter()
+		.chain(OperationState::SETTLED)
+		.chain([OperationState::Uncertain])
+	{
+		assert_eq!(state.as_str().parse::<OperationState>().unwrap(), state);
+		assert_eq!(json!(state), state.as_str());
+		assert_eq!(
+			state.next(OperationEvent::Dispatch).is_ok(),
+			state == OperationState::Prepared
+		);
+	}
+	assert!("unknown".parse::<OperationState>().is_err());
+	let stopping = OperationState::Running
+		.next(OperationEvent::Cancel)
+		.unwrap()
+		.state;
+	for late in [OperationEvent::Started, OperationEvent::Accepted] {
+		assert_eq!(
+			stopping.next(late).unwrap().state,
+			OperationState::Cancelling
+		);
+	}
 }

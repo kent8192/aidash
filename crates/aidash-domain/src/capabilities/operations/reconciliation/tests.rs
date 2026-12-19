@@ -14,7 +14,7 @@ fn operation() -> Snapshot {
 		subjects: json!(["owner"]),
 		digest: "digest".into(),
 		kind: "shell".into(),
-		state: "submitted".into(),
+		state: OperationState::Submitted,
 		epoch: 5,
 		generation: 6,
 		revision: 7,
@@ -75,13 +75,13 @@ fn limits() -> Limits {
 #[case::cancelling("cancelling", true)]
 #[case::completed("completed", false)]
 #[case::withdrawn("withdrawn", false)]
-#[case::unknown("other", false)]
+#[case::uncertain("uncertain", false)]
 fn reconciliation_only_drives_the_original_active_states(
 	mut operation: Snapshot,
 	#[case] state: &str,
 	#[case] active: bool,
 ) {
-	operation.state = state.into();
+	operation.state = state.parse().unwrap();
 	assert_eq!(operation.active(), active);
 }
 #[rstest]
@@ -133,7 +133,7 @@ fn narrowing_authority_switches_to_cancellation(
 ) {
 	match change {
 		"disabled" => limits.admission = false,
-		"operation" => operation.state = "cancelling".into(),
+		"operation" => operation.state = OperationState::Cancelling,
 		"control" => run.control = RunControl::Cancelled,
 		"terminal" => run.phase = RunPhase::Completed,
 		_ => {}

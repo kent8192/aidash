@@ -152,6 +152,7 @@ class UndeliveredCancelTest(unittest.TestCase):
             committers[0].join(10)
         self.assertFalse(canceller.is_alive() or committers[0].is_alive())
         never_ran = replies[0]["status"] == "cancelled" and replies[0]["executed"] is False
+        self.assertTrue(never_ran)
         self.assertFalse(never_ran and self.runner.start.called,
                          "the reply says the command never ran, but it was started")
 

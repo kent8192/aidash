@@ -10,6 +10,7 @@ use crate::{
 		runner::RunnerTransport,
 	},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	RunControl, RunMetadata,
 	capabilities::operations::reconciliation::Snapshot,
@@ -180,14 +181,17 @@ pub async fn admit<O: Send>(
 	scope.result(&operation, 0).await
 }
 
-pub fn view(id: Uuid, state: &str, result: &Value) -> Value {
+pub fn view(id: Uuid, state: OperationState, result: &Value) -> Value {
 	let mut output = result.clone();
 	if let Some(object) = output.as_object_mut() {
 		object.remove("dispatch_pending");
-		if object.remove("login").is_some() && matches!(state, "running" | "cancelling") {
+		if object.remove("login").is_some()
+			&& matches!(state, OperationState::Running | OperationState::Cancelling)
+		{
 			object.insert("status".into(), json!(state));
 		}
-		if object.remove(replay::CHECKPOINT).is_some() && matches!(state, "running" | "cancelling")
+		if object.remove(replay::CHECKPOINT).is_some()
+			&& matches!(state, OperationState::Running | OperationState::Cancelling)
 		{
 			object.insert("status".into(), json!(state));
 		}
@@ -204,6 +208,8 @@ struct Observation {
 	operation_id: Option<Uuid>,
 	#[serde(rename = "status")]
 	state: State,
+	#[serde(default)]
+	dispatch_fact: Option<DispatchFact>,
 	#[serde(default)]
 	reply: Option<Reply>,
 	#[serde(default)]
@@ -225,29 +231,9 @@ struct PendingPermission {
 	locations: Vec<String>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum State {
-	AwaitingFiles,
-	Accepted,
-	Starting,
-	Dispatching,
-	Retiring,
-	Completed,
-	Cancelled,
-	Failed,
-	Uncertain,
-	Absent,
-}
-impl State {
-	fn settled(self) -> bool {
-		matches!(
-			self,
-			Self::Completed | Self::Cancelled | Self::Failed | Self::Uncertain
-		)
-	}
-}
-
+use aidash_domain::capabilities::operations::runner::{
+	DispatchFact, ExchangeOutcome, JobFact as State,
+};
 #[derive(Deserialize)]
 struct Reply {
 	status: String,
@@ -331,6 +317,9 @@ impl Reply {
 		})
 	}
 
+	fn outcome(&self) -> ExchangeOutcome {
+		ExchangeOutcome::from_reply(&self.status, self.reason.as_deref(), self.prompt_queued)
+	}
 	fn result(&self, operation: &Snapshot) -> Value {
 		let mut response = String::new();
 		let mut response_truncated = false;
@@ -355,25 +344,12 @@ impl Reply {
 				}
 			}
 		}
-		let status = match (
-			self.status.as_str(),
-			self.reason.as_deref(),
-			self.prompt_queued,
-		) {
-			("stopped", Some("cancelled"), _)
-			| ("failed", Some("cancelled_before_prompt"), false) => "cancelled",
-			("stopped", _, _) => "completed",
-			("failed", Some("authentication_required"), _) => "authentication_required",
-			("failed", Some("allowance_exhausted"), _) => "allowance_exhausted",
-			("failed", _, true) => "uncertain",
-			_ => "failed",
-		};
+		let status = self.outcome();
 		let mut result = json!({"status": status, "harness": operation.input["job"]["harness"], "session": self.session,
 			"external_agent": self.agent_name, "agent_version": self.agent_version, "model": self.model,
 			"stop_reason": self.reason, "response": response, "response_truncated": response_truncated,
 			"history_truncated": self.history_truncated, "prompt_queued": self.prompt_queued,
-			"effects_may_have_occurred": status == "uncertain" ||
-				matches!(status, "authentication_required" | "allowance_exhausted") && self.prompt_queued,
+			"effects_may_have_occurred": status.possible_effects(self.prompt_queued),
 			"exchange_id": (!self.records.is_empty()).then_some(operation.id),
 			"termination_confirmed": true, "runner_acknowledged": false});
 		result["delegation_id"] = if operation.input["delegation_id"].is_null() {
@@ -392,7 +368,7 @@ impl Reply {
 		if let Some(turn) = self.turn_observation(timeout_ms) {
 			result["turn_observation"] = json!(turn);
 		}
-		if status == "allowance_exhausted" {
+		if status == ExchangeOutcome::AllowanceExhausted {
 			result["allowance_resets_at"] = json!(
 				self.resets_at_unix
 					.and_then(|unix| chrono::DateTime::from_timestamp(unix, 0))
@@ -478,11 +454,11 @@ pub(crate) async fn reconcile(
 		};
 		let run = loaded.run;
 		let mut operation = loaded.operation;
-		let before = operation.state.clone();
-		if operation.state == "prepared" {
+		let before = operation.state;
+		if operation.state == OperationState::Prepared {
 			if cancelling {
-				settled(&mut operation, "cancelled", true);
-				return persist(&mut *scope, &operation, &before).await;
+				settled(&mut operation, OperationState::Cancelled, true);
+				return persist(&mut *scope, &mut operation, before).await;
 			}
 			plan = ExternalAgentPlan::Prepared {
 				expected: operation,
@@ -524,11 +500,11 @@ pub(crate) async fn reconcile(
 				Ok(Some(found)) => gateway = Some(found),
 				Ok(None) => {
 					api_key_required(&mut operation);
-					return persist(&mut *scope, &operation, &before).await;
+					return persist(&mut *scope, &mut operation, before).await;
 				}
 				Err(ref error) if is_secret_unavailable(error) => {
 					api_key_required(&mut operation);
-					return persist(&mut *scope, &operation, &before).await;
+					return persist(&mut *scope, &mut operation, before).await;
 				}
 				Err(error) => return Err(error),
 			}
@@ -571,11 +547,11 @@ pub(crate) async fn reconcile(
 				if !state_matches(&operation, &expected, current_cancelling, false) {
 					return Ok(());
 				}
-				let before = operation.state.clone();
+				let before = operation.state;
 				operation.runner_instance = Some(runner_instance);
-				operation.state = "submitted".into();
+				operation.state = OperationState::Submitted;
 				operation.result = json!({"dispatch_pending": true});
-				persist(&mut *scope, &operation, &before).await
+				persist(&mut *scope, &mut operation, before).await
 			}
 			.await;
 			scope.finish(outcome).await
@@ -602,11 +578,11 @@ pub(crate) async fn reconcile(
 					if !state_matches(&operation, &expected, current_cancelling, cancelling) {
 						return Ok(());
 					}
-					let before = operation.state.clone();
+					let before = operation.state;
 					if !replay::abandoned(&mut operation) {
-						settled(&mut operation, "uncertain", false);
+						settled(&mut operation, OperationState::Uncertain, false);
 					}
-					persist(&mut *scope, &operation, &before).await
+					persist(&mut *scope, &mut operation, before).await
 				}
 				.await;
 				return scope.finish(outcome).await;
@@ -710,8 +686,7 @@ pub(crate) async fn reconcile(
 						);
 					}
 					if let Some(reply) = &observation.reply {
-						let precheck = reply.result(&expected);
-						if precheck["status"] == "authentication_required"
+						if reply.outcome() == ExchangeOutcome::AuthenticationRequired
 							&& !claude_api_key_gateway
 							&& !cancelling
 						{
@@ -748,15 +723,15 @@ pub(crate) async fn reconcile(
 				if !state_matches(&operation, &expected, current_cancelling, cancelling) {
 					return Ok(());
 				}
-				let before = operation.state.clone();
+				let before = operation.state;
 				match observation.state {
 					State::AwaitingFiles => match staging_outcome.expect("staging outcome") {
 						StagingOutcome::Started => {
-							operation.state = "running".into();
+							operation.state = OperationState::Running;
 							operation.result = json!({});
 						}
 						StagingOutcome::FileChanged => {
-							settled(&mut operation, "failed", true);
+							settled(&mut operation, OperationState::Failed, true);
 							operation.result["error"] = json!("FILE_CHANGED");
 						}
 					},
@@ -768,6 +743,7 @@ pub(crate) async fn reconcile(
 								"missing ACP reply",
 							)
 						})?;
+						let outcome = reply.outcome();
 						let mut result = reply.result(&operation);
 						if let Some(retained) = artifacts_outcome {
 							match retained {
@@ -794,12 +770,13 @@ pub(crate) async fn reconcile(
 							matches!(reply.reason.as_deref(), Some("disconnected" | "timed_out"));
 						let recovering = !cancelling
 							&& disconnected
-							&& result["status"] == "uncertain"
+							&& outcome == ExchangeOutcome::Uncertain
 							&& replay::start(&mut result, reply.session.as_deref())?;
 						let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
-						operation.state = match result["status"].as_str() {
-							Some("authentication_required") if claude_api_key_gateway => {
-								let missing = !reply.prompt_queued;
+						let authentication = outcome == ExchangeOutcome::AuthenticationRequired;
+						let signing_in = authentication && !claude_api_key_gateway && !cancelling && sign_in_allowed;
+						if authentication && claude_api_key_gateway {
+							let missing = !reply.prompt_queued;
 								result["status"] = json!(if missing {
 									"anthropic_api_key_required"
 								} else {
@@ -810,24 +787,16 @@ pub(crate) async fn reconcile(
 								} else {
 									"Anthropic rejected the configured 'anthropic_api_key' Tenant Secret. Update the secret and try again."
 								});
-								"failed"
-							}
-							Some("authentication_required") if !cancelling && sign_in_allowed => {
-								result["login"] = serde_json::to_value(login::Login::new())?;
-								"running"
-							}
-							Some("authentication_required" | "allowance_exhausted") => "failed",
-							Some("uncertain") if recovering => "running",
-							Some(status) => status,
-							None => "failed",
+						} else if signing_in {
+							result["login"] = serde_json::to_value(login::Login::new())?;
 						}
-						.into();
+						operation.state = outcome.report(signing_in, recovering);
 						operation.result = result;
 					}
-					State::Cancelled => settled(&mut operation, "cancelled", true),
-					State::Failed => settled(&mut operation, "failed", true),
+					State::Cancelled => settled(&mut operation, OperationState::Cancelled, true),
+					State::Failed => settled(&mut operation, OperationState::Failed, true),
 					State::Uncertain => {
-						settled(&mut operation, "uncertain", true);
+						settled(&mut operation, OperationState::Uncertain, true);
 						let mut session = None;
 						if let Some(reply) =
 							observation.reply.filter(|reply| !reply.records.is_empty())
@@ -865,17 +834,17 @@ pub(crate) async fn reconcile(
 							.as_deref()
 							.or_else(|| operation.input["job"]["request"]["session"].as_str());
 						if !cancelling && replay::start(&mut operation.result, known)? {
-							operation.state = "running".into();
+							operation.state = OperationState::Running;
 							operation.result["status"] = json!("uncertain");
 						}
 					}
-					State::Absent => settled(&mut operation, "uncertain", false),
+					State::Absent => settled(&mut operation, OperationState::Uncertain, false),
 					State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
-						operation.state = if cancelling { "cancelling" } else { "running" }.into();
+						operation.state = if cancelling { OperationState::Cancelling } else { OperationState::Running };
 						operation.result = json!({});
 					}
 				}
-				persist(&mut *scope, &operation, &before).await
+				persist(&mut *scope, &mut operation, before).await
 			}
 			.await;
 			scope.finish(outcome).await
@@ -965,9 +934,10 @@ async fn answer_permissions(
 
 pub(super) async fn persist(
 	scope: &mut dyn OperationReconciliationScope,
-	operation: &Snapshot,
-	previous: &str,
+	operation: &mut Snapshot,
+	previous: OperationState,
 ) -> Result<()> {
+	operation.state = previous.observed(operation.state, false)?;
 	scope.persist(operation).await?;
 	if previous != operation.state {
 		scope
@@ -991,13 +961,16 @@ fn instance(health: &Value) -> Result<&str> {
 }
 
 fn verify_observation(id: Uuid, value: Value) -> Result<Observation> {
-	let observed: Observation = serde_json::from_value(value).map_err(|_| {
+	let mut observed: Observation = serde_json::from_value(value).map_err(|_| {
 		Error::upstream(
 			crate::upstream::Service::Runner,
 			"read External Agent runner observation",
 			"invalid External Agent runner response",
 		)
 	})?;
+	if let Some(fact) = observed.dispatch_fact {
+		observed.state = fact.observation();
+	}
 	if !matches!(observed.state, State::Absent) && observed.operation_id != Some(id) {
 		return Err(Error::upstream(
 			crate::upstream::Service::Runner,
@@ -1008,10 +981,10 @@ fn verify_observation(id: Uuid, value: Value) -> Result<Observation> {
 	Ok(observed)
 }
 
-fn settled(operation: &mut Snapshot, status: &str, confirmed: bool) {
-	operation.state = status.into();
+fn settled(operation: &mut Snapshot, status: OperationState, confirmed: bool) {
+	operation.state = status;
 	operation.result = json!({"termination_confirmed": confirmed, "runner_acknowledged": !confirmed || operation.runner_instance.is_none(),
-		"effects_may_have_occurred": status == "uncertain"});
+		"effects_may_have_occurred": status == OperationState::Uncertain});
 }
 
 pub(super) fn api_key_gateway_active(
@@ -1029,7 +1002,7 @@ pub(super) fn is_secret_unavailable(error: &Error) -> bool {
 }
 
 fn api_key_required(operation: &mut Snapshot) {
-	operation.state = "failed".into();
+	operation.state = OperationState::Failed;
 	operation.result = json!({
 		"status": "anthropic_api_key_required",
 		"harness": operation.input["job"]["harness"],
@@ -1058,15 +1031,11 @@ pub async fn cancel(
 		return Err(Error::Conflict("External Agent runner changed".into()));
 	}
 	let observed = verify_observation(id, reply)?;
-	let status = match observed.state {
-		State::Cancelled => "cancelled",
-		State::Failed => "failed",
-		_ => "uncertain",
-	};
+	let (status, executed) = observed.state.stop_receipt();
 	Ok((
 		json!({"operation_id":id,"digest":digest,"status":status,
 			"termination_confirmed":observed.state.settled(),
-			"executed":!matches!(observed.state, State::Cancelled | State::Failed),
+			"executed":executed,
 			"history_truncated":observed.reply.as_ref().is_some_and(|reply| reply.history_truncated)}),
 		observed.reply.map_or_else(Vec::new, |reply| reply.records),
 	))

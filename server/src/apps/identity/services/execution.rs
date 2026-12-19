@@ -1751,7 +1751,7 @@ impl WorkerAuthority {
 				}
 				return Ok(aidash_application::external_agent::view(
 					id,
-					&operation.state,
+					operation.state,
 					&operation.result,
 				));
 			}

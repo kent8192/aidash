@@ -1,4 +1,5 @@
 //! Withdrawal narrows accepted authority without treating a dispatched writer as safe.
+use super::OperationState;
 use serde_json::{Value, json};
 use uuid::Uuid;
 /// Why an operation's authority ended, recorded in its result. A refused request
@@ -11,7 +12,7 @@ pub struct Snapshot {
 	pub runner_instance: Option<String>,
 	/// Operation kind, such as `shell` or a Completion Gate `verification`.
 	pub kind: String,
-	pub state: String,
+	pub state: OperationState,
 	/// Preserve saved command output while narrowing authority.
 	pub result: Value,
 	pub epoch: i64,
@@ -24,7 +25,7 @@ pub struct Snapshot {
 	pub pod: bool,
 }
 pub struct Change {
-	pub state: String,
+	pub state: OperationState,
 	pub result: Value,
 	pub area_state: Option<&'static str>,
 }
@@ -55,13 +56,10 @@ impl WriterStop {
 }
 impl Snapshot {
 	pub fn active(&self) -> bool {
-		matches!(
-			self.state.as_str(),
-			"prepared" | "submitted" | "running" | "cancelling"
-		)
+		self.state.active()
 	}
 	pub fn never_dispatched(&self) -> bool {
-		self.state == "prepared"
+		self.state == OperationState::Prepared
 	}
 	/// A withdrawal has already recorded that this operation's authority ended.
 	/// The writer's stop may still be unconfirmed.
@@ -84,17 +82,17 @@ impl Snapshot {
 			.entry("runner_acknowledged")
 			.or_insert(json!(false));
 		Change {
-			state: self.state.clone(),
+			state: self.state,
 			result,
 			area_state: (stopped
-				&& self.state == "uncertain"
+				&& self.state == OperationState::Uncertain
 				&& self.area_state == "uncertain"
 				&& self.area_epoch == self.epoch
 				&& self.area_generation == self.generation)
 				.then_some("active"),
 		}
 	}
-	pub fn change(&self, stop: WriterStop) -> Change {
+	pub fn change(&self, stop: WriterStop) -> crate::Result<Change> {
 		let stopped = stop != WriterStop::Unconfirmed;
 		let never_dispatched = self.never_dispatched();
 		let never_ran = never_dispatched || stop == WriterStop::NeverRan;
@@ -111,8 +109,11 @@ impl Snapshot {
 				.entry("runner_acknowledged")
 				.or_insert(json!(false));
 		}
-		Change {
-			state: if stopped { "withdrawn" } else { "cancelling" }.into(),
+		Ok(Change {
+			state: self
+				.state
+				.next(super::OperationEvent::Withdraw { stopped })?
+				.state,
 			result,
 			area_state: (self.area_epoch == self.epoch
 				&& self.area_generation == self.generation
@@ -122,19 +123,22 @@ impl Snapshot {
 				} else {
 					super::lost_area_state(&self.kind, !stopped)
 				}),
-		}
+		})
 	}
 }
 /// Physical deletion requires both the original writer stop and saved-output ACK.
 /// Uncertain outcomes never qualify through the never-dispatched shortcut.
-pub fn safe_to_erase(state: &str, result: &Value, instance: Option<&str>) -> bool {
+pub fn safe_to_erase(state: OperationState, result: &Value, instance: Option<&str>) -> bool {
 	let confirmed =
 		result["termination_confirmed"] == true && result["runner_acknowledged"] == true;
 	match state {
-		"completed" | "cancelled" | "failed" | "withdrawn" => {
+		OperationState::Completed
+		| OperationState::Cancelled
+		| OperationState::Failed
+		| OperationState::Withdrawn => {
 			confirmed || (instance.is_none() && result["effects_may_have_occurred"] == false)
 		}
-		"uncertain" => confirmed,
+		OperationState::Uncertain => confirmed,
 		_ => false,
 	}
 }

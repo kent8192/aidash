@@ -291,6 +291,7 @@ def test_cancel_after_dispatch_keeps_complete_records_and_retires_the_pod(runner
     assert request('POST', path + '/cancel')[0] == 200
     result = terminal(lambda: request('GET', path)[1])
     assert result['status'] == 'uncertain'
+    assert result['dispatch_fact'] == 'lost_reply'
     assert result['reply']['records'] == [queued_prompt(), first_reply()]
     assert result['reply']['history_truncated'] is True
     assert result['reply']['session'] == 'delegated'
@@ -316,6 +317,7 @@ def test_restart_retires_dispatched_pod_without_delivering_again(tmp_path: Path)
     jobs = ExternalAgentJobs(kube, PROFILE)
     result = terminal(lambda: jobs.status(operation))
     assert result['status'] == 'uncertain'
+    assert result['dispatch_fact'] == 'lost_reply'
     assert result['reply']['records'] == [queued_prompt()]
     assert result['reply']['history_truncated'] is True
     assert not journal.exists()
@@ -350,7 +352,9 @@ def test_same_profile_waits_for_retirement_and_queued_jobs_can_cancel(runner_end
     assert kube.running.wait(2)
     assert request('POST', '', second)[1]['status'] == 'accepted'
     assert request('POST', '', abandoned)[1]['status'] == 'accepted'
-    assert request('POST', paths[2] + '/cancel')[1]['status'] == 'cancelled'
+    cancelled = request('POST', paths[2] + '/cancel')[1]
+    assert cancelled['status'] == 'cancelled'
+    assert cancelled['dispatch_fact'] == 'fenced_before_send'
     assert list(kube.pods) == ['acp-job-' + first['operation_id']]
 
     kube.pause = False

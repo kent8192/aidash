@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{Result, database::native::query, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+use aidash_domain::capabilities::operations::OperationState;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
 	Alias, Condition, Expr, ExprTrait, LockBehavior, LockType, PostgresQueryBuilder, Query,
@@ -127,7 +128,7 @@ async fn signal(
 	if let Some(generation) = candidate.generation {
 		matches = matches
 			.add(Expr::col("generation").eq(Expr::value(generation)))
-			.add(Expr::col("state").eq("prepared"))
+			.add(Expr::col("state").eq(OperationState::Prepared.as_str()))
 			.add(
 				Expr::col("run_id").in_subquery(
 					Query::select()

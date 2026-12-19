@@ -6,6 +6,7 @@ use super::execution_pod::{
 };
 use crate::Result;
 use crate::recovery::DependencyWait;
+use aidash_domain::capabilities::operations::OperationState;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
@@ -80,7 +81,7 @@ pub struct PodOperation {
 	pub run_id: Uuid,
 	/// `shell` or `code_interpreter`.
 	pub kind: String,
-	pub state: String,
+	pub state: OperationState,
 	/// The admitted request, including `scratch_space_id`, `command` and
 	/// `seconds`. It never holds the Run credential.
 	pub input: Value,
@@ -123,13 +124,19 @@ pub trait PodOperationRepository: Send + Sync {
 	async fn save_attempt(
 		&self,
 		operation: &PodOperation,
-		state: &str,
+		state: OperationState,
 		result: &Value,
 	) -> Result<bool> {
-		self.save(operation.id, &operation.state, state, result)
+		self.save(operation.id, operation.state, state, result)
 			.await
 	}
 	/// Record a new state and result, only while the row is still in `expected`.
 	/// Returns whether it was written.
-	async fn save(&self, id: Uuid, expected: &str, state: &str, result: &Value) -> Result<bool>;
+	async fn save(
+		&self,
+		id: Uuid,
+		expected: OperationState,
+		state: OperationState,
+		result: &Value,
+	) -> Result<bool>;
 }

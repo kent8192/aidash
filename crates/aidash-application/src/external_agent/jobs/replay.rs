@@ -9,6 +9,7 @@ use crate::{
 		reconciliation::OperationReconciliationRepository, runner::RunnerTransport,
 	},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	capabilities::operations::reconciliation::Snapshot, external_agent::JOBS_PATH,
 };
@@ -61,7 +62,7 @@ pub(super) fn abandoned(operation: &mut Snapshot) -> bool {
 }
 
 fn finish(operation: &mut Snapshot) {
-	operation.state = "uncertain".into();
+	operation.state = OperationState::Uncertain;
 	operation.result["runner_acknowledged"] = json!(true);
 	operation
 		.result
@@ -93,9 +94,9 @@ impl Replay {
 				if !state_matches(&operation, expected, current_cancelling, cancelling) {
 					return Ok(());
 				}
-				let before = operation.state.clone();
+				let before = operation.state;
 				finish(&mut operation);
-				persist(&mut *scope, &operation, &before).await
+				persist(&mut *scope, &mut operation, before).await
 			}
 			.await;
 			return scope.finish(outcome).await;
@@ -135,11 +136,11 @@ impl Replay {
 			if !state_matches(&operation, expected, current_cancelling, cancelling) {
 				return Ok(());
 			}
-			let before = operation.state.clone();
+			let before = operation.state;
 			if matches!(observed.state, State::Absent) {
 				operation.result["history_recovery"] = json!("unavailable");
 				finish(&mut operation);
-				return persist(&mut *scope, &operation, &before).await;
+				return persist(&mut *scope, &mut operation, before).await;
 			}
 			if observed.state.settled() {
 				let mut status = "unavailable";
@@ -168,7 +169,7 @@ impl Replay {
 				self.received = true;
 			}
 			operation.result[CHECKPOINT] = serde_json::to_value(&self)?;
-			persist(&mut *scope, &operation, &before).await
+			persist(&mut *scope, &mut operation, before).await
 		}
 		.await;
 		scope.finish(outcome).await

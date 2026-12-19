@@ -6,8 +6,9 @@ use crate::{
 		runner::RunnerTransport,
 	},
 };
+use aidash_domain::capabilities::operations::runner::{RunnerEffect, RunnerFact};
 use aidash_domain::capabilities::operations::{
-	MountedFile, lost_area_state,
+	MountedFile, OperationEvent, OperationState, lost_area_state,
 	reconciliation::{Area, Limits, Snapshot},
 	request_validation_failure, undelivered_refusal,
 };
@@ -37,27 +38,7 @@ pub async fn drive(
 	}
 }
 
-pub(crate) fn state_matches(
-	current: &Snapshot,
-	expected: &Snapshot,
-	current_cancelling: bool,
-	expected_cancelling: bool,
-) -> bool {
-	current.active()
-		&& current_cancelling == expected_cancelling
-		&& current.id == expected.id
-		&& current.area_id == expected.area_id
-		&& current.run_id == expected.run_id
-		&& current.digest == expected.digest
-		&& current.policy_revision == expected.policy_revision
-		&& current.state == expected.state
-		&& current.generation == expected.generation
-		&& current.revision == expected.revision
-		&& current.epoch == expected.epoch
-		&& current.runner_instance == expected.runner_instance
-		&& current.result == expected.result
-}
-
+pub(crate) use aidash_domain::capabilities::operations::reconciliation::state_matches;
 fn build_dispatch_request(operation: &Snapshot, area: &Area, files: &[MountedFile]) -> Value {
 	let files = files
 		.iter()
@@ -128,8 +109,8 @@ async fn reconcile(
 			return Ok(());
 		};
 		let mut operation = loaded.operation;
-		if cancelling && operation.state == "prepared" {
-			operation.state = "cancelled".into();
+		if cancelling && operation.state == OperationState::Prepared {
+			operation.state = operation.state.next(OperationEvent::Cancel)?.state;
 			operation.result =
 				json!({"termination_confirmed":true,"effects_may_have_occurred":false});
 			scope.set_area("active").await?;
@@ -171,14 +152,16 @@ async fn reconcile(
 			return Ok(());
 		}
 		if operation.runner_changed(instance, cancelling) {
-			operation.state = "uncertain".into();
+			operation.state = operation
+				.state
+				.observed(OperationState::Uncertain, cancelling)?;
 			operation.result = json!({"error":"runner journal identity changed"});
 			scope
 				.set_area(lost_area_state(&operation.kind, true))
 				.await?;
 			return scope.persist(&operation).await;
 		}
-		let prepared = operation.state == "prepared";
+		let prepared = operation.state == OperationState::Prepared;
 		// Older pending rows only recorded the intent. Freeze their body once too.
 		if prepared
 			|| (!cancelling
@@ -188,7 +171,9 @@ async fn reconcile(
 			let files = scope.dispatch_files(&operation).await?;
 			if let Some((code, message)) = request_validation_failure(limits.working_bytes, &files)
 			{
-				operation.state = "failed".into();
+				operation.state = operation
+					.state
+					.observed(OperationState::Failed, cancelling)?;
 				operation.result = json!({
 					"error":{"code":code,"message":message},
 					"termination_confirmed":true,
@@ -202,7 +187,16 @@ async fn reconcile(
 			// sweep and cancellation protocol until acceptance replaces this result.
 			let input = build_dispatch_request(&operation, &loaded.area, &files);
 			operation.runner_instance = Some(instance.into());
-			operation.state = "submitted".into();
+			if prepared {
+				operation.state = operation
+					.writer()
+					.next(
+						loaded.area.writer(),
+						operation.state,
+						OperationEvent::Dispatch,
+					)?
+					.state;
+			}
 			operation.result = json!({"dispatch_pending":true,"dispatch_request":input});
 			scope.persist(&operation).await?;
 			if prepared {
@@ -269,119 +263,134 @@ async fn reconcile(
 			return Ok(());
 		};
 		let area = loaded.area;
-		let mut operation = loaded.operation;
+		let operation = loaded.operation;
 		if !state_matches(&operation, &expected, current_cancelling, cancelling) {
 			return Ok(());
 		}
-		if cancelling {
-			operation.state = "cancelling".into();
-		}
-		match observed["status"].as_str() {
-			Some("awaiting_files") => {
-				operation.state = "submitted".into();
-				operation.result = json!({});
-			}
-			Some("absent") => {
-				operation.state = "uncertain".into();
-				operation.result = json!({"error":"runner lost a previously accepted operation"});
-				// A lost journal cannot prove a shell writer stopped.
-				scope
-					.set_area(lost_area_state(&operation.kind, true))
-					.await?;
-			}
-			Some("completed" | "cancelled" | "failed")
-				if observed["termination_confirmed"] == true =>
-			{
-				if observed["executed"] == false {
-					operation.state = observed["status"].as_str().unwrap().into();
-					operation.result = json!({"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":false});
-					if !observed["error"].is_null() {
-						operation.result["error"] = observed["error"].clone();
-					}
-					scope.set_area("active").await?;
-					return scope.persist(&operation).await;
-				}
-
-				// Agent commands and Python cells now run in Execution Pods.
-
-				scope.set_area("active").await?;
-				operation.state = "failed".into();
-				operation.result = json!({"termination_confirmed":true,"runner_acknowledged":false,
-					"error":{"code":"EXECUTION_PATH_REMOVED","message":"This command ran on the Runner's per-command path, which no longer publishes files.","retryable":false}});
-			}
-			Some("uncertain") => {
-				// The runner holds the Area while the previous writer may still be running.
-				let held = observed["termination_confirmed"] != true;
-				operation.state = "uncertain".into();
-				operation.result = json!({"error":observed["error"],"termination_confirmed":observed["termination_confirmed"]});
-				scope
-					.set_area(lost_area_state(&operation.kind, held))
-					.await?;
-			}
-			// `cancelling` is the runner retrying a held writer's stop proof.
-			Some("accepted" | "starting" | "running" | "finishing" | "cancelling") => {
-				if observed["status"] == "cancelling" {
-					operation.state = "cancelling".into();
-				} else if operation.state != "cancelling" {
-					operation.state =
-						if matches!(observed["status"].as_str(), Some("accepted" | "starting")) {
-							"submitted"
-						} else {
-							"running"
-						}
-						.into();
-				}
-				let bytes = STANDARD
-					.decode(observed["stdout"].as_str().unwrap_or_default())
-					.map_err(|_| Error::Invalid("invalid runner output preview".into()))?;
-				if bytes.len() > 16384 {
-					return Err(Error::Invalid("runner preview limit".into()));
-				}
-				let mut start = bytes.len().saturating_sub(limits.read_bytes);
-				while !super::projection::boundary(&bytes, start) {
-					start += 1;
-				}
-				let offset = observed["stdout_offset"]
-					.as_u64()
-					.unwrap_or(0)
-					.checked_add(start as u64)
-					.ok_or_else(|| Error::Invalid("invalid runner output offset".into()))?;
-				let preview = &bytes[start..];
-				operation.result = json!({"preview":String::from_utf8_lossy(preview),"preview_bytes":STANDARD.encode(preview),"preview_offset":offset,"truncated":observed["truncated"]});
-				// The Time Limit counts from the command's start, which only the
-				// runner knows. A Python cell's start is when it was dispatched.
-				if let Some(started) = observed["started_at"]
-					.as_f64()
-					.or_else(|| observed["running_at"].as_f64())
-				{
-					operation.result["started_at"] = json!(started);
-				}
-				let error = if observed["status"] == "cancelling"
-					&& observed["termination_confirmed"] != true
-				{
-					json!({"code":"STOP_UNCONFIRMED","message":"The command's stop is unconfirmed. Saved files can be read; new commands receive AREA_BUSY. You may decide what to do next.","retryable":true})
-				} else {
-					observed["error"].clone()
-				};
-				if !observed["output_fetched_at"].is_null() {
-					operation.result["output_fetched_at"] = observed["output_fetched_at"].clone();
-				}
-				if observed["termination_confirmed"] == true {
-					operation.result["termination_confirmed"] = json!(true);
-				}
-				if !error.is_null() {
-					operation.result["error"] = error;
-				}
-			}
-			_ => return Err(Error::Internal("invalid runner operation state".into())),
-		}
-		scope.persist(&operation).await?;
-		scope
-			.event(json!({"operation_id":id,"area_id":area.id,"status":operation.state}))
-			.await
+		apply_observation(
+			&mut *scope,
+			&observed,
+			operation,
+			limits,
+			cancelling,
+			area.id,
+		)
+		.await
 	}
 	.await;
 	scope.finish(outcome).await
+}
+
+async fn apply_observation(
+	scope: &mut dyn OperationReconciliationScope,
+	observed: &Value,
+	mut operation: Snapshot,
+	limits: Limits,
+	cancelling: bool,
+	area_id: Uuid,
+) -> Result<()> {
+	let id = operation.id;
+	let invalid = || Error::Internal("invalid runner operation state".into());
+	let fact: RunnerFact =
+		serde_json::from_value(observed["status"].clone()).map_err(|_| invalid())?;
+	let (next, effect) = fact
+		.reconcile(
+			operation.state,
+			cancelling,
+			observed["termination_confirmed"] == true,
+			observed["executed"].as_bool(),
+		)
+		.map_err(|_| invalid())?;
+	operation.state = next;
+	match effect {
+		RunnerEffect::Files => operation.result = json!({}),
+		RunnerEffect::Lost => {
+			operation.result = json!({"error":"runner lost a previously accepted operation"});
+			scope
+				.set_area(lost_area_state(&operation.kind, true))
+				.await?;
+		}
+		RunnerEffect::NeverRan => {
+			operation.result = json!({"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":false});
+			if !observed["error"].is_null() {
+				operation.result["error"] = observed["error"].clone();
+			}
+			scope.set_area("active").await?;
+			return scope.persist(&operation).await;
+		}
+		RunnerEffect::LegacyOutput => {
+			scope.set_area("active").await?;
+			operation.result = json!({
+				"termination_confirmed": true,
+				"runner_acknowledged": false,
+				"error": {
+					"code": "EXECUTION_PATH_REMOVED",
+					"message": "This command ran on the Runner's per-command path, which no longer publishes files.",
+					"retryable": false,
+				}
+			});
+		}
+		RunnerEffect::Uncertain { writer_held } => {
+			operation.result = json!({"error":observed["error"],"termination_confirmed":observed["termination_confirmed"]});
+			scope
+				.set_area(lost_area_state(&operation.kind, writer_held))
+				.await?;
+		}
+		RunnerEffect::Preview { stop_unconfirmed } => {
+			operation.result = preview(observed, limits.read_bytes)?;
+			// The Time Limit counts from the command's start, which only the
+			// runner knows. A Python cell's start is when it was dispatched.
+			if let Some(started) = observed["started_at"]
+				.as_f64()
+				.or_else(|| observed["running_at"].as_f64())
+			{
+				operation.result["started_at"] = json!(started);
+			}
+			let error = if stop_unconfirmed {
+				json!({"code":"STOP_UNCONFIRMED","message":"The command's stop is unconfirmed. Saved files can be read; new commands receive AREA_BUSY. You may decide what to do next.","retryable":true})
+			} else {
+				observed["error"].clone()
+			};
+			if !observed["output_fetched_at"].is_null() {
+				operation.result["output_fetched_at"] = observed["output_fetched_at"].clone();
+			}
+			if observed["termination_confirmed"] == true {
+				operation.result["termination_confirmed"] = json!(true);
+			}
+			if !error.is_null() {
+				operation.result["error"] = error;
+			}
+		}
+	}
+	scope.persist(&operation).await?;
+	scope
+		.event(json!({"operation_id":id, "area_id":area_id, "status":operation.state}))
+		.await
+}
+
+fn preview(observed: &Value, read_bytes: usize) -> Result<Value> {
+	let bytes = STANDARD
+		.decode(observed["stdout"].as_str().unwrap_or_default())
+		.map_err(|_| Error::Invalid("invalid runner output preview".into()))?;
+	if bytes.len() > 16384 {
+		return Err(Error::Invalid("runner preview limit".into()));
+	}
+	let mut start = bytes.len().saturating_sub(read_bytes);
+	while !super::projection::boundary(&bytes, start) {
+		start += 1;
+	}
+	let offset = observed["stdout_offset"]
+		.as_u64()
+		.unwrap_or(0)
+		.checked_add(start as u64)
+		.ok_or_else(|| Error::Invalid("invalid runner output offset".into()))?;
+	let preview = &bytes[start..];
+	Ok(json!({
+	"preview": String::from_utf8_lossy(preview),
+	"preview_bytes": STANDARD.encode(preview),
+	"preview_offset": offset,
+	"truncated": observed["truncated"],
+	}))
 }
 
 async fn upload_inputs(

@@ -7,6 +7,7 @@ use crate::{
 	federation::Federation,
 	registry::EntityRef,
 };
+use aidash_domain::capabilities::operations::OperationState;
 use reinhardt::query::{Alias, Expr, Order, PostgresQueryBuilder};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -1023,15 +1024,31 @@ pub(crate) async fn operation_history(
 	QueryInput(page): QueryInput<Page>,
 ) -> Result<OperationPage> {
 	let (mut access, run) = run_access(&f, actor, id).await?;
-	let result=async {
-        let area=sessions::for_run(&mut access,&run).await?;
-        let rows:Vec<(Uuid,String,String)>={ let query_bind_1 = run.id; let query_bind_2 = area.id; let query_bind_3 = page.cursor.unwrap_or(Uuid::nil()); crate::database::native::query_as(&reinhardt::query::Query::select().columns(["id","kind","state"].map(Alias::new)).from(Alias::new("core_operations"))
-            .and_where(Expr::col(Alias::new("run_id")).eq(Expr::value(query_bind_1.to_owned())))
-            .and_where(Expr::col(Alias::new("area_id")).eq(Expr::value(query_bind_2.to_owned())))
-            .and_where(Expr::col(Alias::new("id")).gt(Expr::value(query_bind_3.to_owned()))).order_by(Alias::new("id"),Order::Asc).limit(33).to_string(PostgresQueryBuilder)).columns(&["id", "kind", "state"]).fetch_all(&mut **access.tx).await? };
-        let cursor=if rows.len()==33 {Some(rows[31].0)}else{None};
-        Ok(json!({"items":rows.into_iter().take(32).map(|(id,kind,status)|json!({"operation_id":id,"kind":kind,"status":status})).collect::<Vec<_>>(),"next_cursor":cursor}))
-    }.await;
+	let result = async {
+		let area = sessions::for_run(&mut access, &run).await?;
+		let rows: Vec<(Uuid, String, OperationState)> = crate::database::native::query_as(
+			&reinhardt::query::Query::select()
+				.columns(["id", "kind", "state"].map(Alias::new))
+				.from(Alias::new("core_operations"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("area_id").eq(Expr::value(area.id)))
+				.and_where(Expr::col("id").gt(Expr::value(page.cursor.unwrap_or(Uuid::nil()))))
+				.order_by(Alias::new("id"), Order::Asc)
+				.limit(33)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["id", "kind", "state"])
+		.fetch_all(&mut **access.tx)
+		.await?;
+		let cursor = (rows.len() == 33).then(|| rows[31].0);
+		let items = rows
+			.into_iter()
+			.take(32)
+			.map(|(id, kind, status)| json!({"operation_id":id,"kind":kind,"status":status}))
+			.collect::<Vec<_>>();
+		Ok(json!({"items":items,"next_cursor":cursor}))
+	}
+	.await;
 	typed(access.finish(result).await?)
 }
 

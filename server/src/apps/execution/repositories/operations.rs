@@ -1,6 +1,7 @@
 //! Operation records and fenced updates retain the original database expressions.
 use crate::apps::execution::capabilities::services::sessions;
 use crate::{Error, Result, authorization::access::Access};
+use aidash_domain::capabilities::operations::OperationState;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 	SimpleExpr,
@@ -18,7 +19,7 @@ pub(crate) struct Operation {
 	pub subjects: Value,
 	pub digest: String,
 	pub kind: String,
-	pub state: String,
+	pub state: OperationState,
 	pub epoch: i64,
 	pub generation: i64,
 	pub revision: i64,
@@ -119,7 +120,7 @@ pub(crate) async fn set_area(access: &mut Access, id: Uuid, state: &str, epoch: 
 pub(crate) async fn persist(access: &mut Access, operation: &Operation) -> Result<()> {
 	{
 		let query_bind_1 = operation.id;
-		let query_bind_2 = &operation.state;
+		let query_bind_2 = operation.state.as_str();
 		let query_bind_3 = &operation.result;
 		let query_bind_4 = &operation.runner_instance;
 		let query_bind_5 = operation.revision;

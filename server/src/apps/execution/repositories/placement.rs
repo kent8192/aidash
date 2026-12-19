@@ -10,6 +10,7 @@ use crate::{
 use aidash_application::{
 	ports::capabilities::pod_operations::PodOperation, tenancy::TenancyScope,
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{RunControl, run_state::PlacementWait};
 use chrono::{DateTime, Utc};
 use reinhardt::{
@@ -193,7 +194,7 @@ pub(crate) fn command_identity(op: &PodOperation) -> Condition {
 		.add(Expr::col("generation").eq(Expr::value(op.generation)))
 		.add(Expr::col("kind").eq(op.kind.clone()))
 		.add(Expr::col("input").eq(Expr::value(op.input.clone())))
-		.add(Expr::col("state").eq("prepared"))
+		.add(Expr::col("state").eq(OperationState::Prepared.as_str()))
 		.add(Expr::col("result").eq(Expr::value(op.result.clone())))
 }
 
@@ -201,7 +202,7 @@ pub(crate) fn command_identity(op: &PodOperation) -> Condition {
 /// can advance its exact observed result. A late attempt cannot re-arm it.
 pub(crate) async fn defer_command(store: &Store, op: &PodOperation, space: Uuid) -> Result<()> {
 	let previous = command_wait(&op.result)?;
-	if op.state != "prepared" || op.input["scratch_space_id"] != space.to_string() {
+	if op.state != OperationState::Prepared || op.input["scratch_space_id"] != space.to_string() {
 		return Err(Error::Conflict(
 			"placement no longer matches the prepared command".into(),
 		));

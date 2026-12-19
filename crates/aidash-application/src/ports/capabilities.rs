@@ -55,7 +55,7 @@ pub trait OperationControlScope: Send {
 	async fn load(
 		&mut self,
 		id: Uuid,
-	) -> Result<aidash_domain::capabilities::operations::OperationState>;
+	) -> Result<aidash_domain::capabilities::operations::OperationScope>;
 	fn apply_cancellation(
 		&mut self,
 		change: aidash_domain::capabilities::operations::Cancellation,

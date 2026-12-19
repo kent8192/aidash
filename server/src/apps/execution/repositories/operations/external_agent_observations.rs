@@ -1,22 +1,23 @@
 //! Operational metadata for a committed External Agent state transition.
 
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::capabilities::operations::reconciliation::Snapshot;
 use uuid::Uuid;
 
 pub(super) fn phase(operation: &Snapshot) -> &'static str {
-	match operation.state.as_str() {
-		"prepared" => "prepared",
-		"submitted" => "submitted",
-		"running" => match operation.result["status"].as_str() {
+	match operation.state {
+		OperationState::Prepared => "prepared",
+		OperationState::Submitted => "submitted",
+		OperationState::Running => match operation.result["status"].as_str() {
 			Some("authentication_required") => "waiting_for_sign_in",
 			Some("uncertain") => "recovering_history",
 			_ => "running",
 		},
-		"cancelling" => "cancelling",
-		"completed" => "completed",
-		"cancelled" | "withdrawn" => "interrupted",
-		"uncertain" => "unknown",
-		"failed" => match operation.result["status"].as_str() {
+		OperationState::Cancelling => "cancelling",
+		OperationState::Completed => "completed",
+		OperationState::Cancelled | OperationState::Withdrawn => "interrupted",
+		OperationState::Uncertain => "unknown",
+		OperationState::Failed => match operation.result["status"].as_str() {
 			Some("allowance_exhausted") => "allowance_exhausted",
 			Some("authenticated") => "signed_in",
 			Some("authentication_required") => "sign_in_required",
@@ -25,7 +26,6 @@ pub(super) fn phase(operation: &Snapshot) -> &'static str {
 			}
 			_ => "failed",
 		},
-		_ => "unreported",
 	}
 }
 

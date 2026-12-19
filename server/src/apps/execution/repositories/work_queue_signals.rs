@@ -9,6 +9,7 @@
 //! them is stable for as long as the Run lives.
 use crate::Result;
 use crate::database::native::{Decode, Executor, Transaction};
+use aidash_domain::capabilities::operations::OperationState;
 use chrono::{DateTime, Duration, Utc};
 use reinhardt::db::orm::execution::convert_values;
 use reinhardt::query::{
@@ -311,7 +312,7 @@ pub(crate) async fn queue_signals(
 		.from_as("core_operations", "op")
 		.and_where(Expr::col(("op", "tenant")).equals(("a", "tenant")))
 		.and_where(Expr::col(("op", "run_id")).equals(("a", "id")))
-		.and_where(Expr::col(("op", "state")).eq("prepared"))
+		.and_where(Expr::col(("op", "state")).eq(OperationState::Prepared.as_str()))
 		.and_where(Expr::cust("op.result->'placement_wait' IS NOT NULL"))
 		.to_owned();
 	let mut delayed = Query::select();

@@ -16,7 +16,11 @@ import external_agent_files as files
 from runner_journal import Rejected, identity, save, sync_directory
 
 HARNESS = {'claude_code', 'codex', 'antigravity'}
-TERMINAL = {'completed', 'failed', 'cancelled', 'uncertain'}
+# Keep the legacy /v3 status projection for older servers and journal readers.
+# New servers derive operation finality from the physical dispatch fact.
+LEGACY_STATUS = {'fenced_before_send': 'cancelled', 'interrupted_before_send': 'failed',
+                 'lost_reply': 'uncertain', 'received_reply': 'completed'}
+TERMINAL = set(LEGACY_STATUS.values())
 MAX_REQUEST = 1024 * 1024
 MAX_REPLY = 8 * 1024 * 1024
 MAX_HISTORY = 4 * 1024 * 1024
@@ -31,6 +35,10 @@ HISTORY_METHODS = {'session/prompt', 'session/update', 'session/request_permissi
 LABEL = 'aidash-external-agent'
 ADAPTERS = '/opt/aidash/adapters/node_modules/.bin'
 SIGN_IN_SCRIPT = '/opt/aidash/account_sign_in.py'
+
+
+def receipt(fact, **fields):
+    return {'dispatch_fact': fact, 'status': LEGACY_STATUS[fact], **fields}
 
 
 def canonical(value):
@@ -342,7 +350,7 @@ class ExternalAgentJobs:
 
     @staticmethod
     def public(record):
-        view = {key: record[key] for key in ('operation_id', 'status', 'reply', 'error', 'artifacts', 'artifacts_error') if key in record}
+        view = {key: record[key] for key in ('operation_id', 'status', 'dispatch_fact', 'reply', 'error', 'artifacts', 'artifacts_error') if key in record}
         # Only the requests still waiting for the server's answer.
         pending = [entry for entry in record.get('permissions', []) if entry['state'] == 'pending']
         if pending and record['status'] not in TERMINAL:
@@ -544,7 +552,7 @@ class ExternalAgentJobs:
             operation = identity(operation)
             if not (self.root / (operation + '.json')).exists():
                 # Fence a delayed submission before reporting that it never ran.
-                record = {'operation_id': operation, 'digest': None, 'status': 'cancelled',
+                record = {'operation_id': operation, 'digest': None, **receipt('fenced_before_send'),
                           'cancel': True, 'finished_at': time.time()}
                 self.write(record)
                 return self.public(record)
@@ -553,7 +561,7 @@ class ExternalAgentJobs:
                     or record['status'] == 'accepted' and self.profile_owners.get(record['profile']) != operation):
                 self.remove_queued(record['profile'], operation)
                 self.transient_gateways.pop(operation, None)
-                record.update(status='cancelled', cancel=True, finished_at=time.time())
+                record.update(**receipt('fenced_before_send'), cancel=True, finished_at=time.time())
                 record.pop('job', None)
                 record.pop('screen_token', None)
                 self.write(record)
@@ -756,7 +764,7 @@ class ExternalAgentJobs:
         with self.lock:
             gateway = self.transient_gateways.get(operation)
         if record.get('requires_gateway') and gateway is None:
-            return {'status': 'failed', 'error': 'External Agent gateway credentials unavailable'}
+            return receipt('interrupted_before_send', error='External Agent gateway credentials unavailable')
         name = self.pod_name(operation)
         self.ensure_profile(record['profile'])
         self.runner.kube(['create', '-f', '-'], canonical(self.manifest(record)))
@@ -768,7 +776,7 @@ class ExternalAgentJobs:
         with self.lock:
             record = self.read(operation)
             if record['cancel']:
-                return {'status': 'cancelled'}
+                return receipt('fenced_before_send')
             record['status'] = 'dispatching'
             self.write(record)
         command = ['exec', '-i', name, '-c', 'acp', '--']
@@ -806,8 +814,8 @@ class ExternalAgentJobs:
             result = self.runner.kube(command, worker_input(request), timeout=timeout, check=False)
             reply = json.loads(result.stdout) if not result.returncode and len(result.stdout) <= MAX_REPLY else None
         if not isinstance(reply, dict) or not isinstance(reply.get('status'), str):
-            return {'status': 'uncertain', 'error': 'ACP worker exit or reply could not be confirmed'}
-        outcome = {'status': 'completed', 'reply': reply}
+            return receipt('lost_reply', error='ACP worker exit or reply could not be confirmed')
+        outcome = receipt('received_reply', reply=reply)
         if reply['status'] == 'stopped' and reply.get('reason') != 'cancelled':
             try:
                 artifacts = self.collect(name, record)
@@ -843,19 +851,19 @@ class ExternalAgentJobs:
             if previous != 'accepted':
                 # Only the dispatching state may have sent a prompt. Observe
                 # and retire a previously created Pod without rerunning it.
-                status = 'failed' if previous == 'starting' else 'uncertain'
-                outcome = record.get('outcome', {'status': status, 'error': 'ACP job interrupted before settlement'})
+                fact = 'interrupted_before_send' if previous == 'starting' else 'lost_reply'
+                outcome = record.get('outcome', receipt(fact, error='ACP job interrupted before settlement'))
             elif record['cancel']:
-                outcome = {'status': 'cancelled'}
+                outcome = receipt('fenced_before_send')
             elif record['status'] == 'starting':
                 try:
                     outcome = self.dispatch(record)
                 except (KeyError, RuntimeError, ValueError, OSError, Rejected, subprocess.SubprocessError):
                     dispatched = self.read(operation)['status'] == 'dispatching'
-                    outcome = {'status': 'uncertain' if dispatched else 'failed',
-                               'error': 'ACP dispatch interrupted' if dispatched else 'ACP sandbox unavailable'}
+                    outcome = receipt('lost_reply' if dispatched else 'interrupted_before_send',
+                                      error='ACP dispatch interrupted' if dispatched else 'ACP sandbox unavailable')
             else:
-                outcome = {'status': 'failed', 'error': 'Runner isolation is not proven'}
+                outcome = receipt('interrupted_before_send', error='Runner isolation is not proven')
             with self.lock:
                 record = self.read(operation)
                 record.update(status='retiring', outcome=outcome)

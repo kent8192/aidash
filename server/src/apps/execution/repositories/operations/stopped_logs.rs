@@ -5,6 +5,7 @@ use aidash_application::{
 	ports::capabilities::processing::ReceiptOutputScope,
 	tenancy::{DeploymentScopeReason, TenancyScope},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::capabilities::operations::{processing::Receipt, reconciliation::Limits};
 use async_trait::async_trait;
 use reinhardt::query::{
@@ -29,7 +30,7 @@ fn bound(operation: &Operation, receipt: &Receipt) -> bool {
 		&& operation.runner_instance.is_some()
 		// A Node cancellation withdrawal keeps its outcome while adopting the
 		// stopped output the Runner retained as `uncertain`.
-		&& matches!(operation.state.as_str(), "uncertain" | "withdrawn")
+		&& matches!(operation.state, OperationState::Uncertain | OperationState::Withdrawn)
 		&& operation.result["termination_confirmed"] == true
 }
 pub(super) async fn begin<'a>(

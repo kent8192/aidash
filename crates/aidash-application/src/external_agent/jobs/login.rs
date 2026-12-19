@@ -6,6 +6,7 @@ use crate::{
 		reconciliation::OperationReconciliationRepository, runner::RunnerTransport,
 	},
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	capabilities::operations::reconciliation::Snapshot,
 	external_agent::{
@@ -57,14 +58,14 @@ impl Login {
 				if !state_matches(&operation, expected, current_cancelling, cancelling) {
 					return Ok(());
 				}
-				let before = operation.state.clone();
+				let before = operation.state;
 				if !cancelling && let Some(request) = self.request {
 					scope
 						.close_external_agent_sign_in(request, signed_in)
 						.await?;
 				}
 				finish(&mut operation, signed_in, cancelling, true);
-				persist(&mut *scope, &operation, &before).await
+				persist(&mut *scope, &mut operation, before).await
 			}
 			.await;
 			return scope.finish(outcome).await;
@@ -133,10 +134,10 @@ impl Login {
 			if !state_matches(&operation, expected, current_cancelling, cancelling) {
 				return Ok(());
 			}
-			let before = operation.state.clone();
+			let before = operation.state;
 			if matches!(observed.state, State::Absent) {
 				finish(&mut operation, false, cancelling, false);
-				return persist(&mut *scope, &operation, &before).await;
+				return persist(&mut *scope, &mut operation, before).await;
 			}
 			if let Some(harness_raw) = &open_sign_in_harness {
 				let request = scope
@@ -145,7 +146,7 @@ impl Login {
 				self.request = Some(request);
 			}
 			operation.result["login"] = serde_json::to_value(&self)?;
-			persist(&mut *scope, &operation, &before).await
+			persist(&mut *scope, &mut operation, before).await
 		}
 		.await;
 		scope.finish(outcome).await
@@ -158,7 +159,11 @@ fn finish(
 	cancelling: bool,
 	termination_confirmed: bool,
 ) {
-	operation.state = if cancelling { "cancelled" } else { "failed" }.into();
+	operation.state = if cancelling {
+		OperationState::Cancelled
+	} else {
+		OperationState::Failed
+	};
 	operation.result["status"] = json!(if cancelling {
 		"cancelled"
 	} else if signed_in {

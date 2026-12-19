@@ -5,6 +5,7 @@ use crate::{
 	Result, apps::execution::activation::repositories::scheduling::requirements_covered,
 	database::native::query,
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::run_state::PersistedCapability;
 use aidash_domain::topology::work_queue::{QueueItemStatus, WorkQueueSummary};
 use chrono::{DateTime, Utc};
@@ -48,7 +49,7 @@ fn selection(command: bool, idle: bool) -> SelectStatement {
 				Expr::cust("o.result->'placement_wait'"),
 				Alias::new("placement"),
 			)
-			.and_where(Expr::col(("o", "state")).eq("prepared"))
+			.and_where(Expr::col(("o", "state")).eq(OperationState::Prepared.as_str()))
 			.and_where(Expr::cust("o.result->'placement_wait' IS NOT NULL"));
 	} else {
 		select

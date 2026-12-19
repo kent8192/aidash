@@ -225,7 +225,7 @@ impl OperationWithdrawalScope for Scope {
 			digest: self.operation.digest.clone(),
 			runner_instance: self.operation.runner_instance.clone(),
 			kind: self.operation.kind.clone(),
-			state: self.operation.state.clone(),
+			state: self.operation.state,
 			result: self.operation.result.clone(),
 			epoch: self.operation.epoch,
 			generation: self.operation.generation,
@@ -242,7 +242,7 @@ impl OperationWithdrawalScope for Scope {
 
 		{
 			let query_bind_1 = operation.id;
-			let query_bind_2 = change.state;
+			let query_bind_2 = change.state.as_str();
 			let query_bind_3 = change.result;
 			crate::database::native::query(
 				&Query::update()

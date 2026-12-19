@@ -1893,7 +1893,8 @@ class Runner(AllocationJournal):
                 self.refuse_undelivered(operation, refusal)
             record = self.get(operation)
             if record["status"] == "awaiting_files":
-                record = self.update(operation, status="cancelled", cancel_requested=True, termination_confirmed=True)
+                record = self.update(operation, status="cancelled", cancel_requested=True, executed=False,
+                                     termination_confirmed=True)
             elif record["status"] == "uncertain" and not record["termination_confirmed"]:
                 record = self.update(operation, status="cancelling", cancel_requested=True)
                 self.start(operation)

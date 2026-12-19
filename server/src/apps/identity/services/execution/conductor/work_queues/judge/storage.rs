@@ -18,6 +18,7 @@ use crate::{Error, Result};
 use aidash_application::ports::capabilities::execution_pod::{
 	ExecutionPodError, ExecutionPodErrorCode, ExecutionPodRuntime as _, FileManifestRequest,
 };
+use aidash_domain::capabilities::operations::OperationState;
 use aidash_domain::{
 	Run,
 	context::ContextEvent,
@@ -129,7 +130,7 @@ struct JournalRecord {
 
 #[derive(Debug, Clone)]
 struct WriteOperationInfo {
-	state: String,
+	state: OperationState,
 	updated_at: DateTime<Utc>,
 }
 
@@ -532,19 +533,20 @@ async fn load_write_operations(access: &mut Access, run: &Run) -> Result<Vec<Wri
 		.all_with_executor(&mut **access.tx)
 		.await
 		.map_err(err)?;
-	Ok(rows
-		.into_iter()
+	rows.into_iter()
 		.filter(|op| {
 			matches!(
 				op.kind.as_str(),
 				"shell" | "code_interpreter" | "document_create"
 			)
 		})
-		.map(|op| WriteOperationInfo {
-			state: op.state,
-			updated_at: op.updated_at,
+		.map(|op| {
+			Ok(WriteOperationInfo {
+				state: op.state.parse()?,
+				updated_at: op.updated_at,
+			})
 		})
-		.collect())
+		.collect()
 }
 
 fn verify_participant_read_back(
@@ -618,12 +620,15 @@ fn has_concurrent_or_later_write(
 ) -> bool {
 	ops.iter().any(|op| {
 		if matches!(
-			op.state.as_str(),
-			"submitted" | "running" | "cancelling" | "uncertain"
+			op.state,
+			OperationState::Submitted
+				| OperationState::Running
+				| OperationState::Cancelling
+				| OperationState::Uncertain
 		) {
 			return true;
 		}
-		if op.state == "prepared" {
+		if op.state == OperationState::Prepared {
 			return false;
 		}
 		last_read_at.is_some_and(|read_at| op.updated_at > read_at)
@@ -1302,7 +1307,7 @@ mod tests {
 			read_time,
 		)];
 		let later_op = vec![WriteOperationInfo {
-			state: "completed".into(),
+			state: OperationState::Completed,
 			updated_at: read_time + chrono::Duration::seconds(1),
 		}];
 		assert!(
@@ -1310,7 +1315,7 @@ mod tests {
 				.is_none()
 		);
 		let active_op = vec![WriteOperationInfo {
-			state: "running".into(),
+			state: OperationState::Running,
 			updated_at: read_time - chrono::Duration::seconds(5),
 		}];
 		assert!(

@@ -1,4 +1,5 @@
 //! Reinhardt Query output for the Goal and Completion Message cutover.
+use aidash_domain::capabilities::operations::OperationState;
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
@@ -50,9 +51,12 @@ pub(crate) fn execution() -> String {
 		.to_string(PostgresQueryBuilder);
 	let checks = Query::update()
 		.table(Alias::new("core_operations"))
-		.value_expr(Alias::new("state"), Expr::value("cancelled"))
+		.value_expr(
+			Alias::new("state"),
+			Expr::value(OperationState::Cancelled.as_str()),
+		)
 		.and_where(Expr::col("kind").eq("verification"))
-		.and_where(Expr::col("state").is_in(["prepared", "submitted", "running", "cancelling"]))
+		.and_where(Expr::col("state").is_in(OperationState::ACTIVE.map(OperationState::as_str)))
 		.to_string(PostgresQueryBuilder);
 	let reads = Query::delete()
 		.from_table(Alias::new("authorization_run_reads"))
