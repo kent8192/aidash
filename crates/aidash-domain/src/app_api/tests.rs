@@ -199,6 +199,8 @@ fn notification_validators_accept_safe_relative_links_and_reject_unsafe_ones() {
 		"javascript:alert(1)",
 		"//evil.example/x",
 		"/foo\\bar",
+		"/foo%5cbar",
+		"/foo%5Cbar",
 		"/foo bar",
 		"/foo:bar",
 		"/foo\nbar",

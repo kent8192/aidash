@@ -284,6 +284,15 @@ pub fn validate_notification_link(link: &str) -> Result<String> {
 		));
 	}
 	// Reject percent-encoded backslashes or leading scheme-like prefixes before query/hash.
+	if link
+		.as_bytes()
+		.windows(3)
+		.any(|window| window.eq_ignore_ascii_case(b"%5c"))
+	{
+		return Err(Error::Invalid(
+			"notification link must not contain percent-encoded backslashes".into(),
+		));
+	}
 	let path_only = link.split(['?', '#']).next().unwrap_or(link);
 	if path_only.contains(':') {
 		return Err(Error::Invalid(
