@@ -265,8 +265,20 @@ export interface RecordBatchOptions extends CollectionTargetOptions {
 export interface AidashDataQueryOptions {
   node?: string;
   filter?: JsonObject;
+  sort?: SortSpec[];
   limit?: number;
   offset?: number;
+  selection?: string;
+}
+
+/** Options for `data.drive`. */
+export interface AidashDriveQueryOptions extends AidashDataQueryOptions {
+  version?: number;
+}
+
+/** Options for `data.people`. */
+export interface AidashPeopleOptions {
+  node?: string;
   selection?: string;
 }
 
@@ -279,6 +291,7 @@ export interface AidashSettingsOptions {
 /** Options for `data.driveContent` and `data.driveContentStream`. */
 export interface DriveContentOptions {
   node?: string;
+  version?: number;
 }
 
 /** Options for `events.send`. */

@@ -22,6 +22,8 @@ import type {
   AggregateRow,
   AggregateSpec,
   AidashDataQueryOptions,
+  AidashDriveQueryOptions,
+  AidashPeopleOptions,
   AidashSettingsOptions,
   BatchOpOutcome,
   CollectionTargetOptions,
@@ -84,8 +86,49 @@ deletedBy
 purgeAfter
 `;
 
-const DEFAULT_PAGE_SELECTION = "items total limit offset";
-const DEFAULT_OBJECT_SELECTION = "data";
+const DEFAULT_TASKS_SELECTION =
+  "items { id threadId node threadTitle cardNumber parentId title status kanbanColumn assignedAgent createdBy startedByDuty deadline createdAt updatedAt } total limit offset";
+const DEFAULT_RUNS_SELECTION =
+  "items { id taskId threadId node agentId agentVersion status control startedAt endedAt costNanocredits unpricedCalls outputs { kind id } outputsHidden } total limit offset";
+const DEFAULT_DRIVE_SELECTION =
+  "files { id driveId node path version size mediaType digest indexed contentUrl } total limit offset versions { id driveId node version author taskId createdAt }";
+const DEFAULT_PEOPLE_SELECTION =
+  "members { subject displayName avatarUrl nodeRoles isTenantAdministrator } agents { node id version name description }";
+const DEFAULT_DUTIES_SELECTION =
+  "items { id node threadId name enabled halt requester triggers { id kind fromNode node topic collectionName whileBusy schedule timeZone everySeconds } firings { id triggerId source occurredAt outcome taskId runId } } total limit offset";
+const DEFAULT_DECISIONS_SELECTION =
+  "items { id kind node cardThreadId cardNumber waitingSince waitingSeconds link } total limit offset";
+const DEFAULT_SPEND_SELECTION =
+  "items { id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits spentNanocredits unpricedCalls standing windowStart nextReset } total limit offset";
+const DEFAULT_SETTINGS_SELECTION =
+  "viewer { subject displayName timeZone locale } tenant { name label defaultTimeZone } nodes { name label isDefault defaultTimeZone } budgets { id scopeKind scopeRef period softLimitNanocredits hardLimitNanocredits standing }";
+
+function validateNonNegativeInt(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new AidashError(`${name} must be a non-negative integer`, {
+      code: "INVALID",
+    });
+  }
+  return value;
+}
+
+function driveContentParams(
+  path: string,
+  options: DriveContentOptions,
+): Record<string, string | undefined> {
+  if (!path) {
+    throw new AidashError("path is required", { code: "INVALID" });
+  }
+  const client = getClient();
+  const params: Record<string, string | undefined> = {
+    node: client.resolveNode(options.node, true),
+    path,
+  };
+  if (options.version !== undefined) {
+    params.version = String(validateNonNegativeInt(options.version, "version"));
+  }
+  return params;
+}
 
 function collectionVars(
   collection: string | undefined,
@@ -111,8 +154,8 @@ function collectionVars(
 
 async function queryDataKind(
   field: string,
-  options: AidashDataQueryOptions = {},
-  defaultSelection = DEFAULT_PAGE_SELECTION,
+  options: AidashDriveQueryOptions,
+  defaultSelection: string,
 ): Promise<unknown> {
   const client = getClient();
   const node = client.resolveNode(options.node, false);
@@ -124,10 +167,20 @@ async function queryDataKind(
     callArgs.push("node: $node");
     variables.node = node;
   }
+  if (options.version !== undefined) {
+    argDefs.push("$version: Int");
+    callArgs.push("version: $version");
+    variables.version = validateNonNegativeInt(options.version, "version");
+  }
   if (options.filter !== undefined) {
     argDefs.push("$filter: JSON");
     callArgs.push("filter: $filter");
     variables.filter = options.filter;
+  }
+  if (options.sort !== undefined) {
+    argDefs.push("$sort: [SortSpecInput!]");
+    callArgs.push("sort: $sort");
+    variables.sort = options.sort;
   }
   if (options.limit !== undefined) {
     argDefs.push("$limit: Int");
@@ -529,35 +582,34 @@ export const records = {
 /** Unified `aidash.data` namespace: `records` plus the 8 read-only Aidash data kinds. */
 export const data = {
   records,
-  tasks: (options?: AidashDataQueryOptions) => queryDataKind("tasks", options),
-  runs: (options?: AidashDataQueryOptions) => queryDataKind("runs", options),
-  drive: (options?: AidashDataQueryOptions) => queryDataKind("drive", options),
+  tasks: (options: AidashDataQueryOptions = {}) =>
+    queryDataKind("tasks", options, DEFAULT_TASKS_SELECTION),
+  runs: (options: AidashDataQueryOptions = {}) =>
+    queryDataKind("runs", options, DEFAULT_RUNS_SELECTION),
+  drive: (options: AidashDriveQueryOptions = {}) =>
+    queryDataKind("drive", options, DEFAULT_DRIVE_SELECTION),
   async driveContent(
-    versionId: string,
+    path: string,
     options: DriveContentOptions = {},
   ): Promise<Uint8Array> {
-    if (!versionId) {
-      throw new AidashError("versionId is required", { code: "INVALID" });
-    }
+    const params = driveContentParams(path, options);
     const client = getClient();
-    const response = await client.getContentResponse("/api/app/drive/content", {
-      version_id: versionId,
-      node: client.resolveNode(options.node, false),
-    });
+    const response = await client.getContentResponse(
+      "/api/app/drive/content",
+      params,
+    );
     return new Uint8Array(await response.arrayBuffer());
   },
   async driveContentStream(
-    versionId: string,
+    path: string,
     options: DriveContentOptions = {},
   ): Promise<ReadableStream<Uint8Array>> {
-    if (!versionId) {
-      throw new AidashError("versionId is required", { code: "INVALID" });
-    }
+    const params = driveContentParams(path, options);
     const client = getClient();
-    const response = await client.getContentResponse("/api/app/drive/content", {
-      version_id: versionId,
-      node: client.resolveNode(options.node, false),
-    });
+    const response = await client.getContentResponse(
+      "/api/app/drive/content",
+      params,
+    );
     if (!response.body) {
       throw new AidashError("empty response body from drive content endpoint", {
         code: "INVALID_RESPONSE",
@@ -565,15 +617,24 @@ export const data = {
     }
     return response.body;
   },
-  people: (options?: AidashDataQueryOptions) =>
-    queryDataKind("people", options),
-  duties: (options?: AidashDataQueryOptions) =>
-    queryDataKind("duties", options),
-  decisions: (options?: AidashDataQueryOptions) =>
-    queryDataKind("decisions", options),
-  spend: (options?: AidashDataQueryOptions) => queryDataKind("spend", options),
+  people: (options: AidashPeopleOptions = {}) =>
+    queryDataKind(
+      "people",
+      { node: options.node, selection: options.selection },
+      DEFAULT_PEOPLE_SELECTION,
+    ),
+  duties: (options: AidashDataQueryOptions = {}) =>
+    queryDataKind("duties", options, DEFAULT_DUTIES_SELECTION),
+  decisions: (options: AidashDataQueryOptions = {}) =>
+    queryDataKind("decisions", options, DEFAULT_DECISIONS_SELECTION),
+  spend: (options: AidashDataQueryOptions = {}) =>
+    queryDataKind("spend", options, DEFAULT_SPEND_SELECTION),
   settings: (options: AidashSettingsOptions = {}) =>
-    queryDataKind("settings", options, DEFAULT_OBJECT_SELECTION),
+    queryDataKind(
+      "settings",
+      { node: options.node, selection: options.selection },
+      DEFAULT_SETTINGS_SELECTION,
+    ),
 };
 
 /** Event publishing and scheduling operations matching `emitEvent` / `cancelEvent`. */

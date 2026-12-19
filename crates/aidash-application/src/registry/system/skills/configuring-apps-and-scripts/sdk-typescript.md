@@ -48,10 +48,12 @@ Pass either `collection` or `collectionId`, never both. Explicit type literals i
 
 The 8 read-only Aidash data kinds sit beside `records` under `data`:
 
-- `data.tasks(options?)`, `data.runs(options?)`, `data.drive(options?)`, `data.people(options?)`, `data.duties(options?)`, `data.decisions(options?)`, `data.spend(options?)` — Accept `{ node?, filter?, limit?, offset?, selection? }`.
-- `data.driveContent(versionId, { node? }?): Promise<Uint8Array>` — Fetches bytes from `/api/app/drive/content` (effect: `aidash:drive`).
-- `data.driveContentStream(versionId, { node? }?): Promise<ReadableStream<Uint8Array>>` — Streams Drive bytes without buffering > 16 MiB in memory (effect: `aidash:drive`).
-- `data.settings({ node?, selection? }?)` — Allowlisted settings (effect: `aidash:settings`).
+- `data.tasks(options?)`, `data.runs(options?)`, `data.duties(options?)`, `data.decisions(options?)`, `data.spend(options?)` — Accept `{ node?, filter?, sort?, limit?, offset?, selection? }`.
+- `data.drive(options?)` — Accepts `{ node?, version?, filter?, sort?, limit?, offset?, selection? }`.
+- `data.people({ node?, selection? }?)` — Reads member display info and approved Agents (effect: `aidash:people`).
+- `data.driveContent(path, { node?, version? }?): Promise<Uint8Array>` — Fetches bytes from `/api/app/drive/content` (requires `path` and resolved `node`; optional non-negative integer `version`; effect: `aidash:drive`).
+- `data.driveContentStream(path, { node?, version? }?): Promise<ReadableStream<Uint8Array>>` — Streams Drive bytes without buffering > 16 MiB in memory (requires `path` and resolved `node`; optional non-negative integer `version`; effect: `aidash:drive`).
+- `data.settings({ node?, selection? }?)` — Allowlisted viewer, Tenant, and Node settings (effect: `aidash:settings`).
 
 ## `events`
 
