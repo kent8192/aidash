@@ -375,9 +375,7 @@ pub fn narrow_effects_for_method(effects: &DeclaredEffects, read_only: bool) -> 
 			.filter(|effect| {
 				matches!(
 					effect,
-					DeclaredEffect::None
-						| DeclaredEffect::RecordsRead
-						| DeclaredEffect::AidashData(_)
+					DeclaredEffect::RecordsRead | DeclaredEffect::Aidash(_)
 				)
 			})
 			.cloned(),
@@ -396,30 +394,9 @@ pub fn verify_viewer_token(
 	token: &str,
 	now_ts: i64,
 ) -> Result<AppTokenClaims> {
-	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-	use hmac::{Hmac, Mac};
-	type HmacSha256 = Hmac<sha2::Sha256>;
-
-	let Some(rest) = token.strip_prefix(crate::apps::collections::scope_token::TOKEN_PREFIX) else {
-		return Err(Error::Unauthorized);
-	};
-	let (encoded_payload, encoded_tag) = rest.split_once('.').ok_or(Error::Unauthorized)?;
-	if encoded_tag.contains('.') {
-		return Err(Error::Unauthorized);
-	}
-	let payload = URL_SAFE_NO_PAD
-		.decode(encoded_payload)
-		.map_err(|_| Error::Unauthorized)?;
-	let tag = URL_SAFE_NO_PAD
-		.decode(encoded_tag)
-		.map_err(|_| Error::Unauthorized)?;
-	let mut mac = HmacSha256::new_from_slice(signing_key)
-		.map_err(|_| Error::Invalid("invalid viewer token signing key".into()))?;
-	mac.update(&payload);
-	mac.verify_slice(&tag).map_err(|_| Error::Unauthorized)?;
-	let claims: AppTokenClaims =
-		serde_json::from_slice(&payload).map_err(|_| Error::Unauthorized)?;
-	if claims.caller_kind != AppCallerKind::ViewerToken || claims.exp <= now_ts {
+	let claims =
+		crate::apps::collections::scope_token::verify_claims_at(signing_key, token, now_ts)?;
+	if claims.caller_kind != AppCallerKind::ViewerToken {
 		return Err(Error::Unauthorized);
 	}
 	Ok(claims)
@@ -1269,16 +1246,10 @@ pub async fn install_marketplace_package(
 			),
 			manifest_digest: validated.manifest_digest,
 			static_assets_b64,
+			bundled_tool_sources: tool_sources,
 			created_at: now,
 		};
 		repository::upsert_app_version(&mut **access.tx, &tenant, &stored).await?;
-		repository::register_bundled_script_tools(
-			&mut **access.tx,
-			&tenant,
-			&stored.manifest,
-			&tool_sources,
-		)
-		.await?;
 		Ok(())
 	}
 	.await;

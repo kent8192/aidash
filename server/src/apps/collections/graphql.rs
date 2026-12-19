@@ -1379,22 +1379,19 @@ impl QueryRoot {
 			let mut access = open_app_access(&gql.store, &gql.identity)
 				.await
 				.map_err(map_app_error)?;
-			let row = crate::apps::tenant_apps::repository::get_placement(
+			let row_res = crate::apps::tenant_apps::repository::get_placement(
 				&mut **access.tx,
 				&gql.identity.tenant,
 				placement_id,
 			)
-			.await
-			.map_err(map_app_error)?;
-			let _ = access.tx.commit().await;
-			if let Some(row) = row {
-				return Ok(Some(PlacementSettingsObject {
-					placement_id: Some(ID(row.id.to_string())),
-					node: row.node,
-					name: row.name,
-					settings: Json(row.settings),
-				}));
-			}
+			.await;
+			let row = access.finish(row_res).await.map_err(map_app_error)?;
+			return Ok(row.map(|row| PlacementSettingsObject {
+				placement_id: Some(ID(row.spec.id.to_string())),
+				node: row.spec.node.map(|node| node.to_string()),
+				name: row.spec.name,
+				settings: Json(row.spec.settings),
+			}));
 		}
 		let node = match placement {
 			aidash_domain::app_api::PlacementScope::Node { node, .. } => Some(node.to_string()),

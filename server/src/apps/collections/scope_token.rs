@@ -71,8 +71,8 @@ pub fn mint(f: &Federation, claims: &AppTokenClaims) -> Result<String> {
 	mint_with_key(&key, claims)
 }
 
-/// Verifies signature and expiration using an already-derived signing key.
-pub fn verify_with_key(key: &[u8], token: &str) -> Result<(SubjectIdentity, AppCallerScope)> {
+/// Verifies signature and expiration at `now_ts`, returning the raw [`AppTokenClaims`].
+pub fn verify_claims_at(key: &[u8], token: &str, now_ts: i64) -> Result<AppTokenClaims> {
 	if key.is_empty() {
 		return Err(Error::Unavailable(
 			"App API token signing key is not configured".into(),
@@ -105,9 +105,15 @@ pub fn verify_with_key(key: &[u8], token: &str) -> Result<(SubjectIdentity, AppC
 	if claims.tenant.trim().is_empty() || claims.subject.trim().is_empty() {
 		return Err(Error::Unauthorized);
 	}
-	if claims.exp <= Utc::now().timestamp() {
+	if claims.exp <= now_ts {
 		return Err(Error::Unauthorized);
 	}
+	Ok(claims)
+}
+
+/// Verifies signature and expiration using an already-derived signing key.
+pub fn verify_with_key(key: &[u8], token: &str) -> Result<(SubjectIdentity, AppCallerScope)> {
+	let claims = verify_claims_at(key, token, Utc::now().timestamp())?;
 	let identity = SubjectIdentity {
 		http_session: None,
 		credential_id: Uuid::nil(),

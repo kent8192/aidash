@@ -171,6 +171,12 @@ class CollectionViewManifestTest(unittest.TestCase):
         self.assertIn('sse-connect="/_aidash/events"', html)
         self.assertIn('hx-trigger="load, sse:data_change', html)
 
+        field_path_pattern = self.schema["$defs"]["fieldPath"]["pattern"]
+        self.assertNotIn(r"\u00", field_path_pattern)
+        self.assertIn(r"\x00-\x1f\x7f", field_path_pattern)
+        self.assertIsNotNone(re.search(field_path_pattern, "amount.total"))
+        self.assertIsNone(re.search(field_path_pattern, "bad\x00field"))
+
         css = STYLES_CSS_PATH.read_text(encoding="utf-8")
         for token in ("--background", "--foreground", "--surface", "--primary", "--border", "--b1", "--p"):
             self.assertIn(token, css)

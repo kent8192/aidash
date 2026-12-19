@@ -116,17 +116,17 @@ pub fn route(name: &str) -> Option<Route> {
 		),
 		"app_find" => (
 			"GET",
-			"/api/apps",
+			"/api/tenant-apps",
 			"Find built-in and Marketplace Tenant Apps available in this Tenant.",
 		),
 		"app_request" => (
 			"POST",
-			"/api/apps/requests",
-			"Request Marketplace approval for a Tenant App version.",
+			"/api/tenant-apps/install",
+			"Request Marketplace installation/approval for a Tenant App version.",
 		),
 		"app_place" => (
 			"POST",
-			"/api/apps/placements",
+			"/api/app-placements",
 			"Create, update, or remove an App Placement after validating its settings schema.",
 		),
 		"agent_create" | "agent_plugin_add" | "skill_add" => (

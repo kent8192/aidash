@@ -686,10 +686,11 @@ impl Gateway {
 					Alias::new("pod_host"),
 				])
 				.from(Alias::new("core_previews"))
-				.and_where(
-					Expr::col(Alias::new("kind"))
-						.is_in(["live", aidash_domain::preview::HANDOVER_KIND]),
-				)
+				.and_where(Expr::col(Alias::new("kind")).is_in([
+					"live",
+					aidash_domain::preview::HANDOVER_KIND,
+					aidash_domain::preview::APP_KIND,
+				]))
 				.and_where(Expr::col(Alias::new("label")).eq(Expr::value(label.as_str())))
 				.limit(1)
 				.to_string(PostgresQueryBuilder),
@@ -862,6 +863,9 @@ impl Gateway {
 		};
 		if resolved.kind == aidash_domain::preview::HANDOVER_KIND {
 			return self.handover_native(resolved, cookie).await.map(Some);
+		}
+		if resolved.kind == aidash_domain::preview::APP_KIND {
+			return Ok(None);
 		}
 		let live_id = resolved
 			.live_preview_id
@@ -1181,9 +1185,15 @@ impl application::Authority for Gateway {
 	) -> aidash_application::Result<Option<aidash_application::preview::AppProxyTarget>> {
 		use std::sync::LazyLock;
 		static BUILTINS: LazyLock<Vec<crate::apps::tenant_apps::builtins::BuiltinAppPackage>> =
-			LazyLock::new(|| {
-				crate::apps::tenant_apps::builtins::load_default_builtins().unwrap_or_default()
-			});
+			LazyLock::new(
+				|| match crate::apps::tenant_apps::builtins::load_default_builtins() {
+					Ok(apps) => apps,
+					Err(error) => {
+						tracing::warn!(%error, "failed to load built-in Tenant Apps");
+						Vec::new()
+					}
+				},
+			);
 		let signing_key = self.runtime.as_ref().and_then(|f| {
 			crate::apps::collections::scope_token::signing_key_from_seed(
 				&f.config.transaction_seed_key,
@@ -1191,12 +1201,16 @@ impl application::Authority for Gateway {
 			.ok()
 		});
 		let cdn_allowlist = crate::apps::tenant_apps::builtins::default_cdn_allowlist();
+		let runtime_adapter = crate::apps::tenant_apps::pod_runtime::default_runtime();
+		let pod_resolver = runtime_adapter.as_deref().map(|adapter| {
+			adapter as &dyn crate::apps::tenant_apps::preview_authority::AppPodResolver
+		});
 		crate::apps::tenant_apps::preview_authority::handle_app(
 			&self.store,
 			&self.domain,
 			signing_key.as_ref(),
 			&BUILTINS,
-			None,
+			pod_resolver,
 			&cdn_allowlist,
 			host,
 			cookie,
@@ -1212,9 +1226,15 @@ impl application::Authority for Gateway {
 	) -> aidash_application::Result<Option<aidash_application::preview::AppEventStream>> {
 		use std::sync::LazyLock;
 		static BUILTINS: LazyLock<Vec<crate::apps::tenant_apps::builtins::BuiltinAppPackage>> =
-			LazyLock::new(|| {
-				crate::apps::tenant_apps::builtins::load_default_builtins().unwrap_or_default()
-			});
+			LazyLock::new(
+				|| match crate::apps::tenant_apps::builtins::load_default_builtins() {
+					Ok(apps) => apps,
+					Err(error) => {
+						tracing::warn!(%error, "failed to load built-in Tenant Apps");
+						Vec::new()
+					}
+				},
+			);
 		let cdn_allowlist = crate::apps::tenant_apps::builtins::default_cdn_allowlist();
 		crate::apps::tenant_apps::preview_authority::handle_app_events(
 			&self.store,

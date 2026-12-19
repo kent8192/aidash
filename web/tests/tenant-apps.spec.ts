@@ -273,10 +273,13 @@ test("Apps rail menu lists Node and Tenant placements and toggles pin", async ({
   const menu = page.getByRole("dialog", { name: "Apps menu" });
   await expect(menu.getByText("Node apps")).toBeVisible();
   await expect(menu.getByText("Tenant apps")).toBeVisible();
-  await expect(menu.getByText("Invoices Queue")).toBeVisible();
-  await expect(menu.getByText("Shared Directory")).toBeVisible();
+  await expect(menu.getByText("Invoices Queue").first()).toBeVisible();
+  await expect(menu.getByText("Shared Directory").first()).toBeVisible();
 
-  await menu.getByRole("button", { name: "Pin: Invoices Queue" }).click();
+  await menu
+    .getByRole("button", { name: "Pin: Invoices Queue" })
+    .first()
+    .click();
   await expect
     .poll(() =>
       mutations.some(
@@ -370,7 +373,9 @@ test("Settings Apps switches Serving Version, toggles always_on, and warns on wi
   const { mutations } = await mockTenantAppsDashboard(page);
   await page.goto("/settings?view=apps");
 
-  await expect(page.getByText("Serving Version")).toBeVisible();
+  await expect(
+    page.getByText("Serving Version", { exact: true }),
+  ).toBeVisible();
   await page.locator("#tenant-app-serving-version").selectOption("2.0.0");
   await page.getByRole("button", { name: "Switch Serving Version" }).click();
   await expect
@@ -379,7 +384,7 @@ test("Settings Apps switches Serving Version, toggles always_on, and warns on wi
     )
     .toBe(true);
 
-  await page.getByRole("checkbox", { name: "Always on" }).check();
+  await page.getByRole("checkbox", { name: "Always on" }).click();
   await expect
     .poll(() => mutations.some((entry) => entry.path.endsWith("/always-on")))
     .toBe(true);

@@ -522,6 +522,39 @@ pub async fn call_script_tool(
 		)
 		.await?;
 		let loaded = extract_script_tool(&entry)?;
+		if scope.caller_kind == AppCallerKind::ViewerToken {
+			let Some(calling_version_id) = scope.app_version_id else {
+				return Err(Error::Forbidden);
+			};
+			let Some(bundled) = loaded.bundled_app.as_ref() else {
+				return Err(Error::Forbidden);
+			};
+			let expected_id =
+				crate::apps::tenant_apps::builtins::builtin_version_id(&bundled.id, &bundled.version);
+			if expected_id != calling_version_id {
+				let matched: Option<String> = native::query_scalar(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("registry"))
+						.and_where(Expr::col("tenant").eq(Expr::value(tenant.as_str())))
+						.and_where(Expr::col("kind").eq(Expr::value("app")))
+						.and_where(Expr::col("id").eq(Expr::value(bundled.id.as_str())))
+						.and_where(Expr::col("version").eq(Expr::value(bundled.version.as_str())))
+						.and_where(Expr::cust_with_values(
+							"metadata->>'version_id' = $1",
+							[reinhardt::db::backends::QueryValue::String(Some(Box::new(
+								calling_version_id.to_string(),
+							)))],
+						))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **access.tx)
+				.await?;
+				if matched.is_none() {
+					return Err(Error::Forbidden);
+				}
+			}
+		}
 		// #1657 d16: inline scripts cannot indirectly trigger disallowed effects through Declared Effects escalation?
 		// Approved Script tool versions declare their own effects and run under their own command credential;
 		// only inline calls must be listed in the Duty's allowed_script_tools (checked above).

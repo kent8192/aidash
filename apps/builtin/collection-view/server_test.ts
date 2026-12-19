@@ -20,7 +20,8 @@ function assertEquals<T>(actual: T, expected: T, message = ""): void {
 interface RecordedCall {
   query: string;
   variables: Record<string, unknown>;
-  token: string | null;
+  authorization: string | null;
+  viewerTokenHeader: string | null;
 }
 
 function makeMockFetch(
@@ -39,7 +40,8 @@ function makeMockFetch(
     calls.push({
       query: body.query,
       variables: body.variables ?? {},
-      token: headers.get("x-aidash-viewer-token"),
+      authorization: headers.get("authorization"),
+      viewerTokenHeader: headers.get("x-aidash-viewer-token"),
     });
     if (body.query.includes("placementSettings")) {
       return Response.json({
@@ -170,7 +172,14 @@ Deno.test(
     assert(html.includes("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"));
     assert(!html.includes(`<img src=x onerror="alert(1)">`));
     assert(html.includes("Bob &amp; &lt;Team&gt;"));
-    assert(mock.calls.every((c) => c.token === secretToken));
+    assert(
+      mock.calls.every(
+        (c) =>
+          c.authorization === `Bearer ${secretToken}` &&
+          c.viewerTokenHeader === null,
+      ),
+      "expected outbound /api/app calls to use Authorization: Bearer only",
+    );
   },
 );
 

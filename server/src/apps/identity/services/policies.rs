@@ -1998,6 +1998,20 @@ impl PolicyAdministration {
 				)
 				.await?;
 			}
+			let app_approved_at = chrono::Utc::now();
+			for approval in &approvals {
+				if approval.enabled {
+					crate::apps::tenant_apps::repository::mark_app_version_approved(
+						&mut **access.tx,
+						&tenant,
+						&approval.entry.id,
+						&approval.entry.version,
+						true,
+						app_approved_at,
+					)
+					.await?;
+				}
+			}
 
 			if stop_carrying {
 				let binding = bindings

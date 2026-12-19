@@ -25,6 +25,7 @@
     <script src="/_aidash/bridge.js" defer></script>
     <script src="/board.js" defer></script>
   </head>
+  <!-- Collection View declares records:read/records:write (not aidash:*), so it subscribes to data_change. -->
   <body hx-ext="sse" sse-connect="/_aidash/events">
     <div class="cv-frame">
       <main
