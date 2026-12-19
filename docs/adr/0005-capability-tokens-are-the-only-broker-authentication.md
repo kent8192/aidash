@@ -23,3 +23,7 @@ Implemented in #151: bootstrap tags broker service accounts and an IAM deny poli
 
 - A Tenant Secret Capability Token is a second kind, with its own type and audience, that names one Tenant Secret at one version, a destination and its methods; the broker never accepts one kind as the other (ADR 0095).
 - The server signs Tenant Secret Capability Tokens with a KMS key of its own, separate from the worker's, and the broker accepts both public keys.
+
+## Amendment (2026-12-19, #1933)
+
+[ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) splits a Capability Token's output limit into two explicit variants: `Capped(n)` (wire limit strictly required and bounded by `1..=n`, used for MCP Sampling, probes and explicitly capped calls) and `ModelDefault` (explicitly signed to omit wire output limits on ordinary inference, rejecting any injected cap). A finite `Capped(n)` token never permits wire omission.

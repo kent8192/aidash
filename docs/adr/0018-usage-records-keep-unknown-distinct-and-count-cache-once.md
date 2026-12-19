@@ -21,3 +21,7 @@ A value the provider did not report is unknown and is never stored or shown as z
 - The executing node owns the record. Federation and `generation_remote_usage` are unchanged.
 - Metrics emit cache samples only when the provider reports them.
 - Usage Records are visible only within the owning Tenant and contain no prompt text.
+
+## Amendment (2026-12-19, #1933)
+
+[ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) retires inference Request Estimates. Historical Usage Records keep their stored estimate values untouched, while new Usage Records omit estimate fields and continue recording unreported provider counts as `unknown`, never zero.

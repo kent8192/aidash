@@ -35,3 +35,8 @@ The #1168 grilling found that "Make every limit configurable" above was rejected
 ## Amendment for #1512
 
 [ADR 0208](0208-images-the-model-was-shown-stay-in-the-runs-history.md) defines how selected media stay in Run history. The Registry can declare a provider's image count limit. The Run applies that limit and the worker memory limit when it decides which retained media fit.
+
+## Amendment (2026-12-19, #1933)
+
+- [ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) separates `file_read` and Reference Document sizing from inference token estimation into deterministic, Run-fixed byte rules.
+- [ADR 0228](0228-worker-inference-streams-media-under-a-process-wide-memory-budget.md) retires per-step `MEDIA_MEMORY_BYTES` (256 MiB) in favor of streaming media handles and a process-wide worker working-memory budget integrated with Step Admission (ADR 0153) plus a disk-backed spool limit.

@@ -102,3 +102,7 @@ For example, assume a provider maximum output of 128,000 tokens, no media or ove
 |                   400,000 | Automatic or Maximum |   400,000 |    100,000 |                                   300,000 |
 |                   872,000 | Automatic            |   400,000 |    128,000 |                                   272,000 |
 |                   872,000 | Maximum              |   872,000 |    128,000 |                                   744,000 |
+
+## Amendment (2026-12-19, #1933)
+
+[ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) retires Reply Room and inference Request Estimates: Registered Context Window is a local planning reference, Compaction Threshold becomes a soft input-token trigger anchored on provider-reported input tokens plus newly added projection delta (never blocking dispatch when no candidate exists), and Context Overflow recovery is scoped per recovery episode rather than shrinking the Run's window permanently.

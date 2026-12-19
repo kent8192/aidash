@@ -681,7 +681,7 @@ One Accepted Response together with every tool call it made and the result of ea
 _Avoid_: round trip, step (a step can contain no Model Turn)
 
 **Stable Prefix**:
-The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, only a Head Rebase or compaction does.
+The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, only a Head Rebase, compaction or replacing earlier media with Media Omission does.
 _Avoid_: system prompt (it is only part of the Stable Prefix), cached prompt
 
 **Request Head**:
@@ -750,20 +750,8 @@ _Avoid_: resume count, retry round, cycle (unqualified)
 A model definition's declared prompt-caching behavior: none, automatic or explicit. Only an Agent definition that opts in, on a model declaring explicit, sends cache breakpoints.
 _Avoid_: cache profile, caching support
 
-**Request Estimate**:
-Aidash's labeled, pinned prediction of a request's token size, with the estimator's identity and confidence. It is never a substitute for reported usage.
-_Avoid_: token count, usage
-
-**Estimate Snapshot**:
-The estimator, its version, its Token Encoding if any, and the calibration ratio and margin that one Run step uses for all its Request Estimates. It is fixed before the step first relies on an estimate and is reused when the step resumes; a step whose Token Encoding the worker no longer has resumes on the conservative one. A calibrated or tokenized snapshot becomes the conservative one for the rest of the Run when a Context Overflow follows it, within the same step, or when the provider reports more input tokens than it estimated, from the next step.
-_Avoid_: calibration snapshot, estimate cache
-
-**Token Encoding**:
-A code-defined rule, from a closed list, that turns text into the tokens of one model family, such as `o200k_base`. A model definition names one explicitly to have its requests counted token by token; it is never inferred from the model's identifier and is not a Registry definition. Counting covers only the text the model sees, so a tokenized Request Estimate is still an upper bound, not the provider's count.
-_Avoid_: tokenizer (a retired Registry kind), vocabulary, exact estimate
-
 **Usage Record**:
-The append-only record of one Inference Attempt's provider-reported tokens, cache reads and writes, cost, rejection class and Request Estimate. Any value the provider did not report is unknown, never zero.
+The append-only record of one Inference Attempt's provider-reported tokens, cache reads and writes, cost and rejection class. Any value the provider did not report is unknown, never zero.
 _Avoid_: usage (unqualified), billing record
 
 ### Inference
@@ -829,19 +817,16 @@ The view of the Context Journal a Run sends to its model. It can include recent 
 _Avoid_: Context (unqualified), saved context, prompt history
 
 **Context Policy**:
-The versioned rule, fixed with a Run's Binding snapshot, that decides how an oversized Context Projection is reduced: first by Offloaded Results, then by the Summary Stage, and the Run pauses only when neither makes the request fit. No model decides what is kept.
+The versioned rule, fixed with a Run's Binding snapshot, that governs proactive Context Projection reduction and recovery after a provider-reported Context Overflow or oversized-input rejection: first by Offloaded Results and Media Omission, then by the Summary Stage. A Run pauses for unreducible context only when the provider still rejects the minimal request. No model decides what is kept.
 _Avoid_: Compaction settings, compactor config
 
 **Registered Context Window**:
-The context window selected for a model version in the Registry. A Run's Binding snapshot fixes that choice even when the provider offers a larger window.
+The context window selected for a model version in the Registry, pinned in a Run's Binding snapshot as the planning reference for proactive compaction and fixed read sizes. It never blocks sending a request that the provider accepts.
 _Avoid_: Compaction Threshold, provider maximum
 
 **Compaction Threshold**:
-The limit on the Request Estimate, including Reply Room, above which a Run reduces its Context Projection for ordinary inference. The selected threshold can equal the Registered Context Window or be lower.
+The input-token level, anchored on the provider's last reported input tokens plus newly added projection delta, above which a Run proactively reduces its Context Projection for ordinary inference. It never blocks dispatch if no reduction is available.
 _Avoid_: Model context window, provider token count
-
-**Reply Room**:
-The part of the context window compaction keeps free for the model’s reply. It is a quarter of the window, up to the model’s maximum output. The reply can use all the space the input leaves.
 
 **Summary Stage**:
 The pipeline step that folds older Context Journal events into the Execution Summary with the Agent's own model, once Offloaded Results are not enough. Goal, people's words and tool outcomes are copied from the Context Journal rather than written by the model; an item without support is dropped, and an item of the previous summary is never dropped.
@@ -910,7 +895,7 @@ One durable try at reducing a Context Projection. It is recorded before any prov
 _Avoid_: Compaction run, compaction job
 
 **Context Overflow**:
-A provider's proof that a request exceeded its context window. Only a Context Overflow enters compact-and-retry. Output truncation, refusal and other rejections are not overflows.
+A provider's proof that a request's input exceeded its context window. It enters compact-and-retry within the current recovery episode; payload-size rejections, output truncation, mid-generation window exhaustion and refusals are distinct outcomes.
 _Avoid_: Context limit error, too-long error
 
 ### Decision layer
@@ -1092,6 +1077,14 @@ The participant in a Task's work history that performs delegated work through an
 **Page Image**:
 An image of one PDF page, drawn for the Run's model when it reads that page. It stays in the Run's history like the read's other results.
 _Avoid_: screenshot, rendering, scan.
+
+**Media Delivery**:
+Confirmed inclusion of a media item in an inference request that produced an Accepted Response. Only a Media Delivery establishes visual or audio evidence for a Run or Work Queue Item.
+_Avoid_: media read, selected media (selection does not establish delivery)
+
+**Media Omission**:
+Replacement of a media item at its original history position with text stating why the model did not receive it: provider size or context limits, lost source access, or an unsupported model modality. An omitted item is not a Media Delivery and does not silently reappear in later inferences.
+_Avoid_: dropped media, evicted media, deferred media
 
 **Thread Attachment**:
 A file posted with a message in a Thread, including a file a Participant sends to another Participant while their work is underway. Its content belongs to the message, and a Run reads it under its own authority.

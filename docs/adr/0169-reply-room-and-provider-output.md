@@ -1,4 +1,10 @@
+---
+status: superseded by ADR-0227
+---
+
 # 0169. Keep Reply Room and record actual inference usage
+
+> Superseded on 2026-12-19 by [ADR 0227](0227-provider-responses-are-the-only-context-and-output-limits.md) (#1933): Reply Room and `fit_output` (`window - estimated_input`) are retired; ordinary inference omits `max_output_tokens`, `provider_max_output_tokens` stays catalog metadata, and actual usage and Money Budgets continue to govern spend.
 
 Accepted on 2026-11-29.
 
