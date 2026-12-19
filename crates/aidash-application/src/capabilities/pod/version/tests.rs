@@ -101,20 +101,90 @@ async fn lists_paths_under_a_root_and_refuses_writes() {
 			after: None,
 			missing_ok: false,
 		})
+		.await
 		.unwrap();
-	let missing = tree.file_manifest(&FileManifestRequest {
-		scratch_space_id: "space".into(),
-		root: "nowhere".into(),
-		ignore_files: vec![],
-		include: vec![],
-		exclude: vec![],
-		max_files: None,
-		after: None,
-		missing_ok: false,
-	});
+	let missing = tree
+		.file_manifest(&FileManifestRequest {
+			scratch_space_id: "space".into(),
+			root: "nowhere".into(),
+			ignore_files: vec![],
+			include: vec![],
+			exclude: vec![],
+			max_files: None,
+			after: None,
+			missing_ok: false,
+		})
+		.await;
 	// Assert
 	assert_eq!(listed.files.len(), 1);
 	assert_eq!(listed.files[0].path, "backend/a.rs");
 	assert!(listed.truncated);
 	assert!(missing.is_err());
+}
+
+#[tokio::test]
+async fn stored_search_resumes_in_component_order_and_scans_large_text() {
+	let log = "0123456789".repeat(80) + "\n";
+	let large = log.repeat(6000) + "foobar\n";
+	let tree = tree(&[
+		("a/y.c", "foobar"),
+		("a.c", &large),
+		("b.h", "foobar"),
+		("c.rs", "foobar"),
+	])
+	.await;
+	let mut request = FileSearchRequest {
+		scratch_space_id: "space".into(),
+		pattern: "foo(?=bar)".into(),
+		regex: true,
+		path: None,
+		glob: Some("*.[ch]".into()),
+		max_results: 1,
+		after: Some(SearchPosition {
+			path: "a/y.c".into(),
+			line: 1,
+		}),
+		seconds: 10,
+	};
+	let page = tree.file_search(&request).await.unwrap();
+	assert_eq!(page.matches[0].path, "a.c");
+	assert_eq!(page.matches[0].line, 6001);
+	request.after = page.next;
+	let page = tree.file_search(&request).await.unwrap();
+	assert_eq!(page.matches[0].path, "b.h");
+	assert!(!page.truncated);
+}
+
+#[tokio::test]
+async fn manifest_resumes_after_root_files_with_nested_ignore_rules() {
+	let tree = tree(&[
+		("b.txt", ""),
+		("a/.gitignore", "*.tmp\n!keep.tmp\n"),
+		("a/keep.tmp", ""),
+		("a/drop.tmp", ""),
+		("a/file.txt", ""),
+		(".gitignore", "generated/\n"),
+		("generated/out", ""),
+	])
+	.await;
+	let page = tree
+		.file_manifest(&FileManifestRequest {
+			scratch_space_id: "space".into(),
+			root: ".".into(),
+			ignore_files: vec![".gitignore".into()],
+			include: vec![],
+			exclude: vec![],
+			max_files: None,
+			after: Some("b.txt".into()),
+			missing_ok: false,
+		})
+		.await
+		.unwrap();
+	assert_eq!(
+		page.files
+			.iter()
+			.map(|f| f.path.as_str())
+			.collect::<Vec<_>>(),
+		["a/.gitignore", "a/file.txt", "a/keep.tmp"]
+	);
 }

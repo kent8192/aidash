@@ -34,6 +34,9 @@ subtle = "2"
 base64 = "0.22"
 
 regex = "1"
+fancy-regex = "0.17"
+ignore = "0.4"
+globset = "0.4"
 
 metrics.workspace = true
 
