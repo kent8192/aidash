@@ -25,6 +25,7 @@ pub(crate) mod journal_proofs;
 #[path = "tests/native_memory/maintenance_schedule.rs"]
 mod maintenance_schedule_tests;
 pub(crate) mod memory_impact;
+pub(crate) mod memory_lookup;
 pub(crate) mod memory_reads;
 pub(crate) mod memory_receipts;
 pub(crate) mod memory_scope;

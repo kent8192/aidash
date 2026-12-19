@@ -18,6 +18,7 @@ pub mod graph;
 pub mod impact;
 pub mod journal_coverage;
 pub mod learning_roles;
+pub mod lookup;
 pub mod recall;
 pub mod recovery;
 
