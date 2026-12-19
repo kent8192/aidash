@@ -524,6 +524,7 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "duty_webhook_secret_deletions", TenantOwned),
 	table("workspaces", "duty_plan_waits", TenantOwned),
 	table("workspaces", "scratch_spaces", TenantOwned),
+	table("workspaces", "scratch_space_heartbeats", TenantOwned),
 	table("workspaces", "scratch_space_settings", TenantOwned),
 	table("workspaces", "scratch_space_members", TenantOwned),
 	table("workspaces", "messages", TenantOwned),
