@@ -968,3 +968,57 @@ fn an_agent_from_before_image_retrieval_binds_thread_message_1_1_0() {
 			.any(|item| item.binding.target.id == "aidash.workspace_search")
 	);
 }
+
+#[test]
+fn preinstalled_memory_exclusions_survive_the_legacy_to_deferred_transition() {
+	use crate::tool::preinstalled::{MemoryGroup, disabled};
+	let id = QualifiedRef::builtin("aidash://node-a", "agent");
+	let mut config = agent();
+	assert!(!config.memory_lookup_disabled(&[]));
+	assert!(!config.memory_edit_disabled(&[]));
+	for (name, lookup) in [
+		("memory_recall", true),
+		("memory_reflect", true),
+		("memory_mutate", false),
+		("aidash.memory_lookup", true),
+		("memory_read", true),
+		("aidash.memory_edit", false),
+		("memory_amend", false),
+	] {
+		config.exposure = None;
+		config.remove_default = vec![name.into()];
+		config.validate().unwrap();
+		assert_eq!(config.memory_lookup_disabled(&[]), lookup);
+		assert_eq!(config.memory_edit_disabled(&[]), !lookup);
+		assert!(config.internal_memory_defaults(&id).is_empty());
+		assert_eq!(
+			config.exposure_policy().memory_group("memory_mutate"),
+			Some(MemoryGroup::Edit)
+		);
+		assert_eq!(
+			config.exposure_policy().memory_group("memory_recall"),
+			Some(MemoryGroup::Lookup)
+		);
+		config.exposure = Some(ExposurePolicy::Deferred(Default::default()));
+		let defaults = config.internal_memory_defaults(&id);
+		assert_eq!(defaults.len(), if lookup { 1 } else { 3 });
+		assert!(
+			defaults
+				.iter()
+				.all(|binding| (binding.binding.target.id == "aidash.memory_amend") == lookup)
+		);
+	}
+	for switch in [
+		"aidash.memory_lookup",
+		"aidash.memory_list",
+		"aidash.memory_grep",
+		"aidash.memory_read",
+	] {
+		let tenant = [switch.to_string()];
+		assert!(agent().memory_lookup_disabled(&tenant));
+		assert!(!agent().memory_edit_disabled(&tenant));
+		assert!(disabled("aidash.memory_semantic_search", &tenant));
+		assert!(disabled("aidash.memory_recall", &tenant));
+		assert!(!disabled("aidash.memory_mutate", &tenant));
+	}
+}

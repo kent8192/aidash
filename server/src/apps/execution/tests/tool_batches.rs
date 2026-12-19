@@ -313,6 +313,16 @@ impl Batching {
 		texts: &[String],
 		images: bool,
 	) -> Self {
+		Self::configured(runtime, model, slots, texts, images, false).await
+	}
+	async fn configured(
+		runtime: RuntimeFixture,
+		model: ScriptedModel,
+		slots: usize,
+		texts: &[String],
+		images: bool,
+		deferred: bool,
+	) -> Self {
 		let ScriptedModel {
 			server: provider,
 			responses,
@@ -347,6 +357,9 @@ impl Batching {
 			.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
+		if deferred {
+			agent.config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Look up documents","exposure":{"version":"deferred@1"},"bindings":[]});
+		}
 		if images {
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 			let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
@@ -1312,7 +1325,7 @@ async fn an_invocation_records_the_tenant_secret_it_carried_and_others_stay_null
 
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
+async fn offloaded_result_remains_in_the_journal_without_an_extraction_job(
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
@@ -1382,44 +1395,33 @@ async fn offloaded_result_enqueues_while_the_next_worker_step_runs(
 						.await
 						.expect("the next worker step must run");
 					};
-					let enqueued = async {
-						tokio::time::timeout(Duration::from_secs(30), async {
-							loop {
-								let jobs: Vec<Value> = sqlx::query_scalar(
-									"SELECT input FROM memory_engine_jobs WHERE provider_id = 'aidash.memory'",
-								)
-								.fetch_all(&pool)
-								.await
-								.unwrap();
-								let mut range_parts: Vec<_> = jobs
-									.iter()
-									.filter(|job| {
-										job["kind"] == "offloaded_range"
-											&& job["run"] == run.id.to_string()
-											&& job["from"] == from && job["through"] == from
-									})
-									.collect();
-								if !range_parts.is_empty() {
-									// The range and its parts are enqueued in one transaction.
-									assert!(range_parts.len() > 1, "{range_parts:?}");
-									range_parts
-										.sort_by_key(|job| job["part"].as_u64().unwrap_or(0));
-									let version = &range_parts[0]["version"];
-									assert_eq!(version["part_count"], range_parts.len());
-									assert!(version["digest"].as_str().is_some());
-									for (index, job) in range_parts.iter().enumerate() {
-										assert_eq!(job["part"].as_u64().unwrap_or(0), index as u64);
-										assert_eq!(&job["version"], version);
-									}
-									break;
-								}
-								tokio::time::sleep(Duration::from_millis(50)).await;
-							}
-						})
-						.await
-						.expect("background extraction must be enqueued");
-					};
-					tokio::join!(next, enqueued);
+					next.await;
+					let event: Value = sqlx::query_scalar(
+						"SELECT event FROM run_context_events WHERE run_id=$1 AND seq=$2",
+					)
+					.bind(run.id)
+					.bind(from)
+					.fetch_one(&pool)
+					.await
+					.unwrap();
+					assert!(event.to_string().contains("large-read"));
+					assert!(
+						!event
+							.to_string()
+							.contains("aidash.context.offloaded-result/1")
+					);
+					let jobs: Vec<Value> = sqlx::query_scalar(
+						"SELECT input FROM memory_engine_jobs WHERE provider_id = 'aidash.memory'",
+					)
+					.fetch_all(&pool)
+					.await
+					.unwrap();
+					assert!(
+						!jobs
+							.iter()
+							.any(|job| job["kind"] == "offloaded_range"
+								&& job["run"] == json!(run.id))
+					);
 					let after = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 					assert_ne!(after.phase(), RunPhase::Failed, "{:?}", after.error);
 					b.close().await;
@@ -1682,6 +1684,23 @@ async fn completed_run_queues_learning_for_a_tool_result_that_never_offloaded(
 	aidash_server::semantic::worker::sweep(&b.f.store)
 		.await
 		.unwrap();
+	let documents: Vec<(String,String,String,Value,Value)>=sqlx::query_as(
+        "SELECT d.body, s.status, j.extraction_outcome, d.metadata, v.metadata FROM memory_documents d
+         JOIN memory_document_versions v ON v.document_id=d.id AND v.revision=d.revision
+         JOIN memory_document_sources ds ON ds.document_id=d.id AND ds.document_revision=d.revision
+         JOIN memory_sources s ON s.id=ds.source_id AND s.source_revision=ds.source_revision
+         JOIN run_context_journals j ON j.run_id=$1
+         WHERE d.doc_kind='episode' AND s.source_kind='run' AND d.metadata->>'origin_run_id'=$1::uuid::text")
+        .bind(run.id).fetch_all(pool).await.unwrap();
+	assert_eq!(documents.len(), 1);
+	let (body, status, outcome, metadata, snapshot) = &documents[0];
+	assert!(body.contains(fact));
+	assert_eq!(status, "complete");
+	assert_eq!(outcome, status);
+	assert_eq!(metadata, snapshot);
+	assert_eq!(metadata["origin_case_id"], json!(task.thread_id));
+	let evidence_count:i64=sqlx::query_scalar("SELECT count(DISTINCT metadata->>'origin_case_id') FROM memory_documents WHERE doc_kind='episode' AND metadata->>'origin_run_id'=$1").bind(run.id.to_string()).fetch_one(pool).await.unwrap();
+	assert_eq!(evidence_count, 1);
 	let (status, listed) = common::post(
 		&b.app,
 		&b.token,
@@ -3420,4 +3439,68 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 		.unwrap()
 		.join()
 		.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn memory_lookup_loads_and_adopts_three_reads_in_one_batch(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let b = Batching::configured(runtime, scripted_model, 3, &[], false, true).await;
+	let id = Uuid::new_v4();
+	sqlx::query("INSERT INTO memory_documents(id,tenant,scope_kind,virtual_path,doc_kind,title,body,maturity,verification,revision,revoked,metadata,created_at,updated_at) VALUES ($1,'acme','tenant','guide.md','topic','Guide',$2,'pattern','unverified',1,false,'{}',now(),now())")
+ .bind(id).bind("Title\n東京の手順").execute(b.f.store.pool.fixture_driver()).await.unwrap();
+	let run = b.delegate(b.task).await;
+	let snapshot = run.context.binding_snapshot.as_ref().unwrap();
+	for name in ["memory_list", "memory_grep", "memory_read"] {
+		let binding = snapshot.operation(name).unwrap();
+		b.script(&[(
+			&format!("load-{name}"),
+			"capability_load",
+			json!({"alias":name,"digest":binding.digest}),
+		)]);
+	}
+	b.script(&[
+		("list", "memory_list", json!({"scope":"tenant"})),
+		(
+			"grep",
+			"memory_grep",
+			json!({"scope":"tenant","query":"東京"}),
+		),
+		(
+			"read",
+			"memory_read",
+			json!({"scope":"tenant","path":"guide.md","from_line":2}),
+		),
+	]);
+	let steps = complete(&b.f, run.id).await;
+	let batch = steps
+		.iter()
+		.find(|step| {
+			step.before
+				.state
+				.tool()
+				.is_ok_and(|t| t.response.tool_calls.len() == 3 && t.cursor == 0)
+		})
+		.expect("three lookups");
+	assert_eq!(batch.after.state.tool().unwrap().cursor, 3);
+	let finished = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let events = tool_events(&finished);
+	let data = |name: &str| events.iter().find(|(_, op, _)| op == name).unwrap().2["data"].clone();
+	assert_eq!(data("memory_list")["entries"][0]["title"], "Guide");
+	assert_eq!(data("memory_grep")["entries"][0]["from_line"], 2);
+	assert_eq!(data("memory_read")["text"], "東京の手順");
+	let count: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM memory_document_reads WHERE run_id=$1 AND document_id=$2 AND revision=1",
+	)
+	.bind(run.id)
+	.bind(id)
+	.fetch_one(b.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(count, 1);
+	b.close().await;
 }

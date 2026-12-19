@@ -2036,6 +2036,100 @@ async fn execution_settings_set_the_lease_recovery_limit(
 	);
 }
 
+#[rstest::rstest]
+#[tokio::test]
+async fn preinstalled_memory_switches_override_builtin_access_and_survive_reseeding(
+	#[from(common::runtime)] runtime: common::RuntimeFuture,
+) {
+	let t = Team::new(runtime).await;
+	let settings = format!("/api/tenants/{}/execution-settings", t.tenant);
+	let get = |path: &str| {
+		let path = path.to_owned();
+		let team = &t;
+		async move {
+			team.d
+				.as_person(
+					&team.alice,
+					"GET",
+					&path,
+					Some(&team.alice_context),
+					Value::Null,
+				)
+				.await
+		}
+	};
+	let (status, defaults) = get(&settings).await;
+	assert_eq!(status, 200, "{defaults}");
+	let options = defaults["preinstalled_tools"].as_array().unwrap();
+	for id in ["aidash.memory_lookup", "aidash.memory_edit"] {
+		assert_eq!(options.iter().filter(|tool| tool["id"] == id).count(), 1);
+	}
+	let legacy = "/api/registry/aidash.memory_recall/1.0.0";
+	let read = "/api/registry/aidash.memory_read/1.0.0";
+	let edit = "/api/registry/aidash.memory_amend/1.0.0";
+	for (revision, disabled, lookup_status, edit_status) in [
+		(0, json!(["aidash.memory_grep"]), 403, 200),
+		(1, json!(["aidash.memory_edit"]), 200, 403),
+		(2, json!([]), 200, 200),
+	] {
+		if revision == 0 {
+			assert_eq!(get(legacy).await.0, 200);
+			assert_eq!(get(read).await.0, 200);
+		}
+		let (status, saved) = t.d.as_person(&t.alice,"PUT",&settings,Some(&t.alice_context),
+            json!({"lease_recovery_limit":5,"expected_revision":revision,"disabled_preinstalled_tools":disabled})).await;
+		assert_eq!(status, 200, "{saved}");
+		if revision == 0 {
+			assert_eq!(
+				saved["disabled_preinstalled_tools"],
+				json!(["aidash.memory_lookup"])
+			);
+			t.d.federation
+				.registry
+				.seed(&aidash_domain::tenancy::TenantName::new(t.tenant.clone()).unwrap())
+				.await
+				.unwrap();
+		}
+		for (path, expected) in [
+			(legacy, lookup_status),
+			(read, lookup_status),
+			(
+				"/api/registry/aidash.memory_semantic_search/1.0.0",
+				lookup_status,
+			),
+			(edit, edit_status),
+		] {
+			let (status, body) = get(path).await;
+			assert_eq!(status, expected, "{path}: {body}");
+		}
+		let (status, catalog) = get("/api/registry").await;
+		assert_eq!(status, 200, "{catalog}");
+		for id in [
+			"aidash.memory_list",
+			"aidash.memory_grep",
+			"aidash.memory_read",
+			"aidash.memory_recall",
+			"aidash.memory_semantic_search",
+			"aidash.memory_amend",
+		] {
+			let expected = if id == "aidash.memory_amend" {
+				edit_status
+			} else {
+				lookup_status
+			};
+			assert_eq!(
+				catalog
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|item| item["id"] == id),
+				expected == 200,
+				"{id}"
+			);
+		}
+	}
+}
+
 /// Adaptive Task Layer storage settings (#1578): Tenant Administrators override
 /// ceiling, initial size, floor and mode within Deployment bounds; small existing
 /// ceilings clamp built-in defaults, and Deployment-disabled adaptive storage

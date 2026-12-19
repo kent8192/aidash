@@ -160,6 +160,20 @@ fn journal_target(input: &Value) -> Result<Option<uuid::Uuid>> {
 		.transpose()
 }
 
+fn journal_result(result: Result<Value>) -> Result<Value> {
+	match result {
+		Err(Error::JournalExpired) => Ok(
+			json!({"error":aidash_domain::capabilities::errors::CapabilityError {
+				code: "journal_expired".into(),
+				message: "This Context Journal is no longer available.".into(),
+				retryable: false,
+				details: None,
+			}}),
+		),
+		other => other,
+	}
+}
+
 async fn journal_read(ctx: &ToolContext<'_>, input: &Value) -> Result<Value> {
 	let range = journal_range(input, true)?;
 	let offset = input
@@ -374,7 +388,7 @@ impl Plugin {
 			}
 			ToolConfig::Native { .. } => Err(Error::Invalid("unknown native tool".into())),
 			ToolConfig::Http { secret_owner, .. } | ToolConfig::Mcp { secret_owner, .. } => {
-				let preinstalled = crate::registry::system::is_preinstalled(&self.entry);
+				let preinstalled = crate::registry::system::is_external_preinstalled(&self.entry);
 				let (endpoint, tool_name, kind, secret) = match &self.config {
 					ToolConfig::Mcp {
 						endpoint,
@@ -624,11 +638,34 @@ impl Builtin {
 		mut input: Value,
 		key: &str,
 	) -> Result<Value> {
-		if !aidash_domain::tool::conductor::permits(
-			&ctx.run.agent_id,
-			&ctx.run.agent_version,
-			self.name,
-		) && (!ctx.operations.is_remote_receiver()
+		use aidash_domain::tool::{conductor as policy, preinstalled::MEMORY_LOOKUP};
+		let lookup = MEMORY_LOOKUP.contains(&self.name);
+		if lookup
+			&& ctx.run.agent_id == policy::ID
+			&& (!policy::is_intake_version(&ctx.run.agent_version) || input["scope"] == "personal")
+		{
+			return Err(Error::Forbidden);
+		}
+		if (lookup || self.name == "memory_semantic_search")
+			&& let Some(pin) = ctx.run.context.binding_snapshot.as_ref()
+		{
+			let root = pin
+				.definitions
+				.iter()
+				.find(|d| d.identity == pin.agent)
+				.ok_or(Error::Forbidden)?;
+			let agent: aidash_domain::registry::bindings::AgentBindings =
+				serde_json::from_value(root.definition.config.clone())?;
+			if agent.excludes_memory_tool(&pin.agent, &format!("aidash.{}", self.name)) {
+				return Err(Error::Forbidden);
+			}
+		}
+		if !lookup
+			&& !aidash_domain::tool::conductor::permits(
+				&ctx.run.agent_id,
+				&ctx.run.agent_version,
+				self.name,
+			) && (!ctx.operations.is_remote_receiver()
 			|| !matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
 		{
 			return Err(Error::Forbidden);
@@ -654,7 +691,7 @@ impl Builtin {
 		// A Workspace tool a saved Agent pins runs as the Thread tool that
 		// replaced it (#1008, ADR 0140).
 		match aidash_domain::tool::thread_tools::current(self.name) {
-			"journal_query" => {
+			"journal_query" => journal_result(
 				ctx.operations
 					.journal_query(
 						required(&input, "code")?,
@@ -666,10 +703,10 @@ impl Builtin {
 							.flatten(),
 						key,
 					)
-					.await
-			}
-			"journal_read" => journal_read(ctx, &input).await,
-			"journal_search" => journal_search(ctx, &input).await,
+					.await,
+			),
+			"journal_read" => journal_result(journal_read(ctx, &input).await),
+			"journal_search" => journal_result(journal_search(ctx, &input).await),
 			"subnode_task"
 			| "subnode_add_member"
 			| "subnode_remove_member"
@@ -1070,6 +1107,17 @@ impl Builtin {
 				Ok(
 					json!({"wait_seconds":input["seconds"].as_u64().unwrap_or(300).clamp(1,aidash_domain::run_state::MAX_WAIT_SECONDS)}),
 				)
+			}
+			op if lookup => {
+				use aidash_domain::memory::lookup::{Lookup, Output};
+				let (request, ere) = Lookup::parse(op, input)
+					.map_err(|error| Error::Invalid(format!("invalid arguments: {error}")))?;
+				match ctx.operations.memory_lookup(request, ere).await {
+					Ok(data) => Ok(serde_json::to_value(Output { data })?),
+					Err(_) => Ok(
+						json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}}),
+					),
+				}
 			}
 			"memory_mutate" => {
 				let mut input: MemoryMutationInput = parse_memory_arguments(&self.schema, &input)?;
@@ -1574,6 +1622,22 @@ pub fn builtins() -> BTreeMap<String, Builtin> {
 	];
 	entries
 		.into_iter()
+		.chain(
+			aidash_domain::tool::preinstalled::MEMORY_LOOKUP
+				.iter()
+				.map(|&name| {
+					let (description, schema) =
+						crate::registry::system::internal_memory::declaration(name)
+							.expect("declared lookup");
+					Builtin {
+						name,
+						description,
+						schema,
+						contract: aidash_domain::tool::builtin_contract(name)
+							.expect("lookup contract"),
+					}
+				}),
+		)
 		.chain(configurator::builtins())
 		.chain(conductor::builtins())
 		.chain(conductor::team_tools())

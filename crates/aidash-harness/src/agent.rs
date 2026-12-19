@@ -1750,6 +1750,7 @@ impl<'a> Executor<'a> {
 					match self.environment.run_start_memory(run, &task).await {
 						Ok(Some(memory)) => run.context.push(context::ContextEvent::MemoryRecall {
 							sources: memory.sources,
+							documents: memory.documents,
 							content: Some(memory.content),
 							legacy_unavailable: Default::default(),
 						}),
@@ -2100,9 +2101,14 @@ impl<'a> Executor<'a> {
 				if !isolated {
 					for entry in &mut context.history {
 						if let context::ContextEvent::MemoryRecall {
-							sources, content, ..
+							sources,
+							documents,
+							content,
+							..
 						} = &mut entry.event {
-							*content = Some(if sources.is_empty() {
+							*content = Some(if !documents.is_empty() {
+								self.environment.hydrate_start_l0(run, documents).await?
+							} else if sources.is_empty() {
 								json!({"status":"empty"})
 							} else {
 								self.environment.hydrate_start_memory(run, sources).await?
