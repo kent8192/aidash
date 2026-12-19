@@ -114,9 +114,17 @@ worker:
   serviceAccount:
     annotations: {}
   existingSecret: ""
-  # An upper bound; Step Admission decides how many steps run at once from the
-  # Work pool (ADR 0153).
+  # Upper bound. Step Admission narrows concurrency to the Work pool (ADR 0153)
+  # and the process-wide working-memory budget (ADR 0228).
   slots: 64
+  # ADR 0228 in-flight media and Closing Extraction files, private to each Pod.
+  # The chart always uses a disk-backed emptyDir, separate from /tmp.
+  spool:
+    enabled: true
+    path: /var/lib/aidash/spool
+    sizeLimit: 2Gi
+    # Optional lower process budget in bytes. null uses the volume sizeLimit.
+    maxBytes: null
   # Ignored when worker.autoscaling.enabled is true so Helm upgrades do not fight HPA.
   replicas: 1
   # Opt-in autoscaling/v2 HorizontalPodAutoscaler scaling on aidash_work_queue_runnable_items
@@ -145,8 +153,10 @@ worker:
     targetRunnableItemsPerPod: 4
     metricsPipelineManagedExternally: false
   resources:
-    requests: { cpu: 100m, memory: 128Mi }
-    limits: { cpu: "2", memory: 1Gi }
+    # 2Gi spool + 64Mi /tmp + 960Mi for logs and the writable layer per Pod.
+    requests: { cpu: 100m, memory: 128Mi, ephemeral-storage: 3Gi }
+    # ADR 0228 keeps the 1Gi worker memory ceiling while media streams from disk.
+    limits: { cpu: "2", memory: 1Gi, ephemeral-storage: 3Gi }
 frontend:
   # Disable when the application image serves the web bundle itself.
   enabled: true

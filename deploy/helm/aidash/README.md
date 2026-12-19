@@ -110,6 +110,32 @@ the Collector. Series carry `k8s_namespace_name`, `k8s_pod_name`, `service_name`
 and `service_instance_id`; the alert guards join on
 `k8s_namespace_name, k8s_pod_name` instead of `instance, job`.
 
+## Worker spool
+
+Each worker Pod gets a private, disk-backed `emptyDir` at
+`worker.spool.path` (default `/var/lib/aidash/spool`). The root filesystem
+stays read-only and `/tmp` keeps its separate `64Mi` volume. Use the spool for
+in-flight media and Closing Extraction under [ADR 0228](../../../docs/adr/0228-worker-inference-streams-media-under-a-process-wide-memory-budget.md).
+Files can survive a container restart within the same Pod. The worker must
+clean up abandoned files. Pod replacement discards the volume.
+
+The chart sets `AIDASH_WORKER_SPOOL_DIR` to the mount path and
+`AIDASH_WORKER_SPOOL_MAX_BYTES` to the process budget in decimal bytes.
+`worker.spool.sizeLimit` accepts a positive whole number of `Ki`, `Mi`, `Gi` or
+`Ti`. It defaults to `2Gi` (2147483648 bytes). Set `worker.spool.maxBytes` to
+reserve part of the volume for filesystem overhead. Leaving it unset gives
+the worker the full volume budget. Choose an absolute path that does not
+overlap another mount. Use `worker.spool.enabled: false` only with images that
+can run without the spool. This omits the volume, mount and both variables.
+
+Both `worker.resources.requests.ephemeral-storage` and
+`worker.resources.limits.ephemeral-storage` default to `3Gi` per Pod. That
+leaves `960Mi` for logs and the container writable layer after the spool and
+`/tmp` fill. When resizing, keep the limit above the sum of both volumes and
+request enough storage for the expected peak. Before rollout, check Node
+capacity for all replicas and any rolling update surge. Treat these defaults
+as starting values and tune them from observed spool, log, RSS and cgroup usage.
+
 ## Worker autoscaling
 
 Workers push the Work Queue gauges, including `aidash_work_queue_runnable_items`
@@ -153,7 +179,7 @@ overrides) so the HPA sees backlog changes within a scrape or two.
 When `memoryRecovery.existingClaim` or `capabilities.storage.existingClaim`
 (ReadWriteOnce shared claim) is set, required Pod affinity co-locates all
 worker Pods on the same Cluster Node as the server, so `worker.autoscaling`
-remains bounded by that single Cluster Node's CPU and memory capacity.
+remains bounded by that single Cluster Node's CPU, memory and ephemeral storage.
 Deployments without shared RWO claims scale worker Pods horizontally across
 Cluster Nodes.
 
