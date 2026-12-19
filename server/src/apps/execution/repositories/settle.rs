@@ -253,7 +253,7 @@ enum Step {
 	Idle,
 	/// A request was settled or handed back; its Task's Thread may have
 	/// work to dispatch next.
-	Done(Uuid, Option<Ended>),
+	Done(Uuid, Option<Box<Ended>>),
 }
 
 /// A Run the Card Writer ended, for the work a worker's save does after
@@ -298,7 +298,7 @@ pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Ve
 			Ok(Step::Idle) => break,
 			Ok(Step::Done(thread, ended)) => {
 				if let Some(ended) = ended {
-					after_end(store, ended);
+					after_end(store, *ended);
 				}
 				threads.push(thread);
 				backoff = FIRST_BACKOFF;
@@ -640,11 +640,11 @@ async fn step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result
 	forget(tx, request.run_id).await?;
 	Ok(Step::Done(
 		task.thread_id,
-		Some(Ended {
+		Some(Box::new(Ended {
 			before,
 			saved,
 			closed,
-		}),
+		})),
 	))
 }
 
