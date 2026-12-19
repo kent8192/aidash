@@ -39,3 +39,33 @@ class Reports(unittest.TestCase):
             path.write_text("ERROR failed\n")
             self.assertEqual(count_events([path, previous, previous]), 2)
             self.assertIsNone(count_events([]))
+
+    def test_usage_is_scoped_to_latest_good_counts(self):
+        root = uuid4()
+        usage = [{"upstream_model": "reader", "purpose": "main", "outcome": "completed",
+                  "n": 2, "inputs": 15, "hits": 10, "reported": 2},
+                 {"upstream_model": "other", "purpose": "main", "outcome": "completed",
+                  "n": 1, "inputs": 10, "hits": None, "reported": 0}]
+        counts = {"root": str(root), "runs": None, "usage": usage}
+        rows = [json.dumps({"epoch": 1, "counts": counts})]
+        self.assertEqual(summarize(rows, root, 2, 5)["cache"], usage)
+        self.assertIsNone(summarize(rows, root, 7, 5)["cache"])
+        rows.extend([json.dumps({"epoch": 4, "error": "offline"}),
+                     json.dumps({"epoch": 2, "counts": counts})])
+        self.assertIsNone(summarize(rows, root, 5, 5)["cache"])
+
+    def test_offsets_survive_restart_rename_truncation_and_split_lines(self):
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            offsets = Path(tmp) / "offsets.json"
+            log.write_bytes(b"ERROR first\nWAR")
+            self.assertEqual(count_events([log], offsets), 1)
+            with log.open("ab") as stream:
+                stream.write(b"N second\n")
+            self.assertEqual(count_events([log], offsets), 2)
+            previous = log.rename(log.with_suffix(".log.1"))
+            log.write_bytes(b"ERROR third\n")
+            self.assertEqual(count_events([log, previous], offsets), 3)
+            self.assertEqual(count_events([previous, log], offsets), 3)
+            log.write_bytes(b"INFO truncated file was rewritten\n")
+            self.assertEqual(count_events([log, previous], offsets), 2)
