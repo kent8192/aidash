@@ -3,12 +3,12 @@ use aidash_domain::{
 	exposure::ExposurePolicy,
 	registry::{
 		Entry,
-		bindings::{QualifiedRef, SKILL_ASSET_READ, builtin_agents},
+		bindings::{QualifiedRef, SKILL_ASSET_READ, builtin_agents, builtin_skills},
 	},
 };
 use serde_json::json;
 
-pub use builtin_agents::{IDS, VERSION};
+pub use builtin_agents::{IDS, SCRIPT_RUNNER_ID, SCRIPT_RUNNER_VERSION, VERSION};
 
 struct Profile {
 	name: &'static str,
@@ -74,8 +74,42 @@ const PROFILES: [Profile; IDS.len()] = [
 	},
 ];
 
+pub fn script_runner_definition(node: &str) -> crate::Result<Entry> {
+	let removed: Vec<_> = ExposurePolicy::Deferred(Default::default())
+		.default_tools()
+		.into_iter()
+		.chain(builtin_skills::IDS.iter().copied())
+		.collect();
+	let bindings: Vec<_> = builtin_agents::sandbox_tools(SCRIPT_RUNNER_ID)
+		.iter()
+		.map(|&(op, version)| {
+			let mut target = QualifiedRef::builtin(node, op);
+			target.version = version.into();
+			json!({"kind":"tool","target":target,"alias":op})
+		})
+		.collect();
+	Ok(serde_json::from_value(json!({
+		"id": SCRIPT_RUNNER_ID,
+		"kind": "agent",
+		"version": SCRIPT_RUNNER_VERSION,
+		"name": {"en": "Script runner"},
+		"description": {"en": "Execute direct Script tool invocations without a model call."},
+		"tags": ["system"],
+		"languages": [],
+		"capabilities": [],
+		"schema": {},
+		"config": {
+			"instructions": "Execute direct Script tool invocations without a model call.",
+			"bindings": bindings,
+			"remove_default": removed,
+			"exposure": {"version": "deferred@1"}
+		}
+	}))?)
+}
+
 pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
-	IDS.iter()
+	let mut entries = IDS
+		.iter()
 		.zip(PROFILES.iter())
 		.map(|(id, profile)| {
 			let removed: Vec<_> = ExposurePolicy::Deferred(Default::default())
@@ -118,12 +152,14 @@ pub fn definitions(node: &str) -> crate::Result<Vec<Entry>> {
 					"remove_default":removed,"exposure":{"version":"deferred@1"}}
 			}))?)
 		})
-		.collect()
+		.collect::<crate::Result<Vec<Entry>>>()?;
+	entries.push(script_runner_definition(node)?);
+	Ok(entries)
 }
 
 pub(super) fn is_builtin(entry: &Entry, node: &str) -> bool {
 	entry.kind == "agent"
-		&& entry.version == VERSION
-		&& IDS.contains(&entry.id.as_str())
+		&& ((entry.version == VERSION && IDS.contains(&entry.id.as_str()))
+			|| (entry.id == SCRIPT_RUNNER_ID && entry.version == SCRIPT_RUNNER_VERSION))
 		&& definitions(node).is_ok_and(|canonical| canonical.contains(entry))
 }

@@ -101,6 +101,27 @@ pub async fn assign_in_restricted(
 	assign_in_drafted(scope, task_id, policy_id, reason, validation, members, None).await
 }
 
+/// Options constraining agent reuse and generation for a caller.
+#[derive(Default)]
+pub struct AssignmentOptions<'a> {
+	pub members: Option<&'a [EntityRef]>,
+	pub draft: Option<&'a aidash_domain::generation::policy::Draft>,
+	/// Refuse when the policy requires human approval (Script tool callers, #1657 d19).
+	pub require_no_approval: bool,
+}
+
+/// Enforce #1657 d19: a Script tool caller may only invoke a Generation Policy
+/// that does not require human approval.
+pub fn require_policy_no_approval(policy: &Policy) -> Result<()> {
+	if policy.spec.approval_required {
+		return Err(Error::Refused(
+			"generation policy requires human approval and cannot be called from a Script tool"
+				.into(),
+		));
+	}
+	Ok(())
+}
+
 /// [`assign_in_restricted`] with what an Agent wrote for a free-form generated
 /// agent (#1012, ADR 0143). A draft needs a policy in free-form mode.
 pub async fn assign_in_drafted(
@@ -112,6 +133,36 @@ pub async fn assign_in_drafted(
 	members: Option<&[EntityRef]>,
 	draft: Option<&aidash_domain::generation::policy::Draft>,
 ) -> Result<Assignment> {
+	assign_in_drafted_with_options(
+		scope,
+		task_id,
+		policy_id,
+		reason,
+		validation,
+		AssignmentOptions {
+			members,
+			draft,
+			require_no_approval: false,
+		},
+	)
+	.await
+}
+
+/// [`assign_in_drafted`] with explicit caller options (including Script tool
+/// no-approval enforcement per #1657 d19).
+pub async fn assign_in_drafted_with_options(
+	scope: &mut dyn GenerationAssignmentScope,
+	task_id: Uuid,
+	policy_id: &str,
+	reason: &str,
+	validation: &DefinitionValidation,
+	options: AssignmentOptions<'_>,
+) -> Result<Assignment> {
+	let AssignmentOptions {
+		members,
+		draft,
+		require_no_approval,
+	} = options;
 	aidash_domain::nonempty(reason, "generation reason")?;
 	if reason.len() > 4096 {
 		return Err(Error::Invalid(
@@ -135,6 +186,9 @@ pub async fn assign_in_drafted(
 	require(scope, &resource, "generation.read").await?;
 	// The exclusive policy lock serializes quota reservations and task retries.
 	let policy = scope.policy(policy_id).await?;
+	if require_no_approval {
+		require_policy_no_approval(&policy)?;
+	}
 	if let Some(existing) = scope.existing(task_id).await? {
 		if existing.tenant != scope.tenant()
 			|| existing.root_subject != scope.subject()
@@ -237,7 +291,17 @@ pub async fn assign_in_drafted(
 	if members.is_some() {
 		return Err(Error::Refused("no Subnode member matches this task".into()));
 	}
-	create_in_drafted(scope, &task, policy, reason, None, validation, draft).await
+	create_in_drafted_with_approval(
+		scope,
+		&task,
+		policy,
+		reason,
+		None,
+		validation,
+		draft,
+		require_no_approval,
+	)
+	.await
 }
 /// A `task_assign` that a Run started by a Remote Grant forwards to its Home (ADR 0139).
 /// The assignee is only an Agent of the Home Node that holds the Thread, existing or
@@ -416,6 +480,26 @@ pub async fn create_in_drafted(
 	validation: &DefinitionValidation,
 	draft: Option<&aidash_domain::generation::policy::Draft>,
 ) -> Result<Assignment> {
+	create_in_drafted_with_approval(
+		scope, task, policy, reason, foreign, validation, draft, false,
+	)
+	.await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_in_drafted_with_approval(
+	scope: &mut dyn GenerationCreationScope,
+	task: &Task,
+	policy: Policy,
+	reason: &str,
+	foreign: Option<&Intent>,
+	validation: &DefinitionValidation,
+	draft: Option<&aidash_domain::generation::policy::Draft>,
+	require_no_approval: bool,
+) -> Result<Assignment> {
+	if require_no_approval {
+		require_policy_no_approval(&policy)?;
+	}
 	let search: Search = aidash_domain::deliverable::search_requirements(&task.requirements)?;
 	if !policy.spec.enabled {
 		return Err(Error::Forbidden);

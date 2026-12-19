@@ -9,11 +9,13 @@
 //! [`plan`]) through the bound `shell` or `code_interpreter` tool, which the
 //! Catalog must approve for the Duty's Node.
 use super::{MAX_INTERVAL_SECONDS, NoTrigger, TITLE_MAX};
+pub use crate::tool::script::ScriptLanguage;
 use crate::{Error, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// The largest script source, in bytes.
@@ -54,6 +56,28 @@ const STDERR_TAIL: usize = 2_000;
 pub enum Language {
 	Python,
 	Shell,
+	#[serde(rename = "typescript")]
+	TypeScript,
+}
+
+impl From<ScriptLanguage> for Language {
+	fn from(language: ScriptLanguage) -> Self {
+		match language {
+			ScriptLanguage::Python => Self::Python,
+			ScriptLanguage::Shell => Self::Shell,
+			ScriptLanguage::TypeScript => Self::TypeScript,
+		}
+	}
+}
+
+impl From<Language> for ScriptLanguage {
+	fn from(language: Language) -> Self {
+		match language {
+			Language::Python => Self::Python,
+			Language::Shell => Self::Shell,
+			Language::TypeScript => Self::TypeScript,
+		}
+	}
 }
 
 impl Language {
@@ -61,6 +85,7 @@ impl Language {
 		match self {
 			Self::Python => "python",
 			Self::Shell => "shell",
+			Self::TypeScript => "typescript",
 		}
 	}
 
@@ -68,6 +93,7 @@ impl Language {
 		match value {
 			"python" => Ok(Self::Python),
 			"shell" => Ok(Self::Shell),
+			"typescript" => Ok(Self::TypeScript),
 			other => Err(Error::Invalid(format!("unknown script language {other}"))),
 		}
 	}
@@ -76,7 +102,7 @@ impl Language {
 	pub fn operation(self) -> &'static str {
 		match self {
 			Self::Python => "code_interpreter",
-			Self::Shell => "shell",
+			Self::Shell | Self::TypeScript => "shell",
 		}
 	}
 
@@ -84,7 +110,7 @@ impl Language {
 	pub fn poll_operation(self) -> &'static str {
 		match self {
 			Self::Python => "python_poll",
-			Self::Shell => "shell_poll",
+			Self::Shell | Self::TypeScript => "shell_poll",
 		}
 	}
 
@@ -94,9 +120,91 @@ impl Language {
 	pub fn code_field(self) -> &'static str {
 		match self {
 			Self::Python => "code",
-			Self::Shell => "command",
+			Self::Shell | Self::TypeScript => "command",
 		}
 	}
+}
+
+/// Optional exact-version Script tool pins for a Duty's Router, Watcher, and
+/// inline Script tool allowlist (#1657 d3, d4, d10).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptToolBindings {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub router_tool: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub watcher_tool: Option<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub allowed_script_tools: Vec<String>,
+}
+
+impl ScriptToolBindings {
+	pub fn is_empty(&self) -> bool {
+		self.router_tool.is_none()
+			&& self.watcher_tool.is_none()
+			&& self.allowed_script_tools.is_empty()
+	}
+
+	pub fn validate(&self) -> Result<()> {
+		if let Some(router_tool) = &self.router_tool {
+			validate_script_tool_ref(router_tool)?;
+		}
+		if let Some(watcher_tool) = &self.watcher_tool {
+			validate_script_tool_ref(watcher_tool)?;
+		}
+		validate_allowed_script_tools(&self.allowed_script_tools)?;
+		Ok(())
+	}
+
+	/// Whether an inline Router or Watcher may call `reference`.
+	pub fn permits_inline_call(&self, reference: &str) -> bool {
+		validate_script_tool_ref(reference).is_ok()
+			&& self
+				.allowed_script_tools
+				.iter()
+				.any(|allowed| allowed == reference)
+	}
+}
+
+/// Validate an exact-version Script tool pin such as `normalize-invoice@1.2.0`
+/// or `reports.summary@1.0.0` (#1657 d4, d10).
+pub fn validate_script_tool_ref(raw: &str) -> Result<(&str, &str)> {
+	let Some((id, version)) = raw.split_once('@') else {
+		return Err(Error::Invalid(format!(
+			"script tool reference '{raw}' must pin an exact version (<id>@<semver>)"
+		)));
+	};
+	if id.is_empty()
+		|| id.len() > 200
+		|| !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+		|| !id
+			.bytes()
+			.all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+	{
+		return Err(Error::Invalid(format!(
+			"script tool reference '{raw}' has an invalid tool id"
+		)));
+	}
+	if semver::Version::parse(version).is_err() {
+		return Err(Error::Invalid(format!(
+			"script tool reference '{raw}' must pin an exact semantic version"
+		)));
+	}
+	Ok((id, version))
+}
+
+/// Validate a Duty's `allowed_script_tools` list: exact version pins, no duplicates.
+pub fn validate_allowed_script_tools(refs: &[String]) -> Result<()> {
+	let mut seen = BTreeSet::new();
+	for reference in refs {
+		validate_script_tool_ref(reference)?;
+		if !seen.insert(reference.as_str()) {
+			return Err(Error::Invalid(format!(
+				"duplicate script tool reference '{reference}' in allowed_script_tools"
+			)));
+		}
+	}
+	Ok(())
 }
 
 /// A Router's or Watcher's code.
@@ -462,14 +570,14 @@ pub fn plan(invocation: &Invocation, directory: &str) -> Vec<String> {
 
 fn prepare(language: Language, directory: &str) -> String {
 	match language {
-		Language::Shell => format!("set -e\nmkdir -p '{directory}'"),
+		Language::Shell | Language::TypeScript => format!("set -e\nmkdir -p '{directory}'"),
 		Language::Python => format!("import os\nos.makedirs(\"{directory}\", exist_ok=True)"),
 	}
 }
 
 fn write(language: Language, directory: &str, name: &str, chunk: &str, first: bool) -> String {
 	match language {
-		Language::Shell => format!(
+		Language::Shell | Language::TypeScript => format!(
 			"printf '%s' '{chunk}' | base64 -d {} '{directory}/{name}'",
 			if first { ">" } else { ">>" }
 		),
@@ -488,6 +596,18 @@ fn run(language: Language, directory: &str) -> String {
 			 printf '\\036aidash-duty-script-output\\n'\n\
 			 if command -v bash >/dev/null 2>&1; then bash \"$_aidash_dir/script\" < \"$_aidash_dir/stdin\" 2> \"$_aidash_dir/stderr\"; \
 			 else sh \"$_aidash_dir/script\" < \"$_aidash_dir/stdin\" 2> \"$_aidash_dir/stderr\"; fi\n\
+			 _aidash_code=$?\n\
+			 if [ \"$_aidash_code\" -ne 0 ]; then printf '\\n\\036aidash-duty-script-error %s\\n' \"$_aidash_code\"; \
+			 tail -c {STDERR_TAIL} \"$_aidash_dir/stderr\"; fi\n\
+			 rm -rf \"$_aidash_dir\"\n\
+			 exit \"$_aidash_code\""
+		),
+		// Track 2B/2C aligns the Pod image's import map and Deno permission flags.
+		Language::TypeScript => format!(
+			"set +e\n\
+			 _aidash_dir='{directory}'\n\
+			 printf '\\036aidash-duty-script-output\\n'\n\
+			 deno run --no-prompt --ext=ts \"$_aidash_dir/script\" < \"$_aidash_dir/stdin\" 2> \"$_aidash_dir/stderr\"\n\
 			 _aidash_code=$?\n\
 			 if [ \"$_aidash_code\" -ne 0 ]; then printf '\\n\\036aidash-duty-script-error %s\\n' \"$_aidash_code\"; \
 			 tail -c {STDERR_TAIL} \"$_aidash_dir/stderr\"; fi\n\

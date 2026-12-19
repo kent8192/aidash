@@ -541,6 +541,26 @@ impl ToolContract {
 				(ToolEffect::Unsafe, true, DisclosureBoundary::External)
 			}
 			ToolConfig::Agent { .. } => (ToolEffect::Idempotent, false, DisclosureBoundary::Home),
+			ToolConfig::Script {
+				replay,
+				declared_effects,
+				..
+			} => (
+				match replay {
+					crate::tool::script::ScriptReplay::ReadOnly => ToolEffect::ReadOnly,
+					crate::tool::script::ScriptReplay::Idempotent => ToolEffect::Idempotent,
+					crate::tool::script::ScriptReplay::Unsafe => ToolEffect::Unsafe,
+				},
+				!replay.is_read_only(),
+				if declared_effects
+					.iter()
+					.any(|effect| effect.starts_with("external:"))
+				{
+					DisclosureBoundary::External
+				} else {
+					DisclosureBoundary::Local
+				},
+			),
 			ToolConfig::Native { operation, .. } => (
 				ToolEffect::ReadOnly,
 				false,

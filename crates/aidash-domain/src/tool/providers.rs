@@ -404,6 +404,11 @@ impl ToolDescriptor {
 						&& self.provider == "integration.agent@1"
 						&& self.operation == "invoke"
 				}
+				ToolConfig::Script { .. } => {
+					self.tier == ToolTier::Integration
+						&& self.provider == "integration.script@1"
+						&& self.operation == "invoke"
+				}
 				ToolConfig::Native { .. } => false,
 			};
 			if !compatible {

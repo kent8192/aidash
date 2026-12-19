@@ -17,14 +17,16 @@ pub enum Purpose {
 	MemoryRole,
 	WorkbenchTest,
 	McpSampling,
+	ScriptTool,
 }
 
 impl Purpose {
-	pub const ALL: [Self; 4] = [
+	pub const ALL: [Self; 5] = [
 		Self::CompactionSummary,
 		Self::MemoryRole,
 		Self::WorkbenchTest,
 		Self::McpSampling,
+		Self::ScriptTool,
 	];
 
 	pub const fn as_str(self) -> &'static str {
@@ -35,6 +37,7 @@ impl Purpose {
 			Self::MemoryRole => "memory_role",
 			Self::WorkbenchTest => "workbench_test",
 			Self::McpSampling => "mcp_sampling",
+			Self::ScriptTool => "script_tool",
 		}
 	}
 }
@@ -180,5 +183,19 @@ mod tests {
 		request.content_parts = vec![ContentPart::Text("attachment".into())];
 		let digest = Dispatch::new(Purpose::CompactionSummary, &request).unwrap();
 		assert_ne!(digest.request_digest, dispatch.request_digest);
+	}
+
+	#[test]
+	fn script_tool_purpose_is_listed_and_serializes_as_snake_case() {
+		assert_eq!(Purpose::ScriptTool.as_str(), "script_tool");
+		assert_eq!(
+			serde_json::to_value(Purpose::ScriptTool).unwrap(),
+			json!("script_tool")
+		);
+		assert_eq!(
+			serde_json::from_value::<Purpose>(json!("script_tool")).unwrap(),
+			Purpose::ScriptTool
+		);
+		assert!(Purpose::ALL.contains(&Purpose::ScriptTool));
 	}
 }

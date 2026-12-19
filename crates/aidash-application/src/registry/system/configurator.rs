@@ -31,6 +31,7 @@ pub fn definitions(node: &str) -> crate::Result<[Entry; 2]> {
 		"config":{"instructions":include_str!("configuration-guide.md")}});
 	let mut bindings = vec![
 		json!({"kind":"skill","target":{"registry_deployment":node,"id":GUIDE,"version":VERSION}}),
+		json!({"kind":"skill","target":{"registry_deployment":node,"id":aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_ID,"version":aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION}}),
 	];
 	for &operation in [
 		"node_create",
@@ -124,6 +125,13 @@ mod tests {
 			assert!(text.contains("setting_request"));
 		}
 		assert!(guidance.contains("event_emit") && guidance.contains("event_cancel"));
+		assert!(bindings.iter().any(|binding| {
+			binding["kind"] == "skill"
+				&& binding["target"]["id"]
+					== aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_ID
+				&& binding["target"]["version"]
+					== aidash_domain::registry::bindings::builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION
+		}));
 		for tool in super::super::COLLECTION_TOOLS {
 			assert!(guidance.contains(tool), "{tool}");
 		}

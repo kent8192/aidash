@@ -41,6 +41,19 @@ pub enum ExternalAdmission {
 	Refused(ServiceRefusal),
 }
 
+/// One admitted request from an Execution Pod (or App Pod) to the App API
+/// (`http://api.aidash.internal/...`) through the Egress gateway (#1657).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppApiAdmission {
+	pub tenant: String,
+	pub node: String,
+	pub run_id: Option<Uuid>,
+	pub operation_id: Option<Uuid>,
+	pub tool: Option<aidash_domain::registry::EntityRef>,
+	pub declared_effects: aidash_domain::app_api::DeclaredEffects,
+	pub expires_at: DateTime<Utc>,
+}
+
 /// One admitted request from an External Agent Pod to the Anthropic API gateway.
 pub struct ExternalAgentGatewayAdmission {
 	pub operation_id: Uuid,
@@ -320,6 +333,15 @@ pub trait EgressScopes: Send + Sync {
 		_tenant: &str,
 	) -> Result<()> {
 		Ok(())
+	}
+	/// Admit one request from a Pod command to `http://api.aidash.internal/...` (#1657).
+	async fn admit_app_api(
+		&self,
+		_credential: &str,
+		_method: &str,
+		_path: &str,
+	) -> Result<AppApiAdmission> {
+		Err(crate::Error::Forbidden)
 	}
 }
 

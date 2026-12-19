@@ -2,6 +2,9 @@
 use super::QualifiedRef;
 
 pub const VERSION: &str = "1.0.0";
+/// Model-less Built-in agent that runs direct Script tool invocations (#1657 d9).
+pub const SCRIPT_RUNNER_ID: &str = "aidash.script-runner";
+pub const SCRIPT_RUNNER_VERSION: &str = "1.0.0";
 pub const IDS: [&str; 8] = [
 	"aidash.general-assistant",
 	"aidash.researcher",
@@ -18,6 +21,7 @@ pub fn sandbox_tools(id: &str) -> &'static [(&'static str, &'static str)] {
 		"aidash.developer" => &[("shell", "1.1.0"), ("apply_patch", "1.1.0")],
 		"aidash.data-analyst" => &[("code_interpreter", "1.1.0"), ("document_read", "1.0.0")],
 		"aidash.document-maker" => &[("document_read", "1.0.0"), ("document_create", "1.0.0")],
+		SCRIPT_RUNNER_ID => &[("shell", "1.1.0"), ("code_interpreter", "1.1.0")],
 		_ => &[],
 	}
 }
@@ -110,15 +114,21 @@ fn optional_sandbox_operation<'a>(
 	if let Some(operation) = crate::tool::configurator::sandbox_operation(agent, target) {
 		return Some(operation);
 	}
-	if agent.version != VERSION || agent.registry_deployment != target.registry_deployment {
+	let expected_version = if agent.id == SCRIPT_RUNNER_ID {
+		SCRIPT_RUNNER_VERSION
+	} else {
+		VERSION
+	};
+	if agent.version != expected_version || agent.registry_deployment != target.registry_deployment
+	{
 		return None;
 	}
 	let operation = target.id.strip_prefix("aidash.")?;
 	(sandbox_tools(&agent.id).contains(&(operation, target.version.as_str()))
-		|| (agent.id == "aidash.developer"
+		|| (matches!(agent.id.as_str(), "aidash.developer" | SCRIPT_RUNNER_ID)
 			&& matches!(operation, "shell_poll" | "shell_cancel")
 			&& target.version == "1.0.0")
-		|| (agent.id == "aidash.data-analyst"
+		|| (matches!(agent.id.as_str(), "aidash.data-analyst" | SCRIPT_RUNNER_ID)
 			&& matches!(operation, "python_poll" | "python_cancel")
 			&& target.version == "1.0.0")
 		|| (matches!(

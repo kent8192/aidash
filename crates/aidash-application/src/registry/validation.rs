@@ -589,6 +589,29 @@ impl DefinitionValidation {
 					));
 				}
 			}
+			ToolConfig::Script {
+				language,
+				source,
+				dependencies,
+				declared_effects,
+				replay: _,
+				input_schema,
+				output_schema,
+				examples,
+				bundled_app,
+				image: _,
+			} => {
+				aidash_domain::tool::script::validate_script_config(
+					*language,
+					source,
+					dependencies,
+					declared_effects,
+					input_schema,
+					output_schema,
+					examples,
+					bundled_app.as_ref(),
+				)?;
+			}
 		}
 		Ok(())
 	}

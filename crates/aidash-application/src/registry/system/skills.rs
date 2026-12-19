@@ -82,7 +82,46 @@ pub fn definitions() -> Result<Vec<Entry>> {
 			json!([]),
 		)?,
 		skill_creator()?,
+		configuring_apps_and_scripts()?,
 	])
+}
+
+/// Pinned version and SHA-256 digest of the Track 2D `configuring-apps-and-scripts`
+/// files (`SKILL.md` plus sorted chapter files, each framed as `<name>\0<bytes>\0`).
+pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION: &str = "1.0.0";
+pub const CONFIGURING_APPS_AND_SCRIPTS_DIGEST: &str =
+	"96a14809b0f5940fb523039e031a603af7a0cd8bec5fe929bb1fc3a420766a62";
+
+pub fn configuring_apps_and_scripts() -> Result<Entry> {
+	let mut files = Vec::new();
+	macro_rules! file {
+		($path:literal) => {
+			files.push(json!({
+				"path": $path,
+				"content": include_str!(concat!("skills/configuring-apps-and-scripts/", $path))
+			}));
+		};
+	}
+	file!("apps.md");
+	file!("duties-and-events.md");
+	file!("examples.md");
+	file!("script-tools.md");
+	file!("sdk-python.md");
+	file!("sdk-shell.md");
+	file!("sdk-typescript.md");
+	Ok(serde_json::from_value(json!({
+		"id": builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_ID,
+		"kind": "skill",
+		"version": builtin_skills::CONFIGURING_APPS_AND_SCRIPTS_VERSION,
+		"name": {"en": "Configuring apps and scripts"},
+		"description": {"en": "Build, test, register, and pin Script tools, wire Duties and events, and find, request, and place apps."},
+		"tags": ["system"],
+		"schema": {},
+		"config": {
+			"instructions": include_str!("skills/configuring-apps-and-scripts/SKILL.md"),
+			"files": files
+		}
+	}))?)
 }
 
 fn skill(
@@ -135,4 +174,88 @@ fn skill_creator() -> Result<Entry> {
 	entry.config["license"] = json!("Apache-2.0");
 	entry.config["upstream_revision"] = json!("b9e19e6f44773509fbdd7001d77ff41a49a486c1");
 	Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use sha2::{Digest, Sha256};
+
+	const MENTIONED_TOOLS: &[&str] = &[
+		"tenant_overview",
+		"catalog_review_approve",
+		"scratch_space_configure",
+		"tool_add",
+		"skill_read",
+		"shell",
+		"code_interpreter",
+		"apply_patch",
+		"duty_create",
+		"duty_update",
+		"duty_notify",
+		"event_emit",
+		"event_cancel",
+		"record_query",
+		"record_write",
+	];
+	// Pending registration from #1658 / #1866; move into MENTIONED_TOOLS once merged.
+	const PENDING_APP_TOOLS: &[&str] = &["app_find", "app_request", "app_place"];
+
+	#[test]
+	fn configuring_apps_and_scripts_body_fits_within_2048_bytes() {
+		let entry = configuring_apps_and_scripts().unwrap();
+		aidash_domain::registry::rules::validate_skill(&entry).unwrap();
+		let body = entry.config["instructions"].as_str().unwrap();
+		assert!(
+			body.len() <= 2048,
+			"SKILL.md is {} bytes, exceeding 2048 bytes",
+			body.len()
+		);
+	}
+
+	#[test]
+	fn configuring_apps_and_scripts_mentioned_tools_exist() {
+		let entry = configuring_apps_and_scripts().unwrap();
+		let mut all_text = entry.config["instructions"].as_str().unwrap().to_owned();
+		for file in aidash_domain::registry::rules::skill_files(&entry).unwrap() {
+			all_text.push('\n');
+			all_text.push_str(&file.content);
+		}
+		for tool in MENTIONED_TOOLS {
+			assert!(
+				all_text.contains(tool),
+				"expected tool {tool} to be mentioned in skill docs"
+			);
+			assert!(
+				aidash_domain::tool::providers::core_provider(tool).is_some(),
+				"tool {tool} referenced by configuring-apps-and-scripts has no core provider"
+			);
+		}
+		for app_tool in PENDING_APP_TOOLS {
+			assert!(all_text.contains(app_tool), "{app_tool}");
+		}
+	}
+
+	#[test]
+	fn configuring_apps_and_scripts_bytes_require_version_bump() {
+		let entry = configuring_apps_and_scripts().unwrap();
+		assert_eq!(entry.version, CONFIGURING_APPS_AND_SCRIPTS_DIGEST_VERSION);
+		let mut files = aidash_domain::registry::rules::skill_files(&entry).unwrap();
+		files.sort_by(|a, b| a.path.cmp(&b.path));
+		let mut hasher = Sha256::new();
+		hasher.update(b"SKILL.md\0");
+		hasher.update(entry.config["instructions"].as_str().unwrap().as_bytes());
+		hasher.update(b"\0");
+		for file in files {
+			hasher.update(file.path.as_bytes());
+			hasher.update(b"\0");
+			hasher.update(file.content.as_bytes());
+			hasher.update(b"\0");
+		}
+		assert_eq!(
+			format!("{:x}", hasher.finalize()),
+			CONFIGURING_APPS_AND_SCRIPTS_DIGEST,
+			"configuring-apps-and-scripts bytes changed without updating version and digest"
+		);
+	}
 }

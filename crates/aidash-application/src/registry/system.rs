@@ -27,6 +27,10 @@ pub fn agent_subjects() -> impl Iterator<Item = (&'static str, &'static str)> {
 		.into_iter()
 		.map(|version| (conductor::ID, version))
 		.chain(agents::IDS.map(|id| (id, agents::VERSION)))
+		.chain(std::iter::once((
+			agents::SCRIPT_RUNNER_ID,
+			agents::SCRIPT_RUNNER_VERSION,
+		)))
 }
 
 /// Install each release-owned Agent as a Run-only subject. Built-in workers use
@@ -994,6 +998,8 @@ pub fn is_builtin(entry: &Entry) -> bool {
 pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool {
 	use aidash_domain::registry::bindings::{builtin_skills, memory_defaults};
 	if (reference.version == agents::VERSION && agents::IDS.contains(&reference.id.as_str()))
+		|| (reference.id == agents::SCRIPT_RUNNER_ID
+			&& reference.version == agents::SCRIPT_RUNNER_VERSION)
 		|| builtin_skills::contains(&reference.id, &reference.version)
 	{
 		return true;

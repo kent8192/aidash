@@ -164,6 +164,7 @@ fn decode_writes(commands: &[String], name: &str) -> Vec<u8> {
 #[rstest]
 #[case(Language::Shell)]
 #[case(Language::Python)]
+#[case(Language::TypeScript)]
 fn a_small_script_runs_in_one_call(#[case] language: Language) {
 	let invocation = Invocation {
 		language,
@@ -237,6 +238,7 @@ fn only_the_scripts_own_stdout_is_its_output(
 #[rstest]
 #[case(Language::Python, "code_interpreter", "code")]
 #[case(Language::Shell, "shell", "command")]
+#[case(Language::TypeScript, "shell", "command")]
 fn each_language_names_its_operation_and_code_field(
 	#[case] language: Language,
 	#[case] operation: &str,
@@ -244,4 +246,44 @@ fn each_language_names_its_operation_and_code_field(
 ) {
 	assert_eq!(language.operation(), operation);
 	assert_eq!(language.code_field(), field);
+}
+
+#[rstest]
+fn script_tool_bindings_require_exact_unique_versions() {
+	let bindings = ScriptToolBindings {
+		router_tool: Some("normalize-invoice@1.2.0".into()),
+		watcher_tool: Some("reports.summary@1.0.0".into()),
+		allowed_script_tools: vec!["normalize-invoice@1.2.0".into()],
+	};
+	bindings.validate().unwrap();
+	assert!(bindings.permits_inline_call("normalize-invoice@1.2.0"));
+	assert!(!bindings.permits_inline_call("normalize-invoice@1.2.1"));
+	for bad in [
+		"normalize-invoice",
+		"normalize-invoice@latest",
+		"normalize-invoice@^1.0.0",
+		"@1.0.0",
+		"bad name@1.0.0",
+	] {
+		assert!(validate_script_tool_ref(bad).is_err(), "{bad}");
+	}
+	assert!(
+		validate_allowed_script_tools(&[
+			"normalize-invoice@1.0.0".into(),
+			"normalize-invoice@1.0.0".into(),
+		])
+		.is_err()
+	);
+	assert_eq!(
+		serde_json::to_value(Language::TypeScript).unwrap(),
+		json!("typescript")
+	);
+	assert_eq!(
+		Language::from(ScriptLanguage::TypeScript),
+		Language::TypeScript
+	);
+	assert_eq!(
+		ScriptLanguage::from(Language::TypeScript),
+		ScriptLanguage::TypeScript
+	);
 }

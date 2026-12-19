@@ -549,6 +549,9 @@ impl Plugin {
 					json!({"task":task,"delegation":ctx.operations.delegate_with_key(&delegation_key,task.id,node_id,agent,input.task_model.as_ref()).await?}),
 				)
 			}
+			ToolConfig::Script { .. } => Err(Error::Invalid(
+				"script tools execute through the Script tool runner".into(),
+			)),
 		}
 	}
 }

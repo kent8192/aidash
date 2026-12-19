@@ -1474,3 +1474,47 @@ async fn a_remote_runs_assignment_may_generate_an_agent_there(validation: Defini
 	);
 	assert_eq!(job.agent_id, "generated-00000000000000000000000000000001");
 }
+
+#[rstest]
+#[tokio::test]
+async fn script_caller_refuses_policy_requiring_human_approval(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	scope.policy.spec.approval_required = true;
+	let result = assign_in_drafted_with_options(
+		&mut scope,
+		Uuid::from_u128(2),
+		"policy",
+		"script call",
+		&validation,
+		AssignmentOptions {
+			require_no_approval: true,
+			..Default::default()
+		},
+	)
+	.await;
+	assert!(matches!(result, Err(Error::Refused(_))), "{result:?}");
+	assert!(scope.created.is_none());
+}
+
+#[rstest]
+#[tokio::test]
+async fn script_caller_allows_policy_without_human_approval(validation: DefinitionValidation) {
+	let mut scope = Scope::new();
+	scope.policy.spec.approval_required = false;
+	let job = generated(
+		assign_in_drafted_with_options(
+			&mut scope,
+			Uuid::from_u128(2),
+			"policy",
+			"script call",
+			&validation,
+			AssignmentOptions {
+				require_no_approval: true,
+				..Default::default()
+			},
+		)
+		.await
+		.unwrap(),
+	);
+	assert_eq!(job.agent_id, "generated-00000000000000000000000000000001");
+}
