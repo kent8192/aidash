@@ -313,6 +313,16 @@ impl Batching {
 		texts: &[String],
 		images: bool,
 	) -> Self {
+		Self::configured(runtime, model, slots, texts, images, false).await
+	}
+	async fn configured(
+		runtime: RuntimeFixture,
+		model: ScriptedModel,
+		slots: usize,
+		texts: &[String],
+		images: bool,
+		deferred: bool,
+	) -> Self {
 		let ScriptedModel {
 			server: provider,
 			responses,
@@ -347,6 +357,9 @@ impl Batching {
 			.unwrap();
 		agent.version = AGENT_VERSION.into();
 		agent.binding_normalization = None;
+		if deferred {
+			agent.config = json!({"model":{"id":"model","version":"1.0.0"},"instructions":"Look up documents","exposure":{"version":"deferred@1"},"bindings":[]});
+		}
 		if images {
 			let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
 			let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
@@ -3420,4 +3433,68 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 		.unwrap()
 		.join()
 		.unwrap();
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn memory_lookup_loads_and_adopts_three_reads_in_one_batch(
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	let b = Batching::configured(runtime, scripted_model, 3, &[], false, true).await;
+	let id = Uuid::new_v4();
+	sqlx::query("INSERT INTO memory_documents(id,tenant,scope_kind,virtual_path,doc_kind,title,body,maturity,verification,revision,revoked,metadata,created_at,updated_at) VALUES ($1,'acme','tenant','guide.md','topic','Guide',$2,'pattern','unverified',1,false,'{}',now(),now())")
+ .bind(id).bind("Title\n東京の手順").execute(b.f.store.pool.fixture_driver()).await.unwrap();
+	let run = b.delegate(b.task).await;
+	let snapshot = run.context.binding_snapshot.as_ref().unwrap();
+	for name in ["memory_list", "memory_grep", "memory_read"] {
+		let binding = snapshot.operation(name).unwrap();
+		b.script(&[(
+			&format!("load-{name}"),
+			"capability_load",
+			json!({"alias":name,"digest":binding.digest}),
+		)]);
+	}
+	b.script(&[
+		("list", "memory_list", json!({"scope":"tenant"})),
+		(
+			"grep",
+			"memory_grep",
+			json!({"scope":"tenant","query":"東京"}),
+		),
+		(
+			"read",
+			"memory_read",
+			json!({"scope":"tenant","path":"guide.md","from_line":2}),
+		),
+	]);
+	let steps = complete(&b.f, run.id).await;
+	let batch = steps
+		.iter()
+		.find(|step| {
+			step.before
+				.state
+				.tool()
+				.is_ok_and(|t| t.response.tool_calls.len() == 3 && t.cursor == 0)
+		})
+		.expect("three lookups");
+	assert_eq!(batch.after.state.tool().unwrap().cursor, 3);
+	let finished = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let events = tool_events(&finished);
+	let data = |name: &str| events.iter().find(|(_, op, _)| op == name).unwrap().2["data"].clone();
+	assert_eq!(data("memory_list")["entries"][0]["title"], "Guide");
+	assert_eq!(data("memory_grep")["entries"][0]["from_line"], 2);
+	assert_eq!(data("memory_read")["text"], "東京の手順");
+	let count: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM memory_document_reads WHERE run_id=$1 AND document_id=$2 AND revision=1",
+	)
+	.bind(run.id)
+	.bind(id)
+	.fetch_one(b.f.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(count, 1);
+	b.close().await;
 }

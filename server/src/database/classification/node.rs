@@ -14,6 +14,7 @@ pub enum Root {
 	Area,
 	Request,
 	Bank,
+	MemoryDocument,
 	Unit,
 	Entry,
 	Grant,
@@ -79,6 +80,7 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "subnode_journal_participants"
 		| "subnodes"
 		| "node_instructions"
+		| "memory_documents"
 		| "memory_learning_enrollments"
 		| "scratch_spaces"
 		| "egress_scope_state"
@@ -166,12 +168,14 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "run_provider_credentials"
 		| "run_plan_connections"
 		| "run_context_events"
+		| "run_context_journals"
 		| "run_activations"
 		| "inference_progress"
 		| "memory_closing_prefixes"
 		| "memory_journal_proofs"
 		| "memory_run_bindings"
-		| "memory_run_reads"
+		| "memory_document_reads"
+ | "memory_run_reads"
 		| "memory_run_read_gates"
 		| "memory_receiver_caches"
 		| "semantic_run_reads"
@@ -198,12 +202,15 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "authorization_remote_outputs"
 		| "authorization_remote_grant_reads"
 		| "memory_remote_read_gates" => Link("grant_id", Grant),
-		"memory_remote_reads" => Link("grant_id", Grant),
+		"memory_remote_document_reads" | "memory_remote_reads" => Link("grant_id", Grant),
 		"semantic_remote_reads" => SourceReads,
 		"semantic_remote_operations" => SemanticJournals,
 		"semantic_remote_attempts" => Link("operation_id", SemanticOperation),
 		"semantic_remote_receipts" => Link("run_id", Run),
 		"semantic_points" => Link("entry_id", Entry),
+		"memory_document_versions" | "memory_document_sources" | "memory_amendments" => Link("document_id", MemoryDocument),
+		// Canonical identities, grants and fences must survive removal of a target Node.
+		"memory_synonyms" | "memory_sources" | "memory_sharing_grants" | "memory_revocation_fences" => Shared,
 		"memory_bank_decay"
 		| "memory_bank_settings"
 		| "memory_units"

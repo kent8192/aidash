@@ -827,7 +827,24 @@ pub(crate) async fn has_reads(
 ///
 /// This judges the Run's own recall by the recall rule; [`walk_invalidity`] is the read walk's.
 pub(crate) async fn invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Failure>> {
+	if let Some(reason) = check_documents(lease, run_id).await? {
+		return Ok(Some(reason));
+	}
 	own_invalidity(lease, run_id).await
+}
+
+async fn check_documents(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Failure>> {
+	if let Some(access) = lease.access()
+		&& !crate::apps::knowledge::services::memory_lookup::visible(
+			access,
+			super::memory_lookup::Reader::Run(run_id),
+			None,
+		)
+		.await?
+	{
+		return Ok(Some(Failure::Authority));
+	}
+	Ok(None)
 }
 
 /// The reader comes from the authenticated execution lease. A producer can be
@@ -840,6 +857,11 @@ pub(crate) async fn walk_invalidity(
 		access.memory_cause = None;
 		access.read_run != Some(run_id)
 	});
+	// A consumer without legacy Unit reads returns early below. Document
+	// dependencies apply even to that common case.
+	if let Some(reason) = check_documents(lease, run_id).await? {
+		return Ok(Some(reason));
+	}
 	if consumer && let Some(failure) = consumer_invalidity(lease, run_id).await? {
 		return Ok(failure);
 	}

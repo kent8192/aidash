@@ -714,6 +714,36 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		.await;
 		result.map_err(Into::into)
 	}
+	async fn memory_lookup(
+		&mut self,
+		grant: Uuid,
+		operation: &str,
+		mut input: Value,
+	) -> Result<Value> {
+		let pin = self.bindings.ok_or(aidash_application::Error::Forbidden)?;
+		let binding = pin.operation(operation)?;
+		let agent = pin
+			.definitions
+			.iter()
+			.find(|entry| entry.identity == pin.agent)
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let config: aidash_domain::registry::bindings::AgentBindings =
+			serde_json::from_value(agent.definition.config.clone())?;
+		if config.excludes_memory_tool(&pin.agent, &binding.identity.id) {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		binding.narrow.apply(&mut input)?;
+		let (request, ere) = aidash_domain::memory::lookup::Lookup::parse(operation, input)?;
+		let data = crate::apps::knowledge::services::memory_lookup::remote(
+			&self.runtime.store,
+			self.access,
+			grant,
+			request,
+			ere,
+		)
+		.await?;
+		Ok(serde_json::to_value(data)?)
+	}
 	async fn memory_recall(
 		&mut self,
 		grant: Uuid,
