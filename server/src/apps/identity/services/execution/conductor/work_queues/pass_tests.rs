@@ -623,14 +623,14 @@ async fn conduct_and_home_complete_dispatch_outside_transaction(
 					]
 					.map(Alias::new),
 				)
-				.values_panic([
-					Expr::value(run_id),
-					Expr::value(task_id),
-					Expr::value(thread_id),
-					Expr::value("acme"),
-					Expr::value(credential),
-					Expr::value("alice"),
-					Expr::cust(format!("ARRAY['alice', '{subj}']")),
+				.values_expr(vec![
+					Expr::value(run_id).into(),
+					Expr::value(task_id).into(),
+					Expr::value(thread_id).into(),
+					Expr::value("acme").into(),
+					Expr::value(credential).into(),
+					Expr::value("alice").into(),
+					Expr::cust(format!("ARRAY['alice', '{subj}']")).into(),
 				])
 				.to_string(PostgresQueryBuilder),
 		)
@@ -662,23 +662,23 @@ async fn conduct_and_home_complete_dispatch_outside_transaction(
 				]
 				.map(Alias::new),
 			)
-			.values_panic([
-				Expr::value(subnode_id),
-				Expr::value("acme"),
-				Expr::value(node.as_str()),
-				Expr::value(conductor_run_id),
-				Expr::value(conductor_task.id),
-				Expr::value("conductor"),
-				Expr::value("1"),
-				Expr::value("worker"),
-				Expr::value("1.0.0"),
-				Expr::value(json!({"tools": [], "secrets": []})),
-				Expr::value(sub_thread.id),
-				Expr::value("Team"),
-				Expr::value("active"),
-				Expr::cust("clock_timestamp()"),
-				Expr::value("team-key"),
-				Expr::value("team-fp"),
+			.values_expr(vec![
+				Expr::value(subnode_id).into(),
+				Expr::value("acme").into(),
+				Expr::value(node.as_str()).into(),
+				Expr::value(conductor_run_id).into(),
+				Expr::value(conductor_task.id).into(),
+				Expr::value("conductor").into(),
+				Expr::value("1").into(),
+				Expr::value("worker").into(),
+				Expr::value("1.0.0").into(),
+				Expr::value(json!({"tools": [], "secrets": []})).into(),
+				Expr::value(sub_thread.id).into(),
+				Expr::value("Team").into(),
+				Expr::value("active").into(),
+				Expr::cust("clock_timestamp()").into(),
+				Expr::value("team-key").into(),
+				Expr::value("team-fp").into(),
 			])
 			.to_string(PostgresQueryBuilder),
 	)
