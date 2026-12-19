@@ -6455,7 +6455,7 @@ async fn dispatch_pending_for_thread_inner(
 	let (Some(root_thread_id), Some(creator_run_id)) = (card_thread, subnode_creator) else {
 		return Ok(());
 	};
-	card_pass(f, scope, root_thread_id, creator_run_id, None).await
+	Box::pin(card_pass(f, scope, root_thread_id, creator_run_id, None)).await
 }
 
 /// One pass over a Subnode's Work Queues. During evaluation,
@@ -6469,8 +6469,17 @@ async fn card_pass(
 	evaluate_at: Option<DateTime<Utc>>,
 ) -> Result<()> {
 	use crate::apps::execution::models::subnode_journal::batch;
+	// Both the worker and the evaluator poll this pass on their own stacks.
+	// Keep the transaction and judgment futures out of the retry scope.
 	batch::retry!(async {
-		subnode_pass_once(f, scope, root_thread_id, creator_run_id, evaluate_at).await
+		Box::pin(subnode_pass_once(
+			f,
+			scope,
+			root_thread_id,
+			creator_run_id,
+			evaluate_at,
+		))
+		.await
 	})
 	.await
 }
@@ -6565,7 +6574,13 @@ async fn subnode_pass_once(
 	for (key, delivery) in dispatches {
 		dispatch_node(f, &creator_run, root_thread_id, key, delivery).await?;
 	}
-	judge::settle_ready_items(f, scope, root_thread_id, evaluate_at.is_some()).await?;
+	Box::pin(judge::settle_ready_items(
+		f,
+		scope,
+		root_thread_id,
+		evaluate_at.is_some(),
+	))
+	.await?;
 	Ok(())
 }
 
@@ -6781,7 +6796,14 @@ async fn evaluate_card(
 	let Some(creator_run_id) = creator else {
 		return Ok(());
 	};
-	card_pass(f, &scope, root_thread_id, creator_run_id, Some(now)).await
+	Box::pin(card_pass(
+		f,
+		&scope,
+		root_thread_id,
+		creator_run_id,
+		Some(now),
+	))
+	.await
 }
 
 fn cancel_item_tasks_sql(item_parent_tasks: Vec<Uuid>) -> String {
@@ -6935,6 +6957,29 @@ mod tests {
 		topology::{self, team::can_enqueue, work_queue::QueueItemStatus},
 	};
 	use metrics_exporter_prometheus::PrometheusBuilder;
+
+	#[test]
+	fn queue_callers_do_not_embed_the_settlement_future() {
+		use aidash_application::tenancy::TenancyScope;
+		// Measure the returned types without constructing a Federation or polling.
+		fn size<Args, F>(_: impl FnOnce(Args) -> F) -> usize {
+			std::mem::size_of::<F>()
+		}
+		type Context = (&'static Federation, &'static TenancyScope);
+		let pass = size(|(f, scope): Context| card_pass(f, scope, Uuid::nil(), Uuid::nil(), None));
+		let worker =
+			size(|(f, scope): Context| dispatch_pending_for_thread_inner(f, scope, Uuid::nil()));
+		let evaluator =
+			size(|f: &'static Federation| evaluate_card(f, "acme", Uuid::nil(), Utc::now()));
+		// Keep each caller below 1/128 of the default 16 MiB thread stack.
+		for (name, bytes) in [
+			("card_pass", pass),
+			("worker", worker),
+			("evaluator", evaluator),
+		] {
+			assert!(bytes < 128 * 1024, "{name} embeds a {bytes}-byte future");
+		}
+	}
 
 	#[test]
 	fn replacement_separates_prior_feedback_from_current_evidence() {

@@ -110,26 +110,26 @@ pub(crate) async fn settle_ready_items(
 
 	let mut held = BTreeSet::new();
 	for _pass in 0..MAX_SETTLE_PASSES {
-		let candidate = advance_under_lock(
+		let candidate = Box::pin(advance_under_lock(
 			f,
 			scope,
 			root_thread_id,
 			creator_run_id,
 			nonblocking_lock,
 			&held,
-		)
+		))
 		.await?;
 		let Some(candidate) = candidate else {
 			return Ok(());
 		};
 
-		let (decision, snapshot) = match evidence::collect(f, scope, &candidate).await {
+		let (decision, snapshot) = match Box::pin(evidence::collect(f, scope, &candidate)).await {
 			Err(err) => (unavailable(err)?, None),
 			Ok(snapshot) => {
 				let decision = if let Some(judgment) = snapshot.refusal() {
 					Decision::Verdict(judgment)
 				} else if let Some(goal) = &candidate.goal {
-					run_item_goal_judge(f, scope, &candidate, goal, &snapshot).await?
+					Box::pin(run_item_goal_judge(f, scope, &candidate, goal, &snapshot)).await?
 				} else {
 					Decision::Verdict(Judgment {
 						verdict: Verdict::Met,
@@ -141,7 +141,7 @@ pub(crate) async fn settle_ready_items(
 		};
 		// A held item gets one recheck per settlement, leaving the pass available to siblings.
 		held.insert(candidate.item_task_id);
-		apply_judgment_and_dispatch(
+		Box::pin(apply_judgment_and_dispatch(
 			f,
 			scope,
 			root_thread_id,
@@ -149,7 +149,7 @@ pub(crate) async fn settle_ready_items(
 			&candidate,
 			&decision,
 			snapshot.as_ref(),
-		)
+		))
 		.await?;
 	}
 	Ok(())
