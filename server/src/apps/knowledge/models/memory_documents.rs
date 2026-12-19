@@ -118,6 +118,10 @@ pub struct MemoryAmendment {
 	pub confirmed_at: DateTime<Utc>,
 	#[field(null = true)]
 	pub superseded_by: Option<Uuid>,
+	#[field(null = true)]
+	pub cleared_at: Option<DateTime<Utc>>,
+	#[field(field_type = "text", null = true)]
+	pub cleared_by: Option<String>,
 	#[field]
 	pub inherited_provenance: Json<Vec<ProvenanceRef>>,
 	#[field(null = true)]

@@ -424,6 +424,13 @@ pub trait ToolOperations: Send + Sync {
 			"Nodes are unavailable to this Run".into(),
 		))
 	}
+	async fn memory_amend(
+		&self,
+		_key: &str,
+		_edit: &aidash_domain::memory::edit::Amend,
+	) -> Result<Value> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn memory_mutate(
 		&self,
 		key: &str,

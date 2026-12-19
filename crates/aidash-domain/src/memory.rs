@@ -11,6 +11,7 @@ pub mod closing;
 pub mod consolidation;
 pub mod decay;
 pub mod documents;
+pub mod edit;
 pub mod enrollment;
 pub mod ere;
 pub mod extraction;

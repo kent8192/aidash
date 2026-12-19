@@ -13,7 +13,7 @@ pub(super) fn entries(node: &str) -> crate::Result<Vec<Entry>> {
 		.collect()
 }
 
-fn entry(node: &str, operation: &str) -> crate::Result<Entry> {
+pub(crate) fn declaration(operation: &str) -> crate::Result<(&'static str, serde_json::Value)> {
 	let (description, required, mut fields) = match operation {
 		"memory_list" => (
 			"List authorized Memory documents by path prefix.",
@@ -41,7 +41,7 @@ fn entry(node: &str, operation: &str) -> crate::Result<Entry> {
 			}),
 		),
 		"memory_amend" => (
-			"Amend a Memory document at its expected revision. Only a person can confirm verification.",
+			"Incrementally amend memory. Use create at revision 0 or append_amendment with content. Use a stable section_id for replace_section, mark_superseded or propose_verification. Propose promote or modify with applicability and optional replacement content, or clear without content. Only a person can confirm. Re-read and re-evaluate on conflict.",
 			vec![
 				"scope",
 				"path",
@@ -54,7 +54,11 @@ fn entry(node: &str, operation: &str) -> crate::Result<Entry> {
 				"path":{"type":"string","minLength":1},
 				"operation":{"type":"string","enum":["create","append_amendment","replace_section","mark_superseded","propose_verification"]},
 				"expected_revision":{"type":"integer","minimum":0}, "idempotency_key":{"type":"string","minLength":1},
-				"reason":{"type":"string","minLength":1}, "section_id":{"type":"string"}, "content":{"type":"string"}
+				"reason":{"type":"string","minLength":1},
+				"section_id":{"type":"string","pattern":"^[a-zA-Z0-9_-]+$"},
+				"content":{"type":"string","minLength":1},
+				"proposal":{"type":"string","enum":["promote","modify","clear"]},
+				"applicability":{"type":"string","minLength":1}
 			}),
 		),
 		_ => {
@@ -64,9 +68,15 @@ fn entry(node: &str, operation: &str) -> crate::Result<Entry> {
 		}
 	};
 	fields["scope"] = json!({"type":"string","enum":["tenant","node","personal"]});
-	if MemoryGroup::operation(operation) == Some(MemoryGroup::Lookup) {
-		fields["node"] = json!({"type":"string"});
-	}
+	fields["node"] = json!({"type":"string"});
+	Ok((
+		description,
+		json!({"type":"object","required":required,"properties":fields,"additionalProperties":false}),
+	))
+}
+
+fn entry(node: &str, operation: &str) -> crate::Result<Entry> {
+	let (description, schema) = declaration(operation)?;
 	let target = QualifiedRef::builtin(node, operation);
 	Ok(Entry {
 		id: target.id,
@@ -77,7 +87,7 @@ fn entry(node: &str, operation: &str) -> crate::Result<Entry> {
 		tags: vec!["preinstalled".into()],
 		languages: vec![],
 		capabilities: vec![operation.into()],
-		schema: json!({"type":"object","required":required,"properties":fields,"additionalProperties":false}),
+		schema,
 		config: serde_json::to_value(core_descriptor(node, operation)?)?,
 		installation: None,
 		binding_normalization: None,
