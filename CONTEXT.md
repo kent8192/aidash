@@ -115,8 +115,16 @@ The recorded outcome of one policy check: who asked to do what to which resource
 _Avoid_: access log, audit row, Decision Evidence (an Approval Judge record), decision (unqualified)
 
 **Read Recheck**:
-The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everyone on the Run's delegation chain may still read everything the Run has read and everything the Runs it read from have read, including the sources of the Built-in Memory facts those Runs recalled. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
+The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everything the Run has read reached it as a Run Input or was written by it, and that everyone on the Run's delegation chain may still read it; the check then goes on to what the producers of that content read, the sources of the Built-in Memory facts they recalled included. It follows Run Inputs only and never asks who belongs to a Thread. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
 _Avoid_: read walk, provenance walk, revalidation
+
+**Audience** (ADR 0218):
+Who one piece of written content reaches: one Run, the Participants of one Work Queue Item, the creator and members of one Subnode, or the Participants of one Thread. Every write names exactly one. What is written to an Item reaches no one outside it; its result leaves only as a Work Queue Delivery to one recipient.
+_Avoid_: scope, visibility, recipients
+
+**Run Input** (ADR 0218):
+The record that one piece of content reached one Run, because the Run was in the content's Audience when it was written or joined that Audience later. A Run sees and reads only its Run Inputs and what it wrote itself. Leaving a Thread or Item never removes a Run Input; only a policy change takes away what may be read.
+_Avoid_: delivery, publication, membership
 
 **Continuation Check**:
 The light check, on each Egress request and each pass over a running command, that a Run is not stopped and may still run. It never looks at what the Run has read; that is the Read Recheck's job.

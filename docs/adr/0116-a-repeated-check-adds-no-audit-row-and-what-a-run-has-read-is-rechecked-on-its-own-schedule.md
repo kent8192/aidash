@@ -1,5 +1,7 @@
 # A repeated check adds no audit row, and what a Run has read is rechecked on its own schedule
 
+Amended by ADR 0218 (2026-12-15, #1733): the Read Recheck accepts only reads that reached the Run as a Run Input or that it wrote, and it walks producers along Run Inputs only, never along Thread membership.
+
 Amended by ADR 0129 (2026-11-11): a Read Recheck that cannot reach a Node records the miss as unconfirmed, and a Live preview waits instead of serving.
 Decided on 2026-11-07 for #758 and #752. One build of 11 Runs wrote 38 million Authorization Decisions, 15 GB and nearly the whole database, and platform time passed model time. Measured by which checks each commit contained, 56 % of the rows came from Egress, 24 % from the sweep over running commands, 19 % from worker boundaries, and 0.14 % from people alone. The cause was a getter: `run_for_interaction` walks everything a Run has read, and every Egress request and sweep pass called it. `decide` also always wrote, so checking and recording were one step.
 

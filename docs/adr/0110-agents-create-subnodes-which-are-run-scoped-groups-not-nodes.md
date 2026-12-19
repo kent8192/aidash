@@ -1,5 +1,7 @@
 # Agents create Subnodes, which are Run-scoped groups and not Nodes
 
+Amended by ADR 0218 (2026-12-15, #1733): Subnode crossing follows Run Inputs. A Task the creator hands to the Subnode is the one record whose recheck skips the creator's reads; everything else a member reads keeps its provenance.
+
 Decided on 2026-10-31 for #660. ADR 0028 kept agents from creating Nodes and left a Subnode, one that never exceeds its creator's authority and ends with its parent Run, to a separate design. Agents now need to put together a group of agents for one part of a larger Task, with its own Workspace and a narrower authority than their own. A Cluster cannot do this: it is a Registry definition that people register and approve, not something an agent assembles mid-Run.
 
 An agent the Tenant's policy permits may create a **Subnode** inside its own Node. A Subnode is not a Node. It has no identity, no address and no Node Registration, and it lasts until its creator dissolves it or the creating Run ends.
