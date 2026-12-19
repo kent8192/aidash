@@ -1031,10 +1031,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0181_merge_topology_and_model_relations"]
 	);
 	assert_eq!(head("execution"), ["0304_context_journals_state"]);
-	assert_eq!(
-		head("knowledge"),
-		["0079_merge_memory_lookup_and_dreaming"]
-	);
+	assert_eq!(head("knowledge"), ["0079_merge_memory_lookup_and_dreaming"]);
 	assert_eq!(head("workspaces"), ["0144_thread_card_relation"]);
 	assert_eq!(
 		head("marketplace"),
