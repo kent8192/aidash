@@ -11,7 +11,12 @@ workspace = true
 
 [dependencies]
 aidash-runner-protocol.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+tar = "0.4"
+chrono = "0.4"
 anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"

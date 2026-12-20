@@ -4,6 +4,10 @@ use futures::{
 	StreamExt,
 	stream::{self, BoxStream},
 };
+use k8s_openapi::api::{
+	core::v1::{PersistentVolume, PersistentVolumeClaim},
+	networking::v1::NetworkPolicy,
+};
 use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::Status};
 use kube::{
 	Api, Client, ResourceExt,
@@ -11,6 +15,7 @@ use kube::{
 	runtime::watcher::{self, Event},
 };
 use serde_json::Value;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
 	io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -46,6 +51,27 @@ pub type Watch = BoxStream<'static, Event<Pod>>;
 
 #[async_trait::async_trait]
 pub trait KubeTransport: Send + Sync {
+	async fn node_memory(&self, _name: &str) -> Result<u64> {
+		anyhow::bail!("node allocatable memory unavailable")
+	}
+	fn namespace(&self, _name: &str) -> Option<Arc<dyn KubeTransport>> {
+		None
+	}
+	async fn volume(&self, _name: &str) -> Result<Option<PersistentVolume>> {
+		anyhow::bail!("volume reads unavailable")
+	}
+	async fn get_claim(&self, _name: &str) -> Result<Option<PersistentVolumeClaim>> {
+		anyhow::bail!("claim reads unavailable")
+	}
+	async fn create_claim(&self, _claim: &PersistentVolumeClaim) -> Result<PersistentVolumeClaim> {
+		anyhow::bail!("claim creation unavailable")
+	}
+	async fn delete_claim(&self, _name: &str, _uid: &str) -> Result<()> {
+		anyhow::bail!("claim deletion unavailable")
+	}
+	async fn apply_policy(&self, _policy: &NetworkPolicy) -> Result<()> {
+		anyhow::bail!("network policy unavailable")
+	}
 	async fn create(&self, pod: &Pod) -> Result<Pod>;
 	async fn get(&self, name: &str) -> Result<Option<Pod>>;
 	async fn list(&self, labels: &str) -> Result<Vec<Pod>>;
@@ -54,17 +80,88 @@ pub trait KubeTransport: Send + Sync {
 	async fn resize(&self, name: &str, patch: Value) -> Result<Pod>;
 	fn watch(&self, labels: &str) -> Watch;
 	async fn exec(&self, request: Exec) -> Execution;
+	async fn exec_stream(
+		&self,
+		mut request: Exec,
+		mut input: Box<dyn AsyncRead + Send + Unpin>,
+	) -> Execution {
+		if let Err(e) = input.read_to_end(&mut request.input).await {
+			return Execution {
+				stdout: Output::default(),
+				stderr: Output::default(),
+				outcome: Outcome::Unknown(e.to_string()),
+			};
+		}
+		self.exec(request).await
+	}
 }
 
-pub struct Pods(Api<Pod>);
+pub struct Pods(Api<Pod>, Client, String);
 impl Pods {
 	pub fn new(client: Client, namespace: &str) -> Self {
-		Self(Api::namespaced(client, namespace))
+		Self(
+			Api::namespaced(client.clone(), namespace),
+			client,
+			namespace.to_owned(),
+		)
 	}
 }
 
 #[async_trait::async_trait]
 impl KubeTransport for Pods {
+	async fn node_memory(&self, name: &str) -> Result<u64> {
+		let api: Api<k8s_openapi::api::core::v1::Node> = Api::all(self.1.clone());
+		let limits = api
+			.get(name)
+			.await?
+			.status
+			.and_then(|s| s.allocatable)
+			.context("missing Node allocatable resources")?;
+		let memory = &limits.get("memory").context("missing Node memory")?.0;
+		crate::task_pods::memory_bytes(memory).context("invalid Node memory quantity")
+	}
+	fn namespace(&self, name: &str) -> Option<Arc<dyn KubeTransport>> {
+		Some(Arc::new(Self::new(self.1.clone(), name)))
+	}
+	async fn volume(&self, name: &str) -> Result<Option<PersistentVolume>> {
+		Ok(Api::all(self.1.clone()).get_opt(name).await?)
+	}
+	async fn get_claim(&self, name: &str) -> Result<Option<PersistentVolumeClaim>> {
+		Ok(Api::namespaced(self.1.clone(), &self.2)
+			.get_opt(name)
+			.await?)
+	}
+	async fn create_claim(&self, claim: &PersistentVolumeClaim) -> Result<PersistentVolumeClaim> {
+		Ok(Api::namespaced(self.1.clone(), &self.2)
+			.create(&Default::default(), claim)
+			.await?)
+	}
+	async fn delete_claim(&self, name: &str, uid: &str) -> Result<()> {
+		let params = DeleteParams {
+			preconditions: Some(Preconditions {
+				uid: Some(uid.into()),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		match Api::<PersistentVolumeClaim>::namespaced(self.1.clone(), &self.2)
+			.delete(name, &params)
+			.await
+		{
+			Err(kube::Error::Api(s)) if s.code == 404 => Ok(()),
+			result => result.map(|_| ()).map_err(Into::into),
+		}
+	}
+	async fn apply_policy(&self, policy: &NetworkPolicy) -> Result<()> {
+		Api::<NetworkPolicy>::namespaced(self.1.clone(), &self.2)
+			.patch(
+				&policy.name_any(),
+				&kube::api::PatchParams::apply("aidash-runner").force(),
+				&Patch::Apply(policy),
+			)
+			.await?;
+		Ok(())
+	}
 	async fn create(&self, pod: &Pod) -> Result<Pod> {
 		Ok(self.0.create(&Default::default(), pod).await?)
 	}
@@ -145,7 +242,15 @@ impl KubeTransport for Pods {
 		.boxed()
 	}
 
-	async fn exec(&self, request: Exec) -> Execution {
+	async fn exec(&self, mut request: Exec) -> Execution {
+		let input = std::io::Cursor::new(std::mem::take(&mut request.input));
+		self.exec_stream(request, Box::new(input)).await
+	}
+	async fn exec_stream(
+		&self,
+		request: Exec,
+		input: Box<dyn AsyncRead + Send + Unpin>,
+	) -> Execution {
 		let params = AttachParams::default()
 			.container(request.container)
 			.stdin(true)
@@ -165,7 +270,7 @@ impl KubeTransport for Pods {
 				out,
 				err,
 				status,
-				&request.input,
+				input,
 				request.cap,
 				(&mut stdout, &mut stderr),
 			)
@@ -210,12 +315,12 @@ async fn exchange(
 	stdout: impl AsyncRead + Unpin,
 	stderr: impl AsyncRead + Unpin,
 	status: impl Future<Output = Option<Status>>,
-	input: &[u8],
+	mut input: impl AsyncRead + Unpin,
 	cap: usize,
 	outputs: (&mut Output, &mut Output),
 ) -> Result<Status> {
 	let send = async {
-		let result = stdin.write_all(input).await;
+		let result = tokio::io::copy(&mut input, &mut stdin).await;
 		let close = stdin.shutdown().await;
 		result.and(close)
 	};
@@ -271,7 +376,7 @@ mod tests {
 					stdout,
 					stderr,
 					remote,
-					&[3; 4096],
+					&[3; 4096][..],
 					6,
 					(&mut a, &mut b),
 				),
@@ -293,7 +398,7 @@ mod tests {
 			&b"ok"[..],
 			tokio::io::empty(),
 			async { None },
-			b"",
+			&b""[..],
 			8,
 			(&mut a, &mut b),
 		)
