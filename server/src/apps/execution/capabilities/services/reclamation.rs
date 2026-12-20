@@ -122,7 +122,9 @@ mod tests {
 		#[future] database: DatabaseFixture,
 	) {
 		use crate::database::native;
-		use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+		use reinhardt::query::{
+			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		};
 
 		struct DropFlag(Arc<AtomicBool>);
 		impl Drop for DropFlag {
