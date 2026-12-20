@@ -121,6 +121,9 @@ mod tests {
 	async fn join_isolated_aborts_siblings_when_one_loop_fails(
 		#[future] database: DatabaseFixture,
 	) {
+		use crate::database::native;
+		use reinhardt::query::{Alias, Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+
 		struct DropFlag(Arc<AtomicBool>);
 		impl Drop for DropFlag {
 			fn drop(&mut self) {
@@ -128,6 +131,10 @@ mod tests {
 			}
 		}
 		let db = database.await;
+		let scope = db.tenant("acme").await;
+		let pool = db.pool().await;
+		// Reserve a different backend before the sibling takes the row lock.
+		let mut observer = db.begin_in(&scope).await;
 		let dropped = Arc::new(AtomicBool::new(false));
 		let started = Arc::new(Notify::new());
 		let sibling_dropped = Arc::clone(&dropped);
@@ -135,7 +142,21 @@ mod tests {
 		let error = join_isolated([
 			Box::pin(async move {
 				let _guard = DropFlag(sibling_dropped);
-				let _transaction = db.connection.begin().await.unwrap();
+				let mut tx = pool.begin(&scope).await?;
+				// UPDATE holds the fixture node's row lock until transaction end.
+				let update = Query::update()
+					.table(Alias::new("nodes"))
+					.value_expr(Alias::new("label"), Expr::value("Uncommitted"))
+					.and_where(Expr::col("tenant").eq("acme"))
+					.and_where(Expr::col("is_default").eq(true))
+					.to_string(PostgresQueryBuilder);
+				assert_eq!(
+					native::query(&update)
+						.execute(&mut *tx)
+						.await?
+						.rows_affected(),
+					1
+				);
 				sibling_started.notify_one();
 				std::future::pending::<Result<()>>().await
 			}) as IsolatedLoop,
@@ -148,5 +169,22 @@ mod tests {
 		.unwrap_err();
 		assert!(matches!(error, crate::Error::Internal(message) if message == "boom"));
 		assert!(dropped.load(Ordering::SeqCst));
+
+		let lock = Query::select()
+			.column(Alias::new("label"))
+			.from(Alias::new("nodes"))
+			.and_where(Expr::col("tenant").eq("acme"))
+			.and_where(Expr::col("is_default").eq(true))
+			.lock_exclusive()
+			.to_string(PostgresQueryBuilder);
+		let label = tokio::time::timeout(
+			std::time::Duration::from_secs(2),
+			native::query_scalar::<String>(&lock).scalar_one(&mut *observer),
+		)
+		.await
+		.expect("cancelled sibling still holds the node lock")
+		.unwrap();
+		assert_eq!(label, "Default");
+		observer.rollback().await.unwrap();
 	}
 }
