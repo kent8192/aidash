@@ -715,6 +715,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::SemanticUnavailable
 		| NativeError::OrchestrationUnavailable
 		| NativeError::ConnectionStoreUnavailable
+		| NativeError::StaleTaskPodRead
+		| NativeError::RecipientInputLimit(_)
 		| NativeError::ToolNotDelivered { .. } => ExecutionFailure::Other(error.to_string()),
 		// The database, not the Run, could not continue. The Run waits and resumes
 		// from its last persisted phase, however long the outage lasts (#728).

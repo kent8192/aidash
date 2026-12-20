@@ -904,7 +904,7 @@ async fn read_inner(
 
 #[cfg(test)]
 #[path = "topology_test_fixtures.rs"]
-pub(super) mod test_fixtures;
+pub(crate) mod test_fixtures;
 
 #[cfg(test)]
 mod tests {

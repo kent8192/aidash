@@ -15,7 +15,7 @@ use crate::apps::{
 	},
 	workspaces::{
 		models::{Message as MessageRecord, NewMessage, Publisher},
-		repositories::{lineage, topology_test_fixtures::FixtureEnv},
+		repositories::{lineage, topology::test_fixtures::FixtureEnv},
 	},
 };
 use aidash_domain::{
