@@ -1509,6 +1509,140 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         self.assertIn("teams.rs:1:", errors[0])
 
 
+class OutsideTxRootsTests(unittest.TestCase):
+    def base_tree(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            static_checks.OUTSIDE_TX_ROOT_DEF,
+            "pub struct OutsideTx;\n"
+            "impl OutsideTx {\n"
+            "    pub async fn with_root<T>(check: fn(&'static str), f: T) {}\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    async fn unit() { OutsideTx::with_root(|_| {}, async |_| {}).await; }\n"
+            "}\n",
+        )
+        tree.write("crates/aidash-application/src/lib.rs", "pub mod outside_tx;\npub use outside_tx::OutsideTx;\n")
+        tree.write(
+            static_checks.OUTSIDE_TX_RUN_ROOT_DEF,
+            "use aidash_application::OutsideTx;\n"
+            "pub async fn run_root<T>(work: T) {\n"
+            "    OutsideTx::with_root(require_closed, work).await\n"
+            "}\n",
+        )
+        tree.write("server/src/database.rs", "pub use provider_io::{dispatch as dispatch_provider, run_root};\n")
+        return tree
+
+    def test_approved_roots_and_type_imports_pass(self):
+        tree = self.base_tree()
+        tree.write(
+            "server/src/apps/worker.rs",
+            "use aidash_application::OutsideTx;\n"
+            "async fn step(outside: &mut OutsideTx) {\n"
+            "    outside.exclusive(async || {}).await;\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/database/native/tests/outside_tx.rs",
+            "use crate::database::run_root;\n"
+            "async fn check() { run_root(async |_| {}).await; }\n",
+        )
+        self.assertEqual(static_checks.check_outside_tx_roots(tree.root), [])
+
+    def test_second_loan_inside_transaction_closure_is_rejected(self):
+        tree = self.base_tree()
+        tree.write(
+            "server/src/apps/tx_nested.rs",
+            "use aidash_application::OutsideTx;\n"
+            "async fn handle(pool: &Pool, outside: &mut OutsideTx) {\n"
+            "    pool.scoped_with(outside, &scope, async |tx| {\n"
+            "        // allow-same-task-mux: cannot authorize a root\n"
+            "        OutsideTx::with_root(|_| {}, async |_second| {}).await;\n"
+            "        Ok(())\n"
+            "    }).await\n"
+            "}\n",
+        )
+        tree.write(
+            "server/src/apps/tx_run_root.rs",
+            "use crate::database::run_root as open_root;\n"
+            "async fn handle(pool: &Pool, outside: &mut OutsideTx) {\n"
+            "    pool.scoped_with(outside, &scope, async |_tx| {\n"
+            "        open_root(async |_second| {}).await;\n"
+            "        Ok(())\n"
+            "    }).await\n"
+            "}\n",
+        )
+        errors = static_checks.check_outside_tx_roots(tree.root)
+        self.assertTrue(any("tx_nested.rs:5:" in e for e in errors), errors)
+        self.assertTrue(any("tx_run_root.rs:1:" in e for e in errors), errors)
+
+    def test_aliases_ufcs_methods_function_items_and_reexports_are_rejected(self):
+        tree = self.base_tree()
+        fixtures = {
+            "server/src/apps/alias.rs": (
+                "use aidash_application::OutsideTx as Loan;\n"
+                "async fn f() { Loan::with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+            "server/src/apps/ufcs.rs": (
+                "async fn f() { <aidash_application::OutsideTx>::with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+            "server/src/apps/method.rs": (
+                "async fn f(x: &Wrapper) { x.with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+            "server/src/apps/fn_item.rs": (
+                "use aidash_application::OutsideTx;\n"
+                "fn f() { let _ = OutsideTx::with_root::<()>; }\n"
+            ),
+            "server/src/apps/reexport_type.rs": (
+                "pub use aidash_application::outside_tx::OutsideTx as Token;\n"
+            ),
+            "server/src/apps/reexport_mod.rs": (
+                "pub(crate) use aidash_application::outside_tx;\n"
+            ),
+            "server/src/apps/reexport_glob.rs": (
+                "pub use aidash_application::*;\n"
+            ),
+            "server/src/apps/reexport_run_root.rs": (
+                "pub use crate::database::provider_io::run_root;\n"
+            ),
+            "enterprise/billing/src/leak.rs": (
+                "use aidash_application::OutsideTx;\n"
+                "async fn f() { OutsideTx::with_root(|_| {}, async |_| {}).await; }\n"
+            ),
+        }
+        for path, source in fixtures.items():
+            tree.write(path, source)
+        errors = static_checks.check_outside_tx_roots(tree.root)
+        for path in fixtures:
+            self.assertTrue(any(e.startswith(f"{path}:") for e in errors), (path, errors))
+
+    def test_stale_allowlist_entry_fails(self):
+        tree = self.base_tree()
+        errors = static_checks.check_outside_tx_roots(
+            tree.root,
+            run_root_sites={("server/src/apps/gone.rs", "run"): 1},
+            check_stale=True,
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("stale OUTSIDE_TX_RUN_ROOT_SITES", errors[0])
+
+    def test_duplicate_call_inside_approved_root_and_comment_bypass_fail(self):
+        tree = self.base_tree()
+        tree.write(
+            static_checks.OUTSIDE_TX_RUN_ROOT_DEF,
+            "use aidash_application::OutsideTx;\n"
+            "pub async fn run_root<T>(work: T) {\n"
+            "    OutsideTx::with_root(require_closed, work).await;\n"
+            "    // allow-same-task-mux: extra root\n"
+            "    OutsideTx::with_root(require_closed, work).await;\n"
+            "}\n",
+        )
+        errors = static_checks.check_outside_tx_roots(tree.root)
+        self.assertTrue(any("stale OUTSIDE_TX_WITH_ROOT_SITES" in e for e in errors), errors)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

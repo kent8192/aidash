@@ -198,7 +198,13 @@ impl Pool {
 		let mut executor = self
 			.operation(scope, || self.backend.open(serializable))
 			.await?;
-		super::scope::enter(executor.as_mut(), scope).await?;
+		if let Err(error) = super::scope::enter(executor.as_mut(), scope).await {
+			if let Err(rollback_error) = executor.rollback().await {
+				tracing::warn!(%rollback_error, "rolling back a failed scope entry failed");
+				return Err(super::limits::unconfirmed_rollback(error).into());
+			}
+			return Err(error);
+		}
 		executor.recovery = self.memory_recovery();
 		Ok(Transaction::new(
 			executor,
@@ -214,7 +220,9 @@ impl Pool {
 		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
 	) -> Result<T> {
 		outside
-			.exclusive(async || self.scoped(scope, work).await)
+			.exclusive_disposing("Pool::scoped_with", async || {
+				self.scoped_disposing(scope, work).await
+			})
 			.await
 	}
 	/// Capability-bound version of [`Self::atomic`] for ADR 0234 callers.
@@ -225,7 +233,14 @@ impl Pool {
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
 		outside
-			.exclusive(async || self.atomic(scope, work).await)
+			.exclusive_disposing("Pool::atomic_with", async || {
+				let result = self.atomic(scope, work).await;
+				let disposed = result
+					.as_ref()
+					.err()
+					.is_none_or(|error| !is_unconfirmed_disposal(error));
+				(result, disposed)
+			})
 			.await
 	}
 	/// Capability-bound version of [`Self::atomic_write`] for ADR 0234 callers.
@@ -236,7 +251,14 @@ impl Pool {
 		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
 	) -> Result<T> {
 		outside
-			.exclusive(async || self.atomic_write(scope, work).await)
+			.exclusive_disposing("Pool::atomic_write_with", async || {
+				let result = self.atomic_write(scope, work).await;
+				let disposed = result
+					.as_ref()
+					.err()
+					.is_none_or(|error| !is_unconfirmed_disposal(error));
+				(result, disposed)
+			})
 			.await
 	}
 	/// Run `work` in a transaction opened in `scope`, committing when it
@@ -246,22 +268,44 @@ impl Pool {
 		scope: &TenancyScope,
 		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
 	) -> Result<T> {
+		self.scoped_disposing(scope, work).await.0
+	}
+	async fn scoped_disposing<T>(
+		&self,
+		scope: &TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
+	) -> (Result<T>, bool) {
 		self.operation(scope, || async {
-			let mut tx = self.begin(scope).await?;
+			let mut tx = match self.begin(scope).await {
+				Ok(tx) => tx,
+				Err(error) => {
+					let disposed = !is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
 			// Invoke the higher-ranked callback inside the task-local scope.
 			// Keeping its future inside the async block also preserves Send for
 			// callbacks that capture short-lived request data.
 			let value = match borrowed(async { work(&mut tx).await }).await {
 				Ok(value) => value,
 				Err(cause) => {
-					if let Err(error) = tx.rollback().await {
-						tracing::warn!(%error, "rolling back a failed operation failed");
-					}
-					return Err(cause);
+					let disposed = match tx.rollback().await {
+						Ok(()) => true,
+						Err(error) => {
+							tracing::warn!(%error, "rolling back a failed operation failed");
+							false
+						}
+					};
+					return (Err(cause), disposed);
 				}
 			};
-			tx.commit().await?;
-			Ok(value)
+			match tx.commit().await {
+				Ok(()) => (Ok(value), true),
+				Err(error) => {
+					let disposed = !is_unconfirmed_disposal(&error);
+					(Err(error), disposed)
+				}
+			}
 		})
 		.await
 	}
@@ -685,6 +729,30 @@ impl<T: TransactionExecutor + ?Sized> Executor for &mut T {
 	}
 }
 
+fn is_unconfirmed_disposal(error: &Error) -> bool {
+	if error.has_database_code("event_rollback_unconfirmed")
+		|| error.has_database_code("transaction_rollback_unconfirmed")
+	{
+		return true;
+	}
+	match error {
+		Error::Framework(framework) => framework.database_error().is_some_and(|db| {
+			if matches!(
+				db.code(),
+				Some(super::fair_share::POOL_BUSY_CODE | super::limits::CONNECTIONS_EXHAUSTED_CODE)
+			) {
+				return false;
+			}
+			matches!(
+				db.kind(),
+				reinhardt::core::exception::DatabaseErrorKind::Connection
+					| reinhardt::core::exception::DatabaseErrorKind::Timeout
+			)
+		}),
+		_ => false,
+	}
+}
+
 /// One statement in its own transaction opened in a tenancy scope.
 pub struct InScope<'a> {
 	pool: &'a Pool,
@@ -699,32 +767,64 @@ impl InScope<'_> {
 			outside: self.outside.as_deref_mut(),
 		}
 	}
-	async fn begin(&mut self) -> Result<Transaction> {
-		if let Some(outside) = self.outside.as_deref_mut() {
-			outside.assert_current_task("single statement");
+	async fn run_one<T>(
+		mut self,
+		op: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
+	) -> Result<T> {
+		let pool = self.pool;
+		let scope = self.scope;
+		let exec = async || -> (Result<T>, bool) {
+			let mut tx = match pool.begin(scope).await {
+				Ok(tx) => tx,
+				Err(error) => {
+					let disposed = !is_unconfirmed_disposal(&error);
+					return (Err(error), disposed);
+				}
+			};
+			let value = match op(&mut tx).await {
+				Ok(value) => value,
+				Err(cause) => {
+					let disposed = match tx.rollback().await {
+						Ok(()) => true,
+						Err(error) => {
+							tracing::warn!(%error, "rolling back a failed single statement failed");
+							false
+						}
+					};
+					return (Err(cause), disposed);
+				}
+			};
+			match tx.commit().await {
+				Ok(()) => (Ok(value), true),
+				Err(error) => {
+					let disposed = !is_unconfirmed_disposal(&error);
+					(Err(error), disposed)
+				}
+			}
+		};
+		match self.outside.take() {
+			Some(outside) => {
+				outside
+					.exclusive_disposing("Pool::in_scope_with", exec)
+					.await
+			}
+			None => exec().await.0,
 		}
-		self.pool.begin(self.scope).await
 	}
 }
 #[async_trait]
 impl Executor for InScope<'_> {
-	async fn rows(mut self, sql: &str, params: Vec<QueryValue>) -> Result<Vec<Row>> {
-		let mut tx = self.begin().await?;
-		let rows = Executor::rows(&mut tx, sql, params).await?;
-		tx.commit().await?;
-		Ok(rows)
+	async fn rows(self, sql: &str, params: Vec<QueryValue>) -> Result<Vec<Row>> {
+		self.run_one(async move |tx| Executor::rows(tx, sql, params).await)
+			.await
 	}
-	async fn optional(mut self, sql: &str, params: Vec<QueryValue>) -> Result<Option<Row>> {
-		let mut tx = self.begin().await?;
-		let row = Executor::optional(&mut tx, sql, params).await?;
-		tx.commit().await?;
-		Ok(row)
+	async fn optional(self, sql: &str, params: Vec<QueryValue>) -> Result<Option<Row>> {
+		self.run_one(async move |tx| Executor::optional(tx, sql, params).await)
+			.await
 	}
-	async fn execute(mut self, sql: &str, params: Vec<QueryValue>) -> Result<Execution> {
-		let mut tx = self.begin().await?;
-		let execution = Executor::execute(&mut tx, sql, params).await?;
-		tx.commit().await?;
-		Ok(execution)
+	async fn execute(self, sql: &str, params: Vec<QueryValue>) -> Result<Execution> {
+		self.run_one(async move |tx| Executor::execute(tx, sql, params).await)
+			.await
 	}
 }
 

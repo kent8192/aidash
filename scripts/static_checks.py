@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -1864,11 +1864,241 @@ def check_journal_replay(root):
     return errors
 
 
+OUTSIDE_TX_ROOT_DEF = "crates/aidash-application/src/outside_tx.rs"
+OUTSIDE_TX_RUN_ROOT_DEF = "server/src/database/provider_io.rs"
+OUTSIDE_TX_SCAN_ROOTS = (
+    "server/src",
+    "crates/aidash-application/src",
+    "crates/aidash-harness/src",
+    "crates/aidash-runtime/src",
+    "crates/aidash-integrations/src",
+)
+OUTSIDE_TX_REEXPORTS = {
+    "crates/aidash-application/src/lib.rs": 1,
+}
+OUTSIDE_TX_WITH_ROOT_SITES = {
+    ("server/src/database/provider_io.rs", "run_root"): 1,
+}
+OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
+    "server/src/database.rs": 1,
+}
+OUTSIDE_TX_RUN_ROOT_SITES: dict[tuple[str, str], int] = {}
+OUTSIDE_TX_HINT_TOKENS = (
+    "with_root",
+    "run_root",
+    "OutsideTx",
+    "outside_tx",
+    "provider_io",
+    "aidash_application",
+)
+OUTSIDE_TX_WITH_ROOT = re.compile(r"(?:\br#)?\bwith_root\b")
+OUTSIDE_TX_RUN_ROOT = re.compile(r"(?:\br#)?\brun_root\b")
+OUTSIDE_TX_PUB_USE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+use\s+([^;]+);")
+OUTSIDE_TX_REEXPORT_TOKEN = re.compile(r"\b(?:OutsideTx|outside_tx)\b")
+OUTSIDE_TX_RUN_ROOT_REEXPORT_TOKEN = re.compile(r"\b(?:run_root|provider_io)\b")
+OUTSIDE_TX_GLOB_OUTSIDE = re.compile(r"\b(?:aidash_application|outside_tx)\s*::\s*\*")
+OUTSIDE_TX_GLOB_RUN_ROOT = re.compile(r"\b(?:database|provider_io)\s*::\s*\*")
+OUTSIDE_TX_QUALIFIED_WITH_ROOT = re.compile(r"\bOutsideTx\s*::\s*(?:<[^;{}]*>\s*::\s*)?$")
+OUTSIDE_TX_FN_PREFIX = re.compile(r"\bfn\s+$")
+
+
+def _outside_tx_scan_roots(root):
+    roots = list(OUTSIDE_TX_SCAN_ROOTS)
+    enterprise = root / "enterprise"
+    if enterprise.is_dir():
+        for path in sorted(enterprise.rglob("src")):
+            if path.is_dir():
+                rel = path.relative_to(root).as_posix()
+                if "target" not in pathlib.PurePosixPath(rel).parts:
+                    roots.append(rel)
+    return tuple(dict.fromkeys(roots))
+
+
+def _function_spans(text):
+    """Return [(name, start, end)] for every Rust fn item body in lex-cleaned text."""
+    spans = []
+    n = len(text)
+    for match in RUST_FN_HEADER.finditer(text):
+        paren = 0
+        brace = None
+        i = match.end()
+        while i < n:
+            ch = text[i]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren -= 1
+            elif ch == "{" and paren <= 0:
+                brace = i
+                break
+            elif ch == ";" and paren <= 0:
+                break
+            i += 1
+        if brace is None:
+            continue
+        depth = 0
+        j = brace
+        while j < n:
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    spans.append((match.group(1), brace, j + 1))
+                    break
+            j += 1
+    return spans
+
+
+def _enclosing_fn(spans, offset):
+    best = None
+    for name, start, end in spans:
+        if start <= offset < end and (best is None or (end - start) < best[1]):
+            best = (name, end - start)
+    return best[0] if best else None
+
+
+def check_outside_tx_roots(
+    root,
+    *,
+    with_root_sites=None,
+    run_root_sites=None,
+    outside_tx_reexports=None,
+    run_root_reexports=None,
+    check_stale=None,
+):
+    """Restrict OutsideTx root issuance and re-exports to approved sites (ADR 0234)."""
+    if with_root_sites is None:
+        with_root_sites = OUTSIDE_TX_WITH_ROOT_SITES
+    if run_root_sites is None:
+        run_root_sites = OUTSIDE_TX_RUN_ROOT_SITES
+    if outside_tx_reexports is None:
+        outside_tx_reexports = OUTSIDE_TX_REEXPORTS
+    if run_root_reexports is None:
+        run_root_reexports = OUTSIDE_TX_RUN_ROOT_REEXPORTS
+    if check_stale is None:
+        check_stale = (root / OUTSIDE_TX_ROOT_DEF).is_file()
+
+    errors = []
+    seen_with_root = {}
+    seen_run_root = {}
+    seen_outside_tx_reexports = {}
+    seen_run_root_reexports = {}
+    seen_with_root_def = 0
+    seen_run_root_def = 0
+
+    for rel, path in rust_files_under(root, *_outside_tx_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if not (
+            any(token in raw for token in OUTSIDE_TX_HINT_TOKENS)
+            or ("database" in raw and "*" in raw and "use " in raw)
+        ):
+            continue
+        _, clean = _strip_test_items(*_scan_rust_lex(raw))
+        spans = _function_spans(clean)
+        run_root_reexport_spans = []
+
+        for pub_use in OUTSIDE_TX_PUB_USE.finditer(clean):
+            tree = pub_use.group(1)
+            line = clean.count("\n", 0, pub_use.start()) + 1
+            if OUTSIDE_TX_WITH_ROOT.search(tree):
+                errors.append(
+                    f"{rel}:{line}: do not re-export with_root; OutsideTx issuance is restricted "
+                    "to approved roots (ADR 0234)"
+                )
+            if OUTSIDE_TX_REEXPORT_TOKEN.search(tree) or OUTSIDE_TX_GLOB_OUTSIDE.search(tree):
+                if rel in outside_tx_reexports and not OUTSIDE_TX_GLOB_OUTSIDE.search(tree):
+                    seen_outside_tx_reexports[rel] = seen_outside_tx_reexports.get(rel, 0) + 1
+                else:
+                    errors.append(
+                        f"{rel}:{line}: unauthorized OutsideTx re-export; only approved crate roots "
+                        "may re-export OutsideTx (ADR 0234)"
+                    )
+            if OUTSIDE_TX_RUN_ROOT_REEXPORT_TOKEN.search(tree) or OUTSIDE_TX_GLOB_RUN_ROOT.search(tree):
+                aliased = re.search(r"\brun_root\s+as\b", tree) is not None
+                run_root_reexport_spans.append((pub_use.start(), pub_use.end()))
+                if (
+                    rel in run_root_reexports
+                    and not OUTSIDE_TX_GLOB_RUN_ROOT.search(tree)
+                    and not aliased
+                ):
+                    seen_run_root_reexports[rel] = seen_run_root_reexports.get(rel, 0) + 1
+                else:
+                    errors.append(
+                        f"{rel}:{line}: unauthorized run_root/provider_io re-export; only approved "
+                        "module roots may re-export run_root (ADR 0234)"
+                    )
+
+        for match in OUTSIDE_TX_WITH_ROOT.finditer(clean):
+            line = clean.count("\n", 0, match.start()) + 1
+            prefix = clean[max(0, match.start() - 20) : match.start()]
+            if OUTSIDE_TX_FN_PREFIX.search(prefix):
+                if rel == OUTSIDE_TX_ROOT_DEF and seen_with_root_def == 0:
+                    seen_with_root_def += 1
+                else:
+                    errors.append(
+                        f"{rel}:{line}: unexpected with_root definition outside {OUTSIDE_TX_ROOT_DEF} (ADR 0234)"
+                    )
+                continue
+            fn_name = _enclosing_fn(spans, match.start())
+            key = (rel, fn_name)
+            qualified = OUTSIDE_TX_QUALIFIED_WITH_ROOT.search(clean[: match.start()]) is not None
+            if key in with_root_sites and qualified:
+                seen_with_root[key] = seen_with_root.get(key, 0) + 1
+            else:
+                errors.append(
+                    f"{rel}:{line}: OutsideTx::with_root is restricted to approved root sites; "
+                    "comments cannot authorize a new root (ADR 0234)"
+                )
+
+        for match in OUTSIDE_TX_RUN_ROOT.finditer(clean):
+            if any(start <= match.start() < end for start, end in run_root_reexport_spans):
+                continue
+            line = clean.count("\n", 0, match.start()) + 1
+            prefix = clean[max(0, match.start() - 20) : match.start()]
+            if OUTSIDE_TX_FN_PREFIX.search(prefix):
+                if rel == OUTSIDE_TX_RUN_ROOT_DEF and seen_run_root_def == 0:
+                    seen_run_root_def += 1
+                else:
+                    errors.append(
+                        f"{rel}:{line}: unexpected run_root definition outside {OUTSIDE_TX_RUN_ROOT_DEF} (ADR 0234)"
+                    )
+                continue
+            fn_name = _enclosing_fn(spans, match.start())
+            key = (rel, fn_name)
+            if key in run_root_sites:
+                seen_run_root[key] = seen_run_root.get(key, 0) + 1
+            else:
+                errors.append(
+                    f"{rel}:{line}: run_root is restricted to approved task-root sites; "
+                    "do not issue a second OutsideTx loan (ADR 0234)"
+                )
+
+    if check_stale:
+        for table_name, expected, seen in (
+            ("OUTSIDE_TX_REEXPORTS", outside_tx_reexports, seen_outside_tx_reexports),
+            ("OUTSIDE_TX_WITH_ROOT_SITES", with_root_sites, seen_with_root),
+            ("OUTSIDE_TX_RUN_ROOT_REEXPORTS", run_root_reexports, seen_run_root_reexports),
+            ("OUTSIDE_TX_RUN_ROOT_SITES", run_root_sites, seen_run_root),
+        ):
+            for key, count in sorted(expected.items()):
+                actual = seen.get(key, 0)
+                if actual != count:
+                    errors.append(
+                        f"scripts/static_checks.py: stale {table_name} entry {key!r}: "
+                        f"expected {count}, observed {actual} (ADR 0234)"
+                    )
+    return errors
+
+
 CHECKS = {
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,
     "transaction-ownership": check_transaction_ownership,
+    "outside-tx-roots": check_outside_tx_roots,
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,

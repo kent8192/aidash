@@ -163,6 +163,18 @@ fn unanswered() -> reinhardt::core::exception::Error {
 	.into()
 }
 
+pub(super) fn unconfirmed_rollback(
+	cause: impl std::error::Error + Send + Sync + 'static,
+) -> reinhardt::core::exception::Error {
+	DatabaseError::new(
+		DatabaseErrorKind::Transaction,
+		"transaction rollback unconfirmed",
+	)
+	.with_code("transaction_rollback_unconfirmed")
+	.with_source(cause)
+	.into()
+}
+
 async fn timed<T>(
 	deadline: impl Into<Option<Duration>>,
 	work: impl Future<Output = DriverResult<T>>,
@@ -211,7 +223,10 @@ macro_rules! checked {
 					Ok(value)
 				}
 				Err(error) => {
-					let _ = $tx.rollback().await;
+					if let Err(rollback_error) = $tx.rollback().await {
+						tracing::warn!(%rollback_error, "rolling back a checked autocommit statement failed");
+						return Err(unconfirmed_rollback(error));
+					}
 					Err(error)
 				}
 			};
@@ -339,12 +354,18 @@ impl Bounded {
 		if let Some((task, label)) = super::visibility::current()
 			&& let Err(error) = super::visibility::check_in(&mut tx, task, label).await
 		{
-			let _ = Box::new(tx).rollback().await;
+			if let Err(rollback_error) = Box::new(tx).rollback().await {
+				tracing::warn!(%rollback_error, "rolling back after visibility check failed");
+				return Err(unconfirmed_rollback(error));
+			}
 			return Err(error);
 		}
 		let mut owner = Box::new(Remembering::new(Box::new(tx)));
 		if let Err(error) = owner.stage_events(self.publication).await {
-			let _ = owner.rollback().await;
+			if let Err(rollback_error) = owner.rollback().await {
+				tracing::warn!(%rollback_error, "rolling back after event staging failed");
+				return Err(unconfirmed_rollback(error));
+			}
 			return Err(error);
 		}
 		Ok(owner)
