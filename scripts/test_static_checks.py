@@ -1414,6 +1414,163 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         self.assertIn("teams.rs:1:", errors[0])
 
 
+class OrmQueryTests(unittest.TestCase):
+    MODEL = textwrap.dedent(
+        """\
+        #[model(app_label = "identity", table_name = "authorization_catalog")]
+        pub struct AuthorizationCatalog {
+            #[field(primary_key = true, field_type = "text")]
+            pub tenant: String,
+            #[field(primary_key = true, field_type = "text", db_column = "entry_id")]
+            pub entry_key: String,
+            #[field(primary_key = true, field_type = "text")]
+            pub entry_version: String,
+        }
+        """
+    )
+
+    def make_tree(self, files):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write("server/src/apps/identity/models/authorization_catalog.rs", self.MODEL)
+        for path, content in files.items():
+            tree.write(path, textwrap.dedent(content))
+        return tree.commit()
+
+    def test_rejects_simple_single_table_query_on_modeled_table(self):
+        tree = self.make_tree({
+            "server/src/apps/identity/repositories/simple.rs": """\
+                async fn ops() {
+                    let s = Query::select().column("entry_id").from("authorization_catalog").to_string(PostgresQueryBuilder);
+                    let i = Query::insert().into_table("authorization_catalog").columns(["tenant"]).values_panic(["t".into()]).to_string(PostgresQueryBuilder);
+                    let u = Query::update().table("authorization_catalog").value("entry_version", "2").to_string(PostgresQueryBuilder);
+                    let d = Query::delete().from_table("authorization_catalog").to_string(PostgresQueryBuilder);
+                }
+            """
+        })
+        errors = static_checks.check_orm_queries(tree.root)
+        self.assertEqual(len(errors), 4, errors)
+        for err in errors:
+            self.assertIn("Model::objects()", err)
+            self.assertIn("orm-query-exception", err)
+
+    def test_allows_orm_objects_complex_queries_exceptions_and_tests(self):
+        tree = self.make_tree({
+            "server/src/apps/identity/repositories/good.rs": """\
+                async fn good() {
+                    let _ = AuthorizationCatalog::objects()
+                        .filter(AuthorizationCatalog::field_entry_key().eq("a".to_owned()))
+                        .all_with_executor(tx)
+                        .await;
+                    let sub = Query::select()
+                        .columns(["entry_id", "entry_version"])
+                        .from("authorization_catalog")
+                        .and_where(Expr::col("entry_id").in_subquery(
+                            Query::select().column("id").from("authorization_catalog").to_owned()
+                        ))
+                        .to_string(PostgresQueryBuilder);
+                    let locked = Query::select()
+                        .column("entry_id")
+                        .from("authorization_catalog")
+                        .lock(LockType::Update)
+                        .to_string(PostgresQueryBuilder);
+                    let upsert = Query::insert()
+                        .into_table("authorization_catalog")
+                        .on_conflict(OnConflict::new().do_nothing().to_owned())
+                        .to_string(PostgresQueryBuilder);
+                    // orm-query-exception: projection avoids deserializing wide blob columns
+                    let documented = Query::select()
+                        .column("entry_id")
+                        .from("authorization_catalog")
+                        .to_string(PostgresQueryBuilder);
+                    let unmodeled = Query::select()
+                        .column("id")
+                        .from("ephemeral_scratch_table")
+                        .to_string(PostgresQueryBuilder);
+                }
+
+                #[cfg(test)]
+                mod tests {
+                    fn fixture() {
+                        let _ = Query::select().column("entry_id").from("authorization_catalog").to_string(PostgresQueryBuilder);
+                    }
+                }
+            """
+        })
+        self.assertEqual(static_checks.check_orm_queries(tree.root), [])
+
+    def test_rejects_empty_exception_comment(self):
+        tree = self.make_tree({
+            "server/src/apps/identity/repositories/empty_reason.rs": """\
+                fn bad() {
+                    // orm-query-exception:
+                    let _ = Query::select().column("entry_id").from("authorization_catalog").to_string(PostgresQueryBuilder);
+                }
+            """
+        })
+        errors = static_checks.check_orm_queries(tree.root)
+        self.assertEqual(len(errors), 1, errors)
+
+    def test_rejects_renamed_db_column_in_query_and_try_get_even_when_complex(self):
+        tree = self.make_tree({
+            "server/src/apps/knowledge/services/dreaming.rs": """\
+                async fn initial_bug() {
+                    let rows = native::query(
+                        &Query::select()
+                            .columns(["entry_key", "entry_version"])
+                            .from("authorization_catalog")
+                            .and_where(Expr::col("entry_key").in_subquery(
+                                Query::select().column("id").from("registry").to_owned()
+                            ))
+                            .to_string(PostgresQueryBuilder),
+                    )
+                    .fetch_all(tx)
+                    .await?;
+                }
+                async fn try_get_bug() {
+                    let rows = native::query(
+                        &Query::select()
+                            .columns(["entry_id", "entry_version"])
+                            .from("authorization_catalog")
+                            .lock(LockType::Share)
+                            .to_string(PostgresQueryBuilder),
+                    )
+                    .fetch_all(tx)
+                    .await?;
+                    let _id: String = row.try_get("entry_key")?;
+                }
+            """
+        })
+        errors = static_checks.check_orm_queries(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        self.assertIn('actual db_column "entry_id"', errors[0])
+        self.assertIn('try_get() on "authorization_catalog"', errors[1])
+        self.assertIn('actual db_column "entry_id"', errors[1])
+
+    def test_ratchet_baseline_allows_existing_count_and_rejects_additions(self):
+        tree = self.make_tree({
+            "scripts/orm_query_baseline.json": '{"server/src/apps/identity/repositories/legacy.rs": 1}\n',
+            "server/src/apps/identity/repositories/legacy.rs": """\
+                fn one() {
+                    let _ = Query::select().column("entry_id").from("authorization_catalog").to_string(PostgresQueryBuilder);
+                }
+            """,
+        })
+        self.assertEqual(static_checks.check_orm_queries(tree.root), [])
+        tree.write(
+            "server/src/apps/identity/repositories/legacy.rs",
+            textwrap.dedent("""\
+                fn two() {
+                    let _ = Query::select().column("entry_id").from("authorization_catalog").to_string(PostgresQueryBuilder);
+                    let _ = Query::update().table("authorization_catalog").value("entry_version", "2").to_string(PostgresQueryBuilder);
+                }
+            """),
+        )
+        errors = static_checks.check_orm_queries(tree.root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("legacy.rs:3:", errors[0])
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

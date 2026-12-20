@@ -5,11 +5,12 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|orm-queries|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
 import ast
+import json
 import pathlib
 import re
 import subprocess
@@ -1767,6 +1768,197 @@ def check_journal_replay(root):
     return errors
 
 
+ORM_QUERY_BASELINE = "scripts/orm_query_baseline.json"
+ORM_MODEL_TABLE = re.compile(r'#\[(?:reinhardt::)?model\([^)]*table_name\s*=\s*"([a-z0-9_]+)"')
+ORM_DB_COLUMN = re.compile(r'#\[field\([^)]*db_column\s*=\s*"([a-z0-9_]+)"')
+ORM_QUERY_START = re.compile(r"\bQuery::(select|insert|update|delete)\s*\(")
+ORM_TABLE_REF = re.compile(
+    r'\.(?:from|from_as|from_table|into_table|table|join|left_join|right_join|inner_join|cross_join|join_as)\(\s*'
+    r'(?:(?:\([^,]+,\s*)?(?:(?:reinhardt::query::)?Alias::new\(\s*)?"([a-z0-9_]+)")'
+)
+ORM_COMPLEX_QUERY = re.compile(
+    r"\.(?:join|left_join|right_join|inner_join|cross_join|join_as|from_as|from_subquery|"
+    r"in_subquery|exists|on_conflict|returning|returning_all|returning_col|lock|lock_with_behavior|"
+    r"group_by|having|distinct|distinct_on|union|with_cte|value_expr|expr|expr_as|cond_where|or_where|"
+    r"and_where_option|to_owned)\s*\("
+    r"|\b(?:Expr::cust|Func::|CaseStatement|SimpleExpr::Custom|WithQuery|SelectStatement)\b"
+)
+ORM_EXCEPTION_COMMENT = re.compile(r"//\s*orm-query-exception\s*:\s*(\S.+)")
+ORM_TRY_GET = re.compile(r'\.try_get(?:::<[^>]+>)?\(\s*"([a-z0-9_]+)"\s*\)')
+ORM_VALUE_RHS = re.compile(r"\.(?:eq|ne|gt|gte|lt|lte|like|ilike)\(\s*$")
+
+
+def _collect_orm_models(root):
+    """Return (tables, renames) from #[model(table_name = "...")] structs in production code.
+
+    tables:  {table_name: {rust_field: db_column}}
+    renames: {table_name: {rust_field: db_column}} where rust_field != db_column
+    """
+    tables, renames = {}, {}
+    for rel in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs"):
+        if _is_test_path(rel) or rel.endswith("_tests.rs"):
+            continue
+        raw = (root / rel).read_text()
+        if "model(" not in raw:
+            continue
+        prod = _without_test_module(raw)
+        cur_table = None
+        pending_db_col = None
+        in_struct = False
+        for line in prod.splitlines():
+            match = ORM_MODEL_TABLE.search(line)
+            if match:
+                cur_table = match.group(1)
+                tables.setdefault(cur_table, {})
+                pending_db_col = None
+                in_struct = True
+                continue
+            if not in_struct or cur_table is None:
+                continue
+            if line.strip().startswith("}"):
+                in_struct = False
+                cur_table = None
+                pending_db_col = None
+                continue
+            col_match = ORM_DB_COLUMN.search(line)
+            if col_match:
+                pending_db_col = col_match.group(1)
+                continue
+            if re.match(r"^\s*#\[(?:field|rel)\b", line):
+                continue
+            field_match = MODEL_FIELD.match(line)
+            if field_match:
+                rust_field = field_match.group(1).removeprefix("r#")
+                db_col = pending_db_col or rust_field
+                tables[cur_table][rust_field] = db_col
+                if pending_db_col and rust_field != pending_db_col:
+                    renames.setdefault(cur_table, {})[rust_field] = pending_db_col
+                pending_db_col = None
+    return tables, renames
+
+
+def _extract_query_end(without_strings, start):
+    """Return the end index of the Query::* expression starting at `start`."""
+    depth = 0
+    i = start
+    n = len(without_strings)
+    while i < n:
+        ch = without_strings[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            return i
+        i += 1
+    return min(n, start + 2500)
+
+
+def _scan_orm_queries(root):
+    """Scan production Rust sources for db_column mismatches and simple single-table Query::* calls."""
+    tables, renames = _collect_orm_models(root)
+    db_col_errors = []
+    simple_hits = {}  # rel -> [(line, kind, table)]
+    for rel in tracked(root, "server/src/*.rs", "enterprise/*/src/*.rs"):
+        if _is_test_path(rel) or rel.endswith("_tests.rs"):
+            continue
+        raw = (root / rel).read_text()
+        if "Query::" not in raw:
+            continue
+        raw_lines = raw.splitlines()
+        prod = _without_test_module(raw)
+        with_strings, without_strings = _scan_rust_lex(prod)
+        covered_until = -1
+        query_matches = list(ORM_QUERY_START.finditer(without_strings))
+        for idx, match in enumerate(query_matches):
+            start = match.start()
+            kind = match.group(1)
+            end = _extract_query_end(without_strings, start)
+            block = with_strings[start:end]
+            found_tables = ORM_TABLE_REF.findall(block)
+            primary_table = found_tables[0] if found_tables else None
+            next_start = query_matches[idx + 1].start() if idx + 1 < len(query_matches) else len(with_strings)
+            after = with_strings[end : min(next_start, end + 2000)]
+
+            # Rule A (always enforced, no baseline or comment exemption):
+            # Reject renamed Rust field names used as raw SQL column strings in Query::* or try_get.
+            for tbl in dict.fromkeys(found_tables):
+                if tbl not in renames:
+                    continue
+                other_cols = set()
+                for other_tbl in found_tables:
+                    if other_tbl != tbl and other_tbl in tables:
+                        other_cols.update(tables[other_tbl].values())
+                for rust_field, db_col in renames[tbl].items():
+                    if rust_field in other_cols:
+                        continue
+                    needle = f'"{rust_field}"'
+                    bad_pos = -1
+                    search_from = 0
+                    while True:
+                        pos = block.find(needle, search_from)
+                        if pos == -1:
+                            break
+                        prefix = block[max(0, pos - 24) : pos]
+                        if not ORM_VALUE_RHS.search(prefix):
+                            bad_pos = pos
+                            break
+                        search_from = pos + len(needle)
+                    if bad_pos != -1:
+                        line = with_strings.count("\n", 0, start + bad_pos) + 1
+                        db_col_errors.append(
+                            f'{rel}:{line}: Query against "{tbl}" uses Rust field name "{rust_field}" '
+                            f'instead of actual db_column "{db_col}". Prefer Model::objects() with typed '
+                            f'field accessors; if a Query builder is unavoidable, use "{db_col}".'
+                        )
+                        continue
+                    for tg_match in ORM_TRY_GET.finditer(after):
+                        if tg_match.group(1) == rust_field:
+                            line = with_strings.count("\n", 0, end + tg_match.start()) + 1
+                            db_col_errors.append(
+                                f'{rel}:{line}: try_get() on "{tbl}" uses Rust field name "{rust_field}" '
+                                f'instead of actual db_column "{db_col}". Prefer Model::objects() with typed '
+                                f'field accessors; if a Query builder is unavoidable, use "{db_col}".'
+                            )
+                            break
+
+            # Rule B (ratcheted): prefer Model::objects() over simple single-table Query::* calls.
+            if start < covered_until:
+                continue
+            covered_until = end
+            if primary_table not in tables:
+                continue
+            if ORM_COMPLEX_QUERY.search(block):
+                continue
+            q_line = with_strings.count("\n", 0, start) + 1
+            ctx_lines = raw_lines[max(0, q_line - 4) : min(len(raw_lines), q_line)]
+            if any(ORM_EXCEPTION_COMMENT.search(ctx) for ctx in ctx_lines):
+                continue
+            simple_hits.setdefault(rel, []).append((q_line, kind, primary_table))
+    return db_col_errors, simple_hits
+
+
+def check_orm_queries(root, baseline=None):
+    """Prefer Reinhardt ORM (Model::objects()) over Reinhardt Query, and forbid db_column mismatches (#2066)."""
+    if baseline is None:
+        baseline_path = root / ORM_QUERY_BASELINE
+        baseline = json.loads(baseline_path.read_text()) if baseline_path.is_file() else {}
+    errors, simple_hits = _scan_orm_queries(root)
+    for rel, hits in sorted(simple_hits.items()):
+        allowed = baseline.get(rel, 0)
+        if len(hits) <= allowed:
+            continue
+        for line, kind, table in hits[allowed:]:
+            errors.append(
+                f'{rel}:{line}: prefer Model::objects() (Reinhardt ORM) over single-table '
+                f'Query::{kind}() on modeled table "{table}" (allowed baseline: {allowed}, found: {len(hits)}). '
+                f"If Model::objects() cannot express this query, document why with `// orm-query-exception: <reason>` (AGENTS.md)."
+            )
+    return errors
+
+
 CHECKS = {
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
@@ -1793,6 +1985,7 @@ CHECKS = {
     "migrations": check_migrations,
     "boundaries": check_boundaries,
     "model-fields": check_model_fields,
+    "orm-queries": check_orm_queries,
     "mod-rs": check_mod_rs,
     "route-middleware": check_route_middleware,
     "clippy-alignment": check_clippy_alignment,
