@@ -140,6 +140,15 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
+	pub(crate) fn scope_id(tenant: &str, kind: &str, parts: &[&str]) -> String {
+		let mut hash = Sha256::new();
+		for part in [tenant, kind].into_iter().chain(parts.iter().copied()) {
+			hash.update((part.len() as u64).to_be_bytes());
+			hash.update(part.as_bytes());
+		}
+		format!("{:x}", hash.finalize())
+	}
+
 	pub(crate) fn new(
 		pool: &crate::database::native::Pool,
 		tenant: &str,
@@ -147,16 +156,12 @@ impl Gate {
 		parts: &[&str],
 		run: Uuid,
 	) -> Self {
-		let mut hash = Sha256::new();
-		for part in [tenant, kind].into_iter().chain(parts.iter().copied()) {
-			hash.update((part.len() as u64).to_be_bytes());
-			hash.update(part.as_bytes());
-		}
+		let id = Self::scope_id(tenant, kind, parts);
 		Self {
 			pool: pool.clone(),
 			tenant: tenant.to_owned(),
 			kind,
-			id: format!("{:x}", hash.finalize()),
+			id,
 			run,
 		}
 	}
@@ -994,6 +999,122 @@ async fn save_state(
 		.and_where(Expr::col("id").eq(id.to_owned()))
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+/// Open or join a shared `external_agent_allowance` outage inside the caller's
+/// transaction (never opening an isolated untracked checkout; ADR 0238).
+pub(crate) async fn refused_allowance_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	scope_key: &str,
+	run: Uuid,
+	reason: &str,
+	resets_at: Option<Time>,
+) -> Result<(String, DependencyWait)> {
+	const KIND: &str = "external_agent_allowance";
+	let id = Gate::scope_id(tenant, KIND, &[scope_key]);
+	let load = || {
+		DependencyOutage::objects()
+			.filter(DependencyOutage::field_id().eq(id.clone()))
+			.filter(DependencyOutage::field_tenant().eq(tenant.to_owned()))
+			.select_for_update()
+	};
+	let mut row = load()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.pop();
+	if row.is_none() {
+		let (sql, values) = Query::insert()
+			.into_table(Alias::new(DependencyOutage::table_name()))
+			.columns(["id", "tenant", "kind", "state"].map(Alias::new))
+			.values_panic([
+				IntoValue::into_value(id.as_str()),
+				IntoValue::into_value(tenant),
+				IntoValue::into_value(KIND),
+				IntoValue::into_value(serde_json::to_value(State::default())?),
+			])
+			.on_conflict(OnConflict::column(Alias::new("id")).do_nothing().to_owned())
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		row = load()
+			.all_with_executor(&mut *tx)
+			.await
+			.map_err(FrameworkError::from)?
+			.pop();
+	}
+	let row = row.ok_or_else(|| crate::Error::Conflict("dependency scope changed".into()))?;
+	let mut state: State = serde_json::from_value(row.state.0.clone())?;
+	let now = Utc::now();
+	if state.open.is_none() {
+		let members = state
+			.release
+			.take()
+			.map(|release| release.members)
+			.unwrap_or_default();
+		state.generation += 1;
+		state.open = Some(Open {
+			started: now,
+			reason: reason.to_owned(),
+			attempt: 1,
+			due: resets_at.unwrap_or(now + Duration::seconds(30)),
+			representative: run,
+			lease: None,
+			members,
+			joined: BTreeMap::new(),
+			asked: resets_at.is_none().then(|| "operator".to_owned()),
+		});
+	}
+	let open = state.open.as_mut().expect("outage opened");
+	open.members.insert(run);
+	let since = *open.joined.entry(run).or_insert(now);
+	open.reason = reason.to_owned();
+	if let Some(at) = resets_at {
+		open.due = open.due.max(at);
+		open.asked = None;
+	} else if open.asked.is_none() {
+		open.asked = Some("operator".to_owned());
+	}
+	let wait = DependencyWait {
+		service: KIND.into(),
+		reason: open.reason.clone(),
+		asked: open.asked.clone(),
+		started_at: since,
+		next_try: open.due,
+	};
+	let updated = serde_json::to_value(state)?;
+	if updated != row.state.0 {
+		save_state(tx, &id, updated).await?;
+	}
+	Ok((id, wait))
+}
+
+/// Close an open `external_agent_allowance` outage inside the caller's transaction.
+pub(crate) async fn resolve_allowance_in(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	tenant: &str,
+	scope_key: &str,
+) -> Result<()> {
+	const KIND: &str = "external_agent_allowance";
+	let id = Gate::scope_id(tenant, KIND, &[scope_key]);
+	let row = DependencyOutage::objects()
+		.filter(DependencyOutage::field_id().eq(id.clone()))
+		.filter(DependencyOutage::field_tenant().eq(tenant.to_owned()))
+		.select_for_update()
+		.all_with_executor(&mut *tx)
+		.await
+		.map_err(FrameworkError::from)?
+		.pop();
+	let Some(row) = row else {
+		return Ok(());
+	};
+	let mut state: State = serde_json::from_value(row.state.0.clone())?;
+	if state.open.take().is_some() {
+		state.generation += 1;
+		state.release = None;
+		save_state(tx, &id, serde_json::to_value(state)?).await?;
+	}
 	Ok(())
 }
 

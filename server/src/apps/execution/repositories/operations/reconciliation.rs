@@ -42,6 +42,7 @@ struct Scope<'a> {
 	run: Option<Run>,
 	area: Option<NativeArea>,
 	external_agent_phase: Option<&'static str>,
+	external_agent_state: Option<String>,
 	external_agent_transition: Option<observations::Transition>,
 }
 fn domain(operation: &Operation) -> Snapshot {
@@ -132,6 +133,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			run: None,
 			area: None,
 			external_agent_phase: None,
+			external_agent_state: None,
 			external_agent_transition: None,
 		}))
 	}
@@ -357,6 +359,7 @@ impl OperationReconciliationScope for Scope<'_> {
 		};
 		if result.operation.kind == aidash_domain::external_agent::TOOL {
 			self.external_agent_phase = Some(observations::phase(&result.operation));
+			self.external_agent_state = Some(result.operation.state.clone());
 		}
 		self.run = Some(run);
 		self.area = Some(area);
@@ -410,6 +413,51 @@ impl OperationReconciliationScope for Scope<'_> {
 				self.external_agent_transition =
 					Some(observations::Transition::new(operation, previous, current));
 			}
+			let was_settled = matches!(
+				self.external_agent_state.as_deref(),
+				Some("completed" | "failed" | "uncertain" | "cancelled")
+			);
+			let signal = if !was_settled && operation.state == "completed" {
+				Some((
+					crate::apps::execution::repositories::work_queue_signals::AcpSignalKind::Response,
+					None,
+				))
+			} else if !was_settled
+				&& operation.state == "failed"
+				&& operation.result["status"] == "rate_limited"
+			{
+				let retry_after = operation.result["retry_after_secs"]
+					.as_u64()
+					.map(std::time::Duration::from_secs);
+				Some((
+					crate::apps::execution::repositories::work_queue_signals::AcpSignalKind::Throttle,
+					retry_after,
+				))
+			} else if !was_settled
+				&& previous != "recovering_history"
+				&& (operation.state == "uncertain"
+					|| (operation.state == "running" && operation.result["status"] == "uncertain"))
+			{
+				Some((
+					crate::apps::execution::repositories::work_queue_signals::AcpSignalKind::Disconnect,
+					None,
+				))
+			} else {
+				None
+			};
+			if let Some((kind, retry_after)) = signal {
+				let tenant = self.access.identity.tenant.clone();
+				crate::apps::execution::repositories::work_queue_signals::record_acp_signal(
+					self.access.tx.as_mut(),
+					&tenant,
+					operation.run_id,
+					kind,
+					retry_after,
+				)
+				.await?;
+			}
+			self.external_agent_state = Some(operation.state.clone());
+			self.external_agent_phase = Some(current);
 		}
 		Ok(())
 	}
@@ -495,6 +543,14 @@ impl OperationReconciliationScope for Scope<'_> {
 				.answer_in(tx, request, json!({"done": done}), "system")
 				.await?;
 		}
+		let tenant = self.access.identity.tenant.clone();
+		let _ = crate::apps::execution::repositories::external_agent_profiles::resolve_sign_in_for_request(
+			self.access.tx.as_mut(),
+			&tenant,
+			request,
+			done,
+		)
+		.await?;
 		Ok(())
 	}
 	async fn external_agent_sign_in_declined(&mut self, request: Uuid) -> Result<bool> {

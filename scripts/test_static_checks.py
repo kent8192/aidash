@@ -1509,6 +1509,34 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         self.assertIn("teams.rs:1:", errors[0])
 
 
+class ExternalAgentTokenTests(unittest.TestCase):
+    def test_reintroduced_tokens_and_placeholder_profiles_fail(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/bad_tokens.rs",
+            'const SIGN_IN_TOKEN: &str = "x";\n'
+            'const ALLOWANCE_TOKEN: &str = "y";\n'
+            'const DISCONNECT_TOKEN: &str = "z";\n'
+            'let a = "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED";\n'
+            'let b = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";\n',
+        )
+        tree.write(
+            "crates/aidash-domain/src/bad_profile.rs",
+            'let p = AcpProfileKey {\n\trequester: "requester".into(),\n\tharness: "external_agent".into(),\n};\n',
+        )
+        tree.write(
+            "server/src/clean.rs",
+            "// SIGN_IN_TOKEN and EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED removed (ADR 0238)\n"
+            'let kind = "EXTERNAL_AGENT_SIGN_IN";\n'
+            'let signal = ExternalAgentSignal::SignInRequired { profile, credential_generation: 1 };\n',
+        )
+        errors = static_checks.check_external_agent_tokens(tree.root)
+        self.assertEqual(len(errors), 6, errors)
+        for error in errors:
+            self.assertIn("ADR 0238", error)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

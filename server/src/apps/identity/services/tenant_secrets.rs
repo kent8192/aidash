@@ -136,7 +136,21 @@ impl Management {
 				&subject,
 			)
 			.await;
-		access.finish(result.map_err(Into::into)).await
+		let saved = access.finish(result.map_err(Into::into)).await?;
+		if name == aidash_domain::external_agent::CLAUDE_API_KEY_SECRET {
+			let affected_subject = (input.owner == Ownership::Me).then_some(subject.as_str());
+			if let Err(error) = crate::apps::execution::repositories::external_agent_profiles::re_evaluate_api_key_holds_for_secret(
+				&self.runtime.store,
+				&tenant,
+				&name,
+				affected_subject,
+			)
+			.await
+			{
+				tracing::warn!(%tenant, %name, %error, "failed to re-evaluate External Agent API key holds after secret update");
+			}
+		}
+		Ok(saved)
 	}
 	pub async fn delete(
 		&self,

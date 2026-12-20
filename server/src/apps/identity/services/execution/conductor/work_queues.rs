@@ -25,7 +25,7 @@ use crate::{
 	apps::{
 		execution::{
 			models::{RunInput, task_pods::SpaceBaseVersion},
-			repositories::work_queue_signals,
+			repositories::{external_agent_profiles, work_queue_signals},
 		},
 		identity::repositories::{
 			budgets,
@@ -48,6 +48,10 @@ use aidash_domain::{
 	Run, Task, TaskStatus,
 	budgets::Gate,
 	deliverable::Completion,
+	external_agent::{
+		AcpProfileKey as ExternalAcpProfileKey, ExternalAgentSignal, ProfileHoldResolution,
+		SecretOwnerScope,
+	},
 	goal::{TaskOutcome, Verdict},
 	nodes::NodeAddress,
 	provenance::Audience,
@@ -210,15 +214,23 @@ pub(crate) enum ItemOutcome {
 		error: String,
 	},
 	AcpSignInRequired {
-		profile: AcpProfileKey,
-		request_id: String,
+		profile: ExternalAcpProfileKey,
+		credential_generation: u64,
+	},
+	AcpApiKeyRequired {
+		profile: ExternalAcpProfileKey,
+		secret_name: String,
+		reason: String,
 	},
 	AcpAllowanceExhausted {
-		profile: AcpProfileKey,
-		reset_at: Option<String>,
+		profile: ExternalAcpProfileKey,
+		resets_at: Option<DateTime<Utc>>,
 		reason: String,
 	},
 	AcpUnknownDisconnect {
+		profile: ExternalAcpProfileKey,
+		exchange_id: Uuid,
+		session_id: Option<String>,
 		detail: String,
 	},
 }
@@ -237,21 +249,28 @@ impl From<ItemOutcome> for JournalOutcome {
 			ItemOutcome::LogicalFailure { error } => JournalOutcome::Failed(error),
 			ItemOutcome::AcpSignInRequired {
 				profile,
-				request_id,
+				credential_generation,
 			} => JournalOutcome::SignIn {
-				profile,
-				request_id,
+				profile: AcpProfileKey {
+					requester: profile.requester_subject,
+					harness: profile.harness.as_str().to_owned(),
+				},
+				request_id: format!("gen:{credential_generation}"),
 			},
+			ItemOutcome::AcpApiKeyRequired { reason, .. } => JournalOutcome::Retry(reason),
 			ItemOutcome::AcpAllowanceExhausted {
 				profile,
-				reset_at,
+				resets_at,
 				reason,
 			} => JournalOutcome::Outage {
-				profile,
-				reset_at,
+				profile: AcpProfileKey {
+					requester: profile.requester_subject,
+					harness: profile.harness.as_str().to_owned(),
+				},
+				reset_at: resets_at.map(|at| at.to_rfc3339()),
 				reason,
 			},
-			ItemOutcome::AcpUnknownDisconnect { detail } => JournalOutcome::Reconcile(detail),
+			ItemOutcome::AcpUnknownDisconnect { detail, .. } => JournalOutcome::Reconcile(detail),
 		}
 	}
 }
@@ -5216,16 +5235,13 @@ async fn resolve_manifest_path(
 		.collect())
 }
 
-/// Machine tokens an External Agent Pod puts in its failure text. Free prose
-/// never classifies an item: only these exact tokens do (#1403 decision 15).
-const SIGN_IN_TOKEN: &str = "EXTERNAL_AGENT_SIGN_IN";
-const ALLOWANCE_TOKEN: &str = "EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED";
-const DISCONNECT_TOKEN: &str = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";
-
-/// How a child Task ended, from what the completion recorded: the Goal judge's
-/// verdict, the Agent's declared outcome and the Harness failure, never the
-/// completion's prose.
+/// How a child Task ended, from what the completion recorded: the typed
+/// [`ExternalAgentSignal`], the Goal judge's verdict, the Agent's declared
+/// outcome, and the Harness failure, never the completion's prose or string
+/// failure tokens (ADR 0238).
 ///
+/// - A completion carrying an `external_agent_signal` maps exhaustively to a
+///   typed profile-hold, rejection, rate-limit, or disconnect outcome.
 /// - A completion that did not fail carries a terminal Goal verdict `met` (the
 ///   completion path refuses it otherwise): confirmed success.
 /// - A Goal verdict `impossible` or an Agent `could_not` is a logical failure.
@@ -5233,6 +5249,72 @@ const DISCONNECT_TOKEN: &str = "EXTERNAL_AGENT_UNKNOWN_DISCONNECT";
 ///   infrastructure failure: the item is retried, up to
 ///   `MAX_ITEM_ATTEMPTS`.
 fn classify_outcome(completion: &Completion) -> ItemOutcome {
+	if let Some(signal) = completion.external_agent_signal.as_ref() {
+		return match signal {
+			ExternalAgentSignal::SignInRequired {
+				profile,
+				credential_generation,
+			} => ItemOutcome::AcpSignInRequired {
+				profile: profile.clone(),
+				credential_generation: *credential_generation,
+			},
+			ExternalAgentSignal::ApiKeyRequired {
+				profile,
+				secret_name,
+				reason,
+			} => ItemOutcome::AcpApiKeyRequired {
+				profile: profile.clone(),
+				secret_name: secret_name.clone(),
+				reason: reason.clone(),
+			},
+			ExternalAgentSignal::ApiKeyRejected {
+				secret_name,
+				owner_scope,
+				reason,
+				..
+			} => {
+				let scope = match owner_scope {
+					SecretOwnerScope::Personal => "personal",
+					SecretOwnerScope::Tenant => "tenant",
+				};
+				ItemOutcome::LogicalFailure {
+					error: format!(
+						"External Agent API key '{secret_name}' ({scope}) was rejected: {reason}"
+					),
+				}
+			}
+			ExternalAgentSignal::AllowanceExhausted {
+				profile,
+				resets_at,
+				reason,
+			} => ItemOutcome::AcpAllowanceExhausted {
+				profile: profile.clone(),
+				resets_at: *resets_at,
+				reason: reason.clone(),
+			},
+			ExternalAgentSignal::RateLimited {
+				retry_after,
+				reason,
+				..
+			} => ItemOutcome::TransientFailure {
+				error: match retry_after {
+					Some(at) => format!("External Agent rate limited until {at}: {reason}"),
+					None => format!("External Agent rate limited: {reason}"),
+				},
+			},
+			ExternalAgentSignal::UnknownDisconnect {
+				profile,
+				exchange_id,
+				session_id,
+				detail,
+			} => ItemOutcome::AcpUnknownDisconnect {
+				profile: profile.clone(),
+				exchange_id: *exchange_id,
+				session_id: session_id.clone(),
+				detail: detail.clone(),
+			},
+		};
+	}
 	let text = completion.text.as_str();
 	if !completion.failed() {
 		let fold_conflict = text
@@ -5250,29 +5332,6 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 		.as_deref()
 		.filter(|reason| !reason.trim().is_empty())
 		.unwrap_or(text);
-	let carries = |token: &str| text.contains(token) || failure.contains(token);
-	let profile = || AcpProfileKey {
-		requester: "requester".into(),
-		harness: "external_agent".into(),
-	};
-	if carries(SIGN_IN_TOKEN) {
-		return ItemOutcome::AcpSignInRequired {
-			profile: profile(),
-			request_id: failure.to_owned(),
-		};
-	}
-	if carries(ALLOWANCE_TOKEN) {
-		return ItemOutcome::AcpAllowanceExhausted {
-			profile: profile(),
-			reset_at: None,
-			reason: failure.to_owned(),
-		};
-	}
-	if carries(DISCONNECT_TOKEN) {
-		return ItemOutcome::AcpUnknownDisconnect {
-			detail: failure.to_owned(),
-		};
-	}
 	if let Some(judgment) = completion
 		.verdict
 		.as_ref()
@@ -5293,6 +5352,130 @@ fn classify_outcome(completion: &Completion) -> ItemOutcome {
 	ItemOutcome::TransientFailure {
 		error: failure.to_owned(),
 	}
+}
+
+/// Register a Work Queue item/participant wait with the Profile Coordinator
+/// and append a non-destructive `JournalChange::ProfileHoldOpened` under the
+/// caller's Card lock without cancelling healthy sibling Participants (ADR 0238).
+///
+/// Returns `Ok(Some(hold))` when a hold was opened/joined on the Journal, or
+/// `Ok(None)` when a `SignInRequired` signal was fenced by a newer credential
+/// generation.
+#[allow(clippy::too_many_arguments)]
+async fn open_acp_profile_hold_in_tx(
+	store: &Store,
+	tx: &mut native::Transaction,
+	state: &mut Saved,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	item_id: &str,
+	participant: Option<&str>,
+	run_id: Option<Uuid>,
+	fallback_run_id: Uuid,
+	outcome: &ItemOutcome,
+) -> Result<Option<aidash_domain::topology::work_queue::ProfileHoldRecord>> {
+	use external_agent_profiles::{
+		SignInHoldJoin, WaitSubscriptionTarget, open_or_join_allowance_outage,
+		open_or_join_api_key_hold, open_or_join_sign_in,
+	};
+	if state.stream.is_none() {
+		return Err(Error::Internal("Missing Subnode stream".into()));
+	}
+	let attempt = item_attempt(state, queue_name, item_id);
+	let target = WaitSubscriptionTarget {
+		run_id,
+		card_thread_id: Some(root_thread_id),
+		queue_name: Some(queue_name.to_owned()),
+		item_id: Some(item_id.to_owned()),
+		attempt: Some(attempt),
+		participant: participant.map(str::to_owned),
+	};
+	let (hold, is_new_hold) = match outcome {
+		ItemOutcome::AcpSignInRequired {
+			profile,
+			credential_generation,
+		} => match open_or_join_sign_in(
+			&mut **tx,
+			profile,
+			*credential_generation,
+			None,
+			None,
+			target,
+		)
+		.await?
+		{
+			SignInHoldJoin::StaleGeneration { .. } => return Ok(None),
+			SignInHoldJoin::Opened { hold, is_new_hold } => (hold, is_new_hold),
+		},
+		ItemOutcome::AcpApiKeyRequired {
+			profile,
+			secret_name,
+			reason,
+		} => {
+			let joined =
+				open_or_join_api_key_hold(&mut **tx, profile, secret_name, reason, None, target)
+					.await?;
+			(joined.hold, joined.is_new_hold)
+		}
+		ItemOutcome::AcpAllowanceExhausted {
+			profile,
+			resets_at,
+			reason,
+		} => {
+			let joined = open_or_join_allowance_outage(
+				&mut **tx,
+				profile,
+				*resets_at,
+				reason,
+				run_id.unwrap_or(fallback_run_id),
+				target,
+			)
+			.await?;
+			(joined.hold, joined.is_new_hold)
+		}
+		_ => return Ok(None),
+	};
+	state
+		.change_in(
+			store,
+			&mut **tx,
+			JournalChange::ProfileHoldOpened {
+				queue: queue_name.to_owned(),
+				hold: hold.clone(),
+				item: Some(item_id.to_owned()),
+				attempt: Some(attempt),
+				participant: participant.map(str::to_owned),
+			},
+			format!(
+				"profile-hold-opened:{}:{}:{queue_name}:{item_id}:a{attempt}:{}",
+				hold.hold_id,
+				hold.hold_generation,
+				participant.unwrap_or("item")
+			),
+		)
+		.await?;
+	state.runtime.last_change_at = state.state.last_change_at;
+	let _ = sync_queue(state, queue_name)?;
+	if is_new_hold {
+		store
+			.event(
+				tx,
+				Some(root_thread_id),
+				"work_queue.profile_hold_opened",
+				json!({
+					"queue": queue_name,
+					"item_id": item_id,
+					"hold_id": hold.hold_id,
+					"hold_generation": hold.hold_generation,
+					"kind": hold.kind,
+					"profile": hold.profile,
+					"reason": hold.reason,
+					"resets_at": hold.resets_at,
+				}),
+			)
+			.await?;
+	}
+	Ok(Some(hold))
 }
 
 /// Before the worker fences its final answer, return an omitted loop decision
@@ -5750,17 +5933,85 @@ async fn settle_in_tx_inner(
 						}
 					}
 					acp @ (ItemOutcome::AcpSignInRequired { .. }
-					| ItemOutcome::AcpAllowanceExhausted { .. }
-					| ItemOutcome::AcpUnknownDisconnect { .. }) => {
-						let reason = match &acp {
-							ItemOutcome::AcpSignInRequired { .. } => {
-								"External Agent requires sign-in."
+					| ItemOutcome::AcpApiKeyRequired { .. }
+					| ItemOutcome::AcpAllowanceExhausted { .. }) => {
+						let participant_run = state
+							.runtime
+							.queues
+							.get(&queue_name)
+							.and_then(|q| q.executions.get(&item_id))
+							.and_then(|e| e.participants.get(&participant_name))
+							.and_then(|p| p.run);
+						let opened = open_acp_profile_hold_in_tx(
+							store,
+							tx,
+							&mut state,
+							root_thread_id,
+							&queue_name,
+							&item_id,
+							Some(&participant_name),
+							participant_run,
+							task.id,
+							&acp,
+						)
+						.await?;
+						if let Some(hold) = opened {
+							if let Some(conductor) = state.runtime.conductor {
+								notify_run_caused(
+									store,
+									tx,
+									conductor,
+									&format!(
+										"Work Queue {queue_name}/{item_id} held on profile {}: {}",
+										hold.profile.scope_key(),
+										hold.reason
+									),
+									format!(
+										"{}profile-hold:{}:{}",
+										aidash_domain::run_input::TEAM_NOTICE_PREFIX,
+										hold.hold_id,
+										hold.hold_generation
+									),
+									state.cause(),
+								)
+								.await?;
 							}
-							ItemOutcome::AcpAllowanceExhausted { reason, .. } => reason.as_str(),
-							ItemOutcome::AcpUnknownDisconnect { detail } => detail.as_str(),
-							_ => "External Agent unavailable.",
+						} else {
+							journal_item_participant_updated(
+								store,
+								&mut **tx,
+								&mut state,
+								&queue_name,
+								&item_id,
+								&participant_name,
+								ItemParticipantStatus::RetryPending,
+								Some(
+									"Credential generation already advanced; retrying item.".into(),
+								),
+								"acp-stale-generation",
+							)
+							.await?;
 						}
-						.to_owned();
+					}
+					acp @ ItemOutcome::AcpUnknownDisconnect { .. } => {
+						let reason = match &acp {
+							ItemOutcome::AcpUnknownDisconnect {
+								profile,
+								exchange_id,
+								session_id,
+								detail,
+							} => {
+								tracing::warn!(
+									%exchange_id,
+									?session_id,
+									harness = profile.harness.as_str(),
+									requester = %profile.requester_subject,
+									"External Agent disconnected with uncertain outcome; awaiting reconciliation"
+								);
+								detail.clone()
+							}
+							_ => unreachable!(),
+						};
 						if state.stream.is_none() {
 							return Err(Error::Internal("Missing Subnode stream".into()));
 						}
@@ -6243,6 +6494,29 @@ async fn settle_in_tx_inner(
 			waits::clear(tx, task.id).await?;
 			return Ok(());
 		}
+		if matches!(
+			outcome,
+			ItemOutcome::AcpSignInRequired { .. }
+				| ItemOutcome::AcpApiKeyRequired { .. }
+				| ItemOutcome::AcpAllowanceExhausted { .. }
+		) {
+			let _ = open_acp_profile_hold_in_tx(
+				store,
+				tx,
+				&mut state,
+				root_thread_id,
+				&queue_name,
+				&item_id,
+				None,
+				None,
+				task.id,
+				&outcome,
+			)
+			.await?;
+			persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
+			waits::clear(tx, task.id).await?;
+			return Ok(());
+		}
 		let prior_hold = state.state.queues[&queue_name].state.sign_in_hold.clone();
 		let settled = JournalOutcome::from(outcome.clone());
 		state
@@ -6499,10 +6773,13 @@ async fn settle_in_tx_inner(
 			ItemOutcome::AcpSignInRequired { .. } => {
 				fail_msg = Some("External Agent requires sign-in.".into());
 			}
+			ItemOutcome::AcpApiKeyRequired { reason, .. } => {
+				fail_msg = Some(reason.clone());
+			}
 			ItemOutcome::AcpAllowanceExhausted { reason, .. } => {
 				fail_msg = Some(reason.clone());
 			}
-			ItemOutcome::AcpUnknownDisconnect { detail } => {
+			ItemOutcome::AcpUnknownDisconnect { detail, .. } => {
 				fail_msg = Some(detail.clone());
 			}
 		}
@@ -6518,6 +6795,29 @@ async fn settle_in_tx_inner(
 			.is_some_and(|i| {
 				i.status == QueueItemStatus::Running && i.child_task_id == Some(task.id)
 			}) {
+			waits::clear(tx, task.id).await?;
+			return Ok(());
+		}
+		if matches!(
+			outcome,
+			ItemOutcome::AcpSignInRequired { .. }
+				| ItemOutcome::AcpApiKeyRequired { .. }
+				| ItemOutcome::AcpAllowanceExhausted { .. }
+		) {
+			let _ = open_acp_profile_hold_in_tx(
+				store,
+				tx,
+				&mut state,
+				root_thread_id,
+				&queue_name,
+				&item_id,
+				None,
+				None,
+				task.id,
+				&outcome,
+			)
+			.await?;
+			persist_state_in_tx(&mut **tx, root_thread_id, &mut state).await?;
 			waits::clear(tx, task.id).await?;
 			return Ok(());
 		}
@@ -7555,6 +7855,280 @@ fn emit_scale_change(queue: &str, change: ScalingChange) {
 	.increment(1);
 }
 
+/// Expire overdue sign-in holds and drain `ready` durable wait obligations
+/// through the Card Writer (acquiring Card locks only here, never inside
+/// Profile Coordinator mutations; ADR 0238 §6).
+pub(crate) async fn drain_external_agent_profile_wakes(
+	f: &Federation,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
+	const PAGE: u64 = 64;
+	let _pass = sweep::Pass::start("external_agent_profile_wakes");
+	let scope = TenancyScope::Deployment(DeploymentScopeReason::WorkQueueEvaluation);
+
+	let active_tenants = {
+		let mut tx = f.store.pool.begin(&scope).await?;
+		let tenants = external_agent_profiles::active_tenants_for_sweep(tx.as_mut(), PAGE).await?;
+		tx.commit().await?;
+		tenants
+	};
+	for tenant in active_tenants {
+		let tenant_scope = TenancyScope::tenant(&tenant)?;
+		let mut tx = f.store.pool.begin(&tenant_scope).await?;
+		let _ =
+			external_agent_profiles::expire_stale_sign_in_holds(tx.as_mut(), &tenant, now).await?;
+		let _ = external_agent_profiles::resolve_due_allowance_outages(tx.as_mut(), &tenant, now)
+			.await?;
+		tx.commit().await?;
+	}
+
+	let ready_cards = {
+		let mut tx = f.store.pool.begin(&scope).await?;
+		let cards = external_agent_profiles::list_ready_cards(tx.as_mut(), PAGE).await?;
+		tx.commit().await?;
+		cards
+	};
+	for (tenant, card_thread_id) in ready_cards {
+		let result = Box::pin(drain_card_profile_wakes(f, &tenant, card_thread_id, now)).await;
+		sweep::record("external_agent_profile_wakes", card_thread_id, &result);
+		match result {
+			Ok(()) => {}
+			Err(error) if error.is_transient_database() => {
+				tracing::debug!(card = %card_thread_id, %error, "External Agent profile wake skipped this tick");
+			}
+			Err(error) => {
+				tracing::warn!(card = %card_thread_id, %error, "External Agent profile wake failed");
+			}
+		}
+	}
+
+	let standalone = {
+		let mut tx = f.store.pool.begin(&scope).await?;
+		let waits =
+			external_agent_profiles::ready_standalone_waits(tx.as_mut(), PAGE as usize).await?;
+		let mut delivered_by_tenant: BTreeMap<String, Vec<Uuid>> = BTreeMap::new();
+		for wait in waits {
+			if let Some(run_id) = wait.run_id {
+				let thread_id: Option<Uuid> = native::query_scalar(
+					&Query::select()
+						.column(Alias::new("thread_id"))
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("tenant").eq(Expr::value(wait.tenant.clone())))
+						.and_where(Expr::col("id").eq(Expr::value(run_id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut *tx)
+				.await?;
+				if let Some(thread_id) = thread_id {
+					f.store
+						.event(
+							&mut tx,
+							Some(thread_id),
+							"external_agent.profile_hold_resolved",
+							json!({
+								"run_id": run_id,
+								"hold_id": wait.hold_id,
+								"hold_generation": wait.hold_generation,
+								"hold_kind": wait.hold_kind,
+								"resolution": wait.resolution.as_ref().map(|r| &r.0),
+							}),
+						)
+						.await?;
+				}
+			}
+			delivered_by_tenant
+				.entry(wait.tenant)
+				.or_default()
+				.push(wait.id);
+		}
+		for (tenant, ids) in delivered_by_tenant {
+			external_agent_profiles::mark_waits_delivered(tx.as_mut(), &tenant, &ids, now).await?;
+		}
+		tx.commit().await?;
+		()
+	};
+	let _ = standalone;
+	Ok(())
+}
+
+async fn drain_card_profile_wakes(
+	f: &Federation,
+	tenant: &str,
+	root_thread_id: Uuid,
+	now: DateTime<Utc>,
+) -> Result<()> {
+	use crate::apps::execution::models::subnode_journal::batch;
+	let scope = aidash_application::tenancy::TenancyScope::tenant(tenant)?;
+	let creator: Option<Uuid> = {
+		let mut tx = f.store.pool.begin(&scope).await?;
+		let subnode = super::journal::read(&mut *tx, root_thread_id)
+			.await?
+			.and_then(|s| s.subnode);
+		let creator = match subnode {
+			Some(subnode) => {
+				native::query_scalar(
+					&Query::select()
+						.column(Alias::new("creator_run_id"))
+						.from(Alias::new("subnodes"))
+						.and_where(Expr::col("id").eq(Expr::value(subnode.0)))
+						.and_where(Expr::col("state").eq("active"))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut *tx)
+				.await?
+			}
+			None => None,
+		};
+		tx.commit().await?;
+		creator
+	};
+	let Some(creator_run_id) = creator else {
+		let mut tx = f.store.pool.begin(&scope).await?;
+		let waits =
+			external_agent_profiles::ready_waits_for_card(tx.as_mut(), tenant, root_thread_id)
+				.await?;
+		let ids: Vec<Uuid> = waits.into_iter().map(|w| w.id).collect();
+		external_agent_profiles::mark_waits_delivered(tx.as_mut(), tenant, &ids, now).await?;
+		tx.commit().await?;
+		return Ok(());
+	};
+	let creator_run = match f.store.run(&scope, creator_run_id).await {
+		Ok(run) => run,
+		Err(Error::NotFound(_)) => return Ok(()),
+		Err(e) => return Err(e),
+	};
+	let should_dispatch = batch::retry!(async {
+		let Some(mut access) = pass_access(&f.store, &creator_run, true).await? else {
+			return Ok(false);
+		};
+		let mut dispatch = false;
+		let work = native::borrowed(async {
+			batch::begin(&mut **access.tx).await?;
+			if !teams::lock_open_root(&mut access, root_thread_id).await? {
+				let waits = external_agent_profiles::ready_waits_for_card(
+					&mut **access.tx,
+					tenant,
+					root_thread_id,
+				)
+				.await?;
+				let ids: Vec<Uuid> = waits.into_iter().map(|w| w.id).collect();
+				external_agent_profiles::mark_waits_delivered(
+					&mut **access.tx,
+					tenant,
+					&ids,
+					now,
+				)
+				.await?;
+				return Ok(());
+			}
+			let Some(mut state) = super::saved(&mut access, root_thread_id).await? else {
+				return Ok(());
+			};
+			let waits = external_agent_profiles::ready_waits_for_card(
+				&mut **access.tx,
+				tenant,
+				root_thread_id,
+			)
+			.await?;
+			if waits.is_empty() {
+				return Ok(());
+			}
+			let mut delivered_ids = Vec::with_capacity(waits.len());
+			let mut changed = false;
+			for wait in waits {
+				let Some(queue_name) = wait.queue_name.clone() else {
+					delivered_ids.push(wait.id);
+					continue;
+				};
+				let Some(resolution_json) = wait.resolution.as_ref().map(|r| &r.0) else {
+					continue;
+				};
+				let resolution: ProfileHoldResolution =
+					serde_json::from_value(resolution_json.clone())?;
+				let kind = external_agent_profiles::parse_hold_kind(&wait.hold_kind)?;
+				let Some(profile) = external_agent_profiles::profile_key_for_scope(
+					&mut **access.tx,
+					tenant,
+					&wait.scope_key,
+				)
+				.await?
+				else {
+					delivered_ids.push(wait.id);
+					continue;
+				};
+				let hold_generation = u64::try_from(wait.hold_generation.max(1)).unwrap_or(1);
+				let released = matches!(resolution, ProfileHoldResolution::Released { .. });
+				let key = format!(
+					"profile-hold-resolved:{}:{hold_generation}:{}",
+					wait.hold_id, wait.id
+				);
+				let (event, _) = state
+					.append(
+						&mut **access.tx,
+						JournalChange::ProfileHoldResolved {
+							queue: queue_name.clone(),
+							hold_id: wait.hold_id,
+							hold_generation,
+							profile,
+							kind,
+							resolution,
+							item: wait.item_id.clone(),
+							attempt: wait.attempt.and_then(|a| u32::try_from(a).ok()),
+							participant: wait.participant.clone(),
+						},
+						key,
+						None,
+						now,
+					)
+					.await?;
+				match event.change {
+					JournalChange::Refused(
+						JournalRefusal::StaleHolder
+						| JournalRefusal::Ended
+						| JournalRefusal::Stopped
+						| JournalRefusal::UnknownQueue
+						| JournalRefusal::UnknownItem,
+					) => {
+						delivered_ids.push(wait.id);
+					}
+					JournalChange::Refused(other) => {
+						tracing::debug!(card = %root_thread_id, wait = %wait.id, ?other, "ProfileHoldResolved deferred");
+					}
+					_ => {
+						delivered_ids.push(wait.id);
+						changed = true;
+						if released {
+							dispatch = true;
+						}
+						let _ = sync_queue(&mut state, &queue_name);
+					}
+				}
+			}
+			if changed {
+				persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await?;
+			}
+			external_agent_profiles::mark_waits_delivered(
+				&mut **access.tx,
+				tenant,
+				&delivered_ids,
+				now,
+			)
+			.await?;
+			Ok(())
+		});
+		let result: Result<()> = during_pass(true, work).await;
+		let result = batch::finish(&mut **access.tx, result).await;
+		access.finish(result).await?;
+		Ok(dispatch)
+	})
+	.await?;
+	if should_dispatch {
+		dispatch_pending_for_thread(f, &scope, root_thread_id).await?;
+	}
+	Ok(())
+}
+
 /// The server loop of #1403 decision 18: evaluate every open Card whose Work
 /// Queues have pending or running items or a Node delivery awaiting acknowledgement.
 pub(crate) async fn evaluation_pass(f: &Federation) -> Result<()> {
@@ -7608,6 +8182,7 @@ pub(crate) async fn evaluation_pass_at(f: &Federation, now: DateTime<Utc>) -> Re
 					outbox::mark_legacy_checked(id, sequence);
 				}
 			}
+			drain_external_agent_profile_wakes(f, now).await?;
 			return Ok(());
 		}
 	}
@@ -8228,15 +8803,17 @@ mod tests {
 			.unwrap();
 		let _ = q.state.next_dispatch_batch(admit());
 
-		let profile = AcpProfileKey {
-			requester: "alice".into(),
-			harness: "claude_code".into(),
-		};
+		let profile = ExternalAcpProfileKey::new(
+			"acme",
+			"alice",
+			aidash_domain::external_agent::Harness::ClaudeCode,
+		)
+		.unwrap();
 		let first = q.on_item_settled(
 			"c1",
 			ItemOutcome::AcpSignInRequired {
 				profile: profile.clone(),
-				request_id: "req-1".into(),
+				credential_generation: 1,
 			},
 			t0(),
 		);
@@ -8245,7 +8822,7 @@ mod tests {
 			"c2",
 			ItemOutcome::AcpSignInRequired {
 				profile: profile.clone(),
-				request_id: "req-2".into(),
+				credential_generation: 1,
 			},
 			t0(),
 		);
@@ -8260,8 +8837,12 @@ mod tests {
 		let outage = q.on_item_settled(
 			"c1",
 			ItemOutcome::AcpAllowanceExhausted {
-				profile,
-				reset_at: Some("2026-12-06T18:00:00Z".into()),
+				profile: profile.clone(),
+				resets_at: Some(
+					DateTime::parse_from_rfc3339("2026-12-06T18:00:00Z")
+						.unwrap()
+						.into(),
+				),
 				reason: "Claude Code subscription allowance exhausted".into(),
 			},
 			t0(),
@@ -8275,6 +8856,9 @@ mod tests {
 		let recon = q.on_item_settled(
 			"c2",
 			ItemOutcome::AcpUnknownDisconnect {
+				profile,
+				exchange_id: Uuid::from_u128(10),
+				session_id: Some("sess-1".into()),
 				detail: "ACP pod lost mid-turn".into(),
 			},
 			t0(),
@@ -8360,12 +8944,83 @@ mod tests {
 			other => panic!("{other:?}"),
 		}
 
-		// Only the machine tokens reach the ACP outcomes.
+		// Only typed ExternalAgentSignal values reach ACP outcomes; prose and
+		// legacy string tokens are plain infrastructure failures (ADR 0238).
+		let profile = ExternalAcpProfileKey::new(
+			"acme",
+			"alice",
+			aidash_domain::external_agent::Harness::ClaudeCode,
+		)
+		.unwrap();
 		let mut sign_in = completion("");
-		sign_in.harness_failure = Some("EXTERNAL_AGENT_SIGN_IN: expired".into());
+		sign_in.external_agent_signal = Some(ExternalAgentSignal::SignInRequired {
+			profile: profile.clone(),
+			credential_generation: 2,
+		});
 		assert!(matches!(
 			classify_outcome(&sign_in),
-			ItemOutcome::AcpSignInRequired { .. }
+			ItemOutcome::AcpSignInRequired {
+				credential_generation: 2,
+				..
+			}
+		));
+		let mut api_key_missing = completion("");
+		api_key_missing.external_agent_signal = Some(ExternalAgentSignal::ApiKeyRequired {
+			profile: profile.clone(),
+			secret_name: aidash_domain::external_agent::CLAUDE_API_KEY_SECRET.into(),
+			reason: "missing secret".into(),
+		});
+		assert!(matches!(
+			classify_outcome(&api_key_missing),
+			ItemOutcome::AcpApiKeyRequired { .. }
+		));
+		let mut api_key_rejected = completion("");
+		api_key_rejected.external_agent_signal = Some(ExternalAgentSignal::ApiKeyRejected {
+			profile: profile.clone(),
+			secret_name: aidash_domain::external_agent::CLAUDE_API_KEY_SECRET.into(),
+			owner_scope: SecretOwnerScope::Personal,
+			reason: "401".into(),
+		});
+		match classify_outcome(&api_key_rejected) {
+			ItemOutcome::LogicalFailure { error } => {
+				assert!(error.contains("anthropic_api_key"));
+				assert!(error.contains("personal"));
+			}
+			other => panic!("{other:?}"),
+		}
+		let mut rate_limited = completion("");
+		rate_limited.external_agent_signal = Some(ExternalAgentSignal::RateLimited {
+			profile: profile.clone(),
+			retry_after: Some(t0()),
+			reason: "429".into(),
+		});
+		assert!(matches!(
+			classify_outcome(&rate_limited),
+			ItemOutcome::TransientFailure { .. }
+		));
+		let mut allowance = completion("");
+		allowance.external_agent_signal = Some(ExternalAgentSignal::AllowanceExhausted {
+			profile: profile.clone(),
+			resets_at: Some(t0()),
+			reason: "quota".into(),
+		});
+		assert!(matches!(
+			classify_outcome(&allowance),
+			ItemOutcome::AcpAllowanceExhausted {
+				resets_at: Some(_),
+				..
+			}
+		));
+		let mut disconnect = completion("");
+		disconnect.external_agent_signal = Some(ExternalAgentSignal::UnknownDisconnect {
+			profile,
+			exchange_id: Uuid::from_u128(5),
+			session_id: Some("sess-5".into()),
+			detail: "eof".into(),
+		});
+		assert!(matches!(
+			classify_outcome(&disconnect),
+			ItemOutcome::AcpUnknownDisconnect { .. }
 		));
 		let mut prose = completion("The subscription allowance is exhausted, shared outage");
 		prose.harness_failure = Some("subscription allowance exhausted".into());
@@ -8737,6 +9392,7 @@ mod tests {
 			outcome: Some(TaskOutcome::Done),
 			outcome_reason: None,
 			harness_failure: None,
+			external_agent_signal: None,
 		};
 		assert!(matches!(
 			classify_outcome(&conflict_completion),
@@ -8965,10 +9621,12 @@ mod tests {
 
 	#[test]
 	fn journal_outcome_conversion_preserves_all_variants() {
-		let profile = AcpProfileKey {
-			requester: "alice".into(),
-			harness: "claude_code".into(),
-		};
+		let profile = ExternalAcpProfileKey::new(
+			"acme",
+			"alice",
+			aidash_domain::external_agent::Harness::ClaudeCode,
+		)
+		.unwrap();
 		assert!(matches!(
 			JournalOutcome::from(ItemOutcome::Completed {
 				summary: Some("ok".into()),
@@ -9000,24 +9658,88 @@ mod tests {
 		assert!(matches!(
 			JournalOutcome::from(ItemOutcome::AcpSignInRequired {
 				profile: profile.clone(),
-				request_id: "req-1".into(),
+				credential_generation: 3,
 			}),
-			JournalOutcome::SignIn { request_id, .. } if request_id == "req-1"
+			JournalOutcome::SignIn { request_id, .. } if request_id == "gen:3"
+		));
+		assert!(matches!(
+			JournalOutcome::from(ItemOutcome::AcpApiKeyRequired {
+				profile: profile.clone(),
+				secret_name: "anthropic_api_key".into(),
+				reason: "missing".into(),
+			}),
+			JournalOutcome::Retry(err) if err == "missing"
 		));
 		assert!(matches!(
 			JournalOutcome::from(ItemOutcome::AcpAllowanceExhausted {
-				profile,
-				reset_at: Some("2026-12-12T00:00:00Z".into()),
+				profile: profile.clone(),
+				resets_at: Some(DateTime::parse_from_rfc3339("2026-12-12T00:00:00Z").unwrap().into()),
 				reason: "quota".into(),
 			}),
 			JournalOutcome::Outage { reason, .. } if reason == "quota"
 		));
 		assert!(matches!(
 			JournalOutcome::from(ItemOutcome::AcpUnknownDisconnect {
+				profile,
+				exchange_id: Uuid::from_u128(11),
+				session_id: None,
 				detail: "disconnected".into(),
 			}),
 			JournalOutcome::Reconcile(detail) if detail == "disconnected"
 		));
+	}
+
+	#[test]
+	fn profile_hold_open_and_fenced_resolve_preserve_siblings_and_concurrency_cap() {
+		let mut q = WorkQueueState::new("pages", Some(1));
+		let _ = q
+			.enqueue_wave("worker", None, vec![spec("p1"), spec("p2")])
+			.unwrap();
+		assert_eq!(q.next_dispatch_batch(admit()), vec!["p1"]);
+		let profile = ExternalAcpProfileKey::new(
+			"acme",
+			"alice",
+			aidash_domain::external_agent::Harness::ClaudeCode,
+		)
+		.unwrap();
+		let hold_id = Uuid::from_u128(901);
+		let hold = aidash_domain::topology::work_queue::ProfileHoldRecord {
+			hold_id,
+			profile: profile.clone(),
+			kind: aidash_domain::external_agent::ProfileHoldKind::SignIn,
+			hold_generation: 2,
+			credential_generation: 1,
+			reason: "Sign in required".into(),
+			resets_at: None,
+			expired: false,
+		};
+		assert!(q.open_profile_hold(hold, Some("p1")));
+		assert_eq!(q.items["p1"].status, QueueItemStatus::WaitingSignIn);
+		assert_eq!(q.items["p2"].status, QueueItemStatus::Pending);
+		assert!(q.next_dispatch_batch(admit()).is_empty());
+
+		let stale = q.resolve_profile_hold(
+			hold_id,
+			1,
+			&ProfileHoldResolution::Released {
+				credential_generation: 2,
+			},
+		);
+		assert!(!stale.applied);
+		assert_eq!(q.items["p1"].status, QueueItemStatus::WaitingSignIn);
+
+		let resolved = q.resolve_profile_hold(
+			hold_id,
+			2,
+			&ProfileHoldResolution::Released {
+				credential_generation: 2,
+			},
+		);
+		assert!(resolved.applied);
+		assert_eq!(resolved.released_items, vec!["p1"]);
+		assert_eq!(q.items["p1"].status, QueueItemStatus::Pending);
+		assert_eq!(q.next_dispatch_batch(admit()), vec!["p1"]);
+		assert_eq!(q.items["p2"].status, QueueItemStatus::Pending);
 	}
 
 	#[test]

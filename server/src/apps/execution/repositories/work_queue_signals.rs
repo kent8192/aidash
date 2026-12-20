@@ -166,6 +166,73 @@ pub(crate) async fn record_throttle(
 	Ok(())
 }
 
+/// ACP execution observation recorded for Work Queue AIMD scaling (ADR 0238).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcpSignalKind {
+	Response,
+	Throttle,
+	Disconnect,
+}
+
+impl AcpSignalKind {
+	pub(crate) const fn as_str(self) -> &'static str {
+		match self {
+			Self::Response => "response",
+			Self::Throttle => "throttle",
+			Self::Disconnect => "disconnect",
+		}
+	}
+}
+
+/// Persist an ACP execution observation so `queue_signals` feeds AIMD scaling
+/// alongside `inference_attempts` (ADR 0238).
+pub(crate) async fn record_acp_signal(
+	executor: impl Executor,
+	tenant: &str,
+	run_id: Uuid,
+	kind: AcpSignalKind,
+	retry_after: Option<std::time::Duration>,
+) -> Result<()> {
+	let retry_after_ms =
+		retry_after.map(|delay| i64::try_from(delay.as_millis()).unwrap_or(i64::MAX));
+	let (sql, values) = Query::insert()
+		.into_table(Alias::new("external_agent_aimd_signals"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"run_id",
+				"kind",
+				"retry_after_ms",
+				"observed_at",
+			]
+			.map(Alias::new),
+		)
+		.values_expr(vec![
+			Expr::value(Uuid::new_v4()).into(),
+			Expr::value(tenant.to_owned()).into(),
+			Expr::value(run_id).into(),
+			Expr::value(kind.as_str()).into(),
+			Expr::value(retry_after_ms).into(),
+			Expr::value(Utc::now()).into(),
+		])
+		.map_err(crate::Error::Internal)?
+		.build(PostgresQueryBuilder);
+	executor.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
+struct AcpThrottleRow {
+	kind: String,
+	observed_at: DateTime<Utc>,
+	retry_after_ms: Option<i64>,
+}
+crate::native_record!(AcpThrottleRow {
+	kind,
+	observed_at,
+	retry_after_ms
+});
+
 /// `FROM <table> x JOIN task_executions r JOIN tasks t` restricted to the
 /// trees of `items`, for statements that start at an attempt or a Run.
 fn in_trees(
@@ -273,6 +340,24 @@ pub(crate) async fn queue_signals(
 		.first()
 		.map_or(0, |row| row.count);
 
+	let acp_signals = || {
+		let mut statement = Query::select();
+		statement.from_as(Alias::new("external_agent_aimd_signals"), Alias::new("a"));
+		in_trees(&mut statement, tenant, item_task_ids, ("a", "run_id"));
+		statement
+	};
+	let mut acp_responses = acp_signals();
+	acp_responses
+		.expr_as(Expr::cust("COUNT(*)"), Alias::new("count"))
+		.and_where(Expr::col(("a", "kind")).eq(Expr::value(AcpSignalKind::Response.as_str())))
+		.and_where(Expr::col(("a", "observed_at")).gt(Expr::value(since)))
+		.and_where(Expr::col(("a", "observed_at")).lte(Expr::value(now)));
+	let acp_responses = rows::<Count>(&mut *tx, &acp_responses)
+		.await?
+		.first()
+		.map_or(0, |row| row.count);
+	let responses = responses.saturating_add(acp_responses);
+
 	let mut throttles = attempts();
 	throttles
 		.column(("a", "throttle_status"))
@@ -289,18 +374,67 @@ pub(crate) async fn queue_signals(
 		)
 		.order_by(("a", "throttled_at"), Order::Desc)
 		.limit(THROTTLE_ROWS);
-	let throttle = rows::<ThrottleRow>(&mut *tx, &throttles)
-		.await?
+	let mut throttle_events: Vec<(DateTime<Utc>, ThrottleSignal)> =
+		rows::<ThrottleRow>(&mut *tx, &throttles)
+			.await?
+			.into_iter()
+			.map(|row| {
+				(
+					row.throttled_at,
+					ThrottleSignal {
+						status: u16::try_from(row.throttle_status).unwrap_or(429),
+						retry_after_until: row
+							.retry_after_ms
+							.map(|ms| row.throttled_at + Duration::milliseconds(ms)),
+					},
+				)
+			})
+			.collect();
+
+	let mut acp_throttles = acp_signals();
+	acp_throttles
+		.column(("a", "kind"))
+		.column(("a", "observed_at"))
+		.column(("a", "retry_after_ms"))
+		.and_where(Expr::col(("a", "kind")).is_in([
+			AcpSignalKind::Throttle.as_str(),
+			AcpSignalKind::Disconnect.as_str(),
+		]))
+		.cond_where(
+			Condition::any()
+				.add(Expr::col(("a", "observed_at")).gt(Expr::value(since - THROTTLE_SLACK)))
+				.add(Expr::cust_with_values(
+					"a.observed_at + a.retry_after_ms * interval '1 millisecond' > ?",
+					[Expr::value(now)],
+				)),
+		)
+		.order_by(("a", "observed_at"), Order::Desc)
+		.limit(THROTTLE_ROWS);
+	throttle_events.extend(
+		rows::<AcpThrottleRow>(&mut *tx, &acp_throttles)
+			.await?
+			.into_iter()
+			.map(|row| {
+				(
+					row.observed_at,
+					ThrottleSignal {
+						status: if row.kind == AcpSignalKind::Disconnect.as_str() {
+							503
+						} else {
+							429
+						},
+						retry_after_until: row
+							.retry_after_ms
+							.map(|ms| row.observed_at + Duration::milliseconds(ms)),
+					},
+				)
+			}),
+	);
+	// Sort oldest-first so `max_by_key` breaks ties in favor of the newest observation.
+	throttle_events.sort_by_key(|(observed_at, _)| *observed_at);
+	let throttle = throttle_events
 		.into_iter()
-		.map(|row| ThrottleSignal {
-			status: u16::try_from(row.throttle_status).unwrap_or(429),
-			retry_after_until: row
-				.retry_after_ms
-				.map(|ms| row.throttled_at + Duration::milliseconds(ms)),
-		})
-		// Rows arrive newest first, and `max_by_key` keeps the last of equal
-		// keys, so reverse them to prefer the newest.
-		.rev()
+		.map(|(_, signal)| signal)
 		.max_by_key(|signal| signal.retry_after_until);
 
 	let capacity_waiting = capacity_waiting(tx, tenant, item_task_ids).await?;

@@ -172,6 +172,10 @@ pub struct Completion {
 	/// nothing or `could_not`. The Agent's `outcome` is kept as declared.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub harness_failure: Option<String>,
+	/// Typed External Agent signal captured at settlement time so Work Queues
+	/// never classify failures from prose or string tokens (ADR 0238).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub external_agent_signal: Option<crate::external_agent::ExternalAgentSignal>,
 	/// Thread Attachment IDs owned by this message.
 	pub attachments: Vec<Uuid>,
 	pub deliverable: Deliverable,
@@ -180,6 +184,7 @@ pub struct Completion {
 impl Completion {
 	pub fn failed(&self) -> bool {
 		self.harness_failure.is_some()
+			|| self.external_agent_signal.is_some()
 			|| self.outcome == Some(TaskOutcome::CouldNot)
 			|| self
 				.verdict
@@ -199,6 +204,7 @@ impl Completion {
 			outcome: None,
 			outcome_reason: None,
 			harness_failure: None,
+			external_agent_signal: None,
 			attachments: Vec::new(),
 			deliverable: Deliverable::default(),
 		}

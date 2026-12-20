@@ -101,6 +101,8 @@ struct StoredCompletion {
 	details: CompletionDetails,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	harness_failure: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	external_agent_signal: Option<aidash_domain::external_agent::ExternalAgentSignal>,
 }
 
 impl Message {
@@ -111,6 +113,7 @@ impl Message {
 		let StoredCompletion {
 			details,
 			harness_failure,
+			external_agent_signal,
 		} = serde_json::from_value(stored.0)?;
 		if details.task_id != task_id {
 			return Err(Error::Conflict("Completion belongs to another Task".into()));
@@ -122,6 +125,7 @@ impl Message {
 			outcome: details.outcome,
 			outcome_reason: details.outcome_reason,
 			harness_failure,
+			external_agent_signal,
 			attachments: details.attachments,
 			deliverable: details.deliverable,
 		})
@@ -160,6 +164,7 @@ impl Message {
 		let stored = StoredCompletion {
 			details,
 			harness_failure: completion.harness_failure.clone(),
+			external_agent_signal: completion.external_agent_signal.clone(),
 		};
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("messages"))

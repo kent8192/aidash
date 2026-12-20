@@ -1488,3 +1488,10 @@ placement wait fence and cache retention. Both are empty migrations. Keep
 the existing names on both sides so an upgrade from either branch can apply
 the missing dependencies once. Schedule a write pause for cache retention
 index creation on the usage ledger before restarting workers.
+
+`execution/0310_external_agent_profile_holds` (database-only, after
+`0309_merge_placement_and_cache`) creates `external_agent_profiles`,
+`external_agent_profile_waits`, and `external_agent_aimd_signals` with Tenant
+foreign keys, check constraints, lookup indexes, and forced Tenant RLS policies
+in SQL assets (ADR 0238). `execution/0311_external_agent_profile_holds_state`
+records the matching ORM state.

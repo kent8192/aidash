@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|external-agent-tokens|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -1848,6 +1848,35 @@ def check_work_queue_audiences(root):
     return errors
 
 
+EXTERNAL_AGENT_FORBIDDEN_TOKENS = re.compile(
+    r"\b(?:EXTERNAL_AGENT_ALLOWANCE_EXHAUSTED|EXTERNAL_AGENT_UNKNOWN_DISCONNECT"
+    r"|SIGN_IN_TOKEN|ALLOWANCE_TOKEN|DISCONNECT_TOKEN)\b"
+)
+EXTERNAL_AGENT_PLACEHOLDER_PROFILE = re.compile(
+    r'requester\s*:\s*"requester"[\s\S]{0,120}harness\s*:\s*"external_agent"'
+)
+
+
+def check_external_agent_tokens(root):
+    """Deleted External Agent string tokens and placeholder profiles must not return (ADR 0238)."""
+    errors = []
+    for rel, path in rust_files_under(root, "crates", "server/src"):
+        cleaned = strip_rust_comments(path.read_text())
+        for match in EXTERNAL_AGENT_FORBIDDEN_TOKENS.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not reintroduce {match.group(0)}; use typed "
+                "ExternalAgentSignal values instead (ADR 0238)"
+            )
+        for match in EXTERNAL_AGENT_PLACEHOLDER_PROFILE.finditer(cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not construct placeholder AcpProfileKey "
+                '("requester", "external_agent"); pass a real AcpProfileKey (ADR 0238)'
+            )
+    return errors
+
+
 JOURNAL = "server/src/apps/identity/services/execution/conductor/journal.rs"
 
 
@@ -1880,6 +1909,7 @@ CHECKS = {
     "run-input-writes": check_run_input_writes,
     "old-visibility-calls": check_old_visibility_calls,
     "work-queue-audiences": check_work_queue_audiences,
+    "external-agent-tokens": check_external_agent_tokens,
     "runner-codes": check_runner_codes,
     "observation-kinds": check_observation_kinds,
     "runner-task-pod-state": check_runner_task_pod_state,
