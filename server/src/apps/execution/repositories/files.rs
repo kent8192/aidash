@@ -491,17 +491,18 @@ impl FileScopePort for Scope<'_> {
 				PageImageSelection {
 					page_image,
 					page: target.page,
-					source_path: row.filename.clone(),
+
 					visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 					source_digest: row.sha256.clone(),
-					drive_entry: None,
-					reference_document: None,
-					thread_attachment: Some(ThreadAttachmentSelection {
-						attachment_id: id,
-						message_id,
-						expected_digest: row.sha256,
-						wav: false,
-					}),
+					origin: aidash_domain::media::PageImageOrigin::ThreadAttachment {
+						filename: row.filename.clone(),
+						attachment: ThreadAttachmentSelection {
+							attachment_id: id,
+							message_id,
+							expected_digest: row.sha256,
+							wav: false,
+						},
+					},
 				}
 			});
 		result["metadata"] = record["attachment"].clone();

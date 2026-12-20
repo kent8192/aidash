@@ -1606,13 +1606,12 @@ fn page_images_replay_at_their_tool_result_in_all_transports() {
 	*media = Some(Box::new(MediaReference {
 		selection: ModelMedia::PageImage(PageImageSelection {
 			visual: None,
-			thread_attachment: None,
 			page_image: "a".repeat(64),
 			page: 12,
-			source_path: "books/x.pdf".into(),
+			origin: crate::media::PageImageOrigin::Reference {
+				path: "books/x.pdf".into(),
+			},
 			source_digest: "b".repeat(64),
-			drive_entry: None,
-			reference_document: None,
 		}),
 		name: "Page 12 of books/x.pdf".into(),
 		audio: false,

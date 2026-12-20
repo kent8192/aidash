@@ -19,7 +19,9 @@ use super::ResolvedMedia;
 
 pub(super) fn reference(selection: ModelMedia, parts: &[ContentPart]) -> MediaReference {
 	let name = match &selection {
-		ModelMedia::PageImage(page) => format!("Page {} of {}", page.page, page.source_path),
+		ModelMedia::PageImage(page) => {
+			format!("Page {} of {}", page.page, page.origin.source_ref())
+		}
 		_ => parts
 			.iter()
 			.rev()

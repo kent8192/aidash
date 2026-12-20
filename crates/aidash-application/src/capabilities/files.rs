@@ -861,12 +861,17 @@ async fn page_image(
 		aidash_domain::media::PageImageSelection {
 			page_image,
 			page: target.page,
-			source_path: file.path.clone(),
+			origin: match source {
+				Some(source) => aidash_domain::media::PageImageOrigin::ReferenceDocument {
+					path: file.path.clone(),
+					source,
+				},
+				None => aidash_domain::media::PageImageOrigin::Reference {
+					path: file.path.clone(),
+				},
+			},
 			visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 			source_digest: digest,
-			drive_entry: None,
-			thread_attachment: None,
-			reference_document: source,
 		}
 	});
 	result["metadata"] = json!(file);

@@ -1016,15 +1016,17 @@ pub(super) fn enqueue_pass_notices(
 		} else {
 			"pass"
 		};
-		exec.push_event(
-			op_name,
-			source_link.as_ref().and_then(|l| l.member.clone()),
-			Some(entries.iter().cloned().collect::<Vec<_>>().join(",")),
-			None,
-			None,
-			None,
-			None,
-		);
+		for target in &entries {
+			exec.push_event(
+				op_name,
+				source_link.as_ref().and_then(|l| l.member.clone()),
+				Some(target.clone()),
+				None,
+				None,
+				None,
+				None,
+			);
+		}
 		queue_rt.executions.insert(item_id, exec);
 		emit_queue_gauges(&queue_rt.state);
 		touched_queues.push(queue_name);
@@ -1151,19 +1153,21 @@ pub(crate) async fn enqueue(
 		queue_rt
 			.wave_waiters
 			.insert(wave_id.clone(), Some(caller.to_owned()));
-		let entry_list: Vec<String> = entries.iter().cloned().collect();
+
 		for item_id in &added {
 			let mut exec = ItemExecution::new(item_id.clone(), revision, entries.clone());
 			exec.submitter_task = Some(run.task_id);
-			exec.push_event(
-				"enqueue",
-				Some(caller.to_owned()),
-				Some(entry_list.join(",")),
-				None,
-				None,
-				None,
-				None,
-			);
+			for target in &entries {
+				exec.push_event(
+					"enqueue",
+					Some(caller.to_owned()),
+					Some(target.clone()),
+					None,
+					None,
+					None,
+					None,
+				);
+			}
 			queue_rt.executions.insert(item_id.clone(), exec);
 		}
 		metrics::counter!(
@@ -1189,19 +1193,21 @@ pub(crate) async fn enqueue(
 			.wave_waiters
 			.insert(wave_id.clone(), Some(caller.to_owned()));
 		queue_rt.state.set_source_task(&added, run.task_id);
-		let entry_list: Vec<String> = entries.iter().cloned().collect();
+
 		for item_id in &added {
 			let mut exec = ItemExecution::new(item_id.clone(), state.revision, entries.clone());
 			exec.submitter_task = Some(run.task_id);
-			exec.push_event(
-				"enqueue",
-				Some(caller.to_owned()),
-				Some(entry_list.join(",")),
-				None,
-				None,
-				None,
-				None,
-			);
+			for target in &entries {
+				exec.push_event(
+					"enqueue",
+					Some(caller.to_owned()),
+					Some(target.clone()),
+					None,
+					None,
+					None,
+					None,
+				);
+			}
 			queue_rt.executions.insert(item_id.clone(), exec);
 		}
 		metrics::counter!(
@@ -1332,18 +1338,20 @@ pub(crate) async fn handoff_sources(
 				}
 			}
 			queue_rt.wave_waiters.insert(wave_id.clone(), None);
-			let entry_list: Vec<String> = entries.iter().cloned().collect();
+
 			for item_id in &added {
 				let mut exec = ItemExecution::new(item_id.clone(), revision, entries.clone());
-				exec.push_event(
-					"enqueue",
-					Some("conductor".to_owned()),
-					Some(entry_list.join(",")),
-					None,
-					None,
-					None,
-					None,
-				);
+				for target in &entries {
+					exec.push_event(
+						"enqueue",
+						Some("conductor".to_owned()),
+						Some(target.clone()),
+						None,
+						None,
+						None,
+						None,
+					);
+				}
 				queue_rt.executions.insert(item_id.clone(), exec);
 			}
 			metrics::counter!(
@@ -1366,18 +1374,20 @@ pub(crate) async fn handoff_sources(
 				.enqueue_entries(entries.clone(), None, specs)
 				.map_err(Error::Invalid)?;
 			queue_rt.wave_waiters.insert(wave_id.clone(), None);
-			let entry_list: Vec<String> = entries.iter().cloned().collect();
+
 			for item_id in &added {
 				let mut exec = ItemExecution::new(item_id.clone(), state.revision, entries.clone());
-				exec.push_event(
-					"enqueue",
-					Some("conductor".to_owned()),
-					Some(entry_list.join(",")),
-					None,
-					None,
-					None,
-					None,
-				);
+				for target in &entries {
+					exec.push_event(
+						"enqueue",
+						Some("conductor".to_owned()),
+						Some(target.clone()),
+						None,
+						None,
+						None,
+						None,
+					);
+				}
 				queue_rt.executions.insert(item_id.clone(), exec);
 			}
 			metrics::counter!(
@@ -1639,7 +1649,9 @@ async fn dispatch_queue_batch_at(
 				});
 			exec.revision = state.revision;
 			exec.document = Some(pinned_doc.clone());
-			exec.evidence_requirements = balancing.effective_evidence(&spec);
+			exec.evidence_requirements = balancing
+				.effective_evidence(&spec)
+				.map_err(Error::Refused)?;
 			// A later Ask must start its recipient with the instructions from
 			// the same revision as the item, even after a Playbook change.
 			exec.playbook_instructions = state
@@ -1686,15 +1698,17 @@ async fn dispatch_queue_batch_at(
 				});
 			}
 			readings::stage(exec);
-			exec.push_event(
-				"start",
-				None,
-				Some(entries.iter().cloned().collect::<Vec<_>>().join(",")),
-				None,
-				None,
-				None,
-				Some(format!("attempt {attempts}")),
-			);
+			for target in &entries {
+				exec.push_event(
+					"start",
+					None,
+					Some(target.clone()),
+					None,
+					None,
+					None,
+					Some(format!("attempt {attempts}")),
+				);
+			}
 			emit_queue_gauges(&queue_rt.state);
 		}
 
@@ -2160,7 +2174,12 @@ async fn deliver_pending_item_work_inner(
 				run.context.role_prompt = role_prompt.clone();
 			} else {
 				run.context.role_prompt = None;
-				run.context.independent_pages = assigned.clone();
+				run.context.independent_pages = assigned
+					.iter()
+					.map(|(source, page)| {
+						Ok((source.bound().ok_or(Error::Forbidden)?.clone(), *page))
+					})
+					.collect::<Result<Vec<_>>>()?;
 			}
 			native::query(
 				&Query::update()
@@ -2494,6 +2513,35 @@ fn closes_choice_loop(doc: &Topology, who: &str) -> bool {
 	doc.threads.iter().flat_map(|t| &t.back).any(|back| {
 		back.pair[0] == who && back.control() == aidash_domain::topology::LoopControl::BreakContinue
 	})
+}
+
+fn record_pass_routes(
+	exec: &mut ItemExecution,
+	pinned_doc: &Topology,
+	who: &str,
+	destinations: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<()> {
+	let round_val = exec.work.item_rounds().values().copied().max();
+	for (thread_id, targets) in destinations {
+		let thread = pinned_doc
+			.threads
+			.iter()
+			.find(|t| &t.id == thread_id)
+			.ok_or(Error::Forbidden)?;
+		for to in targets {
+			let back = thread.back.iter().any(|b| b.pair == [who, to]);
+			exec.push_event(
+				if back { "back_pass" } else { "pass" },
+				Some(who.into()),
+				Some(to.clone()),
+				Some(thread_id.clone()),
+				round_val,
+				None,
+				None,
+			);
+		}
+	}
+	Ok(())
 }
 
 fn pass_instruction(doc: &Topology, who: &str) -> &'static str {
@@ -3388,7 +3436,29 @@ async fn participate_in_item_inner(
 			.get("independent_reading")
 			.is_some_and(|v| !v.is_null())
 	{
-		return readings::submit(exec, run, who, op, input);
+		let receipt = readings::submit(exec, run, who, op, input)?;
+		if receipt == aidash_domain::media::IndependentReadingReceipt::AllReleased {
+			// Readers reached through a later Pass may have no deferred notice yet.
+			// Release those peers too, without manufacturing a work message.
+			let peers: Vec<_> = exec
+				.participants
+				.iter()
+				.filter(|(name, _)| {
+					name.as_str() != who
+						&& !readings::pages(exec, name).is_empty()
+						&& !exec
+							.pending_notices
+							.iter()
+							.any(|notice| notice.recipient.as_ref() == Some(*name))
+				})
+				.filter_map(|(_, part)| part.run)
+				.collect();
+			for peer in peers {
+				readings::release(access, peer).await?;
+			}
+			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
+		}
+		return Ok(json!(receipt));
 	}
 	let text = input
 		.get(if op == "topology_request" {
@@ -3932,27 +4002,7 @@ async fn participate_in_item_inner(
 					part.status = ItemParticipantStatus::Returned;
 					part.wait_reason = None;
 				}
-				let round_val = exec.work.item_rounds().values().copied().max();
-				let dest_str = pass_res
-					.destinations
-					.values()
-					.flat_map(|s| s.iter().cloned())
-					.collect::<Vec<_>>()
-					.join(",");
-				exec.push_event(
-					if back_routes.is_empty() {
-						"pass"
-					} else {
-						"back_pass"
-					},
-					Some(who.to_owned()),
-					(!dest_str.is_empty()).then_some(dest_str),
-					pass_res.destinations.keys().next().cloned(),
-					round_val,
-					None,
-					Some(text.to_owned()),
-				);
-
+				record_pass_routes(exec, &pinned_doc, who, &pass_res.destinations)?;
 				if let Some((back_q, back_entries)) = back_routes.first() {
 					// Only corrective pieces leave now. Forward pieces of the
 					// same Pass wait for the Goal judgment and Fold.
@@ -4136,15 +4186,17 @@ async fn participate_in_item_inner(
 					.get_mut(&queue_name)
 					.and_then(|q| q.executions.get_mut(&item_id))
 					.ok_or(Error::Forbidden)?;
-				exec.push_event(
-					"write_note",
-					Some(who.to_owned()),
-					(!recipients.is_empty()).then(|| recipients.join(",")),
-					Some(written.to_owned()),
-					None,
-					None,
-					Some(text.to_owned()),
-				);
+				for target in &recipients {
+					exec.push_event(
+						"write_note",
+						Some(who.to_owned()),
+						Some(target.clone()),
+						Some(written.to_owned()),
+						None,
+						None,
+						Some(text.to_owned()),
+					);
+				}
 				for target in &recipients {
 					if item_members.contains(target) {
 						exec.pending_notices.push(PendingItemNotice {
@@ -4354,7 +4406,12 @@ fn item_task_instruction(
 		text.push_str("\n\nInputs:\n");
 		for input in &spec.inputs {
 			text.push_str("- ");
-			text.push_str(input);
+			match input {
+				aidash_domain::topology::QueueItemInputValue::Text(value) => text.push_str(value),
+				aidash_domain::topology::QueueItemInputValue::Media(source) => {
+					text.push_str(&json!(source).to_string())
+				}
+			}
 			text.push('\n');
 		}
 	}
@@ -7083,7 +7140,9 @@ mod tests {
 		QueueItemSpec {
 			item_id: id.into(),
 			instruction: format!("Author section {id}"),
-			inputs: vec![format!("inputs/{id}.md")],
+			inputs: vec![aidash_domain::topology::QueueItemInputValue::Text(format!(
+				"inputs/{id}.md"
+			))],
 			evidence_requirements: vec![],
 			completion_criteria: Some("Verified markdown deliverable".into()),
 		}
@@ -8103,6 +8162,31 @@ mod tests {
 		assert!(settled(&doc, &runtime));
 	}
 
+	#[test]
+	fn mixed_pass_records_one_direction_per_thread_destination() {
+		let mut doc = queued_doc();
+		doc.threads[0]
+			.pass
+			.push(["worker".into(), "collector".into()]);
+		let mut exec = ItemExecution::new("item", 1, BTreeSet::new());
+		let destinations = BTreeMap::from([(
+			"dispatch".into(),
+			BTreeSet::from(["lead".into(), "collector".into()]),
+		)]);
+		record_pass_routes(&mut exec, &doc, "worker", &destinations).unwrap();
+		let routes: Vec<_> = exec
+			.history
+			.iter()
+			.map(|e| (e.thread.as_deref(), e.to.as_deref(), e.operation.as_str()))
+			.collect();
+		assert_eq!(
+			routes,
+			vec![
+				(Some("dispatch"), Some("collector"), "pass"),
+				(Some("dispatch"), Some("lead"), "back_pass")
+			]
+		);
+	}
 	#[test]
 	fn pass_instruction_matches_the_receiving_participants_back_pass() {
 		let ordinary = pass_instruction(&multi_member_queue_doc(), "reader");

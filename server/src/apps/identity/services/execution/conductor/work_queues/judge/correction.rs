@@ -462,13 +462,12 @@ mod tests {
 			origin: source,
 			image: PageImageSelection {
 				visual: None,
-				source_path: "doc.pdf".into(),
+				origin: aidash_domain::media::PageImageOrigin::Reference {
+					path: "doc.pdf".into(),
+				},
 				source_digest: "sha256:source".into(),
 				page: 1,
 				page_image: "sha256:page1".into(),
-				drive_entry: None,
-				thread_attachment: None,
-				reference_document: None,
 			},
 			text: text.to_owned(),
 		}
