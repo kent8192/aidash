@@ -1174,7 +1174,27 @@ async fn journal_lifecycle_requires_released_ranges_and_settled_item_proofs(
 		.await
 		.unwrap();
 	assert!(released(&f.store, run.id).await);
-	let subnode = late_subnode::seed_subnode(&f, run.id, &[]).await;
+	let subnode: Uuid = match sqlx::query_scalar(
+		"SELECT s.id FROM subnodes s JOIN task_executions e ON e.thread_id = s.thread_id WHERE e.id = $1",
+	)
+	.bind(run.id)
+	.fetch_optional(pool)
+	.await
+	.unwrap()
+	{
+		Some(id) => {
+			sqlx::query(
+				"UPDATE subnodes SET creator_run_id=$2, state='active', ended_reason=NULL, ended_at=NULL WHERE id=$1",
+			)
+			.bind(id)
+			.bind(run.id)
+			.execute(pool)
+			.await
+			.unwrap();
+			id
+		}
+		None => late_subnode::seed_subnode(&f, run.id, &[]).await,
+	};
 	sqlx::query("UPDATE tasks SET journal_range=$2 WHERE id=$1")
 		.bind(run.task_id)
 		.bind(json!({"from_seq":1,"through_seq":3}))
