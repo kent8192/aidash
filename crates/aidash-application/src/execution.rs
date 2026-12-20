@@ -995,10 +995,9 @@ impl FrameworkResult {
 				Ok(view.wait_seconds.map_or(Self::Ordinary, Self::Wait))
 			}
 			Continuation::Operation => {
-				let active = matches!(
-					output["status"].as_str(),
-					Some("prepared" | "submitted" | "running" | "cancelling")
-				);
+				use aidash_domain::capabilities::operations::projection::OperationHeader;
+				use serde::Deserialize;
+				let header = OperationHeader::deserialize(output)?;
 				let default_wait = if contract.authorization.requirements.contains(
 					&aidash_domain::tool::AuthorizationRequirement::ExternalAgentDirection,
 				) {
@@ -1015,11 +1014,10 @@ impl FrameworkResult {
 						.min(3600),
 				)
 				.expect("bounded wait");
-				if active && seconds > 0 {
-					let id =
-						serde_json::from_value(output["operation_id"].clone()).map_err(|_| {
-							Error::Invalid("operation result is missing a valid ID".into())
-						})?;
+				if header.active() && seconds > 0 {
+					let id = header.id().ok_or_else(|| {
+						Error::Invalid("operation result is missing a valid ID".into())
+					})?;
 					Ok(Self::Operation { id, seconds })
 				} else {
 					Ok(Self::Ordinary)

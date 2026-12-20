@@ -253,7 +253,12 @@ pub(super) async fn publish(
 			Err(error) => return Err(error),
 		}
 	}
-	Ok(json!({"status":"pending","job_id":operation,"estimated_seconds":estimated_seconds}))
+	Ok(serde_json::to_value(
+		aidash_domain::tool::receipts::PublishJobReceipt::Pending {
+			job_id: operation,
+			estimated_seconds,
+		},
+	)?)
 }
 
 async fn estimate_transfer(
@@ -1194,7 +1199,11 @@ fn failed_publication(id: Uuid, error: &Error) -> Value {
 		Error::Invalid(_) => "invalid",
 		_ => "drive_publish_failed",
 	};
-	json!({"status":"failed", "job_id":id, "error":error.to_string(), "error_code":code})
+	json!(aidash_domain::tool::receipts::PublishJobReceipt::Failed {
+		job_id: id,
+		error: error.to_string(),
+		error_code: code.into()
+	})
 }
 
 pub(crate) async fn publication_attempts(
@@ -1268,4 +1277,15 @@ pub(crate) async fn publication_attempts(
 			})
 		})
 		.collect()
+}
+
+#[cfg(test)]
+#[test]
+fn failed_job_receipt_is_not_counted_as_an_immediate_refusal() {
+	let receipt = failed_publication(Uuid::nil(), &Error::Conflict("stale".into()));
+	assert_eq!(receipt["error_code"], "conflict");
+	assert_eq!(receipt["job_id"], json!(Uuid::nil()));
+	let decoded: aidash_domain::tool::receipts::PublishReceipt =
+		serde_json::from_value(receipt).unwrap();
+	assert!(decoded.immediate_failure().is_none());
 }

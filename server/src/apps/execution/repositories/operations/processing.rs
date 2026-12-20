@@ -51,12 +51,7 @@ impl OperationProcessingRepository for Repository<'_> {
 				&Query::select()
 					.column(Alias::new("id"))
 					.from(Alias::new("core_operations"))
-					.and_where(Expr::col(Alias::new("state")).is_in([
-						"prepared",
-						"submitted",
-						"running",
-						"cancelling",
-					]))
+					.and_where(Expr::col(Alias::new("state")).is_in(aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES))
 					// Pod operations have their own sweep and never reach `/v1` (#745).
 					.and_where(Expr::cust("COALESCE(input->>'runtime', '') <> 'pod'"))
 					.order_by(Alias::new("updated_at"), Order::Asc)
@@ -193,12 +188,7 @@ impl OperationProcessingRepository for Repository<'_> {
 						.and_where(
 							Expr::col(Alias::new("id")).eq(Expr::value(query_bind_1.to_owned())),
 						)
-						.and_where(Expr::col(Alias::new("state")).is_in([
-							"prepared",
-							"submitted",
-							"running",
-							"cancelling",
-						]))
+						.and_where(Expr::col(Alias::new("state")).is_in(aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES))
 						.to_string(PostgresQueryBuilder),
 				)
 				.execute(self.store.pool.in_scope(&MAINTENANCE))

@@ -394,7 +394,9 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			.from(Alias::new("core_operations"))
 			.and_where(Expr::col("id").eq(Expr::value(operation)))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.and_where(Expr::col("state").is_in(["prepared", "submitted", "running", "cancelling"]))
+			.and_where(Expr::col("state").is_in(
+				aidash_domain::capabilities::operations::projection::ACTIVE_OPERATION_STATES,
+			))
 			.to_owned();
 		Ok(!exists(self.tx.executor(), active)
 			.await

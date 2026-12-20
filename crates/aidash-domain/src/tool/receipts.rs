@@ -1,0 +1,99 @@
+//! Core tool wire formats. A decoded receipt conveys no tool authority.
+use crate::{capabilities::errors::CapabilityError, goal::evidence::PublishFailure};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum RefusalReceipt {
+	Blocked {
+		operation_id: String,
+		error: CapabilityError,
+	},
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum ReceiptError {
+	Text(String),
+	Structured {
+		code: Option<String>,
+		kind: Option<String>,
+		message: Option<String>,
+	},
+}
+
+impl From<CapabilityError> for ReceiptError {
+	fn from(value: CapabilityError) -> Self {
+		Self::Structured {
+			code: Some(value.code),
+			kind: None,
+			message: Some(value.message),
+		}
+	}
+}
+
+impl ReceiptError {
+	pub fn command_message(&self) -> String {
+		match self {
+			Self::Text(text) => text.clone(),
+			Self::Structured { code, message, .. } => format!(
+				"{}: {}",
+				code.as_deref().unwrap_or("ERROR"),
+				message.as_deref().unwrap_or_default()
+			),
+		}
+	}
+}
+
+#[derive(Deserialize)]
+pub struct PublishCall {
+	pub destination: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PublishJobReceipt {
+	Pending {
+		job_id: Uuid,
+		estimated_seconds: u64,
+	},
+	Failed {
+		job_id: Uuid,
+		error: String,
+		error_code: String,
+	},
+}
+
+/// Job failures are collected from the durable job by the evidence repository.
+/// Only a refusal before job creation belongs in the Run's own history.
+#[derive(Deserialize)]
+pub struct PublishReceipt {
+	job_id: Option<Uuid>,
+	error: Option<ReceiptError>,
+}
+
+impl PublishReceipt {
+	pub fn immediate_failure(self) -> Option<PublishFailure> {
+		if self.job_id.is_some() {
+			return None;
+		}
+		let (code, message) = match self.error? {
+			ReceiptError::Text(text) => (None, Some(text)),
+			ReceiptError::Structured {
+				code,
+				kind,
+				message,
+			} => (code.or(kind), message),
+		};
+		Some(PublishFailure {
+			code: code.unwrap_or_else(|| "drive_publish_failed".into()),
+			message: message
+				.as_deref()
+				.unwrap_or("Drive publication failed")
+				.chars()
+				.take(300)
+				.collect(),
+		})
+	}
+}
