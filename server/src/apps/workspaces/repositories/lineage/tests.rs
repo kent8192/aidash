@@ -7,7 +7,7 @@ use super::*;
 use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::apps::identity::services::{access::Access, execution::conductor::plan};
 use crate::apps::workspaces::repositories::{
-	corrections, kanban, topology_test_fixtures::FixtureEnv,
+	corrections, kanban, topology::test_fixtures::FixtureEnv,
 };
 use aidash_domain::{
 	NewTask,
@@ -19,8 +19,7 @@ use aidash_domain::{
 	},
 	threads::kanban::{Column, Cursors},
 	topology::task_plan::{
-		ActivePlan, Change, Confirmation, Execution, Operation, PlanEntry, PlannedTask,
-		TaskDependency,
+		ActivePlan, Confirmation, Execution, PlanEntry, PlannedTask, TaskDependency,
 	},
 };
 use chrono::Utc;
