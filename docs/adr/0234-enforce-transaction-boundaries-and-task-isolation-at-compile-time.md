@@ -24,11 +24,11 @@ ways to keep a transaction open across another operation.
   `run_item_goal_judge` with the database locks still held.
 
 This decision supplements and enforces the Runner boundary in
-[ADR 0219](https://github.com/kent8192/aidash/blob/52273dcbdb59562e92ef6612ba5c42e661a69b6c/docs/adr/0219-the-server-never-calls-the-runner-while-a-database-transaction-is-open.md),
+[ADR 0219](0219-the-server-never-calls-the-runner-while-a-database-transaction-is-open.md),
 local ownership and publication at commit in
-[ADR 0220](https://github.com/kent8192/aidash/blob/52273dcbdb59562e92ef6612ba5c42e661a69b6c/docs/adr/0220-local-transactions-have-one-owner-and-publish-events-at-commit.md)
+[ADR 0220](0220-local-transactions-have-one-owner-and-publish-events-at-commit.md)
 and the model and embedding boundary in
-[ADR 0224](https://github.com/kent8192/aidash/blob/52273dcbdb59562e92ef6612ba5c42e661a69b6c/docs/adr/0224-the-server-never-calls-a-model-or-embedding-provider-while-a-database-transaction-is-open.md).
+[ADR 0224](0224-the-server-never-calls-a-model-or-embedding-provider-while-a-database-transaction-is-open.md).
 
 ## One exclusive borrow per operation
 
