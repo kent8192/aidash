@@ -192,6 +192,17 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	env.seed_saved_topology(&mut tx, card_thread, root_run.id, &doc, None)
 		.await;
 
+	let scratch_space_id = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("id"))
+			.from(Alias::new("scratch_spaces"))
+			.and_where(Expr::col("tenant").eq(env.tenant.as_str()))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
 	let subnode_thread = env
 		.store
 		.create_thread_in(
@@ -202,17 +213,7 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 				tenant: &env.tenant,
 				node: &env.node,
 				title: "OCR Subnode",
-				scratch_space_id: native::query_scalar(
-					&Query::select()
-						.column(Alias::new("id"))
-						.from(Alias::new("scratch_spaces"))
-						.and_where(Expr::col("tenant").eq(env.tenant.as_str()))
-						.limit(1)
-						.to_string(PostgresQueryBuilder),
-				)
-				.scalar_one(&mut *tx)
-				.await
-				.unwrap(),
+				scratch_space_id,
 				created_by: "alice",
 			},
 		)
@@ -232,47 +233,51 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	};
 	let now = Utc::now();
 	let mut seq = 0_u64;
-	let append = |stream: &Stream,
-	              tx: &mut crate::database::native::Transaction,
-	              seq: &mut u64,
-	              key: &str,
-	              change: Change| {
+	async fn append_event(
+		stream: &Stream,
+		tx: &mut crate::database::native::Transaction,
+		seq: &mut u64,
+		card_thread: Uuid,
+		now: chrono::DateTime<Utc>,
+		key: &str,
+		change: Change,
+	) {
 		let expected = *seq;
 		*seq += 1;
-		async move {
-			let res = stream
-				.append(
-					&mut **tx,
-					Command {
-						sender_task: None,
-						expected_sequence: expected,
-						cause: None,
-						dedup_key: key.into(),
-						trace_id: card_thread,
-						at: now,
-						change,
-					},
-					None,
-				)
-				.await
-				.unwrap();
-			match res {
-				Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_)) => {}
-				Append::Written(ref ev, _, _) => {
-					panic!(
-						"unexpected refused journal event for {key}: {:?}",
-						ev.change
-					);
-				}
-				Append::Replay(_) => panic!("unexpected journal replay for {key}"),
+		let res = stream
+			.append(
+				&mut **tx,
+				Command {
+					sender_task: None,
+					expected_sequence: expected,
+					cause: None,
+					dedup_key: key.into(),
+					trace_id: card_thread,
+					at: now,
+					change,
+				},
+				None,
+			)
+			.await
+			.unwrap();
+		match res {
+			Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_)) => {}
+			Append::Written(ref ev, _, _) => {
+				panic!(
+					"unexpected refused journal event for {key}: {:?}",
+					ev.change
+				);
 			}
+			Append::Replay(_) => panic!("unexpected journal replay for {key}"),
 		}
-	};
+	}
 
-	append(
+	append_event(
 		&stream,
 		&mut tx,
 		&mut seq,
+		card_thread,
+		now,
 		"q1902:apply",
 		Change::TopologyApplied(Box::new(
 			aidash_domain::topology::journal::AppliedTopology {
@@ -295,10 +300,12 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 			evidence_requirements: vec![],
 		})
 		.collect();
-	append(
+	append_event(
 		&stream,
 		&mut tx,
 		&mut seq,
+		card_thread,
+		now,
 		"q1902:enqueue",
 		Change::Enqueued {
 			queue: "ocr".into(),
@@ -322,10 +329,12 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 		)
 		.await;
 		item_tasks.insert(item_id.clone(), tid);
-		append(
+		append_event(
 			&stream,
 			&mut tx,
 			&mut seq,
+			card_thread,
+			now,
 			&format!("q1902:dispatch:{i}"),
 			Change::ItemDispatched {
 				queue: "ocr".into(),
@@ -339,10 +348,12 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	for i in 1..=4 {
 		let item_id = format!("item-{i}");
 		let tid = item_tasks[&item_id];
-		append(
+		append_event(
 			&stream,
 			&mut tx,
 			&mut seq,
+			card_thread,
+			now,
 			&format!("q1902:fail:{i}"),
 			Change::Settled {
 				queue: "ocr".into(),
@@ -355,10 +366,12 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 		set_task_status(&mut tx, tid, TaskStatus::Failed).await;
 	}
 	let fold_tid = item_tasks["item-5"];
-	append(
+	append_event(
 		&stream,
 		&mut tx,
 		&mut seq,
+		card_thread,
+		now,
 		"q1902:fold-conflict",
 		Change::Settled {
 			queue: "ocr".into(),
@@ -369,10 +382,12 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	)
 	.await;
 	set_task_status(&mut tx, fold_tid, TaskStatus::Failed).await;
-	append(
+	append_event(
 		&stream,
 		&mut tx,
 		&mut seq,
+		card_thread,
+		now,
 		"q1902:close",
 		Change::QueuesClosed {
 			reason: "Conductor stopped Task".into(),
