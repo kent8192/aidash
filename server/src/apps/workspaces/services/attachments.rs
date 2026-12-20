@@ -5,12 +5,14 @@
 //! bounds the response but cannot stop an already running blocking task; the
 //! semaphore keeps such tasks from accumulating without limit.
 use super::{ChannelAttachment, ChannelAttachmentUploadQuery, access::Lease};
-use crate::{Result, store::Store};
+use crate::{Error, Result, apps::uploads::service as uploads, store::Store};
+use aidash_application::ports::uploads::UploadedFile;
+use aidash_integrations::media::{Measurements, Refusal};
 use std::{
 	sync::{Arc, OnceLock},
 	time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 use uuid::Uuid;
 
 // One decoder per available CPU protects the process from oversubscribing blocking work.
@@ -20,47 +22,68 @@ const SLOT_WAIT: Duration = Duration::from_secs(10);
 // Bound the response time of a decode once its worker starts.
 const DECODE_DEADLINE: Duration = Duration::from_secs(20);
 
+type Decoded<T> = std::result::Result<T, Refusal>;
+
+fn decoder_slots() -> Arc<Semaphore> {
+	SLOTS
+		.get_or_init(|| {
+			Arc::new(Semaphore::new(
+				std::thread::available_parallelism().map_or(1, usize::from),
+			))
+		})
+		.clone()
+}
+
 async fn decode<T: Send + 'static>(
-	work: impl FnOnce() -> std::result::Result<T, aidash_integrations::media::Refusal> + Send + 'static,
+	work: impl FnOnce() -> Decoded<T> + Send + 'static,
 ) -> Result<T> {
-	let slots = SLOTS.get_or_init(|| {
-		Arc::new(Semaphore::new(
-			std::thread::available_parallelism().map_or(1, usize::from),
-		))
-	});
-	decode_bounded(slots.clone(), DECODE_DEADLINE, work).await
+	decode_bounded(decoder_slots(), DECODE_DEADLINE, work).await
 }
 
 async fn decode_bounded<T: Send + 'static>(
 	slots: Arc<Semaphore>,
 	deadline: Duration,
-	work: impl FnOnce() -> std::result::Result<T, aidash_integrations::media::Refusal> + Send + 'static,
+	work: impl FnOnce() -> Decoded<T> + Send + 'static,
 ) -> Result<T> {
-	let permit = tokio::time::timeout(SLOT_WAIT, slots.acquire_owned())
-		.await
-		.map_err(|_| crate::Error::MediaDecoderBusy)?
-		.map_err(|_| crate::Error::Internal("media decoder semaphore closed".into()))?;
-	let (started, ready) = tokio::sync::oneshot::channel();
-	let worker = tokio::task::spawn_blocking(move || {
-		let _permit = permit;
-		let _ = started.send(tokio::time::Instant::now());
-		work()
-	});
-	let started_at = ready
-		.await
-		.map_err(|_| crate::Error::Internal("media decoder worker did not start".into()))?;
-	tokio::time::timeout_at(started_at + deadline, worker)
-		.await
-		.map_err(|_| crate::Error::MediaDecodeTimeout)?
-		.map_err(|error| crate::Error::Internal(format!("media decoder worker failed: {error}")))?
-		.map_err(|refusal| match refusal {
-			aidash_integrations::media::Refusal::Undecodable => {
-				crate::Error::Invalid("MEDIA_UNDECODABLE".into())
-			}
-			aidash_integrations::media::Refusal::TooLarge => {
-				crate::Error::Invalid("MEDIA_TOO_LARGE".into())
-			}
-		})
+	Decoder::start(slots, work).await?.finish(deadline).await
+}
+
+struct Decoder<T> {
+	started_at: tokio::time::Instant,
+	worker: tokio::task::JoinHandle<Decoded<T>>,
+}
+
+impl<T: Send + 'static> Decoder<T> {
+	async fn start(
+		slots: Arc<Semaphore>,
+		work: impl FnOnce() -> Decoded<T> + Send + 'static,
+	) -> Result<Self> {
+		let permit = tokio::time::timeout(SLOT_WAIT, slots.acquire_owned())
+			.await
+			.map_err(|_| Error::MediaDecoderBusy)?
+			.map_err(|_| Error::Internal("media decoder semaphore closed".into()))?;
+		let (started, ready) = oneshot::channel();
+		let worker = tokio::task::spawn_blocking(move || {
+			let _permit = permit;
+			let _ = started.send(tokio::time::Instant::now());
+			work()
+		});
+		let started_at = ready
+			.await
+			.map_err(|_| Error::Internal("media decoder worker did not start".into()))?;
+		Ok(Self { started_at, worker })
+	}
+
+	async fn finish(self, deadline: Duration) -> Result<T> {
+		tokio::time::timeout_at(self.started_at + deadline, self.worker)
+			.await
+			.map_err(|_| Error::MediaDecodeTimeout)?
+			.map_err(|error| Error::Internal(format!("media decoder worker failed: {error}")))?
+			.map_err(|refusal| match refusal {
+				Refusal::Undecodable => Error::Invalid("MEDIA_UNDECODABLE".into()),
+				Refusal::TooLarge => Error::Invalid("MEDIA_TOO_LARGE".into()),
+			})
+	}
 }
 
 pub(crate) async fn render_wav(media_type: &str, bytes: &[u8]) -> Result<Vec<u8>> {
@@ -73,6 +96,173 @@ pub(crate) async fn render_wav(media_type: &str, bytes: &[u8]) -> Result<Vec<u8>
 /// provider that cannot take it says so when it is sent (decision 12 of #1168).
 const MEASURED_MEDIA_BYTES: u64 = aidash_application::capabilities::multipart::PATCH_BYTES as u64;
 
+#[cfg(test)]
+type DecodePause = Box<dyn FnOnce() -> tokio::sync::oneshot::Sender<()> + Send>;
+
+#[cfg(test)]
+tokio::task_local! {
+	// One request can stop its own blocking worker without affecting other decoders.
+	pub(crate) static DECODE_PAUSE: std::cell::Cell<Option<DecodePause>>;
+}
+
+fn validate_upload(media_type: String, bytes: Vec<u8>) -> impl FnOnce() -> Decoded<Measurements> {
+	#[cfg(test)]
+	let pause = DECODE_PAUSE.try_with(std::cell::Cell::take).ok().flatten();
+	move || {
+		#[cfg(test)]
+		if let Some(pause) = pause {
+			let finished = pause();
+			let result = aidash_integrations::media::validate(&media_type, &bytes);
+			let _ = finished.send(());
+			return result;
+		}
+		aidash_integrations::media::validate(&media_type, &bytes)
+	}
+}
+
+pub(crate) enum UploadStep {
+	Attached(ChannelAttachment),
+	Decoding(Box<PngRead>),
+}
+
+/// Only an unclaimed PNG on the original single-Cell route qualifies. The
+/// decoder owns just the bytes and their media type. The request retains
+/// the version and is the only code that can adopt a result.
+pub(crate) struct PngRead {
+	input: PngInput,
+	committed: oneshot::Sender<()>,
+	decoder: Decoder<Measurements>,
+}
+
+struct PngInput {
+	authority: PngAuthority,
+	file: UploadedFile,
+}
+
+/// The policy generation and direct user that authorized this exact read.
+/// Only the user's own ordinary Thread qualifies. A Duty, a conducted
+/// Thread or an inherited lease has additional dependencies.
+#[derive(PartialEq, Eq)]
+struct PngAuthority {
+	tenant: String,
+	subject: String,
+	credential: Uuid,
+	session: Option<Uuid>,
+	thread: Uuid,
+	node: aidash_domain::nodes::NodeName,
+	revision: i64,
+}
+
+impl PngAuthority {
+	fn current(lease: &mut Lease, thread: Uuid) -> Option<Self> {
+		let access = lease.access_mut();
+		let identity = &access.identity;
+		let owner = access.tx.thread_owner(thread, true)?;
+		let subject = access.snapshot.bundle.subjects.get(&identity.subject)?;
+		if subject.kind != aidash_domain::policy::SubjectKind::User
+			|| subject.delegated_by.is_some()
+			|| access.delegated_subject.is_some()
+			|| access.snapshot.bundle.evaluation_chain.is_some()
+			|| access.inherited_lease
+			|| access.subjects.as_slice() != std::slice::from_ref(&identity.subject)
+			|| owner.owner != identity.subject
+			|| owner.conducted
+			|| owner.duty_id.is_some()
+		{
+			return None;
+		}
+		Some(Self {
+			tenant: identity.tenant.clone(),
+			subject: identity.subject.clone(),
+			credential: identity.credential_id,
+			session: identity.http_session.as_ref().map(|session| session.id),
+			thread,
+			node: access.node.clone()?,
+			revision: access.snapshot.revision,
+		})
+	}
+}
+
+pub(crate) struct DecodedPng {
+	input: PngInput,
+	result: Result<Measurements>,
+}
+
+impl PngRead {
+	/// Start the worker under the read lease so that no queued job can be
+	/// admitted under retired authority. Dropping the sender cancels the
+	/// handoff, including on a failed or uncertain read commit.
+	async fn start(input: PngInput, bytes: Vec<u8>) -> Result<Self> {
+		if crate::capabilities::objects::digest(&bytes) != input.file.digest {
+			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+		}
+		let validate = validate_upload("image/png".into(), bytes);
+		let (committed, released) = oneshot::channel();
+		let decoder = Decoder::start(decoder_slots(), move || {
+			released.blocking_recv().map_err(|_| Refusal::Undecodable)?;
+			validate()
+		})
+		.await?;
+		Ok(Self {
+			input,
+			committed,
+			decoder,
+		})
+	}
+
+	pub(crate) async fn measure(self, lease: Lease) -> Result<DecodedPng> {
+		let deadline = self.decoder.started_at + DECODE_DEADLINE;
+		tokio::time::timeout_at(deadline, lease.finish(Ok(())))
+			.await
+			.map_err(|_| Error::MediaDecodeTimeout)??;
+		if tokio::time::Instant::now() >= deadline {
+			return Err(Error::MediaDecodeTimeout);
+		}
+		self.committed
+			.send(())
+			.map_err(|_| Error::Internal("media decoder stopped".into()))?;
+		// Even a format refusal is private until the second check.
+		let result = self.decoder.finish(DECODE_DEADLINE).await;
+		if tokio::time::Instant::now() >= deadline {
+			return Err(Error::MediaDecodeTimeout);
+		}
+		Ok(DecodedPng {
+			input: self.input,
+			result,
+		})
+	}
+}
+
+impl DecodedPng {
+	pub(crate) async fn attach(
+		self,
+		store: &Store,
+		lease: &mut Lease,
+		thread: Uuid,
+		input: &super::ChannelAttachmentFromUpload,
+	) -> Result<ChannelAttachment> {
+		if input.upload_id != self.input.file.id
+			|| PngAuthority::current(lease, thread).as_ref() != Some(&self.input.authority)
+		{
+			return Err(Error::Conflict("attachment authority changed".into()));
+		}
+		crate::apps::workspaces::repositories::conducted::require_open(lease.tx(), thread).await?;
+		let file = self.input.file;
+		if let Some(claim) = uploads::recheck_attachment(lease.access_mut(), &file).await? {
+			// A concurrent identical request may have won. Discard this decode
+			// and answer only from the winner's receipt under current authority.
+			if claim != serde_json::json!({"thread_id": thread}) {
+				return Err(Error::Conflict("UPLOAD_CLAIMED".into()));
+			}
+			let mut scope = crate::bootstrap::channel_scope(store, lease);
+			return aidash_application::threads::channels::replayed(&mut scope, thread, file.id)
+				.await
+				.map_err(Into::into);
+		}
+		publish_upload(store, lease, None, thread, input, &file, self.result?).await
+	}
+}
+
 /// Attach a finished upload (ADR 0168). Its bytes become the attachment's
 /// object as they are; an image or audio file small enough is decoded first,
 /// as an Agent's attachment is, to measure it and refuse one that does not
@@ -82,13 +272,11 @@ pub(crate) async fn from_upload(
 	lease: &mut Lease,
 	mut source: Option<&mut crate::authorization::access::Access>,
 	thread: Uuid,
-	input: super::ChannelAttachmentFromUpload,
-) -> Result<ChannelAttachment> {
-	use crate::apps::uploads::service as uploads;
+	input: &super::ChannelAttachmentFromUpload,
+	original_home: bool,
+) -> Result<UploadStep> {
 	use crate::apps::workspaces::repositories::channels::lock_attachment_key;
-	use aidash_application::threads::channels::{
-		AttachmentUpload, MediaMeasurements, replayed, upload_stored,
-	};
+	use aidash_application::threads::channels::replayed;
 	crate::apps::workspaces::repositories::conducted::require_open(lease.tx(), thread).await?;
 	let owner = source.as_deref_mut().unwrap_or_else(|| lease.access_mut());
 	let mut file = uploads::uploaded(store, owner, input.upload_id).await?;
@@ -102,6 +290,7 @@ pub(crate) async fn from_upload(
 			let mut scope = crate::bootstrap::channel_scope(store, lease);
 			return replayed(&mut scope, thread, file.id)
 				.await
+				.map(UploadStep::Attached)
 				.map_err(Into::into);
 		}
 		// The home commit survived but the Node commit did not. Only the
@@ -113,21 +302,47 @@ pub(crate) async fn from_upload(
 	} else if source.is_some() && lock_attachment_key(lease, thread, &principal, file.id).await? {
 		return Err(crate::Error::Conflict("attachment key already used".into()));
 	}
-	let decodable = file.media_type.starts_with("image/") || file.media_type.starts_with("audio/");
-	let measured = if decodable && file.size <= MEASURED_MEDIA_BYTES {
+	let measured = if measured(&file.media_type, file.size) {
 		let bytes = read_upload(store, lease, &file).await?;
-		let media_type = file.media_type.clone();
-		decode(move || aidash_integrations::media::validate(&media_type, &bytes)).await?
+		if original_home
+			&& source.is_none()
+			&& file.claim.is_none()
+			&& file.media_type == "image/png"
+			&& let Some(authority) = PngAuthority::current(lease, thread)
+		{
+			let input = PngInput { authority, file };
+			return Ok(UploadStep::Decoding(Box::new(
+				PngRead::start(input, bytes).await?,
+			)));
+		}
+		decode(validate_upload(file.media_type.clone(), bytes)).await?
 	} else {
 		aidash_integrations::media::Measurements::default()
+	};
+	publish_upload(store, lease, source, thread, input, &file, measured)
+		.await
+		.map(UploadStep::Attached)
+}
+
+async fn publish_upload(
+	store: &Store,
+	lease: &mut Lease,
+	source: Option<&mut crate::authorization::access::Access>,
+	thread: Uuid,
+	input: &super::ChannelAttachmentFromUpload,
+	file: &UploadedFile,
+	measured: Measurements,
+) -> Result<ChannelAttachment> {
+	use aidash_application::threads::channels::{
+		AttachmentUpload, MediaMeasurements, upload_stored,
 	};
 	let (object_id, digest) = if source.is_some() || file.claim.is_some() {
 		if let Some(home) = source
 			&& file.claim.is_none()
 		{
-			uploads::claim_attachment(home, &file, thread).await?;
+			uploads::claim_attachment(home, file, thread).await?;
 		}
-		let id = uploads::receive_attachment(store, lease.access_mut(), &file).await?;
+		let id = uploads::receive_attachment(store, lease.access_mut(), file).await?;
 		(id, file.digest.clone())
 	} else {
 		uploads::adopt(
@@ -135,7 +350,7 @@ pub(crate) async fn from_upload(
 			lease.access_mut(),
 			file.id,
 			"thread_attachment",
-			&claim,
+			&serde_json::json!({"thread_id": thread}),
 		)
 		.await?
 	};
@@ -359,6 +574,49 @@ pub(crate) async fn download(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn uncommitted_read_cannot_start_png_validation() {
+		let bytes = include_bytes!("../../execution/tests/support/media/pixel.png");
+		let input = || PngInput {
+			authority: PngAuthority {
+				tenant: "acme".into(),
+				subject: "alice".into(),
+				credential: Uuid::new_v4(),
+				session: None,
+				thread: Uuid::new_v4(),
+				node: aidash_domain::nodes::NodeName::derived("acme"),
+				revision: 1,
+			},
+			file: UploadedFile {
+				id: Uuid::new_v4(),
+				filename: "pixel.png".into(),
+				media_type: "image/png".into(),
+				size: bytes.len() as u64,
+				digest: crate::capabilities::objects::digest(bytes),
+				prefix: bytes.to_vec(),
+				claim: None,
+			},
+		};
+		let mut corrupt = bytes.to_vec();
+		corrupt[0] ^= 1;
+		assert!(matches!(
+			PngRead::start(input(), corrupt).await,
+			Err(Error::Conflict(reason)) if reason == "OBJECT_INTEGRITY"
+		));
+		let job = DECODE_PAUSE
+			.scope(
+				std::cell::Cell::new(Some(Box::new(|| {
+					panic!("uncommitted input reached validation")
+				}))),
+				PngRead::start(input(), bytes.to_vec()),
+			)
+			.await
+			.unwrap();
+		drop(job.committed);
+		assert_eq!(job.decoder.worker.await.unwrap(), Err(Refusal::Undecodable));
+	}
 
 	#[tokio::test(start_paused = true)]
 	async fn slot_wait_times_out_as_decoder_busy_without_starting_work() {

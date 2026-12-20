@@ -1,4 +1,5 @@
 //! Aidash backend, implemented by Reinhardt applications.
+#![recursion_limit = "256"] // Layout of the nested remote command futures exceeds 128 queries.
 #![cfg_attr(test, allow(clippy::disallowed_methods))] // Unit-test fixtures reach the database outside a tenancy scope.
 extern crate self as aidash_server;
 
@@ -39,6 +40,8 @@ pub use apps::execution::services::capabilities as tool;
 pub(crate) mod api_schema;
 
 pub mod bootstrap;
+
+pub mod cache;
 
 pub mod database;
 

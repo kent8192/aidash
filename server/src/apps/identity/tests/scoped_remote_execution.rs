@@ -14,6 +14,8 @@ mod connections;
 mod knowledge_e2e;
 #[path = "scoped_remote_execution/native_memory.rs"]
 mod native_memory;
+#[path = "scoped_remote_execution/parent_lease.rs"]
+mod parent_lease;
 #[path = "scoped_remote_execution/previews.rs"]
 mod previews;
 #[path = "scoped_remote_execution/queue_deliveries.rs"]
@@ -324,6 +326,8 @@ struct PeerActivity {
 	origin: std::time::Instant,
 	served: AtomicUsize,
 	attachment_fetches: AtomicUsize,
+	/// Opt in for the two-Node privacy check only. Never print peer payloads.
+	exchange: std::sync::OnceLock<std::sync::Mutex<String>>,
 	/// Milliseconds after `origin` of the last served response.
 	last: AtomicU64,
 }
@@ -333,11 +337,19 @@ impl PeerActivity {
 			origin: std::time::Instant::now(),
 			served: AtomicUsize::new(0),
 			attachment_fetches: AtomicUsize::new(0),
+			exchange: std::sync::OnceLock::new(),
 			last: AtomicU64::new(0),
 		}
 	}
 	fn served(&self) -> usize {
 		self.served.load(Ordering::Acquire)
+	}
+	fn observe(&self, body: &[u8]) {
+		if let Some(exchange) = self.exchange.get() {
+			let mut wire = exchange.lock().unwrap();
+			wire.push_str(&String::from_utf8_lossy(body));
+			wire.push('\n');
+		}
 	}
 	/// Time since the later of `since` and the last served response.
 	fn idle(&self, since: std::time::Instant) -> std::time::Duration {
@@ -356,11 +368,17 @@ impl reinhardt::Middleware for PeerActivityMiddleware {
 		next: Arc<dyn reinhardt::Handler>,
 	) -> reinhardt::Result<reinhardt::Response> {
 		let federation = request.uri.path().starts_with("/federation/");
+		if federation {
+			self.0.observe(request.body());
+		}
 		if request.uri.path() == "/federation/v0.1/thread-attachment/1/fetch" {
 			self.0.attachment_fetches.fetch_add(1, Ordering::AcqRel);
 		}
 		let response = next.handle(request).await;
 		if federation {
+			if let Ok(reply) = &response {
+				self.0.observe(&reply.body);
+			}
 			let at = self.0.origin.elapsed().as_millis() as u64;
 			self.0.last.fetch_max(at, Ordering::AcqRel);
 			self.0.served.fetch_add(1, Ordering::AcqRel);
@@ -3431,6 +3449,57 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 	#[future(awt)] scoped_pair: Pair,
 ) {
 	let p = scoped_pair;
+	let home_thread =
+		p.a.store
+			.task(&TEST_FIXTURE, p.task)
+			.await
+			.unwrap()
+			.thread_id;
+	let receiver = p.b.store.pool.fixture_driver();
+	let local_threads: i64 = sqlx::query_scalar(
+		&Query::select()
+			.expr(Expr::cust("COUNT(*)"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(home_thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(receiver)
+	.await
+	.unwrap();
+	assert_eq!(
+		local_threads, 0,
+		"the receiver must not need a copy of the Home Thread"
+	);
+	// The Run Input and its publication agree on Tenant and Home Thread.
+	let task = p.task;
+	let peer_task = move |table: &str, columns: &[&str]| {
+		Query::select()
+			.columns(columns.iter().map(|column| Alias::new(*column)))
+			.from(Alias::new(table))
+			.and_where(Expr::col("resource_kind").eq(Expr::value("task")))
+			.and_where(Expr::col("resource_id").eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder)
+	};
+	let inputs: Vec<(String, Uuid, Uuid)> = sqlx::query_as(&peer_task(
+		"authorization_run_inputs",
+		&["tenant", "thread_id", "run_id"],
+	))
+	.fetch_all(receiver)
+	.await
+	.unwrap();
+	assert_eq!(inputs, vec![("acme".into(), home_thread, p.admission)]);
+	let publications: Vec<(String, Uuid, String, Uuid)> = sqlx::query_as(&peer_task(
+		"authorization_publications",
+		&["tenant", "thread_id", "audience_scope", "audience_id"],
+	))
+	.fetch_all(receiver)
+	.await
+	.unwrap();
+	assert_eq!(
+		publications,
+		vec![("acme".into(), home_thread, "run".into(), p.admission)]
+	);
+	let exchange = p.peers.exchange.get_or_init(Default::default);
 	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(replay["run_id"], p.admission.to_string());
@@ -3528,6 +3597,42 @@ async fn scoped_remote_worker_finishes_at_home_and_retries_keep_one_execution(
 	let (status, replay) = request(&p.aa, &p.token, "POST", &p.activation(), json!({})).await;
 	assert_eq!(status, 200, "{replay}");
 	assert_eq!(replay["phase"], "COMPLETED");
+	// ADR 0203. Exercise actual delivery before checking for absent data.
+	// A provider request, an executing-Node witness and a peer completion
+	// must all exist. A disabled recorder cannot pass this test.
+	assert!(input.contains("aidash-cache-scope:"));
+	let sql = Query::select()
+		.column(Alias::new("body"))
+		.from(Alias::new("cache_diagnostics"))
+		.and_where(Expr::col("run_id").eq(Expr::value(p.admission)))
+		.to_string(PostgresQueryBuilder);
+	let local: Vec<Value> = sqlx::query_scalar(&sql)
+		.fetch_all(p.b.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(!local.is_empty());
+	let home: Vec<Value> = sqlx::query_scalar(&sql)
+		.fetch_all(p.a.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert!(home.is_empty());
+	{
+		let wire = exchange.lock().unwrap();
+		assert!(wire.contains("Scoped remote result"));
+		for marker in [
+			"aidash-cache-scope:",
+			"cache_diagnostic",
+			"tail_digest",
+			"eligible_upper_bound",
+		] {
+			assert!(!wire.contains(marker), "peer received {marker}");
+		}
+		for witness in &local {
+			let digest = &witness["snapshot"]["instructions"]["digest"];
+			assert_eq!(digest.as_array().unwrap().len(), 32);
+			assert!(!wire.contains(&digest.to_string()));
+		}
+	}
 	p.close().await;
 }
 

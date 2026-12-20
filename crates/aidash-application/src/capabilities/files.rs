@@ -245,7 +245,10 @@ pub async fn invoke(
 		("process_stop", Some(pod)) => {
 			super::pod::processes::stop(pod, &run.id.to_string(), parse(input)?).await?
 		}
-		_ => dispatch(scope, run, name, &mut area, legacy_input(name, input), key).await?,
+		_ => match dispatch(scope, run, name, &mut area, legacy_input(name, input), key).await? {
+			Some(result) => result,
+			None => return Ok(Invocation::DrawPage),
+		},
 	};
 	Ok(Invocation::Complete(envelope(scope, &area, key, result)?))
 }
@@ -284,6 +287,7 @@ pub(crate) enum Prepared<T> {
 }
 
 pub enum Invocation {
+	DrawPage,
 	Complete(Envelope),
 	Pod(Box<DeferredPodFile>),
 }
@@ -614,8 +618,8 @@ async fn dispatch(
 	area: &mut Area,
 	input: Value,
 	key: &str,
-) -> Result<Value> {
-	Ok(match name {
+) -> Result<Option<Value>> {
+	Ok(Some(match name {
 		"code_interpreter" | "shell" | "document_read" | "document_create" => {
 			let (kind, input) = match name {
 				"shell" => (super::pod::SHELL, input),
@@ -753,7 +757,8 @@ async fn dispatch(
 					Error::Invalid(format!(
 						"SEARCH_STALLED: a Reference Document did not answer within {stalled} s; retry"
 					))
-				})?;
+				})?
+				.map(Some);
 			}
 			if selection.scope != FileScope::References {
 				return Err(Error::Invalid(
@@ -778,7 +783,7 @@ async fn dispatch(
 			})??
 		}
 		_ => return Err(Error::Forbidden),
-	})
+	}))
 }
 /// The model the Run uses: its Task Model when one was selected, else its
 /// Agent version's model, as the admitted Binding snapshot pinned them.
@@ -830,7 +835,7 @@ async fn page_image(
 	area: &Area,
 	input: FileRead,
 	private: bool,
-) -> Result<Value> {
+) -> Result<Option<Value>> {
 	let file = files(area)?
 		.into_iter()
 		.find(|file| file.file_id == input.file_id)
@@ -844,13 +849,19 @@ async fn page_image(
 	}
 	let target = requested_page(&input, &run_model(scope, run).await?)?;
 	let (digest, view) = if private {
-		let (original, view) = scope.render_reference_document_page(&file, &target).await?;
+		let Some((original, view)) = scope.render_reference_document_page(&file, &target).await?
+		else {
+			return Ok(None);
+		};
 		(original.digest, view)
 	} else {
 		require_usable(scope, &file).await?;
 		(
 			file.digest.clone(),
-			scope.render_page(&file, &target).await?,
+			match scope.render_page(&file, &target).await? {
+				Some(view) => view,
+				None => return Ok(None),
+			},
 		)
 	};
 	let source = private.then(|| aidash_domain::media::ReferenceDocumentSource {
@@ -875,7 +886,7 @@ async fn page_image(
 		}
 	});
 	result["metadata"] = json!(file);
-	Ok(result)
+	Ok(Some(result))
 }
 
 /// The Run's Reference Documents as an Area manifest, under the Run's current

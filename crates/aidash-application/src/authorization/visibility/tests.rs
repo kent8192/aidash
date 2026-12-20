@@ -164,6 +164,14 @@ impl LocalRunVisibilityScope for Scope {
 		}
 		Ok(self.task_visible)
 	}
+	async fn person_visible_task(&mut self, _: &Task) -> Result<bool> {
+		self.touch("person_visible_task")?;
+		if self.silent_task {
+			self.silence = Some("aidash://other/silent".into());
+			return Ok(false);
+		}
+		Ok(self.task_visible)
+	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {
 		let name = match action {
 			"run.read" => "run.read",

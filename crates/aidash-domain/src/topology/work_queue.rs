@@ -736,6 +736,12 @@ impl WorkQueueState {
 
 	/// Number of items currently runnable (used for K8s HPA metric `aidash_work_queue_runnable_items`).
 	pub fn runnable_count(&self) -> usize {
+		self.runnable_count_with_corrections(|_| false)
+	}
+
+	/// Count a waiting item when its Back Pass reply has arrived. The caller
+	/// owns the pending notices, which are separate from the queue state.
+	pub fn runnable_count_with_corrections(&self, ready: impl Fn(&str) -> bool) -> usize {
 		if self.stopped
 			|| self.circuit_breaker.tripped
 			|| self.sign_in_hold.is_some()
@@ -747,7 +753,7 @@ impl WorkQueueState {
 			.values()
 			.filter(|item| {
 				item.status == QueueItemStatus::Pending
-					&& !item.awaiting_correction
+					&& (!item.awaiting_correction || ready(&item.item_id))
 					&& !item.judgment_hold
 			})
 			.count()
@@ -782,7 +788,13 @@ impl WorkQueueState {
 		self.take_pending(admission, 1).pop()
 	}
 
-	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {
+	/// Whether one item may occupy a slot, including a held judgment resuming
+	/// without selecting a new item or spending another attempt.
+	pub fn can_start(&self, admission: DispatchAdmission) -> bool {
+		self.available_slots(admission) != 0
+	}
+
+	pub(super) fn available_slots(&self, admission: DispatchAdmission) -> usize {
 		if self.stopped
 			|| self.circuit_breaker.tripped
 			|| self.sign_in_hold.is_some()
@@ -794,11 +806,15 @@ impl WorkQueueState {
 				.dispatch_hold_until
 				.is_some_and(|until| admission.now < until)
 		{
-			return Vec::new();
+			return 0;
 		}
 		let limit = self.scaler.effective_limit() as usize;
 		let running = self.running_count();
-		let slots = limit.saturating_sub(running);
+		limit.saturating_sub(running)
+	}
+
+	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {
+		let slots = self.available_slots(admission);
 		if slots == 0 {
 			return Vec::new();
 		}

@@ -120,3 +120,24 @@ These checks describe the implementation required by this decision.
 | Live OCR      | Recreate the pilot with a Feeder, Reader, Reviewer and Collector. Submit two distinct pages with `final: true` and run them concurrently. Verify that each Reader actually asks its own Reviewer, receives the correct response and delivers the reviewed result to the Collector once. The Feeder finishes with exactly two items. |
 | Failure paths | Exercise a concurrency limit of one, a single available Pod, a delayed reply, a failed Participant and cancellation end to end. Verify that unaffected items progress, no result crosses items and no recipient waits for a result that cannot arrive.                                                                              |
 | Regression    | Run a single-Participant queue and a Topology without queues through their normal entry points. Verify the results and completion behavior in both cases.                                                                                                                                                                           |
+
+## Amendment on 2026-12-16 for placement contention
+
+A busy Scratch Space can delay assignment of a Pod even when it has room.
+Treat this as placement contention until a capacity check establishes a
+shortage. Release the placement and its parent transaction before each
+retry. Retry twice, about one second apart. If both attempts encounter
+contention, persist the wait without needing the busy Space and return the
+worker and database connections. Keep the slot of an already running item.
+A pending item still reserves none. No failure attempt is spent.
+
+Wake on release and check every five seconds for missed signals,
+including after a restart.
+In that Space choose the oldest eligible request. Retain the age of a
+skipped request. Recheck eligibility and cancellation before placing it.
+This order only governs placement. Work Queue selection and Tenant
+fairness retain their own rules.
+
+Show the reason in Graph View. Warn the operator about sustained waits,
+group repeats and report recovery. Wake the Conductor when a decision is
+needed. The deadlock rules above still require evidence of a cycle.

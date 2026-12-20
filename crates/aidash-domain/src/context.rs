@@ -130,6 +130,9 @@ pub struct Context {
 		skip_serializing_if = "crate::projection::ProjectionVersion::is_original_native"
 	)]
 	pub native_revision: crate::projection::ProjectionVersion,
+	/// Immutable, local execution policy pinned alongside the rendering (ADR 0203).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cache_pin: Option<crate::projection::rollout::Pin>,
 	/// Installed before activation and retained through every execution boundary.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
@@ -190,6 +193,10 @@ pub struct Context {
 	pub estimate: crate::provider::estimate::EstimateState,
 	pub usage: Option<ContextUsage>,
 	pub compactions: u32,
+	/// Intake is counted as a compaction for recovery, even if the result
+	/// has never been sent. Such an append cannot exempt an earlier prefix.
+	#[serde(default, skip_serializing_if = "is_zero_u32")]
+	pub intake_compactions: u32,
 	// Execution proof stays out of provider context and survives Jev history
 	// compaction, which may remove the tool events that established it.
 	pub message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
@@ -249,6 +256,8 @@ struct StoredContext {
 	#[serde(default)]
 	native_revision: crate::projection::ProjectionVersion,
 	#[serde(default)]
+	cache_pin: Option<crate::projection::rollout::Pin>,
+	#[serde(default)]
 	binding_snapshot: Option<Box<crate::registry::bindings::BindingSnapshot>>,
 	#[serde(default)]
 	execution_summary: Option<Box<summary::ExecutionSummary>>,
@@ -288,6 +297,8 @@ struct StoredContext {
 	estimate: crate::provider::estimate::EstimateState,
 	usage: Option<ContextUsage>,
 	compactions: u32,
+	#[serde(default)]
+	intake_compactions: u32,
 	message_read_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	message_inference_coverage: BTreeMap<uuid::Uuid, MessageReadCoverage>,
 	#[serde(default)]
@@ -327,6 +338,18 @@ impl<'de> Deserialize<'de> for Context {
 	) -> std::result::Result<Self, D::Error> {
 		use serde::de::Error as _;
 		let stored = StoredContext::deserialize(deserializer)?;
+		use crate::projection::ProjectionVersion::{Native, NativeV4, NativeV5};
+		let valid = match (stored.native_revision, stored.cache_pin) {
+			(Native | NativeV4, None) => true,
+			(NativeV5, Some(pin)) => pin.features.rendering,
+			(NativeV4, Some(pin)) => !pin.features.rendering && pin.features != Default::default(),
+			_ => false,
+		};
+		if !valid || stored.cache_pin.is_some_and(|pin| !pin.features.valid()) {
+			return Err(D::Error::custom(
+				"Native cache settings disagree with the pinned rendering",
+			));
+		}
 		let legacy = stored
 			.history
 			.iter()
@@ -404,6 +427,7 @@ impl<'de> Deserialize<'de> for Context {
 			source_deliveries: stored.source_deliveries,
 			source_selections: stored.source_selections,
 			native_revision: stored.native_revision,
+			cache_pin: stored.cache_pin,
 			binding_snapshot: stored.binding_snapshot,
 			legacy_summary: stored.legacy_summary.unwrap_or_default(),
 			execution_summary: stored.execution_summary,
@@ -424,6 +448,7 @@ impl<'de> Deserialize<'de> for Context {
 			estimate: stored.estimate,
 			usage: stored.usage,
 			compactions: stored.compactions,
+			intake_compactions: stored.intake_compactions,
 			message_read_coverage: stored.message_read_coverage,
 			message_inference_coverage: stored.message_inference_coverage,
 			exposure: stored.exposure,
@@ -442,6 +467,10 @@ impl<'de> Deserialize<'de> for Context {
 }
 
 impl Context {
+	pub fn prefix_rewrites(&self) -> u64 {
+		u64::from(self.compactions.saturating_sub(self.intake_compactions))
+	}
+
 	/// Install a new Run's immutable rendering policy with its capabilities.
 	/// Loading or rechecking an existing binding never calls this.
 	pub fn admitted(

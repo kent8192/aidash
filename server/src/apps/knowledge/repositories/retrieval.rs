@@ -63,13 +63,14 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 		&mut self,
 		input: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 	) -> Result<bool> {
-		let scope = self
+		let access = self
 			.entries
 			.lease
 			.access()
-			.ok_or(aidash_application::Error::Forbidden)?
-			.tenancy()?;
-		let run = self.store.run(&scope, input.run_id).await?;
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let run =
+			crate::apps::execution::models::RunInput::read_run(&mut **access.tx, input.run_id)
+				.await?;
 		Ok(aidash_domain::media::selected_attachment(
 			&run.context.history,
 			input.attachment_id,
@@ -83,13 +84,14 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 		input: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 		max_bytes: usize,
 	) -> Result<aidash_application::ports::semantic::IndexImage> {
-		let scope = self
+		let access = self
 			.entries
 			.lease
 			.access()
-			.ok_or(aidash_application::Error::Forbidden)?
-			.tenancy()?;
-		let run = self.store.run(&scope, input.run_id).await?;
+			.ok_or(aidash_application::Error::Forbidden)?;
+		let run =
+			crate::apps::execution::models::RunInput::read_run(&mut **access.tx, input.run_id)
+				.await?;
 		if run.thread_id != thread {
 			return Err(aidash_application::Error::Forbidden);
 		}

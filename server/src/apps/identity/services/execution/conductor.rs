@@ -269,7 +269,13 @@ fn takeover_reason(input: &Value) -> Result<&str> {
 }
 
 pub(crate) async fn saved(access: &mut Access, thread: Uuid) -> Result<Option<Saved>> {
-	journal::read(&mut **access.tx, thread).await
+	journal::read_cached(
+		&mut **access.tx,
+		thread,
+		&access.node_id,
+		&access.journal_cache,
+	)
+	.await
 }
 
 fn format_reference(reference: &EntityRef) -> String {
@@ -905,6 +911,10 @@ impl WorkerAuthority {
 				*access = fresh;
 				return result.map(|_| ());
 			}
+			if result.as_ref().is_err_and(Error::is_transient_database) {
+				let _ = tx.rollback_to_savepoint(savepoint).await;
+				return result.map(|_| ());
+			}
 			if result.is_err() {
 				tx.rollback_to_savepoint(savepoint).await?;
 			}
@@ -1035,6 +1045,11 @@ impl WorkerAuthority {
 				invoke(&mut access, f, local, op, input.clone(), key).await
 			};
 			let result = batch::finish(&mut **access.tx, result).await;
+			if participant && matches!(op, "pass" | "work_return") {
+				// These operations run the full Card pass below, after releasing
+				// the lease. Give a busy start only one try in this activation.
+				access.tx.queue_starts = None;
+			}
 			access.finish(result).await
 		})
 		.await;
@@ -1195,7 +1210,7 @@ impl WorkerAuthority {
 	}
 }
 
-async fn invoke(
+pub(super) async fn invoke(
 	access: &mut Access,
 	f: &Federation,
 	run: &Run,
@@ -1451,7 +1466,7 @@ async fn invoke(
 		"task_plan_apply" => return plan::apply(access, f, run, input, key).await,
 		"task_plan_read" => {
 			return Ok(serde_json::to_value(
-				plan::view(access, run.thread_id).await?,
+				Box::pin(plan::view_for_conductor(access, run.thread_id)).await?,
 			)?);
 		}
 		"task_plan_confirm" => return plan::confirm(access, f, run, input).await,

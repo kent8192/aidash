@@ -494,7 +494,24 @@ fn legacy_memory_and_skill_entries(
 	node: &str,
 ) -> Result<Vec<Entry>> {
 	let mut legacy = Vec::new();
+	let digest_skills = validation.digest_skill_node_specifications();
 	for entry in entries(validation, node)? {
+		// The Skill tools before #1844 took and showed Skill digests.
+		let digest_version = match entry.id.as_str() {
+			"aidash.skill_list" | "aidash.skill_load" => Some("1.0.0"),
+			"aidash.skill_read" => Some("1.1.0"),
+			_ => None,
+		};
+		if let Some(version) = digest_version {
+			let mut old = entry.clone();
+			old.version = version.into();
+			if let Some(spec) = digest_skills.get(entry.id.trim_start_matches("aidash.")) {
+				old.description
+					.insert("en".into(), spec.description.clone());
+				old.schema = spec.parameters.clone();
+			}
+			legacy.push(old);
+		}
 		// memory_mutate 1.2.0 is the Topology's (#1271); 1.3.0 added the
 		// versioned learning sources' Evidence kinds (#1205).
 		let archived: &[(&str, &str)] = match entry.id.as_str() {
@@ -1095,6 +1112,7 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 			| "aidash.task_assign"
 			| "aidash.workspace_wait"
 			| "aidash.agent_discover"
+			| "aidash.skill_read"
 	) && reference.version == "1.1.0")
 		|| (reference.version == "1.0.1"
 			&& matches!(

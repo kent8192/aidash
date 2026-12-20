@@ -165,7 +165,19 @@ pub async fn due(
 	} else {
 		due
 	};
-	Ok(due.map(|d| retry_at.map_or(d, |r| d.max(r))))
+	let mut due = due.map(|d| retry_at.map_or(d, |r| d.max(r)));
+	if let (Some(at), Some(wait)) = (due, recovery.placement) {
+		let at = at.max(wait.due());
+		due = Some(
+			if at <= now && !scope.placement_turn(m.id, wait.space, now).await? {
+				// Revisit a skipped candidate without resetting its original age.
+				now + chrono::Duration::seconds(1)
+			} else {
+				at
+			},
+		);
+	}
+	Ok(due)
 }
 
 /// Targeted notification and keyset recovery share exactly the same eligibility path.
@@ -436,7 +448,7 @@ pub async fn publish(
 	let rows = repository.publish_batch(token, position).await?;
 	// Record broker acknowledgements outside the Visibility Epoch.
 	drop(visibility);
-	let count = rows.len();
+	let mut count = 0;
 	let stream = position.map(|p| p.created);
 	let mut sends = futures_util::stream::iter(rows.into_iter().map(|row| async move {
 		let Publish::Stored { sequence } = transport
@@ -453,7 +465,14 @@ pub async fn publish(
 	.buffer_unordered((repository.publication_pool_size() / 2).max(1));
 	let mut backpressured = false;
 	while let Some(result) = sends.next().await {
-		backpressured |= !result?;
+		match result {
+			Ok(true) => count += 1,
+			Ok(false) => backpressured = true,
+			// The broker stored this exact epoch. Leave the unconfirmed
+			// receipt for its token expiry and drain all sibling sends.
+			Err(crate::Error::ActivationObligationBusy) => continue,
+			Err(error) => return Err(error),
+		}
 	}
 	Ok(if backpressured {
 		Publication::Backpressured

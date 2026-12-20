@@ -22,8 +22,14 @@ pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(EvidenceSource, u32
 		.collect()
 }
 
-fn committed(exec: &ItemExecution, id: &str, source: &EvidenceSource, page: u32) -> bool {
-	exec.readings.iter().any(|r| {
+fn committed(
+	exec: &ItemExecution,
+	readings: &[FirstReading],
+	id: &str,
+	source: &EvidenceSource,
+	page: u32,
+) -> bool {
+	readings.iter().any(|r| {
 		r.participant == id
 			&& source.bound() == Some(&r.image.origin.source_ref())
 			&& r.image.page == page
@@ -36,6 +42,9 @@ fn committed(exec: &ItemExecution, id: &str, source: &EvidenceSource, page: u32)
 }
 
 pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
+	still_waiting(exec, &exec.readings, who)
+}
+fn still_waiting(exec: &ItemExecution, readings: &[FirstReading], who: &str) -> bool {
 	!pages(exec, who).is_empty()
 		&& exec.evidence_requirements.iter().any(|req| match req {
 			EvidenceRequirement::IndependentReading {
@@ -44,27 +53,27 @@ pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
 				participants,
 			} => participants
 				.iter()
-				.any(|id| !committed(exec, id, source, *page)),
+				.any(|id| !committed(exec, readings, id, source, *page)),
 			_ => false,
 		})
 }
 
 /// Only admit readers proven reachable by a mandatory route at validation. This initial
 /// delivery carries no work, answers, predecessor files or authority to Pass.
-pub(super) fn stage(exec: &mut ItemExecution) {
+pub(super) fn stage(prog: &mut aidash_domain::topology::journal::ItemExecutionProgress) {
 	let mut readers = BTreeSet::new();
-	for req in &exec.evidence_requirements {
+	for req in &prog.evidence_requirements {
 		if let EvidenceRequirement::IndependentReading { participants, .. } = req {
 			readers.extend(participants.iter().cloned());
 		}
 	}
 	for id in readers {
-		if !exec
+		if !prog
 			.pending_notices
 			.iter()
 			.any(|n| n.recipient.as_ref() == Some(&id))
 		{
-			exec.pending_notices.push(PendingItemNotice {
+			prog.pending_notices.push(PendingItemNotice {
 				recipient: Some(id),
 				messages: vec![],
 			});
@@ -84,7 +93,8 @@ pub(super) fn instruction(pages: &[(EvidenceSource, u32)]) -> String {
 }
 
 pub(super) fn submit(
-	exec: &mut ItemExecution,
+	exec: &ItemExecution,
+	prog: &mut aidash_domain::topology::journal::ItemExecutionProgress,
 	run: &Run,
 	who: &str,
 	op: &str,
@@ -122,7 +132,7 @@ pub(super) fn submit(
 	let key = (source.to_owned(), page);
 	if !pages(exec, who).contains(&key)
 		|| !run.context.independent_pages.contains(&(target, page))
-		|| committed(exec, who, &source, page)
+		|| committed(exec, &exec.readings, who, &source, page)
 	{
 		return Err(Error::Refused(
 			"A first reading must be assigned and submitted exactly once.".into(),
@@ -139,13 +149,14 @@ pub(super) fn submit(
 				"View the assigned page image before submitting its transcription.".into(),
 			)
 		})?;
-	exec.readings.push(FirstReading {
+	prog.readings.push(FirstReading {
 		origin,
 		participant: who.into(),
 		image: image.clone(),
 		text: text.into(),
 	});
-	exec.push_event(
+	super::push_progress_event(
+		prog,
 		"reading_committed",
 		Some(who.into()),
 		None,
@@ -154,27 +165,28 @@ pub(super) fn submit(
 		None,
 		None,
 	);
-	Ok(receipt(exec, who))
+	Ok(receipt(exec, prog, who))
 }
-fn receipt(exec: &mut ItemExecution, who: &str) -> IndependentReadingReceipt {
+fn receipt(
+	exec: &ItemExecution,
+	prog: &mut ItemExecutionProgress,
+	who: &str,
+) -> IndependentReadingReceipt {
 	if pages(exec, who)
 		.iter()
-		.any(|(source, page)| !committed(exec, who, source, *page))
+		.any(|(source, page)| !committed(exec, &prog.readings, who, source, *page))
 	{
 		return IndependentReadingReceipt::MorePages;
 	}
-	if let Some(p) = exec.participants.get_mut(who) {
-		p.status = ItemParticipantStatus::Waiting;
-	}
-	if waiting(exec, who) {
+	if still_waiting(exec, &prog.readings, who) {
 		return IndependentReadingReceipt::WaitingForPeers { wait_seconds: 3600 };
 	}
-	exec.pending_notices.append(&mut exec.deferred_notices);
+	prog.pending_notices.append(&mut prog.deferred_notices);
 	IndependentReadingReceipt::AllReleased
 }
 
 pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
-	let mut run = RunInput::locked_run(&mut **access.tx, run_id).await?;
+	let mut run = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
 	if !run.context.is_independent_reading() {
 		return Ok(());
 	}
@@ -252,7 +264,9 @@ mod tests {
 				image,
 				text: "private".into(),
 			});
-			let result = receipt(&mut exec, who);
+			let mut prog = ItemExecutionProgress::from_execution(&exec);
+			let result = receipt(&exec, &mut prog, who);
+			prog.apply_to(&mut exec);
 			assert_eq!(
 				serde_json::from_value::<IndependentReadingReceipt>(json!(result)).unwrap(),
 				expected

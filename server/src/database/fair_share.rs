@@ -174,16 +174,26 @@ impl FairShare {
 		if let Some(permit) = first {
 			return Ok(permit);
 		}
-		// Continuations still occupy the driver pool and contribute to pressure.
-		// Reentering the admission queue here could wait on our own operation.
-		self.state
-			.lock()
-			.expect("database admission state")
-			.borrowed(op.tenant.as_ref(), Some(&op), self.size);
+		if op.borrows.load(Ordering::Relaxed) == 0 {
+			return self.acquire(op.tenant.clone(), Some(op)).await;
+		}
+		self.continuation()
+	}
+
+	/// A child of a live owner cannot wait for its parent's connection.
+	/// It consumes a real slot even when it shares the parent's Tenant share.
+	pub(super) fn continuation(self: &Arc<Self>) -> Result<Permit, Error> {
+		let operation = self.current_operation(None);
+		let tenant = operation.as_ref().and_then(|op| op.tenant.clone());
+		let mut state = self.state.lock().expect("database admission state");
+		if state.used >= self.size {
+			return Err(pool_busy("work", self.size));
+		}
+		state.borrowed(tenant.as_ref(), operation.as_deref(), self.size);
 		Ok(Permit {
 			pool: self.clone(),
-			tenant: op.tenant.clone(),
-			operation: Some(op),
+			tenant,
+			operation,
 		})
 	}
 

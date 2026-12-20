@@ -22,7 +22,7 @@ pub async fn withdraw(
 		return scope.commit(snapshot.change(WriterStop::Confirmed)).await;
 	}
 	if snapshot.marked_withdrawn() {
-		drop(scope);
+		scope.finish_read().await?;
 	} else {
 		scope
 			.commit(snapshot.change(WriterStop::Unconfirmed))
@@ -77,26 +77,34 @@ pub async fn stop_captured_writer(
 			"prepared writer has an unexpected runner instance".into(),
 		));
 	}
-	let stop = if (!snapshot.active() && snapshot.result["termination_confirmed"] == true)
+	let (scope, stop) = if (!snapshot.active() && snapshot.result["termination_confirmed"] == true)
 		|| (snapshot.never_dispatched() && snapshot.runner_instance.is_none())
 	{
-		WriterStop::Confirmed
-	} else if snapshot.pod {
-		// A Pod operation is stopped through the Pod runtime, which confirms the
-		// stop only from the Runner's own answer for it (#745).
-		WriterStop::from_reply(&repository.cancel(snapshot.operation_id, None).await?)
+		(scope, WriterStop::Confirmed)
 	} else {
-		let instance = snapshot.runner_instance.as_deref().ok_or_else(|| {
-			crate::Error::Conflict("captured writer has no original runner instance".into())
-		})?;
-		repository
-			.cancel_bound(
-				snapshot.operation_id,
-				&snapshot.digest,
-				instance,
-				snapshot.undelivered_refusal(),
-			)
-			.await?
+		scope.finish_read().await?;
+		let stop = if snapshot.pod {
+			// A Pod operation is stopped through the Pod runtime, which confirms the
+			// stop only from the Runner's own answer for it (#745).
+			WriterStop::from_reply(&repository.cancel(snapshot.operation_id, None).await?)
+		} else {
+			let instance = snapshot.runner_instance.as_deref().ok_or_else(|| {
+				crate::Error::Conflict("captured writer has no original runner instance".into())
+			})?;
+			repository
+				.cancel_bound(
+					snapshot.operation_id,
+					&snapshot.digest,
+					instance,
+					snapshot.undelivered_refusal(),
+				)
+				.await?
+		};
+		let current = repository.lock(area, operation).await?;
+		if current.snapshot() != snapshot {
+			return current.finish_read().await;
+		}
+		(current, stop)
 	};
 	let mut change = if snapshot.active() {
 		snapshot.change(stop)

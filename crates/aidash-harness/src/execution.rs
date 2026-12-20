@@ -96,15 +96,27 @@ pub async fn advance(
 	// Every line logged during the step names the Run and its Tenant, so an
 	// administrator can name both in a Safety Stop (ADR 0101).
 	let tenant = scope.tenant().await.unwrap_or_default();
-	let (run_id, task_id) = {
+	let (run_id, task_id, phase, step) = {
 		let metadata = scope.metadata();
-		(metadata.id, metadata.task_id)
+		(
+			metadata.id,
+			metadata.task_id,
+			metadata.phase(),
+			metadata.step,
+		)
 	};
 	let span = tracing::info_span!("worker_step", %run_id, %task_id, %tenant);
 	// One refusal note covers the step and its recovery, so a check that refuses outside a tool
 	// call can be named when the Run pauses.
-	refusal_note::within(advance_step(&STEP_GATE, scope, leases, token, seconds).instrument(span))
-		.await
+	refusal_note::within(
+		timings::record(
+			phase,
+			step,
+			advance_step(&STEP_GATE, scope, leases, token, seconds),
+		)
+		.instrument(span),
+	)
+	.await
 }
 
 async fn advance_step(
@@ -128,6 +140,7 @@ async fn advance_step(
 		worker::advance(scope.as_mut(), token).await
 	});
 	let Completion::Completed(result) = keepalive(work, leases, run, token, seconds).await? else {
+		timings::outcome("lease_lost");
 		return Ok(());
 	};
 	// A step that failed on a database outage or an expired lease fence stopped renewing when it
@@ -136,9 +149,12 @@ async fn advance_step(
 	// instead of leaving it for a Lease Recovery (#786). The step has finished its
 	// authority, so no lock of its own holds this renewal up.
 	let lease_lost = matches!(&result, Err(Error::Conflict(message)) if message.starts_with("worker lease lost"));
-	if (result.as_ref().is_err_and(|error| leases.transient(error)) || lease_lost)
+	let placement = result.as_ref().err().and_then(Error::placement_contention);
+	if placement.is_none()
+		&& (result.as_ref().is_err_and(|error| leases.transient(error)) || lease_lost)
 		&& !renew(leases, run, token, seconds).await?
 	{
+		timings::outcome("lease_lost");
 		tracing::info!(run_id = %run, "worker step failed after another worker took its Run");
 		return Ok(());
 	}
@@ -149,8 +165,15 @@ async fn advance_step(
 		Ok(()) | Err(Error::VisibilityChanged) => {}
 		Err(error) => return Err(error),
 	}
+	if let Some(busy) = placement {
+		scope.defer_placement(token, busy.space).await?;
+		timings::outcome("placement_wait");
+		metrics::counter!("aidash_worker_steps_total", "outcome" => "placement_wait").increment(1);
+		return Ok(());
+	}
 	metrics::counter!("aidash_worker_steps_total", "outcome" => if result.is_ok() { "success" } else { "error" }).increment(1);
 	if let Err(error) = result {
+		timings::outcome("recovery");
 		let metadata = scope.metadata();
 		// A Run that keeps failing the same way logs it once, then a count (#1428).
 		let subject = format!("{} {}", metadata.id, error.repeat_key());
@@ -302,4 +325,5 @@ async fn stopped(receiver: &mut watch::Receiver<bool>) {
 mod tests;
 
 pub mod terminal;
+pub mod timings;
 pub mod worker;

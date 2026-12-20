@@ -1,5 +1,6 @@
 //! Native obligation mutations retain triggers, publication epochs and lease fences.
 use super::Result;
+use crate::database::sweep;
 use crate::{Error, apps::execution::activation::models::RunActivations, store::Store};
 use aidash_application::ports::activation::StreamPosition;
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
@@ -160,6 +161,10 @@ pub(super) async fn reconcile(store: &Store) -> Result<u64> {
 		.and_where(Expr::exists(existing).not())
 		.order_by(a("updated_at"), Order::Asc)
 		.limit(aidash_application::activation::RECONCILE_BATCH_SIZE)
+		// Do not queue the entire repair batch behind one FK check.
+		// Recovery also scans Runs with no corresponding obligation.
+		.lock(LockType::KeyShare)
+		.lock_behavior(LockBehavior::SkipLocked)
 		.to_owned();
 	let (sql, values) = Query::insert()
 		.into_table(a("run_activations"))
@@ -167,7 +172,7 @@ pub(super) async fn reconcile(store: &Store) -> Result<u64> {
 		.from_subquery(select)
 		.build(PostgresQueryBuilder);
 	Ok({
-		let mut tx = claim(store).await?;
+		let mut tx = sweep::bounded(claim(store)).await?;
 		let result = tx.execute(&sql, convert_values(values)).await?;
 		tx.commit().await?;
 		result
@@ -475,25 +480,43 @@ async fn claim(store: &Store) -> Result<Box<dyn TransactionExecutor>> {
 }
 
 pub(super) async fn recover(store: &Store, seconds: i32) -> Result<Option<(Run, Uuid)>> {
-	let mut tx = claim(store).await?;
-	let token = Uuid::new_v4();
+	let _pass = sweep::Pass::start("activation_recovery");
+	// Never reserve a DB connection while queuing for the shared cursor.
 	let mut cursor = store.recovery_cursors.execution.lock().await;
-	let Some(run) = Store::lease_run_in(
-		tx.as_mut(),
-		token,
-		seconds,
-		None,
-		store.deployment.as_str(),
-		&mut cursor,
-		store.recovery_cursors.outage.holds_recoveries(seconds),
-	)
-	.await?
-	else {
+	let mut tx = sweep::bounded(claim(store)).await?;
+	let token = Uuid::new_v4();
+	// The recovery cursor advances before a candidate's effects. On a
+	// secondary wait roll the entire attempt back and retain that cursor,
+	// so the next scan reaches unrelated work before wrapping around.
+	let result: Result<Option<(Run, Uuid)>> = async {
+		let Some(run) = Store::lease_run_in(
+			tx.as_mut(),
+			token,
+			seconds,
+			None,
+			store.deployment.as_str(),
+			&mut cursor,
+			store.recovery_cursors.outage.holds_recoveries(seconds),
+		)
+		.await?
+		else {
+			return Ok(None);
+		};
+		let id = request_native(tx.as_mut(), run.id).await?;
+		record_claim(tx.as_mut(), id, &run, token, seconds, "recovery").await?;
+		Ok(Some((run, id)))
+	}
+	.await;
+	let subject = cursor.as_ref().map(|(_, id)| *id).unwrap_or_default();
+	sweep::record("activation_recovery", subject, &result);
+	if result.as_ref().is_err_and(sweep::busy) {
+		tx.rollback().await?;
+		return Ok(None);
+	}
+	let Some((run, id)) = result? else {
 		tx.commit().await?;
 		return Ok(None);
 	};
-	let id = request_native(tx.as_mut(), run.id).await?;
-	record_claim(tx.as_mut(), id, &run, token, seconds, "recovery").await?;
 	tx.commit().await?;
 	metrics::counter!("aidash_activation_claims_total", "source" => "recovery").increment(1);
 	tracing::info!(run_id=%run.id, activation_id=%id, worker_pid=std::process::id(), "recovery lease committed");

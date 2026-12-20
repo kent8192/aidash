@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 pub async fn advance(scope: &mut dyn WorkerStep, token: Uuid) -> Result<()> {
 	if scope.cancel_scoped(token).await? {
+		super::timings::outcome("scoped_cancellation");
 		return Ok(());
 	}
 	scope.admit().await?;

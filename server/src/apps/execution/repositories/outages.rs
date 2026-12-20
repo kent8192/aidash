@@ -238,6 +238,17 @@ impl Gate {
 	}
 
 	pub(super) async fn admit(&self, timeout: Duration) -> aidash_application::Result<Ticket> {
+		self.admit_with(timeout, |wait| {
+			aidash_application::Error::Port(Box::new(wait))
+		})
+		.await
+	}
+
+	async fn admit_with(
+		&self,
+		timeout: Duration,
+		on_wait: fn(DependencyWait) -> aidash_application::Error,
+	) -> aidash_application::Result<Ticket> {
 		let decision = self
 			.change(|state| {
 				let now = Utc::now();
@@ -322,7 +333,7 @@ impl Gate {
 				})
 			})
 			.await?;
-		decision.map_err(|wait| aidash_application::Error::Port(Box::new(wait)))
+		decision.map_err(on_wait)
 	}
 
 	pub(super) async fn failed(
@@ -808,11 +819,28 @@ impl ModelProvider for RunProvider {
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> aidash_application::Result<ModelResponse> {
+		aidash_application::model_calls::PlanRetry::unmetered(self, request, progress).await
+	}
+
+	async fn infer_attempt(
+		&self,
+		request: ModelRequest,
+		progress: &dyn InferenceProgressSink,
+		retry: &mut aidash_application::model_calls::PlanRetry,
+	) -> aidash_application::Result<ModelResponse> {
 		use aidash_application::Error;
 		let gate = self.gate().await?;
 		let deadline = Duration::seconds(self.config.request_timeout()?.as_secs() as i64);
-		let ticket = gate.admit(deadline).await?;
-		let result = self.inner.infer(request, progress).await;
+		// The gate can report the very same wait after a physical request.
+		// Only a denial here proves there was no dispatch to count.
+		let ticket = gate
+			.admit_with(deadline, |wait| {
+				Error::Port(Box::new(
+					aidash_application::recovery::ProviderAdmissionWait(wait),
+				))
+			})
+			.await?;
+		let result = self.inner.infer_attempt(request, progress, retry).await;
 		// A Throttle of a Work Queue item's Run is no outage: the Run waits for its
 		// own `Retry-After` and the other Runs go on (#1403 decisions 7 and 10).
 		let throttle = match &result {

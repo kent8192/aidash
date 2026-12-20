@@ -16,7 +16,7 @@ use aidash_domain::{
 use async_trait::async_trait;
 use reinhardt::query::ColumnRef::Asterisk;
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+	Alias, Expr, ExprTrait as _, LockBehavior, LockType, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
@@ -62,6 +62,24 @@ crate::native_record!(Grant {
 });
 
 impl Grant {
+	fn select(run: Uuid) -> reinhardt::query::SelectStatement {
+		Query::select()
+			.column(Asterisk)
+			.from(Alias::new("authorization_execution"))
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.to_owned()
+	}
+
+	/// Discover the principal without taking the grant lock ahead of its credential.
+	pub(crate) async fn lookup(
+		db: impl crate::database::native::Executor,
+		run: Uuid,
+	) -> NativeResult<Option<Self>> {
+		crate::database::native::query_as(&Self::select(run).to_string(PostgresQueryBuilder))
+			.fetch_optional(db)
+			.await
+	}
+
 	pub(crate) fn identity(&self) -> SubjectIdentity {
 		SubjectIdentity {
 			http_session: None,
@@ -101,7 +119,10 @@ impl From<ExecutionGrant> for Grant {
 pub(crate) struct Grants<'a> {
 	pub store: &'a Store,
 }
-pub(crate) struct GrantScope<'a> {
+pub(crate) type GrantScope<'a> = GrantSession<'a, false>;
+pub(crate) type QueueGrantScope<'a> = GrantSession<'a, true>;
+
+pub(crate) struct GrantSession<'a, const NOWAIT: bool> {
 	pub access: &'a mut Access,
 }
 
@@ -111,40 +132,21 @@ impl ExecutionGrantRepository for Grants<'_> {
 		self.store.deployment.as_str()
 	}
 	async fn grant(&self, run: Uuid) -> Result<Option<ExecutionGrant>> {
-		let result: NativeResult<Option<Grant>> = async {
-			let grant: Option<Grant> = {
-				let query_bind_1 = run;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("authorization_execution"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("run_id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.to_string(PostgresQueryBuilder),
-				)
-				// A worker learns a Run's Tenant from its grant (#265).
-				.fetch_optional(self.store.pool.in_scope(&TenancyScope::Deployment(
-					DeploymentScopeReason::RunTenant,
-				)))
-				.await?
-			};
-			Ok(grant)
-		}
-		.await;
-		result
-			.map(|grant| grant.map(Into::into))
-			.map_err(Into::into)
+		// A worker learns a Run's Tenant from its grant (#265).
+		Grant::lookup(
+			self.store
+				.pool
+				.in_scope(&TenancyScope::Deployment(DeploymentScopeReason::RunTenant)),
+			run,
+		)
+		.await
+		.map(|grant| grant.map(Into::into))
+		.map_err(Into::into)
 	}
 }
 
 #[async_trait]
-impl ExecutionGrantSession for GrantScope<'_> {
+impl<const NOWAIT: bool> ExecutionGrantSession for GrantSession<'_, NOWAIT> {
 	fn identity(&self) -> ExecutionPrincipal {
 		ExecutionPrincipal {
 			tenant: self.access.identity.tenant.clone(),
@@ -185,57 +187,24 @@ impl ExecutionGrantSession for GrantScope<'_> {
 				aidash_application::ports::accounts::Recheck::Online,
 			)
 			.await?;
-			let current: Grant = {
-				let query_bind_1 = run;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(Asterisk)
-						.from(Alias::new("authorization_execution"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("run_id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
+			let mut select = Grant::select(run);
+			select.lock(LockType::Share);
+			if NOWAIT {
+				select.lock_behavior(LockBehavior::Nowait);
+			}
+			crate::database::native::query_as(&select.to_string(PostgresQueryBuilder))
 				.fetch_one(&mut **self.access.tx)
-				.await?
-			};
-			Ok(current)
+				.await
 		}
 		.await;
 		result.map(Into::into).map_err(Into::into)
 	}
 	async fn optional_grant(&mut self, run: Uuid) -> Result<Option<ExecutionGrant>> {
-		let result: NativeResult<Option<Grant>> = async {
-			let grant: Option<Grant> = {
-				let query_bind_1 = run;
-				crate::database::native::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("authorization_execution"))
-						.and_where(
-							reinhardt::query::SimpleExpr::from(Expr::col(Alias::new("run_id"))).eq(
-								SimpleExpr::CustomWithExpr(
-									"(?)".to_owned(),
-									vec![Expr::value(query_bind_1.to_owned()).into()],
-								),
-							),
-						)
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_optional(&mut **self.access.tx)
-				.await?
-			};
-			Ok(grant)
-		}
-		.await;
-		result
+		let mut select = Grant::select(run);
+		select.lock(LockType::Share);
+		crate::database::native::query_as::<Grant>(&select.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **self.access.tx)
+			.await
 			.map(|grant| grant.map(Into::into))
 			.map_err(Into::into)
 	}
