@@ -102,6 +102,8 @@ pub fn url_patterns() -> UnifiedRouter {
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::kanban)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
+			.endpoint(management::reports)
+			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::set_thread_visibility)
 			.with_route_middleware(AccessBoundary::authenticated().with_visibility())
 			.endpoint(management::thread_list)

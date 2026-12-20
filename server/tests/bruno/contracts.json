@@ -70855,6 +70855,275 @@
     "uuid_parameters": []
   },
   {
+    "json": false,
+    "method": "GET",
+    "name": "node-reports",
+    "path": "/api/nodes/{node}/reports",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "KanbanColumnCounts": {
+            "additionalProperties": false,
+            "description": "Kanban column counts computed directly via [`CardState::column`] so Reports\nand Kanban never duplicate column precedence (#1868, ADR 0238 Section 5.6).",
+            "properties": {
+              "doing": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ended": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "planning": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "stuck": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "your_turn": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["planning", "your_turn", "doing", "stuck", "ended"],
+            "type": "object"
+          },
+          "QueueOutcomeCounts": {
+            "additionalProperties": false,
+            "description": "Work Queue progress counts separating completed, failed (including Fold\nconflicts), and cancelled items while preserving `done` for backward\ncompatibility (`done == completed + failed + cancelled`) (#1902).",
+            "properties": {
+              "cancelled": {
+                "default": 0,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completed": {
+                "default": 0,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "done": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failed": {
+                "default": 0,
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "left": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "running": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": ["done", "running", "left"],
+            "type": "object"
+          },
+          "ReportSnapshot": {
+            "additionalProperties": false,
+            "description": "Deterministic, model-free viewer-scoped snapshot of work, settlements,\nwaits, taint markers, stopped work, Work Queue counts, and Kanban columns\nconsumed by Conductor and Reports (#1868, #1902, ADR 0238 Section 5.6).",
+            "properties": {
+              "kanban_columns": {
+                "$ref": "#/components/schemas/KanbanColumnCounts"
+              },
+              "queue_counts": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/QueueOutcomeCounts"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              },
+              "rollup": {
+                "$ref": "#/components/schemas/WorkRollupSnapshot"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/ViewerProjectionScope"
+              },
+              "stopped": {
+                "items": {
+                  "$ref": "#/components/schemas/StoppedWorkSummary"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["scope", "rollup", "kanban_columns", "stopped"],
+            "type": "object"
+          },
+          "RetryClass": {
+            "description": "Failure-time retry classification. Whether a retry is allowed *now* is still\ncomputed at resume time into [`super::AuthorizedResume`].",
+            "enum": [
+              "same_goal_eligible",
+              "requires_goal_or_plan_change",
+              "requires_human",
+              "never"
+            ],
+            "type": "string"
+          },
+          "StoppedWorkSummary": {
+            "additionalProperties": false,
+            "description": "Viewer-authorized summary of a stopped or failed Task surfaced by Reports\nusing only tier-3 safe public codes (#1736, #1868, ADR 0238).",
+            "properties": {
+              "failure_public_code": {
+                "default": null,
+                "type": ["string", "null"]
+              },
+              "retry_class": {
+                "$ref": "#/components/schemas/RetryClass"
+              },
+              "tainted": {
+                "default": false,
+                "type": "boolean"
+              },
+              "task_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "thread_id": {
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": ["task_id", "thread_id", "retry_class"],
+            "type": "object"
+          },
+          "ViewerProjectionScope": {
+            "additionalProperties": false,
+            "description": "Authorization context enforced by `server`/`aidash-application` before\ncalling [`build_rollup`]. Keeping viewer, placement, and policy revision\nexplicit prevents silently merging rows across authorization scopes.",
+            "properties": {
+              "placement_scope": {
+                "type": "string"
+              },
+              "policy_revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "silent_nodes": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "default": {},
+                "description": "Unreachable Nodes omitted from visibility under ADR 0133.",
+                "type": "object"
+              },
+              "viewer_id": {
+                "type": "string"
+              }
+            },
+            "required": ["viewer_id", "placement_scope", "policy_revision"],
+            "type": "object"
+          },
+          "WorkRollupSnapshot": {
+            "additionalProperties": false,
+            "description": "Authoritative deterministic status rollup shared across Conductor, Kanban,\nand the built-in Reports App API (#1868, #1902).",
+            "properties": {
+              "abandoned": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "cancelled": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "completed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "failed": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "historical_failed_attempts": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "running": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "silent_nodes": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "default": {},
+                "type": "object"
+              },
+              "tainted": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "total": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_on_person": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "waiting_on_system": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "total",
+              "running",
+              "waiting_on_person",
+              "waiting_on_system",
+              "completed",
+              "failed",
+              "cancelled",
+              "abandoned",
+              "tainted",
+              "historical_failed_attempts"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ReportSnapshot"
+        }
+      }
+    },
+    "source": "server/src/apps/workspaces/views/management.rs",
+    "uuid_parameters": []
+  },
+  {
     "json": true,
     "method": "PUT",
     "name": "node-thread-visibility-update",

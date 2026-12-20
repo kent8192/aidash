@@ -1056,15 +1056,18 @@ def render():
                 path=path.replace("{id}", "{{thread_id}}"), headers=SUBJECT,
                 checks="expect(res.getBody().conducted).to.equal(false); expect(res.getBody().conductor).to.equal(null); expect(res.getBody().participants).to.deep.equal([]);")
             continue
-        if route["name"] in {"node-kanban", "node-thread-visibility-update"}:
+        if route["name"] in {"node-kanban", "node-reports", "node-thread-visibility-update"}:
             uri = path.replace("{node}", "{{tenant_node}}")
             body = '{"node_readable":false}' if method == "PUT" else None
             add(endpoint, "Anonymous request is rejected", 401, path=uri, body=body)
             add(endpoint, "Deployment credentials cannot read Tenant content or change its visibility",
                 403, path=uri, headers=DEPLOYMENT_ADMINISTRATOR, body=body)
-            if method == "GET":
+            if route["name"] == "node-kanban":
                 add(endpoint, "Members can read a page in every column", 200, path=uri, headers=SUBJECT,
                     checks='for(const column of ["planning","your_turn","doing","stuck","ended"]){expect(res.getBody()[column].cards).to.be.an("array");}')
+            elif route["name"] == "node-reports":
+                add(endpoint, "Members can read the viewer-scoped Node report snapshot", 200, path=uri, headers=SUBJECT,
+                    checks='expect(res.getBody().rollup).to.be.an("object"); expect(res.getBody().kanban_columns).to.be.an("object"); expect(res.getBody().stopped).to.be.an("array");')
             else:
                 add(endpoint, "An incomplete visibility setting is refused", 422,
                     path=uri, headers=SUBJECT, body="{}")

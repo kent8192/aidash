@@ -806,6 +806,310 @@ fn batch_waivers_are_atomic_and_goal_rewrite_rejects_whitespace_only_change() {
 	assert_eq!(res, Err(ResumeDenied::InvalidGoalRewrite));
 }
 
+#[test]
+fn queue_outcome_counts_separate_failed_fold_conflict_and_cancelled() {
+	use crate::topology::work_queue::QueueItemStatus;
+
+	// #1902 acceptance check: 4 failed + 1 fold conflict + 1 cancelled = 6 done, 5 failed, 1 cancelled, 0 completed.
+	let counts = summarize_queue_items([
+		QueueItemStatus::Failed,
+		QueueItemStatus::Failed,
+		QueueItemStatus::Failed,
+		QueueItemStatus::Failed,
+		QueueItemStatus::FoldConflict,
+		QueueItemStatus::Cancelled,
+	]);
+	assert_eq!(
+		counts,
+		QueueOutcomeCounts {
+			done: 6,
+			completed: 0,
+			failed: 5,
+			cancelled: 1,
+			running: 0,
+			left: 0,
+		}
+	);
+	assert_eq!(
+		counts.done,
+		counts.completed + counts.failed + counts.cancelled
+	);
+
+	let mixed = summarize_queue_items([
+		QueueItemStatus::Completed,
+		QueueItemStatus::Failed,
+		QueueItemStatus::FoldConflict,
+		QueueItemStatus::Cancelled,
+		QueueItemStatus::Running,
+		QueueItemStatus::Pending,
+		QueueItemStatus::WaitingOutage,
+		QueueItemStatus::NeedsReconciliation,
+	]);
+	assert_eq!(
+		mixed,
+		QueueOutcomeCounts {
+			done: 4,
+			completed: 1,
+			failed: 2,
+			cancelled: 1,
+			running: 1,
+			left: 3,
+		}
+	);
+
+	// Legacy JSON payloads omitting completed/failed/cancelled still deserialize cleanly.
+	let legacy: QueueOutcomeCounts =
+		serde_json::from_str(r#"{"done": 2, "running": 1, "left": 3}"#).unwrap();
+	assert_eq!(legacy.done, 2);
+	assert_eq!(legacy.completed, 0);
+	assert_eq!(legacy.failed, 0);
+	assert_eq!(legacy.cancelled, 0);
+	assert_eq!(legacy.running, 1);
+	assert_eq!(legacy.left, 3);
+}
+
+#[test]
+fn task_and_queue_classifiers_preserve_retried_success_and_logical_failures() {
+	use crate::{entities::TaskStatus, topology::work_queue::QueueItemStatus};
+
+	let completed_outcome = SettlementOutcome::RunAttempt {
+		task_id: Uuid::new_v4(),
+		run_id: Uuid::new_v4(),
+		attempt_id: AttemptId::new(),
+		disposition: RunDisposition::Completed { verdict_ref: None },
+	};
+	let failed_auth_outcome = SettlementOutcome::RunAttempt {
+		task_id: Uuid::new_v4(),
+		run_id: Uuid::new_v4(),
+		attempt_id: AttemptId::new(),
+		disposition: RunDisposition::Failed {
+			failure: BoundaryFailure::Authority(ForbiddenReason::ReadRecheckFailed),
+		},
+	};
+	let could_not_outcome = SettlementOutcome::RunAttempt {
+		task_id: Uuid::new_v4(),
+		run_id: Uuid::new_v4(),
+		attempt_id: AttemptId::new(),
+		disposition: RunDisposition::CouldNot {
+			reason: reason("Missing prerequisite"),
+		},
+	};
+	let impossible_outcome = SettlementOutcome::RunAttempt {
+		task_id: Uuid::new_v4(),
+		run_id: Uuid::new_v4(),
+		attempt_id: AttemptId::new(),
+		disposition: RunDisposition::GoalImpossible {
+			verdict_ref: Uuid::new_v4(),
+		},
+	};
+	let cancelled_outcome = SettlementOutcome::RunAttempt {
+		task_id: Uuid::new_v4(),
+		run_id: Uuid::new_v4(),
+		attempt_id: AttemptId::new(),
+		disposition: RunDisposition::Cancelled {
+			reason: CancelReason::RequesterCancelled,
+		},
+	};
+
+	assert_eq!(
+		current_state_from_task_and_settlement(
+			TaskStatus::Completed,
+			false,
+			false,
+			Some(&completed_outcome)
+		),
+		CurrentWorkState::Completed
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(
+			TaskStatus::Running,
+			false,
+			false,
+			Some(&failed_auth_outcome)
+		),
+		CurrentWorkState::Running
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(TaskStatus::Running, true, true, None),
+		CurrentWorkState::WaitingOnPerson
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(TaskStatus::Running, false, true, None),
+		CurrentWorkState::WaitingOnSystem
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(TaskStatus::Blocked, false, false, None),
+		CurrentWorkState::WaitingOnSystem
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(
+			TaskStatus::Completed,
+			false,
+			false,
+			Some(&could_not_outcome)
+		),
+		CurrentWorkState::Failed
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(
+			TaskStatus::Completed,
+			false,
+			false,
+			Some(&impossible_outcome)
+		),
+		CurrentWorkState::Failed
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(
+			TaskStatus::Completed,
+			false,
+			false,
+			Some(&cancelled_outcome)
+		),
+		CurrentWorkState::Cancelled
+	);
+	assert_eq!(
+		current_state_from_task_and_settlement(TaskStatus::Abandoned, false, false, None),
+		CurrentWorkState::Abandoned
+	);
+
+	assert!(is_failed_settlement(&failed_auth_outcome));
+	assert!(is_failed_settlement(&could_not_outcome));
+	assert!(is_failed_settlement(&impossible_outcome));
+	assert!(!is_failed_settlement(&completed_outcome));
+	assert!(!is_failed_settlement(&cancelled_outcome));
+	assert_eq!(
+		settlement_failure_public_code(&failed_auth_outcome),
+		Some("authority.denied")
+	);
+	assert_eq!(settlement_failure_public_code(&could_not_outcome), None);
+	assert_eq!(settlement_failure_public_code(&completed_outcome), None);
+
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::FoldConflict),
+		CurrentWorkState::Failed
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::NeedsReconciliation),
+		CurrentWorkState::WaitingOnSystem
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::WaitingOutage),
+		CurrentWorkState::WaitingOnSystem
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::Pending),
+		CurrentWorkState::WaitingOnSystem
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::Running),
+		CurrentWorkState::Running
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::Completed),
+		CurrentWorkState::Completed
+	);
+	assert_eq!(
+		current_state_from_queue_item(QueueItemStatus::Cancelled),
+		CurrentWorkState::Cancelled
+	);
+}
+
+#[test]
+fn report_snapshot_reuses_kanban_card_column_precedence() {
+	use crate::{entities::TaskStatus, threads::kanban::CardState};
+
+	let cards = [
+		CardState {
+			conducted: true,
+			closed: false,
+			root: TaskStatus::Open,
+			root_paused: false,
+			waiting_for_person: false,
+			has_team: false,
+		}, // Planning
+		CardState {
+			conducted: true,
+			closed: false,
+			root: TaskStatus::Failed,
+			root_paused: true,
+			waiting_for_person: true,
+			has_team: true,
+		}, // YourTurn beats Stuck
+		CardState {
+			conducted: false,
+			closed: false,
+			root: TaskStatus::Running,
+			root_paused: false,
+			waiting_for_person: false,
+			has_team: false,
+		}, // Doing
+		CardState {
+			conducted: true,
+			closed: false,
+			root: TaskStatus::Running,
+			root_paused: true,
+			waiting_for_person: false,
+			has_team: true,
+		}, // Stuck
+		CardState {
+			conducted: true,
+			closed: true,
+			root: TaskStatus::Failed,
+			root_paused: true,
+			waiting_for_person: true,
+			has_team: true,
+		}, // Ended beats YourTurn and Stuck
+	];
+	let scope = ViewerProjectionScope {
+		viewer_id: "alice".into(),
+		placement_scope: "node:default".into(),
+		policy_revision: 7,
+		silent_nodes: BTreeMap::from([("peer-b".into(), 1)]),
+	};
+	let projection = ScopedWorkProjection::new(
+		scope.clone(),
+		vec![WorkItemRollupInput {
+			current_state: CurrentWorkState::Completed,
+			tainted: false,
+			historical_failed_attempts: 1,
+		}],
+	)
+	.unwrap();
+	let stopped = vec![StoppedWorkSummary {
+		task_id: Uuid::new_v4(),
+		thread_id: Uuid::new_v4(),
+		failure_public_code: Some("authority.denied".into()),
+		retry_class: RetryClass::RequiresHuman,
+		tainted: true,
+	}];
+	let queue_counts = Some(QueueOutcomeCounts {
+		done: 6,
+		completed: 0,
+		failed: 5,
+		cancelled: 1,
+		running: 0,
+		left: 0,
+	});
+	let snapshot = build_report_snapshot(&projection, &cards, stopped.clone(), queue_counts);
+	assert_eq!(snapshot.scope, scope);
+	assert_eq!(snapshot.rollup.completed, 1);
+	assert_eq!(snapshot.rollup.failed, 0);
+	assert_eq!(snapshot.rollup.historical_failed_attempts, 1);
+	assert_eq!(
+		snapshot.kanban_columns,
+		KanbanColumnCounts {
+			planning: 1,
+			your_turn: 1,
+			doing: 1,
+			stuck: 1,
+			ended: 1,
+		}
+	);
+	assert_eq!(snapshot.stopped, stopped);
+	assert_eq!(snapshot.queue_counts, queue_counts);
+}
+
 proptest! {
 	/// Arbitrary derivation chains (including Back Passes revisiting the same
 	/// logical task name) stay strictly acyclic and propagate confirmed taint

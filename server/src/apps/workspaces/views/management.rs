@@ -119,6 +119,15 @@ pub async fn kanban(
 	crate::http::json(service.kanban(actor, node, cursors).await)
 }
 
+#[get("/api/nodes/{node}/reports", name = "node-reports", auth = "protected")]
+pub async fn reports(
+	#[inject] service: Depends<crate::apps::identity::services::reports::ReportsService>,
+	#[inject] actor: Actor,
+	Path(node): Path<String>,
+) -> ViewResult<Response> {
+	crate::http::json(service.node_report(actor, node).await)
+}
+
 #[reinhardt::put(
 	"/api/nodes/{node}/thread-visibility",
 	name = "node-thread-visibility-update",

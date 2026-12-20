@@ -16,7 +16,6 @@ use aidash_domain::threads::playbooks::{
 	FilledSeat, PendingTask, PendingTaskStatus, PlaybookItem, PlaybookUse, PlaybookView,
 	SeatAssignment,
 };
-use aidash_domain::topology::work_queue::QueueItemStatus;
 use aidash_domain::{
 	Message, Task,
 	topology::task_plan::{
@@ -324,6 +323,15 @@ pub(crate) async fn subnode_name(
 		.find_map(|(name, id)| (id == subnode).then_some(name)))
 }
 
+/// Read the committed Task Plan and its Subnode thread map for `thread`.
+pub(crate) async fn stored_plan_and_subnodes(
+	tx: &mut dyn TransactionExecutor,
+	thread: Uuid,
+) -> Result<(ActivePlan, BTreeMap<String, Uuid>)> {
+	let state = stored(tx, thread).await?;
+	Ok((state.plan, state.subnodes))
+}
+
 /// The Subnode Threads of the Task Plan on `thread`.
 pub(crate) async fn subnode_threads(
 	tx: &mut dyn TransactionExecutor,
@@ -411,26 +419,14 @@ fn task_activities(
 			// Work returned and items settled change the team, not the entry.
 			last_change_at = last_change_at.max(team.runtime.last_change_at);
 			if !team.runtime.queues.is_empty() {
-				let mut progress = QueueProgress {
-					done: 0,
-					running: 0,
-					left: 0,
-				};
-				for item in team
-					.runtime
-					.queues
-					.values()
-					.flat_map(|queue| queue.state.items.values())
-				{
-					if item.status.is_terminal() {
-						progress.done += 1;
-					} else if matches!(item.status, QueueItemStatus::Running) {
-						progress.running += 1;
-					} else {
-						progress.left += 1;
-					}
-				}
-				queue = Some(progress);
+				let counts = aidash_domain::settlement::summarize_queue_items(
+					team.runtime
+						.queues
+						.values()
+						.flat_map(|queue| queue.state.items.values())
+						.map(|item| item.status),
+				);
+				queue = Some(QueueProgress::from(counts));
 			}
 		}
 		tasks.push(PlanTaskActivity {
@@ -786,6 +782,7 @@ async fn member_details(
 pub(crate) struct TaskPlanSnapshot {
 	playbooks: Option<PlaybookView>,
 	pub(crate) unconfirmed: bool,
+	pub(crate) settlement_rollup: aidash_domain::settlement::WorkRollupSnapshot,
 	#[serde(flatten)]
 	fields: BTreeMap<String, Value>,
 }
@@ -1083,6 +1080,54 @@ async fn view_state(
 		projection.fields.insert("open_disputes".into(), json!([]));
 	}
 	projection.set_activity(activity);
+	let node_label = access
+		.node
+		.as_ref()
+		.map(ToString::to_string)
+		.unwrap_or_else(|| access.node_id.clone());
+	let mut rollup_items = Vec::new();
+	let mut silent_nodes = BTreeMap::new();
+	if let Some(root) =
+		crate::apps::workspaces::repositories::conducted::latest_root(access, thread).await?
+	{
+		access.begin_row();
+		let root_outcome = access.task_visible(&root).await;
+		match access.classify_row(root_outcome).await? {
+			RowVisibility::Visible => {
+				let data = crate::apps::workspaces::repositories::reports::collect_card_projection(
+					access,
+					thread,
+					root,
+					owner,
+					true,
+					false,
+					true,
+					Some((&state.plan, &state.subnodes)),
+					Some(&teams),
+				)
+				.await?;
+				rollup_items = data.items;
+				silent_nodes = data.silent_nodes;
+			}
+			RowVisibility::Hidden => {}
+			RowVisibility::Unconfirmed(node) => {
+				silent_node.get_or_insert(node.clone());
+				*silent_nodes.entry(node).or_default() += 1;
+			}
+		}
+	}
+	if let Some(node) = &silent_node {
+		silent_nodes.entry(node.clone()).or_insert(1);
+		projection.unconfirmed = true;
+	}
+	let scope = aidash_domain::settlement::ViewerProjectionScope {
+		viewer_id: access.identity.subject.clone(),
+		placement_scope: format!("node:{node_label}"),
+		policy_revision: access.snapshot.revision,
+		silent_nodes,
+	};
+	let scoped = aidash_domain::settlement::ScopedWorkProjection::new(scope, rollup_items)?;
+	projection.settlement_rollup = aidash_domain::settlement::build_rollup(&scoped);
 	Ok((projection, silent_node))
 }
 
@@ -1178,6 +1223,7 @@ async fn project_with_status(
 		TaskPlanSnapshot {
 			playbooks,
 			unconfirmed: silent_node.is_some(),
+			settlement_rollup: aidash_domain::settlement::WorkRollupSnapshot::default(),
 			fields: serde_json::from_value(projection)?,
 		},
 		silent_node,
@@ -3470,6 +3516,7 @@ mod tests {
 		let mut snapshot = TaskPlanSnapshot {
 			playbooks: None,
 			unconfirmed: false,
+			settlement_rollup: aidash_domain::settlement::WorkRollupSnapshot::default(),
 			fields: BTreeMap::from([("plan".into(), json!(plan))]),
 		};
 		snapshot.set_activity(activity);

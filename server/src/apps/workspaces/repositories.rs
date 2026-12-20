@@ -18,6 +18,7 @@ pub(crate) mod goals;
 pub(crate) mod kanban;
 pub(crate) mod lineage;
 pub(crate) mod queue_limits;
+pub(crate) mod reports;
 pub(crate) mod scratch;
 pub(crate) mod team_search;
 pub(crate) mod topology;

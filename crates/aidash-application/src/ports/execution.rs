@@ -133,11 +133,43 @@ pub enum InferenceInterruption {
 }
 
 /// Work Queue progress of one Task Plan Task.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueueProgress {
 	pub done: u32,
+	#[serde(default)]
+	pub completed: u32,
+	#[serde(default)]
+	pub failed: u32,
+	#[serde(default)]
+	pub cancelled: u32,
 	pub running: u32,
 	pub left: u32,
+}
+
+impl From<aidash_domain::settlement::QueueOutcomeCounts> for QueueProgress {
+	fn from(counts: aidash_domain::settlement::QueueOutcomeCounts) -> Self {
+		Self {
+			done: counts.done,
+			completed: counts.completed,
+			failed: counts.failed,
+			cancelled: counts.cancelled,
+			running: counts.running,
+			left: counts.left,
+		}
+	}
+}
+
+impl From<QueueProgress> for aidash_domain::settlement::QueueOutcomeCounts {
+	fn from(progress: QueueProgress) -> Self {
+		Self {
+			done: progress.done,
+			completed: progress.completed,
+			failed: progress.failed,
+			cancelled: progress.cancelled,
+			running: progress.running,
+			left: progress.left,
+		}
+	}
 }
 
 /// What one Task Plan Task is doing and for how long (#1418 decision 6).

@@ -33,6 +33,13 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	contracts
 		.query::<_, aidash_domain::threads::kanban::Cursors>(document, views::management::kanban)?;
 	contracts.path(document, views::management::kanban, &["String"])?;
+	contracts.response::<_, aidash_domain::settlement::ReportSnapshot>(
+		document,
+		views::management::reports,
+		200,
+		"application/json",
+	)?;
+	contracts.path(document, views::management::reports, &["String"])?;
 	contracts.response::<_, super::management::ThreadVisibility>(
 		document,
 		views::management::set_thread_visibility,
