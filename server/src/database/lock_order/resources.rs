@@ -366,5 +366,5 @@ resources! {
 	DemoDataLoads = 3480 => "demo_data_loads",
 	Events = 3490 => "events",
 	RunInboxHeads = 3500 => "run_inbox_heads",
-	AdvisoryEventPublicationSequence = 3510 => "@event_publication_sequence 71003201",
+	AdvisoryEventPublicationSequence = 3510 => "@event_publication_sequence",
 }
