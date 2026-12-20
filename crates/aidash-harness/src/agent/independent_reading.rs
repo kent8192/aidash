@@ -107,8 +107,8 @@ fn narrow_file_read_spec(mut spec: ToolSpec, pages: &[(String, u32)]) -> ToolSpe
 		.filter(|s| !s.starts_with("Drive "))
 		.cloned()
 		.collect();
-	let has_drive = sources.iter().any(|s| s.starts_with("Drive "));
 	if let Some(params) = spec.parameters.as_object_mut() {
+		let mut allows_drive = false;
 		if let Some(props) = params.get_mut("properties").and_then(Value::as_object_mut) {
 			for forbidden in [
 				"attachment_id",
@@ -121,10 +121,10 @@ fn narrow_file_read_spec(mut spec: ToolSpec, pages: &[(String, u32)]) -> ToolSpe
 			] {
 				props.remove(forbidden);
 			}
-			if !has_drive {
-				props.remove("drive");
-				props.remove("pin_snapshot");
-			}
+			// Both node-qualified ("Drive <node>:<path>") and plain relative selectors
+			// can target a Node Drive file under ADR 0211, so keep `drive` and
+			// `pin_snapshot` expressible whenever the base tool supports Drive reads.
+			allows_drive = props.contains_key("drive");
 			props.insert(
 				"representation".into(),
 				json!({"type": "string", "enum": ["page_image"]}),
@@ -134,7 +134,7 @@ fn narrow_file_read_spec(mut spec: ToolSpec, pages: &[(String, u32)]) -> ToolSpe
 				json!({"type": "integer", "minimum": 1, "enum": page_nums}),
 			);
 			if !non_drive.is_empty() {
-				if has_drive {
+				if allows_drive {
 					props.insert(
 						"path".into(),
 						json!({"anyOf": [{"type": "string", "enum": non_drive}, {"type": "null"}]}),
@@ -142,12 +142,12 @@ fn narrow_file_read_spec(mut spec: ToolSpec, pages: &[(String, u32)]) -> ToolSpe
 				} else {
 					props.insert("path".into(), json!({"type": "string", "enum": non_drive}));
 				}
-			} else if has_drive {
+			} else {
 				props.remove("path");
 			}
 		}
 		let mut required = vec!["representation", "page"];
-		if !has_drive {
+		if !allows_drive && !non_drive.is_empty() {
 			required.push("path");
 		}
 		params.insert("required".into(), json!(required));
@@ -1224,7 +1224,22 @@ mod tests {
 					"path": {"type": "string"},
 					"file_id": {"type": "string"},
 					"attachment_id": {"type": "string"},
-					"drive": {"type": "object"},
+					"drive": {
+						"anyOf": [
+							{
+								"type": "object",
+								"properties": {
+									"node": {"type": "string"},
+									"path": {"type": "string"},
+									"version": {"type": ["integer", "null"]}
+								},
+								"required": ["node", "path"],
+								"additionalProperties": false
+							},
+							{"type": "null"}
+						]
+					},
+					"pin_snapshot": {"type": ["boolean", "null"]},
 					"scope": {"type": "string"},
 					"task": {"type": "string"},
 					"representation": {"type": "string"},
@@ -1380,12 +1395,26 @@ mod tests {
 			json!(["page_image"])
 		);
 		assert_eq!(
-			file_read_spec.parameters["properties"]["path"]["enum"],
-			json!(["docs/scan.pdf"])
+			file_read_spec.parameters["properties"]["path"],
+			json!({"anyOf": [{"type": "string", "enum": ["docs/scan.pdf"]}, {"type": "null"}]})
 		);
 		assert_eq!(
 			file_read_spec.parameters["properties"]["page"]["enum"],
 			json!([2])
+		);
+		assert!(
+			file_read_spec.parameters["properties"]
+				.get("drive")
+				.is_some()
+		);
+		assert!(
+			file_read_spec.parameters["properties"]
+				.get("pin_snapshot")
+				.is_some()
+		);
+		assert_eq!(
+			file_read_spec.parameters["required"],
+			json!(["representation", "page"])
 		);
 		assert!(
 			file_read_spec.parameters["properties"]
@@ -1785,5 +1814,143 @@ mod tests {
 			&run.context.independent_pages,
 			&malformed_prefix_media
 		));
+	}
+
+	#[tokio::test]
+	async fn plain_drive_selector_keeps_drive_and_pin_snapshot_in_offered_spec_and_completes_flow()
+	{
+		let plain_source = "bench1818/books/2oku-to-10oku.pdf";
+		let recorded_source = "Drive lucid-summit-is03dnoy:bench1818/books/2oku-to-10oku.pdf";
+		let entry = Uuid::from_u128(42);
+		let (tools, file_read, work_return, shell) = default_tools();
+		file_read.push_output(json!({
+			"status": "completed",
+			"selection": PageImageSelection {
+				visual: None,
+				thread_attachment: None,
+				page_image: "img-page-1".into(),
+				page: 1,
+				source_path: recorded_source.into(),
+				source_digest: "src-digest-1".into(),
+				drive_entry: Some(entry),
+				reference_document: None,
+			}
+		}));
+		work_return.push_output(json!({
+			"status": "reading_committed",
+			"released": true
+		}));
+
+		let mut run = isolated_run(RunState::Ready(ReadyState {}));
+		run.context.independent_pages = vec![(plain_source.into(), 1)];
+		let backend = TestBackend::new(&run, tools);
+		let token = run.lease_owner.unwrap();
+
+		// Turn 1: model receives narrowed tools and issues a Drive file_read conforming to the offered schema.
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Ok(ModelResponse {
+				tool_calls: vec![ToolCall {
+					id: "call-drive-read".into(),
+					name: "file_read".into(),
+					arguments: json!({
+						"drive": {"node": "lucid-summit-is03dnoy", "path": plain_source},
+						"pin_snapshot": true,
+						"representation": "page_image",
+						"page": 1
+					}),
+				}],
+				..Default::default()
+			}));
+		// Turn 2: model receives the accepted page image and commits work_return with the plain selector.
+		backend
+			.0
+			.infer_outcomes
+			.lock()
+			.unwrap()
+			.push_back(Ok(ModelResponse {
+				tool_calls: vec![ToolCall {
+					id: "call-commit".into(),
+					name: "work_return".into(),
+					arguments: json!({
+						"content": "Independent Drive page 1 transcription",
+						"independent_reading": {"source": plain_source, "page": 1}
+					}),
+				}],
+				..Default::default()
+			}));
+
+		// Advance through Ready -> Thinking -> ToolCall(file_read) -> Thinking(image delivered) -> ToolCall(work_return).
+		for _ in 0..10 {
+			if run.context.independent_pages.is_empty() {
+				break;
+			}
+			Executor::new(&backend)
+				.advance(&mut run, token, &mut NoVisibility)
+				.await
+				.unwrap();
+		}
+
+		let requests = backend.0.requests.lock().unwrap();
+		assert_eq!(requests.len(), 2);
+		let first_req = &requests[0];
+		let offered_names: Vec<_> = first_req.tools.iter().map(|t| t.name.as_str()).collect();
+		assert_eq!(offered_names, vec!["file_read", "work_return"]);
+
+		let spec = first_req
+			.tools
+			.iter()
+			.find(|t| t.name == "file_read")
+			.expect("file_read must be offered");
+		let props = spec.parameters["properties"].as_object().unwrap();
+		assert!(
+			props.contains_key("drive"),
+			"plain Drive selector must keep drive in offered file_read schema: {spec:?}"
+		);
+		assert!(
+			props.contains_key("pin_snapshot"),
+			"plain Drive selector must keep pin_snapshot in offered file_read schema: {spec:?}"
+		);
+		for forbidden in [
+			"attachment_id",
+			"file_id",
+			"scope",
+			"task",
+			"offset",
+			"max_bytes",
+			"snapshot_prefix",
+		] {
+			assert!(
+				!props.contains_key(forbidden),
+				"forbidden parameter {forbidden} must remain stripped"
+			);
+		}
+		assert_eq!(props["representation"]["enum"], json!(["page_image"]));
+		assert_eq!(props["page"]["enum"], json!([1]));
+		assert_eq!(
+			props["path"],
+			json!({"anyOf": [{"type": "string", "enum": [plain_source]}, {"type": "null"}]})
+		);
+		assert_eq!(
+			spec.parameters["required"],
+			json!(["representation", "page"]),
+			"path must not be required when drive is expressible"
+		);
+
+		assert_eq!(file_read.calls.lock().unwrap().len(), 1);
+		assert_eq!(work_return.calls.lock().unwrap().len(), 1);
+		assert!(shell.calls.lock().unwrap().is_empty());
+		assert!(
+			run.context
+				.accepted_page_images
+				.iter()
+				.any(|img| img.source_path == recorded_source
+					&& img.page == 1
+					&& img.drive_entry == Some(entry))
+		);
+		assert!(run.context.independent_pages.is_empty());
 	}
 }

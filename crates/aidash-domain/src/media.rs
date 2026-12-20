@@ -126,6 +126,17 @@ impl PageImageSelection {
 	pub fn matches_source(&self, required: &str) -> bool {
 		matches_page_image_source(&self.source_path, required)
 	}
+
+	/// Return whether two page image selections refer to the same original page.
+	pub fn same_page(&self, other: &Self) -> bool {
+		self.source_path == other.source_path
+			&& self.source_digest == other.source_digest
+			&& self.page == other.page
+			&& self.page_image == other.page_image
+			&& self.drive_entry == other.drive_entry
+			&& self.thread_attachment == other.thread_attachment
+			&& self.reference_document == other.reference_document
+	}
 }
 
 /// The Agent version a Reference Document belongs to.
@@ -321,6 +332,48 @@ mod tests {
 		}
 		assert!(!selection.matches_source("Drive node-b:bench1818/books/2oku-to-10oku.pdf"));
 		assert!(!selection.matches_source("bench1818/books/other.pdf"));
+	}
+
+	#[test]
+	fn same_page_enforces_all_canonical_page_identity_fields() {
+		let base = PageImageSelection {
+			visual: None,
+			thread_attachment: None,
+			page_image: "a".repeat(64),
+			page: 1,
+			source_path: "Drive node-a:bench1818/books/2oku-to-10oku.pdf".into(),
+			source_digest: "b".repeat(64),
+			drive_entry: Some(Uuid::from_u128(1)),
+			reference_document: None,
+		};
+		assert!(base.same_page(&base.clone()));
+
+		let mut diff_node = base.clone();
+		diff_node.source_path = "Drive node-b:bench1818/books/2oku-to-10oku.pdf".into();
+		assert!(!base.same_page(&diff_node));
+
+		let mut diff_entry = base.clone();
+		diff_entry.drive_entry = Some(Uuid::from_u128(2));
+		assert!(!base.same_page(&diff_entry));
+
+		let mut diff_source_digest = base.clone();
+		diff_source_digest.source_digest = "c".repeat(64);
+		assert!(!base.same_page(&diff_source_digest));
+
+		let mut diff_page_image = base.clone();
+		diff_page_image.page_image = "d".repeat(64);
+		assert!(!base.same_page(&diff_page_image));
+
+		let mut diff_page = base.clone();
+		diff_page.page = 2;
+		assert!(!base.same_page(&diff_page));
+
+		let mut diff_ref = base.clone();
+		diff_ref.reference_document = Some(ReferenceDocumentSource {
+			agent_id: "reader".into(),
+			agent_version: "1.0.0".into(),
+		});
+		assert!(!base.same_page(&diff_ref));
 	}
 
 	fn tool(

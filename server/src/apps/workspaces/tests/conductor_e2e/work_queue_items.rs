@@ -97,6 +97,7 @@ struct RouterPlan {
 	calls: BTreeMap<(String, Option<String>), u32>,
 	seen_prompts: BTreeMap<(String, Option<String>), Vec<String>>,
 	seen_tools: BTreeMap<(String, Option<String>), Vec<Vec<String>>>,
+	seen_tool_specs: BTreeMap<(String, Option<String>), Vec<Vec<Value>>>,
 }
 
 type SharedPlan = Arc<Mutex<RouterPlan>>;
@@ -238,6 +239,7 @@ fn install_router(scenario: &Scenario, plan: SharedPlan) {
 			));
 		}
 		let tools = tool_names(body);
+		let tool_specs = body["tools"].as_array().cloned().unwrap_or_default();
 		let (messages_text, last_user_text) = extract_messages(body);
 		let mut plan = plan.lock().unwrap();
 		if tools.is_empty() && messages_text.contains("You judge whether a task") {
@@ -292,7 +294,11 @@ fn install_router(scenario: &Scenario, plan: SharedPlan) {
 			.entry(key.clone())
 			.or_default()
 			.push(messages_text);
-		plan.seen_tools.entry(key).or_default().push(tools);
+		plan.seen_tools.entry(key.clone()).or_default().push(tools);
+		plan.seen_tool_specs
+			.entry(key)
+			.or_default()
+			.push(tool_specs);
 		if let Some(item_id) = item_id {
 			if let Some(next) = plan
 				.item_seats
@@ -4065,6 +4071,769 @@ async fn goal_judge_propagates_provider_errors_once_and_retries_only_invalid_jso
 			);
 		}
 	}
+}
+
+const DRIVE_FIXTURE_PNG: &[u8] = include_bytes!("../../../execution/tests/support/media/pixel.png");
+
+fn parallel_drive_reading_topology(evidence_requirements: Value) -> Value {
+	json!({
+		"participants": [
+			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits Drive page items to the queue"},
+			{"id": "left", "agent": "left-reader@1.0.0", "why": "Performs the first isolated Drive page reading"},
+			{"id": "right", "agent": "right-reader@1.0.0", "why": "Performs the second isolated Drive page reading"},
+			{"id": "merger", "agent": "research@1.0.0", "why": "Combines both released readings and passes to collector"},
+			{"id": "collector", "agent": "research@1.0.0", "why": "Collects completed Drive pages for Conductor"}
+		],
+		"threads": [
+			{"id": "feed-left", "participants": ["feeder", "left"], "writers": ["feeder", "left"], "ask": [], "pass": [["feeder", "left"]], "why": "Feeder dispatches work to left"},
+			{"id": "feed-right", "participants": ["feeder", "right"], "writers": ["feeder", "right"], "ask": [], "pass": [["feeder", "right"]], "why": "Feeder dispatches work to right"},
+			{"id": "merge-left", "participants": ["left", "merger"], "writers": ["left", "merger"], "ask": [], "pass": [["left", "merger"]], "why": "Left passes after release to merger"},
+			{"id": "merge-right", "participants": ["right", "merger"], "writers": ["right", "merger"], "ask": [], "pass": [["right", "merger"]], "why": "Right passes after release to merger"},
+			{"id": "collect", "participants": ["merger", "collector"], "writers": ["merger", "collector"], "ask": [], "pass": [["merger", "collector"]], "why": "Merger delivers verified page to collector"}
+		],
+		"load_balancing": [{
+			"queue": PAGES_QUEUE,
+			"members": ["left", "right", "merger"],
+			"completion_criteria": "Independently read the Drive PDF page image and merge verified transcriptions.",
+			"evidence_requirements": evidence_requirements,
+			"why": "Verify isolated Drive page image readings before comparison"
+		}],
+		"entry_points": ["feeder"],
+		"exit_points": ["collector"],
+		"why_entry_exit": "Feeder enqueues Drive items and Collector returns merged results"
+	})
+}
+
+async fn register_vision_drive_readers(s: &Scenario) {
+	let f = &s.runtime;
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let tenant = TenantName::new("acme").unwrap();
+
+	let mut policy: PolicyBundle =
+		serde_json::from_value(common::policy(f.config.deployment.as_str())).unwrap();
+	aidash_application::registry::system::install_subjects(&mut policy, &address);
+	let mut policy = json!(policy);
+	policy["subjects"]["bob"] = json!({"kind": "user"});
+	for agent_id in ["left-reader", "right-reader"] {
+		policy["subjects"][aidash_server::domain::qualified_agent(&address, agent_id, "1.0.0")] =
+			json!({"kind": "agent", "node": address.node});
+	}
+	common::replace_policy(&f.store, "acme", policy).await;
+
+	let mut model = f.registry.get(&tenant, "model", "1.0.0").await.unwrap();
+	model.id = "vision-model".into();
+	model.binding_normalization = None;
+	model.config["modalities"] = json!(["text", "image"]);
+	model.config["media_routes"] = json!([{
+		"tag": "fixture/verified",
+		"formats": ["image/png"],
+		"source": "fixture",
+		"verified_at": Utc::now() - chrono::Duration::hours(1),
+		"expires_at": Utc::now() + chrono::Duration::hours(1)
+	}]);
+	let (status, registered) = common::post(&s.app, &s.token, "/api/registry", json!(model)).await;
+	assert_eq!(status, 200, "{registered}");
+
+	for (agent_id, seat) in [("left-reader", "left"), ("right-reader", "right")] {
+		let entry = json!({
+			"id": agent_id,
+			"version": "1.0.0",
+			"kind": "agent",
+			"name": {"en": agent_id},
+			"description": {"en": "Isolated Drive page image reader fixture"},
+			"capabilities": [],
+			"languages": ["en"],
+			"schema": {"type": "object"},
+			"config": {
+				"model": {"id": "vision-model", "version": "1.0.0"},
+				"instructions": format!("Your Participant id is {seat}."),
+				"bindings": [],
+				"remove_default": []
+			}
+		});
+		let (status, registered) = common::post(&s.app, &s.token, "/api/registry", entry).await;
+		assert_eq!(status, 200, "{registered}");
+	}
+
+	let approvals: Vec<_> = ["vision-model", "left-reader", "right-reader"]
+		.into_iter()
+		.map(|id| {
+			json!({
+				"entry": {"id": id, "version": "1.0.0"},
+				"expected_revision": 0,
+				"enabled": true
+			})
+		})
+		.collect();
+	let (status, approved) = common::post(
+		&s.app,
+		&s.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node": address.node, "approvals": approvals}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+}
+
+async fn upload_drive_pdf_with_cached_page_image(
+	s: &Scenario,
+	node: &NodeName,
+	drive_path: &str,
+	base_version: Value,
+	pdf_bytes: &[u8],
+	png_bytes: &[u8],
+) -> (String, String) {
+	let filename = drive_path.rsplit('/').next().unwrap_or("doc.pdf");
+	let upload = common::tus_upload(&s.app, &s.token, filename, "application/pdf", pdf_bytes).await;
+	let (status, body) = common::post(
+		&s.app,
+		&s.token,
+		&format!("/api/nodes/{node}/drive/uploads"),
+		json!({
+			"upload_id": upload,
+			"path": drive_path,
+			"base_version": base_version,
+			"index": false
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{body}");
+
+	let source_digest = aidash_server::capabilities::objects::digest(pdf_bytes);
+	let png_digest = aidash_server::capabilities::objects::digest(png_bytes);
+	let png_file_id =
+		common::tus_upload(&s.app, &s.token, "page-1.png", "image/png", png_bytes).await;
+
+	let cache_id = Uuid::new_v5(
+		&Uuid::NAMESPACE_OID,
+		format!("page_images\0acme\0{source_digest}").as_bytes(),
+	);
+	let mounted = json!({
+		"file_id": png_file_id,
+		"path": "page-1.png",
+		"digest": png_digest,
+		"size": png_bytes.len(),
+		"media_type": "image/png",
+		"scope": "references",
+		"provenance": {
+			"kind": "page_image",
+			"source": source_digest,
+			"page": 1,
+			"visual": {},
+			"page_count": 1,
+			"dpi": 150
+		}
+	});
+	let cache_data = json!({
+		"source": source_digest,
+		"images": {"1@150": mounted},
+		"page_count": 1
+	});
+	let expires_at = Utc::now() + chrono::Duration::hours(1);
+	let sql = Query::insert()
+		.into_table(Alias::new("core_records"))
+		.columns(
+			[
+				"id",
+				"tenant",
+				"owner",
+				"kind",
+				"state",
+				"revision",
+				"data",
+				"expires_at",
+			]
+			.map(Alias::new),
+		)
+		.values_panic([
+			Expr::value(cache_id),
+			Expr::value("acme"),
+			Expr::value("alice"),
+			Expr::value("page_images"),
+			Expr::value("ready"),
+			Expr::value(1_i64),
+			Expr::value(cache_data),
+			Expr::value(expires_at),
+		])
+		.to_string(PostgresQueryBuilder);
+	query(&sql)
+		.execute(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+
+	(source_digest, png_digest)
+}
+
+async fn run_tool_results(s: &Scenario, run_id: Uuid, tool: &str) -> Vec<Value> {
+	let sql = Query::select()
+		.column(Alias::new("result"))
+		.from(Alias::new("invocations"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run_id)))
+		.and_where(Expr::col("tool").eq(Expr::value(tool)))
+		.and_where(Expr::col("status").eq("COMPLETED"))
+		.and_where(Expr::col("result").is_not_null())
+		.to_string(PostgresQueryBuilder);
+	query_scalar(&sql)
+		.scalar_all(s.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap()
+}
+
+fn assert_isolated_plain_drive_file_read_spec(
+	specs: &[Value],
+	plain_source: &str,
+	expected_page: u32,
+	conforming_call: &Value,
+) {
+	let names: Vec<_> = specs
+		.iter()
+		.filter_map(|t| t["function"]["name"].as_str())
+		.collect();
+	assert_eq!(
+		names,
+		vec!["file_read", "work_return"],
+		"isolated reader must only receive file_read and work_return: {names:?}"
+	);
+	let file_read = specs
+		.iter()
+		.find(|t| t["function"]["name"] == "file_read")
+		.expect("file_read spec present");
+	let params = &file_read["function"]["parameters"];
+	let props = params["properties"]
+		.as_object()
+		.expect("file_read properties object");
+	assert!(
+		props.contains_key("drive"),
+		"plain Drive selector must keep drive in real offered file_read schema: {params}"
+	);
+	assert!(
+		props.contains_key("pin_snapshot"),
+		"plain Drive selector must keep pin_snapshot in real offered file_read schema: {params}"
+	);
+	for forbidden in [
+		"attachment_id",
+		"file_id",
+		"scope",
+		"task",
+		"offset",
+		"max_bytes",
+		"snapshot_prefix",
+	] {
+		assert!(
+			!props.contains_key(forbidden),
+			"forbidden file_read property {forbidden} must be stripped: {params}"
+		);
+	}
+	assert_eq!(props["representation"]["enum"], json!(["page_image"]));
+	assert_eq!(props["page"]["enum"], json!([expected_page]));
+	assert_eq!(
+		props["path"],
+		json!({"anyOf": [{"type": "string", "enum": [plain_source]}, {"type": "null"}]})
+	);
+	assert_eq!(
+		params["required"],
+		json!(["representation", "page"]),
+		"path must not be required when drive reads are expressible: {params}"
+	);
+
+	let validator = jsonschema::validator_for(params).expect("valid offered JSON schema");
+	assert!(
+		validator.is_valid(conforming_call),
+		"Drive file_read call must conform to real offered schema: call={conforming_call}, schema={params}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn plain_drive_independent_reading_offers_drive_schema_releases_once_and_passes_judge_evidence(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let plain_source = "bench1818/books/2oku-to-10oku.pdf";
+	let node = NodeName::derived("acme");
+	let recorded_source = format!("Drive {node}:{plain_source}");
+
+	let doc = parallel_drive_reading_topology(json!([
+		{
+			"kind": "independent_reading",
+			"source": plain_source,
+			"page": 1,
+			"participants": ["left", "right"]
+		},
+		{
+			"kind": "page_image",
+			"source": plain_source,
+			"page": 1,
+			"participant": "left"
+		}
+	]));
+
+	let drive_read_args = json!({
+		"drive": {"node": node.as_str(), "path": plain_source},
+		"pin_snapshot": true,
+		"representation": "page_image",
+		"page": 1
+	});
+	let mut plan = RouterPlan::new(
+		&["left", "right", "merger"],
+		&["feeder", "left", "right", "merger", "collector"],
+	);
+	plan.conductor = VecDeque::from([
+		call(
+			"goal_propose",
+			json!({"goal": "Independently read and verify Drive PDF page 1."}),
+		),
+		call("topology_apply", json!({"document": doc.to_string()})),
+		call(
+			"work_handoff",
+			json!({"instruction": "Process drive-ok-1."}),
+		),
+		call(
+			"human_request",
+			json!({"kind": "QUESTION", "prompt": "Hold Conductor until drive-ok-1 settles."}),
+		),
+		say("Drive page 1 verified and collected."),
+	]);
+	plan.members.insert(
+		"feeder".into(),
+		VecDeque::from([
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": "drive-ok-wave",
+					"final": true,
+					"items": [{
+						"item_id": "drive-ok-1",
+						"instruction": "Read Drive page 1 independently, merge, and deliver."
+					}]
+				}),
+			),
+			say("Feeder received drive-ok-wave result."),
+		]),
+	);
+	for (seat, text) in [
+		("left", "Left isolated transcription of page 1."),
+		("right", "Right isolated transcription of page 1."),
+	] {
+		plan.members.insert(
+			seat.into(),
+			VecDeque::from([
+				call("file_read", drive_read_args.clone()),
+				call(
+					"work_return",
+					json!({
+						"content": text,
+						"independent_reading": {"source": plain_source, "page": 1}
+					}),
+				),
+			]),
+		);
+		plan.item_seats.insert(
+			("drive-ok-1".into(), seat.into()),
+			VecDeque::from([call(
+				"pass",
+				json!({"content": format!("{seat} passed verified text.")}),
+			)]),
+		);
+	}
+	plan.item_seats.insert(
+		("drive-ok-1".into(), "merger".into()),
+		VecDeque::from([
+			call("pass", json!({"content": "Merged Drive page 1 reading."})),
+			call(
+				"pass",
+				json!({"content": "Merged Drive page 1 reading (final)."}),
+			),
+		]),
+	);
+	plan.members.insert(
+		"collector".into(),
+		VecDeque::from([call(
+			"work_return",
+			json!({"content": "Collected Drive page 1 reading."}),
+		)]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Box::pin(Scenario::open(&fixture, false, Vec::new())).await;
+	Box::pin(register_vision_drive_readers(&scenario)).await;
+	let (source_digest, png_digest) = Box::pin(upload_drive_pdf_with_cached_page_image(
+		&scenario,
+		&node,
+		plain_source,
+		json!("new"),
+		b"%PDF-1.4\n% same original page fixture\n",
+		DRIVE_FIXTURE_PNG,
+	))
+	.await;
+	install_router(&scenario, shared.clone());
+
+	let settled = Box::pin(tick_until_card(
+		&scenario,
+		"drive-ok-1 completes after isolated Drive readings",
+		400,
+		|c| {
+			let q = queue_summary(c, PAGES_QUEUE);
+			q["completed"] == 1 && q["running"] == 0
+		},
+	))
+	.await;
+	let rec = item_record(&settled, PAGES_QUEUE, "drive-ok-1");
+	assert_eq!(rec["status"], "completed", "{rec}");
+
+	let (_, runs) = Box::pin(item_runs_and_tasks(&scenario, PAGES_QUEUE, "drive-ok-1")).await;
+	let mut released_flags = Vec::new();
+	for agent_id in ["left-reader", "right-reader"] {
+		let reader_run = runs
+			.iter()
+			.find(|r| r.agent_id == agent_id)
+			.unwrap_or_else(|| panic!("missing run for {agent_id}"));
+		assert!(
+			reader_run.context.independent_pages.is_empty(),
+			"{agent_id} must be released after matching Drive page commits"
+		);
+		let commits = run_tool_results(&scenario, reader_run.id, "work_return").await;
+		let commit = commits
+			.iter()
+			.find(|r| r["status"] == "reading_committed")
+			.unwrap_or_else(|| panic!("missing reading_committed for {agent_id}: {commits:?}"));
+		released_flags.push(commit["released"].as_bool().unwrap());
+	}
+	assert_eq!(
+		released_flags.iter().filter(|&&r| r).count(),
+		1,
+		"matching original Drive page must release isolation exactly once: {released_flags:?}"
+	);
+	assert_eq!(
+		released_flags.iter().filter(|&&r| !r).count(),
+		1,
+		"first reader must wait until second reader commits: {released_flags:?}"
+	);
+
+	{
+		let guard = shared.lock().unwrap();
+		for seat in ["left", "right"] {
+			let isolated_specs = &guard.seen_tool_specs[&(seat.into(), None)][0];
+			assert_isolated_plain_drive_file_read_spec(
+				isolated_specs,
+				plain_source,
+				1,
+				&drive_read_args,
+			);
+			assert_eq!(
+				guard
+					.calls
+					.get(&(seat.into(), Some("drive-ok-1".into())))
+					.copied()
+					.unwrap_or(0),
+				1,
+				"{seat} must receive its deferred work notice exactly once after release"
+			);
+		}
+		assert_eq!(
+			guard
+				.item_judge_calls
+				.get("drive-ok-1")
+				.copied()
+				.unwrap_or(0),
+			1,
+			"judge must run once when both Drive PageImage and IndependentReading pass"
+		);
+		let judge_input = guard
+			.item_judge_inputs
+			.get("drive-ok-1")
+			.expect("judge input captured");
+		let checks = judge_input["aidash_item_evidence"]["checks"]
+			.as_array()
+			.expect("checks array");
+		assert_eq!(checks.len(), 2, "{checks:?}");
+		for check in checks {
+			assert_eq!(check["satisfied"], true, "check must pass: {check}");
+		}
+		let page_images = judge_input["aidash_item_evidence"]["page_images"]
+			.as_array()
+			.expect("page_images array");
+		assert!(
+			page_images.iter().any(|img| {
+				img["participant"] == "left"
+					&& img["source"] == recorded_source
+					&& img["page"] == 1
+					&& img["source_digest"] == source_digest
+					&& img["image_digest"] == png_digest
+			}),
+			"judge evidence must preserve Drive-prefixed source_path and digests: {page_images:?}"
+		);
+		let first_readings = judge_input["transcript"]["first_readings"]
+			.as_array()
+			.expect("first_readings");
+		assert_eq!(first_readings.len(), 2, "{first_readings:?}");
+	}
+
+	Box::pin(wait_and_answer_human(
+		&scenario,
+		"Hold Conductor until drive-ok-1 settles.",
+		"Proceed",
+	))
+	.await;
+	let completed = Box::pin(scenario.until(RunPhase::Completed)).await;
+	assert!(completed.error.is_none(), "{:?}", completed.error);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn plain_drive_independent_reading_with_distinct_drive_entries_keeps_isolation_and_withholds_notices(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let plain_source = "bench1818/books/2oku-to-10oku.pdf";
+	let node = NodeName::derived("acme");
+
+	let doc = parallel_drive_reading_topology(json!([
+		{
+			"kind": "independent_reading",
+			"source": plain_source,
+			"page": 1,
+			"participants": ["left", "right"]
+		}
+	]));
+
+	let left_read_args = json!({
+		"drive": {"node": node.as_str(), "path": plain_source, "version": 1},
+		"representation": "page_image",
+		"page": 1
+	});
+	let right_read_args = json!({
+		"drive": {"node": node.as_str(), "path": plain_source, "version": 2},
+		"representation": "page_image",
+		"page": 1
+	});
+
+	let mut plan = RouterPlan::new(
+		&["left", "right", "merger"],
+		&["feeder", "left", "right", "merger", "collector"],
+	);
+	plan.conductor = VecDeque::from([
+		call(
+			"goal_propose",
+			json!({"goal": "Keep readers isolated when Drive entries disagree."}),
+		),
+		call("topology_apply", json!({"document": doc.to_string()})),
+		call(
+			"work_handoff",
+			json!({"instruction": "Process drive-mismatch-1."}),
+		),
+		call(
+			"human_request",
+			json!({"kind": "QUESTION", "prompt": "Hold Conductor while mismatch stays isolated."}),
+		),
+		say("Done."),
+	]);
+	plan.members.insert(
+		"feeder".into(),
+		VecDeque::from([
+			call(
+				"queue_enqueue",
+				json!({
+					"queue": PAGES_QUEUE,
+					"wave": "drive-mismatch-wave",
+					"final": true,
+					"items": [{
+						"item_id": "drive-mismatch-1",
+						"instruction": "Read Drive page 1 independently and compare."
+					}]
+				}),
+			),
+			say("Feeder finished."),
+		]),
+	);
+	plan.members.insert(
+		"left".into(),
+		VecDeque::from([
+			call("file_read", left_read_args.clone()),
+			call(
+				"work_return",
+				json!({
+					"content": "Left transcription from Drive v1.",
+					"independent_reading": {"source": plain_source, "page": 1}
+				}),
+			),
+		]),
+	);
+	plan.members.insert(
+		"right".into(),
+		VecDeque::from([
+			call("file_read", right_read_args.clone()),
+			call(
+				"work_return",
+				json!({
+					"content": "Right transcription from Drive v2.",
+					"independent_reading": {"source": plain_source, "page": 1}
+				}),
+			),
+		]),
+	);
+
+	let shared = Arc::new(Mutex::new(plan));
+	let scenario = Box::pin(Scenario::open(&fixture, false, Vec::new())).await;
+	Box::pin(register_vision_drive_readers(&scenario)).await;
+	Box::pin(upload_drive_pdf_with_cached_page_image(
+		&scenario,
+		&node,
+		plain_source,
+		json!("new"),
+		b"%PDF-1.4\n% drive version 1 fixture\n",
+		DRIVE_FIXTURE_PNG,
+	))
+	.await;
+	let mut png_v2 = DRIVE_FIXTURE_PNG.to_vec();
+	png_v2.extend_from_slice(b"v2");
+	Box::pin(upload_drive_pdf_with_cached_page_image(
+		&scenario,
+		&node,
+		plain_source,
+		json!(1),
+		b"%PDF-1.4\n% drive version 2 fixture\n",
+		&png_v2,
+	))
+	.await;
+	install_router(&scenario, shared.clone());
+
+	let committed_card = Box::pin(tick_until_card(
+		&scenario,
+		"both readers commit distinct Drive entries for drive-mismatch-1",
+		150,
+		|c| {
+			let rec = item_record(c, PAGES_QUEUE, "drive-mismatch-1");
+			rec["history"].as_array().is_some_and(|events| {
+				events
+					.iter()
+					.filter(|ev| ev["operation"] == "reading_committed")
+					.count() == 2
+			})
+		},
+	))
+	.await;
+
+	// Run extra settlement and worker passes to prove deferred notices remain withheld.
+	let tenant_scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
+	Box::pin(work_queue_settle_ready_items(
+		&scenario.runtime,
+		&tenant_scope,
+		scenario.thread,
+		false,
+	))
+	.await
+	.unwrap();
+	let worker = harness(&scenario);
+	for _ in 0..8 {
+		let _ = Box::pin(worker.worker_once()).await.unwrap();
+	}
+	Box::pin(work_queue_settle_ready_items(
+		&scenario.runtime,
+		&tenant_scope,
+		scenario.thread,
+		false,
+	))
+	.await
+	.unwrap();
+
+	let after_card = scenario.card().await;
+	let q = queue_summary(&after_card, PAGES_QUEUE);
+	assert_eq!(
+		q["completed"], 0,
+		"mismatched readings must not complete: {q}"
+	);
+	let rec = item_record(&after_card, PAGES_QUEUE, "drive-mismatch-1");
+	assert!(
+		rec["status"] != "completed",
+		"mismatched Drive readings must stay isolated or held: {rec}"
+	);
+	let _ = committed_card;
+
+	let (_, runs) = Box::pin(item_runs_and_tasks(
+		&scenario,
+		PAGES_QUEUE,
+		"drive-mismatch-1",
+	))
+	.await;
+	let left_run = runs
+		.iter()
+		.find(|r| r.agent_id == "left-reader")
+		.expect("left-reader run");
+	let right_run = runs
+		.iter()
+		.find(|r| r.agent_id == "right-reader")
+		.expect("right-reader run");
+
+	let left_entry = left_run
+		.context
+		.accepted_page_images
+		.last()
+		.and_then(|img| img.drive_entry)
+		.expect("left accepted Drive entry");
+	let right_entry = right_run
+		.context
+		.accepted_page_images
+		.last()
+		.and_then(|img| img.drive_entry)
+		.expect("right accepted Drive entry");
+	assert_ne!(
+		left_entry, right_entry,
+		"fixture must exercise two distinct Drive entries for the same plain relative path"
+	);
+
+	for (label, run) in [("left", left_run), ("right", right_run)] {
+		let commits = run_tool_results(&scenario, run.id, "work_return").await;
+		let commit = commits
+			.iter()
+			.find(|r| r["status"] == "reading_committed")
+			.unwrap_or_else(|| panic!("missing reading_committed for {label}: {commits:?}"));
+		assert_eq!(
+			commit["released"], false,
+			"{label} must NOT release isolation when Drive entries disagree: {commit}"
+		);
+		assert_eq!(
+			run.context.independent_pages,
+			vec![(plain_source.to_owned(), 1)],
+			"{label} must retain independent_pages isolation when Drive entries disagree"
+		);
+	}
+
+	let guard = shared.lock().unwrap();
+	for (seat, call_args) in [("left", &left_read_args), ("right", &right_read_args)] {
+		let isolated_specs = &guard.seen_tool_specs[&(seat.into(), None)][0];
+		assert_isolated_plain_drive_file_read_spec(isolated_specs, plain_source, 1, call_args);
+		assert_eq!(
+			guard
+				.calls
+				.get(&(seat.into(), Some("drive-mismatch-1".into())))
+				.copied()
+				.unwrap_or(0),
+			0,
+			"{seat} must NOT receive any comparison or deferred work notice when Drive entries disagree"
+		);
+	}
+	assert_eq!(
+		guard
+			.calls
+			.get(&("merger".into(), Some("drive-mismatch-1".into())))
+			.copied()
+			.unwrap_or(0),
+		0,
+		"merger must not run when readings disagree"
+	);
+	assert_eq!(
+		guard
+			.calls
+			.get(&("collector".into(), None))
+			.copied()
+			.unwrap_or(0),
+		0,
+		"collector must not receive anything when readings disagree"
+	);
 }
 
 #[path = "work_queue_delivery.rs"]

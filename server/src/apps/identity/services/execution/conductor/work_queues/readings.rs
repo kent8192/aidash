@@ -18,17 +18,48 @@ pub(super) fn pages(exec: &ItemExecution, who: &str) -> Vec<(String, u32)> {
 		.collect()
 }
 
-fn committed(exec: &ItemExecution, id: &str, source: &str, page: u32) -> bool {
-	exec.readings.iter().any(|r| {
+fn committed_reading<'a>(
+	exec: &'a ItemExecution,
+	id: &str,
+	source: &str,
+	page: u32,
+) -> Option<&'a FirstReading> {
+	let origin = exec
+		.participants
+		.get(id)
+		.and_then(ItemParticipant::source)?;
+	exec.readings.iter().find(|r| {
 		r.participant == id
 			&& r.image.matches_source(source)
 			&& r.image.page == page
-			&& exec
-				.participants
-				.get(id)
-				.and_then(ItemParticipant::source)
-				.as_ref() == Some(&r.origin)
+			&& r.origin == origin
 	})
+}
+
+fn committed(exec: &ItemExecution, id: &str, source: &str, page: u32) -> bool {
+	committed_reading(exec, id, source, page).is_some()
+}
+
+fn requirement_ready(
+	exec: &ItemExecution,
+	source: &str,
+	page: u32,
+	participants: &[String],
+) -> bool {
+	let mut original: Option<&aidash_domain::media::PageImageSelection> = None;
+	let mut runs = BTreeSet::new();
+	for id in participants {
+		let Some(reading) = committed_reading(exec, id, source, page) else {
+			return false;
+		};
+		if !runs.insert(reading.origin.run)
+			|| original.is_some_and(|other| !other.same_page(&reading.image))
+		{
+			return false;
+		}
+		original = Some(&reading.image);
+	}
+	original.is_some()
 }
 
 pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
@@ -38,9 +69,7 @@ pub(super) fn waiting(exec: &ItemExecution, who: &str) -> bool {
 				source,
 				page,
 				participants,
-			} => participants
-				.iter()
-				.any(|id| !committed(exec, id, source, *page)),
+			} => !requirement_ready(exec, source, *page, participants),
 			_ => false,
 		})
 }
@@ -175,172 +204,4 @@ pub(super) async fn release(access: &mut Access, run_id: Uuid) -> Result<()> {
 	.execute(&mut **access.tx)
 	.await?;
 	Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use aidash_domain::{
-		RecoveryState, RunControl, RunState, StateVersion, context::Context,
-		media::PageImageSelection, run_state::ReadyState,
-	};
-
-	fn drive_page(source_path: &str, page: u32, drive_entry: Uuid) -> PageImageSelection {
-		PageImageSelection {
-			visual: None,
-			thread_attachment: None,
-			page_image: format!("img-{page}"),
-			page,
-			source_path: source_path.into(),
-			source_digest: "src-digest".into(),
-			drive_entry: Some(drive_entry),
-			reference_document: None,
-		}
-	}
-
-	fn make_run(
-		task_id: Uuid,
-		independent_pages: Vec<(String, u32)>,
-		accepted_page_images: Vec<PageImageSelection>,
-	) -> Run {
-		let now = "2026-10-02T00:00:00Z".parse().unwrap();
-		Run {
-			id: Uuid::new_v4(),
-			task_id,
-			thread_id: Uuid::new_v4(),
-			node: "brave-otter-k3m9q2xa".parse().unwrap(),
-			home_node: "aidash://fixture".into(),
-			agent_id: "reader".into(),
-			agent_version: "1.0.0".into(),
-			state_version: StateVersion::default(),
-			state: RunState::Ready(ReadyState {}),
-			recovery: RecoveryState::default(),
-			control: RunControl::Active,
-			context: Context {
-				independent_pages,
-				accepted_page_images,
-				..Default::default()
-			},
-			step: 1,
-			revision: 0,
-			observed_input_seq: 0,
-			ledger_worker_ready: true,
-			control_revision: 0,
-			control_source: Default::default(),
-			error: None,
-			lease_owner: Some(Uuid::new_v4()),
-			lease_until: Some(now),
-			updated_at: now,
-		}
-	}
-
-	#[test]
-	fn submit_and_committed_match_drive_prefixed_page_images_for_plain_and_qualified_sources() {
-		let entry = Uuid::from_u128(1);
-		let plain_source = "bench1818/books/2oku-to-10oku.pdf";
-		let recorded_source = "Drive lucid-summit-is03dnoy:bench1818/books/2oku-to-10oku.pdf";
-		let mut exec = ItemExecution::new("item-1", 1, BTreeSet::from(["left".to_owned()]));
-		exec.evidence_requirements = vec![EvidenceRequirement::IndependentReading {
-			source: plain_source.into(),
-			page: 1,
-			participants: vec!["left".into(), "right".into()],
-		}];
-		let left_run = make_run(
-			Uuid::new_v4(),
-			vec![(plain_source.into(), 1)],
-			vec![drive_page(recorded_source, 1, entry)],
-		);
-		let right_run = make_run(
-			Uuid::new_v4(),
-			vec![(plain_source.into(), 1)],
-			vec![drive_page(recorded_source, 1, entry)],
-		);
-		for (name, run) in [("left", &left_run), ("right", &right_run)] {
-			exec.participants.insert(
-				name.into(),
-				ItemParticipant {
-					name: name.into(),
-					kind: ItemParticipantKind::Agent,
-					task: run.task_id,
-					run: Some(run.id),
-					status: ItemParticipantStatus::Working,
-					attempts: 1,
-					wait_reason: None,
-					role_prompt: None,
-				},
-			);
-		}
-
-		let out = submit(
-			&mut exec,
-			&left_run,
-			"left",
-			"work_return",
-			&json!({
-				"content": "first transcription",
-				"independent_reading": {"source": plain_source, "page": 1}
-			}),
-		)
-		.expect("plain Drive source must match Drive-prefixed accepted page image");
-		assert_eq!(out["status"], "reading_committed");
-		assert_eq!(out["released"], false);
-		assert!(committed(&exec, "left", plain_source, 1));
-		assert!(committed(&exec, "left", recorded_source, 1));
-		assert!(!committed(&exec, "left", "bench1818/books/other.pdf", 1));
-		assert!(waiting(&exec, "right"));
-
-		let released = submit(
-			&mut exec,
-			&right_run,
-			"right",
-			"work_return",
-			&json!({
-				"content": "second transcription",
-				"independent_reading": {"source": plain_source, "page": 1}
-			}),
-		)
-		.expect("second reader must match too");
-		assert_eq!(released["released"], true);
-		assert!(!waiting(&exec, "left"));
-
-		// Node-qualified requirement rejects a different node prefix.
-		let qualified = "Drive node-a:folder/doc.pdf";
-		let mut q_exec = ItemExecution::new("item-2", 1, BTreeSet::from(["left".to_owned()]));
-		q_exec.evidence_requirements = vec![EvidenceRequirement::IndependentReading {
-			source: qualified.into(),
-			page: 3,
-			participants: vec!["left".into(), "right".into()],
-		}];
-		let wrong_node_run = make_run(
-			Uuid::new_v4(),
-			vec![(qualified.into(), 3)],
-			vec![drive_page("Drive node-b:folder/doc.pdf", 3, entry)],
-		);
-		q_exec.participants.insert(
-			"left".into(),
-			ItemParticipant {
-				name: "left".into(),
-				kind: ItemParticipantKind::Agent,
-				task: wrong_node_run.task_id,
-				run: Some(wrong_node_run.id),
-				status: ItemParticipantStatus::Working,
-				attempts: 1,
-				wait_reason: None,
-				role_prompt: None,
-			},
-		);
-		assert!(
-			submit(
-				&mut q_exec,
-				&wrong_node_run,
-				"left",
-				"work_return",
-				&json!({
-					"content": "wrong node",
-					"independent_reading": {"source": qualified, "page": 3}
-				}),
-			)
-			.is_err()
-		);
-	}
 }

@@ -327,6 +327,20 @@ impl Scenario {
 		let chooser = responder.clone();
 		let router = StubRouter::new()
 			.route(
+				"/v1/models/fixture/endpoints",
+				http::Method::GET,
+				upstream_fixtures::reply(|_request: reinhardt::Request| async {
+					reinhardt::Response::ok()
+						.with_json(&json!({
+							"data": {
+								"architecture": {"input_modalities": ["text", "image"]},
+								"endpoints": [{"tag": "fixture/verified", "context_length": 128_000}]
+							}
+						}))
+						.unwrap()
+				}),
+			)
+			.route(
 				"/v1/chat/completions",
 				http::Method::POST,
 				upstream_fixtures::reply(move |request: reinhardt::Request| {
