@@ -136,7 +136,19 @@ async fn worker_cancellation_retires_provisioning_and_keeps_the_layer(
 		.await
 		.unwrap();
 	let other = hold(&rig, "tasks", task.id, LockType::Update).await;
-	let cancel = || rig.store.cancel_execution(&rig.scope, &run, worker);
+	let url = crate::apps::execution::test_database::with_login(&db.url, "aidash_worker");
+	let mut worker_store = Store::from_pool(
+		crate::database::runtime::connect(&url, 2)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+		rig.store.deployment.clone(),
+	)
+	.await
+	.unwrap();
+	worker_store.capabilities = rig.store.capabilities.clone();
+	let cancel = || worker_store.cancel_execution(&rig.scope, &run, worker);
 	let error = timeout(LIMIT, cancel()).await.unwrap().unwrap_err();
 	assert!(error.has_database_code("55P03"), "{error:?}");
 	other.rollback().await.unwrap();
