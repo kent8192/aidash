@@ -128,12 +128,21 @@ Two companion protocols must land before sealing the database APIs.
 - In `drives/jobs.rs`, commit a durable staging reservation before upload.
   Verify ownership before finalization. Let `jobs/ownership.rs` identify
   the owner and `jobs/reconcile.rs` recover interrupted uploads.
-- In `plan_connections.rs`, serialize OIDC refresh per
-  [Plan Connection](0007-plan-connections-belong-to-one-subject.md)
-  through storage of the rotated token. Keep that serialization across
-  the network call without holding a database transaction. Isolate
+- In `plan_connections.rs`, serialize OIDC refresh durably across all
+  workers and service instances per
+  [Plan Connection](0007-plan-connections-belong-to-one-subject.md), never
+  with an in-process lock alone. Two competing instances elect exactly one
+  refresh owner via a durable database claim carrying a monotonic fencing
+  generation, commit that claim before the network call, and fence the
+  rotated credential write on that exact owner and generation. Isolate
   `secret_store.rs` reads and writes, including the self-hosted
-  [PostgreSQL Secret Store](0170-self-hosted-plan-connections-use-the-postgresql-secret-store.md).
+  [PostgreSQL Secret Store](0170-self-hosted-plan-connections-use-the-postgresql-secret-store.md),
+  so no database transaction spans the OIDC HTTP call. If ownership expires
+  or a worker crashes after provider dispatch with an unknown outcome
+  (provider succeeded before rotated credential storage completed), an
+  expired claim must never silently authorize a second refresh: mark the
+  refresh outcome uncertain/reconciliation-required and reconcile or require
+  explicit recovery rather than re-sending a rotating refresh token.
 
 The sole ADR 0224 exception is the Drive personal index (#1908). Keep the
 requester's policy lease for consent protection and mark exactly one send
@@ -151,8 +160,17 @@ outcome. On a maintenance failure cancel the remaining siblings immediately.
 When a race ends normally, call `abort()` on losing children and then join
 them all. Only then may recovery or authority acquisition begin. An abort
 request can return while a child still owns its transaction. Abort on drop
-covers parent cancellation only. After sibling cleanup propagate a child
-panic with `resume_unwind`.
+alone cannot await child disposal when the parent itself is cancelled;
+therefore every task group or isolated child that may hold database locks or
+authority must register with a surviving cleanup owner (the enclosing
+process/step supervisor drain barrier, paired with a durable lease/generation
+fence). When a parent is cancelled, that surviving owner aborts the child
+tasks, awaits completion of their rollback/disposal (including retaining the
+parent Tool Batch shared lease and blocking authority withdrawal or
+next-generation lease recovery per ADR 0010 / ADR 0121 until every admitted
+child's cleanup finishes), and only then releases the barrier or advances
+recovery. After sibling cleanup propagate a child panic with
+`resume_unwind`.
 
 Independent maintenance and keepalive tasks establish their own visibility.
 Tool Batch, Decision and Cell children carry the parent's expected
@@ -198,10 +216,17 @@ Compile-fail tests must reject all three conflicting borrows in the table
 and a normal spawn inside a transaction. Exercise a real database through
 read, dispatch and write. Verify lock release before dispatch, cancellation
 poisoning, durable refusal evidence, uncertain commit reconciliation,
-withdrawal during a batch, stale child rejection and cleanup before retry.
-Run the #1819 OCR rig with maintenance active, inference spanning lease
-renewal and a real Goal Judge. Require completed work, continuing renewals
-and no second-transaction warnings, boundary panics or stalled recovery.
+withdrawal during a batch, stale child rejection, cleanup before retry, and
+a cancelled parent with a deliberately delayed child rollback proving that
+recovery and authority withdrawal cannot overtake the admitted child's
+cleanup. For the Plan Connection refresh companion, verify competing workers
+and crash/interruption between provider success and rotated-credential
+storage against the self-hosted PostgreSQL Secret Store using a fixture
+provider (no live credentials), confirming fenced storage writes and no
+silent second refresh on an expired uncertain claim. Run the #1819 OCR rig
+with maintenance active, inference spanning lease renewal and a real Goal
+Judge. Require completed work, continuing renewals and no
+second-transaction warnings, boundary panics or stalled recovery.
 
 ## Rejected alternatives
 
