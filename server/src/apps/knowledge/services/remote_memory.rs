@@ -46,6 +46,9 @@ pub(crate) async fn bind(
 			"native Home memory requires an observed logical participant revision".into(),
 		));
 	}
+	// Both initial binding and cached stamp validation must precede
+	// participant and bank reads with the same Thread fence as upgrades.
+	repository::lock_thread(lease, thread, false).await?;
 	let tenant: String = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("tenant"))
@@ -231,6 +234,8 @@ pub(crate) async fn stamp(
 			aidash_domain::semantic::Failure::Configuration,
 		));
 	}
+	// Equality with the freshly bound banks proves they all belong to
+	// the Thread locked by bind, including Thread-scoped sources.
 	let mut revisions = vec![];
 	for declared in &binding.banks {
 		let revision = if let Some(id) = repository::bank_id(lease, &declared.bank, false).await? {

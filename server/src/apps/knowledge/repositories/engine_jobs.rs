@@ -769,10 +769,12 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
 
 /// A claimed job's way into the database around its provider calls
-/// (ADR 0224). The read transaction checks the claim and the job's authority
-/// without the Thread's write lock. Each write transaction takes that lock
-/// first, then the claim, then inherits the job's authority again, so nothing
-/// the job publishes rests on a lock it held across a call.
+/// (ADR 0224). The read transaction takes the Thread's shared lock first
+/// (preserving the `threads` -> `memory_banks` lock order of every memory
+/// writer) and checks the claim and the job's authority without the Thread's
+/// write lock. Each write transaction takes that write lock first, then the
+/// claim, then inherits the job's authority again, so nothing the job
+/// publishes rests on a lock it held across a call.
 struct Claimed<'a> {
 	store: &'a Store,
 	bank: &'a Bank,
@@ -791,6 +793,11 @@ impl Claimed<'_> {
 		let mut lease =
 			Lease::restore(self.store, self.authority.clone(), self.bank.thread).await?;
 		let checked = async {
+			// Lock the Thread for share before reading bank rows or Units so a
+			// concurrent memory writer (`threads` -> `memory_banks`) cannot
+			// deadlock with `units::load` (`memory_banks`) followed by
+			// `repository::list` (`threads`) (#1932).
+			repository::lock_thread(&mut lease, self.bank.thread, false).await?;
 			self.require_claim(&mut lease, false).await?;
 			crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
 				.await
@@ -857,7 +864,7 @@ impl Claimed<'_> {
 		if let Some(duty) = self.duty {
 			let access = lease.access().ok_or(Error::Forbidden)?;
 			let node = access.thread_node(self.bank.thread).await?;
-			match memory_learning::authorize_duty(self.store, access, &node, duty).await {
+			match memory_learning::duty_authority(self.store, access, &node, duty).await {
 				Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
 					return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
 				}
@@ -1039,7 +1046,7 @@ async fn execute(
 			// Keyword neighbors remain available without a second paid route.
 			policy.embedding = None;
 		}
-		let models = if let Some(duty) = duty {
+		let mut models = if let Some(duty) = duty {
 			let access = lease.access().ok_or(Error::Forbidden)?;
 			let node = access.thread_node(bank.thread).await?;
 			let duty = match memory_learning::authorize_duty(store, access, &node, duty).await {
@@ -1083,6 +1090,9 @@ async fn execute(
 			)
 			.await?
 		};
+		if matches!(input, Input::Observation { .. } | Input::ManagedObservation { .. }) {
+			models.allow_refreshed_observation_sources();
+		}
 		let engine = aidash_application::memory::Engine {
 			provider,
 			policy: &policy,

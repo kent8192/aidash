@@ -2234,6 +2234,71 @@ async fn closing_extraction_calls_its_model_outside_any_transaction(
 		idle.is_empty(),
 		"no transaction waits on the model: {idle:?}"
 	);
+	// A concurrent charge exhausts the covering Budget after admission.
+	if !lose_claim && !change_run {
+		use reinhardt::query::{Expr, PostgresQueryBuilder, Query, QueryStatementBuilder};
+		let now = chrono::Utc::now();
+		let budget = Query::insert()
+			.into_table("budgets")
+			.columns([
+				"id",
+				"tenant",
+				"scope_kind",
+				"scope_key",
+				"period",
+				"hard_limit_nanocredits",
+				"on_hard_limit",
+				"recipients",
+				"revision",
+				"created_at",
+				"created_by",
+				"updated_at",
+			])
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(Uuid::now_v7()))
+					.expr(Expr::value("acme"))
+					.expr(Expr::value("tenant"))
+					.expr(Expr::value(""))
+					.expr(Expr::value("monthly"))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value("stop"))
+					.expr(Expr::value("{}"))
+					.expr(Expr::value(1))
+					.expr(Expr::value(now))
+					.expr(Expr::value("alice"))
+					.expr(Expr::value(now))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&budget).execute(&pool).await.unwrap();
+		let spend = Query::insert()
+			.into_table("budget_spend")
+			.columns([
+				"tenant",
+				"day",
+				"node",
+				"root_subject",
+				"duty_id",
+				"spent_nanocredits",
+				"unpriced_calls",
+			])
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value("acme"))
+					.expr(Expr::value(
+						now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc(),
+					))
+					.expr(Expr::value("elsewhere"))
+					.expr(Expr::value(""))
+					.expr(Expr::value(Uuid::nil()))
+					.expr(Expr::value(1_i64))
+					.expr(Expr::value(0_i64))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&spend).execute(&pool).await.unwrap();
+	}
 	let taken_over = Uuid::now_v7();
 	if lose_claim {
 		// Another worker reclaimed the job, as after an expired claim.
@@ -2443,8 +2508,13 @@ async fn observation_groups(b: &Batching, thread: Uuid, home: &Value) -> Vec<Vec
 /// call, is no longer complete. It must not narrow that Observation or add a
 /// second one: it reads the bank again and finds the group consolidated.
 #[rstest::rstest]
+#[case::larger_group(false, false)]
+#[case::corrected_neighbor(true, false)]
+#[case::reclaimed_during_call(true, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_consolidation_that_waited_on_its_model_keeps_a_larger_observation(
+async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
+	#[case] correct_neighbor: bool,
+	#[case] reclaim: bool,
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
@@ -2521,11 +2591,239 @@ async fn a_consolidation_that_waited_on_its_model_keeps_a_larger_observation(
 		.push_back(kestrel_observation(&[&one, &two], true));
 
 	// Act: the first job asks for the Observation of the two facts it read.
+	use reinhardt::query::{
+		Expr, ExprTrait as _, LockBehavior, LockType, PostgresQueryBuilder, Query,
+		QueryStatementBuilder, SimpleExpr,
+	};
+	let bank_id: Uuid = sqlx::query_scalar(
+		&Query::select()
+			.column("bank_id")
+			.from("memory_engine_jobs")
+			.and_where(Expr::col("id").eq(Expr::value(waiting)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	let lock = |table: &'static str, id: Uuid, nowait: bool| {
+		let mut query = Query::select();
+		query
+			.expr(Expr::cust("pg_backend_pid()"))
+			.from(table)
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.lock(LockType::NoKeyUpdate);
+		if nowait {
+			query.lock_behavior(LockBehavior::Nowait);
+		}
+		query.to_string(PostgresQueryBuilder)
+	};
+	let bump = Query::update()
+		.table("memory_banks")
+		.value_expr("revision", Expr::col("revision").add(1_i64))
+		.and_where(Expr::col("id").eq(Expr::value(bank_id)))
+		.to_string(PostgresQueryBuilder);
+	let writer = if correct_neighbor {
+		None
+	} else {
+		let mut writer = pool.begin().await.unwrap();
+		let pid: i32 = sqlx::query_scalar(&lock("threads", task.thread_id, false))
+			.fetch_one(&mut *writer)
+			.await
+			.unwrap();
+		Some((writer, pid))
+	};
 	let store = b.f.store.clone();
 	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+	if let Some((mut writer, pid)) = writer {
+		// Wait for the reader to queue behind this writer before updating the bank.
+		let blocked = Query::select()
+			.expr(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from("pg_stat_activity")
+					.and_where(SimpleExpr::CustomWithExpr(
+						"? = ANY(pg_blocking_pids(pid))".into(),
+						vec![Expr::value(pid).into()],
+					))
+					.to_owned(),
+			))
+			.to_string(PostgresQueryBuilder);
+		tokio::time::timeout(Duration::from_secs(30), async {
+			while !sqlx::query_scalar::<_, bool>(&blocked)
+				.fetch_one(&pool)
+				.await
+				.unwrap()
+			{
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("Observation reader must wait for the Thread writer");
+		assert_eq!(job_claim(&pool, waiting).await.0, "running");
+		assert_eq!(
+			sqlx::query(&bump)
+				.execute(&mut *writer)
+				.await
+				.expect("same-bank writer must finish without 40P01")
+				.rows_affected(),
+			1
+		);
+		writer.commit().await.unwrap();
+	}
 	tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
 		.await
 		.expect("the first consolidation job must ask its derivation model");
+	let mut probe = pool.begin().await.unwrap();
+	for (table, id) in [("threads", task.thread_id), ("memory_banks", bank_id)] {
+		sqlx::query(&lock(table, id, true))
+			.fetch_one(&mut *probe)
+			.await
+			.expect("both locks must be free during provider I/O");
+	}
+	if correct_neighbor {
+		let neighbor: Uuid = serde_json::from_value(two["id"].clone()).unwrap();
+		let correction = Query::update()
+			.table("memory_units")
+			.value_expr("revision", Expr::col("revision").add(1_i64))
+			.value_expr(
+				"text",
+				Expr::value("Kestrel is calibrated against the backup cell."),
+			)
+			.and_where(Expr::col("id").eq(Expr::value(neighbor)))
+			.to_string(PostgresQueryBuilder);
+		assert_eq!(
+			sqlx::query(&correction)
+				.execute(&mut *probe)
+				.await
+				.unwrap()
+				.rows_affected(),
+			1
+		);
+		sqlx::query(&bump).execute(&mut *probe).await.unwrap();
+		probe.commit().await.unwrap();
+		let derivations = || {
+			b.requests
+				.lock()
+				.unwrap()
+				.iter()
+				.filter(|request| {
+					request
+						.to_string()
+						.contains("unverified typed Content observation")
+				})
+				.count()
+		};
+		let last_error = Query::select()
+			.column("last_error")
+			.from("memory_engine_jobs")
+			.and_where(Expr::col("id").eq(Expr::value(waiting)))
+			.to_string(PostgresQueryBuilder);
+		if reclaim {
+			// Reclaim A while its paid call is outstanding. B sees the correction.
+			due(waiting).await.unwrap();
+			aidash_server::semantic::worker::sweep(&b.f.store)
+				.await
+				.unwrap();
+			assert_eq!(derivations(), 1);
+			assert_eq!(
+				sqlx::query_scalar::<_, String>(&last_error)
+					.fetch_one(&pool)
+					.await
+					.unwrap(),
+				"model_call_pending"
+			);
+		}
+		b.gate.release.notify_one();
+		sweep.await.unwrap().unwrap();
+		assert_eq!(job_claim(&pool, waiting).await.0, "pending");
+		assert!(
+			observation_groups(&b, task.thread_id, &home)
+				.await
+				.is_empty()
+		);
+		let corrected = bank_units(&b, task.thread_id, &home)
+			.await
+			.into_iter()
+			.find(|unit| unit["id"] == two["id"])
+			.unwrap();
+		assert_ne!(corrected["revision"], two["revision"]);
+		b.responses
+			.lock()
+			.unwrap()
+			.push_back(kestrel_observation(&[&one, &corrected], reclaim));
+		due(waiting).await.unwrap();
+		if reclaim {
+			let store = b.f.store.clone();
+			let second =
+				tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+			tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+				.await
+				.expect("B must ask for its own answer after A settles");
+			assert_eq!(derivations(), 2);
+			let mut edit = pool.begin().await.unwrap();
+			sqlx::query(&lock("threads", task.thread_id, true))
+				.fetch_one(&mut *edit)
+				.await
+				.unwrap();
+			sqlx::query(&correction).execute(&mut *edit).await.unwrap();
+			sqlx::query(&bump).execute(&mut *edit).await.unwrap();
+			edit.commit().await.unwrap();
+			b.gate.release.notify_one();
+			second.await.unwrap().unwrap();
+			assert!(
+				observation_groups(&b, task.thread_id, &home)
+					.await
+					.is_empty()
+			);
+			// Revive only the job, leaving both paid attempts in the model ledger.
+			let revive = Query::update()
+				.table("memory_engine_jobs")
+				.value("state", "pending")
+				.value("attempts", 0)
+				.and_where(Expr::col("id").eq(Expr::value(waiting)))
+				.to_string(PostgresQueryBuilder);
+			sqlx::query(&revive).execute(&pool).await.unwrap();
+			due(waiting).await.unwrap();
+			aidash_server::semantic::worker::sweep(&b.f.store)
+				.await
+				.unwrap();
+			assert_eq!(
+				derivations(),
+				2,
+				"a third digest cannot reset the outage limit"
+			);
+			assert_eq!(job_claim(&pool, waiting).await.0, "failed");
+			assert_eq!(
+				sqlx::query_scalar::<_, String>(&last_error)
+					.fetch_one(&pool)
+					.await
+					.unwrap(),
+				"invalid_or_exhausted_work"
+			);
+			b.close().await;
+			return;
+		}
+		aidash_server::semantic::worker::sweep(&b.f.store)
+			.await
+			.unwrap();
+		assert_eq!(job_claim(&pool, waiting).await.0, "complete");
+		let observations = bank_units(&b, task.thread_id, &home)
+			.await
+			.into_iter()
+			.filter(|unit| unit["content"]["kind"] == "observation")
+			.collect::<Vec<_>>();
+		assert_eq!(observations.len(), 1);
+		assert!(
+			observations[0]["content"]["evidence"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|e| e["id"] == corrected["id"] && e["revision"] == corrected["revision"])
+		);
+		b.close().await;
+		return;
+	}
+	probe.rollback().await.unwrap();
 	// Meanwhile the later Run learns a third fact, and its own job publishes
 	// the Observation of all three.
 	due(later_job).await.unwrap();

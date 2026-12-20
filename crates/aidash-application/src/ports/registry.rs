@@ -19,6 +19,12 @@ pub trait CoreToolCatalog: Send + Sync {
 	fn pre_scratch_specifications(&self) -> BTreeMap<String, ToolSpec> {
 		BTreeMap::new()
 	}
+	/// The Skill tool declarations that needed a Skill digest from the model:
+	/// `skill_list` 1.0.0, `skill_load` 1.0.0 and `skill_read` 1.1.0 (#1844).
+	/// A tool missing here keeps its current declaration for that version.
+	fn digest_skill_specifications(&self) -> BTreeMap<String, ToolSpec> {
+		BTreeMap::new()
+	}
 	fn provider_available(
 		&self,
 		descriptor: &aidash_domain::tool::providers::ToolDescriptor,

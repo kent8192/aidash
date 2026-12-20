@@ -204,6 +204,19 @@ class WatchTest(Cluster):
         sync(manager)
         self.assertGreaterEqual(manager.deadlines[(task['pod_id'], 1)], int(time.time()) + 29)
 
+    def test_disconnected_watch_cannot_renew_from_repeated_polls(self):
+        manager = self.manager()
+        task = binding()
+        self.cluster.pod(task)
+        with patch('time.time', return_value=NOW):
+            sync(manager)
+        for elapsed in (20, 40, 80):
+            with patch('time.time', return_value=NOW + elapsed):
+                report = manager.observations(manager.watch.boot, 0)
+            self.assertEqual(report['observed_at'], NOW)
+            self.assertEqual(manager.deadlines[(task['pod_id'], 1)], NOW + 30)
+        self.assertFalse(manager._has_live_lease(task['pod_id'], 1, NOW + 80))
+
     def test_list_preserves_ensure_and_changes_while_reporting_real_removals(self):
         manager = self.manager()
         created, existing, removed = binding(), binding(), binding()
