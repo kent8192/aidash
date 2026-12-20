@@ -6,7 +6,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub mod budget;
 pub mod evidence;
+pub mod machine;
+pub mod scope;
+pub mod settlement;
 
 pub const MAX_REASON_CHARACTERS: usize = 2_000;
 

@@ -1,10 +1,18 @@
 //! Evidence collected by Aidash independently of the working model's transcript.
 
-use crate::deliverable::OutsideVersion;
+use super::scope::GoalRevision;
+use crate::{
+	Error, Result,
+	deliverable::OutsideVersion,
+	scratch::lifecycle::{CheckpointState, Layer, LayerState, Outcome},
+};
 use chrono::{DateTime, Utc};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
 
 const LIST_LIMIT: usize = 100;
 const BLOCK_BYTES: usize = 16 * 1024;
@@ -35,6 +43,281 @@ pub struct PublishFailure {
 pub struct Attachment {
 	pub name: String,
 	pub bytes: u64,
+}
+
+/// Internal-only full content digest paired with an [`Attachment`] without
+/// changing [`Attachment`]'s struct-literal API or judge JSON wire format.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AttachmentDigest {
+	pub name: String,
+	pub bytes: u64,
+	pub content_digest: String,
+}
+
+/// Verified read-back digest included in progress fingerprinting.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VerifiedReadDigest {
+	pub path: String,
+	pub content_digest: String,
+}
+
+/// Verified publication digest included in progress fingerprinting.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct VerifiedPublicationDigest {
+	pub destination: String,
+	pub content_digest: String,
+}
+
+/// Distinct fingerprint proving a recorded verdict still applies to the exact
+/// judged work. Cannot convert to or from [`ProgressEvidenceFingerprint`].
+#[derive(
+	Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct JudgmentValidityFingerprint(String);
+
+impl JudgmentValidityFingerprint {
+	pub fn parse(value: impl Into<String>) -> Result<Self> {
+		let value = value.into();
+		if value.trim().is_empty() {
+			return Err(Error::Invalid(
+				"JudgmentValidityFingerprint must not be empty".into(),
+			));
+		}
+		Ok(Self(value))
+	}
+
+	pub fn as_str(&self) -> &str {
+		&self.0
+	}
+
+	pub fn compute(input: &ValidityFingerprintInput<'_>) -> Self {
+		let mut hasher = Sha256::new();
+		feed_bytes(&mut hasher, b"aidash-judgment-validity-v1");
+		feed_u64(&mut hasher, input.goal_revision.get());
+		feed_u64(&mut hasher, input.generation);
+		feed_u64(&mut hasher, input.revision);
+		feed_opt_uuid(&mut hasher, input.participant_run_id);
+		feed_opt_u32(&mut hasher, input.participant_attempt);
+		feed_str(&mut hasher, input.submitted_content);
+		feed_evidence_full(&mut hasher, input.evidence, input.attachment_digests);
+		Self(finalize_hex(hasher))
+	}
+}
+
+impl TryFrom<String> for JudgmentValidityFingerprint {
+	type Error = Error;
+
+	fn try_from(value: String) -> Result<Self> {
+		Self::parse(value)
+	}
+}
+
+impl From<JudgmentValidityFingerprint> for String {
+	fn from(value: JudgmentValidityFingerprint) -> Self {
+		value.0
+	}
+}
+
+/// Distinct fingerprint detecting whether substantive work progressed between
+/// `not_yet` rounds. Excludes rounds, generations, timestamps, arbitrary tool
+/// calls, unrelated operation IDs, and repeated identical failures.
+#[derive(
+	Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "String", into = "String")]
+pub struct ProgressEvidenceFingerprint(String);
+
+impl ProgressEvidenceFingerprint {
+	pub fn parse(value: impl Into<String>) -> Result<Self> {
+		let value = value.into();
+		if value.trim().is_empty() {
+			return Err(Error::Invalid(
+				"ProgressEvidenceFingerprint must not be empty".into(),
+			));
+		}
+		Ok(Self(value))
+	}
+
+	pub fn as_str(&self) -> &str {
+		&self.0
+	}
+
+	pub fn compute(input: &ProgressFingerprintInput<'_>) -> Self {
+		let mut hasher = Sha256::new();
+		feed_bytes(&mut hasher, b"aidash-progress-evidence-v1");
+		feed_progress_evidence(&mut hasher, input);
+		Self(finalize_hex(hasher))
+	}
+
+	pub(crate) fn for_confirmed_output_gap(reason: &str, targets: &BTreeSet<String>) -> Self {
+		let mut hasher = Sha256::new();
+		feed_bytes(&mut hasher, b"aidash-confirmed-output-gap-v1");
+		if targets.is_empty() {
+			hasher.update([0]);
+			feed_str(&mut hasher, reason);
+		} else {
+			hasher.update([1]);
+			feed_u64(&mut hasher, targets.len() as u64);
+			for target in targets {
+				feed_str(&mut hasher, target);
+			}
+		}
+		Self(finalize_hex(hasher))
+	}
+}
+
+impl TryFrom<String> for ProgressEvidenceFingerprint {
+	type Error = Error;
+
+	fn try_from(value: String) -> Result<Self> {
+		Self::parse(value)
+	}
+}
+
+impl From<ProgressEvidenceFingerprint> for String {
+	fn from(value: ProgressEvidenceFingerprint) -> Self {
+		value.0
+	}
+}
+
+/// Inputs bound into a [`JudgmentValidityFingerprint`].
+pub struct ValidityFingerprintInput<'a> {
+	pub goal_revision: GoalRevision,
+	pub generation: u64,
+	pub revision: u64,
+	pub participant_run_id: Option<Uuid>,
+	pub participant_attempt: Option<u32>,
+	pub evidence: &'a Evidence,
+	pub attachment_digests: &'a [AttachmentDigest],
+	pub submitted_content: &'a str,
+}
+
+/// Inputs bound into a [`ProgressEvidenceFingerprint`]. By construction,
+/// rounds, generations, timestamps, arbitrary tool calls, and unrelated
+/// operation IDs cannot affect the computed fingerprint.
+#[derive(Default)]
+pub struct ProgressFingerprintInput<'a> {
+	pub evidence: Option<&'a Evidence>,
+	pub attachment_digests: &'a [AttachmentDigest],
+	pub verified_reads: &'a [VerifiedReadDigest],
+	pub verified_publications: &'a [VerifiedPublicationDigest],
+}
+
+/// Identity-only reference to an upstream prerequisite still settling.
+/// Intentionally stores no copy of PR #2051's `SlotWaitResolver`.
+#[derive(
+	Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EvidencePrerequisiteRef {
+	PodTeardown {
+		participant_task_id: Uuid,
+		generation: u64,
+	},
+	LayerCheckpoint {
+		layer_id: Uuid,
+		participant_task_id: Uuid,
+		generation: u64,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		target_path: Option<String>,
+	},
+	DrivePublication {
+		job_id: Uuid,
+		destination: String,
+	},
+}
+
+/// Typed causes that force a Judgment Hold because evidence cannot be verified.
+#[derive(
+	Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UnverifiableCause {
+	AuthorityRevoked,
+	LayerUnsaved,
+	LayerOutcomeLost,
+	MissingRecoveryOwner,
+	CapabilityMismatch,
+	ContextOverflow,
+}
+
+/// Six-state evidence decision matrix (ADR 0238).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EvidenceObservation {
+	PrerequisiteInProgress(EvidencePrerequisiteRef),
+	ConfirmedOutputGap {
+		reason: String,
+		#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+		targets: BTreeSet<String>,
+	},
+	ConfirmedIrrecoverableInput {
+		reason: String,
+	},
+	Unverifiable(UnverifiableCause),
+	VersionChanged {
+		new_validity: JudgmentValidityFingerprint,
+	},
+	Ready {
+		validity: JudgmentValidityFingerprint,
+		progress: ProgressEvidenceFingerprint,
+	},
+}
+
+/// Classify a Task Layer's lifecycle state for evidence collection without
+/// entering Judgment Hold while `CheckpointState::Missing` still searches
+/// alternate copies during recovery.
+pub fn observe_layer_state(
+	layer: &Layer,
+	checkpoint_state: Option<CheckpointState>,
+	target_path: Option<String>,
+) -> Option<EvidenceObservation> {
+	match layer.state {
+		LayerState::Unsaved => Some(EvidenceObservation::Unverifiable(
+			UnverifiableCause::LayerUnsaved,
+		)),
+		LayerState::Released
+			if matches!(layer.outcome, Some(Outcome::Discarded | Outcome::Missing)) =>
+		{
+			Some(EvidenceObservation::Unverifiable(
+				UnverifiableCause::LayerOutcomeLost,
+			))
+		}
+		LayerState::Saving | LayerState::Recovering => Some(
+			EvidenceObservation::PrerequisiteInProgress(EvidencePrerequisiteRef::LayerCheckpoint {
+				layer_id: layer.id,
+				participant_task_id: layer.task_id,
+				generation: layer.task_generation.get(),
+				target_path,
+			}),
+		),
+		LayerState::Active | LayerState::Stowed | LayerState::Releasing | LayerState::Released => {
+			match checkpoint_state {
+				Some(CheckpointState::Pending | CheckpointState::Lost) => {
+					Some(EvidenceObservation::PrerequisiteInProgress(
+						EvidencePrerequisiteRef::LayerCheckpoint {
+							layer_id: layer.id,
+							participant_task_id: layer.task_id,
+							generation: layer.task_generation.get(),
+							target_path,
+						},
+					))
+				}
+				Some(CheckpointState::Missing) if layer.state == LayerState::Releasing => {
+					Some(EvidenceObservation::PrerequisiteInProgress(
+						EvidencePrerequisiteRef::LayerCheckpoint {
+							layer_id: layer.id,
+							participant_task_id: layer.task_id,
+							generation: layer.task_generation.get(),
+							target_path,
+						},
+					))
+				}
+				Some(CheckpointState::Saved | CheckpointState::Missing) | None => None,
+			}
+		}
+	}
 }
 
 #[derive(Debug, Serialize)]
@@ -162,6 +445,247 @@ fn serialize<T: Serialize>(entries: &[T]) -> crate::Result<Vec<Value>> {
 		.collect()
 }
 
+pub(crate) fn feed_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+	hasher.update((bytes.len() as u64).to_be_bytes());
+	hasher.update(bytes);
+}
+
+pub(crate) fn feed_str(hasher: &mut Sha256, value: &str) {
+	feed_bytes(hasher, value.as_bytes());
+}
+
+pub(crate) fn feed_u64(hasher: &mut Sha256, value: u64) {
+	hasher.update(value.to_be_bytes());
+}
+
+pub(crate) fn feed_i64(hasher: &mut Sha256, value: i64) {
+	hasher.update(value.to_be_bytes());
+}
+
+pub(crate) fn feed_opt_uuid(hasher: &mut Sha256, value: Option<Uuid>) {
+	match value {
+		Some(id) => {
+			hasher.update([1]);
+			hasher.update(id.as_bytes());
+		}
+		None => hasher.update([0]),
+	}
+}
+
+fn feed_opt_u32(hasher: &mut Sha256, value: Option<u32>) {
+	match value {
+		Some(n) => {
+			hasher.update([1]);
+			hasher.update(n.to_be_bytes());
+		}
+		None => hasher.update([0]),
+	}
+}
+
+fn feed_opt_i64(hasher: &mut Sha256, value: Option<i64>) {
+	match value {
+		Some(n) => {
+			hasher.update([1]);
+			hasher.update(n.to_be_bytes());
+		}
+		None => hasher.update([0]),
+	}
+}
+
+fn feed_opt_usize(hasher: &mut Sha256, value: Option<usize>) {
+	match value {
+		Some(n) => {
+			hasher.update([1]);
+			hasher.update((n as u64).to_be_bytes());
+		}
+		None => hasher.update([0]),
+	}
+}
+
+fn feed_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+	match value {
+		Some(s) => {
+			hasher.update([1]);
+			feed_str(hasher, s);
+		}
+		None => hasher.update([0]),
+	}
+}
+
+pub(crate) fn finalize_hex(hasher: Sha256) -> String {
+	use std::fmt::Write;
+	let digest = hasher.finalize();
+	let mut out = String::with_capacity(digest.len() * 2);
+	for byte in digest {
+		let _ = write!(&mut out, "{byte:02x}");
+	}
+	out
+}
+
+fn feed_evidence_full(
+	hasher: &mut Sha256,
+	evidence: &Evidence,
+	attachment_digests: &[AttachmentDigest],
+) {
+	feed_deliverables(hasher, evidence, attachment_digests);
+	feed_u64(hasher, evidence.publishes.len() as u64);
+	for attempt in &evidence.publishes {
+		feed_str(hasher, &attempt.destination);
+		feed_i64(hasher, attempt.at.timestamp());
+		feed_u64(hasher, u64::from(attempt.at.timestamp_subsec_nanos()));
+		match &attempt.failure {
+			Some(failure) => {
+				hasher.update([1]);
+				feed_str(hasher, &failure.code);
+				feed_str(hasher, &failure.message);
+			}
+			None => hasher.update([0]),
+		}
+	}
+	feed_commands(hasher, &evidence.commands);
+}
+
+fn feed_progress_evidence(hasher: &mut Sha256, input: &ProgressFingerprintInput<'_>) {
+	if let Some(evidence) = input.evidence {
+		hasher.update([1]);
+		feed_deliverables(hasher, evidence, input.attachment_digests);
+		// Deduplicate to the newest outcome per destination and omit timestamps
+		// so repeated identical failures never advance progress.
+		let mut latest_by_dest: BTreeMap<&str, Option<(&str, &str)>> = BTreeMap::new();
+		for attempt in &evidence.publishes {
+			latest_by_dest
+				.entry(&attempt.destination)
+				.or_insert_with(|| {
+					attempt
+						.failure
+						.as_ref()
+						.map(|f| (f.code.as_str(), f.message.as_str()))
+				});
+		}
+		feed_u64(hasher, latest_by_dest.len() as u64);
+		for (destination, failure) in latest_by_dest {
+			feed_str(hasher, destination);
+			match failure {
+				Some((code, message)) => {
+					hasher.update([1]);
+					feed_str(hasher, code);
+					feed_str(hasher, message);
+				}
+				None => hasher.update([0]),
+			}
+		}
+		feed_commands(hasher, &evidence.commands);
+	} else {
+		hasher.update([0]);
+		let mut digests: Vec<_> = input.attachment_digests.iter().collect();
+		digests.sort();
+		feed_u64(hasher, digests.len() as u64);
+		for digest in digests {
+			feed_str(hasher, &digest.name);
+			feed_u64(hasher, digest.bytes);
+			feed_str(hasher, &digest.content_digest);
+		}
+	}
+
+	let mut reads: Vec<_> = input.verified_reads.iter().collect();
+	reads.sort();
+	feed_u64(hasher, reads.len() as u64);
+	for read in reads {
+		feed_str(hasher, &read.path);
+		feed_str(hasher, &read.content_digest);
+	}
+
+	let mut pubs: Vec<_> = input.verified_publications.iter().collect();
+	pubs.sort();
+	feed_u64(hasher, pubs.len() as u64);
+	for publication in pubs {
+		feed_str(hasher, &publication.destination);
+		feed_str(hasher, &publication.content_digest);
+	}
+}
+
+fn feed_deliverables(
+	hasher: &mut Sha256,
+	evidence: &Evidence,
+	attachment_digests: &[AttachmentDigest],
+) {
+	let mut files: Vec<_> = evidence
+		.files
+		.iter()
+		.map(|f| (f.path.as_str(), f.bytes, f.version, f.digest.as_str()))
+		.collect();
+	files.sort();
+	feed_u64(hasher, files.len() as u64);
+	for (path, bytes, version, digest) in files {
+		feed_str(hasher, path);
+		feed_u64(hasher, bytes);
+		feed_i64(hasher, version);
+		feed_str(hasher, digest);
+	}
+
+	let mut attachments: Vec<_> = evidence
+		.attachments
+		.iter()
+		.map(|a| (a.name.as_str(), a.bytes))
+		.collect();
+	attachments.sort();
+	feed_u64(hasher, attachments.len() as u64);
+	for (name, bytes) in attachments {
+		feed_str(hasher, name);
+		feed_u64(hasher, bytes);
+	}
+
+	let mut digests: Vec<_> = attachment_digests.iter().collect();
+	digests.sort();
+	feed_u64(hasher, digests.len() as u64);
+	for digest in digests {
+		feed_str(hasher, &digest.name);
+		feed_u64(hasher, digest.bytes);
+		feed_str(hasher, &digest.content_digest);
+	}
+
+	let mut outside: Vec<_> = evidence
+		.outside_versions
+		.iter()
+		.map(|o| {
+			(
+				o.system.as_str(),
+				o.item.as_str(),
+				o.version.as_str(),
+				o.url.as_deref(),
+			)
+		})
+		.collect();
+	outside.sort();
+	feed_u64(hasher, outside.len() as u64);
+	for (system, item, version, url) in outside {
+		feed_str(hasher, system);
+		feed_str(hasher, item);
+		feed_str(hasher, version);
+		feed_opt_str(hasher, url);
+	}
+}
+
+fn feed_commands(hasher: &mut Sha256, commands: &[(String, Option<CommandResult>)]) {
+	let mut sorted: Vec<_> = commands.iter().collect();
+	sorted.sort_by(|(a, _), (b, _)| a.cmp(b));
+	feed_u64(hasher, sorted.len() as u64);
+	for (span, result) in sorted {
+		feed_str(hasher, span);
+		match result {
+			Some(result) => {
+				hasher.update([1]);
+				feed_str(hasher, &result.command);
+				feed_opt_i64(hasher, result.exit_code);
+				feed_str(hasher, &result.output);
+				feed_opt_usize(hasher, result.cut_after_bytes);
+				hasher.update([u8::from(result.runner_output_incomplete)]);
+			}
+			None => hasher.update([0]),
+		}
+	}
+}
+
 impl CommandResult {
 	pub fn new(command: String, exit_code: Option<i64>, output: &str) -> Self {
 		if output.len() <= 2 * OUTPUT_EDGE_BYTES {
@@ -259,5 +783,108 @@ mod tests {
 		assert!(evidence.veto().unwrap().contains("reports"));
 		evidence.publishes.insert(0, attempt("reports", false));
 		assert!(evidence.veto().is_none());
+	}
+
+	#[test]
+	fn attachment_wire_format_stays_name_and_bytes_only() {
+		let attachment = Attachment {
+			name: "summary.md".into(),
+			bytes: 42,
+		};
+		assert_eq!(
+			serde_json::to_value(&attachment).unwrap(),
+			json!({"name": "summary.md", "bytes": 42})
+		);
+	}
+
+	#[test]
+	fn progress_fingerprint_ignores_timestamps_and_repeated_failures_but_tracks_attachment_digest()
+	{
+		let earlier = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+		let later = DateTime::<Utc>::from_timestamp(1_700_000_999, 0).unwrap();
+		let failure = || PublishFailure {
+			code: "conflict".into(),
+			message: "same failure".into(),
+		};
+		let evidence_one = Evidence {
+			attachments: vec![Attachment {
+				name: "out.txt".into(),
+				bytes: 5,
+			}],
+			publishes: vec![PublishAttempt {
+				destination: "reports".into(),
+				at: earlier,
+				failure: Some(failure()),
+			}],
+			..Default::default()
+		};
+		let evidence_two = Evidence {
+			attachments: vec![Attachment {
+				name: "out.txt".into(),
+				bytes: 5,
+			}],
+			publishes: vec![
+				PublishAttempt {
+					destination: "reports".into(),
+					at: later,
+					failure: Some(failure()),
+				},
+				PublishAttempt {
+					destination: "reports".into(),
+					at: earlier,
+					failure: Some(failure()),
+				},
+			],
+			..Default::default()
+		};
+		let digest_a = [AttachmentDigest {
+			name: "out.txt".into(),
+			bytes: 5,
+			content_digest: "aaa".into(),
+		}];
+		let digest_b = [AttachmentDigest {
+			name: "out.txt".into(),
+			bytes: 5,
+			content_digest: "bbb".into(),
+		}];
+		let fp1 = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&evidence_one),
+			attachment_digests: &digest_a,
+			..Default::default()
+		});
+		let fp2 = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&evidence_two),
+			attachment_digests: &digest_a,
+			..Default::default()
+		});
+		let fp3 = ProgressEvidenceFingerprint::compute(&ProgressFingerprintInput {
+			evidence: Some(&evidence_two),
+			attachment_digests: &digest_b,
+			..Default::default()
+		});
+		assert_eq!(fp1, fp2);
+		assert_ne!(fp2, fp3);
+
+		let val1 = JudgmentValidityFingerprint::compute(&ValidityFingerprintInput {
+			goal_revision: GoalRevision(1),
+			generation: 1,
+			revision: 1,
+			participant_run_id: None,
+			participant_attempt: None,
+			evidence: &evidence_one,
+			attachment_digests: &digest_a,
+			submitted_content: "draft",
+		});
+		let val2 = JudgmentValidityFingerprint::compute(&ValidityFingerprintInput {
+			goal_revision: GoalRevision(3),
+			generation: 1,
+			revision: 1,
+			participant_run_id: None,
+			participant_attempt: None,
+			evidence: &evidence_one,
+			attachment_digests: &digest_a,
+			submitted_content: "draft",
+		});
+		assert_ne!(val1, val2);
 	}
 }
