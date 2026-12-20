@@ -259,7 +259,7 @@ rules:
     verbs: [patch]
   - apiGroups: [""]
     resources: [pods/exec]
-    verbs: [create]
+    verbs: [get, create]
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]
@@ -284,7 +284,7 @@ rules:
     verbs: [get, list]
   - apiGroups: [""]
     resources: [pods/exec]
-    verbs: [create]
+    verbs: [get, create]
 {{- if $e.pods.storageClassName }}
 ---
 # The Runner reads the storage the cluster can still provision for Task
