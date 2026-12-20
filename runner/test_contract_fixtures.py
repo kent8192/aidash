@@ -141,7 +141,7 @@ def make_runner(root):
     runner.aggregate = SimpleNamespace(unsettled=set(), last_completed=42)
     allocation = receipt()
     allocation['digest'] = allocation_usage.digest(allocation)
-    save(root / (allocation['allocation_id'] + '.json'), dict(receipt=allocation))
+    save(root / (allocation['allocation_id'] + '.json'), dict(receipt=allocation, runner_instance=runner.instance))
     runner.allocation_pending = [allocation['allocation_id']]
     runner.allocation_incomplete = []
     runner.confirm_allocation_instance = Mock()
@@ -223,6 +223,14 @@ def test_server_requests_and_runner_responses(tmp_path, monkeypatch):
         '/v1/health', '/v2/health', '/v3/health', '/v1/activity', '/v1/allocations/receipts')]
     for case in requests:
         path, body = case['path'], case['body']
+        if path == '/v2/journal-eval/sessions':
+            from control import ActivityAggregate
+            monkeypatch.setattr('isolated_profiles.uuid.uuid4', lambda: UUID(int=31))
+            runner.config.update(node_guard=['guard'], working_bytes=4096, output_bytes=1024)
+            runner.aggregate = ActivityAggregate()
+            runner.kube_json = Mock(return_value={'items': []})
+            runner.require_disk = runner.start = Mock()
+            runner.active = set()
         if path.endswith('/previews/start'):
             controller._get.return_value = dict(metadata=dict(uid=identifier(18)),
                                                 status=dict(phase='Running', podIP='10.0.0.1'))
@@ -259,3 +267,16 @@ def test_server_requests_and_runner_responses(tmp_path, monkeypatch):
         controller.command_result = Mock(side_effect=ExecutionPodError(code, 'example'))
         responses.append(exchange(runner, **result, expected=409))
     check_fixture('runner-responses.json', responses)
+
+
+def test_permanent_control_routes(tmp_path):
+    runner = make_runner(tmp_path)
+    assert json.loads(exchange(runner, '/v1/health')['wire'])['verified']
+    assert not json.loads(exchange(runner, '/v1/activity')['wire'])['busy']
+    page = json.loads(exchange(runner, '/v1/allocations/receipts')['wire'])
+    item, = page['receipts']
+    uid = item['allocation_id']
+    proof = dict(instance=page['instance'], digest=item['digest'])
+    reply = exchange(runner, f'/v1/allocations/{uid}/ack', proof)
+    assert json.loads(reply['wire']) == dict(proof, allocation_id=uid, acknowledged=True)
+    assert not json.loads(exchange(runner, '/v1/allocations/receipts')['wire'])['receipts']

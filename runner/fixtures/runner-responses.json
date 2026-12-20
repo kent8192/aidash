@@ -180,6 +180,21 @@
     "wire": "{\"operation_id\":\"00000000-0000-0000-0000-00000000000e\",\"status\":\"accepted\"}"
   },
   {
+    "path": "/v2/journal-eval/sessions",
+    "status": 200,
+    "wire": "{\"session_id\":\"00000000-0000-0000-0000-00000000001f\",\"run_id\":\"00000000-0000-0000-0000-000000000002\",\"instance\":\"00000000-0000-0000-0000-000000000010\"}"
+  },
+  {
+    "path": "/v2/journal-eval/sessions/00000000-0000-0000-0000-00000000001f/query",
+    "status": 200,
+    "wire": "{\"profile\":\"journal_eval\",\"operation_id\":\"00000000-0000-0000-0000-000000000020\",\"status\":\"accepted\",\"writer_frozen\":false,\"termination_confirmed\":false,\"acknowledged\":false,\"error\":null}"
+  },
+  {
+    "path": "/v2/document-jobs",
+    "status": 200,
+    "wire": "{\"profile\":\"document\",\"operation_id\":\"00000000-0000-0000-0000-000000000021\",\"status\":\"accepted\",\"writer_frozen\":false,\"termination_confirmed\":false,\"acknowledged\":false,\"error\":null}"
+  },
+  {
     "path": "/v3/tasks/00000000-0000-0000-0000-000000000004/commands/result",
     "status": 200,
     "wire": "{\"operation_id\":\"00000000-0000-0000-0000-000000000003\",\"scratch_space_id\":\"00000000-0000-0000-0000-000000000001\",\"run_id\":\"00000000-0000-0000-0000-000000000002\",\"status\":\"completed\",\"background\":false,\"pod_uid\":\"00000000-0000-0000-0000-000000000012\",\"exit_code\":0,\"stdout\":\"AP8=\",\"stderr\":\"\",\"truncated\":false}"

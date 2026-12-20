@@ -335,13 +335,12 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 		serde_json::from_str(from_tool["text"].as_str().unwrap().trim()).unwrap();
 	assert_eq!(delivered["seq"], seq);
 	// Exercise Journal Query with a Runner protocol peer and inspect its upload.
-	use base64::{Engine as _, engine::general_purpose::STANDARD};
 	let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
 	let recorded = requests.clone();
 	let mut profile = (*rig.f.store.capabilities.0).clone();
 	let health = json!({"protocol":"aidash-runner/1","verified":true,"python_verified":true,
 		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","instance":"runner-one","probe":{"resources":{
+		"runtime_class":"fixture","instance":"00000000-0000-0000-0000-000000000001","probe":{"resources":{
 		"cpu":profile.cpu,"memory_bytes":profile.memory_bytes,"swap_bytes":0,"processes":profile.processes,
 		"working_bytes":profile.working_bytes,"temporary_bytes":profile.temporary_bytes}}});
 	let router = reinhardt::ServerRouter::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
@@ -350,15 +349,12 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 		let mut calls = recorded.lock().unwrap();
 		calls.push(json!({"path":path,"body":body}));
 		let response = if path == "/v1/health" { health.clone() }
-		else if path == "/v1/operations" { json!({"status":"awaiting_files"}) }
-		else if path.contains("/inputs/") { json!({"received":true}) }
-		else if path.ends_with("/start") {
-			let upload = calls.iter().rev().find(|call| call["path"].as_str().is_some_and(|p| p.contains("/inputs/"))).unwrap();
-			let bytes = STANDARD.decode(upload["body"]["data"].as_str().unwrap()).unwrap();
-			json!({"status":"completed","writer_frozen":true,"stdout":STANDARD.encode(bytes),"truncated":false})
+		else if path == "/v2/journal-eval/sessions" { json!({"session_id":Uuid::new_v4(),"instance":health["instance"],"run_id":body["run_id"]}) }
+		else if path.ends_with("/query") {
+			json!({"profile":"journal_eval","operation_id":body["operation_id"],"termination_confirmed":false,"acknowledged":false,"result_digest":"proof","status":"completed","writer_frozen":true,"stdout":body["chunk"]["data"],"truncated":false})
 		} else if path.ends_with("/ack") { json!({"acknowledged":true}) }
 		else if path.ends_with("/stop") { json!({"termination_confirmed":true}) }
-		else if path.starts_with("/v1/sessions/") { json!({"live":true}) }
+		else if path.starts_with("/v2/journal-eval/sessions/") { json!({"live":true}) }
 		else { panic!("unexpected Runner request: {path}") };
 		async move { reinhardt::Response::ok().with_json(&response).unwrap() }
 	}));
@@ -457,7 +453,7 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 		.filter(|call| {
 			call["path"]
 				.as_str()
-				.is_some_and(|path| path.contains("/inputs/"))
+				.is_some_and(|path| path.ends_with("/query"))
 		})
 		.count();
 	sqlx::query("UPDATE task_executions SET control = CASE WHEN id = $1 THEN 'ACTIVE' ELSE 'PAUSED' END WHERE control IN ('ACTIVE', 'PAUSED')")
@@ -488,7 +484,7 @@ async fn subnode_member_can_export_only_the_handed_creator_range(
 		.filter(|call| {
 			call["path"]
 				.as_str()
-				.is_some_and(|path| path.contains("/inputs/"))
+				.is_some_and(|path| path.ends_with("/query"))
 		})
 		.count();
 	assert_eq!(
@@ -1142,7 +1138,6 @@ async fn member_journal_query_rechecks_the_creator_journal_it_read(
 	#[from(common::native_application)]
 	fixture: common::ApplicationFixture,
 ) {
-	use base64::{Engine as _, engine::general_purpose::STANDARD};
 	let (f, url, schema) = fixture.runtime.parts();
 	let mut rig = SubnodeRig::from_conversation(&f, &fixture.application).await;
 	rig.read_own_task(rig.creator_run).await;
@@ -1221,7 +1216,7 @@ async fn member_journal_query_rechecks_the_creator_journal_it_read(
 	let mut profile = (*rig.f.store.capabilities.0).clone();
 	let health = json!({"protocol":"aidash-runner/1","verified":true,"python_verified":true,
 		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","instance":"runner-one","probe":{"resources":{
+		"runtime_class":"fixture","instance":"00000000-0000-0000-0000-000000000001","probe":{"resources":{
 		"cpu":profile.cpu,"memory_bytes":profile.memory_bytes,"swap_bytes":0,"processes":profile.processes,
 		"working_bytes":profile.working_bytes,"temporary_bytes":profile.temporary_bytes}}});
 	let router = reinhardt::ServerRouter::new().handler("/{*rest}", upstream_fixtures::any_handler(move |request: reinhardt::Request| {
@@ -1230,15 +1225,12 @@ async fn member_journal_query_rechecks_the_creator_journal_it_read(
 		let mut calls = recorded.lock().unwrap();
 		calls.push(json!({"path":path,"body":body}));
 		let response = if path == "/v1/health" { health.clone() }
-		else if path == "/v1/operations" { json!({"status":"awaiting_files"}) }
-		else if path.contains("/inputs/") { json!({"received":true}) }
-		else if path.ends_with("/start") {
-			let upload = calls.iter().rev().find(|call| call["path"].as_str().is_some_and(|p| p.contains("/inputs/"))).unwrap();
-			let bytes = STANDARD.decode(upload["body"]["data"].as_str().unwrap()).unwrap();
-			json!({"status":"completed","writer_frozen":true,"stdout":STANDARD.encode(bytes),"truncated":false})
+		else if path == "/v2/journal-eval/sessions" { json!({"session_id":Uuid::new_v4(),"instance":health["instance"],"run_id":body["run_id"]}) }
+		else if path.ends_with("/query") {
+			json!({"profile":"journal_eval","operation_id":body["operation_id"],"termination_confirmed":false,"acknowledged":false,"result_digest":"proof","status":"completed","writer_frozen":true,"stdout":body["chunk"]["data"],"truncated":false})
 		} else if path.ends_with("/ack") { json!({"acknowledged":true}) }
 		else if path.ends_with("/stop") { json!({"termination_confirmed":true}) }
-		else if path.starts_with("/v1/sessions/") { json!({"live":true}) }
+		else if path.starts_with("/v2/journal-eval/sessions/") { json!({"live":true}) }
 		else { panic!("unexpected Runner request: {path}") };
 		async move {
 			reinhardt::Response::ok().with_json(&response).unwrap()

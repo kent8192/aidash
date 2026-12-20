@@ -26,7 +26,7 @@ impl ReferenceRepository for Receipts {
 		Ok(())
 	}
 	async fn request(&self, _: &str, _: &str, _: Option<Value>) -> Result<Value> {
-		Ok(Value::Null)
+		Ok(json!({"acknowledged":true}))
 	}
 }
 

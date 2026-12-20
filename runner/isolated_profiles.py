@@ -111,7 +111,7 @@ def receipt(record):
     stopped = record.get('termination_confirmed') is True
     reply = dict(profile=record['profile'], operation_id=record['operation_id'],
                  status=record['status'], writer_frozen=frozen, termination_confirmed=stopped,
-                 acknowledged=record.get('acknowledged', False))
+                 acknowledged=record.get('acknowledged', False), error=None)
     if record.get('result_digest') and not reply['acknowledged']:
         if result_digest(record) != record['result_digest']:
             raise Rejected(409, 'isolated result changed')
@@ -150,7 +150,14 @@ def session(runner, sid, body, stop):
                         last.get('writer_frozen') or last.get('termination_confirmed')):
                     runner.cancel(last['operation_id'])
                     return {'termination_confirmed': False}
-        return runner.stop_session(sid, body['instance'])
+        stopped = runner.stop_session(sid, body['instance'])
+        # A discarded cell will never be adopted by the caller. Release its
+        # payload only after stop proof, including on a retried stop.
+        if stopped.get('termination_confirmed') and area.exists():
+            last = runner.get(json.loads(area.read_bytes())['operation_id'])
+            if last.get('session_id') == sid and not last.get('acknowledged'):
+                runner.acknowledge(last['operation_id'], last['digest'], runner.output_digest(last))
+        return stopped
     return submit(runner, body, sid)
 
 
@@ -241,14 +248,37 @@ def dispatch(handler, path):
         match = re.fullmatch(SESSIONS + r'/([0-9a-f-]+)/(query|stop)', path)
         if post and match:
             return session(runner, match[1], body, match[2] == 'stop')
+        match = re.fullmatch(SESSIONS + r'/([0-9a-f-]+)(/ack)?', path)
+        if match and binding_path(runner, match[1]).exists():
+            sid = match[1]
+            if handler.command == 'GET' and not match[2]:
+                return runner.session(sid)
+            if post and match[2]:
+                fields(body, 'operation_id', 'result_digest')
+                op = identity(body['operation_id'])
+                record = runner.get(op)
+                if (record.get('profile') != JOURNAL or record.get('session_id') != sid
+                        or not record.get('writer_frozen') or not record.get('result_digest')
+                        or body['result_digest'] != record['result_digest']):
+                    raise Rejected(409, 'Journal receipt mismatch')
+                receipt(record)
+                runner.acknowledge(op, record['digest'])
+                return {'acknowledged': True}
+        if handler.command == 'GET' and path == JOBS + '/limits':
+            return dict(output_bytes=min(runner.config['output_bytes'], 0xffffffff),
+                        disk_bytes=min(runner.config['working_bytes'], 0xffffffff))
         if post and path == JOBS:
             return submit(runner, body)
-        match = re.fullmatch(JOBS + r'/([0-9a-f-]+)(/ack|/files/([^/]+))?', path)
+        match = re.fullmatch(JOBS + r'/([0-9a-f-]+)(/ack|/cancel|/files/([^/]+))?', path)
         if match:
             op = identity(match[1])
             record = runner.get(op)
             if record.get('profile') != DOCUMENT:
                 raise Rejected(404, 'unknown document job')
+            if post and match[2] == '/cancel':
+                fields(body)
+                runner.cancel(op)
+                return receipt(runner.get(op))
             result = receipt(record)
             if handler.command == 'GET' and not match[2]:
                 return result

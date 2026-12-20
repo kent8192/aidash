@@ -438,7 +438,7 @@ impl ReferenceScope for Scope<'_> {
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
 		let mut body = body;
 		if method == "POST"
-			&& path == "/v1/operations"
+			&& path == "/v2/document-jobs"
 			&& let Some(input) = &mut body
 		{
 			input["usage_tenant"] = json!(self.authority.get().identity.tenant);

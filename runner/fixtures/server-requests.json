@@ -729,5 +729,58 @@
       "profile_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     },
     "path": "/v3/external-agent-jobs"
+  },
+  {
+    "body": {
+      "profile": "journal_eval",
+      "run_id": "00000000-0000-0000-0000-000000000002"
+    },
+    "path": "/v2/journal-eval/sessions"
+  },
+  {
+    "body": {
+      "chunk": {
+        "data": "YQ==",
+        "offset": 0
+      },
+      "code": "journal()",
+      "epoch": 1,
+      "input": {
+        "digest": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+        "path": "journal.jsonl",
+        "size": 1
+      },
+      "instance": "00000000-0000-0000-0000-000000000010",
+      "operation_id": "00000000-0000-0000-0000-000000000020",
+      "profile": "journal_eval",
+      "run_id": "00000000-0000-0000-0000-000000000002",
+      "seconds": 10,
+      "usage_tenant": "fixture"
+    },
+    "path": "/v2/journal-eval/sessions/00000000-0000-0000-0000-00000000001f/query"
+  },
+  {
+    "body": {
+      "chunk": {
+        "data": "YQ==",
+        "offset": 0
+      },
+      "disk_bytes": 4096,
+      "input": {
+        "digest": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+        "path": "original",
+        "size": 1
+      },
+      "operation": {
+        "kind": "extract",
+        "mode": "count"
+      },
+      "operation_id": "00000000-0000-0000-0000-000000000021",
+      "output_bytes": 1024,
+      "profile": "document",
+      "seconds": 10,
+      "usage_tenant": "fixture"
+    },
+    "path": "/v2/document-jobs"
   }
 ]

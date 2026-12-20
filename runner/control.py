@@ -754,6 +754,14 @@ while True:
         if not isinstance(request["epoch"], int) or request["epoch"] < 1:
             raise Rejected(400, "invalid epoch")
         maximum = self.config["maximum_seconds"]
+        # Fixed document programs retain the page budget from the server.
+        if kind == profiles.DOCUMENT:
+            action = isolated['document']
+            mode = action.get('mode')
+            if action['kind'] == 'extract' and type(mode) is int:
+                maximum = max(maximum, mode + PAGE_SECONDS)
+            elif action['kind'] in ('extract', 'render'):
+                maximum = max(maximum, DOCUMENT_START_SECONDS + PAGE_SECONDS)
         units = request.get("work_units")
         if units is not None:
             # Only the fixed extractor and renderer over one staged document may

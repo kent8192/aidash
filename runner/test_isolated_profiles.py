@@ -156,6 +156,13 @@ def test_journal_session_refresh_proof_and_invalidation(service, tmp_path, monke
         assert base64.b64decode(result['stdout']) == str(seq).encode()
         assert not call('/v1/activity')['busy']
         call('/v1/operations/' + op, status=404)
+        assert call(path)['live']
+        assert call(query, {k: v for k, v in request.items() if k != 'chunk'}) == result
+        if seq == 1:
+            ack = dict(operation_id=op, result_digest=result['result_digest'])
+            call(path + '/ack', dict(ack, result_digest='bad'), 409)
+            assert call(path + '/ack', ack)['acknowledged']
+            assert call(path + '/ack', ack)['acknowledged']
     runner.update(op, stdout='YmFk')
     call(query, request, 409)
     runner.proven = False
@@ -252,4 +259,17 @@ def test_corrupt_upload_never_runs_or_pins_activity(service):
     body['input']['digest'] = '0' * 64
     call(JOBS, body, 409)
     assert not call('/v1/activity')['busy']
+    runner.start.assert_not_called()
+
+
+def test_cancel_partial_document_before_start(service):
+    runner, call = service
+    limits = call(JOBS + '/limits')
+    body = dict(job(), **limits, seconds=18900, operation=dict(kind='extract', mode=18870),
+                chunk=dict(data=encoded(b'bo'), offset=0))
+    assert call(JOBS, body)['status'] == 'awaiting_files'
+    path = JOBS + '/' + body['operation_id']
+    receipt = call(path + '/cancel', {})
+    assert receipt['termination_confirmed'] and receipt['status'] == 'cancelled'
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
     runner.start.assert_not_called()

@@ -6,7 +6,7 @@ use crate::{
 	},
 };
 use aidash_domain::capabilities::operations::{
-	lost_area_state, reconciliation::Snapshot, request_validation_failure, undelivered_refusal,
+	lost_area_state, reconciliation::Snapshot, undelivered_refusal,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
@@ -82,16 +82,18 @@ async fn reconcile(
 			.await?;
 		return scope.persist(&operation).await;
 	}
+	// Pod commands and external jobs have their own admission paths. A
+	// remaining generic row can only be drained, never submitted or started.
 	if operation.state == "prepared" {
-		operation.runner_instance = Some(instance.into());
-		operation.state = "submitted".into();
-		scope.persist(&operation).await?;
-		// Commit the attempted operation before handing it to another process.
-		// The next pass either observes the UUID or submits the recorded bytes.
-		operation.result = json!({"dispatch_pending":true});
+		operation.state = "failed".into();
+		operation.result = json!({"error":{"code":"EXECUTION_PATH_REMOVED"},"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":true});
+		scope.set_area("active").await?;
 		return scope.persist(&operation).await;
 	}
-	let observed = if cancelling {
+	if operation.runner_instance.is_none() {
+		return Err(Error::Forbidden);
+	}
+	let observed = if cancelling || operation.result["dispatch_pending"] == true {
 		operation.state = "cancelling".into();
 		let refusal = undelivered_refusal(
 			&operation.result,
@@ -101,21 +103,6 @@ async fn reconcile(
 		scope
 			.request("POST", &format!("/v1/operations/{id}/cancel"), refusal)
 			.await?
-	} else if operation.result["dispatch_pending"] == true {
-		let files = scope.dispatch_files(&operation).await?;
-		if let Some((code, message)) = request_validation_failure(limits.working_bytes, &files) {
-			operation.state = "failed".into();
-			operation.result = json!({"error":{"code":code,"message":message},"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":true});
-			scope.set_area("active").await?;
-			return scope.persist(&operation).await;
-		}
-		let files = files.into_iter().map(|file| json!({"file_id":file.file_id,"path":file.path,"digest":file.digest,"scope":file.scope,"size":file.size})).collect::<Vec<_>>();
-		let mut input = json!({"operation_id":operation.id,"area_id":area.id,"epoch":operation.epoch,"digest":operation.digest,
-				"kind":match operation.kind.as_str(){"code_interpreter"=>"python",_=>"shell"},"code":operation.input["command"],"seconds":operation.input["seconds"],"files":files});
-		if operation.kind == "code_interpreter" {
-			input["session_id"] = operation.input["session_id"].clone();
-		}
-		scope.request("POST", "/v1/operations", Some(input)).await?
 	} else {
 		scope
 			.request("GET", &format!("/v1/operations/{id}"), None)
@@ -123,12 +110,7 @@ async fn reconcile(
 	};
 	match observed["status"].as_str() {
 		Some("awaiting_files") => {
-			Box::pin(upload_inputs(scope, &operation)).await?;
-			scope
-				.request("POST", &format!("/v1/operations/{id}/start"), None)
-				.await?;
-			operation.state = "submitted".into();
-			operation.result = json!({});
+			operation.state = "cancelling".into();
 		}
 		Some("absent") => {
 			operation.state = "uncertain".into();
@@ -226,37 +208,6 @@ async fn reconcile(
 	scope
 		.event(json!({"operation_id":id,"area_id":area.id,"status":operation.state}))
 		.await?;
-	Ok(())
-}
-async fn upload_inputs(
-	scope: &mut dyn OperationReconciliationScope,
-	operation: &Snapshot,
-) -> Result<()> {
-	let id = operation.id;
-	for file in scope.upload_files(operation).await? {
-		let mut offset = 0;
-		loop {
-			let bytes = scope.read_chunk(&file, offset).await?;
-			let length = bytes.len() as u64;
-			if length == 0 && offset < file.size {
-				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-			}
-			scope
-				.request(
-					"POST",
-					&format!(
-						"/v1/operations/{id}/inputs/{}?offset={offset}",
-						file.file_id
-					),
-					Some(json!({"data":STANDARD.encode(bytes)})),
-				)
-				.await?;
-			offset += length;
-			if offset == file.size {
-				break;
-			}
-		}
-	}
 	Ok(())
 }
 #[cfg(test)]

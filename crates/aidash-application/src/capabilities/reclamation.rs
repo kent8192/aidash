@@ -77,8 +77,14 @@ pub async fn reclaim(repository: &dyn ReclamationRepository, id: Uuid) -> Result
 				{
 					let operation: Uuid =
 						serde_json::from_value(record.data["operation_id"].clone())?;
+					let isolated = record.data["document_job"].is_object();
+					let path = super::extraction::path(operation, isolated);
 					let observed = scope
-						.request("POST", &format!("/v1/operations/{operation}/cancel"), None)
+						.request(
+							"POST",
+							&format!("{path}/cancel"),
+							isolated.then(|| json!({})),
+						)
 						.await?;
 					let undispatched_absent =
 						observed["status"] == "absent" && record.data["dispatch_pending"] == true;
@@ -89,6 +95,19 @@ pub async fn reclaim(repository: &dyn ReclamationRepository, id: Uuid) -> Result
 						// This committed intent was never submitted to the runner, so a
 						// verified absence is terminal and needs no acknowledgement.
 						record.data["dispatch_pending"] = json!(false);
+					} else if isolated {
+						if observed["acknowledged"] != true {
+							let receipt = super::extraction::verify(operation, observed)?;
+							let proof = super::extraction::proof(
+								receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
+							);
+							if scope
+								.request("POST", &format!("{path}/ack"), Some(proof))
+								.await?["acknowledged"] != true
+							{
+								return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+							}
+						}
 					} else {
 						let original: FileEntry =
 							serde_json::from_value(record.data["original"].clone())?;

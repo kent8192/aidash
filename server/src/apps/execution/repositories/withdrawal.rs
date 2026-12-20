@@ -202,6 +202,11 @@ impl OperationWithdrawalRepository for Repository<'_> {
 			if aidash_domain::capabilities::operations::runs_in_pod(&row.input) {
 				return pod_cancel(self.store, &row).await;
 			}
+			if row.runner_instance.is_none() {
+				return Err(aidash_application::Error::Forbidden);
+			}
+		} else {
+			return Err(aidash_application::Error::Forbidden);
 		}
 		operations::remote(
 			self.store,

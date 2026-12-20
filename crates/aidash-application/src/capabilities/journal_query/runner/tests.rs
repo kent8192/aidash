@@ -12,11 +12,9 @@ impl RunnerTransport for Transport {
 			.lock()
 			.unwrap()
 			.push((method.into(), path.into(), body.cloned()));
-		Ok(if path == "/v1/operations" {
-			json!({"status":"awaiting_files"})
-		} else {
-			json!({"status":"accepted"})
-		})
+		Ok(
+			json!({"status":"accepted","profile":"journal_eval","operation_id":body.unwrap()["operation_id"],"termination_confirmed":false,"writer_frozen":false,"acknowledged":false}),
+		)
 	}
 }
 
@@ -27,10 +25,9 @@ async fn submits_the_exact_export_as_a_dedicated_read_only_journal_input() {
 		operation: Uuid::new_v4(),
 		area: Uuid::new_v4(),
 		session: Uuid::new_v4(),
-		runner_instance: "runner-one",
-		file: Uuid::new_v4(),
+		runner_instance: "00000000-0000-0000-0000-000000000001",
 		epoch: 1,
-		key_digest: "intent",
+
 		tenant: "acme",
 		code: "journal()",
 		seconds: 10,
@@ -42,21 +39,24 @@ async fn submits_the_exact_export_as_a_dedicated_read_only_journal_input() {
 	);
 	let calls = transport.0.lock().unwrap();
 	let request = calls[0].2.as_ref().unwrap();
-	assert_eq!(request["kind"], "journal");
-	assert_eq!(request["runner_instance"], "runner-one");
-	assert_eq!(request["files"][0]["scope"], "journal");
+	assert_eq!(request["profile"], "journal_eval");
+	assert_eq!(request["input"]["path"], "journal.jsonl");
 	assert_eq!(
-		request["files"][0]["digest"],
+		request["input"]["digest"],
 		format!("{:x}", Sha256::digest(cell.export))
 	);
 	assert!(request.get("egress").is_none());
 	assert_eq!(
 		STANDARD
-			.decode(calls[1].2.as_ref().unwrap()["data"].as_str().unwrap())
+			.decode(request["chunk"]["data"].as_str().unwrap())
 			.unwrap(),
 		cell.export
 	);
-	assert!(calls[2].1.ends_with("/start"));
+	assert_eq!(calls.len(), 1);
+	assert_eq!(
+		calls[0].1,
+		format!("/v2/journal-eval/sessions/{}/query", cell.session)
+	);
 }
 
 #[test]

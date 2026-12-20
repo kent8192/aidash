@@ -48,6 +48,8 @@ async fn seed_receipt(c: &CoreFixture, template: Uuid, id: Uuid, instance: &str,
 		select.expr(match column {
 			"id" => Expr::cust("$1"),
 			"request_key" => Expr::cust("$1::text"),
+			// Seed a pre-Pod receipt even when the template is a current Pod command.
+			"input" => Expr::value(json!({})).into(),
 			"runner_instance" => Expr::cust("$2"),
 			"digest" => Expr::cust("$4"),
 			"result" => Expr::cust("'{\"runner_acknowledged\":false}'::jsonb"),

@@ -343,9 +343,7 @@ async fn run(repository: &Repository) -> Result<()> {
 }
 #[rstest]
 #[tokio::test]
-async fn a_prepared_operation_journals_submission_before_dispatching_to_another_process(
-	repository: Repository,
-) {
+async fn a_prepared_generic_operation_cannot_start(repository: Repository) {
 	{
 		let mut trace = repository.0.lock().unwrap();
 		trace.operation.state = "prepared".into();
@@ -353,25 +351,10 @@ async fn a_prepared_operation_journals_submission_before_dispatching_to_another_
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert_eq!(
-		trace.calls,
-		vec![
-			"snapshot",
-			"begin",
-			"load",
-			"configuration",
-			"require:shell",
-			"health:false:false",
-			"persist",
-			"persist",
-			"finish",
-			"drop"
-		]
-	);
-	assert_eq!(trace.saved.len(), 2);
-	assert_eq!(trace.saved[0].state, "submitted");
-	assert_eq!(trace.saved[0].runner_instance.as_deref(), Some("runner"));
-	assert_eq!(trace.saved[1].result, json!({"dispatch_pending":true}));
+	assert_eq!(trace.saved.len(), 1);
+	assert_eq!(trace.saved[0].state, "failed");
+	assert_eq!(trace.saved[0].result["runner_acknowledged"], true);
+	assert!(!trace.calls.iter().any(|call| call.starts_with("request:")));
 	assert!(trace.events.is_empty());
 	assert!(trace.commit);
 }
@@ -529,9 +512,7 @@ async fn running_preview_keeps_a_standalone_invalid_initial_byte(repository: Rep
 
 #[rstest]
 #[tokio::test]
-async fn a_pending_dispatch_uploads_the_existing_inputs_before_start_and_records_the_observed_result(
-	repository: Repository,
-) {
+async fn a_pending_legacy_dispatch_can_only_be_cancelled(repository: Repository) {
 	{
 		let mut trace = repository.0.lock().unwrap();
 		trace.operation.result = json!({"dispatch_pending":true});
@@ -539,24 +520,11 @@ async fn a_pending_dispatch_uploads_the_existing_inputs_before_start_and_records
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	let dispatch = trace
-		.calls
-		.iter()
-		.position(|call| call == "request:POST:/v1/operations")
-		.unwrap();
-	let upload = trace
-		.calls
-		.iter()
-		.position(|call| call == "upload_files")
-		.unwrap();
-	let start = trace
-		.calls
-		.iter()
-		.position(|call| call.ends_with("/start"))
-		.unwrap();
-	assert!(dispatch < upload && upload < start);
-	assert_eq!(trace.saved[0].state, "submitted");
-	assert_eq!(trace.saved[0].result, json!({}));
+	assert!(trace.calls.iter().any(|call| call.ends_with("/cancel")));
+	assert!(!trace.calls.iter().any(|call| call.ends_with("/start")
+		|| call.contains("/inputs/")
+		|| call == "request:POST:/v1/operations"));
+	assert_eq!(trace.saved[0].state, "cancelling");
 }
 #[rstest]
 #[tokio::test]
@@ -692,11 +660,7 @@ async fn a_resent_operation_the_runner_already_refused_ends_without_effects(
 	}
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert!(
-		trace
-			.calls
-			.contains(&"request:POST:/v1/operations".to_owned())
-	);
+	assert!(trace.calls.iter().any(|call| call.ends_with("/cancel")));
 	assert!(!trace.calls.iter().any(|call| call.ends_with("/start")));
 	assert!(!trace.calls.contains(&"upload_files".to_owned()));
 	assert_eq!(trace.saved[0].state, "cancelled");
@@ -784,7 +748,7 @@ async fn a_pending_cancel_the_runner_cannot_prove_stays_uncertain(
 }
 #[rstest]
 #[tokio::test]
-async fn short_input_reads_stop_before_starting_the_runner(repository: Repository) {
+async fn legacy_staging_is_never_resumed(repository: Repository) {
 	{
 		let mut trace = repository.0.lock().unwrap();
 		trace.observed = json!({"status":"awaiting_files"});
@@ -798,12 +762,15 @@ async fn short_input_reads_stop_before_starting_the_runner(repository: Repositor
 			provenance: json!({}),
 		}];
 	}
-	assert!(
-		matches!(run(&repository).await,Err(Error::Conflict(message)) if message=="OBJECT_INTEGRITY")
-	);
+	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert!(!trace.calls.iter().any(|call| call.ends_with("/start")));
-	assert!(!trace.commit);
+	assert!(
+		!trace
+			.calls
+			.iter()
+			.any(|call| call.ends_with("/start") || call == "upload_files")
+	);
+	assert_eq!(trace.saved[0].state, "cancelling");
 }
 #[rstest]
 #[tokio::test]

@@ -20,6 +20,10 @@ impl Drop for Server {
 }
 async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 	let app = Router::new()
+ .route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
+ .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
+ .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
+ .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)}))
         .route("/v2/commands/submit", post(|headers: HeaderMap, Json(body): Json<Value>| async move {
             assert!(!headers.contains_key("authorization"));
             assert_eq!(body["scratch_space_id"], "space-a");
@@ -95,14 +99,31 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 async fn pod_timeout_remains_a_transport_error_with_route_and_deadline() {
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 	let endpoint = format!("http://{}", listener.local_addr().unwrap());
-	let app = Router::new().route(
-		"/v2/mcp/call",
-		post(|| async {
-			Response::new(Body::from_stream(futures_util::stream::pending::<
-				std::result::Result<axum::body::Bytes, std::io::Error>,
-			>()))
-		}),
-	);
+	let app = Router::new()
+		.route(
+			"/v1/health",
+			get(|| async { Json(json!({"route":"/v1/health"})) }),
+		)
+		.route(
+			"/v1/activity",
+			get(|| async { Json(json!({"route":"/v1/activity"})) }),
+		)
+		.route(
+			"/v1/allocations/receipts",
+			get(|| async { Json(json!({"route":"/v1/allocations/receipts"})) }),
+		)
+		.route(
+			"/v1/allocations/{id}/ack",
+			post(|Json(body): Json<Value>| async move { Json(body) }),
+		)
+		.route(
+			"/v2/mcp/call",
+			post(|| async {
+				Response::new(Body::from_stream(futures_util::stream::pending::<
+					std::result::Result<axum::body::Bytes, std::io::Error>,
+				>()))
+			}),
+		);
 	let _server = Server(tokio::spawn(async move {
 		axum::serve(listener, app).await.unwrap()
 	}));
@@ -270,6 +291,10 @@ async fn execution_pod_v2_transports_process_credentials_and_file_bytes() {
 		EgressCredential, FileWriteRequest, PythonStartRequest,
 	};
 	let app = Router::new()
+ .route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
+ .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
+ .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
+ .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)}))
 		.route("/v2/python/start", post(|Json(body): Json<Value>| async move {
 			assert_eq!(body, json!({"scratch_space_id":"s","run_id":"r","proxy_credential":"secret"}));
 			Json(json!({"operation_id":"p","scratch_space_id":"s","run_id":"r","socket_path":"/tmp/p"}))
@@ -329,7 +354,11 @@ async fn execution_pod_v2_transports_process_credentials_and_file_bytes() {
 async fn execution_pod_routes_exchange_their_v2_wire_contracts() {
 	use aidash_application::ports::capabilities::execution_pod::*;
 	use axum::extract::OriginalUri;
-	let app = Router::new().route("/v2/{*tail}", post(|OriginalUri(uri): OriginalUri, Json(body): Json<Value>| async move {
+	let app = Router::new()
+ .route("/v1/health",get(||async{Json(json!({"route":"/v1/health"}))}))
+ .route("/v1/activity",get(||async{Json(json!({"route":"/v1/activity"}))}))
+ .route("/v1/allocations/receipts",get(||async{Json(json!({"route":"/v1/allocations/receipts"}))}))
+ .route("/v1/allocations/{id}/ack",post(|Json(body):Json<Value>|async move{Json(body)})).route("/v2/{*tail}", post(|OriginalUri(uri): OriginalUri, Json(body): Json<Value>| async move {
 		let response = match uri.path() {
 			"/v2/commands/refuse" => { assert_eq!(body, json!({"operation_id":"op","scratch_space_id":"s","run_id":"r"})); json!({"refused":false,"status":"running"}) },
 			"/v2/background/log" => { assert_eq!(body, json!({"operation_id":"op","stream":"stderr","offset":null,"limit":4})); json!({"data":"AP8=","next_offset":2,"eof":true,"size":2}) },
@@ -416,6 +445,22 @@ async fn prune_reports_a_missing_layer_volume_as_already_gone() {
 
 	let app = Router::new()
 		.route(
+			"/v1/health",
+			get(|| async { Json(json!({"route":"/v1/health"})) }),
+		)
+		.route(
+			"/v1/activity",
+			get(|| async { Json(json!({"route":"/v1/activity"})) }),
+		)
+		.route(
+			"/v1/allocations/receipts",
+			get(|| async { Json(json!({"route":"/v1/allocations/receipts"})) }),
+		)
+		.route(
+			"/v1/allocations/{id}/ack",
+			post(|Json(body): Json<Value>| async move { Json(body) }),
+		)
+		.route(
 			"/v3/tasks/00000000-0000-0000-0000-000000000000/layer/prune-chunk",
 			post(|| async { Json(json!(true)) }),
 		)
@@ -459,4 +504,38 @@ async fn prune_reports_a_missing_layer_volume_as_already_gone() {
 		capacity: aidash_domain::scratch::execution_pod::PodCapacity::default(),
 	};
 	assert!(!client.prune_layer(&placement, &json!({})).await.unwrap());
+}
+
+#[tokio::test]
+async fn legacy_dispatch_and_staging_are_blocked_before_transport() {
+	let (_server, client, keys) = fixture().await;
+	for path in [
+		"/v1/operations",
+		"/v1/operations/id/start",
+		"/v1/operations/id/inputs/file?offset=0",
+		"/v1/sessions",
+		"/v1/sessions/id/query",
+	] {
+		assert!(matches!(
+			client.request("POST", path, None).await,
+			Err(Error::Forbidden)
+		));
+	}
+	assert!(keys.peers().is_empty());
+}
+
+#[tokio::test]
+async fn permanent_control_routes_remain_available() {
+	let (_server, client, keys) = fixture().await;
+	for route in ["/v1/health", "/v1/activity", "/v1/allocations/receipts"] {
+		let value = client.request("GET", route, None).await.unwrap();
+		assert_eq!(value["route"], route);
+	}
+	let path = "/v1/allocations/00000000-0000-0000-0000-00000000000f/ack";
+	let proof = json!({"instance":"00000000-0000-0000-0000-000000000010","digest":"a".repeat(64)});
+	assert_eq!(
+		client.request("POST", path, Some(&proof)).await.unwrap(),
+		proof
+	);
+	assert_eq!(keys.peers().len(), 4);
 }

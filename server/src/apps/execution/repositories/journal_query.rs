@@ -1,5 +1,6 @@
 //! Run-owned state for the isolated Journal Query kernel.
 use crate::{authorization::access::Access, store::Store};
+use aidash_application::capabilities::journal_query::runner as isolated;
 use aidash_application::{
 	Error, Result,
 	ports::capabilities::{
@@ -27,6 +28,28 @@ fn record_id(run: Uuid) -> Uuid {
 	Uuid::from_bytes(bytes)
 }
 
+async fn ack_record(
+	transport: &dyn RunnerTransport,
+	record: &Record,
+	operation: &str,
+	digest: &str,
+) -> Result<()> {
+	if record.data["profile"] != "journal_eval" {
+		return acknowledge_runner(transport, operation, json!({"digest":digest})).await;
+	}
+	let sid: Uuid = serde_json::from_value(record.data["session_id"].clone())?;
+	let reply = transport
+		.request(
+			"POST",
+			&format!("{}/{sid}/ack", isolated::SESSIONS),
+			Some(&json!({"operation_id":operation,"result_digest":record.data["result_digest"]})),
+		)
+		.await?;
+	if reply["acknowledged"] != true {
+		return Err(Error::Conflict("JOURNAL_RECEIPT_UNCONFIRMED".into()));
+	}
+	Ok(())
+}
 async fn acknowledge_runner(
 	transport: &dyn RunnerTransport,
 	operation: &str,
@@ -141,7 +164,7 @@ impl<'a> Scope<'a> {
 		let digest = self.record.data["digest"]
 			.as_str()
 			.ok_or(Error::Forbidden)?;
-		acknowledge_runner(self.transport, operation, json!({"digest":digest})).await?;
+		ack_record(self.transport, &self.record, operation, digest).await?;
 		self.record.data["receipt_pending"] = json!(false);
 		self.update().await
 	}
@@ -149,6 +172,11 @@ impl<'a> Scope<'a> {
 
 #[async_trait]
 impl JournalSessions for Scope<'_> {
+	async fn create(&mut self, run: Uuid, instance: &str) -> Result<Uuid> {
+		let id = isolated::create(self.transport, run, instance).await?;
+		self.record.data["runner_instance"] = json!(instance);
+		Ok(id)
+	}
 	async fn load(&mut self, run: Uuid) -> Result<Option<Session>> {
 		if run != self.run {
 			return Err(Error::Forbidden);
@@ -187,7 +215,7 @@ impl JournalSessions for Scope<'_> {
 		}
 		self.record.data["session_id"] = json!(session.id);
 		self.record.data["fingerprint"] = json!(session.fingerprint);
-		self.record.data["runner_instance"] = Value::Null;
+		self.record.data["profile"] = json!("journal_eval");
 		self.record.data["key"] = Value::Null;
 		self.record.data["digest"] = Value::Null;
 		self.record.data["operation_id"] = Value::Null;
@@ -207,6 +235,9 @@ async fn stop_session(
 	session: Uuid,
 	acknowledge: bool,
 ) -> Result<bool> {
+	if record.data["profile"] == "journal_eval" {
+		return isolated::stop(transport, session, &record.data).await;
+	}
 	let mut cancelled = None;
 	if record.data["pending"] == true {
 		let operation = record.data["operation_id"]
@@ -361,7 +392,9 @@ pub(crate) async fn execute(
 			));
 		}
 	}
-	if scope.record.data["key"] != key
+	if scope.record.data["profile"] != "journal_eval" {
+		scope.record.data["fingerprint"] = json!("legacy_session");
+	} else if scope.record.data["key"] != key
 		&& scope.record.data["pending"] != true
 		&& scope.record.data["fresh"] != true
 		&& scope.record.state == "ready"
@@ -369,7 +402,7 @@ pub(crate) async fn execute(
 		&& !scope.record.data["operation_id"].is_null()
 	{
 		let live = transport
-			.request("GET", &format!("/v1/sessions/{session}"), None)
+			.request("GET", &format!("{}/{session}", isolated::SESSIONS), None)
 			.await?;
 		if live["live"] != true {
 			scope.record.data["fingerprint"] = json!("interpreter_lost_or_idle");
@@ -414,13 +447,13 @@ pub(crate) async fn execute(
 		scope.record.data["digest"] = json!(digest);
 		scope.record.data["operation_id"] = json!(Uuid::new_v4());
 		scope.record.data["runner_instance"] = health["instance"].clone();
-		scope.record.data["file_id"] = json!(Uuid::new_v4());
+
 		scope.record.data["epoch"] = json!(epoch);
 		scope.record.data["pending"] = json!(true);
 		scope.update().await?;
 	}
 	let operation: Uuid = serde_json::from_value(scope.record.data["operation_id"].clone())?;
-	let file: Uuid = serde_json::from_value(scope.record.data["file_id"].clone())?;
+
 	let epoch = scope.record.data["epoch"]
 		.as_i64()
 		.ok_or(Error::Forbidden)?;
@@ -431,9 +464,8 @@ pub(crate) async fn execute(
 		area: run.id,
 		session,
 		runner_instance: health["instance"].as_str().ok_or(Error::Forbidden)?,
-		file,
 		epoch,
-		key_digest: &digest,
+
 		tenant: &tenant,
 		code,
 		seconds: profile.operation_seconds,
@@ -455,9 +487,7 @@ pub(crate) async fn execute(
 			return Ok(output);
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-		observed = transport
-			.request("GET", &format!("/v1/operations/{operation}"), None)
-			.await?;
+		observed = runner::query(&transport, &cell, None).await?;
 	}
 	let output = match runner::output(&observed, text_limit) {
 		Ok(output) => output,
@@ -507,6 +537,7 @@ pub(crate) async fn execute(
 	}
 	scope.record.data["pending"] = json!(false);
 	scope.record.data["fresh"] = json!(false);
+	scope.record.data["result_digest"] = observed["result_digest"].clone();
 	scope.record.data["receipt_pending"] = json!(true);
 	scope.update().await?;
 	drop(scope);
@@ -693,57 +724,17 @@ pub(crate) async fn reap(store: &Store, cursor: &mut Uuid) -> Result<()> {
 			if record.state == DISCARD_PENDING {
 				finish_discard(&transport, &mut record).await?;
 			}
-			let operation = record.data["operation_id"].as_str();
-			let digest = record.data["digest"].as_str();
-			let mut receipt = None;
-			if record.data["pending"] == true {
-				let (operation, digest, instance) = (
-					operation.ok_or(Error::Forbidden)?,
-					digest.ok_or(Error::Forbidden)?,
-					record.data["runner_instance"]
-						.as_str()
-						.ok_or(Error::Forbidden)?,
-				);
-				let observed = transport
-					.request(
-						"POST",
-						&format!("/v1/operations/{operation}/cancel"),
-						Some(&json!({"digest":digest,"instance":instance})),
-					)
-					.await?;
-				if observed["termination_confirmed"] != true && observed["writer_frozen"] != true {
-					return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
-				}
-				receipt = Some(observed);
-			}
 			if record.state != DISCARDED
 				&& let Some(session) = record.data["session_id"].as_str()
+				&& !stop_session(
+					&transport,
+					&record,
+					session.parse().map_err(|_| Error::Forbidden)?,
+					record.data["operation_id"].is_string(),
+				)
+				.await?
 			{
-				let expected = record.data["runner_instance"]
-					.as_str()
-					.map(|instance| json!({"instance":instance}));
-				let stopped = transport
-					.request(
-						"POST",
-						&format!("/v1/sessions/{session}/stop"),
-						expected.as_ref(),
-					)
-					.await?;
-				if stopped["termination_confirmed"] != true {
-					return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
-				}
-			}
-			if record.state != DISCARDED
-				&& let (Some(operation), Some(digest)) = (operation, digest)
-			{
-				let mut proof = json!({"digest":digest});
-				if let Some(output_digest) = receipt
-					.as_ref()
-					.and_then(|value| value["output_digest"].as_str())
-				{
-					proof["output_digest"] = json!(output_digest);
-				}
-				acknowledge_runner(&transport, operation, proof).await?;
+				return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 			}
 			crate::database::native::query(
 				&Query::delete()
@@ -800,7 +791,7 @@ async fn recover_receipt(store: &Store, transport: &dyn RunnerTransport, id: Uui
 		.as_str()
 		.ok_or(Error::Forbidden)?;
 	let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
-	acknowledge_runner(transport, operation, json!({"digest":digest})).await?;
+	ack_record(transport, &record, operation, digest).await?;
 	record.data["receipt_pending"] = json!(false);
 	super::core_records::update_committed(&mut tx, &mut record).await?;
 	tx.commit().await?;
