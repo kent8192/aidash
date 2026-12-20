@@ -99,11 +99,22 @@ where
 	let deadline = tokio::time::Instant::now() + policy.budget;
 	let mut ceiling = policy.first;
 	let mut attempt_no = 0;
+	let mut refusal = None;
 	loop {
 		attempt_no += 1;
+		let started = tokio::time::Instant::now();
 		// Boxed for the same reason as `until`.
 		let error = match Box::pin(attempt(deadline)).await {
 			Ok(value) => return Ok(value),
+			// A local deadline reached during retry setup must not mask
+			// the SQLSTATE returned by the previous transaction.
+			Err(error @ Error::SweepBusy(_))
+				if deadline
+					.saturating_duration_since(tokio::time::Instant::now())
+					.as_millis() == 0 =>
+			{
+				return Err(refusal.unwrap_or(error));
+			}
 			Err(error) if transient_error(&error) => error,
 			Err(error) => return Err(error),
 		};
@@ -119,12 +130,17 @@ where
 			%error,
 			"retrying after temporary database failure"
 		);
-		if delay >= remaining {
+		// Do not spend the cleanup window opening another transaction
+		// when the preceding attempt would no longer fit after backoff.
+		if delay.saturating_add(started.elapsed()) >= remaining {
 			return Err(error);
 		}
 		tokio::time::sleep(delay).await;
 		if tokio::time::Instant::now() >= deadline {
 			return Err(error);
+		}
+		if error.is_database() {
+			refusal = Some(error);
 		}
 		ceiling = ceiling.saturating_mul(2).min(policy.cap);
 	}

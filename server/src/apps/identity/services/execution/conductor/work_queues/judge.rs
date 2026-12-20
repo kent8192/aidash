@@ -42,7 +42,10 @@ use reinhardt::query::{
 	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::{
+	collections::BTreeSet,
+	sync::atomic::{AtomicBool, Ordering},
+};
 use uuid::Uuid;
 
 const MAX_JUDGE_NOT_YET: u32 = 3;
@@ -400,7 +403,8 @@ pub(super) async fn drive_settlement(
 				.await
 				{
 					if release_on_transient && is_transient(&error) {
-						release_unpaid_judge_lease(f, scope, &candidate, nonblocking_lock).await;
+						release_unpaid_judge_lease(f, scope, &candidate, nonblocking_lock, true)
+							.await;
 					}
 					defer_error(&mut deferred, error);
 					continue;
@@ -550,6 +554,12 @@ async fn lock_and_load_state(
 	super::super::saved(access, root_thread_id).await
 }
 
+#[derive(Clone, Copy)]
+struct SettlementAttempt<'a> {
+	deadline: tokio::time::Instant,
+	root_locked: &'a AtomicBool,
+}
+
 /// Let a finished judgment wait briefly for the Card's writer lock (ADR 0222)
 /// even inside a sweep pass's 1 ms `lock_timeout`, then restore the prior
 /// transaction-local timeout before taking any subsequent lock.
@@ -557,15 +567,19 @@ async fn lock_and_load_state_for_settle(
 	access: &mut Access,
 	root_thread_id: Uuid,
 	nonblocking_lock: bool,
-	deadline: tokio::time::Instant,
+	attempt: SettlementAttempt<'_>,
 ) -> Result<Option<Saved>> {
+	// Remember a successful acquisition across retries. A later attempt
+	// can run out of time before reaching the Card at all.
 	if !nonblocking_lock && !crate::database::sweep::active() {
+		attempt.root_locked.store(true, Ordering::Relaxed);
 		return lock_and_load_state(access, root_thread_id, nonblocking_lock).await;
 	}
 	let previous =
 		crate::database::authority_change::current_setting(&mut **access.tx, "lock_timeout")
 			.await?;
-	let loaded = if teams::lock_open_root_until(access, root_thread_id, deadline).await? {
+	let loaded = if teams::lock_open_root_until(access, root_thread_id, attempt.deadline).await? {
+		attempt.root_locked.store(true, Ordering::Relaxed);
 		super::super::saved(access, root_thread_id).await?
 	} else {
 		None
@@ -582,6 +596,7 @@ async fn release_unpaid_judge_lease(
 	scope: &TenancyScope,
 	candidate: &JudgeCandidate,
 	nonblocking_lock: bool,
+	try_card: bool,
 ) {
 	if candidate.receipt.is_some() {
 		return;
@@ -598,6 +613,11 @@ async fn release_unpaid_judge_lease(
 			tracing::warn!(%error,"judge dispatch fence unavailable");
 			return;
 		}
+	}
+	// A failed root lock is still busy. Leave the persisted revocation
+	// for the next sweep instead of starting a second access transaction.
+	if !try_card {
+		return;
 	}
 	let result: Result<bool> = batch::retry!(async {
 		let creator_run = match f.store.run(scope, candidate.creator_run_id).await {
@@ -1658,16 +1678,34 @@ async fn record_judge_failure(
 		return Err(cause);
 	}
 	let error = cause.to_string();
+	let root_locked = AtomicBool::new(false);
 	let result = crate::database::retry::transient_bounded(
 		"judge_failure_record",
 		SETTLE_RETRY,
 		|deadline| {
-			record_judge_failure_once(f, scope, candidate, &error, nonblocking_lock, deadline)
+			record_judge_failure_once(
+				f,
+				scope,
+				candidate,
+				&error,
+				nonblocking_lock,
+				SettlementAttempt {
+					deadline,
+					root_locked: &root_locked,
+				},
+			)
 		},
 	)
 	.await;
 	if result.as_ref().is_err_and(is_transient) {
-		release_unpaid_judge_lease(f, scope, candidate, nonblocking_lock).await;
+		release_unpaid_judge_lease(
+			f,
+			scope,
+			candidate,
+			nonblocking_lock,
+			root_locked.load(Ordering::Relaxed),
+		)
+		.await;
 	}
 	result
 }
@@ -1678,7 +1716,7 @@ async fn record_judge_failure_once(
 	candidate: &JudgeCandidate,
 	error: &str,
 	nonblocking_lock: bool,
-	deadline: tokio::time::Instant,
+	attempt: SettlementAttempt<'_>,
 ) -> Result<()> {
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
@@ -1699,7 +1737,7 @@ async fn record_judge_failure_once(
 				&mut access,
 				root_thread_id,
 				nonblocking_lock,
-				deadline,
+				attempt,
 			)
 			.await?
 			else {
@@ -1792,6 +1830,7 @@ async fn apply_judgment(
 	snapshot: Option<&evidence::Snapshot>,
 	nonblocking_lock: bool,
 ) -> Result<()> {
+	let root_locked = AtomicBool::new(false);
 	let result =
 		crate::database::retry::transient_bounded("judge_apply", SETTLE_RETRY, |deadline| {
 			apply_judgment_once(
@@ -1801,12 +1840,22 @@ async fn apply_judgment(
 				decision,
 				snapshot,
 				nonblocking_lock,
-				deadline,
+				SettlementAttempt {
+					deadline,
+					root_locked: &root_locked,
+				},
 			)
 		})
 		.await;
 	if result.as_ref().is_err_and(is_transient) {
-		release_unpaid_judge_lease(f, scope, candidate, nonblocking_lock).await;
+		release_unpaid_judge_lease(
+			f,
+			scope,
+			candidate,
+			nonblocking_lock,
+			root_locked.load(Ordering::Relaxed),
+		)
+		.await;
 	}
 	result
 }
@@ -1818,7 +1867,7 @@ async fn apply_judgment_once(
 	decision: &Decision,
 	snapshot: Option<&evidence::Snapshot>,
 	nonblocking_lock: bool,
-	deadline: tokio::time::Instant,
+	attempt: SettlementAttempt<'_>,
 ) -> Result<()> {
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
@@ -1847,7 +1896,7 @@ async fn apply_judgment_once(
 				&mut access,
 				root_thread_id,
 				nonblocking_lock,
-				deadline,
+				attempt,
 			)
 			.await?
 			else {
@@ -3042,6 +3091,10 @@ mod tests {
 	}
 
 	async fn two_items_ready_for_judgment(database: &DatabaseFixture) -> JudgePair {
+		judge_pair(database, None).await
+	}
+
+	async fn judge_pair(database: &DatabaseFixture, goal: Option<&str>) -> JudgePair {
 		database.tenant("acme").await;
 		let pool = database.connection.clone().into_postgres().unwrap();
 		let store = crate::store::Store::from_pool(
@@ -3142,46 +3195,50 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let creator_run =
-			crate::tenant_roots::local_run(&store, &scope, &creator_task, &agent).await;
+		let creator_run = if goal.is_some() {
+			crate::tenant_roots::admitted_run(&fed, "acme", &creator_task, &agent).await
+		} else {
+			crate::tenant_roots::local_run(&store, &scope, &creator_task, &agent).await
+		};
 
 		let mut access = Access::begin(&store, &identity).await.unwrap();
-		let (exec_sql, exec_values) = Query::insert()
-			.into_table(Alias::new("authorization_execution"))
-			.columns([
-				Alias::new("run_id"),
-				Alias::new("task_id"),
-				Alias::new("thread_id"),
-				Alias::new("tenant"),
-				Alias::new("credential_id"),
-				Alias::new("root_subject"),
-				Alias::new("subject_chain"),
-			])
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(creator_run.id))
-					.expr(Expr::value(creator_task.id))
-					.expr(Expr::value(card.id))
-					.expr(Expr::value("acme"))
-					.expr(Expr::value(identity.credential_id))
-					.expr(Expr::value(&identity.subject))
-					.expr(crate::database::text_array(vec![
-						identity.subject.clone(),
-						agent_subject.clone(),
-					]))
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		access
-			.tx
-			.as_mut()
-			.execute(
-				&exec_sql,
-				reinhardt::db::orm::execution::convert_values(exec_values),
-			)
-			.await
-			.unwrap();
-
+		if goal.is_none() {
+			let (exec_sql, exec_values) = Query::insert()
+				.into_table(Alias::new("authorization_execution"))
+				.columns([
+					Alias::new("run_id"),
+					Alias::new("task_id"),
+					Alias::new("thread_id"),
+					Alias::new("tenant"),
+					Alias::new("credential_id"),
+					Alias::new("root_subject"),
+					Alias::new("subject_chain"),
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(creator_run.id))
+						.expr(Expr::value(creator_task.id))
+						.expr(Expr::value(card.id))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(identity.credential_id))
+						.expr(Expr::value(&identity.subject))
+						.expr(crate::database::text_array(vec![
+							identity.subject.clone(),
+							agent_subject.clone(),
+						]))
+						.to_owned(),
+				)
+				.build(PostgresQueryBuilder);
+			access
+				.tx
+				.as_mut()
+				.execute(
+					&exec_sql,
+					reinhardt::db::orm::execution::convert_values(exec_values),
+				)
+				.await
+				.unwrap();
+		}
 		let t1 = store
 			.create_task_in(
 				&mut access.tx,
@@ -3190,7 +3247,7 @@ mod tests {
 					task_model: None,
 					title: "pages/p1".into(),
 					description: "p1".into(),
-					goal: None,
+					goal: goal.map(str::to_owned),
 					requirements: json!({}),
 					dependencies: vec![],
 					parent_id: None,

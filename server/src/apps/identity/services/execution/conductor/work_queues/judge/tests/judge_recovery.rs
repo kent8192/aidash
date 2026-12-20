@@ -97,7 +97,7 @@ async fn revoked_generation_survives_blocked_cleanup(
 		next.exec.judge_generation,
 		candidate.exec.judge_generation + 1
 	);
-	release_unpaid_judge_lease(&fed, &scope, &candidate, true).await;
+	release_unpaid_judge_lease(&fed, &scope, &candidate, true, true).await;
 	let mut check = fed.store.pool.begin(&scope).await.unwrap();
 	let saved = super::super::super::super::journal::read(&mut *check, card)
 		.await
@@ -134,22 +134,43 @@ impl aidash_application::ports::ModelProvider for Stub {
 #[tokio::test]
 async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFixture) {
 	let database = database.await;
+	let goal = "Verify the page.";
 	let JudgePair {
 		fed,
 		scope,
 		card,
 		creator,
-		first,
 		mut access,
 		mut saved,
 		..
-	} = two_items_ready_for_judgment(&database).await;
-	let goal = "Verify the page.";
+	} = judge_pair(&database, Some(goal)).await;
+	// A real Conductor has entered a worker Stint before it can create
+	// a queue. Give its auxiliary model call that same ownership.
+	let execution = Query::select()
+		.expr(Expr::value(Uuid::new_v4()))
+		.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+		.expr(Expr::current_timestamp())
+		.expr(Expr::value(Uuid::new_v4()))
+		.from(Alias::new("task_executions"))
+		.and_where(Expr::col("id").eq(Expr::value(creator)))
+		.to_owned();
 	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("goal"), goal)
-			.and_where(Expr::col("id").eq(Expr::value(first)))
+		&Query::insert()
+			.into_table(Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(Alias::new),
+			)
+			.from_subquery(execution)
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **access.tx)
@@ -185,7 +206,7 @@ async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFix
 	.unwrap();
 	assert!(matches!(decision, Decision::Verdict(_)), "{decision:?}");
 	let restarted = judge_test_federation(fed.store.clone());
-	release_unpaid_judge_lease(&restarted, &scope, &candidate, true).await;
+	release_unpaid_judge_lease(&restarted, &scope, &candidate, true, true).await;
 	let mut tx = fed.store.pool.begin(&scope).await.unwrap();
 	let mut state = super::super::super::super::journal::read(&mut *tx, card)
 		.await
@@ -249,7 +270,7 @@ async fn missing_result_after_dispatch_blocks_expiry_and_duplicate_dispatch(
 		.unwrap();
 	access.finish(Ok(())).await.unwrap();
 	let restarted = judge_test_federation(fed.store.clone());
-	release_unpaid_judge_lease(&restarted, &scope, &candidate, true).await;
+	release_unpaid_judge_lease(&restarted, &scope, &candidate, true, true).await;
 	let mut tx = restarted.store.pool.begin(&scope).await.unwrap();
 	let mut state = super::super::super::super::journal::read(&mut *tx, card)
 		.await

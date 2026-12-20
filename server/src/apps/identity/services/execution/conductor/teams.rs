@@ -137,7 +137,13 @@ async fn limit_root_lock(
 		}
 		crate::database::authority_change::limit_locks(
 			&mut **access.tx,
-			left.min(std::time::Duration::from_millis(150)),
+			// Keep time for rollback and durable revocation. Use the sweep
+			// minimum when setup already consumed the waiting allowance.
+			left.saturating_sub(std::time::Duration::from_millis(40))
+				.clamp(
+					std::time::Duration::from_millis(1),
+					std::time::Duration::from_millis(150),
+				),
 		)
 		.await?;
 	}
