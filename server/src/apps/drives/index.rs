@@ -799,8 +799,9 @@ impl Embedding<'_> {
 					None
 				};
 				transport.embedding.dispatch = Some(dispatch);
-				// The policy lease stays open for this one send on purpose;
-				// #1823's second PR decides whether it may (ADR 0224).
+				// The policy lease stays open for this one send on purpose, so
+				// a revocation never overlaps a send. #1908 decides whether it
+				// may commit first (ADR 0224, Known exceptions).
 				let result = crate::database::provider_io::known_exception(
 					"Drive personal index send",
 					transport.embed(config, input),
@@ -1154,7 +1155,9 @@ pub(super) async fn search(
 	// Name and path search remains available when semantic search cannot run;
 	// the result says why (#1476).
 	let (embedding, semantic) = match config(access.tx.as_mut(), &tenant).await {
-		Ok((key, config)) => match query_vector(store, access, run, &config, &input.query).await {
+		Ok((key, config)) => match query_vector(store, access, run, &key, &config, &input.query)
+			.await
+		{
 			Ok(vector) => (
 				Some((key, vector)),
 				serde_json::json!({"state": "available"}),
@@ -1303,17 +1306,22 @@ async fn recheck_hits(
 	Ok(())
 }
 
+/// Embed a Drive search query with no transaction open (ADR 0224). The
+/// Tenant's Drive embedding is read again after the call: a vector from an
+/// embedding that changed meanwhile does not search the new index.
 async fn query_vector(
 	store: &Store,
 	access: &mut crate::authorization::access::Access,
 	run: &aidash_domain::Run,
-	config: &EmbeddingConfig,
+	key: &str,
+	embedding: &EmbeddingConfig,
 	query: &str,
 ) -> Result<Vec<f32>> {
 	use crate::apps::identity::repositories::provider_credentials::pinned_credential_id;
+	use aidash_application::ports::semantic::embedding::PendingEmbedding;
 
 	// Embedding reserves a generated Agent's call allowance before provider I/O.
-	if let Some(provider) = &config.provider_credential
+	if let Some(provider) = &embedding.provider_credential
 		&& pinned_credential_id(
 			access.tx.as_mut(),
 			&access.identity.tenant,
@@ -1327,15 +1335,31 @@ async fn query_vector(
 			provider: provider.clone(),
 		});
 	}
-	crate::semantic::service::embed(
+	let mut lease = crate::semantic::service::Lease::Inherited(access);
+	let call = crate::semantic::service::prepare_embedding(
 		store,
-		&mut crate::semantic::service::Lease::Inherited(access),
+		&mut lease,
 		run.thread_id,
-		config,
+		embedding,
 		query,
 		aidash_domain::generation::embedding::Origin::Query(Some(run.id)),
 	)
-	.await
+	.await?;
+	lease.leave().await?;
+	let vector = Box::new(call).embed().await;
+	lease.rejoin(store).await?;
+	drop(lease);
+	let tenant = access.identity.tenant.clone();
+	match config(access.tx.as_mut(), &tenant).await {
+		Ok((now, current)) if now == key && current == *embedding => {}
+		Ok(_) | Err(Error::NotFound(_)) => {
+			return Err(Error::Conflict(
+				"Drive embedding changed during the query; retry".into(),
+			));
+		}
+		Err(error) => return Err(error),
+	}
+	vector.map_err(Into::into)
 }
 
 fn unavailable(reason: &str) -> serde_json::Value {

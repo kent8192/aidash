@@ -920,10 +920,20 @@ impl Engine<'_> {
 		} else {
 			Allowance { calls: 0 }
 		};
+		// A model reranker is a provider call: leave the database around it
+		// (ADR 0224). Delivery below rechecks what the candidates were read
+		// from. A local reranker calls nothing and stays.
+		if uses_model {
+			scope.leave().await?;
+		}
 		let ranked = self
 			.models
 			.rerank(&self.policy.reranker, &query.text, &candidates, allowance)
-			.await?;
+			.await;
+		if uses_model {
+			scope.reenter().await?;
+		}
+		let ranked = ranked?;
 		if uses_model {
 			budget.charge()?;
 		} else if ranked.usage.tokens != 0 || ranked.usage.cost_micros != 0 {
@@ -1074,16 +1084,22 @@ impl Engine<'_> {
 		loop {
 			let evidence: Vec<_> = context.iter().map(Unit::evidence).collect();
 			scope.current(bank, &evidence).await?;
+			let model = self.models.resolve_model(&self.policy.reflection)?;
+			let allowance = budget.allowance()?;
+			// The answer is checked against current memory after the call.
+			scope.leave().await?;
 			let output = self
 				.models
 				.reflect(
-					&self.models.resolve_model(&self.policy.reflection)?,
+					&model,
 					&query.text,
 					&context,
 					&self.policy.bounds,
-					budget.allowance()?,
+					allowance,
 				)
-				.await?;
+				.await;
+			scope.reenter().await?;
+			let output = output?;
 			budget.charge()?;
 			match output.output {
 				ReflectStep::Answer { reflection } => {

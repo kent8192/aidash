@@ -1112,28 +1112,11 @@ PROVIDER_LOCK_PARAM_TYPES = re.compile(
 PROVIDER_HELD_TOKENS = re.compile(r"\bself\s*\.\s*lease\b|\blease\s*\.\s*tx\s*\(")
 PROVIDER_LEAVE = re.compile(r"\.\s*(?:leave|go_away)\s*\(")
 PROVIDER_REENTER = re.compile(r"\.\s*(?:reenter|come_back)\s*\(")
-# Paths that still call a provider inside their transaction. #1823's second
-# PR moves each out and empties this list; the runtime check in
-# server/src/database/provider_io.rs marks the same paths.
-PROVIDER_IO_KNOWN_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
-    {
-        # Run recall, run-start recall and direct recall/reflect: rerank and
-        # query embedding inside the recall scope.
-        ("crates/aidash-application/src/memory.rs", "recall"),
-        ("crates/aidash-application/src/memory.rs", "recall_at_task_start"),
-        ("crates/aidash-application/src/memory.rs", "recall_including_dormant"),
-        ("crates/aidash-application/src/memory.rs", "recall_in"),
-        ("crates/aidash-application/src/memory.rs", "reflect"),
-        # Run semantic search: the query embedding inside the retrieval session.
-        ("crates/aidash-application/src/semantic/retrieval.rs", "search"),
-        ("crates/aidash-application/src/semantic/retrieval.rs", "search_or_outage"),
-        ("crates/aidash-application/src/semantic/retrieval.rs", "thread_context"),
-        # Index embedding inside the indexing session.
-        ("crates/aidash-application/src/semantic.rs", "index"),
-        ("server/src/apps/knowledge/repositories/indexing.rs", "embed"),
-        ("server/src/apps/knowledge/repositories/indexing.rs", "reembed"),
-    }
-)
+# Paths allowed to call a provider inside their transaction. #1823's second
+# PR moved every listed path out, so it is empty; a new entry needs an ADR
+# 0224 known exception and the runtime marker in
+# server/src/database/provider_io.rs.
+PROVIDER_IO_KNOWN_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset()
 RUST_FN_HEADER = re.compile(
     r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+([a-zA-Z_]\w*)"
 )

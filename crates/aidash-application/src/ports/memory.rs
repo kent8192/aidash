@@ -114,7 +114,7 @@ pub trait MemoryScope: Send {
 	/// Commit what this scope has read and done, and hold no database
 	/// transaction until [`Self::reenter`]. The engine calls it right before a
 	/// model or embedding provider call, which can wait minutes (ADR 0224).
-	/// A scope that cannot leave yet keeps its transaction: #1823 lists those.
+	/// The defaults suit a scope that holds no transaction, such as a test's.
 	async fn leave(&mut self) -> Result<()> {
 		Ok(())
 	}
