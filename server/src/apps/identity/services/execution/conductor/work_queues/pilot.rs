@@ -6,10 +6,8 @@ use super::{
 	persist_state_in_tx, sync_queue, teams,
 };
 use crate::{
-	apps::{
-		drives, execution::models::subnode_journal::batch, identity::SubjectIdentity,
-		workspaces::repositories::lineage,
-	},
+	apps::{drives, execution::models::subnode_journal::batch, workspaces::repositories::lineage},
+	authorization::identity::SubjectIdentity,
 	database::{native, provider_io},
 	store::Store,
 };
