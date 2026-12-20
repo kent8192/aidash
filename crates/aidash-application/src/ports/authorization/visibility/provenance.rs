@@ -7,11 +7,10 @@ use crate::{
 	},
 };
 use aidash_domain::{
-	Conversation, Message, RunMetadata, Task, generation::requests::Request, registry::EntityRef,
-	semantic::Failure,
+	Conversation, Message, RunMetadata, Task, generation::requests::Request, provenance::Journal,
+	registry::EntityRef, semantic::Failure,
 };
 use async_trait::async_trait;
-use std::collections::BTreeSet;
 use uuid::Uuid;
 pub type RecordedRead = (Uuid, String, Uuid);
 /// Why the sources of a Built-in Memory fact a Run recalled stopped a reader. The fact is judged
@@ -70,12 +69,8 @@ pub trait ReadProvenanceScope: ResourceVisibilityScope {
 	async fn received_semantic(&mut self, _: Uuid) -> Result<bool> {
 		Ok(true)
 	}
+	async fn journal(&mut self, run: Uuid) -> Result<Journal>;
 	async fn sources(&mut self, run: Uuid) -> Result<Vec<RecordedRead>>;
-	/// The records `run` produced itself. A Run's own writes are not its Read dependencies, so
-	/// the walk skips them in `sources` at every depth, whether or not the row was recorded.
-	async fn own_outputs(&mut self, _run: Uuid) -> Result<BTreeSet<RecordedRead>> {
-		Ok(BTreeSet::new())
-	}
 	/// Whether this is the first time the walk in progress reaches `run`. A walk
 	/// passes only if every Run it reaches passes, so one look at each is enough:
 	/// a Run reached again either passed or will fail the walk anyway.

@@ -61,6 +61,9 @@ mod authorization_policies;
 #[path = "../../identity/tests/tenant_authority.rs"]
 mod tenant_authority;
 
+#[path = "../../drives/tests/publication.rs"]
+mod drive_publication;
+
 #[path = "../../workspaces/tests/channel_attachments.rs"]
 mod channel_attachments;
 #[path = "../../workspaces/tests/channel_fixtures.rs"]

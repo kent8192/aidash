@@ -15,6 +15,14 @@ pub enum PutResult {
 	AlreadyPresent,
 }
 
+/// What [`BlobStore::put_stream`] stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamedBlob {
+	pub digest: Digest,
+	pub size: u64,
+	pub put: PutResult,
+}
+
 /// Callers authorize access and coordinate publication and deletion with references.
 /// Implementations verify size and SHA-256 before atomically exposing a new blob;
 /// a concurrent writer must never overwrite an existing blob. Range ends are exclusive.
@@ -27,6 +35,29 @@ pub trait BlobStore: Send + Sync {
 		size: u64,
 		input: BlobReader,
 	) -> Result<PutResult>;
+	/// Store a stream whose digest is not known in advance (#1731): hash it
+	/// while it is written and publish it under the digest it turned out to
+	/// have. Returns that digest and the size. An object store writes the
+	/// stream to a temporary object, never to local disk; this default holds
+	/// it in memory and suits only small test stores.
+	async fn put_stream(&self, tenant: &str, mut input: BlobReader) -> Result<StreamedBlob> {
+		use sha2::{Digest as _, Sha256};
+		use tokio::io::AsyncReadExt as _;
+		let mut bytes = Vec::new();
+		input.read_to_end(&mut bytes).await.map_err(|error| {
+			crate::Error::upstream(
+				crate::upstream::Service::BlobStore,
+				"read blob stream",
+				error.to_string(),
+			)
+		})?;
+		let digest = Digest::from_bytes(Sha256::digest(&bytes).into());
+		let size = bytes.len() as u64;
+		let put = self
+			.put_if_absent(tenant, digest, size, Box::pin(std::io::Cursor::new(bytes)))
+			.await?;
+		Ok(StreamedBlob { digest, size, put })
+	}
 	async fn get(
 		&self,
 		tenant: &str,

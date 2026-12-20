@@ -410,6 +410,7 @@ struct State {
 	rows: Mutex<Option<Vec<RawRun>>>,
 	obligation: Mutex<Option<Obligation>>,
 	publications: Mutex<Vec<Obligation>>,
+	busy_obligation: Mutex<Option<Uuid>>,
 	events: Mutex<Vec<String>>,
 	visibility: AtomicUsize,
 	committed: AtomicBool,
@@ -457,6 +458,7 @@ fn repository(now: DateTime<Utc>) -> Repository {
 			publication_epoch: 3,
 		})),
 		publications: Mutex::new(vec![]),
+		busy_obligation: Mutex::new(None),
 		events: Mutex::new(vec![]),
 		visibility: AtomicUsize::new(0),
 		committed: AtomicBool::new(false),
@@ -649,8 +651,11 @@ impl ClaimScope for Scope {
 		self.state.record("read_run");
 		Ok(self.state.run.lock().unwrap().clone().unwrap())
 	}
-	async fn lock_obligation(&mut self, _: Uuid) -> Result<Option<Obligation>> {
+	async fn lock_obligation(&mut self, id: Uuid) -> Result<Option<Obligation>> {
 		self.state.record("lock_obligation");
+		if *self.state.busy_obligation.lock().unwrap() == Some(id) {
+			return Err(crate::Error::ActivationObligationBusy);
+		}
 		Ok(self.state.obligation.lock().unwrap().clone())
 	}
 	async fn newer_transition(&mut self, _: &Obligation, _: &RawRun) -> Result<bool> {
@@ -748,6 +753,9 @@ impl ActivationRepository for Repository {
 		assert_eq!(self.0.visibility.load(Ordering::Acquire), 0);
 		assert_eq!(sequence, 100 + row.publication_epoch as u64);
 		assert_eq!(stream, Some(stream_created()));
+		if *self.0.busy_obligation.lock().unwrap() == Some(row.id) {
+			return Err(crate::Error::ActivationObligationBusy);
+		}
 		self.0
 			.record(format!("published:{}", row.publication_epoch));
 		Ok(())
@@ -1415,5 +1423,85 @@ async fn a_notification_for_a_held_run_comes_back_after_the_hold(
 	assert_eq!(
 		*repository.0.deferred.lock().unwrap(),
 		vec![Some(now + chrono::Duration::seconds(30))]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn sweep_busy_obligation_defers_without_ack_then_claims_the_same_delivery(
+	repository: Repository,
+) {
+	let message = delivery(&repository);
+	let id = repository.0.obligation.lock().unwrap().as_ref().unwrap().id;
+	*repository.0.busy_obligation.lock().unwrap() = Some(id);
+	let result = receive(&repository, &message, || panic!("no claim committed")).await;
+	assert!(matches!(
+		result,
+		Err(crate::Error::ActivationObligationBusy)
+	));
+	{
+		let events = repository.0.events.lock().unwrap();
+		assert!(events.iter().any(|e| e == "rollback"));
+		assert!(events.iter().any(|e| e == "nak"));
+		assert!(
+			!events
+				.iter()
+				.any(|e| matches!(e.as_str(), "ack" | "lease" | "commit" | "advance"))
+		);
+	}
+	*repository.0.busy_obligation.lock().unwrap() = None;
+	let retry = receive(&repository, &message, || repository.0.record("progress"))
+		.await
+		.unwrap();
+	assert!(retry.claimed.is_some());
+	let events = repository.0.events.lock().unwrap();
+	assert_eq!(events.iter().filter(|e| e.as_str() == "ack").count(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn sweep_busy_publish_receipt_preserves_the_epoch_and_drains_sibling_sends(
+	repository: Repository,
+) {
+	let first = repository.0.obligation.lock().unwrap().clone().unwrap();
+	let second = Obligation {
+		id: Uuid::new_v4(),
+		publication_epoch: 4,
+		..first.clone()
+	};
+	*repository.0.publications.lock().unwrap() = vec![first.clone(), second];
+	*repository.0.busy_obligation.lock().unwrap() = Some(first.id);
+	let transport = Transport {
+		state: repository.0.clone(),
+		in_flight: AtomicUsize::new(0),
+		peak: AtomicUsize::new(0),
+		backpressure: false,
+	};
+	let position = StreamPosition {
+		created: stream_created(),
+		first_sequence: 7,
+	};
+	let result = publish(&repository, &transport, Some(position))
+		.await
+		.unwrap();
+	assert!(matches!(result, Publication::Published(1)));
+	{
+		let events = repository.0.events.lock().unwrap();
+		assert!(events.iter().any(|e| e == "published:4"));
+		assert!(!events.iter().any(|e| e == "published:3"));
+	}
+	*repository.0.busy_obligation.lock().unwrap() = None;
+	*repository.0.publications.lock().unwrap() = vec![first];
+	let retry = publish(&repository, &transport, Some(position))
+		.await
+		.unwrap();
+	assert!(matches!(retry, Publication::Published(1)));
+	let events = repository.0.events.lock().unwrap();
+	assert_eq!(
+		events
+			.iter()
+			.filter(|e| e.as_str() == "published:3")
+			.count(),
+		1
 	);
 }

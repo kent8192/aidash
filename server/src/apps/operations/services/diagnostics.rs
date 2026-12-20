@@ -1,5 +1,6 @@
 //! Read-only query documents consumed by deployment acceptance runners.
 mod acceptance;
+mod cache;
 mod calibration;
 mod egress;
 mod evaluation;
@@ -17,9 +18,27 @@ impl CapabilityCommand for Diagnostics {
 		clap::Command::new("diagnostics")
 			.about("Export read-only Reinhardt Query diagnostics without connecting to services")
 			.arg(
+				clap::Arg::new("filter")
+					.long("filter")
+					.value_name("JSON")
+					.conflicts_with("reduce")
+					.help(
+						"Cache filters: model, version, agent, run, purpose, from and through (UTC dates)",
+					),
+			)
+			.arg(
+				clap::Arg::new("reduce")
+					.long("reduce")
+					.action(clap::ArgAction::SetTrue)
+					.help(
+						"Read authorized cache observations from standard input and print their report",
+					),
+			)
+			.arg(
 				clap::Arg::new("profile")
 					.value_parser([
 						"acceptance",
+						"cache",
 						"calibration",
 						"egress",
 						"evaluation",
@@ -38,6 +57,7 @@ impl CapabilityCommand for Diagnostics {
 	) -> CommandResult<()> {
 		let document = match matches.get_one::<String>("profile").map(String::as_str) {
 			Some("acceptance") => acceptance::document(),
+			Some("cache") => cache::document(matches)?,
 			Some("calibration") => calibration::document(),
 			Some("egress") => egress::document(),
 			Some("evaluation") => evaluation::document(),
@@ -102,7 +122,11 @@ mod tests {
 		assert!(!query.contains("WHERE"), "{query}");
 		assert!(!query.contains(":'"), "{query}");
 		assert!(
-			query.contains("ORDER BY \"created_at\" ASC, \"attempt_id\" ASC"),
+			query.contains("ORDER BY \"u\".\"created_at\" ASC, \"u\".\"attempt_id\" ASC"),
+			"{query}"
+		);
+		assert!(
+			query.contains("cache_diagnostic") && query.contains("LEFT JOIN"),
 			"{query}"
 		);
 		assert!(!query.contains("lease_token"), "{query}");

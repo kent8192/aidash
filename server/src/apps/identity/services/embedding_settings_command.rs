@@ -29,6 +29,7 @@ pub async fn set(pool: &Pool, tenant: &str, embedding: EmbeddingRef) -> Result<S
 				embedding,
 				expected_revision: current.revision,
 				confirm: true,
+				retry: None,
 			},
 		)
 		.await?;

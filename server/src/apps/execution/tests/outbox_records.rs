@@ -20,9 +20,18 @@ async fn queued_events(
 	let pool = database.pool().await;
 	let mut events = Vec::new();
 	for sequence in 1..=count {
+		let id = pool
+			.atomic(&scope, async |tx| {
+				event_records::record(tx, None, "fixture", json!({"sequence":sequence}), None).await
+			})
+			.await
+			.unwrap();
 		events.push(
 			pool.atomic(&scope, async |tx| {
-				event_records::create(tx, None, "fixture", json!({"sequence":sequence})).await
+				Ok(Event::objects()
+					.filter(Event::field_id().eq(id))
+					.get_with_db(tx)
+					.await?)
 			})
 			.await
 			.unwrap(),

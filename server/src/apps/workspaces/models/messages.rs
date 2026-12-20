@@ -6,6 +6,7 @@ use crate::apps::execution::models::event_records;
 use crate::apps::workspaces::serializers::entities::Message as MessageContract;
 use crate::{Error, Result};
 use aidash_domain::deliverable::{Completion, CompletionDetails};
+use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
 use chrono::{DateTime, Utc};
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::execution::convert_values;
@@ -56,6 +57,43 @@ pub struct Message {
 	pub reopen_status: Option<String>,
 }
 
+/// One decision controls both local authorship and the producer in the Run ledger.
+#[derive(Clone, Copy)]
+pub(crate) enum Publisher {
+	Run(Uuid),
+	Person,
+	System,
+	/// A system notice carries another Run's provenance without becoming
+	/// a result authored by that Run (e.g. a Work Queue delivery).
+	SystemRelay(Uuid),
+}
+
+impl Publisher {
+	fn author(self) -> Option<Uuid> {
+		match self {
+			Self::Run(id) => Some(id),
+			Self::Person | Self::System | Self::SystemRelay(_) => None,
+		}
+	}
+
+	fn producer(self) -> Option<Uuid> {
+		match self {
+			Self::Run(id) | Self::SystemRelay(id) => Some(id),
+			Self::Person | Self::System => None,
+		}
+	}
+}
+
+/// Parameters for publishing a Thread message alongside its Run Input edge.
+pub(crate) struct NewMessage<'a> {
+	pub thread: Uuid,
+	pub sender: &'a str,
+	pub content: &'a str,
+	pub key: Option<&'a str>,
+	pub publisher: Publisher,
+	pub cause: Option<(i64, &'a str, Uuid)>,
+}
+
 /// The durable receipt also retains internal failure data used to settle the Run.
 #[derive(Serialize, Deserialize)]
 struct StoredCompletion {
@@ -89,7 +127,20 @@ impl Message {
 		})
 	}
 
-	pub(crate) async fn append_completion(
+	#[cfg(test)]
+	pub(crate) async fn insert_completion_fixture(
+		tx: &mut dyn TransactionExecutor,
+		task: &aidash_domain::Task,
+		sender: &str,
+		key: &str,
+		run: Option<Uuid>,
+		completion: &aidash_domain::deliverable::Completion,
+		file: &aidash_domain::capacity::DeploymentCapacity,
+	) -> Result<MessageContract> {
+		Self::insert_completion(tx, task, sender, key, run, completion, file).await
+	}
+
+	async fn insert_completion(
 		tx: &mut dyn TransactionExecutor,
 		task: &aidash_domain::Task,
 		sender: &str,
@@ -160,7 +211,35 @@ impl Message {
 		Ok(message)
 	}
 
-	pub(crate) async fn append_in(
+	/// Append deferred Fold notices to an already-created Task completion
+	/// message once its saved snapshot lands (#1735).
+	pub(crate) async fn extend_completion(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		task: Uuid,
+		addition: &str,
+	) -> Result<()> {
+		if addition.is_empty() {
+			return Ok(());
+		}
+		let (sql, values) = Query::update()
+			.table(Alias::new("messages"))
+			.value_expr(
+				Alias::new("content"),
+				Expr::cust_with_values("content || ?", [addition.to_owned()]),
+			)
+			.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
+			.and_where(Expr::cust_with_values(
+				"completion ->> 'task_id' = ?",
+				[task.to_string()],
+			))
+			.build(PostgresQueryBuilder);
+		tx.execute(&sql, convert_values(values)).await?;
+		Ok(())
+	}
+
+	#[cfg(test)]
+	pub(crate) async fn insert_fixture(
 		tx: &mut dyn TransactionExecutor,
 		thread: Uuid,
 		sender: &str,
@@ -168,21 +247,22 @@ impl Message {
 		key: &str,
 		run: Option<Uuid>,
 	) -> Result<MessageContract> {
-		Ok(Self::append_keyed(tx, thread, sender, content, key, run)
-			.await?
-			.0)
+		Ok(Self::insert(
+			tx,
+			Self::keyed_id(thread, key),
+			&NewMessage {
+				thread,
+				sender,
+				content,
+				key: Some(key),
+				publisher: run.map_or(Publisher::Person, Publisher::Run),
+				cause: None,
+			},
+		)
+		.await?
+		.0)
 	}
 
-	pub(crate) async fn append_keyed(
-		tx: &mut dyn TransactionExecutor,
-		thread: Uuid,
-		sender: &str,
-		content: &str,
-		key: &str,
-		run: Option<Uuid>,
-	) -> Result<(MessageContract, bool)> {
-		Self::append_caused(tx, thread, sender, content, key, run, None).await
-	}
 	pub(crate) fn keyed_id(thread: Uuid, key: &str) -> Uuid {
 		Uuid::new_v5(&thread, key.as_bytes())
 	}
@@ -209,15 +289,20 @@ impl Message {
 		Ok(())
 	}
 
-	pub(crate) async fn append_caused(
+	async fn insert(
 		tx: &mut dyn TransactionExecutor,
-		thread: Uuid,
-		sender: &str,
-		content: &str,
-		key: &str,
-		run: Option<Uuid>,
-		cause: Option<(i64, &str, Uuid)>,
+		id: Uuid,
+		new: &NewMessage<'_>,
 	) -> Result<(MessageContract, bool)> {
+		let NewMessage {
+			thread,
+			sender,
+			content,
+			key,
+			publisher,
+			cause,
+		} = *new;
+		let run = publisher.author();
 		let (sql, values) = Query::insert()
 			.into_table(Alias::new("messages"))
 			.columns([
@@ -233,7 +318,7 @@ impl Message {
 				Alias::new("trace_id"),
 			])
 			.values_expr(vec![
-				Expr::value(Self::keyed_id(thread, key)).into(),
+				Expr::value(id).into(),
 				Expr::value(thread).into(),
 				Expr::value(sender).into(),
 				Expr::value(content).into(),
@@ -258,6 +343,7 @@ impl Message {
 			event_records::append(tx, Some(thread), "message.created", json!(message)).await?;
 			Ok((message, true))
 		} else {
+			let key = key.ok_or_else(|| Error::Conflict("unkeyed message conflict".into()))?;
 			let message = Self::objects()
 				.filter(Self::field_idempotency_key().eq(Some(key.to_owned())))
 				.all_with_executor(tx)
@@ -277,11 +363,142 @@ impl Message {
 			Ok((message.into(), false))
 		}
 	}
+
+	pub(crate) async fn publish_message(
+		tx: &mut dyn TransactionExecutor,
+		new: NewMessage<'_>,
+		audience: Audience,
+	) -> Result<MessageContract> {
+		Ok(Self::publish_message_keyed(tx, new, audience).await?.0)
+	}
+
+	/// A replay returns its original receipt without delivering to a new audience.
+	pub(crate) async fn publish_message_keyed(
+		tx: &mut dyn TransactionExecutor,
+		new: NewMessage<'_>,
+		audience: Audience,
+	) -> Result<(MessageContract, bool)> {
+		let id = new
+			.key
+			.map_or_else(Uuid::new_v4, |key| Self::keyed_id(new.thread, key));
+		Self::publish(tx, id, new, Some(audience), &[]).await
+	}
+
+	/// Composer posts retain their random IDs, including posts with a replay key.
+	pub(crate) async fn publish_person(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		sender: &str,
+		content: &str,
+		key: Option<&str>,
+		audience: Audience,
+	) -> Result<(MessageContract, bool)> {
+		let new = NewMessage {
+			thread,
+			sender,
+			content,
+			key,
+			publisher: Publisher::Person,
+			cause: None,
+		};
+		Self::publish(tx, Uuid::new_v4(), new, Some(audience), &[]).await
+	}
+
+	/// The author is on another Node. The caller records grant ownership
+	/// even when only a person receives this post at Home.
+	pub(crate) async fn publish_remote(
+		tx: &mut dyn TransactionExecutor,
+		thread: Uuid,
+		sender: &str,
+		content: &str,
+		key: &str,
+		recipient: Option<Uuid>,
+		attachments: &[Uuid],
+	) -> Result<(MessageContract, bool)> {
+		let new = NewMessage {
+			thread,
+			sender,
+			content,
+			key: Some(key),
+			publisher: Publisher::System,
+			cause: None,
+		};
+		Self::publish(
+			tx,
+			Uuid::new_v4(),
+			new,
+			recipient.map(Audience::Run),
+			attachments,
+		)
+		.await
+	}
+
+	async fn publish(
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		new: NewMessage<'_>,
+		audience: Option<Audience>,
+		remote_attachments: &[Uuid],
+	) -> Result<(MessageContract, bool)> {
+		let (message, inserted) = Self::insert(tx, id, &new).await?;
+		if inserted && let Some(audience) = audience {
+			Self::publish_inputs(tx, &message, new.publisher, audience).await?;
+			for &id in remote_attachments {
+				crate::apps::identity::services::run_inputs::publish(
+					tx,
+					new.thread,
+					&Publication {
+						content: Content::new(ContentKind::Attachment, id),
+						producer: None,
+						audience,
+						subnode_handoff: false,
+					},
+				)
+				.await?;
+			}
+		}
+		Ok((message, inserted))
+	}
+
+	async fn publish_inputs(
+		tx: &mut dyn TransactionExecutor,
+		message: &MessageContract,
+		publisher: Publisher,
+		audience: Audience,
+	) -> Result<()> {
+		crate::apps::identity::services::run_inputs::publish(
+			tx,
+			message.thread_id,
+			&Publication {
+				content: Content::new(ContentKind::Message, message.id),
+				producer: publisher.producer(),
+				audience,
+				subnode_handoff: false,
+			},
+		)
+		.await?;
+		Ok(())
+	}
+
+	/// Append a Completion Message and publish its Run Input edges via `run_inputs::publish`.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn publish_completion(
+		tx: &mut dyn TransactionExecutor,
+		task: &aidash_domain::Task,
+		sender: &str,
+		key: &str,
+		publisher: Publisher,
+		completion: &aidash_domain::deliverable::Completion,
+		file: &aidash_domain::capacity::DeploymentCapacity,
+		audience: Audience,
+	) -> Result<MessageContract> {
+		let message =
+			Self::insert_completion(tx, task, sender, key, publisher.author(), completion, file)
+				.await?;
+		Self::publish_inputs(tx, &message, publisher, audience).await?;
+		Ok(message)
+	}
 }
-
-impl Message {}
-
-impl Message {}
 
 impl crate::database::Record for Message {
 	fn decode(row: &crate::database::native::Row) -> crate::Result<Self> {

@@ -271,6 +271,29 @@ impl SubjectIdentity {
 		pool: &crate::database::native::Pool,
 		persist: bool,
 	) -> Result<()> {
+		let row = pool
+			.scoped(&self.tenancy()?, async |tx| self.binding(&mut **tx).await)
+			.await?;
+		if let Some(id) = self.removed_binding(pool, row).await? {
+			if persist {
+				Self::retire_binding(pool, id).await?;
+			}
+			return Err(Error::Forbidden);
+		}
+		Ok(())
+	}
+
+	/// A Queue reader already holds a Tenant transaction. Retiring a missing
+	/// Binding affects all Tenants and must wait until that owner releases it.
+	pub(super) async fn removed_binding_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+	) -> Result<Option<Uuid>> {
+		let row = self.binding(&mut **tx).await?;
+		self.removed_binding(tx.pool(), row).await
+	}
+
+	async fn binding(&self, tx: &mut dyn TransactionExecutor) -> Result<Option<(Uuid, String)>> {
 		let col = |table: &str, name: &str| Expr::col((Alias::new(table), Alias::new(name)));
 		let query = Query::select()
 			.columns(
@@ -300,16 +323,19 @@ impl SubjectIdentity {
 					),
 			)
 			.to_string(PostgresQueryBuilder);
-		let row: Option<(Uuid, String)> = pool
-			.scoped(&self.tenancy()?, async |tx| {
-				crate::database::native::query_as(&query)
-					.columns(&["id", "issuer"])
-					.fetch_optional(&mut **tx)
-					.await
-			})
-			.await?;
+		crate::database::native::query_as(&query)
+			.columns(&["id", "issuer"])
+			.fetch_optional(tx)
+			.await
+	}
+
+	async fn removed_binding(
+		&self,
+		pool: &crate::database::native::Pool,
+		row: Option<(Uuid, String)>,
+	) -> Result<Option<Uuid>> {
 		let Some((id, issuer)) = row else {
-			return Ok(());
+			return Ok(None);
 		};
 		if let Some(authority) = pool.dashboard_policy().and_then(|policy| policy.authority) {
 			if let Some(session) = &self.http_session {
@@ -324,12 +350,15 @@ impl SubjectIdentity {
 				authority.validate_origin(id).await?;
 			}
 		}
-		if admits_identity(pool.dashboard_policy().as_ref(), &issuer) {
-			return Ok(());
-		}
-		if persist
-			&& crate::apps::identity::models::DashboardIdentity::disable_if_current(pool, id, None)
-				.await?
+		Ok((!admits_identity(pool.dashboard_policy().as_ref(), &issuer)).then_some(id))
+	}
+
+	pub(super) async fn retire_binding(
+		pool: &crate::database::native::Pool,
+		id: Uuid,
+	) -> Result<()> {
+		if crate::apps::identity::models::DashboardIdentity::disable_if_current(pool, id, None)
+			.await?
 		{
 			// The identity's Runs may belong to any Tenant.
 			let scope = TenancyScope::Deployment(DeploymentScopeReason::IdentityStatus);
@@ -341,7 +370,7 @@ impl SubjectIdentity {
 			})
 			.await?;
 		}
-		Err(Error::Forbidden)
+		Ok(())
 	}
 	pub(crate) async fn lock_native(
 		&self,
@@ -390,8 +419,8 @@ impl SubjectIdentity {
 			return Ok((self.lock_holder(tx, local, policy.as_ref()).await?, None));
 		}
 		let pool = directory.cells.pool(&directory.pool, home).await?;
-		self.check_binding(&pool).await?;
-		let mut authority = pool.begin(&self.tenancy()?).await?;
+		crate::database::native::in_other_cell(self.check_binding(&pool)).await?;
+		let mut authority = pool.begin_in_cell(&self.tenancy()?).await?;
 		let snapshot = if local_bearer {
 			let current =
 				AuthorizationBundle::lock_snapshot(&mut *authority, &self.tenant, false).await?;
@@ -443,10 +472,18 @@ impl SubjectIdentity {
 		exclusive: bool,
 	) -> Result<Snapshot> {
 		let snapshot = Authorization::load_with_mode(tx, &self.tenant, exclusive).await?;
-		self.lock_credential(tx).await?;
-		require_live_subject(&mut **tx, &snapshot, &self.subject).await?;
-		self.session_current(tx, true).await?;
+		self.lock_under_policy(tx, &snapshot).await?;
 		Ok(snapshot)
+	}
+
+	pub(super) async fn lock_under_policy(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		snapshot: &Snapshot,
+	) -> Result<()> {
+		self.lock_credential(tx).await?;
+		require_live_subject(&mut **tx, snapshot, &self.subject).await?;
+		self.session_current(tx, true).await
 	}
 
 	/// Check another saved publisher on the already-held policy transaction.
