@@ -1467,7 +1467,7 @@ What a finishing Run leaves for the Card Writer, asking it to Settle the Run's h
 _Avoid_: settlement job, settle event
 
 **Card Writer** (#1847, #1934, #2016; ADRs 0222, 0227 and 0233):
-Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops, Interventions and Work Queue judgment applications one at a time. Other changes to the team state wait their turn.
+Whoever currently holds the right to change one Card's team state. It handles Settle Requests, stops, Interventions and the application of Work Queue judgment outcomes one at a time (never dispatching external judge models itself). Other changes to the team state wait their turn.
 _Avoid_: Conductor (the Agent that plans the Card), leader, owner (unqualified)
 
 **Finished** (ADRs 0197 and 0218):

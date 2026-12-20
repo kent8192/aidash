@@ -4,68 +4,90 @@ status: accepted
 
 # Work Queue judgments settle through Card Writer and LeasedSettlement
 
-Decided on 2026-12-20 in the #2016 grilling. Builds on [ADR 0193](0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md), [ADR 0209](0209-each-work-queue-item-runs-its-own-internal-topology.md), [ADR 0211](0211-evidence-for-a-work-queue-item.md), [ADR 0216](0216-return-held-work-before-failing-a-team.md), [ADR 0219](0219-the-server-never-calls-the-runner-while-a-database-transaction-is-open.md), [ADR 0220](0220-local-transactions-have-one-owner-and-publish-events-at-commit.md), [ADR 0222](0222-a-card-s-team-state-has-one-writer.md), [ADR 0226](0226-aggregate-state-machines-own-transitions-and-runtimes-only-observe.md), [ADR 0227](0227-run-execution-state-machine-interventions-and-card-progress-ownership.md), [ADR 0228](0228-side-effect-approval-outage-and-distributed-protocol-state-machines.md), [ADR 0231](0231-database-locks-follow-a-typed-repository-wide-hierarchy.md) and [ADR 0232](0232-activation-scans-discover-candidates-read-only-and-sleep-until-due.md).
+Decided on 2026-12-20 in the #2016 grilling and revised after advisor review and PR #2032 feedback. Builds on [ADR 0193](0193-work-queues-separate-dynamic-parallelism-from-topology-and-agents.md), [ADR 0209](0209-each-work-queue-item-runs-its-own-internal-topology.md), [ADR 0211](0211-evidence-for-a-work-queue-item.md), [ADR 0216](0216-return-held-work-before-failing-a-team.md), [ADR 0219](0219-the-server-never-calls-the-runner-while-a-database-transaction-is-open.md), [ADR 0220](0220-local-transactions-have-one-owner-and-publish-events-at-commit.md), [ADR 0222](0222-a-card-s-team-state-has-one-writer.md), [ADR 0226](0226-aggregate-state-machines-own-transitions-and-runtimes-only-observe.md), [ADR 0227](0227-run-execution-state-machine-interventions-and-card-progress-ownership.md), [ADR 0228](0228-side-effect-approval-outage-and-distributed-protocol-state-machines.md), [ADR 0231](0231-database-locks-follow-a-typed-repository-wide-hierarchy.md) and [ADR 0232](0232-activation-scans-discover-candidates-read-only-and-sleep-until-due.md).
 
-During live OCR rig verification (#1819), Work Queue `judge.rs` committed a 5-minute `judge_lease` before settlement—even for local no-I/O refusals such as `Snapshot::refusal()` or `goal == None`—and then failed to settle on transient SQLSTATE `55P03` refusals (1 ms `sweep::bounded` `lock_timeout` on `card_heads` or `NOWAIT` refusal on `lock_for_queue`). Because `apply_judgment` neither retried `55P03` nor released `judge_lease`, four consecutive judge generations stalled silently for over 20 minutes (#2002). A lateral audit across all leased workflows in `server` found matching `55P03` lease-leak and missing-retry defects in `registry/services/reference_documents.rs` (`agent_knowledge_extractions.claimed_until`) and `drives/index/staging.rs` (`drive_index_builds.lease_until`).
+During live OCR rig verification (#1819), Work Queue `judge.rs` committed a 5-minute `judge_lease` before settlement—even for local no-I/O refusals such as `Snapshot::refusal()` or `goal == None`—and then failed to settle on transient SQLSTATE `55P03` refusals (1 ms `sweep::bounded` `lock_timeout` on `card_heads` or `NOWAIT` refusal on `lock_for_queue`). Because `apply_judgment` neither retried `55P03` nor recovered unpaid leases, four consecutive judge generations stalled silently for over 20 minutes (#2002). Review of PR #2006 and PR #2032 also surfaced a critical safety invariant: **an absent `SubnodeOperationReceipt` is NOT proof that no paid provider call occurred**, because a transient DB failure after provider response and before receipt commit leaves no receipt in PostgreSQL; releasing the lease (or letting `judge_until` naturally expire and increment `judge_generation`) would trigger a second paid provider call.
 
 ## Decisions
 
-### 1. Unified `LeasedSettlement` abstraction (`server/src/database/leased_settlement.rs`)
+### 1. Core safety invariant: separate worker lease ownership from external-effect replay eligibility
 
-Encapsulate every lease-then-work-then-settle workflow behind one shared `LeasedSettlement` unit enforcing four invariants:
+Never use receipt absence or natural lease expiry as permission to re-dispatch a paid or irreversible external action (preserving ADR 0220's uncertain-outcome rules and ADR 0226–0228):
 
-1. **No-lease fast path for local / no-I/O outcomes**: Decisions that perform no external provider, Runner, or remote I/O (such as `Snapshot::refusal()` or `goal == None`) bypass lease acquisition completely and never commit a multi-minute lease.
-2. **External I/O stays outside database transactions**: Lease acquisition, external work, and settlement commit run in separate stages, preserving ADR 0219 and ADR 0224 (#1823).
-3. **Bounded transient retry on settlement**: Settlement commits retry transient database errors (`55P03`, `40P01`) with bounded jittered backoff before surfacing failure.
-4. **Typed `ReleaseSafety` recheck on exhausted retries**: When settlement still fails with a transient database error after retries, `LeasedSettlement` invokes a mandatory database-backed safety check returning `ReleaseSafety`:
-   - `ReleaseSafety::SafeToRelease`: Confirmed no paid external receipt or irreversible external side effect has occurred (for example, `SubnodeOperationReceipt` absent in DB under lock, extraction/staging result uncommitted, or purge step not yet mutating files). The wrapper explicitly releases (or shortens) the lease so a transient conflict cannot leak a multi-minute stall.
-   - `ReleaseSafety::RetainLeaseForReconciliation`: A paid receipt or irreversible external side effect exists (for example, a committed `SubnodeOperationReceipt`, an in-flight model call ledger entry, or a started purge file-deletion step). The lease is retained so existing receipt replay and reconciliation rules prevent duplicate billing or concurrent mutation.
+> **An attempt may be released as unexecuted (`ReleaseSafety::SafeToRelease`) ONLY when durable pre-dispatch state proves the attempt was never dispatched AND atomically revokes future dispatch authority for that attempt.**
 
-### 2. Align Work Queue judgment settlement with Card Writer (`card_judge_requests`)
+Model every paid or side-effecting leased attempt through explicit durable states:
 
-Remove direct intra-Card lock contention between Work Queue judgment sweeps and Card team mutations by routing judgment application through the [Card Writer](0222-a-card-s-team-state-has-one-writer.md):
+| Durable state                         | Lease / worker ownership                                                       | External re-dispatch                                         |
+| ------------------------------------- | ------------------------------------------------------------------------------ | ------------------------------------------------------------ |
+| `Reserved / Never dispatched`         | May release with generation fence (atomically revoking dispatch authorization) | Allowed only under a new reservation after fenced revocation |
+| `Dispatch authorized`                 | Retain and reconcile against the same attempt                                  | Forbidden                                                    |
+| `Dispatched / Outcome unknown`        | Retain and reconcile against the same attempt (even past `lease_until`)        | Forbidden                                                    |
+| `Response obtained / Receipt pending` | Retry saving the same result under the same attempt                            | Forbidden                                                    |
+| `Receipt committed`                   | Replay committed receipt                                                       | Forbidden                                                    |
+| `Handoff committed`                   | Card Writer owns delivery (`card_judge_requests`)                              | Forbidden                                                    |
+| `Applied / Obsolete`                  | Settled with business state                                                    | Only a genuinely new business judgment may start             |
 
-- **Append-only `card_judge_requests` handoff table**: Follows the same ownership, isolation and purge contract as `card_intervention_requests` in ADR 0227:
-  - Workers only `INSERT` (never `UPDATE`/`DELETE`), with uniqueness on `(tenant, item_task_id, attempt_generation, receipt_key)`.
-  - Stores `card_id` as a routing hint with **no FK to `card_heads`**, enforces `ENABLE` and `FORCE ROW LEVEL SECURITY`, and registers as `TenantOwned` for `tenant_purge`.
-- **Handoff from `judge_lease` to Card Writer**:
-  - Local no-I/O outcomes (`Snapshot::refusal()`, `goal == None`) skip `judge_lease` and submit directly to `card_judge_requests` (or Card Writer re-evaluation).
-  - Model-judged candidates acquire `judge_lease` through `LeasedSettlement`, call the judge model outside any DB transaction, record `SubnodeOperationReceipt`, and `INSERT` the judgment request into `card_judge_requests`. Once `card_judge_requests` commits, Card Writer owns delivery and `judge_lease` is no longer needed to guard settlement; if the `INSERT` or pre-call path exhausts transient retries, `LeasedSettlement` evaluates `ReleaseSafety` by re-checking `SubnodeOperationReceipt` in DB.
+- **Close all three re-dispatch windows for Work Queue Judge**:
+  1. Immediate cleanup after transient failure checks durable pre-dispatch proof (`start_auxiliary` / dispatch authorization state), never mere absence of `SubnodeOperationReceipt`.
+  2. Natural `judge_until` expiry in `next_judge_candidate()` and `topology/journal/queues.rs` must NOT reopen or increment `judge_generation` for an attempt whose durable dispatch state is authorized, dispatched, or outcome-unknown.
+  3. Re-entering the same `judge_generation` must NOT allocate a fresh physical attempt UUID when a prior physical attempt already exists.
+  4. If a provider does not support outcome inquiry and the process crashes between provider response and DB commit, forbid automatic re-dispatch and escalate to an explicit **Intervention** (ADR 0226 / ADR 0227) rather than double-billing. Intentional retries of malformed model JSON remain explicitly distinguished from crash/contention recovery.
+
+### 2. Shared `LeasedSettlement` abstraction (`server/src/database/leased_settlement.rs`)
+
+Scope `LeasedSettlement` to the genuinely shared infrastructure responsibilities—**bounded transient DB retries, single absolute wall-clock deadline, generation/fence verification, durable release/reconciliation hooks, and telemetry**—while preserving each workflow's domain-specific side-effect and billing invariants:
+
+1. **No-lease fast path for strictly local / no-I/O paths**: Decisions that perform no external provider, Runner, or remote I/O (after separating external evidence collection from paid judgment) never commit a multi-minute lease.
+2. **Single absolute wall-clock deadline across retries and locks**: Track one absolute deadline for each short settlement retry pass (e.g. 200 ms). Because PostgreSQL applies `lock_timeout` **per lock acquisition**, recompute `lock_timeout` from remaining time before every lock acquisition (e.g., `CardHead` and `Thread` separately), never start a new attempt once remaining time is zero, and guarantee clean rollback or connection disposal on timeout. Distinguish confirmed rollback from lost commit replies via request identity and receipts (ADR 0220). Keep short worker retry budgets separate from Card Writer's long-lived durable delivery obligation.
+3. **Durable unpaid-release reconciliation**: Do not rely solely on a one-shot best-effort cleanup that gives up if `CardHead` stays busy past the retry budget. Persist generation-fenced reservation state from reservation time so a proven-never-dispatched reservation whose immediate release hits `55P03` is promptly reconciled and released by the next sweep once `CardHead` unlocks—without ever releasing a newer generation or a dispatched attempt.
+4. **Mandatory acceptance test**: Inject a transient DB refusal on the receipt-save transaction **after** a Stub Provider returns a response through the normal Judge entry point, then run sweeps, lease expiry, and restart; verify at most one provider call, at most one debit, and deterministic settlement (plus prompt recovery for genuinely never-dispatched refusals).
+
+### 3. Align Work Queue judgment application with Card Writer (`card_judge_requests`)
+
+Route Work Queue judgment **application** (distinct from external provider dispatch) through the [Card Writer](0222-a-card-s-team-state-has-one-writer.md):
+
+- **Atomic Receipt + Handoff commit**:
+  1. Confirm eligible item and generation under Card Writer authority.
+  2. Commit durable pre-dispatch authorization (`start_auxiliary` / attempt fence).
+  3. Call the judge provider outside any database transaction (ADR 0219, ADR 0224).
+  4. In **one atomic database transaction**, persist usage, spend, `SubnodeOperationReceipt`, and `INSERT` into append-only `card_judge_requests` (eliminating any crash window between receipt commit and handoff; if split for any reason, Card Writer/sweep must reconstruct missing handoffs from committed receipts).
+  5. Card Writer validates all existing `matches_snapshot()` and `apply_judgment_once()` preconditions under `CardHead::lock` (item `attempt_id`, `judge_generation`, revision, phase, Goal, evidence fingerprint, participants, and slot re-admission—never weakening checks to generation + terminal status alone) and commits business state + request completion atomically.
+- **Schema and uniqueness invariants for `card_judge_requests`**:
+  - Follows ADR 0227's `card_intervention_requests` rules: append-only (`INSERT` only by workers), `card_id` stored as a routing hint with **no FK to `card_heads`**, `ENABLE` and `FORCE ROW LEVEL SECURITY`, registered as `TenantOwned` for `tenant_purge`.
+  - Uniquely identifies `(tenant, item_task_id, item_attempt_id, judge_generation)` (distinct from `receipt_key`, preventing duplicate inserts under different keys; local no-receipt judgments carry a deterministic non-NULL logical judgment identifier).
+  - Once a handoff is committed and pending application, no subsequent judge sweep may re-reserve that item.
+  - Non-transient `failed_at` (after `GIVE_UP_AFTER = 3`) on a paid judgment must never be silently abandoned: retain the row and route to explicit redelivery or Intervention.
 - **Fair Card Writer scheduling across all four queues**:
-  - Card Writer processes `settle_requests`, `card_effects`, `card_intervention_requests` and `card_judge_requests` under `CardHead::lock` using per-kind fair turns (round-robin / minimum per-kind quota within `TURN_REQUESTS` = 64 / `TURN_TIME` = 30 s) so a burst or repeated failure in one queue cannot starve the others.
-- **Idempotency, staleness and failure handling**:
-  - Card Writer validates `(item_task_id, attempt_generation)` under `CardHead::lock`. Requests for an already-advanced generation, terminal Item, or closed Card complete idempotently as obsolete.
-  - Transient database errors retry with existing Card Writer backoff (50 ms–2 s) and a 60-second operator warning; non-transient failures mark `failed_at` after `GIVE_UP_AFTER = 3` attempts and retain the row for diagnosis.
+  - Within `TURN_REQUESTS` = 64 / `TURN_TIME` = 30 s, Card Writer bounds **both attempts and successes** per kind across `settle_requests`, `card_effects`, `card_intervention_requests`, and `card_judge_requests`, advances other kinds while a failing kind is in backoff, rotates the starting kind across turns, adds fair cursors across Cards (fixing `waiting()`'s unordered `LIMIT 100` and sequential sweep), preserves the 60-second slow-warning clock across 30-second turns, and re-verifies causal ordering across Stop, Settle, Intervention and Judge.
 
-### 3. Repository-wide migration across all leased workflows
+### 4. Scoped rollout across leased workflows (respecting workflow-specific safety boundaries)
 
-Migrate every lease-then-settle workflow in `server` onto `LeasedSettlement` rather than leaving ad-hoc lease handling behind:
+Do **not** force workflows with incompatible lock/exclusivity invariants into an identical transaction boundary:
 
-- Work Queue judgment (`identity/services/execution/conductor/work_queues/judge.rs`) — paired with `card_judge_requests` Card Writer integration.
-- Reference Document extraction (`registry/services/reference_documents.rs`, `agent_knowledge_extractions.claimed_until`) — fixes missing `55P03`/`40P01` retries, premature wait-count consumption, and lease leak on fallback failure.
-- Drive index staging (`drives/index/staging.rs`, `drive_index_builds.lease_until`) — fixes missing `55P03`/`40P01` retries around `FOR SHARE NOWAIT` publication and lease leak on failure paths.
-- Memory engine jobs (`knowledge/repositories/engine_jobs.rs`) — replaces bespoke `settle_while_claimed` retry wrapper with `LeasedSettlement`.
-- Remote memory journal and reads (`knowledge/repositories/remote_journal.rs`, `remote_memory_reads.rs`).
-- Node and Tenant purge steps (`identity/services/node_purge.rs`, `tenant_purge.rs`) — preserving `RetainLeaseForReconciliation` whenever destructive file or row erasure has begun.
-- Capability object transfers (`execution/repositories/capability_objects.rs`).
+- **Work Queue Judge (`work_queues/judge.rs`)**: `LeasedSettlement` + `card_judge_requests` Card Writer integration (PR 8).
+- **Reference Document extraction (`registry/services/reference_documents.rs`)**: Migrate to `LeasedSettlement`, separating transient DB contention retries from business extraction failure `waits` consumption (`storage_unavailable`) while preserving renewal and claim-token fencing (PR 9).
+- **Drive index staging (`drives/index/staging.rs`, `drives/index.rs`)**: Preserve existing `claim.release()` paths; migrate publication `NOWAIT` retries, release-failure recovery, and reuse of already-paid partial embedding ledgers onto `LeasedSettlement`—never releasing or discarding paid/partial external work solely because a staging/publication record failed to commit (PR 9).
+- **Memory engine jobs (`knowledge/repositories/engine_jobs.rs`), remote memory (`remote_journal.rs`, `remote_memory_reads.rs`), and capability object transfers (`execution/repositories/capability_objects.rs`)**: Adopt `LeasedSettlement` retry, deadline, and fencing utilities while keeping each workflow's exact claim, attempt ledger, re-authorization, and quota invariants (PR 10).
+- **Node and Tenant Purge (`identity/services/node_purge.rs`, `tenant_purge.rs`) — explicitly excluded from mechanical `LeasedSettlement` migration**: Both intentionally hold deletion-row exclusivity against concurrent Restore during irreversible erasure to prevent data loss. Do not move purge erasure outside transactions until a dedicated durable Restore-exclusion protocol is designed and verified independently.
 
-### 4. Complete #2016 stacked PR roadmap
+### 5. Complete #2016 stacked PR roadmap
 
-After admin-merging the emergency point fixes (PR #1935 for #1932, PR #2006 for #2002, PR #2007 for #2001) into their respective bases, deliver #2016 as an 11-PR stack rooted on PR #1960 (`docs/issue-1934-state-machine-architecture`) and integrating the prerequisite fixes into the implementation base:
+Prerequisite review fixes on PR #1910 (`fix/issue-1823-recall-outside-transactions`, containing #1935) and PR #1926 (`fix/issue-1847-scratch-heartbeats`, containing #2006 and #2007) land first and are forward-integrated before PR 1:
 
-- **PR 0 (Docs / ADRs)**: ADRs 0231–0233 and `CONTEXT.md` update for **Card Writer**.
-- **PR 1–4 (Pillar 1 — ADR 0231)**: `lock_order.rs` core + `static_checks.py` → `knowledge` → `execution`/`conductor` (ADR 0227 I-1..I-7) → remaining subsystems & strict static enforcement.
-- **PR 5–6 (Pillar 2 — ADR 0232)**: `task_executions.wake_at` migration + `READ ONLY` Phase 1 + `placement_turn` move → `MIN(wake_at)` bounded sleep + sibling `SKIP LOCKED` sweep audit.
-- **PR 7–10 (Pillar 3 — ADR 0233)**: `LeasedSettlement` core + contention harness → Work Queue `judge` × `card_judge_requests` Card Writer integration → `reference_documents` & `drives/index/staging` fixes → `engine_jobs`, `remote_journal`/`reads`, `node_purge`/`tenant_purge` & `capability_objects` unification.
+- **PR 0 (Docs / ADRs — PR #2032)**: ADRs 0231–0233 and `CONTEXT.md` update for **Card Writer** (base: PR #1960 `docs/issue-1934-state-machine-architecture`).
+- **PR 1–4 (Pillar 1 — ADR 0231)**: Empirical lock-edge audit & `lock_order.rs` core (`poison::Remembering` tracker, savepoints, 4 modes, rollback-only, `static_checks.py`) → `knowledge` → `execution`/`conductor` (Card Writer unified order, `tasks -> task_executions -> subnodes`) → remaining subsystems & strict static enforcement.
+- **PR 5–6 (Pillar 2 — ADR 0232)**: `wake_kind`/`next_wake_at` schema + producer contract + `READ ONLY` Phase 1 + Tenant/Space placement admission boundary → bounded sleep + lost-wakeup-safe `Notify` + independent-cursor 60 s audit + sibling `SKIP LOCKED` sweep audit.
+- **PR 7–10 (Pillar 3 — ADR 0233)**: `LeasedSettlement` core (pre-dispatch proof, absolute deadline, durable reconciliation, contention harness) → `card_judge_requests` + Work Queue `judge.rs` Card Writer integration + fair 4-queue/cross-Card scheduling → `reference_documents` & `drives/index/staging` fixes → `engine_jobs`, `remote_journal`/`reads`, and `capability_objects` unification (with `node_purge`/`tenant_purge` kept separate pending dedicated Restore-exclusion design).
 
 ## Considered Options
 
-- **Keeping direct `CardHead::lock` writes in `judge.rs` wrapped only in `LeasedSettlement`.** Rejected: leaves Work Queue judgment sweeps competing directly against `sweep::bounded` (1 ms `lock_timeout`) and `lock_for_queue` (`NOWAIT`) instead of honoring ADR 0222's single-writer Card boundary.
-- **Unconditionally releasing leases after `55P03` retry exhaustion.** Rejected: unsafe for paid model verdicts (`SubnodeOperationReceipt` committed) and started destructive purge steps, where releasing the lease would trigger duplicate billing or concurrent deletion.
-- **Limiting `LeasedSettlement` to Work Queue `judge.rs` only.** Rejected: lateral audit confirmed identical `55P03` lease-leak defects in `reference_documents.rs` and `drives/index/staging.rs`, and keeping bespoke retry/release code per subsystem guarantees recurrence.
+- **Treating absent `SubnodeOperationReceipt` as `SafeToRelease`.** Rejected (PR #2006 P1 / PR #2032 P1): permits double billing whenever a transient DB failure occurs after provider response and before receipt commit, and natural `judge_until` expiry still reopens paid work unless dispatch state is tracked independently.
+- **Mechanically migrating `node_purge` / `tenant_purge` onto transaction-free `LeasedSettlement`.** Rejected: breaks Restore exclusion during irreversible deletion and risks data loss.
+- **Keeping direct `CardHead::lock` writes in `judge.rs` without Card Writer handoff.** Rejected: leaves intra-Card contention against `sweep::bounded` (1 ms `lock_timeout`) and `lock_for_queue NOWAIT` unaddressed.
 
 ## Consequences
 
-- `CONTEXT.md`'s **Card Writer** definition expands to include serialized Work Queue judgment applications alongside Settle Requests, stops and Interventions.
-- No Work Queue judgment or sibling leased workflow can silently leak a multi-minute lease on transient lock contention when no paid receipt or irreversible side effect exists.
-- Intra-Card `55P03` stalls between `judge.rs` and concurrent Card writers are eliminated by construction under Card Writer serialization.
+- `CONTEXT.md`'s **Card Writer** definition clarifies that Card Writer owns serialized **application** of Work Queue judgment outcomes (while external model dispatch remains outside Card Writer and database transactions).
+- Paid or irreversible external work can never be silently re-dispatched by immediate cleanup, natural lease expiry, or generation reuse after a transient database failure.
+- Intra-Card `55P03` stalls between `judge.rs` and concurrent Card writers are eliminated under fair 4-queue Card Writer serialization.
