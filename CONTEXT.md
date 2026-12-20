@@ -349,7 +349,7 @@ One attempt by one agent version at one Task. Authority, budgets, cancellation a
 _Avoid_: session, job, execution (unqualified), container, Sprint (considered and rejected in #1271)
 
 **Sandboxed**:
-The tier of tools that act outside Aidash (shell, code, package installs, outbound requests, patches, file sharing). They are built-in definitions, yet each needs a Catalog Approval before a Tenant uses it, through which the Tenant decides where they may be used. The stdio MCP servers of Agent Plugins are Sandboxed too, enabled by approving one built-in group rather than as definitions of their own. They run in an Execution Pod from the Deployment's runner; the Deployment sets the limits, and a Deployment without a runner offers none.
+The tier of tools that act outside Aidash (shell, code, package installs, outbound requests, patches, file sharing). They are built-in definitions, yet each needs a Catalog Approval before a Tenant uses it, through which the Tenant decides where they may be used. The stdio MCP servers of Agent Plugins are Sandboxed too, enabled by approving one built-in group rather than as definitions of their own. They run in an Execution Pod from the Deployment's Runner; the Deployment sets the limits, and a Deployment without a Runner offers none.
 _Avoid_: Host tier (its former name), host tools
 
 **Test Limits**:
@@ -358,7 +358,7 @@ _Avoid_: test budget, test quota, Tenancy Rules
 
 **Offering**:
 How Aidash is provided: Self-hosted, Cloud or Dedicated. One deployment runs exactly one Offering, which fixes who operates it and the defaults of its tenancy rules.
-_Avoid_: edition (collides with the Rust edition), tier, plan, distribution
+_Avoid_: edition, tier, plan, distribution
 
 **Community**:
 The Apache-2.0 licensed part of Aidash, complete enough to run a Self-hosted Deployment on its own.
@@ -370,11 +370,11 @@ _Avoid_: Dedicated (the Offering), premium, pro
 
 **Community build**:
 An artifact made from Community alone, such as a binary, container image, UI bundle or source export. Self-hosted Deployments run it.
-_Avoid_: community edition, open-source build, edition (collides with the Rust edition)
+_Avoid_: community edition, open-source build, edition
 
 **Enterprise build**:
 An artifact that also contains Enterprise. Cloud and Dedicated Deployments run it.
-_Avoid_: enterprise edition, cloud build, edition (collides with the Rust edition)
+_Avoid_: enterprise edition, cloud build, edition
 
 **Change Date**:
 The date on which one Enterprise version, meaning every snapshot and release of one `x.y.z`, becomes available under Apache-2.0. It is fixed four years after that version first carries Enterprise code publicly and never moves later.
@@ -560,13 +560,17 @@ _Avoid_: stage, cluster
 A set of Tenants, subjects, Registry contents and Catalog Approvals loaded once into an Environment or a local development Deployment so that people can try Aidash. It is never loaded into a production Deployment. It holds no Provider Credentials: a person connects one through Provider Authorization as usual. An Environment built from a fork never receives the real people Demo data names.
 _Avoid_: seed or seed data (writing Built-in definitions into every Registry), fixture (test data), sample data, preview environment
 
+**Runner**:
+The Deployment service that provisions, fences, observes and supervises Execution Pods, their Task Layers and External Agent jobs for the server. The server decides how their state changes. A Deployment without a Runner offers no Sandboxed tools.
+_Avoid_: worker, Execution Pod, Agent
+
 **Execution Pod**:
-The one gVisor-isolated Pod of a Scratch Space, from the image its settings name, in which every command, interpreter session, stdio MCP server and Live preview of the Agents using that Scratch Space runs. It keeps running between commands and Runs and stops after going unused for a while, though not while a Background process started with a time limit is still within it; its processes may outlive the Run that started them. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it.
-_Avoid_: sandbox (unqualified), runner pod, container, workstation
+The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. Its processes may outlive the Run that started them. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
+_Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation
 
 **Execution Pod base**:
-The digest-pinned image that supplies the loader, Python, bootstrap and guest-root entry used by an Execution Pod. It mounts the Scratch Space at `/work`. The Runner streams the operation helper separately for each exec. A base update may wait up to 24 hours for time-limited Background processes unless a Deployment Administrator applies it immediately.
-_Avoid_: helper image (the operation helper has its own version), execution image (the image that supplies the guest root)
+The digest-pinned image that supplies an Execution Pod's immutable bootstrap, guest-root entry and operation helpers. It mounts the Scratch Space at `/work` and advertises its protocol capabilities to the Runner. A base update may wait for time-limited Background processes until a deadline the server tracks, at most 24 hours, unless a Deployment Administrator applies it immediately.
+_Avoid_: helper image, Scratch Space execution image (supplies the guest root)
 
 **Background process**:
 A process that an Agent's command leaves running in the Execution Pod after the command returns, whether started on purpose or left behind by a command that finished. One started on purpose has a time limit and keeps its Execution Pod running until it ends or the limit passes; one left behind has no limit and keeps nothing running. It belongs to the Run that started it, is listed with that Run, and its output can be read later. A person or an Agent can stop it, and it stops when that Run is cancelled or its authority to read what it read is revoked, but not when the Run completes.
@@ -1459,10 +1463,6 @@ _Avoid_: commitment (fine in prose), fingerprint
 **Claim**:
 A hash naming one Task whose completion or Run finalization a participant's changes include. A participant checks a paired obligation against its counterpart's Claims without seeing its changes.
 _Avoid_: obligation (the pairing rule itself), assertion
-
-**Execution Pod** (supersedes the earlier entry, #1233):
-The gVisor-isolated Pod in which one running Task's commands, interpreter sessions, stdio MCP servers and Live previews run, for the Scratch Space that Task works in. A Scratch Space has as many as it has running Tasks, within its capacity, and none while nothing runs. A Pod starts when its Task needs one and stops when the Task waits or ends, unless a Background process started with a time limit or a Live preview is still within its limit. It sees the Space Base read-only and writes only to its Task Layer. It can reach nothing but the Egress gateway, nothing but the Preview gateway reaches it, and no Tenant Secret ever enters it. Where the Deployment allows it, a Scratch Space may instead let several of its Tasks share one Pod, each still writing only to its own Task Layer.
-_Avoid_: the Scratch Space's Pod (a Space has many), sandbox (unqualified), runner pod, container, workstation
 
 **Warm Pod** (#1578):
 An Execution Pod held ready in a Scratch Space for the next Task. Its empty volume already counts toward the Space's capacity and becomes the Task Layer allocation on assignment.
