@@ -107,7 +107,7 @@ impl Runtime {
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.try_start(cadence, Instant::now());
-		started.then_some(RecoveryGuard {
+		started.then(|| RecoveryGuard {
 			pace: &self.recovery_pace,
 			finished: false,
 		})

@@ -21,6 +21,7 @@ struct State {
 	release: Notify,
 	connecting: Notify,
 	recover_delay: Duration,
+	first_scan: Option<Arc<tokio::sync::Barrier>>,
 }
 #[derive(Clone)]
 struct Repository(Arc<State>);
@@ -58,6 +59,7 @@ fn repository() -> Repository {
 		entered: Notify::new(),
 		release: Notify::new(),
 		connecting: Notify::new(),
+		first_scan: None,
 		recover_delay: Duration::ZERO,
 	}))
 }
@@ -99,7 +101,13 @@ impl ActivationRepository for Repository {
 	async fn recover(&self) -> Result<Option<(Run, Uuid)>> {
 		// A recovery claim must not overlap a fetch from the same finite slot.
 		assert_eq!(self.0.pulls.load(Ordering::Acquire), 0);
-		self.0.recoveries.fetch_add(1, Ordering::AcqRel);
+		if self.0.recoveries.fetch_add(1, Ordering::AcqRel) == 0
+			&& let Some(barrier) = &self.0.first_scan
+		{
+			barrier.wait().await;
+			barrier.wait().await;
+			return Ok(None);
+		}
 		if !self.0.recover_delay.is_zero() {
 			tokio::time::sleep(self.0.recover_delay).await;
 		}
@@ -425,6 +433,7 @@ async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
 		entered: Notify::new(),
 		release: Notify::new(),
 		connecting: Notify::new(),
+		first_scan: None,
 		recover_delay: Duration::from_secs(1),
 	};
 	let _ = &mut state;
@@ -463,4 +472,44 @@ async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
 
 	// Assert: the next scan waits a full cadence after the slow scan finishes.
 	assert_eq!(after_completion, 1);
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn refused_slots_preserve_owner(mut repository: Repository, #[case] cancel: bool) {
+	let barrier = Arc::new(tokio::sync::Barrier::new(2));
+	Arc::get_mut(&mut repository.0).unwrap().first_scan = Some(barrier.clone());
+	let runtime = driver(&repository);
+	let owner = tokio::spawn({
+		let runtime = runtime.clone();
+
+		async move {
+			let guard = runtime.try_start_recovery(Duration::ZERO).unwrap();
+			assert!(runtime.repository.recover().await.unwrap().is_none());
+			guard.finish_idle();
+		}
+	});
+	barrier.wait().await;
+	for _ in 0..2 {
+		let slot = runtime.clone();
+		assert!(
+			tokio::spawn(async move { slot.try_start_recovery(Duration::ZERO).is_none() })
+				.await
+				.unwrap()
+		);
+	}
+	assert_eq!(repository.0.recoveries.load(Ordering::Acquire), 1);
+	assert!(runtime.recovery_window(Duration::ZERO).1);
+	if cancel {
+		owner.abort();
+		assert!(owner.await.unwrap_err().is_cancelled());
+	} else {
+		barrier.wait().await;
+		owner.await.unwrap();
+	}
+	let guard = runtime.try_start_recovery(Duration::ZERO).unwrap();
+	assert!(runtime.repository.recover().await.unwrap().is_some());
+	guard.finish_claimed();
 }

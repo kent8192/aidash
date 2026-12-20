@@ -228,6 +228,7 @@ async fn lease_pass(
 	seen: &mut std::collections::HashSet<Uuid>,
 ) -> Result<Option<Run>> {
 	let now = scope.now().await?;
+	let mut looked_ahead = false;
 	loop {
 		let rows = scope.candidates(target, *cursor).await?;
 		if rows.is_empty() {
@@ -399,10 +400,13 @@ async fn lease_pass(
 			*cursor = None;
 			return Ok(None);
 		}
-		// Advance past a full page only when lock contention skipped a due Run;
-		// otherwise keep the existing cursor-paging contract for un-due pages.
+		// Probe one extra page of future waits per pass. A further full
+		// idle page retains the cursor for the next paced recovery.
 		if contended_skips == 0 {
-			return Ok(None);
+			if looked_ahead {
+				return Ok(None);
+			}
+			looked_ahead = true;
 		}
 	}
 }
