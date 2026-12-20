@@ -27,16 +27,35 @@ const EXPECTED = {
   },
 };
 
-function runHelper(arg, input) {
-  return spawnSync(
-    "/usr/bin/python3",
-    ["/opt/aidash/account_sign_in.py", arg],
-    {
-      input: input === undefined ? undefined : JSON.stringify(input),
-      encoding: "utf8",
-      timeout: 5000,
-    },
+const acp = "/usr/local/bin/aidash-acp";
+const probe = spawnSync(acp, ["--capabilities"], {
+  encoding: "utf8",
+  timeout: 5000,
+});
+const legacy = probe.status === 1 && !probe.stdout.trim();
+if (!legacy) {
+  assert.equal(probe.status, 0);
+  const { protocol_version, capabilities } = JSON.parse(probe.stdout);
+  assert.match(protocol_version, /^1(?:\.(?:0|[1-9][0-9]*)){2}$/);
+  assert.ok(protocol_version.split(".").every((n) => Number(n) <= 0xffffffff));
+  assert.ok(
+    Array.isArray(capabilities) &&
+      capabilities.every((c) => typeof c === "string"),
   );
+  for (const name of ["account_sign_in", "job_files", "acp_process"]) {
+    assert.ok(capabilities.includes(name));
+  }
+}
+const [program, helper] = legacy
+  ? ["/usr/bin/python3", "/opt/aidash/account_sign_in.py"]
+  : [acp, "account-sign-in"];
+
+function runHelper(arg, input) {
+  return spawnSync(program, [helper, arg], {
+    input: input === undefined ? undefined : JSON.stringify(input),
+    encoding: "utf8",
+    timeout: 5000,
+  });
 }
 
 async function waitForChallenge(worker) {
@@ -54,7 +73,7 @@ async function waitForChallenge(worker) {
 }
 
 async function exercise(harness) {
-  const worker = spawn("/usr/bin/python3", ["/opt/aidash/account_sign_in.py"], {
+  const worker = spawn(program, [helper], {
     env: {
       ...process.env,
       AIDASH_ACP_HTTPS_PROXY: "http://192.0.2.20:3128",
