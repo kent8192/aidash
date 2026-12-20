@@ -20,6 +20,7 @@ struct State {
 	entered: Notify,
 	release: Notify,
 	connecting: Notify,
+	recover_delay: Duration,
 }
 #[derive(Clone)]
 struct Repository(Arc<State>);
@@ -57,6 +58,7 @@ fn repository() -> Repository {
 		entered: Notify::new(),
 		release: Notify::new(),
 		connecting: Notify::new(),
+		recover_delay: Duration::ZERO,
 	}))
 }
 struct Visibility(Arc<State>);
@@ -98,6 +100,9 @@ impl ActivationRepository for Repository {
 		// A recovery claim must not overlap a fetch from the same finite slot.
 		assert_eq!(self.0.pulls.load(Ordering::Acquire), 0);
 		self.0.recoveries.fetch_add(1, Ordering::AcqRel);
+		if !self.0.recover_delay.is_zero() {
+			tokio::time::sleep(self.0.recover_delay).await;
+		}
 		Ok(self
 			.0
 			.run
@@ -351,4 +356,111 @@ fn a_delayed_pull_failure_cannot_retire_a_replacement(repository: Repository) {
 	assert!(!runtime.first_failure(&first));
 	assert!(!runtime.failed.load(Ordering::Acquire));
 	assert!(runtime.first_failure(&replacement));
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn idle_worker_slots_share_one_recovery_scan_per_cadence(repository: Repository) {
+	// Arrange: no due Run and no broker (fallback cadence = 1s) with 4 worker slots.
+	*repository.0.run.lock().unwrap() = None;
+	let runtime = Runtime::new(
+		Arc::new(repository.clone()),
+		Arc::new(Connector(repository.0.clone())),
+		Settings {
+			recovery: Duration::from_secs(5),
+			fallback: Duration::from_secs(1),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	);
+	let (stop, stopping) = watch::channel(false);
+	let mut tasks = JoinSet::new();
+	for _ in 0..4 {
+		tasks.spawn(
+			runtime
+				.clone()
+				.worker(Arc::new(repository.clone()), stopping.clone()),
+		);
+	}
+
+	// Act: let all 4 slots run for 900ms (within one fallback cadence).
+	for _ in 0..9 {
+		tokio::task::yield_now().await;
+		tokio::time::advance(Duration::from_millis(100)).await;
+	}
+	let first_window = repository.0.recoveries.load(Ordering::Acquire);
+
+	// Act: cross the next 1s fallback boundary.
+	for _ in 0..3 {
+		tokio::task::yield_now().await;
+		tokio::time::advance(Duration::from_millis(100)).await;
+	}
+	let second_window = repository.0.recoveries.load(Ordering::Acquire);
+
+	stop.send_replace(true);
+	while let Some(result) = tasks.join_next().await {
+		result.unwrap().unwrap();
+	}
+
+	// Assert: all 4 slots together issue one empty recovery scan per cadence, not 4.
+	assert_eq!(first_window, 1, "4 idle slots must share the startup scan");
+	assert_eq!(
+		second_window, 2,
+		"4 idle slots must share the next fallback scan"
+	);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn slow_idle_scan_waits_a_full_cadence_after_completion() {
+	// Arrange: an empty scan that lasts as long as the fallback cadence (1s).
+	let mut state = State {
+		run: Mutex::new(None),
+		recoveries: AtomicUsize::new(0),
+		visibility: AtomicUsize::new(0),
+		pulls: AtomicUsize::new(0),
+		peak_pulls: AtomicUsize::new(0),
+		entered: Notify::new(),
+		release: Notify::new(),
+		connecting: Notify::new(),
+		recover_delay: Duration::from_secs(1),
+	};
+	let _ = &mut state;
+	let repository = Repository(Arc::new(state));
+	let runtime = Runtime::new(
+		Arc::new(repository.clone()),
+		Arc::new(Connector(repository.0.clone())),
+		Settings {
+			recovery: Duration::from_secs(5),
+			fallback: Duration::from_secs(1),
+			status: Duration::from_secs(30),
+			test_pause_file: None,
+			test_after_ack_pause_file: None,
+		},
+		true,
+	);
+	let (stop, stopping) = watch::channel(false);
+	let mut tasks = JoinSet::new();
+	tasks.spawn(
+		runtime
+			.clone()
+			.worker(Arc::new(repository.clone()), stopping),
+	);
+
+	// Act: let the first 1s scan finish, then advance 500ms (< cadence).
+	for _ in 0..15 {
+		tokio::task::yield_now().await;
+		tokio::time::advance(Duration::from_millis(100)).await;
+	}
+	let after_completion = repository.0.recoveries.load(Ordering::Acquire);
+
+	stop.send_replace(true);
+	while let Some(result) = tasks.join_next().await {
+		result.unwrap().unwrap();
+	}
+
+	// Assert: the next scan waits a full cadence after the slow scan finishes.
+	assert_eq!(after_completion, 1);
 }
