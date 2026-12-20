@@ -1,0 +1,205 @@
+"""ADR 0235 across the Runner, Task backend and mounted helper."""
+import hashlib
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from control import Runner, save
+from execution_pod import (ExecutionPodController, ExecutionPodError, base_command,
+                           execution_manifests, helper_command, network_canary_manifests)
+from helper_protocol import validate_manifest, verify_pod
+from layer_checkpoint import archive_command
+from task_pod_fixtures import settings_for_task
+from task_pods import TaskBackend, allocation_key, prepare_node_cache, select_image_source
+
+BIN = '/.aidash-helpers/aidash-pod-helper'
+PEER = dict(protocol_version='2.5.0', capabilities=[
+    'manifest', 'bootstrap', 'prepare', 'supervise', 'stop', 'probe', 'files',
+    'guest-exec', 'network-canary', 'checkpoint', 'mcp_session', 'future'])
+PYTHON = dict(runtime_class='runsc', helper_image='base@sha256:' + 'b' * 64,
+              namespace='sandbox', resolved_image_source='imageVolume')
+RUST = dict(PYTHON, helper_image='base@sha256:' + 'c' * 64,
+            helper_base_abi='rust', helper_manifest=PEER)
+SETTINGS = settings_for_task(dict(scratch_space_id='s', image='guest@sha256:' + 'a' * 64,
+                                  cpu=2, memory_bytes=2 << 30, capacity_bytes=2 << 30,
+                                  docker_enabled=False))
+BINDING = SETTINGS['placement']
+
+
+def running(config):
+    claim, pod = execution_manifests(SETTINGS, config)
+    digest = hashlib.sha256(json.dumps(pod['spec'], sort_keys=True, separators=(',', ':')).encode())
+    pod['metadata'].update(uid='original', annotations={
+        'aidash.run/spec-digest': digest.hexdigest(),
+        'aidash.run/helper-protocol': config.get('helper_manifest', {}).get('protocol_version', '2.1.0')})
+    pod['status'] = dict(phase='Running', containerStatuses=[
+        dict(name='execution', imageID=config['helper_image'], state=dict(running={}), ready=True)])
+    return claim, pod
+
+
+@pytest.mark.parametrize('version', ['1.0.0', '2.999.1'])
+def test_accept_released_peers_with_extra_fields(version):
+    validate_manifest(dict(PEER, protocol_version=version, additive=True))
+
+
+@pytest.mark.parametrize('version', ['0.9.0', '3.0.0', '2.0', '2.0.0-rc', '2.01.0', '2.4294967296.0'])
+def test_incompatible_release_before_launch(version):
+    with pytest.raises(ValueError, match='protocol'):
+        execution_manifests(SETTINGS, dict(RUST, helper_manifest=dict(PEER, protocol_version=version)))
+
+
+def test_placement_requires_evidence_and_local_knowledge(monkeypatch):
+    monkeypatch.setenv('AIDASH_HELPER_BASE_ABI', 'rust')
+    monkeypatch.delenv('AIDASH_HELPER_MANIFEST', raising=False)
+    with pytest.raises(ValueError, match='manifest'):
+        execution_manifests(SETTINGS, PYTHON)
+    monkeypatch.setenv('AIDASH_HELPER_MANIFEST', '{"protocol_version":"1.0.0","capabilities":["manifest"]}')
+    with pytest.raises(ValueError, match='capability'):
+        execution_manifests(SETTINGS, PYTHON)
+    with pytest.raises(ValueError, match='capability'):
+        execution_manifests(SETTINGS, dict(RUST, required_helper_capabilities=['future']))
+
+
+def test_static_launch_probe_canary_and_offline_reader():
+    _, pod = execution_manifests(SETTINGS, RUST)
+    init, guest = pod['spec']['initContainers']
+    execution, = pod['spec']['containers']
+    assert init['command'] == [BIN, 'prepare']
+    assert guest['command'] == [BIN, 'image-environment']
+    assert execution['command'] == [BIN, 'bootstrap']
+    assert execution['readinessProbe']['exec']['command'] == [BIN, 'ready']
+    _, canary = network_canary_manifests(RUST, 'node', 'a' * 32)
+    assert canary['spec']['containers'][0]['command'] == [BIN, 'network-canary', 'serve', '18080', '18081', 'a' * 32]
+    runner = Mock()
+    runner.kube.return_value.returncode = 0
+    runner.kube_json.return_value = {'status': {'phase': 'Succeeded'}}
+    assert select_image_source(runner, RUST) == 'imageVolume'
+    probe = json.loads(runner.kube.call_args_list[0].args[1])
+    assert probe['spec']['containers'][0]['command'] == [BIN, 'probe', 'image-volume', '/image']
+    runner.task_pods.deadlines = {(BINDING['pod_id'], 1): time.time() + 60}
+    backend = SimpleNamespace(runner=runner, binding=BINDING, kube=Mock())
+    controller = SimpleNamespace(config=dict(RUST, claim_name='claim'), backend=backend,
+                                 _get=lambda kind, name: {'spec': {}} if kind == 'pvc' else None)
+    with archive_command(controller, 'absent', 'stint') as (args, frame):
+        spec = json.loads(backend.kube.call_args_list[0].args[1])['spec']
+        assert spec['containers'][0]['command'] == [BIN, 'checkpoint', 'wait', '1850']
+        assert args[6:9] == [BIN, 'checkpoint', 'read-layer']
+        assert not frame
+
+
+@pytest.mark.parametrize('old,new', [(PYTHON, RUST), (RUST, PYTHON)])
+def test_deferred_ensure_and_recovery_use_original_abi(tmp_path, old, new):
+    claim, pod = running(old)
+    name = pod['metadata']['name']
+    runner = object.__new__(Runner)
+    runner.command, runner.environment = [], {}
+    runner.execution_pods = SimpleNamespace(config=new)
+    runner.task_pods = SimpleNamespace(deadlines={(BINDING['pod_id'], 1): time.time() + 60})
+    runner.kube_json = Mock(return_value=pod)
+    runner.kube = Mock(return_value=SimpleNamespace(stdout=json.dumps(dict(PEER, image_changed=False))))
+    backend = TaskBackend(runner, BINDING, tmp_path)
+    controller = ExecutionPodController(backend, new, admitted=True)
+    controller._get = lambda kind, _: pod if kind == 'pod' else claim
+    controller._background_hold = Mock(return_value=True)
+    controller._crash_capacity = Mock(return_value={})
+    path = tmp_path / 'execution-v2-spaces' / (name + '.json')
+    path.parent.mkdir(exist_ok=True)
+    save(path, dict(admitted_pod_uid='original', scratch_space_id='s'))
+    assert controller.ensure(SETTINGS)['pod'] == name
+    assert json.loads(path.read_bytes())['base_update_uid'] == 'original'
+    # Incompatible evidence prevents further admission but cannot prevent recovery.
+    runner.kube.return_value.stdout = '{"protocol_version":"2.0.0","capabilities":[]}'
+    if old == RUST:
+        with pytest.raises(ExecutionPodError, match='capability'):
+            controller.ensure(SETTINGS)
+    for op in ('result', 'claim', 'stop', 'supervise', 'probe', 'files', 'chroot', 'checkpoint-layer'):
+        launcher = base_command if op == 'checkpoint-layer' else helper_command
+        args, frame = backend.prepare_helper_exec(['exec', name, '-c', 'execution', '--', *launcher(op, 'arg')])
+        command = args[args.index('--') + 1:]
+        if old == RUST:
+            assert command[:2] == [BIN, 'fenced-exec']
+            assert command[4:] == [BIN, {'chroot': 'guest-exec', 'checkpoint-layer': 'checkpoint'}.get(op, op), 'arg']
+            assert frame == b''
+        else:
+            assert command[0] == '/.aidash-helpers/loader'
+            assert command[-2:] == [op, 'arg']
+            assert frame.startswith(b'AIDASH-HELPER/1 ') == (op != 'checkpoint-layer')
+
+
+def test_warm_claim_rechecks_identity_before_cache_or_claim(tmp_path):
+    _, pod = running(RUST)
+    runner = Mock()
+    runner.kube_json.return_value = dict(pod, metadata=dict(pod['metadata'], uid='replacement'))
+    runner.kube.return_value.stdout = json.dumps(PEER)
+    backend = SimpleNamespace(root=tmp_path, runner=runner, kube_json=Mock(return_value=pod))
+    with pytest.raises(ExecutionPodError, match='changed'):
+        prepare_node_cache(backend, RUST, pod['metadata']['name'], SETTINGS, Mock())
+    runner.kube.assert_called_once_with(['exec', pod['metadata']['name'], '-c', 'execution', '--', BIN, 'manifest'])
+    pod['status']['containerStatuses'][0]['imageID'] = PYTHON['helper_image']
+    with pytest.raises(ValueError, match='digest'):
+        verify_pod(runner, RUST, pod)
+
+
+def test_guard_reuses_only_recorded_uid_and_image(tmp_path):
+    _, pod = running(PYTHON)
+    pod['spec']['nodeName'] = 'node'
+    runner = object.__new__(Runner)
+    runner.execution_pods = SimpleNamespace(config=RUST)
+    runner.task_pods = Mock()
+    runner.task_pods._bound_pod.return_value = (BINDING, tmp_path / 'placement.json')
+    path = tmp_path / allocation_key(BINDING) / 'execution-v2-spaces' / (pod['metadata']['name'] + '.json')
+    path.parent.mkdir(parents=True)
+    save(path, dict(guard=dict(pod_uid='original', image=PYTHON['helper_image'], epoch=1, cluster_node='node')))
+    _, record = runner._execution_pod_guard_record(pod, 'execution', 'container', 1)
+    assert record['image'] == PYTHON['helper_image']
+    pod['metadata']['uid'] = 'other'
+    with pytest.raises(ValueError, match='verified image'):
+        runner._execution_pod_guard_record(pod, 'execution', 'container', 1)
+
+
+def test_static_guard_receipt_only_after_host_proof(tmp_path):
+    _, pod = running(RUST)
+    pod['metadata']['annotations']['aidash.run/epoch'] = '1'
+    pod['spec']['nodeName'] = 'node'
+    pod['status'] = dict(initContainerStatuses=[
+        dict(name='helpers', containerID='containerd://' + 'a' * 64, state=dict(running={}))])
+    events = []
+    backend = Mock(root=tmp_path)
+    backend.kube.side_effect = lambda args, **kw: events.append(args[5:]) or SimpleNamespace(returncode=0)
+    backend.guard_execution_pod.side_effect = lambda *args: events.append('guard') or dict(
+        host_tasks=448, guest_processes=128, swap_bytes=0)
+    controller = ExecutionPodController(backend, RUST, admitted=True)
+    controller._get = lambda kind, _: pod if kind == 'pod' else {'spec': {'volumeName': 'pv'}}
+    controller._volume_for_purge = Mock()
+    controller._record_volume = Mock()
+    controller._record_guard = Mock()
+    controller._admit_pod(pod['metadata']['name'], SETTINGS)
+    assert events == [[BIN, 'prepare', 'guard-waiting'], 'guard', [BIN, 'prepare', 'guard-ready', '128']]
+
+
+def test_rediscovered_helper_mismatch_keeps_lease_but_refuses_readiness(tmp_path):
+    from test_contract_fixtures import make_runner, exchange
+    from test_task_pod_service import live_pod
+
+    runner = make_runner(tmp_path)
+    runner.execution_pods.config.update(RUST)
+    for path in ('/v2/health', '/v3/health'):
+        health = json.loads(exchange(runner, path)['wire'])
+        assert health['pod_base_abi'] == 'rust'
+        assert health['pod_base_capabilities'] == PEER['capabilities']
+        assert health['pod_base_protocol_version'] == '2.5.0'
+        assert health['helper_protocol_version'] == '2.1.0'
+    pod = live_pod(BINDING)
+    _, launched = running(RUST)
+    pod['spec']['containers'] = launched['spec']['containers']
+    pod['status']['containerStatuses'] = launched['status']['containerStatuses']
+    runner.task_pods.controller(BINDING)
+    save(runner.task_pods.root / BINDING['pod_id'] / 'placement.json', BINDING)
+    runner.kube_json = Mock(return_value=pod)
+    for peer, ready in [(dict(PEER, capabilities=['manifest']), False), (PEER, True)]:
+        runner.kube.return_value.stdout = json.dumps(peer)
+        rows = runner.task_pods.renewals({'items': [pod]})['pods']
+        assert len(rows) == 1 and rows[0]['ready'] is ready

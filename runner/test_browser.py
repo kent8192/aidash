@@ -426,5 +426,60 @@ class PodWiringTest(unittest.TestCase):
                 preview_ingress_from_legacy([self._policy([{'protocol': 'TCP', 'port': 3000}, second])])
 
 
+class McpBridgeTest(unittest.TestCase):
+    def test_static_helper_cli_and_rejection_without_capability(self):
+        from unittest.mock import patch
+        import mcp_bridge
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / 'aidash-pod-helper'
+            manifest = Path(directory) / 'manifest.json'
+            binary.write_text("""#!/usr/bin/env python3
+import json, sys
+assert sys.argv[1:3] == ['mcp', 'call']
+request = json.loads(sys.stdin.buffer.readline())
+print(json.dumps({'message': {'result': {'content': [
+    {'type': 'text', 'text': request['params']['name']}]}}}))
+""")
+            binary.chmod(0o700)
+            with patch.object(mcp_bridge, 'BINARY', str(binary)), patch.object(mcp_bridge, 'MANIFEST', str(manifest)):
+                manifest.write_text('{"protocol_version":"2.1.0","capabilities":["mcp_session"]}')
+                self.assertEqual(mcp_bridge.command(), [str(binary), 'mcp'])
+                result = ctl.call(RUN, 10, {'tool': 'browser_snapshot'})
+                self.assertEqual(result['content'], [{'type': 'text', 'text': 'browser_snapshot'}])
+                manifest.write_text('{"protocol_version":"2.1.0","capabilities":[]}')
+                with self.assertRaisesRegex(ValueError, 'capability'):
+                    ctl.load_mcp_session()
+
+    def test_legacy_missing_mount_uses_packaged_bridge_for_serve_and_call(self):
+        import subprocess
+        import time
+        from unittest.mock import patch
+        import mcp_bridge
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, AIDASH_MCP_SESSION_MODULE='/missing'):
+            argv = mcp_bridge.command()
+            self.assertEqual(argv[0], '/.aidash-helpers/loader')
+            self.assertEqual(Path(argv[-1]), Path(__file__).resolve().with_name('mcp_session.py'))
+            path = os.path.join(directory, 's')
+            server = """import sys,json
+for line in sys.stdin:
+    message = json.loads(line)
+    if 'id' in message:
+        print(json.dumps(dict(jsonrpc='2.0', id=message['id'], result=message['method'])), flush=True)
+"""
+            config = dict(command=[sys.executable, '-c', server], install='', env={}, plugin_data='.')
+            process = subprocess.Popen([sys.executable, '-I', argv[-1], 'serve', path, json.dumps(config)], cwd=directory)
+            try:
+                deadline = time.monotonic() + 5
+                while not os.path.exists(path) and time.monotonic() < deadline and process.poll() is None:
+                    time.sleep(.02)
+                session.Browser.initialize_mcp(path)
+                response = ctl.load_mcp_session().call(path, dict(jsonrpc='2.0', id=2, method='tools/list'), 5)
+                self.assertEqual(response['result'], 'tools/list')
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+
+
 if __name__ == '__main__':
     unittest.main()

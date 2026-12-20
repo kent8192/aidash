@@ -258,4 +258,19 @@ def test_server_requests_and_runner_responses(tmp_path, monkeypatch):
     for code in ('invalid_request', 'future_runner_error'):
         controller.command_result = Mock(side_effect=ExecutionPodError(code, 'example'))
         responses.append(exchange(runner, **result, expected=409))
+    # Preserve the original wire bytes, including order and whitespace.
+    # Only the negotiated extension may follow the frozen health fields.
+    for response in responses[1:3]:
+        wire, separator, extension = response['wire'].partition(',"protocol_version":')
+        assert separator
+        assert json.loads('{' + separator[1:] + extension) == {
+            'protocol_version': '1.0.0', 'capabilities': ['dual_base', 'helper_manifest'],
+            'helper_protocol_version': '2.1.0', 'pod_base_abi': 'python',
+            'pod_base_protocol_version': '2.1.0',
+            'pod_base_capabilities': ['bootstrap', 'checkpoint', 'files', 'guest-exec', 'mcp_session',
+                                      'network-canary', 'prepare', 'probe', 'stop', 'supervise'],
+            'node_guard_capabilities': [], 'sandbox_capabilities': [], 'acp_capabilities': [],
+            'node_guard_protocol_version': None, 'sandbox_protocol_version': None, 'acp_protocol_version': None,
+        }
+        response['wire'] = wire + '}'
     check_fixture('runner-responses.json', responses)

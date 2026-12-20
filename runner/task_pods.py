@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from uuid import UUID
 
+from helper_protocol import BINARY, LEGACY_HELPER_PROTOCOL, protocol_supported, release, verify_pod
 from runner_log import get_logger
 
 log = get_logger('task_pods')
@@ -255,7 +256,8 @@ class TaskBackend:
                             lease_expires_at=deadline, now=int(now),
                         )
                 guard = base_command(
-                    'fenced-exec', json.dumps(self.binding, sort_keys=True), str(deadline)
+                    'fenced-exec', json.dumps(self.binding, sort_keys=True), str(deadline),
+                    static=arguments[split] == BINARY,
                 )
                 arguments = arguments[:split] + guard + arguments[split:]
         return arguments, bundle
@@ -1489,6 +1491,15 @@ class TaskPods:
             if binding['task_id'] is None:
                 warm = marker.parent / allocation_key(binding) / 'pool-ready.json'
                 ready = warm.exists() and json.loads(warm.read_bytes()) == meta['uid']
+            if ready and not protocol_supported(meta.get('annotations', {}).get(
+                    'aidash.run/helper-protocol', LEGACY_HELPER_PROTOCOL)):
+                ready = False
+            if ready:
+                try:
+                    verify_pod(self.runner, self.runner.execution_pods.config, pod)
+                except (ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+                    log.warning('Task Pod helper verification failed: ' + str(error))
+                    ready = False
             row = {
                 'pod_id': binding['pod_id'],
                 'generation': binding['pod_generation'],
@@ -1949,6 +1960,7 @@ def select_image_source(runner, config):
     from uuid import uuid4
 
     name = 'aidash-image-probe-' + uuid4().hex[:16]
+    static = release(config)[0] == 'rust'
     image = config['helper_image']
     probe = {
         'apiVersion': 'v1',
@@ -1967,7 +1979,7 @@ def select_image_source(runner, config):
                 {
                     'name': 'probe',
                     'image': image,
-                    'command': [
+                    'command': [BINARY, 'probe', 'image-volume', '/image'] if static else [
                         'python3',
                         '-I',
                         '-c',
@@ -2110,6 +2122,11 @@ def prepare_node_cache(backend, config, pod_name, settings, check_startup):
             requested_pod_generation=settings['placement']['pod_generation'],
             pod_uid=pod['metadata']['uid'],
         )
+    from execution_pod import ExecutionPodError
+    try:
+        verify_pod(backend.runner, config, pod)
+    except (ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+        raise ExecutionPodError('admission_unverified', str(error)) from error
     node = pod['spec']['nodeName']
     args = guard_on_node(backend, node)
     binding = settings['placement']
