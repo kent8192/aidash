@@ -373,6 +373,10 @@ impl WorkerStep for Step {
 		}
 		result
 	}
+	async fn defer_placement(&mut self, token: Uuid, space: Uuid) -> Result<()> {
+		super::placement::defer(&self.federation.store, self.run.id, token, space).await?;
+		Ok(())
+	}
 	async fn resume_visibility(&mut self) -> Result<()> {
 		self.visibility
 			.resume(&self.federation.store)
@@ -581,6 +585,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::MediaDecoderBusy | NativeError::MediaDecodeTimeout => {
 			ExecutionFailure::ServiceOutage("Media decoder".into())
 		}
+		NativeError::ReadTimeout(message) => ExecutionFailure::Other(message.clone()),
 		NativeError::McpSessionMemoryShort(_) => {
 			ExecutionFailure::ServiceOutage("MCP endpoint".into())
 		}
@@ -631,7 +636,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 			ExecutionFailure::MediaRoute(error.to_string())
 		}
 		// No step makes an Authority Change today; if one ever does, it tries again.
-		NativeError::TransactionPending
+		NativeError::SweepBusy(_)
+		| NativeError::TransactionPending
 		| NativeError::StaleInference
 		| NativeError::PolicyBusy { .. } => ExecutionFailure::Deferred,
 		NativeError::ToolRetry {
@@ -703,7 +709,8 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		| NativeError::ToolNotDelivered { .. } => ExecutionFailure::Other(error.to_string()),
 		// The database, not the Run, could not continue. The Run waits and resumes
 		// from its last persisted phase, however long the outage lasts (#728).
-		NativeError::Framework(_)
+		NativeError::PlacementContention(_)
+		| NativeError::Framework(_)
 		| NativeError::Database(_)
 		| NativeError::Json(_)
 		| NativeError::Io(_) => {

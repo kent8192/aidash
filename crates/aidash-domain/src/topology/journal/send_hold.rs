@@ -119,6 +119,8 @@ fn send(change: &Change) -> Option<(&str, &'static str, &str, Option<String>)> {
 	})
 }
 
+pub(super) type TransitionOutcome = (Vec<Notice>, Vec<SendHold>, Vec<Effect>);
+
 impl State {
 	pub(super) fn clear_send_history(&mut self, participant: &str) {
 		self.send_holds.remove(participant);
@@ -127,10 +129,7 @@ impl State {
 		self.lifted.remove(participant);
 	}
 
-	pub(super) fn apply_transition(
-		&mut self,
-		event: &Event,
-	) -> Result<(Vec<Notice>, Vec<SendHold>), Refusal> {
+	pub(super) fn apply_transition(&mut self, event: &Event) -> Result<TransitionOutcome, Refusal> {
 		self.authorize_sender(event)?;
 		if matches!(
 			event.change,
@@ -153,7 +152,7 @@ impl State {
 		if from.is_some_and(|id| self.send_holds.contains_key(id)) {
 			return Err(Refusal::SendHeld);
 		}
-		let notices = self.transition(&event.change, event.at)?;
+		let (notices, effects) = self.transition(&event.change, event.at)?;
 		// A queued pass reaches its recipients only after a successful verdict.
 		// Compare the submitted text, excluding the generated manifest.
 		let delivered = if let Change::QueueDelivered { queue, item, .. } = &event.change {
@@ -209,7 +208,7 @@ impl State {
 				reason,
 			});
 		}
-		Ok((notices, holds))
+		Ok((notices, holds, effects))
 	}
 
 	fn count_send(

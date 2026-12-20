@@ -6,10 +6,10 @@ use aidash_domain::topology::work_queue::delivery::{
 	Counts, Decision, DecisionState, Delivery, Destination, Evidence, EvidenceStatus,
 };
 
-pub(super) fn label(exec: &mut ItemExecution) {
-	exec.held_outside.label_results(|recipient, requests| {
+pub(super) fn label(prog: &mut aidash_domain::topology::journal::ItemExecutionProgress) {
+	prog.held_outside.label_results(|recipient, requests| {
 		let id = Uuid::new_v4();
-		exec.deliveries
+		prog.deliveries
 			.insert(id, Delivery::new(recipient.to_owned(), requests.cloned()));
 		id
 	});
@@ -24,19 +24,17 @@ fn bind(runtime: &mut teams::Runtime, who: &str, destination: Destination) {
 	if ids.is_empty() {
 		return;
 	}
-	for exec in runtime
-		.queues
-		.values_mut()
-		.flat_map(|q| q.executions.values_mut())
-	{
-		for (id, delivery) in &mut exec.deliveries {
-			if ids.remove(id)
-				&& delivery.recipient == who
-				&& delivery.destination == Destination::Waiting
-			{
-				delivery.destination = destination.clone();
+	for q in runtime.queues.values_mut() {
+		q.map_progress(|_, prog| {
+			for (id, delivery) in &mut prog.deliveries {
+				if ids.remove(id)
+					&& delivery.recipient == who
+					&& delivery.destination == Destination::Waiting
+				{
+					delivery.destination = destination.clone();
+				}
 			}
-		}
+		});
 		if ids.is_empty() {
 			break;
 		}
@@ -70,26 +68,22 @@ pub(crate) fn bind_node(runtime: &mut teams::Runtime, who: &str, key: &str, task
 	);
 }
 
-fn results_mut(runtime: &mut teams::Runtime) -> impl Iterator<Item = &mut Delivery> {
-	runtime
-		.queues
-		.values_mut()
-		.flat_map(|q| q.executions.values_mut())
-		.flat_map(|e| e.deliveries.values_mut())
-}
-
 pub(crate) fn reserve_node(runtime: &mut teams::Runtime, key: &str, task: Uuid) {
-	for d in results_mut(runtime) {
-		d.reserve_node(key, task);
+	for q in runtime.queues.values_mut() {
+		q.map_progress(|_, prog| {
+			for d in prog.deliveries.values_mut() {
+				d.reserve_node(key, task);
+			}
+		});
 	}
 }
 
 pub(super) fn acknowledge_node(runtime: &mut teams::Runtime, key: &str, task: Uuid) -> bool {
 	let mut changed = false;
 	for q in runtime.queues.values_mut() {
-		for exec in q.executions.values_mut() {
+		q.map_progress(|_, prog| {
 			let mut delivered_recipients = Vec::new();
-			for d in exec.deliveries.values_mut() {
+			for d in prog.deliveries.values_mut() {
 				if d.acknowledge_node(key, task) {
 					d.waiting_for_evidence = false;
 					delivered_recipients.push(d.recipient.clone());
@@ -97,13 +91,22 @@ pub(super) fn acknowledge_node(runtime: &mut teams::Runtime, key: &str, task: Uu
 				}
 			}
 			for recipient in delivered_recipients {
-				if !exec.history.iter().any(|e| {
+				if !prog.history.iter().any(|e| {
 					e.operation == "deliver" && e.to.as_deref() == Some(recipient.as_str())
 				}) {
-					exec.push_event("deliver", None, Some(recipient), None, None, None, None);
+					super::push_progress_event(
+						prog,
+						"deliver",
+						None,
+						Some(recipient),
+						None,
+						None,
+						None,
+						None,
+					);
 				}
 			}
-		}
+		});
 	}
 	changed
 }
@@ -120,15 +123,15 @@ pub(crate) async fn acknowledge_join(
 	batch::retry!(async {
 		let mut access = Access::under_lease(lease).await?;
 		batch::begin(&mut **access.tx).await?;
-		let result = async {
-			if teams::root_is_open(&mut access, card).await?
+		let result = crate::database::native::borrowed(async {
+			if teams::lock_open_root(&mut access, card).await?
 				&& let Some(mut state) = super::super::saved(&mut access, card).await?
 				&& acknowledge_node(&mut state.runtime, key, task)
 			{
 				state.persist_in(&mut **access.tx, card).await?;
 			}
 			Ok(())
-		}
+		})
 		.await;
 		let result = batch::finish(&mut **access.tx, result).await;
 		access.finish(result).await
@@ -593,10 +596,12 @@ pub(crate) async fn apply_decision(
 		.runtime
 		.queues
 		.get_mut(&queue)
-		.and_then(|q| q.executions.get_mut(&item))
-		.ok_or(Error::Forbidden)?
-		.deliveries
-		.insert(id, updated);
+		.and_then(|q| {
+			q.update_progress(&item, |prog| {
+				prog.deliveries.insert(id, updated);
+			})
+		})
+		.ok_or(Error::Forbidden)?;
 	Ok(output)
 }
 
@@ -762,7 +767,7 @@ fn current_run(runtime: &teams::Runtime, d: &Delivery) -> Option<Uuid> {
 pub(super) async fn recheck(
 	access: &mut Access,
 	f: &Federation,
-	scope: &aidash_application::tenancy::TenancyScope,
+	retire: &mut BTreeSet<Uuid>,
 	state: &mut Saved,
 ) -> Result<()> {
 	let mut notices = BTreeMap::<Uuid, Vec<Value>>::new();
@@ -787,7 +792,7 @@ pub(super) async fn recheck(
 				let Some(run_id) = current_run(&state.runtime, d) else {
 					continue;
 				};
-				let run = f.store.run(scope, run_id).await?;
+				let run = RunInput::read_run(&mut **access.tx, run_id).await?;
 				let mut changed = d.clone();
 				let mut cause = None;
 				if run.phase().is_terminal() {
@@ -797,16 +802,19 @@ pub(super) async fn recheck(
 					changed.waiting_for_evidence = false;
 				} else if d.waiting_for_evidence && recipient(&state.runtime, &run, &d.recipient, d)
 				{
-					let mut reader =
-						match super::super::super::access_for_run(&f.store, &run.metadata(), false)
-							.await
-						{
-							Ok(Some(a)) => a,
-							Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => continue,
-							Err(e) => return Err(e),
-						};
-					let check = evidence(&mut reader, q, item, d).await;
-					let check = reader.finish(check).await?;
+					let mut reader = match super::recipient::Recipient::Recheck(access, retire)
+						.bind(&f.store, &run)
+						.await
+					{
+						Ok(Some(a)) => a,
+						Ok(None) | Err(Error::Forbidden | Error::NotFound(_)) => continue,
+						Err(e) => return Err(e),
+					};
+					let check = evidence(&mut reader, q, item, d)
+						.await
+						.map_err(|error| reader.named(error));
+					reader.finish_borrow().await?;
+					let check = check?;
 					if check.status == EvidenceStatus::Unverifiable {
 						continue;
 					}
@@ -842,10 +850,12 @@ pub(super) async fn recheck(
 			.runtime
 			.queues
 			.get_mut(&name)
-			.and_then(|q| q.executions.get_mut(&item))
-			.ok_or(Error::Forbidden)?
-			.deliveries
-			.insert(id, d);
+			.and_then(|q| {
+				q.update_progress(&item, |prog| {
+					prog.deliveries.insert(id, d);
+				})
+			})
+			.ok_or(Error::Forbidden)?;
 	}
 	for (target, updates) in notices {
 		let content = json!({"delivery_updates":updates});

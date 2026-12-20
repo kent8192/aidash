@@ -61,7 +61,10 @@ impl WorkerLeases for Leases {
 			.unwrap_or(Ok(true))
 	}
 	fn transient(&self, error: &Error) -> bool {
-		matches!(error, Error::TransactionPending)
+		matches!(
+			error,
+			Error::TransactionPending | Error::TemporaryDatabase(_)
+		)
 	}
 	async fn control(&self, run: Uuid) -> Result<RunControl> {
 		assert_eq!(run, self.run);
@@ -88,6 +91,7 @@ struct Scope {
 	resume_failed: bool,
 	lease_recoveries: u32,
 	/// The step fails on a database outage instead of an authority refusal.
+	placement: Option<Uuid>,
 	outage: bool,
 	lease_lost: bool,
 }
@@ -98,6 +102,7 @@ impl Scope {
 			blocked: false,
 			resume_failed: false,
 			lease_recoveries: 0,
+			placement: None,
 			outage: false,
 			lease_lost: false,
 			run: Run {
@@ -224,6 +229,12 @@ impl WorkerStep for Scope {
 		self.trace.lock().unwrap().push("invoke");
 		if self.blocked {
 			std::future::pending().await
+		} else if let Some(space) = self.placement {
+			Err(aidash_application::PlacementContention::new(
+				space,
+				std::io::Error::from(std::io::ErrorKind::WouldBlock),
+			)
+			.into())
 		} else if self.lease_lost {
 			Err(Error::Conflict("worker lease lost".into()))
 		} else if self.outage {
@@ -235,6 +246,12 @@ impl WorkerStep for Scope {
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()> {
 		self.trace.lock().unwrap().push("finish");
 		result
+	}
+	async fn defer_placement(&mut self, token: Uuid, space: Uuid) -> Result<()> {
+		assert_eq!(token, Uuid::nil());
+		assert_eq!(self.placement, Some(space));
+		self.trace.lock().unwrap().push("defer");
+		Ok(())
 	}
 	async fn resume_visibility(&mut self) -> Result<()> {
 		self.trace.lock().unwrap().push("resume");
@@ -341,6 +358,22 @@ async fn recovery_reads_committed_state_after_visibility_resumes(leases: Leases)
 		*leases.trace.lock().unwrap(),
 		[
 			"cancel", "admit", "invoke", "finish", "resume", "recover", "pause", "drop"
+		]
+	);
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn placement_yields_only_after_rollback_without_database_renewal_or_failure(leases: Leases) {
+	let mut scope = Scope::new(&leases);
+	scope.placement = Some(Uuid::new_v4());
+	advance(Box::new(scope), &leases, Uuid::nil(), 60)
+		.await
+		.unwrap();
+	assert_eq!(
+		*leases.trace.lock().unwrap(),
+		[
+			"cancel", "admit", "invoke", "finish", "resume", "defer", "drop"
 		]
 	);
 }
@@ -663,4 +696,112 @@ async fn ordinary_step_is_never_charged(leases: Leases) {
 	.await
 	.unwrap();
 	assert!(!leases.trace.lock().unwrap().contains(&"charge"));
+}
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn step_log_distinguishes_a_lost_lease_from_concurrent_tool_time(leases: Leases) {
+	use aidash_domain::RunPhase;
+	use tokio::time::{advance as tick, sleep};
+
+	#[derive(Clone, Default)]
+	struct Log(Arc<Mutex<Vec<u8>>>);
+	impl std::io::Write for Log {
+		fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+			self.0.lock().unwrap().extend_from_slice(bytes);
+			Ok(bytes.len())
+		}
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+	let log = Log::default();
+	let writer = log.clone();
+	let subscriber = tracing_subscriber::fmt()
+		.with_ansi(false)
+		.without_time()
+		.with_writer(move || writer.clone())
+		.finish();
+	let _capture = tracing::subscriber::set_default(subscriber);
+	let mut step = Scope::new(&leases);
+	step.blocked = true;
+	leases.renewals.lock().unwrap().push_back(Ok(false));
+	timings::with_lease(
+		Duration::from_millis(23),
+		advance(Box::new(step), &leases, Uuid::nil(), 3),
+	)
+	.await
+	.unwrap();
+
+	timings::record(RunPhase::ToolCall, 2, async {
+		// Two calls overlap from 3 to 7 ms. The second is cancelled at 11 ms.
+		let second = async {
+			tick(Duration::from_millis(3)).await;
+			let mut pending = std::pin::pin!(timings::tool(std::future::pending::<()>()));
+			assert!(futures_util::poll!(pending.as_mut()).is_pending());
+			tick(Duration::from_millis(4)).await;
+			tokio::task::yield_now().await;
+			tick(Duration::from_millis(4)).await;
+		};
+		tokio::join!(biased; timings::tool(sleep(Duration::from_millis(7))), second);
+		Ok(())
+	})
+	.await
+	.unwrap();
+
+	let outside = timings::read_recheck();
+	timings::record(RunPhase::Thinking, 3, async {
+		{
+			let _building = timings::context();
+			tick(Duration::from_millis(2)).await;
+			let _read = timings::read_recheck();
+			drop(outside);
+			tick(Duration::from_millis(5)).await;
+		}
+		timings::model(tick(Duration::from_millis(13))).await;
+		Ok(())
+	})
+	.await
+	.unwrap();
+
+	// A durable placement wait returns Ok to release the worker. It must
+	// still be distinguishable from an ordinary step without inference.
+	let mut deferred = Scope::new(&leases);
+	deferred.placement = Some(Uuid::new_v4());
+	advance(Box::new(deferred), &leases, Uuid::nil(), 60)
+		.await
+		.unwrap();
+
+	let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+	let lines: Vec<_> = output
+		.lines()
+		.filter(|line| line.contains("worker step timings"))
+		.collect();
+	assert_eq!(lines.len(), 4, "{output}");
+	assert!(
+		lines[0].contains("lease_ms=23") && lines[0].contains("no_model_reason=\"lease_lost\""),
+		"{output}"
+	);
+	assert!(
+		lines[1].contains("tool_calls=2") && lines[1].contains("tool_call_ms=11"),
+		"{output}"
+	);
+	assert!(
+		lines[1].contains("no_model_reason=\"tool_execution\"") && !lines[1].contains("lease_ms="),
+		"{output}"
+	);
+	assert!(
+		lines[2].contains("model_call_ms=13") && !lines[2].contains("no_model_reason"),
+		"{output}"
+	);
+	assert!(
+		lines[2].contains("context_build_ms=7") && lines[2].contains("read_recheck_ms=5"),
+		"{output}"
+	);
+	assert!(lines[2].contains("tool_calls=0"), "{output}");
+	assert!(
+		lines[3].contains("outcome=\"placement_wait\"")
+			&& lines[3].contains("no_model_reason=\"placement_wait\""),
+		"{output}"
+	);
 }

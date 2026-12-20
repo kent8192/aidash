@@ -68,7 +68,7 @@ fn approval(row: Row) -> Result<Approval> {
 /// cover. Reads the envelope's `requires` only, so the state is not decoded. Only a
 /// well-formed list of names is filtered: a malformed one stays visible so decoding rejects
 /// it and the Run reaches invalid-state repair instead of waiting for a worker forever.
-fn requirements_covered(capabilities: &[PersistedCapability]) -> Condition {
+pub(crate) fn requirements_covered(capabilities: &[PersistedCapability]) -> Condition {
 	let requires = || {
 		Expr::col(Alias::new("pending")).binary(
 			BinOper::PgOperator(PgBinOper::JsonGetByIndex),
@@ -150,18 +150,16 @@ fn ranked(capabilities: &[PersistedCapability]) -> SelectStatement {
 	ranked
 }
 
-/// One page of the fair claim order: the ids after the cursor, by `(rn, updated_at, id)`.
-/// The window function cannot share a statement with `FOR UPDATE`, so the page only names
-/// the Runs; `candidates` then locks exactly those. A cursor whose Run has left the queue
-/// restarts the page from the front.
+/// Rank first, but limit only *after* skipping busy Runs. Otherwise one
+/// locked page (even a single skip among 127 future waits) looks like EOF
+/// to the recovery cursor. Carry the unlocked head in the same snapshot for
+/// monitoring. Only the base Run rows, never the window query, are locked.
 fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> SelectStatement {
 	let mut page = Query::select();
-	page.column(Alias::new("id"))
-		.from_subquery(ranked(capabilities), Alias::new("fair"))
-		.order_by(Alias::new("rn"), Order::Asc)
-		.order_by(Alias::new("updated_at"), Order::Asc)
-		.order_by(Alias::new("id"), Order::Asc)
-		.limit(CANDIDATE_LIMIT);
+	page.expr_as(Expr::col("id"), Alias::new("candidate_id"))
+		.expr_as(Expr::col("updated_at"), Alias::new("queued_at"))
+		.column("rn")
+		.from_subquery(ranked(capabilities), Alias::new("fair"));
 	if let Some((at, id)) = cursor {
 		let cursor_rank = || {
 			let mut rank = Query::select();
@@ -190,7 +188,47 @@ fn fair_page(capabilities: &[PersistedCapability], cursor: RecoveryCursor) -> Se
 				),
 		);
 	}
-	page.to_owned()
+	let head = Query::select()
+		.column("candidate_id")
+		.from("offered")
+		.order_by("rn", Order::Asc)
+		.order_by("queued_at", Order::Asc)
+		.order_by("candidate_id", Order::Asc)
+		.limit(CANDIDATE_LIMIT)
+		.to_owned();
+	let mut locked = leasable();
+	locked
+		.column(ColumnRef::table_asterisk("task_executions"))
+		.column("rn")
+		.inner_join(
+			"offered",
+			Expr::col("candidate_id").equals(("task_executions", "id")),
+		)
+		.cond_where(selectable_by(capabilities))
+		.order_by("rn", Order::Asc)
+		.order_by("queued_at", Order::Asc)
+		.order_by("candidate_id", Order::Asc)
+		.limit(CANDIDATE_LIMIT)
+		.lock(LockType::Update)
+		.lock_tables(["task_executions"])
+		.lock_behavior(LockBehavior::SkipLocked);
+	// The full join retains both skipped head IDs and the replacements
+	// acquired beyond the head. Never send a skipped row to lease().
+	Query::select()
+		.with_cte("offered", page)
+		.with_cte("head", head)
+		.with_cte("acquired", locked)
+		.column(("head", "candidate_id"))
+		.column(ColumnRef::table_asterisk("acquired"))
+		.from("head")
+		.full_outer_join(
+			"acquired",
+			Expr::col(("head", "candidate_id")).equals(("acquired", "id")),
+		)
+		.order_by(("acquired", "rn"), Order::Asc)
+		.order_by(("acquired", "updated_at"), Order::Asc)
+		.order_by(("acquired", "id"), Order::Asc)
+		.to_owned()
 }
 
 impl<E: Executor> Scope<E> {
@@ -258,6 +296,20 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 	fn holds_recoveries(&self) -> bool {
 		self.holds_recoveries
 	}
+	async fn placement_turn(
+		&mut self,
+		run: Uuid,
+		space: Uuid,
+		now: DateTime<Utc>,
+	) -> aidash_application::Result<bool> {
+		Ok(crate::apps::execution::repositories::placement::turn(
+			self.tx.executor(),
+			run,
+			space,
+			now,
+		)
+		.await?)
+	}
 	async fn now(&mut self) -> aidash_application::Result<DateTime<Utc>> {
 		let (sql, values) = Query::select()
 			.expr_as(Expr::current_timestamp(), Alias::new("now"))
@@ -281,54 +333,45 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 			let waiting = self.capability_waits().await?;
 			metrics::counter!("aidash_activation_capability_skips_total").increment(waiting);
 		}
-		let mut ready = leasable();
-		ready
-			.column(ColumnRef::Asterisk)
-			.cond_where(selectable_by(self.capabilities))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked);
-		let order = match target {
-			// A notification names its Run, so there is nothing to put in order.
-			Some(id) => {
-				ready.and_where(Expr::col("id").eq(Expr::value(id)));
-				Vec::new()
-			}
-			None => {
-				let (sql, values) =
-					fair_page(self.capabilities, cursor).build(PostgresQueryBuilder);
-				let mut ids = Vec::new();
-				for row in self
-					.tx
-					.executor()
-					.fetch_all(&sql, convert_values(values))
-					.await
-					.map_err(Error::from)?
-				{
-					ids.push(
-						row.get::<Uuid>("id")
-							.map_err(FrameworkError::from)
-							.map_err(Error::from)?,
-					);
-				}
-				if ids.is_empty() {
-					return Ok(Vec::new());
-				}
-				ready.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)));
-				ids
-			}
+		let query = if let Some(id) = target {
+			// A notification's exact Run is required. Propagate contention,
+			// never settle or defer the envelope as though the Run vanished.
+			let mut exact = leasable();
+			exact
+				.column(ColumnRef::Asterisk)
+				.cond_where(selectable_by(self.capabilities))
+				.and_where(Expr::col("id").eq(Expr::value(id)))
+				.lock(LockType::Update)
+				.lock_behavior(LockBehavior::Nowait);
+			exact
+		} else {
+			fair_page(self.capabilities, cursor)
 		};
-		let (sql, values) = ready.build(PostgresQueryBuilder);
-		let mut runs = self
+		let (sql, values) = query.build(PostgresQueryBuilder);
+		let rows = self
 			.tx
 			.executor()
 			.fetch_all(&sql, convert_values(values))
 			.await
-			.map_err(Error::from)?
-			.into_iter()
-			.map(raw)
-			.collect::<Result<Vec<_>>>()?;
-		// Locking returns rows in any order; the page order is the fair claim order.
-		runs.sort_by_key(|run| order.iter().position(|id| *id == run.metadata.id));
+			.map_err(Error::from)?;
+		let mut runs = Vec::with_capacity(rows.len());
+		for row in rows {
+			// A row that moved or changed eligibility concurrently can
+			// also disappear. Count the skip, never infer a lock owner.
+			if target.is_none() && matches!(row.data.get("id"), Some(QueryValue::Null)) {
+				let id = row
+					.get::<Uuid>("candidate_id")
+					.map_err(FrameworkError::from)
+					.map_err(Error::from)?;
+				crate::database::sweep::observe("activation_candidates", id, true);
+				continue;
+			}
+			let run = raw(row)?;
+			if target.is_none() {
+				crate::database::sweep::observe("activation_candidates", run.metadata.id, false);
+			}
+			runs.push(run);
+		}
 		Ok(runs)
 	}
 	async fn lease_recovery_limit(&mut self, run: Uuid) -> aidash_application::Result<u32> {
@@ -592,23 +635,20 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		InferenceUsage::abandon_superseded(self.tx.executor(), run.id, token).await?;
 		if run.recovery.lease_recoveries > 0 {
 			// Commit claim-time evidence before an Isolated Step can abort the process.
-			let (sql, values) = Query::insert()
-				.into_table(Alias::new("events"))
-				.columns([Alias::new("id"), Alias::new("node"), Alias::new("thread_id"), Alias::new("kind"), Alias::new("data"), Alias::new("tenant")])
-				.from_subquery(Query::select()
-					.expr(Expr::value(Uuid::new_v4()))
-					.expr(Expr::value(run.is_local(node).then(|| run.node.to_string())))
-					.expr(Expr::value(run.is_local(node).then_some(run.thread_id)))
-					.expr(Expr::value("execution.lease_recovery_claimed"))
-					.expr(Expr::value(json!({"run_id": run.id, "task_id": run.task_id, "lease_recoveries": run.recovery.lease_recoveries, "isolated": true})))
-					.expr(crate::database::scope::tenant_of("task_executions", "id", run.id))
-					.to_owned())
-				.build(PostgresQueryBuilder);
-			self.tx
-				.executor()
-				.execute(&sql, convert_values(values))
-				.await
-				.map_err(Error::from)?;
+			crate::apps::execution::models::event_records::activation(
+				self.tx.executor(),
+				run.id,
+				run.is_local(node)
+					.then(|| (run.thread_id, run.node.to_string())),
+				"execution.lease_recovery_claimed",
+				json!({
+					"run_id": run.id,
+					"task_id": run.task_id,
+					"lease_recoveries": run.recovery.lease_recoveries,
+					"isolated": true,
+				}),
+			)
+			.await?;
 			// The previous worker's unsettled Compaction Attempt can never settle.
 			let (sql, values) =
 				crate::apps::execution::repositories::context_journal::abandon_open(run.id)
@@ -674,40 +714,16 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		self.deliver_failure(owned, token, state, Some(reason))
 			.await?;
 		// Preserve the original trigger/event transaction; damaged Context is never read.
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("events"))
-			.columns([
-				Alias::new("id"),
-				Alias::new("node"),
-				Alias::new("thread_id"),
-				Alias::new("kind"),
-				Alias::new("data"),
-				Alias::new("tenant"),
-			])
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(Uuid::new_v4()))
-					.expr(Expr::value(
-						owned.is_local(node).then(|| owned.node.to_string()),
-					))
-					.expr(Expr::value(owned.is_local(node).then_some(owned.thread_id)))
-					.expr(Expr::value("execution.invalid_state"))
-					.expr(Expr::value(
-						json!({"run_id":owned.id,"task_id":owned.task_id,"category":reason}),
-					))
-					.expr(crate::database::scope::tenant_of(
-						"task_executions",
-						"id",
-						owned.id,
-					))
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		self.tx
-			.executor()
-			.execute(&sql, convert_values(values))
-			.await
-			.map_err(Error::from)?;
+		crate::apps::execution::models::event_records::activation(
+			self.tx.executor(),
+			owned.id,
+			owned
+				.is_local(node)
+				.then(|| (owned.thread_id, owned.node.to_string())),
+			"execution.invalid_state",
+			json!({"run_id":owned.id,"task_id":owned.task_id,"category":reason}),
+		)
+		.await?;
 		Ok(())
 	}
 	async fn crash_loop(
@@ -722,40 +738,16 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		self.deliver_failure(owned, token, state, Some(reason))
 			.await?;
 		// Record the Crash Loop Failure in the same transaction as failure delivery.
-		let (sql, values) = Query::insert()
-			.into_table(Alias::new("events"))
-			.columns([
-				Alias::new("id"),
-				Alias::new("node"),
-				Alias::new("thread_id"),
-				Alias::new("kind"),
-				Alias::new("data"),
-				Alias::new("tenant"),
-			])
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(Uuid::new_v4()))
-					.expr(Expr::value(
-						owned.is_local(node).then(|| owned.node.to_string()),
-					))
-					.expr(Expr::value(owned.is_local(node).then_some(owned.thread_id)))
-					.expr(Expr::value("execution.crash_loop"))
-					.expr(Expr::value(
-						json!({"run_id":owned.id,"task_id":owned.task_id,"lease_recoveries":lease_recoveries}),
-					))
-					.expr(crate::database::scope::tenant_of(
-						"task_executions",
-						"id",
-						owned.id,
-					))
-					.to_owned(),
-			)
-			.build(PostgresQueryBuilder);
-		self.tx
-			.executor()
-			.execute(&sql, convert_values(values))
-			.await
-			.map_err(Error::from)?;
+		crate::apps::execution::models::event_records::activation(
+			self.tx.executor(),
+			owned.id,
+			owned
+				.is_local(node)
+				.then(|| (owned.thread_id, owned.node.to_string())),
+			"execution.crash_loop",
+			json!({"run_id":owned.id,"task_id":owned.task_id,"lease_recoveries":lease_recoveries}),
+		)
+		.await?;
 		Ok(())
 	}
 	async fn cancel_unloadable(

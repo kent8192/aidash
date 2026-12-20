@@ -140,3 +140,40 @@ fn command_tools_explain_where_to_find_the_expected_revision() {
 		);
 	}
 }
+
+/// A Run validates its calls against the declaration it pinned, so a published
+/// Skill tool declaration never changes: a new shape needs a new version.
+#[rstest::rstest]
+fn published_skill_tool_declarations_keep_their_bytes() {
+	let published: Vec<serde_json::Value> =
+		serde_json::from_str(include_str!("skill_tool_declarations.json")).unwrap();
+	let current = implementations();
+	let archived = digest_skill_specifications();
+	for declaration in &published {
+		let id = declaration["id"].as_str().unwrap();
+		let version = declaration["version"].as_str().unwrap();
+		let tool = id.trim_start_matches("aidash.");
+		let spec = if aidash_domain::registry::bindings::QualifiedRef::builtin("", tool).version
+			== version
+		{
+			current[tool].specification()
+		} else {
+			archived[tool].clone()
+		};
+		assert_eq!(
+			json!({"description": spec.description, "parameters": spec.parameters}),
+			json!({"description": declaration["description"], "parameters": declaration["parameters"]}),
+			"{id}@{version} changed without a new version"
+		);
+	}
+	for tool in aidash_domain::registry::bindings::SKILL_TOOLS {
+		let latest = aidash_domain::registry::bindings::QualifiedRef::builtin("", tool).version;
+		assert!(
+			published
+				.iter()
+				.any(|declaration| declaration["id"] == format!("aidash.{tool}")
+					&& declaration["version"] == latest.as_str()),
+			"aidash.{tool}@{latest} is not recorded"
+		);
+	}
+}

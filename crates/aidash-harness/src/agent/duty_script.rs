@@ -203,7 +203,7 @@ impl Executor<'_> {
 			None if journaled.status == "COMPLETED" => journaled
 				.result
 				.ok_or_else(|| Error::Conflict("completed invocation has no result".into()))?,
-			None => tool.invoke(run, call.arguments.clone(), &key).await?,
+			None => timings::tool(tool.invoke(run, call.arguments.clone(), &key)).await?,
 		};
 		let framework = if resumed {
 			FrameworkResult::Ordinary
@@ -327,7 +327,7 @@ impl Executor<'_> {
 					if let Some(guard) = guard {
 						guard.tool(&call, &tool.contract()).await?;
 					}
-					tool.invoke(run, arguments, "").await?
+					timings::tool(tool.invoke(run, arguments, "")).await?
 				}
 				None => {
 					self.environment
