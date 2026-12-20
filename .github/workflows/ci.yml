@@ -580,6 +580,10 @@ jobs:
           scripts/configure-ci-apt.sh
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends poppler-utils libreoffice-writer libreoffice-impress libreoffice-calc python3-uno
+      - name: Build guest binaries for Runner integration tests
+        run: |
+          cargo build --manifest-path runner/Cargo.toml --locked -p aidash-sandbox-tools
+          cargo build --manifest-path crates/aidash-integrations/acp/Cargo.toml --locked --features process --bin aidash-acp
       - run: python3 -m pytest -q runner
       - name: Publish staged files across separate tmpfs mounts
         run: |

@@ -259,3 +259,15 @@ def test_server_requests_and_runner_responses(tmp_path, monkeypatch):
         controller.command_result = Mock(side_effect=ExecutionPodError(code, 'example'))
         responses.append(exchange(runner, **result, expected=409))
     check_fixture('runner-responses.json', responses)
+
+
+def test_guest_capabilities_match_runner_dispatch():
+    import subprocess
+    from acp_test_binary import acp_binary
+    from external_agent_jobs import require_acp_capabilities
+    from sandbox_test_binary import sandbox_binary
+
+    require_acp_capabilities(subprocess.run([acp_binary(), '--capabilities'], capture_output=True, timeout=5))
+    manifest = json.loads(subprocess.check_output([sandbox_binary(), '--capabilities'], timeout=5))
+    assert manifest['protocol_version'] == '1.0.0'
+    assert {'browser', 'render', 'overlay'} <= set(manifest['capabilities'])

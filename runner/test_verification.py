@@ -589,7 +589,7 @@ class VerificationTest(unittest.TestCase):
                 with self.assertRaisesRegex(Rejected, "operation time limit"):
                     runner.accept(dict(extract, work_units=630, seconds=120 + 630 * 30 + 1))
             # A render with encoded worksheet coordinates is still a document operation.
-            render = dict(extract, code="python -I /opt/aidash/render.py 1 eyJ2aXN1YWwiOnsic2hlZXQiOiJTYWxlcyJ9fQ")
+            render = dict(extract, code="/opt/aidash/aidash-sandbox-tools render 1 eyJ2aXN1YWwiOnsic2hlZXQiOiJTYWxlcyJ9fQ")
             with patch("control.shutil.disk_usage", return_value=Mock(total=100, used=0)):
                 with self.assertRaises(Admitted):
                     runner.accept(dict(render, work_units=1, seconds=150))

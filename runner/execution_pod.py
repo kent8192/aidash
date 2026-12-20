@@ -75,16 +75,11 @@ def background_end_pending(record):
 PYTHON_STOP_SECONDS = 60
 RUN_SESSION_KINDS = frozenset(("python_session", "python_cell", "mcp_session"))
 BROWSER_SHM_BYTES = 512 << 20
-# The browser control script and its supervisor ship in the sandbox image (runner/Dockerfile).
-BROWSER_DIR = '/opt/aidash/browser'
 SANDBOX_TOOLS = '/opt/aidash/aidash-sandbox-tools'
 
 
 def browser_command(action):
-    # Select inside the guest. Never retry a possibly completed call.
-    return ('/bin/sh', '-c',
-            f'if [ -x {SANDBOX_TOOLS} ]; then exec {SANDBOX_TOOLS} browser {action} "$@"; fi; '
-            f'exec python3 -I {BROWSER_DIR}/{action}.py "$@"', 'browser')
+    return (SANDBOX_TOOLS, 'browser', action)
 
 
 HELPER_PYTHON = ['/.aidash-helpers/loader', '--library-path',

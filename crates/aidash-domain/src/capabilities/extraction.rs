@@ -12,7 +12,7 @@ use uuid::Uuid;
 pub const EXTRACTION_OUTPUT: &str = "extracted.txt";
 /// The file `extract.py` writes a PDF's top-level bookmarks to.
 pub const OUTLINE_OUTPUT: &str = "outline.json";
-/// The file `render.py` draws a page image into.
+/// The file `aidash-sandbox-tools render` draws a page image into.
 pub const PAGE_IMAGE_OUTPUT: &str = "page.png";
 pub const PDF: &str = "application/pdf";
 pub const XLSX: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -148,7 +148,7 @@ impl PageTarget {
 	}
 }
 
-/// What one page render found, as `render.py` prints it.
+/// What one page render found, as `aidash-sandbox-tools render` prints it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenderSummary {
 	#[serde(default)]
@@ -237,7 +237,7 @@ pub fn extraction_command(units: u64) -> (String, u64) {
 /// The command that draws `page`, counted from 1.
 pub fn render_command(target: &PageTarget) -> String {
 	use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-	let command = format!("python -I /opt/aidash/render.py {}", target.page);
+	let command = format!("/opt/aidash/aidash-sandbox-tools render {}", target.page);
 	if target.visual == VisualOptions::default() && !target.text_only {
 		return command;
 	}

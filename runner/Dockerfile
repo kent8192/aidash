@@ -19,7 +19,7 @@ ARG UV_VERSION=0.13.1
 ARG UV_SHA256_AMD64=eadd9d27c134ab5ac1ffd4473b97a741407f3ea238288f03121fc4deddf90220
 ARG UV_SHA256_ARM64=9041c73c99fdc5892cf128140beb354eca9231d502068cc36e6cb53a8e59ad14
 # Node.js LTS (npm, npx) and uv (uvx) run against the image's Python only.
-# poppler-utils draws `file_read` page images (render.py, #1168); poppler-data
+# poppler-utils draws `file_read` page images (sandbox tools, #1168); poppler-data
 # carries the CJK character maps those pages need.
 RUN set -eux; \
     apt-get update; \
@@ -76,9 +76,9 @@ RUN set -eux; \
     mkdir 6e83444ffacecd38b93d1be8381967de84a427f6; \
     tar -xzf /tmp/anthropic-office-skills.tar.gz -C 6e83444ffacecd38b93d1be8381967de84a427f6; \
     rm /tmp/anthropic-office-skills.tar.gz
-COPY runner/browser/ctl.py runner/browser/session.py runner/browser/proxy.py runner/browser/tokens.py runner/browser/tabs.py runner/browser/state.mjs /opt/aidash/browser/
+COPY runner/browser/state.mjs /opt/aidash/browser/
 COPY --from=tools /build/runner/target/release/aidash-sandbox-tools /opt/aidash/aidash-sandbox-tools
-COPY runner/mcp_session.py runner/sandbox.py runner/collector.py runner/kernel.py runner/journal_access.py runner/python_cells.py runner/probe.py runner/extract.py runner/documents.py runner/render.py runner/render_office.py runner/install.py runner/overlay.py /opt/aidash/
+COPY runner/mcp_session.py runner/sandbox.py runner/collector.py runner/kernel.py runner/journal_access.py runner/python_cells.py runner/probe.py runner/extract.py runner/documents.py runner/render_office.py runner/install.py /opt/aidash/
 WORKDIR /work
 USER 10000:10000
 ENTRYPOINT ["python", "-I", "/opt/aidash/sandbox.py"]
