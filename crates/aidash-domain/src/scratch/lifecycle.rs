@@ -15,6 +15,7 @@
 pub mod layer;
 pub mod observation;
 pub mod pod;
+pub mod resolver;
 
 pub use layer::{
 	Checkpoint, CheckpointState, Layer, LayerState, Outcome, Purpose, SAVE_ATTEMPTS, Storage,
@@ -22,6 +23,9 @@ pub use layer::{
 };
 pub use observation::{CheckpointKey, Observation, ObservationKind, PodEndReason};
 pub use pod::{Incarnation, Pod, PodState};
+pub use resolver::{
+	LayerWaitResolver, PodActivity, PodWaitResolver, SlotActivity, SlotWaitResolver,
+};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
