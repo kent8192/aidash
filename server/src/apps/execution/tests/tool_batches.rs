@@ -789,6 +789,211 @@ async fn batched_reads_share_the_working_area_row(
 	b.close().await;
 }
 
+/// Block a dispatch or its result write. Neither fixture lock touches the
+/// policy row, so only the worker can keep the Authority Change waiting.
+async fn hold_batch_row(
+	store: &Store,
+	table: &'static str,
+	row: reinhardt::query::SimpleExpr,
+) -> (aidash_server::database::native::Transaction, i32) {
+	use reinhardt::query::{
+		IntoIden, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder as _, SimpleExpr,
+	};
+	let mut holder = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	let query = Query::select()
+		.expr(SimpleExpr::FunctionCall(
+			"pg_backend_pid".into_iden(),
+			vec![],
+		))
+		.from(table)
+		.and_where(row)
+		.lock(LockType::NoKeyUpdate)
+		.to_string(PostgresQueryBuilder);
+	let pid = aidash_server::database::native::query_scalar(&query)
+		.scalar_one(&mut holder)
+		.await
+		.unwrap();
+	(holder, pid)
+}
+
+#[rstest::rstest]
+#[case::policy_busy(true)]
+#[case::revoked_after_drain(false)]
+#[tokio::test]
+async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
+	#[case] expire: bool,
+	#[future(awt)]
+	#[from(common::runtime)]
+	runtime: RuntimeFixture,
+	#[future(awt)] scripted_model: ScriptedModel,
+) {
+	use aidash_server::{authorization::Authorization, database::authority_change};
+	use reinhardt::query::{Expr, ExprTrait as _};
+
+	// A single response spans two batches. The second pair has no admission
+	// yet when the administrator withdraws permission to invoke tools.
+	let text = "batch input\n".repeat(16);
+	let b = Batching::with_files(runtime, scripted_model, 2, std::slice::from_ref(&text)).await;
+	let run = b.delegate(b.task).await;
+	let input = |limit: usize| {
+		json!({
+			"file_id":b.files[0]["file_id"], "representation":"text", "max_bytes":limit
+		})
+	};
+	b.script(&[
+		("first", "file_read", input(64)),
+		("second", "file_read", input(80)),
+		("third", "file_read", input(96)),
+		("fourth", "file_read", input(112)),
+	]);
+	let worker = Harness {
+		federation: b.f.clone(),
+	};
+	let store = &b.f.store;
+	let epoch = loop {
+		let current = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+		if current.phase() == RunPhase::ToolCall {
+			break current.state.tool().unwrap().response_epoch;
+		}
+		assert!(worker.worker_once().await.unwrap(), "{:?}", current.state);
+	};
+	let keys = [0, 1, 2, 3].map(|index| format!("{}:{epoch}:{index}", run.id));
+	let admin = common::administrator_token(&store.pool).await;
+	let policy = Authorization {
+		pool: store.pool.clone(),
+	};
+	let before = policy.snapshot("acme").await.unwrap();
+	let mut bundle = json!(before.bundle);
+	bundle["policies"].as_array_mut().unwrap().push(json!({
+		"id":"withdraw-tools", "effect":"deny", "subjects":{"any":true},
+		"actions":["tool.invoke"], "resources":{"kinds":["*"]}
+	}));
+	let area: Uuid = serde_json::from_value(run_area(&b, &run).await).unwrap();
+	let (holder, pid) = hold_batch_row(
+		store,
+		"core_execution_scopes",
+		Expr::col("id").eq(Expr::value(area)),
+	)
+	.await;
+	let change = async {
+		// STARTED proves only admission. Require two real database waiters
+		// behind our row before attempting the change.
+		common::wait_for_blocked(&store.pool, pid, 2).await;
+		let admitted = invocations(&b.f, run.id).await;
+		assert_eq!(admitted.len(), 2);
+		for (row, key) in admitted.iter().zip(&keys) {
+			assert_eq!(&row.idempotency_key, key);
+			assert_eq!(row.status, "STARTED");
+			assert!(row.result.is_none());
+		}
+		// Exercise the deadline during dispatch. For a successful change,
+		// let both reads proceed but block the second result's commit.
+		let holder = if expire {
+			holder
+		} else {
+			let (record, writer) = hold_batch_row(
+				store,
+				"invocations",
+				Expr::col("idempotency_key").eq(Expr::value(keys[1].as_str())),
+			)
+			.await;
+			holder.rollback().await.unwrap();
+			common::wait_for_blocked(&store.pool, writer, 1).await;
+			record
+		};
+		let request = common::post(
+			&b.app,
+			&admin,
+			"/api/authorization/acme",
+			json!({"expected_revision":before.revision, "bundle":bundle}),
+		);
+		tokio::pin!(request);
+		tokio::select! {
+			result = &mut request => panic!("change returned before the batch drained: {result:?}"),
+			() = async {
+				while authority_change::is_clear(&store.pool, "acme").await {
+					tokio::time::sleep(Duration::from_millis(10)).await;
+				}
+			} => {}
+		}
+		if expire {
+			let (status, body) = request.await;
+			assert_eq!(status, 503, "{body}");
+			assert_eq!(body["error"], "POLICY_BUSY");
+			assert_eq!(
+				policy.snapshot("acme").await.unwrap().revision,
+				before.revision
+			);
+			holder.rollback().await.unwrap();
+		} else {
+			holder.rollback().await.unwrap();
+			let (status, body) = request.await;
+			assert_eq!(status, 200, "{body}");
+			// Read independently as soon as the change returns, before
+			// joining the worker. Both results must already be adopted.
+			let saved = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+			assert_eq!(saved.state.tool().unwrap().cursor, 2);
+			assert_eq!(tool_events(&saved).len(), 2);
+			assert_eq!(
+				policy.snapshot("acme").await.unwrap().revision,
+				before.revision + 1
+			);
+		}
+	};
+	let (step, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+		tokio::join!(worker.worker_once(), change)
+	})
+	.await
+	.expect("the authority wait and both reads must finish");
+	assert!(step.unwrap());
+	let first = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	assert_eq!(first.state.tool().unwrap().cursor, 2);
+	assert_eq!(first.state.tool().unwrap().batch_end, None);
+
+	assert!(worker.worker_once().await.unwrap());
+	let after = store.run(&TEST_FIXTURE, run.id).await.unwrap();
+	let count = if expire {
+		assert_eq!(after.control, aidash_domain::RunControl::Active);
+		4
+	} else {
+		assert_eq!(after.control, aidash_domain::RunControl::Paused);
+		assert_eq!(
+			after.error.as_deref(),
+			Some("file_read: tool.invoke was denied")
+		);
+		2
+	};
+	assert_eq!(after.state.tool().unwrap().cursor, count);
+	assert_eq!(b.requests.lock().unwrap().len(), 1);
+	let observed = tool_events(&after);
+	let journal = invocations(&b.f, run.id).await;
+	assert_eq!(observed.len(), count);
+	assert_eq!(journal.len(), count);
+	let ids = ["first", "second", "third", "fourth"];
+	for (index, (id, _, result)) in observed.iter().enumerate() {
+		assert_eq!(id, ids[index]);
+		assert_eq!(journal[index].idempotency_key, keys[index]);
+		assert_eq!(journal[index].status, "COMPLETED");
+		assert_eq!(journal[index].result.as_ref(), Some(result));
+		assert_eq!(result["policy_revision"], before.revision);
+		assert_eq!(result["content"], &text[..64 + 16 * index]);
+	}
+	let events = tool_journal(&b.f, run.id).await;
+	assert_eq!(events.len(), 2 * count);
+	for key in &keys[..count] {
+		for kind in ["tool.started", "tool.completed"] {
+			assert_eq!(
+				events
+					.iter()
+					.filter(|(k, id)| k == kind && id == key)
+					.count(),
+				1
+			);
+		}
+	}
+	b.close().await;
+}
+
 async fn run_area(b: &Batching, run: &Run) -> Value {
 	let (status, area) = common::get(
 		&b.app,

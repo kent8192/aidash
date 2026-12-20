@@ -16,7 +16,6 @@ use reinhardt::{
 	query::{Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::VecDeque;
 
 pub(super) mod reconcile;
@@ -55,10 +54,12 @@ struct State {
 	mounted_capacity: u64,
 	pool_free: Option<u64>,
 	unit: u64,
-	held: bool,
 	short_since: Option<i64>,
+	/// When the write hold began; the hold itself is the storage machine's
+	/// (`TaskLayer::storage_held`).
 	hold_since: Option<i64>,
-	clear_since: Option<i64>,
+	/// The growth the storage machine is waiting for (`growing`), with what
+	/// confirms it. Bookkeeping only; cleared once the machine leaves it.
 	pending: Option<Increase>,
 	notice: Option<String>,
 }
@@ -88,7 +89,7 @@ impl State {
 }
 
 pub(super) fn notice(layer: &TaskLayer) -> Result<Option<String>> {
-	if layer.released_at.is_some() {
+	if !layer.has_volume {
 		return Ok(None);
 	}
 	Ok(State::read(layer)?.notice)
@@ -102,7 +103,7 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 	let layer = TaskLayer::objects()
 		.filter(TaskLayer::field_tenant().eq(tenant.to_owned()))
 		.filter(TaskLayer::field_task_id().eq(task))
-		.filter(TaskLayer::field_released_at().is_null())
+		.filter(TaskLayer::field_has_volume().eq(true))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
@@ -111,11 +112,11 @@ pub(crate) async fn write_hold(store: &Store, tenant: &str, task: Uuid) -> Resul
 		tx.commit().await?;
 		return Ok(None);
 	};
-	let state = State::read(&layer)?;
-	if !state.held {
+	if !layer.storage_held {
 		tx.commit().await?;
 		return Ok(None);
 	}
+	let state = State::read(&layer)?;
 	// Only reconcile clears a hold, and it reads only leased Pods. Without one,
 	// holding would also block the placement of the replacement that can
 	// measure and release the hold. The new Pod's readings set it again.
@@ -185,15 +186,27 @@ pub(super) async fn effective(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
 ) -> Result<EffectivePodCapacity> {
-	let Some(runtime) = store.in_process.get() else {
-		return Ok(PodCapacityPolicy::default().describe(&Default::default()));
-	};
-	crate::apps::identity::repositories::execution_settings::task_pod_capacity(
+	effective_with_policy(
+		store
+			.in_process
+			.get()
+			.map(|runtime| &runtime.config.scratch_policy.task_pods),
 		tx,
 		tenant,
-		&runtime.config.scratch_policy.task_pods,
 	)
 	.await
+}
+
+async fn effective_with_policy(
+	policy: Option<&PodCapacityPolicy>,
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+) -> Result<EffectivePodCapacity> {
+	let Some(policy) = policy else {
+		return Ok(PodCapacityPolicy::default().describe(&Default::default()));
+	};
+	crate::apps::identity::repositories::execution_settings::task_pod_capacity(tx, tenant, policy)
+		.await
 }
 
 /// Use the journal's actual Participant identity. Queue names are local to a
@@ -244,17 +257,24 @@ async fn history(
 	space: Uuid,
 	key: &str,
 ) -> Result<Option<(TaskLayer, History)>> {
-	let Some(layer) = TaskLayer::objects()
+	let required = TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
 		.filter(TaskLayer::field_history_key().eq(Some(key.to_owned())))
 		.filter(TaskLayer::field_storage_history().is_not_null())
-		.limit(1)
-		.select_for_update()
-		.all_with_executor(tx)
-		.await
-		.map_err(DbError::from)?
-		.pop()
-	else {
+		.limit(1);
+	let Some(layer) = if crate::database::sweep::active() {
+		required
+			.select_for_update()
+			.nowait()
+			.all_with_executor(tx)
+			.await
+	} else {
+		// lock-wait: foreground placement reads its sizing history under the Space lock.
+		let locked = required.select_for_update();
+		locked.all_with_executor(tx).await
+	}
+	.map_err(DbError::from)?
+	.pop() else {
 		return Ok(None);
 	};
 	let h = serde_json::from_value(
@@ -277,8 +297,7 @@ pub(super) struct Size {
 }
 
 pub(super) async fn size(
-	store: &Store,
-	tx: &mut Transaction,
+	locked: &mut Locked<'_>,
 	tenant: &str,
 	space: Uuid,
 	task: Uuid,
@@ -294,10 +313,12 @@ pub(super) async fn size(
 		history_key: None,
 		warm: ceiling,
 	};
-	let Some(profile) = cluster::profile(store) else {
+	let Some(profile) = locked.storage_profile() else {
 		return Ok(fixed);
 	};
-	let settings = effective(store, &mut **tx, tenant).await?;
+	let capacity_policy = locked.capacity_policy().cloned();
+	let tx = locked.tx();
+	let settings = effective_with_policy(capacity_policy.as_ref(), &mut **tx, tenant).await?;
 	let Some(policy) = profile.policy(&settings, ceiling) else {
 		return Ok(fixed);
 	};
@@ -338,29 +359,6 @@ pub(super) async fn size(
 	})
 }
 
-pub(crate) async fn fresh_bytes(
-	store: &Store,
-	tx: &mut Transaction,
-	tenant: &str,
-	space: Uuid,
-	task: Uuid,
-	configured: u64,
-) -> Result<u64> {
-	lock_space(&mut **tx, tenant, space).await?;
-	let layer = TaskLayer::objects()
-		.filter(TaskLayer::field_task_id().eq(task))
-		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.all_with_executor(&mut **tx)
-		.await
-		.map_err(DbError::from)?
-		.pop();
-	Ok(
-		size(store, tx, tenant, space, task, configured, layer.as_ref())
-			.await?
-			.bytes,
-	)
-}
-
 pub(super) fn restoring(layer: &mut TaskLayer) -> Result<()> {
 	layer.storage_pool = None;
 	layer.pending_bytes = None;
@@ -376,7 +374,7 @@ pub(super) fn restoring(layer: &mut TaskLayer) -> Result<()> {
 pub(super) async fn under_pressure(tx: &mut dyn TransactionExecutor, space: Uuid) -> Result<bool> {
 	for layer in TaskLayer::objects()
 		.filter(TaskLayer::field_scratch_space_id().eq(space))
-		.filter(TaskLayer::field_released_at().is_null())
+		.filter(TaskLayer::field_has_volume().eq(true))
 		.filter(TaskLayer::field_storage_state().is_not_null())
 		.all_with_executor(tx)
 		.await

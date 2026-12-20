@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 pub(super) async fn retain(
 	children: FinalChildren,
-	store: &Store,
+	blobs: &dyn aidash_application::ports::blob_store::BlobStore,
 	tx: &mut Transaction,
 	layer: &mut TaskLayer,
 	accepted: &BTreeSet<String>,
@@ -15,8 +15,8 @@ pub(super) async fn retain(
 	};
 	let bytes = serde_json::to_vec(&bytes)?;
 	let d = Digest::from_bytes(Sha256::digest(&bytes).into());
-	bases::store_content(
-		store,
+	bases::store_content_with(
+		blobs,
 		tx,
 		&layer.tenant,
 		d,
@@ -30,8 +30,8 @@ pub(super) async fn retain(
 		.values()
 		.try_fold(0i64, |sum, v| sum.checked_add(*v))
 		.ok_or_else(|| Error::Conflict("retained layer size overflow".into()))?;
-	let version = bases::version(
-		store,
+	let version = bases::version_with(
+		blobs,
 		tx,
 		&layer.tenant,
 		layer.scratch_space_id,

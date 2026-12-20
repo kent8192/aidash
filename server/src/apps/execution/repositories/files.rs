@@ -2,7 +2,7 @@
 use super::operations::pods::context_for_tool;
 use crate::apps::execution::capabilities::{
 	serializers::contracts::{Area as NativeArea, FileEntry},
-	services::{approvals, operations, sessions, skills},
+	services::{approvals, extraction, operations, sessions, skills},
 };
 use crate::{
 	Error as NativeError, Result as NativeResult,
@@ -33,6 +33,31 @@ pub(crate) struct Scope<'a> {
 	pub(crate) store: Option<&'a Store>,
 	pub(crate) access: &'a mut Access,
 	pub(crate) run: Option<&'a Run>,
+	pub(crate) drawn: Option<Box<extraction::DrawnPage>>,
+	pub(crate) draw: Option<Box<extraction::DrawPage>>,
+}
+impl Scope<'_> {
+	async fn page(
+		&mut self,
+		source: extraction::BlobSource,
+		target: &aidash_domain::capabilities::extraction::PageTarget,
+	) -> Result<Option<aidash_domain::capabilities::extraction::PageView>> {
+		match extraction::render_page(
+			self.store.ok_or_else(missing)?,
+			self.access,
+			source,
+			self.drawn.take(),
+			target,
+		)
+		.await?
+		{
+			extraction::Page::Ready(view) => Ok(Some(view)),
+			extraction::Page::Draw(request) => {
+				self.draw = Some(request);
+				Ok(None)
+			}
+		}
+	}
 }
 struct Reader {
 	inner: Option<tokio::io::BufReader<aidash_application::ports::blob_store::BlobReader>>,
@@ -455,7 +480,7 @@ impl FileScopePort for Scope<'_> {
 		id: Uuid,
 		expected: Option<&str>,
 		target: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<Value> {
+	) -> Result<Option<Value>> {
 		use crate::apps::execution::capabilities::services::extraction;
 		use crate::apps::workspaces::models::channel_attachments::ChannelAttachment;
 		use aidash_domain::media::{PageImageSelection, ThreadAttachmentSelection};
@@ -485,7 +510,9 @@ impl FileScopePort for Scope<'_> {
 		if row.object_id.is_none() {
 			source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
 		}
-		let view = extraction::render_page(store, self.access, &mut source, target).await?;
+		let Some(view) = self.page(source, target).await? else {
+			return Ok(None);
+		};
 		let mut result =
 			aidash_application::capabilities::files::document_view(target, view, |page_image| {
 				PageImageSelection {
@@ -505,13 +532,13 @@ impl FileScopePort for Scope<'_> {
 				}
 			});
 		result["metadata"] = record["attachment"].clone();
-		Ok(result)
+		Ok(Some(result))
 	}
 	async fn render_page(
 		&mut self,
 		file: &MountedFile,
 		page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<aidash_domain::capabilities::extraction::PageView> {
+	) -> Result<Option<aidash_domain::capabilities::extraction::PageView>> {
 		use crate::apps::execution::capabilities::services::extraction;
 		let store = self.store.ok_or_else(missing)?;
 		let row: FileEntry = file.clone().into();
@@ -520,28 +547,30 @@ impl FileScopePort for Scope<'_> {
 			.validate_object(self.access, &row)
 			.await?;
 		let tenant = self.access.identity.tenant.clone();
-		let mut source = extraction::BlobSource::new(store, &tenant, &row.digest, row.size).await?;
-		extraction::render_page(store, self.access, &mut source, page)
-			.await
-			.map_err(Into::into)
+		let source = extraction::BlobSource::new(store, &tenant, &row.digest, row.size).await?;
+		self.page(source, page).await
 	}
 	async fn render_reference_document_page(
 		&mut self,
 		file: &MountedFile,
 		page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<(
-		aidash_domain::registry::DocumentOriginal,
-		aidash_domain::capabilities::extraction::PageView,
-	)> {
+	) -> Result<
+		Option<(
+			aidash_domain::registry::DocumentOriginal,
+			aidash_domain::capabilities::extraction::PageView,
+		)>,
+	> {
 		use crate::apps::execution::capabilities::services::extraction;
 		let store = self.store.ok_or_else(missing)?;
 		let snapshot = self.binding_snapshot()?.clone();
 		let original = reference_documents::original(self.access, &snapshot, file).await?;
 		let tenant = self.access.identity.tenant.clone();
-		let mut source =
+		let source =
 			extraction::BlobSource::new(store, &tenant, &original.digest, original.size).await?;
-		let rendered = extraction::render_page(store, self.access, &mut source, page).await?;
-		Ok((original, rendered))
+		Ok(self
+			.page(source, page)
+			.await?
+			.map(|rendered| (original, rendered)))
 	}
 	async fn cached(&mut self, key: Uuid, digest: &str) -> Result<Option<Value>> {
 		sessions::cached(self.access, key, digest)

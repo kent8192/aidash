@@ -49,6 +49,7 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 		Box::pin(async move {
 			aidash_runtime::reclamation::run(
 				&crate::bootstrap::reclamation_repository(&reclamation_store),
+				&crate::bootstrap::runner_transport(&reclamation_store),
 				reclamation_stopping,
 			)
 			.await

@@ -1,5 +1,6 @@
 //! Conducted admission and reference disclosure share the caller's transaction.
 use super::mutations::NativeMutations;
+use crate::apps::workspaces::models::Publisher;
 use crate::{Error, Result, authorization::access::Access};
 use aidash_domain::{
 	Message, Task, Thread,
@@ -246,8 +247,18 @@ pub(crate) async fn request_reopen(
 	// A request cannot continue without the files it worked on. Refuse before
 	// any Conductor call instead of asking it to decide (#724 decision 6).
 	super::scratch::require_thread_space(&mut **tx, thread).await?;
-	let (message, inserted) = crate::apps::workspaces::models::Message::append_keyed(
-		&mut **tx, thread, sender, content, key, None,
+	let audience = crate::store::Store::resolve_thread_audience(&mut **tx, thread).await?;
+	let (message, inserted) = crate::apps::workspaces::models::Message::publish_message_keyed(
+		&mut **tx,
+		crate::apps::workspaces::models::NewMessage {
+			thread,
+			sender,
+			content,
+			key: Some(key),
+			publisher: Publisher::Person,
+			cause: None,
+		},
+		audience,
 	)
 	.await?;
 	if !inserted {
@@ -550,9 +561,29 @@ pub(crate) async fn stop_received(
 		.from(Alias::new("threads"))
 		.and_where(Expr::col("incoming_admission").eq(Expr::value(run.id)))
 		.to_owned();
+	// The Run refers to its remote Home. Only the receiving Thread's
+	// private root participates in this local terminal transition.
+	let Some(root) = crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("tasks")
+			.and_where(Expr::col("thread_id").in_subquery(card.clone()))
+			.and_where(Expr::col("parent_id").is_null())
+			.and_where(Expr::col("owner").eq(run.executor_subject(store.deployment.as_str())))
+			.and_where(Expr::col("status").is_in(["CLAIMED", "RUNNING", "BLOCKED"]))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?
+	else {
+		return Ok(());
+	};
+	let locked = crate::apps::execution::repositories::store::finalization::task(tx, root).await?;
+	crate::apps::execution::repositories::store::finalization::terminal(tx, &locked).await?;
 	let task: Option<Task> = crate::database::query_as(
 		&Query::update()
 			.table(Alias::new("tasks"))
+			.and_where(Expr::col("id").eq(Expr::value(root)))
 			.value(Alias::new("status"), status.as_str())
 			.value_expr(Alias::new("revision"), Expr::col("revision").add(1))
 			.and_where(Expr::col("thread_id").in_subquery(card))
@@ -565,6 +596,7 @@ pub(crate) async fn stop_received(
 	.fetch_optional(&mut *tx)
 	.await?;
 	if let Some(task) = task {
+		crate::apps::execution::repositories::task_pods::stint::park_pending(tx, &task).await?;
 		store
 			.event_in_executor(
 				tx,
