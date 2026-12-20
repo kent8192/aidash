@@ -12,7 +12,7 @@ import uuid
 import pytest
 
 import test_serve
-import collector
+import profile_io as collector
 import journal_access
 from control import ActivityAggregate, save
 from handler_fixture import Handler
@@ -273,3 +273,34 @@ def test_cancel_partial_document_before_start(service):
     assert receipt['termination_confirmed'] and receipt['status'] == 'cancelled'
     assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
     runner.start.assert_not_called()
+
+
+def test_retired_routes_cannot_create_or_stop_work(service):
+    runner, call = service
+    for prefix in ('/v1/operations', '/v1/sessions'):
+        call(prefix, {}, status=404)
+        call(prefix + '/' + identifier(), status=404)
+        for action in ('cancel', 'ack', 'stop', 'start'):
+            call(prefix + '/' + identifier() + '/' + action, {}, status=404)
+    runner.start.assert_not_called()
+    assert not list(runner.operation_files())
+
+
+def test_document_listener_publishes_only_after_listen(monkeypatch):
+    import socket
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory(dir='/tmp') as root:
+        directory = Path(root)
+        endpoint = directory / 'output.sock'
+        activate = collector.OutputServer.server_activate
+
+        def before_listen(server):
+            assert not endpoint.exists()
+            activate(server)
+
+        monkeypatch.setattr(collector.OutputServer, 'server_activate', before_listen)
+        with collector.document_listener(directory), socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(1)
+            client.connect(str(endpoint))

@@ -13,13 +13,6 @@ while not request.exists():
 limit = json.loads(request.read_bytes())['processes']
 resource.setrlimit(resource.RLIMIT_NPROC, (limit, limit))
 os.chdir('/work')
-with socket.create_connection(('127.0.0.1', 7071), timeout=5) as stream:
-    if stream.recv(1) != b'R':
-        raise RuntimeError('collector stream unavailable')
-    stream.settimeout(None)
-    os.dup2(stream.fileno(), 1)
-    os.dup2(stream.fileno(), 2)
-
 if sys.argv[1] == 'journal_eval':
     import tempfile
     # The IPython compiler uses this path for virtual cell filenames.
@@ -48,5 +41,16 @@ if sys.argv[1] == 'journal_eval':
     app.shell.user_ns['journal'] = journal
     app.start()
 elif sys.argv[1] == 'document':
+    endpoint = request.with_name('output.sock')
+    while not endpoint.exists():
+        time.sleep(.05)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+        stream.settimeout(5)
+        stream.connect(str(endpoint))
+        if stream.recv(1) != b'R':
+            raise RuntimeError('document output unavailable')
+        stream.settimeout(None)
+        os.dup2(stream.fileno(), 1)
+        os.dup2(stream.fileno(), 2)
     os.environ['AIDASH_ISOLATED_DOCUMENT'] = '1'
     os.execv(sys.argv[2], sys.argv[2:])

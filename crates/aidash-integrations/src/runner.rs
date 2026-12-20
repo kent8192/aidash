@@ -55,26 +55,19 @@ impl RunnerHttp {
 #[async_trait]
 impl RunnerTransport for RunnerHttp {
 	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
-		// Rolling upgrades may drain old writers, but must never admit or
-		// resume generic work, even if a caller still knows the legacy route.
-		if method == "POST"
-			&& matches!(path.split('/').nth(2), Some("operations" | "sessions"))
-			&& path.starts_with("/v1/")
-		{
-			let parts = path.split('/').collect::<Vec<_>>();
-			if !matches!(
-				parts.as_slice(),
-				["", "v1", "operations", _, "cancel" | "ack"] | ["", "v1", "sessions", _, "stop"]
+		// Reject retired paths even when the peer still serves the old API.
+		if path.starts_with("/v1/")
+			&& matches!(
+				path.split(['/', '?']).nth(2),
+				Some("operations" | "sessions")
 			) {
-				return Err(Error::Forbidden);
-			}
+			return Err(Error::Forbidden);
 		}
 		let (status, value) = self.raw_request(method, path, body).await?;
 		if status == reqwest::StatusCode::NOT_FOUND
-			&& (path.starts_with("/v1/operations/")
-				|| (path.starts_with("/v2/document-jobs/")
-					&& value["error"] == "operation unavailable"
-					&& (method == "GET" || path.ends_with("/cancel")))
+			&& ((path.starts_with("/v2/document-jobs/")
+				&& value["error"] == "operation unavailable"
+				&& (method == "GET" || path.ends_with("/cancel")))
 				|| method == "GET" && path.starts_with("/v3/external-agent-jobs/"))
 		{
 			return Ok(json!({"status":"absent"}));

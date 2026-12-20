@@ -40,7 +40,7 @@ async fn a_receipt_that_cannot_be_read_does_not_hold_back_the_rest_of_the_batch(
 			(unreadable, json!({"operation_id": "not a uuid"})),
 			(
 				readable,
-				json!({"operation_id": Uuid::from_u128(3), "runner_digest": "digest"}),
+				json!({"operation_id": Uuid::from_u128(3), "result_digest": "a".repeat(64)}),
 			),
 		],
 		acknowledged: Mutex::default(),

@@ -50,21 +50,31 @@ def main():
             assert response.status == expected, (path, response.status)
             return json.loads(response.read())
 
-    def until(operation, states, seconds=120):
+    sessions = '/v2/journal-eval/sessions'
+
+    def query(body, expected=200):
+        request = body.copy()
+        return call(sessions + '/' + request.pop('session_id') + '/query', request, expected)
+
+    def until(body, states, seconds=120):
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            result = call('/v1/operations/' + operation)
+            result = query(body)
             if result['status'] in states:
                 return result
-            assert result['status'] not in ('failed', 'cancelled', 'uncertain'), result['status']
-            time.sleep(0.2)
-        raise AssertionError('operation did not reach ' + repr(states))
+            assert result['status'] not in ('failed', 'cancelled', 'uncertain'), result
+            time.sleep(.2)
+        raise AssertionError('cell did not reach ' + repr(states))
 
-    def prepare(code):
-        request = {'operation_id': str(uuid.uuid4()), 'area_id': str(uuid.uuid4()), 'epoch': 1, 'usage_tenant': 'runner-recovery-fixture', 'digest': hashlib.sha256(code.encode()).hexdigest(), 'kind': 'shell', 'code': code, 'seconds': 120, 'files': []}
-        call('/v1/operations', request)
-        call('/v1/operations/' + request['operation_id'] + '/start', {})
-        return request
+    def prepare(delay):
+        binding = call(sessions, dict(profile='journal_eval', run_id=str(uuid.uuid4())))
+        data = b'{"seq":1}'
+        body = dict(**binding, profile='journal_eval', operation_id=str(uuid.uuid4()), epoch=1,
+                    usage_tenant='runner-recovery-fixture', seconds=120,
+                    code=f'import time; n = globals().get("n", 0) + 1; time.sleep({delay}); print(n)',
+                    input=dict(path='journal.jsonl', size=len(data), digest=hashlib.sha256(data).hexdigest()))
+        query(dict(body, chunk=dict(offset=0, data=base64.b64encode(data).decode())))
+        return body
 
     try:
         before = call('/v1/health')
@@ -72,15 +82,15 @@ def main():
         check('controller belongs to the owned persistent journal', before['instance'] == identity)
         command = subprocess.check_output(['ps', '-p', str(args.controller_pid), '-o', 'command='], text=True)
         check('crash targets this checkout controller', str(ROOT / 'runner/control.py') in command)
-        known = prepare("printf 'once\\n' >> count.txt; sleep 20; printf 'known result\\n'")
-        until(known['operation_id'], ['running'])
-        unknown = prepare("printf 'possible prior effect\\n' > uncertain.txt; sleep 100")
-        until(unknown['operation_id'], ['running'])
+        known = prepare(20)
+        until(known, ['running'])
+        unknown = prepare(100)
+        until(unknown, ['running'])
         os.kill(args.controller_pid, signal.SIGKILL)
         # Remove the one accepted fixture Pod while the observer is down. Its
         # effects cannot be reconstructed from an absent collector or journal.
         kube = [runner['kubectl'], '--kubeconfig', runner['kubeconfig'], '--namespace', runner['namespace']]
-        pods = json.loads(subprocess.check_output(kube + ['get', 'pods', '-l', 'aidash-area=' + unknown['area_id'], '-o', 'json']))['items']
+        pods = json.loads(subprocess.check_output(kube + ['get', 'pods', '-l', 'aidash-area=' + unknown['run_id'], '-o', 'json']))['items']
         journal = json.loads((Path(runner['journal']) / (unknown['operation_id'] + '.json')).read_text())
         check('only the unknown fixture Pod is selected', len(pods) == 1 and pods[0]['metadata']['uid'] == journal['pod_uid'])
         # This fault deliberately loses provider evidence. Production never removes
@@ -119,32 +129,18 @@ def main():
                 time.sleep(1)
         check('restart repeats physical isolation admission', after['verified'] and after['python_verified'])
         check('journal identity survives process death', after['instance'] == before['instance'])
-        result = until(known['operation_id'], ['completed'])
-        check('known result has a proven stopped writer', result['termination_confirmed'])
-        files = [file for file in result['files'] if file['path'] == 'count.txt']
-        check('known output is exported once', len(files) == 1)
-        data = call('/v1/operations/' + known['operation_id'] + '/files/' + files[0]['object_id'])
-        check('command was never replayed', base64.b64decode(data['data']) == b'once\n')
-        repeated = call('/v1/operations', known)
-        check('same invocation returns the durable result', repeated['status'] == 'completed' and repeated['files'] == result['files'])
-        changed = dict(known, code='echo must-not-run')
-        call('/v1/operations', changed, expected=409)
-        checks.append({'name': 'changed input under the same operation ID conflicts', 'passed': True})
-        lost = until(unknown['operation_id'], ['uncertain'])
-        check('unobserved prior effects stay uncertain', lost['status'] == 'uncertain')
-        replay = call('/v1/operations', unknown)
-        check('retry does not recreate an uncertain sandbox', replay['status'] == 'uncertain')
-        replacement = dict(unknown, operation_id=str(uuid.uuid4()), epoch=2)
+        result = until(known, ['completed'])
+        check('known writer frozen', result['writer_frozen'])
+        check('cell was never replayed', base64.b64decode(result['stdout']).strip() == b'1')
+        check('same invocation returns the durable result', query(known) == result)
+        query(dict(known, code='print(2)'), expected=409)
+        lost = until(unknown, ['uncertain'])
+        check('retry cannot recreate an uncertain kernel', query(unknown)['status'] == 'uncertain')
         if not lost.get('termination_confirmed'):
-            call('/v1/operations', replacement, expected=409)
-            checks.append({'name': 'unproven writer blocks epoch takeover', 'passed': True})
-        newer = dict(known, operation_id=str(uuid.uuid4()), epoch=2, code='echo newer generation')
-        call('/v1/operations', newer)
-        call('/v1/operations/' + newer['operation_id'] + '/start', {})
-        until(newer['operation_id'], ['completed'])
-        stale = dict(known, operation_id=str(uuid.uuid4()))
-        call('/v1/operations', stale, expected=409)
-        checks.append({'name': 'a stale execution epoch cannot create work after takeover', 'passed': True})
+            query(dict(unknown, operation_id=str(uuid.uuid4()), epoch=2,
+                       chunk=dict(offset=0, data='')), expected=409)
+        check('known session stops', call(sessions + '/' + known['session_id'] + '/stop',
+              dict(run_id=known['run_id'], instance=known['instance']))['termination_confirmed'])
         report.update(passed=True, image=after['image'], instance=after['instance'])
         print('Owned controller crash/recovery probes passed.')
     finally:

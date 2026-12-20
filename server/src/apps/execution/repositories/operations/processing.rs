@@ -38,16 +38,6 @@ impl OperationProcessingRepository for Repository<'_> {
 		self.store.capabilities.0.runner.is_some().then_some(usage)
 	}
 
-	async fn begin_receipt_output(
-		&self,
-		receipt: &Receipt,
-	) -> Result<Box<dyn aidash_application::ports::capabilities::processing::ReceiptOutputScope + '_>>
-	{
-		super::stopped_logs::begin(self.store, receipt)
-			.await
-			.map_err(Into::into)
-	}
-
 	fn pods(
 		&self,
 	) -> Option<&dyn aidash_application::ports::capabilities::pod_operations::PodOperationRepository>
@@ -96,8 +86,7 @@ impl OperationProcessingRepository for Repository<'_> {
 						.columns(["id", "digest", "runner_instance", "state", "kind"].map(Alias::new))
 						.from(Alias::new("core_operations"))
 						.and_where(non_pod())
-						// Ordinary uncertain reconciliation historically omitted the
-						// ACK flag. Its stopped receipts still need output adoption.
+						.and_where(Expr::col("kind").eq(aidash_domain::external_agent::TOOL))
 						.and_where(
 							acknowledged.clone().eq(Expr::value(serde_json::json!(false)))
 								.or(Expr::col("state").eq("uncertain").and(acknowledged.is_null())),

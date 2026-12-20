@@ -70,15 +70,22 @@ def document_command(operation):
     return python + ['/opt/aidash/documents.py', action, '/references/original', output], [output]
 
 
+def worker_command(record):
+    profile = record['profile']
+    require(profile in (DOCUMENT, JOURNAL))
+    argv = ['python', '-I', '/opt/aidash/isolated_worker.py', profile]
+    if profile == DOCUMENT:
+        argv.extend(document_command(record['document'])[0])
+    return argv
+
+
 def configure_pod(manifest, record):
     profile = record['profile']
     # Both selectors are required by aidash-journal-deny. The journal
     # label also excludes these Pods from preview and gateway allow rules.
     manifest['metadata']['labels'].update({'aidash-journal': 'true', 'aidash-profile': profile})
     worker, collector = manifest['spec']['containers']
-    worker['command'] = ['python', '-I', '/opt/aidash/isolated_worker.py', profile]
     if profile == DOCUMENT:
-        worker['command'].extend(document_command(record['document'])[0])
         for env in collector['env']:
             if env['name'] == 'AIDASH_OUTPUT_BYTES':
                 env['value'] = str(record['output_bytes'])

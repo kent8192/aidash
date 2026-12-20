@@ -102,7 +102,7 @@ def test_disposable_proof_to_health_without_operations(cluster):
         assert worker['securityContext']['runAsUser'] == 10000
         assert worker['securityContext']['runAsNonRoot']
         assert worker['securityContext']['readOnlyRootFilesystem']
-        assert 'sandbox.py' not in str(worker) and 'collector.py' not in str(worker)
+        assert 'isolated_worker.py' not in str(worker) and 'profile_io.py' not in str(worker)
 
 
 @pytest.mark.parametrize('change', [

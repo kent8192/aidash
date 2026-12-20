@@ -5,10 +5,7 @@ use crate::{
 		Loaded, OperationReconciliationRepository, OperationReconciliationScope,
 	},
 };
-use aidash_domain::capabilities::operations::{
-	lost_area_state, reconciliation::Snapshot, undelivered_refusal,
-};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use aidash_domain::capabilities::operations::{lost_area_state, reconciliation::Snapshot};
 use serde_json::json;
 use uuid::Uuid;
 pub async fn drive(repository: &dyn OperationReconciliationRepository, id: Uuid) -> Result<()> {
@@ -83,127 +80,20 @@ async fn reconcile(
 		return scope.persist(&operation).await;
 	}
 	// Pod commands and external jobs have their own admission paths. A
-	// remaining generic row can only be drained, never submitted or started.
+	// remaining generic row cannot be submitted or restarted.
 	if operation.state == "prepared" {
 		operation.state = "failed".into();
 		operation.result = json!({"error":{"code":"EXECUTION_PATH_REMOVED"},"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":true});
 		scope.set_area("active").await?;
 		return scope.persist(&operation).await;
 	}
-	if operation.runner_instance.is_none() {
-		return Err(Error::Forbidden);
-	}
-	let observed = if cancelling || operation.result["dispatch_pending"] == true {
-		operation.state = "cancelling".into();
-		let refusal = undelivered_refusal(
-			&operation.result,
-			&operation.digest,
-			operation.runner_instance.as_deref(),
-		);
-		scope
-			.request("POST", &format!("/v1/operations/{id}/cancel"), refusal)
-			.await?
-	} else {
-		scope
-			.request("GET", &format!("/v1/operations/{id}"), None)
-			.await?
-	};
-	match observed["status"].as_str() {
-		Some("awaiting_files") => {
-			operation.state = "cancelling".into();
-		}
-		Some("absent") => {
-			operation.state = "uncertain".into();
-			operation.result = json!({"error":"runner lost a previously accepted operation"});
-			// A lost journal cannot prove a shell writer stopped.
-			scope
-				.set_area(lost_area_state(&operation.kind, true))
-				.await?;
-		}
-		Some("completed" | "cancelled" | "failed") if observed["termination_confirmed"] == true => {
-			if observed["executed"] == false {
-				operation.state = observed["status"].as_str().unwrap().into();
-				operation.result = json!({"termination_confirmed":true,"effects_may_have_occurred":false,"runner_acknowledged":false});
-				if !observed["error"].is_null() {
-					operation.result["error"] = observed["error"].clone();
-				}
-				scope.set_area("active").await?;
-				return scope.persist(&operation).await;
-			}
-
-			// Agent commands and Python cells now run in Execution Pods.
-
-			scope.set_area("active").await?;
-			operation.state = "failed".into();
-			operation.result = json!({"termination_confirmed":true,"runner_acknowledged":false,
-				"error":{"code":"EXECUTION_PATH_REMOVED","message":"This command ran on the Runner's per-command path, which no longer publishes files.","retryable":false}});
-		}
-		Some("uncertain") => {
-			// The runner holds the Area while the previous writer may still be running.
-			let held = observed["termination_confirmed"] != true;
-			operation.state = "uncertain".into();
-			operation.result = json!({"error":observed["error"],"termination_confirmed":observed["termination_confirmed"]});
-			scope
-				.set_area(lost_area_state(&operation.kind, held))
-				.await?;
-		}
-		// `cancelling` is the runner retrying a held writer's stop proof.
-		Some("accepted" | "starting" | "running" | "finishing" | "cancelling") => {
-			if observed["status"] == "cancelling" {
-				operation.state = "cancelling".into();
-			} else if operation.state != "cancelling" {
-				operation.state =
-					if matches!(observed["status"].as_str(), Some("accepted" | "starting")) {
-						"submitted"
-					} else {
-						"running"
-					}
-					.into();
-			}
-			let bytes = STANDARD
-				.decode(observed["stdout"].as_str().unwrap_or_default())
-				.map_err(|_| Error::Invalid("invalid runner output preview".into()))?;
-			if bytes.len() > 16384 {
-				return Err(Error::Invalid("runner preview limit".into()));
-			}
-			let mut start = bytes.len().saturating_sub(limits.read_bytes);
-			while !super::projection::boundary(&bytes, start) {
-				start += 1;
-			}
-			let offset = observed["stdout_offset"]
-				.as_u64()
-				.unwrap_or(0)
-				.checked_add(start as u64)
-				.ok_or_else(|| Error::Invalid("invalid runner output offset".into()))?;
-			let preview = &bytes[start..];
-			operation.result = json!({"preview":String::from_utf8_lossy(preview),"preview_bytes":STANDARD.encode(preview),"preview_offset":offset,"truncated":observed["truncated"]});
-			// The Time Limit counts from the command's start, which only the
-			// runner knows. A Python cell's start is when it was dispatched.
-			if let Some(started) = observed["started_at"]
-				.as_f64()
-				.or_else(|| observed["running_at"].as_f64())
-			{
-				operation.result["started_at"] = json!(started);
-			}
-			let error = if observed["status"] == "cancelling"
-				&& observed["termination_confirmed"] != true
-			{
-				json!({"code":"STOP_UNCONFIRMED","message":"The command's stop is unconfirmed. Saved files can be read; new commands receive AREA_BUSY. You may decide what to do next.","retryable":true})
-			} else {
-				observed["error"].clone()
-			};
-			if !observed["output_fetched_at"].is_null() {
-				operation.result["output_fetched_at"] = observed["output_fetched_at"].clone();
-			}
-			if observed["termination_confirmed"] == true {
-				operation.result["termination_confirmed"] = json!(true);
-			}
-			if !error.is_null() {
-				operation.result["error"] = error;
-			}
-		}
-		_ => return Err(Error::Internal("invalid runner operation state".into())),
-	}
+	// Without a stop receipt we cannot release a previously dispatched writer.
+	operation.state = "uncertain".into();
+	operation.result =
+		json!({"error":{"code":"EXECUTION_PATH_REMOVED"},"termination_confirmed":false});
+	scope
+		.set_area(lost_area_state(&operation.kind, true))
+		.await?;
 	scope.persist(&operation).await?;
 	scope
 		.event(json!({"operation_id":id,"area_id":area.id,"status":operation.state}))

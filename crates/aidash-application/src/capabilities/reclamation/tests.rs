@@ -143,18 +143,11 @@ impl ReclamationScope for Scope {
 		let mut state = self.state.lock().unwrap();
 		state.calls.push(path.into());
 		if path.ends_with("/ack") {
-			assert_eq!(
-				body.unwrap()["digest"],
-				aidash_domain::registry::rules::digest(&json!([
-					"extract/1",
-					state.record.id,
-					file()
-				]))
-			);
+			assert_eq!(body.unwrap(), json!({"result_digest":"a".repeat(64)}));
 			Ok(json!({"acknowledged":true}))
 		} else {
 			assert!(path.ends_with("/cancel"));
-			assert!(body.is_none());
+			assert_eq!(body, Some(json!({})));
 			Ok(state.observed.clone())
 		}
 	}
@@ -323,7 +316,7 @@ fn reference(repository: &Repository) {
 	let mut state = repository.0.lock().unwrap();
 	state.record.kind = "reference".into();
 	state.record.state = "revoked".into();
-	state.record.data = json!({"operation_id":Uuid::from_u128(3),"instance":"runner","original":file(),"extraction":null,"chunks":[]});
+	state.record.data = json!({"operation_id":Uuid::from_u128(3),"instance":"runner","document_job":{"profile":"document"},"original":file(),"extraction":null,"chunks":[]});
 	state.kind = "reference_original".into();
 }
 #[rstest]
@@ -374,8 +367,7 @@ async fn positive_termination_is_acknowledged_before_reference_bytes_are_reclaim
 	repository: Repository,
 ) {
 	reference(&repository);
-	repository.0.lock().unwrap().observed =
-		json!({"status":"cancelled","termination_confirmed":true});
+	repository.0.lock().unwrap().observed = json!({"status":"cancelled","termination_confirmed":true,"operation_id":Uuid::from_u128(3),"profile":"document","writer_frozen":false,"acknowledged":false,"result_digest":"a".repeat(64)});
 	reclaim(&repository, Uuid::from_u128(1)).await.unwrap();
 	let state = repository.0.lock().unwrap();
 	let ack = state

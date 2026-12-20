@@ -299,7 +299,6 @@ pub async fn bound_files(
 /// A Reference file's extraction target: Runner requests with the uploader's
 /// authority, and the stored object its text is written to in parts.
 struct ExtractionTarget<'a> {
-	legacy: bool,
 	scope: &'a mut dyn ReferenceScope,
 	original: &'a FileEntry,
 	size: u64,
@@ -339,9 +338,6 @@ fn disk_full(error: &Error) -> Option<String> {
 
 #[async_trait::async_trait]
 impl extraction::OutputTransfer for ExtractionTarget<'_> {
-	fn legacy_output(&self) -> bool {
-		self.legacy
-	}
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
 		self.scope.request(method, path, body).await
 	}
@@ -412,7 +408,6 @@ async fn advance(
 		// (#1168 decision 6). A document the count cannot open settles now.
 		let counted = {
 			let mut target = ExtractionTarget {
-				legacy: false,
 				scope: &mut *scope,
 				original: &original,
 				size: 0,
@@ -448,7 +443,6 @@ async fn advance(
 		// The command and its time, from the counted pages, are pinned with it.
 		let seconds = extraction::rules::document_seconds(units);
 		let mut target = ExtractionTarget {
-			legacy: false,
 			scope: &mut *scope,
 			original: &original,
 			size: 0,
@@ -476,19 +470,16 @@ async fn advance(
 		record.data["extraction_state"] = json!("runtime_lost");
 		return scope.update(&mut record).await;
 	}
-	let isolated = record.data["document_job"].is_object();
-	let path = extraction::path(operation, isolated);
-	let observed = if !limits.admission || (!isolated && record.data["dispatch_pending"] == true) {
+	if !record.data["document_job"].is_object() {
+		return Err(Error::Conflict("Missing document job identity".into()));
+	}
+	let path = extraction::path(operation);
+	let observed = if !limits.admission {
 		scope
-			.request(
-				"POST",
-				&format!("{path}/cancel"),
-				isolated.then(|| json!({})),
-			)
+			.request("POST", &format!("{path}/cancel"), Some(json!({})))
 			.await?
 	} else if record.data["dispatch_pending"] == true {
 		let mut target = ExtractionTarget {
-			legacy: false,
 			scope: &mut *scope,
 			original: &original,
 			size: 0,
@@ -515,25 +506,21 @@ async fn advance(
 	} else {
 		scope.request("GET", &path, None).await?
 	};
-	let observed = if isolated && observed["status"] != "absent" {
+	let observed = if observed["status"] != "absent" {
 		extraction::verify(operation, observed)?
 	} else {
 		observed
 	};
-	if isolated && observed["termination_confirmed"] == true {
+	if observed["termination_confirmed"] == true {
 		record.data["result_digest"] = observed["result_digest"].clone();
 	}
 	match observed["status"].as_str() {
-		Some("awaiting_files") if !isolated => {
-			record.data["dispatch_pending"] = json!(true);
-		}
 		Some("completed") if observed["termination_confirmed"] == true => {
 			if !limits.admission {
 				finish_extraction(&mut record, "admission_disabled", &digest);
 				return scope.update(&mut record).await;
 			}
 			let mut target = ExtractionTarget {
-				legacy: !isolated,
 				scope: &mut *scope,
 				original: &original,
 				size: 0,
@@ -576,13 +563,11 @@ async fn advance(
 				&digest,
 			);
 		}
-		Some("uncertain") if isolated && observed["termination_confirmed"] != true => {
+		Some("uncertain") if observed["termination_confirmed"] != true => {
 			return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 		}
-		Some("uncertain") if isolated => {
-			finish_extraction(&mut record, "extraction_failed", &digest)
-		}
-		Some("uncertain" | "absent") => {
+		Some("uncertain") => finish_extraction(&mut record, "extraction_failed", &digest),
+		Some("absent") => {
 			record.state = "ready".into();
 			record.expires_at = None;
 			record.data["extraction_state"] = json!(if limits.admission {
@@ -630,16 +615,11 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 				continue;
 			}
 		};
-		let isolated = data["document_job"].is_object();
-		let path = extraction::path(operation, isolated);
-		let proof = if isolated {
-			let Some(digest) = data["result_digest"].as_str() else {
-				continue;
-			};
-			extraction::proof(digest)
-		} else {
-			json!({"digest":data["runner_digest"]})
+		let path = extraction::path(operation);
+		let Some(digest) = data["result_digest"].as_str() else {
+			continue;
 		};
+		let proof = extraction::proof(digest);
 		if let Ok(reply) = repository
 			.request("POST", &format!("{path}/ack"), Some(proof))
 			.await && reply["acknowledged"] == true

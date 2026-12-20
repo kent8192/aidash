@@ -46,11 +46,11 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 			}),
 		)
 		.route(
-			"/v1/operations/{id}",
-			get(|| async { (StatusCode::NOT_FOUND, Json(json!({"error":"missing"}))) }),
+			"/v2/document-jobs/{id}",
+			get(|| async { (StatusCode::NOT_FOUND, Json(json!({"error":"operation unavailable"}))) }),
 		)
 		.route(
-			"/v1/operations",
+			"/v2/document-jobs",
 			get(|| async { (StatusCode::NOT_FOUND, Json(json!({"error":"missing"}))) }),
 		)
 		.route(
@@ -67,14 +67,14 @@ async fn fixture() -> (Server, RunnerHttp, fixture::Fixture) {
 			get(|| async {
 				(
 					StatusCode::TEMPORARY_REDIRECT,
-					[("location", "/v1/operations/one")],
+					[("location", "/v2/document-jobs/one")],
 					Json(json!({"error":"redirect rejected"})),
 				)
 					.into_response()
 			}),
 		)
 		.route(
-			"/v1/operations/invalid-json",
+			"/v2/document-jobs/invalid-json",
 			get(|| async { (StatusCode::NOT_FOUND, "not-json") }),
 		)
 		.route(
@@ -175,13 +175,13 @@ async fn a_missing_operation_is_distinct_from_a_missing_collection() {
 	let (_server, client, _keys) = fixture().await;
 	assert_eq!(
 		client
-			.request("GET", "/v1/operations/one", None)
+			.request("GET", "/v2/document-jobs/one", None)
 			.await
 			.unwrap(),
 		json!({"status":"absent"})
 	);
 	assert!(
-		matches!(client.request("GET","/v1/operations",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
+		matches!(client.request("GET","/v2/document-jobs",None).await,Err(Error::Upstream(message)) if message.to_string()=="runner 404: \"missing\"")
 	);
 }
 #[rstest]
@@ -208,7 +208,7 @@ async fn invalid_json_does_not_masquerade_as_an_absent_operation() {
 	let (_server, client, _keys) = fixture().await;
 	assert!(matches!(
 		client
-			.request("GET", "/v1/operations/invalid-json", None)
+			.request("GET", "/v2/document-jobs/invalid-json", None)
 			.await,
 		Err(Error::Upstream(_))
 	));
@@ -509,17 +509,23 @@ async fn prune_reports_a_missing_layer_volume_as_already_gone() {
 #[tokio::test]
 async fn legacy_dispatch_and_staging_are_blocked_before_transport() {
 	let (_server, client, keys) = fixture().await;
-	for path in [
-		"/v1/operations",
-		"/v1/operations/id/start",
-		"/v1/operations/id/inputs/file?offset=0",
-		"/v1/sessions",
-		"/v1/sessions/id/query",
-	] {
-		assert!(matches!(
-			client.request("POST", path, None).await,
-			Err(Error::Forbidden)
-		));
+	for method in ["GET", "POST"] {
+		for path in [
+			"/v1/operations",
+			"/v1/operations/id/start",
+			"/v1/operations/id/inputs/file?offset=0",
+			"/v1/sessions",
+			"/v1/sessions/id/query",
+			"/v1/sessions/id/stop",
+			"/v1/operations/id/ack",
+			"/v1/operations/id/cancel",
+			"/v1/operations/id",
+		] {
+			assert!(matches!(
+				client.request(method, path, None).await,
+				Err(Error::Forbidden)
+			));
+		}
 	}
 	assert!(keys.peers().is_empty());
 }

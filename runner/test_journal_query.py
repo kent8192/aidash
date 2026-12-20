@@ -1,4 +1,5 @@
 """Journal Query runs without a writable Working Area."""
+import json
 import tempfile
 import unittest
 import hashlib
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 import test_serve
 os.environ.setdefault("AIDASH_OUTPUT_BYTES", "1024")
-import collector
+import profile_io as collector
 import journal_access
 from control import Rejected, save
 from handler_fixture import Handler
@@ -31,7 +32,7 @@ class JournalManifestTest(unittest.TestCase):
         self.assertTrue(mounts["/work"]["readOnly"])
         self.assertTrue(mounts["/references"]["readOnly"])
         self.assertTrue(mounts["/journal"]["readOnly"])
-        self.assertFalse(mounts["/tmp"].get("readOnly", False))
+        self.assertTrue(mounts["/tmp"].get("readOnly", False))
         self.assertFalse(pod["hostNetwork"])
         self.assertEqual(pod["dnsConfig"]["nameservers"], ["127.0.0.1"])
 
@@ -90,20 +91,17 @@ class JournalSessionTest(unittest.TestCase):
             handler = object.__new__(Handler)
             handler.server = SimpleNamespace(runner=runner)
             handler.command = "POST"
-            handler.path = "/v1/sessions/" + str(uuid.uuid4()) + "/stop"
-            data = b'{"instance":"old-runner"}'
-            handler.headers = {"Authorization": "Bearer token", "Content-Length": str(len(data))}
-            handler.rfile = io.BytesIO(data)
+            sid, run = str(uuid.uuid4()), str(uuid.uuid4())
+            save(runner.root / f"journal-{sid}.binding", dict(run_id=run, instance=runner.instance))
+            handler.path = f"/v2/journal-eval/sessions/{sid}/stop"
+            def stop(instance):
+                data = json.dumps(dict(instance=instance, run_id=run)).encode()
+                handler.headers = {"Authorization": "Bearer token", "Content-Length": str(len(data))}
+                handler.rfile = io.BytesIO(data)
+                return handler.handle_request()
             with self.assertRaises(Rejected):
-                handler.handle_request()
-            data = b'{"instance":"new-runner"}'
-            handler.headers["Content-Length"] = str(len(data))
-            handler.rfile = io.BytesIO(data)
-            self.assertTrue(handler.handle_request()["termination_confirmed"])
-            data = b'{}'
-            handler.headers["Content-Length"] = str(len(data))
-            handler.rfile = io.BytesIO(data)
-            self.assertTrue(handler.handle_request()["termination_confirmed"])
+                stop("old-runner")
+            self.assertTrue(stop("new-runner")["termination_confirmed"])
 
     def test_reset_requires_positive_termination_confirmation(self):
         fixture = test_serve.ServeAcceptTest()
@@ -183,23 +181,24 @@ class JournalSessionTest(unittest.TestCase):
                        "digest": "fixture", "usage_tenant": "acme", "kind": "journal",
                        "code": "journal()", "seconds": 10, "files": [file], "session_id": sid,
                        "runner_instance": "runner-one"}
+            save(runner.root / f"journal-{sid}.binding", dict(run_id=run, instance=runner.instance))
             wrong_instance = copy.deepcopy(request)
             wrong_instance['runner_instance'] = 'runner-replaced'
             with self.assertRaises(Rejected):
-                runner.accept(wrong_instance)
+                runner.accept(wrong_instance, isolated=dict(profile="journal_eval"))
             wrong_kind = copy.deepcopy(request)
             wrong_kind['kind'] = 'python'
             with self.assertRaises(Rejected):
-                runner.accept(wrong_kind)
+                runner.accept(wrong_kind, isolated=dict(profile="journal_eval"))
             egress = copy.deepcopy(request)
             egress['egress'] = {'url': 'http://example.test', 'token': 'x'}
             with self.assertRaises(Rejected):
-                runner.accept(egress)
+                runner.accept(egress, isolated=dict(profile="journal_eval"))
             wrong_scope = copy.deepcopy(request)
             wrong_scope['files'][0]['scope'] = 'working'
             with self.assertRaises(Rejected):
-                runner.accept(wrong_scope)
-            result = runner.accept(request)
+                runner.accept(wrong_scope, isolated=dict(profile="journal_eval"))
+            result = runner.accept(request, isolated=dict(profile="journal_eval"))
             self.assertEqual(result["status"], "awaiting_files")
             runner.start.assert_not_called()
 

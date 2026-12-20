@@ -1,4 +1,4 @@
-"""Trusted collector in a separate container and PID namespace.
+"""Isolated Journal and Document I/O in a separate container and PID namespace.
 
 Only Kubernetes exec may hydrate/export or change the liveness deadline. The
 HTTP listener is read-only; stdout of the execution container is never parsed.
@@ -20,16 +20,12 @@ import uuid
 CONTROL = Path("/tmp/control.json")
 REQUEST = Path("/request/request.json")
 JOURNAL = Path("/journal")
-ROOTS = {"working": Path("/work"), "references": Path("/references"), "received": Path("/received"), "journal": JOURNAL}
+INPUTS = {"document": ("references", "original"), "journal": ("journal", "journal.jsonl")}
+ROOTS = {"references": Path("/references"), "journal": JOURNAL}
 OUTPUT = Path("/tmp/output.bin")
 OUTPUT_STATE = Path("/tmp/output.state")
 OUTPUT_LIMIT = int(os.environ["AIDASH_OUTPUT_BYTES"])
-# The last bytes of the output, kept even after the stored prefix is full: a
-# Completion Check's failure summary comes at the end of a long run.
-# Present once the liveness deadline expired while the command still ran. Only
-# that failing probe stops a command at its deadline, so this, not the measured
-# runtime, says whether a Check timed out. The probe records it, and so does the
-# deadline watcher when no probe came between the deadline and the command's exit.
+# Persist deadline evidence even when a worker exits between liveness probes.
 EXPIRED = Path("/tmp/deadline.expired")
 
 
@@ -124,43 +120,32 @@ def hydrate():
         state = json.loads(CONTROL.read_bytes()) if CONTROL.exists() else {}
         print(json.dumps({"accepted": True, "started_at": state.get("started_at")}))
         return
-    total = 0
-    seen = set()
-    # Execution has not started before REQUEST is atomically published.
-    for entry in incoming["files"]:
-        parts = path_parts(entry["path"])
-        identity = (entry["scope"], entry["path"])
-        if identity in seen:
-            raise ValueError("duplicate path")
-        seen.add(identity)
-        root = ROOTS[entry["scope"]]
-        path = root.joinpath(*parts)
-        # A staged document sits on a disk-backed volume (#1168); only files in
-        # the memory-backed areas count against the working allowance.
-        if entry["scope"] != "references":
-            total += entry["size"]
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != entry["size"]:
-                raise ValueError("invalid input file")
-            digest = hashlib.sha256()
-            while data := f.read(1048576):
-                digest.update(data)
-        if total > incoming["working_bytes"] or digest.hexdigest() != entry["digest"]:
+    # Each profile owns exactly one fixed input. Verify before publishing REQUEST.
+    entry, = incoming["files"]
+    scope, name = INPUTS[incoming["kind"]]
+    if (entry["scope"], entry["path"]) != (scope, name):
+        raise ValueError("invalid profile input")
+    if scope == "journal" and entry["size"] > incoming["working_bytes"]:
+        raise ValueError("file integrity or quota")
+    fd = os.open(ROOTS[scope] / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size != entry["size"]:
+            raise ValueError("invalid input file")
+        if hashlib.file_digest(f, "sha256").hexdigest() != entry["digest"]:
             raise ValueError("file integrity or quota")
     # The command starts once REQUEST is published below; its deadline and
     # the start it is charged from are taken together, just before.
     started_at = time.time()
     save(CONTROL, {"deadline": time.monotonic() + incoming["seconds"], "cancelled": False,
                    "started_at": started_at})
-    if incoming["kind"] in ("python", "journal"):
+    if incoming["kind"] == "journal":
         from jupyter_client.connect import write_connection_file
         write_connection_file('/request/kernel.json', ip='127.0.0.1', shell_port=7080,
                               iopub_port=7081, stdin_port=7082, hb_port=7083, control_port=7084,
                               key=os.urandom(32).hex().encode('ascii'))
         os.chmod('/request/kernel.json', 0o444)
-    save(REQUEST, {**{k: incoming[k] for k in ("digest", "kind", "code", "processes")}})
+    save(REQUEST, {k: incoming[k] for k in ("digest", "kind", "processes")})
     print(json.dumps({"accepted": True, "started_at": started_at}))
 
 
@@ -168,8 +153,9 @@ def write_input():
     if REQUEST.exists():
         raise ValueError("execution already started")
     scope, name, offset = sys.argv[2], sys.argv[3], int(sys.argv[4])
-    path = ROOTS[scope].joinpath(*path_parts(name))
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if (scope, name) not in INPUTS.values():
+        raise ValueError("invalid profile input")
+    path = ROOTS[scope] / name
     data = sys.stdin.buffer.read(4194305)
     if len(data) > 4194304 or offset < 0:
         raise ValueError("input chunk limit")
@@ -187,7 +173,7 @@ def write_input():
 
 def read_output():
     name, offset = sys.argv[2], int(sys.argv[3])
-    path = ROOTS["working"].joinpath(*path_parts(name))
+    path = Path("/work").joinpath(*path_parts(name))
     if offset < 0:
         raise ValueError("invalid output offset")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -280,7 +266,7 @@ def deadline_state():
         kind = json.loads(REQUEST.read_bytes())["kind"]
     except FileNotFoundError:
         return None
-    return None if state["cancelled"] or kind in ("python", "journal") else state["deadline"]
+    return None if state["cancelled"] or kind == "journal" else state["deadline"]
 
 
 def expire_if_running():
@@ -327,9 +313,17 @@ class Output(socketserver.BaseRequestHandler):
             append_output(b"", connections=-1)
 
 
-class OutputServer(socketserver.ThreadingTCPServer):
+class OutputServer(socketserver.ThreadingUnixStreamServer):
     allow_reuse_address = True
     daemon_threads = True
+
+
+def document_listener(directory):
+    # Hydration may finish before the sidecar starts. Expose only a listening socket.
+    pending = directory / "output.pending"
+    server = OutputServer(str(pending), Output)
+    pending.replace(directory / "output.sock")
+    return server
 
 
 class Health(BaseHTTPRequestHandler):
@@ -368,11 +362,12 @@ if __name__ == "__main__":
         save(CONTROL, {"cancelled": True, "deadline": 0})
     elif mode == "logs":
         logs(int(sys.argv[2]))
-    elif mode == "serve":
+    elif mode == "serve" and sys.argv[2] == "journal_eval":
         sys.path.insert(0, "/opt/aidash")
-        import python_cells
-        threading.Thread(target=python_cells.serve, daemon=True).start()
-        output = OutputServer(("127.0.0.1", 7071), Output)
+        from journal_client import serve
+        serve()
+    elif mode == "serve" and sys.argv[2] == "document":
+        output = document_listener(REQUEST.parent)
         threading.Thread(target=output.serve_forever, daemon=True).start()
         threading.Thread(target=watch_deadline, daemon=True).start()
         server = ThreadingHTTPServer(("0.0.0.0", 7070), Health)
