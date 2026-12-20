@@ -198,6 +198,7 @@ impl<'a> Wire<'a> {
 			tail_digest: self.tail.seal().digest,
 			summary_bytes: self.summary_bytes,
 			window: self.probe.window,
+			isolated_reading: self.probe.isolated_reading,
 			compactions: self.probe.compactions,
 			generation: self.probe.generation,
 			media_epoch: self.probe.media_epoch,
@@ -269,6 +270,7 @@ fn compare(
 		// An older record without a selection cannot certify this comparison.
 		_ => return e,
 	};
+	let isolation_released = old.isolated_reading && !current.isolated_reading;
 	let routing_lost = !route_changed && !summary_switch && old.session != current.session;
 	let rebuild = policy.rebuild || !old.fallback && current.fallback;
 	// A head-rebuild route can introduce Journal retrieval exactly once.
@@ -277,12 +279,13 @@ fn compare(
 	let journal = old.before_journal.as_ref().filter(|_| {
 		!protocol_changed
 			&& !rebuild
+			&& !isolation_released
 			&& current.generation == old.generation
 			&& policy.journal_tools.is_some_and(|count| count > 0)
 	});
 	let rewrite = if protocol_changed {
 		Some(Cause::RouteChange)
-	} else if rebuild || summary_switch {
+	} else if rebuild || summary_switch || isolation_released {
 		Some(Cause::CompatibilityFallback)
 	} else if current.generation > old.generation {
 		Some(Cause::HeadRebase)
@@ -302,14 +305,17 @@ fn compare(
 	let head = old.instructions.bytes + old.tools.bytes;
 	let stable = head + old.initial.bytes;
 	let media_rewrite = matches!(rewrite, Some(Cause::Authorization | Cause::ImageCompaction))
-		|| rewrite == Some(Cause::CompatibilityFallback) && !rebuild && !summary_switch;
+		|| rewrite == Some(Cause::CompatibilityFallback)
+			&& !rebuild
+			&& !summary_switch
+			&& !isolation_released;
 	let keep = media.cut.as_ref().filter(|_| media_rewrite);
 	let required = match rewrite {
 		_ if let Some(stable_tools) = journal => old.instructions.bytes + stable_tools.bytes,
 		Some(Cause::RouteChange) => 0,
 		Some(Cause::CompatibilityFallback) if summary_switch => 0,
 		Some(Cause::HeadRebase) => old.prologue.bytes,
-		Some(Cause::CompatibilityFallback) if rebuild => old.prologue.bytes,
+		Some(Cause::CompatibilityFallback) if rebuild || isolation_released => old.prologue.bytes,
 		Some(_) => stable + keep.map_or(0, |prefix| prefix.bytes),
 		None => stable + old.history.bytes,
 	};
@@ -341,7 +347,9 @@ fn compare(
 				old.instructions != current.instructions || journal_prefix != journal
 			}
 			Some(Cause::HeadRebase) => old.prologue != current.prologue,
-			Some(Cause::CompatibilityFallback) if rebuild => old.prologue != current.prologue,
+			Some(Cause::CompatibilityFallback) if rebuild || isolation_released => {
+				old.prologue != current.prologue
+			}
 			Some(_) => {
 				head_changed
 					|| old.initial != current.initial
@@ -1585,5 +1593,202 @@ mod tests {
 		);
 		assert_eq!(restored.evidence.cause, Cause::Authorization);
 		assert!(!restored.evidence.violation);
+	}
+
+	#[rstest]
+	#[case::chat(InputFormat::Chat, "messages", "system")]
+	#[case::responses(InputFormat::Responses, "input", "developer")]
+	fn independent_reading_release_is_a_justified_boundary_without_weakening_either_phase(
+		#[case] input_format: InputFormat,
+		#[case] array: &str,
+		#[case] role: &str,
+	) {
+		let fixed = "contract and agent".len();
+		let isolated_request = ModelRequest {
+			input_format,
+			instructions: "contract and agent".into(),
+			context: ModelContext::native_data(&json!({})),
+			..Default::default()
+		};
+		let mut isolated_body = json!({
+			"model": "fixture",
+			"session_id": "sticky-run",
+			"tools": [{"name": "file_read"}, {"name": "work_return"}],
+			array: [
+				{"role": role, "content": isolated_request.instructions},
+				{"role": "user", "content": "isolated initial"}
+			]
+		});
+		let isolated_probe = |snapshot, strict, journal_tools| {
+			let mut p = probe("tenant-a", 1, snapshot);
+			p.fixed_instruction_bytes = fixed;
+			p.isolated_reading = true;
+			p.strict = strict;
+			p.journal_tools = journal_tools;
+			p
+		};
+		let first = observe(
+			&isolated_probe(None, true, Some(0)),
+			&isolated_request,
+			&isolated_body,
+		);
+		assert!(first.snapshot.isolated_reading);
+		assert_eq!(first.evidence.cause, Cause::Initial);
+
+		// Within isolated reading, appending is allowed and mutations still fail.
+		isolated_body[array]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({"role": "assistant", "content": "read page"}));
+		let second = observe(
+			&isolated_probe(Some(first.snapshot.clone()), true, Some(0)),
+			&isolated_request,
+			&isolated_body,
+		);
+		assert!(second.snapshot.isolated_reading);
+		assert!(!second.evidence.violation);
+		assert_eq!(second.evidence.cause, Cause::NewInput);
+
+		let mut bad_isolated_tools = isolated_body.clone();
+		bad_isolated_tools["tools"][0]["name"] = json!("shell");
+		let bad_head = observe(
+			&isolated_probe(Some(second.snapshot.clone()), false, Some(0)),
+			&isolated_request,
+			&bad_isolated_tools,
+		);
+		assert!(bad_head.evidence.violation);
+		assert_eq!(bad_head.evidence.cause, Cause::UnexpectedHead);
+
+		let mut bad_isolated_history = isolated_body.clone();
+		bad_isolated_history[array][1]["content"] = json!("tampered isolated initial");
+		let bad_history = observe(
+			&isolated_probe(Some(second.snapshot.clone()), false, Some(0)),
+			&isolated_request,
+			&bad_isolated_history,
+		);
+		assert!(bad_history.evidence.violation);
+		assert_eq!(bad_history.evidence.cause, Cause::UnexpectedHistory);
+
+		// Releasing isolated reading permits full head/tools/initial/history rewrite,
+		// including when journal tools arrive simultaneously, while keeping prologue
+		// and sticky session intact.
+		let full_request = ModelRequest {
+			input_format,
+			instructions: "contract and agent\nindex A\nskill A\nservice guidance".into(),
+			context: ModelContext::native_data(&json!({})),
+			..Default::default()
+		};
+		let mut full_body = json!({
+			"model": "fixture",
+			"session_id": "sticky-run",
+			"tools": [
+				{"name": "file_read"},
+				{"name": "shell"},
+				{"name": "work_return"},
+				{"name": "journal_read"},
+				{"name": "journal_search"}
+			],
+			array: [
+				{"role": role, "content": full_request.instructions},
+				{"role": "user", "content": "full initial with sources"}
+			]
+		});
+		let full_probe = |snapshot, strict, journal_tools| {
+			let mut p = probe("tenant-a", 1, snapshot);
+			p.fixed_instruction_bytes = fixed;
+			p.index = "index A".into();
+			p.skills = vec!["skill A".into()];
+			p.isolated_reading = false;
+			p.strict = strict;
+			p.journal_tools = journal_tools;
+			p
+		};
+		let released = observe(
+			&full_probe(Some(second.snapshot.clone()), true, Some(2)),
+			&full_request,
+			&full_body,
+		);
+		assert!(!released.snapshot.isolated_reading);
+		assert!(!released.evidence.violation);
+		assert_eq!(released.evidence.cause, Cause::CompatibilityFallback);
+		assert_eq!(released.evidence.required_bytes, Some(fixed as u64));
+		assert_eq!(released.evidence.preserved_bytes, Some(fixed as u64));
+		assert_eq!(released.evidence.eligible_tokens, None);
+
+		// Prologue mutation or sticky session loss during release is still caught.
+		let mut altered_contract = full_request.clone();
+		altered_contract.instructions =
+			"contract and OTHER\nindex A\nskill A\nservice guidance".into();
+		let mut altered_body = full_body.clone();
+		altered_body[array][0]["content"] = json!(altered_contract.instructions);
+		let bad_prologue = observe(
+			&full_probe(Some(second.snapshot.clone()), false, Some(2)),
+			&altered_contract,
+			&altered_body,
+		);
+		assert!(bad_prologue.evidence.violation);
+		assert_eq!(bad_prologue.evidence.cause, Cause::UnexpectedHead);
+
+		let mut lost_session_body = full_body.clone();
+		lost_session_body["session_id"] = json!("other-session");
+		let bad_session = observe(
+			&full_probe(Some(second.snapshot), false, Some(2)),
+			&full_request,
+			&lost_session_body,
+		);
+		assert_eq!(bad_session.evidence.cause, Cause::UnexpectedRouting);
+
+		// Within post-release execution, appending is allowed and mutations still fail.
+		full_body[array]
+			.as_array_mut()
+			.unwrap()
+			.push(json!({"role": "assistant", "content": "post-release step"}));
+		let post_append = observe(
+			&full_probe(Some(released.snapshot.clone()), true, Some(2)),
+			&full_request,
+			&full_body,
+		);
+		assert!(!post_append.evidence.violation);
+		assert_eq!(post_append.evidence.cause, Cause::NewInput);
+
+		let mut bad_post_tools = full_body.clone();
+		bad_post_tools["tools"][1]["name"] = json!("unexpected_tool");
+		let bad_post_head = observe(
+			&full_probe(Some(post_append.snapshot.clone()), false, Some(2)),
+			&full_request,
+			&bad_post_tools,
+		);
+		assert!(bad_post_head.evidence.violation);
+		assert_eq!(bad_post_head.evidence.cause, Cause::UnexpectedHead);
+
+		let mut bad_post_history = full_body.clone();
+		bad_post_history[array][1]["content"] = json!("tampered full initial");
+		let bad_post_hist = observe(
+			&full_probe(Some(post_append.snapshot.clone()), false, Some(2)),
+			&full_request,
+			&bad_post_history,
+		);
+		assert!(bad_post_hist.evidence.violation);
+		assert_eq!(bad_post_hist.evidence.cause, Cause::UnexpectedHistory);
+
+		// Re-entering isolated reading from a normal Run is NOT a justified rewrite.
+		let reentry = observe(
+			&isolated_probe(Some(post_append.snapshot), false, Some(0)),
+			&isolated_request,
+			&isolated_body,
+		);
+		assert!(reentry.evidence.violation);
+		assert_eq!(reentry.evidence.cause, Cause::UnexpectedHead);
+
+		// Legacy snapshots without isolated_reading default to false and remain strict.
+		let mut legacy = first.snapshot;
+		legacy.isolated_reading = false;
+		let legacy_check = observe(
+			&full_probe(Some(legacy), false, Some(0)),
+			&full_request,
+			&full_body,
+		);
+		assert!(legacy_check.evidence.violation);
+		assert_eq!(legacy_check.evidence.cause, Cause::UnexpectedHead);
 	}
 }

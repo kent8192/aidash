@@ -2919,6 +2919,7 @@ impl<'a> Executor<'a> {
 						probe.omissions = std::mem::take(&mut media_replay.omissions);
 						probe.journal_tools = journal_tools;
 						probe.rebuild = compatibility_rebuild;
+						probe.isolated_reading = isolated;
 						probe.strict = cache_features.rendering;
 					}
 					let provider = async {
