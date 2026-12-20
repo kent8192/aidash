@@ -488,12 +488,11 @@ impl<'a> Executor<'a> {
 				continue;
 			}
 			// A call with wrong arguments leaves a fresh batch and is rejected on the sequential
-			// path, as an authority denial does (#1165).
-			if let Err(Error::Invalid(message)) = check_call_arguments(
-				&call.name,
-				&tool(call)?.specification().parameters,
-				&call.arguments,
-			) {
+			// path, as an authority denial does (#1165, #1312).
+			let called_tool = tool(call)?;
+			if let Err(Error::Invalid(message)) =
+				validate_call_arguments(run, call, called_tool.as_ref())
+			{
 				if !resumed {
 					end = index;
 					break;
@@ -4086,8 +4085,8 @@ connection: None,
 					return self.record_refusal(run, token, &call, cursor, message, true).await;
 				}
 				// Arguments that do not match the schema the model was shown make a Rejected Call
-				// before any check reads them (#1165).
-				if let Err(Error::Invalid(message)) = check_call_arguments(&call.name, &tool.specification().parameters, &call.arguments) {
+				// before any check reads them (#1165, #1312).
+				if let Err(Error::Invalid(message)) = validate_call_arguments(run, &call, tool.as_ref()) {
 					return self.record_refusal(run, token, &call, cursor, message, true).await;
 				}
 				let contract = tool.contract().for_call(&call.arguments);
@@ -5563,6 +5562,59 @@ async fn invoke_sequential(
 	guard.resume().await?;
 	resumed?;
 	Ok(outcome)
+}
+
+fn is_conductor_goal_propose(
+	run: &Run,
+	call: &aidash_domain::provider::ToolCall,
+	identity: &ToolIdentity,
+) -> bool {
+	if run.agent_id != aidash_domain::tool::conductor::ID {
+		return false;
+	}
+	if call.name == "goal_propose" {
+		return true;
+	}
+	match identity {
+		ToolIdentity::Builtin(name) => name == "builtin:goal_propose",
+		ToolIdentity::Descriptor(descriptor) => run
+			.context
+			.binding_snapshot
+			.as_ref()
+			.and_then(|snapshot| {
+				snapshot
+					.bindings
+					.iter()
+					.find(|binding| binding.identity == *descriptor)
+			})
+			.is_some_and(|binding| {
+				let config = &binding.definition.config;
+				config["operation"] == "goal_propose"
+					&& aidash_domain::tool::providers::core_provider("goal_propose")
+						.is_some_and(|provider| config["provider"] == provider)
+			}),
+		ToolIdentity::Registry(_) | ToolIdentity::AgentPlugin(_) => false,
+	}
+}
+
+fn validate_call_arguments(
+	run: &Run,
+	call: &aidash_domain::provider::ToolCall,
+	tool: &dyn ExecutionTool,
+) -> Result<()> {
+	let specification = tool.specification();
+	check_call_arguments(&call.name, &specification.parameters, &call.arguments)?;
+	if is_conductor_goal_propose(run, call, &tool.contract().identity) {
+		aidash_domain::tool::conductor::validate_goal_propose_arguments(
+			&specification.parameters,
+			&call.arguments,
+		)
+		.map_err(|error| match error {
+			aidash_domain::Error::Invalid(message) => Error::Invalid(message),
+			other => other.into(),
+		})?;
+	}
+	Ok(())
 }
 
 fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {

@@ -1,7 +1,33 @@
 //! Schemas for operations reserved to the built-in Conductor.
 use super::Builtin;
-use serde_json::json;
+use crate::{Error, Result};
+use serde_json::{Value, json};
 use std::sync::LazyLock;
+
+/// Enforce version-aware semantic validation for `goal_propose` before
+/// `omit_optional_placeholders` can strip empty string fields (#1312).
+/// Strict callers may still send `null` for omitted optional `playbooks` and
+/// optional `version`, matching [`Builtin::specification`].
+pub(super) fn validate_goal_propose(schema: &Value, input: &Value) -> Result<()> {
+	use aidash_domain::tool::conductor::{
+		GoalProposeMode, validate_goal_propose_arguments, validate_goal_propose_with_mode,
+	};
+	let result = match GoalProposeMode::from_schema(schema) {
+		Some(GoalProposeMode::PlaybooksOptionalVersion { .. }) => validate_goal_propose_with_mode(
+			GoalProposeMode::PlaybooksOptionalVersion {
+				allow_null_version: true,
+			},
+			true,
+			input,
+		),
+		Some(mode) => validate_goal_propose_with_mode(mode, true, input),
+		None => validate_goal_propose_arguments(schema, input),
+	};
+	result.map_err(|error| match error {
+		aidash_domain::Error::Invalid(message) => Error::Invalid(message),
+		other => other.into(),
+	})
+}
 
 fn compact(schema: &serde_json::Value) -> String {
 	serde_json::to_string(schema).expect("a derived schema serialises")

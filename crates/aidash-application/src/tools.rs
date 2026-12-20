@@ -652,6 +652,9 @@ impl Builtin {
 			));
 		}
 		let schema = conductor::invocation_schema(self, ctx.run);
+		if self.name == "goal_propose" {
+			conductor::validate_goal_propose(schema, &input)?;
+		}
 		arguments::omit_optional_placeholders(schema, &mut input);
 		validate_arguments(schema, &input)?;
 		// A Workspace tool a saved Agent pins runs as the Thread tool that

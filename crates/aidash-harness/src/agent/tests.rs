@@ -5620,7 +5620,8 @@ impl Scripted {
 	}
 	/// A core capability bound through its descriptor, as a deferred-exposure
 	/// Run binds it.
-	fn core_descriptor(operation: &str) -> Arc<Self> {
+	/// A core capability bound through its descriptor, with the given schema.
+	fn core_descriptor_with_schema(operation: &str, parameters: Value) -> Arc<Self> {
 		let contract = core_descriptor(NODE, operation)
 			.unwrap()
 			.declared_contract(QualifiedRef::builtin(NODE, operation))
@@ -5634,7 +5635,7 @@ impl Scripted {
 			specification: ToolSpec {
 				name: operation.into(),
 				description: "Core capability fixture".into(),
-				parameters: json!({"type":"object"}),
+				parameters,
 			},
 			contract,
 			external_target: None,
@@ -5644,6 +5645,9 @@ impl Scripted {
 			invocations: Mutex::new(0),
 			keys: Mutex::new(vec![]),
 		})
+	}
+	fn core_descriptor(operation: &str) -> Arc<Self> {
+		Self::core_descriptor_with_schema(operation, json!({"type":"object"}))
 	}
 	/// A tool bound from `descriptor` as `identity`, with the contract the
 	/// Binding admits: its identity is the descriptor's, never a built-in one.
@@ -9313,6 +9317,222 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 	advance_sources(&mut fixture).await.unwrap();
 	assert_eq!(fixture.run.recovery.handoff_task, None);
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
+}
+
+/// #1312: incomplete or blank `goal_propose` calls are rejected before a
+/// capability approval request is created, including under pinned 1.0.0 and
+/// uncompilable schemas, and a valid follow-up call still reaches approval.
+#[rstest]
+#[case::legacy_1_0_0_empty_saved_topology(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"","version":""}}),
+	json!({"goal":"Check the report."}),
+	"/saved_topology"
+)]
+#[case::legacy_1_1_0_empty_saved_topology(
+	"legacy_1_1_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"","version":""}}),
+	json!({"goal":"Check the report.","saved_topology":null}),
+	"/saved_topology"
+)]
+#[case::legacy_1_0_0_whitespace_saved_topology(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"   ","version":"1.2.3"}}),
+	json!({"goal":"Check the report."}),
+	"/saved_topology/id"
+)]
+#[case::legacy_1_0_0_whitespace_goal(
+	"legacy_1_0_0",
+	json!({"goal":"   "}),
+	json!({"goal":"Check the report."}),
+	"/goal"
+)]
+#[case::uncompilable_empty_saved_topology(
+	"uncompilable",
+	json!({"goal":"Check the report.","saved_topology":{"id":"","version":""}}),
+	json!({"goal":"Check the report.","saved_topology":null}),
+	"/saved_topology"
+)]
+#[case::uncompilable_whitespace_goal(
+	"uncompilable",
+	json!({"goal":"   "}),
+	json!({"goal":"Check the report."}),
+	"/goal"
+)]
+#[case::uncompilable_empty_playbooks(
+	"uncompilable",
+	json!({"goal":"Check.","playbooks":[{"id":"","version":""}]}),
+	json!({"goal":"Check."}),
+	"/playbooks/0"
+)]
+#[case::current_whitespace_goal(
+	"current_1_3_0",
+	json!({"goal":"   "}),
+	json!({"goal":"Check the report."}),
+	"/goal"
+)]
+#[case::current_empty_playbooks(
+	"current_1_3_0",
+	json!({"goal":"Check.","playbooks":[{"id":"","version":""}]}),
+	json!({"goal":"Check."}),
+	"/playbooks/0"
+)]
+#[tokio::test]
+async fn goal_propose_rejects_invalid_arguments_before_approval_and_recovers(
+	mut fixture: Fixture,
+	#[case] schema_kind: &str,
+	#[case] invalid_arguments: Value,
+	#[case] valid_arguments: Value,
+	#[case] expected_field: &str,
+) {
+	let schema = match schema_kind {
+		"legacy_1_0_0" => {
+			let specs: Value = serde_json::from_str(include_str!(
+				"../../../aidash-application/src/registry/system/legacy/conducted_tool_specs.json"
+			))
+			.unwrap();
+			specs["goal_propose"]["parameters"].clone()
+		}
+		"legacy_1_1_0" => {
+			let spec: Value = serde_json::from_str(include_str!(
+				"../../../aidash-application/src/registry/system/legacy/goal_propose_1_1_0.json"
+			))
+			.unwrap();
+			spec["parameters"].clone()
+		}
+		"uncompilable" => json!({"type":"no-such-type"}),
+		"current_1_3_0" => {
+			aidash_application::tools::builtins()["goal_propose"]
+				.specification()
+				.parameters
+		}
+		other => unreachable!("unknown schema kind: {other}"),
+	};
+	let child = Uuid::new_v4();
+	let tool = Scripted::core_descriptor_with_schema("goal_propose", schema);
+	*tool.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.custom.insert("goal_propose".into(), tool.clone());
+	backend.scoped = true;
+	backend.permit_tools = true;
+	backend
+		.tool_call_approvals
+		.get_mut()
+		.unwrap()
+		.push_back(ToolCallApproval::Approved { approval_id: None });
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+
+	// Turn 1: invalid call must be refused before any approval request.
+	respond(
+		&mut fixture.run,
+		vec![call("bad", "goal_propose", invalid_arguments)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(
+		fixture
+			.backend
+			.0
+			.tool_call_requests
+			.lock()
+			.unwrap()
+			.is_empty(),
+		"invalid goal_propose must create zero approval requests"
+	);
+	assert_eq!(tool.invocations(), 0);
+	assert_ne!(fixture.run.phase(), RunPhase::Failed);
+	let error = fixture
+		.run
+		.context
+		.events()
+		.find_map(|event| match event {
+			ContextEvent::Tool { result, .. } => result["error"].as_str().map(str::to_owned),
+			_ => None,
+		})
+		.expect("model receives invalid-argument error");
+	assert!(
+		error.contains("invalid arguments:") && error.contains(expected_field),
+		"{error}"
+	);
+
+	// Turn 2: corrected call reaches normal approval and handoff path.
+	respond(
+		&mut fixture.run,
+		vec![call("good", "goal_propose", valid_arguments)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.0.tool_call_requests.lock().unwrap().len(),
+		1
+	);
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+}
+
+#[rstest]
+#[case::legacy_saved_topology(
+	"legacy_1_0_0",
+	json!({"goal":"Check the report.","saved_topology":{"id":"review","version":"1.2.3"}})
+)]
+#[case::playbook_implicit(
+	"current_1_3_0",
+	json!({"goal":"Check the report.","playbooks":[{"id":"review"}]})
+)]
+#[case::playbook_latest(
+	"current_1_3_0",
+	json!({"goal":"Check the report.","playbooks":[{"id":"review","version":"latest"}]})
+)]
+#[case::playbook_exact(
+	"current_1_3_0",
+	json!({"goal":"Check the report.","playbooks":[{"id":"review","version":"1.2.3"}]})
+)]
+#[tokio::test]
+async fn goal_propose_with_valid_reference_still_requests_approval(
+	mut fixture: Fixture,
+	#[case] schema_kind: &str,
+	#[case] arguments: Value,
+) {
+	let schema = match schema_kind {
+		"legacy_1_0_0" => {
+			let specs: Value = serde_json::from_str(include_str!(
+				"../../../aidash-application/src/registry/system/legacy/conducted_tool_specs.json"
+			))
+			.unwrap();
+			specs["goal_propose"]["parameters"].clone()
+		}
+		"current_1_3_0" => {
+			aidash_application::tools::builtins()["goal_propose"]
+				.specification()
+				.parameters
+		}
+		other => unreachable!("unknown schema kind: {other}"),
+	};
+	let child = Uuid::new_v4();
+	let tool = Scripted::core_descriptor_with_schema("goal_propose", schema);
+	*tool.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	backend.custom.insert("goal_propose".into(), tool.clone());
+	backend.scoped = true;
+	backend.permit_tools = true;
+	backend
+		.tool_call_approvals
+		.get_mut()
+		.unwrap()
+		.push_back(ToolCallApproval::Approved { approval_id: None });
+	fixture.run.agent_id = aidash_domain::tool::conductor::ID.into();
+	fixture.run.agent_version = aidash_domain::tool::conductor::VERSION.into();
+
+	respond(
+		&mut fixture.run,
+		vec![call("valid", "goal_propose", arguments)],
+	);
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture.backend.0.tool_call_requests.lock().unwrap().len(),
+		1
+	);
+	assert_eq!(tool.invocations(), 1);
+	assert_eq!(fixture.run.recovery.handoff_task, Some(child));
 }
 
 /// #1271 decision 16: a Conductor woken while its hand-over is out, whose
