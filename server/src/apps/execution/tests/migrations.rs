@@ -12914,3 +12914,95 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 		.unwrap();
 	rollback.rollback().await.unwrap();
 }
+
+#[rstest]
+#[tokio::test]
+async fn populated_upgrade_preserves_checkpoints_and_blocks_unconfirmed_stops(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	let mut plan = MigrationPlan::new();
+	plan.migrations =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	plan.sort().unwrap();
+	let checkpoints = ("execution", "0301_task_layer_state_machines");
+	let stops = ("workspaces", "0145_drop_task_plan_node_stops");
+	let baseline = history_before(&plan, &[checkpoints, stops]);
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	executor.apply_migrations(&baseline).await.unwrap();
+	fixture.tenant_root("acme").await;
+	let space = fixture.scratch_space("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
+	let (layer, base, run, task, thread) = (
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+		Uuid::new_v4(),
+	);
+	sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'acme',$2,'Upgrade',1,$3,'alice')").bind(thread).bind(&node).bind(space).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'Upgrade','Fixture','COMPLETED',1,'alice')").bind(task).bind(thread).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO task_executions (id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,'aidash://upgrade','agent','1.0.0','COMPLETED',$5,1)").bind(run).bind(task).bind(thread).bind(&node).bind(json!({"data": {}, "state_version": 1})).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO execution_space_base_versions (id,tenant,scratch_space_id,digest,manifest_bytes,is_current,created_at) VALUES ($1,'acme',$2,$3,0,true,now())").bind(base).bind(space).bind(format!("sha256:{}","ab".repeat(32))).execute(&mut *tx).await.unwrap();
+	sqlx::query("INSERT INTO execution_task_layers (id,tenant,scratch_space_id,task_id,task_generation,base_version_id,storage_bytes,last_active_at) VALUES ($1,'acme',$2,$3,1,$4,21474836480,now())").bind(layer).bind(space).bind(task).bind(base).execute(&mut *tx).await.unwrap();
+	// Equal timestamps and reverse insertion order exercise the UUID tie-break.
+	for (n, state) in [(4, "network"), (3, "uploaded"), (2, "saved"), (1, "saved")] {
+		let id = Uuid::from_u128(n);
+		sqlx::query("INSERT INTO stints (id,tenant,run_id,agent_id,agent_version,node,started_at,ended_at,end_reason) VALUES ($1,'acme',$2,'agent','1.0.0',$3,now(),now(),'completed')").bind(id).bind(run).bind(&node).execute(&mut *tx).await.unwrap();
+		sqlx::query("INSERT INTO execution_layer_checkpoints (id,tenant,scratch_space_id,layer_id,pod_id,pod_generation,task_generation,ended_at,retry_at,state,digest) VALUES ($1,'acme',$2,$3,$4,1,1,now(),now(),$5,$6)").bind(id).bind(space).bind(layer).bind(Uuid::new_v4()).bind(state).bind((state!="network").then(||format!("sha256:{n:064x}"))).execute(&mut *tx).await.unwrap();
+	}
+	sqlx::query("INSERT INTO task_plan_node_stops (task_id,tenant,card_id,conductor_run_id,retry_at) VALUES ($1,'acme',$2,$3,now())").bind(task).bind(thread).bind(run).execute(&mut *tx).await.unwrap();
+	tx.commit().await.unwrap();
+	let upgrade = migration_in(&plan.migrations, checkpoints.0, checkpoints.1);
+	executor.apply_migrations(&[upgrade]).await.unwrap();
+	let drop_stops = migration_in(&plan.migrations, stops.0, stops.1);
+	let error = executor
+		.apply_migrations(std::slice::from_ref(&drop_stops))
+		.await
+		.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("Unconfirmed delegated Node stops"),
+		"{error}"
+	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let rows: Vec<(Uuid,Uuid,i64,String,Option<String>)> = sqlx::query_as("SELECT id,stint_id,position,state,digest FROM execution_layer_checkpoints WHERE layer_id=$1 ORDER BY position").bind(layer).fetch_all(&mut *tx).await.unwrap();
+	assert_eq!(rows.len(), 4);
+	for (i, (id, stint, position, state, digest)) in rows.into_iter().enumerate() {
+		let n = i + 1;
+		assert_eq!(id, Uuid::from_u128(n as u128));
+		assert_eq!(stint, id);
+		assert_eq!(position, i as i64);
+		assert_eq!(state, if n == 4 { "pending" } else { "saved" });
+		assert_eq!(digest, (n != 4).then(|| format!("sha256:{n:064x}")));
+	}
+	assert_eq!(
+		sqlx::query(
+			"UPDATE task_plan_node_stops SET confirmed_at=now() WHERE task_id=$1 AND confirmed_at IS NULL"
+		)
+		.bind(task)
+		.execute(&mut *tx)
+		.await
+		.unwrap()
+		.rows_affected(),
+		1
+	);
+	tx.commit().await.unwrap();
+	executor.apply_migrations(&[drop_stops]).await.unwrap();
+	assert!(
+		sqlx::query_scalar::<_, bool>("SELECT to_regclass('public.task_plan_node_stops') IS NULL")
+			.fetch_one(&pool)
+			.await
+			.unwrap()
+	);
+}
