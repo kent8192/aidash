@@ -18,6 +18,11 @@ use aidash_application::{
 };
 use std::{future::Future, pin::Pin};
 
+/// Establish the execution owner's lifetime scope for `run_root` calls.
+pub async fn run_owner<T>(work: impl Future<Output = T>) -> T {
+	super::disposal::run_owner(OutsideTx::with_owner(work)).await
+}
+
 /// Lend the server task's capability with strict transaction checks.
 pub async fn run_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) -> T {
 	OutsideTx::with_root(require_closed, work).await

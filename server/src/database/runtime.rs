@@ -176,19 +176,44 @@ async fn open(
 		.before_acquire(|c, meta| Box::pin(super::workload::reusable(c, meta.age)))
 		.after_release(|connection, meta| {
 			Box::pin(async move {
+				let check_disposal = super::disposal::has_in_flight();
+				let mut disposal_key = None;
 				// RESET ALL, unlike DISCARD ALL, keeps SQLx's cached prepared
 				// statements valid. It skips the active role, so a borrower's
 				// SET ROLE is reset explicitly. A failed reset closes the connection.
 				// RESET ALL keeps what the connection set at login. A connection
 				// whose server stopped answering would otherwise keep its pool slot.
-				tokio::time::timeout(limits::RELEASE_LIMIT, async {
+				let reset = tokio::time::timeout(limits::RELEASE_LIMIT, async {
+					if check_disposal {
+						let (system_id, backend_pid): (i64, i32) = sqlx::query_as(
+							"SELECT (SELECT system_identifier FROM pg_control_system()), pg_backend_pid()",
+						)
+						.fetch_one(&mut *connection)
+						.await?;
+						disposal_key = Some(super::disposal::BackendKey {
+							system_id,
+							backend_pid,
+						});
+					}
 					connection.execute("RESET ROLE").await?;
 					connection.execute("RESET ALL").await?;
 					Ok::<_, sqlx::Error>(())
 				})
 				.await
-				.map_err(|_| sqlx::Error::PoolTimedOut)??;
-				super::workload::reusable(connection, meta.age).await
+				.map_err(|_| sqlx::Error::PoolTimedOut)
+				.and_then(|result| result);
+				let reusable = match reset {
+					Ok(()) => super::workload::reusable(connection, meta.age).await,
+					Err(error) => Err(error),
+				};
+				if let Some(key) = disposal_key {
+					if matches!(reusable, Ok(true)) {
+						super::disposal::confirm(key);
+					} else {
+						super::disposal::transfer_to_owner(key);
+					}
+				}
+				reusable
 			})
 		})
 		.connect_with(options)
