@@ -7828,7 +7828,7 @@ mod tests {
 		let raw = json!({
 			"participants": [
 				{"id": "lead", "agent": "lead@1.0.0", "why": "Coordinates waves"},
-				{"id": "worker", "external_agent": "claude-code@1.0.0", "why": "Processes each item"}
+				{"id": "worker", "agent": "worker@1.0.0", "why": "Processes each item"}
 			],
 			"threads": [
 				{
@@ -7856,6 +7856,39 @@ mod tests {
 		});
 		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS)
 			.expect("valid queued topology")
+	}
+
+	fn external_agent_queued_doc() -> Topology {
+		let raw = json!({
+			"participants": [
+				{"id": "lead", "agent": "lead@1.0.0", "why": "Coordinates waves"},
+				{"id": "worker", "external_agent": "claude-code@1.0.0", "why": "Processes each item"}
+			],
+			"threads": [
+				{
+					"id": "dispatch",
+					"participants": ["lead", "worker"],
+					"writers": ["lead", "worker"],
+					"ask": [],
+					"pass": [["lead", "worker"]],
+					"why": "Lead feeds work to External Agent worker"
+				}
+			],
+			"entry_points": ["lead"],
+			"exit_points": ["worker"],
+			"why_entry_exit": "Lead enqueues waves and the External Agent worker finishes each item",
+			"load_balancing": [
+				{
+					"queue": "sections",
+					"members": ["worker"],
+					"scaling": {"mode": "dynamic"},
+					"completion_criteria": "Verified markdown deliverable",
+					"why": "Dynamic scaling across sections"
+				}
+			]
+		});
+		topology::parse(&raw.to_string(), &topology::ALL_PARTICIPANTS)
+			.expect("valid external agent queued topology")
 	}
 
 	/// The person-owned ceiling for `sections`, when a test sets one.
@@ -8176,7 +8209,7 @@ mod tests {
 		assert_eq!(acp_profile_mode(false), AcpProfileMode::EphemeralSnapshot);
 		assert_eq!(acp_profile_mode(true), AcpProfileMode::MasterSerialized);
 
-		let doc = queued_doc();
+		let doc = external_agent_queued_doc();
 		let caps = limits(Some(4));
 		let mut runtime = teams::Runtime::default();
 		sync_queues(&doc, &caps, &mut runtime).unwrap();
