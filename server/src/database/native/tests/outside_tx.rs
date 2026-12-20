@@ -220,6 +220,7 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 			.unwrap(),
 	);
 
+	let pause = tokio::sync::Mutex::new(None);
 	run_root(async |outside| {
 		let (ready, written) = tokio::sync::oneshot::channel();
 		let mut operation =
@@ -239,7 +240,7 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 
 		// Pause forwarding before dropping the future so SQLx's rollback cannot
 		// reach PostgreSQL yet.
-		let pause = proxy.pause().await;
+		*pause.lock().await = Some(proxy.pause().await);
 		drop(operation);
 		assert_eq!(open(), 0);
 
@@ -316,28 +317,128 @@ async fn failed_scope_disposes_and_cancelled_scope_poisons_until_rollback_comple
 			still_locked.has_database_code("55P03"),
 			"expected lock_not_available (55P03), got {still_locked:?}"
 		);
-
-		drop(pause);
-		let label = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-			loop {
-				match query_scalar::<String>(&lock_label())
-					.scalar_one(observer.in_scope(&TEST_FIXTURE))
-					.await
-				{
-					Ok(label) => return label,
-					Err(error) if error.has_database_code("55P03") => {
-						tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-					}
-					Err(error) => panic!("unexpected NOWAIT error after release: {error:?}"),
-				}
-			}
-		})
-		.await
-		.expect("physical rollback must release the row lock after delay clears");
-		assert_eq!(label, "Default");
 	})
 	.await;
+
+	// Return from the first root with rollback still paused; another root on
+	// the same task must stay fenced until disposal is confirmed.
+	let after_return_locked = query_scalar::<String>(&lock_label())
+		.scalar_one(observer.in_scope(&TEST_FIXTURE))
+		.await
+		.expect_err("row lock must still be held after first root returns");
+	assert!(
+		after_return_locked.has_database_code("55P03"),
+		"expected lock_not_available (55P03), got {after_return_locked:?}"
+	);
+	let second_provider_started = Arc::new(AtomicBool::new(false));
+	let started = second_provider_started.clone();
+	let second_root = AssertUnwindSafe(run_root(async move |outside| {
+		dispatch_provider(outside, async move || {
+			started.store(true, Ordering::SeqCst);
+		})
+		.await;
+	}))
+	.catch_unwind()
+	.await;
+	assert_poisoned(second_root, "Pool::scoped_with");
+	assert!(
+		!second_provider_started.load(Ordering::SeqCst),
+		"a second root on the poisoned task must not start provider dispatch"
+	);
+
+	drop(pause.into_inner());
+	let label = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		loop {
+			match query_scalar::<String>(&lock_label())
+				.scalar_one(observer.in_scope(&TEST_FIXTURE))
+				.await
+			{
+				Ok(label) => return label,
+				Err(error) if error.has_database_code("55P03") => {
+					tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+				}
+				Err(error) => panic!("unexpected NOWAIT error after release: {error:?}"),
+			}
+		}
+	})
+	.await
+	.expect("physical rollback must release the row lock after delay clears");
+	assert_eq!(label, "Default");
 	proxied_pool.close().await;
+}
+
+#[rstest]
+#[case::scoped("Pool::scoped_with")]
+#[case::in_scope("Pool::in_scope_with")]
+#[tokio::test]
+async fn client_deadline_keeps_root_poisoned(
+	#[case] expected_op: &'static str,
+	#[future] database: DatabaseFixture,
+) {
+	use futures_util::FutureExt;
+	use std::panic::AssertUnwindSafe;
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	let db = database.await;
+	db.tenant("boundary").await;
+	let pool = db
+		.pool()
+		.await
+		.with_deadline(std::time::Duration::from_millis(50));
+
+	let result = tokio::spawn(async move {
+		run_root(async |outside| {
+			match expected_op {
+				"Pool::scoped_with" => {
+					let outcome: Result<()> = pool
+						.scoped_with(outside, &TEST_FIXTURE, async |tx| {
+							let _ = query_scalar::<String>(&lock_label())
+								.scalar_one(&mut **tx)
+								.await?;
+							let timeout = query("SELECT pg_sleep(5)").execute(&mut **tx).await;
+							assert!(timeout.is_err(), "expected client deadline timeout");
+							// Swallowing the timeout must not disarm poisoning because
+							// BoundedTransaction::rollback cannot confirm disposal.
+							Err(Error::Conflict("swallowed".into()))
+						})
+						.await;
+					assert!(matches!(outcome, Err(Error::Conflict(_))));
+				}
+				"Pool::in_scope_with" => {
+					let outcome = query("SELECT pg_sleep(5)")
+						.execute(pool.in_scope_with(outside, &TEST_FIXTURE))
+						.await;
+					assert!(outcome.is_err(), "expected client deadline timeout");
+				}
+				other => panic!("unexpected case {other}"),
+			}
+			let started = Arc::new(AtomicBool::new(false));
+			let flag = started.clone();
+			let attempt = AssertUnwindSafe(dispatch_provider(outside, async move || {
+				flag.store(true, Ordering::SeqCst);
+			}))
+			.catch_unwind()
+			.await;
+			assert_poisoned(attempt, expected_op);
+			assert!(!started.load(Ordering::SeqCst));
+		})
+		.await;
+
+		let started = Arc::new(AtomicBool::new(false));
+		let flag = started.clone();
+		let next_root = AssertUnwindSafe(run_root(async move |outside| {
+			dispatch_provider(outside, async move || {
+				flag.store(true, Ordering::SeqCst);
+			})
+			.await;
+		}))
+		.catch_unwind()
+		.await;
+		assert_poisoned(next_root, expected_op);
+		assert!(!started.load(Ordering::SeqCst));
+	})
+	.await;
+	result.unwrap();
 }
 
 #[rstest]
