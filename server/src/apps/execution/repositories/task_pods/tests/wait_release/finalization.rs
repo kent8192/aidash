@@ -333,9 +333,16 @@ async fn delegated_task_yields_to_the_activation_trigger_and_wakes_once(
 	let run = rig.insert_run(source.id, "reader", "WAITING", None).await;
 	let task = running(&rig.store, &rig.scope, rig.thread_id, Some(source.id)).await;
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	Store::insert_output_in(&mut tx, run, rig.thread_id, "delegated_task", task.id)
-		.await
-		.unwrap();
+	Store::insert_output_in_to(
+		&mut tx,
+		run,
+		rig.thread_id,
+		"delegated_task",
+		task.id,
+		aidash_domain::provenance::Audience::Thread(rig.thread_id),
+	)
+	.await
+	.unwrap();
 	tx.commit().await.unwrap();
 
 	let mut other = rig.store.control_pool.begin(&rig.scope).await.unwrap();

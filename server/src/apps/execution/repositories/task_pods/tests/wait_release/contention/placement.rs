@@ -53,7 +53,7 @@ impl Queue {
 		let mut tool = self.tool().await;
 		let parent = pid(&mut tool).await;
 		let calls = self.rig.runner.lock().unwrap().calls.clone();
-		let placement = Box::pin(pods::tool_context(store, &mut tool, &self.reader));
+		let mut placement = Box::pin(pods::tool_context(store, &mut tool, &self.reader));
 
 		let mut dispatch = self.complete().await;
 		let writer = pid(&mut dispatch).await;

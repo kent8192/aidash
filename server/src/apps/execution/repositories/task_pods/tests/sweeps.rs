@@ -300,7 +300,7 @@ async fn sweep_warm_retirement_keeps_a_busy_generation_charged_and_applies_other
 	let holder = lock_busy().await;
 	let waiter = rig.task().await;
 	let drain = || {
-		wait_release::release_for_capacity(
+		super::super::wait_release::release_for_capacity(
 			&rig.store,
 			"acme",
 			rig.space,
