@@ -509,16 +509,16 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 	)
 	.fetch_all(store.pool.in_scope(&MAINTENANCE))
 	.await?;
-	use futures_util::{StreamExt, stream};
 	let ids = rows
 		.iter()
 		.map(|r| r.try_get::<Uuid>("id"))
 		.collect::<Result<Vec<_>>>()?;
-	let outcomes = stream::iter(ids)
-		.map(|id| Box::pin(process(store, id)))
-		.buffer_unordered(aidash_application::memory::dreaming::PARALLELISM)
-		.collect::<Vec<_>>()
-		.await;
+	let store_for_jobs = store.clone();
+	let outcomes = process_ids(ids, move |id| {
+		let store = store_for_jobs.clone();
+		async move { process(&store, id).await }
+	})
+	.await;
 	super::memory_documents::phase2::sweep(&store.pool).await?;
 	Ok(outcomes
 		.into_iter()
@@ -526,6 +526,14 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 		.into_iter()
 		.filter(|v| *v)
 		.count())
+}
+
+async fn process_ids<F, Fut>(ids: Vec<Uuid>, execute: F) -> Vec<Result<bool>>
+where
+	F: Fn(Uuid) -> Fut + Send + Sync + 'static,
+	Fut: std::future::Future<Output = Result<bool>> + Send + 'static,
+{
+	aidash_application::memory::dreaming::run_parallel(ids, execute).await
 }
 
 async fn process(store: &Store, id: Uuid) -> Result<bool> {

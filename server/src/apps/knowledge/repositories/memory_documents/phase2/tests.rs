@@ -1395,3 +1395,83 @@ async fn erasure_suspends_approved_definition_scrubs_registry_and_blocks_reappro
 	assert_eq!(versions[1].entry_version, "0.1.1");
 	assert_eq!(versions[1].state, "drafted");
 }
+
+/// #2079: Phase 2 and candidate jobs dispatched via `synthesis::parallel` must
+/// run on isolated Tokio tasks so open transaction state never crosses jobs.
+#[tokio::test]
+async fn phase2_parallel_isolates_concurrent_jobs_from_open_transactions() {
+	use std::cell::Cell;
+	use std::collections::HashMap;
+	use std::sync::Mutex;
+	use tokio::sync::{Mutex as AsyncMutex, oneshot};
+
+	tokio::task_local! {
+		static OPEN_LOCAL: Cell<usize>;
+	}
+	let jobs = vec![
+		job(MemoryScope::Tenant, "topics/a.md"),
+		job(MemoryScope::Tenant, "topics/b.md"),
+	];
+	let open_by_task: Arc<Mutex<HashMap<Option<tokio::task::Id>, usize>>> = Default::default();
+	let (entered_tx, entered_rx) = oneshot::channel();
+	let (release_tx, release_rx) = oneshot::channel();
+	let entered_tx = Arc::new(AsyncMutex::new(Some(entered_tx)));
+	let entered_rx = Arc::new(AsyncMutex::new(Some(entered_rx)));
+	let release_tx = Arc::new(AsyncMutex::new(Some(release_tx)));
+	let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+	let parent_task = tokio::task::try_id();
+
+	let published = OPEN_LOCAL
+		.scope(Cell::new(0), async move {
+			parallel(jobs, move |job| {
+				let open_by_task = Arc::clone(&open_by_task);
+				let entered_tx = Arc::clone(&entered_tx);
+				let entered_rx = Arc::clone(&entered_rx);
+				let release_tx = Arc::clone(&release_tx);
+				let release_rx = Arc::clone(&release_rx);
+				Box::pin(async move {
+					let task_id = tokio::task::try_id();
+					if job.path == "topics/a.md" {
+						*open_by_task.lock().unwrap().entry(task_id).or_default() += 1;
+						let _ = OPEN_LOCAL.try_with(|c| c.set(c.get() + 1));
+						let _ = entered_tx.lock().await.take().unwrap().send(());
+						let release = release_rx.lock().await.take().unwrap();
+						tokio::time::timeout(std::time::Duration::from_secs(2), release)
+							.await
+							.unwrap()
+							.unwrap();
+						let _ = OPEN_LOCAL.try_with(|c| c.set(c.get() - 1));
+						*open_by_task.lock().unwrap().entry(task_id).or_default() -= 1;
+					} else {
+						let entered = entered_rx.lock().await.take().unwrap();
+						tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+							.await
+							.unwrap()
+							.unwrap();
+						let open_local = OPEN_LOCAL.try_with(Cell::get).unwrap_or(0);
+						let open_task = open_by_task
+							.lock()
+							.unwrap()
+							.get(&task_id)
+							.copied()
+							.unwrap_or(0);
+						assert!(
+							open_local == 0 && open_task == 0,
+							"concurrent phase2 job saw open transaction (local={open_local}, by_task={open_task})"
+						);
+						let _ = release_tx.lock().await.take().unwrap().send(());
+					}
+					assert!(
+						task_id.is_some() && task_id != parent_task,
+						"expected isolated Tokio task (got {task_id:?}, parent={parent_task:?})"
+					);
+					Ok::<_, Error>(Attempt::Published)
+				})
+			})
+			.await
+			.unwrap()
+		})
+		.await;
+
+	assert_eq!(published, 2);
+}

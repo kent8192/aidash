@@ -110,3 +110,104 @@ fn the_error_detail_keeps_the_reason_within_its_byte_cap(#[case] message: String
 		assert!(detail.len() > ERROR_DETAIL_BYTES - '記'.len_utf8());
 	}
 }
+
+/// #2079: concurrent `engine_jobs::sweep` workers must run on isolated Tokio
+/// tasks so one job's open transaction never triggers ADR 0224 in another.
+#[tokio::test]
+async fn sweep_dispatch_isolates_concurrent_jobs_from_open_transactions() {
+	use std::cell::Cell;
+	use std::collections::HashMap;
+	use std::sync::{
+		Arc, Mutex,
+		atomic::{AtomicUsize, Ordering::SeqCst},
+	};
+	use tokio::sync::{Mutex as AsyncMutex, oneshot};
+	use uuid::Uuid;
+
+	tokio::task_local! {
+		static OPEN_LOCAL: Cell<usize>;
+	}
+	let first = Uuid::new_v4();
+	let second = Uuid::new_v4();
+	let extra = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+	let mut ids = vec![first, second];
+	ids.extend_from_slice(&extra);
+
+	let open_by_task: Arc<Mutex<HashMap<Option<tokio::task::Id>, usize>>> = Default::default();
+	let active = Arc::new(AtomicUsize::new(0));
+	let peak = Arc::new(AtomicUsize::new(0));
+	let peak_for_jobs = Arc::clone(&peak);
+	let (entered_tx, entered_rx) = oneshot::channel();
+	let (release_tx, release_rx) = oneshot::channel();
+	let entered_tx = Arc::new(AsyncMutex::new(Some(entered_tx)));
+	let entered_rx = Arc::new(AsyncMutex::new(Some(entered_rx)));
+	let release_tx = Arc::new(AsyncMutex::new(Some(release_tx)));
+	let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
+	let parent_task = tokio::task::try_id();
+
+	let outcomes = OPEN_LOCAL
+		.scope(Cell::new(0), async move {
+			super::process_ids(ids, move |job| {
+				let open_by_task = Arc::clone(&open_by_task);
+				let active = Arc::clone(&active);
+				let peak = Arc::clone(&peak_for_jobs);
+				let entered_tx = Arc::clone(&entered_tx);
+				let entered_rx = Arc::clone(&entered_rx);
+				let release_tx = Arc::clone(&release_tx);
+				let release_rx = Arc::clone(&release_rx);
+				async move {
+					let task_id = tokio::task::try_id();
+					let current = active.fetch_add(1, SeqCst) + 1;
+					peak.fetch_max(current, SeqCst);
+					if job == first {
+						*open_by_task.lock().unwrap().entry(task_id).or_default() += 1;
+						let _ = OPEN_LOCAL.try_with(|c| c.set(c.get() + 1));
+						let _ = entered_tx.lock().await.take().unwrap().send(());
+						let release = release_rx.lock().await.take().unwrap();
+						tokio::time::timeout(std::time::Duration::from_secs(2), release)
+							.await
+							.unwrap()
+							.unwrap();
+						let _ = OPEN_LOCAL.try_with(|c| c.set(c.get() - 1));
+						*open_by_task.lock().unwrap().entry(task_id).or_default() -= 1;
+					} else if job == second {
+						let entered = entered_rx.lock().await.take().unwrap();
+						tokio::time::timeout(std::time::Duration::from_secs(2), entered)
+							.await
+							.unwrap()
+							.unwrap();
+						let open_local = OPEN_LOCAL.try_with(Cell::get).unwrap_or(0);
+						let open_task = open_by_task
+							.lock()
+							.unwrap()
+							.get(&task_id)
+							.copied()
+							.unwrap_or(0);
+						assert!(
+							open_local == 0 && open_task == 0,
+							"concurrent job saw open transaction (local={open_local}, by_task={open_task})"
+						);
+						let _ = release_tx.lock().await.take().unwrap().send(());
+					} else {
+						tokio::task::yield_now().await;
+					}
+					assert!(
+						task_id.is_some() && task_id != parent_task,
+						"expected isolated Tokio task (got {task_id:?}, parent={parent_task:?})"
+					);
+					active.fetch_sub(1, SeqCst);
+					Ok(true)
+				}
+			})
+			.await
+		})
+		.await;
+
+	assert!(peak.load(SeqCst) <= aidash_application::memory::dreaming::PARALLELISM);
+	assert_eq!(outcomes.len(), 5);
+	assert!(
+		outcomes
+			.into_iter()
+			.all(|outcome| matches!(outcome, Ok(true)))
+	);
+}

@@ -630,8 +630,11 @@ pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDr
 	}
 	tx.commit().await?;
 
-	let drafted = AtomicUsize::new(0);
-	let reused = AtomicUsize::new(0);
+	let drafted = std::sync::Arc::new(AtomicUsize::new(0));
+	let reused = std::sync::Arc::new(AtomicUsize::new(0));
+	let drafted_for_jobs = std::sync::Arc::clone(&drafted);
+	let reused_for_jobs = std::sync::Arc::clone(&reused);
+	let pool_for_jobs = pool.clone();
 	let jobs: Vec<Job> = paths
 		.into_iter()
 		.map(|path| Job {
@@ -640,11 +643,12 @@ pub(crate) async fn distill_tenant(pool: &Pool, tenant: &str) -> Result<TenantDr
 			path,
 		})
 		.collect();
-	let distilled_topics = parallel(jobs, |job| {
-		let drafted = &drafted;
-		let reused = &reused;
+	let distilled_topics = parallel(jobs, move |job| {
+		let pool = pool_for_jobs.clone();
+		let drafted = std::sync::Arc::clone(&drafted_for_jobs);
+		let reused = std::sync::Arc::clone(&reused_for_jobs);
 		Box::pin(async move {
-			let (attempt, status) = run_job(pool, job).await?;
+			let (attempt, status) = run_job(&pool, job).await?;
 			if matches!(attempt, Attempt::Published) {
 				match status {
 					DraftStatus::Drafted => {

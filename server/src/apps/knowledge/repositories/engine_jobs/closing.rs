@@ -199,11 +199,39 @@ pub(super) async fn learn(
 					.await?,
 			);
 		}
-		let work=group.iter().zip(&models).map(|(part,model)|{
-            let tools=locators.iter().filter(|v|v["seq"].as_u64().is_some_and(|seq|part.ranges.iter().any(|r|r.contains(&seq)))).collect::<Vec<_>>();
-            let guidance=json!({"eligible_tool_results":tools,"final_answer":if single{answer.as_ref()}else{None},"schema":Answer::response_format()["json_schema"]["schema"]});
-            extract(model,run,part,guidance,replay.as_ref(),single.then_some(&record))
-        }).collect();
+		let work = group
+			.iter()
+			.zip(models)
+			.map(|(part, model)| {
+				let tools = locators
+					.iter()
+					.filter(|v| {
+						v["seq"]
+							.as_u64()
+							.is_some_and(|seq| part.ranges.iter().any(|r| r.contains(&seq)))
+					})
+					.collect::<Vec<_>>();
+				let guidance = json!({
+					"eligible_tool_results": tools,
+					"final_answer": if single { answer.as_ref() } else { None },
+					"schema": Answer::response_format()["json_schema"]["schema"],
+				});
+				let part = part.clone();
+				let replay = replay.clone();
+				let rebuild = single.then(|| record.clone());
+				async move {
+					extract(
+						&model,
+						run,
+						&part,
+						guidance,
+						replay.as_ref(),
+						rebuild.as_ref(),
+					)
+					.await
+				}
+			})
+			.collect();
 		let partial = merge_parallel(work).await?;
 		merged.merge(partial.facts, partial.incomplete);
 	}

@@ -1,9 +1,10 @@
 //! Partition the retained Journal without changing sequence identities.
 use aidash_domain::{context::HistoryEntry, memory::dreaming::Episode};
-use futures_util::{StreamExt, stream};
-use std::ops::RangeInclusive;
+use std::{ops::RangeInclusive, sync::Arc};
+use tokio::task::JoinSet;
+use tracing::Instrument;
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Slice {
 	pub events: Vec<(u64, String)>,
 	pub ranges: Vec<RangeInclusive<u64>>,
@@ -48,15 +49,63 @@ pub fn slices(entries: impl IntoIterator<Item = HistoryEntry>, limit: usize) -> 
 
 pub const PARALLELISM: usize = 3;
 
+/// Run up to `PARALLELISM` jobs concurrently, each on its own Tokio task so
+/// per-task state (such as open database transaction counters, ADR 0224) never
+/// collides across concurrent items. Results are returned in input order after
+/// every started task finishes. A task panic resumes unwinding and dropping
+/// the returned future aborts unfinished tasks.
+pub async fn run_parallel<T, F, Fut>(items: Vec<T>, execute: F) -> Vec<Fut::Output>
+where
+	T: Send + 'static,
+	F: Fn(T) -> Fut + Send + Sync + 'static,
+	Fut: Future + Send + 'static,
+	Fut::Output: Send + 'static,
+{
+	let total = items.len();
+	let mut pending = items.into_iter().enumerate();
+	let execute = Arc::new(execute);
+	let span = tracing::Span::current();
+	let mut join_set = JoinSet::new();
+	for _ in 0..PARALLELISM.min(total) {
+		if let Some((index, item)) = pending.next() {
+			let execute = Arc::clone(&execute);
+			let span = span.clone();
+			join_set.spawn(async move { (index, execute(item).await) }.instrument(span));
+		}
+	}
+	let mut results = (0..total).map(|_| None).collect::<Vec<_>>();
+	while let Some(joined) = join_set.join_next().await {
+		match joined {
+			Ok((index, output)) => {
+				results[index] = Some(output);
+				if let Some((next_index, next_item)) = pending.next() {
+					let execute = Arc::clone(&execute);
+					let span = span.clone();
+					join_set.spawn(
+						async move { (next_index, execute(next_item).await) }.instrument(span),
+					);
+				}
+			}
+			Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+			Err(error) => panic!("isolated dreaming task cancelled unexpectedly: {error}"),
+		}
+	}
+	results
+		.into_iter()
+		.map(|slot| slot.expect("every spawned dreaming task completed"))
+		.collect()
+}
+
 /// Keep provider execution parallel but merge in Journal order. Drain admitted
 /// calls on error so that retries can reuse their durable receipts.
-pub async fn merge_parallel<E, F: Future<Output = Result<Episode, E>>>(
-	work: Vec<F>,
-) -> Result<Episode, E> {
-	let mut stream = stream::iter(work).buffered(PARALLELISM);
+pub async fn merge_parallel<E, F>(work: Vec<F>) -> Result<Episode, E>
+where
+	E: Send + 'static,
+	F: Future<Output = Result<Episode, E>> + Send + 'static,
+{
 	let mut merged = Episode::default();
 	let mut error = None;
-	while let Some(part) = stream.next().await {
+	for part in run_parallel(work, |fut| fut).await {
 		match part {
 			Ok(part) => merged.merge(part.facts, part.incomplete),
 			Err(e) => error = Some(e),
@@ -78,6 +127,7 @@ mod tests {
 	use uuid::Uuid;
 	#[tokio::test]
 	async fn early_offloaded_evidence_survives_parallel_slicing_and_merge() {
+		use std::sync::Arc;
 		let event = ContextEvent::tool(
 			ToolCall {
 				id: "early".into(),
@@ -101,35 +151,48 @@ mod tests {
 				.collect::<String>(),
 			expected
 		);
-		let active = AtomicUsize::new(0);
-		let peak = AtomicUsize::new(0);
+		let active = Arc::new(AtomicUsize::new(0));
+		let peak = Arc::new(AtomicUsize::new(0));
+		let barrier = Arc::new(tokio::sync::Barrier::new(PARALLELISM));
 		let run_id = Uuid::new_v4();
 		let work = parts
-			.iter()
-			.map(|part| async {
-				peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
-				tokio::task::yield_now().await;
-				active.fetch_sub(1, Ordering::SeqCst);
-				let mut episode = Episode::default();
-				if part.events[0].1.contains("early fact") {
-					let fact = Content {
-						mental_model: None,
-						text: "early fact".into(),
-						kind: Kind::World,
-						learning: Learning::Fact,
-						verification: Verification::Recorded,
-						occurred: None,
-						entities: vec![],
-						evidence: vec![Evidence::JournalRange {
-							run_id,
-							from_seq: 5,
-							through_seq: 5,
-						}],
-						links: vec![],
-					};
-					episode.merge(vec![fact.clone(), fact], false);
+			.into_iter()
+			.enumerate()
+			.map(|(index, part)| {
+				let active = Arc::clone(&active);
+				let peak = Arc::clone(&peak);
+				let barrier = Arc::clone(&barrier);
+				async move {
+					peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+					if index < PARALLELISM {
+						tokio::time::timeout(std::time::Duration::from_secs(2), barrier.wait())
+							.await
+							.unwrap();
+					} else {
+						tokio::task::yield_now().await;
+					}
+					active.fetch_sub(1, Ordering::SeqCst);
+					let mut episode = Episode::default();
+					if part.events[0].1.contains("early fact") {
+						let fact = Content {
+							mental_model: None,
+							text: "early fact".into(),
+							kind: Kind::World,
+							learning: Learning::Fact,
+							verification: Verification::Recorded,
+							occurred: None,
+							entities: vec![],
+							evidence: vec![Evidence::JournalRange {
+								run_id,
+								from_seq: 5,
+								through_seq: 5,
+							}],
+							links: vec![],
+						};
+						episode.merge(vec![fact.clone(), fact], false);
+					}
+					Ok::<_, ()>(episode)
 				}
-				Ok::<_, ()>(episode)
 			})
 			.collect();
 		let result = merge_parallel(work).await.unwrap();
@@ -137,5 +200,157 @@ mod tests {
 		assert_eq!(result.status(), "complete");
 		assert_eq!(result.facts.len(), 1);
 		assert_eq!(result.facts[0].text, "early fact");
+	}
+
+	#[tokio::test]
+	async fn merge_parallel_isolates_concurrent_tasks_from_open_transactions() {
+		use std::cell::Cell;
+		use std::collections::HashMap;
+		use std::sync::{Arc, Mutex};
+		use tokio::sync::oneshot;
+
+		tokio::task_local! {
+			static OPEN_LOCAL: Cell<usize>;
+		}
+		let open_by_task: Arc<Mutex<HashMap<Option<tokio::task::Id>, usize>>> = Default::default();
+		let (entered_tx, entered_rx) = oneshot::channel();
+		let (release_tx, release_rx) = oneshot::channel();
+		let parent_task = tokio::task::try_id();
+
+		let first = {
+			let open_by_task = Arc::clone(&open_by_task);
+			async move {
+				let id = tokio::task::try_id();
+				*open_by_task.lock().unwrap().entry(id).or_default() += 1;
+				let _ = OPEN_LOCAL.try_with(|c| c.set(c.get() + 1));
+				let _ = entered_tx.send(());
+				let _ = tokio::time::timeout(std::time::Duration::from_secs(2), release_rx)
+					.await
+					.unwrap();
+				assert!(
+					id.is_some() && id != parent_task,
+					"expected isolated Tokio task (got {id:?}, parent={parent_task:?})"
+				);
+				let _ = OPEN_LOCAL.try_with(|c| c.set(c.get() - 1));
+				*open_by_task.lock().unwrap().entry(id).or_default() -= 1;
+				Ok::<_, ()>(Episode::default())
+			}
+		};
+		let second = {
+			let open_by_task = Arc::clone(&open_by_task);
+			async move {
+				tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)
+					.await
+					.unwrap()
+					.unwrap();
+				let id = tokio::task::try_id();
+				let open_local = OPEN_LOCAL.try_with(Cell::get).unwrap_or(0);
+				let open_task = open_by_task.lock().unwrap().get(&id).copied().unwrap_or(0);
+				assert!(
+					open_local == 0 && open_task == 0,
+					"concurrent task saw open transaction (local={open_local}, by_task={open_task})"
+				);
+				assert!(
+					id.is_some() && id != parent_task,
+					"expected isolated Tokio task (got {id:?}, parent={parent_task:?})"
+				);
+				let _ = release_tx.send(());
+				Ok::<_, ()>(Episode::default())
+			}
+		};
+
+		OPEN_LOCAL
+			.scope(Cell::new(0), async move {
+				merge_parallel(vec![
+					Box::pin(first)
+						as std::pin::Pin<
+							Box<dyn Future<Output = Result<Episode, ()>> + Send + 'static>,
+						>,
+					Box::pin(second),
+				])
+				.await
+				.unwrap();
+			})
+			.await;
+	}
+
+	#[tokio::test]
+	async fn merge_parallel_drains_all_started_tasks_on_error() {
+		use tokio::sync::oneshot;
+
+		let (first_failed_tx, first_failed_rx) = oneshot::channel();
+		let finished = Arc::new(AtomicUsize::new(0));
+		let finished_for_second = Arc::clone(&finished);
+
+		let first = Box::pin(async move {
+			let _ = first_failed_tx.send(());
+			Err::<Episode, &'static str>("boom")
+		})
+			as std::pin::Pin<
+				Box<dyn Future<Output = Result<Episode, &'static str>> + Send + 'static>,
+			>;
+		let second = Box::pin(async move {
+			tokio::time::timeout(std::time::Duration::from_secs(2), first_failed_rx)
+				.await
+				.unwrap()
+				.unwrap();
+			finished_for_second.fetch_add(1, Ordering::SeqCst);
+			Ok::<_, &'static str>(Episode::default())
+		});
+
+		let err = match merge_parallel(vec![first, second]).await {
+			Err(err) => err,
+			Ok(_) => panic!("expected error"),
+		};
+		assert_eq!(err, "boom");
+		assert_eq!(finished.load(Ordering::SeqCst), 1);
+	}
+
+	#[tokio::test]
+	async fn run_parallel_aborts_pending_tasks_when_dropped() {
+		use tokio::sync::oneshot;
+
+		let (started_tx, started_rx) = oneshot::channel();
+		let (dropped_tx, dropped_rx) = oneshot::channel();
+		let started_tx = Arc::new(tokio::sync::Mutex::new(Some(started_tx)));
+		let dropped_tx = Arc::new(tokio::sync::Mutex::new(Some(dropped_tx)));
+
+		struct NotifyOnDrop(Option<oneshot::Sender<()>>);
+		impl Drop for NotifyOnDrop {
+			fn drop(&mut self) {
+				if let Some(tx) = self.0.take() {
+					let _ = tx.send(());
+				}
+			}
+		}
+
+		let mut batch = Box::pin(run_parallel(vec![0_usize], move |_| {
+			let started_tx = Arc::clone(&started_tx);
+			let dropped_tx = Arc::clone(&dropped_tx);
+			async move {
+				let _guard = NotifyOnDrop(dropped_tx.lock().await.take());
+				let _ = started_tx.lock().await.take().unwrap().send(());
+				std::future::pending::<()>().await;
+			}
+		}));
+
+		tokio::select! {
+			_ = &mut batch => panic!("task should stay pending"),
+			result = started_rx => result.unwrap(),
+		}
+		drop(batch);
+		tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
+			.await
+			.expect("dropped run_parallel should abort spawned tasks")
+			.unwrap();
+	}
+
+	#[tokio::test]
+	#[should_panic(expected = "worker panic")]
+	async fn run_parallel_propagates_task_panic() {
+		let _ = run_parallel(vec![0_usize], |_| async move {
+			panic!("worker panic");
+		})
+		.await;
 	}
 }

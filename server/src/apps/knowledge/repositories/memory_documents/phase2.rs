@@ -209,7 +209,12 @@ async fn run_dirty(pool: &Pool, rows: Vec<native::Row>) -> Result<usize> {
 		}
 		tx.commit().await?;
 	}
-	parallel(jobs.into_values().collect(), |job| Box::pin(run(pool, job))).await
+	let pool = pool.clone();
+	parallel(jobs.into_values().collect(), move |job| {
+		let pool = pool.clone();
+		Box::pin(async move { run(&pool, job).await })
+	})
+	.await
 }
 /// Orient using only changed inputs. The marker is written with the derived
 /// revision, never as an acknowledgement before processing.
