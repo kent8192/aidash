@@ -35,3 +35,7 @@ The model is told once per Task, not once per input as a citation correction is,
 - `ExecutionHome::complete` takes the ids to abandon, and the store abandons them after the key replay check and before the unresolved-children check, re-checking each inside its row lock. `ExecutionHome::abandon_unassigned` abandons without completing, for the other-Node case above.
 - The saved completion records its list in `ToolCallState.abandoning`, behind the `unassigned_abandonment` persisted capability, so a cancel settles exactly that outcome and the settlement check accepts the list only as saved.
 - A Run on another Node does not check `task.abandon` itself, because it can name only its own Task. Its Home checks it for the Run's chain when the command arrives.
+
+## Amendment on 2026-12-20 (#2075, #1952)
+
+[ADR 0238](0238-task-settlement-typed-failures-and-deliverable-lineage.md): Early Unassigned Task abandonments (`AbandonAndWait`) are recorded authoritatively in Home persistence per Run/attempt when committed, and later settlement reconciles both early and completion-time abandonments atomically into `Task Settlement`, closing the crash window between local Home abandonment and Run state save. The published Completion Message derives its abandoned-task summary from that Home-committed abandonment set rather than from `run.recovery.early_abandoned_tasks`.
