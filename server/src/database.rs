@@ -9,6 +9,7 @@ pub(crate) mod gateway_locks;
 pub(crate) mod held;
 pub mod labels;
 pub mod limits;
+pub(crate) mod lock_order;
 pub mod native;
 pub mod policy;
 pub(crate) mod provider_io;

@@ -5,7 +5,7 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-order|lock-waits|transaction-ownership|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
@@ -1913,7 +1913,81 @@ def check_transient_retries(root):
     return errors
 
 
+# ADR 0231. Count occurrences, not files. A second identical acquisition in
+# an existing repository is a new lock site. Delete entries as callers migrate.
+CORE_TABLES = (
+    r"card_heads|subnodes|threads|tasks|task_executions|memory_banks|"
+    r"memory_bank_settings|memory_participants|memory_units|run_inbox_heads"
+)
+CORE_MODELS = (
+    r"CardHead|Subnode(?:Record)?|Thread(?:Record)?|Task(?:Record)?|Run(?:Record)?|"
+    r"MemoryBank(?:Settings)?|MemoryParticipant|MemoryUnit|RunInbox"
+)
+ORM_WRITE = (
+    r"::(?:objects\(\)[^;]*?\.)?"
+    r"(?:update(?:_fields)?|delete|create|bulk_create|insert|save|upsert)(?:_with_conn)?\s*\("
+)
+LOCK_SITE = re.compile(
+    r"\bLockType\s*::\s*(?:\w+|\{[^}]*\}|\*)|\bFOR\s+(?:NO\s+KEY\s+UPDATE|UPDATE|KEY\s+SHARE|SHARE)\b"
+    r"|\b(?:public\s*\.\s*)?aidash_lock_(?!refusals_total\b)\w+|\bpg_(?:try_)?advisory_xact_lock\w*"
+    r"|\.(?:select_for_update|lock_exclusive|lock_shared|for_update|for_share)\s*\("
+    rf'|\b(?:UPDATE|DELETE\s+FROM|INSERT\s+INTO)\s+(?:"?\w+"?\s*\.\s*)?"?(?:{CORE_TABLES})\b'
+    rf'|\.(?:table|into_table|from_table)\s*\(\s*(?:Alias::new\s*\(\s*)?"?(?:{CORE_TABLES}|{CORE_MODELS})\b'
+    rf'|\bQuery::delete\s*\(\s*\)\s*\.from(?:_table)?\s*\(\s*(?:Alias::new\s*\(\s*)?"?(?:{CORE_TABLES}|{CORE_MODELS})\b'
+    r"|\b(?:CardHead|RunInbox)::lock\s*\(|\bbump_bank\s*\(",
+    re.I,
+)
+MODEL_WRITE = re.compile(rf"\b(?:{CORE_MODELS}){ORM_WRITE}")
+SELF_WRITE = re.compile(r"Self" + ORM_WRITE + r"|\.(?:table|into_table|from_table)\s*\(\s*(?:Alias::new\()?Self::table_name")
+
+
+def lock_sites(root):
+    for path, file in rust_files_under(root, "server/src"):
+        if path == "server/src/database/lock_order.rs" or path.startswith("server/src/database/lock_order/"):
+            continue
+        source = file.read_text()
+        if not (LOCK_SITE.search(source) or MODEL_WRITE.search(source) or SELF_WRITE.search(source) or r'\"' in source):
+            continue
+        clean = strip_rust_comments(source).replace(r'\"', ' "')
+        matches = [*LOCK_SITE.finditer(clean), *MODEL_WRITE.finditer(clean)]
+        if re.search(rf'table_name\s*=\s*"(?:{CORE_TABLES})"', clean):
+            matches.extend(SELF_WRITE.finditer(clean))
+        if not matches:
+            continue
+        functions = iter(re.finditer(r"\bfn\s+(\w+)\s*[(<]", clean))
+        following = next(functions, None)
+        function = "-"
+        for match in sorted(matches, key=lambda m: m.start()):
+            while following and following.start() <= match.start():
+                function = following[1]
+                following = next(functions, None)
+            line = clean.count("\n", 0, match.start()) + 1
+            token = "".join(match.group().split())
+            if "::objects()" in token:
+                token = token.split("::objects()")[0] + "::objects()." + token.rsplit(".", 1)[1]
+            yield f"{path} {function} {token}", line
+
+
+def check_lock_order(root):
+    from collections import Counter
+
+    baseline = root / "scripts/lock_order_baseline.txt"
+    allowed = Counter(baseline.read_text().splitlines() if baseline.exists() else [])
+    errors = []
+    for site, line in lock_sites(root):
+        if allowed[site]:
+            allowed[site] -= 1
+        else:
+            path, function, token = site.split(" ", 2)
+            errors.append(f"{path}:{line}: unguarded lock in {function} ({token}), use database::lock_order")
+    for site, unused in allowed.items():
+        if unused:
+            errors.append(f"remove {unused} stale lock-order allowance(s) for {site}")
+    return errors
+
+
 CHECKS = {
+    "lock-order": check_lock_order,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,

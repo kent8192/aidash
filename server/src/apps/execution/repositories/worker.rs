@@ -531,6 +531,7 @@ const MEMORY: &str = "Native memory";
 pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 	match error {
 		NativeError::QueueLimit => ExecutionFailure::QueueLimit,
+		NativeError::LockOrderViolation => ExecutionFailure::Database(error.to_string()),
 		NativeError::Conflict(message) if message.starts_with("TASK_CAPACITY_EXHAUSTED:") => {
 			ExecutionFailure::TaskPodCapacityExhausted(message.clone())
 		}

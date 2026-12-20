@@ -418,6 +418,9 @@ impl Transaction {
 	pub(crate) fn scope(&self) -> Option<&TenancyScope> {
 		self.scope.as_deref()
 	}
+	pub(super) fn lock_tracker(&mut self) -> &mut super::lock_order::Tracker {
+		&mut self.active_mut().order
+	}
 	pub(crate) fn savepoint_mark(&mut self) -> SavepointMark {
 		self.active_mut().mark()
 	}

@@ -8,6 +8,7 @@
 //! A dropped statement future or unfinished stream leaves the outcome of
 //! the statement unknown. Only a rollback may follow.
 use crate::apps::execution::models::event_records::publication::{Mode, Publication, SETTING};
+use crate::database::lock_order::{self, History, Tracker};
 use futures_util::StreamExt;
 use reinhardt::core::exception::{DatabaseErrorKind, Error as FrameworkError};
 use reinhardt::db::backends::error::{DatabaseError, PgvectorOperationKind, Result};
@@ -41,6 +42,7 @@ struct Checkpoint {
 	name: String,
 	memory: Arc<Fences>,
 	first_mark: usize,
+	order: History,
 }
 
 #[derive(Default)]
@@ -59,6 +61,7 @@ pub(in crate::database) struct Remembering {
 	inner: Box<dyn TransactionExecutor>,
 	publication_started: Option<std::time::Instant>,
 	status: Status,
+	pub(super) order: Tracker,
 	pub(super) locks: Locks,
 	pub(super) epoch: u64,
 	pub(super) recovery: Option<Arc<dyn aidash_application::ports::memory::MemoryRecovery>>,
@@ -177,6 +180,7 @@ impl Remembering {
 			inner,
 			publication_started: None,
 			status: Default::default(),
+			order: Default::default(),
 			locks: Default::default(),
 			epoch: 0,
 			memory: Default::default(),
@@ -288,6 +292,7 @@ impl Remembering {
 	}
 
 	pub(super) fn ensure_usable(&self) -> crate::Result<()> {
+		self.order.usable()?;
 		if let Some(first) = &self.status.aborted_by {
 			return Err(crate::Error::from(FrameworkError::from(first.clone())));
 		}
@@ -364,9 +369,19 @@ impl TransactionExecutor for Remembering {
 		built: (String, reinhardt::query::Values),
 		context: Option<PgvectorOperationKind>,
 	) -> Result<Vec<Row>> {
+		let request = lock_order::pending();
+		if let Some(request) = &request {
+			self.ensure_usable().map_err(framework)?;
+			self.order.check(request).map_err(framework)?;
+		}
 		self.status.start()?;
 		let result = self.inner.fetch_all_generated(built, context).await;
-		self.status.observe(result)
+		let rows = self.status.observe(result)?;
+		if let Some(request) = request {
+			let mark = self.mark();
+			self.order.record(request, &rows, mark).map_err(framework)?;
+		}
+		Ok(rows)
 	}
 	async fn fetch_optional_generated(
 		&mut self,
@@ -577,6 +592,7 @@ impl TransactionExecutor for Remembering {
 			name: name.into(),
 			memory: self.memory.clone(),
 			first_mark: self.marks.len(),
+			order: self.order.history.clone(),
 		});
 		Ok(())
 	}
@@ -612,6 +628,7 @@ impl TransactionExecutor for Remembering {
 		{
 			let checkpoint = &self.checkpoints[index];
 			self.memory = checkpoint.memory.clone();
+			self.order.history = checkpoint.order.clone();
 			for flag in self.marks.drain(checkpoint.first_mark..) {
 				flag.store(false, Ordering::Release);
 			}

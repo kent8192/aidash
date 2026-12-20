@@ -39,6 +39,8 @@ impl CredentialReason {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+	#[error("database lock order violation")]
+	LockOrderViolation,
 	#[error(transparent)]
 	TaskModel(#[from] aidash_domain::TaskModelRefusal),
 	#[error("{}", .0.code())]

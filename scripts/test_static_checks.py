@@ -1531,6 +1531,64 @@ class WorkQueueAudiencesTests(unittest.TestCase):
         self.assertIn("teams.rs:1:", errors[0])
 
 
+class LockOrderTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.file = self.root / "server/src/repository.rs"
+        self.file.parent.mkdir(parents=True)
+
+    def test_every_lock_family_requires_registration(self):
+        for expression in [
+            "query.lock(LockType::Share)",
+            "query.select_for_update()",
+            '"SELECT id FROM t FOR UPDATE"',
+            '"SELECT id FROM t for no key\\n update"',
+            '"SELECT id FROM t FOR SHARE"',
+            '"SELECT id FROM t FOR KEY SHARE NOWAIT"',
+            '"public.aidash_lock_bank($1)"',
+            '"pg_advisory_xact_lock_shared"',
+            '"pg_try_advisory_xact_lock"',
+            '"UPDATE public.memory_banks SET revision = 1"',
+            '"DELETE FROM subnodes"',
+            '"INSERT INTO card_heads VALUES (...) ON CONFLICT DO UPDATE SET ..."',
+            'Query::update().table(Alias::new("tasks"))',
+            'Query::delete().from_table(Alias::new("threads"))',
+            'Query::insert().into_table(Alias::new("run_inbox_heads"))',
+            'MemoryUnit::objects().filter(predicate).update(values)',
+            'RunRecord::objects().update_fields_with_conn(tx, fields)',
+            'Thread::objects().delete_with_conn(tx, id)',
+            '#[model(table_name = "tasks")] impl Task { fn save() { Self::objects().update_with_conn(tx, row); } }',
+            'CardHead::lock(tx, id)',
+            'RunInbox::lock(tx, id)',
+            'bump_bank(tx, id)',
+        ]:
+            with self.subTest(expression=expression):
+                self.file.write_text(expression.replace("\\n", "\n"))
+                self.assertTrue(static_checks.check_lock_order(self.root))
+
+    def test_baseline_does_not_exempt_a_file_or_duplicate(self):
+        site = 'query.lock(LockType::Update);'
+        self.file.write_text(f'fn old() {{ {site} }}')
+        baseline = self.root / 'scripts/lock_order_baseline.txt'
+        baseline.parent.mkdir()
+        baseline.write_text(next(static_checks.lock_sites(self.root))[0] + "\n")
+        self.assertFalse(static_checks.check_lock_order(self.root))
+        self.file.write_text(f'fn old() {{ {site} {site} }} fn new() {{ {site} }}')
+        self.assertEqual(len(static_checks.check_lock_order(self.root)), 2)
+
+        self.file.write_text("fn old() {}")
+        self.assertIn("stale", static_checks.check_lock_order(self.root)[0])
+
+    def test_read_only_and_guard_module_are_allowed(self):
+        self.file.write_text('// FOR UPDATE\nQuery::select().from(Alias::new("tasks"));')
+        module = self.file.parent / "database/lock_order.rs"
+        module.parent.mkdir()
+        module.write_text("LockType::Share")
+        self.assertFalse(static_checks.check_lock_order(self.root))
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)
