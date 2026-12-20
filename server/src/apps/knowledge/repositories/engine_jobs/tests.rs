@@ -129,12 +129,11 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 ) {
 	use super::{Claimed, Input, repository, units};
 	use crate::apps::knowledge::repositories::access::Lease;
+	use crate::apps::knowledge::repositories::fixture;
 	use crate::apps::knowledge::services::native_memory as memory;
 	use crate::database::native;
 	use aidash_application::tenancy::TEST_FIXTURE;
-	use aidash_domain::memory::{Bounds, Evidence};
 	use aidash_domain::registry::{EntityRef, bindings::memory_defaults};
-	use chrono::Utc;
 	use reinhardt::query::{
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
@@ -142,10 +141,9 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 
 	// Arrange: a bank with one Unit and a running Observation job.
 	let database = database.await;
-	let bounds = Bounds::default();
-	let (store, _, thread) =
-		crate::apps::knowledge::repositories::fixture::setup(&database, bounds).await;
-	let actor = crate::apps::knowledge::repositories::fixture::administrator(&store).await;
+	let bounds = fixture::bounds();
+	let (store, _, thread) = fixture::setup(&database, bounds).await;
+	let actor = fixture::administrator(&store).await;
 	let provider = EntityRef {
 		id: memory_defaults::MEMORY_ID.into(),
 		version: memory_defaults::VERSION.into(),
@@ -155,91 +153,59 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 		&actor,
 		thread,
 		memory::CreateParticipant {
-			agent: crate::apps::knowledge::repositories::fixture::reference("a"),
+			agent: fixture::reference("a"),
 		},
 	)
 	.await
 	.unwrap();
 	let bank = participant.bank;
 	let unit_id = Uuid::now_v7();
-	let mutation = crate::apps::knowledge::repositories::fixture::with_provenance(
+	let mutation = fixture::with_provenance(
 		&store,
-		crate::apps::knowledge::repositories::fixture::mutation(
+		fixture::mutation(
 			&bank,
 			aidash_domain::memory::Change::Add {
 				id: unit_id,
-				content: crate::apps::knowledge::repositories::fixture::content("fact"),
+				content: fixture::content("fact"),
 			},
 		),
 	)
 	.await;
 	let units_written = memory::mutate(&store, &actor, mutation).await.unwrap();
-	let source = units_written[0].evidence();
-	let bank_id: Uuid = native::query_scalar(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("memory_banks"))
-			.and_where(Expr::col("participant_id").eq(Expr::value(bank.participant.unwrap())))
-			.to_string(PostgresQueryBuilder),
-	)
-	.scalar_one(store.pool.in_scope(&TEST_FIXTURE))
-	.await
-	.unwrap();
+	let mut seed_lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let bank_id = repository::bank_id(&mut seed_lease, &bank, false)
+		.await
+		.unwrap()
+		.unwrap();
+	let authority = seed_lease.saved().unwrap();
+	let policy = memory::policy(&mut seed_lease, &bank.tenant, &provider)
+		.await
+		.unwrap();
 	let job_id = Uuid::now_v7();
 	let claim = Uuid::now_v7();
-	let now = Utc::now();
-	let mut seed_lease = Lease::for_actor(&store, &actor, thread).await.unwrap();
-	let authority = seed_lease.saved().unwrap();
 	let input = Input::Observation {
-		source: Evidence::Unit {
-			bank: bank.clone(),
-			id: unit_id,
-			revision: match source {
-				Evidence::Unit { revision, .. } => revision,
-				_ => 1,
-			},
-		},
+		source: units_written[0].evidence(),
+		origin_run: None,
 	};
+	super::enqueue(
+		&mut seed_lease,
+		&bank,
+		&provider,
+		&policy,
+		job_id,
+		input,
+		"pending",
+		None,
+	)
+	.await
+	.unwrap();
 	native::query(
-		&Query::insert()
-			.into_table(Alias::new("memory_engine_jobs"))
-			.columns(
-				[
-					"id",
-					"bank_id",
-					"provider_id",
-					"provider_version",
-					"kind",
-					"input",
-					"authority",
-					"state",
-					"attempts",
-					"claim",
-					"next_attempt",
-					"created_at",
-					"updated_at",
-					"tenant",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(job_id))
-					.expr(Expr::value(bank_id))
-					.expr(Expr::value(&provider.id))
-					.expr(Expr::value(&provider.version))
-					.expr(Expr::value(input.kind()))
-					.expr(Expr::value(serde_json::to_value(&input).unwrap()))
-					.expr(Expr::value(authority.clone()))
-					.expr(Expr::value("running"))
-					.expr(Expr::value(1_i32))
-					.expr(Expr::value(claim))
-					.expr(Expr::value(now))
-					.expr(Expr::value(now))
-					.expr(Expr::value(now))
-					.expr(Expr::value("acme"))
-					.to_owned(),
-			)
+		&Query::update()
+			.table(Alias::new("memory_engine_jobs"))
+			.value(Alias::new("state"), "running")
+			.value(Alias::new("claim"), claim)
+			.value(Alias::new("attempts"), 1_i32)
+			.and_where(Expr::col("id").eq(Expr::value(job_id)))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **seed_lease.tx())
@@ -278,10 +244,9 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 		lease.finish(Ok::<(), Error>(())).await
 	});
 
-	// Give the reader time to reach its first lock; without #1932 it acquires
-	// `memory_banks FOR SHARE` and then blocks on `threads FOR SHARE`, causing
-	// the writer's `bump_bank` below to trigger a 40P01 deadlock.
-	tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+	use crate::apps::knowledge::repositories::contention;
+	let writer_pid = contention::pid(&mut writer).await;
+	contention::waiter(&store, writer_pid).await;
 	repository::bump_bank(&mut writer, bank_id).await.unwrap();
 	writer.finish(Ok::<(), Error>(())).await.unwrap();
 

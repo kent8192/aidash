@@ -869,3 +869,124 @@ async fn a_sibling_reconfiguration_prevents_a_partial_tenant_cutover(
 		.await
 		.unwrap();
 }
+
+#[rstest]
+#[tokio::test]
+async fn returning_embedding_waits_for_reconfiguration_before_reclaim(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+) {
+	use crate::apps::knowledge::repositories::{access::Lease, contention};
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	let pending = service::put(&f.store, &f.actor, f.thread, document("Updated leave", 1))
+		.await
+		.unwrap();
+	f.provider.delay.store(true, Ordering::SeqCst);
+	let repository = crate::bootstrap::semantic_indexing_repository(&f.store);
+	let vector = crate::bootstrap::semantic_transport(&f.store);
+	let worker = aidash_application::semantic::process(&repository, &vector, pending.id);
+	let writer = async {
+		f.provider.accepted.notified().await;
+		// Stop configuration between its Thread lock and active entry locks.
+		let mut gate = Lease::within(&f.store, &TenancyScope::tenant(TENANT).unwrap())
+			.await
+			.unwrap();
+		service::index(gate.tx(), f.thread, true).await.unwrap();
+		let holder = contention::pid(&mut gate).await;
+		let mut spec = f.original.configuration().unwrap();
+		spec.auto_context = !spec.auto_context;
+		let configure = service::configure(
+			&f.store,
+			&f.actor,
+			f.thread,
+			semantic::ConfigureIndex {
+				expected_revision: f.original.revision,
+				acknowledge_memory_embeddings: false,
+				spec,
+			},
+		);
+		let release = async {
+			let config_pid = contention::waiter(&f.store, holder).await;
+			f.provider.release.notify_one();
+			contention::waiter(&f.store, config_pid).await;
+			gate.finish(Ok(())).await.unwrap();
+		};
+		let (changed, ()) = tokio::join!(configure, release);
+		assert_eq!(changed.unwrap().revision, f.original.revision + 1);
+	};
+	let (processed, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+		tokio::join!(worker, writer)
+	})
+	.await
+	.unwrap();
+	assert!(processed.unwrap());
+	let entries = service::entries(&f.store, &f.actor, f.thread)
+		.await
+		.unwrap();
+	assert_eq!(entries[0].state, "PENDING");
+	assert_ne!(entries[0].point_id, pending.point_id);
+	let sql = Query::select()
+		.column(Alias::new("id"))
+		.from(Alias::new("semantic_vectors"))
+		.and_where(Expr::col("id").eq(Expr::value(pending.point_id)))
+		.to_string(PostgresQueryBuilder);
+	assert!(
+		native::query(&sql)
+			.fetch_optional(
+				f.store
+					.pool
+					.in_scope(&TenancyScope::tenant(TENANT).unwrap())
+			)
+			.await
+			.unwrap()
+			.is_none()
+	);
+}
+
+#[rstest]
+#[case::saved(true)]
+#[case::blocked(false)]
+#[tokio::test]
+async fn unsent_switch_preserves_embedding_calls(
+	#[future] database: DatabaseFixture,
+	bounds: Bounds,
+	#[case] saved: bool,
+) {
+	let database = database.await;
+	let f = Fixture::new(&database, bounds).await;
+	let build = f.stage().await;
+	let point = &build.generations[0].points[0];
+	if !saved {
+		let sql = Query::update()
+			.table(Alias::new("embedding_attempts"))
+			.value_expr(Alias::new("state"), Expr::value("uncertain"))
+			.value_expr(Alias::new("vector"), Expr::value(Option::<Value>::None))
+			.and_where(Expr::col("source_id").eq(Expr::value(f.source.id)))
+			.to_string(PostgresQueryBuilder);
+		f.update_one(&sql).await;
+	}
+	let replacement = paid::Replacement::claimed(
+		&build.claim,
+		&point.source.entry,
+		&point.source.authority,
+		point.digest.as_ref().unwrap(),
+	);
+	let embedding_calls = AtomicUsize::new(0);
+	let result = paid::run_reserved_index(
+		&f.store,
+		Some(replacement),
+		async {
+			embedding_calls.fetch_add(1, Ordering::SeqCst);
+			Ok(None)
+		},
+		|_, _| async { panic!("unsent replacement reached provider") },
+	)
+	.await;
+	if saved {
+		assert_eq!(result.unwrap(), vec![1.0, 0.0, 0.0]);
+	} else {
+		assert!(result.is_err());
+	}
+	assert_eq!(embedding_calls.load(Ordering::SeqCst), 0);
+}

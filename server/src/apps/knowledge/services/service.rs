@@ -253,7 +253,46 @@ impl OwnedInput {
 	}
 }
 
-/// A reserved embedding that holds no lease. Its caller leaves the
+use aidash_application::{
+	generation::embedding::{self as generation, Approved, Origin},
+	ports::{
+		generation::embedding::GenerationEmbeddingRepository,
+		semantic::embedding::EmbeddingAllowance,
+	},
+};
+
+enum Allowance {
+	Reserved(Option<Box<dyn EmbeddingAllowance>>),
+	Switch {
+		approved: Approved,
+		repository: std::sync::Arc<dyn GenerationEmbeddingRepository>,
+		thread: Uuid,
+		origin: Origin,
+	},
+}
+
+impl Allowance {
+	async fn reserve(
+		self,
+		input: aidash_domain::semantic::EmbeddingInput<'_>,
+	) -> aidash_application::Result<Option<Box<dyn EmbeddingAllowance>>> {
+		match self {
+			Self::Reserved(receipt) => Ok(receipt),
+			Self::Switch {
+				approved,
+				repository,
+				thread,
+				origin,
+			} => Ok(
+				generation::reserve_approved(vec![approved], repository, thread, input, origin)
+					.await?
+					.map(|receipt| Box::new(receipt) as Box<dyn EmbeddingAllowance>),
+			),
+		}
+	}
+}
+
+/// An authorized embedding that holds no lease. Its caller leaves the
 /// transaction, awaits [`PendingEmbedding::embed`], and rechecks what it read
 /// before publishing the vector (ADR 0224).
 pub(crate) struct EmbeddingCall {
@@ -261,8 +300,7 @@ pub(crate) struct EmbeddingCall {
 	transport: crate::apps::knowledge::repositories::postgres_vector::Transport,
 	config: EmbeddingConfig,
 	input: OwnedInput,
-	reservation:
-		Option<Box<dyn aidash_application::ports::semantic::embedding::EmbeddingAllowance>>,
+	allowance: Allowance,
 	replacement: Option<crate::apps::knowledge::repositories::paid::Replacement>,
 }
 
@@ -274,31 +312,26 @@ impl aidash_application::ports::semantic::embedding::PendingEmbedding for Embedd
 			mut transport,
 			config,
 			input,
-			mut reservation,
+			allowance,
 			replacement,
 		} = *self;
-		let unsent = &mut reservation;
-		let result = crate::apps::knowledge::repositories::paid::run_index(
+		let input = input.input();
+		crate::apps::knowledge::repositories::paid::run_reserved_index(
 			&store,
 			replacement,
-			|dispatch| async move {
+			allowance.reserve(input),
+			|dispatch, reservation| async move {
 				transport.embedding.dispatch = dispatch;
 				aidash_application::semantic::embedding::call_input(
 					&transport,
 					&config,
-					input.input(),
-					unsent.take(),
+					input,
+					reservation,
 				)
 				.await
 			},
 		)
-		.await;
-		// A saved replacement vector or a blocked switch never reaches the
-		// provider. Release the reservation instead of leaving it charged.
-		if let Some(unsent) = reservation {
-			unsent.settle(Some(0)).await?;
-		}
-		result
+		.await
 	}
 }
 
@@ -322,8 +355,8 @@ pub(crate) async fn prepare_embedding(
 	.await
 }
 
-/// Admit the Tenant's embedding transport and reserve the input under the
-/// caller's lease. The provider call happens later, in [`EmbeddingCall`].
+/// Validate authority under the caller's lease. A switch reserves its call
+/// only after paid replay and blocking checks, before provider I/O.
 pub(crate) async fn prepare_embedding_input(
 	store: &Store,
 	lease: &mut Lease<'_>,
@@ -371,20 +404,48 @@ pub(crate) async fn prepare_embedding_input(
 		};
 		crate::bootstrap::admitted_semantic_transport(store, run, tenant, maintenance)
 	};
-	let reservation = aidash_application::semantic::embedding::reserve_input(
-		&mut crate::bootstrap::semantic_embedding_scope(store, lease),
-		thread,
-		config,
-		input,
-		origin,
-	)
-	.await?;
+	let allowance = if replacement.is_some() {
+		input.validate(config)?;
+		if let Some(access) = lease.access() {
+			let tenancy = access.tenancy()?;
+			let approved = generation::authorize(
+				&mut crate::bootstrap::generation_embedding_authority_scope(access),
+				store.deployment.as_str(),
+				config,
+			)
+			.await?;
+			match approved {
+				Some(approved) => Allowance::Switch {
+					approved,
+					repository: std::sync::Arc::new(
+						crate::bootstrap::generation_embedding_repository(store, tenancy),
+					),
+					thread,
+					origin,
+				},
+				None => Allowance::Reserved(None),
+			}
+		} else {
+			Allowance::Reserved(None)
+		}
+	} else {
+		Allowance::Reserved(
+			aidash_application::semantic::embedding::reserve_input(
+				&mut crate::bootstrap::semantic_embedding_scope(store, lease),
+				thread,
+				config,
+				input,
+				origin,
+			)
+			.await?,
+		)
+	};
 	Ok(EmbeddingCall {
 		store: store.clone(),
 		transport,
 		config: config.clone(),
 		input: OwnedInput::new(input),
-		reservation,
+		allowance,
 		replacement,
 	})
 }

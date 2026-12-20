@@ -155,6 +155,8 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 				remote::verify_receipts(execution_lineage, &reservations, &admission.usage)?;
 				reservations.extend(access.reserve_home(&admission.usage).await?);
 				dispatch::admitted(repository.dispatch(), &admission, &reservations).await?;
+				// Only a PREPARING attempt can be aborted.
+				dispatch_input = None;
 				journal::dispatched(repository.journal(), &attempt, &json!(reservations)).await?;
 				// The query embedding runs with the description lease committed
 				// (ADR 0224). Afterwards the candidates are read again; if they
@@ -167,9 +169,9 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 						&spec.embedding,
 						aidash_domain::semantic::EmbeddingInput::Text(&input.query),
 					)
-					.await;
-				access.reenter().await?;
-				let embedding = embedding?;
+					.await?;
+				// A successful provider response is billable even if the
+				// grant was revoked while the description lease was away.
 				dispatch::finish(
 					repository.dispatch(),
 					repository.settlement(),
@@ -179,6 +181,7 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 					},
 				)
 				.await?;
+				access.reenter().await?;
 				// The grant's admission and Task are read again: the embedding
 				// held neither, so a revocation or a new admission refuses here.
 				let bound = access

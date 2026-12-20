@@ -7154,6 +7154,22 @@ async fn a_grant_revoked_during_the_home_embedding_refuses_the_retrieval(
 	);
 	assert!(p.requests.lock().await.is_empty());
 	assert_eq!(remote_retrievals(&p).await, 0);
+	let dispatches: Vec<(String, Option<Value>)> = sqlx::query_as(
+		&Query::select()
+			.columns(["state", "finalization"].map(Alias::new))
+			.from(Alias::new("generation_remote_dispatches"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(p.a.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	assert_eq!(
+		dispatches,
+		vec![(
+			"SETTLED".into(),
+			Some(json!({"state":"settled","reported":1}))
+		)]
+	);
 	p.close().await;
 }
 

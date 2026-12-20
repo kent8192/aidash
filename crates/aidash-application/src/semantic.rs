@@ -239,19 +239,13 @@ async fn index(
 			scope.leave().await?;
 			let embedding = pending.embed().await;
 			scope.reenter().await?;
+			// Match configuration and Unit writers: Thread, index, then entry.
+			let current_plan = scope.plan(thread).await?;
 			let Some(current) = scope.reclaim(id, &claim).await? else {
 				return Ok(true);
 			};
-			if !unchanged(
-				scope,
-				thread,
-				id,
-				authority,
-				&entry,
-				&current,
-				plan.revision,
-			)
-			.await?
+			if current_plan.revision != plan.revision
+				|| !unchanged(scope, thread, id, authority, &entry, &current).await?
 			{
 				scope.defer(id).await?;
 				return Ok(true);
@@ -334,14 +328,11 @@ async fn unchanged(
 	authority: &Value,
 	before: &indexing::IndexingEntry,
 	current: &indexing::IndexingEntry,
-	index_revision: i64,
 ) -> Result<bool> {
 	if current.revision != before.revision || current.point_id != before.point_id {
 		return Ok(false);
 	}
-	if scope.authority(id).await? != *authority
-		|| scope.plan(thread).await?.revision != index_revision
-	{
+	if scope.authority(id).await? != *authority {
 		return Ok(false);
 	}
 	match scope.thread_write(thread).await {
