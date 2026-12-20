@@ -21,7 +21,16 @@ fn manifest() -> serde_json::Value {
 			"rlimit_nproc_lock",
 			"task_layer_v2",
 			"checkpoint",
-			"system_changes"
+			"system_changes",
+			"files",
+			"files_v2",
+			"mcp_session",
+			"network-canary",
+			"network_canary",
+			"probe",
+			"sandbox_v2",
+			"stop",
+			"supervise"
 		]
 		.map(String::from)
 		.into(),
@@ -41,6 +50,26 @@ use std::{
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 mod changes;
+mod files;
+mod mcp;
+mod network;
+mod operations;
+mod supervise;
+
+fn pod(expected: &str) -> Result<()> {
+	ensure!(
+		!expected.is_empty() && env::var("AIDASH_POD_UID")? == expected,
+		"Execution Pod identity changed"
+	);
+	Ok(())
+}
+fn input(limit: u64) -> Result<Value> {
+	let mut bytes = Vec::new();
+	io::stdin().take(limit + 1).read_to_end(&mut bytes)?;
+	ensure!(bytes.len() as u64 <= limit, "request too large");
+	Ok(serde_json::from_slice(&bytes)?)
+}
+
 mod checkpoint;
 #[cfg(any(test, target_os = "linux"))]
 mod filter;
@@ -206,6 +235,20 @@ fn now() -> f64 {
 }
 fn run(args: &[&str]) -> Result<()> {
 	match args {
+		["protocol"] => {
+			println!("{}", json!({"version":manifest()["protocol_version"]}));
+			Ok(())
+		}
+		["mcp", a @ ..] => mcp::run(a),
+		["files", op, uid] => files::run(op, uid),
+		["clear-thread", uid] => files::run("clear_thread", uid),
+		["network-canary" | "ingress-listen" | "port-check", ..] => network::run(args),
+		["supervise", a @ ..] => supervise::run(a),
+		[
+			"command-result" | "result" | "results" | "output" | "log" | "running" | "claim"
+			| "forget" | "stop" | "foldscope" | "room" | "python-check",
+			..,
+		] => operations::run(args),
 		["prepare", rest @ ..] => prepare(rest),
 		["checkpoint", rest @ ..] => checkpoint::run(rest),
 		["task-layer", "manifest", file, offset] => checkpoint::run(&["manifest", file, offset]),
@@ -243,7 +286,7 @@ fn main() -> std::process::ExitCode {
 fn reports_core() {
 	cli::check_commands(
 		"aidash-pod-helper",
-		r#"{"capabilities":["bootstrap","checkpoint","guest-exec","guest_exec","manifest","prepare","rlimit_nproc_lock","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
+		r#"{"capabilities":["bootstrap","checkpoint","files","files_v2","guest-exec","guest_exec","manifest","mcp_session","network-canary","network_canary","prepare","probe","rlimit_nproc_lock","sandbox_v2","stop","supervise","system_changes","task_layer_v2"],"protocol_version":"2.1.0"}"#,
 		true,
 	)
 }

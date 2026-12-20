@@ -24,6 +24,11 @@ def command():
 
 class StaticSession:
     @staticmethod
+    def ping(path):
+        result = subprocess.run([BINARY, 'mcp', 'ping', path], capture_output=True, timeout=3)
+        return result.returncode == 0 and json.loads(result.stdout).get('ready') is True
+
+    @staticmethod
     def call(path, message, timeout):
         result = subprocess.run([BINARY, 'mcp', 'call', path, str(timeout)],
                                 input=json.dumps(message, ensure_ascii=False, separators=(',', ':')).encode() + b'\n',

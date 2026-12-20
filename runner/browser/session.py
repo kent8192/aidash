@@ -265,6 +265,18 @@ class Browser:
     @staticmethod
     def initialize_mcp(socket_path):
         module = mcp_bridge.load_mcp_session()
+        # bind publishes the socket before listen. Retry only the readiness
+        # check, since initialize may have taken effect even if its reply is lost.
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                if module.ping(socket_path):
+                    break
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeError('MCP bridge did not become ready')
+            time.sleep(.02)
         module.call(socket_path, {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
             'protocolVersion': '2025-06-18', 'capabilities': {},
             'clientInfo': {'name': 'aidash-agent-browser', 'version': '1'}}}, 60)
