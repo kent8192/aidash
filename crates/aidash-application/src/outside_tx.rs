@@ -53,10 +53,37 @@ use std::{cell::Cell, marker::PhantomData};
 /// ```
 pub struct OutsideTx {
 	marker: PhantomData<Cell<()>>,
-	#[cfg(any(debug_assertions, test))]
 	owner: tracking::Owner,
-	#[cfg(any(debug_assertions, test))]
 	check: fn(&'static str),
+	poisoned: Option<&'static str>,
+}
+
+struct PoisonOnDrop<'a> {
+	poisoned: &'a mut Option<&'static str>,
+	operation: &'static str,
+	armed: bool,
+}
+
+impl<'a> PoisonOnDrop<'a> {
+	fn new(poisoned: &'a mut Option<&'static str>, operation: &'static str) -> Self {
+		Self {
+			poisoned,
+			operation,
+			armed: true,
+		}
+	}
+
+	fn disarm(&mut self) {
+		self.armed = false;
+	}
+}
+
+impl Drop for PoisonOnDrop<'_> {
+	fn drop(&mut self) {
+		if self.armed {
+			*self.poisoned = Some(self.operation);
+		}
+	}
 }
 
 impl OutsideTx {
@@ -66,16 +93,12 @@ impl OutsideTx {
 		check: fn(&'static str),
 		work: impl for<'a> AsyncFnOnce(&'a mut Self) -> T,
 	) -> T {
-		#[cfg(any(debug_assertions, test))]
 		let root = tracking::Root::enter();
-		#[cfg(not(any(debug_assertions, test)))]
-		let _ = check;
 		let mut token = Self {
 			marker: PhantomData,
-			#[cfg(any(debug_assertions, test))]
 			owner: root.0,
-			#[cfg(any(debug_assertions, test))]
 			check,
+			poisoned: None,
 		};
 		token.assert_current_task("OutsideTx root");
 		work(&mut token).await
@@ -84,23 +107,37 @@ impl OutsideTx {
 	/// Check at dispatch or transaction entry, including after deferred setup.
 	#[track_caller]
 	pub fn assert_current_task(&self, operation: &'static str) {
-		#[cfg(any(debug_assertions, test))]
-		{
-			assert_eq!(self.owner, tracking::current(), "OutsideTx crossed tasks");
-			(self.check)(operation);
+		if let Some(prior) = self.poisoned {
+			panic!("OutsideTx cannot run {operation} after unconfirmed disposal of {prior}");
 		}
-		#[cfg(not(any(debug_assertions, test)))]
-		let _ = operation;
+		assert_eq!(self.owner, tracking::current(), "OutsideTx crossed tasks");
+		(self.check)(operation);
 	}
 
 	/// Hold the loan through the entire operation, including cleanup.
+	/// Dropping or unwinding before completion poisons this root.
 	pub async fn exclusive<T>(&mut self, work: impl AsyncFnOnce() -> T) -> T {
-		self.assert_current_task("exclusive operation");
-		work().await
+		self.exclusive_disposing("exclusive operation", async || (work().await, true))
+			.await
+	}
+
+	/// Hold the loan for a named operation and keep this root poisoned if the
+	/// future is dropped, unwinds, or fails to confirm disposal (`false`).
+	pub async fn exclusive_disposing<T>(
+		&mut self,
+		operation: &'static str,
+		work: impl AsyncFnOnce() -> (T, bool),
+	) -> T {
+		self.assert_current_task(operation);
+		let mut guard = PoisonOnDrop::new(&mut self.poisoned, operation);
+		let (output, disposed) = work().await;
+		if disposed {
+			guard.disarm();
+		}
+		output
 	}
 }
 
-#[cfg(any(debug_assertions, test))]
 mod tracking {
 	use std::{
 		collections::HashSet,
@@ -123,14 +160,20 @@ mod tracking {
 	impl Root {
 		pub(super) fn enter() -> Self {
 			let owner = current();
-			let inserted = ACTIVE.lock().unwrap().insert(owner);
+			let inserted = ACTIVE
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.insert(owner);
 			assert!(inserted, "duplicate OutsideTx root");
 			Self(owner)
 		}
 	}
 	impl Drop for Root {
 		fn drop(&mut self) {
-			ACTIVE.lock().unwrap().remove(&self.0);
+			ACTIVE
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.remove(&self.0);
 		}
 	}
 }
@@ -139,7 +182,13 @@ mod tracking {
 mod tests {
 	use super::*;
 	use futures_util::FutureExt;
-	use std::panic::AssertUnwindSafe;
+	use std::{
+		panic::AssertUnwindSafe,
+		sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		},
+	};
 
 	#[tokio::test]
 	async fn a_cancelled_or_panicking_root_releases_issuance() {
@@ -176,5 +225,68 @@ mod tests {
 		let message = error.downcast::<String>().unwrap();
 		assert!(message.contains("OutsideTx crossed tasks"));
 		OutsideTx::with_root(|_| {}, async |_| {}).await;
+	}
+
+	#[tokio::test]
+	async fn cancelled_unconfirmed_or_panicking_exclusive_poisons_the_root() {
+		OutsideTx::with_root(
+			|_| {},
+			async |token| {
+				let mut op = Box::pin(token.exclusive_disposing("test scope", async || {
+					std::future::pending::<()>().await;
+					((), true)
+				}));
+				assert!(futures_util::poll!(&mut op).is_pending());
+				drop(op);
+
+				let ran = Arc::new(AtomicBool::new(false));
+				let ran_flag = ran.clone();
+				let error = AssertUnwindSafe(token.exclusive(async move || {
+					ran_flag.store(true, Ordering::SeqCst);
+				}))
+				.catch_unwind()
+				.await
+				.unwrap_err();
+				let message = error.downcast::<String>().unwrap();
+				assert!(message.contains("unconfirmed disposal of test scope"));
+				assert!(!ran.load(Ordering::SeqCst));
+			},
+		)
+		.await;
+
+		OutsideTx::with_root(
+			|_| {},
+			async |token| {
+				token
+					.exclusive_disposing("unconfirmed scope", async || ((), false))
+					.await;
+				let error = std::panic::catch_unwind(AssertUnwindSafe(|| {
+					token.assert_current_task("after unconfirmed");
+				}))
+				.unwrap_err();
+				let message = error.downcast::<String>().unwrap();
+				assert!(message.contains("unconfirmed disposal of unconfirmed scope"));
+			},
+		)
+		.await;
+
+		OutsideTx::with_root(
+			|_| {},
+			async |token| {
+				let panicked = AssertUnwindSafe(token.exclusive(async || {
+					panic!("boom");
+				}))
+				.catch_unwind()
+				.await;
+				assert!(panicked.is_err());
+				let error = std::panic::catch_unwind(AssertUnwindSafe(|| {
+					token.assert_current_task("after panic");
+				}))
+				.unwrap_err();
+				let message = error.downcast::<String>().unwrap();
+				assert!(message.contains("unconfirmed disposal of exclusive operation"));
+			},
+		)
+		.await;
 	}
 }

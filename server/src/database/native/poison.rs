@@ -226,6 +226,7 @@ impl Remembering {
 		if let Err(cause) = prepared {
 			if let Err(error) = self.inner.rollback().await {
 				tracing::warn!(%error, "rolling back an aborted transaction failed");
+				return Err(crate::database::limits::unconfirmed_rollback(cause).into());
 			}
 			return Err(cause);
 		}
@@ -511,7 +512,10 @@ impl TransactionExecutor for Remembering {
 		self.finish().await.map_err(framework)
 	}
 	async fn rollback(self: Box<Self>) -> Result<()> {
-		self.inner.rollback().await
+		self.inner
+			.rollback()
+			.await
+			.map_err(crate::database::limits::unconfirmed_rollback)
 	}
 	async fn savepoint(&mut self, name: &str) -> Result<()> {
 		self.status.start()?;
