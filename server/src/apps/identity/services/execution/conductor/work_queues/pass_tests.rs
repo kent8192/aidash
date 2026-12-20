@@ -1,13 +1,32 @@
 //! Pass admission and Task failure must survive a full Journal reload.
 use super::super::journal;
 use super::*;
-use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::apps::execution::test_database::{DatabaseFixture, DatabaseFuture, database};
 use aidash_application::tenancy::TenancyScope;
 use aidash_domain::{
 	NewTask,
 	nodes::DeploymentId,
 	topology::{self, journal::AppliedTopology},
 };
+
+// The nested dispatch and settlement futures exceed the default test stack in debug builds.
+fn run_settlement_test<F: std::future::Future<Output = ()> + 'static>(
+	database: DatabaseFuture,
+	test: impl FnOnce(DatabaseFixture) -> F + Send + 'static,
+) {
+	std::thread::Builder::new()
+		.stack_size(64 * 1024 * 1024)
+		.spawn(move || {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move { test(database.await).await })
+		})
+		.unwrap()
+		.join()
+		.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
 
 async fn queue_card(database: &DatabaseFixture, entries: &[&str]) -> (Store, TenancyScope, Uuid) {
 	database.tenant("acme").await;
@@ -120,13 +139,17 @@ async fn pass(
 #[case::single(&["reader"], false)]
 #[case::multiple(&["reader","planner"], false)]
 #[case::carried(&["reader","planner"], true)]
-#[tokio::test]
-async fn pass_reloads_one_execution_with_all_entries(
-	#[case] entries: &[&str],
+fn pass_reloads_one_execution_with_all_entries(
+	#[case] entries: &'static [&'static str],
 	#[case] carried: bool,
-	#[future] database: DatabaseFixture,
+	database: DatabaseFuture,
 ) {
-	let database = database.await;
+	run_settlement_test(database, move |database| {
+		reload_pass(database, entries, carried)
+	});
+}
+
+async fn reload_pass(database: DatabaseFixture, entries: &[&str], carried: bool) {
 	let (store, scope, card) = queue_card(&database, entries).await;
 	let source = Uuid::new_v4();
 	let item = pass(&store, &scope, card, carried, source).await;
@@ -164,11 +187,11 @@ async fn pass_reloads_one_execution_with_all_entries(
 }
 
 #[rstest::rstest]
-#[tokio::test]
-async fn failed_item_task_on_the_card_requires_a_fresh_attempt(
-	#[future] database: DatabaseFixture,
-) {
-	let database = database.await;
+fn failed_item_task_on_the_card_requires_a_fresh_attempt(database: DatabaseFuture) {
+	run_settlement_test(database, retry_failed_item);
+}
+
+async fn retry_failed_item(database: DatabaseFixture) {
 	let (store, scope, card) = queue_card(&database, &["reader"]).await;
 	let item = pass(&store, &scope, card, false, Uuid::new_v4()).await;
 	let task = store
@@ -291,62 +314,17 @@ fn retry_replays_inputs_without_reusing_a_previous_attempts_output() {
 	assert_eq!(progress.files["reader"].len(), 1);
 }
 
-fn test_federation(store: Store) -> Federation {
-	let deployment = DeploymentId::parse("aidash://journal").unwrap();
-	let registry = crate::registry::Registry::new(store.pool.clone(), &deployment).unwrap();
-	let config = crate::config::Config {
-		smtp: None,
-		scratch_policy: Default::default(),
-		egress_prices: Default::default(),
-		credential_max_seconds: 90 * 24 * 60 * 60,
-		deployment,
-		endpoint: "http://localhost:8080".into(),
-		database_url: "postgres://localhost/test".into(),
-		nats_url: "nats://localhost:4222".into(),
-		web_dir: "web/dist".into(),
-		lease_seconds: 30,
-		tenancy: aidash_domain::identity::tenancy::TenancyRules::of(
-			aidash_domain::offering::Offering::SelfHosted,
-		),
-		demo_data: false,
-		oidc: None,
-		sign_in: None,
-		marketplace: crate::config::marketplace::MarketplaceSettings {
-			endpoint: None,
-			connections: Vec::new(),
-			poll_seconds: 60,
-		},
-		common_auth: None,
-		common_issuers: None,
-		federation: true,
-		deployment_key: None,
-		tier_limits: std::sync::Arc::new(aidash_application::ports::nodes::NoTierLimits),
-		preview: None,
-		dashboard_origin: "http://localhost:3000".into(),
-		transaction_seed_key: [7; 32],
-		upload_expiry_seconds: 86_400,
-	};
-	Federation {
-		sandbox: Default::default(),
-		store,
-		registry,
-		config,
-		client: reqwest::Client::new(),
-		notify: std::sync::Arc::new(tokio::sync::Notify::new()),
-	}
+#[rstest::rstest]
+fn dispatch_pending_for_thread_and_settlement_reject_open_transaction(database: DatabaseFuture) {
+	run_settlement_test(database, reject_open_transaction);
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn dispatch_pending_for_thread_and_settlement_reject_open_transaction(
-	#[future] database: DatabaseFixture,
-) {
+async fn reject_open_transaction(database: DatabaseFixture) {
 	use futures_util::FutureExt as _;
 	use std::panic::AssertUnwindSafe;
 
-	let database = database.await;
 	let (store, scope, card) = queue_card(&database, &["reader"]).await;
-	let f = test_federation(store.clone());
+	let f = database.federation(store.clone());
 
 	let tx = store.pool.begin(&scope).await.unwrap();
 	let open = crate::database::provider_io::open();
@@ -366,10 +344,12 @@ async fn dispatch_pending_for_thread_and_settlement_reject_open_transaction(
 		"unexpected panic message: {dispatch_msg}"
 	);
 
-	let settle_err = AssertUnwindSafe(judge::drive_settlement(&f, &scope, card, false, None))
-		.catch_unwind()
-		.await
-		.expect_err("drive_settlement must panic when a transaction is open (ADR 0224)");
+	let settle_err = AssertUnwindSafe(Box::pin(judge::drive_settlement(
+		&f, &scope, card, false, None,
+	)))
+	.catch_unwind()
+	.await
+	.expect_err("drive_settlement must panic when a transaction is open (ADR 0224)");
 	let settle_msg = settle_err
 		.downcast_ref::<String>()
 		.map(String::as_str)
@@ -383,314 +363,188 @@ async fn dispatch_pending_for_thread_and_settlement_reject_open_transaction(
 	tx.commit().await.unwrap();
 	assert_eq!(crate::database::provider_io::open(), 0);
 	dispatch_pending_for_thread(&f, &scope, card).await.unwrap();
-	judge::drive_settlement(&f, &scope, card, false, None)
+	Box::pin(judge::drive_settlement(&f, &scope, card, false, None))
 		.await
 		.unwrap();
 }
 
 #[rstest::rstest]
-#[tokio::test]
-async fn conduct_and_home_complete_dispatch_outside_transaction(
-	#[future] database: DatabaseFixture,
-) {
-	use aidash_domain::run_state::{ReadyState, RunState, encode};
-	use aidash_domain::subnodes::SubnodeId;
-	use reinhardt::query::OnConflict;
+fn conduct_and_home_complete_dispatch_outside_transaction(database: DatabaseFuture) {
+	run_settlement_test(database, exercise_queue);
+}
+
+async fn exercise_queue(database: DatabaseFixture) {
+	use crate::apps::identity::services::interaction;
+	use reinhardt::test::{fixtures::server::test_server_guard, stub::StubRouter};
 	use std::sync::Arc;
 	use tokio::sync::RwLock;
 
-	let database = database.await;
 	database.tenant("acme").await;
-	let store = Store::from_pool(
+	let mut store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		DeploymentId::parse("aidash://journal").unwrap(),
 	)
 	.await
 	.unwrap()
 	.with_cache_salt(Some(crate::tenant_roots::cache_salt()));
-	let f = test_federation(store.clone());
+	let mut profile = (*store.capabilities.0).clone();
+	profile.admission = true;
+	profile.storage = database.recovery_directory.path().join("queue");
+	store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
+	let f = database.federation(store.clone());
 	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
-	let node = aidash_domain::nodes::NodeName::derived("acme").to_string();
-	let home_node = format!("{}/{}", store.deployment, node);
-	let agent_subj = aidash_domain::entities::agent_subject(&home_node, "worker", "1.0.0");
-
-	let conductor_subj = aidash_domain::entities::agent_subject(&home_node, "conductor", "1");
-
-	let mut subjects = serde_json::Map::new();
-	subjects.insert("alice".into(), json!({ "kind": "user" }));
-	subjects.insert(agent_subj.clone(), json!({ "kind": "agent" }));
-	subjects.insert(conductor_subj.clone(), json!({ "kind": "agent" }));
-	crate::authorization::Authorization {
-		pool: store.pool.clone(),
-	}
-	.replace(
-		"acme",
-		0,
+	let (calls, mut requests) = tokio::sync::mpsc::channel(1);
+	let router = StubRouter::new()
+		.post("/v1/chat/completions", move |request: reinhardt::Request| {
+			let body = request.json::<Value>().unwrap();
+			let calls = calls.clone();
+			async move {
+				let (release, wait) = tokio::sync::oneshot::channel::<()>();
+				calls.send((body, release)).await.unwrap();
+				wait.await.unwrap();
+				let verdict = json!({"verdict":"met","reason":"Page verified"});
+				Ok(reinhardt::Response::ok().with_json(&json!({
+					"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":verdict.to_string()}}],
+					"usage":{"prompt_tokens":4,"completion_tokens":3}
+				})).unwrap())
+			}
+		})
+		.into_server_router();
+	let server = test_server_guard(router).await;
+	let endpoint = format!("{}/v1", server.url);
+	store.keyless.permit_origin_of(&endpoint).unwrap();
+	let tenant = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let entry = |kind: &str, id: &str, config: Value| {
 		serde_json::from_value(json!({
-			"tenant": "acme",
-			"subjects": subjects,
-			"policies": [{
-				"id": "allow-all",
-				"effect": "allow",
-				"subjects": { "any": true },
-				"actions": ["*"],
-				"resources": { "kinds": ["*"] }
-			}]
+			"kind":kind,"id":id,"version":"1.0.0","name":{"en":id},
+			"description":{"en":"Queue regression"},"config":config
 		}))
-		.unwrap(),
-		"deployment_administrator",
-	)
-	.await
-	.unwrap();
-
-	let card = store
-		.create_thread(&scope, "alice", "Conduct ADR 0224")
-		.await
-		.unwrap();
-	let sub_thread = store
-		.create_thread(&scope, "alice", "Team thread")
-		.await
-		.unwrap();
-	let task_input = |title: &str| NewTask {
-		title: title.into(),
-		description: title.into(),
-		goal: None,
-		task_model: None,
-		requirements: json!({}),
-		dependencies: vec![],
-		parent_id: None,
+		.unwrap()
 	};
-	let conductor_task = store
-		.create_task(&scope, card.id, &task_input("Conductor"), "alice", None)
-		.await
-		.unwrap();
-	let feeder_task = store
-		.create_task(&scope, sub_thread.id, &task_input("Feeder"), "alice", None)
-		.await
-		.unwrap();
-	store
-		.transition(
-			&scope,
-			feeder_task.id,
-			feeder_task.revision,
-			"alice",
-			TaskStatus::Running,
+	f.registry
+		.register(
+			&tenant,
+			entry(
+				"model",
+				"model",
+				json!({
+					"provider":"openai_compatible","model_id":"fixture","endpoint":endpoint,
+					"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}
+				}),
+			),
 		)
 		.await
 		.unwrap();
-
-	let credential = Uuid::new_v4();
-	let conductor_run_id = Uuid::new_v4();
-	let feeder_run_id = Uuid::new_v4();
-	let subnode_id = Uuid::new_v4();
-	let pending = encode(&RunState::Ready(ReadyState::default()), &Default::default()).unwrap();
+	for id in ["feeder", "reader", "collector"] {
+		let config = json!({
+			"model":{"id":"model","version":"1.0.0"},
+			"instructions":"Work","bindings":[],"remove_default":[]
+		});
+		let agent = f
+			.registry
+			.register(&tenant, entry("agent", id, config))
+			.await
+			.unwrap();
+		crate::tenant_roots::approve_agent(&f, "acme", &agent).await;
+	}
+	let authorization = crate::authorization::Authorization {
+		pool: store.pool.clone(),
+	};
+	let current = authorization.snapshot("acme").await.unwrap();
+	let mut bundle = current.bundle;
+	aidash_application::registry::system::install_subjects(
+		&mut bundle,
+		&crate::tenant_roots::default_node(&store, "acme").await,
+	);
+	authorization
+		.replace("acme", current.revision, bundle, "deployment_administrator")
+		.await
+		.unwrap();
+	let token = crate::tenant_roots::subject_credential(&store, "acme", "alice").await;
+	let crate::authorization::identity::Actor::Subject(identity) =
+		authorization.authenticate(&token).await.unwrap()
+	else {
+		panic!("expected subject credential")
+	};
+	let opened = Box::pin(interaction::conducted(
+		&f,
+		&identity,
+		interaction::ConductedStart {
+			title: "Conduct ADR 0224",
+			request: "Read page one",
+			node: None,
+			task_model: Some(aidash_domain::TaskModel {
+				model: EntityRef {
+					id: "model".into(),
+					version: "1.0.0".into(),
+				},
+				reasoning_effort: None,
+			}),
+			playbooks: interaction::StartPlaybooks::Design,
+			scratch_space_id: None,
+		},
+	))
+	.await
+	.expect("start Conductor");
+	let card = opened.thread;
+	let root = opened.task.unwrap();
+	// The worker normally opens the Stint that owns the Conductor's auxiliary model calls.
+	let worker = Uuid::new_v4();
+	let creator = store.lease_run(worker, 300).await.unwrap().unwrap();
+	assert_eq!(creator.task_id, root.id);
 	let mut tx = store.pool.begin(&scope).await.unwrap();
-	native::query(
-		&Query::update()
-			.table(Alias::new("threads"))
-			.value(Alias::new("card_thread_id"), Expr::value(card.id))
-			.and_where(Expr::col("id").eq(Expr::value(sub_thread.id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	for thread_id in [card.id, sub_thread.id] {
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new("authorization_threads"))
-				.columns(["thread_id", "tenant", "owner_subject"].map(Alias::new))
-				.values_panic([
-					Expr::value(thread_id),
-					Expr::value("acme"),
-					Expr::value("alice"),
-				])
-				.on_conflict(
-					OnConflict::column(Alias::new("thread_id"))
-						.do_nothing()
-						.to_owned(),
-				)
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	}
+	let execution = Query::select()
+		.expr(Expr::value(Uuid::new_v4()))
+		.columns(["tenant", "id", "agent_id", "agent_version", "node"].map(Alias::new))
+		.expr(Expr::current_timestamp())
+		.column(Alias::new("lease_owner"))
+		.from("task_executions")
+		.and_where(Expr::col("id").eq(Expr::value(creator.id)))
+		.and_where(Expr::col("lease_owner").eq(Expr::value(worker)))
+		.to_owned();
 	native::query(
 		&Query::insert()
-			.into_table(Alias::new("authorization_credentials"))
+			.into_table(Alias::new("stints"))
 			.columns(
 				[
 					"id",
 					"tenant",
-					"subject",
-					"token_hash",
-					"created_at",
-					"expires_at",
-					"issued_by",
-				]
-				.map(Alias::new),
-			)
-			.values_panic([
-				Expr::value(credential),
-				Expr::value("acme"),
-				Expr::value("alice"),
-				Expr::value(vec![1_u8; 32]),
-				Expr::cust("clock_timestamp()"),
-				Expr::cust("clock_timestamp() + interval '1 day'"),
-				Expr::value("fixture"),
-			])
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut *tx)
-	.await
-	.unwrap();
-	for (run_id, task_id, thread_id, agent_id, agent_version) in [
-		(
-			conductor_run_id,
-			conductor_task.id,
-			card.id,
-			"conductor",
-			"1",
-		),
-		(
-			feeder_run_id,
-			feeder_task.id,
-			sub_thread.id,
-			"worker",
-			"1.0.0",
-		),
-	] {
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new("task_executions"))
-				.columns(
-					[
-						"id",
-						"tenant",
-						"task_id",
-						"thread_id",
-						"node",
-						"home_node",
-						"agent_id",
-						"agent_version",
-						"phase",
-						"control",
-						"pending",
-					]
-					.map(Alias::new),
-				)
-				.values_panic([
-					Expr::value(run_id),
-					Expr::value("acme"),
-					Expr::value(task_id),
-					Expr::value(thread_id),
-					Expr::value(node.as_str()),
-					Expr::value(home_node.as_str()),
-					Expr::value(agent_id),
-					Expr::value(agent_version),
-					Expr::value("READY"),
-					Expr::value("ACTIVE"),
-					Expr::value(pending.clone()),
-				])
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	}
-	for (run_id, task_id, thread_id, subj) in [
-		(
-			conductor_run_id,
-			conductor_task.id,
-			card.id,
-			&conductor_subj,
-		),
-		(feeder_run_id, feeder_task.id, sub_thread.id, &agent_subj),
-	] {
-		native::query(
-			&Query::insert()
-				.into_table(Alias::new("authorization_execution"))
-				.columns(
-					[
-						"run_id",
-						"task_id",
-						"thread_id",
-						"tenant",
-						"credential_id",
-						"root_subject",
-						"subject_chain",
-					]
-					.map(Alias::new),
-				)
-				.values_expr(vec![
-					Expr::value(run_id).into(),
-					Expr::value(task_id).into(),
-					Expr::value(thread_id).into(),
-					Expr::value("acme").into(),
-					Expr::value(credential).into(),
-					Expr::value("alice").into(),
-					Expr::cust(format!("ARRAY['alice', '{subj}']")).into(),
-				])
-				.to_string(PostgresQueryBuilder),
-		)
-		.execute(&mut *tx)
-		.await
-		.unwrap();
-	}
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("subnodes"))
-			.columns(
-				[
-					"id",
-					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
 					"node",
-					"creator_run_id",
-					"creator_task_id",
-					"creator_agent_id",
-					"creator_agent_version",
-					"leader_agent_id",
-					"leader_agent_version",
-					"allowance",
-					"thread_id",
-					"title",
-					"state",
-					"created_at",
-					"creation_key",
-					"creation_fingerprint",
+					"started_at",
+					"lease_owner",
 				]
 				.map(Alias::new),
 			)
-			.values_expr(vec![
-				Expr::value(subnode_id).into(),
-				Expr::value("acme").into(),
-				Expr::value(node.as_str()).into(),
-				Expr::value(conductor_run_id).into(),
-				Expr::value(conductor_task.id).into(),
-				Expr::value("conductor").into(),
-				Expr::value("1").into(),
-				Expr::value("worker").into(),
-				Expr::value("1.0.0").into(),
-				Expr::value(json!({"tools": [], "secrets": []})).into(),
-				Expr::value(sub_thread.id).into(),
-				Expr::value("Team").into(),
-				Expr::value("active").into(),
-				Expr::cust("clock_timestamp()").into(),
-				Expr::value("team-key").into(),
-				Expr::value("team-fp").into(),
-			])
+			.from_subquery(execution)
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut *tx)
 	.await
 	.unwrap();
+	tx.commit().await.unwrap();
+	let start = async |id| {
+		let task = store.task(&scope, id).await.unwrap();
+		store
+			.transition(
+				&scope,
+				id,
+				task.revision,
+				task.owner.as_deref().unwrap(),
+				TaskStatus::Running,
+			)
+			.await
+			.unwrap()
+	};
 
 	let doc = topology::parse(
 		&json!({
 			"participants": [
-				{"id": "feeder", "agent": "worker@1.0.0", "why": "Forward work"},
-				{"id": "reader", "agent": "worker@1.0.0", "why": "Process queue item"}
+				{"id": "feeder", "agent": "feeder@1.0.0", "why": "Forward work"},
+				{"id": "reader", "agent": "reader@1.0.0", "why": "Process queue item"},
+				{"id": "collector", "agent": "collector@1.0.0", "why": "Collect forwarded work"}
 			],
 			"threads": [{
 				"id": "feed",
@@ -699,9 +553,12 @@ async fn conduct_and_home_complete_dispatch_outside_transaction(
 				"pass": [["feeder", "reader"]],
 				"ask": [],
 				"why": "Forward work"
+			}, {
+				"id":"collect", "participants":["reader","collector"], "writers":["reader","collector"],
+				"pass":[["reader","collector"]], "ask":[], "why":"Forward reviewed pages"
 			}],
 			"entry_points": ["feeder"],
-			"exit_points": ["reader"],
+			"exit_points": ["reader","collector"],
 			"why_entry_exit": "Queue work",
 			"load_balancing": [{
 				"queue": "pages",
@@ -714,55 +571,28 @@ async fn conduct_and_home_complete_dispatch_outside_transaction(
 		&topology::ALL_PARTICIPANTS,
 	)
 	.unwrap();
-	let mut state = Saved {
-		document: doc.clone(),
-		revision: 1,
-		subnode: Some(SubnodeId(subnode_id)),
-		stream: Some(journal::stream(&mut *tx, card.id).await.unwrap()),
-		state: Default::default(),
-		runtime: teams::Runtime::default(),
-	};
-	state
-		.change(
-			&mut *tx,
-			JournalChange::TopologyApplied(Box::new(AppliedTopology {
-				document: doc,
-				conductor: conductor_run_id,
-				links: Default::default(),
-				bindings: Default::default(),
-				limits: Default::default(),
-			})),
-			"apply".into(),
-		)
-		.await
-		.unwrap();
-	state.runtime.conductor = Some(conductor_run_id);
-	state.runtime.members.insert(
-		"feeder".into(),
-		teams::Member {
-			task: feeder_task.id,
-			run: Some(feeder_run_id),
-			pending: Vec::new(),
-			allowance: Allowance::default(),
-			agent: EntityRef {
-				id: "worker".into(),
-				version: "1.0.0".into(),
-			},
-			receives_node_inputs: false,
-			model: None,
-			role_prompt: None,
-			returned: false,
+	let mut access = Access::begin(&store, &identity).await.unwrap();
+	Box::pin(super::super::handoff_document(
+		&mut access,
+		&f,
+		&creator,
+		&root,
+		&doc,
+		super::super::Handoff::Work {
+			goal: "Read page one",
+			seat_instructions: Default::default(),
 		},
-	);
-	state
-		.runtime
-		.work
-		.handoff(&state.document, "Start batch")
-		.unwrap();
-	state.persist_in(&mut *tx, card.id).await.unwrap();
+		"handoff",
+	))
+	.await
+	.expect("hand off to feeder");
+	access.finish(Ok(())).await.unwrap();
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	let saved = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
+	let feeder_run_id = saved.runtime.members["feeder"].run.unwrap();
 	tx.commit().await.unwrap();
-
 	let run = store.run(&scope, feeder_run_id).await.unwrap();
+	let feeder_task = start(run.task_id).await;
 	let access = super::super::super::access_for_run(&store, &run.metadata(), true)
 		.await
 		.unwrap()
@@ -778,41 +608,30 @@ async fn conduct_and_home_complete_dispatch_outside_transaction(
 	);
 
 	// `pass` invokes `dispatch_pending_for_thread`, which asserts open == 0.
-	authority
-		.conduct(
-			&f,
-			&run,
-			"pass",
-			json!({"content": "Hand off to queue"}),
-			"pass-1",
-		)
-		.await
-		.unwrap();
+	Box::pin(authority.conduct(
+		&f,
+		&run,
+		"pass",
+		json!({"content": "Hand off to queue"}),
+		"pass-1",
+	))
+	.await
+	.unwrap();
 	assert_eq!(
 		crate::database::provider_io::open(),
 		1,
 		"conduct must restore its authority transaction after dispatch"
 	);
 
-	// `work_return` hits the same dispatch boundary.
-	authority
-		.conduct(
-			&f,
-			&run,
-			"work_return",
-			json!({"content": "Done handing off"}),
-			"return-1",
-		)
-		.await
-		.unwrap();
-	assert_eq!(crate::database::provider_io::open(), 1);
-
 	// `Home::complete` with an active worker authority also dispatches with open == 0.
 	let home = crate::federation::Home::new(f.clone(), run.clone())
 		.with_authority(Some(authority.clone()));
 	let key = run.completion_key();
 	let completion = Completion::new(feeder_task.id, &key, "Completed".into(), None);
-	home.complete(&key, &completion, &[]).await.unwrap();
+	Box::pin(home.complete(&key, &completion, &[]))
+		.await
+		.unwrap();
+	drop(home);
 	assert_eq!(
 		crate::database::provider_io::open(),
 		1,
@@ -825,4 +644,66 @@ async fn conduct_and_home_complete_dispatch_outside_transaction(
 		.into_inner();
 	access.finish(Ok(())).await.unwrap();
 	assert_eq!(crate::database::provider_io::open(), 0);
+
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	let saved = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
+	let queue = &saved.state.queues["pages"];
+	assert_eq!(queue.executions.len(), 1);
+	let (item, exec) = queue.executions.iter().next().unwrap();
+	let reader_id = exec.participants["reader"].run.unwrap();
+	tx.commit().await.unwrap();
+	let reader = store.run(&scope, reader_id).await.unwrap();
+	start(reader.task_id).await;
+	let access = super::super::super::access_for_run(&store, &reader.metadata(), true)
+		.await
+		.unwrap()
+		.unwrap();
+	let authority = super::super::super::WorkerAuthority {
+		access: Arc::new(RwLock::new(access)),
+		remote: None,
+	};
+	assert_eq!(crate::database::provider_io::open(), 1);
+	let mut observed = Vec::new();
+	{
+		let mut result = Box::pin(authority.conduct(
+			&f,
+			&reader,
+			"work_return",
+			json!({"content":"Page one transcribed"}),
+			"return-1",
+		));
+		loop {
+			tokio::select! {
+				result = &mut result => {
+					assert_eq!(result.unwrap()["status"],"returned");
+					break;
+				},
+				Some((body, release)) = requests.recv() => {
+					// The HTTP handler has its own task. Sample the caller while the response is blocked.
+					observed.push(crate::database::provider_io::open());
+					assert!(body.to_string().contains("Page one transcribed"), "{body}");
+					release.send(()).unwrap();
+				}
+			}
+		}
+	}
+
+	assert_eq!(crate::database::provider_io::open(), 1);
+	let access = Arc::try_unwrap(authority.access).ok().unwrap().into_inner();
+	assert!(access.tx.is_active());
+	access.finish(Ok(())).await.unwrap();
+	assert_eq!(crate::database::provider_io::open(), 0);
+	let mut tx = store.pool.begin(&scope).await.unwrap();
+	let settled = journal::read(&mut *tx, card.id).await.unwrap().unwrap();
+	assert_eq!(
+		observed,
+		[0],
+		"{:?}",
+		settled.state.queues["pages"].state.items[item]
+	);
+	assert_eq!(
+		settled.state.queues["pages"].state.items[item].status,
+		QueueItemStatus::Completed
+	);
+	tx.commit().await.unwrap();
 }
