@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 fn digest(ch: char) -> Sha256Digest {
-	Sha256Digest::from_hex(&ch.to_string().repeat(64)).unwrap()
+	Sha256Digest::parse(&ch.to_string().repeat(64)).unwrap()
 }
 
 fn produced(
