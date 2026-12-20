@@ -7862,7 +7862,8 @@ mod tests {
 		let raw = json!({
 			"participants": [
 				{"id": "lead", "agent": "lead@1.0.0", "why": "Coordinates waves"},
-				{"id": "worker", "external_agent": "claude-code@1.0.0", "why": "Processes each item"}
+				{"id": "worker", "external_agent": "claude-code@1.0.0", "why": "Processes each item"},
+				{"id": "collector", "agent": "collector@1.0.0", "why": "Collects completed manifests"}
 			],
 			"threads": [
 				{
@@ -7872,11 +7873,19 @@ mod tests {
 					"ask": [],
 					"pass": [["lead", "worker"]],
 					"why": "Lead feeds work to External Agent worker"
+				},
+				{
+					"id": "collect",
+					"participants": ["worker", "collector"],
+					"writers": ["worker", "collector"],
+					"ask": [],
+					"pass": [["worker", "collector"]],
+					"why": "External Agent worker hands completed items to collector"
 				}
 			],
 			"entry_points": ["lead"],
-			"exit_points": ["worker"],
-			"why_entry_exit": "Lead enqueues waves and the External Agent worker finishes each item",
+			"exit_points": ["collector"],
+			"why_entry_exit": "Lead enqueues waves and collector gathers completed External Agent outputs",
 			"load_balancing": [
 				{
 					"queue": "sections",
