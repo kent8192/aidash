@@ -917,6 +917,11 @@ pub fn record_media_observation(
 			end -= 1;
 		}
 	}
+	// Pinned ADR 0203 Runs keep history strictly append-only; removing
+	// already-sent observations without a rewrite boundary breaks the prefix.
+	if context.cache_features().rendering {
+		return;
+	}
 	let mut used = 0_usize;
 	let mut remove = Vec::new();
 	for index in (0..context.history.len()).rev() {
