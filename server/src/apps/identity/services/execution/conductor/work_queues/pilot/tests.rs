@@ -177,7 +177,7 @@ async fn seed_pilot_card(
 	let now = Utc::now();
 	let res = stream
 		.append(
-			&mut **tx,
+			tx.as_mut(),
 			Command {
 				sender_task: None,
 				expected_sequence: 1,
@@ -202,7 +202,7 @@ async fn seed_pilot_card(
 	));
 	let res = stream
 		.append(
-			&mut **tx,
+			tx.as_mut(),
 			Command {
 				sender_task: None,
 				expected_sequence: 2,
@@ -238,7 +238,7 @@ async fn seed_pilot_card(
 		Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_))
 	));
 
-	let mut state = super::super::super::journal::read(&mut **tx, card_thread)
+	let mut state = super::super::super::journal::read(tx.as_mut(), card_thread)
 		.await
 		.unwrap()
 		.unwrap();
@@ -267,7 +267,7 @@ async fn seed_pilot_card(
 				prog.deliveries.insert(delivery_id, d);
 			},
 		);
-	persist_state_in_tx(&mut **tx, card_thread, &mut state)
+	persist_state_in_tx(tx.as_mut(), card_thread, &mut state)
 		.await
 		.unwrap();
 
@@ -632,7 +632,7 @@ async fn conducted_hub_near_budget_stores_reference_only_idempotently_and_maps_r
 			.and_where(Expr::col("id").eq(Expr::value(message.id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_one(&mut **tx)
+	.scalar_one(tx.as_mut())
 	.await
 	.unwrap();
 	assert_eq!(stored_content, content);
