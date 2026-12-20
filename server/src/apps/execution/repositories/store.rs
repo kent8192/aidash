@@ -130,6 +130,9 @@ pub struct Store {
 	pub stdio_sessions: std::sync::Arc<aidash_application::plugin_stdio::StdioSessions>,
 	/// The live Agent Browsers of this process's Runs (ADR 0163).
 	pub browser_sessions: std::sync::Arc<aidash_application::browser::BrowserSessions>,
+	/// The Run Credentials this process issued, reused across a Run's Pod calls (#1822).
+	pub run_credentials:
+		std::sync::Arc<crate::apps::execution::repositories::scope_egress::RunCredentials>,
 	/// The Deployment Key and the switch Federation requests to other
 	/// Deployments are signed and gated by, for callers that hold a Store and
 	/// no Federation runtime (ADR 0064).
@@ -653,6 +656,7 @@ impl Store {
 			plugin_sessions: plugin_sessions(&keyless, &tool_clients),
 			stdio_sessions: Default::default(),
 			browser_sessions: Default::default(),
+			run_credentials: Default::default(),
 			tool_clients,
 			keyless,
 			egress: Default::default(),
@@ -885,6 +889,7 @@ impl Store {
 			plugin_sessions: self.plugin_sessions.clone(),
 			stdio_sessions: self.stdio_sessions.clone(),
 			browser_sessions: self.browser_sessions.clone(),
+			run_credentials: self.run_credentials.clone(),
 			egress: self.egress.clone(),
 			egress_prices: self.egress_prices,
 			data_protection_floor: self.data_protection_floor,
@@ -973,6 +978,7 @@ impl Store {
 			plugin_sessions: self.plugin_sessions.clone(),
 			stdio_sessions: self.stdio_sessions.clone(),
 			browser_sessions: self.browser_sessions.clone(),
+			run_credentials: self.run_credentials.clone(),
 			egress: self.egress.clone(),
 			egress_prices: self.egress_prices,
 			data_protection_floor: self.data_protection_floor,

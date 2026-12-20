@@ -12,6 +12,9 @@ STOP_RETRY_SECONDS = 15 * 60
 LATE_RESULT_SECONDS = 24 * 60 * 60
 OUTPUT_RETRY_SECONDS = 60
 FOLD_SCOPE_SECONDS = 2
+# Local and cloud drivers create a volume in seconds to tens of seconds; the
+# margin covers a heavily loaded test host (#1832).
+VOLUME_PROVISION_SECONDS = 120
 # Late result observation lasts 24h; leave one 15-minute stop retry window as
 # margin. RunnerHttp's v2 command calls time out after 30s and its execution_pod
 # adapter does not retry requests itself (crates/aidash-integrations/src/runner).
@@ -583,6 +586,53 @@ def unprovisionable(message):
 def volume_refusal(settings, detail):
     return ('The cluster cannot provision a {}-byte Scratch Space volume: {}'
             .format(settings['capacity_bytes'], str(detail).strip()[-1000:]))
+
+
+# Fields a resend may change without naming a different command. The server
+# issues a Run Credential per request, so a resend after a lost reply carries a
+# new one; the process keeps the credential it started with (#1822).
+IDENTITY_EXEMPT_FIELDS = frozenset({'proxy_credential'})
+
+
+def request_identity(request):
+    """Digest of the fields that name a command, without the Run Credential (#1822)."""
+    import hashlib
+    import json
+
+    named = {key: value for key, value in request.items() if key not in IDENTITY_EXEMPT_FIELDS}
+    return hashlib.sha256(json.dumps(named, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def request_fields(request):
+    """Per-field fingerprints of the fields that name a command (#1822).
+
+    The journal keeps these beside the identity digest so a later
+    `command_conflict` can name the fields that changed without logging any
+    value. A fingerprint is a truncated SHA-256, so it does not reveal
+    command text.
+    """
+    import hashlib
+    import json
+
+    return {key: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16]
+            for key, value in request.items() if key not in IDENTITY_EXEMPT_FIELDS}
+
+
+def log_command_conflict(operation_id, site, prior_fields, request):
+    """Log which request fields differ from the journaled ones, by name only (#1822)."""
+    current = request_fields(request)
+    if not isinstance(prior_fields, dict):
+        log.warning('command_conflict %s', logfmt(operation_id=operation_id, site=site, prior_fields='absent',
+                                                  keys=','.join(sorted(current))))
+        return
+    # Journals written before the exemption also fingerprinted the exempt fields.
+    prior_fields = {key: value for key, value in prior_fields.items() if key not in IDENTITY_EXEMPT_FIELDS}
+    changed = sorted(key for key in current.keys() & prior_fields.keys() if current[key] != prior_fields[key])
+    log.warning('command_conflict %s', logfmt(
+        operation_id=operation_id, site=site,
+        changed=','.join(changed) or '-',
+        added=','.join(sorted(current.keys() - prior_fields.keys())) or '-',
+        removed=','.join(sorted(prior_fields.keys() - current.keys())) or '-'))
 
 
 class ExecutionPodError(RuntimeError):
@@ -1374,6 +1424,10 @@ class ExecutionPodController:
             # a busy test node. Keep checking for typed startup failures during the wait.
             deadline = time.monotonic() + 300
             next_diagnosis = 0
+            claim_name = self.config.get('claim_name', name)
+            # A Pod with a WaitForFirstConsumer claim gets no node until the volume
+            # exists, so time provisioning from the node the scheduler chose for it.
+            node_selected_at = None
             while time.monotonic() < deadline:
                 pod = self._get('pod', name)
                 if not pod:
@@ -1393,11 +1447,13 @@ class ExecutionPodController:
                 if status.get('phase') == 'Pending' and time.monotonic() >= next_diagnosis:
                     if not any('running' in c.get('state', {}) for c in status.get('initContainerStatuses', [])):
                         self._check_startup_problem(name, pod, settings)
+                    if not node:
+                        node_selected_at = self._check_claim_provisioning(claim_name, settings, node_selected_at)
                     next_diagnosis = time.monotonic() + 5
                 if not metadata.get('uid') or not node or epoch < 1:
                     time.sleep(.2)
                     continue
-                claim = self._get('pvc', self.config.get('claim_name', name))
+                claim = self._get('pvc', claim_name)
                 if not claim or not claim.get('spec', {}).get('volumeName'):
                     time.sleep(.2)
                     continue
@@ -1432,10 +1488,29 @@ class ExecutionPodController:
                                            "t=p.with_suffix('.tmp');t.write_text(sys.argv[1]);t.replace(p)", str(limit)])
                     return
                 time.sleep(.2)
-            refusal = self._claim_refusal(name)
+            refusal = self._claim_refusal(claim_name)
             if refusal:
                 raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, refusal))
             raise PodStartupWait('startup_timeout', 'Waiting for the Execution Pod admission gate')
+
+    def _check_claim_provisioning(self, claim_name, settings, selected_at):
+        """Return when the claim's node was first seen selected, or None while none is.
+
+        A storage driver that cannot create volumes, such as one whose disks were
+        lost with a node restart (#1832), leaves the claim unbound indefinitely."""
+        import time
+
+        claim = self._get('pvc', claim_name) or {}
+        node = claim.get('metadata', {}).get('annotations', {}).get('volume.kubernetes.io/selected-node')
+        if not node or claim.get('spec', {}).get('volumeName'):
+            return None
+        selected_at = selected_at or time.monotonic()
+        if time.monotonic() - selected_at >= VOLUME_PROVISION_SECONDS:
+            detail = self._claim_refusal(claim_name) or (
+                'no volume {} s after node {} was selected; check the storage driver on that node'
+                .format(VOLUME_PROVISION_SECONDS, node))
+            raise ExecutionPodError('volume_unprovisionable', volume_refusal(settings, detail))
+        return selected_at
 
     def _verify_execution_guard(self, pod, settings):
         if not pod:
@@ -1479,6 +1554,13 @@ class ExecutionPodController:
                 report['bounded_fork_probe'] = fork_report
         except (ValueError, KeyError, TypeError) as error:
             raise ExecutionPodError('admission_failed', 'User isolation probe failed: ' + str(error)) from error
+        if settings.get('_admission'):
+            # Startup admission also proves the fresh volume takes data (#1832).
+            storage = probe('storage')
+            if storage.get('storage_verified') is not True:
+                raise ExecutionPodError('admission_failed', 'Scratch storage write probe failed: '
+                                        + str(storage.get('storage_error') or 'no evidence'))
+            report['storage_probe'] = storage
         self._record_guard(pod, 'execution', container_id, epoch, host_evidence=evidence, user_evidence=report,
                            scratch_space_id=settings.get('scratch_space_id'))
         self._verify_network_pod(pod, settings, container_id, epoch)
@@ -2821,10 +2903,12 @@ print(json.dumps(r))'''
                     self.touch_space(scratch_space_id)
                 return {'refused': True}
 
-    def submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False):
+    def submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False,
+                       client_fields=None):
         with self._space_lock(request['scratch_space_id']):
             result, launch = self._submit_command(request, kind=kind, session_operation_id=session_operation_id,
-                                                  client_digest=client_digest, session_replaced=session_replaced)
+                                                  client_digest=client_digest, session_replaced=session_replaced,
+                                                  client_fields=client_fields)
         return self._start_background(result) if launch else result
 
     def _check_command_room(self, scratch_id, pod, foreground):
@@ -2880,8 +2964,8 @@ print(json.dumps(r))'''
                 return command if len(command) <= 60 else command[:57] + '...'
         return None
 
-    def _submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False):
-        import hashlib
+    def _submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False,
+                        client_fields=None):
         import json
         import secrets
         import shutil
@@ -2930,7 +3014,7 @@ print(json.dumps(r))'''
             if not endpoint:
                 raise ValueError('proxy endpoint is unavailable')
             proxy = pod_proxy_url(endpoint, credential)
-        digest = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        digest = request_identity(request)
         with self.lock:
             self._require_space_termination_confirmed(scratch_id)
             if path.exists():
@@ -2938,6 +3022,7 @@ print(json.dumps(r))'''
                 if prior.get('status') == 'refused':
                     raise ExecutionPodError('command_refused', 'Command operation was refused')
                 if prior.get('request_digest') != digest:
+                    log_command_conflict(operation_id, 'submit', prior.get('request_fields'), request)
                     raise ExecutionPodError('command_conflict', 'Operation ID was already used for another command')
                 return self.command_result(operation_id, observe_late=False), False
         self._check_run_open(scratch_id, run_id, kind)
@@ -2964,6 +3049,7 @@ print(json.dumps(r))'''
                 if prior.get('status') == 'refused':
                     raise ExecutionPodError('command_refused', 'Command operation was refused')
                 if prior.get('request_digest') != digest:
+                    log_command_conflict(operation_id, 'submit_recheck', prior.get('request_fields'), request)
                     raise ExecutionPodError('command_conflict', 'Operation ID was already used for another command')
                 return self.command_result(operation_id, observe_late=False), False
             if not pod or pod.get('status', {}).get('phase') != 'Running':
@@ -3021,6 +3107,9 @@ print(json.dumps(r))'''
                 record['session_operation_id'] = session_operation_id
             if client_digest:
                 record['client_digest'] = client_digest
+            if client_fields:
+                record['client_fields'] = client_fields
+            record['request_fields'] = request_fields(request)
             save(path, record)
             if proxy is not None:
                 self.process_proxies[operation_id] = proxy
@@ -5111,8 +5200,6 @@ print(json.dumps(r))'''
 
     def _python_cell(self, request):
         import base64
-        import hashlib
-        import json
         import shlex
 
         env = request.get('env', {})
@@ -5123,11 +5210,12 @@ print(json.dumps(r))'''
 
         operation_id = request['operation_id']
         path = self._command_path(operation_id)
-        original_digest = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        original_digest = request_identity(request)
         with self.lock:
             if path.exists():
                 prior = self._read_command(operation_id)
                 if prior.get('client_digest') != original_digest:
+                    log_command_conflict(operation_id, 'python_cell', prior.get('client_fields'), request)
                     raise ExecutionPodError('command_conflict', 'Operation ID was already used for another command')
                 return self.command_result(operation_id, observe_late=False)
         code = request['code']
@@ -5148,7 +5236,8 @@ print(json.dumps(r))'''
                                     'run_id': request['run_id'], 'code': command,
                                     'cwd': request.get('cwd', '.'), 'timeout_seconds': seconds},
                                    kind='python_cell', session_operation_id=session['operation_id'],
-                                   client_digest=original_digest, session_replaced=session.get('session_replaced', False))
+                                   client_digest=original_digest, session_replaced=session.get('session_replaced', False),
+                                   client_fields=request_fields(request))
         if session.pop('session_replaced', False):
             from control import save
             save(self._python_session_path(request['scratch_space_id'], request['run_id']), session)

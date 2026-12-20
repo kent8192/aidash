@@ -350,6 +350,7 @@ pub async fn resolve_with_model(
 				.members
 				.into_iter()
 				.filter(|r| members.is_empty() || members.contains(&r.id))
+				.map(|r| current_skill_tool(&agent.registry_deployment, r))
 			{
 				let definition = catalog.definition(&member).await?;
 				let member_kind = match definition.kind.as_str() {

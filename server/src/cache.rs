@@ -366,6 +366,8 @@ impl Backend {
 	{
 		match self {
 			Self::Memory(memory) => memory.get(key).await,
+			// Mutable pointers must not be served from another publisher's stale L1.
+			Self::Hybrid(hybrid) if key.ends_with(":latest") => hybrid.l2().get(key).await,
 			Self::Hybrid(hybrid) => hybrid.get(key).await,
 			Self::CustomHybrid(hybrid) => hybrid.get(key).await,
 		}
@@ -396,6 +398,56 @@ impl Backend {
 	}
 }
 
+// Compare the exact bytes read from Redis so all u64 sequences retain
+// precision. A concurrent replacement invalidates the comparison and retries.
+async fn advance_redis(
+	cache: &RedisCache,
+	key: &str,
+	pointer: &LatestJournalPointer,
+	ttl: Option<Duration>,
+) -> std::result::Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+	const CAS: &str = r#"
+        local old = redis.call('GET', KEYS[1])
+        if (old and (ARGV[1] == '0' or old ~= ARGV[2])) or (not old and ARGV[1] == '1') then
+            return 0
+        end
+        if ARGV[4] == '0' then
+            redis.call('SET', KEYS[1], ARGV[3])
+        else
+            redis.call('SET', KEYS[1], ARGV[3], 'PX', ARGV[4])
+        end
+        return 1
+    "#;
+	let mut conn = cache.pool().get().await?;
+	let bytes = serde_json::to_vec(pointer)?;
+	let millis = ttl.map_or(0, |t| t.as_millis().max(1)).to_string();
+	loop {
+		let old: Option<Vec<u8>> = redis::cmd("GET").arg(key).query_async(&mut *conn).await?;
+		if let Some(value) = &old
+			&& let Ok(previous) = serde_json::from_slice::<LatestJournalPointer>(value)
+			&& previous.identity == pointer.identity
+			&& previous.history_generation == pointer.history_generation
+			&& previous.format_version == pointer.format_version
+			&& previous.sequence >= pointer.sequence
+		{
+			return Ok(false);
+		}
+		let updated: bool = redis::cmd("EVAL")
+			.arg(CAS)
+			.arg(1)
+			.arg(key)
+			.arg(u8::from(old.is_some()))
+			.arg(old.as_deref().unwrap_or_default())
+			.arg(&bytes)
+			.arg(&millis)
+			.query_async(&mut *conn)
+			.await?;
+		if updated {
+			return Ok(true);
+		}
+	}
+}
+
 fn build_in_memory(ttl: Option<Duration>) -> InMemoryCache {
 	let cache = InMemoryCache::with_layered_cleanup();
 	match ttl {
@@ -418,6 +470,7 @@ impl Drop for Cleanup {
 /// `HybridCache<InMemoryCache, RedisCache>`.
 pub struct JournalCache {
 	backend: Backend,
+	pointer_lock: Arc<tokio::sync::Mutex<()>>,
 	cleanup: Arc<std::sync::OnceLock<Cleanup>>,
 	ttl: Option<Duration>,
 	history_generation: u64,
@@ -445,6 +498,7 @@ impl JournalCache {
 			history_generation,
 			stats: Arc::new(CacheStats::default()),
 			cleanup: Arc::default(),
+			pointer_lock: Arc::default(),
 		}
 	}
 
@@ -465,6 +519,7 @@ impl JournalCache {
 			history_generation,
 			stats: Arc::new(CacheStats::default()),
 			cleanup: Arc::default(),
+			pointer_lock: Arc::default(),
 		})
 	}
 
@@ -501,6 +556,7 @@ impl JournalCache {
 			history_generation,
 			stats: Arc::new(CacheStats::default()),
 			cleanup: Arc::default(),
+			pointer_lock: Arc::default(),
 		}
 	}
 
@@ -509,6 +565,7 @@ impl JournalCache {
 		Self {
 			backend: self.backend.clone(),
 			cleanup: self.cleanup.clone(),
+			pointer_lock: self.pointer_lock.clone(),
 			ttl: self.ttl,
 			history_generation,
 			stats: self.stats.clone(),
@@ -738,6 +795,30 @@ impl JournalCache {
 			self.history_generation,
 			SUBNODE_JOURNAL_FORMAT_VERSION,
 		);
+		let ptr = LatestJournalPointer {
+			identity: entry.identity.clone(),
+			history_generation: self.history_generation,
+			format_version: SUBNODE_JOURNAL_FORMAT_VERSION,
+			sequence: entry.sequence,
+		};
+		if let Backend::Hybrid(hybrid) = &self.backend {
+			match advance_redis(hybrid.l2(), &latest_key, &ptr, self.ttl).await {
+				Ok(true) => (),
+				Ok(false) => {
+					self.stats
+						.journal_late_writes_skipped
+						.fetch_add(1, Ordering::Relaxed);
+				}
+				Err(error) => {
+					self.stats
+						.cache_errors_fallback
+						.fetch_add(1, Ordering::Relaxed);
+					tracing::warn!(%error, "journal pointer update failed");
+				}
+			}
+			return;
+		}
+		let _guard = self.pointer_lock.lock().await;
 		if let Some(existing) = self.safe_get::<LatestJournalPointer>(&latest_key).await
 			&& existing.identity == entry.identity
 			&& existing.history_generation == self.history_generation
@@ -749,12 +830,6 @@ impl JournalCache {
 				.fetch_add(1, Ordering::Relaxed);
 			return;
 		}
-		let ptr = LatestJournalPointer {
-			identity: entry.identity.clone(),
-			history_generation: self.history_generation,
-			format_version: SUBNODE_JOURNAL_FORMAT_VERSION,
-			sequence: entry.sequence,
-		};
 		self.safe_set(&latest_key, &ptr).await;
 	}
 
@@ -841,6 +916,47 @@ mod tests {
 			head_event_digest: format!("digest-{sequence}"),
 			management_subnode: None,
 			state,
+		}
+	}
+
+	#[tokio::test]
+	async fn concurrent_publishers_cannot_regress_the_redis_pointer() {
+		use reinhardt::test::testcontainers::{
+			GenericImage,
+			core::{IntoContainerPort, WaitFor},
+			runners::AsyncRunner,
+		};
+		let redis = GenericImage::new("redis", "8.0.0")
+			.with_exposed_port(6379.tcp())
+			.with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+			.start()
+			.await
+			.unwrap();
+		let port = redis.get_host_port_ipv4(6379).await.unwrap();
+		let url = format!("redis://127.0.0.1:{port}");
+		let first = JournalCache::with_redis(&url, Some(Duration::from_secs(60)), 1)
+			.await
+			.unwrap();
+		let second = JournalCache::with_redis(&url, Some(Duration::from_secs(60)), 1)
+			.await
+			.unwrap();
+		let id = sample_identity(Uuid::new_v4());
+		first
+			.publish_journal_state(&sample_entry(&id, 1, "one"))
+			.await;
+		let older = sample_entry(&id, 2, "two");
+		let newer = sample_entry(&id, 3, "three");
+		tokio::join!(
+			first.publish_journal_state(&older),
+			second.publish_journal_state(&newer)
+		);
+		first.publish_journal_state(&older).await;
+		let observer = JournalCache::with_redis(&url, None, 1).await.unwrap();
+		for reader in [&first, &second, &observer] {
+			assert_eq!(
+				reader.get_delta_candidate(&id, 4).await.unwrap().sequence,
+				3
+			);
 		}
 	}
 

@@ -1116,6 +1116,47 @@ async fn native_context_is_explicit_and_skill_sources_cannot_omit_support() {
 	}
 }
 
+#[tokio::test]
+async fn a_bundle_published_with_the_digest_skill_loader_resolves_to_the_loader_by_skill_id() {
+	let mut catalog = Catalog::new();
+	let mut loader = entry(
+		"aidash.skill_load",
+		"tool",
+		serde_json::to_value(core_descriptor(NODE, "skill_load").unwrap()).unwrap(),
+	);
+	loader.version = "1.0.0".into();
+	catalog.insert(loader);
+	let mut published = QualifiedRef::builtin(NODE, "skill_load");
+	published.version = "1.0.0".into();
+	let bundle = catalog.bundle("skills", vec![published]);
+	let mut config = agent_config();
+	config.remove_default.push("skill_load".into());
+	config.bindings.push(Binding {
+		kind: BindingKind::Bundle,
+		target: bundle,
+		alias: None,
+		narrow: Narrowing::default(),
+		members: vec![],
+		exposure: None,
+	});
+	let saved = snapshot(&mut catalog, &config, false).await.unwrap();
+	saved.validate().unwrap();
+	let bound = |operation: &str| {
+		saved
+			.bindings
+			.iter()
+			.find(|binding| binding.alias.as_deref() == Some(operation))
+			.map(|binding| binding.identity.clone())
+	};
+	for operation in ["skill_list", "skill_load"] {
+		assert_eq!(
+			bound(operation),
+			Some(QualifiedRef::builtin(NODE, operation)),
+			"{operation}"
+		);
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn deferred_skill_sources_require_exposure_support_with_canonical_aliases(

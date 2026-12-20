@@ -24,7 +24,12 @@ fn advisory_busy(resource: &'static str) -> Error {
 pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<Task> {
 	let location = native::query(
 		&Query::select()
-			.columns([("threads", "id"), ("threads", "conducted")])
+			.columns([
+				("threads", "id"),
+				("threads", "conducted"),
+				("threads", "tenant"),
+				("threads", "node"),
+			])
 			.from("threads")
 			.inner_join(
 				"tenants",
@@ -46,6 +51,7 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 				),
 			)
 			.lock(LockType::KeyShare)
+			.lock_tables(["threads"])
 			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
@@ -53,6 +59,21 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 	.await?
 	.ok_or_else(|| Error::NotFound("task".into()))?;
 	let thread: Uuid = location.try_get("id")?;
+	// Only the scoped security-definer function can lock Directory rows as a worker.
+	native::query(
+		&Query::select()
+			.expr(SimpleExpr::CustomWithExpr(
+				"public.aidash_lock_event_keys(?, ?, ?)".into(),
+				vec![
+					Expr::value(location.try_get::<String>("tenant")?).into(),
+					Expr::value(location.try_get::<String>("node")?).into(),
+					Expr::value(thread).into(),
+				],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
 	if location.try_get::<bool>("conducted")? {
 		lock_conducted(tx, thread).await?;
 	}

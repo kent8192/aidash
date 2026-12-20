@@ -1,3 +1,18 @@
+-- First reverse operation of atomic execution/0301. Inspect all tenants
+-- under the table lock before any trigger, column or constraint is changed.
+ALTER TABLE public.execution_layer_checkpoints NO FORCE ROW LEVEL SECURITY;
+DO $preflight$
+BEGIN
+    IF EXISTS (
+        SELECT FROM public.execution_layer_checkpoints
+        WHERE kind <> 'stint' OR stint_id IS DISTINCT FROM id
+           OR pod_id IS NULL OR pod_generation IS NULL
+    ) THEN
+        RAISE EXCEPTION 'Cannot downgrade execution/0301 with non-legacy checkpoints. Keep the current schema and snapshots. See docs/operations/database.md.';
+    END IF;
+END;
+$preflight$;
+ALTER TABLE public.execution_layer_checkpoints FORCE ROW LEVEL SECURITY;
 DROP TRIGGER aidash_record_stint_end ON public.stints;
 DROP FUNCTION public.aidash_record_stint_end();
 CREATE FUNCTION public.aidash_enqueue_layer_checkpoint() RETURNS trigger
