@@ -654,6 +654,8 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
+		// A provider request follows; no transaction of this task may wait on it.
+		crate::database::provider_io::require_no_transaction("provider credential resolve");
 		use aidash_application::provider_access::Source;
 		let policy = self.permit_source(context, endpoint, source).await?;
 		if let Source::Plan { provider } = source {

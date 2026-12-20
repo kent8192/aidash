@@ -100,7 +100,13 @@ impl BrowserHost for Host {
 			Ok(context)
 		}
 		.await;
-		Ok(access.finish(result).await?)
+		let Some(mut context) = access.finish(result).await? else {
+			return Ok(None);
+		};
+		// Only the browser needs this credential, so only it is issued one (#1822).
+		context.browser_credential =
+			pods::browser_credential(&self.store, &tenant, &context, self.run.id).await?;
+		Ok(Some(context))
 	}
 
 	async fn admit_call(&self, tool: &str) -> Result<()> {

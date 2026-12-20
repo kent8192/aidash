@@ -728,6 +728,64 @@ def test_command_submit_http_keeps_proxy_credential_out_of_journal(tmp_path):
         thread.join()
 
 
+def test_command_resend_with_a_new_credential_is_the_same_command(tmp_path):
+    """#1822: a resend that only carries a new Run Credential is the same command; a conflict names fields, never values."""
+    import http.client
+    import threading
+    from concurrent.futures import Future
+    from http.server import ThreadingHTTPServer
+    from types import SimpleNamespace
+    from handler_fixture import Handler
+    operation = '00000000-0000-4000-8000-000000000001'
+    controller = ExecutionPodController(SimpleNamespace(root=tmp_path),
+                                        {'proxy_endpoint': 'http://proxy:8080'}, admitted=True)
+    controller._get = Mock(return_value={'metadata': {'uid': 'uid'}, 'status': {'phase': 'Running'},
+        'spec': {'containers': [{'name': 'execution', 'securityContext': {}}]}})
+    controller._old_helper_image = Mock(return_value=False)
+    controller._admitted_uid = Mock(return_value='uid')
+    queue = SimpleNamespace(submit=Mock(return_value=Future()))
+    controller.queues['s'] = queue
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.runner = runner_for_controller(controller)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def submit(credential, code='true'):
+        connection = http.client.HTTPConnection('127.0.0.1', server.server_port)
+        request = {'operation_id': operation, 'scratch_space_id': 's', 'run_id': 'r', 'code': code,
+                   'proxy_credential': credential}
+        connection.request('POST', task_route('commands/submit'), json.dumps(task_body(request)),
+                           {'Authorization': 'Bearer ' + 'x' * 32})
+        response = connection.getresponse()
+        status, body = response.status, json.loads(response.read())
+        connection.close()
+        return status, body
+
+    try:
+        with patch('execution_pod.log') as log:
+            first = submit('first-token')
+            assert first[0] == 200
+            # The reply to the first send was lost; the server resends with the
+            # credential it issued for the resend.
+            assert submit('second-token') == first
+            log.warning.assert_not_called()
+            assert queue.submit.call_count == 1
+            # The process keeps the credential it started with.
+            assert 'first-token' in controller.process_proxies[operation]
+            status, body = submit('second-token', code='false')
+        assert (status, body['code']) == (409, 'command_conflict')
+        (template, fields), _ = log.warning.call_args
+        assert template == 'command_conflict %s'
+        assert 'changed=code ' in fields and 'added=- removed=-' in fields
+        journal = json.loads(controller._command_path(operation).read_text())
+        assert 'first-token' not in json.dumps(journal) + fields
+        assert 'second-token' not in fields
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 def test_stopping_one_command_leaves_the_runs_other_commands(tmp_path):
     from types import SimpleNamespace
     from execution_pod import ExecutionPodError

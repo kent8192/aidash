@@ -588,6 +588,53 @@ def volume_refusal(settings, detail):
             .format(settings['capacity_bytes'], str(detail).strip()[-1000:]))
 
 
+# Fields a resend may change without naming a different command. The server
+# issues a Run Credential per request, so a resend after a lost reply carries a
+# new one; the process keeps the credential it started with (#1822).
+IDENTITY_EXEMPT_FIELDS = frozenset({'proxy_credential'})
+
+
+def request_identity(request):
+    """Digest of the fields that name a command, without the Run Credential (#1822)."""
+    import hashlib
+    import json
+
+    named = {key: value for key, value in request.items() if key not in IDENTITY_EXEMPT_FIELDS}
+    return hashlib.sha256(json.dumps(named, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def request_fields(request):
+    """Per-field fingerprints of the fields that name a command (#1822).
+
+    The journal keeps these beside the identity digest so a later
+    `command_conflict` can name the fields that changed without logging any
+    value. A fingerprint is a truncated SHA-256, so it does not reveal
+    command text.
+    """
+    import hashlib
+    import json
+
+    return {key: hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()[:16]
+            for key, value in request.items() if key not in IDENTITY_EXEMPT_FIELDS}
+
+
+def log_command_conflict(operation_id, site, prior_fields, request):
+    """Log which request fields differ from the journaled ones, by name only (#1822)."""
+    current = request_fields(request)
+    if not isinstance(prior_fields, dict):
+        log.warning('command_conflict %s', logfmt(operation_id=operation_id, site=site, prior_fields='absent',
+                                                  keys=','.join(sorted(current))))
+        return
+    # Journals written before the exemption also fingerprinted the exempt fields.
+    prior_fields = {key: value for key, value in prior_fields.items() if key not in IDENTITY_EXEMPT_FIELDS}
+    changed = sorted(key for key in current.keys() & prior_fields.keys() if current[key] != prior_fields[key])
+    log.warning('command_conflict %s', logfmt(
+        operation_id=operation_id, site=site,
+        changed=','.join(changed) or '-',
+        added=','.join(sorted(current.keys() - prior_fields.keys())) or '-',
+        removed=','.join(sorted(prior_fields.keys() - current.keys())) or '-'))
+
+
 class ExecutionPodError(RuntimeError):
     """Typed failure returned by the Execution Pod protocol."""
 
@@ -2856,10 +2903,12 @@ print(json.dumps(r))'''
                     self.touch_space(scratch_space_id)
                 return {'refused': True}
 
-    def submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False):
+    def submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False,
+                       client_fields=None):
         with self._space_lock(request['scratch_space_id']):
             result, launch = self._submit_command(request, kind=kind, session_operation_id=session_operation_id,
-                                                  client_digest=client_digest, session_replaced=session_replaced)
+                                                  client_digest=client_digest, session_replaced=session_replaced,
+                                                  client_fields=client_fields)
         return self._start_background(result) if launch else result
 
     def _check_command_room(self, scratch_id, pod, foreground):
@@ -2915,8 +2964,8 @@ print(json.dumps(r))'''
                 return command if len(command) <= 60 else command[:57] + '...'
         return None
 
-    def _submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False):
-        import hashlib
+    def _submit_command(self, request, *, kind='shell', session_operation_id=None, client_digest=None, session_replaced=False,
+                        client_fields=None):
         import json
         import secrets
         import shutil
@@ -2965,7 +3014,7 @@ print(json.dumps(r))'''
             if not endpoint:
                 raise ValueError('proxy endpoint is unavailable')
             proxy = pod_proxy_url(endpoint, credential)
-        digest = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        digest = request_identity(request)
         with self.lock:
             self._require_space_termination_confirmed(scratch_id)
             if path.exists():
@@ -2973,6 +3022,7 @@ print(json.dumps(r))'''
                 if prior.get('status') == 'refused':
                     raise ExecutionPodError('command_refused', 'Command operation was refused')
                 if prior.get('request_digest') != digest:
+                    log_command_conflict(operation_id, 'submit', prior.get('request_fields'), request)
                     raise ExecutionPodError('command_conflict', 'Operation ID was already used for another command')
                 return self.command_result(operation_id, observe_late=False), False
         self._check_run_open(scratch_id, run_id, kind)
@@ -2999,6 +3049,7 @@ print(json.dumps(r))'''
                 if prior.get('status') == 'refused':
                     raise ExecutionPodError('command_refused', 'Command operation was refused')
                 if prior.get('request_digest') != digest:
+                    log_command_conflict(operation_id, 'submit_recheck', prior.get('request_fields'), request)
                     raise ExecutionPodError('command_conflict', 'Operation ID was already used for another command')
                 return self.command_result(operation_id, observe_late=False), False
             if not pod or pod.get('status', {}).get('phase') != 'Running':
@@ -3056,6 +3107,9 @@ print(json.dumps(r))'''
                 record['session_operation_id'] = session_operation_id
             if client_digest:
                 record['client_digest'] = client_digest
+            if client_fields:
+                record['client_fields'] = client_fields
+            record['request_fields'] = request_fields(request)
             save(path, record)
             if proxy is not None:
                 self.process_proxies[operation_id] = proxy
@@ -5146,8 +5200,6 @@ print(json.dumps(r))'''
 
     def _python_cell(self, request):
         import base64
-        import hashlib
-        import json
         import shlex
 
         env = request.get('env', {})
@@ -5158,11 +5210,12 @@ print(json.dumps(r))'''
 
         operation_id = request['operation_id']
         path = self._command_path(operation_id)
-        original_digest = hashlib.sha256(json.dumps(request, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        original_digest = request_identity(request)
         with self.lock:
             if path.exists():
                 prior = self._read_command(operation_id)
                 if prior.get('client_digest') != original_digest:
+                    log_command_conflict(operation_id, 'python_cell', prior.get('client_fields'), request)
                     raise ExecutionPodError('command_conflict', 'Operation ID was already used for another command')
                 return self.command_result(operation_id, observe_late=False)
         code = request['code']
@@ -5183,7 +5236,8 @@ print(json.dumps(r))'''
                                     'run_id': request['run_id'], 'code': command,
                                     'cwd': request.get('cwd', '.'), 'timeout_seconds': seconds},
                                    kind='python_cell', session_operation_id=session['operation_id'],
-                                   client_digest=original_digest, session_replaced=session.get('session_replaced', False))
+                                   client_digest=original_digest, session_replaced=session.get('session_replaced', False),
+                                   client_fields=request_fields(request))
         if session.pop('session_replaced', False):
             from control import save
             save(self._python_session_path(request['scratch_space_id'], request['run_id']), session)

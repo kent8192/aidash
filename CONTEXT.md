@@ -612,6 +612,10 @@ _Avoid_: proxy (unqualified), NAT, sandbox network
 One connection that Sandboxed code makes through the Egress gateway to a host its Scratch Space allows. Aidash records its host, its bytes and the Run whose code made it, not its contents, and attaches no Tenant Secret, unlike a request to an External service. The Run is what the code says it is: code in a shared Execution Pod can claim another Run, so the record is not a security boundary.
 _Avoid_: proxy connection, tunnel, HTTPS proxy
 
+**Run Credential**:
+The secret that processes a Run starts in an Execution Pod present to the Egress gateway, so the gateway can name the Run and refuse it once the Run is stopped or refused. It authorizes traffic; it does not identify a command, so a resent command may carry a different one. A Run may hold more than one at a time.
+_Avoid_: proxy credential, egress token, Run token
+
 **Egress fair share**:
 The share of Host connections and External service requests that each Tenant with open connections gets while an Egress gateway runs short of open files or memory: an equal part of what is open. Otherwise nothing caps them. A new connection over its Tenant's share waits until a shortage of open files ends, and its wait is recorded; during a shortage of memory it is refused instead, because a waiting connection holds memory itself.
 _Avoid_: connection limit, tunnel limit, connection quota, rate limit
@@ -914,6 +918,10 @@ _Avoid_: Summary (unqualified), run message summary
 **Offloaded Result**:
 A tool result that the Context Projection shows only as a marker naming its place in the Context Journal, either on arrival because it is too large or later to free room. The original stays in the Context Journal, and the Agent reads it back with Journal Query.
 _Avoid_: pruned result, truncated result, elided result, cleared result
+
+**Offload Extraction**:
+The background learning pass that runs while a Run is still working. It extracts facts from Context Journal ranges that became Offloaded Results. Closing Extraction is its counterpart after the Run ends.
+_Avoid_: offload learning, learn job (unqualified)
 
 **Closing Extraction**:
 The background learning pass for a completed or failed Run. It extracts facts from eligible Context Journal evidence that earlier extraction has not covered. When the last accepted provider request is still available and compatible with the authorized route, the pass replays its prefix with one appended user message. Otherwise it rebuilds the input from the Journal.

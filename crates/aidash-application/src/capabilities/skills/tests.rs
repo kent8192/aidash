@@ -402,6 +402,79 @@ mod exposure {
 	}
 
 	#[tokio::test]
+	async fn digest_free_pinned_skill_read_is_referenced_in_v5() {
+		use aidash_domain::{
+			context::{Context, ContextEvent},
+			projection::{
+				ProjectionVersion,
+				native::{NativeMessage, native_context},
+				rollout::{Features, Pin},
+			},
+			provider::ToolCall,
+		};
+		let mut ctx = Context {
+			native_revision: ProjectionVersion::NativeV5,
+			cache_pin: Some(Pin {
+				features: Features {
+					tool_results: true,
+					rendering: true,
+					..Default::default()
+				},
+				salt_version: 1,
+			}),
+			..Default::default()
+		};
+		let skill = metadata();
+		let mut scope = scope(false, &skill);
+		let run = run();
+		let args = json!({"skill_id":skill.skill_id,"path":"guide.md"});
+		let full = invoke(&mut scope, &run, "skill_read", args.clone())
+			.await
+			.unwrap();
+		let repeat = invoke(&mut scope, &run, "skill_read", args.clone())
+			.await
+			.unwrap();
+		assert!(!full.to_string().contains("digest"));
+		let mut changed = full.clone();
+		changed["content"] = json!("different".repeat(500));
+		for (id, result) in [
+			("one", full.clone()),
+			("two", repeat),
+			("three", changed.clone()),
+		] {
+			ctx.push(ContextEvent::Assistant {
+				epoch: ctx.history.len() as i64,
+				text: String::new(),
+				calls: vec![id.into()],
+				reasoning: None,
+				provider_activity: vec![],
+			});
+			ctx.push(ContextEvent::tool(
+				ToolCall {
+					id: id.into(),
+					name: "skill_read".into(),
+					arguments: args.clone(),
+				},
+				result,
+			));
+		}
+		let results: Vec<_> = native_context(&ctx, &json!({}))
+			.history
+			.into_iter()
+			.filter_map(|message| match message {
+				NativeMessage::Tool { envelope, .. } => Some(envelope.content),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(results.len(), 3);
+		assert_eq!(results[0], full);
+		assert_eq!(results[1]["same_as_journal_seq"], 2);
+		assert!(results[1].get("content").is_none());
+		assert!(!results[1].to_string().contains("digest"));
+		assert_eq!(results[2], changed);
+	}
+
+	#[tokio::test]
 	async fn rejected_skill_pages_keep_the_remaining_skills_reachable() {
 		let mut scope = scope(false, &metadata());
 		let pinned = scope.pinned[0].clone();

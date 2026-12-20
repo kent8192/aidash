@@ -305,6 +305,101 @@ class LifecycleSeamTests(unittest.TestCase):
         self.assertEqual(static_checks.check_lifecycle_seam(tree.root), [])
 
 
+class ProviderIoOutsideTransactionsTests(unittest.TestCase):
+    def check(self, source, path="crates/aidash-application/src/memory.rs"):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(path, source)
+        return static_checks.check_provider_io_outside_transactions(tree.root, frozenset())
+
+    def test_rejects_a_scope_held_across_an_extraction_helper(self):
+        errors = self.check(
+            """
+            impl Engine<'_> {
+                async fn extract(&self, text: &str) -> Result<Admitted> {
+                    self.models.extract(text).await
+                }
+                async fn learn_evidence(&self, scope: &mut dyn MemoryScope, text: &str) -> Result<()> {
+                    scope.current(bank, evidence).await?;
+                    let extracted = self.extract(text).await?;
+                    scope.propose(bank, extracted).await
+                }
+            }
+            """
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("learn_evidence", errors[0])
+
+    def test_rejects_an_embedding_between_reads_of_the_scopes_lease(self):
+        errors = self.check(
+            """
+            impl Scope<'_, '_> {
+                async fn search(&mut self, text: &str) -> Result<Vec<Uuid>> {
+                    let index = SemanticIndexe::locked(&mut **self.lease.tx(), thread, false).await?;
+                    let embedded = self.models.embed(model, text, allowance).await?;
+                    self.query_points(&index, &embedded).await
+                }
+            }
+            """,
+            path="server/src/apps/knowledge/repositories/memory_scope.rs",
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("search", errors[0])
+
+    def test_a_call_after_leaving_the_database_passes(self):
+        errors = self.check(
+            """
+            impl Engine<'_> {
+                async fn extract(&self, text: &str) -> Result<Admitted> {
+                    self.models.extract(text).await
+                }
+                async fn learn_evidence(&self, scope: &mut dyn MemoryScope, text: &str) -> Result<()> {
+                    scope.current(bank, evidence).await?;
+                    scope.leave().await?;
+                    let extracted = self.extract(text).await?;
+                    scope.reenter().await?;
+                    scope.propose(bank, extracted).await
+                }
+            }
+            """
+        )
+        self.assertEqual(errors, [])
+
+    def test_a_second_call_after_coming_back_is_rejected(self):
+        errors = self.check(
+            """
+            async fn consolidate(scope: &mut dyn MemoryScope) -> Result<()> {
+                scope.leave().await?;
+                let first = models.consolidate(a).await?;
+                scope.reenter().await?;
+                let second = models.derive(b).await?;
+                Ok(())
+            }
+            """
+        )
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("models.derive(", errors[0])
+
+    def test_a_listed_path_is_skipped(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-application/src/memory.rs",
+            """
+            async fn recall_in(scope: &mut dyn MemoryScope) -> Result<()> {
+                models.rerank(a).await
+            }
+            """,
+        )
+        self.assertEqual(
+            static_checks.check_provider_io_outside_transactions(
+                tree.root,
+                frozenset({("crates/aidash-application/src/memory.rs", "recall_in")}),
+            ),
+            [],
+        )
+
+
 class RunnerOutsideLocksTests(unittest.TestCase):
     def test_clean_split_passes(self):
         tree = Tree()
@@ -511,6 +606,24 @@ class RunnerOutsideLocksTests(unittest.TestCase):
         errors = static_checks.check_runner_outside_locks(tree.root, known_exceptions=frozenset())
         self.assertEqual(len(errors), 1)
         self.assertIn("with_raw_sql", errors[0])
+
+
+class RunnerIdentityTests(unittest.TestCase):
+    def test_a_request_with_a_run_credential_is_digested_without_it(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        submit = ("def submit(request):\n"
+                  "    credential = request.get('proxy_credential')\n"
+                  "    digest = {}\n")
+        tree.write("runner/api.py", submit.format("request_identity(request)"))
+        # A request without a Run Credential may bind every field.
+        tree.write("runner/sandbox.py", "def accept(request):\n"
+                   "    return hashlib.sha256(json.dumps(request).encode()).hexdigest()\n")
+        tree.write("runner/test_api.py", submit.format("hashlib.sha256(json.dumps(request).encode())"))
+        self.assertEqual(static_checks.check_runner_identity(tree.root), [])
+        tree.write("runner/api.py", submit.format("hashlib.sha256(json.dumps(request, sort_keys=True).encode())"))
+        self.assertEqual(len(errors := static_checks.check_runner_identity(tree.root)), 1)
+        self.assertIn("runner/api.py:3: digest a command with request_identity", errors[0])
 
 
 class MigrationTests(unittest.TestCase):
