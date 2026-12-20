@@ -1035,6 +1035,123 @@ mod tests {
 	}
 
 	#[rstest]
+	#[case::chat(InputFormat::Chat, "messages", "system")]
+	#[case::responses(InputFormat::Responses, "input", "developer")]
+	fn native_v5_summary_refresh_requires_intact_history_prefix(
+		#[case] input_format: InputFormat,
+		#[case] array: &str,
+		#[case] role: &str,
+	) {
+		use aidash_domain::projection::{
+			ProjectionVersion,
+			native::{Envelope, NativeContext, RunMessageSummary, Source, Trust},
+		};
+		let make_request = |seq: u64, summary: &str| ModelRequest {
+			input_format,
+			context: ModelContext::Native(NativeContext {
+				revision: ProjectionVersion::NativeV5,
+				standalone: false,
+				attachments: vec![Envelope {
+					source: Source::Evidence,
+					provenance: json!({}),
+					revision: None,
+					trust: Trust::Data,
+					content: json!("goal"),
+				}],
+				history: vec![],
+				run_message_summary: Some(Box::new(
+					serde_json::from_value::<RunMessageSummary>(json!({
+						"data": {
+							"source": Source::RunMessageSummary,
+							"provenance": {"through_input_seq": seq},
+							"revision": seq,
+							"trust": Trust::Data,
+							"content": summary
+						},
+						"order": {
+							"source": Source::Harness,
+							"provenance": "aidash",
+							"revision": Value::Null,
+							"trust": Trust::Aidash,
+							"content": {
+								"run_message_order": format!("Inputs 1 through {seq} have been summarized.")
+							}
+						}
+					}))
+					.unwrap(),
+				)),
+				volatile: "{}".into(),
+				harness: None,
+			}),
+			..Default::default()
+		};
+		let body = |tool_content: &str, summary: &str| {
+			json!({
+				array: [
+					{"role": role, "content": "secret-instructions"},
+					{"role": "user", "content": "goal"},
+					{"role": "user", "content": tool_content},
+					{"role": "user", "content": summary}
+				]
+			})
+		};
+		let first_req = make_request(185, "Summary through 185.");
+		let mut first_probe = probe("tenant-a", 1, None);
+		first_probe.strict = true;
+		let first = observe(
+			&first_probe,
+			&first_req,
+			&body("full thread_read payload", "Summary through 185."),
+		);
+		assert_eq!(first.evidence.cause, Cause::Initial);
+
+		let second_req = make_request(186, "Summary through 186.");
+		let mut preserved_probe = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		preserved_probe.strict = true;
+		let preserved = observe(
+			&preserved_probe,
+			&second_req,
+			&body("full thread_read payload", "Summary through 186."),
+		);
+		assert!(!preserved.evidence.violation);
+		assert_eq!(preserved.evidence.divergence, None);
+		assert_eq!(preserved.evidence.cause, Cause::NewInput);
+		assert_eq!(
+			preserved.evidence.preserved_bytes,
+			preserved.evidence.required_bytes
+		);
+
+		let mut offloaded_probe = probe("tenant-a", 1, Some(first.snapshot.clone()));
+		let offloaded = observe(
+			&offloaded_probe,
+			&second_req,
+			&body("aidash.context.offloaded-result/1", "Summary through 186."),
+		);
+		assert!(offloaded.evidence.violation);
+		assert_eq!(offloaded.evidence.divergence, Some(Section::History));
+		assert_eq!(offloaded.evidence.cause, Cause::UnexpectedHistory);
+
+		offloaded_probe = probe("tenant-a", 1, Some(first.snapshot));
+		offloaded_probe.strict = true;
+		let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			observe(
+				&offloaded_probe,
+				&second_req,
+				&body("aidash.context.offloaded-result/1", "Summary through 186."),
+			)
+		}));
+		let message = panic
+			.expect_err("strict probe must reject in-place history offload")
+			.downcast_ref::<String>()
+			.cloned()
+			.unwrap_or_default();
+		assert_eq!(
+			message,
+			"pinned Native prefix contract violated in Some(History)"
+		);
+	}
+
+	#[rstest]
 	#[case("messages", "system", InputFormat::Chat)]
 	#[case("input", "developer", InputFormat::Responses)]
 	fn third_request_distinguishes_a_load_from_a_changed_head(
