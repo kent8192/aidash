@@ -151,6 +151,24 @@ async fn open_queue_with(
 		.await;
 	}
 	scenario.advance_until(|run| run.recovery.team_wait).await;
+	if doc["load_balancing"][0]["source"]["items"]
+		.as_array()
+		.is_some_and(|items| {
+			items.len()
+				> aidash_domain::settlement::PilotGateConfig::default().bulk_threshold as usize
+		}) {
+		aidash_server::authorization::services::execution::testing::waive_pilot_gate_for_test(
+			&scenario.runtime,
+			scenario.thread,
+			QUEUE,
+			"AIMD scaling E2E fixture waives Pilot Gate to exercise bulk concurrency",
+		)
+		.await
+		.unwrap();
+		work_queue_evaluation_pass(&scenario.runtime, Utc::now())
+			.await
+			.unwrap();
+	}
 	(scenario, plan)
 }
 

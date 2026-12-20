@@ -458,6 +458,12 @@ pub fn map_application_error(error: &Error) -> BoundaryFailure {
 			BoundaryFailure::Budget(BudgetFailureCode::HardLimitReached)
 		}
 		Error::ContextOverflow => BoundaryFailure::Context(ContextFailureCode::ContextUnreducible),
+		Error::RecipientInputLimit(_) => {
+			BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit)
+		}
+		Error::StaleTaskPodRead => {
+			BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
+		}
 		Error::Plan(failure) => map_plan_failure(failure),
 		Error::Runner(_refusal) => BoundaryFailure::Runner(RunnerFailureCode::TransportError),
 		Error::Connection(_) | Error::ToolNotDelivered { .. } | Error::ToolRetry { .. } => {

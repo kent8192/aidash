@@ -197,6 +197,16 @@ pub enum Stop {
 	Orphaned(Uuid),
 }
 
+/// Binding tuple update carried by [`Change::PilotGateUpdated`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotBindingUpdate {
+	pub producer: String,
+	pub consumer: String,
+	pub tools_fingerprint: String,
+	pub destination: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
@@ -339,6 +349,22 @@ pub enum Change {
 	HoldReleased {
 		queue: String,
 		sign_in: bool,
+	},
+	/// Update durable Pilot Gate configuration, binding, pilot/verifier item
+	/// designations, or verification outcome fenced by `expected_config_generation`.
+	PilotGateUpdated {
+		queue: String,
+		expected_config_generation: u64,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		config: Option<crate::settlement::PilotGateConfig>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		binding: Option<PilotBindingUpdate>,
+		#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+		pilot_items: BTreeSet<String>,
+		#[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+		pilot_verifier_items: BTreeSet<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		verification: Option<crate::settlement::PilotVerificationOutcome>,
 	},
 	Stopped {
 		scope: Stop,

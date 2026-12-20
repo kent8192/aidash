@@ -341,6 +341,22 @@ pub struct TaintWaiver {
 	pub waived_at: DateTime<Utc>,
 }
 
+/// Immutable settled deliverable projection for Conductor final verification,
+/// usable without volatile Execution Pod scratch reads (#1344).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SettledDeliverableRef {
+	pub deliverable_id: DeliverableId,
+	pub kind: DeliverableKind,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub digest: Option<Sha256Digest>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub bytes: Option<u64>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub bindings: Vec<DeliverableBinding>,
+	pub tainted: bool,
+}
+
 /// Result of evaluating taint propagation inside a short write transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaintEvaluation {
@@ -806,6 +822,30 @@ impl LineageGraph {
 
 	pub fn confirmed_result(&self, message_id: Uuid) -> Option<&ConfirmedResult> {
 		self.confirmed_results.get(&message_id)
+	}
+
+	/// Resolve immutable settled Deliverable references directly from the lineage
+	/// graph so Conductor final verification can inspect durable bindings without
+	/// issuing volatile Execution Pod scratch reads (#1344, ADR 0238 Section 6).
+	pub fn resolve_settled_deliverable_references(
+		&self,
+		deliverable_ids: &[DeliverableId],
+	) -> Vec<SettledDeliverableRef> {
+		deliverable_ids
+			.iter()
+			.filter_map(|id| {
+				let produced = self.produced.get(id)?;
+				let bindings = self.bindings_for(*id).to_vec();
+				Some(SettledDeliverableRef {
+					deliverable_id: *id,
+					kind: produced.kind(),
+					digest: produced.digest().cloned(),
+					bytes: produced.bytes(),
+					bindings,
+					tainted: self.taints.values().any(|t| t.deliverable_id == *id),
+				})
+			})
+			.collect()
 	}
 
 	fn upstream_closure(&self, start: DeliverableId) -> BTreeSet<DeliverableId> {

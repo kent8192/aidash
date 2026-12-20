@@ -13,11 +13,10 @@ fn stale_read_finishes_with_an_actionable_refusal() {
 			may_have_run: true,
 		}))
 	};
-	assert!(matches!(
-		stale_read(outage(ExecutionPodErrorCode::StaleGeneration)),
-		Error::Conflict(message) if message.contains("STALE_TASK_POD_READ")
-			&& message.contains("published attachment")
-	));
+	let err = stale_read(outage(ExecutionPodErrorCode::StaleGeneration));
+	assert!(matches!(err, Error::StaleTaskPodRead));
+	assert!(err.to_string().contains("STALE_TASK_POD_READ"));
+	assert!(err.to_string().contains("published attachment"));
 	assert!(matches!(
 		stale_read(outage(ExecutionPodErrorCode::PodUnavailable)),
 		Error::Port(_)
@@ -886,7 +885,12 @@ async fn inspecting_another_task_cannot_restart_its_pod() {
 		*refusal.lock().unwrap() = 1;
 		let result = invoke(&mut scope, &run, "file_read", input.clone(), "read").await;
 		assert!(
-			matches!(&result, Err(Error::Conflict(message)) if message.contains("STALE_TASK_POD_READ")),
+			matches!(&result, Err(Error::StaleTaskPodRead))
+				&& result
+					.as_ref()
+					.unwrap_err()
+					.to_string()
+					.contains("STALE_TASK_POD_READ"),
 			"{result:?}"
 		);
 	}
@@ -1762,4 +1766,71 @@ async fn delete_only_apply_patch_requires_write_authority_during_storage_hold() 
 	)
 	.await;
 	assert!(matches!(err, Err(Error::Conflict(ref msg)) if msg == "RUN_NOT_ACTIVE"));
+}
+
+#[tokio::test]
+async fn stale_generation_settles_typed_and_conductor_resolves_immutable_deliverable_binding() {
+	use aidash_domain::settlement::{
+		AttemptId, BoundaryFailure, DeliverableBinding, DeliverableId, DeliverableKind,
+		LineageGraph, PlacementFailureCode, ProducedDeliverable, Sha256Digest,
+	};
+
+	let runtime = Arc::new(Runtime::default());
+	runtime.file("report.md", b"settled");
+	*runtime.stale.lock().unwrap() = 1;
+	let (mut scope, run, _) = invoke_fixture("file_read", json!({}));
+	scope.pod = Some(context(runtime.clone()));
+	let input = json!({"path":"report.md","task":Uuid::new_v4(),"representation":"metadata"});
+
+	// Invocation settles cleanly with typed StaleTaskPodRead instead of staying open.
+	let err = invoke(&mut scope, &run, "file_read", input, "final-check")
+		.await
+		.expect_err("stale placement must finish with typed error");
+	assert!(matches!(err, Error::StaleTaskPodRead));
+	assert!(err.to_string().contains("STALE_TASK_POD_READ"));
+	assert_eq!(
+		crate::settlement_mappers::map_application_error(&err),
+		BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
+	);
+	assert_eq!(runtime.calls(), ["file_manifest"]);
+
+	// Conductor resolves immutable settled DeliverableId + binding directly without scratch reads.
+	let mut graph = LineageGraph::new();
+	let deliverable_id = DeliverableId::new();
+	let digest = Sha256Digest::parse(&"c".repeat(64)).unwrap();
+	let produced = ProducedDeliverable::new(
+		deliverable_id,
+		AttemptId::new(),
+		"worker",
+		DeliverableKind::DriveFile,
+		Some(digest.clone()),
+		Some(7),
+	)
+	.unwrap();
+	graph.record_produced(produced).unwrap();
+	let drive_id = Uuid::new_v4();
+	graph
+		.record_binding(DeliverableBinding::DriveVersion {
+			deliverable_id,
+			drive_id,
+			version: 1,
+			normalized_path: "report.md".into(),
+			digest: digest.clone(),
+		})
+		.unwrap();
+
+	let resolved = graph.resolve_settled_deliverable_references(&[deliverable_id]);
+	assert_eq!(resolved.len(), 1);
+	assert_eq!(resolved[0].deliverable_id, deliverable_id);
+	assert_eq!(resolved[0].digest.as_ref(), Some(&digest));
+	assert!(!resolved[0].tainted);
+	assert!(matches!(
+		resolved[0].bindings.as_slice(),
+		[DeliverableBinding::DriveVersion {
+			drive_id: b_drive,
+			version: 1,
+			normalized_path,
+			..
+		}] if *b_drive == drive_id && normalized_path == "report.md"
+	));
 }

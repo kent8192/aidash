@@ -57,6 +57,12 @@ pub enum Error {
 	ProjectionRetired(String),
 	#[error("{0}")]
 	Conflict(String),
+	#[error(
+		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+	)]
+	StaleTaskPodRead,
+	#[error("{0}")]
+	RecipientInputLimit(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity")]
@@ -270,6 +276,7 @@ impl Error {
 				(StatusCode::FORBIDDEN, s.clone())
 			}
 			Self::Invalid(s) => (StatusCode::BAD_REQUEST, s.clone()),
+			Self::RecipientInputLimit(s) => (StatusCode::BAD_REQUEST, s.clone()),
 			Self::ToolRetry { message, .. }
 				if message == aidash_application::subnode_journal::SEQUENCE_CONFLICT =>
 			{
@@ -290,6 +297,7 @@ impl Error {
 				tracing::debug!(reason = s, "request conflicts with current state");
 				(StatusCode::CONFLICT, s.clone())
 			}
+			Self::StaleTaskPodRead => (StatusCode::CONFLICT, self.to_string()),
 			Self::TaskPodCapacityPending(pending) => (
 				StatusCode::SERVICE_UNAVAILABLE,
 				format!("TASK_POD_CAPACITY_PENDING: {}", pending.reason),
@@ -772,6 +780,8 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::Invalid(message) => Self::Invalid(message),
 			ApplicationError::InvalidDocument(violations) => Self::InvalidDocument(violations),
 			ApplicationError::Conflict(message) => Self::Conflict(message),
+			ApplicationError::StaleTaskPodRead => Self::StaleTaskPodRead,
+			ApplicationError::RecipientInputLimit(message) => Self::RecipientInputLimit(message),
 			ApplicationError::TaskPodCapacityPending(pending) => {
 				Self::TaskPodCapacityPending(pending)
 			}
@@ -1015,6 +1025,8 @@ impl From<Error> for aidash_application::Error {
 				aidash_domain::Error::ScratchSettings(refusal).into()
 			}
 			Error::Conflict(message) => Self::Conflict(message),
+			Error::StaleTaskPodRead => Self::StaleTaskPodRead,
+			Error::RecipientInputLimit(message) => Self::RecipientInputLimit(message),
 			Error::QueueLimit => Self::QueueLimit,
 			Error::TaskPodCapacityPending(pending) => Self::TaskPodCapacityPending(pending),
 			Error::PlacementContention(busy) => busy.into(),

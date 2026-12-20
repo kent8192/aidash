@@ -177,6 +177,14 @@ fn context_and_upstream_and_list_mappers_preserve_origins() {
 		BoundaryFailure::Provider(ProviderFailureCode::StreamInterrupted)
 	);
 	assert_eq!(
+		map_application_error(&Error::StaleTaskPodRead),
+		BoundaryFailure::Placement(PlacementFailureCode::StaleGeneration)
+	);
+	assert_eq!(
+		map_application_error(&Error::RecipientInputLimit("too small".into())),
+		BoundaryFailure::Context(ContextFailureCode::RecipientInputLimit)
+	);
+	assert_eq!(
 		Error::Forbidden(ForbiddenReason::ReadRecheckFailed).to_string(),
 		"forbidden"
 	);

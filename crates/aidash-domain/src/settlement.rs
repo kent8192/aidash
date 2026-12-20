@@ -19,8 +19,9 @@ pub use failure::{
 };
 pub use lineage::{
 	ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding, DeliverableId,
-	DeliverableKind, LineageGraph, ProducedDeliverable, TaintDispute, TaintEvaluation, TaintEvent,
-	TaintId, TaintRecord, TaintTarget, TaintTrigger, TaintWaiver, WaiverOperation,
+	DeliverableKind, LineageGraph, ProducedDeliverable, SettledDeliverableRef, TaintDispute,
+	TaintEvaluation, TaintEvent, TaintId, TaintRecord, TaintTarget, TaintTrigger, TaintWaiver,
+	WaiverOperation,
 };
 pub use pilot::{
 	ConsumerReceipt, DispatchRole, PilotClearance, PilotGateConfig, PilotInterventionReason,

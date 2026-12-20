@@ -31,6 +31,7 @@ impl State {
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
+			| PilotGateUpdated { queue, .. }
 			| Readmitted { queue, .. }
 			| JudgeLease { queue, .. }
 			| JudgeFailed { queue, .. }
@@ -261,7 +262,7 @@ impl State {
 				budget_refused,
 				..
 			} => {
-				if q.has_earlier_runnable_item(item) {
+				if q.has_earlier_runnable_item(item, now) {
 					return Err(Refusal::Invalid("Dispatch skipped an eligible item".into()));
 				}
 				// A correction with an ended Task must take a fresh slot. Its
@@ -343,13 +344,14 @@ impl State {
 				{
 					return Err(Refusal::StaleHolder);
 				}
-				// Readmission uses the same recorded window as a fresh start.
-				// The record itself identifies the correction being resumed.
-				if q.state.available_slots(DispatchAdmission {
-					budget_refused: false,
-					capacity_waiting: q.capacity_waiting,
-					now,
-				}) == 0 || q.has_earlier_runnable_item(item)
+				// Readmission uses the same recorded window and unified admission
+				// decision as a fresh start.
+				if !q.state.item_admitted(item, now)
+					|| q.state.available_slots(DispatchAdmission {
+						budget_refused: false,
+						capacity_waiting: q.capacity_waiting,
+						now,
+					}) == 0 || q.has_earlier_runnable_item(item, now)
 				{
 					return Err(Refusal::Invalid(
 						"Readmission must take the first eligible slot".into(),
@@ -731,6 +733,40 @@ impl State {
 					q.state.resume_after_outage();
 				}
 			}
+			PilotGateUpdated {
+				expected_config_generation,
+				config,
+				binding,
+				pilot_items,
+				pilot_verifier_items,
+				verification,
+				..
+			} => {
+				if q.state.pilot_gate.config_generation != *expected_config_generation {
+					return Err(Refusal::StaleHolder);
+				}
+				let mut config_changed = false;
+				if let Some(cfg) = config {
+					config_changed |= q.state.update_pilot_config(*cfg);
+				}
+				if let Some(b) = binding {
+					config_changed |= q.state.update_pilot_binding(
+						b.producer.clone(),
+						b.consumer.clone(),
+						b.tools_fingerprint.clone(),
+						b.destination.clone(),
+					);
+				}
+				for id in pilot_items {
+					q.state.designate_pilot_item(id.clone());
+				}
+				for id in pilot_verifier_items {
+					q.state.designate_pilot_verifier_item(id.clone());
+				}
+				if !config_changed && let Some(outcome) = verification {
+					q.state.record_pilot_verification(outcome.clone());
+				}
+			}
 			_ => return Err(Refusal::UnknownQueue),
 		}
 		Ok((vec![], vec![]))
@@ -891,8 +927,9 @@ impl Queue {
 	}
 
 	/// Corrections become runnable when the pending delivery reaches the
-	/// Journal. They compete with fresh items in the same item ID order.
-	fn has_earlier_runnable_item(&self, item: &str) -> bool {
+	/// Journal. They compete with fresh items in the same item ID order,
+	/// filtered by the unified Pilot Gate / Breaker admission decision.
+	fn has_earlier_runnable_item(&self, item: &str, now: DateTime<Utc>) -> bool {
 		self.state
 			.items
 			.values()
@@ -901,6 +938,7 @@ impl Queue {
 				i.status == QueueItemStatus::Pending
 					&& !i.judgment_hold
 					&& (!i.awaiting_correction || self.correction_ready(&i.item_id))
+					&& self.state.item_admitted(&i.item_id, now)
 			})
 	}
 }

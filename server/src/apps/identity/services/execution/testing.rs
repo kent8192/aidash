@@ -320,6 +320,55 @@ pub async fn work_queue_evaluation_pass(
 	conductor::work_queues::evaluation_pass_at(f, now).await
 }
 
+/// Record an explicit Pilot Gate waiver bound to the queue's live
+/// `config_generation` so scaling/breaker E2E fixtures with >10 items can
+/// exercise bulk concurrency without disabling Pilot Gate in production.
+#[doc(hidden)]
+pub async fn waive_pilot_gate_for_test(
+	f: &Federation,
+	root_thread_id: Uuid,
+	queue_name: &str,
+	reason: &str,
+) -> Result<()> {
+	let reason = aidash_domain::settlement::NonEmptyReason::parse(reason)?;
+	let scope = aidash_application::tenancy::TenancyScope::tenant("acme")?;
+	let mut tx = f.store.pool.begin(&scope).await?;
+	let mut saved = conductor::journal::read(&mut *tx, root_thread_id)
+		.await?
+		.ok_or_else(|| Error::NotFound("Conducted Card not found".into()))?;
+	let expected_config_generation = saved
+		.state
+		.queues
+		.get(queue_name)
+		.ok_or_else(|| Error::NotFound("Work Queue not found".into()))?
+		.state
+		.pilot_gate
+		.config_generation;
+	saved
+		.change(
+			&mut *tx,
+			aidash_domain::topology::journal::Change::PilotGateUpdated {
+				queue: queue_name.to_owned(),
+				expected_config_generation,
+				config: None,
+				binding: None,
+				pilot_items: std::collections::BTreeSet::new(),
+				pilot_verifier_items: std::collections::BTreeSet::new(),
+				verification: Some(
+					aidash_domain::settlement::PilotVerificationOutcome::ExplicitWaiver {
+						config_generation: expected_config_generation,
+						waived_by: "test-fixture".into(),
+						reason,
+					},
+				),
+			},
+			format!("pilot-waive-test:{queue_name}:g{expected_config_generation}"),
+		)
+		.await?;
+	tx.commit().await?;
+	Ok(())
+}
+
 /// Settle ready Work Queue items on `root_thread_id` directly so E2E tests
 /// can inspect the typed `Result` returned by the Goal Judge settlement path.
 /// Not a production entry point: no route calls it.

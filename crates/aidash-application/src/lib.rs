@@ -95,6 +95,12 @@ pub enum Error {
 	InvalidDocument(Vec<aidash_domain::topology::Violation>),
 	#[error("{0}")]
 	Conflict(String),
+	#[error(
+		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
+	)]
+	StaleTaskPodRead,
+	#[error("{0}")]
+	RecipientInputLimit(String),
 	#[error("QUEUE_LIMIT")]
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity: {}", .0.reason)]

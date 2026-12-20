@@ -10,8 +10,9 @@ use aidash_domain::{
 	deliverable::DriveVersionRef,
 	settlement::{
 		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding,
-		DeliverableId, LineageGraph, NonEmptyReason, ProducedDeliverable, TaintDispute,
-		TaintEvaluation, TaintEvent, TaintRecord, TaintTarget, TaintWaiver, WaiverOperation,
+		DeliverableId, LineageGraph, NonEmptyReason, ProducedDeliverable, SettledDeliverableRef,
+		Sha256Digest, TaintDispute, TaintEvaluation, TaintEvent, TaintRecord, TaintTarget,
+		TaintTrigger, TaintWaiver, WaiverOperation,
 	},
 };
 use async_trait::async_trait;
@@ -438,6 +439,57 @@ pub(crate) async fn apply_replace_in(
 		.await?;
 	}
 	Ok(created)
+}
+
+/// Record a confirmed SHA-256 digest mismatch taint against one
+/// [`DeliverableId`] idempotently by `source_event_id` (ADR 0238 Section 4).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_digest_mismatch_taint_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root_task_id: Uuid,
+	source_event_id: Uuid,
+	deliverable_id: DeliverableId,
+	expected: Sha256Digest,
+	observed: Sha256Digest,
+	reason: &NonEmptyReason,
+	recorded_at: DateTime<Utc>,
+) -> Result<TaintRecord> {
+	let mut graph = load_graph_in(tx, tenant, root_task_id).await?;
+	let record = graph.record_taint(TaintEvent {
+		source_event_id,
+		deliverable_id,
+		trigger: TaintTrigger::ConfirmedDigestMismatch { expected, observed },
+		reason: reason.clone(),
+		recorded_at,
+	})?;
+	let payload = serde_json::to_value(&record)?;
+	append_event_in(
+		tx,
+		tenant,
+		root_task_id,
+		KIND_TAINT,
+		record.source_event_id,
+		Some(record.deliverable_id),
+		payload,
+	)
+	.await?;
+	Ok(record)
+}
+
+/// Resolve immutable settled Deliverable references directly from
+/// `workspace_deliverable_lineage_events` without volatile scratch reads (#1344).
+pub(crate) async fn resolve_settled_deliverable_refs_in(
+	tx: &mut dyn TransactionExecutor,
+	tenant: &str,
+	root_task_id: Uuid,
+	deliverable_ids: &[DeliverableId],
+) -> Result<Vec<SettledDeliverableRef>> {
+	if deliverable_ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	let graph = load_graph_in(tx, tenant, root_task_id).await?;
+	Ok(graph.resolve_settled_deliverable_references(deliverable_ids))
 }
 
 /// Find every `root_task_id` in `tenant` that carries a matching Drive version

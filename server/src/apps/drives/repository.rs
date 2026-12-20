@@ -295,6 +295,21 @@ pub(super) async fn find_file(
 	Ok(Some(entry))
 }
 
+/// Authorize reading a specific Drive file under the caller's live `Access`
+/// scope and return its content digest without holding a DB transaction across
+/// BlobStore I/O (ADR 0238 Section 4).
+pub(crate) async fn authorize_drive_file_digest(
+	access: &mut Access,
+	node: &NodeName,
+	path: &str,
+	version: Option<i64>,
+) -> Result<Option<String>> {
+	let (drive, grant) = drive(access, node, false).await?;
+	Ok(find_file(access, &drive, &grant, path, version)
+		.await?
+		.map(|entry| entry.file.digest))
+}
+
 pub(super) async fn versions(
 	tx: &mut dyn TransactionExecutor,
 	drive: &Drive,

@@ -558,10 +558,7 @@ impl PodAdmission for InspectionOnly {
 }
 
 fn stale_task_read() -> Error {
-	Error::Conflict(
-		"STALE_TASK_POD_READ: Task Pod placement changed. Submit a new file read or search to resolve the current placement, or verify the published attachment in its Thread."
-			.into(),
-	)
+	Error::StaleTaskPodRead
 }
 
 /// A stale fenced read has no effects to recover. Finish this invocation

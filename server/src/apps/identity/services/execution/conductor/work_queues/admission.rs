@@ -73,16 +73,24 @@ pub(super) async fn can_start(
 	))
 }
 
-fn runnable(queue: &WorkQueueRuntime) -> usize {
-	queue.state.runnable_count_with_corrections(|id| {
-		queue.executions.get(id).is_some_and(|exec| {
-			exec.phase == super::ItemPhase::WaitingForCorrection && !exec.pending_notices.is_empty()
-		})
-	})
+fn runnable_at(queue: &WorkQueueRuntime, now: DateTime<Utc>) -> usize {
+	queue.state.runnable_count_with_corrections_at(
+		|id| {
+			queue.executions.get(id).is_some_and(|exec| {
+				exec.phase == super::ItemPhase::WaitingForCorrection
+					&& !exec.pending_notices.is_empty()
+			})
+		},
+		now,
+	)
+}
+
+pub(super) fn has_work_at(queue: &WorkQueueRuntime, now: DateTime<Utc>) -> bool {
+	!queue.capacity_waiting && !queue.state.window_full() && runnable_at(queue, now) > 0
 }
 
 pub(super) fn has_work(queue: &WorkQueueRuntime) -> bool {
-	!queue.capacity_waiting && !queue.state.window_full() && runnable(queue) > 0
+	has_work_at(queue, Utc::now())
 }
 
 /// Collect the streams touched by one tool or Duty. A Task Plan can
@@ -283,7 +291,7 @@ impl Turn {
 						.queues
 						.values()
 						.filter(|q| !q.capacity_waiting && !q.state.window_full())
-						.map(runnable)
+						.map(|q| runnable_at(q, now))
 						.sum();
 					return Ok(Some((queue, remaining)));
 				}

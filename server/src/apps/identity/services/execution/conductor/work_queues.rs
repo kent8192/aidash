@@ -15,6 +15,8 @@ mod files;
 pub(crate) mod judge;
 #[path = "work_queues/outbox.rs"]
 pub(crate) mod outbox;
+#[path = "work_queues/pilot.rs"]
+pub(crate) mod pilot;
 #[path = "work_queues/readings.rs"]
 mod readings;
 #[path = "work_queues/recipient.rs"]
@@ -1372,6 +1374,38 @@ pub(super) async fn enqueue_pass_notices(
 			.ok_or_else(|| Error::Internal("Missing admitted pass execution".into()))?;
 		emit_queue_gauges(&queue_rt.state);
 		if let Some(link) = &source_link
+			&& let (Some(from_queue), Some(from_item)) = (&link.from_queue, &link.from_item_id)
+			&& state.runtime.queues.get(from_queue).is_some_and(|src_q| {
+				src_q.state.is_pilot_item(from_item)
+					&& !matches!(
+						src_q.state.pilot_gate.verification,
+						aidash_domain::settlement::PilotVerificationOutcome::Verified { .. }
+							| aidash_domain::settlement::PilotVerificationOutcome::ExplicitWaiver { .. }
+					)
+			}) {
+			let expected_gen = state.state.queues[&queue_name]
+				.state
+				.pilot_gate
+				.config_generation;
+			state
+				.change_in(
+					store,
+					tx,
+					JournalChange::PilotGateUpdated {
+						queue: queue_name.clone(),
+						expected_config_generation: expected_gen,
+						config: None,
+						binding: None,
+						pilot_items: BTreeSet::new(),
+						pilot_verifier_items: BTreeSet::from([item_id.clone()]),
+						verification: None,
+					},
+					format!("pilot-verifier:{queue_name}:{item_id}:{expected_gen}"),
+				)
+				.await?;
+			sync_queue(state, &queue_name)?;
+		}
+		if let Some(link) = &source_link
 			&& let Some(stream) = &state.stream
 			&& let Some(root_task_id) =
 				crate::apps::workspaces::repositories::lineage::owning_root_task_id_of_thread_in(
@@ -1783,7 +1817,7 @@ async fn dispatch_queue_batch_at(
 		.runtime
 		.queues
 		.get(queue_name)
-		.is_some_and(admission::has_work);
+		.is_some_and(|q| admission::has_work_at(q, now));
 	if !wants_items
 		|| state.runtime.stopped.is_some()
 		|| state.state.stopped.is_some()
@@ -3558,9 +3592,15 @@ pub(crate) async fn fail_item_in_tx(
 	.await?;
 
 	if let Some(conductor) = state.runtime.conductor {
+		let is_pilot = state
+			.runtime
+			.queues
+			.get(queue_name)
+			.is_some_and(|q| q.state.is_pilot_item(item_id));
 		let key = item_notice_key(root_thread_id, queue_name, item_id, "wq-item-fail", 0);
+		let kind = if is_pilot { " pilot item" } else { " item" };
 		let msg = format!(
-			"Work Queue {:?} item {:?} failed (no result produced): {}",
+			"Work Queue {:?}{kind} {:?} failed (no result produced): {}",
 			queue_name, item_id, reason
 		);
 		notify_run_caused(store, tx, conductor, &msg, key, state.cause()).await?;
@@ -6438,6 +6478,42 @@ async fn settle_in_tx_inner(
 				cancelled_items,
 			)
 		};
+		let (pilot_status, pilot_detail) = match &outcome {
+			ItemOutcome::Completed {
+				fold_conflict: None,
+				..
+			} => (
+				"completed",
+				"Pilot item settled; ready for consumer verification.",
+			),
+			ItemOutcome::Completed {
+				fold_conflict: Some(detail),
+				..
+			} => ("fold_conflict", detail.as_str()),
+			ItemOutcome::LogicalFailure { error } | ItemOutcome::TransientFailure { error } => {
+				("failed", error.as_str())
+			}
+			ItemOutcome::AcpSignInRequired { .. } => {
+				("waiting_sign_in", "External Agent requires sign-in.")
+			}
+			ItemOutcome::AcpAllowanceExhausted { reason, .. } => {
+				("waiting_outage", reason.as_str())
+			}
+			ItemOutcome::AcpUnknownDisconnect { detail } => {
+				("needs_reconciliation", detail.as_str())
+			}
+		};
+		pilot::notify_pilot_progress_if_needed(
+			store,
+			tx,
+			&state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			pilot_status,
+			pilot_detail,
+		)
+		.await?;
 		let mut waves = Vec::new();
 		if let Some(manifest) = decision.wave_completed {
 			waves.push((item_id, manifest));
@@ -6758,6 +6834,42 @@ async fn settle_in_tx_inner(
 			waits::clear(tx, task.id).await?;
 			return Ok(());
 		}
+		let pilot_status_label = match &outcome {
+			ItemOutcome::Completed {
+				fold_conflict: None,
+				..
+			} => "completed",
+			ItemOutcome::Completed {
+				fold_conflict: Some(_),
+				..
+			} => "fold_conflict",
+			ItemOutcome::LogicalFailure { .. } | ItemOutcome::TransientFailure { .. } => "failed",
+			ItemOutcome::AcpSignInRequired { .. } => "waiting_sign_in",
+			ItemOutcome::AcpAllowanceExhausted { .. } => "waiting_outage",
+			ItemOutcome::AcpUnknownDisconnect { .. } => "needs_reconciliation",
+		};
+		let pilot_detail = fail_msg
+			.as_deref()
+			.or(conflict_msg.as_deref())
+			.unwrap_or("Pilot item settled; ready for consumer verification.");
+		pilot::notify_pilot_progress_if_needed(
+			store,
+			tx,
+			&state,
+			root_thread_id,
+			&queue_name,
+			&item_id,
+			pilot_status_label,
+			pilot_detail,
+		)
+		.await?;
+		let queue_rt = state
+			.runtime
+			.queues
+			.get_mut(&queue_name)
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let fallback_doc = state.document.clone();
 		let (cross_queue, held_outside, pinned_doc) = queue_rt
 			.update_progress(&item_id, |prog| {
