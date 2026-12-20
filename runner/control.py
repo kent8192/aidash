@@ -6,6 +6,7 @@ from operation UUIDs; recovery observes those objects and never recreates a
 missing object after acceptance. No shell command runs on the controller host.
 """
 import base64
+from contextlib import contextmanager
 from datetime import datetime
 import fcntl
 import hashlib
@@ -56,7 +57,22 @@ ADMISSION_RETRY_MAX_SECONDS = 300
 OUTPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # The collector returns at most this much of a file per read.
 OUTPUT_PART = 4194304
-# The sandbox image's runner/probe.py must emit exactly this evidence contract.
+# Both image generations implement the same evidence contract. A successful
+# local TCP connection is the positive control for the image's denied connects.
+PROBE_BOOTSTRAP = """
+import resource, runpy, socket, sys
+from pathlib import Path
+
+limit = int(sys.argv.pop())
+resource.setrlimit(resource.RLIMIT_NPROC, (limit, limit))
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 0))
+    listener.listen(1)
+    with socket.create_connection(listener.getsockname(), timeout=2):
+        listener.accept()[0].close()
+probe = Path('/opt/aidash/admission_probe.py')
+runpy.run_path(str(probe if probe.exists() else probe.with_name('probe.py')), run_name='__main__')
+"""
 PROBE_PROTOCOL = "aidash-admission-probe/2"
 ALLOCATION_OBSERVATION_ATTEMPTS = 5
 STOP_WATCH_SECONDS = 1800
@@ -155,7 +171,7 @@ class ActivityAggregate:
 
 class Runner(AllocationJournal):
     # Set once the startup isolation proof passes. Without it the Runner takes
-    # no new work and restarts nothing it recovered; stops and status still work.
+    # no new work. Dispatched commands retain their watchers and stop paths.
     proven = False
     _pending_admission_probe = None
 
@@ -183,9 +199,7 @@ class Runner(AllocationJournal):
             execution_config.update(supplied)
         execution_config['node_guard_enabled'] = bool(config.get('node_guard'))
         self.execution_pods = ExecutionPodController(self, execution_config)
-        self.admission_operation = None
-        # Seeded by recover(), the final startup scan; until then only the
-        # operations saved during startup are tracked, and nothing serves it yet.
+        # Seeded by recover() before requests are served.
         self.aggregate = ActivityAggregate()
 
         identity_path = self.root / "instance"
@@ -209,33 +223,7 @@ class Runner(AllocationJournal):
         for key in ('KUBERNETES_SERVICE_HOST', 'KUBERNETES_SERVICE_PORT'):
             if key in os.environ:
                 self.environment[key] = os.environ[key]
-        runtime = self.kube_json(["get", "runtimeclass", config["runtime_class"], "-o", "json"])
-        if runtime["handler"] != "runsc":
-            raise ValueError("verified runsc runtime class required")
-        self.ensure_network_policy()
-        self.ensure_v2_network_policy()
-        self.verified = False
-        self.python_verified = False
-        self.probe = None
-        # Existing journals contain untrusted work too. Re-prove the current
-        # isolation boundary before any recovery thread can execute that work.
-        # A failed proof refuses new work (the health report says unverified)
-        # and starts no recovery, but it must not stop the Runner watching the
-        # commands it already tracks. Execution Pod commands outlive a restart,
-        # and a crash loop here would leave nobody to deliver their stops (#722).
-        proof_failure = None
-        try:
-            self.verify_isolation()
-            if self.config.get("node_guard"):
-                self.verify_freeze()
-            self.proven = True
-        except Exception as failure:
-            # A proof that stopped half way proves nothing: the health report
-            # must not say verified because only the first step passed.
-            self.verified = self.python_verified = False
-            self.probe = None
-            proof_failure = str(failure) or type(failure).__name__
-            log.warning(f"Deployment Administrator: isolation proof failed, so new work is refused: {proof_failure}")
+        self.verify_admission()
         try:
             self.retire_admission_probes()
         except Exception as failure:
@@ -252,13 +240,30 @@ class Runner(AllocationJournal):
             self.activate_execution_pods()
             if self.execution_pods.config.get('enabled') and not self.execution_pods.admitted:
                 threading.Thread(target=self.retry_task_admission, daemon=True).start()
-        else:
-            # Execution Pods stay unadmitted: commands already running are watched, none are accepted.
-            self.execution_pods.admission_error = 'Runner isolation proof failed: ' + proof_failure
         self.task_pods.start_monitor()
         threading.Thread(target=self.allocation_loop, daemon=True).start()
         threading.Thread(target=self.uncertain_output_loop, daemon=True).start()
         threading.Thread(target=self.reader_sweep_loop, daemon=True).start()
+
+    def verify_admission(self):
+        """Revoke both profiles before checking the shared isolation boundary."""
+        self.execution_pods.admitted = False
+        self.proven = self.verified = self.python_verified = False
+        self.probe = None
+        try:
+            runtime = self.kube_json(["get", "runtimeclass", self.config["runtime_class"], "-o", "json"])
+            if runtime["handler"] != "runsc":
+                raise ValueError("verified runsc runtime class required")
+            self.ensure_network_policy()
+            self.ensure_v2_network_policy()
+            report = self.verify_isolation()
+            self.verify_freeze()
+            self.probe = report
+            self.proven = self.verified = self.python_verified = True
+        except Exception as failure:
+            detail = str(failure) or type(failure).__name__
+            self.execution_pods.admission_error = 'Runner isolation proof failed: ' + detail
+            log.warning(f"Deployment Administrator: isolation proof failed, so new work is refused: {detail}")
 
     def operation_files(self):
         for path in self.root.glob("*.json"):
@@ -269,15 +274,14 @@ class Runner(AllocationJournal):
         """Seed the activity aggregate and resume interrupted work in one journal
         scan at startup, never per request. Each record is tracked before its work
         restarts, so no later update of it can be overwritten by this read. Without
-        an isolation proof nothing restarts, yet the aggregate is still seeded: an
-        idle stop must not take the Runner down with that work in flight."""
+        a proof, supervise dispatched writers but never publish a new command."""
         for path in self.operation_files():
             record = json.loads(path.read_bytes())
             with self.lock:
                 self.aggregate.track(path.stem, record)
             if record.get('output_harvested') and record['status'] in TERMINAL:
                 self.allocation_harvested(record, idle=record['status'] != 'uncertain' and record.get('writer_frozen') is True)
-            if resume and record["status"] not in TERMINAL and record["status"] != "awaiting_files":
+            if (resume or record.get("executed")) and record["status"] not in TERMINAL and record["status"] != "awaiting_files":
                 self.start(record["operation_id"])
 
     def reader_sweep_loop(self):
@@ -354,36 +358,87 @@ class Runner(AllocationJournal):
             except Exception as error:
                 log.warning(f"Uncertain output recovery {path.stem}: {error}")
 
+    @contextmanager
+    def admission_pod(self, command, *, writer=False):
+        # node_guard binds execution containers by the operation- name prefix,
+        # pinned image, Pod UID and container ID. No operation journal is created.
+        name = self.pod_name(str(uuid.uuid4()))
+        area = str(uuid.uuid4())
+        profile = self.config
+        limits = {"cpu": str(profile["cpu"]), "memory": str(profile["memory_bytes"])}
+        volumes = [("work", "/work", profile["working_bytes"]), ("temp", "/tmp", profile["temporary_bytes"])]
+        worker = {
+            "name": "execution", "image": profile["image"], "command": command,
+            "securityContext": {"runAsNonRoot": True, "runAsUser": 10000, "runAsGroup": 10000,
+                                "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                "capabilities": {"drop": ["ALL"]}, "seccompProfile": {"type": "RuntimeDefault"}},
+            "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}, "limits": limits},
+            "volumeMounts": [{"name": key, "mountPath": path} for key, path, _ in volumes]}
+        if writer:
+            worker["readinessProbe"] = {"exec": {"command": ["test", "-s", "/work/tick"]}, "periodSeconds": 1}
+        manifest = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": name, "labels": {"aidash-sandbox": "true", "aidash-area": area}},
+            "spec": {"runtimeClassName": profile["runtime_class"], "restartPolicy": "Never",
+                     "activeDeadlineSeconds": 150, "terminationGracePeriodSeconds": 1,
+                     "automountServiceAccountToken": False, "enableServiceLinks": False,
+                     "hostNetwork": False, "hostPID": False, "hostIPC": False,
+                     "dnsPolicy": "None", "dnsConfig": {"nameservers": ["127.0.0.1"]},
+                     "nodeSelector": profile.get("node_selector", {}), "tolerations": profile.get("tolerations", []),
+                     "securityContext": {"fsGroup": 10000}, "resources": {"limits": limits},
+                     "containers": [worker], "volumes": [
+                         {"name": key, "emptyDir": {"medium": "Memory", "sizeLimit": str(size)}}
+                         for key, _, size in volumes]}}
+        try:
+            created = self.kube_json(["create", "-f", "-", "-o", "json"], json.dumps(manifest).encode())
+            self.kube(["wait", "--for=condition=Ready", "pod/" + name, "--timeout=60s"], timeout=70)
+            pod = self.kube_json(["get", "pod", name, "-o", "json"])
+            if (pod["metadata"]["uid"] != created["metadata"]["uid"]
+                    or pod["spec"]["runtimeClassName"] != profile["runtime_class"]
+                    or [c["image"] for c in pod["spec"]["containers"]] != [profile["image"]]):
+                raise RuntimeError("admission Pod identity changed")
+            status = next(s for s in pod["status"]["containerStatuses"] if s["name"] == "execution")
+            binding = dict(area_id=area, epoch=1, pod_uid=pod["metadata"]["uid"],
+                           container_id=status["containerID"].split("://", 1)[1],
+                           cluster_node=pod["spec"]["nodeName"], image=profile["image"])
+            try:
+                yield name, binding
+            finally:
+                if self.guard(binding, "terminate").get("termination_confirmed") is not True:
+                    raise RuntimeError("admission Pod termination unconfirmed")
+        finally:
+            self.kube(["delete", "pod", name, "--ignore-not-found", "--wait=true", "--timeout=60s"], timeout=70)
+
     def verify_isolation(self):
-        operation = str(uuid.uuid4())
-        self.admission_operation = operation
-        self.accept({"operation_id": operation, "area_id": str(uuid.uuid4()), "epoch": 1,
-                     "digest": "immutable-admission-probe/3", "kind": "shell", "code": f"python -I /opt/aidash/probe.py {self.config['working_bytes']} {self.config['temporary_bytes']}",
-                     "seconds": 30, "files": []}, admission_probe=True)
-        deadline = time.monotonic() + 150
-        while time.monotonic() < deadline:
-            record = self.get(operation)
-            if record["status"] in TERMINAL:
-                if record["status"] != "completed":
-                    raise RuntimeError("isolation probe failed: " + str(record.get("error")))
-                report = json.loads(base64.b64decode(record["stdout"]))
-                if report.get("protocol") != PROBE_PROTOCOL:
-                    raise RuntimeError(f"sandbox image admission probe is not {PROBE_PROTOCOL}; rebuild it from a compatible source")
-                if ("gvisor" not in report["kernel"].lower() or report["uid"] == 0
-                        or report["process_limit"] != self.config["processes"]
-                        or report.get('guest_capacity_verified') != max(1, self.config['processes'] - 16)
-                        or record['resource_evidence']['host_tasks'] != self.config.get('host_tasks', 512)
-                        or record['resource_evidence']['processes'] != self.config['processes']
-                        or not isinstance(report.get("physical_page_size"), int)
-                        or report["physical_page_size"] <= 0
-                        or not all(report["egress_denied"].values())):
-                    raise RuntimeError("isolation evidence does not match the execution profile")
-                self.verified = True
-                self.probe = dict(report, resources=record['resource_evidence'])
-                self.admission_operation = None
-                return
-            time.sleep(0.2)
-        raise RuntimeError("isolation probe did not finish")
+        from node_guard import filesystem_capacity
+
+        profile = self.config
+        limits = {key: profile[key] for key in ("cpu", "memory_bytes", "processes", "working_bytes", "temporary_bytes")}
+        limits["host_tasks"] = profile.get("host_tasks", 512)
+        with self.admission_pod(["python", "-I", "-c", "import time; time.sleep(150)"]) as (name, binding):
+            resources = self.guard(binding, "limits", **limits)
+            # Start the fork burst only after the guard has installed pids.max.
+            result = self.kube(["exec", name, "-c", "execution", "--", "python", "-I", "-c", PROBE_BOOTSTRAP,
+                                str(limits["working_bytes"]), str(limits["temporary_bytes"]), str(limits["processes"])])
+            report = json.loads(result.stdout)
+            if report.get("protocol") != PROBE_PROTOCOL:
+                raise RuntimeError(f"sandbox image admission probe is not {PROBE_PROTOCOL}; rebuild it from a compatible source")
+            page = report.get("physical_page_size")
+            expected = dict(limits, swap_bytes=0)
+            for key in ("working_bytes", "temporary_bytes"):
+                expected[key] = filesystem_capacity(limits[key], page)
+            if ("gvisor" not in report["kernel"].lower() or report["uid"] != 10000
+                    or page & (page - 1)
+                    or any(value is not True for value in report["egress_denied"].values())
+                    or report["process_limit"] != limits["processes"]
+                    or report.get("guest_capacity_verified") != max(1, limits["processes"] - 16)
+                    or any(resources.get(key) != value for key, value in expected.items())
+                    or any(report.get(key) is not True for key in (
+                        "fork_denied", "service_account_absent", "host_sockets_absent", "root_read_only"))
+                    or any(report["disk_enforced"].get(key) is not True for key in ("/work", "/tmp"))
+                    or any(report["egress_denied"].get(key) is not True for key in ("1.1.1.1", "169.254.169.254"))):
+                raise RuntimeError("isolation evidence does not match the execution profile")
+        return dict(report, resources=resources)
 
     def retire_admission_probes(self):
         """A startup probe that failed before termination was confirmed stays
@@ -404,32 +459,22 @@ class Runner(AllocationJournal):
                 self.update(operation, termination_confirmed=True)
 
     def verify_freeze(self):
-        operation = str(uuid.uuid4())
-        record = {"operation_id": operation, "area_id": str(uuid.uuid4()), "epoch": 1,
-                  "wire_digest": "freeze-admission-probe/1",
-                  "request": {"kind": "python", "files": []}, "admission_probe": True}
-        manifest = self.manifest(record)
-        manifest["spec"]["containers"][0]["command"] = ["python", "-u", "-c", "import time; from pathlib import Path\nwhile True: Path('/work/tick').write_text(str(time.monotonic())); time.sleep(.01)"]
-        self.kube(["create", "-f", "-"], json.dumps(manifest).encode())
-        stopped = False
-        try:
-            self.kube(["wait", "--for=condition=Ready", "pod/" + self.pod_name(operation), "--timeout=60s"], timeout=70)
-            pod = self.pod(operation)
-            status = next(s for s in pod["status"]["containerStatuses"] if s["name"] == "execution")
-            record.update(pod_uid=pod["metadata"]["uid"], container_id=status["containerID"].split("://", 1)[1],
-                          cluster_node=pod['spec']['nodeName'], image=self.config['image'])
-            self.guard(record, "freeze", idle_seconds=30)
-            first = self.guard(record, "read", path="tick", offset=0)
+        writer = """
+import os, time
+while True:
+    with open('/work/next', 'w') as tick:
+        tick.write(str(time.monotonic_ns()))
+    os.replace('/work/next', '/work/tick')
+    time.sleep(.01)
+"""
+        with self.admission_pod(["python", "-I", "-c", writer], writer=True) as (_, binding):
+            if self.guard(binding, "freeze", idle_seconds=30).get("writer_frozen") is not True:
+                raise RuntimeError("writer freeze unconfirmed")
+            first = self.guard(binding, "read", path="tick", offset=0)["data"]
             time.sleep(.3)
-            second = self.guard(record, "read", path="tick", offset=0)
-            if first != second:
+            second = self.guard(binding, "read", path="tick", offset=0)["data"]
+            if not base64.b64decode(first, validate=True).isdigit() or first != second:
                 raise RuntimeError("gVisor freeze did not stop the writer")
-            self.guard(record, "terminate")
-            stopped = True
-            self.python_verified = True
-        finally:
-            self.kube(["delete", "pod", self.pod_name(operation), "--wait=false"] +
-                      (["--force", "--grace-period=0"] if stopped else []), check=False)
 
     @staticmethod
     def prepare_helper_exec(arguments):
@@ -542,6 +587,8 @@ class Runner(AllocationJournal):
         delay = ADMISSION_RETRY_SECONDS
         while self.execution_pods.config.get('enabled') and not self.execution_pods.admitted:
             time.sleep(delay)
+            if not self.proven:
+                return
             self.activate_execution_pods()
             delay = (ADMISSION_RETRY_SECONDS if self.task_admission_waiting
                      else min(delay * 2, ADMISSION_RETRY_MAX_SECONDS))
@@ -565,6 +612,9 @@ class Runner(AllocationJournal):
         config = self.execution_pods.config
         if not config.get('enabled'):
             self.execution_pods.admission_error = 'Execution Pods are disabled'
+            return
+        self.execution_pods.admitted = False
+        if not self.proven:
             return
         from task_layer import EMPTY_MANIFEST
         from task_pods import allocation_key, select_image_source
@@ -626,7 +676,7 @@ class Runner(AllocationJournal):
             if attempt < 2:
                 time.sleep(10)
         self.task_admission_waiting = cache_full
-        self.execution_pods.admitted = error is None
+        self.execution_pods.admitted = self.proven and error is None
         self.execution_pods.admission_error = error
         if error:
             log.warning('Execution Pod admission failed: ' + error)
@@ -668,15 +718,15 @@ class Runner(AllocationJournal):
         snapshot['runner_instance'] = self.instance
         return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
 
-    def accept(self, request, admission_probe=False):
-        if not self.proven and not admission_probe:
+    def accept(self, request):
+        if not self.proven:
             raise Rejected(503, "runner isolation is not proven; new work is refused")
         kind = request.get("kind")
         optional = ({"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
                     | ({"outputs", "work_units", "release_on_ack"} if kind == "shell" else set()))
         if set(request) - optional != {"operation_id", "area_id", "epoch", "digest", "kind", "code", "seconds", "files"}:
             raise Rejected(400, "invalid runner contract")
-        if not admission_probe and (not isinstance(request.get("usage_tenant"), str) or not request["usage_tenant"] or len(request["usage_tenant"].encode()) > 255):
+        if (not isinstance(request.get("usage_tenant"), str) or not request["usage_tenant"] or len(request["usage_tenant"].encode()) > 255):
             raise Rejected(400, "native allocation usage context required")
         operation, area = identity(request["operation_id"]), identity(request["area_id"])
         if kind == "journal" and request.get("runner_instance") != self.instance:
@@ -789,9 +839,6 @@ class Runner(AllocationJournal):
                       "termination_confirmed": False, "stdout": "", "truncated": False,
                       "files": [], "error": None, "executed": False,
                       "release_on_ack": request.get("release_on_ack") is True}
-            # Only verify_isolation sets this; no request field can claim it.
-            if admission_probe:
-                record["admission_probe"] = True
             if request["kind"] == "journal":
                 record["session_id"] = sid
                 if session:
@@ -1385,7 +1432,7 @@ class Runner(AllocationJournal):
         if not record.get('executed'):
             limits = self.guard(record, 'limits', **self.execution_limits(record))
             self.update(operation, resource_evidence=limits)
-        if pod_operation == operation and not record.get("hydrated"):
+        if self.proven and pod_operation == operation and not record.get("hydrated"):
             prepared = json.loads(self.exec_collector(pod_operation, ["prepared"]).stdout)
             if prepared["digest"] is None:
                 for file in record["request"]["files"]:
@@ -1404,14 +1451,16 @@ class Runner(AllocationJournal):
             elif prepared["digest"] != record["request"]["digest"]:
                 raise StartupIdentityMismatch("Python input identity changed")
             record = self.update(operation, hydrated=True)
-        elif not cold and record["request"]["kind"] == "journal" and not record.get("journal_refreshed"):
+        elif self.proven and not cold and record["request"]["kind"] == "journal" and not record.get("journal_refreshed"):
             # Only the dedicated Journal mount may change while this heap is frozen.
             # A cold session hydrated its export at startup, and its kernel runs.
             self.refresh_journal(record, pod_operation)
             record = self.update(operation, journal_refreshed=True)
         record = self.update(operation, executed=True, status=record.get('status') if record.get('status') == 'cancelling' else 'running',
                              running_at=record.get('running_at') or time.time())
-        if not record.get('cancel_requested'):
+        # An executed marker can precede the first cell RPC. Without admission
+        # only observe its result or deliver a stop, never create the cell.
+        if self.proven and not record.get('cancel_requested'):
             self.guard(record, "cell", operation_id=operation, code=record["request"]["code"],
                        digest=record["digest"], seconds=record["request"]["seconds"])
         memory_live = True
@@ -1738,7 +1787,10 @@ class Runner(AllocationJournal):
         if (record.get("pod_uid") or uid) != uid:
             raise SandboxGone()
         self.update(operation, pod_uid=uid)
-        hydrated = record["status"] in ("running", "finishing", "cancelling")
+        # A lost hydrate response must not authorize a first dispatch after
+        # failed startup. Observe the existing Pod and its output only.
+        hydrated = record["status"] in ("running", "finishing", "cancelling") or (
+            record.get("executed") and not self.proven)
         preview_at = 0
         while True:
             pod = self.pod(operation)
@@ -1840,10 +1892,7 @@ class Runner(AllocationJournal):
                 # Retain the terminal journal and files before collecting Kubernetes resources.
                 self.close_allocation(self.get(operation))
                 break
-            # Collect the bounded admission probe only after it reaps its
-            # children, avoiding needless processes during the fork check.
-            # Ordinary operation previews continue while execution runs.
-            if hydrated and operation != self.admission_operation and time.monotonic() - preview_at > 1:
+            if hydrated and time.monotonic() - preview_at > 1:
                 captured = json.loads(self.exec_collector(operation, ["logs", "16384", "window"]).stdout)
                 self.update(operation, stdout=captured["stdout"], stdout_offset=captured["offset"],
                             truncated=captured["truncated"], output_fetched_at=time.time())

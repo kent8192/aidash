@@ -66,7 +66,9 @@ RUN set -eux; \
     tar -xzf /tmp/anthropic-office-skills.tar.gz -C 6e83444ffacecd38b93d1be8381967de84a427f6; \
     rm /tmp/anthropic-office-skills.tar.gz
 COPY runner/browser/ctl.py runner/browser/session.py runner/browser/proxy.py runner/browser/tokens.py runner/browser/tabs.py runner/browser/state.mjs /opt/aidash/browser/
-COPY runner/sandbox.py runner/collector.py runner/kernel.py runner/journal_access.py runner/python_cells.py runner/probe.py runner/extract.py runner/documents.py runner/render.py runner/render_office.py runner/install.py runner/overlay.py /opt/aidash/
+# Accept probe.py or admission_probe.py from the selected sandbox source.
+COPY runner/[ap]*robe.py /opt/aidash/
+COPY runner/sandbox.py runner/collector.py runner/kernel.py runner/journal_access.py runner/python_cells.py runner/extract.py runner/documents.py runner/render.py runner/render_office.py runner/install.py runner/overlay.py /opt/aidash/
 WORKDIR /work
 USER 10000:10000
 ENTRYPOINT ["python", "-I", "/opt/aidash/sandbox.py"]

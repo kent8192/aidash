@@ -256,7 +256,7 @@ class VerificationTest(unittest.TestCase):
                       'pod_uid': 'uid', 'running_at': 1, 'started_at': 1}
             runner.get = Mock(side_effect=lambda _: record.copy())
             runner.update = Mock(side_effect=lambda _, **changes: record.update(changes) or record.copy())
-            runner.active, runner.admission_operation = {operation}, None
+            runner.active = {operation}
             runner.config['output_bytes'] = 1024
             metadata = {'uid':'uid', 'annotations': {'aidash/digest':'digest'}}
             running = {'metadata':metadata, 'status': {'containerStatuses': [
@@ -286,7 +286,7 @@ class VerificationTest(unittest.TestCase):
                   'running_at': 1, 'started_at': 1}
         runner.get = Mock(side_effect=lambda _: record.copy())
         runner.update = Mock(side_effect=lambda _, **changes: record.update(changes) or record.copy())
-        runner.active, runner.admission_operation = {operation}, None
+        runner.active = {operation}
         runner.config['output_bytes'] = 1024
         runner.pod = Mock(return_value={'metadata': {'uid': 'uid', 'annotations': {'aidash/digest': 'digest'}},
             'status': {'containerStatuses': [{'name': 'execution', 'state': {'terminated': {'exitCode': exit_code}}},
@@ -357,7 +357,7 @@ class VerificationTest(unittest.TestCase):
                       'pod_uid':'uid', 'running_at':70, 'started_at':70}
             runner.get = Mock(side_effect=lambda _: record.copy())
             runner.update = Mock(side_effect=lambda _, **changes: record.update(changes) or record.copy())
-            runner.active, runner.admission_operation = {operation}, None
+            runner.active = {operation}
             runner.config['output_bytes'] = 1024
             metadata = {'uid':'uid', 'annotations':{'aidash/digest':'digest'}}
             running = {'metadata':metadata, 'status':{'containerStatuses':[
@@ -507,7 +507,7 @@ class VerificationTest(unittest.TestCase):
             runner.get = Mock(side_effect=lambda _: record.copy())
             runner.update = Mock(side_effect=lambda _, **changes: record.update(changes) or record.copy())
             runner.active = {operation}
-            runner.admission_operation = None
+            runner.proven = False
             runner.config['output_bytes'] = 1024
             running = {'metadata': {'uid': 'uid', 'annotations': {'aidash/digest': 'digest'}},
                 'status': {'containerStatuses': [{'name': 'execution', 'state': {'running': {}}},
@@ -752,6 +752,7 @@ class VerificationTest(unittest.TestCase):
             def guard(_, action, **kwargs):
                 calls.append(action)
                 if action == 'cell_status' and calls.count(action) == 1:
+                    runner.proven = False
                     raise subprocess.TimeoutExpired('kubectl', 45)
                 return {'limits':{}, 'cell':{}, 'cell_status':{'status':'completed', 'exit_code':0, 'stdout':''},
                         'freeze':{'writer_frozen':True}, 'export':{'files':[]}}[action]
@@ -760,6 +761,7 @@ class VerificationTest(unittest.TestCase):
                 runner.reconcile_python(operation)
             self.assertEqual(record['status'], 'completed')
             self.assertTrue(record['writer_frozen'])
+            self.assertEqual(calls.count('cell'), 1)
             self.assertEqual(calls.count('cell_status'), 2)
             self.assertEqual(calls.count('limits'), 1)
 
