@@ -119,8 +119,6 @@ struct State {
 	/// The Task Plan activity the store reports for a Conductor Run.
 	held_work_revision: Mutex<Option<u64>>,
 	plan_activity: Mutex<Option<aidash_application::ports::execution::PlanActivity>>,
-	/// How many older events the store left out of `workspace_events`.
-	events_dropped: AtomicU64,
 	owned_tasks_pending: AtomicBool,
 	token: Uuid,
 	task: Mutex<Task>,
@@ -460,18 +458,29 @@ impl ExecutionStore for Backend {
 			self.0.owned_tasks_pending.load(Ordering::Acquire) || self.0.failed_children,
 		))
 	}
-	async fn workspace_events(&self, _: &Run, after: i64) -> Result<ThreadEvents> {
-		Ok(ThreadEvents {
-			events: self
-				.0
-				.workspace_events
-				.lock()
-				.unwrap()
-				.iter()
-				.filter(|event| event.generation > after)
-				.cloned()
-				.collect(),
-			dropped: self.0.events_dropped.load(Ordering::Acquire),
+	async fn wait_events(&self, run: &Run, after: i64, filter: &WaitFilter) -> Result<WaitEvents> {
+		let rows = self.0.workspace_events.lock().unwrap();
+		let upper_bound_gen = run.recovery.wait_continuation.as_ref().map_or_else(
+			|| rows.last().map_or(after, |e| e.generation),
+			|page| page.upper_bound_gen,
+		);
+		let mut matching = rows.iter().filter(|e| {
+			e.generation > after
+				&& e.generation <= upper_bound_gen
+				&& (e.duty_event.is_some()
+					|| aidash_domain::context::recovery::Failure::TASK_INTERVENTIONS
+						.contains(&e.status.as_str())
+					|| filter.tasks().is_none_or(|tasks| {
+						tasks.contains(&e.task_id)
+							&& WaitFilter::ENDING.contains(&e.status.as_str())
+					}))
+		});
+		let events: Vec<_> = matching.by_ref().take(32).cloned().collect();
+		Ok(WaitEvents {
+			next_cursor: events.last().map_or(after, |e| e.generation),
+			events,
+			has_more: matching.next().is_some(),
+			upper_bound_gen,
 		})
 	}
 	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
@@ -1928,7 +1937,6 @@ fn fixture() -> Fixture {
 		workspace_events: Mutex::new(vec![]),
 		held_work_revision: Mutex::new(None),
 		plan_activity: Mutex::new(None),
-		events_dropped: AtomicU64::new(0),
 		owned_tasks_pending: AtomicBool::new(false),
 		token,
 		task: Mutex::new(Task {
@@ -6334,8 +6342,9 @@ async fn a_woken_shell_can_finish_when_poll_is_not_model_visible(mut fixture: Fi
 #[rstest]
 #[case::apply("task_plan_apply")]
 #[case::observe("task_plan_observe")]
+#[case::wait("workspace_wait")]
 #[tokio::test]
-async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
+async fn new_input_keeps_wait_changes_without_running_the_rest_of_the_turn(
 	mut fixture: Fixture,
 	#[case] operation: &str,
 ) {
@@ -6352,7 +6361,7 @@ async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
 		"thread_id":Uuid::new_v4(), "completion_message_id":Uuid::new_v4()
 	}]);
 	fixture.run.state.tool_mut().unwrap().wait_result = Some(json!({
-		"reason":"thread_event","changes":changes,"dropped_changes":2,"open_tasks":0
+		"reason":"thread_event","changes":changes,"has_more":true,"open_tasks":0
 	}));
 	fixture.backend.add_input("Please check the transcription.");
 	let observed = fixture.run.observed_input_seq;
@@ -6371,7 +6380,7 @@ async fn new_input_keeps_plan_changes_without_running_the_rest_of_the_turn(
 	let (call, result) = results.next().expect("completed plan wait");
 	assert_eq!(call.id, "plan");
 	assert_eq!(result["changes"], changes);
-	assert_eq!(result["dropped_changes"], 2);
+	assert_eq!(result["has_more"], true);
 	assert!(results.next().is_none());
 }
 
@@ -6421,10 +6430,10 @@ async fn team_wait_reports_the_committed_action_and_wake_reason(
 		},
 		name,
 	);
-	*tool.outputs.lock().unwrap() = [json!({
-		"team_wait":true, "wait_seconds":3600, "status":status, "private":"not for replay"
-	})]
-	.into();
+	let mut receipt = json!(TeamWaitReceipt::action(Some(status), true));
+	receipt["private"] = json!("not for replay");
+
+	*tool.outputs.lock().unwrap() = [receipt].into();
 	Arc::get_mut(&mut fixture.backend.0)
 		.unwrap()
 		.custom
@@ -6739,7 +6748,7 @@ async fn a_completion_refused_for_children_sleeps_only_as_long_as_something_can_
 
 #[rstest]
 #[tokio::test]
-async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
+async fn wait_filter_keeps_pages_when_input_supersedes_a_tool_call(mut fixture: Fixture) {
 	let wait = Scripted::new(
 		ToolSpec {
 			name: "workspace_wait".into(),
@@ -6752,7 +6761,6 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 	let task = Uuid::new_v4();
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.custom.insert("workspace_wait".into(), wait);
-	state.events_dropped.store(8, Ordering::Release);
 	state.workspace_events.lock().unwrap().push(ThreadEvent {
 		thread_id: None,
 		completion_message_id: None,
@@ -6763,14 +6771,59 @@ async fn a_wake_says_how_many_older_changes_it_left_out(mut fixture: Fixture) {
 		outcome_reason: None,
 		duty_event: None,
 	});
+	for generation in 43..=74 {
+		state.workspace_events.lock().unwrap().push(ThreadEvent {
+			generation,
+			task_id: Uuid::nil(),
+			thread_id: None,
+			completion_message_id: None,
+			status: "duty_event".into(),
+			outcome: None,
+			outcome_reason: None,
+			duty_event: Some(json!({"kind":"duty_event","number":generation})),
+		});
+	}
 	respond(
 		&mut fixture.run,
 		vec![call("call-1", "workspace_wait", json!({}))],
 	);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		fixture
+			.run
+			.recovery
+			.wait_continuation
+			.as_ref()
+			.unwrap()
+			.next_cursor,
+		73
+	);
+	fixture.backend.add_input("Check the deliveries");
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result["reason"] == "thread_event" && result["changes"].as_array().is_some_and(|changes| changes.len() == 1) && result["dropped_changes"] == 8)));
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(matches!(fixture.run.state, RunState::Thinking(_)));
+	let mut changes = Vec::new();
+	for event in fixture.run.context.events() {
+		match event {
+			ContextEvent::Evidence { items } => {
+				for item in items.iter().filter(|item| item.key == "thread_events") {
+					assert_eq!(item.content["has_more"], true);
+					changes.extend(item.content["changes"].as_array().unwrap().iter());
+				}
+			}
+			ContextEvent::Tool { result, .. } if result["reason"] == "input" => {
+				assert_eq!(result["has_more"], false);
+				changes.extend(result["changes"].as_array().unwrap().iter());
+			}
+			_ => {}
+		}
+	}
+	assert_eq!(changes.len(), 33);
+	assert_eq!(changes[0]["task_id"], json!(task));
+	for (i, change) in changes.iter().enumerate().skip(1) {
+		assert_eq!(change["number"], 42 + i);
+	}
 }
 
 #[rstest]
@@ -6838,7 +6891,7 @@ async fn remote_wait_result_reports_fingerprint_change_without_task_details(mut 
 	*fixture.backend.0.child_summary.lock().unwrap() = Some(completed);
 	advance_sources(&mut fixture).await.unwrap();
 	advance_sources(&mut fixture).await.unwrap();
-	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result == &json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"dropped_changes":0,"open_tasks":0}))));
+	assert!(fixture.run.context.events().any(|event| matches!(event, ContextEvent::Tool { result, .. } if result == &json!({"reason":"thread_event","changes":[{"kind":"terminal_tasks_changed"}],"has_more":false,"open_tasks":0}))));
 	assert!(fixture.backend.0.requests.lock().unwrap().is_empty());
 }
 
@@ -9219,7 +9272,7 @@ async fn handoff_waits_for_its_entry_point_without_inference(
 ) {
 	let child = Uuid::new_v4();
 	let handoff = Scripted::core_descriptor(operation);
-	*handoff.outputs.lock().unwrap() = [json!({"task_id":child,"wait_seconds":3600})].into();
+	*handoff.outputs.lock().unwrap() = [HandoffReceipt::Single { task_id: child }.output()].into();
 	let backend = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	backend.custom.insert(operation.into(), handoff);
 	if operation == "goal_propose" {
@@ -9519,4 +9572,96 @@ async fn a_team_wait_without_news_keeps_its_first_ceiling(mut fixture: Fixture) 
 	assert!(fixture.run.recovery.team_wait);
 	let (event, _) = last_write(&fixture);
 	assert_eq!(event, "execution.waiting_for_team");
+}
+
+#[rstest]
+#[tokio::test]
+async fn wait_filter_drains_snapshot_across_restarts_with_input(mut fixture: Fixture) {
+	let member = Uuid::new_v4();
+	let child = Uuid::new_v4();
+	fixture.run.recovery.team_wait = true;
+	fixture.run.recovery.team_tasks = vec![member];
+	fixture.run.recovery.handoff_task = Some(child);
+	fixture.run.state = RunState::Waiting(Box::new(WaitingState::TaskWait {
+		wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+		cursor: 0,
+		resume: ResumeState::Thinking(ThinkingState::default()),
+	}));
+	let event = |generation| ThreadEvent {
+		generation,
+		thread_id: None,
+		completion_message_id: None,
+		task_id: match generation {
+			1 => member,
+			2 => child,
+			_ => Uuid::nil(),
+		},
+		status: match generation {
+			1 => "COMPLETED",
+			2 => "context_retry_exhausted",
+			_ => "duty_event",
+		}
+		.into(),
+		outcome: None,
+		outcome_reason: None,
+		duty_event: (generation > 2).then(|| json!({"kind":"duty_event","number":generation})),
+	};
+	fixture
+		.backend
+		.0
+		.workspace_events
+		.lock()
+		.unwrap()
+		.extend((1..=65).map(event));
+	fixture.backend.add_input("Please check the transcription.");
+	for cursor in [32, 64, 65] {
+		advance_sources(&mut fixture).await.unwrap();
+		assert_eq!(fixture.run.recovery.thread_event_cursor, Some(cursor));
+		assert_eq!(fixture.run.recovery.handoff_task, Some(child));
+		assert_eq!(fixture.run.recovery.team_wait, cursor < 65);
+		if cursor < 65 {
+			let pending = fixture.run.stored_pending().unwrap();
+			assert!(
+				pending["requires"]
+					.as_array()
+					.unwrap()
+					.contains(&json!("wait_continuation"))
+			);
+			(fixture.run.state, fixture.run.recovery) =
+				aidash_domain::run_state::decode(fixture.run.phase(), pending).unwrap();
+			let page = fixture.run.recovery.wait_continuation.as_ref().unwrap();
+			assert_eq!(
+				page.filter,
+				WaitFilter::TeamTasks {
+					tasks: vec![member]
+				}
+			);
+			assert_eq!((page.next_cursor, page.upper_bound_gen), (cursor, 65));
+			if cursor == 32 {
+				fixture
+					.backend
+					.0
+					.workspace_events
+					.lock()
+					.unwrap()
+					.push(event(66));
+			}
+		}
+	}
+	assert!(fixture.run.recovery.wait_continuation.is_none());
+	assert!(fixture.run.recovery.team_tasks.is_empty());
+	let mut changes: Vec<&Value> = Vec::new();
+	for event in fixture.run.context.events() {
+		if let ContextEvent::Evidence { items } = event {
+			for item in items.iter().filter(|item| item.key == "thread_events") {
+				changes.extend(item.content.as_array().unwrap());
+			}
+		}
+	}
+	assert_eq!(changes.len(), 65);
+	assert_eq!(changes[0]["task_id"], json!(member));
+	assert_eq!(changes[1]["status"], "context_retry_exhausted");
+	for (i, change) in changes.iter().enumerate().skip(2) {
+		assert_eq!(change["number"], i + 1);
+	}
 }

@@ -24,7 +24,7 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
-pub(crate) const BACKGROUND_EXIT_PREFIX: &str = "background_exit:";
+use aidash_domain::run_input::BACKGROUND_EXIT_PREFIX;
 
 enum Publication {
 	Append { publisher: Option<Uuid> },
@@ -82,17 +82,9 @@ impl RunInput {
 			.map_err(FrameworkError::from)?
 			.into_iter()
 			.map(|record| {
-				let is_data = record
-					.idempotency_key
-					.starts_with(aidash_domain::run_input::SUBNODE_RESULT_PREFIX)
-					|| record
-						.idempotency_key
-						.starts_with(aidash_domain::run_input::NODE_QUESTION_PREFIX)
-					|| record.idempotency_key.starts_with(BACKGROUND_EXIT_PREFIX)
-					|| record.idempotency_key.starts_with(TEAM_NOTICE_PREFIX)
-					|| record
-						.idempotency_key
-						.starts_with(aidash_domain::run_input::TEAM_CONTEXT_PREFIX);
+				let is_data =
+					aidash_domain::run_input::RunInputKind::classify(&record.idempotency_key)
+						.is_data();
 				InputContract {
 					seq: record.seq,
 					sender: record.sender,

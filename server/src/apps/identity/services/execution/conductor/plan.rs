@@ -1518,10 +1518,9 @@ async fn apply_next_group(
 		let recoveries =
 			super::work_queues::expert::plan_recoveries(access, run.thread_id, &state.subnodes)
 				.await?;
-		let mut response = json!({
-			"revision":state.plan.revision,"violations":[],
-			"team_tasks":tasks,"team_wait":true,"wait_seconds":3600
-		});
+		let mut response = aidash_domain::HandoffReceipt::team(tasks).output();
+		response["revision"] = json!(state.plan.revision);
+		response["violations"] = json!([]);
 		if !recoveries.all.is_empty() {
 			response["expert_recoveries"] = json!(recoveries.all);
 		}
@@ -1821,14 +1820,15 @@ async fn apply_next_group(
 		)
 		.await?;
 	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
-	let mut result =
-		json!({"revision":state.plan.revision,"team_tasks":team_tasks,"violations":[]});
+	let mut result = if wait_for_team && !team_tasks.is_empty() {
+		aidash_domain::HandoffReceipt::team(team_tasks).output()
+	} else {
+		json!({"team_tasks":team_tasks})
+	};
+	result["revision"] = json!(state.plan.revision);
+	result["violations"] = json!([]);
 	if !dispatch.is_empty() {
 		result["dispatch"] = json!(dispatch);
-	}
-	if wait_for_team && !team_tasks.is_empty() {
-		result["team_wait"] = json!(true);
-		result["wait_seconds"] = json!(3600);
 	}
 	SubnodeOperationReceipt::save(
 		&mut **access.tx,
@@ -2311,10 +2311,11 @@ pub(super) async fn observe(
 	let team_tasks = active_team_tasks(&mut **access.tx, &state).await?;
 	let now = chrono::Utc::now();
 	let activity = task_activities(&mut **access.tx, &state, now).await?;
-	Ok(json!({
-		"wait_id":id,"team_wait":true,"wait_seconds":3600,"team_tasks":team_tasks,
-		"now":now,"activity":activity
-	}))
+	let mut result = aidash_domain::HandoffReceipt::team(team_tasks).output();
+	result["wait_id"] = json!(id);
+	result["now"] = json!(now);
+	result["activity"] = json!(activity);
+	Ok(result)
 }
 
 async fn register_observation(

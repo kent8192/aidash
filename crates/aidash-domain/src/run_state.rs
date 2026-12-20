@@ -576,6 +576,8 @@ impl HomePollBackoff {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub wait_continuation: Option<crate::WaitContinuation>,
 	/// The Stint whose layer reconciliation and notices were saved with this Run.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub task_layer_stint: Option<uuid::Uuid>,

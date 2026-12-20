@@ -532,8 +532,13 @@ impl ExecutionStore for Bench {
 	async fn unfinished_owned_tasks(&self, _: &Run) -> Result<u64> {
 		Ok(0)
 	}
-	async fn workspace_events(&self, _: &Run, _: i64) -> Result<ThreadEvents> {
-		Ok(ThreadEvents::default())
+	async fn wait_events(
+		&self,
+		_: &Run,
+		_: i64,
+		_: &aidash_domain::WaitFilter,
+	) -> Result<WaitEvents> {
+		Ok(WaitEvents::default())
 	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
 		assert_eq!(token, self.0.token);

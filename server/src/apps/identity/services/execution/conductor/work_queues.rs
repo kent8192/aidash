@@ -3418,6 +3418,7 @@ async fn participate_in_item_inner(
 	{
 		let mut output = super::nodes::reply(access, run, question, text, None).await?;
 		output["team_wait"] = json!(true);
+		output["status"] = json!("returned");
 		if let Some(exec) = state
 			.runtime
 			.queues
@@ -3453,11 +3454,10 @@ async fn participate_in_item_inner(
 			)
 			.await?;
 		}
-		return Ok(json!({
-			"status": "requested",
-			"team_wait": true,
-			"wait_seconds": 3600,
-		}));
+		return Ok(json!(aidash_domain::TeamWaitReceipt::action(
+			Some("requested"),
+			true
+		)));
 	}
 
 	// A link belongs to one execution, even when two items name the same Thread.
@@ -3701,12 +3701,8 @@ async fn participate_in_item_inner(
 				None
 			};
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			let mut out = json!({
-				"status": "asked",
-				"request_id": req_id,
-				"team_wait": true,
-				"wait_seconds": 3600,
-			});
+			let mut out = json!(aidash_domain::TeamWaitReceipt::action(Some("asked"), true));
+			out["request_id"] = json!(req_id);
 			if let Some(job_id) = drive_job {
 				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
 			}
@@ -3844,10 +3840,9 @@ async fn participate_in_item_inner(
 				None
 			};
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			let mut out = json!({
-				"status": "returned",
-				"team_wait": !more,
-				"wait_seconds": 3600,
+			let mut out = json!(aidash_domain::TeamWaitReceipt {
+				wait_seconds: Some(3600),
+				..aidash_domain::TeamWaitReceipt::action(Some("returned"), !more)
 			});
 			if let Some(job_id) = drive_job {
 				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
@@ -4096,11 +4091,7 @@ async fn participate_in_item_inner(
 				None
 			};
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
-			let mut out = json!({
-				"status": "passed",
-				"team_wait": true,
-				"wait_seconds": 3600,
-			});
+			let mut out = json!(aidash_domain::TeamWaitReceipt::action(Some("passed"), true));
 			if let Some(job_id) = drive_job {
 				out["drive_archive"] = json!({"job_id": job_id, "status": "pending"});
 			}
@@ -4212,11 +4203,12 @@ pub(super) async fn answer_external_item_request(
 }
 
 fn reply_result(request_id: &str, more: bool) -> Value {
-	let mut output =
-		json!({"status":"returned", "sent":true, "request_id":request_id, "team_wait":!more});
-	if !more {
-		output["wait_seconds"] = json!(3600);
-	}
+	let mut output = json!(aidash_domain::TeamWaitReceipt::action(
+		Some("returned"),
+		!more
+	));
+	output["sent"] = json!(true);
+	output["request_id"] = json!(request_id);
 	output
 }
 
