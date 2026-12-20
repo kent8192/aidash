@@ -73,7 +73,31 @@ enum Prepared<T> {
 #[derive(Clone, Copy)]
 enum ModelStep {
 	Required,
+	Recall,
 	ThreadIndexEmbedding,
+}
+
+impl ModelStep {
+	fn for_role(role: MemoryRole) -> Self {
+		match role {
+			MemoryRole::Rerank | MemoryRole::Reflect => Self::Recall,
+			_ => Self::Required,
+		}
+	}
+
+	/// A refreshed snapshot may change the candidate Units without changing
+	/// the outer operation. Only identical requests share answers and call IDs.
+	fn same_request(self, observation: bool, recorded: &str, requested: &str) -> Result<bool> {
+		if recorded == requested {
+			Ok(true)
+		} else if observation || matches!(self, Self::Recall) {
+			Ok(false)
+		} else {
+			Err(Error::Conflict(
+				"memory model request changed during replay".into(),
+			))
+		}
+	}
 }
 
 fn model_operation_capacity() -> Error {
@@ -679,7 +703,7 @@ impl Models {
 		if allowance.calls == 0 {
 			return Err(match step {
 				ModelStep::ThreadIndexEmbedding => Error::SemanticUnavailable,
-				ModelStep::Required => {
+				ModelStep::Required | ModelStep::Recall => {
 					Error::Invalid("memory request exceeds its model allowance".into())
 				}
 			});
@@ -689,7 +713,7 @@ impl Models {
 		let source_run_ids = serde_json::to_value(&self.inference.lock().await.runs)?;
 		let next_required = self.ordinal.load(Ordering::SeqCst) as i32;
 		let (ordinal, thread_index_fallback) = match step {
-			ModelStep::Required => {
+			ModelStep::Required | ModelStep::Recall => {
 				let ordinal = self.ordinal.fetch_add(1, Ordering::SeqCst);
 				if ordinal >= self.policy.bounds.max_model_calls {
 					return Err(Error::Invalid("memory call limit exhausted".into()));
@@ -809,7 +833,7 @@ impl Models {
 				"memory operation ID was reused with different input".into(),
 			));
 		}
-		// A reclaimed Observation may rebuild its candidates. Live attempts and
+		// Observation and recall may rebuild their candidates. Live attempts and
 		// outage limits still cover the entire ordinal across all source revisions.
 		let attempts = native::query(
 			&Query::select()
@@ -855,12 +879,11 @@ impl Models {
 		let mut prior_attempts = Vec::new();
 		let mut cached = None;
 		for attempt in &attempts {
-			let matches_request = attempt.try_get::<String>("digest")? == digest;
-			if !matches_request && !self.refreshed_observation_sources {
-				return Err(Error::Conflict(
-					"memory model request changed during replay".into(),
-				));
-			}
+			let matches_request = step.same_request(
+				self.refreshed_observation_sources,
+				&attempt.try_get::<String>("digest")?,
+				&digest,
+			)?;
 			let state = attempt.try_get::<String>("state")?;
 			if state == "purged"
 				|| op.try_get::<chrono::DateTime<Utc>>("created_at")?
@@ -1210,7 +1233,7 @@ impl Models {
 		}
 		let replay_key = aidash_domain::registry::rules::digest(&identity);
 		let reservation = match self
-			.prepare::<T>(ModelStep::Required, &identity, allowance)
+			.prepare::<T>(ModelStep::for_role(role), &identity, allowance)
 			.await?
 		{
 			Prepared::Cached(output) => return Ok(output),
@@ -1666,5 +1689,39 @@ impl MemoryModels for Models {
 		match config {
 			TokenizerConfig::Utf8UpperBound => Ok(envelope.len()),
 		}
+	}
+}
+
+#[cfg(test)]
+mod replay_tests {
+	use super::*;
+
+	#[test]
+	fn refreshed_recall_distinguishes_corrected_candidates_from_replays() {
+		let candidate = |revision| {
+			aidash_domain::registry::rules::digest(
+				&json!({"query":"Kestrel","units":[{"id":Uuid::nil(),"revision":revision}]}),
+			)
+		};
+		for role in [MemoryRole::Rerank, MemoryRole::Reflect] {
+			let step = ModelStep::for_role(role);
+			assert!(
+				step.same_request(false, &candidate(1), &candidate(1))
+					.unwrap()
+			);
+			assert!(
+				!step
+					.same_request(false, &candidate(1), &candidate(2))
+					.unwrap()
+			);
+		}
+		assert!(matches!(
+			ModelStep::for_role(MemoryRole::Extract).same_request(
+				false,
+				&candidate(1),
+				&candidate(2)
+			),
+			Err(Error::Conflict(_))
+		));
 	}
 }
