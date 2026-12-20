@@ -1,0 +1,148 @@
+use serde_json::{Value, json};
+use std::{
+	fs::{self, File},
+	io::Write,
+	os::unix::fs::{MetadataExt, symlink},
+	path::Path,
+	process::{Command, Stdio},
+	time::{Duration, Instant},
+};
+const BIN: &str = env!("CARGO_BIN_EXE_aidash-pod-helper");
+fn run(args: &[&str]) -> Vec<u8> {
+	let o = Command::new(BIN).args(args).output().unwrap();
+	assert!(
+		o.status.success(),
+		"{args:?}: {}",
+		String::from_utf8_lossy(&o.stderr)
+	);
+	o.stdout
+}
+fn path(p: &Path) -> &str {
+	p.to_str().unwrap()
+}
+#[test]
+fn prepare_handshake_and_symlink_refusal() {
+	let d = tempfile::tempdir().unwrap();
+	let root = d.path().canonicalize().unwrap();
+	let h = root.join("helpers");
+	let v = root.join("volume");
+	for p in [&h, &v] {
+		fs::create_dir(p).unwrap()
+	}
+	let args = ["prepare", path(&h), path(&v), "5"];
+	let mut child = Command::new(BIN).args(args).spawn().unwrap();
+	let start = Instant::now();
+	while !h.join(".guard-waiting").is_file() {
+		assert!(start.elapsed() < Duration::from_secs(5));
+		std::thread::sleep(Duration::from_millis(10))
+	}
+	assert!(child.try_wait().unwrap().is_none());
+	fs::write(h.join(".guard-ready"), "100").unwrap();
+	assert!(child.wait().unwrap().success());
+	let bin = h.join("aidash-pod-helper");
+	assert_eq!(fs::metadata(&bin).unwrap().mode() & 0o777, 0o755);
+	assert_eq!(fs::read(bin).unwrap(), fs::read(BIN).unwrap());
+	assert_eq!(
+		fs::metadata(v.join(".space-reserve")).unwrap().len(),
+		16 << 20
+	);
+	assert!(v.join("scratch").is_dir() && v.join("image-root").is_dir());
+	let manifest: Value =
+		serde_json::from_slice(&fs::read(h.join("manifest.json")).unwrap()).unwrap();
+	assert_eq!(
+		manifest,
+		serde_json::from_slice::<Value>(&run(&["manifest"])).unwrap()
+	);
+	assert_eq!(run(&["manifest"]), run(&["--capabilities"]));
+	assert!(run(&["--version"]).starts_with(b"aidash-pod-helper "));
+	fs::remove_file(h.join(".guard-ready")).unwrap();
+	symlink("manifest.json", h.join(".guard-ready")).unwrap();
+	assert!(!Command::new(BIN).args(args).status().unwrap().success());
+	fs::remove_file(h.join(".guard-ready")).unwrap();
+	fs::write(h.join(".guard-ready"), "100").unwrap();
+	fs::remove_dir(v.join("image-root")).unwrap();
+	symlink(&h, v.join("image-root")).unwrap();
+	assert!(!Command::new(BIN).args(args).status().unwrap().success());
+}
+fn prune(root: &Path) -> bool {
+	let mut child = Command::new(BIN)
+		.args(["checkpoint", "prune", path(root)])
+		.stdin(Stdio::piped())
+		.spawn()
+		.unwrap();
+	child.stdin.take().unwrap().write_all(json!({"a":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","b":"stale"}).to_string().as_bytes()).unwrap();
+	child.wait().unwrap().success()
+}
+#[test]
+fn snapshot_and_exclusive_prune() {
+	let d = tempfile::tempdir().unwrap();
+	let root = d.path().canonicalize().unwrap();
+	let work = root.join("upper/work");
+	fs::create_dir_all(work.join("target")).unwrap();
+	fs::write(work.join("a"), b"abc").unwrap();
+	fs::hard_link(work.join("a"), work.join("b")).unwrap();
+	symlink("a", work.join("link")).unwrap();
+	xattr::set(work.join("a"), "user.test", b"value").unwrap();
+	xattr::set(&work, "user.overlay.opaque", b"y").unwrap();
+	let data = run(&["checkpoint", "archive", path(&root)]);
+	let file = root.join("snapshot.tar");
+	let observation: aidash_runner_protocol::task::CheckpointObservation =
+		serde_json::from_slice(&run(&["checkpoint", "create", path(&root), path(&file)])).unwrap();
+	assert!(observation.local);
+	assert_eq!(observation.bytes, Some(data.len() as u64));
+	assert_eq!(fs::read(&file).unwrap(), data);
+	let page: Value =
+		serde_json::from_slice(&run(&["checkpoint", "manifest", path(&file), "0"])).unwrap();
+	let entries = page["entries"].as_array().unwrap();
+	assert_eq!(entries[0]["kind"], "opaque");
+	assert_eq!(entries[2]["metadata"]["hardlink"], "work/a");
+	assert_eq!(entries[1]["offset"], entries[2]["offset"]);
+	let chunk: aidash_runner_protocol::task::LayerChunk = serde_json::from_slice(&run(&[
+		"checkpoint",
+		"read",
+		path(&file),
+		&entries[2]["offset"].to_string(),
+		"3",
+	]))
+	.unwrap();
+	assert_eq!(chunk.data, "YWJj");
+	fs::write(work.join("a"), "changed").unwrap();
+	run(&["checkpoint", "restore", path(&root), path(&file)]);
+	assert_eq!(fs::read(work.join("link")).unwrap(), b"abc");
+	assert_eq!(
+		work.join("a").metadata().unwrap().ino(),
+		work.join("b").metadata().unwrap().ino()
+	);
+	assert_eq!(
+		xattr::get(work.join("a"), "user.test").unwrap().unwrap(),
+		b"value"
+	);
+	let lock = File::open(&root).unwrap();
+	lock.lock_shared().unwrap();
+	assert!(!prune(&root));
+	assert!(work.join("target").exists());
+	drop(lock);
+	assert!(prune(&root));
+	assert!(!work.join("target").exists());
+	assert!(!work.join("a").exists());
+	assert!(work.join("b").exists())
+}
+
+#[test]
+fn truncated_snapshot_cannot_replace_upper() {
+	let temp = tempfile::tempdir().unwrap();
+	let root = temp.path().canonicalize().unwrap();
+	fs::create_dir(root.join("upper")).unwrap();
+	let keep = root.join("upper/keep");
+	fs::write(&keep, "preserved").unwrap();
+	let file = root.join("broken.tar");
+	fs::write(&file, [0; 512]).unwrap();
+	assert!(
+		!Command::new(BIN)
+			.args(["checkpoint", "restore", path(&root), path(&file)])
+			.status()
+			.unwrap()
+			.success()
+	);
+	assert_eq!(fs::read_to_string(keep).unwrap(), "preserved");
+}

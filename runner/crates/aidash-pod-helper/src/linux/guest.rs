@@ -1,0 +1,208 @@
+use super::*;
+use crate::filter;
+
+pub fn ceiling() -> Result<u64> {
+	match env::var("AIDASH_PROCESS_LIMIT") {
+		Ok(s) => limit(&s),
+		Err(env::VarError::NotPresent) => limit(std::str::from_utf8(&read(Path::new(
+			"/.aidash-helpers/.guard-ready",
+		))?)?),
+		Err(e) => Err(e.into()),
+	}
+}
+pub fn restrict(n: u64) -> Result<libc::rlimit> {
+	let mut r = libc::rlimit {
+		rlim_cur: 0,
+		rlim_max: 0,
+	};
+	check(unsafe { libc::getrlimit(libc::RLIMIT_NPROC, &mut r) })?;
+	r.rlim_max = filter::clamp(n, r.rlim_max);
+	r.rlim_cur = r.rlim_max;
+	check(unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &r) })?;
+	Ok(r)
+}
+
+fn install(r: libc::rlimit) -> Result<()> {
+	#[cfg(target_arch = "x86_64")]
+	let abi = filter::X86;
+	#[cfg(target_arch = "aarch64")]
+	let abi = filter::ARM;
+	let mut instructions = filter::program(abi)
+		.into_iter()
+		.map(|(code, jt, jf, k)| libc::sock_filter { code, jt, jf, k })
+		.collect::<Vec<_>>();
+	let program = libc::sock_fprog {
+		len: instructions.len().try_into()?,
+		filter: instructions.as_mut_ptr(),
+	};
+	// Kubernetes sets no_new_privs via allowPrivilegeEscalation=false.
+	check(unsafe {
+		libc::syscall(
+			libc::SYS_seccomp,
+			libc::SECCOMP_SET_MODE_FILTER,
+			0,
+			&program,
+		) as i32
+	})?;
+	let mut actual = libc::rlimit {
+		rlim_cur: 0,
+		rlim_max: 0,
+	};
+	check(unsafe {
+		libc::syscall(
+			libc::SYS_prlimit64,
+			0,
+			libc::RLIMIT_NPROC,
+			0usize,
+			&mut actual,
+		) as i32
+	})?;
+	ensure!(
+		actual.rlim_max == r.rlim_max && actual.rlim_cur == r.rlim_cur,
+		"process limit changed"
+	);
+	let denied = |rc: libc::c_long| {
+		rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+	};
+	ensure!(
+		denied(unsafe { libc::syscall(libc::SYS_setrlimit, libc::RLIMIT_NPROC, &r) }),
+		"unlocked setrlimit"
+	);
+	ensure!(
+		denied(unsafe { libc::syscall(libc::SYS_prlimit64, 0, libc::RLIMIT_NPROC, &r, 0usize) }),
+		"unlocked prlimit64"
+	);
+	Ok(())
+}
+fn drop_caps(docker: bool) -> Result<()> {
+	let mask = filter::blocked(docker);
+	for bit in 0..32 {
+		if mask & (1 << bit) != 0 {
+			check(unsafe { libc::prctl(libc::PR_CAPBSET_DROP, bit, 0, 0, 0) })?
+		}
+	}
+	// v3 header (version,pid), two 32-bit triples (effective, permitted, inheritable).
+	let mut header = [0x20080522u32, 0];
+	let mut data = [[0u32; 3]; 2];
+	check(unsafe {
+		libc::syscall(libc::SYS_capget, header.as_mut_ptr(), data.as_mut_ptr()) as i32
+	})?;
+	for field in &mut data[0] {
+		*field &= !mask
+	}
+	check(unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), data.as_ptr()) as i32 })?;
+	check(unsafe {
+		libc::prctl(
+			libc::PR_CAP_AMBIENT,
+			libc::PR_CAP_AMBIENT_CLEAR_ALL,
+			0,
+			0,
+			0,
+		)
+	})?;
+	check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })?;
+	Ok(())
+}
+fn environment(root: &Path, cmd: &mut Command) -> Result<()> {
+	let data = read(&root.parent().unwrap().join("environment.json"))?;
+	ensure!(data.len() <= 131072, "image environment too large");
+	let vars: std::collections::BTreeMap<String, String> = serde_json::from_slice(&data)?;
+	cmd.env_clear();
+	for (k, v) in vars {
+		ensure!(
+			!k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
+			"invalid environment"
+		);
+		if !k.starts_with("AIDASH_")
+			&& !k.starts_with("KUBERNETES_")
+			&& !matches!(
+				k.as_str(),
+				"HTTP_PROXY" | "HTTPS_PROXY" | "http_proxy" | "https_proxy" | "NODE_USE_ENV_PROXY"
+			) {
+			cmd.env(k, v);
+		}
+	}
+	for key in [
+		"HTTP_PROXY",
+		"HTTPS_PROXY",
+		"http_proxy",
+		"https_proxy",
+		"NO_PROXY",
+		"no_proxy",
+	] {
+		if let Some(v) = env::var_os(key) {
+			cmd.env(key, v);
+		}
+	}
+	if env::var_os("HTTPS_PROXY").is_some() {
+		cmd.env("NODE_USE_ENV_PROXY", "1");
+	}
+	if env::var_os("AIDASH_POD_PLACEMENT").is_some() {
+		for (k, v) in [
+			("PIP_CACHE_DIR", "pip"),
+			("UV_CACHE_DIR", "uv"),
+			("npm_config_cache", "npm"),
+			("YARN_CACHE_FOLDER", "yarn"),
+			("npm_config_store_dir", "pnpm"),
+			("GOMODCACHE", "go-mod"),
+		] {
+			cmd.env(k, format!("/var/cache/aidash-packages/{v}"));
+		}
+		cmd.env("CARGO_HOME", "/var/lib/aidash-cargo");
+	}
+	Ok(())
+}
+pub fn exec(args: &[&str]) -> Result<()> {
+	let (mut n, mut args) = (ceiling()?, args);
+	if let ["--probe-ceiling", s, rest @ ..] = args {
+		n = n.min(limit(s)?);
+		args = rest
+	}
+	install(restrict(n)?)?;
+	if let ["--mount-namespace", path, rest @ ..] = args {
+		let ns = File::open(path)?;
+		check(unsafe { libc::setns(ns.as_raw_fd(), libc::CLONE_NEWNS) })?;
+		args = rest
+	}
+	let [mode @ ("docker" | "normal"), root, cwd, prog, argv @ ..] = args else {
+		bail!("invalid guest-exec")
+	};
+	let root = Path::new(root);
+	directory(root)?;
+	let mut cmd = Command::new(prog);
+	cmd.args(argv);
+	environment(root, &mut cmd)?;
+	ensure!(
+		!cwd.starts_with('/') && !cwd.split('/').any(|p| p == ".."),
+		"invalid cwd"
+	);
+	let fds = fs::read_dir("/proc/self/fd")?
+		.map(|e| Ok(e?.file_name().to_string_lossy().parse::<i32>()?))
+		.collect::<Result<Vec<_>>>()?;
+	std::os::unix::fs::chroot(root)?;
+	env::set_current_dir("/")?;
+	let work = Path::new("/work");
+	directory(work)?;
+	mkdir(&work.join("shared"))?;
+	if let Some((kind, id)) = cwd.split_once('/')
+		&& matches!(kind, "threads" | "duties")
+		&& uuid::Uuid::parse_str(id).is_ok_and(|n| n.to_string() == id)
+	{
+		mkdir(&work.join(kind))?;
+		mkdir(&work.join(cwd))?;
+	}
+	let target = work.join(cwd).canonicalize()?;
+	ensure!(target.starts_with(work), "cwd escapes work");
+	env::set_current_dir(target)?;
+	ensure!(env::current_dir()?.starts_with(work), "cwd moved");
+	drop_caps(*mode == "docker")?;
+	for fd in fds {
+		if fd > 2
+			&& unsafe { libc::close(fd) } < 0
+			&& io::Error::last_os_error().raw_os_error() != Some(libc::EBADF)
+		{
+			return Err(io::Error::last_os_error().into());
+		}
+	}
+	Err(cmd.exec().into())
+}
