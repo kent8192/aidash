@@ -1,0 +1,380 @@
+//! Surviving cleanup owner and generation-fenced drain barrier (ADR 0234).
+use std::{
+	collections::HashMap,
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicU64, Ordering},
+	},
+};
+use tokio::{sync::watch, task::AbortHandle};
+
+/// Whether an isolated child is hard-aborted on cancellation or allowed to run
+/// its cooperative async cleanup before releasing its supervisor lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CancelPolicy {
+	/// Abort the spawned Tokio task when cancelled; the drain barrier stays
+	/// held until unwinding and synchronous `Drop` complete.
+	#[default]
+	AbortTask,
+	/// Signal [`CancelSignal`] without hard-aborting so async cleanup runs to
+	/// completion before releasing the drain barrier.
+	/// [`DrainSupervisor::force_abort_and_drain`] still hard-aborts.
+	AwaitCleanup,
+}
+
+/// Optional surviving cleanup owner attached to an isolated child task.
+/// Cooperative async cleanup requires a supervisor so the enclosing owner can
+/// await completion even when the spawning parent is cancelled.
+#[derive(Debug, Clone, Default)]
+pub enum CleanupOwner {
+	/// Abort on parent drop with no external drain handle.
+	#[default]
+	None,
+	/// Register with `supervisor` and hard-abort on cancellation; the barrier
+	/// waits until unwinding and `Drop` finish.
+	AbortUnder(DrainSupervisor),
+	/// Register with `supervisor`, signal cooperative cancellation, and detach
+	/// on parent drop so async cleanup finishes before the barrier releases.
+	AwaitUnder(DrainSupervisor),
+}
+
+impl CleanupOwner {
+	pub(super) fn supervisor(&self) -> Option<&DrainSupervisor> {
+		match self {
+			Self::None => None,
+			Self::AbortUnder(supervisor) | Self::AwaitUnder(supervisor) => Some(supervisor),
+		}
+	}
+
+	pub(super) fn policy(&self) -> CancelPolicy {
+		match self {
+			Self::None | Self::AbortUnder(_) => CancelPolicy::AbortTask,
+			Self::AwaitUnder(_) => CancelPolicy::AwaitCleanup,
+		}
+	}
+}
+
+/// Proof that every child registered under `generation` has completed cleanup
+/// and released its [`ChildLease`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrainedGeneration {
+	generation: u64,
+}
+
+impl DrainedGeneration {
+	pub fn generation(self) -> u64 {
+		self.generation
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DrainError {
+	#[error("supervisor generation {generation} is draining and refuses new children")]
+	Draining { generation: u64 },
+	#[error("drain fence generation mismatch: expected {expected}, got {actual}")]
+	GenerationMismatch { expected: u64, actual: u64 },
+	#[error("supervisor generation overflow")]
+	GenerationOverflow,
+}
+
+/// Cooperative cancellation signal passed to children registered with
+/// [`CleanupOwner::AwaitUnder`].
+#[derive(Debug, Clone)]
+pub struct CancelSignal {
+	receiver: watch::Receiver<bool>,
+}
+
+impl CancelSignal {
+	pub(super) fn pair() -> (watch::Sender<bool>, Self) {
+		let (sender, receiver) = watch::channel(false);
+		(sender, Self { receiver })
+	}
+
+	/// Returns `true` if cancellation has been requested by the parent or
+	/// supervisor.
+	pub fn is_cancelled(&self) -> bool {
+		*self.receiver.borrow()
+	}
+
+	/// Wait until cancellation is requested, or return immediately if it
+	/// already was. If all senders drop, treats the signal as cancelled.
+	pub async fn cancelled(&mut self) {
+		loop {
+			if *self.receiver.borrow_and_update() {
+				return;
+			}
+			if self.receiver.changed().await.is_err() {
+				return;
+			}
+		}
+	}
+}
+
+struct Entry {
+	abort: Option<AbortHandle>,
+	cancel: watch::Sender<bool>,
+	policy: CancelPolicy,
+	cancel_requested: bool,
+	force_abort_requested: bool,
+}
+
+struct Inner {
+	sealed: bool,
+	entries: HashMap<u64, Entry>,
+}
+
+struct DrainState {
+	generation: u64,
+	next_id: AtomicU64,
+	inner: Mutex<Inner>,
+	active_tx: watch::Sender<usize>,
+}
+
+impl DrainState {
+	fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+		self.inner
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+	}
+
+	fn remove(&self, id: u64) {
+		let mut inner = self.lock();
+		if inner.entries.remove(&id).is_some() {
+			// Update the watch count under the mutex so transitions are ordered
+			// and drain waiters never miss the final zero.
+			self.active_tx.send_replace(inner.entries.len());
+		}
+	}
+}
+
+/// Lease held inside the outermost scope of a spawned child task.
+/// Dropping it marks the child's cleanup complete.
+pub(super) struct ChildLease {
+	state: Arc<DrainState>,
+	id: u64,
+}
+
+impl Drop for ChildLease {
+	fn drop(&mut self) {
+		self.state.remove(self.id);
+	}
+}
+
+/// Surviving cleanup owner that outlives a cancelled parent future.
+///
+/// Register isolated children via [`CleanupOwner::AbortUnder`] or
+/// [`CleanupOwner::AwaitUnder`]. When a parent is cancelled or withdrawn,
+/// [`Self::abort_and_drain`] seals this generation against new admissions,
+/// cancels or aborts every admitted child, and waits until every child has
+/// finished rollback and dropped its lease before returning
+/// [`DrainedGeneration`].
+#[derive(Clone)]
+pub struct DrainSupervisor {
+	state: Arc<DrainState>,
+}
+
+impl std::fmt::Debug for DrainSupervisor {
+	fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		formatter
+			.debug_struct("DrainSupervisor")
+			.field("generation", &self.state.generation)
+			.field("active_count", &self.active_count())
+			.field("draining", &self.is_draining())
+			.finish()
+	}
+}
+
+impl DrainSupervisor {
+	/// Create a new open supervisor generation.
+	pub fn new(generation: u64) -> Self {
+		let (active_tx, _) = watch::channel(0);
+		Self {
+			state: Arc::new(DrainState {
+				generation,
+				next_id: AtomicU64::new(1),
+				inner: Mutex::new(Inner {
+					sealed: false,
+					entries: HashMap::new(),
+				}),
+				active_tx,
+			}),
+		}
+	}
+
+	pub fn generation(&self) -> u64 {
+		self.state.generation
+	}
+
+	pub fn active_count(&self) -> usize {
+		self.state.lock().entries.len()
+	}
+
+	pub fn is_draining(&self) -> bool {
+		self.state.lock().sealed
+	}
+
+	/// Register a child before spawning it so `drain()` can never return early
+	/// in the gap between admission and `tokio::spawn`.
+	pub(super) fn register(
+		&self,
+		policy: CancelPolicy,
+	) -> Result<(u64, ChildLease, watch::Sender<bool>, CancelSignal), DrainError> {
+		let (cancel_tx, cancel_signal) = CancelSignal::pair();
+		let mut inner = self.state.lock();
+		if inner.sealed {
+			return Err(DrainError::Draining {
+				generation: self.state.generation,
+			});
+		}
+		let id = self.state.next_id.fetch_add(1, Ordering::Relaxed);
+		inner.entries.insert(
+			id,
+			Entry {
+				abort: None,
+				cancel: cancel_tx.clone(),
+				policy,
+				cancel_requested: false,
+				force_abort_requested: false,
+			},
+		);
+		self.state.active_tx.send_replace(inner.entries.len());
+		let lease = ChildLease {
+			state: Arc::clone(&self.state),
+			id,
+		};
+		Ok((id, lease, cancel_tx, cancel_signal))
+	}
+
+	/// Attach the spawned task's `AbortHandle`. If cancellation or force-abort
+	/// raced ahead of attachment, apply it immediately.
+	pub(super) fn attach_abort(&self, id: u64, abort: AbortHandle) {
+		let to_abort = {
+			let mut inner = self.state.lock();
+			let Some(entry) = inner.entries.get_mut(&id) else {
+				return;
+			};
+			let should_abort = entry.force_abort_requested
+				|| (entry.cancel_requested && entry.policy == CancelPolicy::AbortTask);
+			entry.abort = Some(abort.clone());
+			should_abort.then_some(abort)
+		};
+		if let Some(handle) = to_abort {
+			handle.abort();
+		}
+	}
+
+	/// Request cancellation for one child, honoring its [`CancelPolicy`].
+	pub(super) fn cancel_child(&self, id: u64) {
+		let to_abort = {
+			let mut inner = self.state.lock();
+			let Some(entry) = inner.entries.get_mut(&id) else {
+				return;
+			};
+			entry.cancel_requested = true;
+			let _ = entry.cancel.send_replace(true);
+			(entry.policy == CancelPolicy::AbortTask)
+				.then(|| entry.abort.clone())
+				.flatten()
+		};
+		if let Some(handle) = to_abort {
+			handle.abort();
+		}
+	}
+
+	/// Seal this generation and request cancellation for all admitted children
+	/// (hard-aborting `AbortTask` children and signalling `AwaitCleanup`
+	/// children without killing their cleanup).
+	pub fn request_cancel_all(&self) {
+		let to_abort = {
+			let mut inner = self.state.lock();
+			inner.sealed = true;
+			let mut handles = Vec::new();
+			for entry in inner.entries.values_mut() {
+				entry.cancel_requested = true;
+				let _ = entry.cancel.send_replace(true);
+				if entry.policy == CancelPolicy::AbortTask
+					&& let Some(handle) = &entry.abort
+				{
+					handles.push(handle.clone());
+				}
+			}
+			handles
+		};
+		for handle in to_abort {
+			handle.abort();
+		}
+	}
+
+	/// Seal this generation and hard-abort every admitted child, including
+	/// children registered with [`CancelPolicy::AwaitCleanup`].
+	pub fn force_abort_all(&self) {
+		let to_abort = {
+			let mut inner = self.state.lock();
+			inner.sealed = true;
+			let mut handles = Vec::new();
+			for entry in inner.entries.values_mut() {
+				entry.cancel_requested = true;
+				entry.force_abort_requested = true;
+				let _ = entry.cancel.send_replace(true);
+				if let Some(handle) = &entry.abort {
+					handles.push(handle.clone());
+				}
+			}
+			handles
+		};
+		for handle in to_abort {
+			handle.abort();
+		}
+	}
+
+	/// Wait until every currently admitted child finishes cleanup and drops its
+	/// lease. Call [`Self::request_cancel_all`] or [`Self::abort_and_drain`] to
+	/// seal admission and stop active work.
+	pub async fn drain(&self) -> DrainedGeneration {
+		let mut rx = self.state.active_tx.subscribe();
+		loop {
+			if *rx.borrow_and_update() == 0 {
+				return DrainedGeneration {
+					generation: self.state.generation,
+				};
+			}
+			if rx.changed().await.is_err() {
+				return DrainedGeneration {
+					generation: self.state.generation,
+				};
+			}
+		}
+	}
+
+	/// Seal admission, cancel/abort all admitted children according to their
+	/// [`CancelPolicy`], and await full cleanup before returning the drain
+	/// fence proof.
+	pub async fn abort_and_drain(&self) -> DrainedGeneration {
+		self.request_cancel_all();
+		self.drain().await
+	}
+
+	/// Seal admission, hard-abort all admitted children (including
+	/// `AwaitCleanup` children), and await full cleanup.
+	pub async fn force_abort_and_drain(&self) -> DrainedGeneration {
+		self.force_abort_all();
+		self.drain().await
+	}
+
+	/// Advance to the next generation only after proving this generation has
+	/// drained completely.
+	pub fn next_generation(&self, drained: DrainedGeneration) -> Result<Self, DrainError> {
+		if drained.generation != self.state.generation {
+			return Err(DrainError::GenerationMismatch {
+				expected: self.state.generation,
+				actual: drained.generation,
+			});
+		}
+		let next = self
+			.state
+			.generation
+			.checked_add(1)
+			.ok_or(DrainError::GenerationOverflow)?;
+		Ok(Self::new(next))
+	}
+}

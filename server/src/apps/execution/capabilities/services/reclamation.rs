@@ -4,38 +4,23 @@ use std::{future::Future, pin::Pin};
 
 pub(super) type IsolatedLoop = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
 
-/// Run independent background loops on distinct Tokio tasks so their database
-/// transactions and provider calls never share one task identity (ADR 0220,
-/// ADR 0224, #1928). If any loop fails or panics, or if this future is dropped,
-/// sibling tasks are aborted.
+/// Run independent background loops on distinct Tokio tasks through the shared
+/// `aidash_application::TaskGroup` fail-fast boundary (ADR 0220, ADR 0224,
+/// ADR 0234, #1928). If any loop fails or panics, or if this future is dropped,
+/// sibling tasks are aborted and joined before returning.
 pub(super) async fn join_isolated(loops: impl IntoIterator<Item = IsolatedLoop>) -> Result<()> {
-	let mut tasks = tokio::task::JoinSet::new();
-	for work in loops {
-		tasks.spawn(work);
-	}
-	while let Some(outcome) = tasks.join_next().await {
-		match outcome {
-			Ok(Ok(())) => {}
-			Ok(Err(error)) => {
-				tasks.abort_all();
-				while tasks.join_next().await.is_some() {}
-				return Err(error);
-			}
-			Err(join_error) if join_error.is_panic() => {
-				tasks.abort_all();
-				while tasks.join_next().await.is_some() {}
-				std::panic::resume_unwind(join_error.into_panic());
-			}
-			Err(join_error) => {
-				tasks.abort_all();
-				while tasks.join_next().await.is_some() {}
-				return Err(crate::Error::Internal(format!(
-					"isolated maintenance task cancelled: {join_error}"
-				)));
-			}
+	use aidash_application::task_group::TaskGroupError;
+
+	match crate::database::provider_io::join_isolated(loops).await {
+		Ok(_) => Ok(()),
+		Err(TaskGroupError::Failed(failure)) => {
+			failure.apply_refusal_note();
+			Err(failure.into_error())
 		}
+		Err(TaskGroupError::Cancelled { detail }) => Err(crate::Error::Internal(format!(
+			"isolated maintenance task cancelled: {detail}"
+		))),
 	}
-	Ok(())
 }
 
 pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> Result<()> {
@@ -136,8 +121,40 @@ mod tests {
 		let db = database.await;
 		let scope = db.tenant("acme").await;
 		let pool = db.pool().await;
-		// Reserve a different backend before the sibling takes the row lock.
-		let mut observer = db.begin_in(&scope).await;
+		// Reserve a different backend on its own task so the caller running
+		// `join_isolated` holds no transaction (ADR 0234).
+		let observer_reserved = Arc::new(Notify::new());
+		let check_lock = Arc::new(Notify::new());
+		let observer_db = db.connection.clone();
+		let observer_scope = scope.clone();
+		let reserved_tx = Arc::clone(&observer_reserved);
+		let check_rx = Arc::clone(&check_lock);
+		let observer_task = tokio::spawn(async move {
+			let mut observer = observer_db.begin().await.unwrap();
+			crate::database::scope::enter(observer.as_mut(), &observer_scope)
+				.await
+				.unwrap();
+			reserved_tx.notify_one();
+			check_rx.notified().await;
+			let lock = Query::select()
+				.column(Alias::new("label"))
+				.from(Alias::new("nodes"))
+				.and_where(Expr::col("tenant").eq("acme"))
+				.and_where(Expr::col("is_default").eq(true))
+				.lock_exclusive()
+				.to_string(PostgresQueryBuilder);
+			let label = tokio::time::timeout(
+				std::time::Duration::from_secs(2),
+				native::query_scalar::<String>(&lock).scalar_one(observer.as_mut()),
+			)
+			.await
+			.expect("cancelled sibling still holds the node lock")
+			.unwrap();
+			assert_eq!(label, "Default");
+			observer.rollback().await.unwrap();
+		});
+		observer_reserved.notified().await;
+
 		let dropped = Arc::new(AtomicBool::new(false));
 		let started = Arc::new(Notify::new());
 		let sibling_dropped = Arc::clone(&dropped);
@@ -173,21 +190,7 @@ mod tests {
 		assert!(matches!(error, crate::Error::Internal(message) if message == "boom"));
 		assert!(dropped.load(Ordering::SeqCst));
 
-		let lock = Query::select()
-			.column(Alias::new("label"))
-			.from(Alias::new("nodes"))
-			.and_where(Expr::col("tenant").eq("acme"))
-			.and_where(Expr::col("is_default").eq(true))
-			.lock_exclusive()
-			.to_string(PostgresQueryBuilder);
-		let label = tokio::time::timeout(
-			std::time::Duration::from_secs(2),
-			native::query_scalar::<String>(&lock).scalar_one(&mut *observer),
-		)
-		.await
-		.expect("cancelled sibling still holds the node lock")
-		.unwrap();
-		assert_eq!(label, "Default");
-		observer.rollback().await.unwrap();
+		check_lock.notify_one();
+		observer_task.await.unwrap();
 	}
 }

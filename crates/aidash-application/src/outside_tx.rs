@@ -168,6 +168,11 @@ impl OutsideTx {
 		}
 		output
 	}
+
+	/// Forward the backend's open-transaction check to an isolated child root.
+	pub(crate) fn root_check(&self) -> fn(&'static str) {
+		self.check
+	}
 }
 
 mod tracking {

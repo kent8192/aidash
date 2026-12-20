@@ -1212,34 +1212,30 @@ impl ExecutionAuthority for Authority<'_> {
 		let completion = self.recheck.clone().lock_owned().await;
 		let isolated = self.guard.for_inference_recheck().await;
 		let federation = self.federation.clone();
-		let (result, note) = crate::database::provider_io::isolated_task(
-			aidash_application::authorization::refusal_note::scoped(async move {
-				// Reverse drop order also applies when Tokio cancels this future.
-				let _completion = completion;
-				let guard = isolated;
-				let authorized = match guard.resume(&federation).await {
-					Ok(()) => guard.inference_after_resume().await,
-					Err(error) => Err(error),
-				};
-				#[cfg(test)]
-				if authorized.is_ok()
-					&& let Some(latch) = rechecked
-				{
-					assert!(guard.transaction_active().await);
-					assert_eq!(crate::database::provider_io::open(), 1);
-					latch.notify_one();
-					std::future::pending::<()>().await;
-				}
-				let suspended = guard.suspend().await;
-				authorized?;
-				suspended.map_err(Into::into)
-			}),
-		)
+		let output = crate::database::provider_io::isolated_task_scoped(async move {
+			// Reverse drop order also applies when Tokio cancels this future.
+			let _completion = completion;
+			let guard = isolated;
+			let authorized = match guard.resume(&federation).await {
+				Ok(()) => guard.inference_after_resume().await,
+				Err(error) => Err(error),
+			};
+			#[cfg(test)]
+			if authorized.is_ok()
+				&& let Some(latch) = rechecked
+			{
+				assert!(guard.transaction_active().await);
+				assert_eq!(crate::database::provider_io::open(), 1);
+				latch.notify_one();
+				std::future::pending::<()>().await;
+			}
+			let suspended = guard.suspend().await;
+			authorized?;
+			suspended.map_err(Into::into)
+		})
 		.await;
-		if let Some(note) = note {
-			aidash_application::authorization::refusal_note::set(note);
-		}
-		result
+		output.apply_refusal_note();
+		output.value
 	}
 	async fn resume(&self) -> Result<()> {
 		let _idle = self.recheck.lock().await;

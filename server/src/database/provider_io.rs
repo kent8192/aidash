@@ -12,8 +12,11 @@
 //!
 //! A task is a Tokio task, or the thread when the code runs outside one, such
 //! as a test body under `block_on`.
-use aidash_application::OutsideTx;
-use std::future::Future;
+use aidash_application::{
+	OutsideTx, TaskGroup,
+	task_group::{CleanupOwner, IsolatedOutput, TaskGroupError, try_spawn_independent_root},
+};
+use std::{future::Future, pin::Pin};
 
 /// Lend the server task's capability with strict transaction checks.
 pub async fn run_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) -> T {
@@ -53,23 +56,43 @@ where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	struct AbortOnDrop(tokio::task::AbortHandle);
-	impl Drop for AbortOnDrop {
-		fn drop(&mut self) {
-			self.0.abort();
-		}
-	}
+	isolated_task_scoped(work).await.value
+}
 
-	let handle = tokio::spawn(tracing::Instrument::instrument(
-		work,
-		tracing::Span::current(),
-	));
-	let _abort = AbortOnDrop(handle.abort_handle());
-	match handle.await {
-		Ok(output) => output,
-		Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-		Err(error) => panic!("isolated database task cancelled unexpectedly: {error}"),
-	}
+/// Like [`isolated_task`], returning the child's isolated `refusal_note` and
+/// Visibility Epoch staleness flag so the caller can merge or reject adoption.
+pub(crate) async fn isolated_task_scoped<F>(work: F) -> IsolatedOutput<F::Output>
+where
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
+{
+	try_spawn_independent_root(require_closed, CleanupOwner::None, None, work)
+		.expect("no supervisor attached")
+		.join()
+		.await
+}
+
+/// Run independent background loops through [`TaskGroup`] fail-fast mode under
+/// a server `OutsideTx` root (ADR 0220, ADR 0224, ADR 0234, #1928). Every loop
+/// gets its own task execution root; on failure, panic, or drop, remaining
+/// siblings are aborted and joined before returning.
+pub(crate) async fn join_isolated<T, E>(
+	loops: impl IntoIterator<
+		Item = Pin<Box<dyn Future<Output = std::result::Result<T, E>> + Send + 'static>>,
+	>,
+) -> std::result::Result<Vec<IsolatedOutput<T>>, TaskGroupError<E>>
+where
+	T: Send + 'static,
+	E: Send + 'static,
+{
+	run_root(async move |outside| {
+		let mut group = TaskGroup::new();
+		for work in loops {
+			group.spawn(outside, work);
+		}
+		group.join_fail_fast().await
+	})
+	.await
 }
 
 /// Refuse a provider call while this task holds a transaction (ADR 0224).
@@ -329,5 +352,72 @@ mod tests {
 			note,
 			Some(Note::new(RefusalCheck::Policy, Some("inference.run")))
 		);
+	}
+
+	#[tokio::test]
+	async fn isolated_task_scoped_merges_refusal_note_and_blocks_known_exception() {
+		use aidash_application::authorization::refusal_note::{self, Note};
+		use aidash_domain::tool::RefusalCheck;
+
+		let note = refusal_note::within(async {
+			let output = known_exception(
+				"parent exception",
+				isolated_task_scoped(async {
+					assert!(KNOWN_EXCEPTION.try_with(|_| ()).is_err());
+					refusal_note::set(Note::new(RefusalCheck::Catalog, Some("child.check")));
+					42
+				}),
+			)
+			.await;
+			assert_eq!(output.value, 42);
+			assert!(!output.visibility_stale);
+			output.apply_refusal_note();
+			refusal_note::take()
+		})
+		.await;
+
+		assert_eq!(
+			note,
+			Some(Note::new(RefusalCheck::Catalog, Some("child.check")))
+		);
+	}
+
+	#[tokio::test]
+	#[should_panic(expected = "open database transaction")]
+	async fn isolated_task_child_checks_strict_closed_root() {
+		let _held = Held::enter();
+		known_exception("parent exception", async {
+			// Child runs under its own OutsideTx root with require_closed; opening
+			// a transaction and invoking require_closed inside still panics.
+			isolated_task(async {
+				let _child_held = Held::enter();
+				require_closed("child dispatch");
+			})
+			.await;
+		})
+		.await;
+	}
+
+	#[tokio::test]
+	async fn isolated_task_inherits_current_tracing_span() {
+		use tracing::Instrument as _;
+
+		let subscriber = tracing_subscriber::registry();
+		let dispatch = tracing::Dispatch::new(subscriber);
+		let _default = tracing::dispatcher::set_default(&dispatch);
+		let span = tracing::info_span!("parent_provider_io_span");
+		let expected_id = span.id();
+		assert!(expected_id.is_some());
+
+		let child_span_id = run_root(async move |outside| {
+			aidash_application::spawn_isolated(outside, async { tracing::Span::current().id() })
+				.join()
+				.await
+				.value
+		})
+		.instrument(span)
+		.await;
+
+		assert_eq!(child_span_id, expected_id);
 	}
 }

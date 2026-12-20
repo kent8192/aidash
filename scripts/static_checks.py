@@ -5,11 +5,13 @@ Each check turns a correction agents kept needing into a rule CI enforces.
 The first CI job (`scope`) runs `all` before any heavy job starts, so a
 failure here stops the run within seconds.
 
-Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
+Usage: python3 scripts/static_checks.py [all|journal-replay|auxiliary-audit|event-writers|lock-waits|transaction-ownership|outside-tx-roots|conductor-queue-writes|conductor-task-sql|conductor-effect-applier|provenance-projection|message-publish|run-input-writes|old-visibility-calls|work-queue-audiences|runner-codes|runner-identity|observation-kinds|runner-task-pod-state|lifecycle-seam|runner-outside-locks|task-isolation|flattened-errors|migrations|boundaries|model-fields|mod-rs|route-middleware|clippy-alignment|markers] [--root DIR]
 """
 
 import argparse
 import ast
+import collections
+import json
 import pathlib
 import re
 import subprocess
@@ -1220,10 +1222,8 @@ def _scan_rust_lex(source):
     return "".join(with_strings), "".join(without_strings)
 
 
-def _strip_test_items(with_strings, without_strings):
-    """Mask #[cfg(test)], #[test], and #[...::test] items while keeping offsets aligned."""
-    ws = list(with_strings)
-    wo = list(without_strings)
+def _iter_test_item_spans(without_strings):
+    """Yield (start, end) spans for #[cfg(test)], #[test], and #[...::test] items."""
     text = without_strings
     n = len(text)
     i = 0
@@ -1282,12 +1282,20 @@ def _strip_test_items(with_strings, without_strings):
                 k += 1
         if end is None:
             end = n
-        for idx in range(m.start(), end):
+        yield m.start(), end
+        i = end
+
+
+def _strip_test_items(with_strings, without_strings):
+    """Mask #[cfg(test)], #[test], and #[...::test] items while keeping offsets aligned."""
+    ws = list(with_strings)
+    wo = list(without_strings)
+    for start, end in _iter_test_item_spans(without_strings):
+        for idx in range(start, end):
             if ws[idx] != "\n":
                 ws[idx] = " "
             if wo[idx] != "\n":
                 wo[idx] = " "
-        i = end
     return "".join(ws), "".join(wo)
 
 
@@ -1877,12 +1885,15 @@ OUTSIDE_TX_REEXPORTS = {
     "crates/aidash-application/src/lib.rs": 1,
 }
 OUTSIDE_TX_WITH_ROOT_SITES = {
+    ("crates/aidash-application/src/task_group.rs", "run_child_body"): 1,
     ("server/src/database/provider_io.rs", "run_root"): 1,
 }
 OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
-OUTSIDE_TX_RUN_ROOT_SITES: dict[tuple[str, str], int] = {}
+OUTSIDE_TX_RUN_ROOT_SITES = {
+    ("server/src/database/provider_io.rs", "join_isolated"): 1,
+}
 OUTSIDE_TX_HINT_TOKENS = (
     "with_root",
     "run_root",
@@ -2093,6 +2104,311 @@ def check_outside_tx_roots(
     return errors
 
 
+TASK_ISOLATION_ALLOWLIST_FILE = "scripts/task_isolation_allowlist.json"
+TASK_ISOLATION_KINDS = frozenset(
+    {"mux", "raw-spawn", "outside-tx-root", "independent-root", "tx-owner"}
+)
+TASK_ISOLATION_PREFILTER = re.compile(
+    r"select|join|FuturesUnordered|FuturesOrdered|buffered|buffer_unordered"
+    r"|for_each_concurrent|spawn|JoinSet|Handle|with_root|begin|allow-same-task-mux"
+)
+TASK_MUX_RE = re.compile(
+    r"\btokio\s*::\s*(?:select|join|try_join)\s*!"
+    r"|(?<![:\w])(?:select|join|try_join)\s*!"
+    r"|\bfutures_util\s*::\s*future\s*::\s*(?:join_all|try_join_all|select_all|join|try_join|select)\b"
+    r"|\bfuture\s*::\s*(?:join_all|try_join_all|select_all|join|try_join|select)\b"
+    r"|(?<![:\w.])(?:join_all|try_join_all|select_all)\s*\("
+    r"|\b(?:FuturesUnordered|FuturesOrdered)\b"
+    r"|\.\s*(?:buffered|buffer_unordered|for_each_concurrent|try_for_each_concurrent)\s*\("
+)
+TASK_RAW_SPAWN_RE = re.compile(
+    r"\btokio\s*::\s*(?:task\s*::\s*)?spawn\s*\("
+    r"|\b(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:(?:try_)?current\s*\(\s*\)\s*\.\s*)?spawn\s*\("
+    r"|\bJoinSet\s*::\s*spawn\s*\("
+)
+TASK_JOINSET_BIND_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*(?:tokio\s*::\s*task\s*::\s*)?JoinSet\s*::"
+    r"|\b([a-zA-Z_]\w*)\s*:\s*(?:[\w:]*Mutex\s*<\s*)?(?:tokio\s*::\s*task\s*::\s*)?JoinSet\b"
+)
+TASK_HANDLE_BIND_RE = re.compile(
+    r"\blet\s+(?:mut\s+)?([a-zA-Z_]\w*)\s*(?::[^=;]*)?=\s*(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*(?:try_)?current\s*\("
+    r"|\blet\s+Ok\s*\(\s*([a-zA-Z_]\w*)\s*\)\s*=\s*(?:tokio\s*::\s*runtime\s*::\s*)?Handle\s*::\s*try_current\s*\("
+    r"|\b([a-zA-Z_]\w*)\s*:\s*(?:tokio\s*::\s*runtime\s*::\s*)?Handle\b"
+)
+TASK_OUTSIDE_TX_ROOT_RE = re.compile(r"\bOutsideTx\s*::\s*with_root\b")
+TASK_INDEPENDENT_ROOT_RE = re.compile(r"(?<!fn\s)\btry_spawn_independent_root\s*\(")
+TASK_TX_OWNER_RE = re.compile(
+    r"\b(?:[\w.]*\bpool)\s*\.\s*begin(?:_serializable)?\s*\("
+    r"|\.\s*connection\s*\(\s*\)\s*\.\s*begin(?:_with_isolation)?\s*\("
+    r"|\b(?:NativeAccess|Access|Lease)\s*::\s*begin\w*\s*\("
+)
+TASK_ALLOW_MARKER_RE = re.compile(r"//\s*allow-same-task-mux\b(.*)$")
+
+
+def _task_isolation_scan_roots(root):
+    roots = [
+        "server/src",
+        "crates/aidash-application/src",
+        "crates/aidash-harness/src",
+        "crates/aidash-runtime/src",
+        "crates/aidash-integrations/src",
+    ]
+    enterprise = root / "enterprise"
+    if enterprise.is_dir():
+        for src in sorted(enterprise.rglob("src")):
+            if src.is_dir() and "target" not in src.parts and any(src.rglob("*.rs")):
+                roots.append(src.relative_to(root).as_posix())
+    return roots
+
+
+def _load_task_isolation_allowlist(root):
+    path = root / TASK_ISOLATION_ALLOWLIST_FILE
+    if not path.is_file():
+        return {}, []
+    data = json.loads(path.read_text())
+    errors = []
+    entries = {}
+    for idx, item in enumerate(data.get("entries", [])):
+        rel = item.get("path")
+        kind = item.get("kind")
+        count = item.get("count")
+        stage = item.get("stage")
+        reason = item.get("reason")
+        if not isinstance(rel, str) or not rel.strip():
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: entry {idx} missing valid path")
+            continue
+        if kind not in TASK_ISOLATION_KINDS:
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: {rel}: invalid kind {kind!r}")
+            continue
+        if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: {rel} ({kind}): count must be >= 1")
+            continue
+        if not isinstance(stage, str) or not stage.strip():
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: {rel} ({kind}): missing stage")
+            continue
+        if not isinstance(reason, str) or not reason.strip():
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: {rel} ({kind}): missing reason")
+            continue
+        key = (rel, kind)
+        if key in entries:
+            errors.append(f"{TASK_ISOLATION_ALLOWLIST_FILE}: duplicate entry for {rel} ({kind})")
+            continue
+        entries[key] = item
+    return entries, errors
+
+
+def _line_comments_outside_tests(raw, wo_unstripped):
+    """Return (line_number, comment_text) for // comments outside string literals and test items."""
+    test_spans = list(_iter_test_item_spans(wo_unstripped))
+    span_idx = 0
+
+    def in_test(offset):
+        nonlocal span_idx
+        while span_idx < len(test_spans) and test_spans[span_idx][1] <= offset:
+            span_idx += 1
+        return span_idx < len(test_spans) and test_spans[span_idx][0] <= offset < test_spans[span_idx][1]
+
+    comments = []
+    i, n = 0, len(raw)
+    line = 1
+    while i < n:
+        ch = raw[i]
+        if ch == "\n":
+            line += 1
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            end = raw.find("\n", i + 2)
+            if end == -1:
+                end = n
+            if not in_test(i):
+                comments.append((line, raw[i:end]))
+            i = end
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            depth = 1
+            j = i + 2
+            while j < n and depth > 0:
+                if raw[j : j + 2] == "/*":
+                    depth += 1
+                    j += 2
+                elif raw[j : j + 2] == "*/":
+                    depth -= 1
+                    j += 2
+                else:
+                    if raw[j] == "\n":
+                        line += 1
+                    j += 1
+            i = j
+            continue
+        if ch == "r" or (ch == "b" and i + 1 < n and raw[i + 1] == "r"):
+            k = i + (2 if ch == "b" else 1)
+            hashes = 0
+            while k < n and raw[k] == "#":
+                hashes += 1
+                k += 1
+            if k < n and raw[k] == '"':
+                closing = '"' + ("#" * hashes)
+                end = raw.find(closing, k + 1)
+                j = n if end == -1 else end + len(closing)
+                line += raw.count("\n", i, j)
+                i = j
+                continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if raw[j] == "\\" and j + 1 < n:
+                    if raw[j + 1] == "\n":
+                        line += 1
+                    j += 2
+                elif raw[j] == '"':
+                    j += 1
+                    break
+                else:
+                    if raw[j] == "\n":
+                        line += 1
+                    j += 1
+            i = j
+            continue
+        i += 1
+    return comments
+
+
+def _scan_task_isolation_hits(wo):
+    """Return {kind: [(line, snippet), ...]} for one test-stripped Rust file."""
+    hits = collections.defaultdict(list)
+    for match in TASK_MUX_RE.finditer(wo):
+        hits["mux"].append((wo.count("\n", 0, match.start()) + 1, re.sub(r"\s+", " ", match.group(0))))
+    spawn_positions = set()
+    for match in TASK_RAW_SPAWN_RE.finditer(wo):
+        spawn_positions.add(match.start())
+        hits["raw-spawn"].append((wo.count("\n", 0, match.start()) + 1, re.sub(r"\s+", " ", match.group(0))))
+    bound_vars = {
+        m.group(1) or m.group(2)
+        for m in TASK_JOINSET_BIND_RE.finditer(wo)
+        if (m.group(1) or m.group(2))
+    }
+    bound_vars |= {
+        next(g for g in m.groups() if g)
+        for m in TASK_HANDLE_BIND_RE.finditer(wo)
+    }
+    if bound_vars:
+        # Handle both `var.spawn(...)` and `self.field.spawn(...)` and `self.manager.tasks.lock().unwrap().spawn(...)`.
+        var_re = re.compile(
+            r"\b(?:self\s*\.\s*)?(?:"
+            + "|".join(sorted(map(re.escape, bound_vars)))
+            + r")\s*\.\s*spawn\s*\("
+        )
+        for match in var_re.finditer(wo):
+            if match.start() not in spawn_positions:
+                hits["raw-spawn"].append((wo.count("\n", 0, match.start()) + 1, re.sub(r"\s+", " ", match.group(0))))
+    for match in TASK_OUTSIDE_TX_ROOT_RE.finditer(wo):
+        hits["outside-tx-root"].append((wo.count("\n", 0, match.start()) + 1, match.group(0)))
+    for match in TASK_INDEPENDENT_ROOT_RE.finditer(wo):
+        hits["independent-root"].append((wo.count("\n", 0, match.start()) + 1, re.sub(r"\s+", " ", match.group(0))))
+    for match in TASK_TX_OWNER_RE.finditer(wo):
+        hits["tx-owner"].append((wo.count("\n", 0, match.start()) + 1, re.sub(r"\s+", " ", match.group(0))))
+    return hits
+
+
+def _next_code_line(code_lines, start_line):
+    for line_no in range(start_line, len(code_lines) + 1):
+        if code_lines[line_no - 1].strip():
+            return line_no
+    return None
+
+
+def check_task_isolation(root, allowlist=None):
+    """Enforce ADR 0234 task-isolation, spawn, root, and transaction-owner rules."""
+    errors = []
+    if allowlist is None:
+        allowlist, load_errors = _load_task_isolation_allowlist(root)
+        errors.extend(load_errors)
+    matched = set()
+    for rel, path in rust_files_under(root, *_task_isolation_scan_roots(root)):
+        if is_test_rs(rel):
+            continue
+        raw = path.read_text()
+        if not TASK_ISOLATION_PREFILTER.search(raw):
+            continue
+        ws_unstripped, wo_unstripped = _scan_rust_lex(raw)
+        _, wo = _strip_test_items(ws_unstripped, wo_unstripped)
+        hits = _scan_task_isolation_hits(wo)
+        by_line = collections.defaultdict(list)
+        for kind, items in hits.items():
+            for line, snippet in items:
+                by_line[line].append((kind, snippet))
+
+        if "allow-same-task-mux" in raw:
+            code_lines = wo.splitlines()
+            for comment_line, comment in _line_comments_outside_tests(raw, wo_unstripped):
+                marker = TASK_ALLOW_MARKER_RE.match(comment.strip())
+                if not marker:
+                    continue
+                tail = marker.group(1)
+                if not tail.startswith(":") or not tail[1:].strip():
+                    errors.append(
+                        f"{rel}:{comment_line}: allow-same-task-mux requires a non-empty justification "
+                        "('// allow-same-task-mux: <reason>') (ADR 0234)"
+                    )
+                    continue
+                target_line = (
+                    comment_line
+                    if comment_line in by_line
+                    else _next_code_line(code_lines, comment_line + 1)
+                )
+                target_hits = by_line.get(target_line, []) if target_line is not None else []
+                if not target_hits:
+                    errors.append(
+                        f"{rel}:{comment_line}: stale allow-same-task-mux marker has no flagged "
+                        "operation on the same or next code line (ADR 0234)"
+                    )
+                    continue
+                non_mux = [kind for kind, _ in target_hits if kind != "mux"]
+                if non_mux:
+                    errors.append(
+                        f"{rel}:{comment_line}: allow-same-task-mux kind mismatch; marker cannot "
+                        f"approve {', '.join(sorted(set(non_mux)))} (ADR 0234)"
+                    )
+                    continue
+                if (rel, "mux") not in allowlist:
+                    errors.append(
+                        f"{rel}:{comment_line}: allow-same-task-mux comment alone cannot approve "
+                        f"unallowlisted mux site; add an explicit entry to {TASK_ISOLATION_ALLOWLIST_FILE} (ADR 0234)"
+                    )
+
+        for kind, items in sorted(hits.items()):
+            key = (rel, kind)
+            entry = allowlist.get(key)
+            if entry is None:
+                for line, snippet in items:
+                    errors.append(
+                        f"{rel}:{line}: forbidden {kind} ({snippet}) outside approved sites (ADR 0234)"
+                    )
+                continue
+            matched.add(key)
+            allowed_count = entry["count"]
+            if len(items) > allowed_count:
+                locations = ", ".join(f"L{line} ({snippet})" for line, snippet in items[:8])
+                errors.append(
+                    f"{rel}: new {kind} violation (allowed {allowed_count}, found {len(items)}): "
+                    f"{locations} (ADR 0234)"
+                )
+            elif len(items) < allowed_count:
+                errors.append(
+                    f"{rel}: stale allowlist entry for {kind} (allowed {allowed_count}, found {len(items)}); "
+                    f"tighten {TASK_ISOLATION_ALLOWLIST_FILE} (ADR 0234)"
+                )
+
+    for (rel, kind), entry in sorted(allowlist.items()):
+        if (rel, kind) not in matched:
+            errors.append(
+                f"{rel}: stale allowlist entry for {kind} (allowed {entry['count']}, found 0); "
+                f"remove from {TASK_ISOLATION_ALLOWLIST_FILE} (ADR 0234)"
+            )
+    return errors
+
+
 CHECKS = {
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
@@ -2115,6 +2431,7 @@ CHECKS = {
     "runner-task-pod-state": check_runner_task_pod_state,
     "lifecycle-seam": check_lifecycle_seam,
     "runner-outside-locks": check_runner_outside_locks,
+    "task-isolation": check_task_isolation,
     "runner-identity": check_runner_identity,
     "flattened-errors": check_flattened_errors,
     "migrations": check_migrations,
