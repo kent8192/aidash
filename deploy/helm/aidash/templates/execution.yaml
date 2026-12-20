@@ -137,7 +137,6 @@ spec:
             - name: CLUSTER_NODE_NAME
               valueFrom: { fieldRef: { fieldPath: spec.nodeName } }
             - { name: AIDASH_GVISOR_VERSION, value: {{ $e.gvisor.version | quote }} }
-            - { name: AIDASH_GVISOR_SHA, value: {{ $e.gvisor.sha256 | quote }} }
             - { name: AIDASH_GVISOR_LABEL, value: {{ $e.gvisor.label | quote }} }
             - { name: AIDASH_GVISOR_INSTALLED_LABEL, value: {{ $e.gvisor.installedLabel | quote }} }
             - { name: AIDASH_RUNSC_ROOT, value: {{ $e.paths.runscRoot | quote }} }

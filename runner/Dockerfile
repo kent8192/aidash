@@ -36,7 +36,7 @@ RUN set -eux; \
 # over CDP, and a noVNC screen for Browser Handovers. Versions come from browser/package-lock.json, so
 # the Playwright MCP, playwright-core and the Chromium build that `playwright install` fetches stay in step.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
-COPY browser/package.json browser/package-lock.json /opt/playwright-mcp/
+COPY runner/browser/package.json runner/browser/package-lock.json /opt/playwright-mcp/
 RUN set -eux; \
     cd /opt/playwright-mcp; \
     npm ci --omit=dev --ignore-scripts --no-audit --no-fund; \
@@ -46,13 +46,13 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/* /root/.npm /tmp/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ENV UV_PYTHON_DOWNLOADS=never UV_PYTHON=/usr/local/bin/python
-COPY requirements.lock /opt/aidash/requirements.lock
+COPY runner/requirements.lock /opt/aidash/requirements.lock
 RUN pip install --no-cache-dir --require-hashes -r /opt/aidash/requirements.lock
 # Anthropic's Office Skills run in the same Scratch Space as the generated files.
 # LibreOffice and the CJK fonts come from the base layer above.
 ENV NODE_PATH=/opt/aidash/office/node_modules
-COPY office/package.json office/package-lock.json /opt/aidash/office/
-COPY office/anthropic-skills.tar.gz /tmp/anthropic-office-skills.tar.gz
+COPY runner/office/package.json runner/office/package-lock.json /opt/aidash/office/
+COPY runner/office/anthropic-skills.tar.gz /tmp/anthropic-office-skills.tar.gz
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
@@ -65,8 +65,8 @@ RUN set -eux; \
     mkdir 6e83444ffacecd38b93d1be8381967de84a427f6; \
     tar -xzf /tmp/anthropic-office-skills.tar.gz -C 6e83444ffacecd38b93d1be8381967de84a427f6; \
     rm /tmp/anthropic-office-skills.tar.gz
-COPY browser/ctl.py browser/session.py browser/proxy.py browser/tokens.py browser/tabs.py browser/state.mjs /opt/aidash/browser/
-COPY sandbox.py collector.py kernel.py journal_access.py python_cells.py probe.py extract.py documents.py render.py render_office.py install.py overlay.py /opt/aidash/
+COPY runner/browser/ctl.py runner/browser/session.py runner/browser/proxy.py runner/browser/tokens.py runner/browser/tabs.py runner/browser/state.mjs /opt/aidash/browser/
+COPY runner/sandbox.py runner/collector.py runner/kernel.py runner/journal_access.py runner/python_cells.py runner/probe.py runner/extract.py runner/documents.py runner/render.py runner/render_office.py runner/install.py runner/overlay.py /opt/aidash/
 WORKDIR /work
 USER 10000:10000
 ENTRYPOINT ["python", "-I", "/opt/aidash/sandbox.py"]

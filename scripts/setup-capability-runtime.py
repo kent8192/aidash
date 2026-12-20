@@ -215,7 +215,7 @@ WantedBy=multi-user.target
     tag = "docker.io/library/aidash-sandbox:" + args.name
     metadata = directory / "image-metadata.json"
     run([executables["docker"], "buildx", "build", "--load", "--provenance=false", "--metadata-file", metadata,
-         "--tag", tag, ROOT / "runner"])
+         "--tag", tag, "--file", ROOT / "runner/Dockerfile", ROOT])
     digest = json.loads(metadata.read_text())["containerimage.digest"]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise SystemExit("invalid built image digest")

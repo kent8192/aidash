@@ -263,6 +263,34 @@ class BoundaryTests(unittest.TestCase):
         tree.write("server/Cargo.toml", manifest("aidash-server", "aidash-harness", "aidash-runtime", "reinhardt", "axum"))
         return tree
 
+    def test_runner_members_resolve_their_own_workspace_and_privilege_boundaries(self):
+        tree = self.tree()
+        tree.write("runner/Cargo.toml", '[workspace.dependencies]\nclient = { package = "kube", version = "1" }')
+        tree.write("runner/crates/control/Cargo.toml", manifest("aidash-runner", "axum", "kube"))
+        tree.write("runner/crates/common/Cargo.toml", manifest("common", "aidash-runner-protocol"))
+        tree.write("runner/crates/helper/Cargo.toml", manifest("aidash-pod-helper", "common"))
+        tree.write("runner/crates/guard/Cargo.toml", manifest("aidash-node-guard", "common"))
+        self.assertEqual(static_checks.check_boundaries(tree.root), [])
+        tree.write("runner/crates/common/Cargo.toml", manifest("common", "hyper", "k8s-openapi",
+                   dev=["reqwest"], renamed=("web", "axum"))
+                   + "[target.'cfg(unix)'.build-dependencies]\nclient.workspace = true\n")
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), 7)
+        for crate, deps in [("aidash-pod-helper", ["axum", "kube", "hyper", "k8s-openapi", "reqwest"]),
+                            ("aidash-node-guard", ["axum", "kube"])]:
+            for dep in deps:
+                self.assertIn(f"{crate} -> common -> {dep}", "\n".join(errors))
+
+    def test_every_runner_member_rejects_server_layers_and_persistence(self):
+        tree = self.tree()
+        deps = ["reinhardt-web", "sqlx", "sea-orm", "aidash-server", "aidash-domain",
+                "aidash-application", "aidash-harness", "aidash-runtime", "aidash-integrations"]
+        tree.write("runner/crates/tools/Cargo.toml", manifest("aidash-sandbox-tools", *deps))
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), len(deps))
+        for dep in deps:
+            self.assertIn(f"aidash-sandbox-tools must not depend on {dep}", "\n".join(errors))
+
     def test_the_current_layering_passes(self):
         self.assertEqual(static_checks.check_boundaries(self.tree().root), [])
 

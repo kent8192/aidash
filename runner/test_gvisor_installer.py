@@ -185,17 +185,17 @@ class InstallerTest(unittest.TestCase):
         self.restart.assert_not_called()
 
     def test_the_image_build_bundles_only_a_verified_archive(self):
-        pinned = dict(installer.ARCHIVE_HASHES, x86_64=self.sha)
-        with patch.object(installer, 'ARCHIVE_HASHES', pinned):
-            download = Mock(return_value=self.data)
-            installer.bundle('amd64', self.root / 'good', download)
-            download.assert_called_once_with(
-                f'{installer.RELEASES}/{installer.GVISOR_VERSION}/x86_64/gvisor.tar.bz2')
-            self.assertEqual(installer.read_bundled(installer.GVISOR_VERSION, 'x86_64',
-                                                    self.root / 'good'), self.data)
-            with self.assertRaisesRegex(ValueError, 'checksum'):
-                installer.bundle('amd64', self.root / 'bad', Mock(return_value=archive(content=b'other')))
-        self.assertFalse((self.root / 'bad').exists())
+        for target, machine in [('amd64', 'x86_64'), ('arm64', 'aarch64')]:
+            with self.subTest(target=target), patch.dict(installer.ARCHIVE_HASHES, {machine: self.sha}):
+                download = Mock(return_value=self.data)
+                installer.bundle(target, self.root / 'good', download)
+                download.assert_called_once_with(
+                    f'{installer.RELEASES}/{installer.GVISOR_VERSION}/{machine}/gvisor.tar.bz2')
+                self.assertEqual(installer.read_bundled(installer.GVISOR_VERSION, machine,
+                                                        self.root / 'good'), self.data)
+                with self.assertRaisesRegex(ValueError, 'checksum'):
+                    installer.bundle(target, self.root / 'bad', Mock(return_value=archive(content=b'other')))
+                self.assertFalse((self.root / 'bad').exists())
 
     def test_checksum_and_unsafe_archive_members_fail_before_install(self):
         with self.assertRaisesRegex(ValueError, 'checksum'):
@@ -274,7 +274,7 @@ class InstallerTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, r'\[7\]'):
             installer.drain(self.root, 12, sleep=sleep, clock=lambda: now[0], live=lambda root: [7])
 
-    def run_main(self, install):
+    def run_main(self, install, machine='x86_64'):
         calls = []
         environment = {'AIDASH_HOST_ROOT': str(self.root), 'AIDASH_GVISOR_LABEL': 'x/admit',
                        'AIDASH_GVISOR_INSTALLED_LABEL': 'x/installed',
@@ -292,13 +292,21 @@ class InstallerTest(unittest.TestCase):
         with (patch.object(installer, 'label', side_effect=calls.append),
               patch.object(installer, 'install', install),
               patch.object(installer.time, 'sleep', side_effect=idle),
-              patch.object(installer.os, 'uname', return_value=Mock(machine='x86_64')),
+              patch.object(installer.os, 'uname', return_value=Mock(machine=machine)),
               patch.dict(os.environ, environment)):
             try:
                 installer.main()
             except (StopIteration, RuntimeError) as error:
                 return calls, error
         return calls, None
+
+    def test_default_install_uses_the_node_architecture_pin(self):
+        for machine in ('x86_64', 'aarch64'):
+            with self.subTest(machine=machine), patch.dict(os.environ, {}, clear=True):
+                install = Mock()
+                _, error = self.run_main(install, machine)
+                self.assertIsInstance(error, StopIteration)
+                self.assertEqual(install.call_args.args[2:4], (installer.PIN['sha256'][machine], machine))
 
     def test_replacement_withdraws_only_admission_and_keeps_the_guard_scheduled(self):
         calls, error = self.run_main(Mock(side_effect=lambda *args, **kwargs: self.assert_locked()))

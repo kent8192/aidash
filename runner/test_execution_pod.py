@@ -533,6 +533,7 @@ class PodManifestTest(unittest.TestCase):
 
         root = Path(__file__).parent
         dockerfile = (root / 'control.Dockerfile').read_text().replace('\\\n', ' ')
+        dockerfile = dockerfile.split(' AS control\n', 1)[1]
         copied = {Path(source).stem for line in dockerfile.splitlines()
                   if line.startswith('COPY ') and line.endswith(' /opt/aidash/')
                   for source in shlex.split(line)[1:-1] if source.endswith('.py')}
