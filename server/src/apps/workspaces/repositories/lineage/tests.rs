@@ -1,0 +1,896 @@
+//! PostgreSQL tests for Deliverable lineage, Taint Disputes, scoped
+//! TaintWaivers, explicit Replace invalidations, TaskPlanSnapshot/kanban taint
+//! markers, closed-Root Correction Requests, Work Queue taint holds, RLS
+//! isolation, and idempotent redelivery (ADR 0238 Sections 3 & 5.5, #1510).
+
+use super::*;
+use crate::apps::execution::test_database::{DatabaseFixture, database};
+use crate::apps::identity::services::{access::Access, execution::conductor::plan};
+use crate::apps::workspaces::repositories::{
+	corrections, kanban, topology_test_fixtures::FixtureEnv,
+};
+use aidash_domain::{
+	NewTask,
+	deliverable::{ClosedRootCorrectionRequest, DriveVersionRef},
+	settlement::{
+		AttemptId, ConfirmedResult, ConsumedInput, ConsumptionSource, DeliverableBinding,
+		DeliverableId, DeliverableKind, NonEmptyReason, ProducedDeliverable, Sha256Digest,
+		TaintDispute, TaintEvaluation, TaintTarget, TaintWaiver, WaiverOperation,
+	},
+	threads::kanban::{Column, Cursors},
+	topology::task_plan::{
+		ActivePlan, Change, Confirmation, Execution, Operation, PlanEntry, PlannedTask,
+		TaskDependency,
+	},
+};
+use chrono::Utc;
+use rstest::rstest;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+fn digest(ch: char) -> Sha256Digest {
+	Sha256Digest::from_hex(&ch.to_string().repeat(64)).unwrap()
+}
+
+fn produced(
+	producer_task: &str,
+	attempt: AttemptId,
+	ch: char,
+) -> (DeliverableId, ProducedDeliverable) {
+	let id = DeliverableId::new();
+	let item = ProducedDeliverable::new(
+		id,
+		attempt,
+		producer_task,
+		DeliverableKind::DriveFile,
+		Some(digest(ch)),
+		Some(64),
+	)
+	.unwrap();
+	(id, item)
+}
+
+fn planned_task(id: &str, deps: Vec<TaskDependency>) -> PlannedTask {
+	PlannedTask {
+		id: id.into(),
+		parent: None,
+		deliverable: format!("{id} deliverable"),
+		completion_criteria: format!("{id} done"),
+		required_byproducts: vec![],
+		approvals: vec![],
+		duty_observation: None,
+		topology: None,
+		dependencies: deps,
+	}
+}
+
+async fn store_plan_json(
+	tx: &mut crate::database::native::Transaction,
+	thread_id: Uuid,
+	plan: &ActivePlan,
+) {
+	let doc = json!({
+		"plan": plan,
+		"cards": {},
+		"results": [],
+		"proposals": [],
+	});
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("task_plan"), doc)
+			.and_where(Expr::col("id").eq(Expr::value(thread_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **tx)
+	.await
+	.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn multifile_correction_taints_only_targeted_file_consumer(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-multifile").await;
+	let mut tx = env.begin().await;
+	let (_card, root_run) = env.seed_conducted_card(&mut tx, "Multi-file").await;
+	let root_task = root_run.task_id;
+	let prod_attempt = AttemptId::new();
+	let (d_a, p_a) = produced("producer", prod_attempt, 'a');
+	let (d_b, p_b) = produced("producer", prod_attempt, 'b');
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p_a)
+		.await
+		.unwrap();
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p_b)
+		.await
+		.unwrap();
+
+	let drive_id = Uuid::new_v4();
+	record_binding_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&DeliverableBinding::DriveVersion {
+			deliverable_id: d_a,
+			drive_id,
+			version: 1,
+			normalized_path: "a.csv".into(),
+			digest: digest('a'),
+		},
+	)
+	.await
+	.unwrap();
+	record_binding_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&DeliverableBinding::DriveVersion {
+			deliverable_id: d_b,
+			drive_id,
+			version: 1,
+			normalized_path: "b.csv".into(),
+			digest: digest('b'),
+		},
+	)
+	.await
+	.unwrap();
+
+	// Single Message confirms both independently taintable deliverables.
+	let msg_id = Uuid::new_v4();
+	record_confirmed_result_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&ConfirmedResult {
+			message_id: msg_id,
+			confirmed_by: "conductor".into(),
+			deliverables: BTreeSet::from([d_a, d_b]),
+		},
+	)
+	.await
+	.unwrap();
+
+	record_consumed_input_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&ConsumedInput {
+			consumer_attempt: AttemptId::new(),
+			consumer_task: "consumer_a".into(),
+			source: ConsumptionSource::TaskPlanDependency,
+			deliverables: BTreeSet::from([d_a]),
+		},
+	)
+	.await
+	.unwrap();
+	record_consumed_input_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&ConsumedInput {
+			consumer_attempt: AttemptId::new(),
+			consumer_task: "consumer_b".into(),
+			source: ConsumptionSource::TaskPlanDependency,
+			deliverables: BTreeSet::from([d_b]),
+		},
+	)
+	.await
+	.unwrap();
+
+	// Correction Request targeting only a.csv.
+	let corr_task = Uuid::new_v4();
+	let source_event = Uuid::new_v4();
+	let created = apply_correction_request_in(
+		tx.as_mut(),
+		&env.tenant,
+		source_event,
+		corr_task,
+		&[DriveVersionRef {
+			drive_id,
+			version: 1,
+			paths: vec!["a.csv".into()],
+		}],
+		&[],
+		&NonEmptyReason::parse("a.csv had corrupted header").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(created.len(), 1);
+	assert_eq!(created[0].1.deliverable_id, d_a);
+
+	let eval_a = verify_unblocked_dispatch_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		"consumer_a",
+		&BTreeSet::from([d_a]),
+	)
+	.await
+	.unwrap();
+	assert!(matches!(eval_a, TaintEvaluation::Blocked { .. }));
+
+	let eval_b = verify_unblocked_dispatch_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		"consumer_b",
+		&BTreeSet::from([d_b]),
+	)
+	.await
+	.unwrap();
+	assert_eq!(eval_b, TaintEvaluation::Clear);
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn replace_empty_creates_zero_taints_and_explicit_taints_only_named(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-replace").await;
+	let mut tx = env.begin().await;
+	let (_card, root_run) = env.seed_conducted_card(&mut tx, "Replace").await;
+	let root_task = root_run.task_id;
+	let attempt = AttemptId::new();
+	let (d1, p1) = produced("producer", attempt, '1');
+	let (d2, p2) = produced("producer", attempt, '2');
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p1)
+		.await
+		.unwrap();
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p2)
+		.await
+		.unwrap();
+
+	let reason = NonEmptyReason::parse("Plan refinement").unwrap();
+	let none_created = apply_replace_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		"producer",
+		&[],
+		Uuid::new_v4(),
+		&reason,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	assert!(none_created.is_empty());
+	assert!(
+		load_graph_in(tx.as_mut(), &env.tenant, root_task)
+			.await
+			.unwrap()
+			.taints()
+			.is_empty()
+	);
+
+	let explicit = apply_replace_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		"producer",
+		&[d1],
+		Uuid::new_v4(),
+		&NonEmptyReason::parse("d1 superseded due to defect").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(explicit.len(), 1);
+	assert_eq!(explicit[0].deliverable_id, d1);
+
+	let graph = load_graph_in(tx.as_mut(), &env.tenant, root_task)
+		.await
+		.unwrap();
+	assert_eq!(graph.tainted_deliverables(), BTreeSet::from([d1]));
+	assert!(!graph.tainted_deliverables().contains(&d2));
+	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn dispute_wakes_without_blocking_and_scoped_waiver_does_not_hide_second_taint(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-dispute").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Dispute").await;
+	let root_task = root_run.task_id;
+	let attempt = AttemptId::new();
+	let (d1, p1) = produced("producer", attempt, 'c');
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p1)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+
+	let dispute_id = Uuid::new_v4();
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let inserted = plan::record_taint_dispute(
+		&mut access,
+		&env.store,
+		card,
+		Some(root_run.id),
+		TaintDispute {
+			dispute_id,
+			deliverable_id: d1,
+			reported_by_task: "reader".into(),
+			reported_by_attempt: AttemptId::new(),
+			reason: NonEmptyReason::parse("data appears outdated").unwrap(),
+			reported_at: Utc::now(),
+		},
+	)
+	.await
+	.unwrap();
+	assert!(inserted);
+	// Dispute alone must NOT block sibling dispatch.
+	let eval = verify_unblocked_dispatch_in(
+		&mut **access.tx,
+		&env.tenant,
+		root_task,
+		"sibling",
+		&BTreeSet::from([d1]),
+	)
+	.await
+	.unwrap();
+	assert_eq!(eval, TaintEvaluation::Clear);
+	let wake_count: i64 = native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
+			.from(Alias::new("messages"))
+			.and_where(
+				Expr::col("idempotency_key").eq(format!("taint-dispute:{card}:{dispute_id}")),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	assert_eq!(wake_count, 1);
+
+	// Conductor confirms the dispute -> now d1 is blocked.
+	let source_1 = Uuid::new_v4();
+	let confirmed = plan::confirm_taint_dispute(
+		&mut access,
+		&env.store,
+		card,
+		Some(root_run.id),
+		source_1,
+		dispute_id,
+		"alice",
+		NonEmptyReason::parse("confirmed stale input").unwrap(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(confirmed.deliverable_id, d1);
+	assert!(matches!(
+		verify_unblocked_dispatch_in(
+			&mut **access.tx,
+			&env.tenant,
+			root_task,
+			"sibling",
+			&BTreeSet::from([d1]),
+		)
+		.await
+		.unwrap(),
+		TaintEvaluation::Blocked { .. }
+	));
+
+	// Scoped waiver unblocks only (source_1, Task "sibling", Dispatch, d1).
+	plan::record_taint_waivers(
+		&mut access,
+		card,
+		&[TaintWaiver {
+			taint_source_event_id: source_1,
+			target: TaintTarget::Task {
+				task_id: "sibling".into(),
+			},
+			operation: WaiverOperation::Dispatch,
+			pinned_input: d1,
+			reason: NonEmptyReason::parse("accept snapshot for sibling").unwrap(),
+			waived_by: "alice".into(),
+			waived_at: Utc::now(),
+		}],
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		verify_unblocked_dispatch_in(
+			&mut **access.tx,
+			&env.tenant,
+			root_task,
+			"sibling",
+			&BTreeSet::from([d1]),
+		)
+		.await
+		.unwrap(),
+		TaintEvaluation::Clear
+	);
+	// Different operation (ReuseDeliverable) and different target stay blocked!
+	assert!(matches!(
+		verify_deliverable_reuse_in(
+			&mut **access.tx,
+			&env.tenant,
+			root_task,
+			"sibling",
+			&BTreeSet::from([d1]),
+		)
+		.await
+		.unwrap(),
+		TaintEvaluation::Blocked { .. }
+	));
+	assert!(matches!(
+		verify_unblocked_dispatch_in(
+			&mut **access.tx,
+			&env.tenant,
+			root_task,
+			"other_consumer",
+			&BTreeSet::from([d1]),
+		)
+		.await
+		.unwrap(),
+		TaintEvaluation::Blocked { .. }
+	));
+
+	// A second taint event on d1 is NOT hidden by the waiver bound to source_1.
+	let source_2 = Uuid::new_v4();
+	apply_replace_in(
+		&mut **access.tx,
+		&env.tenant,
+		root_task,
+		"producer",
+		&[d1],
+		source_2,
+		&NonEmptyReason::parse("second independent defect").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	assert!(matches!(
+		verify_unblocked_dispatch_in(
+			&mut **access.tx,
+			&env.tenant,
+			root_task,
+			"sibling",
+			&BTreeSet::from([d1]),
+		)
+		.await
+		.unwrap(),
+		TaintEvaluation::Blocked { .. }
+	));
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn running_task_continues_while_parent_completion_blocked_and_snapshot_shows_finished_taint(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-lifecycle").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Lifecycle").await;
+	let root_task = root_run.task_id;
+	let (d1, p1) = produced("producer", AttemptId::new(), 'd');
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p1)
+		.await
+		.unwrap();
+	let active_plan = ActivePlan {
+		revision: 1,
+		entries: BTreeMap::from([
+			(
+				"running_task".into(),
+				PlanEntry {
+					task: planned_task("running_task", vec![]),
+					execution: Execution::Running,
+					stop_reason: None,
+					replaced_by: None,
+					retired: None,
+					started_at: Some(Utc::now()),
+					last_change_at: Some(Utc::now()),
+				},
+			),
+			(
+				"finished_consumer".into(),
+				PlanEntry {
+					task: planned_task(
+						"finished_consumer",
+						vec![TaskDependency {
+							producer: "producer".into(),
+							result: "report".into(),
+							confirmed_by: Confirmation::Conductor,
+							version: Some(Uuid::from_u128(1)),
+							consumed_deliverables: vec![d1],
+						}],
+					),
+					execution: Execution::Finished,
+					stop_reason: None,
+					replaced_by: None,
+					retired: None,
+					started_at: Some(Utc::now()),
+					last_change_at: Some(Utc::now()),
+				},
+			),
+		]),
+	};
+	store_plan_json(&mut tx, card, &active_plan).await;
+	record_consumed_input_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		&ConsumedInput {
+			consumer_attempt: AttemptId::new(),
+			consumer_task: "finished_consumer".into(),
+			source: ConsumptionSource::TaskPlanDependency,
+			deliverables: BTreeSet::from([d1]),
+		},
+	)
+	.await
+	.unwrap();
+	// Mark running_task finished only in a clean plan check after tainting? First taint!
+	apply_replace_in(
+		tx.as_mut(),
+		&env.tenant,
+		root_task,
+		"producer",
+		&[d1],
+		Uuid::new_v4(),
+		&NonEmptyReason::parse("upstream retracted").unwrap(),
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	// 1. Running task is NEVER auto-cancelled.
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let snapshot = plan::view(&mut access, card).await.unwrap();
+	let snapshot_json = serde_json::to_value(&snapshot).unwrap();
+	assert_eq!(
+		snapshot_json["plan"]["entries"]["running_task"]["execution"],
+		"running"
+	);
+	assert_eq!(snapshot_json["tainted_tasks"], json!(["finished_consumer"]));
+	assert_eq!(
+		snapshot_json["confirmed_taints"].as_array().unwrap().len(),
+		1
+	);
+
+	// 2. Unstarted dispatch is blocked inside the write transaction.
+	assert!(matches!(
+		verify_unblocked_dispatch_in(
+			&mut **access.tx,
+			&env.tenant,
+			root_task,
+			"unstarted_consumer",
+			&BTreeSet::from([d1]),
+		)
+		.await
+		.unwrap(),
+		TaintEvaluation::Blocked { .. }
+	));
+
+	// 3. Even once all entries finish, parent completion is blocked by confirmed taint.
+	let mut all_finished = active_plan.clone();
+	all_finished
+		.entries
+		.get_mut("running_task")
+		.unwrap()
+		.execution = Execution::Finished;
+	store_plan_json(access.tx.native_mut(), card, &all_finished).await;
+	let err = plan::require_finished(&mut **access.tx, card)
+		.await
+		.expect_err("parent completion must be blocked by unwaived taint");
+	assert!(
+		err.to_string().contains("Deliverable Taint"),
+		"unexpected error: {err}"
+	);
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn closed_root_correction_marks_card_without_reopening_closed_thread(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env = FixtureEnv::new(&database, "lineage-closed-root").await;
+	let mut tx = env.begin().await;
+	let (card, root_run) = env.seed_conducted_card(&mut tx, "Closed Root").await;
+	let root_task = root_run.task_id;
+	let (d1, p1) = produced("producer", AttemptId::new(), 'e');
+	record_produced_in(tx.as_mut(), &env.tenant, root_task, &p1)
+		.await
+		.unwrap();
+
+	let closed_at = Utc::now();
+	native::query(
+		&Query::update()
+			.table(Alias::new("tasks"))
+			.value(Alias::new("status"), "COMPLETED")
+			.and_where(Expr::col("id").eq(Expr::value(root_task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	native::query(
+		&Query::update()
+			.table(Alias::new("threads"))
+			.value(Alias::new("closed_at"), closed_at)
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let before_rev: i64 = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("revision"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	let before_msgs: i64 = native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
+			.from(Alias::new("messages"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	let before_events: i64 = native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+
+	let scratch_policy = crate::config::ScratchOperatorPolicy::default();
+	let request = ClosedRootCorrectionRequest {
+		root_thread_id: card,
+		completion_message_id: None,
+		deliverable_ids: vec![d1],
+		drive_versions: vec![],
+		reason: "Error found after Goal was met".into(),
+	};
+	let input = NewTask {
+		task_model: None,
+		title: "Correct closed root output".into(),
+		description: "Fix error discovered post-closure".into(),
+		goal: None,
+		requirements: json!({}),
+		dependencies: vec![],
+		parent_id: None,
+	};
+	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
+	let (new_thread_id, corr_task, taints) = corrections::create_closed_root_correction(
+		&mut access,
+		&env.store,
+		&scratch_policy,
+		&request,
+		input,
+		Some("closed-corr-1"),
+	)
+	.await
+	.unwrap();
+	assert_ne!(new_thread_id, card);
+	assert_eq!(corr_task.thread_id, new_thread_id);
+	assert_eq!(taints.len(), 1);
+	assert_eq!(taints[0].0, root_task);
+	assert_eq!(taints[0].1.deliverable_id, d1);
+
+	// Closed Thread itself must remain completely untouched (ADR 0173).
+	let after_closed: Option<chrono::DateTime<Utc>> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("closed_at"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	let after_rev: i64 = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("revision"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	let after_msgs: i64 = native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
+			.from(Alias::new("messages"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	let after_events: i64 = native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
+			.from(Alias::new("events"))
+			.and_where(Expr::col("thread_id").eq(Expr::value(card)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await
+	.unwrap();
+	assert!(after_closed.is_some());
+	assert_eq!(after_rev, before_rev);
+	assert_eq!(after_msgs, before_msgs);
+	assert_eq!(after_events, before_events);
+
+	// Kanban Card for the closed Root stays Ended and carries has_tainted_deliverables = true.
+	let board = kanban::board(&mut access, env.node.clone(), &Cursors::default())
+		.await
+		.unwrap();
+	let closed_card = board
+		.ended
+		.cards
+		.iter()
+		.find(|c| c.thread_id == card)
+		.expect("closed root card must appear in Ended");
+	assert_eq!(closed_card.column, Column::Ended);
+	assert!(closed_card.has_tainted_deliverables);
+	access.finish(Ok::<_, Error>(())).await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn rls_isolates_tenants_and_taint_redelivery_and_wq_lineage_are_idempotent(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let env_a = FixtureEnv::new(&database, "lineage-rls-a").await;
+	let env_b = FixtureEnv::new(&database, "lineage-rls-b").await;
+	let repo = LineageRepository {
+		store: env_a.store.clone(),
+	};
+	let root_a = Uuid::new_v4();
+	let (d1, p1) = produced("wq-source-task", AttemptId::new(), 'f');
+	let source_event = Uuid::new_v4();
+
+	// Record produced + taint in tenant A.
+	aidash_application::ports::lineage::LineageRepository::record_produced(
+		&repo,
+		&env_a.tenancy,
+		root_a,
+		&p1,
+	)
+	.await
+	.unwrap();
+	// Idempotent redelivery of produced.
+	aidash_application::ports::lineage::LineageRepository::record_produced(
+		&repo,
+		&env_a.tenancy,
+		root_a,
+		&p1,
+	)
+	.await
+	.unwrap();
+
+	let reason = NonEmptyReason::parse("taint event").unwrap();
+	let first = aidash_application::ports::lineage::LineageRepository::apply_replace(
+		&repo,
+		&env_a.tenancy,
+		root_a,
+		"wq-source-task",
+		&[d1],
+		source_event,
+		&reason,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	let second = aidash_application::ports::lineage::LineageRepository::apply_replace(
+		&repo,
+		&env_a.tenancy,
+		root_a,
+		"wq-source-task",
+		&[d1],
+		source_event,
+		&reason,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	assert_eq!(first[0].taint_id, second[0].taint_id);
+
+	let mut tx_a = env_a.begin().await;
+	let taint_rows: i64 = native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::count(Expr::col("id").into()))
+			.from(Alias::new("workspace_deliverable_lineage_events"))
+			.and_where(Expr::col("root_task_id").eq(Expr::value(root_a)))
+			.and_where(Expr::col("event_kind").eq("taint"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut *tx_a)
+	.await
+	.unwrap();
+	assert_eq!(taint_rows, 1);
+
+	// Work Queue cross-pass lineage records consumption and holds unstarted item.
+	let source_task_uuid = Uuid::new_v4();
+	let (d_wq, p_wq) = produced(&source_task_uuid.to_string(), AttemptId::new(), '9');
+	record_produced_in(tx_a.as_mut(), &env_a.tenant, root_a, &p_wq)
+		.await
+		.unwrap();
+	record_work_queue_pass_in(
+		tx_a.as_mut(),
+		&env_a.tenant,
+		root_a,
+		"review",
+		"pass-1",
+		source_task_uuid,
+		None,
+		None,
+		false,
+	)
+	.await
+	.unwrap();
+	apply_replace_in(
+		tx_a.as_mut(),
+		&env_a.tenant,
+		root_a,
+		&source_task_uuid.to_string(),
+		&[d_wq],
+		Uuid::new_v4(),
+		&reason,
+		Utc::now(),
+	)
+	.await
+	.unwrap();
+	let blocked = tainted_work_queue_items_in(
+		tx_a.as_mut(),
+		&env_a.tenant,
+		root_a,
+		"review",
+		&["pass-1".into(), "clean-item".into()],
+	)
+	.await
+	.unwrap();
+	assert!(blocked.contains_key("pass-1"));
+	assert!(!blocked.contains_key("clean-item"));
+	tx_a.commit().await.unwrap();
+
+	// Tenant B cannot see Tenant A's lineage graph or taint markers.
+	let graph_b = aidash_application::ports::lineage::LineageRepository::load_graph(
+		&repo,
+		&env_b.tenancy,
+		root_a,
+	)
+	.await
+	.unwrap();
+	assert!(graph_b.produced().is_empty());
+	assert!(graph_b.taints().is_empty());
+	let tainted_b =
+		aidash_application::ports::lineage::LineageRepository::roots_with_confirmed_taints(
+			&repo,
+			&env_b.tenancy,
+			&[root_a],
+		)
+		.await
+		.unwrap();
+	assert!(tainted_b.is_empty());
+}

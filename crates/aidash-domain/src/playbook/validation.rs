@@ -259,6 +259,7 @@ fn planned(task: &Task) -> task_plan::PlannedTask {
 				result: dependency.result.clone(),
 				confirmed_by: dependency.confirmed_by.clone(),
 				version: None,
+				consumed_deliverables: vec![],
 			})
 			.collect(),
 	}

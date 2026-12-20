@@ -268,6 +268,9 @@ pub enum TaintTrigger {
 		version: i64,
 		normalized_path: String,
 	},
+	HumanCorrectionDeliverable {
+		correction_task_id: Uuid,
+	},
 	ConductorReplaceInvalidation {
 		replaced_task_id: String,
 	},
@@ -577,6 +580,46 @@ impl LineageGraph {
 		Ok(created)
 	}
 
+	/// Raise confirmed taint against one specific `DeliverableId` from a
+	/// human Correction Request (including closed-Root corrections that cite
+	/// `DeliverableId`s directly without inventing Drive coordinates).
+	pub fn apply_correction_deliverable(
+		&mut self,
+		source_event_id: Uuid,
+		correction_task_id: Uuid,
+		deliverable_id: DeliverableId,
+		reason: NonEmptyReason,
+		recorded_at: DateTime<Utc>,
+	) -> Result<TaintRecord> {
+		let trigger = self
+			.bindings
+			.get(&deliverable_id)
+			.and_then(|bindings| {
+				bindings.iter().find_map(|binding| match binding {
+					DeliverableBinding::DriveVersion {
+						drive_id,
+						version,
+						normalized_path,
+						..
+					} => Some(TaintTrigger::HumanCorrectionRequest {
+						correction_task_id,
+						drive_id: *drive_id,
+						version: *version,
+						normalized_path: normalized_path.clone(),
+					}),
+					_ => None,
+				})
+			})
+			.unwrap_or(TaintTrigger::HumanCorrectionDeliverable { correction_task_id });
+		self.record_taint(TaintEvent {
+			source_event_id,
+			deliverable_id,
+			trigger,
+			reason,
+			recorded_at,
+		})
+	}
+
 	/// Confirm an existing [`TaintDispute`] as a confirmed [`TaintRecord`].
 	pub fn confirm_dispute(
 		&mut self,
@@ -691,8 +734,70 @@ impl LineageGraph {
 		&self.disputes
 	}
 
+	/// Disputes that have not yet been promoted to a confirmed [`TaintRecord`].
+	pub fn open_disputes(&self) -> Vec<&TaintDispute> {
+		let confirmed: BTreeSet<Uuid> = self
+			.taints
+			.values()
+			.filter_map(|record| match record.trigger {
+				TaintTrigger::ConductorConfirmedDispute { dispute_id, .. } => Some(dispute_id),
+				_ => None,
+			})
+			.collect();
+		self.disputes
+			.values()
+			.filter(|dispute| !confirmed.contains(&dispute.dispute_id))
+			.collect()
+	}
+
 	pub fn taints(&self) -> &BTreeMap<TaintId, TaintRecord> {
 		&self.taints
+	}
+
+	pub fn tainted_deliverables(&self) -> BTreeSet<DeliverableId> {
+		self.taints
+			.values()
+			.map(|record| record.deliverable_id)
+			.collect()
+	}
+
+	pub fn waivers(&self) -> &[TaintWaiver] {
+		&self.waivers
+	}
+
+	pub fn consumptions(&self) -> &[ConsumedInput] {
+		&self.consumptions
+	}
+
+	pub fn produced(&self) -> &BTreeMap<DeliverableId, ProducedDeliverable> {
+		&self.produced
+	}
+
+	pub fn confirmed_results(&self) -> &BTreeMap<Uuid, ConfirmedResult> {
+		&self.confirmed_results
+	}
+
+	/// Compute the frontier set of deliverables for parent completion evaluation:
+	/// every consumed input plus any confirmed tainted deliverable that is not
+	/// already covered as an upstream ancestor of another frontier deliverable.
+	pub fn parent_completion_frontier(
+		&self,
+		extra_consumed: &BTreeSet<DeliverableId>,
+	) -> BTreeSet<DeliverableId> {
+		let mut frontier: BTreeSet<DeliverableId> = extra_consumed.clone();
+		for consumption in &self.consumptions {
+			frontier.extend(consumption.deliverables.iter().copied());
+		}
+		let mut covered = BTreeSet::new();
+		for &id in &frontier {
+			covered.extend(self.upstream_closure(id));
+		}
+		for record in self.taints.values() {
+			if !covered.contains(&record.deliverable_id) {
+				frontier.insert(record.deliverable_id);
+			}
+		}
+		frontier
 	}
 
 	pub fn bindings_for(&self, id: DeliverableId) -> &[DeliverableBinding] {

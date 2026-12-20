@@ -1371,6 +1371,29 @@ pub(super) async fn enqueue_pass_notices(
 			})
 			.ok_or_else(|| Error::Internal("Missing admitted pass execution".into()))?;
 		emit_queue_gauges(&queue_rt.state);
+		if let Some(link) = &source_link
+			&& let Some(stream) = &state.stream
+			&& let Some(root_task_id) =
+				crate::apps::workspaces::repositories::lineage::owning_root_task_id_of_thread_in(
+					&mut **tx,
+					&stream.tenant,
+					stream.subnode,
+				)
+				.await?
+		{
+			crate::apps::workspaces::repositories::lineage::record_work_queue_pass_in(
+				&mut **tx,
+				&stream.tenant,
+				root_task_id,
+				&queue_name,
+				&item_id,
+				source,
+				link.from_queue.as_deref(),
+				link.from_item_id.as_deref(),
+				link.is_back,
+			)
+			.await?;
+		}
 		touched_queues.push(queue_name);
 	}
 	Ok(touched_queues)
@@ -1796,6 +1819,54 @@ async fn dispatch_queue_batch_at(
 	cancel_items_failing_evidence(access, f, state, queue_name, &balancing, now).await?;
 	let queue_rt = &state.runtime.queues[queue_name];
 	let mut proposed = queue_rt.runnable_snapshot();
+	if let Some(root_task_id) =
+		crate::apps::workspaces::repositories::lineage::owning_root_task_id_of_thread_in(
+			&mut **access.tx,
+			&access.identity.tenant,
+			stream.subnode,
+		)
+		.await?
+	{
+		let candidate_ids: Vec<String> = proposed
+			.items
+			.iter()
+			.filter(|(_, rec)| !rec.status.is_terminal() && rec.status != QueueItemStatus::Running)
+			.map(|(id, _)| id.clone())
+			.collect();
+		let blocked = crate::apps::workspaces::repositories::lineage::tainted_work_queue_items_in(
+			&mut **access.tx,
+			&access.identity.tenant,
+			root_task_id,
+			queue_name,
+			&candidate_ids,
+		)
+		.await?;
+		for (blocked_id, taints) in blocked {
+			proposed.items.remove(&blocked_id);
+			if let (Some(conductor), Some(first)) = (state.runtime.conductor, taints.first()) {
+				notify_run_caused(
+					&f.store,
+					access.tx.native_mut(),
+					conductor,
+					&format!(
+						"Work Queue {:?} item {:?} held by confirmed Deliverable Taint {} (unstarted item blocked; running items continue).",
+						queue_name,
+						blocked_id,
+						first.taint_id.as_uuid()
+					),
+					format!(
+						"wq-taint-hold:{}:{}:{}:{}",
+						stream.subnode,
+						queue_name,
+						blocked_id,
+						first.taint_id.as_uuid()
+					),
+					state.cause(),
+				)
+				.await?;
+			}
+		}
+	}
 	let Some(item_id) = proposed.next_dispatch_item(DispatchAdmission {
 		budget_refused: false,
 		capacity_waiting: queue_rt.capacity_waiting,
@@ -7073,7 +7144,7 @@ pub(crate) async fn notify_run(
 	notify_run_caused(store, tx, run_id, content, key, None).await
 }
 
-async fn notify_run_caused(
+pub(super) async fn notify_run_caused(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
 	run_id: Uuid,

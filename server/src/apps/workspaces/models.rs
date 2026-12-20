@@ -15,6 +15,8 @@ pub use messages::Message;
 pub(crate) use messages::{NewMessage, Publisher};
 mod message_file_versions;
 pub use message_file_versions::MessageFileVersion;
+mod lineage;
+pub use lineage::DeliverableLineageEvent;
 mod task_dependencies;
 mod task_plan_revisions;
 pub use task_dependencies::TaskDependency;

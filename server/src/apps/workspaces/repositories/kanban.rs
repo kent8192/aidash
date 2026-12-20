@@ -635,6 +635,13 @@ async fn card(
 	} else {
 		None
 	};
+	let has_tainted_deliverables = !super::lineage::roots_with_confirmed_taints_in(
+		&mut **access.tx,
+		&access.identity.tenant,
+		&[root.id],
+	)
+	.await?
+	.is_empty();
 	Ok(Some(Card {
 		thread_id: row.id,
 		number: row.card_number,
@@ -656,6 +663,7 @@ async fn card(
 		closes_at,
 		capacity_wait,
 		playbooks,
+		has_tainted_deliverables,
 	}))
 }
 

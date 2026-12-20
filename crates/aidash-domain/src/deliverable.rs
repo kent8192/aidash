@@ -52,6 +52,25 @@ pub struct Deliverable {
 pub struct CorrectionRequest {
 	pub completion_message_id: Uuid,
 	pub drive_versions: Vec<DriveVersionRef>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub deliverable_ids: Vec<crate::settlement::DeliverableId>,
+}
+
+/// A Correction Request targeting Deliverables of an already-closed Goal-Met
+/// Root Task (ADR 0173, ADR 0238, #1510). References original `DeliverableId`s
+/// and/or Drive versions without requiring a Completion Message ID alone or
+/// any write to the closed Thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClosedRootCorrectionRequest {
+	pub root_thread_id: Uuid,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub completion_message_id: Option<Uuid>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub deliverable_ids: Vec<crate::settlement::DeliverableId>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub drive_versions: Vec<DriveVersionRef>,
+	pub reason: String,
 }
 
 /// A currently readable file in the exact version a Correction Request cites.
@@ -89,6 +108,26 @@ impl ExternalAgentFindingsRequest {
 }
 
 const CORRECTION: &str = "corrects_deliverable";
+pub const CLOSED_ROOT_CORRECTION: &str = "corrects_closed_root_deliverable";
+
+fn validate_drive_versions(drive_versions: &[DriveVersionRef]) -> Result<()> {
+	let mut versions = std::collections::BTreeSet::new();
+	for version in drive_versions {
+		if version.paths.is_empty() || !versions.insert((version.drive_id, version.version)) {
+			return Err(Error::Invalid(
+				"Select paths in each unique Drive version to correct".into(),
+			));
+		}
+		let mut paths = std::collections::BTreeSet::new();
+		for path in &version.paths {
+			crate::registry::rules::validate_path(path)?;
+			if !paths.insert(path) {
+				return Err(Error::Invalid("Correction paths must be unique".into()));
+			}
+		}
+	}
+	Ok(())
+}
 
 impl CorrectionRequest {
 	pub fn from_requirements(requirements: &serde_json::Value) -> Result<Option<Self>> {
@@ -102,21 +141,7 @@ impl CorrectionRequest {
 				"Select at least one Drive version to correct".into(),
 			));
 		}
-		let mut versions = std::collections::BTreeSet::new();
-		for version in &correction.drive_versions {
-			if version.paths.is_empty() || !versions.insert((version.drive_id, version.version)) {
-				return Err(Error::Invalid(
-					"Select paths in each unique Drive version to correct".into(),
-				));
-			}
-			let mut paths = std::collections::BTreeSet::new();
-			for path in &version.paths {
-				crate::registry::rules::validate_path(path)?;
-				if !paths.insert(path) {
-					return Err(Error::Invalid("Correction paths must be unique".into()));
-				}
-			}
-		}
+		validate_drive_versions(&correction.drive_versions)?;
 		Ok(Some(correction))
 	}
 
@@ -141,11 +166,50 @@ impl CorrectionRequest {
 	}
 }
 
+impl ClosedRootCorrectionRequest {
+	pub fn from_requirements(requirements: &serde_json::Value) -> Result<Option<Self>> {
+		let Some(value) = requirements.get(CLOSED_ROOT_CORRECTION) else {
+			return Ok(None);
+		};
+		let correction: Self = serde_json::from_value(value.clone())
+			.map_err(|error| Error::Invalid(error.to_string()))?;
+		correction.validate()?;
+		Ok(Some(correction))
+	}
+
+	pub fn validate(&self) -> Result<()> {
+		if self.reason.trim().is_empty() {
+			return Err(Error::Invalid(
+				"Provide a reason for the closed-Root Correction Request".into(),
+			));
+		}
+		if self.deliverable_ids.is_empty() && self.drive_versions.is_empty() {
+			return Err(Error::Invalid(
+				"Select at least one DeliverableId or Drive version to correct".into(),
+			));
+		}
+		if !self.drive_versions.is_empty() {
+			validate_drive_versions(&self.drive_versions)?;
+		}
+		Ok(())
+	}
+}
+
 /// Registry search criteria from a Task's requirements, excluding Task directives.
 pub fn search_requirements(requirements: &serde_json::Value) -> Result<crate::registry::Search> {
 	let correction = CorrectionRequest::from_requirements(requirements)?;
+	let closed_correction = ClosedRootCorrectionRequest::from_requirements(requirements)?;
 	let extraction = ExternalAgentFindingsRequest::from_requirements(requirements)?;
-	if correction.is_some() && extraction.is_some() {
+	if [
+		correction.is_some(),
+		closed_correction.is_some(),
+		extraction.is_some(),
+	]
+	.into_iter()
+	.filter(|present| *present)
+	.count()
+		> 1
+	{
 		return Err(Error::Invalid(
 			"A findings extraction and a Correction Request require separate Tasks".into(),
 		));
@@ -153,6 +217,7 @@ pub fn search_requirements(requirements: &serde_json::Value) -> Result<crate::re
 	let mut search = requirements.clone();
 	if let Some(fields) = search.as_object_mut() {
 		fields.remove(CORRECTION);
+		fields.remove(CLOSED_ROOT_CORRECTION);
 		fields.remove(ExternalAgentFindingsRequest::REQUIREMENT);
 	}
 	serde_json::from_value(search).map_err(|error| Error::Invalid(error.to_string()))
@@ -292,5 +357,40 @@ mod tests {
 		completion.deliverable.drive_versions[0].version = 3;
 		completion.deliverable.drive_versions[0].paths.remove(0);
 		assert!(request.validate_source(&completion).is_err());
+	}
+
+	#[test]
+	fn closed_root_correction_accepts_deliverable_ids_without_completion_message_id() {
+		let d = crate::settlement::DeliverableId::new();
+		let requirements = json!({
+			"corrects_closed_root_deliverable": {
+				"root_thread_id": Uuid::new_v4(),
+				"deliverable_ids": [d],
+				"reason": "Upstream source was retracted after Goal was met"
+			}
+		});
+		let request = ClosedRootCorrectionRequest::from_requirements(&requirements)
+			.unwrap()
+			.unwrap();
+		assert!(request.completion_message_id.is_none());
+		assert_eq!(request.deliverable_ids, vec![d]);
+		assert!(search_requirements(&requirements).is_ok());
+
+		let empty_targets = json!({
+			"corrects_closed_root_deliverable": {
+				"root_thread_id": Uuid::new_v4(),
+				"reason": "Missing target"
+			}
+		});
+		assert!(ClosedRootCorrectionRequest::from_requirements(&empty_targets).is_err());
+
+		let blank_reason = json!({
+			"corrects_closed_root_deliverable": {
+				"root_thread_id": Uuid::new_v4(),
+				"deliverable_ids": [d],
+				"reason": "   "
+			}
+		});
+		assert!(ClosedRootCorrectionRequest::from_requirements(&blank_reason).is_err());
 	}
 }

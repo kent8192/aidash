@@ -529,6 +529,11 @@ pub const TABLES: &[Table] = &[
 	table("workspaces", "tasks", TenantOwned),
 	table("workspaces", "threads", TenantOwned),
 	table("workspaces", "thread_queue_limits", TenantOwned),
+	table(
+		"workspaces",
+		"workspace_deliverable_lineage_events",
+		TenantOwned,
+	),
 ];
 
 #[cfg(test)]

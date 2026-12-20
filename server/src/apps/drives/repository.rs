@@ -755,10 +755,18 @@ pub(crate) async fn correction_files(
 	request: &aidash_domain::deliverable::CorrectionRequest,
 	run: Option<&aidash_domain::Run>,
 ) -> Result<Vec<aidash_domain::deliverable::CorrectionFile>> {
+	correction_files_for_versions(access, &request.drive_versions, run).await
+}
+
+pub(crate) async fn correction_files_for_versions(
+	access: &mut Access,
+	drive_versions: &[aidash_domain::deliverable::DriveVersionRef],
+	run: Option<&aidash_domain::Run>,
+) -> Result<Vec<aidash_domain::deliverable::CorrectionFile>> {
 	use aidash_domain::deliverable::CorrectionFile;
 	let tenant = access.identity.tenant.clone();
 	let mut files = Vec::new();
-	for selected in &request.drive_versions {
+	for selected in drive_versions {
 		let query = select("drives", &tenant)
 			.and_where(col("id").eq(Expr::value(selected.drive_id)))
 			.to_owned();

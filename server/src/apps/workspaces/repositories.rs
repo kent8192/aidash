@@ -16,6 +16,7 @@ pub(crate) mod duty_events;
 pub(crate) mod duty_scripts;
 pub(crate) mod goals;
 pub(crate) mod kanban;
+pub(crate) mod lineage;
 pub(crate) mod queue_limits;
 pub(crate) mod scratch;
 pub(crate) mod team_search;

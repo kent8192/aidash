@@ -526,6 +526,46 @@ pub(crate) async fn require_finished(tx: &mut dyn TransactionExecutor, thread: U
 			"Task {id} still needs its declared Duty observation."
 		)));
 	}
+	let tenant: Option<String> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("tenant"))
+			.from(Alias::new("threads"))
+			.and_where(Expr::col("id").eq(Expr::value(thread)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+	if let Some(tenant) = tenant
+		&& let Some(root_task_id) =
+			crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
+				&mut *tx, &tenant, thread,
+			)
+			.await?
+	{
+		let pinned: BTreeSet<aidash_domain::settlement::DeliverableId> = state
+			.plan
+			.entries
+			.values()
+			.filter(|entry| entry.retired.is_none())
+			.flat_map(|entry| entry.task.dependencies.iter())
+			.flat_map(|dep| dep.consumed_deliverables.iter().copied())
+			.collect();
+		let eval =
+			crate::apps::workspaces::repositories::lineage::verify_clean_parent_completion_in(
+				&mut *tx,
+				&tenant,
+				root_task_id,
+				&root_task_id.to_string(),
+				&pinned,
+			)
+			.await?;
+		if let aidash_domain::settlement::TaintEvaluation::Blocked { unresolved_taints } = eval {
+			return Err(Error::Refused(format!(
+				"Parent completion blocked by {} unresolved confirmed Deliverable Taint(s).",
+				unresolved_taints.len()
+			)));
+		}
+	}
 	let required = state
 		.plan
 		.entries
@@ -980,6 +1020,68 @@ async fn view_state(
 	);
 	// Elapsed times let a Conductor tell a quiet team from a stuck one (#1418).
 	projection.fields.insert("now".into(), json!(now));
+	if let Some(root_task_id) =
+		crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
+			&mut **access.tx,
+			&access.identity.tenant,
+			thread,
+		)
+		.await?
+	{
+		let graph = crate::apps::workspaces::repositories::lineage::load_graph_in(
+			&mut **access.tx,
+			&access.identity.tenant,
+			root_task_id,
+		)
+		.await?;
+		let mut tainted_tasks = state.plan.taint_affected_tasks(&graph);
+		let mut confirmed_taints: Vec<_> = graph.taints().values().cloned().collect();
+		let mut open_disputes: Vec<_> = state
+			.plan
+			.open_disputes(&graph)
+			.into_iter()
+			.cloned()
+			.collect();
+		if !owner {
+			let visible_entries: BTreeSet<&str> =
+				state.plan.entries.keys().map(String::as_str).collect();
+			tainted_tasks.retain(|id| visible_entries.contains(id.as_str()));
+			let visible_deliverables: BTreeSet<_> = state
+				.plan
+				.entries
+				.values()
+				.flat_map(|entry| entry.task.dependencies.iter())
+				.flat_map(|dep| dep.consumed_deliverables.iter().copied())
+				.chain(
+					graph
+						.produced()
+						.iter()
+						.filter(|(_, p)| visible_entries.contains(p.producer_task()))
+						.map(|(id, _)| *id),
+				)
+				.collect();
+			confirmed_taints.retain(|taint| visible_deliverables.contains(&taint.deliverable_id));
+			open_disputes.retain(|dispute| {
+				visible_deliverables.contains(&dispute.deliverable_id)
+					|| visible_entries.contains(dispute.reported_by_task.as_str())
+			});
+		}
+		projection
+			.fields
+			.insert("tainted_tasks".into(), json!(tainted_tasks));
+		projection
+			.fields
+			.insert("confirmed_taints".into(), json!(confirmed_taints));
+		projection
+			.fields
+			.insert("open_disputes".into(), json!(open_disputes));
+	} else {
+		projection.fields.insert("tainted_tasks".into(), json!([]));
+		projection
+			.fields
+			.insert("confirmed_taints".into(), json!([]));
+		projection.fields.insert("open_disputes".into(), json!([]));
+	}
 	projection.set_activity(activity);
 	Ok((projection, silent_node))
 }
@@ -2167,10 +2269,96 @@ async fn apply_next_group(
 	let mut checked = BTreeMap::new();
 	let mut violations = Vec::new();
 	let confirmed = Confirmations::new(&state.results);
+	let root_task_id = crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
+		&mut **access.tx,
+		&tenant,
+		run.thread_id,
+	)
+	.await?;
+	let mut lineage_graph = match root_task_id {
+		Some(root_id) => Some(
+			crate::apps::workspaces::repositories::lineage::load_graph_in(
+				&mut **access.tx,
+				&tenant,
+				root_id,
+			)
+			.await?,
+		),
+		None => None,
+	};
+	let mut admitted_inputs: BTreeMap<String, BTreeSet<aidash_domain::settlement::DeliverableId>> =
+		BTreeMap::new();
+	let mut replace_taints = Vec::new();
+	if let (Some(root_id), Some(graph)) = (root_task_id, lineage_graph.as_mut()) {
+		let changed_at = chrono::Utc::now();
+		for invalidation in &transition.invalidate_deliverables {
+			let source_event_id = Uuid::new_v5(
+				&run.thread_id,
+				format!(
+					"task_plan_replace:{}:{}:{key}",
+					state.plan.revision, invalidation.replaced_task_id
+				)
+				.as_bytes(),
+			);
+			let reason = crate::apps::workspaces::repositories::lineage::format_reason_or_default(
+				&invalidation.reason,
+				"Conductor Replace invalidation",
+			);
+			let created = graph.apply_replace(
+				&invalidation.replaced_task_id,
+				&invalidation.deliverable_ids,
+				source_event_id,
+				reason,
+				changed_at,
+			)?;
+			replace_taints.extend(created);
+		}
+	}
 	for id in transition.admit.iter().chain(&transition.reconfigure) {
 		let task = &transition.plan.entries[id].task;
+		let mut pinned_inputs: BTreeSet<aidash_domain::settlement::DeliverableId> = task
+			.dependencies
+			.iter()
+			.flat_map(|dep| dep.consumed_deliverables.iter().copied())
+			.collect();
+		if let Some(graph) = &lineage_graph {
+			for dep in &task.dependencies {
+				if dep.consumed_deliverables.is_empty()
+					&& let Some(msg_id) = dep.version
+					&& let Some(confirmed_result) = graph.confirmed_result(msg_id)
+				{
+					pinned_inputs.extend(confirmed_result.deliverables.iter().copied());
+				}
+			}
+			if transition.admit.contains(id) && !pinned_inputs.is_empty() {
+				let eval = graph.evaluate_taint(
+					&aidash_domain::settlement::TaintTarget::Task {
+						task_id: id.clone(),
+					},
+					aidash_domain::settlement::WaiverOperation::Dispatch,
+					&pinned_inputs,
+				);
+				if let aidash_domain::settlement::TaintEvaluation::Blocked { unresolved_taints } =
+					eval
+				{
+					violations.push(Violation::new(
+						Rule::Form,
+						"deliverable_tainted",
+						format!("/tasks/{id}"),
+						format!(
+							"Task {id} depends on {} unresolved tainted Deliverable(s); running tasks are never auto-cancelled.",
+							unresolved_taints.len()
+						),
+					));
+					continue;
+				}
+			}
+		}
+		if transition.admit.contains(id) && !pinned_inputs.is_empty() {
+			admitted_inputs.insert(id.clone(), pinned_inputs);
+		}
 		let mut topology = task.topology.clone().ok_or(Error::Forbidden(
-			aidash_domain::settlement::ForbiddenReason::Unspecified,
+			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
 		))?;
 		let previous = if let Some(subnode) = state.subnodes.get(id) {
 			Some(read_team(&mut **access.tx, *subnode).await?)
@@ -2207,6 +2395,69 @@ async fn apply_next_group(
 	}
 	if !violations.is_empty() {
 		return Ok(json!({"violations":violations}));
+	}
+	if let Some(root_id) = root_task_id {
+		let changed_at = chrono::Utc::now();
+		for invalidation in &transition.invalidate_deliverables {
+			let source_event_id = Uuid::new_v5(
+				&run.thread_id,
+				format!(
+					"task_plan_replace:{}:{}:{key}",
+					state.plan.revision, invalidation.replaced_task_id
+				)
+				.as_bytes(),
+			);
+			let reason = crate::apps::workspaces::repositories::lineage::format_reason_or_default(
+				&invalidation.reason,
+				"Conductor Replace invalidation",
+			);
+			crate::apps::workspaces::repositories::lineage::apply_replace_in(
+				&mut **access.tx,
+				&tenant,
+				root_id,
+				&invalidation.replaced_task_id,
+				&invalidation.deliverable_ids,
+				source_event_id,
+				&reason,
+				changed_at,
+			)
+			.await?;
+		}
+		for (task_id, deliverables) in &admitted_inputs {
+			let attempt_id = aidash_domain::settlement::AttemptId::from_uuid(Uuid::new_v5(
+				&run.id,
+				format!("task_plan_admit:{}:{task_id}", transition.plan.revision).as_bytes(),
+			));
+			crate::apps::workspaces::repositories::lineage::record_consumed_input_in(
+				&mut **access.tx,
+				&tenant,
+				root_id,
+				&aidash_domain::settlement::ConsumedInput {
+					consumer_attempt: attempt_id,
+					consumer_task: task_id.clone(),
+					source: aidash_domain::settlement::ConsumptionSource::TaskPlanDependency,
+					deliverables: deliverables.clone(),
+				},
+			)
+			.await?;
+		}
+		if !replace_taints.is_empty() {
+			super::work_queues::notify_run_caused(
+				&f.store,
+				access.tx.native_mut(),
+				run.id,
+				&format!(
+					"Task Plan Replace raised {} confirmed Deliverable Taint(s); unstarted consumers are held and running tasks continue.",
+					replace_taints.len()
+				),
+				format!(
+					"plan-replace-taint:{}:{}:{key}",
+					run.thread_id, state.plan.revision
+				),
+				None,
+			)
+			.await?;
+		}
 	}
 	if let Some(record) = playbooks_update {
 		super::write_playbooks(access, run.thread_id, &record).await?;
@@ -2374,6 +2625,16 @@ async fn apply_next_group(
 	let team_tasks = active_team_tasks(&state, &current);
 	let mut result =
 		json!({"revision":state.plan.revision,"team_tasks":team_tasks,"violations":[]});
+	if let Some(graph) = &lineage_graph {
+		let tainted_tasks = state.plan.taint_affected_tasks(graph);
+		if !tainted_tasks.is_empty() {
+			result["tainted_tasks"] = json!(tainted_tasks);
+		}
+		if !graph.taints().is_empty() {
+			result["confirmed_taints"] =
+				json!(graph.taints().values().cloned().collect::<Vec<_>>());
+		}
+	}
 	if !dispatch.is_empty() {
 		result["dispatch"] = json!(dispatch);
 	}
@@ -2971,6 +3232,127 @@ pub(crate) async fn release_waits(tx: &mut dyn TransactionExecutor, root: Uuid) 
 	.execute(tx)
 	.await?;
 	Ok(())
+}
+
+/// Record a non-blocking downstream `TaintDispute` (`report_invalid_input`) and
+/// wake the live Conductor Run (if any) without blocking sibling tasks.
+pub(crate) async fn record_taint_dispute(
+	access: &mut Access,
+	store: &Store,
+	root_thread_id: Uuid,
+	conductor_run_id: Option<Uuid>,
+	dispute: aidash_domain::settlement::TaintDispute,
+) -> Result<bool> {
+	let tenant = access.identity.tenant.clone();
+	let root_task_id = crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
+		&mut **access.tx,
+		&tenant,
+		root_thread_id,
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("Root Task".into()))?;
+	let inserted = crate::apps::workspaces::repositories::lineage::record_dispute_in(
+		&mut **access.tx,
+		&tenant,
+		root_task_id,
+		&dispute,
+	)
+	.await?;
+	if inserted && let Some(conductor) = conductor_run_id {
+		super::work_queues::notify_run_caused(
+			store,
+			access.tx.native_mut(),
+			conductor,
+			&format!(
+				"Non-blocking Taint Dispute {} reported by Task {} for Deliverable {}. Siblings are not blocked pending confirmation.",
+				dispute.dispute_id,
+				dispute.reported_by_task,
+				dispute.deliverable_id.as_uuid()
+			),
+			format!("taint-dispute:{root_thread_id}:{}", dispute.dispute_id),
+			None,
+		)
+		.await?;
+	}
+	Ok(inserted)
+}
+
+/// Promote an open `TaintDispute` to a confirmed `Deliverable Taint` and wake
+/// the live Conductor Run (if any).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn confirm_taint_dispute(
+	access: &mut Access,
+	store: &Store,
+	root_thread_id: Uuid,
+	conductor_run_id: Option<Uuid>,
+	source_event_id: Uuid,
+	dispute_id: Uuid,
+	confirmed_by: &str,
+	reason: aidash_domain::settlement::NonEmptyReason,
+) -> Result<aidash_domain::settlement::TaintRecord> {
+	let tenant = access.identity.tenant.clone();
+	let root_task_id = crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
+		&mut **access.tx,
+		&tenant,
+		root_thread_id,
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("Root Task".into()))?;
+	let record = crate::apps::workspaces::repositories::lineage::confirm_dispute_in(
+		&mut **access.tx,
+		&tenant,
+		root_task_id,
+		source_event_id,
+		dispute_id,
+		confirmed_by,
+		&reason,
+		chrono::Utc::now(),
+	)
+	.await?;
+	if let Some(conductor) = conductor_run_id {
+		super::work_queues::notify_run_caused(
+			store,
+			access.tx.native_mut(),
+			conductor,
+			&format!(
+				"Taint Dispute {} confirmed as Deliverable Taint {} on Deliverable {}. Unstarted consumers and parent completion are blocked; running tasks continue.",
+				dispute_id,
+				record.taint_id.as_uuid(),
+				record.deliverable_id.as_uuid()
+			),
+			format!(
+				"taint-confirmed:{root_thread_id}:{}",
+				record.taint_id.as_uuid()
+			),
+			None,
+		)
+		.await?;
+	}
+	Ok(record)
+}
+
+/// Persist one or more per-target bound `TaintWaiver`s in one atomic Conductor
+/// action.
+pub(crate) async fn record_taint_waivers(
+	access: &mut Access,
+	root_thread_id: Uuid,
+	waivers: &[aidash_domain::settlement::TaintWaiver],
+) -> Result<()> {
+	let tenant = access.identity.tenant.clone();
+	let root_task_id = crate::apps::workspaces::repositories::lineage::root_task_id_of_thread_in(
+		&mut **access.tx,
+		&tenant,
+		root_thread_id,
+	)
+	.await?
+	.ok_or_else(|| Error::NotFound("Root Task".into()))?;
+	crate::apps::workspaces::repositories::lineage::record_waivers_in(
+		&mut **access.tx,
+		&tenant,
+		root_task_id,
+		waivers,
+	)
+	.await
 }
 
 #[cfg(test)]

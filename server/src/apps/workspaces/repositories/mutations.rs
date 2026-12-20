@@ -141,9 +141,21 @@ impl ThreadMutations for NativeMutations<'_> {
 		created_by: &str,
 		key: Option<&str>,
 	) -> Result<Task> {
-		if CorrectionRequest::from_requirements(&input.requirements)?.is_some()
-			|| ExternalAgentFindingsRequest::from_requirements(&input.requirements)?.is_some()
-		{
+		if let Some(correction) = CorrectionRequest::from_requirements(&input.requirements)? {
+			let task = self
+				.store
+				.create_cited_task_in(&mut self.access.tx, thread, input, created_by, key)
+				.await?;
+			super::corrections::apply_taint_for_correction(
+				self.access,
+				task.id,
+				&correction,
+				&input.description,
+			)
+			.await?;
+			return Ok(task);
+		}
+		if ExternalAgentFindingsRequest::from_requirements(&input.requirements)?.is_some() {
 			return self
 				.store
 				.create_cited_task_in(&mut self.access.tx, thread, input, created_by, key)

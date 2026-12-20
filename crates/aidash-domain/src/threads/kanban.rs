@@ -94,6 +94,11 @@ pub struct Card {
 	/// How the Thread uses its Playbooks, or `null` when it uses none
 	/// (contract section 8). It is the same object the plan view carries.
 	pub playbooks: Option<super::playbooks::PlaybookView>,
+	/// True when any Deliverable produced under this Card's Root Task has a
+	/// confirmed Deliverable Taint, including on already-closed Roots
+	/// (ADR 0173, ADR 0238, #1510). Never auto-reopens the closed Thread.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub has_tainted_deliverables: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
