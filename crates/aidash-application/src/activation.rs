@@ -238,6 +238,7 @@ async fn lease_pass(
 		let more = rows.len() == 128 && target.is_none();
 		let mut fresh = false;
 		let mut contended_skips = 0usize;
+		let mut future_wait = false;
 		for raw in rows {
 			let m = &raw.metadata;
 			if target.is_none() && !seen.insert(m.id) {
@@ -252,7 +253,11 @@ async fn lease_pass(
 				skipped_for_capability(m.id, &unmet);
 				continue;
 			}
-			if due(scope, &raw, now, node).await?.is_none_or(|d| d > now) {
+			let Some(eligible_at) = due(scope, &raw, now, node).await? else {
+				continue;
+			};
+			if eligible_at > now {
+				future_wait = true;
 				continue;
 			}
 			if aidash_domain::run_state::decode(m.phase, raw.pending.clone())
@@ -403,7 +408,7 @@ async fn lease_pass(
 		// Probe one extra page of future waits per pass. A further full
 		// idle page retains the cursor for the next paced recovery.
 		if contended_skips == 0 {
-			if looked_ahead {
+			if !future_wait || looked_ahead {
 				return Ok(None);
 			}
 			looked_ahead = true;
