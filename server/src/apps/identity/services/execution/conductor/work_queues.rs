@@ -4517,7 +4517,7 @@ async fn participate_in_item_inner(
 
 						record_progress_output(prog, origin, who, text.to_owned());
 						record_pass_routes(prog, &pinned_doc, who, &pass_res.destinations)?;
-if let Some((back_q, back_entries)) = back_routes.first() {
+						if let Some((back_q, back_entries)) = back_routes.first() {
 							// Only corrective pieces leave now. Forward pieces of the
 							// same Pass wait for the Goal judgment and Fold.
 							let back_holders: BTreeSet<String> = back_routes

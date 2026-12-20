@@ -149,8 +149,11 @@ impl FileScopePort for Scope {
 		&mut self,
 		file: &FileEntry,
 		page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<PageView> {
-		Ok(self.render_reference_document_page(file, page).await?.1)
+	) -> Result<Option<PageView>> {
+		Ok(self
+			.render_reference_document_page(file, page)
+			.await?
+			.map(|(_, view)| view))
 	}
 	async fn render_reference_document_page(
 		&mut self,

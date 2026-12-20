@@ -704,7 +704,9 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 		let omission = after_read(&compacted, id);
 		assert_eq!(omission.len(), 1);
 		let label = omission[0]["text"].as_str().unwrap();
-		assert!(label.contains(&format!("Page {page} of input/book.pdf")));
+		assert!(label.contains(&format!(
+			"Page {page} of Drive able-oak-abcd1234:input/book.pdf"
+		)));
 		assert!(label.contains("read the page again"));
 	}
 	assert!(compacted.to_string().contains("Note for page 2"));
