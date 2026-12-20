@@ -147,7 +147,7 @@ def make_runner(root):
     runner.confirm_allocation_instance = Mock()
     runner.execution_pods = SimpleNamespace(
         admitted=True, delete=lambda space: {'deleted': space == identifier(1)},
-        config=dict(helper_image='helper@sha256:' + 'a' * 64, namespace='sandbox', preview_port=8080,
+        config=dict(helper_base_abi='python', helper_image='helper@sha256:' + 'a' * 64, namespace='sandbox', preview_port=8080,
                     preview_namespace='app', preview_selector={'app.kubernetes.io/instance': 'test',
                                                                'app.kubernetes.io/component': 'preview'},
                     runtime_class='runsc', resolved_image_source='imageVolume',

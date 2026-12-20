@@ -5,11 +5,11 @@ Set the digest-pinned `helper_image` and the corresponding launch metadata
 together. These settings apply to new launches. Existing Pods retain their
 own ABI until replacement.
 
-| Execution Pod setting          | Environment fallback     | Value                                                                          |
-| ------------------------------ | ------------------------ | ------------------------------------------------------------------------------ |
-| `helper_base_abi`              | `AIDASH_HELPER_BASE_ABI` | `python` (default) or `rust`                                                   |
-| `helper_manifest`              | `AIDASH_HELPER_MANIFEST` | JSON object from the release's `aidash-pod-helper manifest`, required for Rust |
-| `required_helper_capabilities` |                          | Additional required names, checked against both peers                          |
+| Execution Pod setting          | Environment fallback     | Value                                                                                    |
+| ------------------------------ | ------------------------ | ---------------------------------------------------------------------------------------- |
+| `helper_base_abi`              | `AIDASH_HELPER_BASE_ABI` | `rust` (default) or `python`                                                             |
+| `helper_manifest`              | `AIDASH_HELPER_MANIFEST` | JSON object from the release's `aidash-pod-helper manifest`, override for other releases |
+| `required_helper_capabilities` |                          | Additional required names, checked against both peers                                    |
 
 The Python Runner supplies the streamed manifest locally. The static base
 must provide the operation families in `helper_protocol.CAPABILITIES`.
@@ -19,7 +19,7 @@ A binary that advertises only `manifest` cannot run a Task. The no-argument
 The Pod helper protocol accepts released versions in majors 2 and 1.
 Unknown optional capabilities and additional fields are safe to advertise.
 
-The base image contains `/.aidash-helpers/aidash-pod-helper`. The helpers
+The base image contains `/opt/aidash/aidash-pod-helper`. The helpers
 init container runs `prepare` to populate /helpers. The other containers
 mount that volume read-only at /.aidash-helpers. The helper also runs
 directly from the base in the disposable probe, canary and reader Pods.

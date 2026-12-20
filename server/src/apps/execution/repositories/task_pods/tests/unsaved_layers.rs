@@ -105,6 +105,7 @@ impl Fixture {
 			.reservation_cpu_millis(Some(250))
 			.reservation_memory_bytes(Some(512 << 20))
 			.ready_since(None)
+			.base_update(None)
 			.placement_backoff_ms(0)
 			.next_placement_at(None)
 			.gone_at(None)

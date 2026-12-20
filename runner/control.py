@@ -1962,7 +1962,11 @@ class Handler(BaseHTTPRequestHandler):
             return dict(scratch_space_id=space, pod_uid=None, cause=None, asked=None, detail=None)
         if self.command == 'GET' and path in ('/v3/health', '/v2/health'):
             from helper_protocol import health
+            observations = [dict(row['base'], generation=row['generation'], pod_id=row['pod_id'])
+                            for row in getattr(runner.task_pods, 'last_renewals', {}).get('pods', [])
+                            if 'base' in row]
             return {'protocol': 'aidash-runner/3', 'verified': runner.execution_pods.admitted,
+                    **({'pod_bases': observations} if observations else {}),
                     'error': getattr(runner.execution_pods, 'admission_error', None),
                     **health(runner.execution_pods.config)}
         if self.command == 'GET' and path == '/v3/task-pods/leases':
@@ -1973,7 +1977,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise Rejected(413, 'lease confirmation limit')
             batch = json.loads(self.rfile.read(size))
             for row in batch['pods']:
-                runner.task_pods.confirm((identity(row['pod_id']), row['generation']), batch['expires_at'])
+                key = (identity(row['pod_id']), row['generation'])
+                runner.task_pods.confirm(key, batch['expires_at'])
+                if 'base_update' in row:
+                    runner.task_pods.confirm_base(key, row['base_update'])
             for row in batch.get('retire', []):
                 runner.task_pods.retire(identity(row['pod_id']), row['generation'])
             return {'confirmed': True}

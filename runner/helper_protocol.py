@@ -18,6 +18,7 @@ def protocol_supported(version):
     return bool(match and match[1] in (str(current_major), str(current_major - 1)))
 
 
+IMAGE_BINARY = '/opt/aidash/aidash-pod-helper'
 BINARY = '/.aidash-helpers/aidash-pod-helper'
 MANIFEST = '/.aidash-helpers/manifest.json'
 # Operation families. Each includes its lifecycle (e.g. supervise includes
@@ -48,14 +49,18 @@ def streamed_manifest():
 
 
 def release(config):
-    abi = config.get('helper_base_abi', os.getenv('AIDASH_HELPER_BASE_ABI', 'python'))
+    abi = config.get('helper_base_abi', os.getenv('AIDASH_HELPER_BASE_ABI', 'rust'))
     if abi not in ('python', 'rust'):
         raise ValueError('unknown helper base ABI')
     manifest = config.get('helper_manifest')
     if manifest is None and os.getenv('AIDASH_HELPER_MANIFEST'):
         manifest = json.loads(os.environ['AIDASH_HELPER_MANIFEST'])
     if manifest is None and abi == 'rust':
-        raise ValueError('Rust helper release requires AIDASH_HELPER_MANIFEST or helper_manifest')
+        # The default release is built alongside this Runner. Check the image
+        # against this advertisement in the container acceptance test.
+        manifest = dict(protocol_version='2.1.0', capabilities=sorted(CAPABILITIES | {
+            'files_v2', 'guest_exec', 'manifest', 'network_canary', 'rlimit_nproc_lock',
+            'sandbox_v2', 'system_changes', 'task_layer_v2'}))
     if manifest is None:
         manifest = streamed_manifest()
     validate_manifest(manifest)

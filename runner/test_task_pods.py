@@ -176,7 +176,7 @@ class TaskPodTests(TestCase):
                 return {'status': {'phase': phase}}
 
         runner = Probe()
-        config = dict(image_source=setting, helper_image='helper', runtime_class='runsc')
+        config = dict(helper_base_abi='python', image_source=setting, helper_image='helper', runtime_class='runsc')
         assert select_image_source(runner, config) == expected
         assert runner.created == runner.deleted == bool(phase)
         if phase == 'Failed':

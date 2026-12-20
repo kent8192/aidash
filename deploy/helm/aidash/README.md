@@ -427,6 +427,16 @@ docker buildx build -f runner/control.Dockerfile -t your-registry/aidash-runner:
 docker buildx build -f runner/control.Dockerfile --target pod-base -t your-registry/aidash-pod-base:0.1.0 .
 ```
 
+Pin `execution.pods.helperImage` to the platform manifest digest of the
+static Rust base. Deploy the dual-compatible Python Runner first. Keep the
+Stack A1 Runner and Python image digests for rollback. To roll back, set
+`execution.pods.helperBaseAbi: python` together with the old helper digest
+and clear `execution.pods.helperManifest`. For another Rust release, supply
+its `manifest` JSON as `execution.pods.helperManifest`. Existing Pods keep
+their original helper. Only timed Background processes can defer an update,
+for at most 24 hours per Pod UID. Use `execution.pods.baseApplyImmediately`
+for urgent replacement.
+
 Set **separate** `execution.runner.image`, `execution.guard.image` and
 `execution.installer.image` values. All three must be built from the trusted
 workflow ref, including for fork PR Environments. Never build their code, their

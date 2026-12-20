@@ -183,6 +183,7 @@ async fn reconcile_space(
 				.reservation_cpu_millis(Some(settings.task_reservation.start_cpu_millis as i32))
 				.reservation_memory_bytes(Some(settings.task_reservation.start_memory_bytes as i64))
 				.ready_since(None)
+				.base_update(None)
 				.placement_backoff_ms(0)
 				.next_placement_at(None)
 				.gone_at(None)

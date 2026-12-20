@@ -161,17 +161,25 @@ pub struct TaskPodObservation {
 	pub base: Option<BaseObservation>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BaseObservation {
 	pub pod_uid: Uuid,
 	pub base_digest: String,
 	pub compatible: bool,
+	#[serde(default)]
+	pub update_pending: bool,
+	#[serde(default)]
+	pub immediate_update_requested: bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub first_update_detected_at: Option<i64>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub compatibility_status: Option<String>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub update_deadline: Option<i64>,
 	pub live_processes: Vec<LiveProcess>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveProcess {
 	pub operation_id: Uuid,
 	pub background: bool,

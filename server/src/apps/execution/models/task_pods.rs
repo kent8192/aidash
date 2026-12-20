@@ -249,6 +249,9 @@ pub struct TaskPod {
 	/// Ready for ten minutes resets the placement backoff (#1503 decision 12).
 	#[field(null = true)]
 	pub ready_since: Option<DateTime<Utc>>,
+	/// UID-bound base update decision, committed before lease confirmation.
+	#[field(null = true)]
+	pub base_update: Option<Json<Value>>,
 	/// The delay between this Task's consecutive placements; it doubles per
 	/// early end up to five minutes (#1503 decision 12).
 	#[field]

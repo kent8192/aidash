@@ -416,6 +416,7 @@ data:
     {{- toJson (mergeOverwrite (deepCopy $e.limits) $profile) | nindent 4 }}
   {{- if $e.pods.enabled }}
   execution-pods.json: |-
+    {{- if not (has $e.pods.helperBaseAbi (list "rust" "python")) }}{{ fail "invalid helperBaseAbi" }}{{ end }}
     {{- $helper := required "execution.pods.helperImage must be digest pinned" $e.pods.helperImage -}}
     {{- if not (regexMatch "@sha256:[0-9a-f]{64}$" $helper) -}}{{ fail "execution.pods.helperImage must be digest pinned" }}{{- end -}}
     {{- $proxy := $e.pods.proxy.endpoint -}}
@@ -437,12 +438,14 @@ data:
     {{- $_ := required "execution.pods.proxy.podSelector is required" $proxySelector -}}
     {{- $pods := dict "enabled" true "helper_image" $helper "allow_docker" $e.pods.allowDocker
           "storage_profile" $e.pods.storageProfile "image_source" $e.pods.imageSource "node_cache" $nodeCache "warm_pool_size" (int $e.pods.warmPoolSize)
+          "helper_base_abi" $e.pods.helperBaseAbi
           "base_apply_immediately" $e.pods.baseApplyImmediately
           "docker_runtime_class" $dockerRuntime "admission_capacity_bytes" (int64 $e.pods.admissionCapacityBytes)
           "metadata_server_absent" $e.pods.metadataServerAbsent
           "max_command_slots" (int $e.pods.maxCommandSlots) "max_cpu" (int $e.pods.maxCpu) "max_memory_bytes" (int64 $e.pods.maxMemoryBytes)
           "max_capacity_bytes" (int64 $e.pods.maxCapacityBytes) "proxy_endpoint" $proxy
           "proxy_namespace" $proxyNamespace "proxy_selector" $proxySelector -}}
+    {{- if $e.pods.helperManifest -}}{{- $_ := set $pods "helper_manifest" $e.pods.helperManifest -}}{{- end -}}
     {{- if $tenantProxies -}}{{- $_ := set $pods "tenant_proxy_endpoints" $tenantProxies -}}{{- end -}}
     {{- if $e.pods.storageClassName -}}{{- $_ := set $pods "storage_class" $e.pods.storageClassName -}}{{- end -}}
     {{- toJson $pods | nindent 4 }}

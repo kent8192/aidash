@@ -92,27 +92,33 @@ for name in sys.argv[1:]:
     def test_image_sources_are_explicit_runner_files_from_repo_root(self):
         for name in ('Dockerfile', 'control.Dockerfile'):
             for line in (ROOT / name).read_text().replace('\\\n', ' ').splitlines():
-                if line.startswith('COPY '):
+                if line.startswith('COPY ') and not line.startswith('COPY --from='):
                     for source in line.split()[1:-1]:
                         path = (ROOT.parent / source).resolve()
-                        self.assertTrue(path.is_relative_to(ROOT) and path.is_file(), source)
+                        if name == 'control.Dockerfile' and source in (
+                                'Cargo.toml', 'crates/aidash-runner-protocol/', 'runner/crates/'):
+                            self.assertTrue(path.exists(), source)
+                        else:
+                            self.assertTrue(path.is_relative_to(ROOT) and path.is_file(), source)
 
     def test_control_image_copies_all_helper_modules(self):
         dockerfile = (ROOT / 'control.Dockerfile').read_text(encoding='utf-8')
         stages = {}
-        bases = set()
+        bases = {}
         for line in dockerfile.replace('\\\n', ' ').splitlines():
             match line.split():
                 case ['FROM', base, 'AS', stage]:
-                    self.assertRegex(base, r'^python:.*@sha256:[0-9a-f]{64}$')
-                    bases.add(base)
+                    bases[stage] = base
                     stages[stage] = set()
-                case ['COPY', *sources, '/opt/aidash/']:
+                case ['COPY', *sources, _]:
+                    if stage == 'helper-builder':
+                        self.assertNotIn('runner/control.py', sources)
                     stages[stage].update(source.removeprefix('runner/') for source in sources)
 
-        self.assertEqual(len(bases), 1)
-        self.assertIn('pod_base.py', stages['pod-base'])
-        self.assertNotIn('control.py', stages['pod-base'])
+        self.assertRegex(bases['control'], r'^python:.*@sha256:[0-9a-f]{64}$')
+        self.assertRegex(bases['helper-builder'], r'^rust:.*@sha256:[0-9a-f]{64}$')
+        self.assertEqual(bases['pod-base'], 'scratch')
+        self.assertEqual(stages['pod-base'], {'--from=helper-builder', '/aidash-pod-helper'})
         required = {module + '.py' for module in MODULES}
         self.assertFalse(required - stages['control'])
 

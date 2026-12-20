@@ -216,6 +216,8 @@ execution:
     enabled: false
     # Digest-pinned image built with --target pod-base.
     helperImage: ""
+    helperBaseAbi: rust
+    helperManifest: {}
     baseApplyImmediately: false
     storageProfile: auto
     imageSource: auto

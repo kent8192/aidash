@@ -259,7 +259,36 @@ async fn lock_pod_spaces(
 	Ok(locked)
 }
 
-/// When cleanup owns the Space, only advance a live deadline. No reservation,
+fn confirmation(pod: &mut TaskPod, row: &Renewal, now: i64) -> Result<serde_json::Value> {
+	use aidash_domain::scratch::base_update::BaseUpdate;
+	let mut reply = serde_json::json!({"pod_id":row.pod_id,"generation":row.generation});
+	if let Some(base) = &row.base
+		&& (base.update_pending || !base.compatible)
+	{
+		let previous = pod
+			.base_update
+			.as_ref()
+			.map(|v| serde_json::from_value(v.0.clone()))
+			.transpose()?;
+		let timed = base
+			.live_processes
+			.iter()
+			.any(|p| p.background && p.deadline.is_some_and(|end| end > now));
+		let update = BaseUpdate::observe(
+			previous,
+			base.pod_uid,
+			now,
+			base.first_update_detected_at,
+			!base.compatible || base.immediate_update_requested,
+			timed,
+		);
+		reply["base_update"] = serde_json::to_value(update)?;
+		pod.base_update = Some(reinhardt::db::orm::Json(reply["base_update"].clone()));
+	}
+	Ok(reply)
+}
+
+/// When cleanup owns the Space, only renew a live lease and its base decision. No reservation,
 /// Task Layer, wait or incarnation changes are safe here. The transaction takes
 /// a single uncontended row and never waits for the Space or a second Pod.
 async fn renew_while_busy(
@@ -267,9 +296,9 @@ async fn renew_while_busy(
 	scope: &aidash_application::tenancy::TenancyScope,
 	row: &Renewal,
 	at: DateTime<Utc>,
-) -> Result<bool> {
+) -> Result<Option<serde_json::Value>> {
 	if row.gone || row.ended.is_some() {
-		return Ok(false);
+		return Ok(None);
 	}
 	let mut tx = store.pool.begin(scope).await?;
 	let Some(mut pod) = TaskPod::objects()
@@ -282,25 +311,26 @@ async fn renew_while_busy(
 		.map_err(DbError::from)?
 		.pop()
 	else {
-		return Ok(false);
+		return Ok(None);
 	};
 	let now = Utc::now();
 	let Some(deadline) = pod.lease_expires_at.filter(|deadline| *deadline > now) else {
-		return Ok(false);
+		return Ok(None);
 	};
 	let extended = at + LEASE_DURATION;
 	if extended <= now {
-		return Ok(false);
+		return Ok(None);
 	}
-	if extended > deadline {
-		pod.lease_expires_at = Some(extended);
+	let reply = confirmation(&mut pod, row, now.timestamp())?;
+	if extended > deadline || reply.get("base_update").is_some() {
+		pod.lease_expires_at = Some(extended.max(deadline));
 		TaskPod::objects()
 			.save_with_executor(&mut *tx, &pod)
 			.await
 			.map_err(DbError::from)?;
 	}
 	tx.commit().await?;
-	Ok(true)
+	Ok(Some(reply))
 }
 
 async fn lock_thread_space(
@@ -780,6 +810,7 @@ pub(crate) async fn try_place(
 			.reservation_cpu_millis(Some(start.start_cpu_millis as i32))
 			.reservation_memory_bytes(Some(start.start_memory_bytes as i64))
 			.ready_since(None)
+			.base_update(None)
 			.placement_backoff_ms(0)
 			.next_placement_at(None)
 			.gone_at(None)
@@ -955,11 +986,11 @@ impl PodCapacityReport {
 	}
 }
 
-pub(crate) async fn renew(
+async fn renew_confirmation(
 	tx: &mut crate::database::native::Transaction,
 	report: &Renewal,
 	now: DateTime<Utc>,
-) -> Result<bool> {
+) -> Result<Option<serde_json::Value>> {
 	let Some(mut p) = TaskPod::objects()
 		.filter(TaskPod::field_id().eq(report.pod_id))
 		.select_for_update()
@@ -968,7 +999,7 @@ pub(crate) async fn renew(
 		.map_err(DbError::from)?
 		.pop()
 	else {
-		return Ok(false);
+		return Ok(None);
 	};
 	let current = report.generation == p.generation;
 	let previous = report.generation.checked_add(1) == Some(p.generation)
@@ -997,7 +1028,7 @@ pub(crate) async fn renew(
 				waits::clear_reported(tx, task).await?;
 			}
 		}
-		return Ok(false);
+		return Ok(None);
 	}
 	if !current || p.lease_expires_at.is_none() {
 		// Lease expiry can fence the incarnation before its eviction report arrives.
@@ -1010,7 +1041,7 @@ pub(crate) async fn renew(
 			let capacity = PodCapacityReport::Evicted;
 			waits::record_reported(tx, &p.tenant, task, capacity.kind(), capacity.reason()).await?;
 		}
-		return Ok(false);
+		return Ok(None);
 	}
 	if let Some(reservation) = &report.reservation {
 		p.reservation_cpu_millis = i32::try_from(reservation.cpu_millis).ok();
@@ -1037,8 +1068,9 @@ pub(crate) async fn renew(
 			)
 			.await?;
 		}
-		return Ok(false);
+		return Ok(None);
 	}
+	let reply = confirmation(&mut p, report, Utc::now().timestamp())?;
 	if report.ready && p.ready_since.is_none() {
 		p.ready_since = Some(now);
 	}
@@ -1073,7 +1105,7 @@ pub(crate) async fn renew(
 			None => waits::clear_reported(tx, task).await?,
 		}
 	}
-	Ok(true)
+	Ok(Some(reply))
 }
 
 #[derive(serde::Deserialize)]
@@ -1085,6 +1117,7 @@ struct RenewalBatch {
 }
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 pub(crate) struct Renewal {
+	pub base: Option<aidash_application::ports::capabilities::execution_pod::task::BaseObservation>,
 	pub pod_id: Uuid,
 	pub generation: i64,
 	#[serde(default)]
@@ -1163,8 +1196,10 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 	let mut confirmed = Vec::new();
 	let mut retire = Vec::new();
 	for row in &batch.pods {
-		if locked.contains(&row.pod_id) && renew(&mut tx, row, at).await? {
-			confirmed.push(serde_json::json!({"pod_id":row.pod_id,"generation":row.generation}));
+		if locked.contains(&row.pod_id)
+			&& let Some(reply) = renew_confirmation(&mut tx, row, at).await?
+		{
+			confirmed.push(reply);
 		} else if !row.gone
 			&& row.ended.is_none()
 			&& reported.iter().any(|pod| {
@@ -1182,9 +1217,9 @@ pub(crate) async fn maintain(store: &Store) -> Result<()> {
 			&& reported
 				.iter()
 				.any(|pod| pod.id == row.pod_id && pod.generation == row.generation)
-			&& renew_while_busy(store, &scope, row, at).await?
+			&& let Some(reply) = renew_while_busy(store, &scope, row, at).await?
 		{
-			confirmed.push(serde_json::json!({"pod_id":row.pod_id,"generation":row.generation}));
+			confirmed.push(reply);
 		}
 	}
 	if !confirmed.is_empty() || !retire.is_empty() {

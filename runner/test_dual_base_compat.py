@@ -15,14 +15,14 @@ from layer_checkpoint import archive_command
 from task_pod_fixtures import settings_for_task
 from task_pods import TaskBackend, allocation_key, prepare_node_cache, select_image_source
 
+IMAGE = '/opt/aidash/aidash-pod-helper'
 BIN = '/.aidash-helpers/aidash-pod-helper'
 PEER = dict(protocol_version='2.5.0', capabilities=[
     'manifest', 'bootstrap', 'prepare', 'supervise', 'stop', 'probe', 'files',
     'guest-exec', 'network-canary', 'checkpoint', 'mcp_session', 'future'])
-PYTHON = dict(runtime_class='runsc', helper_image='base@sha256:' + 'b' * 64,
-              namespace='sandbox', resolved_image_source='imageVolume')
-RUST = dict(PYTHON, helper_image='base@sha256:' + 'c' * 64,
-            helper_base_abi='rust', helper_manifest=PEER)
+RUST = dict(runtime_class='runsc', helper_image='base@sha256:' + 'c' * 64,
+            namespace='sandbox', resolved_image_source='imageVolume')
+PYTHON = dict(RUST, helper_base_abi='python', helper_image='base@sha256:' + 'b' * 64)
 SETTINGS = settings_for_task(dict(scratch_space_id='s', image='guest@sha256:' + 'a' * 64,
                                   cpu=2, memory_bytes=2 << 30, capacity_bytes=2 << 30,
                                   docker_enabled=False))
@@ -52,13 +52,12 @@ def test_incompatible_release_before_launch(version):
 
 
 def test_placement_requires_evidence_and_local_knowledge(monkeypatch):
-    monkeypatch.setenv('AIDASH_HELPER_BASE_ABI', 'rust')
-    monkeypatch.delenv('AIDASH_HELPER_MANIFEST', raising=False)
-    with pytest.raises(ValueError, match='manifest'):
-        execution_manifests(SETTINGS, PYTHON)
+    monkeypatch.setenv('AIDASH_HELPER_BASE_ABI', 'python')
+    assert execution_manifests(SETTINGS, RUST)[1]['spec']['initContainers'][0]['command'][0] == 'python3'
+    monkeypatch.delenv('AIDASH_HELPER_BASE_ABI')
     monkeypatch.setenv('AIDASH_HELPER_MANIFEST', '{"protocol_version":"1.0.0","capabilities":["manifest"]}')
     with pytest.raises(ValueError, match='capability'):
-        execution_manifests(SETTINGS, PYTHON)
+        execution_manifests(SETTINGS, RUST)
     with pytest.raises(ValueError, match='capability'):
         execution_manifests(SETTINGS, dict(RUST, required_helper_capabilities=['future']))
 
@@ -67,26 +66,26 @@ def test_static_launch_probe_canary_and_offline_reader():
     _, pod = execution_manifests(SETTINGS, RUST)
     init, guest = pod['spec']['initContainers']
     execution, = pod['spec']['containers']
-    assert init['command'] == [BIN, 'prepare']
+    assert init['command'] == [IMAGE, 'prepare']
     assert guest['command'] == [BIN, 'image-environment']
     assert execution['command'] == [BIN, 'bootstrap']
     assert execution['readinessProbe']['exec']['command'] == [BIN, 'ready']
     _, canary = network_canary_manifests(RUST, 'node', 'a' * 32)
-    assert canary['spec']['containers'][0]['command'] == [BIN, 'network-canary', 'serve', '18080', '18081', 'a' * 32]
+    assert canary['spec']['containers'][0]['command'] == [IMAGE, 'network-canary', 'serve', '18080', '18081', 'a' * 32]
     runner = Mock()
     runner.kube.return_value.returncode = 0
     runner.kube_json.return_value = {'status': {'phase': 'Succeeded'}}
     assert select_image_source(runner, RUST) == 'imageVolume'
     probe = json.loads(runner.kube.call_args_list[0].args[1])
-    assert probe['spec']['containers'][0]['command'] == [BIN, 'probe', 'image-volume', '/image']
+    assert probe['spec']['containers'][0]['command'] == [IMAGE, 'probe', 'image-volume', '/image']
     runner.task_pods.deadlines = {(BINDING['pod_id'], 1): time.time() + 60}
     backend = SimpleNamespace(runner=runner, binding=BINDING, kube=Mock())
     controller = SimpleNamespace(config=dict(RUST, claim_name='claim'), backend=backend,
                                  _get=lambda kind, name: {'spec': {}} if kind == 'pvc' else None)
     with archive_command(controller, 'absent', 'stint') as (args, frame):
         spec = json.loads(backend.kube.call_args_list[0].args[1])['spec']
-        assert spec['containers'][0]['command'] == [BIN, 'checkpoint', 'wait', '1850']
-        assert args[6:9] == [BIN, 'checkpoint', 'read-layer']
+        assert spec['containers'][0]['command'] == [IMAGE, 'checkpoint', 'wait', '1850']
+        assert args[6:9] == [IMAGE, 'checkpoint', 'read-layer']
         assert not frame
 
 
@@ -177,7 +176,7 @@ def test_static_guard_receipt_only_after_host_proof(tmp_path):
     controller._record_volume = Mock()
     controller._record_guard = Mock()
     controller._admit_pod(pod['metadata']['name'], SETTINGS)
-    assert events == [[BIN, 'prepare', 'guard-waiting'], 'guard', [BIN, 'prepare', 'guard-ready', '128']]
+    assert events == [[IMAGE, 'prepare', 'guard-waiting'], 'guard', [IMAGE, 'prepare', 'guard-ready', '128']]
 
 
 def test_rediscovered_helper_mismatch_keeps_lease_but_refuses_readiness(tmp_path):
@@ -185,7 +184,7 @@ def test_rediscovered_helper_mismatch_keeps_lease_but_refuses_readiness(tmp_path
     from test_task_pod_service import live_pod
 
     runner = make_runner(tmp_path)
-    runner.execution_pods.config.update(RUST)
+    runner.execution_pods.config.update(RUST, helper_base_abi='rust', helper_manifest=PEER)
     for path in ('/v2/health', '/v3/health'):
         health = json.loads(exchange(runner, path)['wire'])
         assert health['pod_base_abi'] == 'rust'
@@ -203,3 +202,75 @@ def test_rediscovered_helper_mismatch_keeps_lease_but_refuses_readiness(tmp_path
         runner.kube.return_value.stdout = json.dumps(peer)
         rows = runner.task_pods.renewals({'items': [pod]})['pods']
         assert len(rows) == 1 and rows[0]['ready'] is ready
+
+
+@pytest.mark.parametrize('old,new', [(PYTHON, RUST), (RUST, PYTHON)])
+def test_server_window_survives_restart_and_fences_only_the_observed_pod(tmp_path, old, new):
+    from test_contract_fixtures import exchange
+    from test_task_pod_service import live_pod
+
+    pod = live_pod(BINDING)
+    _, launched = running(old)
+    pod['spec']['containers'] = launched['spec']['containers']
+    pod['status']['containerStatuses'] = launched['status']['containerStatuses']
+    uid = pod['metadata']['uid']
+    scratch = allocation_key(BINDING)
+
+    def restart(config):
+        from task_pods import TaskPods
+        runner = object.__new__(Runner)
+        runner.command, runner.environment = [], {}
+        runner.root, runner.token = tmp_path, 'fixture'
+        runner.execution_pods = SimpleNamespace(admitted=True, config=config)
+        runner.task_pods = TaskPods(runner)
+        runner.kube = Mock()
+        runner.kube_json = Mock(return_value=pod)
+        runner.kube.return_value.stdout = json.dumps(PEER)
+        return runner
+
+    def observe(runner):
+        runner.task_pods.last_renewals = runner.task_pods.renewals({'items': [pod]})
+        row, = json.loads(exchange(runner, '/v3/task-pods/leases')['wire'])['pods']
+        health, = json.loads(exchange(runner, '/v3/health')['wire'])['pod_bases']
+        assert health == dict(row['base'], pod_id=BINDING['pod_id'], generation=1)
+        return row['base']
+
+    def confirm(runner, decision, generation=1):
+        exchange(runner, '/v3/task-pods/leases/confirm', dict(expires_at=int(time.time()) + 25,
+                 pods=[dict(pod_id=BINDING['pod_id'], generation=generation, base_update=decision)]))
+
+    runner = restart(new)
+    folder = runner.task_pods.root / BINDING['pod_id']
+    folder.mkdir()
+    save(folder / 'placement.json', BINDING)
+    now = int(time.time())
+    operation = BINDING['task_id']
+    journal = folder / scratch / 'execution-v2' / (operation + '.json')
+    journal.parent.mkdir(parents=True)
+    save(journal, dict(operation_id=operation, pod_uid=uid, scratch_space_id=scratch,
+                       status='running', kind='shell', background=True, time_limited=True,
+                       running_at=now, timeout_seconds=7200, stop_pending=True))
+    base = observe(runner)
+    assert base['pod_uid'] == uid and base['base_digest'] == old['helper_image'].split('@')[1]
+    assert base['compatibility_status'] == 'compatible' and base['update_pending']
+    assert base['live_processes'] == [dict(operation_id=operation, background=True, deadline=now + 7200)]
+    # The server already saw this UID before this Runner came up.
+    decision = dict(pod_uid=uid, first_update_detected_at=now - 86300,
+                    update_deadline=now + 100, replace=False)
+    confirm(runner, decision)
+    runner = restart(dict(new, helper_image='next@sha256:' + 'd' * 64))
+    confirm(runner, dict(decision, update_deadline=now + 86400, first_update_detected_at=now))
+    base = observe(runner)
+    assert (base['first_update_detected_at'], base['update_deadline']) == (now - 86300, now + 100)
+    controller = runner.task_pods.controller(BINDING)
+    assert not controller._pod_update_due(scratch, pod, now + 99)
+    assert controller._pod_update_due(scratch, pod, now + 100)
+    confirm(runner, dict(decision, pod_uid=BINDING['pod_id'], replace=True))
+    confirm(runner, dict(decision, replace=True), generation=2)
+    assert controller.backend.stop_target() is None
+    runner = restart(dict(new, base_apply_immediately=True))
+    assert observe(runner)['immediate_update_requested']
+    confirm(runner, dict(decision, replace=True))
+    controller = restart(new).task_pods.controller(BINDING)
+    assert controller.backend.stop_target()['reason'] == 'pod_updated'
+    assert json.loads(journal.read_bytes())['stop_pending']

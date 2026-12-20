@@ -7,6 +7,14 @@ use reinhardt::query::{
 };
 use sha2::Digest as _;
 
+async fn renew(
+	tx: &mut crate::database::native::Transaction,
+	report: &Renewal,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	Ok(renew_confirmation(tx, report, now).await?.is_some())
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn placement_serializes_capacity_and_fences_a_lost_writer(
@@ -297,6 +305,40 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 				.unwrap()
 				.is_some()
 		);
+		tx.rollback().await.unwrap();
+	}
+	// Lose the confirmation, then replay a later publish without the Runner cache.
+	{
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let now = Utc::now();
+		let first = now.timestamp() - 3600;
+		let mut report: Renewal = serde_json::from_value(serde_json::json!({
+			"pod_id": resumed.fence.pod_id, "generation": 2, "ready": true,
+			"base": {
+				"pod_uid": Uuid::new_v4(), "base_digest": format!("sha256:{}", "a".repeat(64)),
+				"compatible": true, "update_pending": true, "first_update_detected_at": first,
+				"live_processes": [{"operation_id": Uuid::new_v4(), "background": true,
+					"deadline": now.timestamp() + 100}]
+			}
+		}))
+		.unwrap();
+		let reply = renew_confirmation(&mut tx, &report, now)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(reply["base_update"]["replace"], false);
+		report.base.as_mut().unwrap().first_update_detected_at = None;
+		let replay = renew_confirmation(&mut tx, &report, now)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(replay["base_update"]["update_deadline"], first + 86400);
+		report.base.as_mut().unwrap().compatible = false;
+		let urgent = renew_confirmation(&mut tx, &report, now)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(urgent["base_update"]["replace"], true);
 		tx.rollback().await.unwrap();
 	}
 	// Apply reports in the exact wire shape sent by the Runner.
@@ -720,6 +762,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.reservation_cpu_millis(Some(250))
 		.reservation_memory_bytes(Some(512 << 20))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.gone_at(None)
@@ -1217,6 +1260,7 @@ async fn expiry_pass_skips_busy_spaces_before_locking_pod_rows(
 		.reservation_cpu_millis(Some(250))
 		.reservation_memory_bytes(Some(512 << 20))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.gone_at(None)
@@ -1270,6 +1314,7 @@ fn reservation_pod(state: &str, start_cpu_millis: i32, start_memory_bytes: i64) 
 		.reservation_cpu_millis(Some(start_cpu_millis))
 		.reservation_memory_bytes(Some(start_memory_bytes))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.gone_at(None)
@@ -1454,6 +1499,7 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		.reservation_cpu_millis(Some(500))
 		.reservation_memory_bytes(Some(1 << 30))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.gone_at(None)

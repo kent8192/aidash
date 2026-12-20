@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from uuid import UUID
 
-from helper_protocol import BINARY, LEGACY_HELPER_PROTOCOL, protocol_supported, release, verify_pod
+from helper_protocol import BINARY, IMAGE_BINARY, LEGACY_HELPER_PROTOCOL, protocol_supported, release, verify_pod
 from runner_log import get_logger
 
 log = get_logger('task_pods')
@@ -348,6 +348,33 @@ class TaskPods:
             )
         with self.lease_locks[key[0]]:
             self.deadlines[key] = max(self.deadlines.get(key, 0), deadline)
+
+    def confirm_base(self, key, update):
+        """Mirror a committed server decision only for its observed incarnation."""
+        from runner_journal import save
+
+        pod, generation = key
+        folder = self.root / pod
+        with self.lease_locks[pod]:
+            try:
+                binding = json.loads((folder / 'placement.json').read_bytes())
+                if binding['pod_id'] != pod or binding['pod_generation'] != generation:
+                    return
+                journal = folder / allocation_key(binding)
+                uid = (journal / 'incarnation').read_text()
+            except FileNotFoundError:
+                return
+            if uid != update['pod_uid'] or retirement(journal, generation):
+                return
+            path = journal / 'base-update.json'
+            previous = json.loads(path.read_bytes()) if path.exists() else {}
+            if previous.get('pod_uid') == uid and previous['update_deadline'] < update['update_deadline']:
+                update = dict(update, update_deadline=previous['update_deadline'],
+                              first_update_detected_at=previous['first_update_detected_at'])
+            if previous != update:
+                save(path, update)
+            if update['replace'] or time.time() >= update['update_deadline']:
+                save(journal / 'retire.json', dict(uid=uid, generation=generation, reason='pod_updated'))
 
     def retire(self, pod, generation):
         """Journal a server fence without blocking lease confirmations on stop."""
@@ -1462,6 +1489,53 @@ class TaskPods:
                 save(path if evicted else fence, record)
         return evicted or bool(reason)
 
+    def base_observation(self, binding, pod, compatible):
+        from control import scratch_resource_name
+        from helper_protocol import execution_container
+
+        status = next((c for c in pod['status'].get('containerStatuses', [])
+                       if c['name'] == 'execution'), {})
+        digest = (status.get('imageID') or '').split('@')[-1].removeprefix('containerd://')
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+            return None
+        uid = pod['metadata']['uid']
+        controller = self.controller(binding)
+        config = controller.config
+        scratch = allocation_key(binding)
+        root = controller.backend.root
+        pending = execution_container(pod).get('image') != config.get('helper_image')
+        processes = []
+        paths = controller._space_journal_paths(scratch)
+        with controller.lock:
+            for path in paths:
+                details = controller.journal_metadata.get(path.name)
+                if not details:
+                    continue
+                _, _, _, background, end, active, owner, version = details
+                if active and owner == uid:
+                    compatible = compatible and protocol_supported(version)
+                    processes.append(dict(operation_id=path.stem.removesuffix('.left'), background=background,
+                                          deadline=int(end) if end is not None else None))
+        first = deadline = None
+        if pending or not compatible:
+            path = root / 'base-update.json'
+            cached = json.loads(path.read_bytes()) if path.exists() else {}
+            if cached.get('pod_uid') == uid:
+                first = cached['first_update_detected_at']
+                deadline = cached['update_deadline']
+            else:
+                # Carry an A1 window forward on first contact with the new server.
+                path = root / 'execution-v2-spaces' / (scratch_resource_name(scratch) + '.json')
+                space = json.loads(path.read_bytes()) if path.exists() else {}
+                first = int(space['base_update_since'] if space.get('base_update_uid') == uid
+                            else time.time())
+                deadline = first + 86400
+        return dict(pod_uid=uid, base_digest=digest, compatible=compatible,
+                    compatibility_status='compatible' if compatible else 'incompatible',
+                    update_pending=pending, first_update_detected_at=first, update_deadline=deadline,
+                    immediate_update_requested=config.get('base_apply_immediately', False),
+                    live_processes=processes)
+
     def renewals(self, live=None):
         """Generate a renewal only for the observed, non-terminating Pod incarnation."""
         import time
@@ -1491,6 +1565,7 @@ class TaskPods:
             if binding['task_id'] is None:
                 warm = marker.parent / allocation_key(binding) / 'pool-ready.json'
                 ready = warm.exists() and json.loads(warm.read_bytes()) == meta['uid']
+            checked = ready
             if ready and not protocol_supported(meta.get('annotations', {}).get(
                     'aidash.run/helper-protocol', LEGACY_HELPER_PROTOCOL)):
                 ready = False
@@ -1499,12 +1574,19 @@ class TaskPods:
                     verify_pod(self.runner, self.runner.execution_pods.config, pod)
                 except (ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
                     log.warning('Task Pod helper verification failed: ' + str(error))
+                    # A transport failure blocks admission but proves no incompatibility.
+                    checked = isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError)
                     ready = False
             row = {
                 'pod_id': binding['pod_id'],
                 'generation': binding['pod_generation'],
                 'ready': ready,
             }
+            if checked:
+                base = self.base_observation(binding, pod, ready)
+                if base:
+                    row['base'] = base
+                    row['ready'] = base['compatible']
             reservation = self._reservation_reading(pod)
             if reservation is not None:
                 row['reservation'] = reservation
@@ -1521,6 +1603,12 @@ class TaskPods:
                 continue
             stopped = journal / 'stopped.json'
             terminal = retirement(journal, binding['pod_generation'])
+            if terminal and terminal.get('reason') == 'pod_updated' and not stopped.is_file():
+                # The decision is durable, but stop and receipt recovery are still in flight.
+                for row in rows:
+                    if (row['pod_id'], row['generation']) == (binding['pod_id'], binding['pod_generation']):
+                        row['ready'] = False
+                continue
             if stopped.is_file() or terminal:
                 reason = (terminal.get('reason', 'pod_evicted') if terminal
                           else json.loads(stopped.read_bytes()).get('reason'))
@@ -1979,7 +2067,7 @@ def select_image_source(runner, config):
                 {
                     'name': 'probe',
                     'image': image,
-                    'command': [BINARY, 'probe', 'image-volume', '/image'] if static else [
+                    'command': [IMAGE_BINARY, 'probe', 'image-volume', '/image'] if static else [
                         'python3',
                         '-I',
                         '-c',

@@ -642,7 +642,7 @@ class TaskPodServiceTest(unittest.TestCase):
         backend.kube_json.return_value = pod
         backend.guard_execution_pod.return_value = dict(host_tasks=364, guest_processes=100, swap_bytes=0)
         config = dict(namespace='sandbox', runtime_class='gvisor', resolved_image_source='imageVolume',
-                      helper_image='helper@sha256:' + 'b' * 64)
+                      helper_base_abi='python', helper_image='helper@sha256:' + 'b' * 64)
         controller = ExecutionPodController(backend, config, admitted=True)
         controller._get = lambda kind, name: {'metadata': {'uid': 'node-uid'}} if kind == 'node' else None
         controller._admit_pod = Mock()  # Only helpers have passed the gate.
