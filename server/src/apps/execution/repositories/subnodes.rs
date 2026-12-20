@@ -343,7 +343,8 @@ impl EndScope for NativeCascade<'_> {
 			aidash_domain::intervention::Recovery::Automatic,
 			"",
 		)
-		.await?;
+		.await?
+		.defer_to_sweep();
 		crate::apps::execution::models::HumanRequest::close_for_run(self.tx, run).await?;
 		crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
 			self.tx,

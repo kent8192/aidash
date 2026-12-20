@@ -49,13 +49,15 @@ pub(crate) async fn post_web_traffic(
 		cumulative: i64::try_from(cumulative).map_err(|_| Error::Forbidden)?,
 		day: now.date_naive(),
 	};
-	let stopped = traffic
+	let posted = traffic
 		.post_for_tenant(store, &mut tx, tenant, Some(run))
-		.await?
-		.stop;
+		.await?;
 	tx.commit().await?;
+	if posted.paused {
+		store.run_control_committed(run, aidash_domain::entities::RunControl::Paused);
+	}
 	traffic.observe(Some(run), now);
-	if stopped {
+	if posted.stop {
 		return Err(Error::Refused("egress_budget_exhausted".into()));
 	}
 	Ok(())
@@ -227,6 +229,7 @@ impl DurableScopes {
 				.await?;
 		}
 		tx.commit().await?;
+
 		if let Some(traffic) = &traffic {
 			traffic.observe(settings.run_id, now);
 		}
@@ -658,6 +661,7 @@ impl EgressScopes for DurableScopes {
 					.map_err(reinhardt::core::exception::Error::from)?;
 			}
 			tx.commit().await?;
+
 			traffic.observe(row.run_id, Utc::now());
 			if posted.paused
 				&& let Some(run) = row.run_id
@@ -794,6 +798,7 @@ impl EgressScopes for DurableScopes {
 					.map_err(reinhardt::core::exception::Error::from)?;
 			}
 			tx.commit().await?;
+
 			if observed {
 				sent.observe(row.run_id, now);
 				accounting::observe_transfer(&self.store.pool, &row, now).await;

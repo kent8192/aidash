@@ -1,7 +1,13 @@
 //! Run transition boundary. The caller already owns the Run row. No Card,
 //! Task, recipient or inbox lock is acquired here (ADR 0227 I-1, I-2).
 use crate::{Error, Result, database::native};
-use aidash_domain::intervention::{Intervention, Protection, Recovery, State, Summary};
+use aidash_domain::{
+	Run, RunControl,
+	intervention::{Intervention, Kind, Protection, Recovery, State, Summary},
+	run_state::{
+		HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner, RunActivity, WaitKind, WaitResolver,
+	},
+};
 use reinhardt::{
 	db::backends::TransactionExecutor,
 	query::{
@@ -90,12 +96,46 @@ fn label<T: serde::Serialize>(value: T) -> Result<String> {
 		.ok_or_else(|| Error::Internal("invalid Intervention label".into()))
 }
 
+/// Post-commit Card Writer wakes accumulated inside a Run transition transaction.
+///
+/// Marked `#[must_use]` so callers cannot silently drop wakes after committing
+/// a `card_intervention_requests` handoff (ADR 0231 §2).
+#[must_use = "deliver post-commit Card Writer wakes after committing the transaction"]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PostCommitWakes(Vec<(String, Uuid)>);
+
+impl PostCommitWakes {
+	pub(crate) fn empty() -> Self {
+		Self(Vec::new())
+	}
+
+	pub(crate) fn single(wake: Option<(String, Uuid)>) -> Self {
+		Self(wake.into_iter().collect())
+	}
+
+	pub(crate) fn extend(&mut self, other: Self) {
+		self.0.extend(other.0);
+	}
+
+	pub(crate) fn deliver(self, store: &crate::store::Store) {
+		for (tenant, card) in self.0 {
+			if let Ok(scope) = aidash_application::tenancy::TenancyScope::tenant(&tenant) {
+				super::settle::wake_interventions(store, scope, card);
+			}
+		}
+	}
+
+	/// Rely on the 5-second Card Writer sweep when the caller lacks a Store
+	/// or its database role cannot run the Card Writer.
+	pub(crate) fn defer_to_sweep(self) {}
+}
+
 pub(crate) async fn transition(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,
 	decision: Recovery,
 	detail: &str,
-) -> Result<Option<(String, Uuid)>> {
+) -> Result<PostCommitWakes> {
 	let previous = native::query(
 		&Query::select()
 			.columns(["intervention_id", "generation", "state", "kind"].map(Alias::new))
@@ -115,13 +155,13 @@ pub(crate) async fn transition(
 			if let Recovery::NeedsDecision(kind) = decision
 				&& row.try_get::<String>("kind")? == label(kind)?
 			{
-				return Ok(None);
+				return Ok(PostCommitWakes::empty());
 			}
 			open = Some(row.try_get::<Uuid>("intervention_id")?);
 		}
 	}
 	if open.is_none() && decision == Recovery::Automatic {
-		return Ok(None);
+		return Ok(PostCommitWakes::empty());
 	}
 	let (tenant, card, child) = route(tx, run).await?;
 	// A root or direct Run is visible through the Run projection alone.
@@ -200,7 +240,243 @@ pub(crate) async fn transition(
 		)
 		.await?;
 	}
-	Ok(card.map(|card| (tenant, card)))
+	Ok(PostCommitWakes::single(card.map(|card| (tenant, card))))
+}
+
+/// Non-locking MVCC check for an open Intervention of a specific kind (ADR 0231 §2).
+pub(crate) async fn has_open_kind(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+	kind: Kind,
+) -> Result<bool> {
+	let row = native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("intervention_id")
+			.from("run_interventions")
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("state").eq("open"))
+			.and_where(Expr::col("kind").eq(label(kind)?))
+			.limit(1)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?;
+	Ok(row.is_some())
+}
+
+/// Verify in the same transaction that a saved Run's [`WaitResolver`] is backed
+/// by its required durable trigger row (ADR 0231 §2).
+pub(crate) async fn verify_wait_resolver(
+	tx: &mut dyn TransactionExecutor,
+	run: &Run,
+	deployment: &str,
+	refresh_enabled: bool,
+) -> Result<RunActivity> {
+	if run.phase().is_terminal() {
+		return Ok(RunActivity::Terminal { phase: run.phase() });
+	}
+	let wait_kind = run.causes.current_wait.as_ref().map(|wait| wait.kind);
+	let mut pause_owner = None;
+	if run.control == RunControl::Paused {
+		let deletion = native::query_scalar::<Uuid>(
+			&Query::select()
+				.expr(Expr::cust("(pending->>'tenant_deletion')::uuid"))
+				.from("task_executions")
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.and_where(Expr::cust("pending->>'tenant_deletion' IS NOT NULL"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut *tx)
+		.await?;
+		let intervention = if deletion.is_none() {
+			summaries(&mut *tx, &[run.id])
+				.await?
+				.remove(&run.id)
+				.map(|summary| summary.kind)
+		} else {
+			None
+		};
+		pause_owner = PauseOwner::from_persisted(deletion, intervention);
+		if pause_owner.is_none()
+			&& wait_kind == Some(WaitKind::IdentityStatus)
+			&& refresh_enabled
+			&& refreshable_origin(tx, run.id).await?
+		{
+			pause_owner = Some(PauseOwner::IdentityAutoRecovery {
+				kind: IdentityAutoRecoveryKind::IdentityRefresh,
+			});
+		}
+	}
+	let activity = run.activity(pause_owner, wait_kind == Some(WaitKind::Settle))?;
+	verify_wait_backing(tx, run.id, &run.state, run.is_local(deployment)).await?;
+	if let RunActivity::Suspended(resolver) = &activity {
+		match resolver {
+			WaitResolver::Intervention { intervention } => {
+				if !has_open_kind(tx, run.id, *intervention).await? {
+					return Err(Error::Conflict(format!(
+						"Run {} missing open {intervention:?} Intervention",
+						run.id
+					)));
+				}
+			}
+			WaitResolver::CardSettle { .. } => {
+				let exists = native::query_scalar::<Uuid>(
+					&Query::select()
+						.column("run_id")
+						.from("settle_requests")
+						.and_where(Expr::col("failed_at").is_null())
+						.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut *tx)
+				.await?
+				.is_some();
+				if !exists {
+					return Err(Error::Conflict(format!(
+						"Run {} entered CardSettle wait without settle_requests row",
+						run.id
+					)));
+				}
+			}
+			WaitResolver::TenantDeletion { deletion_id } => {
+				let exists = native::query_scalar::<Uuid>(
+					&Query::select()
+						.column("id")
+						.from("tenant_deletions")
+						.and_where(Expr::col("id").eq(Expr::value(*deletion_id)))
+						.and_where(Expr::col("restored_at").is_null())
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut *tx)
+				.await?
+				.is_some();
+				if !exists {
+					return Err(Error::Conflict(format!(
+						"Run {} entered TenantDeletion wait without active tenant_deletions row {deletion_id}",
+						run.id
+					)));
+				}
+			}
+			_ => {}
+		}
+	}
+	Ok(activity)
+}
+
+pub(crate) async fn refreshable_origin(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+) -> Result<bool> {
+	Ok(native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("run_id")
+			.from("dashboard_execution_origins")
+			.inner_join(
+				"dashboard_identities",
+				Expr::col("identity_id").equals(("dashboard_identities", "id")),
+			)
+			.and_where(Expr::col("run_id").eq(Expr::value(run)))
+			.and_where(Expr::col("disabled_at").is_null())
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(tx)
+	.await?
+	.is_some())
+}
+
+/// Validate the preserved continuation independently of any overlaid pause.
+/// Resume transitions open an undated allowance Intervention atomically.
+pub(crate) async fn verify_wait_backing(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+	state: &aidash_domain::run_state::RunState,
+	local: bool,
+) -> Result<()> {
+	let aidash_domain::run_state::RunState::Waiting(wait) = state else {
+		return Ok(());
+	};
+	match &wait.resolver(false) {
+		WaitResolver::HumanRequest {
+			request_id,
+			human: HumanWaitKind::Question | HumanWaitKind::Reconciliation,
+			..
+		} if local => {
+			let exists = native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("id")
+					.from("human_requests")
+					.and_where(Expr::col("id").eq(Expr::value(*request_id)))
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+			.is_some();
+			if !exists {
+				return Err(Error::Conflict(format!(
+					"Run {} entered HumanRequest wait without human_requests row {request_id}",
+					run
+				)));
+			}
+		}
+		WaitResolver::CapabilityApproval { approval_id } => {
+			let exists = native::query_scalar::<Uuid>(
+				&Query::select()
+					.column(("core_records", "id"))
+					.from("core_records")
+					.inner_join(
+						"task_executions",
+						Expr::col(("task_executions", "tenant")).equals(("core_records", "tenant")),
+					)
+					.and_where(Expr::col(("task_executions", "id")).eq(Expr::value(run)))
+					.and_where(
+						Expr::col(("core_records", "kind"))
+							.is_in(aidash_application::capabilities::approvals::KINDS),
+					)
+					.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
+						"(core_records.data->>'run_id' = ?)".into(),
+						vec![Expr::value(run.to_string()).into()],
+					))
+					.and_where(Expr::col(("core_records", "id")).eq(Expr::value(*approval_id)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+			.is_some();
+			if !exists {
+				return Err(Error::Conflict(format!(
+					"Run {} entered CapabilityApproval wait without core_records row {approval_id}",
+					run
+				)));
+			}
+		}
+		WaitResolver::Operation { operation_id, .. } => {
+			let exists = native::query_scalar::<Uuid>(
+				&Query::select()
+					.column("id")
+					.from("core_operations")
+					.and_where(Expr::col("id").eq(Expr::value(*operation_id)))
+					.and_where(Expr::col("run_id").eq(Expr::value(run)))
+					.limit(1)
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut *tx)
+			.await?
+			.is_some();
+			if !exists {
+				return Err(Error::Conflict(format!(
+					"Run {} entered Operation wait without core_operations row {operation_id}",
+					run
+				)));
+			}
+		}
+		_ => {}
+	}
+	Ok(())
 }
 
 async fn enqueue(

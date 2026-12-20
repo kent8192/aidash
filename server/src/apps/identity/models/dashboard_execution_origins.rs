@@ -136,6 +136,10 @@ impl DashboardExecutionOrigin {
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),
 			)
+			.value_expr(
+				Alias::new("control_revision"),
+				Expr::col("control_revision").add(Expr::value(1_i64)),
+			)
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.and_where(
 				reinhardt::query::Condition::any()
@@ -146,20 +150,27 @@ impl DashboardExecutionOrigin {
 			.and_where(Expr::col("control").eq("ACTIVE"))
             .returning([Alias::new("id")])
             .to_string(PostgresQueryBuilder);
+		let mut wakes =
+			crate::apps::execution::repositories::interventions::PostCommitWakes::empty();
 		for id in crate::database::native::query_scalar::<Uuid>(&update)
 			.scalar_all(&mut *db)
 			.await?
 		{
-			crate::apps::execution::repositories::interventions::transition(
-				db,
-				id,
-				aidash_domain::intervention::Recovery::NeedsDecision(
-					aidash_domain::intervention::Kind::IdentityDisabled,
-				),
-				"external identity disabled",
-			)
-			.await?;
+			wakes.extend(
+				crate::apps::execution::repositories::interventions::transition(
+					db,
+					id,
+					aidash_domain::intervention::Recovery::NeedsDecision(
+						aidash_domain::intervention::Kind::IdentityDisabled,
+					),
+					"external identity disabled",
+				)
+				.await?,
+			);
 		}
+		// Admin retirement commits inside a transaction executor without a Store
+		// handle; Card Writer's 5-second sweep delivers these durable requests.
+		wakes.defer_to_sweep();
 		Ok(())
 	}
 

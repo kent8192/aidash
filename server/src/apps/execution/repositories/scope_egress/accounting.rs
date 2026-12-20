@@ -52,9 +52,8 @@ async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("tenant").eq(Expr::value(scope.tenant.clone())))
 			.and_where(Expr::col("control").eq("PAUSED"))
-			.and_where(SimpleExpr::CustomWithExpr(
-				"causes->'current_wait'->>'detail' = ?".into(),
-				vec![Expr::value(BUDGET_PAUSE).into()],
+			.and_where(Expr::cust(
+				"COALESCE((pending->'recovery'->>'egress_budget_paused')::boolean, false)",
 			))
 			.to_string(PostgresQueryBuilder),
 	)
@@ -64,7 +63,7 @@ async fn paused(tx: &mut Transaction, scope: &ScopeId, run: Uuid) -> Result<bool
 }
 
 /// What posting traffic decided for its connection.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Posted {
 	/// The Run's Budgets refuse more traffic, so the connection ends.
 	pub stop: bool,
@@ -217,17 +216,25 @@ impl Traffic {
 			Gate::Sleep { .. } => false,
 		};
 		if paused {
-			let control = store
-				.control_one_in_as(
+			let (control, control_wakes) = store
+				.control_one_in_as_with_wakes(
 					tx.as_mut(),
 					run,
 					RunControlAction::Pause,
 					ControlSource::System,
 				)
 				.await?;
+			// Gateway has no Card Writer privileges. The durable request is swept.
+			control_wakes.defer_to_sweep();
 			native::query(
 				&Query::update()
 					.table(Alias::new("task_executions"))
+					.value_expr(
+						Alias::new("pending"),
+						Expr::cust(
+							"jsonb_set(pending, '{recovery,egress_budget_paused}', 'true'::jsonb, true)",
+						),
+					)
 					.value_expr(
 						Alias::new("causes"),
 						SimpleExpr::CustomWithExpr(

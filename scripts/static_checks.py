@@ -1866,8 +1866,51 @@ def check_interventions(root):
     return errors
 
 
+def check_wait_resolvers(root):
+    """ADR 0231. Forbid diagnostic current_wait.detail gates and unauthorized direct PAUSED writes."""
+    allowed_paused_writers = {
+        "server/src/apps/execution/repositories/store.rs",
+        "server/src/apps/identity/repositories/tenant_deletions.rs",
+        "server/src/apps/identity/models/dashboard_execution_origins.rs",
+    }
+    errors = []
+    for name in tracked(root, "server/src/*.rs"):
+        if _is_test_path(name):
+            continue
+        source = _strip_comments(_without_test_module((root / name).read_text()))
+        if re.search(r"causes\s*->\s*'current_wait'\s*->>\s*'detail'", source):
+            errors.append(
+                f"{name}: do not gate execution on diagnostic causes.current_wait.detail (ADR 0231)"
+            )
+        for statement in source.split(";"):
+            if "task_executions" not in statement or not re.search(
+                r"Query::update\s*\(|\bupdate\s+(?:public\.)?task_executions\b", statement, re.I
+            ):
+                continue
+            assignment = re.search(
+                r'\.(?:value|value_expr)\s*\(\s*(?:(?:reinhardt::query::)?Alias::new\s*\(\s*)?"control"\s*\)?\s*,(.*?)(?=\.(?:value|and_where|returning|build|to_string)|$)'
+                r"|\bset\b[^;]*?\bcontrol\s*=\s*([^,]*)",
+                statement, re.I | re.S,
+            )
+            if not assignment or not re.search(r"""["']PAUSED["']""", assignment.group(), re.I):
+                continue
+            if name not in allowed_paused_writers:
+                errors.append(
+                    f"{name}: unauthorized direct PAUSED write to task_executions; route through authorized transition boundary (ADR 0231)"
+                )
+            # Tenant Deletion owns a bulk pause fenced by pending.tenant_deletion.
+            elif name != "server/src/apps/identity/repositories/tenant_deletions.rs" and not re.search(
+                r'(?:\.value(?:_expr)?\s*\([^,]*"control_revision"[^,]*,|\bcontrol_revision\s*=)'
+                r'[^;]*?(?:\bcontrol_revision\s*\+\s*1\b|Expr::col\("control_revision"\)\s*\.add\(Expr::value\(1(?:_i64)?\)\))',
+                statement, re.I,
+            ):
+                errors.append(f"{name}: direct PAUSED write must increment control_revision (ADR 0231)")
+    return errors
+
+
 CHECKS = {
     "interventions": check_interventions,
+    "wait-resolvers": check_wait_resolvers,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,
