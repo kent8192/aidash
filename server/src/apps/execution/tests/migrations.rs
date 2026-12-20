@@ -12961,7 +12961,10 @@ async fn populated_upgrade_preserves_checkpoints_and_blocks_unconfirmed_stops(
 	sqlx::query("INSERT INTO task_plan_node_stops (task_id,tenant,card_id,conductor_run_id,retry_at) VALUES ($1,'acme',$2,$3,now())").bind(task).bind(thread).bind(run).execute(&mut *tx).await.unwrap();
 	tx.commit().await.unwrap();
 	let upgrade = migration_in(&plan.migrations, checkpoints.0, checkpoints.1);
-	executor.apply_migrations(&[upgrade]).await.unwrap();
+	executor
+		.apply_migrations(std::slice::from_ref(&upgrade))
+		.await
+		.unwrap();
 	let drop_stops = migration_in(&plan.migrations, stops.0, stops.1);
 	let error = executor
 		.apply_migrations(std::slice::from_ref(&drop_stops))
@@ -13005,4 +13008,59 @@ async fn populated_upgrade_preserves_checkpoints_and_blocks_unconfirmed_stops(
 			.await
 			.unwrap()
 	);
+
+	// A populated legacy-only layer can return to the old FK and required retry time.
+	executor
+		.rollback_migrations(std::slice::from_ref(&upgrade))
+		.await
+		.unwrap();
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	assert_eq!(
+		sqlx::query_scalar::<_, i64>(
+			"SELECT count(*) FROM execution_layer_checkpoints WHERE layer_id=$1 AND retry_at IS NOT NULL"
+		)
+		.bind(layer)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap(),
+		4
+	);
+	tx.commit().await.unwrap();
+	executor
+		.apply_migrations(std::slice::from_ref(&upgrade))
+		.await
+		.unwrap();
+
+	// Persist the final writer's pending row and settle its snapshot without a Stint.
+	let final_id = Uuid::new_v4();
+	let digest = format!("sha256:{}", "cd".repeat(32));
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO execution_layer_checkpoints (id,tenant,scratch_space_id,layer_id,task_generation,ended_at,state,kind,final_generation,position,requested) VALUES ($1,'acme',$2,$3,1,now(),'pending','final',1,4,true)").bind(final_id).bind(space).bind(layer).execute(&mut *tx).await.unwrap();
+	sqlx::query(
+		"UPDATE execution_layer_checkpoints SET state='saved', requested=false, digest=$2 WHERE id=$1",
+	)
+	.bind(final_id)
+	.bind(&digest)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let error = executor.rollback_migrations(&[upgrade]).await.unwrap_err();
+	assert!(
+		error
+			.to_string()
+			.contains("Cannot downgrade execution/0301"),
+		"{error}"
+	);
+	let mut tx = aidash_server::database::scope::begin_fixture_deployment(&pool)
+		.await
+		.unwrap();
+	let saved: String = sqlx::query_scalar("SELECT digest FROM execution_layer_checkpoints WHERE id=$1 AND kind='final' AND stint_id IS NULL AND state='saved'").bind(final_id).fetch_one(&mut *tx).await.unwrap();
+	assert_eq!(saved, digest);
+	assert!(sqlx::query_scalar::<_,bool>("SELECT relforcerowsecurity AND to_regprocedure('public.aidash_record_stint_end()') IS NOT NULL FROM pg_class WHERE oid='public.execution_layer_checkpoints'::regclass").fetch_one(&mut *tx).await.unwrap());
+	tx.commit().await.unwrap();
 }
