@@ -1218,6 +1218,63 @@ impl Access {
 		Ok(())
 	}
 
+	/// Come back to the database after [`Self::suspend`] around a provider
+	/// call (ADR 0224), with this authority checked again in a new
+	/// transaction:
+	/// - a Run's worker authority is refreshed as a tool's return refreshes
+	///   the Run's own lease, and the Run must still be valid;
+	/// - an authority inherited under a lease resumes as it does after an
+	///   embedding reservation;
+	/// - a Subject's binding is checked and its policy snapshot taken again.
+	///
+	/// Reads cached under the old transaction are dropped. What the work
+	/// left out and whether it lists stay, so its caller still reports them.
+	pub(crate) async fn rejoin(&mut self, store: &Store) -> Result<()> {
+		if self.tx.is_active() {
+			return Ok(());
+		}
+		if self.inherited_lease {
+			// The outer lease keeps its worker authority, but nothing held the
+			// policy or the Run during the call: take the snapshot again, drop
+			// cached reads and recheck the Run this authority reads for.
+			self.resume_inherited().await?;
+			self.snapshot = self.identity.lock_with_mode(&mut self.tx, false).await?;
+			self.clear_read_caches();
+			if self.read_run.is_some() {
+				return crate::apps::identity::services::execution::recheck_run(self).await;
+			}
+			return Ok(());
+		}
+		if self.read_run.is_some() {
+			return crate::apps::identity::services::execution::rejoin_run(self, store).await;
+		}
+		// A recovery proof revalidates without retiring live identities, as
+		// `begin_proof` did when it opened.
+		if self.audit {
+			self.identity.check_binding(&self.pool).await?;
+		} else {
+			self.identity.check_binding_read_only(&self.pool).await?;
+		}
+		self.tx
+			.install(self.pool.begin(&self.identity.tenancy()?).await?);
+		self.snapshot = self.identity.lock_with_mode(&mut self.tx, false).await?;
+		self.clear_read_caches();
+		Ok(())
+	}
+
+	/// Reads cached under a transaction that has ended. What the work left
+	/// out and whether it lists stay, so its caller still reports them.
+	fn clear_read_caches(&mut self) {
+		self.remote_read_cache.clear();
+		self.unavailable_peers.clear();
+		self.checking_reads.clear();
+		self.read_verdicts.clear();
+		self.read_block = None;
+		self.read_lookups = Default::default();
+		self.cached_runs.clear();
+		self.cached_humans.clear();
+	}
+
 	/// Commit the completed authorization checks and release their row locks
 	/// while the worker waits on an external provider.
 	pub async fn suspend(&mut self) -> Result<()> {

@@ -91,3 +91,4 @@ writer has left the referenced rows unprotected.
 - [Authority Changes](0121-an-authority-change-raises-a-flag-and-new-work-checks-it-at-its-entrance.md) govern what can outlive the original checks.
 - [Authorization Decisions](0116-a-repeated-check-adds-no-audit-row-and-what-a-run-has-read-is-rechecked-on-its-own-schedule.md) retain evidence across worker failures.
 - [Drive indexing and model changes](0160-deliverables-live-in-node-drives.md) separate paid work from publication.
+- [Provider calls](0224-the-server-never-calls-a-model-or-embedding-provider-while-a-database-transaction-is-open.md) leave every transaction before they start.

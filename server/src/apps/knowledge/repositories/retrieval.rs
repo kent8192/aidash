@@ -4,7 +4,10 @@ use crate::apps::knowledge::services::core::{self as native, service};
 use crate::{Result as NativeResult, store::Store};
 use aidash_application::{
 	Result,
-	ports::semantic::{mutations::SemanticEntriesSession, retrieval::SemanticRetrievalSession},
+	ports::semantic::{
+		embedding::PendingEmbedding, mutations::SemanticEntriesSession,
+		retrieval::SemanticRetrievalSession,
+	},
 };
 use aidash_domain::semantic::{
 	EmbeddingConfig, Source,
@@ -99,23 +102,24 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn embed_image(
+	async fn prepare_embed_image(
 		&mut self,
 		thread: Uuid,
 		config: &EmbeddingConfig,
 		image: &aidash_application::ports::semantic::IndexImage,
 		run: Option<Uuid>,
-	) -> Result<Vec<f32>> {
-		service::embed_input(
+	) -> Result<Box<dyn PendingEmbedding>> {
+		let call = service::prepare_embedding_input(
 			&self.store,
 			self.entries.lease,
 			thread,
 			config,
 			image.input(),
 			crate::generation::embedding::Origin::Query(run),
+			None,
 		)
-		.await
-		.map_err(Into::into)
+		.await?;
+		Ok(Box::new(call))
 	}
 	async fn configured(&mut self, thread: Uuid) -> Result<Option<Index>> {
 		let lease = &mut *self.entries.lease;
@@ -204,14 +208,14 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn embed(
+	async fn prepare_embed(
 		&mut self,
 		thread: Uuid,
 		config: &EmbeddingConfig,
 		text: &str,
 		run: Option<Uuid>,
-	) -> Result<Vec<f32>> {
-		service::embed(
+	) -> Result<Box<dyn PendingEmbedding>> {
+		let call = service::prepare_embedding(
 			&self.store,
 			self.entries.lease,
 			thread,
@@ -219,8 +223,18 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 			text,
 			crate::generation::embedding::Origin::Query(run),
 		)
-		.await
-		.map_err(Into::into)
+		.await?;
+		Ok(Box::new(call))
+	}
+	async fn leave(&mut self) -> Result<()> {
+		self.entries.lease.leave().await.map_err(Into::into)
+	}
+	async fn reenter(&mut self) -> Result<()> {
+		self.entries
+			.lease
+			.rejoin(&self.store)
+			.await
+			.map_err(Into::into)
 	}
 }
 impl From<&native::Search> for Search {
