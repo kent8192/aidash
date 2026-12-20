@@ -2602,13 +2602,29 @@ impl<'a> Executor<'a> {
 				let snapshot_fit = {
 					// Stable fields use a Run-stable quota so every step renders the
 					// same Stable Prefix bytes for the same task. It never exceeds
-					// half the headroom left beside the fixed content, run messages
-					// and volatile fields (the rest absorbs JSON string escaping and
-					// history), so oversized fixed content truncates the snapshot,
-					// or reports overflow.
-					let stable = conservative
-						.remaining(&Context::default(), &fixed_context)
-							.saturating_sub(message_size);
+					// half the headroom left beside the fixed content (and, on legacy
+					// Runs, run messages and volatile fields), with the rest absorbing
+					// JSON string escaping and history, so oversized fixed content
+					// truncates the snapshot, or reports overflow.
+					let stable = if cache_features.rendering {
+						// Exclude per-step volatile inputs (run_messages, url_intents,
+						// media_reservation, current_services, harness_requirements)
+						// so later steps never shrink old.initial (ADR 0203).
+						let mut stable_budget = conservative;
+						stable_budget.window = window;
+						let mut stable_fixed = fixed_sources.clone();
+						stable_fixed.remove("current_services");
+						let stable_context = if stable_fixed.is_empty() {
+							Value::Null
+						} else {
+							Value::Object(stable_fixed)
+						};
+						stable_budget.remaining(&Context::default(), &stable_context)
+					} else {
+						conservative
+							.remaining(&Context::default(), &fixed_context)
+							.saturating_sub(message_size)
+					};
 					let headroom = stable.saturating_sub(stable / 4) / 2;
 					context::bound_native_snapshot(
 						&mut pinned,
