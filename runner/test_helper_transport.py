@@ -1,11 +1,22 @@
 import ast
 import json
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 
 from helper_transport import MODULES, ROOT, prepare_helper_exec
+
+
+ADMISSION_PROBE_COPY = "runner/[ap]*robe.py"
+ADMISSION_PROBE_SOURCES = {"probe.py", "admission_probe.py"}
+
+
+def image_copy_sources(repository, source):
+    if source == ADMISSION_PROBE_COPY:
+        return sorted(repository.glob(source))
+    return [repository / source]
 
 
 def local_imports(module):
@@ -94,8 +105,26 @@ for name in sys.argv[1:]:
             for line in (ROOT / name).read_text().replace('\\\n', ' ').splitlines():
                 if line.startswith('COPY '):
                     for source in line.split()[1:-1]:
-                        path = (ROOT.parent / source).resolve()
-                        self.assertTrue(path.is_relative_to(ROOT) and path.is_file(), source)
+                        matches = image_copy_sources(ROOT.parent, source)
+                        self.assertTrue(matches, source)
+                        for match in matches:
+                            path = match.resolve()
+                            self.assertTrue(path.is_relative_to(ROOT) and path.is_file(), str(match))
+                        if source == ADMISSION_PROBE_COPY:
+                            self.assertLessEqual({match.name for match in matches}, ADMISSION_PROBE_SOURCES)
+
+    def test_probe_copy_accepts_either_source_layout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repository = Path(temporary)
+            sources = repository / "runner"
+            sources.mkdir()
+            for name in sorted(ADMISSION_PROBE_SOURCES):
+                with self.subTest(name=name):
+                    probe = sources / name
+                    probe.touch()
+                    self.assertEqual(image_copy_sources(repository, ADMISSION_PROBE_COPY), [probe])
+                    self.assertEqual(image_copy_sources(repository, "runner/no*.py"), [sources / "no*.py"])
+                    probe.unlink()
 
     def test_control_image_copies_all_helper_modules(self):
         dockerfile = (ROOT / 'control.Dockerfile').read_text(encoding='utf-8')
