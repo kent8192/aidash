@@ -2958,6 +2958,7 @@ pub(crate) fn activation_scheduling_scope(
 		tx,
 		capabilities: aidash_domain::run_state::PersistedCapability::supported(),
 		holds_recoveries,
+		candidate_savepoint: false,
 	}
 }
 
