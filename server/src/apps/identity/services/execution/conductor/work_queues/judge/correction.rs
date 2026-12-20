@@ -153,20 +153,16 @@ fn prepare_route_inner(
 				prog.files.remove(&target);
 
 				let req_id = fresh_request_id(prog);
-				let delivered_text = format!("[request_id: {req_id}]\n{feedback}");
+
 				if !prog.work.unfinished(&asker) {
 					let _ = prog
 						.work
 						.handoff_to_with(doc, &asker, None, None, rounds.clone(), "");
 				}
-				match prog.work.correction_request(
-					doc,
-					&asker,
-					&thread,
-					&target,
-					&delivered_text,
-					&req_id,
-				) {
+				match prog
+					.work
+					.correction_request(doc, &asker, &thread, &target, feedback, &req_id)
+				{
 					Ok(notices) => {
 						let asker_task = participants.get(&asker).map(|p| p.task)?;
 						prog.correction_links.insert(req_id.clone(), prior);

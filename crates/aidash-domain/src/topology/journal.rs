@@ -95,6 +95,8 @@ pub enum Route {
 		text: String,
 	},
 	Asked {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		request_id: Option<String>,
 		from: String,
 		thread: String,
 		to: String,
@@ -872,6 +874,11 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 		send_hold: None,
 		additional_send_holds: vec![],
 	};
+	// Admission only. Historical events without a key stay unkeyed in append.
+	if let Change::Routed(Route::Asked { request_id, .. }) = &mut event.change {
+		request_id
+			.get_or_insert_with(|| super::team::ask_request_id(event.trace_id, &event.dedup_key));
+	}
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
 	} else {

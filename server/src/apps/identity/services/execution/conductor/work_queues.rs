@@ -3825,6 +3825,9 @@ async fn participate_in_item_inner(
 			.get(&queue_name)
 			.and_then(|q| q.executions.get(&item_id))
 			.ok_or(Error::Forbidden)?;
+		if exec.phase.is_terminal() {
+			return Err(Error::Refused("The Work Queue item has ended.".into()));
+		}
 		if exec
 			.participants
 			.get(who)
@@ -4028,7 +4031,7 @@ async fn participate_in_item_inner(
 					"Cannot ask across Work Queue boundaries; use pass instead.".into(),
 				));
 			}
-			let req_id = format!("req-{}", Uuid::new_v4().simple());
+			let req_id = aidash_domain::topology::team::ask_request_id(run.id, &key);
 			if let Err(cycle) = deadlock::check_proposed_ask(
 				state,
 				&queue_name,
@@ -4048,7 +4051,12 @@ async fn participate_in_item_inner(
 				}));
 			}
 
-			let delivered_text = format!("[request_id: {req_id}]\n{text}");
+			let delivered_text = aidash_domain::topology::team::PieceOrigin::Ask {
+				asker: who,
+				thread: Some(written),
+				request_id: Some(&req_id),
+			}
+			.render(text);
 			let is_node = pinned_doc
 				.participants
 				.iter()
@@ -4068,7 +4076,7 @@ async fn participate_in_item_inner(
 					q.update_progress(&item_id, |prog| -> Result<Vec<Notice>> {
 						let notices = prog
 							.work
-							.ask_request(&pinned_doc, who, written, to, &delivered_text, &req_id)
+							.ask_request(&pinned_doc, who, written, to, text, &req_id)
 							.map_err(|e| Error::Refused(e.into()))?;
 						prog.open_requests.push(OpenRequest {
 							request_id: req_id.clone(),
@@ -4106,30 +4114,28 @@ async fn participate_in_item_inner(
 			)
 			.await?;
 
-			if let Some(&link_thread) = item_links.get(written) {
-				let audience = state
-					.runtime
-					.queues
-					.get(&queue_name)
-					.and_then(|q| q.state.items.get(&item_id))
-					.and_then(|rec| rec.child_task_id)
-					.map(Audience::Item)
-					.ok_or_else(|| {
-						Error::Conflict("a started Work Queue item has no child Task".into())
-					})?;
-				teams::post_to_thread(
-					access,
-					run,
-					&sender_subject,
-					link_thread,
-					&delivered_text,
-					&format!("wq-ask-post:{key}:{link_thread}"),
-					state.cause(),
-					audience,
-				)
-				.await?;
-			}
-
+			let link_thread = *item_links.get(written).ok_or(Error::Forbidden)?;
+			let audience = state
+				.runtime
+				.queues
+				.get(&queue_name)
+				.and_then(|q| q.state.items.get(&item_id))
+				.and_then(|rec| rec.child_task_id)
+				.map(Audience::Item)
+				.ok_or_else(|| {
+					Error::Conflict("a started Work Queue item has no child Task".into())
+				})?;
+			let (post, _) = teams::post_to_thread(
+				access,
+				run,
+				&sender_subject,
+				link_thread,
+				&delivered_text,
+				&format!("wq-ask-post:{key}:{link_thread}"),
+				state.cause(),
+				audience,
+			)
+			.await?;
 			for (idx, notice) in notices.into_iter().enumerate() {
 				if notice.recipient.as_deref() == Some(to) && !target_in_same_item {
 					if let Some(Participant::Node { node, agent, .. }) =
@@ -4174,15 +4180,26 @@ async fn participate_in_item_inner(
 							});
 						}
 					} else {
+						let member = state
+							.runtime
+							.members
+							.get(to)
+							.or_else(|| state.runtime.draining_members.get(to))
+							.ok_or(Error::Forbidden)?;
+						let delivery = expert::AskDelivery::initial(
+							&queue_name,
+							&item_id,
+							&req_id,
+							to,
+							member.task,
+							post.id,
+						);
 						teams::deliver_queue_notice(
 							&f.store,
 							access.tx.native_mut(),
 							state,
 							notice,
-							format!(
-								"{}wq-ext-ask:{key}:{idx}",
-								aidash_domain::run_input::TEAM_NOTICE_PREFIX
-							),
+							delivery.pending_key()?,
 							Some(run.id),
 						)
 						.await?;
@@ -4291,12 +4308,10 @@ async fn participate_in_item_inner(
 				queue_rt
 					.update_progress(&item_id, |prog| -> Result<_> {
 						let held = prog.work.held_requests(who);
-						if req_id.is_none() && held.len() > 1 {
-							return Err(Error::Refused(
-								"Multiple requests are waiting for a reply; specify request_id."
-									.into(),
-							));
-						}
+						let reply_to = held
+							.iter()
+							.find(|h| req_id.is_none_or(|id| h.request_id.as_deref() == Some(id)))
+							.and_then(|h| h.asker.clone());
 						let notices = match req_id {
 							Some(id) => prog
 								.work
@@ -4321,7 +4336,7 @@ async fn participate_in_item_inner(
 							prog,
 							"work_return",
 							Some(who.to_owned()),
-							notices.first().and_then(|n| n.recipient.clone()),
+							reply_to,
 							None,
 							None,
 							resolved_req,
@@ -4438,6 +4453,7 @@ async fn participate_in_item_inner(
 				})
 				.transpose()?;
 
+			let mut pass_body = String::new();
 			let (pass_res, next_phase) = {
 				let queue_rt = state
 					.runtime
@@ -4453,8 +4469,8 @@ async fn participate_in_item_inner(
 				};
 				queue_rt
 					.update_progress(&item_id, |prog| -> Result<_> {
-						let before = prog.work.clone();
-						let pass_res = prog
+						let before = prog.work.clone();pass_body=before.render_pass(who,text);
+ let pass_res = prog
 							.work
 							.pass(&pinned_doc, who, text, choice, u64::from(max_rounds))
 							.map_err(|e| Error::Refused(e.into()))?;
@@ -4664,7 +4680,7 @@ async fn participate_in_item_inner(
 						run,
 						&sender_subject,
 						link_thread,
-						text,
+						&pass_body,
 						&format!("wq-pass-post:{key}:{link_thread}"),
 						state.cause(),
 						audience,
@@ -5953,11 +5969,11 @@ async fn settle_in_tx_inner(
 								let mut part_upd: Option<(ItemParticipantStatus, Option<String>)> =
 									None;
 								let held = prog.work.held_requests(&participant_name);
-								if held.len() > 1 {
+								if matches!(aidash_domain::topology::team::resolve_reply(None,prog.work.ready_origins(&participant_name,None)),Err(aidash_domain::topology::team::ReplyRefusal::Ambiguous)){
 									host_err = Some(format!(
 										"Ambiguous Host Return for {participant_name}: holds multiple open requests without request_id."
 									));
-								} else if held.len() == 1 && held[0].asker.is_some() {
+								} else if held.first().is_some_and(|h|h.asker.is_some()) {
 									match prog.work.answer(
 										&pinned_doc,
 										&participant_name,
@@ -5981,8 +5997,8 @@ async fn settle_in_tx_inner(
 												prog,
 												"host_return",
 												Some(participant_name.clone()),
-												notices.first().and_then(|n| n.recipient.clone()),
-												None,
+												held[0].asker.clone(),
+ None,
 												None,
 												rid,
 												Some(completion.text.clone()),

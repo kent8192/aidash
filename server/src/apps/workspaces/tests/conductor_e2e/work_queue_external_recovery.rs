@@ -2031,6 +2031,31 @@ async fn outside_expert_multiple_unanswered_asks_flagged_separately_across_resta
 	)
 	.await;
 	let expert_run_id = member_runs_for_seat(&scenario, "expert").await[0].1.id;
+	let sql = Query::select()
+		.column(Alias::new("ask_delivery"))
+		.from(Alias::new("run_inputs"))
+		.and_where(Expr::col("run_id").eq(Expr::value(expert_run_id)))
+		.and_where(Expr::col("message_id").is_not_null())
+		.and_where(Expr::col("ask_delivery").is_not_null())
+		.to_string(PostgresQueryBuilder);
+	let records: Vec<Value> = query_scalar(&sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	for (item, request) in [("p1", &req_1), ("p2", &req_2)] {
+		assert_eq!(
+			records
+				.iter()
+				.filter(|r| r["item"] == item
+					&& r["request_id"] == request.as_str()
+					&& r["participant"] == "expert"
+					&& r["delivery_kind"] == "Initial"
+					&& r["source"].is_string()
+					&& r["task"].is_string())
+				.count(),
+			1
+		);
+	}
 
 	wait_and_answer_human(
 		&scenario,

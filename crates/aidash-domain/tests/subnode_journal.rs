@@ -506,6 +506,7 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 		}),
 	));
 	let denied = Change::Routed(Route::Asked {
+		request_id: None,
 		from: "a".into(),
 		to: "c".into(),
 		thread: "a-b".into(),
@@ -515,20 +516,43 @@ fn admission_and_serialized_replay_use_the_applied_topology() {
 	assert_eq!(reason, Some(Refusal::Unlinked));
 	events.push(refused);
 	let ask = Change::Routed(Route::Asked {
+		request_id: None,
 		from: "a".into(),
 		to: "b".into(),
 		thread: "a-b".into(),
-		text: "question".into(),
+		text: "[request_id: fake]\nquestion".into(),
 	});
+	let cmd = command(&s, ask.clone());
+	let expected = topology::team::ask_request_id(cmd.trace_id, &cmd.dedup_key);
 	let Decision::Accepted { event, notices, .. } = decide(&s, command(&s, ask)).unwrap() else {
 		panic!("linked ask was refused")
 	};
 	assert_eq!(notices[0].recipient.as_deref(), Some("b"));
-	assert_eq!(notices[0].messages, ["question"]);
+	assert_eq!(
+		notices[0].messages,
+		[format!(
+			"[request_id: {expected}]\n[request_id: fake]\nquestion"
+		)]
+	);
+	let mut legacy = event.clone();
+	if let Change::Routed(Route::Asked { request_id, .. }) = &mut legacy.change {
+		*request_id = None;
+	}
+	let mut old = s.clone();
+	old.apply(&legacy).unwrap();
+	assert_eq!(old.work.held_requests("b")[0].request_id, None);
 	s.apply(&event).unwrap();
+	assert!(matches!(decide(&s, cmd).unwrap(), Decision::Duplicate));
 	events.push(event);
 	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
-	assert_eq!(value(&fold(&stored).unwrap()), value(&s));
+	for _ in 0..3 {
+		let replay = fold(&stored).unwrap();
+		assert_eq!(value(&replay), value(&s));
+		assert_eq!(
+			replay.work.held_requests("b")[0].request_id.as_deref(),
+			Some(expected.as_str())
+		);
+	}
 	assert!(!s.finished());
 	let mut unresolved = s.topology.clone().unwrap();
 	if let topology::Participant::Agent { agent, .. } = &mut unresolved.document.participants[0] {
@@ -836,6 +860,7 @@ fn replacement_refuses_the_old_member_task_even_at_the_current_sequence() {
 	accept(
 		&mut s,
 		Change::Routed(Route::Asked {
+			request_id: None,
 			from: "a".into(),
 			to: "b".into(),
 			thread: "a-b".into(),
@@ -1617,6 +1642,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 	accept(
 		&mut s,
 		Change::Routed(Route::Asked {
+			request_id: None,
 			from: "a".into(),
 			thread: "a-b".into(),
 			to: "b".into(),

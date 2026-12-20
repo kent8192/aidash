@@ -210,6 +210,11 @@ impl State {
 		if from.is_some_and(|id| !active(id)) {
 			return Err(Refusal::Unlinked);
 		}
+		if let Route::Asked { from, .. } | Route::Passed { from, .. } | Route::Answered { from, .. } =
+			route && !self.work.held_by(from)
+		{
+			return Err(Refusal::StaleHolder);
+		}
 		let notices = match route {
 			Route::Progress { result, .. } => {
 				if result.trim().is_empty() {
@@ -283,15 +288,19 @@ impl State {
 				self.work.handoff(&local, text)
 			}
 			Route::Asked {
+				request_id,
 				from,
 				thread,
 				to,
 				text,
 			} => {
-				if !active(to) {
+				if !active(to) || !team::Work::declared_ask(doc, from, thread, to) {
 					return Err(Refusal::Unlinked);
 				}
-				self.work.ask(doc, from, thread, to, text)
+				match request_id {
+					Some(id) => self.work.ask_request(doc, from, thread, to, text, id),
+					None => self.work.ask(doc, from, thread, to, text),
+				}
 			}
 			Route::Passed {
 				from,
@@ -302,7 +311,7 @@ impl State {
 				let pass = self
 					.work
 					.pass(doc, from, text, *choice, *max_rounds)
-					.map_err(route_refusal)?;
+					.map_err(invalid)?;
 				if !pass.destinations.values().flatten().all(|id| active(id)) {
 					return Err(Refusal::Stopped);
 				}
@@ -323,6 +332,11 @@ impl State {
 				if !self.work.unfinished(from) {
 					return Err(Refusal::StaleHolder);
 				}
+				team::resolve_reply(
+					request_id.as_deref(),
+					self.work.ready_origins(from, *node_task),
+				)
+				.map_err(route_refusal)?;
 				let result = match node_task {
 					Some(task) if self.has_unconfirmed_node_stop(*task) => {
 						return Err(Refusal::Stopped);
@@ -417,7 +431,7 @@ impl State {
 				Ok(vec![])
 			}
 		}
-		.map_err(route_refusal)?;
+		.map_err(invalid)?;
 		if notices
 			.iter()
 			.filter_map(|n| n.recipient.as_ref())
@@ -431,11 +445,32 @@ impl State {
 fn invalid(reason: &str) -> Refusal {
 	Refusal::Invalid(reason.into())
 }
-fn route_refusal(reason: &str) -> Refusal {
+fn route_refusal(reason: team::ReplyRefusal) -> Refusal {
 	match reason {
-		team::UNLINKED_ASK => Refusal::Unlinked,
-		"No delivered work is ready for this Participant."
-		| "No matching handoff is ready for this return." => Refusal::StaleHolder,
-		_ => invalid(reason),
+		team::ReplyRefusal::Stale => Refusal::StaleHolder,
+		team::ReplyRefusal::Unknown | team::ReplyRefusal::Ambiguous => invalid(reason.message()),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	#[test]
+	fn reply_refusals_preserve_their_class() {
+		use team::{PieceOrigin::*, ReplyRefusal::*, resolve_reply};
+		let ask = Ask {
+			asker: "a",
+			thread: Some("t"),
+			request_id: Some("k"),
+		};
+		assert_eq!(resolve_reply(None, []), Err(Stale));
+		assert_eq!(resolve_reply(Some("stale"), [ask, Handoff]), Err(Unknown));
+		assert_eq!(resolve_reply(None, [ask, Handoff]), Err(Ambiguous));
+		assert_eq!(resolve_reply(Some("k"), [ask, ask, Handoff]), Ok(()));
+		assert_eq!(route_refusal(Stale), Refusal::StaleHolder);
+		for reason in [Unknown, Ambiguous] {
+			let expected = invalid(reason.message());
+			assert_eq!(route_refusal(reason), expected);
+		}
 	}
 }
