@@ -1654,16 +1654,26 @@ async fn apply_judgment(
 				Decision::Changed => {
 					if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
 						queue.update_progress(&candidate.item_id, |prog| {
-							super::push_progress_event(
-								prog,
-								"judgment_discarded",
-								None,
-								None,
-								None,
-								None,
-								None,
-								None,
-							);
+							let reason = snapshot
+								.is_none()
+								.then_some("Waiting for Task Layer checkpoint or Pod transition.");
+							let duplicate = reason.is_some()
+								&& prog.history.last().is_some_and(|e| {
+									e.operation == "judgment_discarded"
+										&& e.reason.as_deref() == reason
+								});
+							if !duplicate {
+								super::push_progress_event(
+									prog,
+									"judgment_discarded",
+									None,
+									None,
+									None,
+									None,
+									None,
+									reason.map(str::to_owned),
+								);
+							}
 						});
 					}
 					return persist_state_in_tx(&mut **access.tx, root_thread_id, &mut state).await;
@@ -3451,5 +3461,558 @@ mod tests {
 				.iter()
 				.any(|entry| entry.content.contains("Judgment Hold for pages/p1"))
 		);
+	}
+
+	#[rstest::rstest]
+	#[tokio::test]
+	async fn judge_defers_during_pod_checkpoint_and_holds_when_layer_is_discarded_or_unsaved(
+		#[future] database: DatabaseFixture,
+	) {
+		Box::pin(run_judge_checkpoint_regression(database.await)).await;
+	}
+
+	async fn run_judge_checkpoint_regression(database: DatabaseFixture) {
+		use crate::apps::execution::{
+			models::task_pods::{TaskLayer, TaskPod},
+			repositories::task_pods,
+		};
+		use aidash_application::ports::capabilities::execution_pod::ExecutionPodSettings;
+		use aidash_domain::{
+			capabilities::Digest,
+			context::ContextEvent,
+			provider::ToolCall,
+			scratch::{lifecycle::LayerState, space_base::SpaceBaseManifest},
+			topology::EvidenceRequirement,
+		};
+		use reinhardt::db::orm::Model as _;
+		use sha2::{Digest as _, Sha256};
+
+		let JudgePair {
+			mut fed,
+			scope,
+			card,
+			creator,
+			first,
+			mut access,
+			mut saved,
+			..
+		} = Box::pin(two_items_ready_for_judgment(&database)).await;
+		let blobs = tempfile::tempdir().unwrap();
+		let blob_store = std::sync::Arc::new(
+			aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+		);
+		fed.store.capabilities = fed
+			.store
+			.capabilities
+			.clone()
+			.with_blob_store(blob_store.clone());
+		let store = &fed.store;
+		let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+		let agent = fed.registry.get(&acme, "worker", "1.0.0").await.unwrap();
+
+		let reader_task = store
+			.create_task_in(
+				&mut access.tx,
+				card,
+				&crate::domain::NewTask {
+					task_model: None,
+					title: "pages/p1/reader".into(),
+					description: "reader".into(),
+					goal: None,
+					requirements: json!({}),
+					dependencies: vec![],
+					parent_id: Some(first),
+				},
+				"alice",
+				Some("reader-checkpoint-test"),
+			)
+			.await
+			.unwrap();
+		let space_id: Uuid = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("scratch_space_id"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(card)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **access.tx)
+		.await
+		.unwrap();
+		let settings = ExecutionPodSettings {
+			fallback_images: Vec::new(),
+			command_slots: 8,
+			scratch_space_id: space_id.to_string(),
+			image: format!("host/image@sha256:{}", "a".repeat(64)),
+			cpu: 1,
+			cpu_millis: None,
+			task_capacity: None,
+			task_reservation: Default::default(),
+			memory_bytes: 2 << 30,
+			capacity_bytes: 40 << 30,
+			docker_enabled: false,
+			tenant_id: Some("acme".into()),
+		};
+		let placed = Box::pin(task_pods::place(
+			store,
+			access.tx.native_mut(),
+			"acme",
+			space_id,
+			reader_task.id,
+			&settings,
+		))
+		.await
+		.unwrap()
+		.unwrap();
+		access.finish(Ok(())).await.unwrap();
+
+		let reader_run = Box::pin(crate::tenant_roots::local_run(
+			store,
+			&scope,
+			&reader_task,
+			&agent,
+		))
+		.await;
+		let body = b"transcribed page text";
+		let file_path = "queues/pages/p1/part.md";
+		let digest = Digest::from_bytes(Sha256::digest(body).into());
+		let tool_event = ContextEvent::Tool {
+			call: ToolCall {
+				id: "read-part".into(),
+				name: "file_read".into(),
+				arguments: json!({"path": file_path}),
+			},
+			result: json!({
+				"path": file_path,
+				"content": "transcribed page text",
+				"encoding": "utf-8",
+				"size": body.len(),
+				"truncated": false,
+				"digest": digest.to_string(),
+				"read": {"source": "own_task_layer", "task": reader_task.id},
+			}),
+			media: None,
+		};
+		use aidash_application::ports::blob_store::BlobStore as _;
+		let mut tx = store.pool.begin(&scope).await.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table(Alias::new("tasks"))
+				.value(Alias::new("status"), TaskStatus::Completed.as_str())
+				.value(Alias::new("owner"), "alice")
+				.and_where(Expr::col("id").eq(Expr::value(reader_task.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		let mut run_context = reader_run.context.clone();
+		run_context.push(tool_event);
+		let context_value = serde_json::to_value(&run_context).unwrap();
+		serde_json::from_value::<aidash_domain::context::Context>(context_value.clone()).unwrap();
+		let (update_sql, update_values) = Query::update()
+			.table(Alias::new("task_executions"))
+			.value_expr(Alias::new("context"), Expr::value(context_value))
+			.and_where(Expr::col("id").eq(Expr::value(reader_run.id)))
+			.build(PostgresQueryBuilder);
+		tx.execute(
+			&update_sql,
+			reinhardt::db::orm::execution::convert_values(update_values),
+		)
+		.await
+		.unwrap();
+		crate::apps::execution::repositories::context_journal::append(
+			&mut tx,
+			reader_run.id,
+			&run_context,
+		)
+		.await
+		.unwrap();
+
+		let mut version_files = BTreeMap::new();
+		version_files.insert(file_path.to_owned(), digest);
+		let manifest = SpaceBaseManifest::new(version_files).unwrap();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("core_blobs"))
+				.columns(["tenant", "digest", "size"].map(Alias::new))
+				.values_panic::<_, reinhardt::query::Value>([
+					"acme".into(),
+					digest.to_string().into(),
+					(body.len() as i64).into(),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		let manifest_bytes = manifest.canonical_bytes();
+		let manifest_digest = Digest::from_bytes(Sha256::digest(&manifest_bytes).into());
+		let version_id = Uuid::new_v4();
+		blob_store
+			.put_if_absent(
+				"acme",
+				digest,
+				body.len() as u64,
+				Box::pin(std::io::Cursor::new(body.to_vec())),
+			)
+			.await
+			.unwrap();
+		blob_store
+			.put_if_absent(
+				"acme",
+				manifest_digest,
+				manifest_bytes.len() as u64,
+				Box::pin(std::io::Cursor::new(manifest_bytes.clone())),
+			)
+			.await
+			.unwrap();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("core_blobs"))
+				.columns(["tenant", "digest", "size"].map(Alias::new))
+				.values_panic::<_, reinhardt::query::Value>([
+					"acme".into(),
+					manifest_digest.to_string().into(),
+					(manifest_bytes.len() as i64).into(),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("execution_space_base_versions"))
+				.columns(
+					[
+						"id",
+						"tenant",
+						"scratch_space_id",
+						"digest",
+						"manifest_bytes",
+						"is_current",
+						"created_at",
+					]
+					.map(Alias::new),
+				)
+				.values_panic::<_, reinhardt::query::Value>([
+					version_id.into(),
+					"acme".into(),
+					space_id.into(),
+					manifest_digest.to_string().into(),
+					(manifest_bytes.len() as i64).into(),
+					false.into(),
+					Utc::now().into(),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+
+		let mut layer = TaskLayer::objects()
+			.filter(TaskLayer::field_id().eq(placed.layer_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		layer.has_volume = true;
+		layer.last_stint_id = Some(Uuid::new_v4());
+		layer.result_version_id = None;
+		layer.retained_version_id = None;
+		layer.discarded = false;
+		layer.discarded_at = None;
+		layer.lost = false;
+		layer.thread_deleted = false;
+		layer.state = LayerState::Active.as_str().to_owned();
+		TaskLayer::objects()
+			.save_with_executor(&mut *tx, &layer)
+			.await
+			.unwrap();
+
+		let mut pod = TaskPod::objects()
+			.filter(TaskPod::field_task_id().eq(Some(reader_task.id)))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		pod.state = "draining".into();
+		TaskPod::objects()
+			.save_with_executor(&mut *tx, &pod)
+			.await
+			.unwrap();
+
+		let now = Utc::now();
+		let (appended, _) = saved
+			.append(
+				&mut *tx,
+				JournalChange::ItemParticipantBound {
+					queue: "pages".into(),
+					item: "p1".into(),
+					attempt: 1,
+					participant: "reader".into(),
+					task: reader_task.id,
+					run: Some(reader_run.id),
+				},
+				"bind-reader-p1".into(),
+				None,
+				now,
+			)
+			.await
+			.unwrap();
+		assert!(
+			!matches!(
+				appended.change,
+				aidash_domain::topology::journal::Change::Refused(_)
+			),
+			"{:?}",
+			appended.change
+		);
+		let (appended, _) = saved
+			.append(
+				&mut *tx,
+				JournalChange::ItemParticipantUpdated {
+					queue: "pages".into(),
+					item: "p1".into(),
+					attempt: 1,
+					participant: "reader".into(),
+					status: ItemParticipantStatus::Completed,
+					wait_reason: None,
+				},
+				"complete-reader-p1".into(),
+				None,
+				now,
+			)
+			.await
+			.unwrap();
+		assert!(
+			!matches!(
+				appended.change,
+				aidash_domain::topology::journal::Change::Refused(_)
+			),
+			"{:?}",
+			appended.change
+		);
+		let mut q_rt = sync_queue(&mut saved, "pages").unwrap().clone();
+		q_rt.update_progress("p1", |prog| {
+			prog.evidence_requirements = vec![
+				EvidenceRequirement::File {
+					path: "part.md".into(),
+					participant: Some("reader".into()),
+				},
+				EvidenceRequirement::ReadBack {
+					path: "part.md".into(),
+					participant: Some("reader".into()),
+				},
+			];
+		});
+		saved.runtime.queues.insert("pages".into(), q_rt);
+		persist_state_in_tx(&mut *tx, card, &mut saved)
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+
+		let mut candidate = {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let mut loaded = super::super::super::journal::read(&mut *tx, card)
+				.await
+				.unwrap()
+				.unwrap();
+			let picked =
+				next_judge_candidate(&mut tx, &mut loaded, creator, card, &BTreeSet::new())
+					.await
+					.unwrap()
+					.unwrap();
+			assert_eq!(picked.item_id, "p1");
+			tx.commit().await.unwrap();
+			picked
+		};
+		assert_eq!(candidate.output_dir, "/work/queues/pages/p1/");
+
+		// Both draining and stopped while checkpoint is pending must defer cleanly via Decision::Changed.
+		for pod_state in ["draining", "stopped"] {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			pod.state = pod_state.into();
+			TaskPod::objects()
+				.save_with_executor(&mut *tx, &pod)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+
+			let (decision, snapshot) = Box::pin(judge_item(&fed, &scope, &candidate, true))
+				.await
+				.unwrap();
+			assert!(
+				matches!(decision, Decision::Changed),
+				"expected Decision::Changed for pod_state={pod_state}, got {decision:?}"
+			);
+			assert!(snapshot.is_none());
+
+			// read_back_paths path (no structured File/ReadBack requirement) must also defer cleanly.
+			let mut observed_only = candidate.clone();
+			observed_only.exec.evidence_requirements.clear();
+			let (obs_decision, _) = Box::pin(judge_item(&fed, &scope, &observed_only, true))
+				.await
+				.unwrap();
+			assert!(
+				matches!(obs_decision, Decision::Changed),
+				"expected Decision::Changed on read_back_paths for pod_state={pod_state}, got {obs_decision:?}"
+			);
+		}
+
+		// Draining before last_stint_id is recorded also defers instead of reporting Missing.
+		{
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			pod.state = "draining".into();
+			TaskPod::objects()
+				.save_with_executor(&mut *tx, &pod)
+				.await
+				.unwrap();
+			let mut early = layer.clone();
+			early.last_stint_id = None;
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &early)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			let (early_decision, _) = Box::pin(judge_item(&fed, &scope, &candidate, true))
+				.await
+				.unwrap();
+			assert!(
+				matches!(early_decision, Decision::Changed),
+				"expected Decision::Changed while draining without last_stint_id, got {early_decision:?}"
+			);
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			pod.state = "stopped".into();
+			TaskPod::objects()
+				.save_with_executor(&mut *tx, &pod)
+				.await
+				.unwrap();
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &layer)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+
+		// Releasing two consecutive checkpoint deferrals frees the lease without spamming history.
+		for _ in 0..2 {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let mut loaded = super::super::super::journal::read(&mut *tx, card)
+				.await
+				.unwrap()
+				.unwrap();
+			candidate.exec = loaded.runtime.queues["pages"].executions["p1"].clone();
+			candidate.reserve(&mut tx, &mut loaded).await.unwrap();
+			persist_state_in_tx(&mut *tx, card, &mut loaded)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			Box::pin(settle_candidate(
+				&fed,
+				&scope,
+				&candidate,
+				Ok((Decision::Changed, None)),
+				true,
+			))
+			.await
+			.unwrap();
+		}
+		{
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let after = super::super::super::journal::read(&mut *tx, card)
+				.await
+				.unwrap()
+				.unwrap();
+			let exec = &after.runtime.queues["pages"].executions["p1"];
+			assert_eq!(exec.phase, ItemPhase::ReadyToJudge);
+			assert!(exec.judge_until.is_none());
+			assert_eq!(exec.judge_not_yet_attempts, 0);
+			assert_eq!(
+				after
+					.state
+					.current_attempt("pages", "p1")
+					.unwrap()
+					.judge_failures,
+				0
+			);
+			assert_eq!(
+				exec.history
+					.iter()
+					.filter(|e| e.operation == "judgment_discarded")
+					.count(),
+				1
+			);
+			tx.commit().await.unwrap();
+		}
+
+		// Once result_version_id commits, normal judgment succeeds without a Hold.
+		{
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			layer.result_version_id = Some(version_id);
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &layer)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+		}
+		let (verified, snapshot) = Box::pin(judge_item(&fed, &scope, &candidate, true))
+			.await
+			.unwrap();
+		assert!(
+			matches!(
+				verified,
+				Decision::Verdict(Judgment {
+					verdict: Verdict::Met,
+					..
+				})
+			),
+			"expected Verdict::Met once result_version_id commits, got {verified:?}"
+		);
+		assert!(snapshot.is_some());
+
+		// Genuinely discarded or unsaved layers continue to trigger Judgment Hold.
+		for (label, update) in [
+			(
+				"discarded",
+				(|l: &mut TaskLayer| {
+					l.result_version_id = None;
+					l.discarded = true;
+					l.discarded_at = None;
+					l.state = LayerState::Active.as_str().to_owned();
+				}) as fn(&mut TaskLayer),
+			),
+			("discarded_with_timestamp", |l: &mut TaskLayer| {
+				l.result_version_id = None;
+				l.discarded = true;
+				l.discarded_at = Some(Utc::now());
+				l.state = LayerState::Active.as_str().to_owned();
+			}),
+			("unsaved", |l: &mut TaskLayer| {
+				l.result_version_id = None;
+				l.discarded = false;
+				l.discarded_at = None;
+				l.state = LayerState::Unsaved.as_str().to_owned();
+				l.purpose = Some("end".into());
+			}),
+		] {
+			let mut tx = store.pool.begin(&scope).await.unwrap();
+			let mut updated = layer.clone();
+			update(&mut updated);
+			TaskLayer::objects()
+				.save_with_executor(&mut *tx, &updated)
+				.await
+				.unwrap();
+			tx.commit().await.unwrap();
+			let (held, _) = Box::pin(judge_item(&fed, &scope, &candidate, true))
+				.await
+				.unwrap();
+			assert!(
+				matches!(held, Decision::Hold(READ_HOLD)),
+				"expected Judgment Hold for {label}, got {held:?}"
+			);
+		}
 	}
 }

@@ -1777,3 +1777,227 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 	);
 	tx.rollback().await.unwrap();
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn task_layer_file_stat_defers_checkpoint_pending_and_holds_unreadable_layers(
+	#[future] database: DatabaseFixture,
+) {
+	use aidash_domain::capabilities::Digest;
+	use sha2::{Digest as _, Sha256};
+
+	let database = database.await;
+	database.tenant("acme").await;
+	let pool = database.connection.clone().into_postgres().unwrap();
+	let mut store = Store::from_pool(
+		pool,
+		aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap();
+	let blobs = tempfile::tempdir().unwrap();
+	let blob_store = std::sync::Arc::new(
+		aidash_integrations::blob_store::LocalBlobStore::new(blobs.path()).unwrap(),
+	);
+	store.capabilities = store
+		.capabilities
+		.clone()
+		.with_blob_store(blob_store.clone());
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let thread = store
+		.create_thread(&scope, "alice", "Task layer stat regression")
+		.await
+		.unwrap();
+	let space = thread.scratch_space_id;
+	let worker = final_completion::running(&store, &scope, thread.id, None).await;
+	let settings = ExecutionPodSettings {
+		fallback_images: Vec::new(),
+		command_slots: 8,
+		scratch_space_id: space.to_string(),
+		image: format!("host/image@sha256:{}", "a".repeat(64)),
+		cpu: 1,
+		cpu_millis: None,
+		task_capacity: None,
+		task_reservation: Default::default(),
+		memory_bytes: 2 << 30,
+		capacity_bytes: 40 << 30,
+		docker_enabled: false,
+		tenant_id: Some("acme".into()),
+	};
+
+	let mut tx = store.control_pool.begin(&scope).await.unwrap();
+	let placed = place(&store, &mut tx, "acme", space, worker.id, &settings)
+		.await
+		.unwrap()
+		.unwrap();
+	let mut layer = TaskLayer::objects()
+		.filter(TaskLayer::field_id().eq(placed.layer_id))
+		.all_with_executor(&mut *tx)
+		.await
+		.unwrap()
+		.pop()
+		.unwrap();
+
+	let body = b"transcribed page";
+	let digest = Digest::from_bytes(Sha256::digest(body).into());
+	bases::store_content_with(
+		blob_store.as_ref(),
+		&mut tx,
+		"acme",
+		digest,
+		body.len() as u64,
+		Box::pin(std::io::Cursor::new(body.to_vec())),
+	)
+	.await
+	.unwrap();
+	let mut files = std::collections::BTreeMap::new();
+	files.insert("queues/pages/p1/part.md".to_owned(), digest);
+	let manifest = aidash_domain::scratch::space_base::SpaceBaseManifest::new(files).unwrap();
+	let version = bases::version_with(
+		blob_store.as_ref(),
+		&mut tx,
+		"acme",
+		space,
+		&manifest,
+		false,
+	)
+	.await
+	.unwrap();
+
+	// Fresh volume with no stint and no versions is genuinely Missing.
+	layer.has_volume = true;
+	layer.last_stint_id = None;
+	layer.result_version_id = None;
+	layer.retained_version_id = None;
+	layer.patch_version_id = None;
+	layer.inherited_version_id = None;
+	layer.discarded = false;
+	layer.discarded_at = None;
+	layer.lost = false;
+	layer.thread_deleted = false;
+	layer.fold_pending = false;
+	layer.state = LayerState::Active.as_str().to_owned();
+	assert_eq!(
+		view::task_layer_file_stat(&store, &mut tx, "acme", &layer, "queues/pages/p1/part.md")
+			.await
+			.unwrap(),
+		view::TaskLayerFileLookup::Missing
+	);
+
+	// Checkpoint pending: has volume, stint ran, result_version_id not committed yet.
+	layer.last_stint_id = Some(Uuid::new_v4());
+	for state in [LayerState::Active, LayerState::Saving] {
+		layer.state = state.as_str().to_owned();
+		let pending =
+			view::task_layer_file_stat(&store, &mut tx, "acme", &layer, "queues/pages/p1/part.md")
+				.await
+				.unwrap();
+		assert_eq!(
+			pending,
+			view::TaskLayerFileLookup::Pending,
+			"checkpoint-pending layer in state {state:?} must return Pending"
+		);
+	}
+
+	// Unreadable / discarded / unsaved / lost / deleted / released states stay Unavailable.
+	layer.state = LayerState::Active.as_str().to_owned();
+	let mut discarded = layer.clone();
+	discarded.discarded = true;
+	assert_eq!(
+		view::task_layer_file_stat(
+			&store,
+			&mut tx,
+			"acme",
+			&discarded,
+			"queues/pages/p1/part.md"
+		)
+		.await
+		.unwrap(),
+		view::TaskLayerFileLookup::Unavailable
+	);
+	let mut discarded_at = layer.clone();
+	discarded_at.discarded_at = Some(Utc::now());
+	assert_eq!(
+		view::task_layer_file_stat(
+			&store,
+			&mut tx,
+			"acme",
+			&discarded_at,
+			"queues/pages/p1/part.md"
+		)
+		.await
+		.unwrap(),
+		view::TaskLayerFileLookup::Unavailable
+	);
+	let mut unsaved = layer.clone();
+	unsaved.state = LayerState::Unsaved.as_str().to_owned();
+	assert_eq!(
+		view::task_layer_file_stat(&store, &mut tx, "acme", &unsaved, "queues/pages/p1/part.md")
+			.await
+			.unwrap(),
+		view::TaskLayerFileLookup::Unavailable
+	);
+	let mut lost = layer.clone();
+	lost.lost = true;
+	assert_eq!(
+		view::task_layer_file_stat(&store, &mut tx, "acme", &lost, "queues/pages/p1/part.md")
+			.await
+			.unwrap(),
+		view::TaskLayerFileLookup::Unavailable
+	);
+	let mut released = layer.clone();
+	released.state = LayerState::Released.as_str().to_owned();
+	assert_eq!(
+		view::task_layer_file_stat(
+			&store,
+			&mut tx,
+			"acme",
+			&released,
+			"queues/pages/p1/part.md"
+		)
+		.await
+		.unwrap(),
+		view::TaskLayerFileLookup::Unavailable
+	);
+	let mut deleted = layer.clone();
+	deleted.thread_deleted = true;
+	assert_eq!(
+		view::task_layer_file_stat(&store, &mut tx, "acme", &deleted, "queues/pages/p1/part.md")
+			.await
+			.unwrap(),
+		view::TaskLayerFileLookup::Unavailable
+	);
+
+	// Stale retained version while fold_pending must defer rather than serve old bytes.
+	let mut fold_pending = layer.clone();
+	fold_pending.fold_pending = true;
+	fold_pending.retained_version_id = Some(version.id);
+	let deferred = view::task_layer_file_stat(
+		&store,
+		&mut tx,
+		"acme",
+		&fold_pending,
+		"queues/pages/p1/part.md",
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		deferred,
+		view::TaskLayerFileLookup::Pending,
+		"fold_pending layer must return Pending instead of serving stale retained version"
+	);
+
+	// Once result_version_id commits, file metadata is Found.
+	layer.result_version_id = Some(version.id);
+	assert_eq!(
+		view::task_layer_file_stat(&store, &mut tx, "acme", &layer, "queues/pages/p1/part.md")
+			.await
+			.unwrap(),
+		view::TaskLayerFileLookup::Found {
+			version: format!("{}:{digest}", version.id),
+			sha256: digest.to_string(),
+			size: body.len() as u64,
+		}
+	);
+	tx.rollback().await.unwrap();
+}

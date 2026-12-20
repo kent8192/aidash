@@ -377,6 +377,9 @@ pub(crate) enum TaskLayerFileLookup {
 		size: u64,
 	},
 	Missing,
+	/// A non-discarded, non-`unsaved` Task Layer with a volume and active
+	/// history is still waiting for its checkpoint or Fold version to commit.
+	Pending,
 	Unavailable,
 }
 
@@ -458,8 +461,20 @@ pub(crate) async fn task_layer_file_stat(
 	layer: &TaskLayer,
 	path: &str,
 ) -> Result<TaskLayerFileLookup> {
-	if layer.discarded || layer.state == LayerState::Unsaved.as_str() {
+	if layer.discarded
+		|| layer.discarded_at.is_some()
+		|| layer.thread_deleted
+		|| layer.state == LayerState::Unsaved.as_str()
+	{
 		return Ok(TaskLayerFileLookup::Unavailable);
+	}
+	if layer.fold_pending
+		&& layer.has_volume
+		&& !layer.lost
+		&& layer.state != LayerState::Released.as_str()
+		&& layer.state != LayerState::Recovering.as_str()
+	{
+		return Ok(TaskLayerFileLookup::Pending);
 	}
 	if let Some(version_id) = layer.result_version_id.or(layer.retained_version_id) {
 		let Some(files) = load_version_files(store, tx, tenant, version_id).await? else {
@@ -499,6 +514,14 @@ pub(crate) async fn task_layer_file_stat(
 		&& layer.has_volume
 	{
 		return Ok(TaskLayerFileLookup::Missing);
+	}
+	if layer.has_volume
+		&& layer.last_stint_id.is_some()
+		&& !layer.lost
+		&& layer.state != LayerState::Released.as_str()
+		&& layer.state != LayerState::Recovering.as_str()
+	{
+		return Ok(TaskLayerFileLookup::Pending);
 	}
 	Ok(TaskLayerFileLookup::Unavailable)
 }

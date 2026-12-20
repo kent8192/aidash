@@ -25,6 +25,7 @@ use aidash_domain::{
 		bindings::BindingSnapshot,
 		rules::{digest as canonical_digest, validate_path},
 	},
+	scratch::lifecycle::LayerState,
 };
 use chrono::{DateTime, Utc};
 use reinhardt::db::orm::Model;
@@ -65,6 +66,7 @@ enum StorageProbe {
 	Missing,
 	Unavailable,
 	Stale,
+	Retryable(String),
 }
 
 pub(super) struct LivePodTarget {
@@ -160,6 +162,14 @@ pub(super) async fn check(
 		StorageProbe::Missing => return Ok(Check::Missing),
 		StorageProbe::Unavailable => return Ok(Check::Unavailable),
 		StorageProbe::Stale => return Ok(Check::Stale),
+		StorageProbe::Retryable(message) => {
+			return Err(aidash_application::Error::upstream(
+				aidash_application::upstream::Service::Runner,
+				"file_manifest",
+				message,
+			)
+			.into());
+		}
 	};
 	if !participant_read {
 		return Ok(Check::Verified(verified_metadata(
@@ -323,7 +333,10 @@ pub(super) async fn plan_live_pod_targets(
 	};
 	let tenant = access.identity.tenant.clone();
 	let (pod, layer) = load_pod_and_layer(access, &tenant, space_id, run.task_id).await?;
-	if layer.as_ref().is_some_and(|l| l.discarded_at.is_some()) {
+	if layer
+		.as_ref()
+		.is_some_and(|l| l.discarded || l.discarded_at.is_some() || l.thread_deleted)
+	{
 		return Ok(Vec::new());
 	}
 	if !pod.is_some_and(|p| matches!(p.state.as_str(), "running" | "provisioning")) {
@@ -380,7 +393,10 @@ async fn inspect_work_file(
 	if pod.is_none() && layer.is_none() {
 		return Ok(StorageProbe::Missing);
 	}
-	if layer.as_ref().is_some_and(|l| l.discarded_at.is_some()) {
+	if layer
+		.as_ref()
+		.is_some_and(|l| l.discarded || l.discarded_at.is_some() || l.thread_deleted)
+	{
 		return Ok(StorageProbe::Unavailable);
 	}
 	if let Some(pod) = pod.as_ref()
@@ -391,9 +407,10 @@ async fn inspect_work_file(
 		}
 		let binding = match task_pods::existing(&mut **access.tx, space_id, run.task_id).await {
 			Ok(binding) => binding,
-			Err(
-				Error::NotFound(_) | Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_),
-			) => return Ok(StorageProbe::Unavailable),
+			Err(Error::NotFound(_)) => return Ok(StorageProbe::Stale),
+			Err(Error::Conflict(_) | Error::Forbidden | Error::Unavailable(_)) => {
+				return Ok(StorageProbe::Unavailable);
+			}
 			Err(error) => return Err(error),
 		};
 		return Ok(manifests.probe(&binding, rel));
@@ -401,6 +418,17 @@ async fn inspect_work_file(
 	let Some(layer) = layer.as_ref() else {
 		return Ok(StorageProbe::Unavailable);
 	};
+	if pod.as_ref().is_some_and(|p| p.state == "draining")
+		&& layer.has_volume
+		&& !layer.lost
+		&& layer.state != LayerState::Unsaved.as_str()
+		&& layer.state != LayerState::Released.as_str()
+		&& layer.state != LayerState::Recovering.as_str()
+		&& layer.result_version_id.is_none()
+		&& layer.retained_version_id.is_none()
+	{
+		return Ok(StorageProbe::Stale);
+	}
 	match task_layer_file_stat(&f.store, access.tx.native_mut(), &tenant, layer, rel).await? {
 		TaskLayerFileLookup::Found {
 			version,
@@ -413,6 +441,7 @@ async fn inspect_work_file(
 			source: "task_layer",
 		})),
 		TaskLayerFileLookup::Missing => Ok(StorageProbe::Missing),
+		TaskLayerFileLookup::Pending => Ok(StorageProbe::Stale),
 		TaskLayerFileLookup::Unavailable => Ok(StorageProbe::Unavailable),
 	}
 }
@@ -474,9 +503,49 @@ fn classify_manifest_error(error: &ExecutionPodError) -> StorageProbe {
 			code: ExecutionPodErrorCode::FileNotFound | ExecutionPodErrorCode::InvalidPath,
 			..
 		} => StorageProbe::Missing,
-		ExecutionPodError::Remote { .. } | ExecutionPodError::Transport(_) => {
-			StorageProbe::Unavailable
+		ExecutionPodError::Remote {
+			code:
+				ExecutionPodErrorCode::StaleGeneration
+				| ExecutionPodErrorCode::PodUnavailable
+				| ExecutionPodErrorCode::PodUpdating
+				| ExecutionPodErrorCode::PodInterrupted
+				| ExecutionPodErrorCode::TerminationUnconfirmed
+				| ExecutionPodErrorCode::Timeout
+				| ExecutionPodErrorCode::Interrupted
+				| ExecutionPodErrorCode::QueueFull,
+			..
+		} => StorageProbe::Stale,
+		ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::RunnerUnavailable,
+			message,
+			..
+		} => StorageProbe::Retryable(format!("runner_unavailable: {message}")),
+		ExecutionPodError::Remote {
+			code,
+			message,
+			call,
+		} if call.as_ref().is_some_and(|c| c.status == 503)
+			&& !matches!(
+				code,
+				ExecutionPodErrorCode::ImageMissing
+					| ExecutionPodErrorCode::ImageUnauthorized
+					| ExecutionPodErrorCode::ImagePull
+					| ExecutionPodErrorCode::CrashLoop
+					| ExecutionPodErrorCode::Unschedulable
+					| ExecutionPodErrorCode::NodeLost
+					| ExecutionPodErrorCode::NodeCacheFull
+					| ExecutionPodErrorCode::ChangeLogUnavailable
+					| ExecutionPodErrorCode::StartupTimeout
+					| ExecutionPodErrorCode::VolumeAttachFailed
+					| ExecutionPodErrorCode::VolumeMountFailed
+					| ExecutionPodErrorCode::AdmissionUnverified
+					| ExecutionPodErrorCode::StartupFailed
+			) =>
+		{
+			StorageProbe::Retryable(format!("{code}: {message}"))
 		}
+		ExecutionPodError::Remote { .. } => StorageProbe::Unavailable,
+		ExecutionPodError::Transport(error) => StorageProbe::Retryable(error.to_string()),
 	}
 }
 
@@ -1391,5 +1460,108 @@ mod tests {
 		assert!(meta.get("content").is_none());
 		assert!(meta.get("preview").is_none());
 		assert!(meta.get("bytes").is_none());
+	}
+
+	#[test]
+	fn classify_manifest_error_defers_pod_teardown_and_holds_permanent_errors() {
+		use aidash_application::ports::capabilities::execution_pod::RunnerCall;
+
+		let remote = |code: ExecutionPodErrorCode, status: u16, detail: Option<Value>| {
+			ExecutionPodError::Remote {
+				code,
+				message: "test runner error".into(),
+				call: Some(Box::new(RunnerCall {
+					route: "/v3/tasks/t/files/manifest".into(),
+					status,
+					task_id: None,
+					pod_id: None,
+					pod_generation: None,
+					task_generation: None,
+					trace_id: None,
+					detail,
+				})),
+			}
+		};
+
+		for code in [
+			ExecutionPodErrorCode::FileNotFound,
+			ExecutionPodErrorCode::InvalidPath,
+		] {
+			assert_eq!(
+				classify_manifest_error(&remote(code, 404, None)),
+				StorageProbe::Missing
+			);
+		}
+
+		for (code, status, detail) in [
+			(
+				ExecutionPodErrorCode::StaleGeneration,
+				409,
+				Some(json!({"reason": "pod_ended"})),
+			),
+			(ExecutionPodErrorCode::PodUnavailable, 503, None),
+			(ExecutionPodErrorCode::PodUpdating, 503, None),
+			(ExecutionPodErrorCode::PodInterrupted, 409, None),
+			(ExecutionPodErrorCode::TerminationUnconfirmed, 409, None),
+			(ExecutionPodErrorCode::Timeout, 409, None),
+			(ExecutionPodErrorCode::Interrupted, 409, None),
+			(ExecutionPodErrorCode::QueueFull, 503, None),
+		] {
+			assert_eq!(
+				classify_manifest_error(&remote(code.clone(), status, detail)),
+				StorageProbe::Stale,
+				"expected Stale for {code} ({status})"
+			);
+		}
+
+		for (code, status) in [
+			(ExecutionPodErrorCode::RunnerUnavailable, 503),
+			(ExecutionPodErrorCode::Unknown("transient_503".into()), 503),
+		] {
+			assert!(
+				matches!(
+					classify_manifest_error(&remote(code.clone(), status, None)),
+					StorageProbe::Retryable(_)
+				),
+				"expected Retryable for {code} ({status})"
+			);
+		}
+		assert!(matches!(
+			classify_manifest_error(&ExecutionPodError::Transport(
+				aidash_application::Error::upstream(
+					aidash_application::upstream::Service::Runner,
+					"file_manifest",
+					"connection reset",
+				)
+			)),
+			StorageProbe::Retryable(_)
+		));
+
+		for (code, status) in [
+			(ExecutionPodErrorCode::ImageMissing, 503),
+			(ExecutionPodErrorCode::ImageUnauthorized, 503),
+			(ExecutionPodErrorCode::ImagePull, 503),
+			(ExecutionPodErrorCode::CrashLoop, 503),
+			(ExecutionPodErrorCode::Unschedulable, 503),
+			(ExecutionPodErrorCode::NodeLost, 503),
+			(ExecutionPodErrorCode::NodeCacheFull, 503),
+			(ExecutionPodErrorCode::ChangeLogUnavailable, 503),
+			(ExecutionPodErrorCode::StartupTimeout, 503),
+			(ExecutionPodErrorCode::VolumeAttachFailed, 503),
+			(ExecutionPodErrorCode::VolumeMountFailed, 503),
+			(ExecutionPodErrorCode::AdmissionUnverified, 503),
+			(ExecutionPodErrorCode::StartupFailed, 503),
+			(ExecutionPodErrorCode::InvalidRequest, 400),
+			(ExecutionPodErrorCode::FileProtocolMismatch, 409),
+			(ExecutionPodErrorCode::RunnerProtocolMismatch, 409),
+			(ExecutionPodErrorCode::RunnerInternalError, 500),
+			(ExecutionPodErrorCode::Unknown("permanent".into()), 409),
+		] {
+			assert_eq!(
+				classify_manifest_error(&remote(code.clone(), status, None)),
+				StorageProbe::Unavailable,
+				"expected Unavailable for {code} ({status})"
+			);
+		}
 	}
 }
