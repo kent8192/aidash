@@ -86,7 +86,7 @@ impl State {
 			max_rounds: crate::topology::MAX_ROUNDS_LIMIT,
 			..crate::topology::ALL_PARTICIPANTS
 		};
-		if let Some(v) = crate::topology::validate(doc, &support).first() {
+		if let Some(v) = crate::topology::validate_for_replay(doc, &support).first() {
 			return Err(Refusal::Invalid(v.message.clone()));
 		}
 		for p in &doc.participants {

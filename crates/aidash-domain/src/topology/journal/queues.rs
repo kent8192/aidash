@@ -31,6 +31,8 @@ impl State {
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
+			| ProfileHoldOpened { queue, .. }
+			| ProfileHoldResolved { queue, .. }
 			| Readmitted { queue, .. }
 			| JudgeLease { queue, .. }
 			| JudgeFailed { queue, .. }
@@ -731,6 +733,166 @@ impl State {
 					q.state.resume_after_outage();
 				}
 			}
+			ProfileHoldOpened {
+				hold,
+				item,
+				attempt,
+				participant,
+				..
+			} => {
+				hold.profile
+					.validate()
+					.map_err(|e| Refusal::Invalid(e.to_string()))?;
+				if let Some(item_id) = item {
+					let row = q.state.items.get(item_id).ok_or(Refusal::UnknownItem)?;
+					if row.status.is_terminal() {
+						return Err(Refusal::Ended);
+					}
+					if attempt.is_some_and(|att| row.attempts != att) {
+						return Err(Refusal::StaleHolder);
+					}
+				}
+				let _ = q.state.open_profile_hold(hold.clone(), item.as_deref());
+				if let Some(item_id) = item
+					&& q.state
+						.items
+						.get(item_id)
+						.is_some_and(|row| row.held_by_hold_id == Some(hold.hold_id))
+				{
+					if let Some(exec) = q.executions.get_mut(item_id) {
+						exec.phase = execution::ItemPhase::WaitingForRecovery;
+						if let Some(seat) = participant
+							&& let Some(p) = exec.participants.get_mut(seat)
+							&& !p.status.is_terminal()
+						{
+							p.status = execution::ItemParticipantStatus::Waiting;
+							p.wait_reason = Some(hold.reason.clone());
+						}
+					}
+					if let (Some(att), Some(seat)) = (attempt, participant)
+						&& let Some(p) = q
+							.attempts
+							.get_mut(item_id)
+							.and_then(|m| m.get_mut(att))
+							.and_then(|a| a.participants.get_mut(seat))
+						&& !p.status.is_terminal()
+					{
+						p.status = execution::ItemParticipantStatus::Waiting;
+						p.wait_reason = Some(hold.reason.clone());
+					}
+				}
+			}
+			ProfileHoldResolved {
+				hold_id,
+				hold_generation,
+				profile,
+				kind,
+				resolution,
+				item,
+				attempt,
+				participant,
+				..
+			} => {
+				if q.state.profile_holds.iter().any(|h| {
+					h.hold_id == *hold_id
+						&& h.hold_generation == *hold_generation
+						&& (h.profile != *profile || h.kind != *kind)
+				}) {
+					return Err(Refusal::StaleHolder);
+				}
+				let effect = q
+					.state
+					.resolve_profile_hold(*hold_id, *hold_generation, resolution);
+				if effect.applied {
+					match resolution {
+						ProfileHoldResolution::Released { .. } => {
+							for released_id in &effect.released_items {
+								if let Some(exec) = q.executions.get_mut(released_id) {
+									exec.phase = execution::ItemPhase::Pending;
+									exec.last_error = None;
+									if Some(released_id.as_str()) == item.as_deref()
+										&& let Some(seat) = participant
+										&& let Some(p) = exec.participants.get_mut(seat)
+										&& p.status == execution::ItemParticipantStatus::Waiting
+									{
+										p.status = execution::ItemParticipantStatus::RetryPending;
+										p.wait_reason = None;
+									}
+								}
+							}
+							if let (Some(item_id), Some(att), Some(seat)) =
+								(item, attempt, participant)
+								&& effect.released_items.iter().any(|id| id == item_id)
+								&& let Some(p) = q
+									.attempts
+									.get_mut(item_id)
+									.and_then(|m| m.get_mut(att))
+									.and_then(|a| a.participants.get_mut(seat))
+								&& p.status == execution::ItemParticipantStatus::Waiting
+							{
+								p.status = execution::ItemParticipantStatus::RetryPending;
+								p.wait_reason = None;
+							}
+						}
+						ProfileHoldResolution::Declined { reason } => {
+							for failed_id in &effect.failed_items {
+								if let Some(exec) = q.executions.get_mut(failed_id) {
+									exec.phase = execution::ItemPhase::Failed;
+									exec.last_error = Some(reason.clone());
+									if Some(failed_id.as_str()) == item.as_deref()
+										&& let Some(seat) = participant
+										&& let Some(p) = exec.participants.get_mut(seat)
+										&& !p.status.is_terminal()
+									{
+										p.status = execution::ItemParticipantStatus::Failed;
+										p.wait_reason = None;
+									}
+								}
+							}
+							if let (Some(item_id), Some(att), Some(seat)) =
+								(item, attempt, participant)
+								&& effect.failed_items.iter().any(|id| id == item_id)
+								&& let Some(p) = q
+									.attempts
+									.get_mut(item_id)
+									.and_then(|m| m.get_mut(att))
+									.and_then(|a| a.participants.get_mut(seat))
+								&& !p.status.is_terminal()
+							{
+								p.status = execution::ItemParticipantStatus::Failed;
+								p.wait_reason = None;
+								p.ended = true;
+							}
+						}
+						ProfileHoldResolution::Expired { reason } => {
+							for expired_id in &effect.expired_items {
+								if let Some(exec) = q.executions.get_mut(expired_id) {
+									exec.last_error = Some(reason.clone());
+									if Some(expired_id.as_str()) == item.as_deref()
+										&& let Some(seat) = participant
+										&& let Some(p) = exec.participants.get_mut(seat)
+										&& !p.status.is_terminal()
+									{
+										p.wait_reason = Some(reason.clone());
+									}
+								}
+							}
+							if let (Some(item_id), Some(att), Some(seat)) =
+								(item, attempt, participant)
+								&& effect.expired_items.iter().any(|id| id == item_id)
+								&& let Some(p) = q
+									.attempts
+									.get_mut(item_id)
+									.and_then(|m| m.get_mut(att))
+									.and_then(|a| a.participants.get_mut(seat))
+								&& !p.status.is_terminal()
+							{
+								p.wait_reason = Some(reason.clone());
+							}
+						}
+					}
+				}
+			}
 			_ => return Err(Refusal::UnknownQueue),
 		}
 		Ok((vec![], vec![]))
@@ -917,9 +1079,10 @@ fn initial_execution(row: &QueueItemRecord, revision: i64) -> execution::ItemExe
 		}
 		QueueItemStatus::Pending => execution::ItemPhase::Pending,
 		QueueItemStatus::Running => execution::ItemPhase::Running,
-		QueueItemStatus::WaitingOutage | QueueItemStatus::NeedsReconciliation => {
-			execution::ItemPhase::WaitingForRecovery
-		}
+		QueueItemStatus::WaitingSignIn
+		| QueueItemStatus::WaitingApiKey
+		| QueueItemStatus::WaitingOutage
+		| QueueItemStatus::NeedsReconciliation => execution::ItemPhase::WaitingForRecovery,
 		QueueItemStatus::Completed => execution::ItemPhase::Completed,
 		QueueItemStatus::Failed | QueueItemStatus::FoldConflict => execution::ItemPhase::Failed,
 		QueueItemStatus::Cancelled => execution::ItemPhase::Cancelled,

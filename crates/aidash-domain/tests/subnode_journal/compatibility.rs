@@ -598,3 +598,245 @@ fn judgment_reservation_survives_replay_and_fences_a_late_verdict() {
 		0
 	);
 }
+
+#[test]
+fn profile_hold_events_do_not_cancel_healthy_siblings_and_fence_stale_releases() {
+	let (mut state, mut events) = setup(2);
+	let ext_worker = Uuid::from_u128(911);
+	let ext_run = Uuid::from_u128(912);
+	let healthy_run = Uuid::from_u128(913);
+	for i in 0..2 {
+		events.push(accept(&mut state, dispatch(i)));
+	}
+	events.push(accept(
+		&mut state,
+		Change::ItemParticipantBound {
+			queue: "q".into(),
+			item: "0".into(),
+			attempt: 1,
+			participant: "d".into(),
+			task: ext_worker,
+			run: Some(ext_run),
+		},
+	));
+	events.push(accept(
+		&mut state,
+		Change::ItemRunBound {
+			queue: "q".into(),
+			item: "1".into(),
+			attempt: 1,
+			task: task(1, 1),
+			run: healthy_run,
+		},
+	));
+	let profile = aidash_domain::external_agent::AcpProfileKey::new(
+		"tenant-a",
+		"alice",
+		aidash_domain::external_agent::Harness::ClaudeCode,
+	)
+	.unwrap();
+	let h1 = Uuid::from_u128(921);
+	let h2 = Uuid::from_u128(922);
+
+	let (open1, effects1) = accept_with_effects(
+		&mut state,
+		Change::ProfileHoldOpened {
+			queue: "q".into(),
+			hold: topology::work_queue::ProfileHoldRecord {
+				hold_id: h1,
+				profile: profile.clone(),
+				kind: topology::work_queue::ProfileHoldKind::SignIn,
+				hold_generation: 1,
+				credential_generation: 0,
+				reason: "sign in required".into(),
+				resets_at: None,
+				expired: false,
+			},
+			item: Some("0".into()),
+			attempt: Some(1),
+			participant: Some("d".into()),
+		},
+	);
+	assert!(effects1.is_empty());
+	events.push(open1);
+
+	let (open2, effects2) = accept_with_effects(
+		&mut state,
+		Change::ProfileHoldOpened {
+			queue: "q".into(),
+			hold: topology::work_queue::ProfileHoldRecord {
+				hold_id: h2,
+				profile: profile.clone(),
+				kind: topology::work_queue::ProfileHoldKind::SignIn,
+				hold_generation: 2,
+				credential_generation: 0,
+				reason: "re-auth required".into(),
+				resets_at: None,
+				expired: false,
+			},
+			item: Some("0".into()),
+			attempt: Some(1),
+			participant: Some("d".into()),
+		},
+	);
+	assert!(effects2.is_empty());
+	events.push(open2);
+
+	let (stale_rel, stale_effects) = accept_with_effects(
+		&mut state,
+		Change::ProfileHoldResolved {
+			queue: "q".into(),
+			hold_id: h1,
+			hold_generation: 1,
+			profile: profile.clone(),
+			kind: topology::work_queue::ProfileHoldKind::SignIn,
+			resolution: topology::work_queue::ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+			item: Some("0".into()),
+			attempt: Some(1),
+			participant: Some("d".into()),
+		},
+	);
+	assert!(stale_effects.is_empty());
+	events.push(stale_rel);
+	assert_eq!(state.queues["q"].state.profile_holds[0].hold_id, h2);
+	assert_eq!(
+		state.queues["q"].state.items["0"].status,
+		Status::WaitingSignIn
+	);
+	assert_eq!(state.queues["q"].state.items["1"].status, Status::Running);
+	assert!(state.unconfirmed_ends().is_empty());
+
+	let (rel2, effects_rel2) = accept_with_effects(
+		&mut state,
+		Change::ProfileHoldResolved {
+			queue: "q".into(),
+			hold_id: h2,
+			hold_generation: 2,
+			profile,
+			kind: topology::work_queue::ProfileHoldKind::SignIn,
+			resolution: topology::work_queue::ProfileHoldResolution::Released {
+				credential_generation: 1,
+			},
+			item: Some("0".into()),
+			attempt: Some(1),
+			participant: Some("d".into()),
+		},
+	);
+	assert!(effects_rel2.is_empty());
+	events.push(rel2);
+
+	let saved: Vec<Event> = serde_json::from_value(json!(events)).unwrap();
+	let replayed = fold(&saved).unwrap();
+	assert!(replayed.requires_lifecycle_writer());
+	assert!(replayed.queues["q"].state.profile_holds.is_empty());
+	assert_eq!(
+		replayed.queues["q"].state.items["0"].status,
+		Status::Pending
+	);
+	assert_eq!(
+		replayed.queues["q"].state.items["1"].status,
+		Status::Running
+	);
+	assert!(replayed.current_attempt("q", "1").unwrap().runs[&healthy_run].is_live());
+	assert_eq!(
+		replayed.current_attempt("q", "0").unwrap().participants["d"].status,
+		ItemParticipantStatus::RetryPending
+	);
+}
+
+#[test]
+fn historical_external_agent_topology_and_legacy_outage_replay_cleanly() {
+	let trace = Uuid::from_u128(77);
+	let at = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+	let doc: topology::Topology = serde_json::from_value(json!({
+		"participants": [
+			{"id": "ext", "external_agent": "claude-ext@1.0.0", "why": "legacy seat"},
+			{"id": "helper", "agent": "worker@1.0.0", "why": "helper"},
+			{"id": "collector", "agent": "collector@1.0.0", "why": "collector"}
+		],
+		"threads": [
+			{
+				"id": "t1",
+				"participants": ["ext", "helper"],
+				"writers": ["ext", "helper"],
+				"ask": [["ext", "helper"]],
+				"pass": [],
+				"why": "pre-ADR-0238 outgoing ask"
+			},
+			{
+				"id": "t2",
+				"participants": ["ext", "collector"],
+				"writers": ["ext"],
+				"ask": [],
+				"pass": [["ext", "collector"]],
+				"why": "exit"
+			}
+		],
+		"entry_points": ["ext"],
+		"exit_points": ["collector"],
+		"why_entry_exit": "historical replay"
+	}))
+	.unwrap();
+	assert!(
+		topology::validate(&doc, &topology::ALL_PARTICIPANTS)
+			.iter()
+			.any(|v| v.code == "external_agent_ask")
+	);
+	let applied = Event {
+		sender_task: None,
+		sequence: 1,
+		cause: None,
+		dedup_key: "hist-1".into(),
+		trace_id: trace,
+		at,
+		change: Change::TopologyApplied(Box::new(AppliedTopology {
+			document: doc,
+			conductor: Uuid::from_u128(78),
+			links: BTreeMap::new(),
+			limits: BTreeMap::new(),
+			bindings: BTreeMap::new(),
+		})),
+		send_hold: None,
+		additional_send_holds: vec![],
+	};
+	assert!(fold(&[applied]).is_ok());
+
+	// Legacy Outcome::Outage, Outcome::Reconcile, and HoldReleased { sign_in: false } replay cleanly.
+	let (mut state, mut events) = setup(2);
+	events.push(accept(&mut state, dispatch(0)));
+	events.push(accept(&mut state, dispatch(1)));
+	push(
+		&mut events,
+		json!({"settled":{
+			"queue":"q","item":"0","task":task(0,1),
+			"outcome":{"outage":{
+				"profile":{"requester":"alice","harness":"claude_code"},
+				"reset_at":null,
+				"reason":"legacy outage"
+			}}
+		}}),
+	);
+	push(
+		&mut events,
+		json!({"settled":{
+			"queue":"q","item":"1","task":task(1,1),
+			"outcome":{"reconcile":"legacy disconnect"}
+		}}),
+	);
+	push(
+		&mut events,
+		json!({"hold_released":{"queue":"q","sign_in":false}}),
+	);
+	let replayed = fold(&events).unwrap();
+	assert!(replayed.queues["q"].state.outage_hold.is_none());
+	assert_eq!(
+		replayed.queues["q"].state.items["0"].status,
+		Status::Pending
+	);
+	assert_eq!(
+		replayed.queues["q"].state.items["1"].status,
+		Status::NeedsReconciliation
+	);
+}

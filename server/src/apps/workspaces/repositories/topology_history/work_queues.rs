@@ -195,7 +195,10 @@ impl QueueCounts {
 			match item.status {
 				QueueItemStatus::Pending => counts.pending += 1,
 				QueueItemStatus::Running => counts.running += 1,
-				QueueItemStatus::WaitingOutage | QueueItemStatus::NeedsReconciliation => {
+				QueueItemStatus::WaitingSignIn
+				| QueueItemStatus::WaitingApiKey
+				| QueueItemStatus::WaitingOutage
+				| QueueItemStatus::NeedsReconciliation => {
 					counts.waiting_outage += 1;
 				}
 				QueueItemStatus::Completed => counts.completed += 1,
@@ -925,7 +928,12 @@ fn summarize_ledger_event(event: &mut QueueLedgerEvent) {
 				match item.status {
 					Some(QueueItemStatus::Pending) => pending += 1,
 					Some(QueueItemStatus::Running) => running += 1,
-					Some(QueueItemStatus::WaitingOutage | QueueItemStatus::NeedsReconciliation) => {
+					Some(
+						QueueItemStatus::WaitingSignIn
+						| QueueItemStatus::WaitingApiKey
+						| QueueItemStatus::WaitingOutage
+						| QueueItemStatus::NeedsReconciliation,
+					) => {
 						waiting += 1;
 					}
 					Some(QueueItemStatus::Completed) => completed += 1,

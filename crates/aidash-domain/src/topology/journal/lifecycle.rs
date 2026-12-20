@@ -22,6 +22,8 @@ impl Change {
 			| ItemTaskEnded { .. }
 			| ItemParticipantUpdated { .. }
 			| ItemPhaseChanged { .. }
+			| ProfileHoldOpened { .. }
+			| ProfileHoldResolved { .. }
 			| EndWarningRecorded { .. } => true,
 			_ => false,
 		}

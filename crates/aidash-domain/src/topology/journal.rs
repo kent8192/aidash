@@ -340,6 +340,30 @@ pub enum Change {
 		queue: String,
 		sign_in: bool,
 	},
+	ProfileHoldOpened {
+		queue: String,
+		hold: ProfileHoldRecord,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		attempt: Option<u32>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		participant: Option<String>,
+	},
+	ProfileHoldResolved {
+		queue: String,
+		hold_id: Uuid,
+		hold_generation: u64,
+		profile: crate::external_agent::AcpProfileKey,
+		kind: ProfileHoldKind,
+		resolution: ProfileHoldResolution,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		item: Option<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		attempt: Option<u32>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		participant: Option<String>,
+	},
 	Stopped {
 		scope: Stop,
 		reason: String,
@@ -1659,6 +1683,7 @@ impl State {
 				item.error = Some(reason.into());
 				item.awaiting_correction = false;
 				item.judgment_hold = false;
+				item.held_by_hold_id = None;
 			}
 			if let Some(attempts) = q.attempts.get_mut(item_id) {
 				for attempt_rec in attempts.values_mut() {
