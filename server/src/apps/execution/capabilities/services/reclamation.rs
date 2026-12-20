@@ -72,26 +72,40 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
 	use std::collections::HashSet;
 	use std::sync::{
 		Arc, Mutex,
 		atomic::{AtomicBool, Ordering},
 	};
-	use tokio::sync::Notify;
+	use tokio::sync::{Barrier, Notify};
 
+	#[rstest::rstest]
 	#[tokio::test]
-	async fn join_isolated_runs_each_loop_on_a_distinct_tokio_task() {
-		tokio::spawn(async {
+	async fn join_isolated_runs_each_loop_on_a_distinct_tokio_task(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		tokio::spawn(async move {
+			let overlap = Arc::new(Barrier::new(4));
 			let caller = tokio::task::id();
 			let seen = Arc::new(Mutex::new(Vec::new()));
 			let loops = (0..4).map(|_| {
 				let seen = Arc::clone(&seen);
+				let overlap = Arc::clone(&overlap);
+				let connection = db.connection.clone();
 				Box::pin(async move {
+					let transaction = connection.begin().await.unwrap();
+					overlap.wait().await;
 					seen.lock().unwrap().push(tokio::task::id());
+					transaction.rollback().await.unwrap();
 					Ok(())
 				}) as IsolatedLoop
 			});
-			join_isolated(loops).await.unwrap();
+			tokio::time::timeout(std::time::Duration::from_secs(10), join_isolated(loops))
+				.await
+				.expect("four maintenance transactions must overlap")
+				.unwrap();
 			let ids = seen.lock().unwrap();
 			assert_eq!(ids.len(), 4);
 			let unique: HashSet<_> = ids.iter().copied().collect();
@@ -102,14 +116,18 @@ mod tests {
 		.unwrap();
 	}
 
+	#[rstest::rstest]
 	#[tokio::test]
-	async fn join_isolated_aborts_siblings_when_one_loop_fails() {
+	async fn join_isolated_aborts_siblings_when_one_loop_fails(
+		#[future] database: DatabaseFixture,
+	) {
 		struct DropFlag(Arc<AtomicBool>);
 		impl Drop for DropFlag {
 			fn drop(&mut self) {
 				self.0.store(true, Ordering::SeqCst);
 			}
 		}
+		let db = database.await;
 		let dropped = Arc::new(AtomicBool::new(false));
 		let started = Arc::new(Notify::new());
 		let sibling_dropped = Arc::clone(&dropped);
@@ -117,6 +135,7 @@ mod tests {
 		let error = join_isolated([
 			Box::pin(async move {
 				let _guard = DropFlag(sibling_dropped);
+				let _transaction = db.connection.begin().await.unwrap();
 				sibling_started.notify_one();
 				std::future::pending::<Result<()>>().await
 			}) as IsolatedLoop,
