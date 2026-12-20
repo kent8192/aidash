@@ -57,6 +57,7 @@ pub(crate) struct Models {
 	agent_model: Option<EntityRef>,
 	agent_entry: Option<Entry>,
 	ordinal: AtomicUsize,
+	refreshed_observation_sources: bool,
 	thread_index_fallback: AtomicBool,
 }
 pub(crate) struct Reservation {
@@ -512,6 +513,7 @@ impl Models {
 			agent_model,
 			agent_entry,
 			ordinal: AtomicUsize::new(0),
+			refreshed_observation_sources: false,
 			thread_index_fallback: AtomicBool::new(false),
 		})
 	}
@@ -663,6 +665,10 @@ impl Models {
 			.find(|e| e.id == reference.id && e.version == reference.version && e.kind == kind)
 			.ok_or(Error::Forbidden)
 	}
+	pub(crate) fn allow_refreshed_observation_sources(&mut self) {
+		self.refreshed_observation_sources = true;
+	}
+
 	/// Persist the attempt and call count before dispatch so a retry can identify prior work.
 	async fn prepare<T: DeserializeOwned>(
 		&self,
@@ -803,12 +809,20 @@ impl Models {
 				"memory operation ID was reused with different input".into(),
 			));
 		}
+		// Observation retries rebuild their candidates from the live bank.
+		// Include the request digest in their replay key, retaining the job's
+		// aggregate call limit and the old answer for an identical request.
+		let mut history = Query::select();
+		history
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("memory_model_attempts"))
+			.and_where(Expr::col("operation_id").eq(Expr::value(self.operation)))
+			.and_where(Expr::col("ordinal").eq(ordinal));
+		if self.refreshed_observation_sources {
+			history.and_where(Expr::col("digest").eq(Expr::value(&digest)));
+		}
 		let attempts = native::query(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("memory_model_attempts"))
-				.and_where(Expr::col("operation_id").eq(Expr::value(self.operation)))
-				.and_where(Expr::col("ordinal").eq(ordinal))
+			&history
 				.order_by(Alias::new("created_at"), Order::Desc)
 				.to_string(PostgresQueryBuilder),
 		)
