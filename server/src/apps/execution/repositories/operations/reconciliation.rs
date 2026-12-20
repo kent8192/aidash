@@ -243,6 +243,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 			job,
 			self.store.capabilities.0.working_bytes,
 			files,
+			snapshot.input["output_prefix"].as_str(),
 		)
 		.await
 	}
@@ -394,6 +395,35 @@ impl OperationReconciliationScope for Scope<'_> {
 			.require(&resource, "tool.invoke")
 			.await
 			.map_err(Into::into)
+	}
+	async fn external_agent_authorization_basis(
+		&mut self,
+	) -> Result<aidash_domain::external_agent::ExternalAgentAuthorizationBasis> {
+		Ok(self
+			.run
+			.as_ref()
+			.and_then(|run| run.context.external_agent_seat.as_ref())
+			.map_or(
+				aidash_domain::external_agent::ExternalAgentAuthorizationBasis::ToolDelegation,
+				|seat| seat.authorization.clone(),
+			))
+	}
+	async fn require_external_agent_seat(&mut self) -> Result<()> {
+		let run = self.run.as_ref().expect("reconciliation scope loaded");
+		if !run.context.is_external_agent_seat() {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		if crate::apps::identity::repositories::execution::guard::use_block(
+			&mut self.access,
+			&run.metadata(),
+			false,
+		)
+		.await?
+		.is_some()
+		{
+			return Err(aidash_application::Error::Forbidden);
+		}
+		Ok(())
 	}
 	async fn set_area(&mut self, state: &str) -> Result<()> {
 		super::set_area(

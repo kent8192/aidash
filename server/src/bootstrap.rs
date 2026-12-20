@@ -2195,7 +2195,7 @@ pub(crate) fn worker_resume_repository<'a>(
 	remote: Option<&'a Federation>,
 	access: &'a Arc<tokio::sync::RwLock<crate::authorization::access::Access>>,
 	run: &'a crate::domain::Run,
-	agent: &'a crate::registry::AgentConfig,
+	target: &'a aidash_application::authorization::execution::guard::AuthorizedRunTarget,
 	scratch_space_id: uuid::Uuid,
 ) -> crate::apps::identity::repositories::execution::resume::Resume<'a> {
 	crate::apps::identity::repositories::execution::resume::Resume {
@@ -2204,7 +2204,7 @@ pub(crate) fn worker_resume_repository<'a>(
 		remote,
 		access,
 		run,
-		agent,
+		target,
 	}
 }
 

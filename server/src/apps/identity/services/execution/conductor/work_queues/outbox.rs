@@ -1935,6 +1935,7 @@ mod tests {
 			model: None,
 			role_prompt: None,
 			returned: false,
+			external_agent: None,
 		}
 	}
 

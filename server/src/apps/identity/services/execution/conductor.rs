@@ -36,6 +36,7 @@ use crate::{
 use aidash_application::{ports::subnodes::ManageScope, subnodes::Create};
 use aidash_domain::{
 	Run, TaskModel,
+	external_agent::{ExternalAgentAuthMode, Harness, SeatSpec},
 	playbook::Playbook,
 	registry::{AgentConfig, EntityRef},
 	subnodes::{Allowance, SubnodeId},
@@ -282,14 +283,7 @@ fn format_reference(reference: &EntityRef) -> String {
 	format!("{}@{}", reference.id, reference.version)
 }
 
-pub(crate) struct Team {
-	pub(crate) agent: EntityRef,
-	/// The model chosen for an Agent whose definition names none.
-	pub(crate) model: Option<TaskModel>,
-	pub(crate) allowance: Allowance,
-	pub(crate) external: bool,
-}
-
+#[cfg(test)]
 pub(crate) async fn require_handoff_reads(
 	access: &mut Access,
 	source: &aidash_domain::RunMetadata,
@@ -297,10 +291,26 @@ pub(crate) async fn require_handoff_reads(
 	node: &str,
 	task: &aidash_domain::Task,
 ) -> Result<()> {
-	let subject = aidash_domain::agent_subject(node, &receiver.id, &receiver.version);
+	require_handoff_reads_for(access, source, receiver, false, node, task).await
+}
+
+/// Verify handoff visibility for internal or direct External Agent seats.
+/// External Agent seats retain the delegating requester's subject chain
+/// verbatim without appending a synthetic internal `agent_subject` (ADR 0238 §1).
+pub(crate) async fn require_handoff_reads_for(
+	access: &mut Access,
+	source: &aidash_domain::RunMetadata,
+	receiver: &EntityRef,
+	is_external_agent: bool,
+	node: &str,
+	task: &aidash_domain::Task,
+) -> Result<()> {
 	let mut chain = access.subjects.clone();
-	if chain.last() != Some(&subject) {
-		chain.push(subject);
+	if !is_external_agent {
+		let subject = aidash_domain::agent_subject(node, &receiver.id, &receiver.version);
+		if chain.last() != Some(&subject) {
+			chain.push(subject);
+		}
 	}
 	check_handoff_visibility(access, source, receiver, task, chain, None).await
 }
@@ -435,7 +445,7 @@ async fn check(
 	store: &crate::store::Store,
 	doc: &mut Topology,
 	live: participants::Live<'_>,
-) -> Result<(Vec<Violation>, BTreeMap<String, Team>)> {
+) -> Result<(Vec<Violation>, BTreeMap<String, SeatSpec>)> {
 	// The maximum rounds belong to a person, who sets the Tenant's execution
 	// settings. The Conductor's document is checked against that value, never
 	// a constant the model could choose (ADR 0193).
@@ -605,11 +615,10 @@ async fn check(
 					granted.secrets = usable_secrets;
 					team.insert(
 						id.clone(),
-						Team {
+						SeatSpec::InternalAgent {
 							agent: agent_ref,
 							model: selection,
 							allowance: granted,
-							external: false,
 						},
 					);
 				}
@@ -621,7 +630,35 @@ async fn check(
 					match catalog::resolve(access, &reference, "external_agent", "agent.execute")
 						.await
 					{
-						Ok(entry) => Some(EntityRef::from(&entry)),
+						Ok(entry) => {
+							let harness = entry
+								.config
+								.get("harness")
+								.cloned()
+								.and_then(|v| serde_json::from_value::<Harness>(v).ok());
+							let model = entry
+								.config
+								.get("model")
+								.and_then(Value::as_str)
+								.map(str::to_owned);
+							let guidance = entry
+								.config
+								.get("guidance")
+								.and_then(Value::as_str)
+								.map(str::to_owned);
+							harness.map(|harness| {
+								(
+									EntityRef::from(&entry),
+									harness,
+									model,
+									guidance,
+									ExternalAgentAuthMode::for_harness_and_offering(
+										harness,
+										store.offering,
+									),
+								)
+							})
+						}
 						Err(
 							Error::NotFound(_)
 							| Error::Forbidden
@@ -633,15 +670,16 @@ async fn check(
 				} else {
 					None
 				};
-				if let Some(agent) = resolved {
-					*external_agent = format_reference(&agent);
+				if let Some((entry, harness, model, guidance, auth_mode)) = resolved {
+					*external_agent = format_reference(&entry);
 					team.insert(
 						id.clone(),
-						Team {
-							agent,
-							model: None,
-							allowance: Allowance::default(),
-							external: true,
+						SeatSpec::ExternalAgent {
+							entry,
+							harness,
+							model,
+							guidance,
+							auth_mode,
 						},
 					);
 				} else {

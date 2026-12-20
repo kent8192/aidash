@@ -31,6 +31,9 @@ impl ExecutionGrant {
 			&& self.subject_chain.last()
 				== Some(&agent_subject(node, &run.agent_id, &run.agent_version))
 	}
+	fn external_chain_matches(&self) -> bool {
+		self.subject_chain.first() == Some(&self.root_subject) && !self.subject_chain.is_empty()
+	}
 	pub fn matches_worker(&self, deployment: &str, run: &RunMetadata) -> bool {
 		run.is_local(deployment)
 			&& self.run_id == run.id
@@ -38,12 +41,33 @@ impl ExecutionGrant {
 			&& self.thread_id == run.thread_id
 			&& self.agent_matches(&run.home_node, run)
 	}
+	/// Worker grant match for a direct External Agent seat, which retains the
+	/// delegating requester's chain without a synthetic internal Agent subject (ADR 0238).
+	pub fn matches_external_worker(&self, deployment: &str, run: &RunMetadata) -> bool {
+		run.is_local(deployment)
+			&& self.run_id == run.id
+			&& self.task_id == run.task_id
+			&& self.thread_id == run.thread_id
+			&& self.external_chain_matches()
+	}
 	pub fn matches_inherited(&self, identity: &ExecutionPrincipal, run: &RunMetadata) -> bool {
 		self.tenant == identity.tenant
 			&& self.root_subject == identity.subject
 			&& self.task_id == run.task_id
 			&& self.thread_id == run.thread_id
 			&& self.agent_matches(&run.home_node, run)
+	}
+	/// Inherited grant match for a direct External Agent seat (ADR 0238).
+	pub fn matches_external_inherited(
+		&self,
+		identity: &ExecutionPrincipal,
+		run: &RunMetadata,
+	) -> bool {
+		self.tenant == identity.tenant
+			&& self.root_subject == identity.subject
+			&& self.task_id == run.task_id
+			&& self.thread_id == run.thread_id
+			&& self.external_chain_matches()
 	}
 	pub fn matches_refreshed(
 		&self,
@@ -58,6 +82,20 @@ impl ExecutionGrant {
 			&& self.root_subject == identity.subject
 			&& self.credential_id == identity.credential_id
 			&& self.agent_matches(&format!("{deployment}/{}", run.node), run)
+	}
+	/// Refreshed grant match for a direct External Agent seat (ADR 0238).
+	pub fn matches_external_refreshed(
+		&self,
+		identity: &ExecutionPrincipal,
+		run: &RunMetadata,
+	) -> bool {
+		self.run_id == run.id
+			&& self.task_id == run.task_id
+			&& self.thread_id == run.thread_id
+			&& self.tenant == identity.tenant
+			&& self.root_subject == identity.subject
+			&& self.credential_id == identity.credential_id
+			&& self.external_chain_matches()
 	}
 	/// Credential rotation and chain changes force a retry at the authority boundary.
 	pub fn same_source(&self, initial: &Self) -> bool {

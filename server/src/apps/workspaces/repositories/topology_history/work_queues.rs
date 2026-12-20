@@ -2430,6 +2430,7 @@ pub(super) async fn reconstruct_at(
 			circuit_broken: recorded_q.circuit_broken,
 			sign_in_hold: recorded_q.sign_in_hold,
 			outage_hold: recorded_q.outage_hold,
+			profile_holds: Vec::new(),
 			items,
 		});
 	}

@@ -482,6 +482,7 @@ impl State {
 				participant,
 				task,
 				run,
+				external_agent,
 				..
 			} => {
 				let row = q.state.items.get(item).ok_or(Refusal::UnknownItem)?;
@@ -564,6 +565,7 @@ impl State {
 						p.run = *run;
 						p.status = execution::ItemParticipantStatus::Working;
 						p.wait_reason = None;
+						p.external_agent.clone_from(external_agent);
 					})
 					.or_insert(execution::ItemParticipant {
 						name: participant.clone(),
@@ -574,6 +576,7 @@ impl State {
 						attempts: 1,
 						wait_reason: None,
 						role_prompt: None,
+						external_agent: external_agent.clone(),
 					});
 			}
 			ItemRunBound {

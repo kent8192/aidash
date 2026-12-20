@@ -46,8 +46,8 @@ pub use jobs::files::{
 	resolve as resolve_material,
 };
 pub use jobs::{
-	Continuation, ExternalAgentGateway, ResolvedMaterial, TransferFile, admit, cancel, login_job,
-	replay_job, replayed_records, view,
+	Continuation, DirectSeatAdmission, ExternalAgentGateway, ResolvedMaterial, TransferFile, admit,
+	admit_direct_seat, cancel, login_job, replay_job, replayed_records, view,
 };
 pub(crate) use jobs::{reconcile, runner_acknowledgement};
 

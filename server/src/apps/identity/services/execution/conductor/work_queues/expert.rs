@@ -1664,6 +1664,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: Some(format!("Waiting for answer from `{target}`.")),
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		exec.open_requests.push(OpenRequest {
@@ -1757,6 +1758,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 
@@ -1896,6 +1898,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: Some("Waiting".into()),
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		item3.open_requests.push(req_3b);

@@ -400,6 +400,68 @@ pub enum SeatSpec {
 	},
 }
 
+impl SeatSpec {
+	/// Pinned Registry entry identity for this seat (internal `agent` or `external_agent`).
+	pub fn entry(&self) -> &EntityRef {
+		match self {
+			Self::InternalAgent { agent, .. } => agent,
+			Self::ExternalAgent { entry, .. } => entry,
+		}
+	}
+
+	/// Optional Aidash TaskModel (always `None` for External Agent seats).
+	pub fn model(&self) -> Option<&TaskModel> {
+		match self {
+			Self::InternalAgent { model, .. } => model.as_ref(),
+			Self::ExternalAgent { .. } => None,
+		}
+	}
+
+	/// Mutable optional Aidash TaskModel for applying a Card's reasoning effort.
+	pub fn model_mut(&mut self) -> Option<&mut TaskModel> {
+		match self {
+			Self::InternalAgent { model, .. } => model.as_mut(),
+			Self::ExternalAgent { .. } => None,
+		}
+	}
+
+	/// Subnode allowance granted to this seat (empty for External Agent seats).
+	pub fn allowance(&self) -> Allowance {
+		match self {
+			Self::InternalAgent { allowance, .. } => allowance.clone(),
+			Self::ExternalAgent { .. } => Allowance::default(),
+		}
+	}
+
+	/// Build the pinned `ExternalAgentSnapshot` for a direct seat at `topology_revision`.
+	pub fn external_snapshot(
+		&self,
+		seat_id: &str,
+		topology_revision: u64,
+	) -> Option<ExternalAgentSnapshot> {
+		match self {
+			Self::InternalAgent { .. } => None,
+			Self::ExternalAgent {
+				entry,
+				harness,
+				model,
+				guidance,
+				auth_mode,
+			} => Some(ExternalAgentSnapshot {
+				entry: entry.clone(),
+				harness: *harness,
+				model: model.clone(),
+				guidance: guidance.clone(),
+				auth_mode: *auth_mode,
+				authorization: ExternalAgentAuthorizationBasis::DirectSeat {
+					seat_id: seat_id.to_owned(),
+					topology_revision,
+				},
+			}),
+		}
+	}
+}
+
 /// Distinct hold kinds scoped per `(AcpProfileKey, ProfileHoldKind)` (ADR 0238).
 #[derive(
 	Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,

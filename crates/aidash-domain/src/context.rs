@@ -233,6 +233,10 @@ pub struct Context {
 	pub standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub role_prompt: Option<crate::role_prompts::Pinned>,
+	/// Pinned target for a direct External Agent seat Run (ADR 0238).
+	/// `None` means `RunTarget::InternalAgent`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
 
 /// Stored contexts written before the Context Journal carry bare history
@@ -318,6 +322,8 @@ struct StoredContext {
 	standing_instructions: Option<crate::standing_instructions::StandingInstructions>,
 	#[serde(default)]
 	role_prompt: Option<crate::role_prompts::Pinned>,
+	#[serde(default)]
+	external_agent_seat: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
 
 #[derive(Deserialize)]
@@ -440,6 +446,7 @@ impl<'de> Deserialize<'de> for Context {
 			plugin_tools: stored.plugin_tools,
 			standing_instructions: stored.standing_instructions,
 			role_prompt: stored.role_prompt,
+			external_agent_seat: stored.external_agent_seat,
 		})
 	}
 }
@@ -461,6 +468,29 @@ impl Context {
 		};
 		context.install_binding(snapshot);
 		context
+	}
+
+	/// Install a new direct External Agent seat Run without an internal
+	/// `BindingSnapshot` or Aidash model (ADR 0238).
+	pub fn admitted_external_agent(
+		seat: crate::external_agent::ExternalAgentSnapshot,
+		standing: crate::standing_instructions::StandingInstructions,
+	) -> Self {
+		Self {
+			standing_instructions: Some(standing).filter(|standing| !standing.is_empty()),
+			external_agent_seat: Some(seat),
+			..Default::default()
+		}
+	}
+
+	/// Returns the pinned External Agent seat snapshot when this Run targets one.
+	pub fn external_agent_seat(&self) -> Option<&crate::external_agent::ExternalAgentSnapshot> {
+		self.external_agent_seat.as_ref()
+	}
+
+	/// Whether this Run executes directly as an External Agent seat over ACP.
+	pub fn is_external_agent_seat(&self) -> bool {
+		self.external_agent_seat.is_some()
 	}
 
 	pub(crate) fn install_binding(&mut self, snapshot: crate::registry::bindings::BindingSnapshot) {

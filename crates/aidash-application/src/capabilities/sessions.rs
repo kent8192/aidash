@@ -164,6 +164,36 @@ pub async fn admit(
 	scope.pin(run_id, &mut area, config).await?;
 	scope.bind(run_id, &area, true).await
 }
+/// Prepare a Working Area thread for a direct External Agent seat without an
+/// internal `AgentConfig` or Aidash model (ADR 0238).
+pub async fn prepare_external_admission(
+	scope: &mut dyn SessionScope,
+	task: &Task,
+) -> Result<Option<Uuid>> {
+	if !scope.admission()? {
+		return Ok(None);
+	}
+	scope.lock_thread(task.thread_id).await?;
+	Ok(Some(task.thread_id))
+}
+/// Bind a Working Area for a direct External Agent seat without pinning Aidash
+/// Reference files or Skills (ADR 0238).
+pub async fn admit_external(
+	scope: &mut dyn SessionScope,
+	task: &Task,
+	run_id: Uuid,
+	thread: Option<Uuid>,
+	agent_id: &str,
+) -> Result<()> {
+	let Some(thread) = thread else {
+		return Ok(());
+	};
+	debug_assert_eq!(thread, task.thread_id);
+	let area = scope.ensure_area(task, agent_id).await?;
+	area.require_kind(false)?;
+	authorize(scope, &area, "file.read").await?;
+	scope.bind(run_id, &area, true).await
+}
 pub async fn initialize(
 	scope: &mut dyn SessionScope,
 	run: &RunMetadata,

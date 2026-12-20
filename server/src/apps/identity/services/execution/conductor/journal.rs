@@ -541,6 +541,7 @@ fn saved_from_state(
 						role_prompt: b.role_prompt.clone(),
 						returned: m.returned,
 						receives_node_inputs: m.receives_node_inputs,
+						external_agent: b.external_agent.clone(),
 					},
 				)
 			})
@@ -572,6 +573,7 @@ fn saved_from_state(
 					role_prompt: b.role_prompt.clone(),
 					returned: m.returned,
 					receives_node_inputs: m.receives_node_inputs,
+					external_agent: b.external_agent.clone(),
 				},
 			);
 		}
@@ -702,6 +704,7 @@ impl Saved {
 							allowance: m.allowance.clone(),
 							model: m.model.clone(),
 							role_prompt: m.role_prompt.clone(),
+							external_agent: m.external_agent.clone(),
 						},
 					),
 				)
@@ -1488,6 +1491,7 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();

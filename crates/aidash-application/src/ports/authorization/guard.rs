@@ -40,6 +40,13 @@ pub trait UseRecheckScope: Send {
 			"Run has no admitted Binding snapshot".into(),
 		))
 	}
+	/// Pinned External Agent seat snapshot when the Run executes directly over ACP (ADR 0238).
+	async fn external_agent_seat(
+		&mut self,
+		_: &RunMetadata,
+	) -> Result<Option<aidash_domain::external_agent::ExternalAgentSnapshot>> {
+		Ok(None)
+	}
 }
 /// Why [`RunGuardScope::run_visible`] refused a Run, named by the check that refused.
 #[derive(Debug, Clone, PartialEq, Eq)]

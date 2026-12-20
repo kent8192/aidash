@@ -2206,6 +2206,86 @@ impl ExecutionEnvironment for Environment<'_> {
 		}
 		Ok(true)
 	}
+	async fn external_agent_seat_attempt_context(
+		&self,
+		run: &Run,
+		task: &Task,
+	) -> Result<ExternalAgentSeatAttemptContext> {
+		if run.id != self.step_run.id || task.id != run.task_id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let authority = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.external_agent_seat_attempt_context(run, task)
+			.await
+			.map_err(Into::into)
+	}
+	async fn submit_external_agent_seat_job(
+		&self,
+		run: &Run,
+		request: ExternalAgentSeatJobRequest,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		if run.id != self.step_run.id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let authority = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.submit_external_agent_seat_job(&self.federation.store, run, request)
+			.await
+			.map_err(Into::into)
+	}
+	async fn poll_external_agent_seat_job(
+		&self,
+		run: &Run,
+		operation_id: Uuid,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		if run.id != self.step_run.id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let authority = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.poll_external_agent_seat_job(run, operation_id)
+			.await
+			.map_err(Into::into)
+	}
+	async fn handle_external_agent_seat_signal(
+		&self,
+		run: &Run,
+		operation_id: Uuid,
+		signal: &aidash_domain::external_agent::ExternalAgentSignal,
+		needs_reconciliation: bool,
+	) -> Result<ExternalAgentSeatHoldOutcome> {
+		if run.id != self.step_run.id {
+			return Err(aidash_application::Error::Forbidden);
+		}
+		let authority = self
+			.authority
+			.as_ref()
+			.and_then(|authority| authority.guard.local_authority())
+			.ok_or(aidash_application::Error::Forbidden)?;
+		authority
+			.handle_external_agent_seat_signal(
+				&self.federation.store,
+				run,
+				operation_id,
+				signal,
+				needs_reconciliation,
+			)
+			.await
+			.map_err(Into::into)
+	}
 }
 
 #[async_trait]

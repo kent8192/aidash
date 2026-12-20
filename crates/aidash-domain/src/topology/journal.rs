@@ -41,6 +41,8 @@ pub struct ParticipantBinding {
 	pub model: Option<crate::TaskModel>,
 	pub allowance: crate::subnodes::Allowance,
 	pub role_prompt: Option<crate::role_prompts::Pinned>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -413,6 +415,8 @@ pub enum Change {
 		task: Uuid,
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		run: Option<Uuid>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		external_agent: Option<crate::external_agent::ExternalAgentSnapshot>,
 	},
 	/// Bind a new Run to an already-bound Item or Participant Task inside an attempt.
 	ItemRunBound {

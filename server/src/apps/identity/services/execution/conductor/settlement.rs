@@ -684,6 +684,7 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();
@@ -982,6 +983,7 @@ mod tests {
 			model: None,
 			allowance: Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 
 		let mut tx = store.pool.begin(&scope).await.unwrap();

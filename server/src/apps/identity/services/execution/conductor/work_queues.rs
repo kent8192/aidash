@@ -65,9 +65,9 @@ use aidash_domain::{
 			note_recipients, queued_slots, source_entries,
 		},
 		work_queue::{
-			AcpItemMetadata, AcpProfileKey, AcpProfileMode, AggregatedManifest, Congestion,
-			CongestionKind, DispatchAdmission, QueueItemStatus, QueueParticipant, ScalingChange,
-			ScalingSignals, WorkQueueState, WorkQueueSummary, normalize_item,
+			AcpItemMetadata, AcpProfileKey, AggregatedManifest, Congestion, CongestionKind,
+			DispatchAdmission, QueueItemStatus, QueueParticipant, ScalingChange, ScalingSignals,
+			WorkQueueState, WorkQueueSummary, normalize_item,
 		},
 	},
 };
@@ -283,16 +283,6 @@ pub(crate) struct SettleDecision {
 	pub emit_sign_in_prompt: bool,
 	pub circuit_broken: bool,
 	pub should_dispatch_more: bool,
-}
-
-/// Select the `/profile` concurrency mode for an ACP External Agent Pod (#1321's ACP delegation ADR + ADR 0193).
-#[allow(dead_code)]
-pub(crate) fn acp_profile_mode(for_sign_in_or_refresh: bool) -> AcpProfileMode {
-	if for_sign_in_or_refresh {
-		AcpProfileMode::MasterSerialized
-	} else {
-		AcpProfileMode::EphemeralSnapshot
-	}
 }
 
 impl WorkQueueRuntime {
@@ -2375,6 +2365,59 @@ async fn deliver_pending_item_work_inner(
 			continue;
 		}
 
+		let participant_def = pinned_doc
+			.participants
+			.iter()
+			.find(|p| p.id() == recipient)
+			.ok_or(Error::Forbidden)?;
+		let external_seat = match participant_def {
+			Participant::ExternalAgent { external_agent, .. } => {
+				let reference = aidash_domain::registry::EntityRef::parse_short(external_agent)
+					.filter(|r| !r.is_latest())
+					.ok_or(Error::Forbidden)?;
+				let entry = crate::authorization::catalog::resolve(
+					access,
+					&reference,
+					"external_agent",
+					"agent.execute",
+				)
+				.await?;
+				let harness: aidash_domain::external_agent::Harness = serde_json::from_value(
+					entry
+						.config
+						.get("harness")
+						.cloned()
+						.ok_or(Error::Forbidden)?,
+				)?;
+				let model = entry
+					.config
+					.get("model")
+					.and_then(Value::as_str)
+					.map(str::to_owned);
+				let guidance = entry
+					.config
+					.get("guidance")
+					.and_then(Value::as_str)
+					.map(str::to_owned);
+				Some(aidash_domain::external_agent::ExternalAgentSnapshot {
+					entry: EntityRef::from(&entry),
+					harness,
+					model,
+					guidance,
+					auth_mode:
+						aidash_domain::external_agent::ExternalAgentAuthMode::for_harness_and_offering(
+							harness,
+							f.store.offering,
+						),
+					authorization:
+						aidash_domain::external_agent::ExternalAgentAuthorizationBasis::DirectSeat {
+							seat_id: recipient.clone(),
+							topology_revision: u64::try_from(state.revision.max(0)).unwrap_or(0),
+						},
+				})
+			}
+			_ => None,
+		};
 		let agent_ref = resolve_participant_ref(&pinned_doc, &recipient)?;
 		let prev_attempts = maybe_existing.as_ref().map_or(0, |p| p.attempts);
 		let next_attempt = prev_attempts + 1;
@@ -2426,19 +2469,34 @@ async fn deliver_pending_item_work_inner(
 			management.access.delegated_subject.clone(),
 			management.access.context.clone(),
 		);
-		let delegated = management
-			.task_for_in_item(
-				&subnode,
-				&agent_ref,
-				&creator_meta,
-				&part_key,
-				&part_title,
-				&request_text,
-				state.runtime.models.get(&recipient).cloned(),
-				item_task_id,
-				predecessor_task,
-			)
-			.await;
+		let delegated = if let Some(seat) = external_seat.as_ref() {
+			management
+				.task_for_in_item_external(
+					&subnode,
+					seat,
+					&creator_meta,
+					&part_key,
+					&part_title,
+					&request_text,
+					item_task_id,
+					predecessor_task,
+				)
+				.await
+		} else {
+			management
+				.task_for_in_item(
+					&subnode,
+					&agent_ref,
+					&creator_meta,
+					&part_key,
+					&part_title,
+					&request_text,
+					state.runtime.models.get(&recipient).cloned(),
+					item_task_id,
+					predecessor_task,
+				)
+				.await
+		};
 		(
 			management.access.subjects,
 			management.access.delegated_subject,
@@ -2502,6 +2560,7 @@ async fn deliver_pending_item_work_inner(
 						participant: recipient.clone(),
 						task: child_task_id,
 						run: child_run,
+						external_agent: external_seat.clone(),
 					},
 					format!(
 						"part-bound:{queue_name}:{item_id}:a{attempt}:{recipient}:{child_task_id}:{seq}"
@@ -8793,8 +8852,26 @@ mod tests {
 
 	#[test]
 	fn acp_profile_snapshot_signin_coalescing_and_shared_outage() {
-		assert_eq!(acp_profile_mode(false), AcpProfileMode::EphemeralSnapshot);
-		assert_eq!(acp_profile_mode(true), AcpProfileMode::MasterSerialized);
+		use aidash_application::external_agent::observations::RunnerCapabilities;
+		use aidash_domain::external_agent::AcpProfileMode;
+		let caps_full = RunnerCapabilities {
+			profile_modes: vec![
+				AcpProfileMode::EphemeralSnapshot,
+				AcpProfileMode::MasterSerialized,
+			],
+			snapshot_strategy: "csi_clone".into(),
+			structured_failures: true,
+			credential_generation: true,
+			gateway_ephemeral_profile: true,
+		};
+		assert_eq!(
+			caps_full.preferred_profile_mode("prompt", false),
+			AcpProfileMode::EphemeralSnapshot
+		);
+		assert_eq!(
+			caps_full.preferred_profile_mode("authenticate", false),
+			AcpProfileMode::MasterSerialized
+		);
 
 		let doc = external_agent_queued_doc();
 		let caps = limits(Some(4));
@@ -9263,6 +9340,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: Some("Waiting for answer from reviewer".into()),
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		exec.push_event(
@@ -9438,6 +9516,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		let q = saved.runtime.queues.get_mut("pages").unwrap();
@@ -9497,6 +9576,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: None,
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 
@@ -9717,6 +9797,7 @@ mod tests {
 			expired: false,
 		};
 		assert!(q.open_profile_hold(hold, Some("p1")));
+		assert_eq!(q.summary().profile_holds.len(), 1);
 		assert_eq!(q.items["p1"].status, QueueItemStatus::WaitingSignIn);
 		assert_eq!(q.items["p2"].status, QueueItemStatus::Pending);
 		assert!(q.next_dispatch_batch(admit()).is_empty());

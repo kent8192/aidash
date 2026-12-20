@@ -16,6 +16,7 @@ use crate::{
 	store::Store,
 };
 use aidash_application::capabilities::files::{scratch_access_denied, scratch_policy_changed};
+use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -393,6 +394,21 @@ pub(crate) async fn delegate_in(
 		&mut crate::bootstrap::execution_admission_scope(f, access),
 		task,
 		agent,
+	)
+	.await
+	.map_err(Into::into)
+}
+
+pub(crate) async fn delegate_external_in(
+	f: &Federation,
+	access: &mut Access,
+	task: Uuid,
+	seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+) -> Result<Delegation> {
+	aidash_application::authorization::execution::admission::delegate_external_seat(
+		&mut crate::bootstrap::execution_admission_scope(f, access),
+		task,
+		seat,
 	)
 	.await
 	.map_err(Into::into)
@@ -1812,6 +1828,405 @@ impl WorkerAuthority {
 				input,
 			)
 			.await?)
+		}
+		.await;
+		access.finish(result).await
+	}
+
+	pub(crate) async fn external_agent_seat_attempt_context(
+		&self,
+		run: &Run,
+		task: &Task,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatAttemptContext> {
+		let mut access = self.access.write().await;
+		let has_correction_request =
+			aidash_domain::deliverable::CorrectionRequest::from_requirements(&task.requirements)?
+				.is_some();
+		let item_task: Option<Uuid> = crate::database::native::query_scalar::<Option<Uuid>>(
+			&reinhardt::query::Query::select()
+				.column(reinhardt::query::Alias::new("work_queue_item_task_id"))
+				.from(reinhardt::query::Alias::new("tasks"))
+				.and_where(
+					reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(task.id)),
+				)
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **access.tx)
+		.await?
+		.flatten();
+		let is_work_queue_item = item_task.is_some();
+		let continuation_scope = item_task
+			.map(|id| format!("item:{id}"))
+			.or_else(|| Some(format!("task:{}", run.task_id)));
+		let output_prefix = item_task.and_then(|_| {
+			let rest = task.title.split('/').collect::<Vec<_>>();
+			if rest.len() >= 2
+				&& aidash_domain::topology::work_queue::valid_queue_name(rest[0])
+				&& aidash_domain::topology::work_queue::valid_item_id(rest[1])
+			{
+				aidash_domain::topology::work_queue::item_output_dir(rest[0], rest[1]).ok()
+			} else {
+				None
+			}
+		});
+		Ok(
+			aidash_application::ports::execution::ExternalAgentSeatAttemptContext {
+				has_correction_request,
+				is_work_queue_item,
+				output_prefix,
+				continuation_scope,
+				session_continuation_supported: true,
+			},
+		)
+	}
+
+	pub(crate) async fn submit_external_agent_seat_job(
+		&self,
+		store: &Store,
+		run: &Run,
+		request: aidash_application::ports::execution::ExternalAgentSeatJobRequest,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatJobStatus> {
+		let mut access = Access::under_lease(&*self.access.read().await).await?;
+		let result: Result<_> = async {
+			if !run.context.is_external_agent_seat() {
+				return Err(Error::Forbidden);
+			}
+			let metadata = run.metadata();
+			let tenant = access.identity.tenant.clone();
+			let subject = access.identity.subject.clone();
+			let profile_key = aidash_domain::external_agent::AcpProfileKey::new(
+				tenant.clone(),
+				subject.clone(),
+				request.seat.harness,
+			)?;
+			let credential_generation =
+				crate::apps::execution::repositories::external_agent_profiles::current_credential_generation(
+					&mut **access.tx,
+					&tenant,
+					&profile_key,
+				)
+				.await?;
+			let secret_scope = if request.seat.auth_mode
+				== aidash_domain::external_agent::ExternalAgentAuthMode::ApiKeyGateway
+			{
+				Some(aidash_domain::external_agent::SecretOwnerScope::Tenant)
+			} else {
+				None
+			};
+			if !store
+				.capabilities
+				.0
+				.runner
+				.as_ref()
+				.is_some_and(|runner| runner.external_agent_jobs)
+			{
+				return Err(Error::Conflict(
+					"External Agent Runner jobs are unavailable".into(),
+				));
+			}
+			let mut area = crate::capabilities::sessions::for_run(&mut access, run).await?;
+			// ADR 0221: verify Read Recheck over admitted Run Input messages before
+			// staging any attachment into the ACP Pod.
+			let mut materials = Vec::new();
+			if !request.input_messages.is_empty() {
+				let mut seen_files = std::collections::BTreeSet::new();
+				for message_id in &request.input_messages {
+					let source = crate::apps::execution::models::RunInput::delivered_input_thread(
+						&mut **access.tx,
+						run.id,
+						"message",
+						*message_id,
+					)
+					.await?;
+					let saved_context = access.context.clone();
+					if let Some(source_thread) = source {
+						access.context["subnode_read_threads"] = json!(
+							conductor::teams::delivery_proof_threads(&mut access, source_thread)
+								.await?
+						);
+					}
+					let source_thread = source.unwrap_or(run.thread_id);
+					let msg = access
+						.thread_record(source_thread, "message", *message_id)
+						.await;
+					access.context = saved_context;
+					msg?;
+					let rows = crate::database::native::query(
+						&reinhardt::query::Query::select()
+							.columns(["id", "sha256"].map(reinhardt::query::Alias::new))
+							.from(reinhardt::query::Alias::new("channel_attachments"))
+							.and_where(
+								reinhardt::query::Expr::col("thread_id")
+									.eq(reinhardt::query::Expr::value(source_thread)),
+							)
+							.and_where(
+								reinhardt::query::Expr::col("message_id")
+									.eq(reinhardt::query::Expr::value(*message_id)),
+							)
+							.to_string(reinhardt::query::PostgresQueryBuilder),
+					)
+					.fetch_all(&mut **access.tx)
+					.await?;
+					for row in rows {
+						let file_id: Uuid = row.try_get("id")?;
+						let expected_digest: String = row.try_get("sha256")?;
+						if !seen_files.insert(file_id) {
+							continue;
+						}
+						let resolved = aidash_application::external_agent::resolve_material(
+							&mut crate::bootstrap::file_scope(Some(store), &mut access, Some(run)),
+							&metadata,
+							aidash_domain::external_agent::Material::File {
+								file_id,
+								expected_digest,
+							},
+						)
+						.await?;
+						materials.push(resolved);
+					}
+				}
+			}
+			let profile_digest = aidash_domain::registry::rules::digest(&json!([
+				"external-agent-profile",
+				store.deployment.as_str(),
+				tenant,
+				subject,
+			]));
+			let profile_id = profile_digest
+				.strip_prefix("sha256:")
+				.expect("sha256 digest");
+			let output = aidash_application::external_agent::admit_direct_seat(
+				&mut crate::bootstrap::operation_admission_scope(
+					store,
+					&mut access,
+					run,
+					&mut area,
+				),
+				&metadata,
+				aidash_application::external_agent::DirectSeatAdmission {
+					profile_id: profile_id.to_owned(),
+					profile_key: profile_key.clone(),
+					credential_generation,
+					seat: request.seat,
+					key: request.idempotency_key,
+					seconds: store.capabilities.0.operation_seconds,
+					prompt: request.prompt,
+					continue_from_exchange: request.continue_from_exchange,
+					materials,
+					output_prefix: request.output_prefix,
+				},
+			)
+			.await?;
+			let operation_id: Uuid = serde_json::from_value(output["operation_id"].clone())?;
+			let state = output["status"].as_str().unwrap_or("prepared").to_owned();
+			Ok(
+				aidash_application::ports::execution::ExternalAgentSeatJobStatus {
+					operation_id,
+					state,
+					result: output,
+					profile: profile_key,
+					credential_generation,
+					secret_scope,
+				},
+			)
+		}
+		.await;
+		access.finish(result).await
+	}
+
+	pub(crate) async fn poll_external_agent_seat_job(
+		&self,
+		run: &Run,
+		operation_id: Uuid,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatJobStatus> {
+		let mut access = Access::under_lease(&*self.access.read().await).await?;
+		let result: Result<_> = async {
+			use crate::apps::execution::repositories::operations;
+			let area = crate::capabilities::sessions::for_run(&mut access, run).await?;
+			let operation = operations::get(&mut access, operation_id).await?;
+			if operation.run_id != run.id
+				|| operation.area_id != area.id
+				|| operation.kind != aidash_domain::external_agent::TOOL
+				|| operation.principal != access.identity.subject
+			{
+				return Err(Error::Forbidden);
+			}
+			let seat = run.context.external_agent_seat().ok_or(Error::Forbidden)?;
+			let profile = match operation.input.get("profile_key") {
+				Some(value) if !value.is_null() => serde_json::from_value(value.clone())?,
+				_ => aidash_domain::external_agent::AcpProfileKey::new(
+					access.identity.tenant.clone(),
+					access.identity.subject.clone(),
+					seat.harness,
+				)?,
+			};
+			let credential_generation = operation.input["credential_generation"]
+				.as_u64()
+				.unwrap_or(1);
+			let secret_scope = if seat.auth_mode
+				== aidash_domain::external_agent::ExternalAgentAuthMode::ApiKeyGateway
+			{
+				Some(aidash_domain::external_agent::SecretOwnerScope::Tenant)
+			} else {
+				None
+			};
+			let view = aidash_application::external_agent::view(
+				operation.id,
+				&operation.state,
+				&operation.result,
+			);
+			Ok(
+				aidash_application::ports::execution::ExternalAgentSeatJobStatus {
+					operation_id: operation.id,
+					state: operation.state,
+					result: view,
+					profile,
+					credential_generation,
+					secret_scope,
+				},
+			)
+		}
+		.await;
+		access.finish(result).await
+	}
+
+	pub(crate) async fn handle_external_agent_seat_signal(
+		&self,
+		store: &Store,
+		run: &Run,
+		operation_id: Uuid,
+		signal: &aidash_domain::external_agent::ExternalAgentSignal,
+		needs_reconciliation: bool,
+	) -> Result<aidash_application::ports::execution::ExternalAgentSeatHoldOutcome> {
+		use crate::apps::execution::repositories::external_agent_profiles as profiles;
+		use aidash_application::ports::execution::ExternalAgentSeatHoldOutcome;
+		use aidash_domain::external_agent::ExternalAgentSignal;
+
+		let mut access = Access::under_lease(&*self.access.read().await).await?;
+		let result: Result<_> = async {
+			let item_task: Option<Uuid> = crate::database::native::query_scalar::<Option<Uuid>>(
+				&reinhardt::query::Query::select()
+					.column(reinhardt::query::Alias::new("work_queue_item_task_id"))
+					.from(reinhardt::query::Alias::new("tasks"))
+					.and_where(
+						reinhardt::query::Expr::col("id")
+							.eq(reinhardt::query::Expr::value(run.task_id)),
+					)
+					.to_string(reinhardt::query::PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **access.tx)
+			.await?
+			.flatten();
+			if item_task.is_some() {
+				// Work Queue items settle via PR 3's non-destructive ProfileHoldOpened
+				// path inside `work_queues.rs` so healthy sibling Participants survive.
+				return Ok(ExternalAgentSeatHoldOutcome::CompleteWithSignal);
+			}
+			let target = profiles::WaitSubscriptionTarget {
+				run_id: Some(run.id),
+				card_thread_id: None,
+				queue_name: None,
+				item_id: None,
+				attempt: None,
+				participant: None,
+			};
+			if needs_reconciliation {
+				let exchange_id = match signal {
+					ExternalAgentSignal::UnknownDisconnect { exchange_id, .. } => *exchange_id,
+					_ => operation_id,
+				};
+				let detail = match signal {
+					ExternalAgentSignal::UnknownDisconnect { detail, .. } => detail.as_str(),
+					ExternalAgentSignal::AllowanceExhausted { reason, .. } => reason.as_str(),
+					ExternalAgentSignal::RateLimited { reason, .. } => reason.as_str(),
+					ExternalAgentSignal::SignInRequired { .. } => {
+						"Sign in required after prompt queued"
+					}
+					ExternalAgentSignal::ApiKeyRequired { reason, .. }
+					| ExternalAgentSignal::ApiKeyRejected { reason, .. } => reason.as_str(),
+				};
+				let req = profiles::open_reconciliation_request(
+					store,
+					&mut **access.tx,
+					run,
+					operation_id,
+					exchange_id,
+					signal.profile(),
+					detail,
+				)
+				.await?;
+				return Ok(ExternalAgentSeatHoldOutcome::NeedsReconciliation {
+					request_id: req.id,
+				});
+			}
+			match signal {
+				ExternalAgentSignal::SignInRequired {
+					profile,
+					credential_generation,
+				} => match profiles::open_or_join_sign_in(
+					&mut **access.tx,
+					profile,
+					*credential_generation,
+					None,
+					None,
+					target,
+				)
+				.await?
+				{
+					profiles::SignInHoldJoin::StaleGeneration { .. } => {
+						Ok(ExternalAgentSeatHoldOutcome::StaleGeneration)
+					}
+					profiles::SignInHoldJoin::Opened { hold, .. } => {
+						Ok(ExternalAgentSeatHoldOutcome::ProfileHold {
+							hold_id: hold.hold_id,
+							request_id: None,
+						})
+					}
+				},
+				ExternalAgentSignal::ApiKeyRequired {
+					profile,
+					secret_name,
+					reason,
+				} => {
+					let joined = profiles::open_or_join_api_key_hold(
+						&mut **access.tx,
+						profile,
+						secret_name,
+						reason,
+						None,
+						target,
+					)
+					.await?;
+					Ok(ExternalAgentSeatHoldOutcome::ProfileHold {
+						hold_id: joined.hold.hold_id,
+						request_id: None,
+					})
+				}
+				ExternalAgentSignal::AllowanceExhausted {
+					profile,
+					resets_at,
+					reason,
+				} => {
+					let joined = profiles::open_or_join_allowance_outage(
+						&mut **access.tx,
+						profile,
+						*resets_at,
+						reason,
+						run.id,
+						target,
+					)
+					.await?;
+					Ok(ExternalAgentSeatHoldOutcome::AllowanceOutage {
+						hold_id: joined.hold.hold_id,
+						resets_at: joined.hold.resets_at,
+					})
+				}
+				ExternalAgentSignal::ApiKeyRejected { .. }
+				| ExternalAgentSignal::RateLimited { .. }
+				| ExternalAgentSignal::UnknownDisconnect { .. } => {
+					Ok(ExternalAgentSeatHoldOutcome::CompleteWithSignal)
+				}
+			}
 		}
 		.await;
 		access.finish(result).await
@@ -3505,7 +3920,7 @@ pub(crate) struct Guard {
 	remote: Option<Federation>,
 	access: Arc<RwLock<Access>>,
 	run: Run,
-	agent: AgentConfig,
+	target: aidash_application::authorization::execution::guard::AuthorizedRunTarget,
 	/// The Run's Tenant, learned from its authority when the step began.
 	tenancy: aidash_application::tenancy::TenancyScope,
 }
@@ -3539,9 +3954,9 @@ pub(in crate::apps::identity) async fn authorize_guard(
 	run: &RunMetadata,
 	access: &mut Access,
 	read_context: bool,
-) -> Result<AgentConfig> {
+) -> Result<aidash_application::authorization::execution::guard::AuthorizedRunTarget> {
 	let mark = access.call_mark();
-	let result = aidash_application::authorization::execution::guard::authorize(
+	let result = aidash_application::authorization::execution::guard::authorize_target(
 		&mut crate::bootstrap::run_guard_scope(f, access),
 		run,
 		read_context,
@@ -3621,6 +4036,17 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 }
 
 impl Guard {
+	fn internal_agent(&self) -> Result<&AgentConfig> {
+		match &self.target {
+			aidash_application::authorization::execution::guard::AuthorizedRunTarget::Internal(
+				agent,
+			) => Ok(agent),
+			aidash_application::authorization::execution::guard::AuthorizedRunTarget::External(
+				_,
+			) => Err(Error::Forbidden),
+		}
+	}
+
 	/// Never share the step's transaction slot with a cancellable recheck.
 	pub(crate) async fn for_inference_recheck(&self) -> Self {
 		let access = self.access.read().await.for_inference_recheck();
@@ -3629,7 +4055,7 @@ impl Guard {
 			remote: self.remote.clone(),
 			access: Arc::new(RwLock::new(access)),
 			run: self.run.clone(),
-			agent: self.agent.clone(),
+			target: self.target.clone(),
 			tenancy: self.tenancy.clone(),
 		}
 	}
@@ -3672,7 +4098,7 @@ impl Guard {
 			remote: entry.remote.then(|| f.clone()),
 			access: Arc::new(RwLock::new(entry.scope)),
 			run: run.clone(),
-			agent: entry.agent,
+			target: entry.agent,
 		})
 	}
 	pub(crate) async fn mount_task_layer(
@@ -3722,7 +4148,7 @@ impl Guard {
 				self.remote.as_ref(),
 				&self.access,
 				&self.run,
-				&self.agent,
+				&self.target,
 				self.scratch_space_id,
 			),
 		)
@@ -3867,7 +4293,7 @@ impl Guard {
 				.as_ref()
 				.map(|snapshot| AgentConfig::automatic_context(snapshot))
 				.transpose()?;
-			let agent = automatic.as_ref().unwrap_or(&self.agent);
+			let agent = automatic.as_ref().unwrap_or(self.internal_agent()?);
 			let thread_budget = if self.remote.is_some() {
 				budget
 			} else {
@@ -3960,8 +4386,9 @@ impl Guard {
 		content: &Value,
 	) -> Result<()> {
 		self.inference().await?;
-		if self.agent.core_capabilities.skills {
-			let deferred = self.agent.exposure_policy().is_deferred();
+		let internal_agent = self.internal_agent()?;
+		if internal_agent.core_capabilities.skills {
+			let deferred = internal_agent.exposure_policy().is_deferred();
 			let binding = self
 				.run
 				.context
@@ -4144,7 +4571,7 @@ impl Guard {
 				self.remote.is_some(),
 			),
 			&self.run.metadata(),
-			&self.agent,
+			self.internal_agent()?,
 		)
 		.await
 		.map_err(Into::into)
@@ -4185,7 +4612,7 @@ impl Guard {
 		aidash_application::authorization::tools::authorize(
 			&crate::bootstrap::agent_tool_repository(self.remote.as_ref(), &self.access, &self.run),
 			&self.run.metadata(),
-			&self.agent,
+			self.internal_agent()?,
 			call,
 			contract,
 		)

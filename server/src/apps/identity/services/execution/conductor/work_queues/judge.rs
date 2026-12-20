@@ -2939,6 +2939,7 @@ mod tests {
 			model: None,
 			allowance: aidash_domain::subnodes::Allowance::default(),
 			role_prompt: None,
+			external_agent: None,
 		};
 		let spec = |id: &str| aidash_domain::topology::QueueItemSpec {
 			item_id: id.into(),

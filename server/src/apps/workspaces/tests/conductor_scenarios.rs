@@ -20,6 +20,8 @@ use uuid::Uuid;
 // module so it reuses this harness (`super::Scenario`, `super::call`, ...).
 #[path = "conductor_e2e/duty_handoff.rs"]
 mod duty_handoff;
+#[path = "conductor_e2e/external_agent_seats.rs"]
+mod external_agent_seats;
 #[path = "conductor_e2e/playbook_authoring.rs"]
 mod playbook_authoring;
 #[path = "conductor_e2e/playbooks.rs"]
@@ -3454,16 +3456,15 @@ async fn requester_confirms_only_the_exact_graph_edit(
 		}
 		_ => None,
 	});
-	// The exact document passes the request check. Its lone External Agent seat
-	// is then refused by name, since an External Agent works only as a Work
-	// Queue worker (#1384); before, the refusal came only at hand-over.
+	// The exact document passes the request check and applies the lone External
+	// Agent seat directly (ADR 0238 §1, #1414); an altered document is refused.
 	if alter {
 		assert!(scenario.card().await["topology"].is_null(), "{applied:?}");
 	} else {
 		assert!(
-			applied.as_ref().is_some_and(|r| r
-				.to_string()
-				.contains("can only work as a Work Queue worker")),
+			applied
+				.as_ref()
+				.is_some_and(|r| r.get("revision").is_some()),
 			"{applied:?}"
 		);
 	}

@@ -853,6 +853,66 @@ pub struct ExternalAgentFindingsInput {
 	pub evidence: Vec<crate::external_agent::findings::Evidence>,
 }
 
+/// Execution metadata returned for a direct External Agent seat attempt (ADR 0238).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalAgentSeatAttemptContext {
+	/// True when this Task carries a post-delivery `CorrectionRequest`.
+	pub has_correction_request: bool,
+	/// True when this Task belongs to a Work Queue item.
+	pub is_work_queue_item: bool,
+	/// Work Queue item output prefix (e.g. `queues/<queue>/<item_id>`), when applicable.
+	pub output_prefix: Option<String>,
+	/// Isolation scope key (item or request id) guarding session continuation across items.
+	pub continuation_scope: Option<String>,
+	/// Whether cross-Pod session restore is verified for the active Runner mode.
+	pub session_continuation_supported: bool,
+}
+
+/// Request to submit a host-driven ACP turn for a direct External Agent seat (ADR 0238).
+#[derive(Debug, Clone)]
+pub struct ExternalAgentSeatJobRequest {
+	pub seat: aidash_domain::external_agent::ExternalAgentSnapshot,
+	pub idempotency_key: String,
+	pub prompt: String,
+	pub continue_from_exchange: Option<Uuid>,
+	pub input_messages: Vec<Uuid>,
+	/// Optional Task Layer output prefix (e.g. `queues/<queue>/<item_id>`).
+	pub output_prefix: Option<String>,
+}
+
+/// Observed state of a direct External Agent seat ACP Operation (ADR 0238).
+#[derive(Debug, Clone)]
+pub struct ExternalAgentSeatJobStatus {
+	pub operation_id: Uuid,
+	pub state: String,
+	pub result: Value,
+	pub profile: aidash_domain::external_agent::AcpProfileKey,
+	pub credential_generation: u64,
+	pub secret_scope: Option<aidash_domain::external_agent::SecretOwnerScope>,
+}
+
+/// Result of registering a standalone External Agent seat profile hold or reconciliation request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalAgentSeatHoldOutcome {
+	/// The failure was stale against a newer credential generation and may safely retry.
+	StaleGeneration,
+	/// Parked on a Coordinator-owned Sign-In or API-Key hold.
+	ProfileHold {
+		hold_id: Uuid,
+		request_id: Option<Uuid>,
+	},
+	/// Parked on an ADR 0184 shared allowance outage.
+	AllowanceOutage {
+		hold_id: Uuid,
+		resets_at: Option<chrono::DateTime<chrono::Utc>>,
+	},
+	/// Parked on an operation-scoped human reconciliation request.
+	NeedsReconciliation { request_id: Uuid },
+	/// Complete the Task carrying the typed signal (used for Work Queue items
+	/// so PR 3 opens a non-destructive `ProfileHoldOpened` or item hold).
+	CompleteWithSignal,
+}
+
 /// Composition supplies concrete adapters without exposing their framework types.
 /// A native authority owns its policy scope for the complete step, suspends only
 /// around inference, and rechecks before provider output is accepted.
@@ -1054,6 +1114,47 @@ pub trait ExecutionEnvironment: Send + Sync {
 		run: &Run,
 		dependencies: &aidash_domain::context::summary::SummaryDependencies,
 	) -> Result<bool>;
+	/// Inspect attempt metadata governing direct External Agent seat session
+	/// continuation and Task Layer export paths (ADR 0238).
+	async fn external_agent_seat_attempt_context(
+		&self,
+		_run: &Run,
+		_task: &Task,
+	) -> Result<ExternalAgentSeatAttemptContext> {
+		Ok(ExternalAgentSeatAttemptContext::default())
+	}
+	/// Submit a direct External Agent seat ACP job using the Run's admitted
+	/// `RunTarget::ExternalAgent` authority and ADR 0221 `Run Input`s.
+	async fn submit_external_agent_seat_job(
+		&self,
+		_run: &Run,
+		_request: ExternalAgentSeatJobRequest,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		Err(crate::Error::Invalid(
+			"direct External Agent seat execution is unavailable".into(),
+		))
+	}
+	/// Poll an admitted direct External Agent seat ACP job.
+	async fn poll_external_agent_seat_job(
+		&self,
+		_run: &Run,
+		_operation_id: Uuid,
+	) -> Result<ExternalAgentSeatJobStatus> {
+		Err(crate::Error::Invalid(
+			"direct External Agent seat polling is unavailable".into(),
+		))
+	}
+	/// Record or park a typed [`aidash_domain::external_agent::ExternalAgentSignal`]
+	/// raised by a direct External Agent seat turn (ADR 0238).
+	async fn handle_external_agent_seat_signal(
+		&self,
+		_run: &Run,
+		_operation_id: Uuid,
+		_signal: &aidash_domain::external_agent::ExternalAgentSignal,
+		_needs_reconciliation: bool,
+	) -> Result<ExternalAgentSeatHoldOutcome> {
+		Ok(ExternalAgentSeatHoldOutcome::CompleteWithSignal)
+	}
 }
 
 pub mod media;

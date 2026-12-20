@@ -15,10 +15,13 @@ pub async fn grant(
 	run: &RunMetadata,
 ) -> Result<Option<ExecutionGrant>> {
 	let grant = repository.grant(run.id).await?;
-	if let Some(grant) = &grant
-		&& !grant.matches_worker(repository.node_id(), run)
-	{
-		return Err(Error::Forbidden);
+	if let Some(grant) = &grant {
+		let matched = grant.matches_worker(repository.node_id(), run)
+			|| (repository.is_external_agent_seat(run.id).await?
+				&& grant.matches_external_worker(repository.node_id(), run));
+		if !matched {
+			return Err(Error::Forbidden);
+		}
 	}
 	Ok(grant)
 }
@@ -51,7 +54,10 @@ pub async fn inherit_run(scope: &mut dyn ExecutionGrantSession, run: &RunMetadat
 		.optional_grant(run.id)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	if !grant.matches_inherited(&scope.identity(), run) {
+	let matched = grant.matches_inherited(&scope.identity(), run)
+		|| (scope.is_external_agent_seat(run.id).await?
+			&& grant.matches_external_inherited(&scope.identity(), run));
+	if !matched {
 		return Err(Error::NotFound("run unavailable".into()));
 	}
 	scope.set_subjects(grant.subject_chain);
@@ -68,7 +74,10 @@ pub async fn refresh_worker(
 		.optional_grant(run.id)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	if !current.matches_refreshed(node, &scope.identity(), run) {
+	let matched = current.matches_refreshed(node, &scope.identity(), run)
+		|| (scope.is_external_agent_seat(run.id).await?
+			&& current.matches_external_refreshed(&scope.identity(), run));
+	if !matched {
 		return Err(Error::Internal(
 			"execution authority changed; retry boundary".into(),
 		));

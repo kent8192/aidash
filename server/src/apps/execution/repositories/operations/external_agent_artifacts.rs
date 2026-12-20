@@ -20,6 +20,7 @@ pub(super) async fn retain(
 	job: Uuid,
 	max_bytes: u64,
 	files: &[TransferFile],
+	output_prefix: Option<&str>,
 ) -> Result<Value> {
 	let mut paths = BTreeSet::new();
 	if files.len() > 1024
@@ -33,11 +34,27 @@ pub(super) async fn retain(
 			"External Agent artifacts exceed the workspace limits".into(),
 		));
 	}
+	let prefix = output_prefix
+		.map(|p| p.trim_start_matches("/work/").trim_matches('/'))
+		.filter(|p| !p.is_empty());
 	let destinations = files
 		.iter()
 		.map(|file| {
 			validate_path(&file.path)?;
-			let path = format!("external-agent/{job}/{}", file.path);
+			let path = match prefix {
+				Some(prefix) => {
+					if file
+						.path
+						.strip_prefix(prefix)
+						.is_some_and(|rest| rest.starts_with('/'))
+					{
+						file.path.clone()
+					} else {
+						format!("{prefix}/{}", file.path)
+					}
+				}
+				None => format!("external-agent/{job}/{}", file.path),
+			};
 			validate_path(&path)?;
 			Ok::<_, Error>(path)
 		})

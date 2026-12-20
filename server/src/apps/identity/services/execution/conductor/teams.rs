@@ -76,6 +76,8 @@ pub(crate) struct Member {
 	/// it receives a notice. A settled team completes such members (ADR 0195).
 	#[serde(default)]
 	pub(super) returned: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(super) external_agent: Option<aidash_domain::external_agent::ExternalAgentSnapshot>,
 }
 
 async fn record_work(
@@ -379,7 +381,7 @@ pub(super) fn conduct<'a>(
 	run: &'a Run,
 	task: &'a Task,
 	doc: Topology,
-	team: BTreeMap<String, Team>,
+	team: BTreeMap<String, SeatSpec>,
 	op: &'a str,
 	input: &'a Value,
 	key: &'a str,
@@ -406,7 +408,7 @@ async fn conduct_inner(
 	run: &Run,
 	task: &Task,
 	doc: Topology,
-	team: BTreeMap<String, Team>,
+	team: BTreeMap<String, SeatSpec>,
 	op: &str,
 	input: &Value,
 	key: &str,
@@ -416,10 +418,10 @@ async fn conduct_inner(
 	// A document names a model only as id@version. A Participant on the Card's
 	// model runs with the Card's reasoning effort, so a Duty's chosen effort
 	// still reaches its worker (#1384).
-	let team: BTreeMap<String, Team> = team
+	let team: BTreeMap<String, SeatSpec> = team
 		.into_iter()
 		.map(|(id, mut t)| {
-			if let (Some(model), Some(card)) = (t.model.as_mut(), task.task_model.as_ref())
+			if let (Some(model), Some(card)) = (t.model_mut(), task.task_model.as_ref())
 				&& model.model == card.model
 			{
 				model.reasoning_effort = card.reasoning_effort;
@@ -486,10 +488,11 @@ async fn conduct_inner(
 					// remote Conductor's sources are checked at its own Home.
 					if member.run.is_some() || run.is_local(f.config.deployment.as_str()) {
 						let worker_task = goals::task(&mut **access.tx, member.task, false).await?;
-						super::require_handoff_reads(
+						super::require_handoff_reads_for(
 							access,
 							&run.metadata(),
 							&member.agent,
+							member.external_agent.is_some(),
 							&node,
 							&worker_task,
 						)
@@ -571,12 +574,13 @@ async fn conduct_inner(
 				(
 					id.clone(),
 					ParticipantBinding {
-						agent: t.agent.clone(),
-						model: t.model.clone(),
-						allowance: t.allowance.clone(),
+						agent: t.entry().clone(),
+						model: t.model().cloned(),
+						allowance: t.allowance(),
 						role_prompt: run.context.role_prompt.as_ref().map(|p| {
 							RolePrompt::new(p.requester(), participant_position(&doc, id))
 						}),
+						external_agent: t.external_snapshot(id, (revision + 1) as u64),
 					},
 				)
 			})
@@ -584,10 +588,8 @@ async fn conduct_inner(
 	let participants: BTreeMap<_, _> = team
 		.values()
 		.map(|t| {
-			(
-				format!("{}@{}", t.agent.id, t.agent.version),
-				t.agent.clone(),
-			)
+			let entry = t.entry();
+			(format!("{}@{}", entry.id, entry.version), entry.clone())
 		})
 		.collect();
 	let mut runtime = Runtime::default();
@@ -670,7 +672,7 @@ async fn conduct_inner(
 					for (id, member) in &runtime.members {
 						if let Some(run_id) = member.run
 							&& team.get(id).is_some_and(|new| {
-								new.agent == member.agent && new.model == member.model
+								new.entry() == &member.agent && new.model() == member.model.as_ref()
 							}) {
 							let old = RunInput::queue_receiver(&mut **management.access.tx, run_id)
 								.await?;
@@ -692,10 +694,9 @@ async fn conduct_inner(
 				let referenced = work_queues::referenced_member_ids(&runtime);
 				let mut removed = Vec::new();
 				for (id, member) in &runtime.members {
-					if team
-						.get(id)
-						.is_some_and(|new| new.agent == member.agent && new.model == member.model)
-					{
+					if team.get(id).is_some_and(|new| {
+						new.entry() == &member.agent && new.model() == member.model.as_ref()
+					}) {
 						continue;
 					}
 					if runtime.work.unfinished(id)
@@ -835,7 +836,7 @@ async fn conduct_inner(
 		}
 	}
 	for (id, t) in &team {
-		next_allowances.insert(id.clone(), t.allowance.clone());
+		next_allowances.insert(id.clone(), t.allowance());
 	}
 	runtime.allowances = next_allowances;
 	let mut next_models = BTreeMap::new();
@@ -845,7 +846,7 @@ async fn conduct_inner(
 		}
 	}
 	for (id, t) in &team {
-		if let Some(model) = &t.model {
+		if let Some(model) = t.model() {
 			next_models.insert(id.clone(), model.clone());
 		}
 	}
@@ -872,9 +873,10 @@ async fn conduct_inner(
 		if let Some(mut m) = runtime
 			.members
 			.remove(&id)
-			.filter(|m| m.agent == t.agent && m.model == t.model)
+			.filter(|m| &m.agent == t.entry() && m.model.as_ref() == t.model())
 		{
-			m.allowance = t.allowance;
+			m.allowance = t.allowance();
+			m.external_agent = t.external_snapshot(&id, (revision + 1) as u64);
 			if !restarted.is_empty() {
 				members.insert(id, m);
 				continue;
@@ -889,31 +891,37 @@ async fn conduct_inner(
 			members.insert(id, m);
 			continue;
 		}
-		// An External Agent works only as a Work Queue worker. A hand-over to a
-		// member seat goes through the recipient read check, which an External
-		// Agent's subject never passes, so it is refused by name here (#1384).
-		if t.external {
-			return Err(Error::Refused(format!(
-				"{id} is an External Agent, which can only work as a Work Queue worker. Put it in a Work Queue or name an Agent."
-			)));
-		}
 		management.access.subjects = subjects.clone();
+		let external_snapshot = t.external_snapshot(&id, (revision + 1) as u64);
 		let instruction = format!(
 			"Your Participant id is {id}.\nUse ask for a declared question, pass to hand work on, and work_return to answer. Your Topology is {document}."
 		);
-		let (child, agent) = management
-			.task_for(
-				subnode.as_ref().ok_or(Error::Forbidden)?,
-				&t.agent,
-				&run.metadata(),
-				&format!("{key}:{id}"),
-				&id,
-				&instruction,
-				None,
-				t.model.clone(),
-				None,
-			)
-			.await?;
+		let (child, agent) = if let Some(snapshot) = external_snapshot.as_ref() {
+			management
+				.task_for_external(
+					subnode.as_ref().ok_or(Error::Forbidden)?,
+					snapshot,
+					&run.metadata(),
+					&format!("{key}:{id}"),
+					&id,
+					&instruction,
+				)
+				.await?
+		} else {
+			management
+				.task_for(
+					subnode.as_ref().ok_or(Error::Forbidden)?,
+					t.entry(),
+					&run.metadata(),
+					&format!("{key}:{id}"),
+					&id,
+					&instruction,
+					None,
+					t.model().cloned(),
+					None,
+				)
+				.await?
+		};
 		if let Some(&old) = replaced.get(&id)
 			&& old != child
 		{
@@ -960,11 +968,12 @@ async fn conduct_inner(
 				run: receiver,
 				pending: vec![],
 				agent,
-				model: t.model,
+				model: t.model().cloned(),
 				receives_node_inputs: false,
-				allowance: t.allowance,
+				allowance: t.allowance(),
 				role_prompt,
 				returned: false,
+				external_agent: external_snapshot,
 			},
 		);
 	}
@@ -4407,6 +4416,7 @@ mod tests {
 			model: None,
 			role_prompt: None,
 			returned: false,
+			external_agent: None,
 		}
 	}
 
@@ -4486,6 +4496,7 @@ mod tests {
 				attempts: 1,
 				wait_reason: Some("Waiting for answer from expert".into()),
 				role_prompt: None,
+				external_agent: None,
 			},
 		);
 		exec1.open_requests.push(OpenRequest {

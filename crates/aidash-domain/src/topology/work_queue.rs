@@ -640,6 +640,9 @@ pub struct WorkQueueSummary {
 	pub sign_in_hold: Option<SignInHold>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub outage_hold: Option<SharedOutageHold>,
+	/// Active generation-scoped profile holds across profiles and hold kinds (ADR 0238).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub profile_holds: Vec<ProfileHoldRecord>,
 	pub items: Vec<ManifestEntry>,
 }
 
@@ -1307,6 +1310,7 @@ impl WorkQueueState {
 			circuit_broken: self.circuit_breaker.tripped,
 			sign_in_hold: self.sign_in_hold.clone(),
 			outage_hold: self.outage_hold.clone(),
+			profile_holds: self.profile_holds.clone(),
 			items,
 		}
 	}

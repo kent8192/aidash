@@ -365,7 +365,6 @@ async fn mark_waits_ready(
 }
 
 /// Returns the profile's current `credential_generation` (defaulting to `1`).
-#[allow(dead_code)] // Consumed by direct-seat job dispatch in PR 4.
 pub(crate) async fn current_credential_generation(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -984,7 +983,6 @@ pub(crate) async fn resolve_allowance_outage(
 
 /// Open a person-owned `HumanRequest` offering `ReconciliationChoice` for an
 /// uncertain External Agent Operation (ADR 0238 §4).
-#[allow(dead_code)] // Consumed by direct-seat uncertain-operation handling in PR 4.
 pub(crate) async fn open_reconciliation_request(
 	store: &Store,
 	tx: &mut dyn TransactionExecutor,

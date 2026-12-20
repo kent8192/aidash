@@ -2069,6 +2069,232 @@ impl Store {
 			.await?;
 		Ok(claimed)
 	}
+
+	/// Claim a Task directly for a `kind = "external_agent"` seat without an
+	/// internal `BindingSnapshot` or Aidash model (ADR 0238 §1).
+	pub(crate) async fn claim_external_in(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		task: &Task,
+		revision: i64,
+		owner: &str,
+		entry: &Entry,
+		seat: &aidash_domain::external_agent::ExternalAgentSnapshot,
+	) -> Result<Task> {
+		let id = task.id;
+		let locked = finalization::task(tx, id).await?;
+		if locked.thread_id != task.thread_id
+			|| locked.revision != revision
+			|| locked.status != TaskStatus::Open
+		{
+			return Err(Error::Conflict(
+				"task already claimed, revision changed, or dependencies are incomplete".into(),
+			));
+		}
+		super::node_cancellations::require_task_open(&mut **tx, id).await?;
+		finalization::runs(tx, id).await?;
+		let task = &locked;
+		let mut requirements: Search =
+			aidash_domain::deliverable::search_requirements(&task.requirements)?;
+		requirements.kind = Some("external_agent".into());
+		if !requirements.matches(entry) {
+			return Err(Error::Invalid(
+				"external_agent does not satisfy task requirements".into(),
+			));
+		}
+		let claimed: Task = aidash_server::database::query_as(
+			&Query::update()
+				.table(Alias::new("tasks"))
+				.value_expr(Alias::new("status"), Expr::cust("'CLAIMED'"))
+				.value_expr(
+					Alias::new("owner"),
+					SimpleExpr::CustomWithExpr(
+						"(?)".to_owned(),
+						vec![Expr::value(owner.to_owned()).into()],
+					),
+				)
+				.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
+				.and_where(SimpleExpr::CustomWithExpr(
+					"(id = ? AND revision = ? AND status = 'OPEN' AND NOT EXISTS(SELECT 1 FROM delegations AS d WHERE d.task_id = tasks.id AND (d.agent_id <> ? OR d.agent_version <> ?)) AND NOT EXISTS(SELECT 1 FROM tasks AS d WHERE d.id = ANY(tasks.dependencies) AND d.status <> 'COMPLETED'))".to_owned(),
+					vec![
+						Expr::value(id).into(),
+						Expr::value(revision).into(),
+						Expr::value(entry.id.clone()).into(),
+						Expr::value(entry.version.clone()).into(),
+					],
+				))
+				.returning_all()
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(&mut **tx)
+		.await?
+		.ok_or_else(|| {
+			Error::Conflict(
+				"task already claimed, revision changed, or dependencies are incomplete".into(),
+			)
+		})?;
+		let node = Self::thread_node_in(tx, claimed.thread_id).await?;
+		let node_name = node.as_str().to_owned();
+		let address = self.deployment.node(node);
+		let tenant: String = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("threads"))
+				.and_where(Expr::col("id").eq(Expr::value(claimed.thread_id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **tx)
+		.await?;
+		aidash_application::usage::require(
+			self.admission.as_ref(),
+			&tenant,
+			aidash_application::usage::Work::Run,
+		)
+		.await?;
+		let mut standing = crate::apps::identity::repositories::standing_instructions::standing(
+			&mut **tx, &tenant, &node_name,
+		)
+		.await?;
+		if let Some(duty) =
+			crate::apps::workspaces::repositories::duties::brief_of_task(&mut **tx, &tenant, id)
+				.await?
+		{
+			standing.duty = duty;
+		}
+		let sql = Query::select()
+			.expr(Expr::cust("context->'role_prompt'"))
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("task_id").eq(Expr::value(id)))
+			.and_where(Expr::cust("context ? 'role_prompt'"))
+			.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+			.limit(1)
+			.to_string(PostgresQueryBuilder);
+		let parked_role_prompt = crate::database::native::query_scalar::<serde_json::Value>(&sql)
+			.scalar_optional(&mut **tx)
+			.await?
+			.and_then(|value| {
+				serde_json::from_value::<aidash_domain::role_prompts::Pinned>(value).ok()
+			});
+		let mut context = crate::context::Context::admitted_external_agent(seat.clone(), standing);
+		context.role_prompt = parked_role_prompt;
+		let run_uuid = Uuid::new_v4();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(Alias::new("task_executions"))
+				.columns([
+					Alias::new("id"),
+					Alias::new("task_id"),
+					Alias::new("thread_id"),
+					Alias::new("home_node"),
+					Alias::new("node"),
+					Alias::new("agent_id"),
+					Alias::new("agent_version"),
+					Alias::new("context"),
+					Alias::new("tenant"),
+				])
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run_uuid))
+						.expr(Expr::value(id))
+						.expr(Expr::value(claimed.thread_id))
+						.expr(Expr::value(address.to_string()))
+						.expr(Expr::value(address.node.as_str().to_owned()))
+						.expr(Expr::value(entry.id.clone()))
+						.expr(Expr::value(entry.version.clone()))
+						.expr(Expr::value(serde_json::to_value(&context)?))
+						.expr(crate::database::scope::tenant_of(
+							"threads",
+							"id",
+							claimed.thread_id,
+						))
+						.to_owned(),
+				)
+				.on_conflict(
+					OnConflict::columns([Alias::new("home_node"), Alias::new("task_id")])
+						.do_nothing()
+						.to_owned(),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?;
+		let run_id: Uuid = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("id"))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("home_node").eq(Expr::value(address.to_string())))
+				.and_where(Expr::col("task_id").eq(Expr::value(id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **tx)
+		.await?;
+		{
+			use aidash_domain::provenance::{Audience, Content, ContentKind, Publication};
+			let producer: Option<Uuid> = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("source_run_id"))
+					.from(Alias::new("authorization_task_origins"))
+					.and_where(Expr::col("task_id").eq(Expr::value(claimed.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?;
+			let work_queue_item: Option<Uuid> =
+				crate::database::native::query_scalar::<Option<Uuid>>(
+					&Query::select()
+						.column(Alias::new("work_queue_item_task_id"))
+						.from(Alias::new("tasks"))
+						.and_where(Expr::col("id").eq(Expr::value(claimed.id)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+				.flatten();
+			let subnode_handoff_id: Option<Uuid> = if let Some(giver) = producer {
+				crate::database::native::query_scalar(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("subnodes"))
+						.and_where(Expr::col("thread_id").eq(Expr::value(claimed.thread_id)))
+						.and_where(Expr::col("creator_run_id").eq(Expr::value(giver)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+			} else {
+				None
+			};
+			let (audience, subnode_handoff) = match subnode_handoff_id {
+				Some(subnode_id) => (
+					match work_queue_item {
+						Some(item) => Audience::Item(item),
+						None => Audience::Subnode(subnode_id),
+					},
+					true,
+				),
+				None => (Audience::Run(run_id), false),
+			};
+			crate::apps::identity::services::run_inputs::publish(
+				&mut **tx,
+				claimed.thread_id,
+				&Publication {
+					content: Content::new(ContentKind::Task, claimed.id),
+					producer,
+					audience,
+					subnode_handoff,
+				},
+			)
+			.await?;
+			let audiences =
+				crate::apps::identity::services::run_inputs::audiences_of(&mut **tx, run_id)
+					.await?;
+			crate::apps::identity::services::run_inputs::admit(&mut **tx, run_id, &audiences)
+				.await?;
+		}
+		self.event(tx, Some(claimed.thread_id), "task.claimed", json!(claimed))
+			.await?;
+		Ok(claimed)
+	}
 	pub async fn transition(
 		&self,
 		scope: &TenancyScope,

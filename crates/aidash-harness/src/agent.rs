@@ -1773,6 +1773,12 @@ impl<'a> Executor<'a> {
 			.catalog()
 			.get_for_run(&*run, &run.agent_id, &run.agent_version)
 			.await?;
+		if let Some(seat) = run.context.external_agent_seat.clone() {
+			return Box::pin(
+				self.advance_external_agent_seat(run, token, guard, &*home, &entry, &seat),
+			)
+			.await;
+		}
 		let agent = self.environment.agent(&entry)?;
 		// Separate phase poll frames to keep typed execution within the default worker stack.
 		match run.state.clone() {
@@ -6100,6 +6106,7 @@ mod cache;
 mod completion;
 mod duty_script;
 mod external_agent;
+mod external_agent_seat;
 mod independent_reading;
 mod mcp;
 mod media_history;

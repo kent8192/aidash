@@ -15,7 +15,8 @@ use aidash_domain::{
 	RunControl, RunMetadata,
 	capabilities::operations::reconciliation::Snapshot,
 	external_agent::{
-		AcpProfileMode, ClaudeAuthMode, Delegation, Harness, JOBS_PATH, TOOL, permission,
+		AcpProfileKey, AcpProfileMode, ClaudeAuthMode, Delegation, ExternalAgentAuthorizationBasis,
+		ExternalAgentSnapshot, Harness, JOBS_PATH, TOOL, permission,
 	},
 	registry::rules::digest,
 	tenant_secrets::UNAVAILABLE,
@@ -178,6 +179,168 @@ pub async fn admit<O: Send>(
 			epoch,
 			input: json!({"profile_id":profile, "job":job, "delegation":input, "materials":materials,
 				"delegation_id":delegation_id.unwrap_or(id), "continuation_of":delegation.continue_from_exchange}),
+		})
+		.await?;
+	scope.result(&operation, 0).await
+}
+
+/// Request parameters for admitting a direct External Agent seat ACP job without
+/// a wrapper Aidash LLM or `external_agent_delegate` tool permission (ADR 0238).
+pub struct DirectSeatAdmission {
+	pub profile_id: String,
+	pub profile_key: AcpProfileKey,
+	pub credential_generation: u64,
+	pub seat: ExternalAgentSnapshot,
+	pub key: String,
+	pub seconds: u64,
+	pub prompt: String,
+	pub continue_from_exchange: Option<Uuid>,
+	pub materials: Vec<ResolvedMaterial>,
+	pub output_prefix: Option<String>,
+}
+
+/// Admit a direct `RunTarget::ExternalAgent` ACP operation (ADR 0238 §1).
+pub async fn admit_direct_seat<O: Send>(
+	scope: &mut dyn OperationAdmissionScope<O>,
+	run: &RunMetadata,
+	request: DirectSeatAdmission,
+) -> Result<Value> {
+	request.profile_key.validate()?;
+	if request.prompt.trim().is_empty() {
+		return Err(Error::Invalid(
+			"External Agent seat requires a non-empty prompt".into(),
+		));
+	}
+	let fingerprint = digest(&json!([
+		TOOL,
+		"direct_seat",
+		run.id,
+		request.profile_id,
+		request.seat,
+		request.prompt,
+		request.continue_from_exchange,
+		request.materials,
+		request.output_prefix,
+	]));
+	if let Some((previous, expected)) = scope.previous(&request.key).await? {
+		if expected != fingerprint {
+			return Err(Error::Conflict("IDEMPOTENCY_CONFLICT".into()));
+		}
+		return scope.result(&previous, 0).await;
+	}
+	if !scope.limits().admission || run.phase.is_terminal() || run.control != RunControl::Active {
+		return Err(Error::Conflict(
+			"External Agent seat requires an active Run".into(),
+		));
+	}
+	let continuation = match request.continue_from_exchange {
+		Some(exchange) => Some(
+			scope
+				.external_agent_continuation(exchange, &request.profile_id, &request.seat.harness)
+				.await?,
+		),
+		None => None,
+	};
+	let mut materials = Vec::new();
+	let (delegation_id, session, model) = if let Some(prior) = continuation {
+		for prior in prior.materials {
+			let current = scope.resolve_external_material(prior.source).await?;
+			if current.file.digest != prior.file.digest || current.file.size != prior.file.size {
+				return Err(Error::Conflict("FILE_CHANGED".into()));
+			}
+			materials.push(ResolvedMaterial {
+				source: current.source,
+				file: prior.file,
+			});
+		}
+		(
+			Some(prior.delegation_id),
+			Some(prior.session),
+			request.seat.model.clone().or(prior.model),
+		)
+	} else {
+		(None, None, request.seat.model.clone())
+	};
+	let inherited_count = materials.len();
+	for material in request.materials {
+		if materials[..inherited_count]
+			.iter()
+			.all(|previous| previous.source != material.source)
+		{
+			materials.push(material);
+		}
+	}
+	let mut paths = std::collections::BTreeSet::new();
+	let limits = scope.limits();
+	if materials.len() > 1024
+		|| materials
+			.iter()
+			.any(|material| !paths.insert(&material.file.path))
+		|| materials
+			.iter()
+			.try_fold(0u64, |total, material| {
+				total.checked_add(material.file.size)
+			})
+			.is_none_or(|size| size > limits.working_bytes.min(1 << 30))
+	{
+		return Err(Error::Invalid(
+			"External Agent material selection exceeds the workspace limits or repeats a file"
+				.into(),
+		));
+	}
+	let mut prompt = request.prompt;
+	if let Some(guidance) = request
+		.seat
+		.guidance
+		.as_deref()
+		.filter(|g| !g.trim().is_empty())
+	{
+		prompt.push_str("\n\nSeat guidance:\n");
+		prompt.push_str(guidance);
+	}
+	if !materials.is_empty() {
+		prompt.push_str(
+			"\n\nThe admitted inputs are available at these paths relative to your working directory:",
+		);
+		for material in &materials {
+			prompt.push_str("\n- ");
+			prompt.push_str(&material.file.path);
+		}
+	}
+	let mut job = json!({
+		"harness": request.seat.harness,
+		"timeout_seconds": request.seconds.clamp(1, 3600),
+		"request": {"operation": "prompt", "text": prompt, "model": model}
+	});
+	if let Some(session) = session {
+		job["request"]["session"] = json!(session);
+	}
+	if serde_json::to_vec(&job)?.len() > 1024 * 1024 {
+		return Err(Error::Invalid(
+			"External Agent job exceeds the Runner limit".into(),
+		));
+	}
+	scope.admit_sandboxed_tool().await?;
+	let id = scope.operation_id();
+	let epoch = scope.area().epoch;
+	let operation = scope
+		.accept(AcceptedOperation {
+			id,
+			key: request.key,
+			digest: fingerprint,
+			kind: TOOL.into(),
+			epoch,
+			input: json!({
+				"profile_id": request.profile_id,
+				"profile_key": request.profile_key,
+				"credential_generation": request.credential_generation,
+				"authorization_basis": request.seat.authorization,
+				"job": job,
+				"materials": materials,
+				"delegation_id": delegation_id.unwrap_or(id),
+				"continuation_of": request.continue_from_exchange,
+				"output_prefix": request.output_prefix,
+			}),
 		})
 		.await?;
 	scope.result(&operation, 0).await
@@ -449,10 +612,28 @@ pub(super) async fn authorize_scope(
 	}
 	let cancelling = loaded.operation.cancelling(scope.limits(), &loaded.run);
 	if !cancelling {
-		if !scope.configuration().await?.permits(TOOL) {
+		let requested_basis = match loaded.operation.input.get("authorization_basis") {
+			Some(value) if !value.is_null() => {
+				serde_json::from_value::<ExternalAgentAuthorizationBasis>(value.clone())
+					.map_err(|_| Error::Forbidden)?
+			}
+			_ => ExternalAgentAuthorizationBasis::ToolDelegation,
+		};
+		let actual_basis = scope.external_agent_authorization_basis().await?;
+		if requested_basis != actual_basis {
 			return Err(Error::Forbidden);
 		}
-		scope.require_builtin(TOOL).await?;
+		match actual_basis {
+			ExternalAgentAuthorizationBasis::ToolDelegation => {
+				if !scope.configuration().await?.permits(TOOL) {
+					return Err(Error::Forbidden);
+				}
+				scope.require_builtin(TOOL).await?;
+			}
+			ExternalAgentAuthorizationBasis::DirectSeat { .. } => {
+				scope.require_external_agent_seat().await?;
+			}
+		}
 	}
 	Ok(Some((loaded, cancelling)))
 }

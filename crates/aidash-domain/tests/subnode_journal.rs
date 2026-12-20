@@ -1193,6 +1193,7 @@ proptest! {
 				participant: "d".into(),
 				task: p_task,
 				run: Some(p_run),
+				external_agent: None,
 			});
 			item_runs.push((p_run, p_task));
 		}
@@ -1257,6 +1258,7 @@ proptest! {
 				participant: "d".into(),
 				task: p_task,
 				run: Some(p_run),
+				external_agent: None,
 			});
 			runs.push((p_run, p_task));
 		}
@@ -1422,6 +1424,7 @@ fn bind_seat(name: &str, task: Uuid, run: Uuid) -> Change {
 		participant: name.into(),
 		task,
 		run: Some(run),
+		external_agent: None,
 	}
 }
 
@@ -1696,6 +1699,7 @@ fn waiting_for_reply_survives_run_end_for_team_member_and_item_participant() {
 			participant: "d".into(),
 			task: pt,
 			run: Some(pr1),
+			external_agent: None,
 		},
 	);
 	let mut exec = topology::work_queue::execution::ItemExecution::new(

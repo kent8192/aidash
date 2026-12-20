@@ -617,6 +617,7 @@ fn profile_hold_events_do_not_cancel_healthy_siblings_and_fence_stale_releases()
 			participant: "d".into(),
 			task: ext_worker,
 			run: Some(ext_run),
+			external_agent: None,
 		},
 	));
 	events.push(accept(
