@@ -1676,7 +1676,7 @@ pub(crate) async fn purge_space(
 		.request(
 			"POST",
 			"/v3/legacy-spaces/purge",
-			Some(&serde_json::json!({"scratch_space_id":space})),
+			Some(&aidash_application::ports::capabilities::runner::legacy_purge(space)),
 		)
 		.await?;
 	if reply["deleted"] != true {

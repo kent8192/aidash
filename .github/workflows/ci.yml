@@ -564,6 +564,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends poppler-utils libreoffice-writer libreoffice-impress libreoffice-calc python3-uno
       - run: python3 -m pytest -q runner
+      - name: Publish staged files across separate tmpfs mounts
+        run: |
+          root=$(mktemp -d)
+          export AIDASH_TEST_EXDEV_STAGING_DIR="$root/state"
+          export AIDASH_TEST_EXDEV_TARGET_DIR="$root/scratch"
+          mkdir "$root/state" "$root/scratch"
+          cleanup() {
+            for dir in "$root/scratch" "$root/state"; do
+              if mountpoint -q "$dir"; then sudo umount "$dir"; fi
+            done
+            rmdir "$root/scratch" "$root/state" "$root"
+          }
+          trap cleanup EXIT
+          sudo mount -t tmpfs -o size=8M,mode=1777 tmpfs "$root/state"
+          sudo mount -t tmpfs -o size=1M,mode=1777 tmpfs "$root/scratch"
+          python3 -m pytest -q runner/test_files_v2.py::test_real_cross_mount_publish
       - name: Build and exercise the External Agent OAuth sign-in worker
         run: |
           docker build -f runner/acp.Dockerfile -t aidash-acp-smoke .

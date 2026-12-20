@@ -463,7 +463,7 @@ pub(crate) async fn reconcile(
 		} else {
 			serde_json::from_value(operation.input["materials"].clone())?
 		};
-		let mut body = json!({"operation_id":id,"profile_id":operation.input["profile_id"],"job":operation.input["job"]});
+		let mut body = crate::ports::capabilities::runner::external_job(id, &operation.input);
 		if operation.input["job"]["request"]["operation"] == "prompt"
 			&& let Some(wait) = scope.external_agent_permission_wait_seconds()
 		{
@@ -816,4 +816,22 @@ async fn acknowledge(scope: &mut dyn OperationReconciliationScope, job: Uuid) ->
 		));
 	}
 	Ok(())
+}
+
+#[test]
+fn runner_accepts_external_job() {
+	let cases: Value = serde_json::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../../runner/fixtures/runner-responses.json"
+	)))
+	.unwrap();
+	let case = cases
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|v| v["path"] == JOBS_PATH)
+		.unwrap();
+	let observation: Observation = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
+	assert!(matches!(observation.state, State::Accepted));
+	assert_eq!(observation.operation_id, Some(Uuid::from_u128(14)));
 }

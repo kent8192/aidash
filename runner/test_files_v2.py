@@ -533,3 +533,44 @@ def test_patch_delete_only_flag_rejects_adds_and_updates(tmp_path):
             'patch': '*** Begin Patch\n*** Delete File: a.txt\n*** Add File: b.txt\n+x\n*** End Patch',
         })
     assert (scratch / 'a.txt').read_text() == 'hello\n'
+
+
+@pytest.mark.skipif(not any(os.getenv(f'AIDASH_TEST_EXDEV_{key}_DIR') for key in ('STAGING', 'TARGET')),
+                    reason='requires separate tmpfs mounts with a 1 MiB target')
+def test_real_cross_mount_publish():
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with (TemporaryDirectory(dir=os.environ['AIDASH_TEST_EXDEV_STAGING_DIR']) as staging,
+          TemporaryDirectory(dir=os.environ['AIDASH_TEST_EXDEV_TARGET_DIR']) as scratch):
+        state, root = Path(staging), Path(scratch)
+        assert state.stat().st_dev != root.stat().st_dev
+        target = root / 'book'
+        target.write_bytes(b'old')
+        probe = state / 'probe'
+        probe.touch()
+        with pytest.raises(OSError) as error:
+            probe.replace(root / 'probe')
+        assert error.value.errno == errno.EXDEV
+
+        service = FileService(root, state)
+        data = b'x' * (512 << 10)
+        request = dict(run_id='r', path='book', data=base64.b64encode(data).decode(),
+                       offset=0, final=True)
+        filler = root / 'filler'
+        filler.write_bytes(b'y' * (768 << 10))
+        with pytest.raises(OSError) as error:
+            service.write(request)
+        assert error.value.errno == errno.ENOSPC
+        filler.unlink()
+        assert target.read_bytes() == b'old'
+        assert list(root.iterdir()) == [target]
+        staged, = state.glob('*.tmp')
+        assert staged.read_bytes() == data
+
+        with target.open('rb') as previous:
+            assert service.write(request) == {'size': len(data)}
+            assert previous.read() == b'old'
+        assert target.read_bytes() == data
+        assert list(root.iterdir()) == [target]
+        assert not list(state.glob('*.tmp'))

@@ -91,3 +91,21 @@ impl PodUsageRepository for Repository<'_> {
 		Ok(())
 	}
 }
+
+#[test]
+fn runner_response_fixture() {
+	let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(
+		env!("CARGO_MANIFEST_DIR"),
+		"/../runner/fixtures/runner-responses.json"
+	)))
+	.unwrap();
+	let case = cases
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|v| v["path"] == "/v1/allocations/receipts")
+		.unwrap();
+	let reply: Page = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
+	assert_eq!(reply.receipts[0].runner_instance, reply.instance);
+	assert_eq!(reply.pending_evidence, 0);
+}
