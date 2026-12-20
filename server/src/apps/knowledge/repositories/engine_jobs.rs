@@ -864,7 +864,7 @@ impl Claimed<'_> {
 		if let Some(duty) = self.duty {
 			let access = lease.access().ok_or(Error::Forbidden)?;
 			let node = access.thread_node(self.bank.thread).await?;
-			match memory_learning::authorize_duty(self.store, access, &node, duty).await {
+			match memory_learning::duty_authority(self.store, access, &node, duty).await {
 				Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
 					return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
 				}
@@ -1046,7 +1046,7 @@ async fn execute(
 			// Keyword neighbors remain available without a second paid route.
 			policy.embedding = None;
 		}
-		let models = if let Some(duty) = duty {
+		let mut models = if let Some(duty) = duty {
 			let access = lease.access().ok_or(Error::Forbidden)?;
 			let node = access.thread_node(bank.thread).await?;
 			let duty = match memory_learning::authorize_duty(store, access, &node, duty).await {
@@ -1090,6 +1090,9 @@ async fn execute(
 			)
 			.await?
 		};
+		if matches!(input, Input::Observation { .. } | Input::ManagedObservation { .. }) {
+			models.allow_refreshed_observation_sources();
+		}
 		let engine = aidash_application::memory::Engine {
 			provider,
 			policy: &policy,

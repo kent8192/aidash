@@ -395,7 +395,7 @@ class TaskPods:
         report = self.watch.report(boot, after, now)
         # The server polls every 10 s while it holds the leases. Its poll keeps
         # the in-Pod exec fence of every Pod it saw open for one lease.
-        self.renew(report['snapshot']['pods'], now)
+        self.renew(report['snapshot']['pods'], min(now, report['observed_at']))
         return report
 
     def observe_uid(self, binding, uid):

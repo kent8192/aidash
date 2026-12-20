@@ -204,14 +204,9 @@ async fn context(
 	// to see it Running in its prepared step (#1731), not here, where the
 	// caller holds the Scratch Space.
 	crate::apps::execution::repositories::task_pods::outbox::wake();
-	let authority = ScratchAuthority::new(store.clone(), policy.clone());
-	let credential = authority.credential(tenant, space.id, run).await?;
-	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
-	// use goes on (ADR 0163).
-	let browser_credential = authority
-		.browser_credential(tenant, space.id, run)
-		.await
-		.unwrap_or_default();
+	let credential = ScratchAuthority::new(store.clone(), policy.clone())
+		.credential(tenant, space.id, run)
+		.await?;
 	let runner =
 		crate::apps::execution::repositories::task_pods::bound_runner(store, tenant, binding)
 			.await?;
@@ -237,8 +232,30 @@ async fn context(
 		runtime,
 		settings,
 		credential: Some(EgressCredential(credential)),
-		browser_credential,
+		// Only the Agent Browser needs one; `browser_credential` adds it (#1822).
+		browser_credential: String::new(),
 	})
+}
+
+/// The Agent Browser credential for `run` in the Pod's Scratch Space. Empty when
+/// none can be issued: browser tools then refuse and every other Pod use goes
+/// on (ADR 0163).
+pub(crate) async fn browser_credential(
+	store: &Store,
+	tenant: &str,
+	pod: &PodContext,
+	run: Uuid,
+) -> String {
+	let Ok(space) = pod.scratch_space_id().parse::<Uuid>() else {
+		return String::new();
+	};
+	let Ok(policy) = policy(store) else {
+		return String::new();
+	};
+	ScratchAuthority::new(store.clone(), policy)
+		.browser_credential(tenant, space, run)
+		.await
+		.unwrap_or_default()
 }
 
 /// The Pod a Run's tools reach, from the Scratch Space bound to the Run as it
@@ -280,8 +297,9 @@ pub(crate) async fn recheck_attachment_space(
 	// bytes or Goal evidence read under the current placement and authority.
 	// Forbidden pauses the Run for a resume. A Conflict here would not retry:
 	// the worker classifies it as `ExecutionFailure::Other` and fails the Run.
-	// Each context issues a fresh random secret. Recheck the original
-	// credential against its durable Run and Space binding (#1466).
+	// Another server process, or this one after a long idle, holds a different
+	// secret. Recheck the original credential against its durable Run and
+	// Space binding (#1466).
 	let token = pod.credential.as_ref().ok_or(Error::Forbidden)?;
 	let owner = egress_credentials::lookup(store, &token.0)
 		.await
@@ -806,19 +824,23 @@ impl Repository<'_> {
 			tx.rollback().await?;
 			return Ok(false);
 		}
-		let prior: Option<Value> = crate::database::native::query_scalar(
-			&Query::select()
-				.column(Alias::new("result"))
-				.from(Alias::new("core_operations"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("state").eq(expected.to_owned()))
-				.cond_where(observed.map_or_else(Condition::all, placement::command_identity))
-				.and_where(Expr::cust(POD_ROWS))
-				.lock(reinhardt::query::LockType::NoKeyUpdate)
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
+		let mut prior_query = Query::select();
+		prior_query
+			.column(Alias::new("result"))
+			.from(Alias::new("core_operations"))
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::col("state").eq(expected.to_owned()))
+			.and_where(Expr::cust(POD_ROWS))
+			.lock(reinhardt::query::LockType::NoKeyUpdate);
+		// An empty `Condition::all()` renders as `AND  AND` (#1821), so the
+		// identity is added only when a caller attests to one.
+		if let Some(op) = observed {
+			prior_query.cond_where(placement::command_identity(op));
+		}
+		let prior: Option<Value> =
+			crate::database::native::query_scalar(&prior_query.to_string(PostgresQueryBuilder))
+				.scalar_optional(&mut *tx)
+				.await?;
 		let Some(prior) = prior else {
 			tx.commit().await?;
 			return Ok(false);

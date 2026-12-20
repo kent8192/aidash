@@ -53,6 +53,11 @@ pub struct State {
 	/// The submit reply is lost: the request never reaches the journal and
 	/// the caller sees a broken response.
 	pub submit_lost: bool,
+	/// The next submit reaches the journal, but its reply is lost (#1822).
+	pub submit_reply_lost: bool,
+	/// The journal holds the submit under this Run credential instead of the
+	/// one sent, as a Runner holding an earlier request for the id does.
+	pub journaled_credential: Option<String>,
 	/// The answer to `/v2/commands/refuse`; `None` answers a broken response.
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
@@ -544,7 +549,8 @@ impl FakeRunner {
 				return broken();
 			}
 			let id = body["operation_id"].as_str().unwrap_or_default().to_owned();
-			// The Runner compares the whole body of a repeated submit.
+			// Stricter than the Runner, which leaves the Run credential out of a
+			// command's identity (#1822): a resend must repeat the whole body.
 			if let Some(existing) = state.commands.get(&id) {
 				if existing.request != *body {
 					return error(refusal(409, "command_conflict"));
@@ -552,13 +558,20 @@ impl FakeRunner {
 				return reply(existing.result.clone());
 			}
 			let result = state.command_result(body);
+			let mut request = body.clone();
+			if let Some(credential) = &state.journaled_credential {
+				request["proxy_credential"] = json!(credential);
+			}
 			state.commands.insert(
 				id,
 				Command {
-					request: body.clone(),
+					request,
 					result: result.clone(),
 				},
 			);
+			if std::mem::take(&mut state.submit_reply_lost) {
+				return broken();
+			}
 			reply(result)
 		});
 		self.route("/v2/commands/result", |state, body| {

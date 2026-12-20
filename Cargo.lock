@@ -317,6 +317,7 @@ dependencies = [
  "percent-encoding",
  "prost",
  "rcgen",
+ "redis",
  "regex",
  "reinhardt-test",
  "reinhardt-web",

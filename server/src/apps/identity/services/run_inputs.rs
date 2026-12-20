@@ -390,6 +390,22 @@ pub(crate) async fn publish_peer_task(
 	Ok(())
 }
 
+// Transaction scoped, independent of the compatible locks on threads.
+// Acquire before publication inserts and before the admission history snapshot.
+async fn guard_thread(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
+	let (sql, values) = Query::select()
+		.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
+			"pg_advisory_xact_lock(hashtextextended(?, ?))".into(),
+			vec![
+				Expr::value(format!("aidash:thread-audience:{thread}")).into(),
+				Expr::value(71_500_221_i64).into(),
+			],
+		))
+		.build(PostgresQueryBuilder);
+	tx.execute(&sql, convert_values(values)).await?;
+	Ok(())
+}
+
 async fn publish_in_tenant(
 	tx: &mut dyn TransactionExecutor,
 	tenant: &str,
@@ -403,6 +419,11 @@ async fn publish_in_tenant(
 			ContentKind::Message | ContentKind::Task
 		))
 	.then(|| event_stream(thread));
+	if let Audience::Thread(id) = publication.audience {
+		guard_thread(tx, id).await?;
+	} else if stream.is_some() {
+		guard_thread(tx, thread).await?;
+	}
 	if let Some(ref events) = stream {
 		insert_publications(tx, tenant, thread, &[publication.clone(), events.clone()]).await?;
 	} else {
@@ -519,6 +540,11 @@ async fn admit_history(
 		return Ok(Vec::new());
 	}
 	let tenant = parent_tenant(tx, "task_executions", "id", run).await?;
+	for &audience in audiences {
+		if let Audience::Thread(id) = audience {
+			guard_thread(tx, id).await?;
+		}
+	}
 	let mut any_audience = Condition::any();
 	for &audience in audiences {
 		let (scope, id) = audience_scope_and_id(audience);
