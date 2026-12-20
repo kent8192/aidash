@@ -86,6 +86,7 @@ fn worker_save_keeps_only_the_event_specific_retry_and_error_disposition(
 #[case::estimate("execution.estimate_pinned")]
 #[case::mcp("execution.mcp_checkpoint")]
 #[case::summary_revoked("context.summary_revoked")]
+#[case::memory_recall_pinned("execution.memory_recall_pinned")]
 #[case::early_abandonment("execution.unassigned_tasks_abandoned")]
 fn lease_retaining_checkpoints_keep_the_lease_recovery_count(run: Run, #[case] event: &str) {
 	assert!(retains_lease(event));

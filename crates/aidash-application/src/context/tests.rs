@@ -593,9 +593,14 @@ async fn revoked_summary_restores_original_journal_events() {
 		.unwrap()
 		.dependencies
 		.clone();
+	let before_rewrites = adopted.authorization_rewrites;
 	restore_summarized(&mut adopted, original.history.clone()).unwrap();
 	assert!(adopted.execution_summary.is_none());
 	assert_eq!(adopted.history, original.history);
+	assert_eq!(adopted.authorization_rewrites, before_rewrites + 1);
+	// Calling again when no summary exists is a no-op.
+	restore_summarized(&mut adopted, original.history.clone()).unwrap();
+	assert_eq!(adopted.authorization_rewrites, before_rewrites + 1);
 	// The restored originals stay guarded by the revoked summary's sources.
 	assert_eq!(adopted.revoked_summary_dependencies, Some(dependencies));
 }

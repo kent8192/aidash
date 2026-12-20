@@ -121,6 +121,7 @@ impl Executor<'_> {
 			{
 				probe.window = window;
 				probe.compactions = run.context.prefix_rewrites();
+				probe.authorization_rewrites = run.context.authorization_rewrites;
 			}
 			let progress = cache::Silent(probe);
 			let result = tokio::select! {

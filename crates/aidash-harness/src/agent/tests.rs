@@ -116,6 +116,7 @@ struct State {
 	memory_value: Mutex<Value>,
 	semantic_failure: Mutex<Option<(bool, aidash_domain::semantic::Failure)>>,
 	requests: Mutex<Vec<ModelRequest>>,
+	main_probes: Mutex<Vec<(u64, u64, bool)>>,
 	summary_folds: Mutex<Vec<u64>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// The Task Plan activity the store reports for a Conductor Run.
@@ -1812,6 +1813,13 @@ impl ModelProvider for Backend {
 			});
 		}
 		request.ensure_fits(self.0.summarizer_window).unwrap();
+		if let Some(probe) = progress.cache_probe() {
+			self.0.main_probes.lock().unwrap().push((
+				probe.compactions,
+				probe.authorization_rewrites,
+				probe.strict,
+			));
+		}
 		self.record("provider.infer");
 		self.0.requests.lock().unwrap().push(request);
 		if self.0.stall_provider.load(Ordering::SeqCst) {
@@ -1935,6 +1943,7 @@ fn fixture() -> Fixture {
 		memory_value: Mutex::new(json!({"fact":"observed"})),
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
+		main_probes: Mutex::new(vec![]),
 		summary_folds: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
 		held_work_revision: Mutex::new(None),

@@ -241,6 +241,12 @@ pub trait ExecutionStore: Send + Sync {
 	async fn checkpoint_memory_notices(&self, run: &mut Run, token: Uuid) -> Result<()> {
 		self.save_run(run, token, "execution.memory_notice").await
 	}
+	/// Persist updated `MemoryRecall` hydration digests and authorization
+	/// rewrite counter without ending the lease.
+	async fn checkpoint_memory_recall(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		self.save_run(run, token, "execution.memory_recall_pinned")
+			.await
+	}
 	/// Persist a thread's recovery before a later memory failure reloads the
 	/// Run. Keep the current lease and adopt the saved Run revision.
 	async fn recover_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {

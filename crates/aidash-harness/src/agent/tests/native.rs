@@ -1397,3 +1397,261 @@ async fn summary_respects_the_thread_of_a_message_read(
 	assert!(!dependencies.message_ids.contains(&message));
 	assert!(!dependencies.tool_call_ids.contains(&call));
 }
+
+#[rstest]
+#[tokio::test]
+async fn memory_recall_keeps_canonical_bytes_when_reordered(mut fixture: Fixture) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	let recall_a = json!({
+		"status": "ready",
+		"facts": [
+			{"id": "b", "revision": 1, "text": "fact B", "evidence": []},
+			{"id": "a", "revision": 1, "text": "fact A", "evidence": []}
+		],
+		"expired_sources": [
+			{"unit": "b", "source": {"kind": "journal_range", "run_id": Uuid::nil(), "from_seq": 3, "through_seq": 4}},
+			{"unit": "a", "source": {"kind": "journal_range", "run_id": Uuid::nil(), "from_seq": 1, "through_seq": 2}}
+		]
+	});
+	let recall_b = json!({
+		"status": "ready",
+		"facts": [
+			{"id": "a", "revision": 1, "text": "fact A", "evidence": []},
+			{"id": "b", "revision": 1, "text": "fact B", "evidence": []}
+		],
+		"expired_sources": [
+			{"unit": "a", "source": {"kind": "journal_range", "run_id": Uuid::nil(), "from_seq": 1, "through_seq": 2}},
+			{"unit": "b", "source": {"kind": "journal_range", "run_id": Uuid::nil(), "from_seq": 3, "through_seq": 4}}
+		]
+	});
+	let recall_revoked = json!({
+		"status": "ready",
+		"facts": [
+			{"id": "a", "revision": 1, "text": "fact A", "evidence": []}
+		]
+	});
+	fixture.run.context.native_revision = ProjectionVersion::NativeV5;
+	fixture.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+	fixture.run.context.push(ContextEvent::MemoryRecall {
+		sources: vec![aidash_domain::memory::Evidence::Publication {
+			id: Uuid::nil(),
+			revision: 1,
+		}],
+		content: None,
+		legacy_unavailable: Default::default(),
+	});
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+
+	// Step 0: initial hydration pins digest without bumping authorization_rewrites.
+	Arc::get_mut(&mut fixture.backend.0).unwrap().start_memory = Some(recall_a);
+	advance_sources(&mut fixture).await.unwrap();
+	let checkpoints_after_step_0 = fixture
+		.backend
+		.0
+		.writes
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|(kind, _)| kind == "execution.memory_recall_pinned")
+		.count();
+	assert_eq!(checkpoints_after_step_0, 1);
+	// Simulate reloading persisted Run context where `content` is skipped.
+	fixture.run.context =
+		serde_json::from_value(serde_json::to_value(&fixture.run.context).unwrap()).unwrap();
+	let pinned_context = fixture
+		.backend
+		.0
+		.writes
+		.lock()
+		.unwrap()
+		.iter()
+		.find(|(kind, _)| kind == "execution.memory_recall_pinned")
+		.map(|(_, run)| serde_json::to_string(&run.context).unwrap())
+		.expect("memory_recall_pinned snapshot");
+	assert!(!pinned_context.contains("fact A"));
+	assert!(!pinned_context.contains("fact B"));
+	assert!(
+		!serde_json::to_string(&fixture.run.context.history)
+			.unwrap()
+			.contains("fact A")
+	);
+	assert!(
+		!serde_json::to_string(&fixture.run.context.memory_recall_digests)
+			.unwrap()
+			.contains("fact A")
+	);
+	assert!(
+		!serde_json::to_string(&fixture.run.context.history)
+			.unwrap()
+			.contains("fact B")
+	);
+	assert!(
+		!serde_json::to_string(&fixture.run.context.memory_recall_digests)
+			.unwrap()
+			.contains("fact B")
+	);
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	fixture.run.step += 1;
+
+	// Step 1: identical facts/expired_sources in reversed order keep exact bytes and counter.
+	Arc::get_mut(&mut fixture.backend.0).unwrap().start_memory = Some(recall_b);
+	advance_sources(&mut fixture).await.unwrap();
+	let checkpoints_after_step_1 = fixture
+		.backend
+		.0
+		.writes
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|(kind, _)| kind == "execution.memory_recall_pinned")
+		.count();
+	assert_eq!(checkpoints_after_step_1, 1);
+	fixture.run.context =
+		serde_json::from_value(serde_json::to_value(&fixture.run.context).unwrap()).unwrap();
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	fixture.run.step += 1;
+
+	// Step 2: revoking fact B drops it from the request (#852) and advances authorization_rewrites.
+	Arc::get_mut(&mut fixture.backend.0).unwrap().start_memory = Some(recall_revoked.clone());
+	advance_sources(&mut fixture).await.unwrap();
+	fixture.run.context =
+		serde_json::from_value(serde_json::to_value(&fixture.run.context).unwrap()).unwrap();
+	assert!(
+		!serde_json::to_string(&fixture.run.context.history)
+			.unwrap()
+			.contains("fact B")
+	);
+	assert!(
+		!serde_json::to_string(&fixture.run.context.memory_recall_digests)
+			.unwrap()
+			.contains("fact B")
+	);
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+	fixture.run.step += 1;
+
+	// Step 3: staying at the post-revocation state keeps authorization_rewrites unchanged.
+	Arc::get_mut(&mut fixture.backend.0).unwrap().start_memory = Some(recall_revoked);
+	advance_sources(&mut fixture).await.unwrap();
+
+	let requests = fixture.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 4);
+	let first_recall = serde_json::to_vec(&native_context(&requests[0]).history[0]).unwrap();
+	let second_recall = serde_json::to_vec(&native_context(&requests[1]).history[0]).unwrap();
+	assert_eq!(first_recall, second_recall);
+	let third_recall = serde_json::to_string(&native_context(&requests[2]).history[0]).unwrap();
+	assert!(third_recall.contains("fact A"));
+	assert!(!third_recall.contains("fact B"));
+	let fourth_recall = serde_json::to_string(&native_context(&requests[3]).history[0]).unwrap();
+	assert_eq!(third_recall, fourth_recall);
+	assert_eq!(
+		*fixture.backend.0.main_probes.lock().unwrap(),
+		vec![(0, 0, true), (0, 0, true), (0, 1, true), (0, 1, true)]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn memory_recall_digest_is_checkpointed_before_failed_inference(mut fixture: Fixture) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	let recall_v1 = json!({
+		"status": "ready",
+		"facts": [{"id": "a", "revision": 1, "text": "secret v1", "evidence": []}]
+	});
+	let recall_revoked = json!({"status": "empty"});
+	fixture.run.context.native_revision = ProjectionVersion::NativeV5;
+	fixture.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+	fixture.run.context.push(ContextEvent::MemoryRecall {
+		sources: vec![aidash_domain::memory::Evidence::Publication {
+			id: Uuid::nil(),
+			revision: 1,
+		}],
+		content: None,
+		legacy_unavailable: Default::default(),
+	});
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.start_memory = Some(recall_v1);
+	state.provider_status = Some(500);
+	assert!(advance_sources(&mut fixture).await.is_err());
+	// The digest was persisted before inference failed, so reloading still detects revocation.
+	let saved = fixture
+		.backend
+		.0
+		.writes
+		.lock()
+		.unwrap()
+		.iter()
+		.rev()
+		.find(|(kind, _)| kind == "execution.memory_recall_pinned")
+		.map(|(_, run)| run.context.clone())
+		.expect("memory_recall_pinned checkpoint");
+	assert!(!saved.memory_recall_digests.is_empty());
+	assert_eq!(saved.authorization_rewrites, 0);
+	fixture.run.context = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+	fixture.run.state = RunState::Thinking(ThinkingState::default());
+
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.start_memory = Some(recall_revoked);
+	state.provider_status = None;
+	advance_sources(&mut fixture).await.unwrap();
+	assert_eq!(
+		*fixture.backend.0.main_probes.lock().unwrap(),
+		vec![(0, 0, true), (0, 1, true)]
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn revoked_summary_resume_advances_authorization_rewrites_on_cache_probe(
+	mut fixture: Fixture,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
+	state.context_policy = Some(recovery_policy(true));
+	*state.summary_text.lock().unwrap() = Some(valid_summary());
+	fixture.run.context.native_revision = ProjectionVersion::NativeV5;
+	fixture.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+	thinking_with_history(&mut fixture, 40);
+	advance_sources(&mut fixture).await.unwrap();
+	assert!(fixture.run.context.execution_summary.is_some());
+	let before_rewrites = fixture.run.context.authorization_rewrites;
+	assert_eq!(before_rewrites, 0);
+
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.stale_summary_dependencies = true;
+	assert!(matches!(
+		advance_sources(&mut fixture).await,
+		Err(Error::Forbidden)
+	));
+	assert!(fixture.run.context.execution_summary.is_none());
+	assert_eq!(fixture.run.context.authorization_rewrites, 1);
+
+	Arc::get_mut(&mut fixture.backend.0)
+		.unwrap()
+		.stale_summary_dependencies = false;
+	advance_sources(&mut fixture).await.unwrap();
+	let probes = fixture.backend.0.main_probes.lock().unwrap();
+	let last = probes.last().copied().expect("resumed main probe");
+	assert_eq!(last.1, 1);
+	assert!(last.2);
+}
