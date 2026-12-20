@@ -264,6 +264,39 @@ pub(crate) async fn has_open_kind(
 	Ok(row.is_some())
 }
 
+/// Shared by fenced saves and receiver projections. A deletion owns the
+/// pause even if an earlier Intervention is still open.
+pub(crate) async fn pause_owner(
+	tx: &mut dyn TransactionExecutor,
+	id: Uuid,
+	wait_kind: Option<WaitKind>,
+	intervention: Option<&Summary>,
+	refresh_enabled: bool,
+) -> Result<Option<PauseOwner>> {
+	let deletion = native::query_scalar::<Uuid>(
+		&Query::select()
+			.expr(Expr::cust("(pending->>'tenant_deletion')::uuid"))
+			.from("task_executions")
+			.and_where(Expr::col("id").eq(Expr::value(id)))
+			.and_where(Expr::cust("pending->>'tenant_deletion' IS NOT NULL"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?;
+
+	let owner = PauseOwner::from_persisted(deletion, intervention.map(|s| s.kind));
+	if owner.is_none()
+		&& wait_kind == Some(WaitKind::IdentityStatus)
+		&& refresh_enabled
+		&& refreshable_origin(tx, id).await?
+	{
+		return Ok(Some(PauseOwner::IdentityAutoRecovery {
+			kind: IdentityAutoRecoveryKind::IdentityRefresh,
+		}));
+	}
+	Ok(owner)
+}
+
 /// Verify in the same transaction that a saved Run's [`WaitResolver`] is backed
 /// by its required durable trigger row (ADR 0231 §2).
 pub(crate) async fn verify_wait_resolver(
@@ -276,37 +309,12 @@ pub(crate) async fn verify_wait_resolver(
 		return Ok(RunActivity::Terminal { phase: run.phase() });
 	}
 	let wait_kind = run.causes.current_wait.as_ref().map(|wait| wait.kind);
-	let mut pause_owner = None;
-	if run.control == RunControl::Paused {
-		let deletion = native::query_scalar::<Uuid>(
-			&Query::select()
-				.expr(Expr::cust("(pending->>'tenant_deletion')::uuid"))
-				.from("task_executions")
-				.and_where(Expr::col("id").eq(Expr::value(run.id)))
-				.and_where(Expr::cust("pending->>'tenant_deletion' IS NOT NULL"))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_optional(&mut *tx)
-		.await?;
-		let intervention = if deletion.is_none() {
-			summaries(&mut *tx, &[run.id])
-				.await?
-				.remove(&run.id)
-				.map(|summary| summary.kind)
-		} else {
-			None
-		};
-		pause_owner = PauseOwner::from_persisted(deletion, intervention);
-		if pause_owner.is_none()
-			&& wait_kind == Some(WaitKind::IdentityStatus)
-			&& refresh_enabled
-			&& refreshable_origin(tx, run.id).await?
-		{
-			pause_owner = Some(PauseOwner::IdentityAutoRecovery {
-				kind: IdentityAutoRecoveryKind::IdentityRefresh,
-			});
-		}
-	}
+	let pause_owner = if run.control == RunControl::Paused {
+		let summary = summaries(tx, &[run.id]).await?.remove(&run.id);
+		pause_owner(tx, run.id, wait_kind, summary.as_ref(), refresh_enabled).await?
+	} else {
+		None
+	};
 	let activity = run.activity(pause_owner, wait_kind == Some(WaitKind::Settle))?;
 	verify_wait_backing(tx, run.id, &run.state, run.is_local(deployment)).await?;
 	if let RunActivity::Suspended(resolver) = &activity {

@@ -240,6 +240,8 @@ fn activation_carries_a_context_pause_reason_only_when_present() {
 		context_reason: None,
 		summary_exhaustion: None,
 		declinable_call: None,
+		wait_resolver: None,
+		intervention: None,
 	};
 	// Peers without the field keep their exact wire shape.
 	let legacy = serde_json::to_value(&activation).unwrap();
@@ -410,6 +412,8 @@ fn activation_carries_summary_exhaustion_alongside_context_reason() {
 		context_reason: Some(crate::context::recovery::Failure::SummaryAllowanceExhausted),
 		summary_exhaustion: Some(exhaustion),
 		declinable_call: None,
+		wait_resolver: None,
+		intervention: None,
 	};
 	let wire = serde_json::to_value(&activation).unwrap();
 	assert_eq!(wire["context_reason"], json!("summary_allowance_exhausted"));
@@ -417,4 +421,114 @@ fn activation_carries_summary_exhaustion_alongside_context_reason() {
 	assert_eq!(wire["summary_exhaustion"]["scope"], json!("until_accepted"));
 	let decoded: Activation = serde_json::from_value(wire).unwrap();
 	assert_eq!(decoded.summary_exhaustion, Some(exhaustion));
+}
+
+fn legacy_activation(phase: &str, control: &str) -> Activation {
+	serde_json::from_value(json!({
+	"grant_id": Uuid::from_u128(1), "admission_id": Uuid::from_u128(2),
+	"run_id": Uuid::from_u128(2), "phase": phase, "control": control
+	}))
+	.unwrap()
+}
+
+#[test]
+fn legacy_suspensions_have_no_known_progress_owner() {
+	for run in [
+		legacy_activation("THINKING", "PAUSED"),
+		legacy_activation("WAITING", "ACTIVE"),
+	] {
+		assert_eq!(run.activity(), RemoteActivity::SuspendedLegacyPeer);
+		assert_eq!(run.progress_owner(), ProgressOwner::Missing);
+		let wire = serde_json::to_value(run).unwrap();
+		assert!(wire.get("wait_resolver").is_none() && wire.get("intervention").is_none());
+	}
+}
+
+#[test]
+fn remote_interventions_preserve_protection_without_private_content() {
+	use crate::intervention::Kind;
+	for kind in [
+		Kind::ManualPause,
+		Kind::SafetyStop,
+		Kind::BudgetStop,
+		Kind::AuthorityPause,
+	] {
+		let mut run = legacy_activation("THINKING", "PAUSED");
+		let resolver = WaitResolverSummary::Intervention { intervention: kind };
+		run.wait_resolver = Some(resolver.clone());
+		run.intervention = Some(kind.summary(Uuid::from_u128(3), true));
+		let wire = serde_json::to_value(&run).unwrap();
+		assert_eq!(wire["intervention"].as_object().unwrap().len(), 5);
+		assert!(!wire.to_string().contains("\"detail\""));
+		let decoded: Activation = serde_json::from_value(wire).unwrap();
+		assert_eq!(decoded, run);
+		assert_eq!(
+			decoded.activity(),
+			RemoteActivity::Suspended(resolver.clone())
+		);
+		assert_eq!(
+			decoded.progress_owner(),
+			if kind == Kind::AuthorityPause {
+				ProgressOwner::Resolver(resolver)
+			} else {
+				ProgressOwner::HumanProtectedStop
+			}
+		);
+	}
+}
+
+#[test]
+fn remote_waits_and_cancellation_delivery_follow_run_precedence() {
+	use crate::run_state::{HumanWaitKind, TimerWaitKind};
+	for run in [
+		legacy_activation("ADMITTED", "INACTIVE"),
+		legacy_activation("READY", "ACTIVE"),
+		legacy_activation("THINKING", "ACTIVE"),
+		legacy_activation("TOOL_CALL", "ACTIVE"),
+		legacy_activation("WAITING", "CANCELLED"),
+	] {
+		assert_eq!(run.activity(), RemoteActivity::Runnable);
+		assert_eq!(run.progress_owner(), ProgressOwner::Runnable);
+	}
+	let mut run = legacy_activation("WAITING", "ACTIVE");
+	let wake_at = Utc::now();
+	for resolver in [
+		WaitResolverSummary::Timer {
+			wake_at,
+			timer: TimerWaitKind::Timer,
+		},
+		WaitResolverSummary::HumanRequest {
+			answer_by: None,
+			human: HumanWaitKind::Question,
+		},
+		WaitResolverSummary::Timer {
+			wake_at,
+			timer: TimerWaitKind::ExternalAgentAllowance,
+		},
+		WaitResolverSummary::Intervention {
+			intervention: crate::intervention::Kind::ExternalAgentAllowance,
+		},
+	] {
+		run.wait_resolver = Some(resolver.clone());
+		assert_eq!(run.activity(), RemoteActivity::Suspended(resolver.clone()));
+		assert_eq!(run.progress_owner(), ProgressOwner::Resolver(resolver));
+	}
+	run.control = RemoteExecutionControlState::Cancelled;
+	assert_eq!(run.activity(), RemoteActivity::Runnable);
+	assert_eq!(run.progress_owner(), ProgressOwner::Runnable);
+	run.wait_resolver = Some(WaitResolverSummary::CardSettle);
+	assert_eq!(
+		run.activity(),
+		RemoteActivity::Suspended(WaitResolverSummary::CardSettle)
+	);
+	assert_eq!(
+		run.progress_owner(),
+		ProgressOwner::Resolver(WaitResolverSummary::CardSettle)
+	);
+	use RemoteExecutionPhase as Phase;
+	for phase in [Phase::Completed, Phase::Failed, Phase::Cancelled] {
+		run.phase = phase;
+		assert_eq!(run.activity(), RemoteActivity::Terminal { phase });
+		assert_eq!(run.progress_owner(), ProgressOwner::Terminal);
+	}
 }
