@@ -2691,15 +2691,26 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 			)
 			.and_where(Expr::col("id").eq(Expr::value(neighbor)))
 			.to_string(PostgresQueryBuilder);
-		assert_eq!(
-			sqlx::query(&correction)
-				.execute(&mut *probe)
-				.await
-				.unwrap()
-				.rows_affected(),
-			1
-		);
-		sqlx::query(&bump).execute(&mut *probe).await.unwrap();
+		// A correction preserves the source Run and advances its origin
+		// revision with the Unit. Publication checks this exact pair.
+		let origin = Query::update()
+			.table("memory_unit_origins")
+			.value_expr("revision", Expr::col("revision").add(1_i64))
+			.and_where(Expr::col("unit_id").eq(Expr::value(neighbor)))
+			.to_string(PostgresQueryBuilder);
+		let correct = async |tx: &mut sqlx::PgConnection| {
+			for statement in [&correction, &origin, &bump] {
+				assert_eq!(
+					sqlx::query(statement)
+						.execute(&mut *tx)
+						.await
+						.unwrap()
+						.rows_affected(),
+					1
+				);
+			}
+		};
+		correct(&mut probe).await;
 		probe.commit().await.unwrap();
 		let derivations = || {
 			b.requests
@@ -2765,8 +2776,7 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 				.fetch_one(&mut *edit)
 				.await
 				.unwrap();
-			sqlx::query(&correction).execute(&mut *edit).await.unwrap();
-			sqlx::query(&bump).execute(&mut *edit).await.unwrap();
+			correct(&mut edit).await;
 			edit.commit().await.unwrap();
 			b.gate.release.notify_one();
 			second.await.unwrap().unwrap();
@@ -2806,6 +2816,7 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 		aidash_server::semantic::worker::sweep(&b.f.store)
 			.await
 			.unwrap();
+		assert_eq!(derivations(), 2);
 		assert_eq!(job_claim(&pool, waiting).await.0, "complete");
 		let observations = bank_units(&b, task.thread_id, &home)
 			.await
