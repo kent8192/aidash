@@ -681,16 +681,23 @@ impl SemanticIndexingSession for Session {
 				// already marked by its projection.
 				let origin = super::unit_origins::load(&mut self.lease, entry)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				let current = super::units::load(&mut self.lease, entry, false)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				if Some(origin.revision) != row.metadata["unit_revision"].as_i64()
 					|| Some(current.revision) != row.metadata["unit_revision"].as_i64()
 					|| current.bank != bank
 					|| !current.visible()
 				{
-					return Err(Error::Forbidden.into());
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					)
+					.into());
 				}
 				use crate::apps::identity::repositories::budgets;
 				let scope = TenancyScope::tenant(&bank.tenant)?;
@@ -746,9 +753,14 @@ impl SemanticIndexingSession for Session {
 			)?;
 			let origin = super::unit_origins::load(&mut self.lease, entry)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			if Some(origin.revision) != row.metadata["unit_revision"].as_i64() {
-				return Err(Error::Forbidden.into());
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				)
+				.into());
 			}
 			let mut models =
 				crate::semantic::services::memory_models::Models::resolve_index_origin(
@@ -963,7 +975,9 @@ impl SwitchSource {
 		if !lease.permits(&self.entry, "semantic.write").await?
 			|| !lease.permits(&self.entry, "semantic.read").await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -984,14 +998,18 @@ impl SwitchSource {
 				|| !saved.tenant.is_empty()
 				|| !saved.subjects.is_empty()
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			return self
 				.verify_input(&mut Lease::BorrowedWithoutSubject(tx), digest)
 				.await;
 		};
 		if saved.tenant != tenant || !saved.subjects.contains(&saved.subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let identity = SubjectIdentity {
 			http_session: None,
@@ -1024,60 +1042,66 @@ impl SwitchSource {
 		self.authorize(lease).await?;
 		let thread = self.entry.thread_id;
 		let source: Source = serde_json::from_value(self.entry.source.clone())?;
-		let digest = match source {
-			Source::AttachmentImage {
-				message_id,
-				attachment_id,
-			} => {
-				// The original bytes were integrity checked at preparation. Lock
-				// their digest and description here without reopening blob storage.
-				lease
-					.source(thread, &Source::Message { id: message_id })
-					.await?
-					.ok_or(Error::Forbidden)?;
-				let sql = Query::select()
-					.columns(["sha256", "description"].map(Alias::new))
-					.from(Alias::new("channel_attachments"))
-					.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-					.and_where(Expr::col("message_id").eq(Expr::value(message_id)))
-					.and_where(Expr::col("id").eq(Expr::value(attachment_id)))
-					.and_where(Expr::col("media_type").like("image/%"))
-					.lock(LockType::Share)
-					.lock_behavior(LockBehavior::Nowait)
-					.to_string(PostgresQueryBuilder);
-				let (sha, description): (String, Option<String>) = native::query_as(&sql)
-					.columns(&["sha256", "description"])
-					.fetch_one(&mut **lease.tx())
-					.await?;
-				image_digest(&sha, description.as_deref())
-			}
-			_ => {
-				if let Source::Unit { id } = &source {
-					let revision = self.entry.metadata["unit_revision"].as_i64();
-					let origin = super::unit_origins::load(lease, *id)
+		let digest =
+			match source {
+				Source::AttachmentImage {
+					message_id,
+					attachment_id,
+				} => {
+					// The original bytes were integrity checked at preparation. Lock
+					// their digest and description here without reopening blob storage.
+					lease
+						.source(thread, &Source::Message { id: message_id })
 						.await?
-						.ok_or(Error::Forbidden)?;
-					let unit = super::units::load(lease, *id, false)
-						.await?
-						.ok_or(Error::Forbidden)?;
-					let bank: aidash_domain::memory::Bank =
-						serde_json::from_value(self.entry.metadata["bank"].clone())?;
-					if *id != self.entry.id
-						|| Some(origin.revision) != revision
-						|| Some(unit.revision) != revision
-						|| !unit.visible() || unit.bank != bank
-					{
-						return Err(Error::Forbidden);
-					}
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
+					let sql = Query::select()
+						.columns(["sha256", "description"].map(Alias::new))
+						.from(Alias::new("channel_attachments"))
+						.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
+						.and_where(Expr::col("message_id").eq(Expr::value(message_id)))
+						.and_where(Expr::col("id").eq(Expr::value(attachment_id)))
+						.and_where(Expr::col("media_type").like("image/%"))
+						.lock(LockType::Share)
+						.lock_behavior(LockBehavior::Nowait)
+						.to_string(PostgresQueryBuilder);
+					let (sha, description): (String, Option<String>) = native::query_as(&sql)
+						.columns(&["sha256", "description"])
+						.fetch_one(&mut **lease.tx())
+						.await?;
+					image_digest(&sha, description.as_deref())
 				}
-				content_digest(
-					&lease
-						.source(thread, &source)
-						.await?
-						.ok_or(Error::Forbidden)?,
-				)
-			}
-		};
+				_ => {
+					if let Source::Unit { id } = &source {
+						let revision = self.entry.metadata["unit_revision"].as_i64();
+						let origin = super::unit_origins::load(lease, *id).await?.ok_or(
+							Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							),
+						)?;
+						let unit = super::units::load(lease, *id, false).await?.ok_or(
+							Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							),
+						)?;
+						let bank: aidash_domain::memory::Bank =
+							serde_json::from_value(self.entry.metadata["bank"].clone())?;
+						if *id != self.entry.id
+							|| Some(origin.revision) != revision
+							|| Some(unit.revision) != revision
+							|| !unit.visible() || unit.bank != bank
+						{
+							return Err(Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							));
+						}
+					}
+					content_digest(&lease.source(thread, &source).await?.ok_or(
+						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
+					)?)
+				}
+			};
 		if digest != expected {
 			return Err(Error::Conflict(
 				"embedding input changed before activation".into(),
@@ -1112,7 +1136,9 @@ pub(super) async fn reembed(
 			let Some(IndexImageRead::Image(image)) =
 				session.image(thread, &input, spec.max_image_bytes).await?
 			else {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			};
 			let digest = image.digest();
 			session.replacement = Some(super::paid::Replacement::claimed(
@@ -1129,7 +1155,9 @@ pub(super) async fn reembed(
 			let text = session
 				.source(thread, &input)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			aidash_domain::semantic::indexing::validate_text(&text, spec.max_input_bytes)?;
 			let digest = aidash_domain::semantic::indexing::content_digest(&text);
 			session.replacement = Some(super::paid::Replacement::claimed(

@@ -155,7 +155,7 @@ impl Scope {
 			state.commits += 1;
 		} else {
 			state.rollbacks += 1;
-			if matches!(&result, Err(Error::Forbidden)) {
+			if matches!(&result, Err(Error::Forbidden(_))) {
 				state.denial_audits += self.denial_count;
 			}
 		}
@@ -355,7 +355,7 @@ async fn cross_tenant_subject_cannot_open_a_mutation_transaction(
 	let repo = Repository::new();
 	assert!(matches!(
 		set(&repo, "other", "policy", 0, &spec, &validation).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(repo.calls(), Vec::<String>::new());
 }
@@ -369,7 +369,7 @@ async fn denied_worker_call_preserves_denial_audit_without_bundle_read_or_write(
 	repo.state.lock().unwrap().denied.insert("policy".into());
 	assert!(matches!(
 		set(&repo, "tenant", "policy", 0, &spec, &validation).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(
 		repo.calls(),
@@ -591,7 +591,10 @@ async fn listing_keeps_order_and_shared_authority_while_filtering_subjects(spec:
 #[tokio::test]
 async fn cross_tenant_listing_preserves_discovery_order_but_never_acquires_authority() {
 	let repo = Repository::new();
-	assert!(matches!(list(&repo, "other").await, Err(Error::Forbidden)));
+	assert!(matches!(
+		list(&repo, "other").await,
+		Err(Error::Forbidden(_))
+	));
 	assert_eq!(repo.calls(), vec!["ids:other"]);
 }
 #[rstest]
@@ -738,10 +741,13 @@ async fn a_deployment_administrator_lists_and_sets_no_generation_policy(
 ) {
 	let mut repo = Repository::new();
 	repo.administrator();
-	assert!(matches!(list(&repo, "tenant").await, Err(Error::Forbidden)));
+	assert!(matches!(
+		list(&repo, "tenant").await,
+		Err(Error::Forbidden(_))
+	));
 	assert!(matches!(
 		set(&repo, "tenant", "policy", 0, &spec, &validation).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(!repo.calls().iter().any(|call| call.starts_with("begin:")));
 }
@@ -823,7 +829,7 @@ async fn a_template_naming_a_shared_plugin_server_secret_needs_secret_use(
 	let personal = secret["owner"] == "personal";
 	assert_eq!(result.is_ok(), written, "{result:?}");
 	if !written {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::Forbidden(_))));
 	}
 	assert_eq!(
 		repo.calls().contains(&"secret.use:docs-token".to_owned()),

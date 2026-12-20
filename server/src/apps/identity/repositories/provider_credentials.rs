@@ -148,7 +148,9 @@ impl Scope for NativeScope {
 	}
 	async fn save(&mut self, value: &ProviderCredential, event: &str, actor: &str) -> Result<()> {
 		if value.tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
 		Record::objects()
@@ -605,7 +607,9 @@ pub(crate) async fn pinned_credential_id(
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop();
 	match pin {
-		Some(pin) if pin.tenant != tenant => Err(crate::Error::Forbidden),
+		Some(pin) if pin.tenant != tenant => Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)),
 		Some(pin) => Ok(Some(pin.provider_credential_id)),
 		None => Ok(None),
 	}
@@ -622,7 +626,9 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		network_policy: &serde_json::Value,
 	) -> Result<String> {
 		if context.observation.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		super::data_protection::current(&self.store, context)
 			.await?
@@ -652,7 +658,9 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		source: &aidash_application::provider_access::Source,
 	) -> Result<aidash_application::provider_access::Access> {
 		if context.observation.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		// A provider request follows; no transaction of this task may wait on it.
 		crate::database::provider_io::require_no_transaction("provider credential resolve");
@@ -702,7 +710,9 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 		source: &aidash_application::provider_access::Source,
 	) -> Result<()> {
 		if context.observation.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		use aidash_application::provider_access::Source;
 		let policy = self.permit_source(context, endpoint, source).await?;
@@ -883,7 +893,9 @@ pub(crate) async fn admit_thread(
 			&& let Some(provider) = spec.embedding.provider_credential
 		{
 			if index.tenant != tenant {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			aidash_domain::provider_credentials::validate_source(
 				&spec.embedding.endpoint,

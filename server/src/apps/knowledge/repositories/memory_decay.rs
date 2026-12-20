@@ -139,7 +139,9 @@ async fn ensure(lease: &mut Lease<'_>, bank: Uuid, id: Uuid) -> Result<()> {
 pub(crate) async fn delivery(lease: &mut Lease<'_>, unit: &Unit, count: bool) -> Result<()> {
 	let bank = repository::bank_id(lease, &unit.bank, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	ensure(lease, bank, unit.id).await?;
 	let row = native::query(
 		&Query::select()
@@ -152,7 +154,9 @@ pub(crate) async fn delivery(lease: &mut Lease<'_>, unit: &Unit, count: bool) ->
 	.fetch_one(&mut **lease.tx())
 	.await?;
 	if row.try_get::<Uuid>("bank_id")? != bank {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let mut query = Query::update();
 	query
@@ -242,7 +246,9 @@ pub(crate) async fn control(
 	}
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let receipt = native::query(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -266,14 +272,16 @@ pub(crate) async fn control(
 		if receipt.is_some() {
 			Error::Conflict("memory operation completed; its result has since changed".into())
 		} else {
-			Error::Forbidden
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
 		}
 	};
 	let unit = units::load(lease, id, false)
 		.await?
 		.ok_or_else(unavailable)?;
 	if unit.bank != *bank {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if !unit.visible() {
 		return Err(unavailable());
@@ -355,13 +363,17 @@ async fn live_supported_evidence(
 ) -> Result<BTreeSet<(Uuid, i64)>> {
 	let settings = bank_settings::get(lease, bank_scope)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &bank_scope.tenant, &settings.provider)
 			.await?;
 	let bank = repository::bank_id(lease, bank_scope, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let targeted = evidence.is_some();
 	let row_limit = if targeted {
 		policy.bounds.max_units
@@ -442,7 +454,7 @@ async fn live_supported_evidence(
 		}
 
 		let policy = match units::unexpired(lease, &support).await {
-			Err(Error::Conflict(_) | Error::Forbidden) => continue,
+			Err(Error::Conflict(_) | Error::Forbidden(_)) => continue,
 			result => result?,
 		};
 		match units::current(
@@ -459,7 +471,7 @@ async fn live_supported_evidence(
 					return Ok(supported);
 				}
 			}
-			Err(Error::Conflict(_) | Error::Forbidden) => continue,
+			Err(Error::Conflict(_) | Error::Forbidden(_)) => continue,
 			Err(error) => return Err(error),
 		}
 	}
@@ -489,7 +501,9 @@ pub(crate) async fn scores(
 	};
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let activation: Option<DateTime<Utc>> = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("activated_at"))
@@ -598,7 +612,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 		let result = page(&mut lease, row.try_get("id")?, Utc::now()).await;
 		match lease.finish(result).await {
 			Ok(n) => processed += n,
-			Err(Error::Forbidden | Error::Conflict(_)) => {}
+			Err(Error::Forbidden(_) | Error::Conflict(_)) => {}
 			Err(e) => return Err(e),
 		}
 	}
@@ -629,7 +643,9 @@ pub(crate) async fn page(
 	units::authorize(lease, &bank, "memory.read").await?;
 	let settings = bank_settings::get(lease, &bank)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 	let Some(decay) = &policy.decay else {
@@ -669,7 +685,9 @@ pub(crate) async fn page(
 	}
 	let activated: DateTime<Utc> = job
 		.try_get::<Option<DateTime<Utc>>>("activated_at")?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let as_of = job
 		.try_get::<Option<DateTime<Utc>>>("as_of")?
 		// The first page must use the same microsecond precision that PostgreSQL
@@ -693,7 +711,9 @@ pub(crate) async fn page(
 	for id in &ids {
 		let unit = units::load(lease, *id, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if !unit.visible() || unit.updated_at > as_of {
 			continue;
 		}

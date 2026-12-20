@@ -65,7 +65,9 @@ impl MemoryScopes {
 	}
 	fn check(&self, id: &ScopeId) -> Result<()> {
 		if id != &self.settings.id {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}

@@ -115,8 +115,8 @@ impl Client {
 			body: &bytes,
 		};
 		let route = self.peers.route(node, &request).await.map_err(|error| {
-			if matches!(error, Error::Forbidden | Error::Unauthorized) {
-				return Error::Forbidden;
+			if matches!(error, Error::Forbidden(_) | Error::Unauthorized) {
+				return Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified);
 			}
 			tracing::warn!(%node, %path, %error, "authority route failed");
 			if connection_call {
@@ -143,8 +143,8 @@ impl Client {
 			request.await
 		}
 		.map_err(|error| {
-			if matches!(error, Error::Forbidden | Error::Unauthorized) {
-				return Error::Forbidden;
+			if matches!(error, Error::Forbidden(_) | Error::Unauthorized) {
+				return Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified);
 			}
 			tracing::warn!(%node, %path, %error, "authority request failed");
 			// A proven non-delivery keeps the invocation eligible for a safe retry.
@@ -248,7 +248,9 @@ fn classify(reply: Reply) -> Result<Vec<u8>> {
 				"invalid remote authority response",
 			)
 		}),
-		401 | 403 => Err(Error::Forbidden),
+		401 | 403 => Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)),
 		// The receiver did not find it. That is no denial: the model hears it as a Rejected
 		// Call, and an authority refresh maps it back to `Forbidden` itself.
 		404 => Err(Error::NotFound("the target Node did not find it".into())),

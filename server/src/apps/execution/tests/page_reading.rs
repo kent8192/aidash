@@ -552,7 +552,7 @@ async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
 	let result =
 		aidash_integrations::web_request::send("GET", &url, None, |_, _| async { Ok(()) }).await;
 	assert!(
-		matches!(result, Err(aidash_application::Error::Forbidden)),
+		matches!(result, Err(aidash_application::Error::Forbidden(_))),
 		"{result:?}"
 	);
 	first.calls_to("/redirect").assert_count(1);

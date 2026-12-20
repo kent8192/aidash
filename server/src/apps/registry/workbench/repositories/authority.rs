@@ -130,10 +130,14 @@ impl TenantActions {
 		id: &str,
 	) -> crate::Result<()> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		if identity.tenant != tenant {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let snapshot = identity.lock_native(&mut *tx, false, policy).await?;
 		let evaluation = Evaluation {
@@ -154,7 +158,9 @@ impl TenantActions {
 			return Ok(());
 		}
 		*self.denial.lock().expect("denial lock") = Some((evaluation, decision));
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 
 	/// Commits a denial kept by `require` once its transaction has ended.

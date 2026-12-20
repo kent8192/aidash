@@ -266,7 +266,9 @@ impl SandboxScope for Scope<'_> {
 		assert!(shares);
 		self.0.state.lock().unwrap().order.push("current_authority");
 		if self.0.failing("authority") {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -360,7 +362,9 @@ impl ExecutionScope for Scope<'_> {
 			.order
 			.push("pinned_dependencies");
 		if self.0.failing("dependencies") {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(self.0.entry.clone())
 		}
@@ -747,7 +751,7 @@ async fn fresh_revocation_after_progress_prevents_a_second_inference(
 	let error = simulate(&execution(repository.clone()), session().id, &job)
 		.await
 		.unwrap_err();
-	assert!(matches!(error, Error::Forbidden));
+	assert!(matches!(error, Error::Forbidden(_)));
 	settle(
 		repository.as_ref(),
 		session().id,

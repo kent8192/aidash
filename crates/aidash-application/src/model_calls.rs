@@ -74,7 +74,7 @@ pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 			Outcome::Refused
 		}
 		Err(
-			Error::Forbidden
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
 			| Error::Unauthorized
 			| Error::Refused(_)
 			| Error::ProviderRejected { .. }

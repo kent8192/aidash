@@ -49,7 +49,9 @@ pub async fn delete(
 	scope.require(&resource, "thread.read").await?;
 	let principal = scope.principal().to_owned();
 	if !may_delete(scope, &principal, &resource, thread).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	scope.lock_for_deletion(thread).await?;
 	scope.visible_thread(thread).await?;

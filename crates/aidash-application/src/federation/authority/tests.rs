@@ -20,7 +20,7 @@ fn reply(status: u16) -> Reply {
 #[case(401)]
 #[case(403)]
 fn permanent_denials_never_reflect_peer_body(#[case] status: u16) {
-	assert!(matches!(classify(reply(status)), Err(Error::Forbidden)));
+	assert!(matches!(classify(reply(status)), Err(Error::Forbidden(_))));
 }
 #[rstest]
 fn a_receiver_that_did_not_find_it_is_no_denial() {
@@ -126,7 +126,9 @@ impl Peers for Sources {
 		);
 		self.log.lock().unwrap().push(format!("trust:{node}"));
 		if self.denied {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(crate::test_support::foreign_route(node))
 	}
@@ -518,7 +520,7 @@ async fn home_authority_waits_out_transport_and_gateway_failures(
 		("/scoped/execution/inspect", _) | (_, Some(500)) => {
 			assert!(matches!(result, Err(Error::Upstream(_))));
 		}
-		(_, Some(403)) => assert!(matches!(result, Err(Error::Forbidden))),
+		(_, Some(403)) => assert!(matches!(result, Err(Error::Forbidden(_)))),
 		(_, Some(404)) => assert!(matches!(result, Err(Error::NotFound(_)))),
 		(_, Some(409)) => assert!(matches!(result, Err(Error::Conflict(_)))),
 		_ => {

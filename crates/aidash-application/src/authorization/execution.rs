@@ -18,7 +18,9 @@ pub async fn grant(
 	if let Some(grant) = &grant
 		&& !grant.matches_worker(repository.node_id(), run)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	}
 	Ok(grant)
 }
@@ -47,10 +49,9 @@ pub async fn bind_worker(
 }
 
 pub async fn inherit_run(scope: &mut dyn ExecutionGrantSession, run: &RunMetadata) -> Result<()> {
-	let grant = scope
-		.optional_grant(run.id)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let grant = scope.optional_grant(run.id).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
+	))?;
 	if !grant.matches_inherited(&scope.identity(), run) {
 		return Err(Error::NotFound("run unavailable".into()));
 	}
@@ -64,10 +65,9 @@ pub async fn refresh_worker(
 	run: &RunMetadata,
 ) -> Result<()> {
 	scope.refresh(run.id).await?;
-	let current = scope
-		.optional_grant(run.id)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let current = scope.optional_grant(run.id).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
+	))?;
 	if !current.matches_refreshed(node, &scope.identity(), run) {
 		return Err(Error::Internal(
 			"execution authority changed; retry boundary".into(),
@@ -107,7 +107,9 @@ pub async fn inherit(scope: &mut dyn ExecutionGrantSession, task: Uuid) -> Resul
 	};
 	if let Some(origin) = origin {
 		if !origin.compatible(&scope.identity(), scope.subjects()) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::HandoffProvenanceDenied,
+			));
 		}
 		scope.set_subjects(origin.subject_chain);
 		Ok(inherited)
@@ -122,7 +124,9 @@ pub fn require_agent(bundle: &PolicyBundle, id: &str) -> Result<()> {
 		.get(id)
 		.is_none_or(|subject| subject.kind != SubjectKind::Agent)
 	{
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::CapabilityUnapproved,
+		))
 	} else {
 		Ok(())
 	}

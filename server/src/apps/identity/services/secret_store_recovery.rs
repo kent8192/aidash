@@ -43,8 +43,9 @@ async fn recover(execute: bool, cell: &str) -> Result<Counts> {
 	// Do not migrate or initialize the node: even a dry run must leave the database unchanged.
 	let url = crate::database::cells::endpoint(&settings, &config.database_url, cell)?;
 	let database = crate::database::runtime::connect_command(&url, 8).await?;
-	let pool =
-		crate::database::native::Pool::from(database.into_postgres().ok_or(Error::Forbidden)?);
+	let pool = crate::database::native::Pool::from(database.into_postgres().ok_or(
+		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
+	)?);
 	let store = Arc::new(PostgresStore::for_recovery(pool.clone(), current, retired).await?);
 	let inventory = store.recovery_inventory().await?;
 	let lost_pins: BTreeSet<_> = inventory

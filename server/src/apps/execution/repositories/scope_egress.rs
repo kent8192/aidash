@@ -45,8 +45,12 @@ pub(crate) async fn post_web_traffic(
 	let traffic = Traffic {
 		prices: store.egress_prices,
 		direction,
-		previous: i64::try_from(previous).map_err(|_| Error::Forbidden)?,
-		cumulative: i64::try_from(cumulative).map_err(|_| Error::Forbidden)?,
+		previous: i64::try_from(previous).map_err(|_| {
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		})?,
+		cumulative: i64::try_from(cumulative).map_err(|_| {
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		})?,
 		day: now.date_naive(),
 	};
 	let stopped = traffic
@@ -90,7 +94,9 @@ impl DurableScopes {
 	async fn live(&self, id: &ScopeId) -> aidash_application::Result<ScopeSettings> {
 		let settings = self.authority.current(id).await?;
 		if &settings.id != id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(settings)
 	}
@@ -148,7 +154,9 @@ impl DurableScopes {
 			Err(error) => return Err(error.into()),
 		};
 		let id = current.as_ref().map_or(&settings.id, |current| &current.id);
-		let target = i64::try_from(bytes).map_err(|_| Error::Forbidden)?;
+		let target = i64::try_from(bytes).map_err(|_| {
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		})?;
 		let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
 		let _ = locked_state(&mut tx, id, "debit").await?;
 		let now = Utc::now();
@@ -162,9 +170,13 @@ impl DurableScopes {
 				.await
 				.map_err(reinhardt::core::exception::Error::from)?
 				.pop()
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			if Some(row.run_id) != settings.run_id {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let charged = match direction {
 				Direction::Sent => &mut row.scope_charged_sent,
@@ -252,7 +264,9 @@ impl DurableScopes {
 		day: NaiveDate,
 		service: Option<&str>,
 	) -> Result<()> {
-		let bytes = i64::try_from(bytes).map_err(|_| Error::Forbidden)?;
+		let bytes = i64::try_from(bytes).map_err(|_| {
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		})?;
 		let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
 		let _ = locked_state(&mut tx, id, "refund").await?;
 		for name in [Some(""), service].into_iter().flatten() {
@@ -264,7 +278,9 @@ impl DurableScopes {
 			*counter = counter
 				.checked_sub(bytes)
 				.filter(|v| *v >= 0)
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			ScopeDaily::objects()
 				.save_with_executor(&mut *tx, &row)
 				.await
@@ -324,7 +340,9 @@ async fn locked_state_now(tx: &mut Transaction, id: &ScopeId) -> Result<ScopeSta
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop()
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 }
 async fn locked_connection(
 	tx: &mut Transaction,
@@ -342,9 +360,13 @@ async fn locked_connection(
 		.await
 		.map_err(reinhardt::core::exception::Error::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if row.run_id != settings.run_id {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(row)
 }
@@ -506,7 +528,9 @@ impl EgressScopes for DurableScopes {
 			}
 		};
 		if admission.service != service {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		// The authority refuses a spent daily allowance or service share before
 		// it writes the request record (#738), so no check here can leave that
@@ -532,7 +556,9 @@ impl EgressScopes for DurableScopes {
 					.await
 					.map_err(reinhardt::core::exception::Error::from)?;
 				if !revoked.is_empty() {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				if accounting::refused(&mut tx, &settings.id, run_id).await? {
 					return Err(Error::Conflict("egress_budget_exhausted".into()));
@@ -551,7 +577,9 @@ impl EgressScopes for DurableScopes {
 	) -> aidash_application::Result<ScopeSettings> {
 		let authenticated = self.authority.authenticate(credential).await?;
 		if authenticated.id != settings.id || authenticated.run_id != settings.run_id {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if let Some(run) = settings.run_id {
 			let result: Result<()> = async {
@@ -586,7 +614,9 @@ impl EgressScopes for DurableScopes {
 		let current = self.live(&settings.id).await?;
 		let id = &current.id;
 		let result: Result<()> = async {
-			let target = i64::try_from(cumulative).map_err(|_| Error::Forbidden)?;
+			let target = i64::try_from(cumulative).map_err(|_| {
+				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+			})?;
 			let mut tx = begin_timed(&self.store.pool, &id.tenant).await?;
 			let _ = locked_state(&mut tx, id, "debit").await?;
 			let mut row = locked_connection(&mut tx, settings, connection).await?;
@@ -634,13 +664,17 @@ impl EgressScopes for DurableScopes {
 				Direction::Sent => &mut row.sent_bytes,
 				Direction::Received => &mut row.received_bytes,
 			};
-			let actual = i64::try_from(cumulative).map_err(|_| Error::Forbidden)?;
+			let actual = i64::try_from(cumulative).map_err(|_| {
+				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+			})?;
 			let charged = match direction {
 				Direction::Sent => row.charged_sent,
 				Direction::Received => row.charged_received,
 			};
 			if actual > charged {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let traffic = Traffic {
 				prices: self.prices,
@@ -702,7 +736,9 @@ impl EgressScopes for DurableScopes {
 					|| row.scope_id != record.scope.scratch_space
 					|| row.run_id != record.run_id
 			}) {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let now = Utc::now();
 			let totals = [
@@ -723,7 +759,11 @@ impl EgressScopes for DurableScopes {
 					direction,
 					previous,
 					cumulative: i64::try_from(bytes)
-						.map_err(|_| Error::Forbidden)?
+						.map_err(|_| {
+							Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							)
+						})?
 						.max(previous),
 					day: now.date_naive(),
 				})
@@ -766,16 +806,14 @@ impl EgressScopes for DurableScopes {
 				.port(i32::from(record.port))
 				.sent_bytes(sent.cumulative)
 				.received_bytes(received.cumulative)
-				.duration_ms(i64::try_from(record.duration_ms).map_err(|_| Error::Forbidden)?)
+				.duration_ms(i64::try_from(record.duration_ms).map_err(|_| {
+					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+				})?)
 				.outcome(record.outcome)
 				.error(record.error)
-				.wait_ms(
-					record
-						.wait_ms
-						.map(i64::try_from)
-						.transpose()
-						.map_err(|_| Error::Forbidden)?,
-				)
+				.wait_ms(record.wait_ms.map(i64::try_from).transpose().map_err(|_| {
+					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+				})?)
 				.created_at(
 					existing
 						.as_ref()

@@ -626,7 +626,7 @@ pub(crate) fn classify_failure(error: &NativeError) -> ExecutionFailure {
 		NativeError::ContextOverflow => ExecutionFailure::Context(
 			aidash_domain::context::recovery::Failure::OverflowRetriesExhausted,
 		),
-		NativeError::Forbidden
+		NativeError::Forbidden(_)
 		| NativeError::ScratchAccessDenied(_)
 		| NativeError::Unauthorized
 		| NativeError::CredentialForbidden(_) => {

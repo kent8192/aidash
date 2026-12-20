@@ -43,7 +43,9 @@ async fn source_references(lease: &mut Lease<'_>, unit: &Unit, cap: usize) -> Re
 		if let Evidence::Unit { id, revision, .. } = source {
 			let source = units::load(lease, id, false)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			if source.revision != revision {
 				return Err(Error::Conflict("memory support revision changed".into()));
 			}
@@ -132,7 +134,9 @@ async fn has_associated_run(
 			"memory Run associations exceed their bound".into(),
 		));
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.access().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	for metadata in runs {
 		if Box::pin(access.run_visible(metadata)).await? {
 			return Ok(true);
@@ -232,7 +236,9 @@ pub(super) async fn matches_filter(
 		return Ok(true);
 	}
 	if let Some(user) = &filter.user {
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.access().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if !crate::apps::identity::repositories::approval_preferences::is_person(
 			&access.snapshot.bundle,
 			user,
@@ -307,7 +313,9 @@ pub(super) async fn matches_filter(
 					)
 					.fetch_optional(&mut **lease.tx())
 					.await?;
-					let access = lease.access().ok_or(Error::Forbidden)?;
+					let access = lease.access().ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					if let Some(metadata) = metadata
 						&& Box::pin(access.run_visible(metadata)).await?
 					{
@@ -465,7 +473,9 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	.await?;
 	let binding = bindings::load(lease.tx(), &metadata)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &binding.bank.tenant, &binding.provider)
 			.await?;
@@ -514,7 +524,9 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 	for unit in ordered {
 		let current = units::load(lease, unit.id, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		// A deletion mark does not bump the revision. Compare marks too, so a
 		// delivery that raced a person's deletion retries and carries the mark.
 		if current.bank != unit.bank
@@ -665,7 +677,9 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 				}
 				continue;
 			}
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		if builtin {
 			// The requester and audience are rechecked for every read Unit
@@ -679,7 +693,9 @@ async fn record_in(lease: &mut Lease<'_>, run: Uuid, selected: &[Unit]) -> Resul
 			)
 			.await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			if unit.bank.thread != metadata.thread_id || unit.bank != binding.bank {
 				units::authorize(lease, &unit.bank, "memory.read").await?;
@@ -773,7 +789,9 @@ async fn historical_sources(
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	Ok(ReadSources {
 		bank: Bank {
 			home: row.try_get("home")?,
@@ -795,7 +813,9 @@ async fn check_retained_bank(
 	evidence: &[Evidence],
 ) -> Result<()> {
 	if bound.tenant != source.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if !super::sharing::may_read(lease, bound.thread, source).await? {
 		let threadless = !evidence.is_empty() && evidence.iter().all(Evidence::threadless);
@@ -804,7 +824,9 @@ async fn check_retained_bank(
 			|| !super::sharing::can_read_published_node(lease, source, &bound.home, &bound.tenant)
 				.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		return units::authorize(lease, source, "memory.read").await;
 	}
@@ -816,7 +838,9 @@ async fn check_retained_bank(
 		|| super::sharing::for_lease(lease, &source.tenant).await?.0
 			== aidash_domain::memory::SharingScope::TenantAgent;
 	if !shared {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	units::authorize(lease, source, "memory.read").await
 }
@@ -838,7 +862,7 @@ async fn read_allowed(
 	}
 	match super::sharing::require_unit_in(lease, unit, run, max_visits, true).await {
 		Ok(()) => Ok(true),
-		Err(Error::Forbidden) => Ok(false),
+		Err(Error::Forbidden(_)) => Ok(false),
 		Err(error) => Err(error),
 	}
 }
@@ -907,14 +931,14 @@ async fn own_invalidity(lease: &mut Lease<'_>, run_id: Uuid) -> Result<Option<Fa
 	// source, `Forbidden` lost authority.
 	let source = |error: Error| match error {
 		Error::Conflict(_) => Ok(Some(Failure::Invalidated)),
-		Error::Forbidden => Ok(Some(Failure::Authority)),
+		Error::Forbidden(_) => Ok(Some(Failure::Authority)),
 		error => Err(error),
 	};
 	let binding_change = |error: Error| match error {
 		Error::Conflict(_) | Error::NotFound(_) | Error::Invalid(_) => {
 			Ok(Some(Failure::Configuration))
 		}
-		Error::Forbidden => Ok(Some(Failure::Authority)),
+		Error::Forbidden(_) => Ok(Some(Failure::Authority)),
 		error => Err(error),
 	};
 	let cached_run = lease
@@ -1195,7 +1219,9 @@ fn consumer_invalidity<'a>(
 ) -> futures_util::future::BoxFuture<'a, Result<Option<Option<Failure>>>> {
 	// Journal, message and file evidence can enter the read walk again.
 	Box::pin(async move {
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.access().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if access.state_memory_reads(run) == Some(false) {
 			return Ok(Some(None));
 		}
@@ -1219,7 +1245,9 @@ fn consumer_invalidity<'a>(
 			},
 		)
 		.await?;
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.access().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let owns_budget = access.memory_source_budget.is_none();
 		if owns_budget {
 			access.memory_source_budget = Some(policy.bounds.max_graph_visits);
@@ -1260,7 +1288,9 @@ fn consumer_invalidity<'a>(
 			}))
 		}
 		.await;
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.access().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		access.read_block = outer_block;
 		if owns_budget {
 			access.memory_source_budget = None;
@@ -1324,7 +1354,7 @@ async fn source_read(
 					}
 					_ => match historical_sources(lease, tenant, id, revision).await {
 						Ok(sources) if sources.bank == references.bank => Some(sources.evidence),
-						Ok(_) | Err(Error::Forbidden) => None,
+						Ok(_) | Err(Error::Forbidden(_)) => None,
 						Err(error) => return Err(error),
 					},
 				};
@@ -1345,7 +1375,7 @@ async fn source_read(
 		},
 		(None, _) => match historical_sources(lease, tenant, id, revision).await {
 			Ok(sources) => sources,
-			Err(Error::Forbidden) => return withdrawn(),
+			Err(Error::Forbidden(_)) => return withdrawn(),
 			Err(error) => return Err(error),
 		},
 	};
@@ -1374,7 +1404,7 @@ async fn source_read(
 					Some(unit) if unit.revision == revision => unit.content.evidence,
 					_ => match historical_sources(lease, tenant, id, revision).await {
 						Ok(sources) if sources.bank == bank => sources.evidence,
-						Ok(_) | Err(Error::Forbidden) => return withdrawn(),
+						Ok(_) | Err(Error::Forbidden(_)) => return withdrawn(),
 						Err(error) => return Err(error),
 					},
 				};
@@ -1387,7 +1417,9 @@ async fn source_read(
 				continue;
 			}
 			Evidence::DriveFile { file } => {
-				let access = lease.access().ok_or(Error::Forbidden)?;
+				let access = lease.access().ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 				let result = Box::pin(crate::apps::drives::repository::memory_file_by_id(
 					access, &file,
 				))
@@ -1398,12 +1430,16 @@ async fn source_read(
 				if let Some(failure) = bank_source(lease, thread).await? {
 					return Ok(Some(failure));
 				}
-				let access = lease.access().ok_or(Error::Forbidden)?;
+				let access = lease.access().ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 				access.open_recheck_thread(thread);
 				let result = check_thread_source(lease, thread, evidence).await;
 				lease
 					.access()
-					.ok_or(Error::Forbidden)?
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?
 					.recheck_threads
 					.pop();
 				(result, MemoryCause::Thread(thread))
@@ -1411,11 +1447,13 @@ async fn source_read(
 		};
 		// A nested Run walk may report a message or another resource. The
 		// owning dependency at this level is the recalled fact.
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.access().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let nested = access.read_block.take();
 		match result {
 			Ok(()) => continue,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))
 				if matches!(
 					nested,
 					Some(ReadBlock::Memory {
@@ -1426,7 +1464,7 @@ async fn source_read(
 			{
 				return refuse(MemoryCause::Bound);
 			}
-			Err(Error::Forbidden) => {}
+			Err(Error::Forbidden(_)) => {}
 			Err(Error::Conflict(_)) => return withdrawn(),
 			Err(Error::Invalid(message)) if message == units::TRAVERSAL_BOUND => {
 				return refuse(MemoryCause::Bound);
@@ -1454,7 +1492,9 @@ async fn check_thread_source(
 	if let Evidence::JournalRange { run_id, .. } = evidence {
 		return Box::pin(units::run_source(lease, thread, run_id)).await;
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.access().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let remaining = access.memory_source_budget.unwrap_or_default();
 	let mut visits = 0;
 	let result = units::sources_in_reader(
@@ -1467,7 +1507,9 @@ async fn check_thread_source(
 		units::UnitChanges::SourcesOnly,
 	)
 	.await;
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.access().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let budget = access.memory_source_budget.unwrap_or_default();
 	let extra = visits.saturating_sub(1);
 	access.memory_source_budget = Some(budget.saturating_sub(extra));
@@ -1484,13 +1526,15 @@ async fn bank_source(
 	if thread.is_nil() {
 		return Ok(Some((Failure::Authority, MemoryCause::Unsourced)));
 	}
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.access().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	access.open_recheck_thread(thread);
 	let resource = access.thread(thread).await;
 	access.recheck_threads.pop();
 	let readable = match resource {
 		Ok(resource) => access.decide(&resource, "thread.read").await?,
-		Err(Error::Forbidden | Error::NotFound(_)) => false,
+		Err(Error::Forbidden(_) | Error::NotFound(_)) => false,
 		Err(error) => return Err(error),
 	};
 	if readable {

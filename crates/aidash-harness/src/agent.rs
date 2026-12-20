@@ -246,7 +246,7 @@ impl<'a> Executor<'a> {
 				)));
 			}
 			Err(Error::AuthorityRefused(refusal)) => *refusal,
-			Err(Error::Forbidden | Error::Unauthorized) => match note {
+			Err(Error::Forbidden(_) | Error::Unauthorized) => match note {
 				Some(note) => AuthorityRefusal {
 					tool: tool.name.to_owned(),
 					check: note.check,
@@ -1233,7 +1233,13 @@ impl<'a> Executor<'a> {
 		match summary_dependencies_current(self.environment, guard, home, run, &dependencies).await
 		{
 			Ok(true) => {}
-			Ok(false) => return unauthorized(run, Error::Forbidden).await,
+			Ok(false) => {
+				return unauthorized(
+					run,
+					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed),
+				)
+				.await;
+			}
 			Err(error) => return unauthorized(run, error).await,
 		}
 		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
@@ -1250,7 +1256,8 @@ impl<'a> Executor<'a> {
 				{
 					Ok(reservation) => reservation,
 					Err(error) => {
-						let outcome = if matches!(error, Error::Forbidden | Error::Unauthorized) {
+						let outcome = if matches!(error, Error::Forbidden(_) | Error::Unauthorized)
+						{
 							Outcome::Unauthorized
 						} else {
 							Outcome::Unavailable
@@ -1277,7 +1284,13 @@ impl<'a> Executor<'a> {
 				summary_dependencies_current(self.environment, guard, home, run, &dependencies)
 					.await;
 			if !matches!(current, Ok(true)) {
-				let blocked = unauthorized(run, current.err().unwrap_or(Error::Forbidden)).await;
+				let blocked = unauthorized(
+					run,
+					current.err().unwrap_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed,
+					)),
+				)
+				.await;
 				if let Some(reservation) = reservation {
 					reservation.abort().await?;
 				}
@@ -1516,7 +1529,13 @@ impl<'a> Executor<'a> {
 		.await;
 		match current {
 			Ok(true) => {}
-			Ok(false) => return unauthorized(run, Error::Forbidden).await,
+			Ok(false) => {
+				return unauthorized(
+					run,
+					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed),
+				)
+				.await;
+			}
 			Err(error) => return unauthorized(run, error).await,
 		}
 		match summary_candidate(
@@ -1593,7 +1612,9 @@ impl<'a> Executor<'a> {
 	) -> Result<()> {
 		if let Some(revoked) = &context.revoked_summary_dependencies {
 			if !summary_dependencies_current(self.environment, guard, home, run, revoked).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed,
+				));
 			}
 			context.revoked_summary_dependencies = None;
 		}
@@ -1614,7 +1635,9 @@ impl<'a> Executor<'a> {
 		store
 			.save_run(run, token, "context.summary_revoked")
 			.await?;
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed,
+		))
 	}
 	pub async fn advance(
 		&self,
@@ -3054,7 +3077,9 @@ impl<'a> Executor<'a> {
 							&anchors, replay_headroom, &mut again,
 						)).await?;
 						if again.inference_digest() != original {
-							return Err(Error::Forbidden);
+							return Err(Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed,
+							));
 						}
 					}
 					request = again;
@@ -4608,7 +4633,7 @@ connection: None,
 								output["findings_exchange_id"] = json!(exchange);
 							}
 							Ok(_) => {}
-							Err(error @ (Error::Forbidden | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
+							Err(error @ (Error::Forbidden(_) | Error::Unauthorized | Error::TransactionPending)) => return Err(error),
 							Err(_) => tracing::info!(run_id=%run.id, %exchange, "External Agent findings unavailable"),
 						}
 					}
@@ -5054,7 +5079,7 @@ connection: None,
 /// the Run's pause for `stage`, with the check its note recorded.
 fn at_stage(stage: &'static str) -> impl FnOnce(Error) -> Error {
 	move |error| match error {
-		Error::Forbidden | Error::Unauthorized => {
+		Error::Forbidden(_) | Error::Unauthorized => {
 			let note = refusal_note::take()
 				.unwrap_or_else(|| RefusalNote::new(RefusalCheck::Unnamed, None));
 			Error::AuthorityRefused(Box::new(AuthorityRefusal {
@@ -5431,7 +5456,9 @@ async fn resolve_model_input_media(
 		Vec::new()
 	} else {
 		guard
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+			))?
 			.model_media(MediaRequest::Selected(selections))
 			.await?
 	};
@@ -5448,7 +5475,9 @@ async fn resolve_model_input_media(
 		}
 	} else {
 		guard
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+			))?
 			.human_message_media(messages, model)
 			.await?
 	};
@@ -5899,7 +5928,9 @@ async fn summary_dependencies_current(
 	for id in &dependencies.message_ids {
 		match home.read_record("message", &id.to_string()).await {
 			Ok(_) => {}
-			Err(Error::NotFound(_) | Error::Forbidden | Error::Unauthorized) => return Ok(false),
+			Err(Error::NotFound(_) | Error::Forbidden(_) | Error::Unauthorized) => {
+				return Ok(false);
+			}
 			Err(error) => return Err(error),
 		}
 	}

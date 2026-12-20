@@ -124,7 +124,9 @@ impl AdmissionScope for Adapter {
 	async fn match_origin(&mut self, _id: Uuid, origin: Option<&Origin>) -> Result<()> {
 		self.event("match_origin")?;
 		if self.0.lock().unwrap().origin.as_ref() != origin {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -297,7 +299,7 @@ async fn replay_never_rebinds_another_origin(manifest: Manifest, origin: Origin)
 	adapter.0.lock().unwrap().status = Some(status(&manifest));
 	assert!(matches!(
 		submit_in(&mut adapter, None, &manifest, Some(&origin)).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(adapter.log(), ["status", "match_origin"]);
 	assert_eq!(adapter.0.lock().unwrap().origin, None);
@@ -309,7 +311,7 @@ async fn trust_precedes_admission(manifest: Manifest) {
 	let mut adapter = Adapter::new();
 	adapter.0.lock().unwrap().trusted = false;
 	let result = submit_in(&mut adapter, None, &manifest, None).await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert_eq!(adapter.log(), ["status", "trusted"]);
 }
 
@@ -391,7 +393,7 @@ async fn a_coordinator_of_another_tenant_is_refused_whatever_the_participants_ar
 	let mut adapter = Adapter::new();
 	adapter.0.lock().unwrap().coordinator_tenant = Some("other".into());
 	let result = submit_in(&mut adapter, None, &manifest, Some(&origin)).await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
 	assert!(!adapter.log().contains(&"admit".to_owned()));
 }
 

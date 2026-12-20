@@ -519,14 +519,18 @@ impl<E: OrmExecutor + TransactionExecutor> RegistrationScope for OrmScope<'_, E>
 		key: Option<Uuid>,
 	) -> aidash_application::Result<()> {
 		if key.is_some() {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		records::assign_id(self.db, self.tenant, "", entry, None)
 			.await
 			.map_err(Into::into)
 	}
 	async fn authorize(&mut self, _: &Entry) -> aidash_application::Result<()> {
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn append_event(&mut self, kind: &str, payload: Value) -> aidash_application::Result<()> {
 		event_records::append(self.db, None, kind, payload)
@@ -724,7 +728,9 @@ async fn private_documents<E: OrmExecutor>(
 			.filter(|b| b.kind == aidash_domain::registry::bindings::BindingKind::Source)
 		{
 			if binding.target.registry_deployment != node {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let source = records::definition(
 				&mut *connection,

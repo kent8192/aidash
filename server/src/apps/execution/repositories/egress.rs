@@ -143,7 +143,9 @@ async fn require_active_external_agent_operation(
 	let result: Result<String> = async {
 		let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
 		if tenant_deletions::is_deleted(&mut *tx, tenant).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let row = CoreOperations::objects()
 			.filter(CoreOperations::field_id().eq(operation_id))
@@ -154,9 +156,13 @@ async fn require_active_external_agent_operation(
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?
 			.pop()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if subject.is_some_and(|expected| row.principal != expected) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		// External Agent credentials identify the operation, not a Scratch Space.
 		use reinhardt::query::{
@@ -171,11 +177,15 @@ async fn require_active_external_agent_operation(
 		let node: String = crate::database::native::query(&query)
 			.fetch_optional(&mut *tx)
 			.await?
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.try_get("node")?;
 		require_writable(&mut tx, tenant, &node).await?;
 		if revoked(&mut tx, tenant, row.run_id).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		tx.commit().await?;
 		Ok(node)
@@ -217,7 +227,9 @@ async fn admit_agent_call<'a>(
 		.expires
 		.ok_or(aidash_application::Error::Unauthorized)?;
 	if !matches!(method, "GET" | "POST" | "PUT" | "DELETE") {
-		return Err(aidash_application::Error::Forbidden);
+		return Err(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let node =
 		require_active_external_agent_operation(store, operation_id, &tenant, Some(&subject))
@@ -226,7 +238,9 @@ async fn admit_agent_call<'a>(
 		return Ok(ExternalAgentGatewayAdmission {
 			operation_id,
 			tenant,
-			expires_at: chrono::DateTime::from_timestamp(exp, 0).ok_or(Error::Forbidden)?,
+			expires_at: chrono::DateTime::from_timestamp(exp, 0).ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?,
 			destination: store.keyless.destination(CLAUDE_API_ORIGIN)?,
 			credential: None,
 			attach: Attach::Header {
@@ -264,7 +278,11 @@ async fn admit_agent_call<'a>(
 			)
 		}
 		CallSecret::Value { value, attach, .. } => (Some(value), attach, None),
-		_ => return Err(aidash_application::Error::Forbidden),
+		_ => {
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
+		}
 	};
 	let destination = store.keyless.destination(CLAUDE_API_ORIGIN)?;
 	let expires_at = chrono::DateTime::from_timestamp(exp, 0).unwrap_or_else(Utc::now);
@@ -375,7 +393,9 @@ async fn space_services(
 ) -> Result<std::collections::BTreeSet<String>> {
 	let space = scratch::read(&mut **tx, &scope.tenant, scope.scratch_space)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if space.state != ScratchState::Active
 		|| space.node.as_str() != scope.node
 		|| tenant_deletions::is_deleted(&mut **tx, &scope.tenant).await?
@@ -383,7 +403,9 @@ async fn space_services(
 			.await?
 			.is_empty()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	require_writable(tx, &scope.tenant, &scope.node).await?;
 	Ok(space.settings.external_services)
@@ -470,7 +492,9 @@ impl ServiceSecrets {
 				cached.secret,
 			));
 		}
-		let base = reqwest::Url::parse(&definition.base_url).map_err(|_| Error::Forbidden)?;
+		let base = reqwest::Url::parse(&definition.base_url).map_err(|_| {
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		})?;
 		let destination = Destination {
 			origin: base.origin().ascii_serialization(),
 			path_prefix: aidash_application::tenant_secrets::path_directory(base.path()).to_owned(),
@@ -545,7 +569,9 @@ impl ServiceSecrets {
 		let run = crate::apps::execution::models::Run::read_in(&mut **tx, run, None)
 			.await?
 			.filter(|r| r.is_local(self.store.deployment.as_str()) && r.node.as_str() == scope.node)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let grant = AuthorizationExecution::objects()
 			.filter(AuthorizationExecution::field_run_id().eq(run.id))
 			.filter(AuthorizationExecution::field_tenant().eq(scope.tenant.clone()))
@@ -553,13 +579,17 @@ impl ServiceSecrets {
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?
 			.pop()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let policy = AuthorizationBundle::lock_snapshot(&mut **tx, &scope.tenant, false).await?;
 		if !crate::apps::identity::repositories::approval_preferences::is_person(
 			&policy.bundle,
 			&grant.root_subject,
 		) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let owner = aidash_application::oauth_connections::Owner {
 			tenant: scope.tenant.clone(),
@@ -569,7 +599,9 @@ impl ServiceSecrets {
 			.store
 			.oauth_connections
 			.as_ref()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if oauth.calls.is_some() {
 			let call = SecretCall {
 				destination: aidash_application::tenant_secrets::endpoint_destination(
@@ -648,17 +680,23 @@ impl ServiceSecrets {
 		query_digest: &str,
 	) -> Result<ExternalAdmission> {
 		if path.len() > 4096 || query_digest.len() != 64 {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		// Preparation commands have no Run and get no External service.
-		let run = scope.run_id.ok_or(Error::Forbidden)?;
+		let run = scope.run_id.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let store = &self.store;
 		let mut tx = store
 			.pool
 			.begin(&TenancyScope::tenant(&scope.id.tenant)?)
 			.await?;
 		if revoked(&mut tx, &scope.id.tenant, run).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let services = space_services(&mut tx, &scope.id).await?;
 		let refusal = |code, available| {
@@ -688,7 +726,9 @@ impl ServiceSecrets {
 		}
 		let destination = store.keyless.destination(&definition.base_url)?;
 		if destination == aidash_domain::keyless::Destination::Forbidden {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		check_service_limits(store, &definition)?;
 		// The Space's daily allowance and the service's own daily share are
@@ -712,7 +752,7 @@ impl ServiceSecrets {
 				Ok((token, route)) => (token, route, None),
 				// Only a missing, refused or lapsed connection asks the person to
 				// reconnect; a database or broker outage stays an error.
-				Err(Error::Forbidden | Error::NotFound(_)) => {
+				Err(Error::Forbidden(_) | Error::NotFound(_)) => {
 					return Ok(ExternalAdmission::Reconnect {
 						resource: resource.clone(),
 					});
@@ -833,13 +873,17 @@ pub(crate) struct ServiceMeter {
 impl ServiceMeter {
 	async fn still_usable(&self, tx: &mut Transaction) -> Result<()> {
 		if revoked(tx, &self.scope.tenant, self.run).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if !space_services(tx, &self.scope)
 			.await?
 			.contains(&self.service.id)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let approvals = AuthorizationCatalog::objects()
 			.filter(AuthorizationCatalog::field_tenant().eq(self.scope.tenant.clone()))
@@ -857,7 +901,9 @@ impl ServiceMeter {
 				.is_none_or(|value| value.0.is_null())
 		});
 		if !open {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -883,7 +929,9 @@ impl ServiceMeter {
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?
 			.pop()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let counter = match direction {
 			Direction::Sent => &mut record.sent_bytes,
 			Direction::Received => &mut record.received_bytes,
@@ -900,7 +948,9 @@ impl ServiceMeter {
 		// A refusal is a decision about bytes already forwarded: they stay.
 		let decision = match self.still_usable(&mut tx).await {
 			Ok(()) => Ok(()),
-			Err(Error::Forbidden) => Err(Error::Forbidden),
+			Err(Error::Forbidden(_)) => Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)),
 			Err(error) => return Err(error),
 		};
 		tx.commit().await?;
@@ -931,7 +981,11 @@ impl Meter for ServiceMeter {
 		result.map_err(Into::into)
 	}
 	async fn charge(&self, direction: Direction, bytes: usize) -> aidash_application::Result<()> {
-		let bytes = i64::try_from(bytes).map_err(|_| aidash_application::Error::Forbidden)?;
+		let bytes = i64::try_from(bytes).map_err(|_| {
+			aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)
+		})?;
 		// The bytes already crossed the gateway, so they are recorded whatever
 		// the recheck decides.
 		self.record_and_recheck(direction, bytes, false)
@@ -945,8 +999,11 @@ impl Meter for ServiceMeter {
 		_: usize,
 		cumulative: u64,
 	) -> aidash_application::Result<()> {
-		let cumulative =
-			i64::try_from(cumulative).map_err(|_| aidash_application::Error::Forbidden)?;
+		let cumulative = i64::try_from(cumulative).map_err(|_| {
+			aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)
+		})?;
 		self.record_and_recheck(direction, cumulative, true)
 			.await
 			.map_err(aidash_application::Error::from)?

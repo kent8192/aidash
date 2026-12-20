@@ -247,8 +247,54 @@ impl Store {
 				state.phase(),
 			)
 			.await?;
-			crate::apps::execution::models::Invocation::close_unrecorded(tx.as_mut(), m.id, false)
+			let (_, unrecorded_calls) =
+				crate::apps::execution::models::Invocation::close_unrecorded_records(
+					tx.as_mut(),
+					m.id,
+					false,
+				)
 				.await?;
+			let run_row = crate::database::native::query(
+				&Query::select()
+					.columns([a("tenant"), a("context")])
+					.from(a("task_executions"))
+					.and_where(Expr::col(a("id")).eq(Expr::value(m.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(&mut *tx)
+			.await?;
+			let tenant: String = run_row.try_get("tenant")?;
+			let context: serde_json::Value = run_row.try_get("context")?;
+			let completion_attempt = context
+				.get("completion_attempt")
+				.and_then(|v| v.as_u64())
+				.and_then(|v| u32::try_from(v).ok())
+				.unwrap_or(0);
+			let disposition = if state.phase() == aidash_domain::RunPhase::Cancelled {
+				aidash_domain::settlement::RunDisposition::Cancelled {
+					reason: aidash_domain::settlement::CancelReason::RequesterCancelled,
+				}
+			} else if state.phase() == aidash_domain::RunPhase::Completed {
+				aidash_domain::settlement::RunDisposition::Completed { verdict_ref: None }
+			} else {
+				aidash_domain::settlement::RunDisposition::Failed {
+					failure: aidash_domain::settlement::BoundaryFailure::Provider(
+						aidash_domain::settlement::ProviderFailureCode::ServiceUnavailable,
+					),
+				}
+			};
+			crate::apps::execution::repositories::settlement::record_run_attempt_in(
+				tx.as_mut(),
+				&tenant,
+				m.task_id,
+				m.id,
+				completion_attempt,
+				disposition,
+				Vec::new(),
+				unrecorded_calls,
+				None,
+			)
+			.await?;
 		}
 		self.run_event(
 			&mut tx,

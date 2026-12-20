@@ -66,7 +66,11 @@ pub async fn authorize<S: SourceAuthorityScope + ?Sized>(
 				// model/effect calls retain the separate runtime authorization checks.
 				"source" | "memory" | "bundle" | "embedding" | "reranker" | "tokenizer"
 				| "external_service" => continue,
-				_ => return Err(Error::Forbidden),
+				_ => {
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
+				}
 			};
 			access.source_require(&resource, action).await?;
 		}

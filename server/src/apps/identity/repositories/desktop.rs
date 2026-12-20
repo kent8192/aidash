@@ -276,7 +276,9 @@ pub(crate) async fn consent(
 	if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(config.public_origin)
 		|| digest(&input.csrf) != session.csrf_hash
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+		));
 	}
 	let mut tx = f.store.pool.begin(&TenancyScope::NoTenant).await?;
 	let code = random_secret();
@@ -396,8 +398,12 @@ pub(crate) async fn exchange(f: &Federation, input: Exchange) -> Result<Tokens> 
 					browser_session,
 					identity_id,
 					session_id,
-					u32::try_from(policy.absolute).map_err(|_| Error::Forbidden)?,
-					u32::try_from(policy.idle).map_err(|_| Error::Forbidden)?,
+					u32::try_from(policy.absolute).map_err(|_| {
+						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::PolicyDenied)
+					})?,
+					u32::try_from(policy.idle).map_err(|_| {
+						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::PolicyDenied)
+					})?,
 				)
 				.await?
 				.to_string(),
@@ -473,7 +479,9 @@ pub(super) async fn lock_identity(tx: &mut Transaction, id: Uuid, lock: LockType
 		.columns(&["issuer", "last_valid_at", "disabled_at"])
 		.fetch_optional(&mut **tx)
 		.await?;
-	let (issuer, valid, disabled) = validity.ok_or(Error::Forbidden)?;
+	let (issuer, valid, disabled) = validity.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+	))?;
 	if let Some(policy) = tx.pool().dashboard_policy() {
 		policy.require_identity(&issuer)?;
 	}

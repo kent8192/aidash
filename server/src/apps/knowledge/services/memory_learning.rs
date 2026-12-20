@@ -22,7 +22,9 @@ pub(crate) async fn provision_requested_role(
 		return Ok(());
 	};
 	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	access.use_node(node.clone()).await?;
 	// Register this fixed declaration even on a Deployment whose Secret
@@ -111,12 +113,16 @@ pub(crate) async fn enrollment(
 ) -> Result<EnrollmentView> {
 	let update_is_requested = update.is_some();
 	let Actor::Subject(person) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	let mut access = Access::begin(&runtime.store, &person).await?;
 	let result = async {
 		if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		access.require_thread(thread, "thread.read").await?;
 		let node = access.thread_node(thread).await?;
@@ -168,7 +174,7 @@ pub(crate) async fn enrollment(
 				.await
 			{
 				Ok(()) => {}
-				Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
+				Err(Error::Forbidden(_) | Error::AuthorityRefused(_) | Error::NotFound(_)) => {
 					awaiting.push(Awaiting::ExternalConnection {
 						root: scope.tool.clone(),
 					});
@@ -282,7 +288,7 @@ async fn approved_model(
 	.await;
 	match result {
 		Ok(model) => Ok(Some(model)),
-		Err(Error::Forbidden | Error::AuthorityRefused(_) | Error::NotFound(_)) => Ok(None),
+		Err(Error::Forbidden(_) | Error::AuthorityRefused(_) | Error::NotFound(_)) => Ok(None),
 		Err(error) => Err(error),
 	}
 }
@@ -327,7 +333,7 @@ async fn current_payer(
 		.await
 		{
 			Ok(()) => {}
-			Err(Error::Invalid(_) | Error::Forbidden | Error::Plan(_)) => return Ok(None),
+			Err(Error::Invalid(_) | Error::Forbidden(_) | Error::Plan(_)) => return Ok(None),
 			Err(error) => return Err(error),
 		}
 	}
@@ -408,7 +414,9 @@ async fn ensure_duty(
 	let agent = selection.extraction_agent.clone();
 	if let Some(duty) = existing {
 		if duty.requester != scope.subject() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if duty.definition.agent.as_ref() != Some(&agent) {
 			return Ok(duties::update(
@@ -492,7 +500,9 @@ pub(crate) async fn authorize_duty(
 				aidash_domain::budgets::Scope::Duty { duty_id } if duty_id == pin.duty
 			)
 		}) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(duty)
 }
@@ -508,27 +518,39 @@ pub(crate) async fn duty_authority(
 	pin: &DutyPin,
 ) -> Result<AuthorizedDuty> {
 	if !is_person(&access.snapshot.bundle, &access.identity.subject) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	access.use_node(node.clone()).await?;
 	let current = memory_enrollment::read_for_dispatch(access, node).await?;
 	if current.revision != pin.revision || current.duty != Some(pin.duty) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
-	let selection = current.selection.ok_or(Error::Forbidden)?;
-	let payer = current.payer.ok_or(Error::Forbidden)?;
+	let selection = current.selection.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
+	let payer = current.payer.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let tenant = access.identity.tenant.clone();
 	let requester = access.identity.subject.clone();
 	let duty = duties_repo::load(&mut *access.tx, &tenant, pin.duty, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if duty.halt.is_some()
 		|| duty.requester != requester
 		|| duty.credential_id != access.identity.credential_id
 		|| access.thread_node(duty.thread_id).await? != *node
 		|| duty.definition.agent.as_ref() != Some(&selection.extraction_agent)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let root = match pin.stage {
 		LearningStage::Extraction => &selection.extraction_agent,
@@ -536,13 +558,17 @@ pub(crate) async fn duty_authority(
 	};
 	let model = approved_model(access, node, root)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if current_payer(access, store, &selection, std::slice::from_ref(&model))
 		.await?
 		.as_ref()
 		!= Some(&payer)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let charge = identity::budgets::Charge {
 		tenant,

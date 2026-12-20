@@ -494,7 +494,9 @@ async fn search_or_outage(
 	// decision 4). Check before any read of the bytes.
 	if let Some(attachment) = &input.attachment {
 		if run != Some(attachment.run_id) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if !scope.attachment_seen(attachment).await? {
 			return Err(attachment_not_seen());
@@ -730,9 +732,13 @@ pub async fn recheck(
 					&& entry.revision == matched.revision
 					&& provenance(&entry.source) == matched.source
 			})
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if !scope.permits(entry, "semantic.read").await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let source: Source = serde_json::from_value(entry.source.clone())?;
 		let current = if source.is_image() {
@@ -746,7 +752,9 @@ pub async fn recheck(
 			scope.source(result.thread_id, &source).await?.as_deref() == Some(matched.text.as_str())
 		};
 		if !current {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	Ok(())

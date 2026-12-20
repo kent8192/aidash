@@ -69,7 +69,9 @@ impl AccountPolicy {
 	}
 	pub fn require_identity(&self, issuer: &str) -> Result<()> {
 		if !self.issuers.admits(issuer) {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -80,7 +82,9 @@ impl AccountPolicy {
 			.restriction(issuer)
 			.is_some_and(|restricted| restricted != tenant)
 		{
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}

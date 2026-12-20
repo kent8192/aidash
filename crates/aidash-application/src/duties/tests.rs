@@ -92,7 +92,9 @@ impl DutyScope for Fake {
 		if self.threads.contains(&thread) && !self.refused.contains(action) {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		}
 	}
 	async fn sees_thread(&mut self, thread: Uuid) -> Result<bool> {
@@ -105,7 +107,9 @@ impl DutyScope for Fake {
 		Ok(mode != ApprovalMode::Bypass || self.bypass)
 	}
 	async fn require_playbook(&mut self, _: &EntityRef) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn require_agent(
 		&mut self,
@@ -119,7 +123,9 @@ impl DutyScope for Fake {
 		{
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		}
 	}
 	async fn newer_agent_version(&mut self, agent: &EntityRef) -> Result<Option<String>> {
@@ -346,7 +352,7 @@ async fn registering_needs_duty_create_and_task_create_in_the_thread() {
 		// Act
 		let result = register(&mut scope, thread, definition(), Origin::Person).await;
 		// Assert
-		assert!(matches!(result, Err(Error::Forbidden)), "{action}");
+		assert!(matches!(result, Err(Error::Forbidden(_))), "{action}");
 		assert!(scope.duties.is_empty());
 	}
 }
@@ -382,7 +388,7 @@ async fn a_duty_names_only_what_its_requester_may_use() {
 		let result = register(&mut scope, thread, case, Origin::Person).await;
 		// Assert
 		match result {
-			Err(Error::Forbidden) => assert!(expect_forbidden),
+			Err(Error::Forbidden(_)) => assert!(expect_forbidden),
 			Err(Error::Invalid(_) | Error::Domain(_)) => assert!(!expect_forbidden),
 			other => panic!("unexpected {other:?}"),
 		}
@@ -596,7 +602,7 @@ async fn others_see_a_duty_only_through_its_thread() {
 	assert_eq!(shown.newer_agent_version.as_deref(), Some("1.2.0"));
 	assert!(matches!(
 		list(&mut outsider, Listing::Tenant).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 }
 
@@ -745,7 +751,7 @@ mod templates {
 		foreign.agent.as_mut().unwrap().id = "unknown".into();
 		let refused =
 			install_template(&mut scope, thread, &foreign, None, None, source("1.0.0")).await;
-		assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
+		assert!(matches!(refused, Err(Error::Forbidden(_))), "{refused:?}");
 		// No suggestion and no choice: the person must pick one.
 		foreign.agent = None;
 		let unstaffed =
@@ -764,7 +770,7 @@ mod templates {
 			let result =
 				install_template(&mut scope, thread, &template(), None, None, source("1.0.0"))
 					.await;
-			assert!(matches!(result, Err(Error::Forbidden)), "{action}");
+			assert!(matches!(result, Err(Error::Forbidden(_))), "{action}");
 			assert!(scope.duties.is_empty());
 		}
 	}

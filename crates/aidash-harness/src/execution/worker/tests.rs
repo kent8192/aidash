@@ -92,7 +92,9 @@ impl WorkerStep for Scope {
 	async fn admit(&mut self) -> Result<()> {
 		self.calls.push("admit");
 		if self.denied {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -130,7 +132,7 @@ async fn scoped_cancellation_precedes_live_admission(mut scope: Scope) {
 async fn denied_worker_never_invokes_an_agent(mut scope: Scope) {
 	scope.denied = true;
 	let result = advance(&mut scope, Uuid::nil()).await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert_eq!(scope.calls, ["cancel", "admit"]);
 }
 

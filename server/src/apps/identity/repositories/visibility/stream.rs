@@ -218,13 +218,19 @@ impl StreamAuthorityStore for Authority<'_> {
 				let tenant = current
 					.mapping_tenant
 					.as_deref()
-					.ok_or(crate::Error::Forbidden)?;
+					.ok_or(crate::Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				if tenant != self.threads.identity.tenant {
-					return Err(crate::Error::Forbidden);
+					return Err(crate::Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				crate::authorization::identity::require_dashboard_mapping(
 					self.threads.store.pool.dashboard_policy().as_ref(),
-					current.issuer.as_deref().ok_or(crate::Error::Forbidden)?,
+					current.issuer.as_deref().ok_or(crate::Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?,
 					tenant,
 				)?;
 			}

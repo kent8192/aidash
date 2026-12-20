@@ -112,7 +112,9 @@ fn acquired(row: Option<reinhardt::db::backends::Row>) -> Result<()> {
 			.unwrap_or(serde_json::Value::Null),
 	)?;
 	if expires.is_some_and(|deadline| deadline <= chrono::Utc::now()) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }
@@ -158,7 +160,9 @@ pub async fn check(tx: &mut dyn TransactionExecutor, entry: &crate::registry::En
 			.await?
 			.is_some()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	check_acquisition_native(tx, entry).await

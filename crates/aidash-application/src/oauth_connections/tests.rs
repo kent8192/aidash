@@ -48,7 +48,9 @@ impl Scope for Lease {
 			.filter(|existing| {
 				existing.tenant == self.owner.tenant && existing.subject == self.owner.subject
 			})
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		existing.state = row.state;
 		existing.pinned_version.clone_from(&row.pinned_version);
 		existing.scopes.clone_from(&row.scopes);
@@ -205,7 +207,9 @@ impl Store for Secrets {
 		let mut data = self.0.lock().unwrap();
 		let (tenant, values) = data.get_mut(r).ok_or_else(unavailable)?;
 		if tenant != t {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let pin = format!("{r}/versions/{}", self.1.fetch_add(1, Ordering::SeqCst) + 1);
 		values.insert(pin.clone(), k.expose_secret().into());
@@ -213,7 +217,9 @@ impl Store for Secrets {
 	}
 	async fn versions(&self, t: &str, r: &str) -> Result<Vec<String>> {
 		if self.2.load(Ordering::SeqCst) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let data = self.0.lock().unwrap();
 		Ok(data
@@ -227,7 +233,9 @@ impl Store for Secrets {
 	}
 	async fn destroy(&self, t: &str, v: &str) -> Result<()> {
 		if self.2.load(Ordering::SeqCst) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		for (_, (tenant, versions)) in self.0.lock().unwrap().iter_mut() {
 			if tenant == t {
@@ -239,7 +247,9 @@ impl Store for Secrets {
 	async fn delete(&self, t: &str, r: &str) -> Result<()> {
 		let mut data = self.0.lock().unwrap();
 		if data.get(r).is_some_and(|(tenant, _)| tenant != t) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		data.remove(r);
 		Ok(())

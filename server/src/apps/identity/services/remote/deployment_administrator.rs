@@ -142,7 +142,9 @@ pub(crate) async fn require(connection: &mut Transaction, thread: Uuid) -> Resul
 	if visible(connection, thread).await? {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 

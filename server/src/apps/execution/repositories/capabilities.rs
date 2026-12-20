@@ -219,7 +219,9 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			|| operation.input["profile_id"] != profile
 			|| operation.input["job"]["harness"] != json!(harness)
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let conflict = || {
 			aidash_application::Error::Conflict(
@@ -421,7 +423,9 @@ impl<'a> Control<'a> {
 		}
 	}
 	fn loaded(&self) -> crate::Result<&Operation> {
-		self.operation.as_ref().ok_or(Error::Forbidden)
+		self.operation.as_ref().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 #[async_trait]
@@ -455,7 +459,9 @@ impl aidash_application::ports::capabilities::OperationControlScope for Control<
 		&mut self,
 		change: aidash_domain::capabilities::operations::Cancellation,
 	) -> Result<()> {
-		let operation = self.operation.as_mut().ok_or(Error::Forbidden)?;
+		let operation = self.operation.as_mut().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		operation.state = change.state.into();
 		if let Some(result) = change.result {
 			operation.result = result;

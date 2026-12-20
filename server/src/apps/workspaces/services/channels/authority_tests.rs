@@ -259,7 +259,7 @@ async fn policy_denial_hides_even_a_decoder_refusal(#[future] database: Database
 	.unwrap()
 	.unwrap();
 	let result = paused.resume().await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
 	upload.assert_unpublished(&db).await;
 	let decisions = upload
 		.authorization
@@ -592,8 +592,12 @@ async fn recheck_and_adoption_rollback_together_under_the_policy_lock(
 	assert!(error.has_database_code("55P03"), "{error:?}");
 	upload.assert_unpublished(&db).await;
 	// Simulate a later failure in the protected action after object adoption.
-	let aborted = adoption.finish::<()>(Err(Error::Forbidden)).await;
-	assert!(matches!(aborted, Err(Error::Forbidden)));
+	let aborted = adoption
+		.finish::<()>(Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+		)))
+		.await;
+	assert!(matches!(aborted, Err(Error::Forbidden(_))));
 	upload.assert_unpublished(&db).await;
 	let fresh = upload.attach().await.unwrap();
 	upload.assert_published(&db, fresh.id).await;

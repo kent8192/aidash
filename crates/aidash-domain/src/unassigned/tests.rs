@@ -315,3 +315,26 @@ fn an_old_summary_without_the_field_reads_as_empty() {
 	let read: ChildTaskSummary = serde_json::from_value(value).unwrap();
 	assert!(read.unassigned.is_empty());
 }
+
+#[test]
+fn reconcile_completion_answer_restores_missing_early_abandonments_without_duplicates() {
+	let early = unassigned(1, true, false);
+	let late = unassigned(2, true, false);
+	// Crash lost early abandonment sentence completely:
+	let restored = reconcile_completion_answer("Done.", &[early.clone(), late.clone()]);
+	assert_eq!(
+		restored,
+		"Done.\n\nNobody was given these subtasks, so they were abandoned during this Run: \"Task 1\", \"Task 2\"."
+	);
+	// Partial suffix naming only late task is replaced, not duplicated:
+	let partial = answer_with_abandoned("Done.", std::slice::from_ref(&late));
+	assert_eq!(
+		reconcile_completion_answer(&partial, &[early.clone(), late.clone()]),
+		restored
+	);
+	// Already matching answer is unchanged:
+	assert_eq!(
+		reconcile_completion_answer(&restored, &[early, late]),
+		restored
+	);
+}

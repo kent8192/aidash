@@ -1,6 +1,7 @@
 //! Durable tool attempts share their run's worker fence and event transaction.
 use super::Invocation;
 use crate::Result;
+use aidash_domain::settlement::UnrecordedCallRecord;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
@@ -8,6 +9,13 @@ use reinhardt::query::{
 };
 use serde_json::Value;
 use uuid::Uuid;
+
+const INVOCATION_ID_NAMESPACE: Uuid = Uuid::from_u128(0x2075_0003_0000_7000_8000_0000_0000_0003);
+
+/// Derive the stable immutable `invocation_id` for an invocation's primary key.
+pub(crate) fn invocation_id_for_key(key: &str) -> Uuid {
+	Uuid::new_v5(&INVOCATION_ID_NAMESPACE, key.as_bytes())
+}
 
 impl Invocation {
 	pub(crate) async fn complete(
@@ -61,11 +69,28 @@ impl Invocation {
 	/// re-enters a call turns its row `UNCERTAIN`, so nothing else would ever settle these.
 	/// A call that is not replay-safe may have partly happened; the Run's error says so.
 	/// Returns the error the Run now carries when it changed.
+	#[allow(dead_code)]
 	pub(crate) async fn close_unrecorded(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 		moved_on: bool,
 	) -> Result<Option<String>> {
+		Self::close_unrecorded_records(tx, run, moved_on)
+			.await
+			.map(|(error, _)| error)
+	}
+
+	/// Ends the `STARTED` calls of a Run as `UNRECORDED` and returns both the
+	/// updated Run error text (if any non-replay-safe call closed) and the typed
+	/// [`UnrecordedCallRecord`] entries to embed in `Task Settlement` (#1195, ADR 0238).
+	///
+	/// Only non-replay-safe calls (`replay_safe == false`) emit `UnrecordedCallRecord`
+	/// entries requiring human acknowledgement before resume.
+	pub(crate) async fn close_unrecorded_records(
+		tx: &mut dyn TransactionExecutor,
+		run: Uuid,
+		moved_on: bool,
+	) -> Result<(Option<String>, Vec<UnrecordedCallRecord>)> {
 		let (sql, values) = Query::update()
 			.table(Alias::new(Self::table_name()))
 			.value_expr(Alias::new("status"), Expr::value("UNRECORDED"))
@@ -73,19 +98,30 @@ impl Invocation {
 			.value(Alias::new("uncertain_reason"), Option::<String>::None)
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("status").eq(Expr::value("STARTED")))
-			.returning([Alias::new("tool"), Alias::new("replay_safe")])
+			.returning([
+				Alias::new("idempotency_key"),
+				Alias::new("tool"),
+				Alias::new("replay_safe"),
+			])
 			.build(PostgresQueryBuilder);
 		let rows = tx.fetch_all(&sql, convert_values(values)).await?;
 		let mut notes = Vec::new();
+		let mut records = Vec::new();
 		for row in rows {
 			let row = QueryRow::from_backend_row(row).data;
 			if row["replay_safe"].as_bool() == Some(false) {
+				let key = row["idempotency_key"].as_str().unwrap_or_default();
 				let tool = row["tool"].as_str().unwrap_or_default();
 				notes.push(unrecorded_note(tool, moved_on));
+				records.push(UnrecordedCallRecord {
+					invocation_id: invocation_id_for_key(key),
+					tool: tool.to_owned(),
+					moved_on,
+				});
 			}
 		}
 		if notes.is_empty() {
-			return Ok(None);
+			return Ok((None, records));
 		}
 		let note = notes.join(" ");
 		let (sql, values) = Query::update()
@@ -101,9 +137,10 @@ impl Invocation {
 			.returning([Alias::new("error")])
 			.build(PostgresQueryBuilder);
 		let row = tx.fetch_one(&sql, convert_values(values)).await?;
-		Ok(QueryRow::from_backend_row(row).data["error"]
+		let error = QueryRow::from_backend_row(row).data["error"]
 			.as_str()
-			.map(str::to_owned))
+			.map(str::to_owned);
+		Ok((error, records))
 	}
 }
 

@@ -114,7 +114,7 @@ async fn deployment_administrator_history_label_cannot_elevate_a_subject_before_
 		"deployment_administrator",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert_eq!(scope.calls, Vec::<String>::new());
 }
 #[rstest]
@@ -272,7 +272,7 @@ async fn projected_catalog_approvals_are_owned_by_marketplace_activation(#[case]
 		"deployment_administrator",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert_eq!(scope.calls, vec!["load:tenant", "definition:skill:1.0.0"]);
 }
 #[rstest]

@@ -41,7 +41,9 @@ impl Access {
 		let mut check = self.rechecking(id);
 		let run = crate::apps::execution::models::Run::read_in(&mut **check.tx, id, None)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+			))?;
 		// A Run this Node executes for another Home has no Thread here: its admission
 		// answers for it (#989).
 		if crate::apps::federation::peer::repositories::admissions::for_run(check.tx.as_mut(), id)
@@ -51,7 +53,9 @@ impl Access {
 			return if check.run_visible(&run).await? {
 				Ok(run)
 			} else {
-				Err(Error::Forbidden)
+				Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
+				))
 			};
 		}
 		let thread = check.thread(run.thread_id).await?;
@@ -73,7 +77,9 @@ impl Access {
 		.await?
 		.is_some()
 		{
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		Ok(run)
 	}
@@ -128,7 +134,9 @@ impl Access {
 			.await?
 			.is_some()
 		{
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed,
+			));
 		}
 		Ok(run)
 	}
@@ -562,7 +570,9 @@ async fn answer_request(
 	let result = async {
 		let request = HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+			))?;
 		// Addressed questions are published on the shared Card by its Conductor or a
 		// linked member. A reply grants no access to the originating member's Run.
 		if let Some(recipient) = HumanRequestRecord::recipient(access.tx.as_mut(), id).await? {
@@ -571,7 +581,9 @@ async fn answer_request(
 					request.kind.as_str(),
 					"QUESTION" | "INFORMATION_REQUEST" | "CONFIRMATION" | "APPROVAL_REQUIRED"
 				) {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+				));
 			}
 			access
 				.require_thread(request.thread_id, "thread.read")
@@ -580,7 +592,9 @@ async fn answer_request(
 			access.require(&resource, "human.read").await?;
 			access.require(&resource, "human.answer").await?;
 			let AnswerInput::Human(response) = input else {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+				));
 			};
 			return f
 				.store
@@ -589,7 +603,9 @@ async fn answer_request(
 		}
 		let run = access.run_for_interaction(request.run_id).await?;
 		if request.thread_id != run.thread_id {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+			));
 		}
 		let resource = access.human_resource(&request).await?;
 		access.require(&resource, "human.read").await?;
@@ -612,7 +628,9 @@ async fn answer_request(
 					if root.is_none_or(|owner| {
 						owner.tenant != identity.tenant || owner.subject != identity.subject
 					}) {
-						return Err(Error::Forbidden);
+						return Err(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+						));
 					}
 				}
 				f.store
@@ -649,7 +667,9 @@ async fn answer_setting_locked(
 		|| !setting_requests::is_tenant_configurator(&run.agent_id)
 		|| !run.is_local(f.store.deployment.as_str())
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+		));
 	}
 	let id = request.id;
 	let form: Form = serde_json::from_str(&request.prompt)?;
@@ -681,7 +701,9 @@ async fn answer_setting_locked(
 		let host = reqwest::Url::parse(&provider.token_endpoint)
 			.ok()
 			.and_then(|u| u.host_str().map(str::to_owned))
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::CapabilityUnapproved,
+			))?;
 		if hosts.as_slice() != [host] {
 			return Err(Error::Invalid(
 				"The form must show the OAuth Client token endpoint host.".into(),
@@ -717,7 +739,9 @@ async fn answer_setting_locked(
 			.await?;
 		return HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
-			.ok_or(Error::Forbidden);
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+			));
 	}
 	if let (Form::Secret { name, hosts, .. }, Action::Accept) = (form, answer.action) {
 		let secret = access.resource("secret", &name, json!({"name":name}));
@@ -746,7 +770,9 @@ async fn answer_setting_locked(
 		// The Secret metadata, answer and wake event committed together.
 		return HumanRequestRecord::read_in(access.tx.as_mut(), id, false)
 			.await?
-			.ok_or(Error::Forbidden);
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+			));
 	}
 	HumanRequestRecord::lock_setting(access.tx.as_mut(), id, run.id).await?;
 	HumanRequestRecord::record_answer(
@@ -787,7 +813,9 @@ pub async fn abandon(
 			.fetch_optional(&mut **access.tx)
 			.await?
 		}
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::ThreadVisibilityDenied,
+		))?;
 		let thread = access.thread(task.thread_id).await?;
 		access.context = thread.attributes.clone();
 		access.require(&thread, "thread.read").await?;
@@ -828,10 +856,23 @@ pub(crate) async fn task_goal(
 		access.require(&resource, "task.read").await?;
 		if let Some(update) = change {
 			if update.resume {
-				let (_, run_id) =
-					goals::last_completion_message(&mut **access.tx, task.id, task.thread_id)
-						.await?;
-				let run = access.resource("run", run_id, resource.attributes.clone());
+				let settlement =
+					crate::apps::execution::repositories::settlement::latest_for_task_in(
+						&mut **access.tx,
+						task.id,
+					)
+					.await?
+					.ok_or_else(|| {
+						Error::Conflict("Task has no settled attempt to resume".into())
+					})?;
+				let aidash_domain::settlement::SettlementOutcome::RunAttempt { run_id, .. } =
+					settlement.outcome()
+				else {
+					return Err(Error::Conflict(
+						"Only Run attempts can be resumed through the goal endpoint".into(),
+					));
+				};
+				let run = access.resource("run", *run_id, resource.attributes.clone());
 				access.require(&run, "run.control").await?;
 			}
 			goals::change(&mut **access.tx, &task, &identity.subject, update).await
@@ -852,8 +893,9 @@ pub(crate) async fn task_goal(
 			),
 			id,
 			remote.grant_id,
-			RemoteExecutionControl::ResumeGoal {
-				message_id: remote.message_id,
+			RemoteExecutionControl::ResumeSettlement {
+				settlement_id: remote.settlement_id,
+				operation_id: remote.operation_id,
 			},
 		)
 		.await?;

@@ -45,7 +45,7 @@ pub async fn list(
 			match result {
 				Ok(()) => {}
 				Err(
-					Error::Forbidden
+					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
 					| Error::Unauthorized
 					| Error::NotFound(_)
 					| Error::Upstream(_)
@@ -115,7 +115,9 @@ pub async fn decision(
 		.iter()
 		.any(|participant| Some(participant.node_id.as_str()) == caller)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	// A participant sees the decision bound to the digest, never the manifest.
 	Ok(state.decision())

@@ -205,10 +205,14 @@ async fn resolve_admitted_subnode(
 	req: &domain::PrepareRequest,
 ) -> Result<AdmittedSubnode> {
 	let (Some(grant_id), Some(task_id)) = (req.grant_id, req.task_id) else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	if req.share.stop_tasks.len() != 1 || !req.share.stop_tasks.contains(&task_id) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let admission: Option<(Uuid, bool, Value)> = native::query_as(
 		&Query::select()
@@ -228,10 +232,14 @@ async fn resolve_admitted_subnode(
 	.fetch_optional(&mut *tx)
 	.await?;
 	let Some((admission_id, admission_cancelled, description)) = admission else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	if !admits_conductor_handoff(&description, sender, &req.participant) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let local_thread: Option<Uuid> = native::query_scalar(
 		&Query::select()
@@ -246,9 +254,13 @@ async fn resolve_admitted_subnode(
 	)
 	.scalar_optional(&mut *tx)
 	.await?;
-	let subnode = local_thread.ok_or(Error::Forbidden)?;
+	let subnode = local_thread.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if req.subnode.is_some_and(|explicit| explicit != subnode) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(AdmittedSubnode {
 		subnode,
@@ -559,7 +571,9 @@ pub(crate) async fn handle_prepare(
 		|| admitted.receiver != req.participant
 		|| admitted.sender != req.coordinator
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
 	batch::transaction!(&f.store.pool, &scope, async |tx| {
@@ -574,7 +588,9 @@ pub(crate) async fn handle_prepare(
 		)
 		.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		prepare_participant_in(
 			&mut **tx,
@@ -668,7 +684,9 @@ pub(crate) async fn handle_apply_decision(
 	req: domain::ApplyDecisionRequest,
 ) -> Result<domain::ParticipantRecord> {
 	if !matches!(admitted.acting, Acting::Node) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
 	batch::transaction!(&f.store.pool, &scope, async |tx| {
@@ -683,7 +701,9 @@ pub(crate) async fn handle_apply_decision(
 		)
 		.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let subnode = resolve_migration_subnode(
 			&mut **tx,
@@ -720,7 +740,9 @@ pub(crate) async fn apply_participant_decision_in(
 		.cloned()
 		.ok_or_else(|| Error::NotFound("Participant migration preparation".into()))?;
 	if record.participant.node.as_str() != receiver_node {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if record.plan_digest != req.plan_digest {
 		return Err(Error::Conflict(
@@ -773,7 +795,9 @@ pub(crate) async fn handle_reread(
 	req: domain::RereadRequest,
 ) -> Result<domain::RereadResponse> {
 	if !matches!(admitted.acting, Acting::Node) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let scope = TenancyScope::Tenant(admitted.tenant.clone());
 	let mut tx = f.store.pool.begin(&scope).await?;
@@ -788,7 +812,9 @@ pub(crate) async fn handle_reread(
 	)
 	.await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let subnode = resolve_migration_subnode(
 		&mut *tx,
@@ -806,7 +832,7 @@ pub(crate) async fn handle_reread(
 		.ok_or_else(|| Error::NotFound("Multi-Node migration".into()))?;
 	let outcome = record
 		.reread(&admitted.sender, &req.plan_digest)
-		.map_err(|_| Error::Forbidden)?;
+		.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 	tx.commit().await?;
 	Ok(domain::RereadResponse {
 		migration_id: req.migration_id,
@@ -905,7 +931,9 @@ pub(crate) async fn reread_from_coordinator(
 			)
 			.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let coord = record.coordinator.clone();
 		let digest = record.plan_digest.clone();
@@ -1090,7 +1118,9 @@ async fn resolve_affected_node_targets(
 			if let Some(dep) = deployment
 				&& !peer_registration_allows(tx, dep, tenant, local_node, &addr).await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let seat_pieces: BTreeSet<String> = pieces
 				.iter()
@@ -1177,7 +1207,9 @@ async fn coordinate_for_topology_inner(
 	};
 	let mut access = access_for_run(&f.store, &run.metadata(), true)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let tenant = access.identity.tenant.clone();
 	let outcome = async {
 		access.use_node(run.node.clone()).await?;
@@ -1209,7 +1241,9 @@ async fn coordinate_for_topology_inner(
 		if topology::team::stale_reason(&saved.document, &doc).is_some() {
 			return Ok((None, false));
 		}
-		let plan = super::parse(input)?.ok_or(Error::Forbidden)?;
+		let plan = super::parse(input)?.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if plan.mappings.iter().any(|m| m.select_holder.is_some()) {
 			return Err(Error::Refused(
 				"Submit explicit work IDs before coordinating a migration.".into(),
@@ -1516,7 +1550,9 @@ async fn finish_inner(f: &Federation, run: &Run, coordination: Coordination) -> 
 			.node_migrations
 			.coordinator
 			.get(id)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if record.decision != domain::CoordinatorDecision::Undecided {
 			return Ok(record.clone());
 		}
@@ -2119,7 +2155,7 @@ mod tests {
 		};
 		assert!(matches!(
 			handle_prepare(fed.clone(), subject_admitted, bad_req.clone()).await,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		));
 		let node_admitted = Admitted {
 			tenant: TenantName::new("acme").unwrap(),
@@ -2129,7 +2165,7 @@ mod tests {
 		};
 		assert!(matches!(
 			handle_prepare(fed.clone(), node_admitted.clone(), bad_req.clone()).await,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		));
 
 		// Bind genuine Sub-Card admission + active leased execution -> preparation is Refused (not Ready).

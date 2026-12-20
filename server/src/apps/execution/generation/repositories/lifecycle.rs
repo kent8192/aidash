@@ -550,5 +550,7 @@ pub(crate) async fn load(
 		.fetch_optional(&mut **tx)
 		.await?
 	}
-	.ok_or(Error::Forbidden)
+	.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))
 }

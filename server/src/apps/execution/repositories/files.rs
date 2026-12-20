@@ -285,7 +285,9 @@ impl FileScopePort for Scope<'_> {
 					// `outbound_to_home`, before any record is made here (ADR 0139, decision 22).
 					// This scope never approves for them, so a call that reached it is refused.
 					if !run.is_local(store.deployment.as_str()) {
-						return Err(NativeError::Forbidden);
+						return Err(NativeError::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						));
 					}
 					// A Subnode member of such a Run is a Run of this Node, but asking this
 					// Tenant's approvers would bypass the Home's person, and the member cannot
@@ -485,9 +487,13 @@ impl FileScopePort for Scope<'_> {
 		use crate::apps::workspaces::models::channel_attachments::ChannelAttachment;
 		use aidash_domain::media::{PageImageSelection, ThreadAttachmentSelection};
 		let store = self.store.ok_or_else(missing)?;
-		let run = self.run.ok_or(Error::Forbidden)?;
+		let run = self.run.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if !run.is_local(store.deployment.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let record = self
 			.access
@@ -495,8 +501,12 @@ impl FileScopePort for Scope<'_> {
 			.await?;
 		let row = ChannelAttachment::state_in(&mut **self.access.tx, run.thread_id, id)
 			.await?
-			.ok_or(Error::Forbidden)?;
-		let message_id = row.message_id.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
+		let message_id = row.message_id.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if record["message_id"] != serde_json::json!(message_id)
 			|| record["sha256"] != row.sha256
 			|| expected.is_some_and(|d| d != row.sha256)
@@ -508,7 +518,9 @@ impl FileScopePort for Scope<'_> {
 		let tenant = self.access.identity.tenant.clone();
 		let mut source = extraction::BlobSource::new(store, &tenant, &row.sha256, size).await?;
 		if row.object_id.is_none() {
-			source.legacy_content(row.content.ok_or(Error::Forbidden)?)?;
+			source.legacy_content(row.content.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?)?;
 		}
 		let Some(view) = self.page(source, target).await? else {
 			return Ok(None);

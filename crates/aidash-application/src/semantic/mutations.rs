@@ -205,7 +205,9 @@ pub async fn put(
 		if !scope.permits(old, "semantic.write").await?
 			|| !scope.permits(old, "semantic.read").await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if old.deleted {
 			return Err(Error::Conflict(
@@ -238,12 +240,16 @@ pub async fn put(
 	if !scope.permits(&entry, "semantic.write").await?
 		|| !scope.permits(&entry, "semantic.read").await?
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let text = scope
 		.source(thread, &input.source)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	validate_text(&text, spec.max_input_bytes)?;
 	let entry = scope.put(entry, saved).await?;
 	scope.schedule(&entry, &index.collection).await?;
@@ -309,12 +315,13 @@ pub async fn change(
 	};
 	scope.thread(thread, action).await?;
 	let index = scope.index(thread, true).await?;
-	let entry = scope
-		.lock_entry(thread, id)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let entry = scope.lock_entry(thread, id).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if aidash_domain::semantic::retired_working_image(&entry.source) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if delete
 		&& matches!(
@@ -326,7 +333,9 @@ pub async fn change(
 		));
 	}
 	if !scope.permits(&entry, action).await? || !scope.permits(&entry, "semantic.read").await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if let aidash_domain::semantic::Source::AttachmentImage { .. } =
 		serde_json::from_value(entry.source.clone())?
@@ -354,7 +363,9 @@ pub async fn change(
 		let text = scope
 			.source(thread, &serde_json::from_value(entry.source.clone())?)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		validate_text(&text, index.configuration()?.max_input_bytes)?;
 	}
 

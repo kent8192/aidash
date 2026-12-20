@@ -471,7 +471,9 @@ pub async fn resolve_with_model(
 				&descriptor,
 				&contract,
 			) {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			if aidash_domain::tool::configurator::TOOLS.contains(&descriptor.operation.as_str())
 				&& (remote
@@ -479,7 +481,9 @@ pub async fn resolve_with_model(
 					|| agent.version != super::system::configurator::VERSION
 					|| agent.registry_deployment != descriptor.registry_deployment)
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			excluded_reason = memory_exclusion(origin, &descriptor.operation, memory_provider)?;
 			if remote

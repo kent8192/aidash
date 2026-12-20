@@ -310,7 +310,7 @@ async fn export_tracks_cross_run_reads_and_refuses_them_without_run_read(
 		.export(&TEST_FIXTURE, denied_reader.id, other.id, None)
 		.await;
 	assert!(
-		matches!(result, Err(aidash_application::Error::Forbidden)),
+		matches!(result, Err(aidash_application::Error::Forbidden(_))),
 		"{result:?}"
 	);
 	let count: i64 = sqlx::query_scalar("SELECT count(*) FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='run' AND resource_id=$2")
@@ -349,7 +349,7 @@ async fn a_remote_run_reads_only_its_own_journal(
 		.export(&TEST_FIXTURE, remote.id, other.id, None)
 		.await;
 	assert!(
-		matches!(cross, Err(aidash_application::Error::Forbidden)),
+		matches!(cross, Err(aidash_application::Error::Forbidden(_))),
 		"{cross:?}"
 	);
 	let tracked: i64 = sqlx::query_scalar(

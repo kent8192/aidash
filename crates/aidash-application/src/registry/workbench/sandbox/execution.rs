@@ -171,7 +171,9 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 					.apply(&mut call.arguments)
 					.map_err(Error::from),
 				None if pinned_plugin_tool(&job.plugin_tools, &call.name) => Ok(()),
-				None => Err(Error::Forbidden),
+				None => Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				)),
 			};
 			let evaluated = match (&discoverable, exposure.as_mut(), &admitted) {
 				(Some(discoverable), Some(session), Ok(())) => {
@@ -328,8 +330,12 @@ fn approval_for(
 		if outbound
 			|| matches!(descriptor.transport.as_ref(), Some(ToolConfig::Native { operation, .. }) if operation == "http_get")
 		{
-			let url = call.arguments["url"].as_str().ok_or(Error::Forbidden)?;
-			let parsed = url::Url::parse(url).map_err(|_| Error::Forbidden)?;
+			let url = call.arguments["url"].as_str().ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
+			let parsed = url::Url::parse(url).map_err(|_| {
+				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+			})?;
 			let origin = parsed.origin().ascii_serialization();
 			aidash_domain::capabilities::outbound::permitted_origin(
 				url,
@@ -349,7 +355,9 @@ fn approval_for(
 		)
 		.is_some()
 		{
-			crate::research::page_host(&call.arguments).ok_or(Error::Forbidden)?;
+			crate::research::page_host(&call.arguments).ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			let page = aidash_domain::tool::providers::page_reading_target();
 			return Ok(Some(approval(
 				"tool",

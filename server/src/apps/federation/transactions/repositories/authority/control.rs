@@ -141,7 +141,9 @@ impl AuthorityRepository for Repository {
 		let admitted = self
 			.admitted
 			.as_ref()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let input: dto::Preflight = transport::remote(
 			&self.runtime,
 			aidash_domain::federation::route::Sender {

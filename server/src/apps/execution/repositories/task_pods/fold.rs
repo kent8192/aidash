@@ -144,7 +144,9 @@ async fn ignore_rules_with(
 			match entries.get(path) {
 				Some(Entry::File { offset, size }) if *size <= 1 << 20 => {
 					let (_, mut f) = snapshot
-						.ok_or(Error::Forbidden)?
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?
 						.file(*offset, *size)
 						.await?;
 					let mut bytes = Vec::new();
@@ -350,7 +352,12 @@ async fn publish_with(
 					report.push_str(&format!("\nFold conflict: {p} (plugin_data_too_large)"));
 					continue;
 				}
-				let (d, mut f) = snapshot.ok_or(Error::Forbidden)?.file(offset, size).await?;
+				let (d, mut f) = snapshot
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?
+					.file(offset, size)
+					.await?;
 				if scope.plugin_data(&p) {
 					let mut bytes = Vec::new();
 					f.read_to_end(&mut bytes).await?;
@@ -709,7 +716,9 @@ async fn finish_complete(
 		);
 		layer = Some(lifecycle::insert_without_volume(tx, logical).await?);
 	}
-	let mut layer = layer.ok_or(Error::Forbidden)?;
+	let mut layer = layer.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	layer.fold_pending = false;
 	let lower = stint::version(tx, layer.base_version_id).await?;
 	let ancestor = load_base_with(
@@ -1426,7 +1435,9 @@ fn finish_layout_member(
 ) -> Result<()> {
 	let kind = match member_entry {
 		Entry::File { .. } => {
-			let d = file_digest.ok_or(Error::Forbidden)?;
+			let d = file_digest.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			if let Some(expected) = meta.get("digest").and_then(|v| v.as_str()) {
 				let expected: Digest = expected
 					.parse()

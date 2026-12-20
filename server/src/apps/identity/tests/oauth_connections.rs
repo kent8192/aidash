@@ -276,7 +276,9 @@ impl aidash_application::ports::registry::DefinitionLookup for NoTool {
 		_id: &str,
 		_version: &str,
 	) -> aidash_application::Result<aidash_domain::registry::Entry> {
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 #[async_trait::async_trait]

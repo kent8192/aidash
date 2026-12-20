@@ -61,7 +61,7 @@ const READ_HOLD: &str = "A source or its read authority could not be verified.";
 fn unavailable(err: Error) -> Result<Decision> {
 	match err {
 		Error::Conflict(message) if message == evidence::STALE_MANIFEST => Ok(Decision::Changed),
-		Error::Forbidden
+		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
 		| Error::NotFound(_)
 		| Error::Unavailable(_)
 		| Error::OrchestrationUnavailable => Ok(Decision::Hold(READ_HOLD)),
@@ -773,11 +773,15 @@ async fn process_cross_queue_handoff(
 			.runtime
 			.queues
 			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		runtime
 			.update_progress(&item_id, |prog| prog.pending_cross_queue.take())
 			.flatten()
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 	};
 	journal_item_phase(
 		&f.store,
@@ -898,9 +902,15 @@ async fn next_judge_candidate(
 			.runtime
 			.queues
 			.get(&queue_name)
-			.ok_or(Error::Forbidden)?;
-		let rec = queue_rt.state.items.get(&item_id).ok_or(Error::Forbidden)?;
-		let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
+		let rec = queue_rt.state.items.get(&item_id).ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
+		let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let summary = collect_item_summary(exec, &item_id);
 		let participants_summary = exec
 			.participants
@@ -930,7 +940,9 @@ async fn next_judge_candidate(
 			participants_summary,
 		};
 		if let Some(deadline) = exec.judge_until {
-			let stream = state.stream.as_ref().ok_or(Error::Forbidden)?;
+			let stream = state.stream.as_ref().ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			candidate.receipt = SubnodeOperationReceipt::replay(
 				&mut **tx,
 				&stream.tenant,
@@ -1146,7 +1158,9 @@ async fn prepare_judge_call(
 	let judge_run = f.store.run(scope, candidate.creator_run_id).await?;
 	let mut access = super::pass_access(&f.store, &judge_run, nonblocking_lock)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 
 	let result: Result<Option<PreparedJudgeCall>> = crate::database::native::borrowed(async {
 		let tenant = access.identity.tenant.clone();
@@ -1158,7 +1172,9 @@ async fn prepare_judge_call(
 			.map(|snap| AgentConfig::from_snapshot(snap))
 			.transpose()?
 			.and_then(|cfg| cfg.required_model().ok().cloned());
-		let model = selected_model.or(fallback_agent).ok_or(Error::Forbidden)?;
+		let model = selected_model.or(fallback_agent).ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if let Some(snapshot) = judge_run.context.binding_snapshot.as_ref() {
 			let agent = AgentConfig::from_snapshot(snapshot)?;
 			aidash_application::authorization::inference::authorize(
@@ -1587,11 +1603,14 @@ async fn apply_judgment(
 			// invalidating evidence. Leave the lease and its paid receipt
 			// intact in that case so the next activation can replay it.
 			if was_held && matches!(decision, Decision::Verdict(_)) {
-				let queue = state
-					.runtime
-					.queues
-					.get(&candidate.queue_name)
-					.ok_or(Error::Forbidden)?;
+				let queue =
+					state
+						.runtime
+						.queues
+						.get(&candidate.queue_name)
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
 				if super::admission::already_started(&mut access).await?
 					|| !super::admission::can_start(&mut access, queue, creator_run.id, Utc::now())
 						.await?
@@ -1629,28 +1648,27 @@ async fn apply_judgment(
 					.await?;
 				sync_queue(&mut state, &candidate.queue_name)?;
 			}
-			let held = {
-				let queue = state
-					.runtime
-					.queues
-					.get_mut(&candidate.queue_name)
-					.ok_or(Error::Forbidden)?;
-				if let Some(before) = snapshot {
-					let mut history = before.history.clone();
-					history["outcome"] = match decision {
-						Decision::Hold(_) => json!("held"),
-						Decision::Changed => json!("discarded"),
-						Decision::Verdict(j) => json!(j.verdict),
-					};
-					queue.update_progress(&candidate.item_id, |prog| {
-						prog.evidence_history.push(history);
-					});
-				}
-				queue
-					.executions
-					.get(&candidate.item_id)
-					.is_some_and(|exec| exec.phase == ItemPhase::JudgmentHold)
-			};
+			let held =
+				{
+					let queue = state.runtime.queues.get_mut(&candidate.queue_name).ok_or(
+						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
+					)?;
+					if let Some(before) = snapshot {
+						let mut history = before.history.clone();
+						history["outcome"] = match decision {
+							Decision::Hold(_) => json!("held"),
+							Decision::Changed => json!("discarded"),
+							Decision::Verdict(j) => json!(j.verdict),
+						};
+						queue.update_progress(&candidate.item_id, |prog| {
+							prog.evidence_history.push(history);
+						});
+					}
+					queue
+						.executions
+						.get(&candidate.item_id)
+						.is_some_and(|exec| exec.phase == ItemPhase::JudgmentHold)
+				};
 			let judgment = match decision {
 				Decision::Changed => {
 					if let Some(queue) = state.runtime.queues.get_mut(&candidate.queue_name) {
@@ -2013,7 +2031,9 @@ mod tests {
 			Ok(Decision::Changed)
 		));
 		assert!(matches!(
-			unavailable(Error::Forbidden),
+			unavailable(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified
+			)),
 			Ok(Decision::Hold(READ_HOLD))
 		));
 		let busy = Error::SweepBusy("Space capacity ledger");

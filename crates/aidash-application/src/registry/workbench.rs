@@ -37,7 +37,9 @@ pub fn author_identity(
 			if tenant.is_some_and(|value| value != local_tenant)
 				|| owner.is_some_and(|value| value != subject)
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			Ok((local_tenant.clone(), subject.clone()))
 		}
@@ -50,7 +52,9 @@ pub fn owner_only(actor: &Principal, draft: &Draft) -> Result<()> {
 		{
 			Ok(())
 		}
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)),
 	}
 }
 pub fn ref_key(reference: &EntityRef) -> String {
@@ -63,10 +67,14 @@ pub async fn authorize(
 	shares: bool,
 ) -> Result<()> {
 	let Principal::Subject { tenant, subject } = scope.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	if tenant != draft.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	scope.lock_identity().await?;
 	let shared = if shares {
@@ -80,13 +88,17 @@ pub async fn authorize(
 			"agent_draft.read" => shared.is_none(),
 			_ => shared.as_ref().is_none_or(|(can_edit, _)| !*can_edit),
 		} {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let decision=scope.evaluate(&draft.tenant,&Evaluation{subject,action:action.into(),resource:Resource{tenant:draft.tenant.clone(),kind:"agent_draft".into(),id:draft.id.to_string(),attributes:json!({"owner":draft.owner,"agent_id":draft.entry["id"],"archived":draft.archived})},environment:json!({})}).await?;
 	if decision.allowed {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 /// Writing a definition or version needs `registry.create` in the Tenant as
@@ -101,10 +113,14 @@ pub async fn authorize_creation(
 		subject,
 	} = scope.principal()
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	if own != tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let resource = Resource {
 		tenant: tenant.into(),
@@ -124,7 +140,9 @@ pub async fn authorize_creation(
 		)
 		.await?;
 	if !decision.allowed {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	// Naming a Tenant Secret needs `secret.use` on it, as registering does (ADR 0051); an
 	// Agent names one through the server secrets of its Agent Plugins.
@@ -146,7 +164,9 @@ pub async fn authorize_creation(
 			)
 			.await?;
 		if !decision.allowed {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	Ok(())
@@ -247,7 +267,9 @@ pub async fn validate_content(
 		validation.bound_prompt_headroom(&snapshot, &json!({"reference_documents":visible}))?;
 	}
 	let Principal::Subject { subject, .. } = scope.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	for dependency in &snapshot.definitions {
 		if dependency.identity == snapshot.agent
@@ -261,7 +283,9 @@ pub async fn validate_content(
 		let reference = dependency.identity.local();
 		let decision = scope.evaluate(&draft.tenant, &Evaluation { subject: subject.clone(), action: "agent_dependency.read".into(), resource: Resource { tenant: draft.tenant.clone(), kind: "registry_entry".into(), id: ref_key(&reference), attributes: json!({"id":reference.id,"version":reference.version,"registry_deployment":dependency.identity.registry_deployment}) }, environment: json!({}) }).await?;
 		if !decision.allowed {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	Ok(entry)

@@ -42,14 +42,18 @@ pub async fn authorize_run(
 pub async fn authorize(scope: &mut dyn RunControlScope, id: Uuid) -> Result<RunInspection> {
 	let run = in_thread(scope, id).await?;
 	if !scope.run_visible(&run).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	require_control(scope, id).await?;
 	Ok(run)
 }
 
 async fn in_thread(scope: &mut dyn RunControlScope, id: Uuid) -> Result<RunInspection> {
-	let raw = scope.run(id).await?.ok_or(Error::Forbidden)?;
+	let raw = scope.run(id).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let run = raw.inspect();
 	let thread = scope.thread(run.thread_id).await?;
 	scope.set_context(thread.attributes.clone());
@@ -67,7 +71,9 @@ async fn is_own_grant(scope: &mut dyn RunControlScope, id: Uuid) -> Result<bool>
 	let grant = scope
 		.lock_execution_grant(id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let identity = scope.identity();
 	Ok(grant.tenant == identity.tenant && grant.root_subject == identity.subject)
 }
@@ -77,7 +83,9 @@ async fn require_own_grant(scope: &mut dyn RunControlScope, id: Uuid) -> Result<
 	if is_own_grant(scope, id).await? {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 
@@ -93,7 +101,9 @@ async fn reads_block(
 	scope
 		.run_reads_block(run)
 		.await?
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 		.map(Some)
 }
 
@@ -135,7 +145,9 @@ pub async fn recompact_in(
 	pause_id: Uuid,
 ) -> Result<RunInspection> {
 	if !scope.is_human() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	authorize_resume(scope, id).await?;
 	let credential = scope.identity().credential_id;
@@ -201,7 +213,9 @@ pub async fn decline_call_in(
 	let run = in_thread(scope, id).await?;
 	// A Run another Node executes is declined from its Home, never by this Node's people.
 	if !run.is_local(scope.node_id()) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let own = is_own_grant(scope, id).await?;
 	let block = if own {

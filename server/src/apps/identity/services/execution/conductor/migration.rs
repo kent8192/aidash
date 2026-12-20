@@ -84,7 +84,9 @@ pub(super) fn preview(
 			})?;
 			let mut work = current.runtime.work.clone();
 			let plan = parse(input)?
-				.ok_or(Error::Forbidden)?
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?
 				.resolve(&pieces)
 				.map_err(Error::Refused)?;
 			work.migrate(doc, &plan).map_err(Error::Refused)?;
@@ -167,8 +169,12 @@ impl Handoff {
 				let target = runtime
 					.members
 					.get(&destination.holder)
-					.ok_or(Error::Forbidden)?;
-				let receiver = target.run.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
+				let receiver = target.run.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 				let task = goals::task(&mut **access.tx, target.task, false).await?;
 				let chain = recipient_subjects(access, receiver).await?;
 				check_handoff_visibility(
@@ -184,7 +190,9 @@ impl Handoff {
 					if !mapping.sources.contains(&source.id) {
 						continue;
 					}
-					let old = self.sources.get(&source.holder).ok_or(Error::Forbidden)?;
+					let old = self.sources.get(&source.holder).ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					if old.id != receiver {
 						check_handoff_visibility(
 							access,

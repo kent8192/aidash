@@ -179,7 +179,9 @@ impl HomeGenerationRepository for Repository {
 			.unwrap()
 			.record
 			.clone()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 	}
 	async fn begin(&self) -> Result<Box<dyn HomeGenerationScope>> {
 		point(&self.world, "begin").await?;
@@ -257,7 +259,9 @@ impl ForeignGenerationGuard for Scope {
 			w.denied
 		};
 		if denied == Some(action) {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -419,7 +423,7 @@ async fn permission_denial_rolls_back_before_any_rpc(
 	repository.world.lock().unwrap().denied = Some(action);
 	assert!(matches!(
 		request(&repository, Uuid::from_u128(1), input()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_none());
@@ -492,7 +496,7 @@ async fn mismatched_prepared_reply_does_not_register_executor(
 	repository.world.lock().unwrap().prepared[field] = value;
 	assert!(matches!(
 		request(&repository, Uuid::from_u128(1), input()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_some());
@@ -531,7 +535,7 @@ async fn revalidation_fences_changes_before_subject_registration(
 	repository.world.lock().unwrap().current_patch = Some(field);
 	assert!(matches!(
 		request(&repository, Uuid::from_u128(1), input()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let w = repository.world.lock().unwrap();
 	assert!(w.record.is_some());
@@ -626,7 +630,7 @@ async fn deployment_administrator_cannot_request_a_subject_intent(mut repository
 	repository.principal = Principal::DeploymentAdministrator;
 	assert!(matches!(
 		request(&repository, Uuid::from_u128(1), input()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(repository.world.lock().unwrap().events.is_empty());
 }
@@ -670,7 +674,7 @@ async fn denied_cancellation_never_changes_intent_or_delivers(repository: Reposi
 	let maintenance = super::super::maintenance::tests::repository();
 	assert!(matches!(
 		cancel(&repository, &maintenance, Uuid::from_u128(1), input().id).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(
 		!repository
@@ -710,7 +714,7 @@ async fn cancellation_requires_the_original_task_tenant_and_credential(
 	let maintenance = super::super::maintenance::tests::repository();
 	assert!(matches!(
 		cancel(&repository, &maintenance, task, input().id).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(repository.world.lock().unwrap().events, vec!["load"]);
 	assert!(maintenance.0.lock().unwrap().events.is_empty());

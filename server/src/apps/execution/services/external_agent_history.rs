@@ -21,7 +21,9 @@ use super::super::{
 
 async fn visible(runtime: &Federation, actor: Actor, run: Uuid) -> Result<Access> {
 	let Actor::Subject(identity) = actor else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	let mut access = Access::begin(&runtime.store, &identity).await?;
 	let result = details::visible_within(runtime, &mut access, run).await;
@@ -42,7 +44,9 @@ pub(crate) async fn findings_source(
 	access.context = context;
 	let original = original?;
 	if original.thread_id != thread || !original.metadata().is_local(&access.node_id) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if !original.phase().is_terminal() {
 		return Err(Error::Conflict(
@@ -122,7 +126,9 @@ pub(crate) async fn write(
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?;
 		if requested.is_empty() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if repository::has_managed_exchange(&mut access.tx, &tenant, run, exchange).await? {
 			return Err(Error::Conflict(

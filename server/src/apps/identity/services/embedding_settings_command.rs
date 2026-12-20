@@ -55,7 +55,9 @@ async fn run(tenant: &str, embedding: EmbeddingRef) -> Result<Settings> {
 	crate::bootstrap::require_migrated(&settings).await?;
 	let config = Config::from_settings(&settings)?;
 	let database = crate::database::runtime::connect_command(&config.database_url, 4).await?;
-	let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden)?);
+	let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?);
 	let changed = set(&pool, tenant, embedding).await;
 	pool.close().await;
 	changed

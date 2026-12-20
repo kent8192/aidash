@@ -51,8 +51,10 @@ async fn run(structure: &Path, people: Option<&Path>) -> Result<Outcome> {
 	let database = crate::database::runtime::connect_maintenance(&config.database_url, 8).await?;
 	// The sign-in policy decides whether a person's existing External
 	// Identity is mapped at once (ADR 0079).
-	let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden)?)
-		.with_dashboard_policy(config.dashboard_policy());
+	let pool = Pool::from(database.into_postgres().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?)
+	.with_dashboard_policy(config.dashboard_policy());
 	let outcome = if loaded(&pool, &inputs.digest).await? {
 		Outcome::Unchanged
 	} else {

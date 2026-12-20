@@ -997,7 +997,7 @@ async fn installing_just_the_playbook_stages_the_listed_writer_once_before_the_p
 		});
 	assert!(matches!(
 		install(&mut scope, &validation(), &book.key, &indirect, NODE).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let replay = install(&mut scope, &validation(), &book.key, &command, NODE)
 		.await

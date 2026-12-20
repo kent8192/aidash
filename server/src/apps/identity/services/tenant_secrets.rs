@@ -35,7 +35,9 @@ impl Management {
 		aidash_domain::policy::identifier(tenant)?;
 		match actor {
 			Actor::Subject(identity) if identity.tenant == tenant => Ok(identity),
-			_ => Err(Error::Forbidden),
+			_ => Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)),
 		}
 	}
 	/// The decision on `name` for any of `actions`, recorded with the Tenant's
@@ -58,7 +60,11 @@ impl Management {
 			}
 		}
 		if !allowed {
-			return access.finish(Err(Error::Forbidden)).await;
+			return access
+				.finish(Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				)))
+				.await;
 		}
 		Ok(access)
 	}

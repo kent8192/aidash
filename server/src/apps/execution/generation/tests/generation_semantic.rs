@@ -1534,7 +1534,7 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 			if verification == Verification::Unverified {
 				result.unwrap();
 			} else {
-				assert!(matches!(result, Err(aidash_server::Error::Forbidden)));
+				assert!(matches!(result, Err(aidash_server::Error::Forbidden(_))));
 			}
 			let expected_revision = if verification == Verification::Unverified {
 				2
@@ -1551,7 +1551,7 @@ async fn model_memory_mutations_preserve_existing_human_verification(
 			if verification == Verification::Unverified {
 				result.unwrap();
 			} else {
-				assert!(matches!(result, Err(aidash_server::Error::Forbidden)));
+				assert!(matches!(result, Err(aidash_server::Error::Forbidden(_))));
 			}
 			let row = native::query(
 				&Query::select()

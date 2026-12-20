@@ -106,13 +106,17 @@ impl ConversationScope for NativeConversation<'_> {
 			.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
 			.await
 			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let id: Uuid = row
 			.get("scratch_space_id")
 			.map_err(reinhardt::core::exception::Error::from)
 			.map_err(crate::Error::from)?;
 		if requested.is_some_and(|requested| requested != id) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(id)
 	}

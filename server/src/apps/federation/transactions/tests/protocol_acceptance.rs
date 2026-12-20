@@ -2555,7 +2555,7 @@ async fn node_closure_fences_a_participant_snapshot_taken_before_deletion(
 				&common::share(&a.f, &manifest, &a.address).await
 			)
 			.await,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		),
 		"a fresh retry must observe the closed Node"
 	);

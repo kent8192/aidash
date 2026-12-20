@@ -105,7 +105,9 @@ fn row(model: &CoreCapacityLimits) -> CapacityLimitsRow {
 fn require_administrator(actor: &Actor) -> Result<()> {
 	match actor {
 		Actor::DeploymentAdministrator => Ok(()),
-		Actor::Subject(_) => Err(Error::Forbidden),
+		Actor::Subject(_) => Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)),
 	}
 }
 

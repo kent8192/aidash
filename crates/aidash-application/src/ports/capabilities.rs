@@ -28,7 +28,9 @@ pub trait OperationAdmissionScope<O: Send>: Send {
 		&mut self,
 		_source: aidash_domain::external_agent::Material,
 	) -> Result<crate::external_agent::ResolvedMaterial> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn external_agent_continuation(
 		&mut self,
@@ -36,7 +38,9 @@ pub trait OperationAdmissionScope<O: Send>: Send {
 		_profile: &str,
 		_harness: &aidash_domain::external_agent::Harness,
 	) -> Result<crate::external_agent::Continuation> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn verified_health(&mut self, python: bool) -> Result<()>;
 	/// Whether the build admits another Sandboxed tool in the Run's Tenant.

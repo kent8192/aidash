@@ -64,7 +64,9 @@ pub(crate) async fn lock_generation(
 	.scalar_optional(&mut *tx)
 	.await?
 	.ok_or_else(|| Error::Conflict("stale Task Pod generation".into()))?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	query_scalar::<Uuid>(
 		&Query::select()
 			.column("id")
@@ -757,7 +759,9 @@ async fn place_locked(
 				inherited.as_ref(),
 				size.storage_bytes as i64,
 			);
-			let sizing = sizing.ok_or(Error::Forbidden)?;
+			let sizing = sizing.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			l.storage_ceiling_bytes = Some(sizing.ceiling as i64);
 			l.history_key = sizing.history_key;
 			stint::first(blobs.as_ref(), tx, &mut l, &version, waiting).await?;
@@ -1065,7 +1069,9 @@ async fn lookup(
 		.ok_or_else(|| Error::NotFound("Task execution".into()))?;
 		query = query.filter(TaskPod::field_task_id().eq(Some(task)));
 	} else if space.is_none() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let mut placements = Vec::new();
 	for pod in query
@@ -1112,19 +1118,27 @@ pub(super) async fn pinned_layer(
 	pod: &TaskPod,
 ) -> Result<(TaskLayer, TaskPlacement)> {
 	let layer = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
+		.filter(
+			TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?),
+		)
 		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let version = SpaceBaseVersion::objects()
 		.filter(SpaceBaseVersion::field_id().eq(layer.base_version_id))
 		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let binding = to_binding(pod, &layer, version)?;
 	Ok((layer, binding))
 }
@@ -1167,7 +1181,11 @@ pub(crate) async fn volume_placement(
 		.pop()
 		.ok_or_else(|| Error::NotFound("Task Pod".into()))?;
 	let held = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
+		.filter(
+			TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?),
+		)
 		.filter(TaskLayer::field_has_volume().eq(true))
 		.filter(TaskLayer::field_lost().eq(false))
 		.limit(1)
@@ -1245,8 +1263,12 @@ pub(crate) async fn expand(
 	if total.is_none_or(|n| n > limit) {
 		return Err(Error::QueueLimit);
 	}
-	let id = found.layer_id.ok_or(Error::Forbidden)?;
-	let mut rows = lifecycle::load(tx, id).await?.ok_or(Error::Forbidden)?;
+	let id = found.layer_id.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
+	let mut rows = lifecycle::load(tx, id).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if bytes
 		> rows
 			.layer
@@ -1266,10 +1288,14 @@ pub(crate) async fn expand(
 		));
 	}
 	let Some(pod) = rows.pod.clone().filter(|pod| pod.id == found.id) else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	if pod.tenant != tenant || rows.layer.tenant != tenant || rows.layer.task_id != task {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	storage::reconcile::reserve_operator(&mut **tx, &pod, &mut rows.layer, bytes).await?;
 	let bytes_i64 =

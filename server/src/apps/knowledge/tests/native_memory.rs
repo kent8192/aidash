@@ -111,7 +111,7 @@ async fn native_memory_banks_cannot_spoof_the_threads_home_node(
 		)
 		.await;
 		assert!(
-			matches!(result, Err(aidash_server::Error::Forbidden)),
+			matches!(result, Err(aidash_server::Error::Forbidden(_))),
 			"{result:?}"
 		);
 	} else {
@@ -125,7 +125,7 @@ async fn native_memory_banks_cannot_spoof_the_threads_home_node(
 		)
 		.await;
 		assert!(
-			matches!(result, Err(aidash_server::Error::Forbidden)),
+			matches!(result, Err(aidash_server::Error::Forbidden(_))),
 			"{result:?}"
 		);
 	}
@@ -1144,7 +1144,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		)
 		.await;
 		assert!(
-			matches!(denied_read, Err(aidash_server::Error::Forbidden)),
+			matches!(denied_read, Err(aidash_server::Error::Forbidden(_))),
 			"the excluded Bank must really deny reads: {denied_read:?}"
 		);
 	}

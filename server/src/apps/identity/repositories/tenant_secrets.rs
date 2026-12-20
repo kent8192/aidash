@@ -133,7 +133,9 @@ impl Scope for NativeScope {
 	}
 	async fn insert(&mut self, value: &TenantSecret) -> Result<()> {
 		if value.tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
 		// A concurrent writer of the same name loses to the unique index.
@@ -145,7 +147,9 @@ impl Scope for NativeScope {
 	}
 	async fn save(&mut self, value: &TenantSecret, event: &str, actor: &str) -> Result<()> {
 		if value.tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let row: Record = serde_json::from_value(serde_json::to_value(value)?)?;
 		Record::objects()
@@ -176,12 +180,16 @@ impl Scope for NativeScope {
 		let tx = self.tx.as_mut();
 		let request = HumanRequest::read_in(tx, id, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let request = HumanRequest::lock_setting(tx, id, request.run_id).await?;
 		let form: aidash_domain::setting_requests::Form = serde_json::from_str(&request.prompt)?;
 		if !matches!(&form,aidash_domain::setting_requests::Form::Secret{name:target,oauth_client:None,..} if target==name)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		HumanRequest::record_answer(
 			tx,

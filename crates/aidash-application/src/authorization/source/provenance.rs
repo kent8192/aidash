@@ -15,12 +15,16 @@ pub async fn verify<S: SemanticSourceScope + ?Sized>(scope: &mut S, grant: Uuid)
 			return Err(Error::RemoteSemantic(Failure::Invalidated));
 		}
 		if !scope.source_permitted(&entry).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let text = scope
 			.source_text(entry.thread_id, &serde_json::from_value(entry.source)?)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if content_digest(&text) != source.content_digest {
 			return Err(Error::RemoteSemantic(Failure::Invalidated));
 		}

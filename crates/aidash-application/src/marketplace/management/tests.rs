@@ -174,7 +174,7 @@ async fn nonowners_cannot_read_redistribution_audience() {
 	let mut scope = published();
 	scope.versions.get_mut("package").unwrap().owner_tenant = "other".into();
 	let result = read_consent(&mut scope, "package", "recipient").await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert_eq!(scope.authority.len(), 0);
 }
 #[rstest]

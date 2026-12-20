@@ -130,7 +130,9 @@ async fn enqueue(
 ) -> Result<()> {
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if let Some(existing) = native::query(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -331,7 +333,9 @@ pub(crate) async fn changed(
 	}
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let rows = native::query(
 		&Query::select()
 			.column(Alias::new("id"))
@@ -352,9 +356,12 @@ pub(crate) async fn changed(
 		));
 	}
 	for row in rows {
-		let model = units::load(lease, row.try_get("id")?, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let model =
+			units::load(lease, row.try_get("id")?, false)
+				.await?
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		if model
 			.content
 			.mental_model
@@ -432,7 +439,7 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 	let mut lease = match access {
 		Ok(Some(access)) => Lease::Scoped(Box::new(access)),
 		Ok(None) => Lease::within(store, &store.thread_tenancy(run.thread_id).await?).await?,
-		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+		Err(Error::Forbidden(_) | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
 			return Ok(None);
 		}
 		Err(e) => return Err(e),
@@ -441,7 +448,9 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 		repository::lock_thread(&mut lease, run.thread_id, true).await?;
 		let binding = super::bindings::load(lease.tx(), &run.metadata())
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let policy = crate::semantic::native_memory::policy(
 			&mut lease,
 			&binding.bank.tenant,
@@ -472,7 +481,7 @@ async fn schedule_run(store: &Store, run_id: Uuid) -> Result<Option<Uuid>> {
 	.await;
 	match lease.finish(result).await {
 		Ok(bank) => Ok(bank),
-		Err(Error::Forbidden | Error::Conflict(_)) => Ok(None),
+		Err(Error::Forbidden(_) | Error::Conflict(_)) => Ok(None),
 		Err(e) => Err(e),
 	}
 }
@@ -735,7 +744,7 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 				("pending", Some("sources_changed_during_call"), true)
 			}
 		}
-		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
+		Err(Error::Forbidden(_) | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
 			("blocked", Some("authority_or_source_changed"), true)
 		}
 		// A model call whose retry ledger is spent cannot succeed on a later claim.
@@ -862,10 +871,12 @@ impl Claimed<'_> {
 			}
 		}
 		if let Some(duty) = self.duty {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.access().ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			let node = access.thread_node(self.bank.thread).await?;
 			match memory_learning::duty_authority(self.store, access, &node, duty).await {
-				Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
+				Err(Error::Forbidden(_) | Error::CredentialForbidden(_) | Error::Plan(_)) => {
 					return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
 				}
 				result => {
@@ -965,7 +976,9 @@ async fn execute(
 		Input::VersionedSource { .. }
 		| Input::ClosingRun { .. }
 		| Input::ManagedObservation { .. } => {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		_ => None,
 	};
@@ -987,10 +1000,12 @@ async fn execute(
 		..
 	} = input
 	{
-		let access = lease.access().ok_or(Error::Forbidden)?;
+		let access = lease.access().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let node = access.thread_node(bank.thread).await?;
 		match memory_learning::authorize_duty(store, access, &node, duty).await {
-			Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
+			Err(Error::Forbidden(_) | Error::CredentialForbidden(_) | Error::Plan(_)) => {
 				return lease
 					.finish(Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into())))
 					.await;
@@ -1047,10 +1062,10 @@ async fn execute(
 			policy.embedding = None;
 		}
 		let mut models = if let Some(duty) = duty {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.access().ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 			let node = access.thread_node(bank.thread).await?;
 			let duty = match memory_learning::authorize_duty(store, access, &node, duty).await {
-				Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
+				Err(Error::Forbidden(_) | Error::CredentialForbidden(_) | Error::Plan(_)) => {
 					return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
 				}
 				result => result?,
@@ -1122,7 +1137,7 @@ async fn execute(
 							!= aidash_domain::registry::bindings::memory_defaults::VERSION
 						|| !policy.learn_from_runs
 					{
-						return Err(Error::Forbidden);
+						return Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified));
 					}
 					let record: aidash_domain::Run = crate::database::query_as(
 						&Query::select()
@@ -1136,7 +1151,7 @@ async fn execute(
 					if offloads::eligible(scope.lease, &record, *from, *through).await?
 						!= [*from..=*through]
 					{
-						return Err(Error::Forbidden);
+						return Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified));
 					}
 					let proof = Evidence::JournalRange {
 						run_id: *run,
@@ -1164,7 +1179,7 @@ async fn execute(
 				}
 				Input::Learn { run, revision } => {
 					if !policy.learn_from_runs {
-						return Err(Error::Forbidden);
+						return Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified));
 					}
 					let record: aidash_domain::Run = crate::database::query_as(
 						&Query::select()
@@ -1207,7 +1222,7 @@ async fn execute(
 					ranges,
 				} => {
 					if !policy.learn_from_runs {
-						return Err(Error::Forbidden);
+						return Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified));
 					}
 					dropped =
 						closing::learn(&mut scope, bank, duty, *run, *revision, ranges).await?;
@@ -1224,7 +1239,7 @@ async fn execute(
 						scope: external, ..
 					} = source && !models.may_learn_external(external)
 					{
-						return Err(Error::Forbidden);
+						return Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified));
 					}
 					let text = super::learning::versioned_text(
 						prepared,
@@ -1252,7 +1267,7 @@ async fn execute(
 				}
 				Input::Observation { source, .. } | Input::ManagedObservation { source, .. } => {
 					if !policy.maintain_observations {
-						return Err(Error::Forbidden);
+						return Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified));
 					}
 					let Evidence::Unit {
 						id: source_id,
@@ -1264,7 +1279,7 @@ async fn execute(
 					};
 					let source_unit = units::load(scope.lease, *source_id, false)
 						.await?
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 					if source_unit.bank != *bank
 						|| source_unit.revision != *revision
 						|| !source_unit.visible()
@@ -1358,11 +1373,11 @@ async fn execute(
 					..
 				} => {
 					if !policy.refresh_mental_models {
-						return Err(Error::Forbidden);
+						return Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified));
 					}
 					let target_unit = units::load(scope.lease, *target, false)
 						.await?
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 					if target_unit.bank != *bank
 						|| target_unit.revision != *revision
 						|| target_unit.deleted
@@ -1381,7 +1396,7 @@ async fn execute(
 						};
 						let unit = units::load(scope.lease, *id, false)
 							.await?
-							.ok_or(Error::Forbidden)?;
+							.ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 						if unit.bank != *bank || unit.revision != *revision {
 							return Err(Error::Conflict("question source changed".into()));
 						}

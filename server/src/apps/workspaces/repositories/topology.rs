@@ -197,7 +197,9 @@ pub(crate) async fn require_hold_person(access: &mut Access) -> Result<()> {
 		.get(&access.identity.subject)
 		.is_none_or(|subject| subject.kind != aidash_domain::policy::SubjectKind::User)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	crate::apps::identity::services::person::require_person(access).await
 }
@@ -713,7 +715,7 @@ async fn read_inner(
 	let can_write = !super::conducted::read_only(&mut access.tx, id).await?
 		&& match access.decide_hint(&thread, "message.create").await {
 			Ok(allowed) => allowed,
-			Err(Error::Forbidden | Error::Conflict(_) | Error::AuthorityRefused(_)) => false,
+			Err(Error::Forbidden(_) | Error::Conflict(_) | Error::AuthorityRefused(_)) => false,
 			Err(error) => return Err(error),
 		};
 	let mut card = CardTopology {
@@ -790,7 +792,7 @@ async fn read_inner(
 					let resource = access.task_resource(&task).await?;
 					card.can_lift_send_hold = access.decide_hint(&resource, "task.abandon").await?;
 				}
-				Err(Error::Forbidden | Error::Unauthorized) => {}
+				Err(Error::Forbidden(_) | Error::Unauthorized) => {}
 				Err(error) => return Err(error),
 			}
 		}

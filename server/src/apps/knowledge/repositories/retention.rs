@@ -76,7 +76,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 				participant: row.try_get("participant_id")?,
 			};
 			if aidash_domain::nodes::deployment_of(&bank.home) != store.deployment {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified));
 			}
 			// An indexer can retain a thread reader while opening another
 			// current-origin reader. Queuing a writer behind it blocks that reader
@@ -100,7 +100,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 			}
 			let current = super::bank_settings::get(&mut lease, &bank)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 			if current.provider != provider {
 				return Ok(());
 			}
@@ -136,7 +136,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<()> {
 				for item in expired {
 					let unit = units::load(&mut lease, item.try_get("id")?, false)
 						.await?
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 					let aged = retention
 						.unit_max_age_days
 						.is_some_and(|age| unit.learned_at <= now - Duration::days(i64::from(age)));

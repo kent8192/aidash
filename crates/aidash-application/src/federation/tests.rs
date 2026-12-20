@@ -167,7 +167,7 @@ async fn preview_peer_denial_reaches_the_viewer_as_forbidden(
 	let result = federation(Arc::new(repository), Arc::new(transport))
 		.request::<Value>("aidash://remote", "POST", "/scoped/previews/inspect", None)
 		.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 }
 
 #[rstest]

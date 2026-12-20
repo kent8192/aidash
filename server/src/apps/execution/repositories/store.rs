@@ -354,7 +354,9 @@ impl Store {
 			.await?
 			.tenant_name()
 			.cloned()
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 	}
 
 	/// The scope of a Run that a caller names only by id: the Tenant its row
@@ -1109,7 +1111,12 @@ impl Store {
 		owner: &str,
 		title: &str,
 	) -> Result<Thread> {
-		let tenant = scope.tenant_name().ok_or(Error::Forbidden)?.as_str();
+		let tenant = scope
+			.tenant_name()
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
+			.as_str();
 		nonempty(title, "title")?;
 		retry_publication(|| async {
 			let mut tx = self.pool.begin(scope).await?;
@@ -1372,7 +1379,9 @@ impl Store {
 			)?
 			.is_some()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		self.insert_task_in(tx, thread, input, creator, key, duty)
 			.await
@@ -2188,6 +2197,41 @@ impl Store {
 		{
 			super::task_pods::stint::park_pending(tx, &t).await?;
 		}
+		if terminate_unclaimed && matches!(after, TaskStatus::Cancelled | TaskStatus::Failed) {
+			let tenant: String = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("tenant"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("id").eq(Expr::value(t.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut *tx)
+			.await?;
+			let disposition = if after == TaskStatus::Cancelled {
+				aidash_domain::settlement::PreStartDisposition::Cancelled {
+					reason: aidash_domain::settlement::CancelReason::RequesterCancelled,
+				}
+			} else {
+				aidash_domain::settlement::PreStartDisposition::Failed {
+					failure: aidash_domain::settlement::BoundaryFailure::Runner(
+						aidash_domain::settlement::RunnerFailureCode::PodOutage,
+					),
+				}
+			};
+			super::settlement::record_pre_start_task_in(
+				tx,
+				&tenant,
+				t.id,
+				t.revision,
+				if after == TaskStatus::Cancelled {
+					"cancelled"
+				} else {
+					"failed"
+				},
+				disposition,
+			)
+			.await?;
+		}
 		self.event_in_executor(tx, Some(t.thread_id), "task.updated", json!(t))
 			.await?;
 		Ok(t)
@@ -2275,7 +2319,7 @@ impl Store {
 					.into(),
 			));
 		}
-		self.abandon_locked_in(tx, &task, reason, actor).await
+		self.abandon_locked_in(tx, &task, reason, actor, None).await
 	}
 	/// Abandon a Task whose row this transaction has locked and whose state
 	/// the caller has already judged abandonable.
@@ -2285,6 +2329,7 @@ impl Store {
 		task: &Task,
 		reason: &str,
 		actor: &str,
+		abandoned_by_run: Option<Uuid>,
 	) -> Result<Task> {
 		let id = task.id;
 		let active_children: bool = {
@@ -2297,35 +2342,66 @@ impl Store {
 			));
 		}
 		finalization::terminal(tx, task).await?;
-		let updated: Task = {
-			let query_bind_1 = id;
-			aidash_server::database::query_as(
-				&reinhardt::query::Query::update()
-					.table(reinhardt::query::Alias::new("tasks"))
-					.value_expr(
-						reinhardt::query::Alias::new("status"),
-						reinhardt::query::Expr::cust("'ABANDONED'"),
-					)
-					.value_expr(
-						reinhardt::query::Alias::new("revision"),
-						reinhardt::query::Expr::cust("revision + 1"),
-					)
-					.and_where(SimpleExpr::CustomWithExpr(
-						"(id = ?)".to_owned(),
-						vec![Expr::value(query_bind_1.to_owned()).into()],
-					))
-					.returning_all()
-					.to_string(reinhardt::query::PostgresQueryBuilder),
+		let mut update = reinhardt::query::Query::update();
+		update
+			.table(reinhardt::query::Alias::new("tasks"))
+			.value_expr(
+				reinhardt::query::Alias::new("status"),
+				reinhardt::query::Expr::cust("'ABANDONED'"),
 			)
-			.fetch_one(&mut **tx)
-			.await?
-		};
+			.value_expr(
+				reinhardt::query::Alias::new("revision"),
+				reinhardt::query::Expr::cust("revision + 1"),
+			)
+			.and_where(SimpleExpr::CustomWithExpr(
+				"(id = ?)".to_owned(),
+				vec![Expr::value(id.to_owned()).into()],
+			));
+		if let Some(run_id) = abandoned_by_run {
+			update.value(Alias::new("abandoned_by_run_id"), run_id);
+		}
+		let updated: Task = aidash_server::database::query_as(
+			&update
+				.returning_all()
+				.to_string(reinhardt::query::PostgresQueryBuilder),
+		)
+		.fetch_one(&mut **tx)
+		.await?;
 		super::task_pods::stint::park_pending(tx, &updated).await?;
+		if task.status == crate::domain::TaskStatus::Open {
+			let tenant: String = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("tenant"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("id").eq(Expr::value(updated.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **tx)
+			.await?;
+			let parsed_reason = aidash_domain::settlement::NonEmptyReason::parse(reason)
+				.unwrap_or_else(|_| {
+					aidash_domain::settlement::NonEmptyReason::parse(
+						aidash_domain::unassigned::ABANDON_REASON,
+					)
+					.expect("non-empty abandon reason")
+				});
+			super::settlement::record_pre_start_task_in(
+				tx.as_mut(),
+				&tenant,
+				updated.id,
+				updated.revision,
+				"abandoned",
+				aidash_domain::settlement::PreStartDisposition::Abandoned {
+					reason: parsed_reason,
+				},
+			)
+			.await?;
+		}
 		self.event(
 			tx,
 			Some(task.thread_id),
 			"task.abandoned",
-			json!({"task":updated,"previous_status":task.status,"reason":reason,"actor":actor}),
+			json!({"task":updated,"previous_status":task.status,"reason":reason,"actor":actor,"abandoned_by_run_id":abandoned_by_run}),
 		)
 		.await?;
 		Ok(updated)
@@ -2360,6 +2436,7 @@ impl Store {
 		parent: Uuid,
 		ids: &[Uuid],
 		actor: &str,
+		abandoned_by_run: Option<Uuid>,
 	) -> Result<Vec<Uuid>> {
 		// A fixed order keeps two transactions from locking in opposite ones.
 		let mut ids = ids.to_vec();
@@ -2393,8 +2470,14 @@ impl Store {
 			if !eligible {
 				continue;
 			}
-			self.abandon_locked_in(tx, &child, aidash_domain::unassigned::ABANDON_REASON, actor)
-				.await?;
+			self.abandon_locked_in(
+				tx,
+				&child,
+				aidash_domain::unassigned::ABANDON_REASON,
+				actor,
+				abandoned_by_run,
+			)
+			.await?;
 			abandoned.push(id);
 		}
 		Ok(abandoned)
@@ -2409,7 +2492,23 @@ impl Store {
 	) -> Result<Vec<Uuid>> {
 		let mut tx = self.pool.begin(scope).await?;
 		let abandoned = self
-			.abandon_unassigned_for_in(&mut tx, parent, owner, ids)
+			.abandon_unassigned_for_in(&mut tx, parent, owner, None, ids)
+			.await?;
+		tx.commit().await?;
+		Ok(abandoned)
+	}
+	/// Abandon Unassigned children on behalf of an explicit parent Run (#1952).
+	pub async fn abandon_unassigned_for_run(
+		&self,
+		scope: &TenancyScope,
+		parent: Uuid,
+		owner: &str,
+		run_id: Uuid,
+		ids: &[Uuid],
+	) -> Result<Vec<Uuid>> {
+		let mut tx = self.pool.begin(scope).await?;
+		let abandoned = self
+			.abandon_unassigned_for_in(&mut tx, parent, owner, Some(run_id), ids)
 			.await?;
 		tx.commit().await?;
 		Ok(abandoned)
@@ -2419,6 +2518,7 @@ impl Store {
 		tx: &mut crate::database::native::Transaction,
 		parent: Uuid,
 		owner: &str,
+		abandoned_by_run: Option<Uuid>,
 		ids: &[Uuid],
 	) -> Result<Vec<Uuid>> {
 		let task = finalization::task(tx, parent).await?;
@@ -2430,7 +2530,24 @@ impl Store {
 				"only a running task can abandon its unassigned children".into(),
 			));
 		}
-		self.abandon_unassigned_in(tx, parent, ids, owner).await
+		let run_id = match abandoned_by_run {
+			Some(id) => Some(id),
+			None => {
+				crate::database::native::query_scalar::<Uuid>(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("task_id").eq(Expr::value(parent)))
+						.order_by(Alias::new("created_at"), reinhardt::query::Order::Desc)
+						.limit(1)
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_optional(&mut **tx)
+				.await?
+			}
+		};
+		self.abandon_unassigned_in(tx, parent, ids, owner, run_id)
+			.await
 	}
 	/// Complete a Task and abandon the listed Unassigned children in the same
 	/// transaction (#772).
@@ -2636,7 +2753,44 @@ impl Store {
 		// After the key replay above, so a replayed completion abandons nothing.
 		// A child handed over since the Run looked is kept and then blocks the
 		// completion below, which rolls these abandonments back with it.
-		self.abandon_unassigned_in(tx, id, abandon, owner).await?;
+		let settling_run_id = publication.run.or(remote_run_fence.map(|(r, _)| r));
+		let completion_abandon_set: std::collections::BTreeSet<Uuid> =
+			abandon.iter().copied().collect();
+		self.abandon_unassigned_in(tx, id, abandon, owner, settling_run_id)
+			.await?;
+		let mut abandoned_records = Vec::new();
+		if let Some(run_id) = settling_run_id {
+			let committed_abandoned =
+				super::settlement::abandoned_children_for_run_in(tx.as_mut(), id, run_id).await?;
+			if !committed_abandoned.is_empty() {
+				let committed_tasks: Vec<aidash_domain::unassigned::UnassignedTask> =
+					committed_abandoned
+						.iter()
+						.map(
+							|(child_id, title)| aidash_domain::unassigned::UnassignedTask {
+								id: *child_id,
+								title: title.clone(),
+								abandonable: true,
+								handed_over: false,
+							},
+						)
+						.collect();
+				completion.text = aidash_domain::unassigned::reconcile_completion_answer(
+					&completion.text,
+					&committed_tasks,
+				);
+				abandoned_records = committed_abandoned
+					.into_iter()
+					.map(
+						|(child_id, title)| aidash_domain::settlement::AbandonedChildRecord {
+							task_id: child_id,
+							title,
+							early_abandonment: !completion_abandon_set.contains(&child_id),
+						},
+					)
+					.collect();
+			}
+		}
 		let unresolved: bool = {
 			let query_bind_1 = id;
 			crate::database::native::query_scalar(&reinhardt::query::Query::select().expr(SimpleExpr::CustomWithExpr("(EXISTS(SELECT 1 FROM tasks WHERE parent_id = ? AND NOT status IN ('COMPLETED', 'ABANDONED')))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()])).to_string(reinhardt::query::PostgresQueryBuilder)).scalar_one(&mut **tx).await?
@@ -2752,6 +2906,49 @@ impl Store {
 			.fetch_one(&mut **tx)
 			.await?
 		};
+		if let Some(run_id) = settling_run_id {
+			let (_, unrecorded_calls) =
+				InvocationRecord::close_unrecorded_records(tx.as_mut(), run_id, false).await?;
+			let tenant: String = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("tenant"))
+					.from(Alias::new("tasks"))
+					.and_where(Expr::col("id").eq(Expr::value(t.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **tx)
+			.await?;
+			let completion_attempt: u32 = crate::database::native::query_scalar::<Value>(
+				&Query::select()
+					.column(Alias::new("context"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(run_id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_optional(&mut **tx)
+			.await?
+			.and_then(|ctx| ctx.get("completion_attempt").and_then(Value::as_u64))
+			.and_then(|v| u32::try_from(v).ok())
+			.unwrap_or(0);
+			let orphaned_reason = match &end {
+				settlement::End::Orphaned(reason) => Some(reason.as_str()),
+				_ => None,
+			};
+			let disposition =
+				super::settlement::classify_completion_disposition(&completion, orphaned_reason);
+			super::settlement::record_run_attempt_in(
+				tx.as_mut(),
+				&tenant,
+				t.id,
+				run_id,
+				completion_attempt,
+				disposition,
+				abandoned_records,
+				unrecorded_calls,
+				Some(completion.message_id),
+			)
+			.await?;
+		}
 		event_records::record(
 			&mut **tx,
 			Some(t.thread_id),
@@ -3563,7 +3760,9 @@ impl Store {
 		.scalar_one(&mut **tx)
 		.await?;
 		if !valid {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let read_kind = if kind == "delegated_task" {
 			"task"
@@ -3622,7 +3821,9 @@ impl Store {
 		.scalar_one(&mut **tx)
 		.await?;
 		if !valid {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Self::insert_output_in_to(tx, member, thread, "message", message, audience).await
 	}
@@ -3945,11 +4146,14 @@ impl Store {
 		let moved_on = kind == "execution.failure_deferred_for_connection"
 			|| (kind == "execution.message_received"
 				&& matches!(&saved.state, RunState::Thinking(_)));
-		if (saved.phase().is_terminal() || moved_on)
-			&& let Some(error) =
-				InvocationRecord::close_unrecorded(tx.as_mut(), saved.id, moved_on).await?
-		{
-			saved.error = Some(error);
+		let mut unrecorded_calls = Vec::new();
+		if saved.phase().is_terminal() || moved_on {
+			let (error, calls) =
+				InvocationRecord::close_unrecorded_records(tx.as_mut(), saved.id, moved_on).await?;
+			if let Some(error) = error {
+				saved.error = Some(error);
+			}
+			unrecorded_calls = calls;
 		}
 		if saved.phase().is_terminal() {
 			// Closing an open attempt appends an event, so lock first; see `lock_end`.
@@ -3960,6 +4164,34 @@ impl Store {
 				saved.id,
 				saved.task_id,
 				saved.phase(),
+			)
+			.await?;
+			let tenant: String = crate::database::native::query_scalar(
+				&Query::select()
+					.column(Alias::new("tenant"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(saved.id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **tx)
+			.await?;
+			let disposition =
+				super::settlement::classify_run_disposition(&saved, saved.phase(), None);
+			let completion_message_id = saved
+				.context
+				.final_completion
+				.as_ref()
+				.map(|c| c.message_id);
+			super::settlement::record_run_attempt_in(
+				tx.as_mut(),
+				&tenant,
+				saved.task_id,
+				saved.id,
+				saved.context.completion_attempt,
+				disposition,
+				Vec::new(),
+				unrecorded_calls,
+				completion_message_id,
 			)
 			.await?;
 			crate::apps::workspaces::repositories::conducted::stop_received(
@@ -4296,7 +4528,49 @@ impl Store {
 			run_phase,
 		)
 		.await?;
-		InvocationRecord::close_unrecorded(tx.as_mut(), run.id, false).await?;
+		let (_, unrecorded_calls) =
+			InvocationRecord::close_unrecorded_records(tx.as_mut(), run.id, false).await?;
+		let run_row = crate::database::native::query(
+			&Query::select()
+				.columns([Alias::new("tenant"), Alias::new("context")])
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *tx)
+		.await?;
+		let tenant: String = run_row.try_get("tenant")?;
+		let context: Value = run_row.try_get("context")?;
+		let completion_attempt = context
+			.get("completion_attempt")
+			.and_then(Value::as_u64)
+			.and_then(|v| u32::try_from(v).ok())
+			.unwrap_or(0);
+		let disposition = match run_phase {
+			RunPhase::Completed => {
+				aidash_domain::settlement::RunDisposition::Completed { verdict_ref: None }
+			}
+			RunPhase::Failed => aidash_domain::settlement::RunDisposition::Failed {
+				failure: aidash_domain::settlement::BoundaryFailure::Runner(
+					aidash_domain::settlement::RunnerFailureCode::PodOutage,
+				),
+			},
+			_ => aidash_domain::settlement::RunDisposition::Cancelled {
+				reason: aidash_domain::settlement::CancelReason::RequesterCancelled,
+			},
+		};
+		super::settlement::record_run_attempt_in(
+			tx.as_mut(),
+			&tenant,
+			run.task_id,
+			run.id,
+			completion_attempt,
+			disposition,
+			Vec::new(),
+			unrecorded_calls,
+			None,
+		)
+		.await?;
 		self.run_event(
 			&mut tx,
 			run.id,
@@ -4680,7 +4954,9 @@ impl Store {
 		key: &str,
 	) -> Result<()> {
 		if request.run_id != run.id || request.thread_id != run.thread_id {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
 		let (cached, created) = HumanRequestRecord::admit_home(tx.as_mut(), request, key).await?;
@@ -4709,7 +4985,9 @@ impl Store {
 			if !aidash_domain::setting_requests::is_tenant_configurator(&run.agent_id)
 				|| !run.is_local(self.deployment.as_str())
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			serde_json::from_str::<aidash_domain::setting_requests::Form>(prompt)?.validate()?;
 		} else {
@@ -5645,6 +5923,65 @@ impl Store {
 		.await? }
 		.ok_or_else(|| Error::Conflict("task revision changed".into()))?;
 		super::task_pods::stint::park_pending(&mut **tx, &updated).await?;
+		let tenant: String = crate::database::native::query_scalar(
+			&Query::select()
+				.column(Alias::new("tenant"))
+				.from(Alias::new("tasks"))
+				.and_where(Expr::col("id").eq(Expr::value(updated.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(&mut **tx)
+		.await?;
+		if terminate_unclaimed {
+			let disposition = if next == TaskStatus::Cancelled {
+				aidash_domain::settlement::PreStartDisposition::Cancelled {
+					reason: aidash_domain::settlement::CancelReason::RequesterCancelled,
+				}
+			} else {
+				aidash_domain::settlement::PreStartDisposition::Failed {
+					failure: aidash_domain::settlement::BoundaryFailure::Runner(
+						aidash_domain::settlement::RunnerFailureCode::PodOutage,
+					),
+				}
+			};
+			super::settlement::record_pre_start_task_in(
+				tx.as_mut(),
+				&tenant,
+				updated.id,
+				updated.revision,
+				if next == TaskStatus::Cancelled {
+					"cancelled"
+				} else {
+					"failed"
+				},
+				disposition,
+			)
+			.await?;
+		} else {
+			let disposition = if next == TaskStatus::Cancelled {
+				aidash_domain::settlement::RunDisposition::Cancelled {
+					reason: aidash_domain::settlement::CancelReason::RequesterCancelled,
+				}
+			} else {
+				aidash_domain::settlement::RunDisposition::Failed {
+					failure: aidash_domain::settlement::BoundaryFailure::Runner(
+						aidash_domain::settlement::RunnerFailureCode::PodOutage,
+					),
+				}
+			};
+			super::settlement::record_run_attempt_in(
+				tx.as_mut(),
+				&tenant,
+				updated.id,
+				run_id,
+				0,
+				disposition,
+				Vec::new(),
+				Vec::new(),
+				None,
+			)
+			.await?;
+		}
 		self.event(tx, Some(updated.thread_id), "task.updated", json!(updated))
 			.await?;
 		self.propagate_item_terminal(tx, &updated).await?;
@@ -6619,6 +6956,10 @@ mod declined_calls;
 #[cfg(test)]
 #[path = "../tests/unrecorded_calls.rs"]
 mod unrecorded_calls;
+
+#[cfg(test)]
+#[path = "../tests/settlements.rs"]
+mod settlements;
 
 #[cfg(test)]
 mod gateway_pool_tests;

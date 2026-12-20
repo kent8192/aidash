@@ -114,7 +114,9 @@ impl crate::ports::authorization::visibility::RowOutcome for Scope {
 impl ThreadListingScope for Scope {
 	async fn visible(&mut self, _: &str) -> Result<Vec<Uuid>> {
 		if self.listing_fails {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(vec![id(1)])
 	}
@@ -214,7 +216,9 @@ impl ThreadStateScope for Scope {
 	}
 	async fn decide(&mut self, resource: &Resource, _: &str) -> Result<bool> {
 		if self.policy_fails {
-			Err(crate::Error::Forbidden)
+			Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(resource.attributes["hidden"] != json!(true))
 		}
@@ -285,7 +289,7 @@ async fn policy_failure_does_not_return_partial_state() {
 	};
 	assert!(matches!(
 		state(&mut scope, None, None).await,
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(_))
 	));
 }
 
@@ -320,7 +324,7 @@ async fn standalone_task_page_preserves_cursor_and_stops_on_authority_failure() 
 	};
 	assert!(matches!(
 		task_page(&mut denied, 400).await,
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(_))
 	));
 	assert!(!denied.listing_called);
 }

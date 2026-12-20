@@ -8,7 +8,9 @@ use serde_json::json;
 pub async fn apply(scope: &mut dyn MutationScope, node: &str, share: &Share) -> Result<()> {
 	// A participant holds only its own part (ADR 0151).
 	if share.part.node_id != node {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	// A finished Run ends its Subnodes, and an event appended by an earlier
 	// mutation must not come before the locks that end takes.

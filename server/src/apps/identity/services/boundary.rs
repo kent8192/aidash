@@ -155,7 +155,9 @@ impl AccessBoundary {
 				self.requirement,
 				Requirement::Administered | Requirement::DeploymentAdministrator
 			) {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			request.extensions.insert(origin);
 			Actor::DeploymentAdministrator
@@ -180,7 +182,9 @@ impl AccessBoundary {
 			if matches!(actor, Actor::DeploymentAdministrator)
 				&& !browser_deployment_administrator_allowed(&request.method, request.uri.path())
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			request.extensions.insert(origin);
 			actor
@@ -194,12 +198,16 @@ impl AccessBoundary {
 		if matches!(self.requirement, Requirement::DeploymentAdministrator)
 			&& !matches!(actor, Actor::DeploymentAdministrator)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if matches!(self.requirement, Requirement::Authenticated)
 			&& matches!(actor, Actor::DeploymentAdministrator)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		request.extensions.insert(actor);
 		Ok(())
@@ -254,7 +262,9 @@ impl Middleware for AccessBoundary {
 					== Some(origin.identity_id)
 			});
 			if self_identity_write && request.method != Method::GET {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let registration_decision = request
 				.uri
@@ -279,7 +289,9 @@ impl Middleware for AccessBoundary {
 					})
 					.await?;
 				if identity == Some(origin.identity_id) {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 			}
 			let mut deployment_administrator_lease =

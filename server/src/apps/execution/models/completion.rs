@@ -70,21 +70,54 @@ impl Run {
 			.build(PostgresQueryBuilder);
 		tx.execute(&sql, convert_values(values)).await?;
 		super::HumanRequest::close_for_run(tx, id).await?;
-		let task_id: Option<Uuid> = crate::database::native::query_scalar(
+		let (_, unrecorded_calls) =
+			super::Invocation::close_unrecorded_records(tx, id, false).await?;
+		let row = crate::database::native::query(
 			&Query::select()
-				.column(Alias::new("task_id"))
+				.columns([
+					Alias::new("tenant"),
+					Alias::new("task_id"),
+					Alias::new("context"),
+				])
 				.from(Alias::new(Self::table_name()))
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.to_string(PostgresQueryBuilder),
 		)
-		.scalar_optional(&mut *tx)
+		.fetch_optional(&mut *tx)
 		.await?;
-		if let Some(task_id) = task_id {
+		if let Some(row) = row {
+			let tenant: String = row.try_get("tenant")?;
+			let task_id: Uuid = row.try_get("task_id")?;
+			let context: serde_json::Value = row.try_get("context")?;
+			let completion_attempt = context
+				.get("completion_attempt")
+				.and_then(|v| v.as_u64())
+				.and_then(|v| u32::try_from(v).ok())
+				.unwrap_or(0);
+			let completion_message_id = context
+				.get("final_completion")
+				.and_then(|v| v.get("message_id"))
+				.and_then(|v| v.as_str())
+				.and_then(|s| Uuid::parse_str(s).ok());
 			crate::authorization::execution::conductor::journal::record_run_ended_in(
 				tx,
 				id,
 				task_id,
 				aidash_domain::RunPhase::Completed,
+			)
+			.await?;
+			crate::apps::execution::repositories::settlement::record_run_attempt_in(
+				tx,
+				&tenant,
+				task_id,
+				id,
+				completion_attempt,
+				aidash_domain::settlement::RunDisposition::Completed {
+					verdict_ref: completion_message_id,
+				},
+				Vec::new(),
+				unrecorded_calls,
+				completion_message_id,
 			)
 			.await?;
 		}

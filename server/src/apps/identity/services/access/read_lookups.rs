@@ -868,7 +868,9 @@ impl Access {
 		let value = self.current_state_rows()?.revisions.get(&key)?;
 		Some(match value {
 			Some(value) => serde_json::from_value(value).map_err(Into::into),
-			None => Err(crate::Error::Forbidden),
+			None => Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)),
 		})
 	}
 	pub(crate) async fn prepare_state_marketplace(&mut self, entries: &[Value]) -> Result<()> {

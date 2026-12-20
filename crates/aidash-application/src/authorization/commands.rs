@@ -36,14 +36,20 @@ pub async fn prepare(scope: &mut dyn RemoteCommandScope, input: Command<'_>) -> 
 	let bound = scope
 		.binding(input.grant_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if bound.admission_id != input.admission_id {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if let Some(run) = input.data.get("run_id")
 		&& *run != json!(input.admission_id)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let task = scope.task(bound.task_id).await?;
 	let owner = aidash_domain::agent_subject(input.node, input.agent, input.version);
@@ -69,7 +75,9 @@ pub async fn prepare(scope: &mut dyn RemoteCommandScope, input: Command<'_>) -> 
 			return Ok(Admission::Replay(result));
 		}
 		if task.owner.as_deref().is_some_and(|saved| saved != owner) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if matches!(
 			task.status,

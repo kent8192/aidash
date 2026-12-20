@@ -90,7 +90,9 @@ impl ApprovalScope for Fake {
 	}
 	async fn run_context(&mut self, _: Uuid) -> Result<Run> {
 		if self.thread_gone {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(self.run.clone())
 	}
@@ -105,7 +107,9 @@ impl ApprovalScope for Fake {
 		if self.bundle.evaluate(&evaluation).allowed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		}
 	}
 	async fn load(&mut self, id: Uuid, kind: &str) -> Result<Record> {
@@ -2096,7 +2100,7 @@ async fn always_allow_needs_advance_authority_not_only_the_right_to_approve_once
 	)
 	.await;
 
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(matches!(refused, Err(Error::Forbidden(_))));
 	assert!(scope.created_rules.is_empty());
 	assert_eq!(scope.records[&approval_id].state, "pending");
 	// Allowing this call once remains available.
@@ -2148,7 +2152,7 @@ async fn always_allow_is_offered_only_to_the_person_the_chain_starts_at() {
 
 	let refused = decide_as(&mut scope, "bob", approval_id, ApprovalChoice::AllowAlways).await;
 
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(matches!(refused, Err(Error::Forbidden(_))));
 	assert!(scope.created_rules.is_empty());
 	assert_eq!(scope.records[&approval_id].state, "pending");
 	// Bob may still allow it once.
@@ -2680,7 +2684,7 @@ mod home {
 		let run = denied.run.clone();
 		assert!(matches!(
 			home_begin(&mut denied, &run, Uuid::nil(), read(Uuid::new_v4())).await,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		));
 		assert!(denied.records.is_empty());
 		scope.admission = false;
@@ -2802,7 +2806,7 @@ mod home {
 		attempted.data["approver"] = json!("home-person");
 		assert!(matches!(
 			authorize(&mut scope, &attempted).await,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		));
 		// And this Node's own checks still bind a Home-approved read: its origins.
 		let mut elsewhere = scope.records[&asked.record].clone();
@@ -2815,7 +2819,7 @@ mod home {
 		again.state = "attempted".into();
 		assert!(matches!(
 			authorize(&mut scope, &again).await,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		));
 	}
 	#[tokio::test]
@@ -2861,7 +2865,7 @@ mod home {
 				},
 			)
 			.await,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		));
 		assert_eq!(scope.records[&asked.record].state, AWAITING_HOME);
 	}

@@ -493,7 +493,9 @@ pub(crate) async fn remote_person(
 		.fetch_optional(&sql, convert_values(values))
 		.await
 		.map_err(crate::Error::from)?
-		.ok_or(aidash_application::Error::Forbidden)?;
+		.ok_or(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let credential: Uuid = admission
 		.get("credential_id")
 		.map_err(reinhardt::core::exception::Error::from)
@@ -507,7 +509,9 @@ pub(crate) async fn remote_person(
 			.map_err(reinhardt::core::exception::Error::from)
 			.map_err(crate::Error::from)?;
 		if root.is_empty() {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		root
 	} else {
@@ -525,13 +529,17 @@ pub(crate) async fn remote_person(
 			.fetch_optional(&sql, convert_values(values))
 			.await
 			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		row.get("subject")
 			.map_err(reinhardt::core::exception::Error::from)
 			.map_err(crate::Error::from)?
 	};
 	if !access.subjects.contains(&person) {
-		return Err(aidash_application::Error::Forbidden);
+		return Err(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(person)
 }
@@ -1282,7 +1290,9 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 			.record(&[(evaluation, decision.clone())])
 			.await?;
 		if !decision.allowed {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -1294,12 +1304,16 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 		let resource = self.access.node_resource(node).await?;
 		use aidash_domain::identity::tenant_administration::{NODE_ADMINISTER, NODE_USE};
 		if !self.may_own(person) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if !self.access.decide(&resource, NODE_USE).await?
 			&& !self.access.decide(&resource, NODE_ADMINISTER).await?
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		for action in [NODE_USE, NODE_ADMINISTER] {
 			let evaluation = self.access.evaluation(person, &resource, action);
@@ -1312,7 +1326,9 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 				return Ok(());
 			}
 		}
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 
 	async fn limits(
@@ -1341,7 +1357,9 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 	}
 	async fn validate_owner(&mut self, person: &str) -> aidash_application::Result<()> {
 		if !self.may_own(person) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -1359,7 +1377,9 @@ impl aidash_application::scratch::ScratchScope for ScratchAdapter<'_> {
 				.get(member)
 				.is_some_and(|subject| subject.kind == SubjectKind::User && subject.enabled)
 		}) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -1474,7 +1494,9 @@ impl ScratchServices for NativeScratchServices<'_> {
 				.get(&access.identity.tenant)
 				.is_some_and(|images| images.contains(image))
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -1510,7 +1532,9 @@ impl ScratchServices for NativeScratchServices<'_> {
 						.await
 						.map_err(aidash_application::Error::from)?
 					{
-						return Err(aidash_application::Error::Forbidden);
+						return Err(aidash_application::Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						));
 					}
 					aidash_domain::egress::definition(&entry)?;
 				}
@@ -1543,7 +1567,9 @@ impl ScratchServices for NativeScratchServices<'_> {
 			.await
 			.map_err(crate::Error::from)?;
 		if result.rows_affected != 1 {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -1583,7 +1609,9 @@ impl NativeScratchServices<'_> {
 			.fetch_optional(&sql, convert_values(values))
 			.await
 			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let err = reinhardt::core::exception::Error::from;
 		let id = row
 			.get("scratch_space_id")
@@ -1600,7 +1628,9 @@ impl NativeScratchServices<'_> {
 			.get(&starter)
 			.is_some_and(|subject| subject.enabled)
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok((id, starter))
 	}

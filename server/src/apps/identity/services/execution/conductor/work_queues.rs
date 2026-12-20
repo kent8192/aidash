@@ -717,8 +717,12 @@ pub(crate) async fn journal_item_participant_updated(
 }
 
 fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueRuntime> {
-	let current = saved.state.queues.get(name).ok_or(Error::Forbidden)?;
-	let cached = saved.runtime.queues.get_mut(name).ok_or(Error::Forbidden)?;
+	let current = saved.state.queues.get(name).ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
+	let cached = saved.runtime.queues.get_mut(name).ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let mut next_executions = BTreeMap::new();
 	for (id, j_exec) in &current.executions {
 		let mut exec = j_exec.clone();
@@ -1267,12 +1271,18 @@ pub(super) async fn enqueue_pass_notices(
 				.runtime
 				.queues
 				.get_mut(&queue_name)
-				.ok_or(Error::Forbidden)?;
-			let rec = q.state.items.get(&original_id).ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
+			let rec = q.state.items.get(&original_id).ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			if rec.status.is_terminal() {
 				continue;
 			}
-			let exec = q.executions.get(&original_id).ok_or(Error::Forbidden)?;
+			let exec = q.executions.get(&original_id).ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			if !rec.awaiting_correction || exec.phase != ItemPhase::WaitingForCorrection {
 				return Err(Error::Conflict(
 					"The item is no longer waiting for this correction.".into(),
@@ -1394,7 +1404,9 @@ pub(crate) async fn enqueue(
 	}
 	let is_final = input.get("final").and_then(Value::as_bool).unwrap_or(false);
 	if !can_enqueue(&state.document, caller, queue_name) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if is_final && !state.runtime.work.held_by(caller) {
 		return Err(Error::Refused(
@@ -1408,7 +1420,9 @@ pub(crate) async fn enqueue(
 		.load_balancing
 		.iter()
 		.find(|lb| lb.queue == queue_name)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	for spec in &specs {
 		queue
 			.validate_item_evidence(&state.document, spec)
@@ -1416,7 +1430,9 @@ pub(crate) async fn enqueue(
 	}
 	let entries = enqueue_entries(&state.document, caller, queue_name);
 	if entries.is_empty() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 
 	// Validate the proposed handoff without copying every other item's history.
@@ -1474,11 +1490,9 @@ pub(crate) async fn enqueue(
 	let revision = state.revision;
 	let queue_rt = sync_queue(state, queue_name)?;
 	let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
-	let wave_id = queue_rt
-		.state
-		.current_wave
-		.clone()
-		.ok_or(Error::Forbidden)?;
+	let wave_id = queue_rt.state.current_wave.clone().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	queue_rt
 		.wave_waiters
 		.insert(wave_id.clone(), Some(caller.to_owned()));
@@ -1599,7 +1613,9 @@ pub(crate) async fn handoff_sources(
 			.load_balancing
 			.iter()
 			.find(|lb| lb.queue == queue_name)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		for spec in &mut specs {
 			queue
 				.validate_item_evidence(&state.document, spec)
@@ -1623,11 +1639,9 @@ pub(crate) async fn handoff_sources(
 			.await?;
 		let revision = state.revision;
 		let queue_rt = sync_queue(state, &queue_name)?;
-		let wave_id = queue_rt
-			.state
-			.current_wave
-			.clone()
-			.ok_or(Error::Forbidden)?;
+		let wave_id = queue_rt.state.current_wave.clone().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
 		queue_rt.wave_waiters.insert(wave_id.clone(), None);
 		let entry_joined = entries.iter().cloned().collect::<Vec<_>>().join(",");
@@ -1733,7 +1747,9 @@ async fn dispatch_queue_batch_at(
 	key: &str,
 	now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>> {
-	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
+	let subnode_id = state.subnode.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let Some(stream) = &state.stream else {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	};
@@ -1773,7 +1789,9 @@ async fn dispatch_queue_batch_at(
 		.load_balancing
 		.iter()
 		.find(|lb| lb.queue == queue_name)
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
 		.clone();
 	cancel_items_failing_evidence(access, f, state, queue_name, &balancing, now).await?;
 	let queue_rt = &state.runtime.queues[queue_name];
@@ -2223,7 +2241,9 @@ async fn deliver_pending_item_work_inner(
 	queue_name: &str,
 	item_id: &str,
 ) -> Result<bool> {
-	let subnode_id = state.subnode.ok_or(Error::Forbidden)?;
+	let subnode_id = state.subnode.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let (pending, item_task_id, pinned_doc, spec_info, criteria) = {
 		let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) else {
 			return Ok(false);
@@ -2257,7 +2277,9 @@ async fn deliver_pending_item_work_inner(
 			.unwrap_or_default();
 		let pending = queue_rt
 			.update_progress(item_id, |prog| std::mem::take(&mut prog.pending_notices))
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		(pending, item_task_id, doc, spec_info, criteria)
 	};
 
@@ -2301,10 +2323,14 @@ async fn deliver_pending_item_work_inner(
 					.runtime
 					.queues
 					.get_mut(queue_name)
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				queue_rt
 					.update_progress(item_id, |prog| prog.deferred_notices.push(notice))
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				continue;
 			}
 			if !assigned.is_empty() {
@@ -3012,7 +3038,9 @@ async fn settle_circuit_cancelled_items_in_tx(
 						)
 						.scalar_optional(&mut **tx)
 						.await?
-						.ok_or(Error::Forbidden)?
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?
 					};
 					let r = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 						&mut **tx, &tenant,
@@ -3143,7 +3171,9 @@ async fn settle_ended_bound_item_in_tx(
 		)
 		.scalar_optional(&mut **tx)
 		.await?
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
 	};
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **tx, &tenant,
@@ -3773,7 +3803,9 @@ async fn participate_in_item_inner(
 		));
 	}
 	let Some((queue_name, item_id, _)) = participant_location(&state.runtime, run.task_id) else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	let waiting_reading = {
 		let exec = state
@@ -3781,13 +3813,17 @@ async fn participate_in_item_inner(
 			.queues
 			.get(&queue_name)
 			.and_then(|q| q.executions.get(&item_id))
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if exec
 			.participants
 			.get(who)
 			.is_none_or(|seat| seat.run != Some(run.id))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		readings::waiting(exec, who)
 	};
@@ -3801,7 +3837,9 @@ async fn participate_in_item_inner(
 			.queues
 			.get(&queue_name)
 			.and_then(|q| q.executions.get(&item_id))
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.clone();
 		let (out, complete) = state
 			.runtime
@@ -3812,7 +3850,9 @@ async fn participate_in_item_inner(
 					readings::submit(&exec_ro, prog, run, who, op, input)
 				})
 			})
-			.ok_or(Error::Forbidden)??;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))??;
 		if complete {
 			journal_item_participant_updated(
 				&f.store,
@@ -3909,7 +3949,9 @@ async fn participate_in_item_inner(
 			.queues
 			.get(&queue_name)
 			.and_then(|q| q.executions.get(&item_id))
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		pinned_doc
 			.threads
 			.iter()
@@ -3939,7 +3981,9 @@ async fn participate_in_item_inner(
 				prog.links.clone()
 			})
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **access.tx,
 		&access.identity.tenant,
@@ -4027,7 +4071,9 @@ async fn participate_in_item_inner(
 						Ok(notices)
 					})
 				})
-				.ok_or(Error::Forbidden)??;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))??;
 			journal_item_participant_updated(
 				&f.store,
 				&mut **access.tx,
@@ -4076,7 +4122,9 @@ async fn participate_in_item_inner(
 							.map(|raw| {
 								EntityRef::parse_short(raw)
 									.filter(|reference| !reference.is_latest())
-									.ok_or(Error::Forbidden)
+									.ok_or(Error::Forbidden(
+										aidash_domain::settlement::ForbiddenReason::Unspecified,
+									))
 							})
 							.transpose()?;
 						let req_key = format!("wq-node:{queue_name}:{item_id}:{key}:{idx}");
@@ -4211,13 +4259,18 @@ async fn participate_in_item_inner(
 				.filter(|s| !s.is_empty());
 
 			let (more, next_phase, reply_recipients) = {
-				let queue_rt = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.ok_or(Error::Forbidden)?;
+				let queue_rt =
+					state
+						.runtime
+						.queues
+						.get_mut(&queue_name)
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
 				let (exec_phase, origin) = {
-					let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden)?;
+					let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					(
 						exec.phase,
 						exec.participants.get(who).and_then(ItemParticipant::source),
@@ -4294,7 +4347,9 @@ async fn participate_in_item_inner(
 								.collect::<BTreeSet<_>>(),
 						))
 					})
-					.ok_or(Error::Forbidden)??
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))??
 			};
 			let part_status = if more {
 				ItemParticipantStatus::Working
@@ -4374,13 +4429,18 @@ async fn participate_in_item_inner(
 				.transpose()?;
 
 			let (pass_res, next_phase) = {
-				let queue_rt = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.ok_or(Error::Forbidden)?;
+				let queue_rt =
+					state
+						.runtime
+						.queues
+						.get_mut(&queue_name)
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
 				let (exec_phase, origin) = {
-					let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden)?;
+					let exec = queue_rt.executions.get(&item_id).ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					(
 						exec.phase,
 						exec.participants.get(who).and_then(ItemParticipant::source),
@@ -4530,7 +4590,7 @@ async fn participate_in_item_inner(
 						};
 						Ok((pass_res, next_phase))
 					})
-					.ok_or(Error::Forbidden)??
+					.ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))??
 			};
 			journal_item_participant_updated(
 				&f.store,
@@ -4578,7 +4638,9 @@ async fn participate_in_item_inner(
 						})?,
 					)
 				} else {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				};
 				let notice = stop.message();
 				let key = format!("queue-ceiling:{root}:{queue_name}:{item_id}:{index}");
@@ -4670,11 +4732,14 @@ async fn participate_in_item_inner(
 		}
 		"write_note" => {
 			let written = input["thread"].as_str().unwrap_or("");
-			let thread = pinned_doc
-				.threads
-				.iter()
-				.find(|l| l.id == written)
-				.ok_or(Error::Forbidden)?;
+			let thread =
+				pinned_doc
+					.threads
+					.iter()
+					.find(|l| l.id == written)
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 			let named: Vec<String> =
 				serde_json::from_value(input.get("named").cloned().unwrap_or_else(|| json!([])))?;
 			let recipients =
@@ -4703,11 +4768,14 @@ async fn participate_in_item_inner(
 				.await?;
 			}
 			{
-				let queue_rt = state
-					.runtime
-					.queues
-					.get_mut(&queue_name)
-					.ok_or(Error::Forbidden)?;
+				let queue_rt =
+					state
+						.runtime
+						.queues
+						.get_mut(&queue_name)
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
 				queue_rt
 					.update_progress(&item_id, |prog| {
 						push_progress_event(
@@ -4731,7 +4799,9 @@ async fn participate_in_item_inner(
 							}
 						}
 					})
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 			}
 			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
 			Ok(json!({
@@ -4739,7 +4809,9 @@ async fn participate_in_item_inner(
 				"team_wait": false,
 			}))
 		}
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)),
 	}
 }
 
@@ -4765,7 +4837,9 @@ pub(super) async fn answer_external_item_request(
 		.runtime
 		.queues
 		.get_mut(&target.queue)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let recipient = queue_rt
 		.executions
 		.get(&target.item)
@@ -4799,7 +4873,9 @@ pub(super) async fn answer_external_item_request(
 			}
 			Ok(())
 		})
-		.ok_or(Error::Forbidden)??;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))??;
 	deliver_pending_item_work(access, f, state, run, &target.queue, &target.item).await?;
 	let more = !state.runtime.work.held_requests(who).is_empty()
 		|| holds_external_item_request(&state.runtime, who);
@@ -4914,15 +4990,23 @@ fn resolve_participant_ref(
 		.participants
 		.iter()
 		.find(|p| p.id() == participant_id)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let raw = match participant {
 		Participant::Agent { agent, .. } => agent.as_str(),
 		Participant::ExternalAgent { external_agent, .. } => external_agent.as_str(),
-		_ => return Err(Error::Forbidden),
+		_ => {
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
+		}
 	};
 	aidash_domain::registry::EntityRef::parse_short(raw)
 		.filter(|reference| !reference.is_latest())
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 }
 
 fn participant_request(mut instruction: String, incoming: &str, replacement: bool) -> String {
@@ -5321,7 +5405,13 @@ pub(crate) async fn request_missing_pass(
 	let Some(state) = super::journal::read(&mut **tx, card).await? else {
 		return Ok(false);
 	};
-	let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+	let tenant = &state
+		.stream
+		.as_ref()
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
+		.tenant;
 	let max_rounds = crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 		&mut **tx, tenant,
 	)
@@ -5846,7 +5936,13 @@ async fn settle_in_tx_inner(
 			}
 		} else {
 			// Normal Participant Run completion: check if Host Return (#1524) applies.
-			let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+			let tenant = &state
+				.stream
+				.as_ref()
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?
+				.tenant;
 			let max_rounds =
 				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 					&mut **tx, tenant,
@@ -6137,7 +6233,7 @@ async fn settle_in_tx_inner(
 								(host_err, part_upd)
 							})
 						})
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 					host_return_error = err_out;
 					part_update = upd_out;
 				}
@@ -6296,7 +6392,13 @@ async fn settle_in_tx_inner(
 				.cloned()
 				.unwrap_or_else(|| queue_rt.waiter.clone());
 			if state.runtime.work.holds_item(&item.entry, w_item_id) {
-				let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+				let tenant = &state
+					.stream
+					.as_ref()
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?
+					.tenant;
 				let max_rounds =
 					crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 						&mut **tx, tenant,
@@ -6340,7 +6442,9 @@ async fn settle_in_tx_inner(
 				}
 				let pass_producer = item_producer_run(&state, &queue_name, w_item_id);
 				for link in pass.destinations.keys() {
-					let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
+					let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					let pass_key =
 						format!("queue-pass:{root_thread_id}:{queue_name}:{w_item_id}:{thread}");
 					Message::publish_message(
@@ -6363,7 +6467,9 @@ async fn settle_in_tx_inner(
 						.runtime
 						.links
 						.get(&stop.thread)
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
 					let notice = stop.message();
 					let key =
 						format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{w_item_id}:{i}");
@@ -6461,7 +6567,9 @@ async fn settle_in_tx_inner(
 			.runtime
 			.queues
 			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let wave = queue_rt
 			.state
 			.items
@@ -6569,7 +6677,9 @@ async fn settle_in_tx_inner(
 			.runtime
 			.queues
 			.get_mut(&queue_name)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		// A retry keeps its parent binding and carried inputs. Reporting a
 		// missing result here would close the work before its next attempt.
 		if !queue_rt.state.items[&item_id].status.is_terminal() {
@@ -6752,7 +6862,13 @@ async fn settle_in_tx_inner(
 
 	if let Some(manifest) = &decision.wave_completed {
 		if state.runtime.work.holds_item(&entry_primary, &item_id) {
-			let tenant = &state.stream.as_ref().ok_or(Error::Forbidden)?.tenant;
+			let tenant = &state
+				.stream
+				.as_ref()
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?
+				.tenant;
 			let max_rounds =
 				crate::apps::identity::repositories::execution_settings::topology_max_rounds(
 					&mut **tx, tenant,
@@ -6799,7 +6915,9 @@ async fn settle_in_tx_inner(
 			}
 			let pass_producer = item_producer_run(&state, &queue_name, &item_id);
 			for link in pass.destinations.keys() {
-				let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden)?;
+				let thread = *state.runtime.links.get(link).ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 				let pass_key =
 					format!("queue-pass:{root_thread_id}:{queue_name}:{item_id}:{thread}");
 				Message::publish_message(
@@ -6821,7 +6939,9 @@ async fn settle_in_tx_inner(
 					.runtime
 					.links
 					.get(&stop.thread)
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				let notice = stop.message();
 				let key = format!("queue-wave-ceiling:{root_thread_id}:{queue_name}:{item_id}:{i}");
 				Message::publish_message(
@@ -7106,7 +7226,9 @@ async fn prepare_node_deliveries(
 	}
 	let root = crate::apps::workspaces::repositories::conducted::latest_root(access, card)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	for (key, delivery) in state.runtime.pending_nodes.clone() {
 		let PendingNode::Notice {
 			seat,
@@ -7119,17 +7241,23 @@ async fn prepare_node_deliveries(
 		let Some(Participant::Node { node, agent, .. }) =
 			state.document.participants.iter().find(|p| p.id() == seat)
 		else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		if NodeAddress::parse(node)? != target {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let agent = agent
 			.as_deref()
 			.map(|raw| {
 				EntityRef::parse_short(raw)
 					.filter(|reference| !reference.is_latest())
-					.ok_or(Error::Forbidden)
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))
 			})
 			.transpose()?;
 		// A Host Return reaching a Node pins each Completion Message and its
@@ -7198,13 +7326,17 @@ async fn dispatch_node(
 		agent,
 	} = delivery
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	let metadata = creator.metadata();
 	let open = super::super::DeliveryGuard::begin(f, &metadata);
 	let guard = during_pass(evaluating, open).await?;
 	let result = async {
-		let authority = guard.local_authority().ok_or(Error::Forbidden)?;
+		let authority = guard.local_authority().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		authority
 			.delegate_selected(
 				f,

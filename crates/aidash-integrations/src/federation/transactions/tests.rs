@@ -156,7 +156,7 @@ async fn participant_status_keeps_its_error_identity_without_reading_the_error_b
 			format!("transaction participant rejected request: {status}")
 		),
 		("unauthorized", Error::Unauthorized)
-		| ("forbidden", Error::Forbidden)
+		| ("forbidden", Error::Forbidden(_))
 		| ("pending", Error::TransactionPending) => {}
 		("conflict", Error::Conflict(message)) => assert_eq!(
 			message,

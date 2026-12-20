@@ -90,6 +90,7 @@ pub async fn start_conducted_handoff(
 				goal: Some(goal.into()),
 				expected_revision: task.revision,
 				resume: false,
+				operation_id: None,
 			},
 		)
 		.await
@@ -183,7 +184,9 @@ impl super::StepAuthority {
 		key: &str,
 	) -> Result<serde_json::Value> {
 		if !aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&operation) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		// The harness opens the execution lease again before dispatching a tool.
 		{
@@ -214,7 +217,9 @@ impl super::StepAuthority {
 			operation,
 			"goal_propose" | "topology_check" | "topology_apply" | "work_handoff" | "queue_enqueue"
 		) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		{
 			let mut access = self.0.access.write().await;
@@ -340,8 +345,12 @@ pub async fn replace_projected_topology(
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let mut saved = conductor::journal::read(&mut *tx, thread)
 		.await?
-		.ok_or(Error::Forbidden)?;
-	let mut applied = saved.state.topology.clone().ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
+	let mut applied = saved.state.topology.clone().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	applied.document = document;
 	applied.links = links;
 	let key = format!("graph-revision-{}", saved.revision + 1);
@@ -370,7 +379,9 @@ pub async fn stage_queue_correction(
 	let mut tx = f.store.pool.begin(&scope).await?;
 	let mut saved = conductor::journal::read(&mut *tx, thread)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	journal_item_phase(
 		&f.store,
 		&mut *tx,
@@ -385,7 +396,9 @@ pub async fn stage_queue_correction(
 		.runtime
 		.queues
 		.get_mut(queue)
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
 		.update_progress(item, |progress| {
 			for name in &progress.entries {
 				progress.pending_notices.push(PendingItemNotice {
@@ -394,7 +407,9 @@ pub async fn stage_queue_correction(
 				});
 			}
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	saved.persist_in(&mut *tx, thread).await?;
 	tx.commit().await
 }
@@ -415,7 +430,9 @@ pub async fn recheck_admitting_run(
 		&parent_run.metadata(),
 	)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let prepared = parent::describe(f, record).await;
 	after_describe().await;
 	let mut owner = Access::begin(&f.store, child).await?;

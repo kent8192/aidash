@@ -66,9 +66,11 @@ pub(crate) async fn create_first_index(
 ) -> Result<i64> {
 	validate_index(store, spec)?;
 	ThreadRecord::lock_existing(tx, thread).await?;
-	let tenant = AuthorizationThread::tenant_in(tx, thread)
-		.await?
-		.ok_or(aidash_application::Error::Forbidden)?;
+	let tenant = AuthorizationThread::tenant_in(tx, thread).await?.ok_or(
+		aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+		),
+	)?;
 	if SemanticIndexe::locked(tx, thread, true).await?.is_some() {
 		return Err(aidash_application::Error::Conflict(
 			"semantic index revision changed".into(),
@@ -242,7 +244,9 @@ impl SemanticConfigurationSession for Configuration {
 	async fn tenant(&mut self, thread: Uuid) -> Result<String> {
 		AuthorizationThread::tenant_in(self.tx()?, thread)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+			))
 	}
 	async fn lock_active_embedding(
 		&mut self,

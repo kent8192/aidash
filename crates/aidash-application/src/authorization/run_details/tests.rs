@@ -126,7 +126,9 @@ impl RunDetailsScope for Scope {
 		assert_eq!(state.context, Some(json!({"current":true})));
 		state.record(action)?;
 		if state.deny {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -305,7 +307,7 @@ async fn missing_or_invisible_runs_never_read_invocations_memory_or_routes(
 	}
 	assert!(matches!(
 		inspect(&repository, id(1), InspectionPage::default()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(!state.calls.contains(&"invocations".into()));
@@ -330,7 +332,7 @@ async fn inspecting_a_run_hidden_by_its_reads_says_why_but_a_plain_check_does_no
 	));
 	assert!(matches!(
 		visible(&repository, id(1)).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let state = repository.0.lock().unwrap();
 	assert!(!state.calls.contains(&"invocations".into()));
@@ -341,7 +343,7 @@ async fn revoked_thread_read_stops_before_run_disclosure(repository: Repository)
 	repository.0.lock().unwrap().deny = true;
 	assert!(matches!(
 		inspect(&repository, id(1), InspectionPage::default()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(
 		repository.0.lock().unwrap().calls,
@@ -468,7 +470,7 @@ async fn visibility_alone_refuses_what_inspection_refuses(
 	}
 	assert!(matches!(
 		visible(&repository, id(1)).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls.last().map(String::as_str), Some("rollback"));
@@ -514,7 +516,9 @@ impl RunDetailsScope for Many {
 	async fn require(&mut self, resource: &Resource, _: &str) -> Result<()> {
 		assert_eq!(self.context.as_ref(), Some(&resource.attributes));
 		if resource.id == self.denied.to_string() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}

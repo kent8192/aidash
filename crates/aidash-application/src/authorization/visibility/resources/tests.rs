@@ -299,7 +299,7 @@ async fn direct_task_reads_hide_missing_denied_and_tainted_tasks(
 	}
 	assert!(matches!(
 		task_read(&mut scope, Uuid::from_u128(1)).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 }
 
@@ -317,7 +317,7 @@ async fn related_tasks_must_be_readable_and_in_the_same_thread(mut scope: Scope)
 	};
 	assert!(matches!(
 		related_tasks(&mut scope, Uuid::from_u128(99), &input).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(
 		scope

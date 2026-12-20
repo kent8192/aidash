@@ -60,7 +60,9 @@ impl Scope {
 			))));
 		}
 		if self.deny == Some(name) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -345,7 +347,7 @@ async fn denied_admission_never_claims_or_binds_a_run(#[case] denial: &'static s
 	s.deny = Some(denial);
 	assert!(matches!(
 		admit(&mut s, Uuid::from_u128(1), None, &agent(), true).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(s.claim_args.is_none());
 	assert!(s.grants.is_empty());
@@ -393,7 +395,7 @@ async fn missing_authority_cannot_allocate_work(#[case] kind: &str) {
 	};
 	assert!(matches!(
 		admit(&mut s, Uuid::from_u128(1), None, &agent(), false).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(s.grants.is_empty());
 	assert!(s.claim_args.is_none());

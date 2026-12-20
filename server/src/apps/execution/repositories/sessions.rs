@@ -232,7 +232,9 @@ impl SessionScope for Scope<'_> {
 			return if readable {
 				Ok(())
 			} else {
-				Err(aidash_application::Error::Forbidden)
+				Err(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))
 			};
 		}
 		self.access

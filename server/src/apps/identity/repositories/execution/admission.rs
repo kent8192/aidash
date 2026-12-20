@@ -45,7 +45,9 @@ impl InferenceAdmissionRepository<InferenceReservation> for Admissions<'_> {
 		digest: String,
 		summary: bool,
 	) -> Result<InferenceReservation> {
-		let federation = self.remote.ok_or(Error::Forbidden)?;
+		let federation = self.remote.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		protocol::admit(
 			federation,
 			self.run,

@@ -75,7 +75,7 @@ async fn oversized_utf8_recipient_frame_is_rejected_after_current_authorization(
 		json!({"key":"package","content":"💡".repeat(16_384)}),
 	);
 	let result = frame(&mut scope, &source, "node").await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert!(scope.calls.iter().any(|c| c == "marketplace.read"));
 }
 #[rstest]

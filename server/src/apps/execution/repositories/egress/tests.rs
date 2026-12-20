@@ -527,7 +527,7 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 		services
 			.admit(&self::scope(space, None), "images", "GET", "", DIGEST)
 			.await,
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(_))
 	));
 
 	// Withdrawing the admitted version's approval stops the request in
@@ -577,7 +577,7 @@ async fn a_scratch_space_uses_the_newest_version_approved_for_everyone_on_its_no
 	assert!(older.meter.check_active().await.is_err());
 	assert!(matches!(
 		services.admit(&scope, "images", "GET", "", DIGEST).await,
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(_))
 	));
 
 	// A brokered request names the Scratch Space as the secret's user and
@@ -791,10 +791,10 @@ async fn external_agent_gateway_admission_checks_running_state_and_mints_fresh_b
 	tx.commit().await.unwrap();
 	assert!(matches!(
 		admit_external_agent_gateway(&f.store, op_id, &token, "POST", "v1/messages").await,
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::Forbidden(_))
 	));
 	assert!(matches!(
 		external_agent_gateway_active(&f.store, op_id, "acme").await,
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::Forbidden(_))
 	));
 }

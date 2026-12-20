@@ -25,27 +25,39 @@ pub async fn control(
 		..
 	} = repository.principal()
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	if caller != tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	// The Task's Read dependencies may need other Nodes, which cannot be asked
 	// under the exclusive lock; a shared lease checks them first (#751).
 	if !repository.visible_shared(tenant, id).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let mut scope = repository.begin(&TenancyScope::tenant(tenant)?).await?;
 	let result = async {
 		let job = scope.load(tenant, id).await?;
 		if !scope.visible_row(&job).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if !scope.decide(&job, input.action.authorization()).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if matches!(input.action, Action::Approve) && !scope.decide_catalog(&job).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		control_in(scope.as_mut(), &job, input, actor).await
 	}

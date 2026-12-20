@@ -102,15 +102,21 @@ impl ProviderAuthorizations {
 		let f = &self.runtime;
 		let config = oidc::required_config(f)?;
 		let provider = Provider::credential(&provider)?;
-		let origin = origin.ok_or(Error::Forbidden)?;
+		let origin = origin.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let session = oidc::browser_session_from_headers(f, &headers).await?;
 		if session.id != origin.session()?.id {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let context = headers
 			.get("x-aidash-context")
 			.and_then(|value| value.to_str().ok())
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.to_owned();
 		let return_to =
 			oidc::return_path(input.return_to.as_deref().or(Some(DEFAULT_RETURN)))?.to_owned();
@@ -287,7 +293,7 @@ impl ProviderAuthorizations {
 						let reason = match error {
 							Error::Invalid(_) => "rejected",
 							Error::Conflict(_) => "conflict",
-							Error::Forbidden | Error::Unauthorized => "forbidden",
+							Error::Forbidden(_) | Error::Unauthorized => "forbidden",
 							_ => "unavailable",
 						};
 						tracing::warn!(

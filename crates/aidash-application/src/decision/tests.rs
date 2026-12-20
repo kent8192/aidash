@@ -205,7 +205,9 @@ impl DecisionAuthority for Fixture {
 			});
 		}
 		if self.denied.load(Ordering::SeqCst) || self.deny_after_initial && check > 0 {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if let Some(approval) = &self.invalid_final_approval
 			&& self.calls.load(Ordering::SeqCst) > 0
@@ -296,7 +298,9 @@ impl DecisionJournal for Fixture {
 			}));
 		}
 		if saved.permits.len() >= self.budget {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		assert!(
 			!saved

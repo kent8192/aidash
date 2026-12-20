@@ -123,7 +123,9 @@ impl ReclamationScope for Scope {
 		Ok(false)
 	}
 	async fn working_tenant(&mut self, _: Uuid) -> Result<Option<String>> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn erase(&mut self, tenant: &str, id: Uuid) -> Result<()> {
 		assert_eq!(tenant, "tenant");
@@ -269,7 +271,7 @@ async fn a_foreign_object_namespace_rolls_back_the_release_marker(repository: Re
 	repository.0.lock().unwrap().kind = "working".into();
 	assert!(matches!(
 		reclaim(&repository, &repository, Uuid::from_u128(1)).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let state = repository.0.lock().unwrap();
 	assert_eq!(state.calls, vec!["lock-record", "object-kind", "rollback"]);

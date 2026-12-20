@@ -235,10 +235,16 @@ impl CreateScope for Creation<'_> {
 			.fetch_optional(&sql, convert_values(values))
 			.await
 			.map_err(crate::Error::from)?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
-		let phase: String = row.get("phase").ok_or(crate::Error::Forbidden)?;
-		let control: String = row.get("control").ok_or(crate::Error::Forbidden)?;
+		let phase: String = row.get("phase").ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
+		let control: String = row.get("control").ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if matches!(phase.as_str(), "COMPLETED" | "FAILED" | "CANCELLED") || control == "CANCELLED"
 		{
 			return Err(aidash_application::Error::Refused(
@@ -265,7 +271,9 @@ impl CreateScope for Creation<'_> {
 		self.members
 			.get(&format!("{}@{}", agent.id, agent.version))
 			.cloned()
-			.ok_or(aidash_application::Error::Forbidden)
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 	}
 	async fn insert(&mut self, run: &RunMetadata, key: &str, input: &Create) -> Result<Subnode> {
 		let tenant = self.access.identity.tenant.clone();
@@ -281,9 +289,13 @@ impl CreateScope for Creation<'_> {
 				run.id,
 			)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			if root.thread_id != run.thread_id || root.id != run.task_id {
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let space = crate::apps::workspaces::repositories::scratch::default_space_id(
 				&mut **self.access.tx,
@@ -379,7 +391,9 @@ pub(crate) async fn lock_for_queue(
 ) -> crate::Result<Subnode> {
 	lock_pair(tx, tenant, id, PairUse::Queue)
 		.await?
-		.ok_or(crate::Error::Forbidden)
+		.ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 }
 
 /// Both records are mandatory. Skipping either would change the identity of the pair.
@@ -437,7 +451,9 @@ async fn lock_pair(
 	let (sql, values) = run.build(PostgresQueryBuilder);
 	tx.fetch_optional(&sql, convert_values(values))
 		.await?
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let (sql, values) = subnode.build(PostgresQueryBuilder);
 	let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? else {
 		return Ok(None);
@@ -493,7 +509,9 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 	async fn approved_member_authority(&mut self, _: &Subnode, _: &EntityRef) -> Result<Allowance> {
 		self.candidate_authority
 			.clone()
-			.ok_or(aidash_application::Error::Forbidden)
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 	}
 	async fn member_has_active_work(
 		&mut self,
@@ -626,7 +644,9 @@ impl aidash_application::ports::subnodes::ManageScope for Management<'_> {
 			subnode
 				.leader
 				.as_ref()
-				.ok_or(aidash_application::Error::Forbidden)?,
+				.ok_or(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?,
 			run,
 			key,
 			title,
@@ -753,7 +773,9 @@ pub(crate) async fn creator_binding_authority(
 		.subjects
 		.iter()
 		.rposition(|entry| entry == &subject)
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let subjects = access.subjects[..=position].to_vec();
 	let approved = snapshot
 		.definitions
@@ -804,14 +826,14 @@ pub(crate) async fn usable_tool_bindings(
 				match crate::marketplace::check_pinned(access, &entry).await {
 					Ok(()) => usable.bindings.push(binding.clone()),
 					Err(
-						crate::Error::Forbidden
+						crate::Error::Forbidden(_)
 						| crate::Error::NotFound(_)
 						| crate::Error::AuthorityRefused(_),
 					) => {}
 					Err(error) => return Err(error),
 				}
 			}
-			Err(crate::Error::Forbidden)
+			Err(crate::Error::Forbidden(_))
 			| Err(crate::Error::NotFound(_))
 			| Err(crate::Error::AuthorityRefused(_)) => {}
 			Err(error) => return Err(error),
@@ -833,7 +855,9 @@ pub(crate) async fn require_admission(
 		&& !crate::apps::workspaces::models::Thread::lock_for_task(&mut **access.tx, task.thread_id)
 			.await?
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let tenant = access.identity.tenant.clone();
 	let rows = SubnodeRecord::objects()
@@ -847,7 +871,9 @@ pub(crate) async fn require_admission(
 		return Ok(());
 	};
 	if subnode.state != "active" {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let members = SubnodeMemberRecord::objects()
 		.filter(SubnodeMemberRecord::field_tenant().eq(tenant))
@@ -859,7 +885,9 @@ pub(crate) async fn require_admission(
 		.iter()
 		.any(|member| member.agent_id == target.id && member.agent_version == target.version)
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let (sql, values) = Query::select()
 		.column(Alias::new("source_run_id"))
@@ -872,11 +900,15 @@ pub(crate) async fn require_admission(
 		.fetch_optional(&sql, convert_values(values))
 		.await?
 	else {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	let source: Uuid = reinhardt::db::orm::QueryRow::from_backend_row(row)
 		.get("source_run_id")
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if source == subnode.creator_run_id {
 		return Ok(());
 	}
@@ -891,18 +923,28 @@ pub(crate) async fn require_admission(
 		.fetch_optional(&sql, convert_values(values))
 		.await?
 	else {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	let row = reinhardt::db::orm::QueryRow::from_backend_row(row);
-	let thread: Uuid = row.get("thread_id").ok_or(crate::Error::Forbidden)?;
-	let id: String = row.get("agent_id").ok_or(crate::Error::Forbidden)?;
-	let version: String = row.get("agent_version").ok_or(crate::Error::Forbidden)?;
+	let thread: Uuid = row.get("thread_id").ok_or(crate::Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
+	let id: String = row.get("agent_id").ok_or(crate::Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
+	let version: String = row.get("agent_version").ok_or(crate::Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if thread != subnode.thread_id
 		|| !members
 			.iter()
 			.any(|member| member.agent_id == id && member.agent_version == version)
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }
@@ -939,12 +981,14 @@ impl Management<'_> {
 		self.access.context = json!({"thread_id": subnode.thread_id});
 		let thread = self.access.thread(subnode.thread_id).await?;
 		self.access.require(&thread, "task.create").await?;
-		let creator = self
-			.access
-			.subjects
-			.last()
-			.cloned()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let creator =
+			self.access
+				.subjects
+				.last()
+				.cloned()
+				.ok_or(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		let task = self
 			.federation
 			.store
@@ -1166,12 +1210,14 @@ impl Management<'_> {
 		self.access.context = json!({"thread_id":subnode.thread_id});
 		let thread = self.access.thread(subnode.thread_id).await?;
 		self.access.require(&thread, "task.create").await?;
-		let creator = self
-			.access
-			.subjects
-			.last()
-			.cloned()
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let creator =
+			self.access
+				.subjects
+				.last()
+				.cloned()
+				.ok_or(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		let task = self
 			.federation
 			.store

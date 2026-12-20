@@ -423,7 +423,9 @@ pub(crate) fn endpoint(
 /// One-shot commands use the unprivileged host login even on a named Cell.
 pub(crate) async fn command_pool(url: &str) -> Result<Pool> {
 	let db = super::runtime::connect_command(url, 4).await?;
-	Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden)?))
+	Ok(Pool::from(db.into_postgres().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?))
 }
 
 /// One-shot Tenant commands open just the work pool on the authoritative home.

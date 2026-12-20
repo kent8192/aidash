@@ -152,7 +152,9 @@ impl DashboardRegistrationRequest {
 			.pop()
 			.ok_or(Error::Unauthorized)?;
 		if account.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let now = database_time(tx).await?;
 		if Self::objects()
@@ -437,7 +439,9 @@ impl DashboardRegistrationRequest {
 			.await
 			.map_err(FrameworkError::from)?
 			.pop()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let mut registration = Self::objects()
 			.filter(Self::field_id().eq(id))
 			.select_for_update()
@@ -449,7 +453,9 @@ impl DashboardRegistrationRequest {
 		let now = database_time(tx).await?;
 		dashboard_rules::require_pending(&registration.status, registration.expires_at, now)?;
 		if identity.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if registration
 			.tenant
@@ -1269,7 +1275,9 @@ impl DashboardMapping {
 					.filter(|mapping| mapping.tenant == administrator.tenant())
 					.ok_or_else(|| Error::NotFound("mapping".into()))?;
 				if target.identity_id() == administrator.identity_id {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				administrator
 					.require(
@@ -1440,7 +1448,9 @@ impl DashboardDeploymentAdministratorGrant {
 			.pop()
 			.ok_or_else(|| Error::NotFound("identity".into()))?;
 		if enabled && identity.disabled_at.is_some() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let existing = Self::objects()
 			.filter(Self::field_identity_id().eq(identity.id))

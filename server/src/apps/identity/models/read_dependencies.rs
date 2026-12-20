@@ -141,7 +141,9 @@ impl AuthorizationRunRead {
 			.await?
 			.is_none()
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(tenant)
 	}
@@ -244,7 +246,9 @@ impl AuthorizationRunOutput {
 			.await
 			.map_err(FrameworkError::from)?;
 		if valid.is_empty() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		AuthorizationRunRead::record_sources(tx, run, thread, &[(kind.into(), id)]).await?;
 		let (sql, values) = Query::insert()

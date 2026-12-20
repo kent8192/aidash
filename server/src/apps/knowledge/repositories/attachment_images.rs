@@ -97,7 +97,9 @@ async fn row(
 		attachment_id,
 	} = source
 	else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+		));
 	};
 	Ok(rows(lease, thread, &[*attachment_id])
 		.await?
@@ -159,7 +161,9 @@ pub(crate) async fn pointer(
 async fn bytes(store: &Store, lease: &mut Lease<'_>, row: &AttachmentRow) -> Result<Vec<u8>> {
 	let bytes = match (row.object_id, &row.content) {
 		(Some(object), _) => {
-			let access = lease.access().ok_or(Error::Forbidden)?;
+			let access = lease.access().ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+			))?;
 			crate::apps::workspaces::repositories::media::read_attachment_object(
 				store,
 				access,
@@ -221,9 +225,13 @@ pub(crate) async fn query(
 		attachment_id: input.attachment_id,
 	};
 	if !visible(lease, thread, &source).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+		));
 	}
-	let row = row(lease, thread, &source).await?.ok_or(Error::Forbidden)?;
+	let row = row(lease, thread, &source).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+	))?;
 	if row.sha256 != input.expected_digest {
 		return Err(Error::Conflict("ATTACHMENT_CHANGED".into()));
 	}

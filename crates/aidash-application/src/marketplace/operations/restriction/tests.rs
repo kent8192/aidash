@@ -110,7 +110,7 @@ async fn only_the_tenants_approving_subject_edits_a_restriction() {
 	scope.approving = None;
 	assert!(matches!(
 		restrict_active(&mut scope, &input).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(scope.inner.calls.is_empty());
 }

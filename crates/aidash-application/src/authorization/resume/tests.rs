@@ -79,7 +79,9 @@ impl WorkerResumeRepository for Repository {
 		let mut state = self.0.lock().unwrap();
 		state.calls.push("remote_refresh".into());
 		if state.remote_denied {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -88,7 +90,9 @@ impl WorkerResumeRepository for Repository {
 		let mut state = self.0.lock().unwrap();
 		state.calls.push("remote_scratch".into());
 		if state.remote_scratch_denied {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -253,7 +257,7 @@ async fn remote_resume_uses_current_admission_and_never_falls_back_to_local_scop
 	}
 	let result = resume(&repository).await;
 	if denied {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::Forbidden(_))));
 	} else {
 		result.unwrap();
 	}
@@ -277,7 +281,10 @@ async fn remote_resume_refuses_revoked_scratch_space(repository: Repository) {
 		state.remote = true;
 		state.remote_scratch_denied = true;
 	}
-	assert!(matches!(resume(&repository).await, Err(Error::Forbidden)));
+	assert!(matches!(
+		resume(&repository).await,
+		Err(Error::Forbidden(_))
+	));
 }
 
 #[rstest]

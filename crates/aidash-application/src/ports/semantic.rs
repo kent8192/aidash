@@ -69,7 +69,9 @@ pub trait SemanticIndexingSession: Send {
 		_source: &Source,
 		_max_bytes: usize,
 	) -> Result<Option<IndexImageRead>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	/// Check and reserve an image embedding in this transaction; the caller
 	/// sends it after [`Self::leave`].
@@ -80,10 +82,14 @@ pub trait SemanticIndexingSession: Send {
 		_image: &IndexImage,
 		_entry: Uuid,
 	) -> Result<Box<dyn embedding::PendingEmbedding>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn unsupported(&mut self, _id: Uuid, _reason: UnsupportedReason) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn set_revoked(&mut self, id: Uuid, reason: &str) -> Result<()>;
 	async fn retire_points(&mut self, id: Uuid) -> Result<()>;

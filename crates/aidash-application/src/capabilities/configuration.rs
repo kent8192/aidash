@@ -22,7 +22,9 @@ pub async fn configure(
 		)
 		.await?;
 	if entry.kind != "agent" {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if let Some(cached) = scope.cached(input.idempotency_key, &digest).await? {
 		return Ok(cached);

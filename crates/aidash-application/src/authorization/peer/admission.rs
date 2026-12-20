@@ -59,7 +59,7 @@ fn semantic_failure(error: &Error) -> Failure {
 		Error::RemoteExecutionRefused(
 			aidash_domain::federation::execution::Refusal::NodeUnreachable,
 		) => Failure::Unavailable,
-		Error::Forbidden | Error::Unauthorized | Error::RemoteExecutionRefused(_) => {
+		Error::Forbidden(_) | Error::Unauthorized | Error::RemoteExecutionRefused(_) => {
 			Failure::Authority
 		}
 		Error::Invalid(_) | Error::NotFound(_) => Failure::Configuration,
@@ -75,7 +75,9 @@ pub async fn run_grant<R: PeerAdmissionRecords + ?Sized>(
 	};
 	let description: Description = serde_json::from_value(record.description.clone())?;
 	if !record.matches_run(run, &description) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	Ok(Some(record.grant_id))
 }
@@ -94,7 +96,9 @@ pub fn validate_receiver(
 	)?;
 	description.inspection.binding_snapshot.validate()?;
 	if !description.inspection.binding_snapshot.remote {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }
@@ -149,7 +153,9 @@ pub async fn check_receiver<S: PeerReceiverScope>(
 		super::execution::inspect(scope, source, &input).await?
 	};
 	if !fresh.satisfies(&description.inspection) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	let thread = scope.resource(
 		"thread",
@@ -174,7 +180,9 @@ pub async fn check_receiver<S: PeerReceiverScope>(
 	scope.require(&task, "task.read").await?;
 	scope.require(&task, "task.execute").await?;
 	if !started && !scope.receiver_live(description.expires_at).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	Ok(())
 }
@@ -218,7 +226,9 @@ pub async fn described<R: PeerAdmissionRepository>(
 		|| description.grant_id != grant
 		|| description.task.status != TaskStatus::Open
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	Ok(reply)
 }
@@ -269,7 +279,9 @@ pub async fn admit<R: PeerAdmissionRepository>(
 				.active_installation(&description.inspection.agent)
 				.await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		scope
 			.insert(source, grant, &description, Uuid::new_v4())
@@ -283,7 +295,9 @@ pub async fn admit<R: PeerAdmissionRepository>(
 			));
 		};
 		if !scope.admission_live(description.expires_at).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		scope.bind_foreign(&description, record.id, false).await?;
 		Ok(record.view(&description))
@@ -300,12 +314,16 @@ pub async fn verify<R: PeerAdmissionRepository>(
 	let record = repository
 		.verify_record(id, source)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let (scope, description) = lease(repository, receiver, source, record.grant_id).await?;
 	let result = if record.matches(&scope.identity(), scope.subjects(), &description)? {
 		Ok(true)
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	};
 	finish(scope, result).await
 }
@@ -327,7 +345,9 @@ pub fn worker_lease_error(description: &Description, error: Error) -> Error {
 				"inspect remote execution authority",
 				"remote execution authority unavailable",
 			),
-			Error::RemoteExecutionRefused(_) => Error::Forbidden,
+			Error::RemoteExecutionRefused(_) => {
+				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+			}
 			other => other,
 		}
 	} else {
@@ -344,7 +364,9 @@ pub async fn bind_receiver_worker<S: PeerReceiverScope>(
 ) -> Result<AgentConfig> {
 	let record = scope.required_record(run.id).await?;
 	if !record.matches(&scope.identity(), scope.subjects(), description)? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	scope.require_active(description, run.id).await?;
 	let agent = AgentConfig::from_snapshot(&description.inspection.binding_snapshot)?;
@@ -361,7 +383,9 @@ pub async fn worker_lease<R: PeerAdmissionRepository>(
 	let Some(grant) = run_grant(repository, run).await? else {
 		return Ok(None);
 	};
-	let stored = repository.record(run.id).await?.ok_or(Error::Forbidden)?;
+	let stored = repository.record(run.id).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let (mut scope, description, corpus_digest) =
 		match described_lease(repository, &stored.node, &run.home_node, grant).await {
 			Ok(value) => value,
@@ -399,20 +423,26 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 	let record = repository
 		.leaf_record(source, grant, id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let description: Description = serde_json::from_value(record.description.clone())?;
 	if description.source_node != source
 		|| description.target_node != format!("{}/{receiver}", repository.node_id())
 		|| description.grant_id != grant
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	// A Home callback uses the saved description and never recursively calls Home.
 	let (mut scope, description) =
 		receiver_lease(repository, receiver, source, description).await?;
 	let result = async {
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		let run = repository.run(id).await?;
 		if run.home_node != source
@@ -421,7 +451,9 @@ pub async fn leaf_lease<R: PeerAdmissionRepository>(
 			|| run.agent_id != description.inspection.agent.id
 			|| run.agent_version != description.inspection.agent.version
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		scope.require_active(&description, id).await?;
 		scope.worker(false);
@@ -451,13 +483,19 @@ pub async fn activate<R: PeerAdmissionRepository>(
 			.await?,
 	)?;
 	if bound != id {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	let (mut scope, description) = lease(repository, receiver, source, grant).await?;
 	let result = async {
-		let record = scope.activation_record(id).await?.ok_or(Error::Forbidden)?;
+		let record = scope.activation_record(id).await?.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if !record.matches(&scope.identity(), scope.subjects(), &description)? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		scope.bind_foreign(&description, id, true).await?;
 		scope.lock_activation(source, &description).await?;
@@ -472,7 +510,9 @@ pub async fn activate<R: PeerAdmissionRepository>(
 			|| run.agent_id != description.inspection.agent.id
 			|| run.agent_version != description.inspection.agent.version
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		Ok(Activation {
 			grant_id: grant,
@@ -560,27 +600,36 @@ pub async fn control<R: PeerAdmissionRepository>(
 	let receiver = &admitted.receiver.node;
 	let source = admitted.sender.to_string();
 	let source = source.as_str();
-	let record = repository.record(id).await?.ok_or(Error::Forbidden)?;
+	let record = repository.record(id).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if record.tenant != tenant
 		|| record.node != *receiver
 		|| record.source_node != source
 		|| record.grant_id != grant
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	}
 	let run = repository.inspect_run(id).await?;
 	if run.home_node != source || run_grant(repository, &run.metadata).await? != Some(grant) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
+		));
 	};
 	if matches!(
 		action,
 		RemoteExecutionControl::Resume
 			| RemoteExecutionControl::ResumeGoal { .. }
+			| RemoteExecutionControl::ResumeSettlement { .. }
 			| RemoteExecutionControl::Recompact { .. }
 	) {
 		let (scope, _) = worker_lease(repository, &run.metadata)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
+			))?;
 		if matches!(action, RemoteExecutionControl::Recompact { .. })
 			&& scope
 				.bundle()
@@ -588,7 +637,13 @@ pub async fn control<R: PeerAdmissionRepository>(
 				.get(&scope.identity().subject)
 				.is_none_or(|s| s.kind != SubjectKind::User)
 		{
-			return finish(scope, Err(Error::Forbidden)).await;
+			return finish(
+				scope,
+				Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+				)),
+			)
+			.await;
 		}
 		finish(scope, Ok(())).await?
 	};
@@ -634,21 +689,29 @@ pub async fn decline_call<R: PeerAdmissionRepository>(
 	let receiver = &admitted.receiver.node;
 	let source = admitted.sender.to_string();
 	let source = source.as_str();
-	let record = repository.record(id).await?.ok_or(Error::Forbidden)?;
+	let record = repository.record(id).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if record.tenant != tenant
 		|| record.node != *receiver
 		|| record.source_node != source
 		|| record.grant_id != grant
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let run = repository.inspect_run(id).await?;
 	if run.home_node != source || run_grant(repository, &run.metadata).await? != Some(grant) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	let (scope, _) = worker_lease(repository, &run.metadata)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	finish(scope, Ok(())).await?;
 	let (run, declined) = repository
 		.decline_call(id, call, rest_of_run, tool_ask_key)
@@ -683,11 +746,16 @@ pub async fn message<R: PeerAdmissionRepository>(
 ) -> Result<MessageReceipt> {
 	let run = repository.run(id).await?;
 	if run.home_node != source || run_grant(repository, &run.metadata()).await? != Some(grant) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
-	let (mut scope, _) = worker_lease(repository, &run.metadata())
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let (mut scope, _) =
+		worker_lease(repository, &run.metadata())
+			.await?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 	let preflight = async {
 		scope
 			.require(
@@ -713,12 +781,16 @@ pub async fn message<R: PeerAdmissionRepository>(
 	let key = format!("human:{id}:{}", input.id);
 	let limit = repository.message_limit(&run).await?;
 	if !home.reserve(&key, &input.content).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	// Reservation grants no permission to enqueue; reacquire current receiver authority.
 	let (scope, _) = worker_lease(repository, &run.metadata())
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let sender = scope.identity().subject;
 	if let Err(error) = scope
 		.accept_message(id, &sender, &input.content, &key, limit)

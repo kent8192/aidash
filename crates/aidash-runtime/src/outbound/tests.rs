@@ -76,7 +76,9 @@ impl OutboundRepository for Repository {
 		})
 	}
 	async fn begin(&self, _: &Record) -> Result<Box<dyn OutboundScope + '_>> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn fail(&self, _: Uuid, message: &str) -> Result<()> {
 		assert_eq!(message, "OUTBOUND_EFFECT_UNCERTAIN");
@@ -86,7 +88,9 @@ impl OutboundRepository for Repository {
 #[async_trait]
 impl OutboundTransport for Repository {
 	async fn fetch(&self, _: &str, _: &Value, _: &FetchPolicy) -> Result<(u16, Vec<u8>, String)> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 

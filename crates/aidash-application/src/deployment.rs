@@ -25,7 +25,9 @@ impl DeploymentObservations {
 
 	pub async fn status(&self, principal: &Principal) -> Result<DeploymentStatus> {
 		if !matches!(principal, Principal::DeploymentAdministrator) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let Some(observer) = &self.observer else {
 			return Ok(DeploymentStatus::disabled());

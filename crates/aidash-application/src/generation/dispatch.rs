@@ -22,7 +22,9 @@ pub async fn prepare(
 	if input.usage.dispatcher_node != repository.node_id()
 		|| serde_json::to_vec(&input.boundary)?.len() > 65536
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let digest = input.usage.digest()?;
 	let mut preparation = repository.begin_preparation().await?;
@@ -45,12 +47,16 @@ pub async fn bound(repository: &dyn GenerationDispatchRepository, input: &Input)
 	let record = repository
 		.record(input.usage.attempt_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if record.digest != input.usage.digest()?
 		|| record.boundary != input.boundary
 		|| record.usage != json!(input.usage)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(record)
 }
@@ -100,10 +106,14 @@ pub async fn deliver(
 	let record = visibility
 		.terminal_record(attempt)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let input = FinalizeInput {
 		usage: serde_json::from_value(record.usage)?,
-		result: serde_json::from_value(record.finalization.ok_or(Error::Forbidden)?)?,
+		result: serde_json::from_value(record.finalization.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?)?,
 	};
 	let local = settlement.local(&input.usage, &input.result).await;
 	drop(visibility);

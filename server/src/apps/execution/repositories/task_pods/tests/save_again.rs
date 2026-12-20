@@ -135,7 +135,7 @@ async fn save_again_retries_unsaved_layer_and_enforces_state_and_authority(
 		let mut access = Access::begin(&rig.store, &bob).await.unwrap();
 		let refused = unsaved::save_again(&mut access, rig.space, layer, false).await;
 		assert!(
-			matches!(refused, Err(Error::Forbidden)),
+			matches!(refused, Err(Error::Forbidden(_))),
 			"person without thread permission must be refused: {refused:?}"
 		);
 		let _ = access.finish(refused).await;

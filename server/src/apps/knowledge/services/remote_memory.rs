@@ -79,7 +79,9 @@ pub(crate) async fn bind(
 	};
 	for action in ["memory.participant.use"] {
 		if bank.home != home {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		super::super::repositories::units::authorize(lease, &bank, action).await?;
 	}
@@ -118,7 +120,9 @@ pub(crate) async fn bind(
 	if let Some(origin) = generation {
 		aidash_domain::nodes::NodeAddress::parse(&origin.node_id)?;
 		if origin.node_id == home || origin.intent_id.is_nil() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		bank = super::super::repositories::remote_participants::issue(
 			lease,
@@ -155,11 +159,15 @@ pub(crate) async fn bind(
 			&& provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
 			&& !super::super::repositories::sharing::may_read(lease, thread, &bank).await?
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		for action in ["memory.read", "memory.disclose"] {
 			if bank.home != home {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			super::super::repositories::units::authorize(lease, &bank, action).await?;
 		}
@@ -196,7 +204,9 @@ pub(crate) async fn bind(
 		&Query::select()
 			.column(Alias::new("revision"))
 			.from(Alias::new("memory_participants"))
-			.and_where(Expr::col("id").eq(Expr::value(bank.participant.ok_or(Error::Forbidden)?)))
+			.and_where(Expr::col("id").eq(Expr::value(bank.participant.ok_or(
+				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
+			)?)))
 			.lock(LockType::Share)
 			.to_string(PostgresQueryBuilder),
 	)

@@ -44,7 +44,9 @@ async fn finish<S: HomeScope, T>(scope: S, result: Result<T>) -> Result<T> {
 fn subject<R: HomeRepository>(
 	repository: &R,
 ) -> Result<aidash_domain::identity::execution::ExecutionPrincipal> {
-	repository.identity().ok_or(Error::Forbidden)
+	repository.identity().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))
 }
 async fn managed_task<S: HomeScope>(scope: &mut S, id: Uuid, read: bool) -> Result<Task> {
 	if read {
@@ -53,7 +55,9 @@ async fn managed_task<S: HomeScope>(scope: &mut S, id: Uuid, read: bool) -> Resu
 	let task = scope
 		.control_task(id, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let resource = scope.task_resource(&task).await?;
 	scope.require(&resource, "task.delegate").await?;
 	Ok(task)
@@ -73,7 +77,9 @@ async fn requester<R: HomeRepository>(
 		scope
 			.requester_grant(task, grant)
 			.await?
-			.ok_or(Error::Forbidden)
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 	}
 	.await;
 	finish(scope, result).await
@@ -95,7 +101,9 @@ pub async fn message<R: HomeRepository>(
 		let task = scope.task_read(task).await?;
 		let resource = scope.thread(task.thread_id).await?;
 		scope.require(&resource, "message.create").await?;
-		let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+		let binding = scope.binding(id).await?.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let run = scope.resource("run", binding.admission_id, resource.attributes);
 		scope.require(&run, "run.message").await?;
 		Ok(binding.admission_id)
@@ -111,7 +119,9 @@ pub async fn message<R: HomeRepository>(
 		)
 		.await?;
 	if receipt.id != input.id || receipt.run_id != admission || !receipt.accepted {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(receipt)
 }
@@ -130,7 +140,9 @@ pub async fn decline_call<R: HomeRepository>(
 	let identity = subject(repository)?;
 	let mut scope = repository.begin().await?;
 	let found = scope.task_grant(task, id).await;
-	let grant = finish(scope, found).await?.ok_or(Error::Forbidden)?;
+	let grant = finish(scope, found).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let own = grant.tenant == identity.tenant && grant.root_subject == identity.subject;
 	if own {
 		requester(repository, task, id, true).await?;
@@ -143,7 +155,9 @@ pub async fn decline_call<R: HomeRepository>(
 			scope.task_read(task).await?
 		};
 		let resource = scope.task_resource(&task).await?;
-		let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+		let binding = scope.binding(id).await?.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let run = scope.resource("run", binding.admission_id, resource.attributes);
 		scope
 			.require(
@@ -183,7 +197,9 @@ pub async fn decline_call<R: HomeRepository>(
 		|| activation.admission_id != admission
 		|| activation.run_id != admission
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	// The receiver's event does not name the person; this one does.
 	let mut scope = repository.begin().await?;
@@ -216,8 +232,12 @@ async fn answered_grant<R: HomeRepository>(
 	subject(repository)?;
 	let mut scope = repository.begin().await?;
 	let result = async {
-		let grant = scope.task_grant(task, id).await?.ok_or(Error::Forbidden)?;
-		let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+		let grant = scope.task_grant(task, id).await?.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
+		let binding = scope.binding(id).await?.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		Ok((grant, binding.admission_id))
 	}
 	.await;
@@ -250,7 +270,9 @@ async fn resume_grant<R: HomeRepository>(
 		|| activation.admission_id != admission
 		|| activation.run_id != admission
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(activation)
 }
@@ -302,7 +324,9 @@ pub async fn decline_tool_ask<R: HomeRepository>(
 		|| activation.admission_id != admission
 		|| activation.run_id != admission
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let mut scope = repository.begin().await?;
 	let result = scope
@@ -335,17 +359,22 @@ pub async fn control<R: HomeRepository>(
 		action,
 		RemoteExecutionControl::Resume
 			| RemoteExecutionControl::ResumeGoal { .. }
+			| RemoteExecutionControl::ResumeSettlement { .. }
 			| RemoteExecutionControl::Recompact { .. }
 	);
 	let grant = requester(repository, task, id, is_resume).await?;
 	let mut scope = repository.begin().await?;
 	let result = async {
 		if matches!(action, RemoteExecutionControl::Recompact { .. }) && !scope.is_human() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::PolicyDenied,
+			));
 		}
 		let task = managed_task(&mut scope, task, is_resume).await?;
 		let resource = scope.task_resource(&task).await?;
-		let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+		let binding = scope.binding(id).await?.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::CrossNodeGrantRevoked,
+		))?;
 		let run = scope.resource("run", binding.admission_id, resource.attributes);
 		scope.require(&run, "run.control").await?;
 		Ok(binding.admission_id)
@@ -377,7 +406,9 @@ pub async fn control<R: HomeRepository>(
 			let current = scope
 				.control_task(task, true)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			let resource = scope.task_resource(&current).await?;
 			scope.require(&resource, "task.delegate").await?;
 			let run = scope.resource("run", admission, resource.attributes);
@@ -409,7 +440,7 @@ fn semantic_failure(error: &Error) -> Failure {
 	match error {
 		Error::RemoteSemantic(reason) => *reason,
 		// The error comes from the peer's status reply, whose 404 used to read as `Forbidden`.
-		Error::Forbidden | Error::Unauthorized | Error::NotFound(_) => Failure::Authority,
+		Error::Forbidden(_) | Error::Unauthorized | Error::NotFound(_) => Failure::Authority,
 		Error::Invalid(_) => Failure::Configuration,
 		_ => Failure::Unavailable,
 	}
@@ -427,7 +458,7 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 	.await;
 	let (grants, requester_denied) = match finish(scope, result).await {
 		Ok(grants) => (grants, false),
-		Err(Error::Forbidden) => (vec![], true),
+		Err(Error::Forbidden(_)) => (vec![], true),
 		Err(error) => return Err(error),
 	};
 	let has_requester_grants = !grants.is_empty();
@@ -436,7 +467,7 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 		let mut scope = repository.begin().await?;
 		let result = async {
 			if let Err(error) = scope.task_read(task).await {
-				task_read_denied = matches!(&error, Error::Forbidden);
+				task_read_denied = matches!(&error, Error::Forbidden(_));
 				return Err(error);
 			}
 			scope.holder_grants(task).await
@@ -451,7 +482,7 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 			tracing::warn!(%error, "holder grant lookup failed");
 			vec![]
 		}
-		Err(Error::Forbidden) if task_read_denied => vec![],
+		Err(Error::Forbidden(_)) if task_read_denied => vec![],
 		Err(error) => return Err(error),
 	};
 	let results: Vec<Result<Status>> = stream::iter(grants.into_iter().map(|grant| async move {
@@ -463,7 +494,9 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 				scope
 					.requester_grant(task, grant.id)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				match scope.binding(grant.id).await? {
 					Some(bound) => Ok((
 						Some(bound.admission_id),
@@ -560,7 +593,9 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 		});
 		let cleanup_failed = if ended.is_some() {
 			let closed = tokio::time::timeout_at(deadline, async {
-				let admission = ended_admission.ok_or(Error::Forbidden)?;
+				let admission = ended_admission.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 				let mut scope = repository.begin().await?;
 				let result = scope.close_human_requests(grant.id, admission).await;
 				finish(scope, result).await?;
@@ -629,7 +664,9 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 				let result = async {
 					let task = scope.task_read(task).await?;
 					let resource = scope.task_resource(&task).await?;
-					let binding = scope.binding(grant.id).await?.ok_or(Error::Forbidden)?;
+					let binding = scope.binding(grant.id).await?.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					let run = scope.resource("run", binding.admission_id, resource.attributes);
 					scope.may(&run, "run.control").await
 				}
@@ -721,7 +758,9 @@ pub async fn list<R: HomeRepository>(repository: &R, task: Uuid) -> Result<Vec<S
 		Err(error) => return Err(error),
 	}
 	if (requester_denied || task_read_denied) && result.is_empty() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(result)
 }
@@ -757,7 +796,7 @@ async fn holder_may_decline<R: HomeRepository>(
 	}
 	.await;
 	match finish(scope, result).await {
-		Err(Error::Forbidden) => Ok(false),
+		Err(Error::Forbidden(_)) => Ok(false),
 		result => result,
 	}
 }
@@ -770,7 +809,7 @@ fn after_effect(by_tool: bool, what: &str) -> Error {
 			"{what}, so the delegation may have partly happened. Do not repeat this call; check the task first"
 		))
 	} else {
-		Error::Forbidden
+		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
 	}
 }
 /// What the model hears when this Node, not the target, refuses a step after the target admitted.
@@ -791,7 +830,7 @@ fn refused_after_effect(by_tool: bool, what: &str, error: Error) -> Error {
 		Error::RemoteExecutionRefused(reason) => {
 			after_effect(by_tool, &format!("{what}: {reason}"))
 		}
-		Error::Forbidden
+		Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
 		| Error::Unauthorized
 		| Error::NotFound(_)
 		| Error::Upstream(_)
@@ -908,7 +947,9 @@ pub async fn activation_binding<R: HomeRepository>(
 		Ok(scope
 			.binding(grant)
 			.await?
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.admission_id)
 	}
 	.await;
@@ -938,7 +979,7 @@ pub async fn delegate_with_model<R: HomeRepository>(
 	let result = async {
 		// For the model, a missing task and one the Run may not see read the same.
 		let task = scope.task_read(task).await.map_err(|error| match error {
-			Error::Forbidden if by_tool => super::worker_tasks::task_not_visible(task),
+			Error::Forbidden(_) if by_tool => super::worker_tasks::task_not_visible(task),
 			error => error,
 		})?;
 		let resource = scope.task_resource(&task).await?;
@@ -996,7 +1037,9 @@ pub async fn follow_up<R: HomeRepository>(
 		let prior = managed_task(&mut scope, task, false).await?;
 		let thread = scope.thread(prior.thread_id).await?;
 		scope.require(&thread, "task.create").await?;
-		let binding = scope.binding(id).await?.ok_or(Error::Forbidden)?;
+		let binding = scope.binding(id).await?.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let run = scope.resource("run", binding.admission_id, thread.attributes);
 		scope.require(&run, "run.control").await?;
 		let key = format!("remote-follow-up:{}:{}", grant.id, input.id);
@@ -1027,7 +1070,9 @@ pub async fn provenance<R: HomeRepository>(
 	let mut scope = repository.begin().await?;
 	let result = async {
 		if !scope.grant_output_visible(id).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let receipt = scope.receipt(id).await?;
 		scope.provenance(receipt).await
@@ -1052,8 +1097,12 @@ pub async fn answer_human<R: HomeRepository>(
 		let current = scope
 			.requester_grant(task, grant)
 			.await?
-			.ok_or(Error::Forbidden)?;
-		let bound = scope.binding(grant).await?.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
+		let bound = scope.binding(grant).await?.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		// A Run asleep on this question keeps its grant while its Task is open
 		// (#1013), however long the person takes to answer.
 		if !Liveness::of(&current, Some(&bound), Some(&read)).live(chrono::Utc::now()) {
@@ -1074,7 +1123,9 @@ pub async fn answer_human<R: HomeRepository>(
 							== Some("run_ended")
 				});
 			if !closed {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 		}
 		scope

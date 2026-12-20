@@ -414,7 +414,7 @@ async fn only_approval_needs_catalog_approve_on_the_published_version(
 	match expected {
 		Ok(status) => assert_eq!(result.unwrap().status, status),
 		Err(()) => {
-			assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+			assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
 			let state = repo.state.lock().unwrap();
 			assert!(state.calls.contains(&"catalog.approve".into()));
 			assert!(!state.calls.contains(&"replay".into()));
@@ -441,7 +441,7 @@ async fn a_deployment_administrator_cannot_control_a_generation_request(#[case] 
 		},
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
 	assert!(repo.calls().is_empty());
 	assert!(repo.state.lock().unwrap().effects.is_empty());
 }
@@ -451,7 +451,7 @@ async fn cross_tenant_subject_cannot_load_or_mutate_a_request() {
 	let repo = Repository::new(true);
 	assert!(matches!(
 		control(&repo, "other", Uuid::from_u128(1), &stop()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(repo.calls().is_empty());
 }
@@ -472,7 +472,7 @@ async fn current_subject_denial_precedes_saved_replay_and_every_mutation(
 	}
 	assert!(matches!(
 		control(&repo, "tenant", Uuid::from_u128(1), &stop()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let state = repo.state.lock().unwrap();
 	assert!(!state.calls.contains(&"replay".into()));
@@ -730,7 +730,7 @@ async fn a_refusal_under_the_shared_lease_is_forbidden_and_never_takes_the_exclu
 	repo.state.lock().unwrap().shared_visible = false;
 	assert!(matches!(
 		control(&repo, "tenant", Uuid::from_u128(1), &stop()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(repo.calls(), ["visible_shared"]);
 }

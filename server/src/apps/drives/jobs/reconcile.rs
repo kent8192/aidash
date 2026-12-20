@@ -50,7 +50,9 @@ impl Prepared {
 	) -> Result<()> {
 		for id in &self.sources {
 			if !db::source_visible(access, *id).await? {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 		}
 		if self.evidence.is_empty() {
@@ -147,7 +149,11 @@ pub(super) async fn prepare(staging: &Staging<'_>, owner: &mut Claim<'_>) -> Res
 	let mut access = recheck(store, run).await?;
 	let (drive, grant) = db::drive(&mut access, &NodeName::parse(&job.plan.node)?, false).await?;
 	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
-		return access.finish(Err(Error::Forbidden)).await;
+		return access
+			.finish(Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)))
+			.await;
 	}
 	let states =
 		db::path_states(access.tx.as_mut(), &drive, &grant.tenant, &prepared.changes).await?;
@@ -168,7 +174,11 @@ pub(super) async fn prepare(staging: &Staging<'_>, owner: &mut Claim<'_>) -> Res
 	let mut candidates = BTreeMap::new();
 	for path in conflicts {
 		if !grant.authority().writes(&path) {
-			return access.finish(Err(Error::Forbidden)).await;
+			return access
+				.finish(Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				)))
+				.await;
 		}
 		let ancestor = match prepared.base.for_path(&path) {
 			Some(BaseVersion::Version(v)) if v > 0 && v <= drive.head => {

@@ -18,7 +18,9 @@ pub(crate) fn human(lease: &mut Lease<'_>) -> Result<()> {
 			.bundle
 			.subjects
 			.get(&access.identity.subject)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if subject.kind != aidash_domain::policy::SubjectKind::User
 			|| access.read_run.is_some()
 			|| access.read_grant.is_some()
@@ -32,7 +34,9 @@ pub(crate) fn human(lease: &mut Lease<'_>) -> Result<()> {
 						subject.kind == aidash_domain::policy::SubjectKind::Agent
 					})
 			}) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	Ok(())
@@ -50,7 +54,9 @@ fn candidate(row: &native::Row, bank: &Bank) -> Result<Candidate> {
 async fn unexpired(lease: &mut Lease<'_>, bank: &Bank, row: &native::Row) -> Result<()> {
 	let settings = super::bank_settings::get(lease, bank)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 	let created: chrono::DateTime<Utc> = row.try_get("created_at")?;
@@ -106,7 +112,7 @@ pub(crate) async fn list(
 		.await;
 		match current {
 			Ok(()) => result.push(value),
-			Err(Error::Conflict(_) | Error::Forbidden) => {
+			Err(Error::Conflict(_) | Error::Forbidden(_)) => {
 				let mut hidden = value;
 				hidden.state = CandidateState::Invalidated;
 				hidden.content.text.clear();
@@ -134,7 +140,9 @@ pub(crate) async fn propose(
 	let Evidence::Run { id: run_id, .. } = run else {
 		return Err(Error::Invalid("learning needs a complete Run proof".into()));
 	};
-	let participant = bank.participant.ok_or(Error::Forbidden)?;
+	let participant = bank.participant.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let binding = native::query(
 		&Query::select()
 			.column(ColumnRef::Asterisk)
@@ -145,9 +153,13 @@ pub(crate) async fn propose(
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if binding.try_get::<Uuid>("participant_id")? != participant {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let provider = aidash_domain::registry::EntityRef {
 		id: binding.try_get("provider_id")?,
@@ -155,7 +167,9 @@ pub(crate) async fn propose(
 	};
 	let policy = crate::semantic::native_memory::policy(lease, &bank.tenant, &provider).await?;
 	if !policy.learn_from_runs {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	units::current(
 		lease,
@@ -166,7 +180,9 @@ pub(crate) async fn propose(
 	.await?;
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let mut result = vec![];
 	for item in content {
 		item.validate(bounds)?;
@@ -283,7 +299,9 @@ pub(crate) async fn review(
 	units::authorize(lease, bank, "memory.candidate.review").await?;
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if operation.is_nil() {
 		return Err(Error::Invalid("review operation ID is required".into()));
 	}
@@ -315,7 +333,9 @@ pub(crate) async fn review(
 		if let Some(Evidence::Unit { id, revision, .. }) = proof {
 			let unit = units::load(lease, id, false)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			if unit.bank != *bank || unit.revision != revision || !unit.visible() {
 				return Err(Error::Conflict("reviewed unit changed".into()));
 			}
@@ -333,7 +353,9 @@ pub(crate) async fn review(
 	}
 	let settings = super::bank_settings::get(lease, bank)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 	repository::record_capacity(
@@ -353,9 +375,13 @@ pub(crate) async fn review(
 	)
 	.fetch_optional(&mut **lease.tx())
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if row.try_get::<Uuid>("bank_id")? != bank_id {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let item = candidate(&row, bank)?;
 	if expected < 1
@@ -384,9 +410,13 @@ pub(crate) async fn review(
 		if let Change::Correct { id, .. } = &mutation.changes[0] {
 			let target = units::load(lease, *id, false)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			if target.bank != *bank {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			if target.content.kind.derived() {
 				return Err(Error::Invalid(
@@ -421,7 +451,9 @@ pub(crate) async fn review(
 			));
 		}
 		let Evidence::Run { id: origin, .. } = item.run else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		admitted = repository::mutate_origin(lease, mutation, bounds, Some(origin))
 			.await?
@@ -455,7 +487,9 @@ pub(crate) async fn review(
 	.await?;
 	let actor = lease.saved()?["subject"]
 		.as_str()
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
 		.to_owned();
 	native::query(
 		&Query::insert()

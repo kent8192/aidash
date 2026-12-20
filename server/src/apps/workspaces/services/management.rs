@@ -30,7 +30,9 @@ impl CollaborationManagement {
 		let f = self.runtime.clone();
 		// Tasks are Tenant content: an administrator lists none (#484).
 		let Some(scope) = scoped(&f, actor) else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		scope.task_page(page.offset).await
 	}
@@ -48,7 +50,9 @@ impl CollaborationManagement {
 			&& let Some(request) = &input.request
 		{
 			let Actor::Subject(identity) = actor else {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			};
 			// The Conductor drafts the Goal with the requester (#1271 decision 15).
 			if input.goal.is_some() {
@@ -104,7 +108,9 @@ impl CollaborationManagement {
 					Error::Invalid("a request to a Node needs its request text".into())
 				})?;
 				let Actor::Subject(identity) = actor else {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				};
 				Ok(interaction::conversation(
 					&f,
@@ -150,7 +156,9 @@ impl CollaborationManagement {
 		}
 		let playbook = aidash_domain::playbook::draft_team(&team.document, &input.description);
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		let mut access =
 			crate::authorization::access::Access::begin(&self.runtime.store, identity).await?;
@@ -186,7 +194,9 @@ impl CollaborationManagement {
 		input: super::super::serializers::management::SaveTopology,
 	) -> Result<reinhardt::Response> {
 		let Actor::Subject(identity) = &actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		let key = match headers.get("idempotency-key") {
 			None => Uuid::new_v4(),
@@ -236,7 +246,9 @@ impl CollaborationManagement {
 	) -> Result<crate::apps::workspaces::repositories::topology::ThreadDetail> {
 		let f = self.runtime.clone();
 		let Some(scope) = scoped(&f, actor) else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		scope.card_detail(id, events_before).await
 	}
@@ -248,7 +260,9 @@ impl CollaborationManagement {
 	) -> Result<Thread> {
 		let f = self.runtime.clone();
 		let Some(scope) = scoped(&f, actor) else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		scope.update(id, input.revision, &input.title).await
 	}
@@ -274,7 +288,9 @@ impl CollaborationManagement {
 		}
 		let f = self.runtime.clone();
 		let Some(scope) = scoped(&f, actor) else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		scope
 			.create_task(
@@ -292,7 +308,9 @@ impl CollaborationManagement {
 	) -> Result<Task> {
 		let f = self.runtime.clone();
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		interaction::abandon(&f, &identity, id, input.revision, &input.reason).await
 	}
@@ -306,7 +324,9 @@ impl CollaborationManagement {
 		change: Option<crate::apps::workspaces::repositories::goals::Change>,
 	) -> Result<crate::apps::workspaces::repositories::goals::Detail> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		interaction::task_goal(&self.runtime, &identity, id, change).await
 	}
@@ -323,26 +343,29 @@ impl CollaborationManagement {
 		use crate::apps::workspaces::repositories::{conducted, topology};
 		use crate::authorization::{access::Access, execution::conductor::journal};
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		batch::retry!(async {
 			let mut access = Access::begin(&self.runtime.store, &identity).await?;
 			batch::begin(&mut **access.tx).await?;
-			let result = async {
-				topology::require_hold_person(&mut access).await?;
-				let resource = access.thread(thread).await?;
-				access.context = resource.attributes.clone();
-				access.require(&resource, "thread.read").await?;
-				let task = conducted::latest_root(&mut access, thread)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				let resource = access.task_resource(&task).await?;
-				access.require(&resource, "task.read").await?;
-				access.require(&resource, "task.abandon").await?;
-				journal::lift_send_hold(&mut access, thread, hold).await?;
-				Ok(SendHoldLifted { lifted: true })
-			}
-			.await;
+			let result =
+				async {
+					topology::require_hold_person(&mut access).await?;
+					let resource = access.thread(thread).await?;
+					access.context = resource.attributes.clone();
+					access.require(&resource, "thread.read").await?;
+					let task = conducted::latest_root(&mut access, thread).await?.ok_or(
+						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
+					)?;
+					let resource = access.task_resource(&task).await?;
+					access.require(&resource, "task.read").await?;
+					access.require(&resource, "task.abandon").await?;
+					journal::lift_send_hold(&mut access, thread, hold).await?;
+					Ok(SendHoldLifted { lifted: true })
+				}
+				.await;
 			let result = batch::finish(&mut **access.tx, result).await;
 			access.finish(result).await
 		})
@@ -358,7 +381,9 @@ impl CollaborationManagement {
 		cursors: aidash_domain::threads::kanban::Cursors,
 	) -> Result<aidash_domain::threads::kanban::Board> {
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		let mut access =
 			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;
@@ -381,7 +406,9 @@ impl CollaborationManagement {
 			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 		};
 		let Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		let mut access =
 			crate::authorization::access::Access::begin(&self.runtime.store, &identity).await?;

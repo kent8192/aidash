@@ -1,5 +1,6 @@
 //! Ports describe atomic business operations, not database query syntax.
 pub mod cache;
+pub mod settlement;
 use crate::tenancy::TenancyScope;
 use crate::{Result, authorization::Snapshot};
 use aidash_domain::policy::{Decision, Evaluation, PolicyBundle};
@@ -210,7 +211,9 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 		_prompt: &str,
 		_key: &str,
 	) -> Result<aidash_domain::HumanRequest> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn leased_run(&self, token: uuid::Uuid) -> Result<Option<aidash_domain::Run>>;
 	async fn save(&self, run: &aidash_domain::Run, token: uuid::Uuid, event: &str) -> Result<()>;

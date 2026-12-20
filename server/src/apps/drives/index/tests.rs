@@ -559,10 +559,17 @@ async fn crashed_worker_needs_a_decision_but_a_late_receipt_prevents_dispatch(
 		TENANT,
 		build,
 		part(&entry, &owner, 0),
-		|_| async { Err(aidash_application::Error::Forbidden) },
+		|_| async {
+			Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::DriveAccessDenied,
+			))
+		},
 	)
 	.await;
-	assert!(matches!(refused, Err(aidash_application::Error::Forbidden)));
+	assert!(matches!(
+		refused,
+		Err(aidash_application::Error::Forbidden(_))
+	));
 	assert!(f.records("embedding_attempts").await.is_empty());
 
 	// Drop the sender just beyond the durable dispatch boundary, without

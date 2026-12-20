@@ -91,7 +91,9 @@ impl Scope {
 			return Err(Error::Port(Box::new(std::io::Error::other(name))));
 		}
 		if self.deny.as_ref() == Some(&name) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -227,7 +229,7 @@ async fn unavailable_reference_embedding_requires_new_version_but_policy_denial_
 	}
 	let error = authorize(&mut scope, &run, true).await.unwrap_err();
 	if available {
-		assert!(matches!(error, Error::Forbidden));
+		assert!(matches!(error, Error::Forbidden(_)));
 	} else {
 		assert!(error.to_string().contains("register a new agent version"));
 	}
@@ -307,7 +309,7 @@ async fn revocation_of_any_admitted_dependency_prevents_accepting_output(
 	scope.deny = Some(format!("{path}:{dependency}:registry.read"));
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 }
 #[rstest]
@@ -388,7 +390,7 @@ async fn a_missing_agent_subject_is_rejected(mut scope: Scope, run: RunMetadata)
 	scope.bundle.subjects.clear();
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	// The Use Recheck reads the Binding first; nothing past the subject check runs.
 	assert!(!scope.calls.contains(&"pinned".into()));
@@ -427,7 +429,7 @@ async fn terminal_delivery_retains_current_task_agent_and_installation_authority
 	scope.deny = Some(boundary.into());
 	assert!(matches!(
 		authorize(&mut scope, &run, false).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(!scope.calls.contains(&"snapshot".into()));
 }
@@ -547,7 +549,7 @@ async fn a_withdrawn_definition_refuses_authorize_as_forbidden(mut scope: Scope,
 	scope.deny = Some("catalog:aidash.memory:registry.read".into());
 	assert!(matches!(
 		authorize(&mut scope, &run, true).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 }
 

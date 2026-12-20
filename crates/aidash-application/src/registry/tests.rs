@@ -62,7 +62,9 @@ impl PrivateKnowledgeRead for Scope {
 	async fn documents(&mut self, entry: &Entry) -> Result<Option<Value>> {
 		self.trace.push("private_read".into());
 		if self.denied_documents.contains(&entry.id) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(self.documents.clone())
 	}
@@ -91,7 +93,9 @@ impl Scope {
 			.entries
 			.get(&identity(&reference.id, &reference.version))
 			.cloned()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		Ok((entry, images.iter().map(|_| vec![1.0, 0.0]).collect()))
 	}
 }
@@ -685,7 +689,7 @@ async fn mixed_on_demand_references_do_not_read_the_excluded_private_store() {
 	assert!(
 		matches!(
 			personal::load(&mut scope, &on_demand).await,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		),
 		"the excluded store still rejects a real explicit read"
 	);

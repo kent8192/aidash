@@ -9,7 +9,9 @@ use serde_json::json;
 pub async fn require(scope: &mut dyn DraftAuthority, reference: &EntityRef) -> Result<()> {
 	// Agent versions are Tenant content: a Deployment Administrator has none (#484).
 	let Principal::Subject { tenant, subject } = scope.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	scope.lock_identity().await?;
 	let decision = scope
@@ -31,7 +33,9 @@ pub async fn require(scope: &mut dyn DraftAuthority, reference: &EntityRef) -> R
 	if decision.allowed {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 

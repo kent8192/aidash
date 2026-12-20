@@ -49,7 +49,9 @@ pub(crate) async fn reindex(
 	}
 	let bank_id = repository::bank_id(lease, &input.bank, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let digest = aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(input)?);
 	if let Some(receipt) = native::query(
 		&Query::select()
@@ -80,7 +82,9 @@ pub(crate) async fn reindex(
 				result.push(
 					units::load(lease, id, false)
 						.await?
-						.ok_or(Error::Forbidden)?,
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?,
 				);
 			}
 		}
@@ -102,7 +106,9 @@ pub(crate) async fn reindex(
 	.await?;
 	let actor = lease.saved()?["subject"]
 		.as_str()
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
 		.to_owned();
 	for unit in &selected {
 		repository::project(lease, unit, &actor, Some(&input.provider)).await?;
@@ -207,7 +213,9 @@ pub(crate) async fn inspect(
 	for row in rows {
 		let unit = units::load(lease, row.try_get("id")?, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let current = async {
 			units::unexpired(lease, &unit).await?;
 			units::current(
@@ -222,7 +230,7 @@ pub(crate) async fn inspect(
 		let disclosure_current = unit.visible()
 			&& match current {
 				Ok(()) => true,
-				Err(Error::Conflict(_) | Error::Forbidden) => false,
+				Err(Error::Conflict(_) | Error::Forbidden(_)) => false,
 				Err(error) => return Err(error),
 			};
 		let dependent_units: i64 = native::query_scalar(
@@ -309,9 +317,13 @@ pub(crate) async fn history(
 	units::authorize(lease, bank, "memory.history.read").await?;
 	let unit = units::load(lease, id, false)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if unit.bank != *bank {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if unit.revision != revision {
 		return Err(Error::Conflict(
@@ -334,7 +346,7 @@ pub(crate) async fn history(
 		.await?;
 	let expired = match units::unexpired(lease, &unit).await {
 		Ok(_) => false,
-		Err(Error::Conflict(_) | Error::Forbidden) => true,
+		Err(Error::Conflict(_) | Error::Forbidden(_)) => true,
 		Err(error) => return Err(error),
 	};
 	let mut result = vec![];
@@ -352,7 +364,7 @@ pub(crate) async fn history(
 			.await
 			{
 				Ok(()) => true,
-				Err(Error::Forbidden | Error::Conflict(_)) => false,
+				Err(Error::Forbidden(_) | Error::Conflict(_)) => false,
 				Err(error) => return Err(error),
 			}
 		};

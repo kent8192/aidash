@@ -463,7 +463,10 @@ async fn copied_evidence_cannot_be_revived_or_exceed_the_total_capacity(#[case] 
 async fn current_tenant_boundary_rejects_before_identity_lock_or_policy() {
 	let mut r = Repository::new();
 	r.prior.tenant = "other".into();
-	assert!(matches!(get(&r, r.prior.id).await, Err(Error::Forbidden)));
+	assert!(matches!(
+		get(&r, r.prior.id).await,
+		Err(Error::Forbidden(_))
+	));
 	let s = r.state.lock().unwrap();
 	assert!(!s.calls.contains(&"identity") && !s.calls.contains(&"policy"));
 	assert_eq!(s.commits, 0);

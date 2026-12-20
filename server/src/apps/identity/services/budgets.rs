@@ -45,7 +45,7 @@ async fn may_manage(
 				.await
 				.map(|()| true)
 				.or_else(|error| match error {
-					Error::Forbidden => Ok(false),
+					Error::Forbidden(_) => Ok(false),
 					other => Err(other),
 				})
 		} else {
@@ -160,7 +160,9 @@ impl TenantAdministrations {
 				let snapshot = administrator.lock(tx, false).await?;
 				if !may_manage(tx, &administrator, &snapshot, &definition.scope, None, true).await?
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				let budget =
 					repository::insert(tx, &tenant, &definition, &administrator.identity.subject)
@@ -198,7 +200,9 @@ impl TenantAdministrations {
 				)
 				.await?
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				let budget = repository::update(
 					tx,
@@ -240,7 +244,9 @@ impl TenantAdministrations {
 				)
 				.await?
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				repository::delete(tx, &tenant, id).await
 			})

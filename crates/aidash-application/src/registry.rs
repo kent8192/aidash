@@ -84,7 +84,9 @@ pub async fn validate_references(
 			serde_json::from_value(entry.config.clone())?;
 		for member in bundle.members {
 			if member.registry_deployment != node {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let definition = scope.definition(&member.id, &member.version).await?;
 			if !matches!(definition.kind.as_str(), "tool" | "bundle") {
@@ -98,7 +100,9 @@ pub async fn validate_references(
 		let descriptor: aidash_domain::tool::providers::ToolDescriptor =
 			serde_json::from_value(entry.config.clone())?;
 		if descriptor.registry_deployment != node {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if let Some(lifecycle) = descriptor.lifecycle {
 			for (reference, suffix) in [(lifecycle.poll, "poll"), (lifecycle.cancel, "cancel")] {

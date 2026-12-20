@@ -198,7 +198,9 @@ impl GrantJournalScope for Scope {
 		assert_eq!(grant, Uuid::from_u128(8));
 		self.touch("semantic")?;
 		if self.semantic_denied {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if let Some(failure) = self.semantic_failure {
 			return Err(Error::RemoteSemantic(failure));
@@ -284,7 +286,7 @@ async fn conflicting_local_and_remote_membership_denies_before_any_journal_io(mu
 	scope.grant = Some(Uuid::from_u128(8));
 	assert!(matches!(
 		track_snapshot(&mut scope, &snapshot()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(scope.calls.is_empty());
 }
@@ -800,7 +802,7 @@ async fn empty_child_page_keeps_the_existing_no_commit_boundary_even_with_confli
 	assert!(scope.calls.is_empty());
 	assert!(matches!(
 		track_tasks(&mut scope, Uuid::from_u128(1), &[Uuid::from_u128(2)]).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(scope.calls.is_empty());
 }

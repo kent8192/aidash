@@ -31,7 +31,9 @@ impl<'a> Recipient<'a> {
 		if tx.scope() != Some(&identity.tenancy()?)
 			|| !initial.matches_worker(store.deployment.as_str(), &metadata)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 
 		// Take the loan before any online checks. A cancelled future must
@@ -59,7 +61,9 @@ impl<'a> Recipient<'a> {
 				if let Some(retire) = retire {
 					retire.insert(id);
 				}
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			identity
 				.lock_under_policy(&mut access.tx, &access.snapshot)

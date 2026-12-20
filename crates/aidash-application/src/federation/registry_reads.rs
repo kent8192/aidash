@@ -165,7 +165,7 @@ pub async fn verify(
 	for reference in references {
 		let entry = match scope.entry(&reference.entry).await {
 			Ok(entry) => entry,
-			Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+			Err(Error::Forbidden(_) | Error::NotFound(_)) => return Ok(false),
 			Err(error) => return Err(error),
 		};
 		if entry.kind != "agent" || digest(&serde_json::to_value(&entry)?) != reference.digest {

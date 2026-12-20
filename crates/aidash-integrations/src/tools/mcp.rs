@@ -338,7 +338,7 @@ pub(crate) fn result_value(result: CallToolResult) -> aidash_application::Result
 
 fn refusal() -> Error {
 	tracing::warn!("tool endpoint refused: its host resolves to a non-public address");
-	Error::Forbidden
+	Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
 }
 fn request(
 	client: &reqwest::Client,

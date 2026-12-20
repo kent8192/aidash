@@ -19,7 +19,11 @@ pub async fn inspect(
 		Principal::Subject { tenant, subject }
 			if input.tenant == tenant && input.subject == subject => {}
 		// Agent versions are Tenant content (ADR 0029).
-		_ => return Err(Error::Forbidden),
+		_ => {
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
+		}
 	}
 	let mut scope = repository.begin().await?;
 	scope.require_inspection(&reference).await?;

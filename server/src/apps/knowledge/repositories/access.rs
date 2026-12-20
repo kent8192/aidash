@@ -42,7 +42,9 @@ impl Lease<'_> {
 	pub(crate) async fn begin(store: &Store, actor: &Actor, _thread: Uuid) -> Result<Self> {
 		match actor {
 			// Knowledge is Tenant content: a Deployment Administrator has none (#484).
-			Actor::DeploymentAdministrator => Err(Error::Forbidden),
+			Actor::DeploymentAdministrator => Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)),
 			Actor::Subject(identity) => Ok(Self::Scoped(Box::new(
 				Access::begin(store, identity).await?,
 			))),
@@ -105,13 +107,17 @@ impl Lease<'_> {
 				if authority.subjects.is_empty()
 					|| !authority.subjects.contains(&access.identity.subject)
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				access.subjects = authority.subjects;
 				access.worker();
 				Ok(Self::Scoped(Box::new(access)))
 			}
-			_ => Err(Error::Forbidden),
+			_ => Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)),
 		}
 	}
 	pub(crate) fn tx(&mut self) -> &mut crate::database::native::Transaction {

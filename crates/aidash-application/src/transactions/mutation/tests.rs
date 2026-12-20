@@ -540,7 +540,7 @@ async fn a_share_whose_part_is_for_another_node_is_refused(mut scope: Scope) {
 	);
 	assert!(matches!(
 		apply(&mut scope, HOME, &sealed(&manifest, WORKER)).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(scope.calls.is_empty());
 	assert!(scope.end_locks.is_empty());

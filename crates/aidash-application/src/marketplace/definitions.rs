@@ -26,7 +26,9 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 			// own required/default declarations during registration.
 			for binding in config.bindings {
 				if binding.target.registry_deployment != node {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				let kind = match binding.kind {
 					aidash_domain::registry::bindings::BindingKind::Tool => "tool",
@@ -49,7 +51,9 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 				aidash_domain::tool::legacy_config(&entry.config)?
 			{
 				if node_id != node {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				refs.push((agent, "agent".into()));
 			}
@@ -62,7 +66,9 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 				if lifecycle.poll.registry_deployment != node
 					|| lifecycle.cancel.registry_deployment != node
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				refs.extend(
 					[lifecycle.poll, lifecycle.cancel]
@@ -76,7 +82,9 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 				// A remote reference is verified by the existing peer protocol, never
 				// guessed from a same-named local row. Distribution has no remote fetch.
 				if node_id != node {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				refs.push((agent, "agent".into()));
 			}
@@ -90,7 +98,9 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 				.iter()
 				.any(|reference| reference.registry_deployment != node)
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			refs.extend(
 				bundle
@@ -109,7 +119,9 @@ pub fn refs(entry: &Entry, node: &str) -> Result<Vec<(EntityRef, String)>> {
 				aidash_domain::registry::bindings::definition_references(&identity, entry)?
 			{
 				if reference.registry_deployment != node {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				refs.push((reference.local(), kind));
 			}
@@ -154,18 +166,25 @@ pub async fn local(scope: &mut dyn DefinitionScope, r: &EntityRef) -> Result<Ent
 	let entry = scope.raw(r).await?;
 	if let Some(projection) = &entry.installation {
 		if projection.contract != 1 || projection.tenant != scope.tenant() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
-		let install = scope
-			.installation(&projection.installation)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let install =
+			scope
+				.installation(&projection.installation)
+				.await?
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		scope
 			.require_installation_read(&install, projection.revision)
 			.await?;
 		let rev = scope.revision(&install.id, projection.revision).await?;
 		if rev.entry != entry {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	} else {
 		scope.catalog(r, "registry.read").await?;
@@ -185,15 +204,21 @@ pub async fn local_graph(
 	while let Some((r, kind)) = queue.pop() {
 		let entry = local(scope, &r).await?;
 		if !kind.is_empty() && entry.kind != kind {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if !seen.insert((r.id, r.version)) {
 			continue;
 		}
 		if seen.len() > 128 {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
-		queue.extend(refs(&entry, node).map_err(|_| Error::Forbidden)?);
+		queue.extend(refs(&entry, node).map_err(|_| {
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		})?);
 		entries.push(entry);
 	}
 	Ok(entries)
@@ -215,19 +240,25 @@ pub async fn publication_graph(
 				crate::registry::system::reject_distribution(&entry)?;
 			}
 			if !kind.is_empty() && entry.kind != kind {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			continue;
 		}
 		scope.require_export(&entry).await?;
 		if !kind.is_empty() && entry.kind != kind {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if !seen.insert((r.id.clone(), r.version.clone())) {
 			continue;
 		}
 		if seen.len() > 128 {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		queue.extend(refs(&entry, node)?);
 		let package = if let Some(p) = &entry.installation {
@@ -351,7 +382,9 @@ pub(super) async fn resolve_with(
 		&& aidash_domain::tool::legacy_config(&entry.config)?.is_none()
 		&& let Some(transport) = config.get("transport")
 	{
-		let original = entry.config.get("transport").ok_or(Error::Forbidden)?;
+		let original = entry.config.get("transport").ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		// Transport parameters may be configured, while executor edges require
 		// verified dependency substitution and the Provider kind stays pinned.
 		if original.get("transport") != transport.get("transport")
@@ -400,7 +433,9 @@ pub(super) async fn resolve_with(
 				.iter()
 				.any(|d| d.reference == binding.source)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	for dep in &source.dependencies {
@@ -435,7 +470,9 @@ pub(super) async fn resolve_with(
 		};
 		let local = local(scope, &target).await?;
 		if local.kind != dep.kind {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if let Some(source_package) = &dep.package {
 			if let Some(p) = &local.installation {
@@ -445,13 +482,19 @@ pub(super) async fn resolve_with(
 					.source
 					.key != *source_package
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 			} else if content(&local) != dep.digest {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 		} else if content(&local) != dep.digest {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		bindings.push(DependencyBinding {
 			source: dep.reference.clone(),
@@ -459,7 +502,8 @@ pub(super) async fn resolve_with(
 		});
 	}
 	rewrite(&mut entry, &bindings, node)?;
-	let mut roots = refs(&entry, node).map_err(|_| Error::Forbidden)?;
+	let mut roots = refs(&entry, node)
+		.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 	roots.extend(bindings.iter().map(|b| (b.target.clone(), String::new())));
 	let graph = local_graph(scope, roots, node).await?;
 	// Structural validation never resolves node-local secret references.
@@ -579,7 +623,9 @@ impl crate::ports::bindings::BindingCatalog for Bindings<'_> {
 		reference: &aidash_domain::registry::bindings::QualifiedRef,
 	) -> Result<Entry> {
 		if reference.registry_deployment != self.node {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		local(self.scope, &reference.local()).await
 	}
@@ -588,17 +634,23 @@ impl crate::ports::bindings::BindingCatalog for Bindings<'_> {
 		projection: &aidash_domain::registry::Projection,
 	) -> Result<()> {
 		if projection.tenant != self.scope.tenant() || projection.contract != 1 {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let installation = self
 			.scope
 			.installation(&projection.installation)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if installation.tenant != projection.tenant
 			|| projection.revision > installation.latest_revision
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		// Staging validates exact, readable dependencies before activation.
 		// Execution admission separately requires active, individually approved
@@ -611,7 +663,9 @@ impl crate::ports::bindings::BindingCatalog for Bindings<'_> {
 			.revision(&installation.id, projection.revision)
 			.await?;
 		if revision.entry.installation.as_ref() != Some(projection) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}

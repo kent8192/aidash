@@ -289,7 +289,10 @@ impl RunnerHttp {
 			.and_then(Value::as_str)
 			.is_some_and(|s| s != binding.scratch_space_id.to_string())
 		{
-			return Err(aidash_application::Error::Forbidden.into());
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)
+			.into());
 		}
 		// Ownership comes only from the authoritative directory on this request.
 		fields.remove("confirmed_layer_owner");

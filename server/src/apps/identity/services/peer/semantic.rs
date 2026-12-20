@@ -37,7 +37,9 @@ pub(crate) async fn admission(
 		.scalar_optional(f.store.pool.in_scope(tenancy))
 		.await?
 	}
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	Ok(serde_json::from_value(description)?)
 }
 
@@ -265,7 +267,9 @@ pub(crate) async fn verify_operation(
 ) -> Result<bool> {
 	let source = admitted.sender.to_string();
 	if input.home_node != source {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	input.validate()?;
 	let (access, description) = super::admission::leaf_lease(
@@ -297,11 +301,15 @@ pub(crate) async fn verify_in(
 	let scope = f.store.run_tenancy(input.admission_id).await?;
 	let record = journal::bound(&f.store, &scope, input, &description.semantic).await?;
 	if record.digest != input.digest()? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let run = f.store.run(&scope, input.admission_id).await?;
 	if run.step != input.boundary.step {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let inputs = f.store.run_inputs(&scope, run.id).await?;
 	for required in &input.inputs {
@@ -310,7 +318,9 @@ pub(crate) async fn verify_in(
 				&& i.message_id == Some(required.id)
 				&& crate::semantic::service::content_digest(&i.content) == required.digest
 		}) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	Ok(())

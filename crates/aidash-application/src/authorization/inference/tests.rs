@@ -73,7 +73,9 @@ impl Scope {
 	fn record(&mut self, name: &str) -> Result<()> {
 		self.calls.push(name.into());
 		if self.deny == Some(name) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if self.fail == Some(name) {
 			return Err(Error::Port(Box::new(std::io::Error::other(format!(
@@ -201,7 +203,7 @@ async fn missing_current_node_denies_local_inference_before_lineage_or_provider_
 	agent.conversation_memory = false;
 	assert!(matches!(
 		authorize(&mut scope, &run, &agent).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(scope.calls, if core { vec!["context"] } else { vec![] });
 }
@@ -259,7 +261,7 @@ async fn revocation_at_any_current_resource_prevents_inference(
 	scope.deny = Some(action);
 	assert!(matches!(
 		authorize(&mut scope, &run, &agent).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let expected = expected();
 	let last = expected.iter().position(|name| *name == action).unwrap();

@@ -228,7 +228,9 @@ pub trait StagingScope: crate::ports::registry::PrivateKnowledgeRead {
 	-> Result<()>;
 	/// Copy the stored Reference Document texts of `original` to `entry`.
 	async fn copy_texts(&mut self, _original: &Entry, _entry: &Entry) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn save_provenance(
 		&mut self,
@@ -317,7 +319,9 @@ pub trait DeploymentAdministratorScope: StagingScope {
 	async fn revision(&mut self, id: &str, revision: i64) -> Result<Revision>;
 	async fn approved(&mut self, tenant: &str, reference: &EntityRef) -> Result<bool>;
 	async fn catalog_revision(&mut self, _tenant: &str, _reference: &EntityRef) -> Result<i64> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn set_approval(
 		&mut self,

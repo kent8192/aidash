@@ -92,7 +92,9 @@ pub(crate) async fn current(store: &Store, context: &Context) -> Result<DataProt
 				.get("tenant")
 				.map_err(reinhardt::core::exception::Error::from)?;
 			if visited.len() == 1 && !context.tenant.is_empty() && tenant != context.tenant {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			tenants.insert(tenant);
 			let task: uuid::Uuid = row
@@ -400,7 +402,9 @@ pub(crate) async fn impact(
 /// event per Run survives later policy changes; no request content is retained.
 pub(crate) async fn record_plan_connection(store: &Store, context: &Context) -> Result<()> {
 	let Some(run) = context.run else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	crate::database::labels::work(
 		"plan_disclosure",

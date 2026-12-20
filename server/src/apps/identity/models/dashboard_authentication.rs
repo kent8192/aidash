@@ -240,9 +240,13 @@ impl DashboardIdentity {
 		db.atomic(&TenancyScope::NoTenant, async |tx| {
 			let mut row = Self::lock_sign_in_row(tx, Expr::col("id").eq(Expr::value(id)))
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			if row.disabled_at.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			row.last_valid_at = Some(
 				row.last_valid_at
@@ -433,7 +437,9 @@ impl DashboardSession {
 			let identity_row =
 				TransactionExecutor::fetch_optional(tx, &sql, convert_values(values))
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 			tracing::debug!(
 				wait_ms = lock_started.elapsed().as_millis() as u64,
 				"dashboard identity session lock acquired"
@@ -445,7 +451,9 @@ impl DashboardSession {
 			if disabled.is_some()
 				|| aidash_domain::identity::dashboard::session_revoked(auth_time, valid_since)
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let now = database_time(tx).await?;
 			if let Some(previous) = previous {

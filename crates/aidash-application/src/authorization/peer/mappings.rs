@@ -15,7 +15,9 @@ use serde_json::json;
 // An unusable mapped credential denies authority without challenging the authenticated caller.
 pub fn authority_error(error: Error) -> Error {
 	match error {
-		Error::Unauthorized => Error::Forbidden,
+		Error::Unauthorized => {
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		}
 		other => other,
 	}
 }
@@ -32,7 +34,9 @@ pub async fn write<R: MappingRepository>(
 	let subject = scope
 		.credential_subject(tenant, input.credential_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	scope.authorize(tenant, &input, &subject).await?;
 	if input.enabled {
 		scope
@@ -88,7 +92,9 @@ pub async fn access<R: MappingRepository>(
 			)
 			.await
 		}
-		Acting::Node => Err(Error::Forbidden),
+		Acting::Node => Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)),
 	}
 }
 
@@ -106,11 +112,15 @@ pub async fn mapped<R: MappingRepository>(
 	let mapping = repository
 		.resolved(tenant, node, source, subject)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let local_subject = repository
 		.credential_subject(&mapping)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let scope = repository
 		.begin_access(&mapping, &local_subject, exclusive)
 		.await
@@ -141,10 +151,14 @@ pub async fn check_mapping<A: MappingAccess>(
 	mapping: &Mapping,
 ) -> Result<A> {
 	if scope.current(tenant, node, source, subject).await?.as_ref() != Some(mapping) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if !scope.registered(tenant, node, source).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let source_scope = if source.deployment == *deployment {
 		"deployment"

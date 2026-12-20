@@ -165,7 +165,9 @@ impl MappingWrite for Write {
 	async fn exportable(&mut self, _: &str, _: Uuid) -> Result<()> {
 		self.repository.called("exportable");
 		if self.repository.not_exportable {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -270,7 +272,7 @@ async fn rejected_mapped_credential_is_forbidden_without_a_mutation(
 ) {
 	repository.credential_denied = true;
 	let result = write(&repository, "tenant", input).await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert_eq!(
 		repository.calls(),
 		vec![
@@ -323,7 +325,7 @@ async fn a_credential_that_cannot_be_exported_is_refused_enabled_or_not(
 	input.expected_revision = 7;
 	assert!(matches!(
 		write(&repository, "tenant", input).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(repository.calls().last(), Some(&"exportable"));
 }
@@ -376,7 +378,7 @@ async fn credential_rebinding_before_the_lease_is_rejected(mut repository: Repos
 			true
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(
 		repository.calls(),
@@ -402,7 +404,7 @@ async fn unregistered_source_cannot_establish_mapped_authority(mut repository: R
 			true
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(
 		repository.calls(),
@@ -429,7 +431,7 @@ async fn unusable_credential_does_not_challenge_an_authenticated_peer(mut reposi
 			true
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(
 		repository.calls(),

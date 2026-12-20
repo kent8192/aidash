@@ -196,7 +196,7 @@ fn validate_recovered_answers(prior: &RecoveredAttempt, request: &PreparedReques
 }
 
 pub(super) fn error_reason(error: &Error, origin: Reason) -> Reason {
-	if matches!(error, Error::Forbidden | Error::Unauthorized) {
+	if matches!(error, Error::Forbidden(_) | Error::Unauthorized) {
 		Reason::Forbidden
 	} else {
 		origin
@@ -230,7 +230,9 @@ impl BatchResult {
 		let forbidden = restrictions.forbid_apply && config.mode == Mode::Enforce;
 		self.restrictions = Some(restrictions);
 		if forbidden {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let expiry = current
 			.state_retention
@@ -310,7 +312,9 @@ impl DecisionGate<'_> {
 				.source_expiry
 				.is_some_and(|deadline| deadline <= self.journal.now())
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			if let Some(prior) = recovered
 				.iter()
@@ -361,7 +365,9 @@ impl DecisionGate<'_> {
 						.source_expiry
 						.is_some_and(|deadline| deadline <= self.journal.now())
 					{
-						Err(Error::Forbidden)
+						Err(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))
 					} else {
 						Ok(())
 					}

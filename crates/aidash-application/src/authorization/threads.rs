@@ -45,10 +45,14 @@ pub fn attributes(id: Uuid, owner: &ThreadOwner) -> serde_json::Value {
 }
 pub async fn resource(scope: &mut dyn ThreadResourceScope, id: Uuid) -> Result<Resource> {
 	if scope.inherited() && !thread_reachable(scope.context(), id) && !scope.recheck_reaches(id) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let lock = !scope.inherited();
-	let owner = scope.owner(id, lock).await?.ok_or(Error::Forbidden)?;
+	let owner = scope.owner(id, lock).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let mut resource = scope.resource("thread", &id.to_string(), attributes(id, &owner));
 	// The lease context fills in attributes a resource lacks. A Run working in a
 	// Duty's Thread must not lend that Duty to another Thread it reads (a
@@ -179,7 +183,9 @@ pub async fn require(scope: &mut dyn ThreadAuthorityScope, id: Uuid, action: &st
 	if allowed(scope, id, action).await? {
 		Ok(())
 	} else {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 pub async fn visible(scope: &mut dyn ThreadAuthorityScope, action: &str) -> Result<Vec<Uuid>> {
@@ -212,7 +218,9 @@ pub async fn event_threads(
 	Ok(visible)
 }
 pub async fn run_for_interaction(scope: &mut dyn RunInteractionScope, id: Uuid) -> Result<Run> {
-	let run = scope.run(id).await?.ok_or(Error::Forbidden)?;
+	let run = scope.run(id).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	interaction_of(scope, run).await
 }
 /// [`run_for_interaction`] for work done on the Run's behalf. A Run this Node executes for
@@ -220,10 +228,14 @@ pub async fn run_for_interaction(scope: &mut dyn RunInteractionScope, id: Uuid) 
 /// Mapping, the chain's read policies and then what the Run has read, as a Live preview's
 /// recheck asks it (#904, #989). Every other Run goes through its Thread as before.
 pub async fn run_for_action(scope: &mut dyn RunInteractionScope, id: Uuid) -> Result<Run> {
-	let run = scope.run(id).await?.ok_or(Error::Forbidden)?;
+	let run = scope.run(id).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if scope.admitted_here(&(&run).into()).await? {
 		if !scope.run_visible(&(&run).into()).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		return Ok(run);
 	}
@@ -234,7 +246,9 @@ async fn interaction_of(scope: &mut dyn RunInteractionScope, run: Run) -> Result
 	scope.set_context(thread.attributes.clone());
 	scope.require(&thread, "thread.read").await?;
 	if !scope.run_visible(&(&run).into()).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(run)
 }

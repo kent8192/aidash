@@ -98,7 +98,7 @@ async fn approved_agent(
 	};
 	match scope.catalog(&reference, "agent.execute").await {
 		Ok(entry) => Ok(Ok(entry)),
-		Err(Error::Forbidden) => Ok(Err(reference)),
+		Err(Error::Forbidden(_)) => Ok(Err(reference)),
 		Err(error) => Err(error),
 	}
 }
@@ -154,7 +154,7 @@ async fn check_binding(
 		};
 		let mut current = match current {
 			Ok(current) => current,
-			Err(Error::Forbidden) => return Ok(UseRecheck::Blocked(saved.identity.local())),
+			Err(Error::Forbidden(_)) => return Ok(UseRecheck::Blocked(saved.identity.local())),
 			Err(error) => return Err(error),
 		};
 		// A Built-in agent is stored without binding normalization; admission
@@ -213,7 +213,11 @@ pub async fn authorize(
 	scope.require_live(run.task_id, &reference).await?;
 	let (entry, agent) = match recheck(scope, run, read_context).await? {
 		UseRecheck::Usable { entry, agent } => (entry, agent),
-		UseRecheck::Blocked(_) => return Err(Error::Forbidden),
+		UseRecheck::Blocked(_) => {
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::ReadRecheckFailed,
+			));
+		}
 		UseRecheck::EmbeddingUnavailable(_) => return Err(embedding_unavailable()),
 	};
 	super::require_agent(scope.bundle(), &run.executor_subject(scope.node_id()))?;

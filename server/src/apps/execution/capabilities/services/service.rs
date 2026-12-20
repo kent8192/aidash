@@ -31,9 +31,9 @@ pub(crate) async fn invoke(
 	let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
 	scope.drawn = drawn;
 	match application::invoke(&mut scope, &run.metadata(), name, input, key).await? {
-		application::Invocation::DrawPage => {
-			Ok(Invocation::Page(scope.draw.ok_or(crate::Error::Forbidden)?))
-		}
+		application::Invocation::DrawPage => Ok(Invocation::Page(scope.draw.ok_or(
+			crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
+		)?)),
 		application::Invocation::Complete(output) => {
 			Ok(Invocation::Complete(Box::new(envelope(output)?)))
 		}

@@ -1040,7 +1040,7 @@ async fn an_origin_the_deployment_did_not_permit_is_refused_before_any_connectio
 		)
 		.await;
 
-	assert!(matches!(listed, Err(Error::Forbidden)));
+	assert!(matches!(listed, Err(Error::Forbidden(_))));
 	assert_eq!(called.unwrap()["error"]["kind"], "outbound_policy");
 	assert!(
 		tokio::time::timeout(Duration::from_millis(200), listener.accept())

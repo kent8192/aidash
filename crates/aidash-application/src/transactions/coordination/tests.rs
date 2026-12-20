@@ -47,7 +47,9 @@ impl Failure {
 			Self::Conflict => Error::Conflict("rejected".into()),
 			Self::Invalid => Error::Invalid("rejected".into()),
 			Self::NotFound => Error::NotFound("rejected".into()),
-			Self::Forbidden => Error::Forbidden,
+			Self::Forbidden => {
+				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+			}
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Pending => Error::TransactionPending,
 			Self::Unknown => Error::Port(Box::new(std::io::Error::other("outcome unknown"))),
@@ -275,7 +277,9 @@ impl CoordinatorRepository for Adapter {
 	async fn issue_authority(&self, _state: &Status, _node: &str) -> Result<()> {
 		self.event("issue")?;
 		if self.state.lock().unwrap().issue_failure {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}

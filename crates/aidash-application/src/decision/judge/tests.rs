@@ -128,7 +128,9 @@ impl Fixture {
 impl DecisionAuthority for Fixture {
 	async fn check(&self, _: &Boundary, _: &DeciderPin, _: &[SourcePin]) -> Result<Approval> {
 		if self.revoked {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(Approval {
 			restrictions: Restrictions::default(),

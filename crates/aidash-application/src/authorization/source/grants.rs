@@ -173,7 +173,9 @@ pub async fn task_models<R: GrantRepository>(
 	task_id: Uuid,
 	input: aidash_domain::federation::execution::TaskModelOptionsInput,
 ) -> Result<Vec<aidash_domain::federation::execution::TaskModelOption>> {
-	let identity = repository.source_identity().ok_or(Error::Forbidden)?;
+	let identity = repository.source_identity().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let receiver = NodeAddress::parse(&input.node_id)?;
 	let mut scope = repository.source_begin().await?;
 	let result = async {
@@ -209,7 +211,9 @@ pub async fn agent_inspection<R: GrantRepository>(
 	task_id: Uuid,
 	input: aidash_domain::federation::execution::AgentInspectionInput,
 ) -> Result<aidash_domain::federation::execution::AgentMemoryRequirements> {
-	repository.source_identity().ok_or(Error::Forbidden)?;
+	repository.source_identity().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	NodeAddress::parse(&input.node_id)?;
 	let mut scope = repository.source_begin().await?;
 	let result = async {
@@ -263,7 +267,9 @@ pub async fn prepare<R: GrantRepository>(
 	task_id: Uuid,
 	input: PrepareInput,
 ) -> Result<Prepared> {
-	let identity = repository.source_identity().ok_or(Error::Forbidden)?;
+	let identity = repository.source_identity().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if input.id.is_nil() || !(1..=3600).contains(&input.ttl_seconds) {
 		return Err(Error::Invalid(
 			"invalid remote grant destination or lifetime".into(),
@@ -315,7 +321,9 @@ pub async fn revoke<R: GrantRepository>(
 	task_id: Uuid,
 	id: Uuid,
 ) -> Result<Prepared> {
-	repository.source_identity().ok_or(Error::Forbidden)?;
+	repository.source_identity().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let mut scope = repository.source_begin().await?;
 	let result = async {
 		let task = scope.task_read(task_id).await?;
@@ -324,7 +332,9 @@ pub async fn revoke<R: GrantRepository>(
 		let mut grant = scope
 			.revocation_grant(task_id, id)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if !grant.revoked {
 			scope.revoke_locked(id).await?;
 			scope
@@ -362,7 +372,9 @@ pub async fn description_mode<R: GrantRepository>(
 		let grant = repository
 			.source_grant(id, node)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let mut fresh = None;
 		let mut revision_race = false;
 		for _ in 0..(aidash_domain::federation::dependencies::LIMIT + 2) {
@@ -414,12 +426,14 @@ pub async fn description_mode<R: GrantRepository>(
 						return Err(unreachable_before_command(&target));
 					}
 				}
-				Err(Error::Forbidden) if revision_race && attempt < 2 => break,
+				Err(Error::Forbidden(_)) if revision_race && attempt < 2 => break,
 				Err(error) => return Err(error),
 			}
 		}
 		if !revision_race {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		tokio::time::sleep(Duration::from_millis(10)).await;
 	}
@@ -462,7 +476,7 @@ async fn description_pass<R: GrantRepository>(
 	let id = grant.id;
 	let mut scope = repository.begin_grant(grant).await.map_err(|error| {
 		if matches!(error, Error::Unauthorized) {
-			Error::Forbidden
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
 		} else {
 			error
 		}
@@ -479,11 +493,15 @@ async fn description_pass<R: GrantRepository>(
 			grant.clone()
 		};
 		if !scope.live(current.id).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if *grant != current {
 			*revision_race = true;
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let inspection: Inspection = serde_json::from_value(current.inspection.clone())?;
 		let chain = current.subject_chain.clone();
@@ -503,12 +521,17 @@ async fn description_pass<R: GrantRepository>(
 		scope.replace_subjects(sending.clone());
 		// Establish the evidence key before evaluating task provenance, which
 		// may itself traverse a receiver dependency.
-		let projected = scope
-			.control_task(current.task_id, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let projected =
+			scope
+				.control_task(current.task_id, false)
+				.await?
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		if projected.thread_id != current.thread_id {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		scope.thread(projected.thread_id).await?;
 		let home = scope.home_address();
@@ -521,11 +544,15 @@ async fn description_pass<R: GrantRepository>(
 			|| (fresh.is_some() && scope.locked_task(task.id).await?.revision != task.revision)
 		{
 			*revision_race = true;
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if fresh.is_some_and(|(checked, value)| *checked != revision || !value.current()) {
 			*revision_race = true;
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let binding = scope.binding(current.id).await?;
 		if task.task_model != inspection.task_model {
@@ -535,7 +562,9 @@ async fn description_pass<R: GrantRepository>(
 		}
 		let admitted = current
 			.admitted_task(&task, binding.as_ref())?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if receiver_only {
 			// `authorize` validates the complete chain and strips the executor itself.
 			scope.append_subject(executor.clone());
@@ -544,7 +573,9 @@ async fn description_pass<R: GrantRepository>(
 		scope.replace_subjects(sending.clone());
 		scope.remote_semantic_sources(current.id).await?;
 		if !scope.grant_reads_visible(current.id).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		inspection_route(&mut scope, node).await?;
 		let Some((_, fresh)) = fresh else {
@@ -570,16 +601,22 @@ async fn description_pass<R: GrantRepository>(
 		};
 		if !fresh.current() {
 			*revision_race = true;
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let fresh = &fresh.value;
 		let semantic: Binding = serde_json::from_value(current.semantic)?;
 		let request = semantic.request();
 		if !fresh.satisfies(&inspection) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if !scope.live(current.id).await? {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if receiver_only {
 			scope.append_subject(executor);
@@ -647,7 +684,9 @@ async fn description_pass<R: GrantRepository>(
 /// Current reader and producer flows share the same enabled-route requirement.
 pub async fn require_peer<S: SourcePeerScope + ?Sized>(scope: &mut S, node: &str) -> Result<()> {
 	if scope.route(node).await?.is_none() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }

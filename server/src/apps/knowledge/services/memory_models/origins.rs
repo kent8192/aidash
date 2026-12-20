@@ -25,7 +25,9 @@ impl Authorities {
 			.iter()
 			.any(|run| !self.leases.iter().any(|lease| lease.run == Some(*run)))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -49,11 +51,16 @@ impl Models {
 		let result = async {
 			let mut runs = BTreeSet::new();
 			for unit in units {
-				let origin = unit_origins::load(&mut lease, unit.id)
-					.await?
-					.ok_or(Error::Forbidden)?;
+				let origin =
+					unit_origins::load(&mut lease, unit.id)
+						.await?
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
 				if origin.revision != unit.revision {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				runs.extend(origin.runs);
 				if runs.len() > self.policy.bounds.max_graph_visits {
@@ -86,7 +93,9 @@ impl Models {
 			{
 				continue;
 			}
-			let access = self.current_origin(run).await?.ok_or(Error::Forbidden)?;
+			let access = self.current_origin(run).await?.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			leases.push(OriginLease {
 				run: Some(run),
 				access,
@@ -113,7 +122,9 @@ impl Models {
 		.await?;
 		let foreign = record.home_node != self.bank.home || record.thread_id != self.bank.thread;
 		if foreign && !self.node_query {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if let Some(mut parent) =
 			crate::authorization::execution::access_for_run(&self.store, &record.metadata(), true)
@@ -129,7 +140,9 @@ impl Models {
 					)
 					.await?
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				let mut dependencies = Vec::with_capacity(self.roles.len() + 1);
 				for role in &self.roles {
@@ -171,7 +184,9 @@ impl Models {
 		authorities.require_leases()?;
 		for OriginLease { run, access } in &mut authorities.leases {
 			if let Some(run) = run {
-				*access = self.current_origin(*run).await?.ok_or(Error::Forbidden)?;
+				*access = self.current_origin(*run).await?.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			}
 
 			access.resume_inherited().await?;
@@ -250,7 +265,7 @@ mod tests {
 		};
 		assert!(matches!(
 			authorities.require_leases(),
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		));
 		let manual = Authorities {
 			runs: BTreeSet::new(),

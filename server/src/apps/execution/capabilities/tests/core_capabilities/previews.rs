@@ -130,7 +130,7 @@ async fn a_preview_ticket_is_single_use_and_expires(#[future] capability_fixture
 	assert!(
 		matches!(
 			gateway(&c).exchange(&host, &ticket).await.unwrap_err(),
-			aidash_application::Error::Forbidden
+			aidash_application::Error::Forbidden(_)
 		),
 		"a consumed ticket cannot be exchanged twice"
 	);
@@ -148,7 +148,7 @@ async fn a_preview_ticket_is_single_use_and_expires(#[future] capability_fixture
 	assert!(
 		matches!(
 			gateway(&c).exchange(&host, &expired).await.unwrap_err(),
-			aidash_application::Error::Forbidden
+			aidash_application::Error::Forbidden(_)
 		),
 		"an expired ticket cannot be exchanged"
 	);

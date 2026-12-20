@@ -21,7 +21,12 @@ pub async fn authorize(
 	if agent.needs_context_authority() {
 		scope.context_authority(run).await?;
 	}
-	let node = scope.node_id().ok_or(Error::Forbidden)?.to_owned();
+	let node = scope
+		.node_id()
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
+		.to_owned();
 	scope
 		.require_live(
 			&node,

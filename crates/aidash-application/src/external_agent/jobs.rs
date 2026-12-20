@@ -435,7 +435,9 @@ pub(super) async fn authorize_scope(
 	let cancelling = loaded.operation.cancelling(scope.limits(), &loaded.run);
 	if !cancelling {
 		if !scope.configuration().await?.permits(TOOL) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		scope.require_builtin(TOOL).await?;
 	}
@@ -931,7 +933,7 @@ async fn answer_permissions(
 			verdict = match scope.external_agent_permission(request).await {
 				Ok(verdict) => verdict,
 				// Authority is gone or the Run ended: nothing is allowed.
-				Err(Error::Forbidden | Error::Conflict(_)) => PermissionVerdict::Reject,
+				Err(Error::Forbidden(_) | Error::Conflict(_)) => PermissionVerdict::Reject,
 				Err(error) => return Err(error),
 			};
 			Ok(())

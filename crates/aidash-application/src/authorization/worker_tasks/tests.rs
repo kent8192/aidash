@@ -173,7 +173,9 @@ impl Scope {
 			return Err(Error::Port(Box::new(std::io::Error::other(call))));
 		}
 		if self.denied == Some(call) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -472,7 +474,7 @@ async fn an_empty_delegated_chain_is_rejected_after_related_task_authority(
 	scope.subjects.clear();
 	assert!(matches!(
 		create_task(&mut scope, &run, "key", &input()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(scope.calls, vec!["thread", "task.create", "related"]);
 	assert!(scope.creations.is_empty());
@@ -523,7 +525,7 @@ async fn child_task_creation_and_returned_record_are_both_authorized(
 	scope.denied = Some(denied);
 	assert!(matches!(
 		create_task(&mut scope, &run, "key", &input()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(scope.calls, calls);
 	assert!(scope.outputs.is_empty());
@@ -567,7 +569,7 @@ async fn worker_delegation_remains_local_and_denies_foreign_nodes_before_task_io
 ) {
 	assert!(matches!(
 		delegate(&mut scope, &run, id(4), "aidash://other", &agent()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(scope.calls.is_empty());
 	assert!(scope.decisions.is_empty());
@@ -671,7 +673,7 @@ async fn delegation_denial_precedes_grant_presence_or_any_external_effect(
 	scope.denied = Some("task.delegate");
 	assert!(matches!(
 		delegate(&mut scope, &run, id(4), &run.home_node, &agent()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(
 		scope.calls,
@@ -729,7 +731,7 @@ async fn subnode_delegation_stays_within_current_members(mut scope: Scope, run: 
 	scope.subnode_members = Some(vec![]);
 	assert!(matches!(
 		create_task(&mut scope, &run, "key", &input()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 }
 

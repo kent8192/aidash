@@ -135,7 +135,9 @@ impl SemanticEntriesSession for Scope {
 	async fn thread(&mut self, _: Uuid, action: &str) -> Result<()> {
 		self.touch("thread")?;
 		if self.denied.contains(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}

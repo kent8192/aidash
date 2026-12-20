@@ -124,7 +124,9 @@ async fn fetch_part(
 		)
 		.await?;
 	let bytes = STANDARD
-		.decode(part["data"].as_str().ok_or(Error::Forbidden)?)
+		.decode(part["data"].as_str().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?)
 		.map_err(|_| Error::Invalid("EXTRACTION_RESULT".into()))?;
 	if bytes.is_empty() || offset + bytes.len() as u64 > file.size {
 		return Err(Error::Conflict("EXTRACTION_OUTPUT_CHANGED".into()));

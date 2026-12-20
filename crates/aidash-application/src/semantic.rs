@@ -46,7 +46,7 @@ pub async fn process(
 	};
 	let mut scope = match repository.restore(thread, &authority).await {
 		Ok(scope) => scope,
-		Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+		Err(Error::Forbidden(_) | Error::Unauthorized | Error::NotFound(_)) => {
 			repository.revoke(thread, id, &authority).await?;
 			return Ok(true);
 		}
@@ -71,7 +71,7 @@ async fn index(
 ) -> Result<bool> {
 	let thread_allowed = match scope.thread_write(thread).await {
 		Ok(()) => true,
-		Err(Error::Forbidden) => false,
+		Err(Error::Forbidden(_)) => false,
 		Err(error) => return Err(error),
 	};
 	let plan = scope.plan(thread).await?;
@@ -95,7 +95,7 @@ async fn index(
 				let limit = if supported { spec.max_image_bytes } else { 0 };
 				let image = match scope.image(thread, &source, limit).await {
 					Ok(image) => image,
-					Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => None,
+					Err(Error::Forbidden(_) | Error::Unauthorized | Error::NotFound(_)) => None,
 					Err(_) => {
 						let (attempts, delay) = indexing::retry(entry.attempts);
 						scope.failed(id, attempts, delay).await?;
@@ -337,7 +337,7 @@ async fn unchanged(
 	}
 	match scope.thread_write(thread).await {
 		Ok(()) => {}
-		Err(Error::Forbidden) => return Ok(false),
+		Err(Error::Forbidden(_)) => return Ok(false),
 		Err(error) => return Err(error),
 	}
 	Ok(scope.permits("semantic.write").await? && scope.permits("semantic.read").await?)

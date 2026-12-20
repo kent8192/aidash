@@ -134,7 +134,9 @@ async fn authorize_inner(
 				|| bank.tenant != access.identity.tenant
 				|| home.node != access.thread_node(bank.thread).await?
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			access.use_node(home.node).await?;
 			// The Topology's private Cards and conducted Threads stay hidden
@@ -148,7 +150,9 @@ async fn authorize_inner(
 				Some(&subject),
 			)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			let mut attributes =
 				aidash_application::authorization::threads::attributes(bank.thread, &owner);
 			attributes["participant_id"] = serde_json::Value::Null;
@@ -166,7 +170,9 @@ async fn authorize_inner(
 			|| bank.tenant != thread.tenant
 			|| bank.tenant != access.identity.tenant
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		access.require(&thread, "thread.read").await?;
 		let mut attributes = thread.attributes;
@@ -190,13 +196,17 @@ async fn authorize_inner(
 			)
 			.fetch_optional(&mut **access.tx)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			if row.try_get::<bool>("deleted")?
 				|| row.try_get::<String>("home")? != bank.home
 				|| row.try_get::<String>("tenant")? != bank.tenant
 				|| row.try_get::<Uuid>("thread_id")? != bank.thread
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			attributes["created_by"] = json!(row.try_get::<String>("principal")?);
 			attributes["agent_id"] = json!(row.try_get::<String>("agent_id")?);
@@ -231,13 +241,17 @@ async fn authorize_inner(
 			)
 			.fetch_optional(&mut **lease.tx())
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			if row.try_get::<bool>("deleted")?
 				|| row.try_get::<String>("home")? != bank.home
 				|| row.try_get::<String>("tenant")? != bank.tenant
 				|| row.try_get::<Uuid>("thread_id")? != bank.thread
 			{
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 		}
 		Ok(())
@@ -272,7 +286,9 @@ const SUPPORT_CHANGED: &str = "memory support changed";
 pub(crate) async fn unexpired(lease: &mut Lease<'_>, unit: &Unit) -> Result<Policy> {
 	let settings = super::bank_settings::get(lease, &unit.bank)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &unit.bank.tenant, &settings.provider)
 			.await?;
@@ -378,7 +394,9 @@ impl RunVisibility {
 			}
 		};
 		if !visible {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -389,7 +407,9 @@ pub(super) async fn drive_file_origin(
 	thread: Uuid,
 	file: &aidash_domain::drive::FileEvidence,
 ) -> Result<crate::apps::drives::repository::MemoryFileOrigin> {
-	let access = lease.access().ok_or(Error::Forbidden)?;
+	let access = lease.access().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let node = access.thread_node(thread).await?;
 	let (origin, _) = crate::apps::drives::repository::memory_file(access, &node, file).await?;
 	Ok(origin)
@@ -498,7 +518,9 @@ pub(crate) fn sources_in_reader<'a>(
 									Error::Conflict("memory Journal Run removed".into())
 								})?;
 						if run.thread_id != thread {
-							return Err(Error::Forbidden);
+							return Err(Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							));
 						}
 						// An active Run's facts are available to that Run only. At a
 						// terminal state the same evidence becomes cross-Run memory.
@@ -510,7 +532,9 @@ pub(crate) fn sources_in_reader<'a>(
 						);
 						visibility.require(lease.access(), run).await?;
 						if !run_memory_visible(reader, run_id, terminal) {
-							return Err(Error::Forbidden);
+							return Err(Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							));
 						}
 						let from = i64::try_from(from_seq).map_err(|_| {
 							Error::Invalid("Journal range exceeds storage bounds".into())
@@ -580,7 +604,9 @@ pub(crate) fn sources_in_reader<'a>(
 					}
 					Evidence::Unit { bank, id, revision } => {
 						if bank.thread != thread {
-							return Err(Error::Forbidden);
+							return Err(Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							));
 						}
 						let Some(unit) = load(lease, id, false).await? else {
 							if forgive {
@@ -632,14 +658,18 @@ pub(crate) fn sources_in_reader<'a>(
 						if disclosure.scoped() {
 							let thread_resource = disclosure.thread_resource(thread).await?;
 							if !disclosure.decide(&thread_resource, "thread.read").await? {
-								return Err(Error::Forbidden);
+								return Err(Error::Forbidden(
+									aidash_domain::settlement::ForbiddenReason::Unspecified,
+								));
 							}
 						}
 						let message = disclosure.message(id, thread).await?.ok_or_else(|| {
 							Error::Conflict("memory message source removed".into())
 						})?;
 						if disclosure.scoped() && !disclosure.message_visible(&message).await? {
-							return Err(Error::Forbidden);
+							return Err(Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							));
 						}
 						// Message bodies are immutable version 1; Run input sequence is tracked separately.
 						let text = if deliverable {
@@ -729,7 +759,9 @@ pub(crate) fn sources_in_reader<'a>(
 							.await?
 							.has_external_invocation
 						{
-							return Err(Error::Forbidden);
+							return Err(Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							));
 						}
 						if changes != UnitChanges::SourcesOnly {
 							// A Run can carry an admitted unit into extracted candidates or
@@ -766,7 +798,9 @@ pub(crate) fn sources_in_reader<'a>(
 							if !reads.is_empty() {
 								let binding = super::bindings::load(lease.tx(), &run.metadata())
 									.await?
-									.ok_or(Error::Forbidden)?;
+									.ok_or(Error::Forbidden(
+										aidash_domain::settlement::ForbiddenReason::Unspecified,
+									))?;
 								authorize(lease, &binding.bank, "memory.read").await?;
 							}
 							for read in reads {
@@ -776,7 +810,9 @@ pub(crate) fn sources_in_reader<'a>(
 									>>("source_references")?
 								{
 									if snapshot.bank.thread != thread {
-										return Err(Error::Forbidden);
+										return Err(Error::Forbidden(
+											aidash_domain::settlement::ForbiddenReason::Unspecified,
+										));
 									}
 									authorize(lease, &snapshot.bank, "memory.read").await?;
 									pending.extend(
@@ -789,7 +825,9 @@ pub(crate) fn sources_in_reader<'a>(
 								}
 								let unit = load(lease, read.try_get("unit_id")?, false)
 									.await?
-									.ok_or(Error::Forbidden)?;
+									.ok_or(Error::Forbidden(
+										aidash_domain::settlement::ForbiddenReason::Unspecified,
+									))?;
 								pending.push_back((
 									Evidence::Unit {
 										bank: unit.bank,
@@ -850,18 +888,24 @@ pub(crate) fn sources_in_reader<'a>(
 			.await;
 			match step {
 				Ok(()) => {}
-				Err(Error::Forbidden) => match lease.take_row_silence() {
+				Err(Error::Forbidden(_)) => match lease.take_row_silence() {
 					Some(node) => {
 						held.get_or_insert(node);
 					}
-					None => return Err(Error::Forbidden),
+					None => {
+						return Err(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						));
+					}
 				},
 				Err(error) => return Err(error),
 			}
 		}
 		if let Some(node) = held {
 			lease.set_row_silence(Some(node));
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	})

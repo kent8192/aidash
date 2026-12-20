@@ -40,7 +40,9 @@ pub(crate) async fn lock_thread(
 	.fetch_optional(&mut **lease.tx())
 	.await?;
 	if found.is_none() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }
@@ -263,7 +265,9 @@ async fn mutate_from(
 	units::authorize(lease, &mutation.bank, "memory.write").await?;
 	let bank_id = bank_id(lease, &mutation.bank, true)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	super::bank_settings::ensure(lease, &mutation.bank, &mutation.provider).await?;
 	let digest =
 		aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(mutation)?);
@@ -293,7 +297,9 @@ async fn mutate_from(
 			};
 			let unit = units::load(lease, id, false)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			// A receipt proves the operation; it cannot authorize delivery of an obsolete body.
 			if unit.bank != bank || unit.revision != revision || unit.stale {
 				return Err(Error::Conflict(
@@ -371,7 +377,9 @@ async fn mutate_from(
 	}
 	let actor = lease.saved()?["subject"]
 		.as_str()
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
 		.to_owned();
 	let count: i64 = native::query_scalar(
 		&Query::select()
@@ -559,7 +567,9 @@ async fn mutate_from(
 				if let Evidence::Unit { bank: source, .. } = evidence
 					&& source != &unit.bank
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 			}
 		}
@@ -669,7 +679,9 @@ async fn mutate_from(
 			if !protected.contains(&id) {
 				let unit = units::load(lease, id, false)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				match units::current_for_run(
 					lease,
 					mutation.bank.thread,
@@ -680,7 +692,7 @@ async fn mutate_from(
 				.await
 				{
 					Ok(()) | Err(Error::Conflict(_)) => {}
-					Err(Error::Forbidden) => continue,
+					Err(Error::Forbidden(_)) => continue,
 					Err(error) => return Err(error),
 				}
 				changes.push(Change::Delete {
@@ -749,7 +761,9 @@ async fn mutate_from(
 	for id in &unchanged {
 		let now = units::load(lease, *id, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let returned = result.iter().find(|unit| unit.id == *id);
 		if returned.is_none_or(|unit| unit.revision != now.revision) || now.stale {
 			return Err(Error::Conflict(
@@ -786,7 +800,9 @@ async fn mutate_from(
 		for unit in result.iter_mut().filter(|unit| !unit.deleted) {
 			*unit = units::load(lease, unit.id, false)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		}
 	}
 	let outcome: Vec<_> = result.iter().map(Unit::evidence).collect();
@@ -1002,7 +1018,9 @@ async fn save_origin(
 			crate::semantic::native_memory::policy(
 				lease,
 				&unit.bank.tenant,
-				provider.ok_or(Error::Forbidden)?,
+				provider.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?,
 			)
 			.await?
 			.bounds
@@ -1232,9 +1250,13 @@ pub(crate) async fn project(
 	let now = Utc::now();
 	let origin = super::unit_origins::load(lease, unit.id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if origin.revision != unit.revision {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let saved = serde_json::to_value(origin.authority)?;
 	let provider = provider
@@ -1329,7 +1351,9 @@ pub(crate) async fn backfill_builtin(lease: &mut Lease<'_>, thread: Uuid) -> Res
 	use aidash_domain::registry::bindings::memory_defaults;
 	let actor = lease.saved()?["subject"]
 		.as_str()
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
 		.to_owned();
 	let ids: Vec<Uuid> = native::query_scalar(
 		&Query::select()
@@ -1474,7 +1498,9 @@ async fn fence_dependents(
 			let rows = dependencies::dependents(lease, id, bounds.max_graph_visits).await?;
 			let source = units::load(lease, id, false)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			for row in rows {
 				if row.try_get::<i64>("source_revision")? == source.revision && source.visible() {
 					continue;
@@ -1491,22 +1517,31 @@ async fn fence_dependents(
 				if !fenced.insert(dependent) {
 					continue;
 				}
-				let mut unit = units::load(lease, dependent, true)
-					.await?
-					.ok_or(Error::Forbidden)?;
+				let mut unit =
+					units::load(lease, dependent, true)
+						.await?
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
 				if unit.bank.thread != thread {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				unit.stale = true;
 				unit.revision = unit
 					.revision
 					.checked_add(1)
 					.filter(|revision| *revision < i64::MAX)
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				unit.updated_at = Utc::now();
 				let bank = bank_id(lease, &unit.bank, false)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				save(lease, bank, &unit, operation, actor, None).await?;
 				bump_bank(lease, bank).await?;
 				super::bank_settings::schedule_maintenance(lease, bank, Utc::now()).await?;
@@ -1561,7 +1596,9 @@ pub(crate) async fn list_mode(
 	if !matches!(mode, ListMode::All) {
 		let settings = super::bank_settings::get(lease, bank)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let policy =
 			crate::semantic::native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 		if policy.decay.as_ref().is_some_and(|d| d.dormancy.is_some()) {
@@ -1597,7 +1634,9 @@ async fn load_snapshot(
 		lease.begin_row();
 		let unit = units::load(lease, id, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let current = async {
 			units::unexpired(lease, &unit).await?;
 			super::deletion_marks::require_read(lease, &unit).await?;
@@ -1605,7 +1644,7 @@ async fn load_snapshot(
 		}
 		.await;
 		match current {
-			Err(Error::Conflict(_) | Error::Forbidden) => {
+			Err(Error::Conflict(_) | Error::Forbidden(_)) => {
 				// A unit whose support a Node did not confirm is left out and
 				// counted; one that was refused or has changed is not (#770).
 				if let Some(node) = lease.take_row_silence() {
@@ -1650,7 +1689,9 @@ pub(crate) async fn recall_including_dormant(
 	};
 	let settings = super::bank_settings::get(lease, bank)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let policy =
 		crate::semantic::native_memory::policy(lease, &bank.tenant, &settings.provider).await?;
 	let dormant = if policy
@@ -1715,7 +1756,9 @@ pub(crate) async fn keyword(
 	if allowed.is_empty() {
 		return Ok(Vec::new());
 	}
-	let bank_id = bank_id(lease, bank, false).await?.ok_or(Error::Forbidden)?;
+	let bank_id = bank_id(lease, bank, false).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let (expression, matched_terms, score) = match query {
 		KeywordQuery::Text(text) => (
 			SimpleExpr::CustomWithExpr(

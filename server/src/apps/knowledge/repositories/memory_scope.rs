@@ -152,9 +152,12 @@ impl Scope<'_, '_> {
 		self.phases.as_ref().is_some_and(|phases| phases.reopened)
 	}
 	async fn stamp(&mut self, bank: &Bank) -> Result<String> {
-		let bank_id = repository::bank_id(self.lease, bank, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let bank_id =
+			repository::bank_id(self.lease, bank, false)
+				.await?
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		let revision: i64 = native::query_scalar(
 			&Query::select()
 				.column(Alias::new("revision"))
@@ -260,10 +263,12 @@ impl Scope<'_, '_> {
 		let audience = if builtin && let Some(id) = self.models.run {
 			reader = super::memory_impact::run(self.lease, id)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			let audience = match super::sharing::Reader::for_bank(self.lease, bank, &reader).await {
 				Ok(audience) => audience,
-				Err(Error::Forbidden) => return Ok(Vec::new()),
+				Err(Error::Forbidden(_)) => return Ok(Vec::new()),
 				Err(error) => return Err(error.into()),
 			};
 			// A query that selected another Node reads that Node's shared
@@ -296,7 +301,7 @@ impl Scope<'_, '_> {
 			.await
 			{
 				Ok(()) => visible.push(unit),
-				Err(Error::Forbidden | Error::Conflict(_)) if !delivery => {}
+				Err(Error::Forbidden(_) | Error::Conflict(_)) if !delivery => {}
 				Err(error) => return Err(error.into()),
 			}
 		}
@@ -575,7 +580,9 @@ impl MemoryScope for Scope<'_, '_> {
 		action: &str,
 	) -> aidash_application::Result<()> {
 		if bank != &self.models.bank || provider != &self.models.provider {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		service::scope(self.store, self.lease, bank, action).await?;
 		service::bank_provider(self.lease, bank, provider)
@@ -607,9 +614,13 @@ impl MemoryScope for Scope<'_, '_> {
 		let selected = async {
 			let unit = units::load(self.lease, id, false)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			if &unit.bank != bank || !unit.visible() {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			units::unexpired(self.lease, &unit).await?;
 			super::deletion_marks::require_read(self.lease, &unit).await?;
@@ -626,7 +637,7 @@ impl MemoryScope for Scope<'_, '_> {
 		.await;
 		let units = match selected {
 			Ok(unit) => vec![unit],
-			Err(Error::Forbidden | Error::Conflict(_)) => vec![],
+			Err(Error::Forbidden(_) | Error::Conflict(_)) => vec![],
 			Err(error) => return Err(error.into()),
 		};
 		// The requester and audience checks of every other snapshot (#1274).
@@ -720,7 +731,9 @@ impl MemoryScope for Scope<'_, '_> {
 		// Callers pass units from the authorized snapshot; still refuse any unit
 		// outside the bank this scope was authorized for.
 		if bank != &self.models.bank || units.iter().any(|unit| unit.bank != *bank) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let Some(role) = &self.models.policy.embedding else {
 			return Ok(Default::default());
@@ -739,7 +752,9 @@ impl MemoryScope for Scope<'_, '_> {
 	) -> aidash_application::Result<()> {
 		self.writing().await?;
 		if units.iter().any(|unit| unit.bank != *bank) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		// The caller read these units in an earlier transaction, and a writer
 		// may have corrected one since. Reactivate only the revisions it saw;
@@ -817,7 +832,9 @@ impl MemoryScope for Scope<'_, '_> {
 					changes,
 				};
 				if run.is_versioned_learning_source() {
-					let pin = self.models.managed_pin().ok_or(Error::Forbidden)?;
+					let pin = self.models.managed_pin().ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					repository::mutate_versioned(self.lease, &mutation, bounds, pin).await?;
 				} else {
 					repository::mutate_origin(self.lease, &mutation, bounds, self.models.run)
@@ -931,7 +948,9 @@ impl MemoryScope for Scope<'_, '_> {
 			};
 			let unit = units::load(self.lease, *id, false)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			if origin != bank || unit.bank != *bank || unit.revision != *revision || !unit.visible()
 			{
 				return Err(aidash_application::Error::Conflict(
@@ -945,7 +964,9 @@ impl MemoryScope for Scope<'_, '_> {
 		let count = selected.len();
 		let selected = self.visible_units(bank, selected, true).await?;
 		if selected.len() != count {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		self.delivered.extend(selected);
 		Ok(())

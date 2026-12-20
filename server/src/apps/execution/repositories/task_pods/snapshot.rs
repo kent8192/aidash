@@ -225,14 +225,18 @@ async fn stored_placement(
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let pod = TaskPod::objects()
 		.filter(TaskPod::field_layer_id().eq(Some(layer.id)))
 		.all_with_executor(tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	to_binding(&pod, layer, version)
 }
 

@@ -58,7 +58,11 @@ pub(crate) async fn bounding_run(
 			None => break,
 			Some(creator) if creator == current => break,
 			Some(creator) if seen.insert(creator) => current = creator,
-			Some(_) => return Err(Error::Forbidden),
+			Some(_) => {
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
+			}
 		}
 	}
 	Ok(current)
@@ -100,7 +104,8 @@ pub(crate) async fn lists(
 	let request =
 		aidash_application::authorization::peer::tool_request::requested_tools(&description)
 			.map_err(Error::from)?;
-	let home = NodeAddress::parse(&admission.source_node).map_err(|_| Error::Forbidden)?;
+	let home = NodeAddress::parse(&admission.source_node)
+		.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 	let registration = crate::apps::identity::repositories::node_registrations::get(
 		&mut *tx,
 		&admission.tenant,
@@ -111,7 +116,9 @@ pub(crate) async fn lists(
 	let Some(registration) = registration else {
 		return match request {
 			None => Ok(None),
-			Some(_) => Err(Error::Forbidden),
+			Some(_) => Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)),
 		};
 	};
 	let run_allowance: ToolList = match admission.run_tool_allowance {
@@ -170,7 +177,9 @@ pub(crate) async fn home_hosts(
 			.await?
 			.is_some_and(|row| !row.is_local(deployment));
 		return if remote {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(None)
 		};
@@ -258,7 +267,7 @@ mod tests {
 		assert_eq!(itself.unwrap(), own);
 		for refused in cycle {
 			assert!(
-				matches!(refused, Err(crate::Error::Forbidden)),
+				matches!(refused, Err(crate::Error::Forbidden(_))),
 				"{refused:?}"
 			);
 		}

@@ -16,7 +16,9 @@ pub trait UseRecheckScope: Send {
 	async fn catalog(&mut self, reference: &EntityRef, action: &str) -> Result<Entry>;
 	/// Existence and current Catalog Approval, independent of subject policy.
 	async fn reference_embedding_available(&mut self, _reference: &EntityRef) -> Result<bool> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	/// [`Self::catalog`] for a closure definition that only the closure agents
 	/// `users` use directly, so its Catalog Approval restriction applies to them.

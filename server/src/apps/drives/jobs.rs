@@ -100,7 +100,11 @@ pub(super) async fn publish(
 	let node = publishing_node(&mut access, &run.metadata()).await?;
 	let (drive, grant) = db::drive(&mut access, &node, false).await?;
 	if !grant.may_request_work {
-		return access.finish(Err(Error::Forbidden)).await;
+		return access
+			.finish(Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)))
+			.await;
 	}
 	if let Some(existing) = load(access.tx.as_mut(), &tenant, operation).await? {
 		let value = status_value(&mut access, &existing).await;
@@ -132,7 +136,11 @@ pub(super) async fn publish(
 	let mut access = recheck(store, run).await?;
 	let (fresh, grant) = db::drive(&mut access, &node, true).await?;
 	if fresh.id != drive.id || !grant.may_request_work {
-		return access.finish(Err(Error::Forbidden)).await;
+		return access
+			.finish(Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)))
+			.await;
 	}
 	if let Some(existing) = load(access.tx.as_mut(), &tenant, operation).await? {
 		let value = status_value(&mut access, &existing).await;
@@ -150,7 +158,11 @@ pub(super) async fn publish(
 		if !grant.authority().writes(&path)
 			|| drive::private_owner(&path).is_some() && !private_destination
 		{
-			return access.finish(Err(Error::Forbidden)).await;
+			return access
+				.finish(Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				)))
+				.await;
 		}
 		let size = i64::try_from(file.size)
 			.map_err(|_| Error::Invalid("Drive file size is out of range".into()))?;
@@ -343,7 +355,9 @@ async fn byproducts_destination(
 			let root =
 				crate::apps::workspaces::repositories::conducted::latest_root(access, thread)
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 			return Ok(Some(format!(
 				"private/{requester}/tasks/{}/byproducts",
 				root.id
@@ -413,13 +427,19 @@ async fn publishing_node(access: &mut Access, run: &RunMetadata) -> Result<NodeN
 	let creator = db::rows::<Creator>(access.tx.as_mut(), &query)
 		.await?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if row.state != "active" || creator.root_subject != access.identity.subject {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let node = NodeAddress::parse(&row.node)?;
 	if node.deployment.as_str() != access.node_id || node.node != run.node {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(node.node)
 }
@@ -477,7 +497,9 @@ pub(crate) async fn archive_exchange(
 		let path = format!("{destination}/{}/{}", file.id, file.filename);
 		let path = drive::path(&path)?.to_owned();
 		if !grant.authority().writes(&path) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		changes.push(Change::Put {
 			path,
@@ -666,7 +688,9 @@ async fn publish_exchange(
 ) -> Result<db::Publication> {
 	let job = owner.job;
 	if exchange.thread != run.thread_id || exchange.attachments.len() != job.plan.changes.len() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	check_run_fence(access.tx.as_mut(), job).await?;
 	for (&attachment, change) in exchange.attachments.iter().zip(&job.plan.changes) {
@@ -682,7 +706,9 @@ async fn publish_exchange(
 	let (drive, grant, evidence) =
 		dependencies::lock_and_validate(access, node, &job.plan.dependencies).await?;
 	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	owner.require(access.tx.as_mut()).await?;
 	db::publish_checked(
@@ -706,7 +732,9 @@ async fn publish_exchange(
 async fn recheck(store: &Store, run: &Run) -> Result<Access> {
 	crate::apps::identity::services::execution::access_for_run(store, &run.metadata(), false)
 		.await?
-		.ok_or(Error::Forbidden)
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 }
 
 async fn pod(store: &Store, access: &mut Access, run: &RunMetadata) -> Result<PodContext> {
@@ -779,11 +807,15 @@ pub(super) async fn status(access: &mut Access, run: &Run, id: Uuid) -> Result<V
 		.await?
 		.ok_or_else(|| Error::NotFound("Drive publication job not found".into()))?;
 	if job.task_id != run.task_id || job.author != access.identity.subject {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let (drive, _) = db::drive(access, &NodeName::parse(&job.plan.node)?, false).await?;
 	if drive.id != job.drive_id {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	status_value(access, &job).await
 }
@@ -975,7 +1007,9 @@ async fn authorize(access: &mut Access, run: &Run, job: &Job) -> Result<NodeName
 		|| node.as_str() != job.plan.node
 		|| access.identity.subject != job.author
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let (drive, grant) = db::drive(access, &node, false).await?;
 	if drive.id != job.drive_id
@@ -986,7 +1020,9 @@ async fn authorize(access: &mut Access, run: &Run, job: &Job) -> Result<NodeName
 			.iter()
 			.any(|change| !grant.authority().writes(change.path()))
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(node)
 }
@@ -1000,7 +1036,9 @@ async fn publish_prepared(
 	let job = owner.job;
 	let current_node = publishing_node(access, &run.metadata()).await?;
 	if current_node.as_str() != job.plan.node {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	prepared.recheck_goal(access, run).await?;
 	check_run_fence(access.tx.as_mut(), job).await?;
@@ -1008,7 +1046,9 @@ async fn publish_prepared(
 	let (drive, grant, mut evidence) =
 		dependencies::lock_and_validate(access, &current_node, &job.plan.dependencies).await?;
 	if drive.id != job.drive_id || grant.person != job.author || !grant.may_request_work {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	owner.require(access.tx.as_mut()).await?;
 	prepared.revalidate(access, run, &drive, &grant).await?;
@@ -1110,13 +1150,13 @@ async fn upload(
 fn permanent_failure(error: &Error) -> bool {
 	matches!(
 		error,
-		Error::Forbidden | Error::Conflict(_) | Error::Invalid(_) | Error::NotFound(_)
+		Error::Forbidden(_) | Error::Conflict(_) | Error::Invalid(_) | Error::NotFound(_)
 	)
 }
 
 fn failed_publication(id: Uuid, error: &Error) -> Value {
 	let code = match error {
-		Error::Forbidden => "forbidden",
+		Error::Forbidden(_) => "forbidden",
 		Error::Conflict(_) => "conflict",
 		Error::NotFound(_) => "not_found",
 		Error::Invalid(_) => "invalid",

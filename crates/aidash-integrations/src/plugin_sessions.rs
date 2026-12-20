@@ -699,14 +699,18 @@ impl Fault {
 		match self {
 			Self::Early(error) => error,
 			Self::Init(error) => match initialization_error(&error) {
-				Error::Forbidden => Error::Forbidden,
+				Error::Forbidden(_) => {
+					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+				}
 				error if crate::tools::auth::is_connection(&error) => error,
 				error if crate::tools::auth::error_value(&error).is_some() => error,
 				_ if unreachable(&error) => ListFailure::Unreachable.into(),
 				_ => ListFailure::InitializeFailed.into(),
 			},
 			Self::Service(error) => match call_error(&error) {
-				Error::Forbidden => Error::Forbidden,
+				Error::Forbidden(_) => {
+					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+				}
 				error if crate::tools::auth::is_connection(&error) => error,
 				error if crate::tools::auth::error_value(&error).is_some() => error,
 				_ => service_failure(&error).into(),

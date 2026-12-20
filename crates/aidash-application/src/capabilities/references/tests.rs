@@ -136,7 +136,9 @@ impl ReferenceScope for One {
 		if self.granted.contains(&action) {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		}
 	}
 	async fn require_upload(&mut self) -> Result<()> {

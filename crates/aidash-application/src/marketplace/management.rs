@@ -52,7 +52,7 @@ pub async fn browse(
 			.await;
 			let summary = match result {
 				Ok(s) => s,
-				Err(Error::Forbidden) => continue,
+				Err(Error::Forbidden(_)) => continue,
 				Err(e) => return Err(e),
 			};
 			// Search only public summary fields, never configuration/dependency IDs.
@@ -108,7 +108,9 @@ pub async fn sources(
 			let readable = async {
 				let entry = scope.catalog(&reference, "registry.read").await?;
 				if !installations::active(scope, &entry).await? {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				installations::check_pinned(scope, &entry).await?;
 				scope.require_export(&entry).await?;
@@ -119,7 +121,7 @@ pub async fn sources(
 			.await;
 			match readable {
 				Ok(entry) => sources.push(entry),
-				Err(Error::Forbidden | Error::NotFound(_)) => {}
+				Err(Error::Forbidden(_) | Error::NotFound(_)) => {}
 				Err(error) => return Err(error),
 			}
 			if sources.len() == input.limit {
@@ -150,9 +152,13 @@ pub async fn read_consent(
 		json!({"key":package,"redistributor":tenant}),
 		None,
 	);
-	let version = scope.version(package).await?.ok_or(Error::Forbidden)?;
+	let version = scope.version(package).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if version.owner_tenant != scope.tenant() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	scope
 		.require(
@@ -181,7 +187,7 @@ pub async fn list_installations(
 		let install: Installation = serde_json::from_value(document)?;
 		match installations::view(scope, &install.id, None, node).await {
 			Ok(view) => visible.push(view),
-			Err(Error::Forbidden) => {}
+			Err(Error::Forbidden(_)) => {}
 			Err(e) => return Err(e),
 		}
 	}

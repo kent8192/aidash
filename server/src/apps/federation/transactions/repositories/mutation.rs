@@ -97,8 +97,8 @@ impl MutationScope for Scope<'_> {
 	}
 	async fn complete_run(&mut self, id: Uuid) -> Result<()> {
 		// The creator's completion leaves its Subnodes in place (#1012).
+		// Run::complete recovers unrecorded calls and emits Task Settlement atomically.
 		Run::complete(self.0, id).await?;
-		crate::apps::execution::models::Invocation::close_unrecorded(self.0, id, false).await?;
 		// Completion is validated as Home-local, so the Home node records markers.
 		let run = inference::target(&mut *self.0, id).await?;
 		let closed = inference::close_pending(
@@ -146,7 +146,11 @@ async fn require_subnode_writable(
 		let table = match kind {
 			"task" => "tasks",
 			"run" => "task_executions",
-			_ => return Err(aidash_application::Error::Forbidden),
+			_ => {
+				return Err(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
+			}
 		};
 		let target = Query::select()
 			.column(Alias::new("thread_id"))
@@ -162,7 +166,9 @@ async fn require_subnode_writable(
 		.map_err(crate::Error::from)?
 	{
 		let row = QueryRow::from_backend_row(row);
-		let state: String = row.get("state").ok_or(crate::Error::Forbidden)?;
+		let state: String = row.get("state").ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if state != "active" {
 			return Err(aidash_application::Error::Conflict(
 				"Subnode is dissolved".into(),
@@ -224,7 +230,9 @@ pub(super) async fn require_target_node(
 		.map_err(crate::Error::from)?
 		.is_none()
 	{
-		return Err(aidash_application::Error::Forbidden);
+		return Err(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }

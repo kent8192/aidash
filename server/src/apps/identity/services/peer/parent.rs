@@ -42,7 +42,9 @@ pub(crate) struct Prepared {
 fn pinned(record: &Record, run: &RunMetadata) -> Result<Description> {
 	let description: Description = serde_json::from_value(record.description.clone())?;
 	if !record.matches_run(run, &description) || record.node != run.node {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(description)
 }
@@ -133,7 +135,9 @@ async fn mapped_in<'a>(
 		.as_deref()
 		!= Some(tenant.as_str())
 	{
-		return Err(aidash_application::Error::Forbidden);
+		return Err(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let sibling = source.deployment == f.config.deployment
 		&& node_registrations::name_tenant(&mut **tx, source.node.as_str())
@@ -145,10 +149,14 @@ async fn mapped_in<'a>(
 	} else {
 		let mapping = peer_mappings::resolved_in(&mut **tx, &tenant, receiver, &source, subject)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let local = peer_mappings::credential_subject_in(&mut **tx, &mapping)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let credential = mapping.credential_id;
 		(Some(mapping), credential, local)
 	};
@@ -166,7 +174,9 @@ async fn mapped_in<'a>(
 		if let Some(mapping) = mapping {
 			if let Some(id) = identity.removed_binding_in(&mut access.tx).await? {
 				*retire = Some(id);
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			identity
 				.lock_under_policy(&mut access.tx, &access.snapshot)
@@ -235,7 +245,9 @@ async fn worker_lease_in(
 				&& proof.source == run.home_node
 				&& proof.grant == stored.grant_id
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let classify = |error| admission::worker_lease_error(&original, error);
 	let Described {
 		description,
@@ -276,7 +288,9 @@ async fn worker_lease_in(
 		if run.agent_id == aidash_domain::tool::conductor::ID {
 			let root = conducted::received_root(scope.access, run.id)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			scope.access.context["thread_id"] = serde_json::json!(root.thread_id);
 		}
 		Ok(())

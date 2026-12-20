@@ -48,7 +48,9 @@ pub(crate) async fn require_live_participant_in(
 		address.node.as_str(),
 	)
 	.await?
-	.ok_or(crate::Error::Forbidden)?;
+	.ok_or(crate::Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	crate::apps::identity::models::AuthorizationBundle::lock_snapshot(tx, &tenant, false).await?;
 	crate::apps::identity::repositories::nodes::require_live_locked(
 		tx,

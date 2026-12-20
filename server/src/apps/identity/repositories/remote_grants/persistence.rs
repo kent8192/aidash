@@ -174,10 +174,14 @@ impl GrantScope for Scope {
 				&run.metadata(),
 			))
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			let same_tenant = parent.identity.tenant == self.access.identity.tenant;
 			if !same_tenant {
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			parent.finish(Ok(())).await?;
 		}
@@ -208,7 +212,9 @@ impl GrantScope for Scope {
 		{
 			Ok(())
 		} else {
-			Err(aidash_application::Error::Forbidden)
+			Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		}
 	}
 	fn home_address(&self) -> String {

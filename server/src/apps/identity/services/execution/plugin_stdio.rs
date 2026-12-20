@@ -98,7 +98,9 @@ impl StdioHost {
 			self.gate(&mut access).await?;
 			let space = self.space(&mut access).await?;
 			if space.to_string() != pod.settings.scratch_space_id {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			Ok(())
 		}

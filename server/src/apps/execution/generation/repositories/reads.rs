@@ -79,7 +79,9 @@ impl GenerationReads for NativeReads {
 	}
 	async fn begin_subject(&self) -> aidash_application::Result<Box<dyn GenerationReadScope>> {
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		Ok(Box::new(Scope {
 			access: Access::begin(&self.store, identity).await?,

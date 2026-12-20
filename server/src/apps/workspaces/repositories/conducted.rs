@@ -299,7 +299,9 @@ pub(crate) async fn decide_reopen(
 ) -> Result<()> {
 	access.require_thread(thread, "thread.read").await?;
 	if !access.allowed(thread, "thread.update").await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	settle_pending(store, access, thread, message, decline).await
 }

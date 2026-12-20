@@ -314,7 +314,7 @@ impl ThreadStateScope for StateReads<'_> {
 		.await
 		{
 			Ok(run) => Ok(Some(run)),
-			Err(Error::Forbidden) => Ok(None),
+			Err(Error::Forbidden(_)) => Ok(None),
 			Err(error) => Err(error),
 		}
 	}

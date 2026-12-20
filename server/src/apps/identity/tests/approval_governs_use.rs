@@ -566,7 +566,7 @@ impl World {
 }
 
 fn is_forbidden(result: Result<(), aidash_server::Error>) -> bool {
-	matches!(result, Err(aidash_server::Error::Forbidden))
+	matches!(result, Err(aidash_server::Error::Forbidden(_)))
 }
 
 #[rstest::rstest]

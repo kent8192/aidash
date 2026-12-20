@@ -72,7 +72,9 @@ async fn prepare(
 				&& binding.alias.as_deref() == Some(&call.name)
 				&& binding.excluded_reason.is_none()
 		})
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let tool = scope.effective(&rule.tool).await?;
 	if aidash_domain::registry::rules::digest(&serde_json::to_value(&tool)?) != binding.digest {
 		return Err(Error::Conflict(
@@ -165,7 +167,9 @@ pub async fn invoke(
 			.iter()
 			.any(|allowed| allowed == resource)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let mut scope = repository.begin_real().await?;
 	let (session, _, prepared_call) =

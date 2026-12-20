@@ -19,7 +19,7 @@ use serde_json::json;
 pub fn failure(error: &Error) -> Failure {
 	match error {
 		Error::RemoteSemantic(reason) => *reason,
-		Error::Forbidden | Error::Unauthorized => Failure::Authority,
+		Error::Forbidden(_) | Error::Unauthorized => Failure::Authority,
 		Error::Invalid(_)
 		| Error::NotFound(_)
 		| Error::Domain(aidash_domain::Error::Invalid(_)) => Failure::Configuration,
@@ -33,7 +33,9 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 ) -> Result<Receipt> {
 	operation.validate()?;
 	if operation.home_node != repository.home_address() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let (mut access, description) = repository.description(node, operation.grant_id).await?;
 	let result = Box::pin(async {
@@ -43,9 +45,13 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 		let bound = access
 			.admission_binding(operation.grant_id)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if bound.admission_id != operation.admission_id {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		access.disclosure_mode(operation.grant_id)?;
 		let task = access.disclosure_task(description.task.id).await?;
@@ -62,11 +68,15 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 			|| operation.boundary.inputs_digest != digest(&json!(operation.inputs))
 			|| task.revision != operation.boundary.task_revision
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let receiver = repository.verify_operation(node, &operation).await?;
 		if !receiver {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		journal::prepare(repository.journal(), &operation, &description.semantic).await?;
 		let agent = AgentConfig::from_snapshot(&description.inspection.binding_snapshot)?;
@@ -134,7 +144,9 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 					..
 				} = &description.semantic
 				else {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				};
 				let admission = Input {
 					usage: remote::Usage {
@@ -184,14 +196,19 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 				access.reenter().await?;
 				// The grant's admission and Task are read again: the embedding
 				// held neither, so a revocation or a new admission refuses here.
-				let bound = access
-					.admission_binding(operation.grant_id)
-					.await?
-					.ok_or(Error::Forbidden)?;
+				let bound =
+					access
+						.admission_binding(operation.grant_id)
+						.await?
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
 				if bound.admission_id != operation.admission_id
 					|| access.disclosure_task(description.task.id).await?.revision != task.revision
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				let current = access
 					.prepare_search(task.thread_id, &input, &agent)
@@ -213,7 +230,9 @@ pub async fn search<R: SemanticSearchRepository + ?Sized>(
 				thread_id: task.thread_id,
 				grant_id: operation.grant_id,
 				admission_id: operation.admission_id,
-				executor: input.agent.clone().ok_or(Error::Forbidden)?,
+				executor: input.agent.clone().ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?,
 				binding: description.semantic.clone(),
 				retrieved_at: chrono::Utc::now(),
 				query_truncated: query_truncated || transport_truncated,

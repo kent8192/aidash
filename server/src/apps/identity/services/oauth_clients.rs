@@ -47,7 +47,9 @@ fn subject<'a>(
 	aidash_domain::policy::identifier(tenant)?;
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant => Ok(identity),
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)),
 	}
 }
 /// Path resources are canonical resource URIs encoded using unpadded base64url.
@@ -81,7 +83,11 @@ impl Management {
 				return Ok(access);
 			}
 		}
-		access.finish(Err(Error::Forbidden)).await
+		access
+			.finish(Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)))
+			.await
 	}
 	pub async fn list(&self, actor: Actor, tenant: String) -> Result<Vec<Metadata>> {
 		let mut access = self
@@ -168,18 +174,24 @@ impl Management {
 					false,
 				)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 				if request.run_id != caller.run
 					|| request.thread_id != caller.thread
 					|| request.kind != aidash_domain::setting_requests::KIND
 					|| request.answered_by.as_deref() != Some(identity.subject.as_str())
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				let form: aidash_domain::setting_requests::Form =
 					serde_json::from_str(&request.prompt)?;
 				if !matches!(form, aidash_domain::setting_requests::Form::Text { .. }) {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				request
 					.response

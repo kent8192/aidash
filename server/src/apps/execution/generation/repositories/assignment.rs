@@ -170,7 +170,9 @@ impl GenerationCreationScope for NativeAssignment<'_> {
 						access
 							.node
 							.as_ref()
-							.ok_or(Error::Forbidden)?
+							.ok_or(Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							))?
 							.as_str()
 							.to_owned(),
 					)
@@ -519,7 +521,9 @@ impl GenerationAssignmentScope for NativeAssignment<'_> {
 			.fetch_optional(&mut **access.tx)
 			.await?
 		}
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		Ok(task)
 	}
 

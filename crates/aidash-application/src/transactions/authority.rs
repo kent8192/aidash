@@ -29,7 +29,9 @@ pub fn sealed_request(
 	origin: &Origin,
 	node: &str,
 ) -> Result<Preflight> {
-	manifest.local(node).map_err(|_| Error::Forbidden)?;
+	manifest
+		.local(node)
+		.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 	request(&manifest.share(seed, node)?, origin)
 }
 
@@ -69,14 +71,20 @@ pub async fn inherit_run(
 		let admission = scope
 			.source_admission(run, &input.coordinator)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if !admission.matches(&scope.identity(), &input.origin, run) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		scope.set_subjects(admission.subject_chain);
 	}
 	if !chain_compatible(&previous, scope.subjects()) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }
@@ -100,7 +108,9 @@ pub async fn checks(
 			"run" => {
 				let run = scope.run(target.id).await?;
 				if Some(run.task_id) != target.task_id {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				inherit_run(scope, &run, input).await?;
 			}
@@ -137,7 +147,11 @@ pub async fn checks(
 					scope.require(&resource, "run.finish").await?;
 				}
 			}
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
+			}
 		}
 	}
 	Ok(())

@@ -206,7 +206,9 @@ impl SandboxScope for Scope<'_> {
 			.order
 			.push("current_authority".into());
 		if self.repository.failing("authority") {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -262,7 +264,9 @@ impl SandboxScope for Scope<'_> {
 			.push("approval_policy".into());
 		// A policy that lets the owner make the call needs no answer.
 		if self.repository.failing("test_approval") {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(serde_json::from_value(json!({"tenant":"tenant","subjects":{"owner":{"kind":"user"}},"policies":[{"id":"call","effect":"allow","subjects":{"ids":["owner"]},"actions":["tool.call_unapproved"],"resources":{"kinds":["tool"]}}]})).unwrap())
 		}

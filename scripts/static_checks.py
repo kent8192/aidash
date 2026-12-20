@@ -1864,7 +1864,66 @@ def check_journal_replay(root):
     return errors
 
 
+def check_no_completion_message_retry(root):
+    """Task Goal resume must read immutable Task Settlements, never last_completion_message (#1621)."""
+    targets = [
+        "server/src/apps/workspaces/repositories/goals.rs",
+        "server/src/apps/identity/services/interaction.rs",
+    ]
+    errors = []
+    for rel in targets:
+        path = root / rel
+        if not path.is_file():
+            continue
+        cleaned = strip_rust_comments(path.read_text())
+        for match in re.finditer(r"\blast_completion_message\b", cleaned):
+            line = cleaned.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: resume must use Task Settlement / AuthorizedResume, not last_completion_message (#1621)"
+            )
+    return errors
+
+
+def check_boundary_mapper_wildcards(root):
+    """Boundary error mappers must remain exhaustive with zero `_ =>` catch-all arms (ADR 0238)."""
+    rel = "crates/aidash-application/src/settlement_mappers.rs"
+    path = root / rel
+    if not path.is_file():
+        return []
+    cleaned = strip_rust_comments(path.read_text())
+    errors = []
+    for match in re.finditer(r"(?m)(?:^|[\s,{])_\s*=>", cleaned):
+        line = cleaned.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"{rel}:{line}: wildcard `_ =>` catch-all arm is forbidden in boundary mappers (ADR 0238)"
+        )
+    return errors
+
+
+FORBIDDEN_UNSPECIFIED_BASELINE = 2653
+
+
+def check_forbidden_unspecified(root):
+    """Ratchet ensuring ForbiddenReason::Unspecified never increases above the PR 2 baseline (#1736)."""
+    count = 0
+    for base in (root / "crates", root / "server/src"):
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            cleaned = strip_rust_comments(path.read_text())
+            count += len(re.findall(r"\bForbiddenReason::Unspecified\b", cleaned))
+    if count > FORBIDDEN_UNSPECIFIED_BASELINE:
+        return [
+            f"ForbiddenReason::Unspecified count grew from {FORBIDDEN_UNSPECIFIED_BASELINE} to {count}; "
+            "assign a specific ForbiddenReason variant (#1736)"
+        ]
+    return []
+
+
 CHECKS = {
+    "no-completion-message-retry": check_no_completion_message_retry,
+    "boundary-mapper-wildcards": check_boundary_mapper_wildcards,
+    "forbidden-unspecified": check_forbidden_unspecified,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,

@@ -27,7 +27,9 @@ pub async fn provide(#[inject] runtime: Federation) -> MarketplaceManagement {
 fn subject(actor: &Actor) -> Result<&crate::authorization::identity::SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) => Ok(identity),
-		Actor::DeploymentAdministrator => Err(Error::Forbidden),
+		Actor::DeploymentAdministrator => Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)),
 	}
 }
 
@@ -38,7 +40,9 @@ fn approving_subject(
 ) -> Result<crate::authorization::identity::SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant => Ok(identity.clone()),
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)),
 	}
 }
 
@@ -49,7 +53,9 @@ async fn require_approval(
 	revision: &aidash_domain::marketplace::Revision,
 ) -> Result<()> {
 	if revision.tenant != access.identity.tenant {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let entry = &revision.entry;
 	let resource = access.resource(
@@ -101,7 +107,7 @@ pub(crate) async fn handoff<T: Serialize>(
 	let denial = result.as_ref().err().and_then(|error| {
 		access.marketplace_audit.clone().map(|mut audit| {
 			audit["outcome"] = serde_json::json!(match error {
-				Error::Forbidden => "denied",
+				Error::Forbidden(_) => "denied",
 				Error::Unauthorized => "unauthorized",
 				Error::Conflict(_) => "conflict",
 				_ => "failed",
@@ -133,7 +139,7 @@ fn bounded_json<T: Serialize>(value: &T) -> Result<Response> {
 		.try_send(Ok::<Bytes, Box<dyn std::error::Error + Send + Sync>>(
 			Bytes::from(bytes),
 		))
-		.map_err(|_| Error::Forbidden)?;
+		.map_err(|_| Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
 	drop(sender);
 	let mut response =
 		Response::ok().with_stream(Box::pin(futures_util::stream::once(async move {

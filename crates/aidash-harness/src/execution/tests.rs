@@ -214,7 +214,7 @@ impl WorkerStep for Scope {
 			assert!(matches!(error, Error::TransactionPending));
 			return ExecutionFailure::DatabaseUnavailable;
 		}
-		assert!(matches!(error, Error::Forbidden));
+		assert!(matches!(error, Error::Forbidden(_)));
 		ExecutionFailure::Authority(AuthorityFailure::Denied(None))
 	}
 	async fn cancel_scoped(&mut self, _: Uuid) -> Result<bool> {
@@ -240,7 +240,9 @@ impl WorkerStep for Scope {
 		} else if self.outage {
 			Err(Error::TransactionPending)
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		}
 	}
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()> {
@@ -298,10 +300,12 @@ async fn permanent_renewal_failure_is_not_retried(leases: Leases) {
 		.renewals
 		.lock()
 		.unwrap()
-		.push_back(Err(Error::Forbidden));
+		.push_back(Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)));
 	assert!(matches!(
 		renew(&leases, leases.run, Uuid::nil(), 60).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(*leases.trace.lock().unwrap(), ["renew"]);
 }

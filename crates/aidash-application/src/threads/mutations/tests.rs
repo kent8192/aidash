@@ -78,7 +78,9 @@ impl Scope {
 	fn touch(&mut self, call: &'static str) -> Result<()> {
 		self.calls.push(call.into());
 		if self.denied == Some(call) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if self.fail == Some(call) {
 			return Err(Error::Port(Box::new(std::io::Error::other(call))));
@@ -214,7 +216,7 @@ async fn thread_creation_denial_prevents_the_thread_and_ownership_writes(mut sco
 	scope.denied = Some("thread.create");
 	assert!(matches!(
 		create(&mut scope, Uuid::from_u128(1), "title", None).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(scope.calls, vec!["thread.create"]);
 }
@@ -263,7 +265,7 @@ async fn title_update_denial_prevents_the_atomic_write(
 	scope.denied = Some(action);
 	assert!(matches!(
 		update(&mut scope, Uuid::from_u128(1), 1, "Renamed").await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(scope.title_writes.is_empty());
 	assert_eq!(scope.calls.last().unwrap(), action);
@@ -376,7 +378,7 @@ async fn task_creation_and_returned_record_use_current_authority(
 	scope.denied = Some(action);
 	assert!(matches!(
 		create_task(&mut scope, Uuid::from_u128(1), &input(), None).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(scope.calls.last().unwrap(), action);
 	assert_eq!(scope.task_inputs.len(), usize::from(action == "task.read"));
@@ -434,7 +436,7 @@ async fn message_policy_denial_prevents_writing_or_emitting_the_record(mut scope
 	scope.denied = Some("message.create");
 	assert!(matches!(
 		message(&mut scope, Uuid::from_u128(1), "text", Uuid::from_u128(42)).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(scope.messages.is_empty());
 	assert_eq!(scope.calls, vec!["message.create"]);

@@ -48,7 +48,9 @@ pub async fn provenance(
 }
 pub async fn run_receipt(scope: &mut dyn StatusScope, id: Uuid) -> Result<Option<Provenance>> {
 	if !scope.run_visible(id).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let receipt = scope.receipt(id).await?;
 	provenance(scope, receipt).await

@@ -336,7 +336,9 @@ impl SandboxScope for Scope<'_> {
 			std::future::pending::<()>().await;
 		}
 		if self.repository.failure == Some("authority") {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -1338,7 +1340,7 @@ async fn a_caller_who_may_not_test_the_draft_makes_no_server_answer() {
 	let mut repository = plugin_repository(&["docs"], &sessions);
 	repository.failure = Some("authority");
 	let refused = admit(&repository.admission(), draft().id, input()).await;
-	assert!(matches!(refused, Err(Error::Forbidden)));
+	assert!(matches!(refused, Err(Error::Forbidden(_))));
 	assert!(sessions.listings().is_empty());
 	assert!(!repository.state.lock().unwrap().committed);
 }

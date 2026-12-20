@@ -33,7 +33,9 @@ impl Scope<'_> {
 			request.kind.as_str(),
 			"QUESTION" | "INFORMATION_REQUEST" | "CONFIRMATION"
 		) {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let sender =
 			crate::apps::execution::models::RunInput::read_run(&mut **self.access.tx, asking)
@@ -81,7 +83,9 @@ impl Scope<'_> {
 		.scalar_optional(&mut **self.access.tx)
 		.await?;
 		if id.is_none() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		super::humans::close_for_run(&mut **self.access.tx, grant, admission).await
 	}
@@ -95,7 +99,9 @@ impl RemoteCommandEffects for Scope<'_> {
 		list: bool,
 	) -> Result<()> {
 		let (entry, action) = super::connections::authorization(
-			self.bindings.ok_or(aidash_application::Error::Forbidden)?,
+			self.bindings.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?,
 			call,
 			list,
 		)?;
@@ -122,7 +128,9 @@ impl RemoteCommandEffects for Scope<'_> {
 		list: bool,
 	) -> Result<Value> {
 		super::connections::unowned(
-			self.bindings.ok_or(aidash_application::Error::Forbidden)?,
+			self.bindings.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?,
 			call,
 			list,
 		)
@@ -234,10 +242,14 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					call,
 					list,
 				} => {
-					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
+					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					let value = super::connections::execute(
 						store,
-						self.bindings.ok_or(crate::Error::Forbidden)?,
+						self.bindings.ok_or(crate::Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?,
 						grant,
 						admission,
 						person,
@@ -248,7 +260,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					(value, None)
 				}
 				Effect::HumanRequest { kind, prompt } => {
-					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
+					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					let request = super::humans::create(
 						&mut **self.access.tx,
 						grant,
@@ -303,7 +317,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 						next,
 						aidash_domain::TaskStatus::Cancelled | aidash_domain::TaskStatus::Failed
 					) {
-						let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
+						let grant = self.access.read_grant.ok_or(crate::Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
 						self.close_run_questions(task.id, grant, admission).await?;
 					}
 					let mut value = if let Some(seq) = through {
@@ -348,7 +364,13 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 				}
 				Effect::AbandonUnassigned { ids } => {
 					let abandoned = store
-						.abandon_unassigned_for_in(&mut self.access.tx, task.id, owner, ids)
+						.abandon_unassigned_for_in(
+							&mut self.access.tx,
+							task.id,
+							owner,
+							Some(admission),
+							ids,
+						)
 						.await?;
 					(json!({"abandoned":abandoned}), None)
 				}
@@ -363,6 +385,7 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							goal: Some(goal.to_owned()),
 							expected_revision: task.revision,
 							resume: false,
+							operation_id: None,
 						},
 					)
 					.await?;
@@ -382,7 +405,9 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 					through,
 					abandon,
 				} => {
-					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden)?;
+					let grant = self.access.read_grant.ok_or(crate::Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					self.close_run_questions(task.id, grant, admission).await?;
 					let (_, message) = store
 						.complete_in(
@@ -628,10 +653,14 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 		let request = requests
 			.into_iter()
 			.find(|r| r.id == id && r.run_id == admission)
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let binding = crate::authorization::remote::execution::binding(self.access, grant)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let task = self.access.task_read(binding.task_id).await?;
 		let resource = self.access.task_resource(&task).await?;
 		self.access

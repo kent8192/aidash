@@ -88,7 +88,9 @@ impl ConfigurationScope for Scope<'_> {
 			if aidash_domain::registry::rules::digest(&serde_json::to_value(current)?)
 				!= definition.digest
 			{
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 		}
 		Ok(snapshot)

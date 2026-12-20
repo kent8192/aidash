@@ -264,7 +264,7 @@ async fn disclosure_permission_is_required_before_index_or_provider_reads() {
 			&request()
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(scope.base.calls.last().unwrap().0, "semantic.disclose");
 	assert!(scope.reads.is_empty());

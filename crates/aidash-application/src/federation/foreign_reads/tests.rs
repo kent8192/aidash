@@ -26,7 +26,9 @@ enum Fault {
 impl Fault {
 	fn error(self) -> Error {
 		match self {
-			Self::Forbidden => Error::Forbidden,
+			Self::Forbidden => {
+				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+			}
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Missing => Error::NotFound("definition".into()),
 			Self::Storage => Error::Internal("storage failed".into()),

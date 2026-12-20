@@ -50,7 +50,9 @@ impl WorkerResumeRepository for Resume<'_> {
 			.map_err(aidash_application::authorization::worker_entry::scratch_refusal)?;
 		if current != self.scratch_space_id {
 			return Err(
-				aidash_application::authorization::worker_entry::scratch_refusal(Error::Forbidden),
+				aidash_application::authorization::worker_entry::scratch_refusal(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				)),
 			);
 		}
 		Ok(())
@@ -88,7 +90,9 @@ impl WorkerResumeScope for Scope<'_> {
 			.map_err(aidash_application::authorization::worker_entry::scratch_refusal)?;
 		if current != self.scratch_space_id {
 			return Err(
-				aidash_application::authorization::worker_entry::scratch_refusal(Error::Forbidden),
+				aidash_application::authorization::worker_entry::scratch_refusal(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				)),
 			);
 		}
 		Ok(())

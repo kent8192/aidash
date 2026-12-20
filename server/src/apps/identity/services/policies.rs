@@ -77,7 +77,9 @@ pub async fn provide(#[inject] runtime: Federation) -> PolicyAdministration {
 fn tenant_subject(actor: Actor, tenant: &str) -> Result<SubjectIdentity> {
 	match actor {
 		Actor::Subject(identity) if identity.tenant == tenant => Ok(identity),
-		_ => Err(Error::Forbidden),
+		_ => Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)),
 	}
 }
 
@@ -695,7 +697,7 @@ pub(crate) async fn refresh_requests_on_node(
 		let root = crate::registry::EntityRef { id, version };
 		let current = match request_review_for(access, store, deployment, node, &root).await {
 			Ok(current) => current,
-			Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => continue,
+			Err(Error::Forbidden(_) | Error::NotFound(_) | Error::Invalid(_)) => continue,
 			Err(error) => return Err(error),
 		};
 		refresh_requests_for_review(access, &identity.tenant, node, &root, &current, &actor)
@@ -1336,7 +1338,9 @@ impl PolicyAdministration {
 				.await?
 				.ok_or_else(|| Error::NotFound("catalog approval request".into()))?;
 			if request.requester != identity.subject {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let now = database_time(&mut *access.tx).await?;
 			request.withdraw(&identity.subject, now)?;
@@ -1387,7 +1391,11 @@ impl PolicyAdministration {
 			.await
 			{
 				Ok(current) => current,
-				Err(Error::Forbidden | Error::NotFound(_)) => return Err(Error::Forbidden),
+				Err(Error::Forbidden(_) | Error::NotFound(_)) => {
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
+				}
 				Err(error) => return Err(error),
 			};
 			if current.ready {
@@ -1400,7 +1408,9 @@ impl PolicyAdministration {
 				return Err(Error::Conflict("CATALOG_APPROVAL_REQUEST_STALE".into()));
 			}
 			if !current.items.iter().any(ReviewItem::awaits_approver) {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let now = database_time(&mut *access.tx).await?;
 			request.decline(&identity.subject, &input.reason, now)?;
@@ -1458,7 +1468,7 @@ impl PolicyAdministration {
 					{
 						Ok(current) => Some(current),
 						// An unreviewable root still lists, without a review.
-						Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => None,
+						Err(Error::Forbidden(_) | Error::NotFound(_) | Error::Invalid(_)) => None,
 						Err(error) => return Err(error),
 					}
 				} else {
@@ -1523,7 +1533,7 @@ impl PolicyAdministration {
 							Ok(current) => current,
 							// Nobody can act on an unreviewable root, so it
 							// does not fail the whole queue.
-							Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => {
+							Err(Error::Forbidden(_) | Error::NotFound(_) | Error::Invalid(_)) => {
 								continue;
 							}
 							Err(error) => return Err(error),
@@ -1638,7 +1648,7 @@ impl PolicyAdministration {
 						.await
 						{
 							Ok(review) => review,
-							Err(Error::Forbidden | Error::NotFound(_) | Error::Invalid(_)) => {
+							Err(Error::Forbidden(_) | Error::NotFound(_) | Error::Invalid(_)) => {
 								continue;
 							}
 							Err(error) => return Err(error),
@@ -1693,7 +1703,9 @@ impl PolicyAdministration {
 		let person = identity
 			.http_session
 			.as_ref()
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.identity_id;
 		let mut access = Access::begin(&f.store, &identity).await?;
 		let result = async {
@@ -1704,7 +1716,9 @@ impl PolicyAdministration {
 				.await
 				.map_err(FrameworkError::from)?
 				.pop()
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			if let Some(change) = change {
 				person.approval_request_mail = change.enabled;
 				use reinhardt::query::{
@@ -2163,11 +2177,15 @@ impl PolicyAdministration {
 		let f = &routes.home;
 		if input.child {
 			if origin.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let identity = tenant_subject(actor, &tenant)?;
 			if identity.subject != input.subject || identity.http_session.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let (mut access, mut lease) = routes.issuer(&identity).await?;
 			let result = async {
@@ -2196,7 +2214,9 @@ impl PolicyAdministration {
 		if origin.is_none() {
 			let identity = tenant_subject(actor, &tenant)?;
 			if identity.http_session.is_some() {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let (mut access, mut lease) = routes.issuer(&identity).await?;
 			let result = async {
@@ -2222,7 +2242,9 @@ impl PolicyAdministration {
 					|| issuer.issued_by == "dashboard-oidc"
 					|| !matches!(issuer_kind, Some(SubjectKind::Service | SubjectKind::Agent))
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				if !DashboardMapping::objects()
 					.filter(DashboardMapping::field_tenant().eq(tenant.clone()))
@@ -2232,7 +2254,9 @@ impl PolicyAdministration {
 					.map_err(FrameworkError::from)?
 					.is_empty()
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				let kind = access
 					.snapshot
@@ -2402,7 +2426,9 @@ impl PolicyAdministration {
 		}
 		let warnings = PolicyWarning::for_bundle(&input.bundle);
 		let snapshot = if matches!(actor, Actor::DeploymentAdministrator) {
-			let origin = origin.as_ref().ok_or(Error::Forbidden)?;
+			let origin = origin.as_ref().ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			let revision_actor = format!("deployment_administrator:oidc:{}", origin.identity_id);
 			// A Tenant without a root record is refused with 404: only the Tenant
 			// creation API makes Tenants (ADR 0050).
@@ -2523,7 +2549,9 @@ impl PolicyAdministration {
 					},
 				)
 				.await?;
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		self.administrations()
 			.run(actor, origin, &tenant, async |administrator| {

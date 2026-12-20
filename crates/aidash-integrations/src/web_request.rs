@@ -33,7 +33,9 @@ where
 	let mut visited = BTreeSet::new();
 	let mut sent = 0u64;
 	loop {
-		admit_public_http_url(&url, false).map_err(|_| Error::Forbidden)?;
+		admit_public_http_url(&url, false).map_err(|_| {
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		})?;
 		url.set_fragment(None);
 		if !visited.insert((method.as_str().to_owned(), url.as_str().to_owned())) {
 			return Err(Error::Invalid("Web request redirect loop".into()));
@@ -44,9 +46,9 @@ where
 		}
 		let response = request.send().await.map_err(crate::keyless::send_error)?;
 		if let Some(body) = &body {
-			let total = sent
-				.checked_add(body.len() as u64)
-				.ok_or(Error::Forbidden)?;
+			let total = sent.checked_add(body.len() as u64).ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			record_sent(sent, total).await?;
 			sent = total;
 		}
@@ -88,7 +90,9 @@ where
 				|| aidash_domain::tool::preinstalled::web_request_effect(method.as_str())
 					!= aidash_domain::tool::ToolEffect::ReadOnly)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		url = next;
 	}

@@ -133,7 +133,11 @@ impl Steward {
 
 	/// A Tenant Administrator's denial is audited after its transaction rolled back.
 	async fn finish<T>(&self, f: &Federation, result: Result<T>) -> Result<T> {
-		if let (Self::TenantAdministrator(administrator), Err(Error::Forbidden)) = (self, &result) {
+		if let (
+			Self::TenantAdministrator(administrator),
+			Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)),
+		) = (self, &result)
+		{
 			administrator.record_denial(&f.store.pool).await?;
 		}
 		result
@@ -147,10 +151,14 @@ impl TenantDeletions {
 		origin: &BrowserOrigin,
 		tenant: &str,
 	) -> Result<Arc<TenantAdministrator>> {
-		let mapping = origin.mapping_id.ok_or(Error::Forbidden)?;
+		let mapping = origin.mapping_id.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		// A Mapping acts only in its own Tenant (ADR 0060).
 		if identity.tenant != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(Arc::new(TenantAdministrator::new(
 			identity,
@@ -182,7 +190,11 @@ impl TenantDeletions {
 				identity.check_binding(&self.runtime.store.pool).await?;
 				Steward::TenantAdministrator(self.tenant_administrator(identity, &origin, &tenant)?)
 			}
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
+			}
 		};
 		let f = &self.runtime;
 		let grace_days = f.config.tenancy.deletion_grace_days;
@@ -298,9 +310,13 @@ impl TenantDeletions {
 	) -> Result<TenantDeletionView> {
 		aidash_domain::policy::identifier(&tenant)?;
 		if !matches!(actor, Actor::DeploymentAdministrator) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
-		let steward = Steward::DeploymentAdministrator(origin.ok_or(Error::Forbidden)?);
+		let steward = Steward::DeploymentAdministrator(origin.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?);
 		let f = &self.runtime;
 		let result = f
 			.store
@@ -349,21 +365,29 @@ impl TenantDeletions {
 		let config = required_config(f)?;
 		let session = session_from_headers(f, headers).await?;
 		if !csrf_allowed(config, headers, &session, &Method::POST) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let selector = headers
 			.get("x-aidash-context")
 			.and_then(|value| value.to_str().ok())
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if selector == "deployment_administrator" {
 			return Ok(Steward::DeploymentAdministrator(BrowserOrigin::unmapped(
 				config, &session,
 			)));
 		}
 		let (named, id) = aidash_domain::identity::credentials::parse_mapping_selector(selector)
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if named.as_str() != tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let mapping =
 			f.store
@@ -376,7 +400,9 @@ impl TenantDeletions {
 					mapping.identity_id() == session.identity_id()
 						&& mapping.enabled && mapping.tenant == tenant
 				})
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		let origin = BrowserOrigin::unmapped(config, &session);
 		let origin = BrowserOrigin {
 			mapping_id: Some(id),

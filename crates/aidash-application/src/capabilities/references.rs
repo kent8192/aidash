@@ -342,7 +342,7 @@ impl Extraction<'_> {
 		let mut scope = self.checked().await?;
 		let result = async {
             if let Some(text) = output.as_mut() {
-                let digest = self.digest.as_deref().ok_or(Error::Forbidden)?;
+                let digest = self.digest.as_deref().ok_or(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified))?;
                 scope.begin_object("reference_extraction", self.size).await?;
                 let mut offset = 0;
                 while offset < self.size {
@@ -416,7 +416,9 @@ impl extraction::OutputTransfer for ExtractionTarget<'_, '_> {
 		self.scope
 			.output
 			.as_mut()
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.write(bytes)
 			.await
 	}
@@ -424,7 +426,9 @@ impl extraction::OutputTransfer for ExtractionTarget<'_, '_> {
 		self.scope
 			.output
 			.as_mut()
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.finish(digest)
 			.await?;
 		self.scope.digest = Some(digest.to_owned());
@@ -477,7 +481,9 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 	} else {
 		scope.request("GET", "/v1/health", None).await?
 	};
-	let image = limits.runner_image.as_deref().ok_or(Error::Forbidden)?;
+	let image = limits.runner_image.as_deref().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if health["verified"] != true || health["image"] != image {
 		return Err(Error::Conflict("EXTRACTOR_UNAVAILABLE".into()));
 	}
@@ -538,13 +544,19 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 	} else if record.data["dispatch_pending"] == true {
 		let code = record.data["command"]["code"]
 			.as_str()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let seconds = record.data["command"]["seconds"]
 			.as_u64()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let units = record.data["command"]["units"]
 			.as_u64()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let outputs = [
 			extraction::rules::EXTRACTION_OUTPUT,
 			extraction::rules::OUTLINE_OUTPUT,

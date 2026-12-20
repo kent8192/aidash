@@ -84,7 +84,9 @@ impl Home {
 		delivery_ref: uuid::Uuid,
 	) -> Result<serde_json::Value> {
 		if self.local() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		self.command(
 			crate::authorization::remote::execution::queue_deliveries::READ_OPERATION,
@@ -109,7 +111,9 @@ impl Home {
 		let key = validate_decision_key(key)?;
 		let args = parse_decide_args(input)?;
 		if self.local() {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let mut payload = json!({
 			"run_id": self.run.id,

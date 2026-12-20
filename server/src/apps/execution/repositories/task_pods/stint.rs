@@ -280,7 +280,13 @@ pub(super) async fn children_with(
 	let mut folds = ChildFolds::default();
 	for mut child in pending {
 		let before = version(tx, child.base_version_id).await?;
-		let after = version(tx, child.result_version_id.ok_or(Error::Forbidden)?).await?;
+		let after = version(
+			tx,
+			child.result_version_id.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?,
+		)
+		.await?;
 		let incoming = files(blobs, tenant, &after).await?;
 		let conflicts = reconcile(
 			blobs,
@@ -704,7 +710,9 @@ pub(crate) async fn mounted(store: &Store, tenant: &str, fence: ExecutionFence) 
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if !matches!(
 		PodState::parse(&pod.state),
 		Some(PodState::Provisioning | PodState::Running)
@@ -712,13 +720,19 @@ pub(crate) async fn mounted(store: &Store, tenant: &str, fence: ExecutionFence) 
 		return Err(Error::Conflict("stale Task Pod generation".into()));
 	}
 	let mut layer = TaskLayer::objects()
-		.filter(TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden)?))
+		.filter(
+			TaskLayer::field_id().eq(pod.layer_id.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?),
+		)
 		.filter(TaskLayer::field_task_id().eq(fence.task_id))
 		.all_with_executor(&mut *tx)
 		.await
 		.map_err(DbError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if let Some(p) = &mut layer.boot_patch {
 		p.0["installed"] = true.into();
 		TaskLayer::objects()

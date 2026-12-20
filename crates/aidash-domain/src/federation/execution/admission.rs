@@ -61,16 +61,25 @@ pub enum RemoteExecutionControl {
 	Pause,
 	Resume,
 	Cancel,
-	ResumeGoal { message_id: Uuid },
-	Recompact { pause_id: Uuid },
+	ResumeGoal {
+		message_id: Uuid,
+	},
+	ResumeSettlement {
+		settlement_id: Uuid,
+		operation_id: Uuid,
+	},
+	Recompact {
+		pause_id: Uuid,
+	},
 }
 impl RemoteExecutionControl {
 	pub fn action(&self) -> crate::RunControlAction {
 		match self {
 			Self::Pause => crate::RunControlAction::Pause,
-			Self::Resume | Self::ResumeGoal { .. } | Self::Recompact { .. } => {
-				crate::RunControlAction::Resume
-			}
+			Self::Resume
+			| Self::ResumeGoal { .. }
+			| Self::ResumeSettlement { .. }
+			| Self::Recompact { .. } => crate::RunControlAction::Resume,
 			Self::Cancel => crate::RunControlAction::Cancel,
 		}
 	}

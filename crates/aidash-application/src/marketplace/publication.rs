@@ -103,7 +103,9 @@ async fn prepared(
 			.iter()
 			.any(|r| !source.dependencies.iter().any(|d| &d.reference == r))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let mut lineage = source.lineage.clone();
 		let ancestors: Vec<_> = lineage
@@ -258,7 +260,9 @@ pub(super) async fn record(
 		// or a conflicting-input diagnostic; revocation can hide both.
 		let existing = load(
 			scope,
-			saved.result["key"].as_str().ok_or(Error::Forbidden)?,
+			saved.result["key"].as_str().ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?,
 			"marketplace.read",
 		)
 		.await?;
@@ -321,9 +325,13 @@ pub async fn share(
 	for tenant in &input.tenants {
 		identifier(tenant)?;
 	}
-	let version = scope.version(key).await?.ok_or(Error::Forbidden)?;
+	let version = scope.version(key).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if version.owner_tenant != scope.tenant() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let action = if let Some(tenant) = redistributor {
 		identifier(tenant)?;
@@ -412,7 +420,7 @@ pub async fn preview(
 				document_digest,
 			})
 		}
-		Err(Error::Forbidden) => Ok(aidash_domain::marketplace::PublicationPreview {
+		Err(Error::Forbidden(_)) => Ok(aidash_domain::marketplace::PublicationPreview {
 			allowed: false,
 			version: None,
 			document_digest: None,

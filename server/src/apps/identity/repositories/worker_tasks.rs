@@ -262,7 +262,7 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 			.fetch_optional(&mut **self.access.tx)
 			.await?;
 			if source_row.is_none() {
-				return Err(crate::Error::Forbidden);
+				return Err(crate::Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified));
 			}
 
 			crate::database::native::query(

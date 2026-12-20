@@ -105,7 +105,9 @@ async fn post_locked(
 	let (run, _) = channels::root_execution(lease, thread)
 		.await?
 		.filter(|(r, _)| r.agent_id == aidash_domain::tool::conductor::ID)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	authorize_migration_controls(lease.access_mut(), thread, edit).await?;
 	if edit.task_plan {
 		use crate::authorization::execution::conductor::plan;
@@ -272,7 +274,9 @@ async fn authorize_migration_controls(
 		super::topology::require_hold_person(access).await?;
 		let card = access.thread(thread).await?;
 		if card.attributes["owner"].as_str() != Some(access.identity.subject.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	if let Some(plan) = &edit.migration {
@@ -929,7 +933,7 @@ mod tests {
 		let mut bob_access = Access::begin(&env.store, &env.bob).await.unwrap();
 		assert!(matches!(
 			authorize_migration_controls(&mut bob_access, card_id, &mode_edit).await,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		));
 		bob_access.finish(Ok::<_, Error>(())).await.unwrap();
 
@@ -960,7 +964,7 @@ mod tests {
 		let mut child_access = Access::begin(&env.store, &child_alice).await.unwrap();
 		assert!(matches!(
 			authorize_migration_controls(&mut child_access, card_id, &mode_edit).await,
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(_))
 		));
 		child_access.finish(Ok::<_, Error>(())).await.unwrap();
 

@@ -36,7 +36,7 @@ async fn activate_once(
 	// referencing that uncommitted revision cannot be retained independently;
 	// reconciliation records the durable failure through a separate transaction.
 	let result = result.map_err(|error| match error {
-		Error::Forbidden => Error::Conflict("generated agent admission denied".into()),
+		Error::Forbidden(_) => Error::Conflict("generated agent admission denied".into()),
 		error => error,
 	});
 	scope.finish(result).await
@@ -56,12 +56,16 @@ pub async fn activate_in(
 	}
 	scope.replace_subjects(job.subject_chain.clone());
 	if !scope.visible_row(&job).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	scope.require_request(&job).await?;
 	let current = scope.current_policy(&job).await?;
 	if !current.spec.enabled {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let spec: Spec = serde_json::from_value(scope.pinned_policy(&job).await?)?;
 	let _config = policy::validate(validation, &spec, &scope.snapshot().bundle)?;
@@ -250,7 +254,7 @@ fn admission_rejected(error: &Error) -> bool {
 	matches!(
 		error,
 		Error::Unauthorized
-			| Error::Forbidden
+			| Error::Forbidden(_)
 			| Error::Invalid(_)
 			| Error::Conflict(_)
 			| Error::Domain(aidash_domain::Error::Invalid(_) | aidash_domain::Error::Conflict(_))

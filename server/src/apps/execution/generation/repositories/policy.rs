@@ -74,10 +74,14 @@ impl GenerationPolicies for NativePolicies {
 	) -> aidash_application::Result<Box<dyn PolicySession>> {
 		// Generation Policies are Tenant settings: only a Subject manages them (#484).
 		let Actor::Subject(identity) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		if identity.tenancy()? != *scope {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let access = Box::new(if exclusive {
 			Access::begin_change(&self.store, identity, &["generation.manage"]).await

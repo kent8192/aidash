@@ -111,13 +111,17 @@ pub async fn reserve_approved(
 	} in approved
 	{
 		if node != repository.node_id() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if reference
 			.as_ref()
 			.is_some_and(|approved| approved != &provider)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		reference = Some(provider);
 		requests.extend(jobs);
@@ -196,17 +200,23 @@ pub async fn authorize_for_search(
 			.as_ref()
 			.is_some_and(|reference| reference != &approved.provider)
 		{
-			return Err(refusal(Error::Forbidden));
+			return Err(refusal(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)));
 		}
 		reference = Some(approved.provider);
 	}
-	let reference = reference.ok_or(Error::Forbidden)?;
+	let reference = reference.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	catalog::entry(scope.catalog(), &reference, "registry.read").await?;
 	let entry = catalog::entry(scope.catalog(), &reference, "embedding.invoke").await?;
 	if entry.kind != "embedding"
 		|| serde_json::from_value::<EmbeddingConfig>(entry.config)? != *config
 	{
-		return Err(refusal(Error::Forbidden));
+		return Err(refusal(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		)));
 	}
 	Ok(Some(Approved {
 		node: node.to_owned(),

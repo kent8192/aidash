@@ -281,7 +281,9 @@ async fn history(
 		layer
 			.storage_history
 			.as_ref()
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.0
 			.clone(),
 	)?;

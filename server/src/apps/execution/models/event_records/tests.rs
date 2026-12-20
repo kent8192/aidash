@@ -109,10 +109,12 @@ async fn publication_respects_nested_orm_savepoints_and_outer_rollback(
 			let aborted: Result<()> = tx
 				.atomic(async |inner| {
 					write(inner, "aborted").await?;
-					Err(crate::Error::Forbidden)
+					Err(crate::Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))
 				})
 				.await;
-			assert!(matches!(aborted, Err(crate::Error::Forbidden)));
+			assert!(matches!(aborted, Err(crate::Error::Forbidden(_))));
 			assert_eq!(visible(tx).await, [a]);
 			let b = tx
 				.atomic(async |inner| write(inner, "released").await)

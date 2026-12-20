@@ -22,7 +22,9 @@ impl SnapshotScope for Scope {
 		assert_eq!(self.grant, Some(Uuid::from_u128(1)));
 		self.calls.push("snapshot");
 		if self.denied {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(snapshot())
 		}
@@ -51,7 +53,7 @@ async fn complete_snapshot_read_requires_same_grant_to_remain_live_at_delivery(#
 			serde_json::to_value(snapshot()).unwrap()
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::Forbidden(_))));
 	}
 	assert_eq!(scope.calls, vec!["read_grant", "snapshot", "live"]);
 }
@@ -66,7 +68,7 @@ async fn snapshot_authority_denial_stops_before_any_delivery_check() {
 	};
 	assert!(matches!(
 		read(&mut scope, Uuid::from_u128(1), Uuid::from_u128(2)).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(scope.calls, vec!["read_grant", "snapshot"]);
 }

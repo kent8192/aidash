@@ -65,7 +65,9 @@ impl Scope for NativeScope {
 	}
 	async fn save_client(&mut self, row: &OAuthClient, new: bool) -> Result<()> {
 		if row.tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let record: ClientRecord = serde_json::from_value(serde_json::to_value(row)?)?;
 		if new {
@@ -102,7 +104,9 @@ impl Scope for NativeScope {
 	}
 	async fn save_ceiling(&mut self, row: &ScopeCeiling, new: bool) -> Result<()> {
 		if row.tenant != self.tenant {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let record: CeilingRecord = serde_json::from_value(serde_json::to_value(row)?)?;
 		if new {
@@ -143,12 +147,16 @@ impl Scope for NativeScope {
 		let tx = self.tx.as_mut();
 		let row = HumanRequest::read_in(tx, request, false)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let row = HumanRequest::lock_setting(tx, request, row.run_id).await?;
 		let form: aidash_domain::setting_requests::Form = serde_json::from_str(&row.prompt)?;
 		if !matches!(form,aidash_domain::setting_requests::Form::Secret{oauth_client:Some(id),..} if id==client)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		HumanRequest::record_answer(
 			tx,

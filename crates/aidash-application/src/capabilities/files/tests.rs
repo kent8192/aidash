@@ -77,7 +77,9 @@ impl FileScopePort for Scope {
 		self.local_node
 	}
 	fn binding_snapshot(&self) -> Result<&aidash_domain::registry::bindings::BindingSnapshot> {
-		self.snapshot.as_ref().ok_or(Error::Forbidden)
+		self.snapshot.as_ref().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	fn limits(&self) -> Result<Limits> {
 		Ok(Limits {
@@ -100,7 +102,9 @@ impl FileScopePort for Scope {
 	}
 	async fn entry(&mut self, reference: &EntityRef, _: &str) -> Result<Entry> {
 		if self.deny_entry.as_deref() == Some(reference.id.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let snapshot = self.binding_snapshot()?;
 		let mut current = snapshot
@@ -120,7 +124,9 @@ impl FileScopePort for Scope {
 	}
 	async fn check_pinned(&mut self, entry: &Entry) -> Result<()> {
 		if self.deny_pinned.as_deref() == Some(entry.id.as_str()) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -195,7 +201,9 @@ impl FileScopePort for Scope {
 	}
 	async fn pod(&mut self, _: &RunMetadata) -> Result<Option<PodContext>> {
 		if self.deny_pod {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(self.pod.clone())
 	}
@@ -1089,7 +1097,7 @@ async fn direct_invocations_recheck_the_bound_definition_before_any_effect(
 	if withdrawal == "digest" {
 		assert!(matches!(result, Err(Error::Conflict(_))));
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::Forbidden(_))));
 	}
 	assert_eq!(scope.opens, 0);
 	assert!(scope.cache_entry.is_none());
@@ -1449,7 +1457,7 @@ async fn an_attachment_is_not_selected_without_a_thread_attachment_read() {
 		"request",
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)), "{result:?}");
+	assert!(matches!(result, Err(Error::Forbidden(_))), "{result:?}");
 }
 
 #[rstest::rstest]

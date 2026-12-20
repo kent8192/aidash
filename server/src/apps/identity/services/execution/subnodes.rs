@@ -139,7 +139,9 @@ pub(crate) async fn dissolve(
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?
 			.pop()
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let creator = super::management::authorized(
 			&mut access,
 			record.creator_run_id,
@@ -153,9 +155,13 @@ pub(crate) async fn dissolve(
 			candidate_authority: None,
 			message_limit: 0,
 		};
-		let locked = scope.lock(SubnodeId(id)).await?.ok_or(Error::Forbidden)?;
+		let locked = scope.lock(SubnodeId(id)).await?.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if locked.creator_run_id != creator.id {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if locked.state == State::Active {
 			scope.dissolve(&locked, EndReason::Dissolved).await?;

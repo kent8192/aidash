@@ -149,14 +149,18 @@ async fn root_available(
 /// inspecting its manifest. Only existing, authorized Runs can read history.
 pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) -> Result<()> {
 	if !root_available(access, root, true, false).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let context = access.context.clone();
 	access.context["subnode_read_threads"] = json!([root]);
 	let allowed = access.allowed(root, "thread.read").await;
 	access.context = context;
 	if !allowed? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }
@@ -429,7 +433,9 @@ async fn conduct_inner(
 		.collect();
 
 	if op == "work_handoff" {
-		let mut state = previous.ok_or(Error::Forbidden)?;
+		let mut state = previous.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		if state.runtime.conductor != Some(run.id) {
 			return Err(Error::Refused(format!(
 				"The team on Thread {} belongs to another Conductor Run. Reapply its current document (revision {}) before handing work over.",
@@ -545,7 +551,9 @@ async fn conduct_inner(
 		return super::record_receipt(access, run, op, input, key, result).await;
 	}
 	if op != "topology_apply" {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let previous_links = previous.as_ref().map(link_memberships).unwrap_or_default();
 	let revision = previous.as_ref().map_or(0, |s| s.revision);
@@ -646,7 +654,9 @@ async fn conduct_inner(
 			}
 		}
 		if let Some(old_id) = state.subnode {
-			let mut old = management.lock(old_id).await?.ok_or(Error::Forbidden)?;
+			let mut old = management.lock(old_id).await?.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			if old.state == aidash_domain::subnodes::State::Active
 				&& old.leader.is_none()
 				&& ((same_document
@@ -903,7 +913,9 @@ async fn conduct_inner(
 		);
 		let (child, agent) = management
 			.task_for(
-				subnode.as_ref().ok_or(Error::Forbidden)?,
+				subnode.as_ref().ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?,
 				&t.agent,
 				&run.metadata(),
 				&format!("{key}:{id}"),
@@ -950,7 +962,9 @@ async fn conduct_inner(
 			.as_ref()
 			.map(|prompt| RolePrompt::new(prompt.requester(), participant_position(&doc, &id)));
 		let Some(run) = receiver else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		park(management.access, f, run, role_prompt.clone()).await?;
 		members.insert(
@@ -1061,12 +1075,16 @@ async fn conduct_inner(
 		.collect();
 	for (id, task) in departed {
 		if restarted.contains(&id) {
-			let replacement = state.runtime.members.get(&id).ok_or(Error::Forbidden)?;
+			let replacement = state.runtime.members.get(&id).ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			let change = JournalChange::MemberRestarted {
 				participant: id,
 				previous: task,
 				task: replacement.task,
-				run: replacement.run.ok_or(Error::Forbidden)?,
+				run: replacement.run.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?,
 			};
 			state
 				.change(
@@ -1294,16 +1312,16 @@ pub(super) async fn start_script(
 	key: &str,
 ) -> Result<Value> {
 	let description = task.description.as_str();
-	let entry = state
-		.document
-		.entry_points
-		.first()
-		.ok_or(Error::Forbidden)?;
+	let entry = state.document.entry_points.first().ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let member_task = state
 		.runtime
 		.members
 		.get(entry)
-		.ok_or(Error::Forbidden)?
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
 		.task;
 	let notice = Notice {
 		recipient: Some(entry.clone()),
@@ -1339,8 +1357,12 @@ pub(super) async fn require_entry_inputs(
 			// The Node grant pins and rechecks its own copy of the input references.
 			continue;
 		}
-		let member = state.runtime.members.get(id).ok_or(Error::Forbidden)?;
-		let run = member.run.ok_or(Error::Forbidden)?;
+		let member = state.runtime.members.get(id).ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
+		let run = member.run.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let receiver = goals::task(&mut **access.tx, member.task, false).await?;
 		let chain = super::recipient_subjects(access, run).await?;
 		let identity = access.identity.clone();
@@ -1455,7 +1477,9 @@ async fn deliver(
 				.map(|name| {
 					EntityRef::parse_short(name)
 						.filter(|reference| !reference.is_latest())
-						.ok_or(Error::Forbidden)
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))
 				})
 				.transpose()?;
 			let request = format!("team-node:{}:{key}:{i}", sender.id);
@@ -1790,7 +1814,9 @@ pub(super) async fn deliver_queue_notice(
 	instruct_seat(tx, state, &mut notice).await?;
 	let content = notice.messages.join("\n\n");
 	let Some(who) = notice.recipient else {
-		let conductor = state.runtime.conductor.ok_or(Error::Forbidden)?;
+		let conductor = state.runtime.conductor.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		return work_queues::deliver_notice_in(
 			store,
 			tx,
@@ -1833,7 +1859,9 @@ pub(super) async fn deliver_queue_notice(
 		.members
 		.get(&who)
 		.or_else(|| state.runtime.draining_members.get(&who))
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let receives_node_inputs = member.receives_node_inputs;
 	let thread = goals::task(&mut **tx, member.task, false).await?.thread_id;
 	let pending = if let Some(run) = member.run {
@@ -1892,7 +1920,9 @@ pub(super) async fn deliver_queue_notice(
 		.members
 		.get_mut(&who)
 		.or_else(|| state.runtime.draining_members.get_mut(&who))
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	member.returned = false;
 	if journaled_member {
 		member
@@ -1946,12 +1976,16 @@ async fn deliver_local(
 				.members
 				.get(who)
 				.or_else(|| state.runtime.draining_members.get(who))
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			let task = goals::task(&mut **access.tx, member.task, false).await?;
 			(member.run, task.thread_id)
 		}
 		None => {
-			let id = state.runtime.conductor.ok_or(Error::Forbidden)?;
+			let id = state.runtime.conductor.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			let run = RunInput::queue_receiver(&mut **access.tx, id).await?;
 			// An admitted Conductor uses its private receiving Card here.
 			let source = if run.is_local(f.config.deployment.as_str()) {
@@ -1959,7 +1993,9 @@ async fn deliver_local(
 			} else {
 				crate::apps::workspaces::repositories::conducted::received_root(access, id)
 					.await?
-					.ok_or(Error::Forbidden)?
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?
 					.thread_id
 			};
 			(Some(id), source)
@@ -2016,7 +2052,9 @@ async fn deliver_local(
 			.members
 			.get(&participant)
 			.or_else(|| state.runtime.draining_members.get(&participant))
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.task;
 		work_queues::deliveries::bind_member(&mut state.runtime, &participant, task, message.id);
 		let m = state
@@ -2024,7 +2062,9 @@ async fn deliver_local(
 			.members
 			.get_mut(&participant)
 			.or_else(|| state.runtime.draining_members.get_mut(&participant))
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let pending = id.is_none().then(|| (message.id, key.clone()));
 		if let Some(item) = &pending {
 			m.pending.push(item.clone());
@@ -2215,11 +2255,15 @@ async fn stage_and_archive_exchange(
 			.await?;
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let root_task = if let Some(plan_root) = plan_root {
 		crate::apps::workspaces::repositories::conducted::latest_root(access, plan_root)
 			.await?
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.id
 	} else {
 		task.id
@@ -2330,7 +2374,9 @@ async fn participate_external_item_reply(
 					target.asker
 				))
 			})?;
-			let receiver_agent = target.asker_agent.as_ref().ok_or(Error::Forbidden)?;
+			let receiver_agent = target.asker_agent.as_ref().ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			check_file_exchange_recipient(
 				access,
 				run,
@@ -2350,7 +2396,9 @@ async fn participate_external_item_reply(
 					.ok_or_else(|| {
 						Error::Refused(format!("The file recipient {reader} has no local Run."))
 					})?;
-				let member_run = member.run.ok_or(Error::Forbidden)?;
+				let member_run = member.run.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 				check_file_exchange_recipient(
 					access,
 					run,
@@ -2412,11 +2460,15 @@ async fn participate_external_item_reply(
 		}
 		work_queues::answer_external_item_request(access, f, state, run, who, &target, text).await?
 	} else {
-		let link_thread = target.link_thread.ok_or(Error::Forbidden)?;
+		let link_thread = target.link_thread.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let item_audience = item_task_id
 			.map(aidash_domain::provenance::Audience::Item)
 			.ok_or_else(|| Error::Conflict("a started Work Queue item has no child Task".into()))?;
-		let receiver_run = target.asker_run.ok_or(Error::Forbidden)?;
+		let receiver_run = target.asker_run.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let receiver_task = goals::task(&mut **access.tx, target.asker_task, false).await?;
 		let receiver_run_row = RunInput::queue_receiver(&mut **access.tx, receiver_run).await?;
 		let receiver_live = !receiver_task.status.is_terminal()
@@ -2430,7 +2482,9 @@ async fn participate_external_item_reply(
 				.queues
 				.get(&target.queue)
 				.and_then(|q| q.executions.get(&target.item))
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			let doc = exec
 				.document
 				.clone()
@@ -2482,7 +2536,9 @@ async fn participate_external_item_reply(
 						Ok::<_, Error>(notices)
 					})
 				})
-				.ok_or(Error::Forbidden)??;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))??;
 			let exchange_key = format!(
 				"{}{}:{key}:0{}",
 				aidash_domain::run_input::TEAM_NOTICE_PREFIX,
@@ -2800,7 +2856,9 @@ async fn participate_inner(
 ) -> Result<Value> {
 	let root = parent_thread(access, run.thread_id)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let plan_root = parent_thread(access, root).await?;
 	for card in plan_root.into_iter().chain([root]) {
 		if matches!(op, "queue_delivery_read" | "queue_wave_read") {
@@ -2815,7 +2873,9 @@ async fn participate_inner(
 			"The Participant's Run no longer accepts work.".into(),
 		));
 	}
-	let mut state = saved(access, root).await?.ok_or(Error::Forbidden)?;
+	let mut state = saved(access, root).await?.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	if state.runtime.stopped.is_some() {
 		return Err(Error::Refused("This team has stopped.".into()));
 	}
@@ -2824,14 +2884,25 @@ async fn participate_inner(
 		&Query::select()
 			.column(Alias::new("id"))
 			.from(Alias::new("subnodes"))
-			.and_where(Expr::col("id").eq(Expr::value(state.subnode.ok_or(Error::Forbidden)?.0)))
+			.and_where(
+				Expr::col("id").eq(Expr::value(
+					state
+						.subnode
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?
+						.0,
+				)),
+			)
 			.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
 			.and_where(Expr::col("state").eq("active"))
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut **access.tx)
 	.await?
-	.ok_or(Error::Forbidden)?;
+	.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let (who, in_queue_item) = if let Some(id) = state
 		.runtime
 		.members
@@ -2847,8 +2918,9 @@ async fn participate_inner(
 	{
 		(id, false)
 	} else {
-		let id = work_queues::participant_for_task(&state.runtime, run.task_id)
-			.ok_or(Error::Forbidden)?;
+		let id = work_queues::participant_for_task(&state.runtime, run.task_id).ok_or(
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified),
+		)?;
 		(id, true)
 	};
 	// Reads always re-evaluate authority, even when the caller reuses a call key.
@@ -2895,7 +2967,9 @@ async fn participate_inner(
 	if in_queue_item {
 		let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let result = work_queues::participate_in_item(
 			access,
 			f,
@@ -3003,10 +3077,14 @@ async fn participate_inner(
 	if op == "topology_request"
 		&& let Some(change) = input.get("task_plan")
 	{
-		let plan_root = plan_root.ok_or(Error::Forbidden)?;
+		let plan_root = plan_root.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let proposal = Uuid::new_v5(&run.id, format!("plan-proposal:{key}").as_bytes());
 		let sender = run.executor_subject(f.config.deployment.as_str());
-		let reviewer = state.runtime.conductor.ok_or(Error::Forbidden)?;
+		let reviewer = state.runtime.conductor.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let held = state.state.send_holds.contains_key(&who);
 		let mut review = if held {
 			Value::Null
@@ -3081,7 +3159,11 @@ async fn participate_inner(
 	let written = input["thread"].as_str().unwrap_or("");
 	let link = match op {
 		"ask" | "write_note" => state.runtime.links.get(written).copied(),
-		_ if input.get("thread").is_some() => return Err(Error::Forbidden),
+		_ if input.get("thread").is_some() => {
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
+		}
 		_ => None,
 	};
 	let request_id = input
@@ -3140,7 +3222,9 @@ async fn participate_inner(
 			None => state.runtime.work.return_links(&who),
 		};
 		for (written, askers) in return_links {
-			let id = *state.runtime.links.get(&written).ok_or(Error::Forbidden)?;
+			let id = *state.runtime.links.get(&written).ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			return_threads.insert(id);
 			posts.insert(id, askers.into_iter().collect());
 		}
@@ -3314,10 +3398,16 @@ async fn participate_inner(
 		},
 		"topology_request" => Route::TopologyRequested {
 			from: who.clone(),
-			message: request.ok_or(Error::Forbidden)?,
+			message: request.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?,
 			reason: text.into(),
 		},
-		_ => return Err(Error::Forbidden),
+		_ => {
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
+		}
 	};
 	let (event, mut notices) = state
 		.append(
@@ -3376,13 +3466,17 @@ async fn participate_inner(
 			.pass(&state.document, &who, text, choice, max_rounds)
 			.map_err(|reason| Error::Refused(reason.into()))?;
 		for (thread, recipients) in pass.destinations {
-			let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
+			let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			posts.insert(id, recipients.into_iter().collect());
 		}
 		if let Some(links) = pass.returned_links {
 			returned_work = true;
 			for (thread, askers) in links {
-				let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden)?;
+				let id = *state.runtime.links.get(&thread).ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 				return_threads.insert(id);
 				let readers = posts.entry(id).or_default();
 				readers.extend(askers);
@@ -3395,7 +3489,9 @@ async fn participate_inner(
 				.runtime
 				.links
 				.get(&stop.thread)
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			let notice = stop.message();
 			let audience = aidash_domain::provenance::Audience::Thread(thread);
 			let sender = run.executor_subject(f.config.deployment.as_str());
@@ -3466,17 +3562,23 @@ async fn participate_inner(
 			.threads
 			.iter()
 			.find(|thread| state.runtime.links.get(&thread.id) == Some(id))
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if !thread.writers.contains(&who) {
 			if !return_threads.contains(id) {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			relay_threads.insert(*id);
 		}
 	}
 	let task = crate::apps::workspaces::repositories::conducted::latest_root(access, root)
 		.await?
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let mut exchange = None;
 	let mut archive = None;
 	let mut confirmed = None;
@@ -3520,7 +3622,9 @@ async fn participate_inner(
 				.ok_or_else(|| {
 					Error::Refused(format!("The file recipient {recipient} has no local Run."))
 				})?;
-			let member_run = member.run.ok_or(Error::Forbidden)?;
+			let member_run = member.run.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 			check_file_exchange_recipient(
 				access,
 				run,
@@ -3808,12 +3912,16 @@ pub(crate) async fn requester_note(
 		.threads
 		.iter()
 		.find(|l| &l.id == name)
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if resource.attributes["owner"] != access.identity.subject {
 		access.require(&resource, "thread.read").await?;
 		let writer=state.document.participants.iter().any(|seat|matches!(seat, Participant::Person{id,person,..} if person==&access.identity.subject && link.writers.contains(id)));
 		if !writer {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	let root_task =
@@ -3885,7 +3993,9 @@ pub(crate) async fn requester_note(
 	Message::record_routing(&mut **access.tx, message, &event).await?;
 	let delivered = !notices.is_empty() || event.send_hold.is_some();
 	for notice in notices {
-		let recipient = notice.recipient.as_ref().ok_or(Error::Forbidden)?;
+		let recipient = notice.recipient.as_ref().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let key = format!("team-person:{}:{recipient}", message.id);
 		deliver_local(
 			access,
@@ -4048,7 +4158,9 @@ pub(crate) async fn generated(
 		return Ok(());
 	};
 	if &member.agent != agent {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let id: Uuid = native::query_scalar(
 		&Query::select()
@@ -4065,7 +4177,9 @@ pub(crate) async fn generated(
 		return if previous == id {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		};
 	}
 	if state.runtime.stopped.is_some() {
@@ -4083,7 +4197,9 @@ pub(crate) async fn generated(
 		.iter()
 		.find(|(_, m)| m.task == task)
 		.map(|(id, _)| id.clone())
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	member.run = Some(id);
 	for (message, key) in std::mem::take(&mut member.pending) {
 		let message: aidash_domain::Message = crate::database::query_as(

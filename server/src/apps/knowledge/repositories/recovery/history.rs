@@ -145,14 +145,18 @@ impl HistoryStore {
 		let seed: Seed = serde_json::from_slice(&anchor.bytes)
 			.map_err(|_| Error::Invalid("invalid memory recovery history object".into()))?;
 		if seed.format != 1 || seed.home != self.home || seed.epoch.is_nil() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let mut ledger = Ledger::new(self.home.clone());
 		ledger.epoch = seed.epoch;
 		ledger.restoring = true;
 		for (index, chunk) in seed.chunks.into_iter().enumerate() {
 			if chunk.name != self.key(&format!("seed/{}/{index:020}.json", seed.epoch)) {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let saved = self
 				.objects
@@ -182,11 +186,17 @@ impl HistoryStore {
 					.name
 					.strip_prefix(&prefix)
 					.and_then(|name| name.strip_suffix(".json"))
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 				if suffix.len() != 20 || !suffix.bytes().all(|value| value.is_ascii_digit()) {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
-				let sequence: u64 = suffix.parse().map_err(|_| Error::Forbidden)?;
+				let sequence: u64 = suffix.parse().map_err(|_| {
+					Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+				})?;
 				if sequence == 0 || inventory.insert(sequence, item.generation).is_some() {
 					return Err(Error::SemanticUnavailable);
 				}
@@ -211,7 +221,9 @@ impl HistoryStore {
 			let record: Record = serde_json::from_slice(&object.bytes)
 				.map_err(|_| Error::Invalid("invalid memory recovery history object".into()))?;
 			if record.sequence != sequence {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			history.apply(&record)?;
 			generation = saved_generation;
@@ -247,7 +259,9 @@ impl HistoryStore {
 			let record: Record = serde_json::from_slice(&object.bytes)
 				.map_err(|_| Error::Invalid("invalid memory recovery history object".into()))?;
 			if record.home != self.home || record.epoch != publication.epoch {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			record.digest()?
 		};
@@ -393,13 +407,17 @@ impl FileRecovery {
 			self.verified.store(false, Ordering::Release);
 			let record: Record = read(&self.directory.join(PENDING))?;
 			if record.epoch != local.epoch || record.home != self.home {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			independent.append(&record).await?;
 		}
 		let replay = independent.replay().await?;
 		if replay.history.ledger.epoch != local.epoch {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if !pending
 			&& (replay.history.head != state.head || replay.history.ledger.units != local.units)
@@ -502,7 +520,9 @@ impl FileRecovery {
 		{
 			let saved: Activation = read(&self.directory.join(ACTIVATION))?;
 			if saved.epoch != ledger.epoch {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			saved
 		} else {
@@ -623,7 +643,9 @@ impl FileRecovery {
 		if self.directory.join("epoch.cbor").exists()
 			&& read::<Uuid>(&self.directory.join("epoch.cbor"))? != replay.history.ledger.epoch
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let state = Publication {
 			epoch: replay.history.ledger.epoch,
@@ -683,8 +705,10 @@ impl FileRecovery {
 				.ok_or(Error::SemanticUnavailable)?;
 			let record: Record = serde_json::from_slice(&object.bytes)
 				.map_err(|_| Error::Invalid("invalid memory recovery history object".into()))?;
-			if record.sequence != expected.sequence.checked_add(1).ok_or(Error::Forbidden)?
-				|| record.predecessor != expected.digest
+			if record.sequence
+				!= expected.sequence.checked_add(1).ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))? || record.predecessor != expected.digest
 				|| !matches!(record.change, Change::Resume { evidence: ref saved } if saved == &evidence)
 			{
 				return Err(Error::Conflict(

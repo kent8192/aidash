@@ -188,7 +188,9 @@ impl AuthorizedMediaScope for Scope {
 		assert_eq!(thread, id(10));
 		self.calls.push(("authorize", message));
 		if self.denied == Some(message) {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -260,7 +262,7 @@ async fn later_message_denial_prevents_reading_any_attachment_bytes(
 			&model,
 		)
 		.await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(
 		scope.calls,
@@ -591,7 +593,9 @@ impl SelectedMediaScope for FileScope {
 	async fn current_files(&mut self) -> Result<Vec<SelectedFile>> {
 		self.calls.push(("snapshot", Uuid::nil()));
 		if self.denied {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(self.files.clone())
 		}
@@ -683,7 +687,7 @@ async fn selected_denial_never_reads_file_bytes(mut file_scope: FileScope) {
 	file_scope.denied = true;
 	assert!(matches!(
 		selected(&mut file_scope, &selections).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(file_scope.calls, vec![("snapshot", Uuid::nil())]);
 }

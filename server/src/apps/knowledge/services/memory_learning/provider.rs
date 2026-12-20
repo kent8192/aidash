@@ -58,7 +58,9 @@ impl DutyAccess {
 			|| context.is_decision()
 			|| context.maintenance != Some(MaintenancePurpose::MemoryRetention)
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -71,7 +73,9 @@ impl DutyAccess {
 			identity,
 		} = self.payer
 		else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		let service = self.inner.store.plan_service().map_err(Failure::from)?;
 		Ok((
@@ -114,7 +118,11 @@ impl DutyAccess {
 					.keyless
 					.data_protection_destination(endpoint)?
 					== Destination::DeploymentHosted => {}
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
+			}
 		}
 		Ok(pinned)
 	}

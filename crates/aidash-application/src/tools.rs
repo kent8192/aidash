@@ -524,7 +524,9 @@ impl Plugin {
 					&& secret.is_none()
 					&& !ctx.operations.allows_anonymous_preinstalled_calls()
 				{
-					let resource = resource.ok_or(Error::Forbidden)?;
+					let resource = resource.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					let resource = aidash_domain::oauth_connections::canonical_resource(&resource)?;
 					return Err(Error::Connection(
 						aidash_domain::agent_plugin::ConnectionCause::ConnectionRequired {
@@ -634,7 +636,9 @@ impl Builtin {
 		) && (!ctx.operations.is_remote_receiver()
 			|| !matches!(self.name, "queue_delivery_read" | "queue_delivery_decide"))
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if self.name == "work_return"
 			&& let Some(message) = arguments::work_return_address_error(&input)
@@ -780,7 +784,9 @@ impl Builtin {
 					.await?
 					.contains(&reference)
 				{
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				let file = ctx
 					.operations
@@ -827,12 +833,14 @@ impl Builtin {
 			"task_create" => {
 				let assignee = input.get("assignee").cloned();
 				let delegate = if assignee.is_some() {
-					let snapshot = ctx
-						.run
-						.context
-						.binding_snapshot
-						.as_deref()
-						.ok_or(Error::Forbidden)?;
+					let snapshot =
+						ctx.run
+							.context
+							.binding_snapshot
+							.as_deref()
+							.ok_or(Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							))?;
 					Some(
 						snapshot
 							.bindings
@@ -843,7 +851,9 @@ impl Builtin {
 									== "core.tasks@1" && binding.definition.config["operation"]
 									== "task_delegate"
 							})
-							.ok_or(Error::Forbidden)?,
+							.ok_or(Error::Forbidden(
+								aidash_domain::settlement::ForbiddenReason::Unspecified,
+							))?,
 					)
 				} else {
 					None
@@ -878,7 +888,9 @@ impl Builtin {
 						.narrowed(binding.narrow.concurrency);
 					let call = aidash_domain::provider::ToolCall {
 						id: format!("{key}:delegate"),
-						name: binding.alias.clone().ok_or(Error::Forbidden)?,
+						name: binding.alias.clone().ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?,
 						arguments,
 					};
 					ctx.operations
@@ -1149,7 +1161,9 @@ impl Builtin {
 			"setting_request" => {
 				use aidash_domain::setting_requests::{Form, KIND, Purge, is_tenant_configurator};
 				if !is_tenant_configurator(&ctx.run.agent_id) {
-					return Err(Error::Forbidden);
+					return Err(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					));
 				}
 				let mut form: Form = serde_json::from_value(input)?;
 				if let Form::Purge {

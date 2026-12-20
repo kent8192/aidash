@@ -79,7 +79,9 @@ async fn binding(store: &Store, lease: &mut Lease<'_>, grant: Uuid) -> Result<Na
 	)
 	.scalar_optional(&mut **lease.tx())
 	.await?;
-	let semantic: Semantic = serde_json::from_value(saved.ok_or(Error::Forbidden)?)?;
+	let semantic: Semantic = serde_json::from_value(saved.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?)?;
 	let binding = semantic
 		.native()
 		.ok_or_else(|| Error::Invalid("this Remote Grant carries no Home memory".into()))?
@@ -124,7 +126,9 @@ pub(crate) async fn recall(
 			.read_banks()
 			.iter()
 			.find(|declared| declared.bank == *binding.write_bank())
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		units::authorize(lease, &declared.bank, "memory.disclose").await?;
 		let outcome = memory::operate_in(
 			store,
@@ -166,7 +170,7 @@ pub(crate) async fn recall(
 		let outcome = match read {
 			Ok(outcome) => outcome,
 			// A published bank this chain may not read is left out; the Agent's own bank is not.
-			Err(Error::Forbidden | Error::Conflict(_)) if !own => continue,
+			Err(Error::Forbidden(_) | Error::Conflict(_)) if !own => continue,
 			Err(error) => return Err(error),
 		};
 		let recall = match outcome {
@@ -216,7 +220,9 @@ pub(crate) async fn mutate(
 ) -> Result<Vec<Unit>> {
 	let binding = binding(store, lease, grant).await?;
 	if !binding.writes_private_bank() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let mutation = aidash_domain::memory::Mutation {
 		operation_id: memory::request_id(admission, key)?,
@@ -239,7 +245,9 @@ pub(crate) async fn mutate(
 	for change in &mutation.changes {
 		if let Change::Add { content, .. } | Change::Correct { content, .. } = change {
 			if content.verification != model_status {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			if builtin
 				|| content.evidence.iter().any(
@@ -253,9 +261,13 @@ pub(crate) async fn mutate(
 		if let Change::Correct { id, .. } | Change::Delete { id, .. } = change {
 			let existing = units::load(lease, *id, false)
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			if existing.bank != mutation.bank || existing.content.verification != model_status {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 		}
 	}

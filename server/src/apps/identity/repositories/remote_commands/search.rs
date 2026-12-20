@@ -33,7 +33,9 @@ pub(super) async fn thread_search(
 	}
 	let enabled = spec.as_ref().is_some_and(|spec| spec.enabled);
 	let mut result = if enabled {
-		let spec = spec.as_ref().ok_or(Error::Forbidden)?;
+		let spec = spec.as_ref().ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let search = crate::apps::knowledge::serializers::contracts::Search {
 			query: input["query"].as_str().unwrap_or_default().to_owned(),
 

@@ -74,7 +74,9 @@ impl Fixture {
 	fn record(&mut self, op: &'static str) -> Result<()> {
 		self.calls.push(op.into());
 		if self.denied == Some(op) {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -349,7 +351,7 @@ async fn download_checks_current_message_visibility_before_returning_content() {
 		..Default::default()
 	};
 	let result = download(&mut scope, thread(), Uuid::from_u128(10)).await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert_eq!(scope.calls, vec!["attachment.read", "message.read"]);
 }
 #[rstest]
@@ -520,7 +522,7 @@ async fn a_denied_citation_stops_before_any_attachment_write() {
 		},
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert_eq!(
 		scope.calls,
 		vec!["message.insert", "message.context", "citations.record"]
@@ -637,7 +639,7 @@ async fn someone_else_cannot_describe_the_image() {
 	let result = describe(&mut scope, thread(), Uuid::from_u128(10), "A red bicycle").await;
 
 	// Assert
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert!(scope.described.is_none());
 }
 

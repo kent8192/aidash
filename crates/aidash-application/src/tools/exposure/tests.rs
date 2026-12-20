@@ -137,7 +137,9 @@ impl ToolOperations for Operations {
 		}
 		self.reads.lock().unwrap().push(path.into());
 		if self.denied.contains(path) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		self.files
 			.get(path)
@@ -636,7 +638,7 @@ async fn direct_skill_assets_read_through_the_pinned_record(mut fixture: Fixture
 	fixture.operations.denied.insert("SKILL.md".into());
 	assert!(matches!(
 		fixture.call("skill_asset_read", read("SKILL.md", 0)).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(
 		*fixture.operations.reads.lock().unwrap(),

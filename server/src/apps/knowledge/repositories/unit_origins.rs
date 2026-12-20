@@ -58,9 +58,13 @@ pub(crate) async fn record(
 ) -> Result<()> {
 	let previous = load(lease, unit.id).await?;
 	let origin = if unit.stale || unit.deleted {
-		previous.ok_or(Error::Forbidden)?
+		previous.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
 	} else {
-		let bound = max_origins.ok_or(Error::Forbidden)?;
+		let bound = max_origins.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		let mut runs: std::collections::BTreeSet<Uuid> = previous
 			.as_ref()
 			.into_iter()
@@ -79,9 +83,13 @@ pub(crate) async fn record(
 					runs.insert(*id);
 				}
 				aidash_domain::memory::Evidence::Unit { id, revision, .. } => {
-					let source = load(lease, *id).await?.ok_or(Error::Forbidden)?;
+					let source = load(lease, *id).await?.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					if source.revision != *revision {
-						return Err(Error::Forbidden);
+						return Err(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						));
 					}
 					runs.extend(source.runs);
 				}
@@ -99,12 +107,18 @@ pub(crate) async fn record(
 					)
 					.fetch_optional(&mut **lease.tx())
 					.await?
-					.ok_or(Error::Forbidden)?;
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?;
 					let source = load(lease, publication.try_get("source_id")?)
 						.await?
-						.ok_or(Error::Forbidden)?;
+						.ok_or(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						))?;
 					if source.revision != publication.try_get::<i64>("source_revision")? {
-						return Err(Error::Forbidden);
+						return Err(Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						));
 					}
 					runs.extend(source.runs);
 				}

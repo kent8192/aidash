@@ -58,7 +58,9 @@ pub(crate) async fn embed_before_registration(
 				.await?;
 			let thread = jobs.first().map(|job| job.thread_id).unwrap_or(Uuid::nil());
 			if jobs.iter().any(|job| job.thread_id != thread) {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let reservation = crate::generation::embedding::reserve_input(
 				&mut access,
@@ -311,7 +313,9 @@ async fn reference_collections(
 		if collection.agent_id != snapshot.agent.id
 			|| collection.agent_version != snapshot.agent.version
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		collection
 			.verify(
@@ -347,7 +351,9 @@ impl PersonalAgents {
 		input: PersonalAgent,
 	) -> Result<crate::apps::registry::serializers::contracts::RegistryCreateResult> {
 		let crate::authorization::identity::Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		let key = headers
 			.get("idempotency-key")
@@ -498,7 +504,9 @@ impl PersonalAgents {
 			Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
 		};
 		let crate::authorization::identity::Actor::Subject(identity) = actor else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		let f = &self.runtime;
 		let mut access = crate::authorization::access::Access::begin(&f.store, &identity).await?;

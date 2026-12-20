@@ -35,7 +35,9 @@ pub(super) async fn publish(
 ) -> Result<Publication> {
 	spec.path = drive::path(&spec.path)?.to_owned();
 	if !grant.authority().writes(&spec.path) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let file = crate::apps::uploads::service::uploaded(store, access, spec.upload_id).await?;
 	let path = spec.path;

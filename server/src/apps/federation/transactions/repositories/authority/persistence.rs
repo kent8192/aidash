@@ -153,7 +153,9 @@ pub(crate) async fn match_origin_with(
 ) -> Result<()> {
 	let stored: Option<Origin> = binding_with(executor, "atomic_subjects", id).await?;
 	if stored.as_ref() != origin {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }
@@ -174,7 +176,9 @@ pub(crate) async fn run(access: &mut Access, id: Uuid) -> Result<crate::domain::
 		.fetch_optional(&mut **access.tx)
 		.await?
 	}
-	.ok_or(Error::Forbidden)
+	.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))
 }
 
 pub(crate) async fn mapped(
@@ -185,7 +189,9 @@ pub(crate) async fn mapped(
 	if aidash_domain::nodes::same_deployment(&input.coordinator, f.config.deployment.as_str()) {
 		return access(&f.using_control_pool(), &input.origin).await;
 	}
-	let admitted = admitted.ok_or(Error::Forbidden)?;
+	let admitted = admitted.ok_or(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))?;
 	let control_runtime = f.using_control_pool();
 	let mut access = match admitted.acting {
 		// A coordinator reserves, prepares and finishes as its Node. The subject
@@ -289,7 +295,9 @@ pub(crate) async fn trusted(f: &Federation, access: &mut Access, node: &str) -> 
 	if route.is_some_and(|route| route.atomic_transactions) {
 		return Ok(());
 	}
-	Err(Error::Forbidden)
+	Err(Error::Forbidden(
+		aidash_domain::settlement::ForbiddenReason::Unspecified,
+	))
 }
 
 pub(crate) async fn bind_native(
@@ -347,7 +355,9 @@ pub(crate) async fn match_origin_native(
 		.map(serde_json::from_value)
 		.transpose()?;
 	if stored.as_ref() != origin {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }

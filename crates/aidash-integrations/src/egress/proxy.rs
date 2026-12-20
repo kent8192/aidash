@@ -262,7 +262,7 @@ fn stopped_by(
 		Ok(Err(Error::Refused(code))) if code == "egress_budget_exhausted" => {
 			Some((StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted"))
 		}
-		Ok(Err(Error::Forbidden | Error::Unauthorized)) => {
+		Ok(Err(Error::Forbidden(_) | Error::Unauthorized)) => {
 			Some((StatusCode::FORBIDDEN, "egress_credential_revoked"))
 		}
 		_ => None,
@@ -725,7 +725,7 @@ fn debit_failed(error: aidash_application::Error) -> io::Error {
 	use aidash_application::Error;
 	match error {
 		Error::Refused(code) => io::Error::other(code),
-		Error::Forbidden | Error::Unauthorized => io::Error::other("egress_credential_revoked"),
+		Error::Forbidden(_) | Error::Unauthorized => io::Error::other("egress_credential_revoked"),
 		error => io::Error::other(format!("egress_authority_unavailable: {error}")),
 	}
 }
@@ -803,10 +803,12 @@ impl Batch {
 			metrics::histogram!("aidash_egress_debit_seconds"),
 			tokio::time::Instant::now(),
 		);
-		let target = self
-			.cumulative
-			.checked_add(amount)
-			.ok_or(aidash_application::Error::Forbidden)?;
+		let target =
+			self.cumulative
+				.checked_add(amount)
+				.ok_or(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		let mut pause = DEBIT_RETRY;
 		let result = loop {
 			match self
@@ -1126,7 +1128,9 @@ where
 						break io::Error::other(code);
 					}
 					Ok(Err(
-						aidash_application::Error::Forbidden
+						aidash_application::Error::Forbidden(
+							aidash_domain::settlement::ForbiddenReason::Unspecified,
+						)
 						| aidash_application::Error::Unauthorized,
 					)) => break io::Error::other("egress_credential_revoked"),
 					Ok(Err(error)) => error.to_string().replace(&credential, "[token]"),
@@ -1466,7 +1470,7 @@ fn refusal(error: &aidash_application::Error) -> (hyper::StatusCode, &'static st
 			hyper::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
 			"proxy_auth_required",
 		),
-		Error::Forbidden => (hyper::StatusCode::FORBIDDEN, "egress_forbidden"),
+		Error::Forbidden(_) => (hyper::StatusCode::FORBIDDEN, "egress_forbidden"),
 		Error::Refused(code) if code == "egress_budget_exhausted" => (
 			hyper::StatusCode::TOO_MANY_REQUESTS,
 			"egress_budget_exhausted",
@@ -1508,7 +1512,7 @@ async fn still_active(
 		Ok(Err(Error::Refused(code))) if code == "egress_budget_exhausted" => {
 			Err((StatusCode::TOO_MANY_REQUESTS, "egress_budget_exhausted"))
 		}
-		Ok(Err(Error::Forbidden | Error::Unauthorized)) => {
+		Ok(Err(Error::Forbidden(_) | Error::Unauthorized)) => {
 			Err((StatusCode::FORBIDDEN, "egress_credential_revoked"))
 		}
 		_ => Err((

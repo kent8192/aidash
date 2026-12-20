@@ -40,7 +40,9 @@ pub trait SemanticRetrievalSession:
 		_query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
 		_max_bytes: usize,
 	) -> Result<super::IndexImage> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	/// Check and reserve an image query embedding in this transaction; the
 	/// caller sends it after [`Self::leave`].
@@ -51,7 +53,9 @@ pub trait SemanticRetrievalSession:
 		_image: &super::IndexImage,
 		_run: Option<Uuid>,
 	) -> Result<Box<dyn super::embedding::PendingEmbedding>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	/// A missing or retired point has the same empty digest as the old query.
 	async fn digest(&mut self, point: Uuid) -> Result<String>;

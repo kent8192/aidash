@@ -137,6 +137,7 @@ pub enum ToolFailureCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ForbiddenReason {
+	Unspecified,
 	PolicyDenied,
 	ReadRecheckFailed,
 	CrossNodeGrantRevoked,

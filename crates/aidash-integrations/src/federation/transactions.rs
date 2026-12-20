@@ -31,7 +31,9 @@ impl HttpTransport {
 						"transaction participant rejected request: {status}"
 					)),
 					reqwest::StatusCode::UNAUTHORIZED => Error::Unauthorized,
-					reqwest::StatusCode::FORBIDDEN => Error::Forbidden,
+					reqwest::StatusCode::FORBIDDEN => {
+						Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+					}
 					reqwest::StatusCode::CONFLICT => Error::Conflict(
 						"transaction participant rejected its state precondition".into(),
 					),

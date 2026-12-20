@@ -57,7 +57,9 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		_source: &crate::external_agent::ResolvedMaterial,
 		_offset: u64,
 	) -> Result<Vec<u8>> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn retain_external_artifacts(
 		&self,
@@ -66,7 +68,9 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		_job: Uuid,
 		_files: &[crate::external_agent::TransferFile],
 	) -> Result<Value> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 #[async_trait]
@@ -88,7 +92,9 @@ pub trait OperationReconciliationScope: Send {
 		_exchange: Uuid,
 		_records: Vec<Value>,
 	) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn open_external_agent_sign_in(
 		&mut self,
@@ -96,10 +102,14 @@ pub trait OperationReconciliationScope: Send {
 		_job: Uuid,
 		_harness: &str,
 	) -> Result<Uuid> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn close_external_agent_sign_in(&mut self, _request: Uuid, _done: bool) -> Result<()> {
-		Err(crate::Error::Forbidden)
+		Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn external_agent_sign_in_declined(&mut self, _request: Uuid) -> Result<bool> {
 		Ok(false)

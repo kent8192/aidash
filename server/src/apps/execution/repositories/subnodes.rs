@@ -26,11 +26,16 @@ pub(crate) async fn require_writable(
 		.lock(LockType::Share)
 		.build(PostgresQueryBuilder);
 	if let Some(row) = tx.fetch_optional(&sql, convert_values(values)).await? {
-		let state: String = QueryRow::from_backend_row(row)
-			.get("state")
-			.ok_or(crate::Error::Forbidden)?;
+		let state: String =
+			QueryRow::from_backend_row(row)
+				.get("state")
+				.ok_or(crate::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		if state != "active" {
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	Ok(())
@@ -183,8 +188,12 @@ impl EndScope for NativeCascade<'_> {
 		rows.into_iter()
 			.map(|row| {
 				let row = QueryRow::from_backend_row(row);
-				let id = row.get("id").ok_or(crate::Error::Forbidden)?;
-				let thread = row.get("thread_id").ok_or(crate::Error::Forbidden)?;
+				let id = row.get("id").ok_or(crate::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
+				let thread = row.get("thread_id").ok_or(crate::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 				Ok((SubnodeId(id), thread))
 			})
 			.collect()
@@ -311,9 +320,12 @@ impl EndScope for NativeCascade<'_> {
 			.ok_or_else(|| {
 				aidash_application::Error::Conflict("member Run is already terminal".into())
 			})?;
-		let thread: Uuid = QueryRow::from_backend_row(row)
-			.get("thread_id")
-			.ok_or(crate::Error::Forbidden)?;
+		let thread: Uuid =
+			QueryRow::from_backend_row(row)
+				.get("thread_id")
+				.ok_or(crate::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 		crate::apps::execution::models::HumanRequest::close_for_run(self.tx, run).await?;
 		crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
 			self.tx,

@@ -307,7 +307,7 @@ pub async fn describe(
 	}
 	if attachment.uploaded_by != scope.principal() {
 		return Err(if attachment.message_id.is_some() {
-			Error::Forbidden
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
 		} else {
 			Error::NotFound("attachment unavailable".into())
 		});

@@ -101,19 +101,25 @@ pub(crate) async fn installation<E: OrmExecutor>(
 	projection: &Projection,
 ) -> Result<()> {
 	if projection.contract != 1 {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let row = InstalledPackage::objects()
 		.filter(InstalledPackage::field_key().eq(projection.installation.clone()))
 		.all_with_db(db)
 		.await?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let installed: Installation = serde_json::from_value(row.document.0)?;
 	if installed.tenant != projection.tenant
 		|| installed.active_revision != Some(projection.revision)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let row = InstalledRevision::objects()
 		.filter(
@@ -123,7 +129,9 @@ pub(crate) async fn installation<E: OrmExecutor>(
 		.all_with_db(db)
 		.await?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let revision: Revision = serde_json::from_value(row.document.0)?;
 	let approved = AuthorizationCatalog::objects()
 		.filter(AuthorizationCatalog::field_tenant().eq(projection.tenant.clone()))
@@ -133,7 +141,9 @@ pub(crate) async fn installation<E: OrmExecutor>(
 		.all_with_db(db)
 		.await?;
 	if approved.is_empty() {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }
@@ -164,7 +174,9 @@ pub(crate) async fn installation_executor(
 		.build(PostgresQueryBuilder);
 	tx.execute(&sql, vec![]).await?;
 	if projection.contract != 1 {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	// Validation is read-only. Shared row leases fence activation changes while
 	// allowing a Host operation's inherited transaction to recheck the same
@@ -179,7 +191,9 @@ pub(crate) async fn installation_executor(
 		QueryRow::from_backend_row(
 			tx.fetch_optional(&sql, convert_values(values))
 				.await?
-				.ok_or(Error::Forbidden)?,
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?,
 		)
 		.data,
 	)?;
@@ -187,7 +201,9 @@ pub(crate) async fn installation_executor(
 	if installed.tenant != projection.tenant
 		|| installed.active_revision != Some(projection.revision)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let row = InstalledRevision::objects()
 		.filter(
@@ -198,7 +214,9 @@ pub(crate) async fn installation_executor(
 		.await
 		.map_err(FrameworkError::from)?
 		.pop()
-		.ok_or(Error::Forbidden)?;
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let revision: Revision = serde_json::from_value(row.document.0)?;
 	let (sql, values) = Query::select()
 		.column(ColumnRef::Asterisk)
@@ -214,7 +232,9 @@ pub(crate) async fn installation_executor(
 		.await?
 		.is_none()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }
@@ -304,7 +324,7 @@ pub(crate) async fn check_task_model(
 				result => result,
 			}
 		}
-		Err(Error::Forbidden | Error::AuthorityRefused(_)) => Err(TaskModelUnusable {
+		Err(Error::Forbidden(_) | Error::AuthorityRefused(_)) => Err(TaskModelUnusable {
 			reasons: vec!["The current authority cannot use this model".into()],
 		}
 		.into()),
@@ -397,7 +417,9 @@ async fn authorized_mode(
 	let root = [snapshot.agent.local()];
 	for definition in &snapshot.definitions {
 		if definition.identity.registry_deployment != node {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if aidash_domain::registry::bindings::sources::is_selection_decider(&definition.definition)
 		{
@@ -502,7 +524,9 @@ pub(crate) async fn system_definition(
 		return Ok(definition);
 	}
 	let entry = crate::bootstrap::system_declaration(node, &reference.id, &reference.version)?
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	crate::apps::registry::models::transaction_records::definition(
 		tx,
 		&reference.id,

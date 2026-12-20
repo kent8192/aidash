@@ -64,7 +64,9 @@ impl Store {
 				"A Task can record at most 64 Outside Versions".into(),
 			));
 		}
-		let mut notes = current.ok_or(Error::Forbidden)?;
+		let mut notes = current.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 		notes.insert(key.to_owned(), input.clone());
 		native::query(
 			&Query::update()

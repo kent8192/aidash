@@ -584,7 +584,9 @@ pub(crate) async fn persist_grant_in(
 			.await?
 			.is_none()
 		{
-			return Err(crate::Error::Forbidden);
+			return Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	let (sql, values) = Query::insert()

@@ -201,7 +201,9 @@ impl<'a> Claim<'a> {
 			.lock_behavior(LockBehavior::Nowait)
 			.to_owned();
 		if db::rows::<Value>(tx, &drive).await?.is_empty() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		self.require(tx).await?;
 		let query = db::select("core_blobs", &self.job.tenant)

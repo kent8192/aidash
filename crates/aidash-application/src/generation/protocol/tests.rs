@@ -312,7 +312,7 @@ impl Lease {
 			state.charges += usize::from(self.reserved);
 		} else {
 			state.rollbacks += 1;
-			state.denials += usize::from(matches!(result, Err(Error::Forbidden)));
+			state.denials += usize::from(matches!(result, Err(Error::Forbidden(_))));
 		}
 		result
 	}
@@ -339,7 +339,9 @@ impl GenerationProtocolLease for Lease {
 		assert_eq!(grant, self.description.grant_id);
 		self.world.point("semantic.sources").await?;
 		match self.world.0.lock().unwrap().sources {
-			Some("revoked") => Err(Error::Forbidden),
+			Some("revoked") => Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)),
 			Some("changed") => Err(Error::RemoteSemantic(Failure::Invalidated)),
 			_ => Ok(()),
 		}
@@ -580,7 +582,7 @@ fn each_inference_binding_change_is_forbidden(world: World, #[case] changed: &st
 	}
 	assert!(matches!(
 		exact_provider(&state.description, &usage),
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 }
 #[rstest]
@@ -599,13 +601,13 @@ fn semantic_provider_must_match_every_pin_and_dispatcher(world: World, #[case] p
 	usage.provider.digest = "wrong".into();
 	assert!(matches!(
 		exact_provider(&state.description, &usage),
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	usage.provider = (**embedding).clone();
 	usage.dispatcher_node = "aidash://other".into();
 	assert!(matches!(
 		exact_provider(&state.description, &usage),
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 }
 #[rstest]
@@ -678,7 +680,7 @@ async fn embedding_body_mismatch_rolls_back_before_local_charge(world: World, #[
 	}
 	assert!(matches!(
 		reserve(&world, "aidash://home", input).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(world.events(), ["leaf", "lease.finish"]);
 	let state = world.0.lock().unwrap();
@@ -699,7 +701,7 @@ async fn rejected_binding_or_peer_never_charges(world: World, #[case] rejected: 
 	}
 	assert!(matches!(
 		reserve(&world, "aidash://executor", world.input()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.charges, state.denials), (0, 0, 1));
@@ -728,7 +730,7 @@ async fn reservation_failures_preserve_adapter_errors_and_no_charge(
 async fn wrong_authenticated_dispatcher_is_rejected_before_authority_lookup(world: World) {
 	assert!(matches!(
 		reserve(&world, "aidash://other", world.input()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(world.events(), Vec::<String>::new());
 }
@@ -786,7 +788,7 @@ async fn changed_dispatch_binding_never_passes_verification(world: World, #[case
 	}
 	assert!(matches!(
 		verify(&world, &world, &world, "aidash://home", world.input()).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.denials, state.charges), (0, 1, 0));
@@ -877,7 +879,7 @@ async fn unproven_home_or_lost_worker_authority_durably_aborts_before_charge(
 	let result = admit_fixture(&world).await;
 	assert!(matches!(
 		result,
-		Err(Error::Forbidden) | Err(Error::RemoteSemantic(Failure::ProviderContract))
+		Err(Error::Forbidden(_)) | Err(Error::RemoteSemantic(Failure::ProviderContract))
 	));
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.charges), (0, 0));
@@ -1012,7 +1014,7 @@ async fn the_home_refuses_a_foreign_citation_or_revoked_grant(
 	let input = reuse_input(&world);
 	assert!(matches!(
 		reserve(&world, "aidash://executor", input).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_refused_before_the_peer(&world);
 }
@@ -1081,7 +1083,7 @@ async fn the_executing_peer_refuses_a_foreign_citation(
 	let input = reuse_input(&world);
 	assert!(matches!(
 		verify(&world, &world, &world, "aidash://home", input).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	let state = world.0.lock().unwrap();
 	assert_eq!((state.active, state.denials), (0, 1));

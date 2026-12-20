@@ -21,7 +21,9 @@ impl BindingCatalog for Catalog {
 			.ok_or_else(|| aidash_application::Error::NotFound(reference.id.clone()))
 	}
 	async fn installation(&mut self, _: &Projection) -> Result<()> {
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn source(&mut self, _: &Entry) -> Result<()> {
 		Ok(())

@@ -298,7 +298,9 @@ impl CatalogScope for Authority {
 		assert_eq!((&*resource.tenant, &*resource.id), ("tenant", "embedding"));
 		point(&self.0, format!("catalog.require:{action}")).await?;
 		if self.0.0.lock().unwrap().denied.as_deref() == Some(action) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -586,7 +588,7 @@ async fn rejected_authority_or_provider_pins_never_charge_ancestors(
 			matches!(result,Err(Error::Invalid(message)) if message=="generated semantic memory requires an approved embedding provider")
 		);
 	} else {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::Forbidden(_))));
 	}
 	let optional = authorize_for_search(
 		&mut Authority(world.clone()),
@@ -604,7 +606,7 @@ async fn rejected_authority_or_provider_pins_never_charge_ancestors(
 	) {
 		assert!(matches!(optional, Err(Error::SemanticUnavailable)));
 	} else {
-		assert!(matches!(optional, Err(Error::Forbidden)));
+		assert!(matches!(optional, Err(Error::Forbidden(_))));
 	}
 	assert_empty(&world);
 	assert!(

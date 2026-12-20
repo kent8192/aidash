@@ -73,10 +73,14 @@ pub async fn list(
 ) -> Result<Vec<ProfileSummary>> {
 	// Profiles are Tenant content: only a Subject lists them (#484).
 	let Principal::Subject { tenant, .. } = repository.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	if query.tenant.as_deref().is_some_and(|value| value != tenant) {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let draft_id = query
 		.draft_id
@@ -120,7 +124,11 @@ pub async fn administered(
 ) -> Result<Vec<TestProfile>> {
 	match repository.principal() {
 		Principal::Subject { tenant: own, .. } if own == tenant => {}
-		_ => return Err(Error::Forbidden),
+		_ => {
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
+		}
 	}
 	if after
 		.as_ref()
@@ -141,7 +149,11 @@ pub async fn put(
 	// `workbench.test_profile.update`, which the repository checks with the write.
 	match repository.principal() {
 		Principal::Subject { tenant: own, .. } if own == tenant => {}
-		_ => return Err(Error::Forbidden),
+		_ => {
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
+		}
 	}
 	if tenant.trim().is_empty() || id.trim().is_empty() || id.len() > 100 || input.rules.len() > 32
 	{

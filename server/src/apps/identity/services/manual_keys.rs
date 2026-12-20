@@ -49,7 +49,7 @@ impl ManualKeys {
 		let f = &self.runtime;
 		match actor {
 			// Registration records are Tenant administration (#484, ADR 0102).
-			Actor::DeploymentAdministrator => Err(Error::Forbidden),
+			Actor::DeploymentAdministrator => Err(Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)),
 			actor => TenantAdministrations { runtime: f.clone() }.run(actor, origin, &tenant, async |administrator| {
 				f.store.control_pool.atomic(&administrator.scope()?, async |tx| {
 					let snapshot = administrator.lock(tx, false).await?;

@@ -73,25 +73,55 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 				})
 		}
 		"run_message_terminal_transition" => {
-			let shape: &[&str] =
-				if let Some(reason) = saved_failure.and_then(|target| target.reason()) {
-					if data["reason"] != reason {
-						return false;
-					}
-					&[
-						"revision",
-						"status",
-						"run_id",
-						"keys",
-						"through_seq",
-						"reason",
-					]
-				} else {
-					&["revision", "status", "run_id", "keys", "through_seq"]
-				};
+			let is_v3 = data.get("settlement_version").is_some();
+			let has_reason = saved_failure.and_then(|target| target.reason()).is_some();
+			if let Some(reason) = saved_failure.and_then(|target| target.reason())
+				&& data["reason"] != reason
+			{
+				return false;
+			}
+			let shape: &[&str] = match (is_v3, has_reason) {
+				(true, true) => &[
+					"revision",
+					"status",
+					"run_id",
+					"keys",
+					"through_seq",
+					"reason",
+					"settlement_version",
+					"settlement",
+				],
+				(true, false) => &[
+					"revision",
+					"status",
+					"run_id",
+					"keys",
+					"through_seq",
+					"settlement_version",
+					"settlement",
+				],
+				(false, true) => &[
+					"revision",
+					"status",
+					"run_id",
+					"keys",
+					"through_seq",
+					"reason",
+				],
+				(false, false) => &["revision", "status", "run_id", "keys", "through_seq"],
+			};
+			let settlement_ok = if is_v3 {
+				data["settlement_version"] == 3
+					&& terminal.is_some_and(|target| {
+						verify_frozen_settlement(raw, &data["settlement"], Some(target))
+					})
+			} else {
+				true
+			};
 			original_run
 				&& keys_only(shape)
 				&& terminal.is_some_and(|target| data["status"] == json!(target))
+				&& settlement_ok
 				&& data["keys"] == json!([])
 				&& data["through_seq"].as_i64()
 					== Some(inputs.iter().map(|input| input.seq).max().unwrap_or(0))
@@ -102,27 +132,49 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 				&& finalizing.is_some_and(|(tool, _)| {
 					let saved = &tool.abandoning;
 					let abandon_ids: Vec<_> = saved.iter().map(|task| task.id).collect();
-					let shape: &[&str] = if saved.is_empty() {
-						&[
+					let version = data["settlement_version"].as_u64();
+					let shape: &[&str] = match (version, saved.is_empty()) {
+						(Some(2), true) => &[
 							"run_id",
 							"through_seq",
 							"key",
 							"completion",
 							"settlement_version",
-						]
-					} else {
-						&[
+						],
+						(Some(2), false) => &[
 							"run_id",
 							"through_seq",
 							"key",
 							"completion",
 							"settlement_version",
 							"abandon",
-						]
+						],
+						(Some(3), true) => &[
+							"run_id",
+							"through_seq",
+							"key",
+							"completion",
+							"settlement_version",
+							"settlement",
+						],
+						(Some(3), false) => &[
+							"run_id",
+							"through_seq",
+							"key",
+							"completion",
+							"settlement_version",
+							"settlement",
+							"abandon",
+						],
+						_ => return false,
+					};
+					let settlement_ok = if version == Some(3) {
+						verify_frozen_settlement(raw, &data["settlement"], None)
+					} else {
+						true
 					};
 					keys_only(shape)
-						&& data["settlement_version"] == 2
-						&& (saved.is_empty() || data["abandon"] == json!(abandon_ids))
+						&& settlement_ok && (saved.is_empty() || data["abandon"] == json!(abandon_ids))
 						&& data["key"] == json!(completion_key)
 						&& data["through_seq"].as_i64() == Some(tool.included_input_seq)
 						&& completion.is_some_and(|saved| saved == &data["completion"])
@@ -134,6 +186,48 @@ pub fn allows(raw: &RawRun, inputs: &[RunInput], operation: &str, data: &Value) 
 			keys_only(&[]) && (!inputs.is_empty() || terminal.is_some() || finalizing.is_some())
 		}
 		_ => false,
+	}
+}
+
+/// Verify a Federation v3 frozen [`crate::settlement::SettlementRecord`] payload.
+///
+/// When `raw.context["final_settlement"]` is recorded, the callback payload must
+/// match it verbatim so frozen `unrecorded_calls` and outcome details cannot
+/// drift across retries.
+fn verify_frozen_settlement(
+	raw: &RawRun,
+	value: &Value,
+	expected_status: Option<TaskStatus>,
+) -> bool {
+	let Ok(record) = serde_json::from_value::<crate::settlement::SettlementRecord>(value.clone())
+	else {
+		return false;
+	};
+	let crate::settlement::SettlementOutcome::RunAttempt {
+		task_id, run_id, ..
+	} = record.outcome()
+	else {
+		return false;
+	};
+	if *run_id != raw.metadata.id || *task_id != raw.metadata.task_id {
+		return false;
+	}
+	if let Some(expected_status) = expected_status {
+		let Ok(transition) = crate::settlement::TerminalTransition::from_settlement(record) else {
+			return false;
+		};
+		let crate::settlement::TerminalTargetState::RunAndTask { task_status, .. } =
+			transition.next_state()
+		else {
+			return false;
+		};
+		if task_status != expected_status {
+			return false;
+		}
+	}
+	match raw.context.get("final_settlement") {
+		Some(frozen) => frozen == value,
+		None => true,
 	}
 }
 
@@ -308,5 +402,143 @@ mod tests {
 		let raw = finalizing_run("Done.", vec![task(5)]);
 		assert!(raw.pending.to_string().contains("abandoning"));
 		assert_eq!(raw.pending["requires"], json!(["unassigned_abandonment"]));
+	}
+
+	fn sample_settlement(
+		task_id: Uuid,
+		run_id: Uuid,
+		disposition: crate::settlement::RunDisposition,
+		unrecorded_calls: Vec<crate::settlement::UnrecordedCallRecord>,
+	) -> crate::settlement::SettlementRecord {
+		crate::settlement::SettlementRecord::new(
+			crate::settlement::SettlementId::from_uuid(Uuid::from_u128(10)),
+			crate::settlement::SettlementOutcome::RunAttempt {
+				task_id,
+				run_id,
+				attempt_id: crate::settlement::AttemptId::from_uuid(Uuid::from_u128(11)),
+				disposition,
+			},
+			vec![],
+			vec![],
+			unrecorded_calls,
+			None,
+			"2030-01-01T00:00:00Z".parse().unwrap(),
+		)
+		.unwrap()
+	}
+
+	#[test]
+	fn settlement_v3_verifies_frozen_record_and_unrecorded_calls_on_completion() {
+		let mut raw = finalizing_run("Done.", vec![]);
+		let call = crate::settlement::UnrecordedCallRecord {
+			invocation_id: Uuid::from_u128(42),
+			tool: "workspace_write".into(),
+			moved_on: false,
+		};
+		let frozen = sample_settlement(
+			Uuid::from_u128(2),
+			Uuid::from_u128(1),
+			crate::settlement::RunDisposition::Completed { verdict_ref: None },
+			vec![call.clone()],
+		);
+		raw.context["final_settlement"] = json!(frozen);
+		let mut data = completion("Done.", None);
+		data["settlement_version"] = json!(3);
+		data["settlement"] = json!(frozen);
+		assert!(allows(&raw, &[], "run_message_complete", &data));
+
+		// Dropping or mutating frozen unrecorded_calls must be rejected.
+		let tampered = sample_settlement(
+			Uuid::from_u128(2),
+			Uuid::from_u128(1),
+			crate::settlement::RunDisposition::Completed { verdict_ref: None },
+			vec![],
+		);
+		let mut tampered_data = data.clone();
+		tampered_data["settlement"] = json!(tampered);
+		assert!(!allows(&raw, &[], "run_message_complete", &tampered_data));
+
+		// Unsupported settlement version is rejected.
+		let mut v4_data = data;
+		v4_data["settlement_version"] = json!(4);
+		assert!(!allows(&raw, &[], "run_message_complete", &v4_data));
+	}
+
+	#[test]
+	fn settlement_v3_verifies_frozen_record_on_terminal_failure_callback() {
+		let run = Uuid::from_u128(1);
+		let task = Uuid::from_u128(2);
+		let pending = crate::run_state::encode(
+			&RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+				target: FailureTarget::Failed,
+				wake_at: "2030-01-01T00:00:00Z".parse().unwrap(),
+				last_delivery_error: Some("retry delivery".into()),
+			})),
+			&RecoveryState::default(),
+		)
+		.unwrap();
+		let frozen = sample_settlement(
+			task,
+			run,
+			crate::settlement::RunDisposition::Failed {
+				failure: crate::settlement::BoundaryFailure::Provider(
+					crate::settlement::ProviderFailureCode::SummaryStageRejected,
+				),
+			},
+			vec![crate::settlement::UnrecordedCallRecord {
+				invocation_id: Uuid::from_u128(99),
+				tool: "shell".into(),
+				moved_on: false,
+			}],
+		);
+		let raw: RawRun = serde_json::from_value(json!({
+			"id":run,"task_id":task,"thread_id":Uuid::from_u128(3),
+			"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa",
+			"agent_id":"producer","agent_version":"1","phase":"WAITING","control":"CANCELLED",
+			"step":3,"revision":7,"observed_input_seq":0,"ledger_worker_ready":true,"error":"saved failure",
+			"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z",
+			"context":{"final_settlement": frozen},"pending":pending
+		}))
+		.unwrap();
+		let data = json!({
+			"revision": 4,
+			"status": TaskStatus::Failed,
+			"run_id": run,
+			"keys": [],
+			"through_seq": 0,
+			"settlement_version": 3,
+			"settlement": frozen,
+		});
+		assert!(allows(&raw, &[], "run_message_terminal_transition", &data));
+
+		// Mismatched terminal status is rejected.
+		let mut wrong_status = data.clone();
+		wrong_status["status"] = json!(TaskStatus::Cancelled);
+		assert!(!allows(
+			&raw,
+			&[],
+			"run_message_terminal_transition",
+			&wrong_status
+		));
+
+		// Mutating frozen unrecorded_calls is rejected.
+		let without_call = sample_settlement(
+			task,
+			run,
+			crate::settlement::RunDisposition::Failed {
+				failure: crate::settlement::BoundaryFailure::Provider(
+					crate::settlement::ProviderFailureCode::SummaryStageRejected,
+				),
+			},
+			vec![],
+		);
+		let mut tampered = data;
+		tampered["settlement"] = json!(without_call);
+		assert!(!allows(
+			&raw,
+			&[],
+			"run_message_terminal_transition",
+			&tampered
+		));
 	}
 }

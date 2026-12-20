@@ -108,7 +108,9 @@ pub(super) async fn lookup(store: &Store, token: &str) -> Result<EgressCredentia
 					&& (r.phase != RunPhase::Completed || kind == RUN)
 			});
 		if !active {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	if row.kind == PREPARATION {
@@ -121,7 +123,9 @@ pub(super) async fn lookup(store: &Store, token: &str) -> Result<EgressCredentia
 			.await
 			.map_err(reinhardt::core::exception::Error::from)?;
 		if active.is_empty() {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 	}
 	tx.commit().await?;

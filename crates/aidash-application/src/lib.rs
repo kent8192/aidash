@@ -38,6 +38,7 @@ pub mod research;
 pub mod route_refusal;
 pub mod safety_stop;
 pub mod scratch;
+pub mod settlement_mappers;
 pub mod site_signins;
 pub mod subnode_journal;
 pub mod tenancy;
@@ -121,7 +122,7 @@ pub enum Error {
 	#[error("unauthorized")]
 	Unauthorized,
 	#[error("forbidden")]
-	Forbidden,
+	Forbidden(aidash_domain::settlement::ForbiddenReason),
 	#[error("SCRATCH_ACCESS_DENIED: {0}")]
 	ScratchAccessDenied(&'static str),
 	/// The Run's authority refused a tool call; it pauses naming the tool and

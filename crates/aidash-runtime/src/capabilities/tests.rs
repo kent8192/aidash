@@ -30,16 +30,22 @@ impl OperationReconciliationRepository for Repository {
 	fn health_profile(
 		&self,
 	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn snapshot(&self, _: Uuid) -> Result<Snapshot> {
 		Err(Error::Unavailable("fixture has no operations".into()))
 	}
 	async fn begin(&self, _: &Snapshot) -> Result<Box<dyn OperationReconciliationScope + '_>> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn withdraw(&self, _: &Snapshot) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 #[async_trait]
@@ -49,7 +55,9 @@ impl OperationProcessingRepository for Repository {
 		_: &Receipt,
 	) -> Result<Box<dyn aidash_application::ports::capabilities::processing::ReceiptOutputScope + '_>>
 	{
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 
 	async fn active_operations(&self) -> Result<Vec<Uuid>> {
@@ -67,19 +75,27 @@ impl OperationProcessingRepository for Repository {
 		Ok(vec![])
 	}
 	async fn mark_acknowledged(&self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn storage_blocked(&self, _: Uuid, _: Value) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn runner_request(&self, _: &str, _: &str, _: Option<Value>) -> Result<Value> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 #[async_trait]
 impl RunnerTransport for Repository {
 	async fn request(&self, _: &str, _: &str, _: Option<&Value>) -> Result<Value> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 #[rstest]
@@ -158,19 +174,29 @@ impl ReadRecheckRepository for StuckRechecks {
 		std::future::pending().await
 	}
 	async fn check(&self, _: Target) -> Result<Outcome> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn stop_refused(&self, _: Target) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn withhold(&self, _: Uuid) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn serve_again(&self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn stop_unconfirmed(&self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }
 
@@ -212,18 +238,28 @@ impl ReadRecheckRepository for Repository {
 		Ok(vec![])
 	}
 	async fn check(&self, _: Target) -> Result<Outcome> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn stop_refused(&self, _: Target) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn withhold(&self, _: Uuid) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn serve_again(&self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn stop_unconfirmed(&self, _: Uuid) -> Result<()> {
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 }

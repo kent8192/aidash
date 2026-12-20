@@ -77,7 +77,9 @@ pub(crate) async fn frame(
 		};
 		storage::credential_current(&mut access).await?;
 		let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-		sender.try_send(payload).map_err(|_| Error::Forbidden)?;
+		sender.try_send(payload).map_err(|_| {
+			Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+		})?;
 		// Commit the bounded insertion while revocation remains blocked.
 		Ok(receiver.try_recv().ok())
 	}

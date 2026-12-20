@@ -605,7 +605,7 @@ async fn thread_task_execution_and_completion_message_commit_together_once(
 					&share_for(&a.f, &fresh, &b.address).await
 				)
 				.await,
-				Err(aidash_server::Error::Forbidden)
+				Err(aidash_server::Error::Forbidden(_))
 			),
 			"retiring the queue must not restore old Run authority"
 		);

@@ -124,7 +124,9 @@ impl BindingCatalog for Catalog {
 	}
 	async fn installation(&mut self, _: &aidash_domain::registry::Projection) -> Result<()> {
 		if self.reject_installations {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(())
 		}
@@ -1024,7 +1026,7 @@ async fn root_installation_and_unselected_recursive_bundle_members_are_checked()
 	catalog.reject_installations = true;
 	assert!(matches!(
 		resolve(&mut catalog, &providers(), reference("agent"), &root, false).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	catalog.reject_installations = false;
 	let first = catalog.bundle("cycle-first", vec![reference("cycle-second")]);
@@ -1529,7 +1531,9 @@ impl BindingAuthority for Live {
 		if self.authorized.load(Ordering::SeqCst) {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		}
 	}
 }

@@ -1162,7 +1162,7 @@ async fn an_import_keeps_one_immutable_copy_per_digest_and_only_for_a_caller_who
 	)
 	.await;
 	// Assert: a subject without registry.create causes no fetch and stores nothing.
-	assert!(matches!(denied, Err(aidash_server::Error::Forbidden)));
+	assert!(matches!(denied, Err(aidash_server::Error::Forbidden(_))));
 	assert_eq!(denied_calls, 0);
 	// The import returns the reference the Agent definition pins.
 	let first = first.unwrap();
@@ -1465,7 +1465,7 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	)
 	.await;
 	assert!(
-		matches!(&denied, Err(aidash_server::Error::Forbidden)),
+		matches!(&denied, Err(aidash_server::Error::Forbidden(_))),
 		"expected Personal Library ownership denial; actual={denied:?}; error_display={}",
 		denied
 			.as_ref()
@@ -1590,7 +1590,7 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 		&reference,
 	)
 	.await;
-	assert!(matches!(denied, Err(aidash_server::Error::Forbidden)));
+	assert!(matches!(denied, Err(aidash_server::Error::Forbidden(_))));
 	let mut new_version = serde_json::to_value(&entry).unwrap();
 	new_version["version"] = json!("2.0.0");
 	let (status, body) = register(&acme, &new_version).await;
@@ -1637,7 +1637,7 @@ async fn marketplace_copy_is_local_and_recall_survives_disconnect(
 	)
 	.await;
 	assert!(
-		matches!(rejected, Err(aidash_server::Error::Forbidden)),
+		matches!(rejected, Err(aidash_server::Error::Forbidden(_))),
 		"{rejected:?}"
 	);
 	let runs = runtime.store.runs(&scope).await.unwrap();

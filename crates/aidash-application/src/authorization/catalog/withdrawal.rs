@@ -33,7 +33,9 @@ pub async fn impact(
 		.await?
 		.ok_or_else(|| Error::NotFound("registry entry".into()))?;
 	if !scope.can_approve(&entry).await? {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let node = scope.node().deployment.as_str().to_owned();
 	let mut definitions = BTreeMap::new();

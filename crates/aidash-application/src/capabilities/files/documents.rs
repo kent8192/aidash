@@ -25,7 +25,11 @@ impl Convert {
 		let action = match operation {
 			"document_read" => "read",
 			"document_create" => "create",
-			_ => return Err(Error::Forbidden),
+			_ => {
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
+			}
 		};
 		// POSIX quoting preserves paths containing spaces, apostrophes and shell metacharacters.
 		let quote = |path: &str| format!("'{}'", path.replace('\'', "'\\''"));

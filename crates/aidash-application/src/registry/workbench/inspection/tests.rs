@@ -79,7 +79,7 @@ async fn inspection_requires_current_identity_and_exact_agent_version_policy(
 	.await;
 	assert_eq!(result.is_ok(), allowed);
 	if !allowed {
-		assert!(matches!(result, Err(Error::Forbidden)));
+		assert!(matches!(result, Err(Error::Forbidden(_))));
 	}
 	assert_eq!(scope.calls, vec!["identity", "policy"]);
 }
@@ -99,6 +99,6 @@ async fn a_deployment_administrator_inspects_no_agent_version() {
 		},
 	)
 	.await;
-	assert!(matches!(result, Err(Error::Forbidden)));
+	assert!(matches!(result, Err(Error::Forbidden(_))));
 	assert!(scope.calls.is_empty());
 }

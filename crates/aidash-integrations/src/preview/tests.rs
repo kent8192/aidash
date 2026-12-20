@@ -46,7 +46,9 @@ impl Authority for Fake {
 	}
 	async fn view(&self, _: &str, _: &str, _: &str) -> aidash_application::Result<Page> {
 		if self.revoked {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		self.page
 			.clone()
@@ -265,10 +267,14 @@ struct LiveAuthority {
 #[async_trait]
 impl Authority for LiveAuthority {
 	async fn exchange(&self, _: &str, _: &str) -> aidash_application::Result<Exchange> {
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn view(&self, _: &str, _: &str, _: &str) -> aidash_application::Result<Page> {
-		Err(aidash_application::Error::Forbidden)
+		Err(aidash_application::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))
 	}
 	async fn live(
 		&self,
@@ -281,7 +287,9 @@ impl Authority for LiveAuthority {
 		let now = tokio::time::Instant::now();
 		let mut last = self.last_activity.lock().unwrap();
 		if now.duration_since(*last) >= Duration::from_secs(15 * 60) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if activity {
 			*last = now;
@@ -293,7 +301,9 @@ impl Authority for LiveAuthority {
 			self.calls.lock().unwrap().push(now);
 		}
 		if self.revoked.load(std::sync::atomic::Ordering::Relaxed) {
-			Err(aidash_application::Error::Forbidden)
+			Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		} else {
 			Ok(Some(self.proxy.clone()))
 		}

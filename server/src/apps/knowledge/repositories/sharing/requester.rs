@@ -87,7 +87,7 @@ pub(crate) async fn may_read(
 	};
 	match crate::authorization::identity::require_live_subject(&mut **tx, &policy, &subject).await {
 		Ok(()) => {}
-		Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+		Err(Error::Forbidden(_) | Error::NotFound(_)) => return Ok(false),
 		Err(error) => return Err(error),
 	}
 	let Some(owner) = locked_thread_owner(tx, tenant, source.thread, &subject).await? else {

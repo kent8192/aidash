@@ -252,7 +252,9 @@ impl AuthorizationCredential {
 			|| parent_row.issued_by == "dashboard-oidc"
 			|| parent_row.subject != subject
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let now = super::dashboard_administration::database_time(tx).await?;
 		if parent_row.revoked_at.is_some() || parent_row.expires_at <= now {
@@ -345,7 +347,9 @@ impl AuthorizationCredential {
 		mapping: Option<Uuid>,
 	) -> Result<Credential> {
 		if aidash_domain::identity::tenant_administration::is_builtin_agent_subject(subject) {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		authority_control(tx).await?;
 		let (sql, values) = Query::select()
@@ -497,7 +501,9 @@ impl AuthorizationCredential {
 			.await?
 		{
 			return if issued_through.is_some() {
-				Err(Error::Forbidden)
+				Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))
 			} else {
 				Ok(())
 			};
@@ -521,7 +527,9 @@ impl AuthorizationCredential {
 			}
 			let mapping_tenant: String = mapping.get("tenant").map_err(FrameworkError::from)?;
 			if mapping_tenant != tenant {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let identity: Uuid = mapping.get("identity_id").map_err(FrameworkError::from)?;
 			let (sql, values) = Query::select()
@@ -535,7 +543,9 @@ impl AuthorizationCredential {
 			let identity = tx
 				.fetch_optional(&sql, convert_values(values))
 				.await?
-				.ok_or(Error::Forbidden)?;
+				.ok_or(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				))?;
 			let identity = QueryRow::from_backend_row(identity).data;
 			let disabled: Option<DateTime<Utc>> =
 				serde_json::from_value(identity["disabled_at"].clone())?;

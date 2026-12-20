@@ -67,7 +67,9 @@ pub async fn media_routes(scope: &dyn Definitions, run: &RunMetadata) -> Result<
 			Some(d.identity.local()) == agent.model
 				&& d.identity.registry_deployment == snapshot.agent.registry_deployment
 		})
-		.ok_or(crate::Error::Forbidden)?
+		.ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?
 		.definition
 		.clone();
 	let model: ModelConfig = ModelConfig::from_stored(entry.config)?;

@@ -68,7 +68,9 @@ impl NativeHome {
 	fn tenancy(&self) -> crate::Result<TenancyScope> {
 		match &self.actor {
 			Some(Actor::Subject(identity)) => identity.tenancy(),
-			Some(Actor::DeploymentAdministrator) => Err(crate::Error::Forbidden),
+			Some(Actor::DeploymentAdministrator) => Err(crate::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)),
 			None => Ok(TenancyScope::Deployment(
 				aidash_application::tenancy::DeploymentScopeReason::FederationInbound,
 			)),
@@ -113,12 +115,16 @@ impl HomeGenerationRepository for NativeHome {
 			.fetch_optional(f.store.pool.in_scope(&self.tenancy()?))
 			.await?
 		}
-		.ok_or(Error::Forbidden);
+		.ok_or(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 		Ok(row?.into())
 	}
 	async fn begin(&self) -> Result<Box<dyn HomeGenerationScope>> {
 		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		Ok(Box::new(Scope {
 			access: Access::begin(&self.federation.store, identity).await?,
@@ -144,7 +150,9 @@ impl HomeGenerationRepository for NativeHome {
 	}
 	async fn prepare(&self, home: &str, target: &str, id: Uuid) -> Result<Prepared> {
 		let Some(Actor::Subject(identity)) = &self.actor else {
-			return Err(Error::Forbidden.into());
+			return Err(
+				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified).into(),
+			);
 		};
 		let home = aidash_domain::nodes::NodeAddress::parse(home)?;
 		peer::authority_request(
@@ -224,7 +232,9 @@ impl HomeGenerationScope for Scope {
 		crate::bootstrap::run_visibility_scope(&mut self.access)
 			.task_any(id)
 			.await?
-			.ok_or(aidash_application::Error::Forbidden)
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 	}
 	async fn insert(&mut self, intent: &Intent) -> Result<()> {
 		let access = &mut self.access;

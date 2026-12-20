@@ -25,7 +25,9 @@ enum Fault {
 impl Fault {
 	fn error(self) -> Error {
 		match self {
-			Self::Forbidden => Error::Forbidden,
+			Self::Forbidden => {
+				Error::Forbidden(aidash_domain::settlement::ForbiddenReason::Unspecified)
+			}
 			Self::Unauthorized => Error::Unauthorized,
 			Self::Missing => Error::NotFound("admission".into()),
 			Self::Semantic => Error::RemoteSemantic(aidash_domain::semantic::Failure::Unavailable),
@@ -643,7 +645,7 @@ async fn another_nodes_local_reference_never_reads_this_database(mut scope: Scop
 	let foreign = grant("aidash://foreign", 1);
 	assert!(matches!(
 		require_local_target(&foreign, "aidash://local"),
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(!check_local(&mut scope, &foreign).await.unwrap());
 	assert!(scope.calls.is_empty());
@@ -696,7 +698,7 @@ async fn registry_catalog_denial_keeps_the_existing_error_boundary(mut scope: Sc
 	};
 	assert!(matches!(
 		check_local(&mut scope, &reference).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert_eq!(scope.calls.len(), 2);
 }

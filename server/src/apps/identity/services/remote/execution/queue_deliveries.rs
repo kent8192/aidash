@@ -171,7 +171,9 @@ fn decide_digest(command: &DecideCommand) -> String {
 
 fn check_run_binding(run_id: Option<Uuid>, admission_id: Uuid) -> Result<()> {
 	if run_id.is_some_and(|id| id != admission_id) {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(())
 }
@@ -192,7 +194,9 @@ pub(crate) async fn handle(
 	if let Some(subject) = admitted.subject()
 		&& subject != description.source_subject
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let supplied_run = match &parsed {
 		ParsedCommand::Read { run_id, .. } => *run_id,
@@ -202,29 +206,39 @@ pub(crate) async fn handle(
 
 	let binding = super::binding(access, input.grant_id)
 		.await?
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	if binding.admission_id != input.admission_id || binding.task_id != description.task.id {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let task = access.task_read(binding.task_id).await?;
 	let node = admitted.sender.to_string();
 	let agent = &description.inspection.agent;
 	let actor = aidash_domain::agent_subject(&node, &agent.id, &agent.version);
 	if task.owner.as_deref().is_some_and(|saved| saved != actor) {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 
 	let route = description
 		.node_handoff
 		.as_ref()
-		.ok_or(crate::Error::Forbidden)?;
+		.ok_or(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		))?;
 	let id = match &parsed {
 		ParsedCommand::Read { delivery_ref, .. } => *delivery_ref,
 		ParsedCommand::Decide(cmd) => cmd.args.delivery_ref,
 	};
 	if !route.delivery_refs.contains(&id) || route.path.last().is_none_or(|n| n.to_string() != node)
 	{
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	// Do not disclose which tools the Home requested to a caller without
 	// this admission and this delivery in the original handoff.
@@ -293,7 +307,9 @@ pub(crate) async fn handle(
 	};
 
 	if !crate::authorization::remote::live(access, input.grant_id).await? {
-		return Err(crate::Error::Forbidden);
+		return Err(crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	Ok(result)
 }

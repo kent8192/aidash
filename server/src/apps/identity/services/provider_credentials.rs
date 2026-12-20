@@ -96,7 +96,9 @@ impl Management {
 		if let Actor::Subject(identity) = actor
 			&& identity.tenant != tenant
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -127,7 +129,9 @@ impl Management {
 				Ok(Authority(Some(access)))
 			}
 			// Tenant content: the boundary refuses administrators first (#484).
-			Actor::DeploymentAdministrator => Err(Error::Forbidden),
+			Actor::DeploymentAdministrator => Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			)),
 		}
 	}
 	fn actor(actor: &Actor) -> &str {
@@ -341,7 +345,11 @@ impl Management {
 			Actor::Subject(identity) => {
 				Some(NativeAccess::begin(&self.runtime.store, identity).await?)
 			}
-			Actor::DeploymentAdministrator => return Err(Error::Forbidden),
+			Actor::DeploymentAdministrator => {
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
+			}
 		};
 		let mut audit = ListAudit {
 			access,
@@ -357,7 +365,9 @@ impl Management {
 				let (tx, tenant) = audit
 					.access
 					.as_mut()
-					.ok_or(Error::Forbidden)?
+					.ok_or(Error::Forbidden(
+						aidash_domain::settlement::ForbiddenReason::Unspecified,
+					))?
 					.tenant_transaction();
 				let rows = crate::apps::identity::repositories::provider_credentials::list_in(
 					tx,

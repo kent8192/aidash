@@ -36,7 +36,9 @@ pub(crate) async fn issue(
 		units::authorize(lease, template, "memory.participant.create").await?;
 		let principal = lease.saved()?["subject"]
 			.as_str()
-			.ok_or(Error::Forbidden)?
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?
 			.to_owned();
 		native::query(
 			&Query::insert()

@@ -37,7 +37,9 @@ pub async fn lease(
 			.receiver()
 			.is_some_and(|receiver| intent.home_node != receiver)
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let mut scope = repository.begin_saved(&record, exclusive).await?;
 	let result = async {
@@ -47,7 +49,9 @@ pub async fn lease(
 			|| current.subject_chain != record.subject_chain
 			|| current.credential_id != record.credential_id
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		scope.replace_subjects(record.subject_chain);
 		let task = if exclusive {
@@ -56,13 +60,17 @@ pub async fn lease(
 			scope.task(intent.task.id).await?
 		};
 		if task.revision != intent.task.revision || task.status != TaskStatus::Open {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		home_authority(scope.as_mut(), &task, source, &intent.policy_id).await?;
 		if intent.home_node != scope.home_address()
 			|| scope.lineage(repository.node_id()).await? != intent.lineage
 		{
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		Ok(())
 	}
@@ -79,7 +87,9 @@ pub async fn request(
 	input: Input,
 ) -> Result<Prepared> {
 	let Some(Principal::Subject { tenant, subject }) = repository.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	input.validate(repository.node_id())?;
 	let mut home_node = String::new();
@@ -137,7 +147,9 @@ pub async fn request(
 		.prepare(&home_node, &input.node_id, input.id)
 		.await?;
 	if prepared.intent_id != input.id || prepared.node_id != input.node_id {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	if prepared.prepared {
 		let (mut scope, intent) = lease(repository, &input.node_id, input.id, true).await?;
@@ -204,7 +216,9 @@ pub async fn cancel(
 	id: Uuid,
 ) -> Result<bool> {
 	let Some(Principal::Subject { tenant, .. }) = repository.principal() else {
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	};
 	let record = repository.load(id).await?;
 	let intent: Intent = serde_json::from_value(record.binding)?;
@@ -212,7 +226,9 @@ pub async fn cancel(
 		|| record.tenant != *tenant
 		|| Some(record.credential_id) != repository.credential_id()
 	{
-		return Err(Error::Forbidden);
+		return Err(Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified,
+		));
 	}
 	let mut scope = repository.begin().await?;
 	let result = async {

@@ -370,7 +370,7 @@ fn attachment_unavailable(error: &crate::Error) -> bool {
 	matches!(
 		error,
 		crate::Error::NotFound(_)
-			| crate::Error::Forbidden
+			| crate::Error::Forbidden(_)
 			| crate::Error::Unauthorized
 			| crate::Error::AuthorityRefused(_)
 	)
@@ -424,7 +424,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		selection: &aidash_domain::media::DriveFileSelection,
 	) -> Result<(String, aidash_domain::provider::ContentPart)> {
 		if !self.run.is_local(self.store.deployment.as_str()) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if self.lease.is_none() {
 			self.lease = Some(self.access.clone().write_owned().await);
@@ -432,7 +434,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		crate::apps::drives::tools::model_file(self.store, access, selection)
 			.await
 			.map_err(Into::into)
@@ -444,7 +448,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		use aidash_application::{
 			capabilities::files, ports::capabilities::files::FileScopePort as _,
 		};
@@ -476,7 +482,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
 			self.store,
 			access,
@@ -506,7 +514,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		crate::apps::execution::repositories::files::reference_documents::holds_original(
 			access, snapshot, digest,
 		)
@@ -520,7 +530,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		// This Run drew the page under its own file authority; the image is
 		// kept by digest in its Tenant's store (#1168 decision 8).
 		if !self.run.is_local(self.store.deployment.as_str()) {
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		if self.lease.is_none() {
 			self.lease = Some(self.access.clone().write_owned().await);
@@ -528,7 +540,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		if let Some(attachment) = &selection.thread_attachment {
 			if !self
 				.run
@@ -537,7 +551,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				.as_deref()
 				.is_some_and(|snap| snap.supports_thread_attachment_selection())
 			{
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			let record = access
 				.tool_thread_record(
@@ -551,14 +567,18 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				|| record["sha256"] != selection.source_digest
 				|| attachment.expected_digest != selection.source_digest
 			{
-				return Err(aidash_application::Error::Forbidden);
+				return Err(aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 		}
 		// A Drive page is shown only while its source stays visible to the Run.
 		if let Some(entry) = selection.drive_entry
 			&& !crate::apps::drives::repository::source_visible(access, entry).await?
 		{
-			return Err(aidash_application::Error::Forbidden);
+			return Err(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		}
 		let tenant = access.identity.tenant.clone();
 		crate::apps::execution::capabilities::services::extraction::page_image(
@@ -573,7 +593,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let file = self
 			.files
 			.iter()
@@ -606,9 +628,11 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					"OBJECT_INTEGRITY".into(),
 				));
 			}
-			let media_type = metadata["attachment"]["media_type"]
-				.as_str()
-				.ok_or(aidash_application::Error::Forbidden)?;
+			let media_type = metadata["attachment"]["media_type"].as_str().ok_or(
+				aidash_application::Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				),
+			)?;
 			let model = crate::apps::execution::repositories::tools::run_model(self.run)?;
 			let fallback =
 				aidash_application::execution::media::thread_attachment_wav(&model, media_type)?;
@@ -658,7 +682,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		let access = self
 			.lease
 			.as_mut()
-			.ok_or(aidash_application::Error::Forbidden)?;
+			.ok_or(aidash_application::Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		let thread = self.run.thread_id;
 		let query = Query::select()
 			.columns(
@@ -751,7 +777,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				Ok(bytes) => bytes,
 				Err(
 					aidash_application::Error::NotFound(_)
-					| aidash_application::Error::Forbidden
+					| aidash_application::Error::Forbidden(_)
 					| aidash_application::Error::Unauthorized
 					| aidash_application::Error::AuthorityRefused(_),
 				) => return Ok(None),
@@ -785,7 +811,9 @@ mod tests {
 	#[test]
 	fn missing_or_revoked_attachment_is_unavailable_but_corruption_is_an_error() {
 		assert!(attachment_unavailable(&crate::Error::Unauthorized));
-		assert!(attachment_unavailable(&crate::Error::Forbidden));
+		assert!(attachment_unavailable(&crate::Error::Forbidden(
+			aidash_domain::settlement::ForbiddenReason::Unspecified
+		)));
 		assert!(attachment_unavailable(&crate::Error::NotFound(
 			"missing".into()
 		)));

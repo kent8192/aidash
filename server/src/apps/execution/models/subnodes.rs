@@ -331,7 +331,9 @@ impl SubnodeLimitRecord {
 			.build(PostgresQueryBuilder);
 		tx.fetch_optional(&sql, convert_values(values))
 			.await?
-			.ok_or(Error::Forbidden)?;
+			.ok_or(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))?;
 		Ok(())
 	}
 	pub(crate) async fn get(

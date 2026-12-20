@@ -43,13 +43,17 @@ impl Tool for CoreTool {
 			));
 		}
 		let Some(authority) = ctx.home.tool_authority() else {
-			return Err(Error::Forbidden);
+			return Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			));
 		};
 		// The Agent Browser's tools (ADR 0163) run in the Run's Execution Pod through the Run's
 		// browser session, under the Run's own authority. They are never remote (Reach::Never).
 		if aidash_domain::browser::is_browser_tool(self.name) {
 			if !ctx.run.is_local(ctx.store.deployment.as_str()) {
-				return Err(Error::Forbidden);
+				return Err(Error::Forbidden(
+					aidash_domain::settlement::ForbiddenReason::Unspecified,
+				));
 			}
 			return ctx
 				.store

@@ -114,7 +114,9 @@ impl PermissionScope for Scope<'_> {
 		if self.0.inspection_allowed {
 			Ok(())
 		} else {
-			Err(Error::Forbidden)
+			Err(Error::Forbidden(
+				aidash_domain::settlement::ForbiddenReason::Unspecified,
+			))
 		}
 	}
 	async fn effective(&mut self, entry: &EntityRef) -> Result<Entry> {
@@ -247,7 +249,7 @@ async fn subject_cannot_inspect_another_execution_identity_before_begin(
 	selected.subject = subject.into();
 	assert!(matches!(
 		inspect(&repository, reference("agent"), selected).await,
-		Err(Error::Forbidden)
+		Err(Error::Forbidden(_))
 	));
 	assert!(repository.state.lock().unwrap().calls.is_empty());
 }
@@ -268,7 +270,7 @@ async fn current_inspection_authority_and_agent_kind_gate_component_reads(
 		.await
 		.unwrap_err();
 	if denial == "inspection" {
-		assert!(matches!(error, Error::Forbidden));
+		assert!(matches!(error, Error::Forbidden(_)));
 	} else {
 		assert!(matches!(error, Error::NotFound(ref value) if value == "agent version"));
 	}
