@@ -263,13 +263,12 @@ mod tests {
 			}
 		}
 
-		let task = isolated_task(async move {
+		let mut task = Box::pin(isolated_task(async move {
 			let _held = Held::enter();
 			let _guard = NotifyOnDrop(Some(dropped_tx));
 			let _ = started_tx.send(());
 			std::future::pending::<()>().await;
-		});
-		tokio::pin!(task);
+		}));
 
 		tokio::select! {
 			() = &mut task => panic!("isolated task should stay pending"),
@@ -284,7 +283,8 @@ mod tests {
 
 	#[tokio::test]
 	async fn isolated_task_propagates_refusal_note_when_scoped() {
-		use aidash_application::authorization::refusal_note::{self, Note, RefusalCheck};
+		use aidash_application::authorization::refusal_note::{self, Note};
+		use aidash_domain::tool::RefusalCheck;
 
 		let note = refusal_note::within(async {
 			let ((), returned) = isolated_task(refusal_note::scoped(async {

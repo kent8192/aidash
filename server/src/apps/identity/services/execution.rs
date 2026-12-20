@@ -3500,7 +3500,6 @@ impl WorkerAuthority {
 
 pub(crate) use aidash_application::ports::execution::HumanMediaBatch;
 
-#[derive(Clone)]
 pub(crate) struct Guard {
 	pub(crate) scratch_space_id: Uuid,
 	remote: Option<Federation>,
@@ -3622,6 +3621,24 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 }
 
 impl Guard {
+	/// Never share the step's transaction slot with a cancellable recheck.
+	pub(crate) async fn for_inference_recheck(&self) -> Self {
+		let access = self.access.read().await.for_inference_recheck();
+		Self {
+			scratch_space_id: self.scratch_space_id,
+			remote: self.remote.clone(),
+			access: Arc::new(RwLock::new(access)),
+			run: self.run.clone(),
+			agent: self.agent.clone(),
+			tenancy: self.tenancy.clone(),
+		}
+	}
+
+	#[cfg(test)]
+	pub(crate) async fn transaction_active(&self) -> bool {
+		self.access.read().await.tx.is_active()
+	}
+
 	pub(crate) fn binding_authority(
 		&self,
 	) -> Arc<dyn aidash_application::ports::bindings::BindingAuthority> {
