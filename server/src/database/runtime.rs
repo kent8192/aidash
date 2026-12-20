@@ -185,11 +185,11 @@ async fn open(
 				// whose server stopped answering would otherwise keep its pool slot.
 				let reset = tokio::time::timeout(limits::RELEASE_LIMIT, async {
 					if check_disposal {
-						let (system_id, backend_pid): (i64, i32) = sqlx::query_as(
-							"SELECT (SELECT system_identifier FROM pg_control_system()), pg_backend_pid()",
-						)
-						.fetch_one(&mut *connection)
-						.await?;
+						let mut select = Query::select();
+						super::disposal::select_backend_identity(&mut select);
+						let lookup = select.to_string(PostgresQueryBuilder);
+						let (system_id, backend_pid): (i64, i32) =
+							sqlx::query_as(&lookup).fetch_one(&mut *connection).await?;
 						disposal_key = Some(super::disposal::BackendKey {
 							system_id,
 							backend_pid,
