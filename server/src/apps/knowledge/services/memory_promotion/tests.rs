@@ -41,12 +41,15 @@ struct Fixture {
 }
 
 fn policy(multi_party_thread: bool) -> serde_json::Value {
+	let mut admin_actions: Vec<&str> =
+		aidash_domain::identity::tenant_administration::ADMINISTRATION_ACTIONS.to_vec();
+	admin_actions.extend(["node.read", "node.use", "node.administer", "thread.create"]);
 	let mut policies = vec![
 		json!({
-			"id": "admin-all",
+			"id": "admin-tenant-admin",
 			"effect": "allow",
 			"subjects": {"ids": ["admin"]},
-			"actions": ["*"],
+			"actions": admin_actions,
 			"resources": {"kinds": ["*"]}
 		}),
 		json!({
@@ -60,8 +63,25 @@ fn policy(multi_party_thread: bool) -> serde_json::Value {
 			"id": "alice-own-threads",
 			"effect": "allow",
 			"subjects": {"ids": ["alice"]},
-			"actions": ["thread.read", "run.read"],
-			"resources": {"kinds": ["thread", "run"]}
+			"actions": ["thread.read", "task.read", "run.read", "message.read", "memory.read"],
+			"resources": {"kinds": ["thread", "task", "run", "message", "memory"]},
+			"condition": {
+				"op": "eq",
+				"left": {"source": "resource", "path": "/owner"},
+				"right": {"source": "literal", "value": "alice"}
+			}
+		}),
+		json!({
+			"id": "admin-own-threads",
+			"effect": "allow",
+			"subjects": {"ids": ["admin"]},
+			"actions": ["thread.read", "task.read", "run.read", "message.read", "memory.read"],
+			"resources": {"kinds": ["thread", "task", "run", "message", "memory"]},
+			"condition": {
+				"op": "eq",
+				"left": {"source": "resource", "path": "/owner"},
+				"right": {"source": "literal", "value": "admin"}
+			}
 		}),
 	];
 	if multi_party_thread {
@@ -767,13 +787,13 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 	assert!(matches!(&ext_err, Error::Invalid(s) if s.contains("external_call_dependency")));
 
 	// 5. Cross-thread read blocks direct promotion.
-	let (other_thread, _, _) = f.create_run("alice", alice_id.credential_id, true).await;
+	let (other_thread, _, other_msg) = f.create_run("alice", alice_id.credential_id, true).await;
 	let (thread_ct, run_ct, _) = f.create_run("alice", alice_id.credential_id, true).await;
 	sqlx::query("INSERT INTO authorization_run_reads(run_id,tenant,thread_id,resource_kind,resource_id) VALUES ($1,$2,$3,'message',$4)")
 		.bind(run_ct)
 		.bind(TENANT)
 		.bind(other_thread)
-		.bind(Uuid::new_v4())
+		.bind(other_msg)
 		.execute(f.driver())
 		.await
 		.unwrap();
@@ -794,8 +814,42 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 			.contains(&PromotionBlockReason::CrossThreadRead)
 	);
 
-	// 6. Drive restricted read dependency blocks direct promotion.
+	// 6. Cross-node Drive read dependency blocks direct promotion into node_a.
 	let (thread_drv, run_drv, _) = f.create_run("alice", alice_id.credential_id, true).await;
+	let (drive_id, drive_ver): (Uuid, i64) = sqlx::query_as(
+		"UPDATE drives SET head = head + 1 WHERE tenant=$1 AND node=$2 RETURNING id, head",
+	)
+	.bind(TENANT)
+	.bind(f.node_b.as_str())
+	.fetch_one(f.driver())
+	.await
+	.unwrap();
+	let drive_version_id = Uuid::new_v4();
+	let drive_entry_id = Uuid::new_v4();
+	let drive_digest = "a".repeat(64);
+	sqlx::query("INSERT INTO core_blobs(tenant,digest,size) VALUES ($1,$2,10)")
+		.bind(TENANT)
+		.bind(&drive_digest)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO drive_versions(id,tenant,drive_id,version,author,created_at,change_count) VALUES ($1,$2,$3,$4,'alice',clock_timestamp(),1)")
+		.bind(drive_version_id)
+		.bind(TENANT)
+		.bind(drive_id)
+		.bind(drive_ver)
+		.execute(f.driver())
+		.await
+		.unwrap();
+	sqlx::query("INSERT INTO drive_entries(id,tenant,drive_id,path,digest,size,media_type,added_in_version,indexed) VALUES ($1,$2,$3,'docs/other-node.md',$4,10,'text/markdown',$5,false)")
+		.bind(drive_entry_id)
+		.bind(TENANT)
+		.bind(drive_id)
+		.bind(&drive_digest)
+		.bind(drive_ver)
+		.execute(f.driver())
+		.await
+		.unwrap();
 	sqlx::query(
 		"INSERT INTO drive_run_reads(id,tenant,thread_id,run_id,entry_id) VALUES ($1,$2,$3,$4,$5)",
 	)
@@ -803,7 +857,7 @@ async fn promotion_blocks_third_party_restricted_l0_and_all_read_deps_without_by
 	.bind(TENANT)
 	.bind(thread_drv)
 	.bind(run_drv)
-	.bind(Uuid::new_v4())
+	.bind(drive_entry_id)
 	.execute(f.driver())
 	.await
 	.unwrap();
