@@ -1144,6 +1144,29 @@ async fn journal_lifecycle_terminal_save(
 	cleanup(f, &url, &schema).await;
 }
 
+async fn seed_or_reuse_subnode(f: &Federation, run: &Run) -> Uuid {
+	let pool = f.store.pool.fixture_driver();
+	let existing: Option<Uuid> = sqlx::query_scalar("SELECT id FROM subnodes WHERE thread_id=$1")
+		.bind(run.thread_id)
+		.fetch_optional(pool)
+		.await
+		.unwrap();
+	match existing {
+		Some(id) => {
+			sqlx::query(
+				"UPDATE subnodes SET creator_run_id=$2, state='active', ended_reason=NULL, ended_at=NULL WHERE id=$1",
+			)
+			.bind(id)
+			.bind(run.id)
+			.execute(pool)
+			.await
+			.unwrap();
+			id
+		}
+		None => late_subnode::seed_subnode(f, run.id, &[]).await,
+	}
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn journal_lifecycle_requires_released_ranges_and_settled_item_proofs(
@@ -1174,7 +1197,7 @@ async fn journal_lifecycle_requires_released_ranges_and_settled_item_proofs(
 		.await
 		.unwrap();
 	assert!(released(&f.store, run.id).await);
-	let subnode = late_subnode::seed_subnode(&f, run.id, &[]).await;
+	let subnode = seed_or_reuse_subnode(&f, &run).await;
 	sqlx::query("UPDATE tasks SET journal_range=$2 WHERE id=$1")
 		.bind(run.task_id)
 		.bind(json!({"from_seq":1,"through_seq":3}))
@@ -1450,7 +1473,7 @@ async fn journal_lifecycle_erase_preempts_lease_and_unsettled_proof(
 		.await
 		.unwrap();
 	let db = f.store.pool.fixture_driver();
-	let subnode = late_subnode::seed_subnode(&f, run.id, &[]).await;
+	let subnode = seed_or_reuse_subnode(&f, &run).await;
 	sqlx::query("UPDATE tasks SET work_queue_item_task_id=id WHERE id=$1")
 		.bind(run.task_id)
 		.execute(db)
