@@ -72,7 +72,7 @@ class RunnerCodeTests(unittest.TestCase):
     def test_a_new_refusal_needs_a_typed_consumer(self):
         tree = Tree()
         self.addCleanup(tree.cleanup)
-        tree.write("crates/aidash-application/src/ports/capabilities/execution_pod.rs",
+        tree.write("crates/aidash-runner-protocol/src/error.rs",
                    '"busy" => Self::Busy,')
         tree.write("runner/api.py", 'raise ExecutionPodError("busy", "wait")')
         self.assertEqual(static_checks.check_runner_codes(tree.root), [])
@@ -265,6 +265,16 @@ class BoundaryTests(unittest.TestCase):
 
     def test_the_current_layering_passes(self):
         self.assertEqual(static_checks.check_boundaries(self.tree().root), [])
+
+    def test_protocol_allowlist_includes_target_and_workspace_aliases(self):
+        name = "aidash-runner-protocol"
+        tree = self.tree(**{name: manifest(name, "serde_json", "sha2", "aidash-domain", dev=["tokio"])
+                            + "[target.'cfg(unix)'.build-dependencies]\nserde.workspace = true\n"})
+        tree.write("Cargo.toml", '[workspace.dependencies]\nserde = { package = "kube", version = "1" }')
+        errors = static_checks.check_boundaries(tree.root)
+        self.assertEqual(len(errors), 3)
+        for dependency in ("aidash-domain", "tokio", "kube"):
+            self.assertIn(f"{name} must not depend on {dependency}", " ".join(errors))
 
     def test_domain_may_not_use_a_web_framework(self):
         errors = static_checks.check_boundaries(self.tree(**{"aidash-domain": manifest("aidash-domain", "reqwest")}).root)

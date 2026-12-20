@@ -1,6 +1,7 @@
 use super::{MAX_RUNNER_RESPONSE_BYTES, PriorPod, RunnerHttp};
 use aidash_application::ports::capabilities::execution_pod::*;
 use aidash_application::upstream::Service;
+use aidash_runner_protocol::task::{BackgroundEnded, OperationRequest, Stopped, Usage};
 use async_trait::async_trait;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -115,10 +116,6 @@ impl RunnerHttp {
 
 	/// Allocated bytes of the admitted Scratch Space volume, while its Pod is running.
 	pub async fn scratch_bytes(&self, scratch_space_id: uuid::Uuid) -> Result<u64> {
-		#[derive(serde::Deserialize)]
-		struct Usage {
-			bytes: u64,
-		}
 		let usage: Usage = self
 			.pod_call(
 				"/v2/files/usage",
@@ -136,11 +133,7 @@ impl RunnerHttp {
 		operation_id: &str,
 		pod_uid: Option<&str>,
 	) -> Result<bool> {
-		#[derive(serde::Deserialize)]
-		struct Evidence {
-			ended: bool,
-		}
-		let evidence: Evidence = self
+		let evidence: BackgroundEnded = self
 			.pod_call(
 				"/v2/background/ended",
 				&json!({
@@ -154,12 +147,7 @@ impl RunnerHttp {
 
 	/// Fence future starts and wait for this Run's Python and stdio sessions to stop.
 	pub async fn stop_sessions(&self, scratch_space_id: &str, run_id: &str) -> Result<()> {
-		#[derive(serde::Deserialize)]
-		struct Confirmation {
-			#[serde(rename = "stopped")]
-			_stopped: Vec<String>,
-		}
-		let _: Confirmation = self
+		let _: Stopped = self
 			.pod_call(
 				"/v2/runs/stop_sessions",
 				&json!({
@@ -389,7 +377,12 @@ impl RunnerHttp {
 	/// state (a preview's hold, a plugin's data) while it may still run.
 	async fn stop_confirmed(&self, path: &str, operation_id: &str) -> Result<()> {
 		let mut reply: CommandResult = self
-			.pod_call(path, &json!({"operation_id":operation_id}))
+			.pod_call(
+				path,
+				&OperationRequest {
+					operation_id: operation_id.to_owned(),
+				},
+			)
 			.await?;
 		let deadline = tokio::time::Instant::now() + STOP_CONFIRMATION;
 		loop {
@@ -469,8 +462,13 @@ impl ExecutionPodRuntime for RunnerHttp {
 		self.pod_call("/v2/commands/submit", request).await
 	}
 	async fn result(&self, operation_id: &str) -> Result<CommandResult> {
-		self.pod_call("/v2/commands/result", &json!({"operation_id":operation_id}))
-			.await
+		self.pod_call(
+			"/v2/commands/result",
+			&OperationRequest {
+				operation_id: operation_id.to_owned(),
+			},
+		)
+		.await
 	}
 	async fn refuse_command(
 		&self,
@@ -493,8 +491,13 @@ impl ExecutionPodRuntime for RunnerHttp {
 		.await
 	}
 	async fn stop_command(&self, operation_id: &str) -> Result<CommandResult> {
-		self.pod_call("/v2/commands/stop", &json!({"operation_id":operation_id}))
-			.await
+		self.pod_call(
+			"/v2/commands/stop",
+			&OperationRequest {
+				operation_id: operation_id.to_owned(),
+			},
+		)
+		.await
 	}
 	async fn backgrounds(&self, scratch_space_id: &str) -> Result<BackgroundProcesses> {
 		self.pod_call(
@@ -504,8 +507,13 @@ impl ExecutionPodRuntime for RunnerHttp {
 		.await
 	}
 	async fn stop_background(&self, operation_id: &str) -> Result<CommandResult> {
-		self.pod_call("/v2/background/stop", &json!({"operation_id":operation_id}))
-			.await
+		self.pod_call(
+			"/v2/background/stop",
+			&OperationRequest {
+				operation_id: operation_id.to_owned(),
+			},
+		)
+		.await
 	}
 	async fn python_start(&self, request: &PythonStartRequest) -> Result<PythonSession> {
 		self.pod_call("/v2/python/start", request).await
@@ -516,10 +524,6 @@ impl ExecutionPodRuntime for RunnerHttp {
 		run_id: &str,
 		reason: RunStopReason,
 	) -> Result<Vec<String>> {
-		#[derive(serde::Deserialize)]
-		struct Stopped {
-			stopped: Vec<String>,
-		}
 		let result: Stopped = self
 			.pod_call(
 				"/v2/runs/stop",

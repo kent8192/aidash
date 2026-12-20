@@ -1,0 +1,215 @@
+//! External Agent jobs and job-local ACP transfers (runner/external_agent_files.py).
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct JobRequest {
+	pub operation_id: Uuid,
+	pub profile_id: String,
+	pub job: Job,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub files: Option<Manifest>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Job {
+	pub harness: String,
+	pub timeout_seconds: u32,
+	pub request: Call,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub permission_wait_seconds: Option<u32>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub gateway: Option<Gateway>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Gateway {
+	pub base_url: String,
+	pub headers: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct JobResponse {
+	pub operation_id: Uuid,
+	pub status: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub reply: Option<serde_json::Value>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub error: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub artifacts: Option<Manifest>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub artifacts_error: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub permissions: Option<Vec<Permission>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Permission {
+	pub id: String,
+	pub state: String,
+	pub kind: Option<String>,
+	pub title: Option<String>,
+	pub locations: Vec<String>,
+	pub wait_seconds: u32,
+	pub raised_at: f64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PermissionAnswer {
+	pub answer: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AuthCallback {
+	pub callback_url: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Acknowledged {
+	pub acknowledged: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Chunk {
+	pub data: String,
+	pub offset: u64,
+	pub size: u64,
+	pub digest: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum Call {
+	InspectAuthentication,
+	Authenticate,
+	Prompt {
+		text: String,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		model: Option<String>,
+		#[serde(skip_serializing_if = "Option::is_none")]
+		session: Option<String>,
+	},
+	RecoverHistory {
+		session: String,
+	},
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct File {
+	#[serde(deserialize_with = "canonical_id")]
+	pub id: Uuid,
+	pub path: String,
+	pub size: u64,
+	pub digest: String,
+}
+
+// The file ID also identifies the staging path. Match runner_journal.identity
+// without depending on storage or accepting alternative UUID spellings.
+fn canonical_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
+	use serde::de::Error;
+	let raw = String::deserialize(deserializer)?;
+	let id = Uuid::parse_str(&raw).map_err(D::Error::custom)?;
+	if id.to_string() != raw {
+		return Err(D::Error::custom("canonical UUID required"));
+	}
+	Ok(id)
+}
+
+pub const CHUNK_BYTES: u64 = 4 << 20;
+pub const WORK_BYTES: u64 = 1 << 30;
+
+pub fn valid_path(path: &str) -> bool {
+	path.len() <= 1024
+		&& !path.contains('\\')
+		&& !path.chars().any(char::is_control)
+		&& path
+			.split('/')
+			.all(|part| !matches!(part, "" | "." | "..") && part.len() <= 255)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "Vec<File>")]
+pub struct Manifest(Vec<File>);
+
+impl Manifest {
+	pub fn files(&self) -> &[File] {
+		&self.0
+	}
+}
+impl TryFrom<Vec<File>> for Manifest {
+	type Error = &'static str;
+	fn try_from(files: Vec<File>) -> Result<Self, Self::Error> {
+		use std::collections::HashSet;
+		let mut ids = HashSet::new();
+		let mut paths = HashSet::new();
+		let mut remaining = WORK_BYTES;
+		if files.len() > 1024 {
+			return Err("too many files");
+		}
+		for file in &files {
+			if !valid_path(&file.path)
+				|| file.digest.len() != 64
+				|| !file
+					.digest
+					.bytes()
+					.all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+			{
+				return Err("invalid file path or digest");
+			}
+			if !ids.insert(file.id) || !paths.insert(file.path.as_str()) {
+				return Err("duplicate file");
+			}
+			remaining = remaining
+				.checked_sub(file.size)
+				.ok_or("workspace byte limit")?;
+		}
+		for path in &paths {
+			if path
+				.match_indices('/')
+				.any(|(i, _)| paths.contains(&path[..i]))
+			{
+				return Err("overlapping file paths");
+			}
+		}
+		Ok(Self(files))
+	}
+}
+impl Chunk {
+	/// Check against the selected manifest entry after base64 decoding.
+	pub fn matches(&self, file: &File, decoded_len: u64) -> bool {
+		self.digest == file.digest
+			&& self.size == file.size
+			&& decoded_len <= CHUNK_BYTES
+			&& self.offset <= self.size
+			&& decoded_len <= self.size - self.offset
+	}
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Received {
+	pub received: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct JobHealth {
+	pub protocol: String,
+	pub verified: bool,
+	pub sign_in: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AuthChallenge {
+	pub flow: String,
+	pub harness: String,
+	pub authorization_url: String,
+	pub callback_host: String,
+	pub callback_port: u16,
+	pub callback_path: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Delivered {
+	pub delivered: bool,
+}

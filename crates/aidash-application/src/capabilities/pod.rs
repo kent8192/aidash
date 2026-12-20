@@ -9,8 +9,8 @@ use crate::{
 	ports::capabilities::{
 		AcceptedOperation, OperationAdmissionScope,
 		execution_pod::{
-			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode, PodOutage,
-			RecoveryOwner, RunStopReason,
+			CommandRequest, CommandResult, ExecutionPodError, ExecutionPodErrorCode,
+			ExecutionPodErrorRecovery, PodOutage, RecoveryOwner, RunStopReason,
 		},
 		pod_operations::{PodContext, PodOperation, PodOperationRepository},
 	},

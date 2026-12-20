@@ -72,6 +72,7 @@ version = "0.1.0"
 dependencies = [
  "aidash-capability",
  "aidash-domain",
+ "aidash-runner-protocol",
  "async-trait",
  "base64 0.22.1",
  "chrono",
@@ -319,6 +320,7 @@ dependencies = [
  "aidash-application",
  "aidash-capability",
  "aidash-domain",
+ "aidash-runner-protocol",
  "aidash-runtime",
  "async-nats",
  "async-stream",
@@ -407,6 +409,18 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "aidash-runner-protocol"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hmac 0.12.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
 ]
 
 [[package]]
