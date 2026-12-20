@@ -135,30 +135,36 @@ pub(crate) async fn wait_for_inference_interruption(
 	id: Uuid,
 	included_input_seq: i64,
 ) -> Result<InferenceInterruption> {
-	loop {
-		// Polled beside the step: it must not swallow the step's one Stale
-		// report (ADR 0153).
-		match crate::database::visibility::exempt(inference_interruption(
-			store,
-			scope,
-			id,
-			included_input_seq,
-		))
-		.await
-		{
-			Ok(Some(interruption)) => return Ok(interruption),
-			Ok(None) => {}
-			Err(error) => {
-				tracing::warn!(
-					run_id = %id,
-					tenant = scope.tenant_name().map_or("", |tenant| tenant.as_str()),
-					%error,
-					"inference interruption poll failed; retrying"
-				)
+	let store = store.clone();
+	let scope = scope.clone();
+	crate::database::provider_io::isolated_task(async move {
+		loop {
+			// Polled beside the step: it must not swallow the step's one Stale
+			// report (ADR 0153) or count against the step task's open
+			// transactions (ADR 0224, #1967).
+			match crate::database::visibility::exempt(inference_interruption(
+				&store,
+				&scope,
+				id,
+				included_input_seq,
+			))
+			.await
+			{
+				Ok(Some(interruption)) => return Ok(interruption),
+				Ok(None) => {}
+				Err(error) => {
+					tracing::warn!(
+						run_id = %id,
+						tenant = scope.tenant_name().map_or("", |tenant| tenant.as_str()),
+						%error,
+						"inference interruption poll failed; retrying"
+					)
+				}
 			}
+			tokio::time::sleep(INTERRUPTION_POLL).await;
 		}
-		tokio::time::sleep(INTERRUPTION_POLL).await;
-	}
+	})
+	.await
 }
 
 const INTERRUPTION_POLL: std::time::Duration = std::time::Duration::from_millis(250);

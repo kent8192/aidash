@@ -28,6 +28,34 @@ pub(crate) async fn known_exception<F: Future>(path: &'static str, work: F) -> F
 	KNOWN_EXCEPTION.scope(path, work).await
 }
 
+/// Run database work that shares a `tokio::select!` or `tokio::join!` with a
+/// worker step or provider call on its own Tokio task, so its short-lived
+/// transactions never collide with the caller task's per-task transaction count
+/// (ADR 0224, #1967). Dropping the returned future aborts the spawned task.
+pub(crate) async fn isolated_task<F>(work: F) -> F::Output
+where
+	F: Future + Send + 'static,
+	F::Output: Send + 'static,
+{
+	struct AbortOnDrop(tokio::task::AbortHandle);
+	impl Drop for AbortOnDrop {
+		fn drop(&mut self) {
+			self.0.abort();
+		}
+	}
+
+	let handle = tokio::spawn(tracing::Instrument::instrument(
+		work,
+		tracing::Span::current(),
+	));
+	let _abort = AbortOnDrop(handle.abort_handle());
+	match handle.await {
+		Ok(output) => output,
+		Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+		Err(error) => panic!("isolated database task cancelled unexpectedly: {error}"),
+	}
+}
+
 /// Refuse a provider call while this task holds a transaction (ADR 0224).
 /// `call` names the call in the panic message.
 #[track_caller]
@@ -195,5 +223,84 @@ mod tests {
 		tokio::spawn(async { require_no_transaction("test provider call") })
 			.await
 			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn isolated_task_in_select_does_not_collide_with_provider_call() {
+		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+		let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+		let background = isolated_task(async move {
+			let _held = Held::enter();
+			let _ = entered_tx.send(());
+			let _ = release_rx.await;
+		});
+
+		let work = async {
+			entered_rx.await.unwrap();
+			assert_eq!(open(), 0);
+			require_no_transaction("test provider call");
+		};
+
+		tokio::select! {
+			() = work => {}
+			() = background => panic!("background transaction should still be pending"),
+		}
+		assert_eq!(open(), 0);
+	}
+
+	#[tokio::test]
+	async fn isolated_task_aborts_when_dropped() {
+		let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+		let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+
+		struct NotifyOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+		impl Drop for NotifyOnDrop {
+			fn drop(&mut self) {
+				if let Some(tx) = self.0.take() {
+					let _ = tx.send(());
+				}
+			}
+		}
+
+		let mut task = Box::pin(isolated_task(async move {
+			let _held = Held::enter();
+			let _guard = NotifyOnDrop(Some(dropped_tx));
+			let _ = started_tx.send(());
+			std::future::pending::<()>().await;
+		}));
+
+		tokio::select! {
+			() = &mut task => panic!("isolated task should stay pending"),
+			result = started_rx => result.unwrap(),
+		}
+		drop(task);
+		tokio::time::timeout(std::time::Duration::from_secs(2), dropped_rx)
+			.await
+			.expect("dropped isolated_task should abort spawned task")
+			.unwrap();
+	}
+
+	#[tokio::test]
+	async fn isolated_task_propagates_refusal_note_when_scoped() {
+		use aidash_application::authorization::refusal_note::{self, Note};
+		use aidash_domain::tool::RefusalCheck;
+
+		let note = refusal_note::within(async {
+			let ((), returned) = isolated_task(refusal_note::scoped(async {
+				refusal_note::set(Note::new(RefusalCheck::Policy, Some("inference.run")));
+			}))
+			.await;
+			if let Some(note) = returned {
+				refusal_note::set(note);
+			}
+			refusal_note::take()
+		})
+		.await;
+
+		assert_eq!(
+			note,
+			Some(Note::new(RefusalCheck::Policy, Some("inference.run")))
+		);
 	}
 }
