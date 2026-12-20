@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import time
 import resource
+import re
 import socket
 import sys
 sys.path.insert(0, "/opt/aidash")
@@ -31,7 +32,13 @@ if request["kind"] in ("python", "journal"):
     if request["kind"] == "journal":
         environment["AIDASH_JOURNAL"] = "1"
     os.execve("/usr/local/bin/python", ["python", "-I", "/opt/aidash/kernel.py"], environment)
-process = subprocess.Popen(["/bin/sh", "-c", request["code"]], start_new_session=True, env=environment)
+# Keep the admitted Runner/1 command and its durable identity stable across images.
+tools = "/opt/aidash/aidash-sandbox-tools"
+code = request["code"]
+argv = ["/bin/sh", "-c", code]
+if re.fullmatch(r"python -I /opt/aidash/render\.py [1-9][0-9]*( [A-Za-z0-9_-]{1,2048})?", code) and os.access(tools, os.X_OK):
+    argv = [tools, "render", *code.split()[3:]]
+process = subprocess.Popen(argv, start_new_session=True, env=environment)
 result = process.wait()
 # PID 1 adopts orphaned descendants. Background jobs retain the operation's
 # identity and deadline until they exit, are cancelled, or the container dies.
