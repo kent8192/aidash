@@ -1,0 +1,284 @@
+"""ADR 0237. Profile admission and projection over the durable Pod journal.
+
+POST the same manifest with consecutive base64 chunks (including one empty
+chunk for empty input). The final chunk commits the verified input. Repeating
+the query with no chunk polls its receipt without re-executing the cell.
+"""
+import base64
+import hashlib
+import json
+import re
+import uuid
+from urllib.parse import parse_qs, urlsplit
+
+from runner_journal import Rejected, identity, save
+
+JOURNAL = 'journal_eval'
+DOCUMENT = 'document'
+SESSIONS = '/v2/journal-eval/sessions'
+JOBS = '/v2/document-jobs'
+
+
+def require(condition, message='invalid isolated profile request'):
+    if not condition:
+        raise Rejected(400, message)
+
+
+def fields(body, *names):
+    require(isinstance(body, dict) and set(body) == set(names))
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def positive(value):
+    return type(value) is int and 0 < value <= 0xffffffff
+
+
+def document_command(operation):
+    """Only image programs and positional arguments. No command text."""
+    require(isinstance(operation, dict))
+    kind = operation.get('kind')
+    python = ['/usr/local/bin/python', '-I']
+    if kind == 'extract':
+        fields(operation, 'kind', 'mode')
+        mode = operation['mode']
+        require(mode in ('count', 'all') or positive(mode))
+        args = [] if mode == 'all' else ['--count' if mode == 'count' else str(mode)]
+        return python + ['/opt/aidash/extract.py', *args], ['extracted.txt', 'outline.json']
+    if kind in ('render', 'render_office'):
+        fields(operation, 'kind', 'page', 'options', *(['format'] if kind == 'render_office' else []))
+        require(positive(operation['page']) and isinstance(operation['options'], dict))
+        page = str(operation['page'])
+        options = json.dumps(operation['options'], allow_nan=False)
+        require(len(options) <= 8192)
+        if kind == 'render':
+            encoded = base64.urlsafe_b64encode(options.encode()).decode().rstrip('=')
+            return python + ['/opt/aidash/render.py', page, encoded], ['page.png']
+        fmt = operation['format']
+        require(fmt in ('docx', 'xlsx', 'pptx'))
+        return ['/usr/bin/python3', '-I', '/opt/aidash/render_office.py', '/references/original',
+                '/work/document.pdf', fmt, page, options], ['document.pdf']
+    require(kind == 'documents')
+    fields(operation, 'kind', 'action', 'output')
+    action, output = operation['action'], operation['output']
+    require(action in ('read', 'create') and isinstance(output, str)
+            and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', output))
+    require(output.endswith('.txt' if action == 'read' else ('.docx', '.xlsx', '.pptx', '.pdf')))
+    return python + ['/opt/aidash/documents.py', action, '/references/original', output], [output]
+
+
+def configure_pod(manifest, record):
+    profile = record['profile']
+    # Both selectors are required by aidash-journal-deny. The journal
+    # label also excludes these Pods from preview and gateway allow rules.
+    manifest['metadata']['labels'].update({'aidash-journal': 'true', 'aidash-profile': profile})
+    worker, collector = manifest['spec']['containers']
+    worker['command'] = ['python', '-I', '/opt/aidash/isolated_worker.py', profile]
+    if profile == DOCUMENT:
+        worker['command'].extend(document_command(record['document'])[0])
+        for env in collector['env']:
+            if env['name'] == 'AIDASH_OUTPUT_BYTES':
+                env['value'] = str(record['output_bytes'])
+    else:
+        for mount in worker['volumeMounts']:
+            mount['readOnly'] = True
+    return manifest
+
+
+def verify_frozen(runner, record, proof, result):
+    if (proof.get('writer_frozen') is not True or proof.get('pod_uid') != record['pod_uid']
+            or proof.get('container_id') != record['container_id']):
+        raise RuntimeError('Journal writer freeze unconfirmed')
+    verified = runner.guard(record, 'cell_status', operation_id=record['operation_id'])
+    if (verified.get('digest') != record['digest'] or verified != result
+            or verified.get('status') not in ('completed', 'failed')
+            or len(base64.b64decode(verified['stdout'], validate=True)) > runner.config['output_bytes']):
+        raise RuntimeError('Journal result verification failed')
+
+
+def result_digest(record):
+    return digest({key: record.get(key) for key in (
+        'operation_id', 'digest', 'status', 'stdout', 'error', 'files', 'truncated',
+        'writer_frozen', 'termination_confirmed')})
+
+
+def receipt(record):
+    journal = record['profile'] == JOURNAL
+    frozen = record.get('writer_frozen') is True
+    stopped = record.get('termination_confirmed') is True
+    reply = dict(profile=record['profile'], operation_id=record['operation_id'],
+                 status=record['status'], writer_frozen=frozen, termination_confirmed=stopped,
+                 acknowledged=record.get('acknowledged', False))
+    if record.get('result_digest') and not reply['acknowledged']:
+        if result_digest(record) != record['result_digest']:
+            raise Rejected(409, 'isolated result changed')
+        reply['result_digest'] = record['result_digest']
+        if (journal and frozen) or (not journal and stopped):
+            reply.update(stdout=record['stdout'], truncated=record['truncated'],
+                         error=record.get('error'), files=record['files'])
+    return reply
+
+
+def binding_path(runner, sid):
+    return runner.root / ('journal-' + identity(sid) + '.binding')
+
+
+def session(runner, sid, body, stop):
+    path = binding_path(runner, sid)
+    if not path.exists():
+        raise Rejected(404, 'unknown Journal session')
+    binding = json.loads(path.read_bytes())
+    if (body['run_id'] != binding['run_id'] or body['instance'] != runner.instance
+            or binding['instance'] != runner.instance):
+        raise Rejected(409, 'Journal session identity changed')
+    if binding.get('closed') and not stop:
+        raise Rejected(409, 'Journal session invalidated')
+    if stop:
+        fields(body, 'run_id', 'instance')
+        save(path, dict(binding, closed=True))
+        area = runner.root / ('area-' + binding['run_id'] + '.json')
+        if area.exists():
+            last = runner.get(json.loads(area.read_bytes())['operation_id'])
+            if last.get('session_id') == sid:
+                if last['status'] == 'awaiting_files':
+                    runner.cancel(last['operation_id'])
+                    runner.drop_inputs(last['operation_id'])
+                elif last['operation_id'] in runner.active or not (
+                        last.get('writer_frozen') or last.get('termination_confirmed')):
+                    runner.cancel(last['operation_id'])
+                    return {'termination_confirmed': False}
+        return runner.stop_session(sid, body['instance'])
+    return submit(runner, body, sid)
+
+
+def submit(runner, body, sid=None):
+    body = body.copy()
+    chunk = body.pop('chunk', None)
+    common = ('profile', 'operation_id', 'usage_tenant', 'seconds', 'input')
+    require(isinstance(body['operation_id'], str))
+    op = identity(body['operation_id'])
+    require(positive(body['seconds']))
+    source = body['input']
+    fields(source, 'path', 'size', 'digest')
+    require(type(source['size']) is int and source['size'] >= 0 and isinstance(source['digest'], str)
+            and re.fullmatch('[0-9a-f]{64}', source['digest']))
+    request = dict(operation_id=op, usage_tenant=body['usage_tenant'], seconds=body['seconds'],
+                   digest=digest(body))
+    metadata = dict(profile=body['profile'])
+    if sid:
+        fields(body, *common, 'run_id', 'instance', 'epoch', 'code')
+        require(body['profile'] == JOURNAL and source['path'] == 'journal.jsonl'
+                and positive(body['epoch']) and body['seconds'] <= 600)
+        request.update(area_id=body['run_id'], epoch=body['epoch'], kind='journal',
+                       runner_instance=body['instance'], session_id=sid, code=body['code'])
+    else:
+        fields(body, *common, 'operation', 'output_bytes', 'disk_bytes')
+        require(body['profile'] == DOCUMENT and source['path'] == 'original')
+        output, disk = body['output_bytes'], body['disk_bytes']
+        require(positive(output) and positive(disk) and output <= runner.config['output_bytes']
+                and disk <= runner.config['working_bytes'] and source['size'] <= disk)
+        _, outputs = document_command(body['operation'])
+        metadata.update(document=body['operation'], output_bytes=output, disk_bytes=disk)
+        request.update(area_id=op, epoch=1, kind=DOCUMENT, code='', outputs=outputs)
+    request['files'] = [dict(source, file_id=op, scope='journal' if sid else 'references')]
+    if chunk is not None:
+        fields(chunk, 'data', 'offset')
+        data = base64.b64decode(chunk['data'], validate=True)
+        offset = chunk['offset']
+        require(type(offset) is int and 0 <= offset <= source['size'] and len(data) <= 4194304
+                and offset + len(data) <= source['size'])
+    if runner.path(op).exists():
+        record = runner.get(op)
+        if (record.get('profile') != body['profile'] or record.get('session_id') != sid
+                or record['digest'] != request['digest']):
+            raise Rejected(409, 'isolated operation conflict')
+    else:
+        if not runner.config.get('node_guard'):
+            raise Rejected(503, 'node guard required')
+        require(chunk is not None and offset == 0, 'initial chunk required')
+        runner.accept(request, isolated=metadata)
+        record = runner.get(op)
+    if chunk is not None and record['status'] == 'awaiting_files':
+        if not runner.proven:
+            raise Rejected(503, 'isolation unavailable')
+        runner.input_chunk(op, op, offset, data)
+        if offset + len(data) == source['size']:
+            try:
+                runner.commit_inputs(op)
+            except Rejected as error:
+                if error.code == 409:
+                    # A conflicting manifest cannot be completed. Settle
+                    # the never-dispatched admission so it cannot pin activity.
+                    runner.cancel(op)
+                    runner.drop_inputs(op)
+                raise
+            record = runner.get(op)
+    return receipt(record)
+
+
+def dispatch(handler, path):
+    runner = handler.server.runner
+    post = handler.command == 'POST'
+    if post:
+        size = int(handler.headers.get('Content-Length', '0'))
+        if not 0 < size <= 6 << 20:
+            raise Rejected(413, 'isolated request limit')
+        body = json.loads(handler.rfile.read(size))
+        require(isinstance(body, dict))
+    with runner.lock:
+        if post and path == SESSIONS:
+            fields(body, 'profile', 'run_id')
+            require(body['profile'] == JOURNAL and isinstance(body['run_id'], str))
+            if not runner.proven or not runner.config.get('node_guard'):
+                raise Rejected(503, 'Journal isolation unavailable')
+            sid = str(uuid.uuid4())
+            binding = dict(session_id=sid, run_id=identity(body['run_id']), instance=runner.instance)
+            save(binding_path(runner, sid), binding)
+            return binding
+        match = re.fullmatch(SESSIONS + r'/([0-9a-f-]+)/(query|stop)', path)
+        if post and match:
+            return session(runner, match[1], body, match[2] == 'stop')
+        if post and path == JOBS:
+            return submit(runner, body)
+        match = re.fullmatch(JOBS + r'/([0-9a-f-]+)(/ack|/files/([^/]+))?', path)
+        if match:
+            op = identity(match[1])
+            record = runner.get(op)
+            if record.get('profile') != DOCUMENT:
+                raise Rejected(404, 'unknown document job')
+            result = receipt(record)
+            if handler.command == 'GET' and not match[2]:
+                return result
+            if not result['termination_confirmed'] or not record.get('result_digest'):
+                raise Rejected(409, 'document termination unconfirmed')
+            if post and match[2] == '/ack':
+                fields(body, 'result_digest')
+                if body['result_digest'] != record['result_digest']:
+                    raise Rejected(409, 'document receipt mismatch')
+                runner.acknowledge(op, record['digest'], runner.output_digest(record))
+                return {'acknowledged': True}
+            if handler.command == 'GET' and match[3]:
+                for file in result.get('files', []):
+                    if file['path'] == match[3]:
+                        offset = parse_qs(urlsplit(handler.path).query).get('offset', ['0'])[0]
+                        return runner.output_chunk(op, file['object_id'], int(offset))
+        raise Rejected(404, 'unknown isolated route')
+
+
+def confirm_stop(runner, record):
+    if runner.guard(record, 'terminate').get('termination_confirmed') is not True:
+        raise RuntimeError('document writer termination unconfirmed')
+
+
+def lost_writer_stopped(runner, record):
+    # Kubernetes object disappearance is insufficient evidence. Retry
+    # supervision with the durable identity while the node is unreachable.
+    if not record.get('profile') or not record.get('executed'):
+        return True
+    try:
+        return runner.guard(record, 'terminate').get('termination_confirmed') is True
+    except Exception:
+        return False
