@@ -637,8 +637,8 @@ async fn publication_binds_child_completion_before_the_outbox_finishes_its_fold(
 		.id;
 	let placed = rig.place().await;
 	rig.run(&placed).await;
-	if staged {
-		rig.store.pool = rig.store.pool.clone().with_staged_events();
+	if !staged {
+		rig.store.pool = rig.store.pool.clone().with_legacy_events();
 	}
 	rig.complete().await;
 	let pending = rig.layer().await;
