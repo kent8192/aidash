@@ -328,6 +328,13 @@ pub trait ExecutionStore: Send + Sync {
 		input: &Value,
 		replay_safe: bool,
 	) -> Result<InvocationOutcome>;
+	/// A placement attempt stopped before dispatch. Preserve that proof for
+	/// crash recovery without spending a Tool delivery retry.
+	async fn invocation_unplaced(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<()> {
+		Err(crate::Error::Invalid(
+			"placement journal unavailable".into(),
+		))
+	}
 	/// Record an undelivered attempt under the lease. The operation stays pending
 	/// until it succeeds or its Run stops.
 	async fn invocation_not_delivered(&self, _run: &Run, _token: Uuid, _key: &str) -> Result<u32> {
@@ -419,6 +426,25 @@ pub trait ExecutionStore: Send + Sync {
 		token: Uuid,
 		dispatch: &UsageDispatch,
 	) -> Result<()>;
+	/// Best-effort diagnostic reads and writes use a different transaction
+	/// from dispatch and settlement. A missing adapter cannot certify a hit.
+	async fn previous_cache_request(
+		&self,
+		_run: &Run,
+		_attempt: Uuid,
+		_purpose: aidash_domain::provider::usage::UsagePurpose,
+		_role: Option<aidash_domain::model_call::Purpose>,
+	) -> Result<aidash_domain::provider::cache::Previous> {
+		Ok(aidash_domain::provider::cache::Previous::Gap)
+	}
+	async fn record_cache_diagnostic(
+		&self,
+		_run: &Run,
+		_attempt: Uuid,
+		_diagnostic: &aidash_domain::provider::cache::Diagnostic,
+	) -> Result<()> {
+		Ok(())
+	}
 	/// Complete a dispatched Usage Record at most once. A record already marked
 	/// unknown by a later dispatch stays unchanged.
 	async fn complete_usage_record(

@@ -14,6 +14,7 @@ pub(crate) async fn settings(access: &mut Access, run: &Run) -> Result<AgentConf
 	.map_err(Into::into)
 }
 pub(crate) enum Invocation {
+	Page(Box<super::extraction::DrawPage>),
 	Complete(Box<Envelope>),
 	Pod(Box<application::DeferredPodFile>),
 }
@@ -25,16 +26,14 @@ pub(crate) async fn invoke(
 	name: &str,
 	input: Value,
 	key: &str,
+	drawn: Option<Box<super::extraction::DrawnPage>>,
 ) -> Result<Invocation> {
-	match application::invoke(
-		&mut crate::bootstrap::file_scope(Some(store), access, Some(run)),
-		&run.metadata(),
-		name,
-		input,
-		key,
-	)
-	.await?
-	{
+	let mut scope = crate::bootstrap::file_scope(Some(store), access, Some(run));
+	scope.drawn = drawn;
+	match application::invoke(&mut scope, &run.metadata(), name, input, key).await? {
+		application::Invocation::DrawPage => {
+			Ok(Invocation::Page(scope.draw.ok_or(crate::Error::Forbidden)?))
+		}
 		application::Invocation::Complete(output) => {
 			Ok(Invocation::Complete(Box::new(envelope(output)?)))
 		}

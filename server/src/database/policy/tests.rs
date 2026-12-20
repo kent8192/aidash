@@ -63,6 +63,8 @@ const RETIRED: &[&str] = &[
 	"core_task_sessions",
 	// Pending event outbox absorbed into duty_events (#1656).
 	"duty_pending_events",
+	// Unconfirmed Node stops moved into the Subnode Journal (#1732, ADR 0218).
+	"task_plan_node_stops",
 ];
 
 /// Tables renamed after their policy migration ran: Schedules became Duties

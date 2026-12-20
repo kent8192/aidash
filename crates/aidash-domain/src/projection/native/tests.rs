@@ -2074,3 +2074,62 @@ fn continuation_keeps_only_folded_turns_then_message_data_and_its_own_instructio
 			.contains("Fold these turns")
 	);
 }
+
+#[rstest::rstest]
+fn cache_policy_keeps_authorized_state_in_history_and_refreshes_only_the_tail() {
+	use crate::projection::{
+		ProjectionVersion,
+		rollout::{Features, Pin},
+	};
+	let mut run = Context {
+		native_revision: ProjectionVersion::NativeV5,
+		cache_pin: Some(Pin {
+			features: Features {
+				rendering: true,
+				..Default::default()
+			},
+			salt_version: 1,
+		}),
+		..Default::default()
+	};
+	let mut pinned = json!({
+		"agent_state":{"phase":"working"},
+		"deferred_thread_read":"reference".repeat(128),
+		"deferred_skill_read":"completed-on-next-step",
+		"current_services":{"mcp_connections_pending":["old-connection"]},
+		"clock":1,"remaining_budget":400
+	});
+	let first = request_messages(&mut run, &pinned);
+	pinned["agent_state"]["phase"] = json!("waiting");
+	pinned
+		.as_object_mut()
+		.unwrap()
+		.remove("deferred_skill_read");
+	pinned["current_services"] = json!({"external_services":[]});
+	pinned["clock"] = json!(4);
+	pinned["remaining_budget"] = json!(100);
+	let second = request_messages(&mut run, &pinned);
+	assert_eq!(&first[..first.len() - 1], &second[..first.len() - 1]);
+	assert!(
+		!serde_json::to_string(&second)
+			.unwrap()
+			.contains("old-connection")
+	);
+	let native = native_context(&run, &pinned);
+	let NativeMessage::StepState { state, .. } = native.history.last().unwrap() else {
+		panic!("missing state");
+	};
+	assert_eq!(state.provenance["scope"], "step_delta");
+	assert_eq!(state.content["changed"]["agent_state"]["phase"], "waiting");
+	assert_eq!(state.content["removed"], json!(["deferred_skill_read"]));
+	// When compaction drops the base the projection must supply the full state.
+	run.history.remove(0);
+	let rebuilt = native_context(&run, &pinned);
+	let NativeMessage::StepState { state, .. } = rebuilt.history.last().unwrap() else {
+		panic!("missing state");
+	};
+	assert_eq!(
+		state.content["deferred_thread_read"],
+		pinned["deferred_thread_read"]
+	);
+}

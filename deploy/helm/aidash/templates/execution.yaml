@@ -336,9 +336,11 @@ rules:
   - apiGroups: [""]
     resources: [persistentvolumes]
     verbs: [get]
+  # The Runner watches nodes to report a deleted or rebooted node (#1731);
+  # Task Pods and claims are already watched through the sandbox Role.
   - apiGroups: [""]
     resources: [nodes]
-    verbs: [get, list]
+    verbs: [get, list, watch]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

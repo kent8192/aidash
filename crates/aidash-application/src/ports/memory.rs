@@ -111,6 +111,19 @@ pub trait MemoryScope: Send {
 	async fn reactivate_support(&mut self, _bank: &Bank, _units: &[Unit]) -> Result<()> {
 		Ok(())
 	}
+	/// Commit what this scope has read and done, and hold no database
+	/// transaction until [`Self::reenter`]. The engine calls it right before a
+	/// model or embedding provider call, which can wait minutes (ADR 0224).
+	/// The defaults suit a scope that holds no transaction, such as a test's.
+	async fn leave(&mut self) -> Result<()> {
+		Ok(())
+	}
+	/// Return after the provider call: reopen the authority, retake the write
+	/// locks and confirm the work is still this caller's. Everything the
+	/// scope publishes afterwards is checked against rows as they are now.
+	async fn reenter(&mut self) -> Result<()> {
+		Ok(())
+	}
 	/// Recheck current source revisions, disclosure and deletion fences, including remote Home receipts.
 	async fn current(&mut self, bank: &Bank, evidence: &[Evidence]) -> Result<()>;
 	/// Must atomically reauthorize, compare revisions, check evidence, fence dependents,

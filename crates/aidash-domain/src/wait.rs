@@ -73,6 +73,8 @@ pub enum HandoffReceipt {
 	Team {
 		team_wait: bool,
 		team_tasks: Vec<Uuid>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		team_wait_tasks: Option<Vec<Uuid>>,
 	},
 	Single {
 		task_id: Uuid,
@@ -83,6 +85,17 @@ impl HandoffReceipt {
 		Self::Team {
 			team_wait: true,
 			team_tasks: tasks.into_iter().collect(),
+			team_wait_tasks: None,
+		}
+	}
+	pub fn team_with_wait_tasks(
+		tasks: impl IntoIterator<Item = Uuid>,
+		wait_tasks: impl IntoIterator<Item = Uuid>,
+	) -> Self {
+		Self::Team {
+			team_wait: true,
+			team_tasks: tasks.into_iter().collect(),
+			team_wait_tasks: Some(wait_tasks.into_iter().collect()),
 		}
 	}
 	pub fn output(&self) -> serde_json::Value {
@@ -96,9 +109,10 @@ impl HandoffReceipt {
 			Self::Team {
 				team_wait: true,
 				team_tasks,
+				team_wait_tasks,
 			} => {
 				state.team_wait = true;
-				state.team_tasks = team_tasks;
+				state.team_tasks = team_wait_tasks.unwrap_or(team_tasks);
 			}
 			Self::Team { .. } => return Err(serde::de::Error::custom("expected a team wait")),
 			Self::Single { task_id } => state.handoff_task = Some(task_id),
@@ -129,6 +143,7 @@ mod tests {
 			HandoffReceipt::Team {
 				team_wait: true,
 				team_tasks: vec![task],
+				team_wait_tasks: None,
 			},
 		] {
 			let receipt: HandoffReceipt =
@@ -143,6 +158,22 @@ mod tests {
 			WaitFilter::from_recovery(&recovery),
 			WaitFilter::TeamTasks { tasks: vec![task] }
 		);
+		let wait_task = Uuid::new_v4();
+		let receipt_value =
+			HandoffReceipt::team_with_wait_tasks([task, wait_task], [wait_task]).output();
+		assert_eq!(
+			receipt_value["team_tasks"],
+			serde_json::json!([task, wait_task])
+		);
+		assert_eq!(
+			receipt_value["team_wait_tasks"],
+			serde_json::json!([wait_task])
+		);
+		serde_json::from_value::<HandoffReceipt>(receipt_value)
+			.unwrap()
+			.install(&mut recovery)
+			.unwrap();
+		assert_eq!(recovery.team_tasks, vec![wait_task]);
 		recovery.wait_continuation = Some(WaitContinuation {
 			filter: WaitFilter::HandoffTask { task },
 			next_cursor: 32,

@@ -1117,6 +1117,13 @@ mod cache_salt {
 
 	impl Upstream {
 		async fn start() -> Self {
+			Self::with_disconnect(false).await
+		}
+
+		async fn with_disconnect(disconnect: bool) -> Self {
+			use axum::response::IntoResponse;
+			use std::sync::atomic::{AtomicBool, Ordering};
+			let disconnect = Arc::new(AtomicBool::new(disconnect));
 			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 			let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
 			let (seen, bodies) = tokio::sync::mpsc::unbounded_channel();
@@ -1124,9 +1131,18 @@ mod cache_salt {
 				"/v1/chat/completions",
 				post(move |Json(body): Json<Value>| {
 					let seen = seen.clone();
-					async move {
-						seen.send(body).unwrap();
-						Json(json!({"choices":[{"finish_reason":"stop","message":{"content":"done"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))
+                    let disconnect=disconnect.clone();
+                    async move {
+                        seen.send(body).unwrap();
+                        if disconnect.swap(false,Ordering::SeqCst) {
+                            // Break the first response before its finish reason
+                            // and usage. The real HTTP client must see an error.
+                            return axum::body::Body::from_stream(futures_util::stream::iter([
+                                Ok(bytes::Bytes::from_static(br#"{"choices":["#)),
+                                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                            ])).into_response();
+                        }
+                        Json(json!({"choices":[{"finish_reason":"stop","message":{"content":"done"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).into_response()
 					}
 				}),
 			);
@@ -1641,6 +1657,65 @@ mod cache_salt {
 			explicit_mode.then(|| json!({"mode":"explicit"})).as_ref()
 		);
 		assert!(!bodies[0].to_string().contains("cache_control"));
+	}
+
+	#[rstest::rstest]
+	#[case::wait(false)]
+	#[case::interrupted_response(true)]
+	#[tokio::test]
+	async fn cache_retry_after_worker_takeover_uses_pinned_keys_without_warming(
+		#[case] disconnect: bool,
+	) {
+		use aidash_application::ports::cache::CacheProbe;
+		use aidash_domain::provider::cache::{Baseline, Cause, Previous};
+		let mut upstream = Upstream::with_disconnect(disconnect).await;
+		let tenant = scope("tenant-a", 1);
+		let request = ModelRequest {
+			routing_run: Some(uuid::Uuid::from_u128(17)),
+			..native(tenant.clone())
+		};
+		let first = CacheProbe::new(tenant.clone(), Previous::First);
+		let prior_keys = CacheSaltKeys::new(
+			&[CacheSaltKey {
+				version: 1,
+				secret: SECRET_ONE.into(),
+			}],
+			1,
+		)
+		.unwrap();
+		let initial = upstream
+			.route(Some(prior_keys), "vendor/model", None)
+			.infer(request.clone(), &first)
+			.await;
+		assert_eq!(initial.is_err(), disconnect);
+		let earlier = first.take().unwrap();
+		let attempt = uuid::Uuid::new_v4();
+		let resumed = CacheProbe::new(
+			tenant,
+			Previous::Known(Box::new(Baseline {
+				attempt,
+				elapsed_ms: 8 * 60 * 60 * 1000,
+				snapshot: earlier.snapshot.clone(),
+				input: None,
+				output: None,
+			})),
+		);
+		// Recreate the provider as a different worker would, with the same
+		// retained key and a newer current key.
+		upstream
+			.route(Some(keys()), "vendor/model", None)
+			.infer(request, &resumed)
+			.await
+			.unwrap();
+		let next = resumed.take().unwrap();
+		assert!(next.evidence.identical_input);
+		assert_eq!(next.snapshot, earlier.snapshot);
+		assert_eq!(next.evidence.previous, Some(attempt));
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		assert_eq!(next.evidence.elapsed_ms, Some(28_800_000));
+		let bodies = upstream.bodies();
+		assert_eq!(bodies.len(), 2);
+		assert_eq!(bodies[0], bodies[1]);
 	}
 
 	#[tokio::test]

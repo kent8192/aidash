@@ -107,8 +107,13 @@ impl ExecutionStore for RunStore {
 				.ok_or(crate::Error::Forbidden)?
 		};
 		let activity =
-			crate::apps::identity::services::execution::conductor::plan::activity(&mut *tx, thread)
-				.await?;
+			crate::apps::identity::services::execution::conductor::plan::activity_cached(
+				&mut *tx,
+				thread,
+				self.store.deployment.as_str(),
+				&self.store.journal_cache,
+			)
+			.await?;
 		tx.commit().await?;
 		Ok(activity)
 	}
@@ -434,9 +439,16 @@ impl ExecutionStore for RunStore {
 		attempt: InferenceAttemptId,
 		batch: &[InferenceProgress],
 	) -> Result<()> {
-		Store::append_inference_progress(&self.store, &self.scope, run.id, token, attempt, batch)
-			.await
-			.map_err(Into::into)
+		let store = self.store.clone();
+		let scope = self.scope.clone();
+		let run_id = run.id;
+		let batch = batch.to_vec();
+		crate::database::provider_io::isolated_task(async move {
+			Store::append_inference_progress(&store, &scope, run_id, token, attempt, &batch)
+				.await
+				.map_err(Into::into)
+		})
+		.await
 	}
 	async fn finish_inference(
 		&self,
@@ -508,6 +520,10 @@ impl ExecutionStore for RunStore {
 			retrying: result.delivery_pending,
 			unexecuted: false,
 		})
+	}
+	async fn invocation_unplaced(&self, run: &Run, token: Uuid, key: &str) -> Result<()> {
+		super::placement::unsent(&self.store, &self.scope, run.id, token, key).await?;
+		Ok(())
 	}
 	async fn invocation_not_delivered(&self, run: &Run, token: Uuid, key: &str) -> Result<u32> {
 		self.store
@@ -632,6 +648,29 @@ impl ExecutionStore for RunStore {
 		dispatch: &UsageDispatch,
 	) -> Result<()> {
 		Store::record_usage_dispatch(&self.store, &self.scope, run, token, dispatch)
+			.await
+			.map_err(Into::into)
+	}
+	async fn previous_cache_request(
+		&self,
+		run: &Run,
+		attempt: Uuid,
+		purpose: aidash_domain::provider::usage::UsagePurpose,
+		role: Option<aidash_domain::model_call::Purpose>,
+	) -> Result<aidash_domain::provider::cache::Previous> {
+		self.store
+			.previous_cache_request(&self.scope, run.id, attempt, purpose, role)
+			.await
+			.map_err(Into::into)
+	}
+	async fn record_cache_diagnostic(
+		&self,
+		run: &Run,
+		attempt: Uuid,
+		diagnostic: &aidash_domain::provider::cache::Diagnostic,
+	) -> Result<()> {
+		self.store
+			.record_cache_diagnostic(&self.scope, run.id, attempt, diagnostic)
 			.await
 			.map_err(Into::into)
 	}
@@ -1012,7 +1051,16 @@ impl ExecutionVisibility for Visibility<'_> {
 		self.visibility.resume(self.store).await.map_err(Into::into)
 	}
 }
+#[cfg(test)]
+#[path = "../tests/agent_recheck.rs"]
+mod recheck_tests;
+
 struct Authority<'a> {
+	// The worker suspends or resumes after selecting the provider. Wait
+	// for the aborted recheck to drop its transaction before proceeding.
+	recheck: Arc<tokio::sync::Mutex<()>>,
+	#[cfg(test)]
+	rechecked: Option<Arc<tokio::sync::Notify>>,
 	guard: &'a Guard,
 	federation: &'a Federation,
 }
@@ -1179,20 +1227,48 @@ impl ExecutionAuthority for Authority<'_> {
 			.map_err(Into::into)
 	}
 	async fn suspend(&self) -> Result<()> {
+		let _idle = self.recheck.lock().await;
 		self.guard.suspend().await.map_err(Into::into)
 	}
 	/// Hold the authority boundary only for this check so the provider call
 	/// stays suspended, whether or not the Run may still infer.
 	async fn recheck_inference(&self) -> Result<()> {
-		let authorized = match self.guard.resume(self.federation).await {
-			Ok(()) => self.guard.inference_after_resume().await,
-			Err(error) => Err(error),
-		};
-		let suspended = self.guard.suspend().await;
-		authorized?;
-		suspended.map_err(Into::into)
+		#[cfg(test)]
+		let rechecked = self.rechecked.clone();
+		let completion = self.recheck.clone().lock_owned().await;
+		let isolated = self.guard.for_inference_recheck().await;
+		let federation = self.federation.clone();
+		let (result, note) = crate::database::provider_io::isolated_task(
+			aidash_application::authorization::refusal_note::scoped(async move {
+				// Reverse drop order also applies when Tokio cancels this future.
+				let _completion = completion;
+				let guard = isolated;
+				let authorized = match guard.resume(&federation).await {
+					Ok(()) => guard.inference_after_resume().await,
+					Err(error) => Err(error),
+				};
+				#[cfg(test)]
+				if authorized.is_ok()
+					&& let Some(latch) = rechecked
+				{
+					assert!(guard.transaction_active().await);
+					assert_eq!(crate::database::provider_io::open(), 1);
+					latch.notify_one();
+					std::future::pending::<()>().await;
+				}
+				let suspended = guard.suspend().await;
+				authorized?;
+				suspended.map_err(Into::into)
+			}),
+		)
+		.await;
+		if let Some(note) = note {
+			aidash_application::authorization::refusal_note::set(note);
+		}
+		result
 	}
 	async fn resume(&self) -> Result<()> {
+		let _idle = self.recheck.lock().await;
 		self.guard.resume(self.federation).await.map_err(Into::into)
 	}
 	fn is_remote(&self) -> bool {
@@ -1298,7 +1374,13 @@ impl<'a> Environment<'a> {
 		let scope = guard.map_or(TenancyScope::NoTenant, |guard| guard.tenancy().clone());
 		Self {
 			federation,
-			authority: guard.map(|guard| Authority { guard, federation }),
+			authority: guard.map(|guard| Authority {
+				recheck: Default::default(),
+				guard,
+				federation,
+				#[cfg(test)]
+				rechecked: None,
+			}),
 			step_run: run.clone(),
 			run_store: federation.store.for_run(scope),
 		}
@@ -2042,11 +2124,6 @@ impl ExecutionEnvironment for Environment<'_> {
 		})
 	}
 	async fn cache_scope(&self, run: &Run) -> Result<aidash_domain::projection::CacheScope> {
-		let keys = self.federation.store.cache_salt.as_ref().ok_or_else(|| {
-			aidash_application::Error::Invalid(
-				"this node has no Cache Salt Key for Native Runs".into(),
-			)
-		})?;
 		// The executing node's local Tenant: the worker's Access for scoped and
 		// remote Runs (the receiver's mapped Tenant), otherwise the Tenant that
 		// owns the local thread.
@@ -2054,10 +2131,9 @@ impl ExecutionEnvironment for Environment<'_> {
 			Some(authority) => authority.guard.tenant().await,
 			None => self.federation.store.thread_tenant(run.thread_id).await?,
 		};
-		Ok(aidash_domain::projection::CacheScope {
-			tenant,
-			key_version: keys.current(),
-		})
+		self.federation
+			.store
+			.native_cache_scope(run.context.cache_pin, tenant)
 	}
 
 	async fn run_message_limit(&self, run: &Run) -> Result<usize> {

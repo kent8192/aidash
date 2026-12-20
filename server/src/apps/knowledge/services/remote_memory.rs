@@ -1,7 +1,9 @@
 //! Home-issued native memory mappings retain current participant, role and disclosure authority.
 use super::{memory_models::Models, native_memory as memory};
 use crate::apps::knowledge::repositories::{
-	access::Lease, memory_scope::Scope, native_memory as repository,
+	access::Lease,
+	memory_scope::{Phases, Scope},
+	native_memory as repository,
 };
 use crate::{Error, Result, database::native, federation::Federation, store::Store};
 use aidash_domain::{
@@ -44,6 +46,9 @@ pub(crate) async fn bind(
 			"native Home memory requires an observed logical participant revision".into(),
 		));
 	}
+	// Both initial binding and cached stamp validation must precede
+	// participant and bank reads with the same Thread fence as upgrades.
+	repository::lock_thread(lease, thread, false).await?;
 	let tenant: String = native::query_scalar(
 		&Query::select()
 			.column(Alias::new("tenant"))
@@ -229,6 +234,8 @@ pub(crate) async fn stamp(
 			aidash_domain::semantic::Failure::Configuration,
 		));
 	}
+	// Equality with the freshly bound banks proves they all belong to
+	// the Thread locked by bind, including Thread-scoped sources.
 	let mut revisions = vec![];
 	for declared in &binding.banks {
 		let revision = if let Some(id) = repository::bank_id(lease, &declared.bank, false).await? {
@@ -254,7 +261,33 @@ pub(crate) async fn stamp(
 	))
 }
 
+/// Recall for a remote Run leaves the database for its embeddings and its
+/// reranker, and delivers each bank against the snapshot it read (ADR
+/// 0224). A bank that changed in between conflicts; the recall then runs
+/// again from new snapshots.
 pub(crate) async fn retrieve(
+	runtime: &Federation,
+	lease: &mut Lease<'_>,
+	receiver: &str,
+	binding: &NativeBinding,
+	operation: &Operation,
+	cycle: i32,
+	budget: usize,
+) -> Result<NativeContext> {
+	let mut attempt = 1;
+	loop {
+		match retrieve_once(runtime, lease, receiver, binding, operation, cycle, budget).await {
+			Err(Error::Conflict(_))
+				if !lease.is_away() && attempt < memory::MEMORY_READ_ATTEMPTS =>
+			{
+				attempt += 1
+			}
+			result => return result,
+		}
+	}
+}
+
+async fn retrieve_once(
 	runtime: &Federation,
 	lease: &mut Lease<'_>,
 	receiver: &str,
@@ -328,12 +361,21 @@ pub(crate) async fn retrieve(
 				policy: &policy,
 				models: &models,
 			};
+			let rejoin = memory::Rejoin {
+				store: &runtime.store,
+				bank: &declared.bank,
+				provider: &declared.provider.entry,
+				permission: "memory.read",
+				writes: false,
+				policy: &policy,
+			};
 			let mut scope = Scope {
 				store: &runtime.store,
 				lease,
 				models: &models,
 				delivered: &mut Vec::new(),
 				start_keyword_scores: None,
+				phases: Some(Phases::reading(&rejoin)),
 			};
 			engine.recall(&mut scope, &declared.bank, &query).await?
 		};

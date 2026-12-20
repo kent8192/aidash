@@ -70,6 +70,17 @@ impl CacheSaltKeys {
 		self.current
 	}
 
+	/// Resolve a pinned version before reserving or recording an inference.
+	/// Older Runs without a pin retain the Node's current key.
+	pub fn scope(&self, tenant: String, pinned: Option<u32>) -> Result<CacheScope> {
+		let key_version = pinned.unwrap_or(self.current);
+		self.key(key_version)?;
+		Ok(CacheScope {
+			tenant,
+			key_version,
+		})
+	}
+
 	/// The salt line that starts `system` for `scope`: HMAC-SHA256 of the
 	/// Tenant id keyed by the scope's key version, truncated to 128 bits.
 	pub fn line(&self, scope: &CacheScope) -> Result<String> {
@@ -90,11 +101,25 @@ impl CacheSaltKeys {
 		Ok(format!("{SESSION_ID_PREFIX}{}", hex(mac)))
 	}
 
+	/// Derive an independent versioned key. A session id, cache salt or
+	/// diagnostic from another Tenant cannot act as a prefix witness.
+	pub(super) fn diagnostic_key(&self, scope: &CacheScope) -> Result<Hmac<Sha256>> {
+		let mut mac = self.mac(scope)?;
+		mac.update(b"aidash:cache-diagnostic:v1\0");
+		mac.update(&scope.key_version.to_be_bytes());
+		mac.update(scope.tenant.as_bytes());
+		Hmac::<Sha256>::new_from_slice(&mac.finalize().into_bytes())
+			.map_err(|_| Error::Invalid("invalid diagnostic key".into()))
+	}
+
 	fn mac(&self, scope: &CacheScope) -> Result<Hmac<Sha256>> {
-		self.keys.get(&scope.key_version).cloned().ok_or_else(|| {
+		self.key(scope.key_version).cloned()
+	}
+
+	fn key(&self, version: u32) -> Result<&Hmac<Sha256>> {
+		self.keys.get(&version).ok_or_else(|| {
 			Error::Invalid(format!(
-				"Cache Salt Key v{} is not configured on this node",
-				scope.key_version
+				"Cache Salt Key v{version} is not configured on this node"
 			))
 		})
 	}
