@@ -1,5 +1,8 @@
 //! Sign-in uses a second job with the same account profile and no Task prompt.
-use super::{State, acknowledge, authorize_scope, persist, state_matches, verify_observation};
+use super::{
+	RunnerCapabilities, State, acknowledge, authorize_scope, persist, state_matches,
+	verify_observation,
+};
 use crate::{
 	Error, Result,
 	ports::capabilities::{
@@ -9,7 +12,7 @@ use crate::{
 use aidash_domain::{
 	capabilities::operations::reconciliation::Snapshot,
 	external_agent::{
-		Harness, JOBS_PATH, SIGN_IN_SECONDS,
+		AcpProfileMode, Harness, JOBS_PATH, SIGN_IN_SECONDS,
 		sign_in::{Challenge, validate_challenge},
 	},
 };
@@ -23,15 +26,18 @@ pub(super) struct Login {
 	pub(super) submitted: bool,
 	pub(super) request: Option<Uuid>,
 	pub(super) completed: Option<bool>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(super) runner_capabilities: Option<RunnerCapabilities>,
 }
 
 impl Login {
-	pub(super) fn new() -> Self {
+	pub(super) fn new(runner_capabilities: Option<RunnerCapabilities>) -> Self {
 		Self {
 			job_id: Uuid::new_v4(),
 			submitted: false,
 			request: None,
 			completed: None,
+			runner_capabilities,
 		}
 	}
 
@@ -80,9 +86,17 @@ impl Login {
 			// The original reply and Run history were committed before the
 			// sign-in job was prepared. Repeating either call is idempotent.
 			acknowledge(runner, expected.id).await?;
-			let body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
+			let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
 				"job":{"harness":expected.input["job"]["harness"], "timeout_seconds":SIGN_IN_SECONDS + 90,
 					"request":{"operation":"authenticate"}}});
+			if let Some(capabilities) = &self.runner_capabilities {
+				body["profile_mode"] = json!(AcpProfileMode::MasterSerialized);
+				if capabilities.credential_generation
+					&& let Some(generation) = expected.input["credential_generation"].as_u64()
+				{
+					body["credential_generation"] = json!(generation);
+				}
+			}
 			runner.request("POST", JOBS_PATH, Some(&body)).await?
 		};
 		let observed = verify_observation(self.job_id, observed)?;

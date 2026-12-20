@@ -2069,7 +2069,12 @@ class Handler(BaseHTTPRequestHandler):
         if jobs is None:
             raise Rejected(404, 'External Agent jobs unavailable')
         if self.command == 'GET' and path == '/v3/external-agent-jobs':
-            return {'protocol': 'aidash-external-agent-jobs/1', 'verified': runner.proven, 'sign_in': True}
+            return {
+                'protocol': 'aidash-external-agent-jobs/1',
+                'verified': runner.proven,
+                'sign_in': True,
+                'capabilities': jobs.capabilities(),
+            }
         if self.command == 'POST' and path == '/v3/external-agent-jobs':
             from external_agent_jobs import MAX_REQUEST
             size = int(self.headers.get('Content-Length', '0'))

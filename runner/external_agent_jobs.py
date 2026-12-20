@@ -29,6 +29,9 @@ HISTORY_METHODS = {'session/prompt', 'session/update', 'session/request_permissi
                    'terminal/create', 'terminal/output', 'terminal/wait_for_exit',
                    'terminal/kill', 'terminal/release'}
 LABEL = 'aidash-external-agent'
+JOB_LABEL = 'aidash-external-agent-job'
+PROFILE_MODES = {'ephemeral_snapshot', 'master_serialized'}
+SNAPSHOT_STRATEGIES = {'serialized', 'csi_clone', 'snapshotter_pod'}
 ADAPTERS = '/opt/aidash/adapters/node_modules/.bin'
 SIGN_IN_SCRIPT = '/opt/aidash/account_sign_in.py'
 
@@ -151,7 +154,9 @@ def _validate_gateway(gateway, gateway_origin=None):
 
 
 def validate_request(request, gateway_origin=None):
-    if not isinstance(request, dict) or request.keys() not in ({'operation_id', 'profile_id', 'job'}, {'operation_id', 'profile_id', 'job', 'files'}):
+    base_top = {'operation_id', 'profile_id', 'job'}
+    optional_top = {'files', 'profile_mode', 'credential_generation'}
+    if not isinstance(request, dict) or not base_top <= request.keys() <= base_top | optional_top:
         raise Rejected(400, 'invalid External Agent job')
     if not isinstance(request['operation_id'], str):
         raise Rejected(400, 'invalid External Agent operation id')
@@ -160,6 +165,14 @@ def validate_request(request, gateway_origin=None):
     job = request['job']
     if not isinstance(profile, str) or not re.fullmatch('[0-9a-f]{64}', profile):
         raise Rejected(400, 'invalid External Agent profile')
+    if 'profile_mode' in request:
+        mode = request['profile_mode']
+        if not isinstance(mode, str) or mode not in PROFILE_MODES:
+            raise Rejected(400, 'invalid External Agent profile_mode')
+    if 'credential_generation' in request:
+        generation = request['credential_generation']
+        if type(generation) is not int or generation < 0:
+            raise Rejected(400, 'invalid External Agent credential_generation')
     base_keys = {'harness', 'timeout_seconds', 'request'}
     optional_keys = {'gateway', 'permission_wait_seconds'}
     if not isinstance(job, dict) or not base_keys <= job.keys() <= base_keys | optional_keys:
@@ -169,6 +182,8 @@ def validate_request(request, gateway_origin=None):
         raise Rejected(400, 'invalid ACP job settings')
     if not isinstance(call, dict) or not isinstance(call.get('operation'), str):
         raise Rejected(400, 'invalid ACP request')
+    if call['operation'] == 'authenticate' and request.get('profile_mode') == 'ephemeral_snapshot':
+        raise Rejected(400, 'authenticate requires master_serialized profile_mode')
     fields = {
         'inspect_authentication': {'operation'},
         'authenticate': {'operation'},
@@ -272,6 +287,19 @@ class ExternalAgentJobs:
         self.storage_class = profile['storage_class']
         if not re.fullmatch(r'[^\s]+@sha256:[0-9a-f]{64}', self.image) or not self.storage_class:
             raise ValueError('External Agent image must be digest pinned and have a CSI storage class')
+        self.snapshot_strategy = profile.get('snapshot_strategy', 'serialized')
+        if self.snapshot_strategy not in SNAPSHOT_STRATEGIES:
+            raise ValueError('invalid External Agent snapshot_strategy')
+        cloneable = profile.get('cloneable_harnesses')
+        if cloneable is None:
+            self.cloneable_harnesses = frozenset(HARNESS)
+        elif isinstance(cloneable, (list, tuple, set, frozenset)) and set(cloneable) <= HARNESS:
+            self.cloneable_harnesses = frozenset(cloneable)
+        else:
+            raise ValueError('invalid External Agent cloneable_harnesses')
+        self.wait_for_clone_bind = profile.get('wait_for_clone_bind', True)
+        if type(self.wait_for_clone_bind) is not bool:
+            raise ValueError('invalid External Agent wait_for_clone_bind')
         address, port = _validate_endpoint(profile['proxy_ip'], profile['proxy_port'], 'proxy')
         self.proxy = f'http://{address if address.version == 4 else f"[{address}]"}:{port}'
         gateway_endpoints = []
@@ -298,6 +326,10 @@ class ExternalAgentJobs:
         self.active = set()
         self.profile_owners = {}
         self.profile_queue = {}
+        self.snapshot_creators = {}
+        self.snapshotter_owner = {}
+        self.snapshot_queue = {}
+        self.active_snapshots = {}
         self.pending = set()
         self.transient_gateways = {}
         self.permission_senders = {}
@@ -321,6 +353,8 @@ class ExternalAgentJobs:
         # Retire surviving Pod writers before allowing accepted work to take their profile.
         records.sort(key=lambda record: (record['status'] == 'accepted',
                                          record.get('accepted_at', 0), record['operation_id']))
+        active_ops = {record['operation_id'] for record in records if record['status'] not in TERMINAL}
+        self.cleanup_orphaned_snapshots(active_ops)
         with self.lock:
             for record in records:
                 if record['status'] not in TERMINAL:
@@ -330,6 +364,49 @@ class ExternalAgentJobs:
                 elif record.get('finished_at'):
                     self.clear_history(record['operation_id'])
                     self.last_completed = max(self.last_completed, record['finished_at'])
+
+    def capabilities(self):
+        profile_modes = ['master_serialized']
+        if self.snapshot_strategy in ('csi_clone', 'snapshotter_pod'):
+            profile_modes.insert(0, 'ephemeral_snapshot')
+        return {
+            'profile_modes': profile_modes,
+            'snapshot_strategy': self.snapshot_strategy,
+            'structured_failures': True,
+            'credential_generation': True,
+            'gateway_ephemeral_profile': True,
+        }
+
+    def resolve_profile_mode(self, record):
+        requested = record.get('profile_mode', 'master_serialized')
+        operation = record['job']['request']['operation']
+        harness = record['job']['harness']
+        has_gateway = bool(record.get('requires_gateway'))
+        if operation == 'authenticate' or requested != 'ephemeral_snapshot':
+            return 'master_serialized', 'master_pvc'
+        if has_gateway:
+            return 'ephemeral_snapshot', 'empty_dir'
+        if self.snapshot_strategy in ('csi_clone', 'snapshotter_pod') and harness in self.cloneable_harnesses:
+            return 'ephemeral_snapshot', self.snapshot_strategy
+        return 'master_serialized', 'master_pvc'
+
+    def cleanup_orphaned_snapshots(self, active_ops):
+        for resource, extra in (('pod', ['--wait=true', '--timeout=20s']), ('persistentvolumeclaim', [])):
+            listed = self.runner.kube(['get', resource, '-l', f'{JOB_LABEL}=true', '-o', 'json'], check=False)
+            if listed.returncode or not listed.stdout.strip():
+                continue
+            try:
+                items = json.loads(listed.stdout).get('items', [])
+            except ValueError:
+                continue
+            for item in items:
+                metadata = item.get('metadata', {})
+                name = metadata.get('name')
+                owner = metadata.get('annotations', {}).get('aidash/operation')
+                if not name or not owner or owner in active_ops:
+                    continue
+                self.runner.kube(['delete', resource, name, '--ignore-not-found', *extra],
+                                 timeout=25, check=False)
 
     def read(self, operation):
         try:
@@ -342,7 +419,10 @@ class ExternalAgentJobs:
 
     @staticmethod
     def public(record):
-        view = {key: record[key] for key in ('operation_id', 'status', 'reply', 'error', 'artifacts', 'artifacts_error') if key in record}
+        view = {key: record[key] for key in (
+            'operation_id', 'status', 'reply', 'error', 'artifacts',
+            'artifacts_error', 'effective_profile_mode', 'credential_generation',
+        ) if key in record}
         # Only the requests still waiting for the server's answer.
         pending = [entry for entry in record.get('permissions', []) if entry['state'] == 'pending']
         if pending and record['status'] not in TERMINAL:
@@ -373,9 +453,16 @@ class ExternalAgentJobs:
             record = {'operation_id': operation, 'profile': profile, 'digest': digest,
                       'status': 'awaiting_files' if selected else 'accepted',
                       'job': sanitized_job, 'image': self.image, 'cancel': False, 'accepted_at': time.time()}
+            if 'profile_mode' in request:
+                record['profile_mode'] = request['profile_mode']
+            if 'credential_generation' in request:
+                record['credential_generation'] = request['credential_generation']
             if gateway is not None:
                 record['requires_gateway'] = True
                 self.transient_gateways[operation] = gateway
+            effective_mode, mechanism = self.resolve_profile_mode(record)
+            record['effective_profile_mode'] = effective_mode
+            record['snapshot_mechanism'] = mechanism
             if selected:
                 record['files'] = selected
             self.write(record)
@@ -389,7 +476,8 @@ class ExternalAgentJobs:
         with self.lock:
             record = self.read(operation)
             if (record['status'] not in TERMINAL
-                    and self.profile_owners.get(record['profile']) == operation
+                    and (self.profile_owners.get(record['profile']) == operation
+                         or operation in self.active_snapshots.get(record['profile'], ()))
                     and operation not in self.active):
                 self.start(record)
             return self.public(record)
@@ -550,7 +638,9 @@ class ExternalAgentJobs:
                 return self.public(record)
             record = self.read(operation)
             if (record['status'] == 'awaiting_files'
-                    or record['status'] == 'accepted' and self.profile_owners.get(record['profile']) != operation):
+                    or (record['status'] == 'accepted'
+                        and self.profile_owners.get(record['profile']) != operation
+                        and operation not in self.active)):
                 self.remove_queued(record['profile'], operation)
                 self.transient_gateways.pop(operation, None)
                 record.update(status='cancelled', cancel=True, finished_at=time.time())
@@ -615,6 +705,8 @@ class ExternalAgentJobs:
                 directory = self.file_dir(record['operation_id'], direction)
                 if directory.exists():
                     shutil.rmtree(directory)
+            if record.get('snapshot_mechanism') in ('csi_clone', 'snapshotter_pod'):
+                self.delete_job_claim(record)
             return {'acknowledged': True}
 
     def activity(self):
@@ -626,18 +718,41 @@ class ExternalAgentJobs:
         return 'acp-job-' + operation
 
     @staticmethod
+    def snapshotter_pod_name(operation):
+        return 'acp-snap-' + operation
+
+    @staticmethod
     def claim_name(profile):
         return 'acp-profile-' + profile[:48]
 
+    @staticmethod
+    def job_claim_name(operation):
+        return 'acp-profile-job-' + operation
+
     def manifest(self, record):
         name = self.pod_name(record['operation_id'])
-        claim = self.claim_name(record['profile'])
-        deadline = record['job']['timeout_seconds'] + 180
+        mechanism = record.get('snapshot_mechanism', 'master_pvc')
         mounts = {'profile': '/profile', 'work': '/work', 'temp': '/tmp'}
         labels = {'aidash-sandbox': 'true', LABEL: 'true'}
         env = [{'name': 'AIDASH_ACP_HTTPS_PROXY', 'value': self.proxy}]
         if record['job']['request']['operation'] in HISTORY_JOBS:
             env.append({'name': 'AIDASH_ACP_STREAM_HISTORY', 'value': '1'})
+        if mechanism == 'empty_dir':
+            profile_volume = {'name': 'profile', 'emptyDir': {'sizeLimit': '256Mi'}}
+        elif mechanism in ('csi_clone', 'snapshotter_pod'):
+            profile_volume = {'name': 'profile', 'persistentVolumeClaim': {'claimName': self.job_claim_name(record['operation_id'])}}
+        else:
+            profile_volume = {'name': 'profile', 'persistentVolumeClaim': {'claimName': self.claim_name(record['profile'])}}
+        volumes = [
+            profile_volume,
+            {'name': 'work', 'emptyDir': {'sizeLimit': '1Gi'}},
+            {'name': 'temp', 'emptyDir': {'sizeLimit': '256Mi'}},
+        ]
+        if mechanism != 'master_pvc' and record['job']['request']['operation'] in HISTORY_JOBS:
+            mounts['session'] = '/session'
+            volumes.append({'name': 'session', 'emptyDir': {'sizeLimit': '256Mi'}})
+            env.append({'name': 'AIDASH_ACP_SESSION_DIR', 'value': '/session'})
+        deadline = record['job']['timeout_seconds'] + 180
         return {
             'apiVersion': 'v1', 'kind': 'Pod',
             'metadata': {'name': name, 'labels': labels,
@@ -663,9 +778,60 @@ class ExternalAgentJobs:
                                   'limits': {'cpu': '2', 'memory': '2Gi', 'ephemeral-storage': '2Gi'}},
                     'volumeMounts': [{'name': volume, 'mountPath': path} for volume, path in mounts.items()],
                 }],
-                'volumes': [{'name': 'profile', 'persistentVolumeClaim': {'claimName': claim}},
-                            {'name': 'work', 'emptyDir': {'sizeLimit': '1Gi'}},
-                            {'name': 'temp', 'emptyDir': {'sizeLimit': '256Mi'}}],
+                'volumes': volumes,
+            },
+        }
+
+    def snapshotter_manifest(self, record):
+        operation = record['operation_id']
+        name = self.snapshotter_pod_name(operation)
+        master_claim = self.claim_name(record['profile'])
+        job_claim = self.job_claim_name(operation)
+        return {
+            'apiVersion': 'v1', 'kind': 'Pod',
+            'metadata': {
+                'name': name,
+                'labels': {'aidash-sandbox': 'true', JOB_LABEL: 'true'},
+                'annotations': {
+                    'aidash/digest': record['digest'],
+                    'aidash/operation': operation,
+                    'aidash/role': 'profile_snapshotter',
+                },
+            },
+            'spec': {
+                'runtimeClassName': self.runner.config['runtime_class'],
+                'restartPolicy': 'Never',
+                'activeDeadlineSeconds': 120,
+                'terminationGracePeriodSeconds': 5,
+                'automountServiceAccountToken': False,
+                'enableServiceLinks': False,
+                'shareProcessNamespace': False,
+                'hostNetwork': False, 'hostPID': False, 'hostIPC': False,
+                'dnsPolicy': 'None', 'dnsConfig': {'nameservers': ['127.0.0.1']},
+                'nodeSelector': self.runner.config.get('node_selector', {}),
+                'tolerations': self.runner.config.get('tolerations', []),
+                'securityContext': {'fsGroup': 10000, 'fsGroupChangePolicy': 'OnRootMismatch'},
+                'containers': [{
+                    'name': 'snapshotter',
+                    'image': record['image'],
+                    'imagePullPolicy': 'IfNotPresent',
+                    'command': ['/bin/sh', '-c', 'cp -a /source/. /target/'],
+                    'securityContext': {'runAsNonRoot': True, 'runAsUser': 10000, 'runAsGroup': 10000,
+                                        'allowPrivilegeEscalation': False, 'readOnlyRootFilesystem': True,
+                                        'capabilities': {'drop': ['ALL']}, 'seccompProfile': {'type': 'RuntimeDefault'}},
+                    'resources': {'requests': {'cpu': '100m', 'memory': '128Mi'},
+                                  'limits': {'cpu': '1', 'memory': '512Mi', 'ephemeral-storage': '256Mi'}},
+                    'volumeMounts': [
+                        {'name': 'source', 'mountPath': '/source', 'readOnly': True},
+                        {'name': 'target', 'mountPath': '/target', 'readOnly': False},
+                        {'name': 'temp', 'mountPath': '/tmp'},
+                    ],
+                }],
+                'volumes': [
+                    {'name': 'source', 'persistentVolumeClaim': {'claimName': master_claim, 'readOnly': True}},
+                    {'name': 'target', 'persistentVolumeClaim': {'claimName': job_claim, 'readOnly': False}},
+                    {'name': 'temp', 'emptyDir': {'sizeLimit': '64Mi'}},
+                ],
             },
         }
 
@@ -685,14 +851,85 @@ class ExternalAgentJobs:
                 or observed['spec'].get('storageClassName') != self.storage_class):
             raise RuntimeError('External Agent profile identity mismatch')
 
+    def ensure_job_claim(self, record, *, csi_clone):
+        operation = record['operation_id']
+        key = record['profile']
+        master_claim = self.claim_name(key)
+        job_claim = self.job_claim_name(operation)
+        spec = {'accessModes': ['ReadWriteOncePod'], 'storageClassName': self.storage_class,
+                'resources': {'requests': {'storage': '1Gi'}}}
+        annotations = {'aidash/profile': key, 'aidash/operation': operation}
+        if csi_clone:
+            spec['dataSource'] = {'kind': 'PersistentVolumeClaim', 'name': master_claim}
+            annotations['aidash/source-claim'] = master_claim
+        manifest = {'apiVersion': 'v1', 'kind': 'PersistentVolumeClaim',
+                    'metadata': {'name': job_claim, 'labels': {LABEL: 'true', JOB_LABEL: 'true'},
+                                 'annotations': annotations}, 'spec': spec}
+        self.runner.kube(['create', '-f', '-'], canonical(manifest), check=False)
+        observed = self.runner.kube_json(['get', 'persistentvolumeclaim', job_claim, '-o', 'json'])
+        observed_annotations = observed['metadata'].get('annotations', {})
+        if (observed_annotations.get('aidash/profile') != key
+                or observed_annotations.get('aidash/operation') != operation
+                or observed['spec'].get('accessModes') != spec['accessModes']
+                or observed['spec'].get('storageClassName') != self.storage_class):
+            raise RuntimeError('External Agent job profile claim identity mismatch')
+        if csi_clone and observed['spec'].get('dataSource') != spec['dataSource']:
+            raise RuntimeError('External Agent cloned profile claim dataSource mismatch')
+        if csi_clone and self.wait_for_clone_bind and observed.get('status', {}).get('phase') == 'Pending':
+            self.runner.kube(
+                ['wait', '--for=jsonpath={.status.phase}=Bound',
+                 'persistentvolumeclaim/' + job_claim, '--timeout=120s'],
+                timeout=130,
+            )
+
+    def prepare_snapshot(self, record):
+        mechanism = record.get('snapshot_mechanism', 'master_pvc')
+        if mechanism == 'csi_clone':
+            self.ensure_profile(record['profile'])
+            self.ensure_job_claim(record, csi_clone=True)
+            return
+        if mechanism == 'snapshotter_pod':
+            operation = record['operation_id']
+            snap_name = self.snapshotter_pod_name(operation)
+            self.ensure_profile(record['profile'])
+            self.ensure_job_claim(record, csi_clone=False)
+            self.runner.kube(['create', '-f', '-'], canonical(self.snapshotter_manifest(record)))
+            try:
+                self.runner.kube(
+                    ['wait', '--for=jsonpath={.status.phase}=Succeeded',
+                     'pod/' + snap_name, '--timeout=120s'],
+                    timeout=130,
+                )
+            finally:
+                # Release the master RWOP PVC lock before releasing the snapshot barrier.
+                if not self.retire_snapshotter(record):
+                    raise RuntimeError('External Agent snapshotter Pod did not retire cleanly')
+
     def start(self, record):
         profile, operation = record['profile'], record['operation_id']
+        mechanism = record.get('snapshot_mechanism', 'master_pvc')
+        if operation in self.active:
+            return
+        if mechanism == 'empty_dir':
+            self.active_snapshots.setdefault(profile, set()).add(operation)
+            self.launch(profile, operation)
+            return
+        if mechanism in ('csi_clone', 'snapshotter_pod'):
+            if record['status'] != 'accepted':
+                # Startup retirement only deletes surviving Pods/PVCs without cloning.
+                self.active_snapshots.setdefault(profile, set()).add(operation)
+                if mechanism == 'snapshotter_pod':
+                    self.snapshot_creators.setdefault(profile, set()).add(operation)
+                self.launch(profile, operation, holds_creator=mechanism == 'snapshotter_pod')
+                return
+            self.snapshot_queue.setdefault(profile, {})[operation] = mechanism
+            self.schedule_profile(profile)
+            return
         if self.profile_owners.get(profile) == operation:
-            if operation not in self.active:
-                self.launch(profile, operation)
+            self.launch(profile, operation)
         else:
             self.profile_queue.setdefault(profile, {}).setdefault(operation, None)
-            self.start_next(profile)
+            self.schedule_profile(profile)
 
     def remove_queued(self, profile, operation):
         queue = self.profile_queue.get(profile)
@@ -700,18 +937,54 @@ class ExternalAgentJobs:
             queue.pop(operation, None)
             if not queue:
                 del self.profile_queue[profile]
+        snap_queue = self.snapshot_queue.get(profile)
+        if snap_queue is not None:
+            snap_queue.pop(operation, None)
+            if not snap_queue:
+                del self.snapshot_queue[profile]
 
-    def start_next(self, profile):
-        if profile in self.profile_owners or profile not in self.profile_queue:
+    def schedule_profile(self, profile):
+        if profile in self.profile_owners:
             return
-        operation = next(iter(self.profile_queue[profile]))
-        self.remove_queued(profile, operation)
-        self.profile_owners[profile] = operation
-        self.launch(profile, operation)
+        # Writer preference: MasterSerialized waits only for in-flight snapshot
+        # creation, never for already-running isolated EphemeralSnapshot Pods.
+        if profile in self.profile_queue:
+            if not self.snapshot_creators.get(profile):
+                operation = next(iter(self.profile_queue[profile]))
+                self.remove_queued(profile, operation)
+                self.profile_owners[profile] = operation
+                self.launch(profile, operation)
+            return
+        snap_queue = self.snapshot_queue.get(profile)
+        if not snap_queue:
+            return
+        to_start = []
+        for operation, mechanism in list(snap_queue.items()):
+            if mechanism == 'csi_clone':
+                to_start.append(operation)
+            elif mechanism == 'snapshotter_pod' and profile not in self.snapshotter_owner:
+                self.snapshotter_owner[profile] = operation
+                to_start.append(operation)
+        for operation in to_start:
+            self.remove_queued(profile, operation)
+            self.snapshot_creators.setdefault(profile, set()).add(operation)
+            self.active_snapshots.setdefault(profile, set()).add(operation)
+            self.launch(profile, operation, holds_creator=True)
 
-    def launch(self, profile, operation):
+    def release_snapshot_creator(self, profile, operation):
+        with self.lock:
+            creators = self.snapshot_creators.get(profile)
+            if creators is not None:
+                creators.discard(operation)
+                if not creators:
+                    del self.snapshot_creators[profile]
+            if self.snapshotter_owner.get(profile) == operation:
+                del self.snapshotter_owner[profile]
+            self.schedule_profile(profile)
+
+    def launch(self, profile, operation, holds_creator=False):
         self.active.add(operation)
-        threading.Thread(target=self.run, args=(profile, operation), daemon=True).start()
+        threading.Thread(target=self.run, args=(profile, operation, holds_creator), daemon=True).start()
 
     @staticmethod
     def file_helper(name, action, entry=None):
@@ -751,14 +1024,25 @@ class ExternalAgentJobs:
         sync_directory(self.root)
         return artifacts
 
-    def dispatch(self, record):
+    def dispatch(self, record, release_creator=None):
         operation = record['operation_id']
+        mechanism = record.get('snapshot_mechanism', 'master_pvc')
         with self.lock:
             gateway = self.transient_gateways.get(operation)
         if record.get('requires_gateway') and gateway is None:
+            if release_creator is not None:
+                release_creator()
             return {'status': 'failed', 'error': 'External Agent gateway credentials unavailable'}
         name = self.pod_name(operation)
-        self.ensure_profile(record['profile'])
+        if mechanism == 'master_pvc':
+            self.ensure_profile(record['profile'])
+        elif mechanism in ('csi_clone', 'snapshotter_pod'):
+            self.prepare_snapshot(record)
+            if release_creator is not None:
+                release_creator()
+        with self.lock:
+            if self.read(operation)['cancel']:
+                return {'status': 'cancelled'}
         self.runner.kube(['create', '-f', '-'], canonical(self.manifest(record)))
         self.runner.kube(['wait', '--for=condition=Ready', 'pod/' + name, '--timeout=150s'], timeout=160)
         pod = self.runner.kube_json(['get', 'pod', name, '-o', 'json'])
@@ -817,26 +1101,64 @@ class ExternalAgentJobs:
                 outcome['artifacts_error'] = 'External Agent artifact collection failed'
         return outcome
 
-    def retire(self, record):
-        name = self.pod_name(record['operation_id'])
+    def retire_pod(self, name, expected_digest):
         current = self.runner.kube(['get', 'pod', name, '--ignore-not-found', '-o', 'json'], check=False)
         if current.returncode:
             return False
         if not current.stdout.strip():
             return True
         pod = json.loads(current.stdout)
-        if pod['metadata'].get('annotations', {}).get('aidash/digest') != record['digest']:
+        if pod['metadata'].get('annotations', {}).get('aidash/digest') != expected_digest:
             return False
         deleted = self.runner.kube(['delete', 'pod', name, '--ignore-not-found', '--wait=true', '--timeout=20s'],
                                    timeout=25, check=False)
         return not deleted.returncode
 
-    def run(self, profile, operation):
+    def retire_snapshotter(self, record):
+        return self.retire_pod(self.snapshotter_pod_name(record['operation_id']), record['digest'])
+
+    def delete_job_claim(self, record):
+        operation = record['operation_id']
+        name = self.job_claim_name(operation)
+        current = self.runner.kube(['get', 'persistentvolumeclaim', name, '--ignore-not-found', '-o', 'json'],
+                                   check=False)
+        if current.returncode:
+            return False
+        if not current.stdout.strip():
+            return True
+        claim = json.loads(current.stdout)
+        if claim['metadata'].get('annotations', {}).get('aidash/operation') != operation:
+            return False
+        deleted = self.runner.kube(['delete', 'persistentvolumeclaim', name, '--ignore-not-found'],
+                                   timeout=25, check=False)
+        return not deleted.returncode
+
+    def retire(self, record):
+        mechanism = record.get('snapshot_mechanism', 'master_pvc')
+        if not self.retire_pod(self.pod_name(record['operation_id']), record['digest']):
+            return False
+        if mechanism == 'snapshotter_pod' and not self.retire_snapshotter(record):
+            return False
+        if mechanism in ('csi_clone', 'snapshotter_pod') and not self.delete_job_claim(record):
+            return False
+        return True
+
+    def run(self, profile, operation, holds_creator=False):
         settled = False
+        creator_held = holds_creator
+        mechanism = 'master_pvc'
+
+        def release_creator():
+            nonlocal creator_held
+            if creator_held:
+                creator_held = False
+                self.release_snapshot_creator(profile, operation)
+
         try:
             with self.lock:
                 record = self.read(operation)
                 previous = record['status']
+                mechanism = record.get('snapshot_mechanism', 'master_pvc')
                 if previous == 'accepted' and not record['cancel'] and self.runner.proven:
                     record['status'] = 'starting'
                     self.write(record)
@@ -849,7 +1171,7 @@ class ExternalAgentJobs:
                 outcome = {'status': 'cancelled'}
             elif record['status'] == 'starting':
                 try:
-                    outcome = self.dispatch(record)
+                    outcome = self.dispatch(record, release_creator=release_creator)
                 except (KeyError, RuntimeError, ValueError, OSError, Rejected, subprocess.SubprocessError):
                     dispatched = self.read(operation)['status'] == 'dispatching'
                     outcome = {'status': 'uncertain' if dispatched else 'failed',
@@ -869,6 +1191,8 @@ class ExternalAgentJobs:
                 except (KeyError, RuntimeError, ValueError, OSError, subprocess.SubprocessError):
                     pass
                 time.sleep(5)
+            # All snapshotter and execution Pods are deleted; safe to release creator barrier.
+            release_creator()
             with self.lock:
                 record = self.read(operation)
                 if outcome['status'] == 'uncertain':
@@ -887,9 +1211,17 @@ class ExternalAgentJobs:
                 self.last_completed = max(self.last_completed, record['finished_at'])
                 settled = True
         finally:
+            release_creator()
             with self.lock:
                 self.transient_gateways.pop(operation, None)
                 self.active.discard(operation)
                 if settled:
-                    del self.profile_owners[profile]
-                    self.start_next(profile)
+                    if mechanism == 'master_pvc' and self.profile_owners.get(profile) == operation:
+                        del self.profile_owners[profile]
+                    else:
+                        snaps = self.active_snapshots.get(profile)
+                        if snaps is not None:
+                            snaps.discard(operation)
+                            if not snaps:
+                                del self.active_snapshots[profile]
+                    self.schedule_profile(profile)

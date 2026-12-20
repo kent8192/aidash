@@ -1,4 +1,5 @@
 //! Admit and reconcile a single external exchange through the Runner journal.
+use super::observations::RunnerCapabilities;
 use crate::{
 	Error, Result,
 	ports::capabilities::{
@@ -13,7 +14,9 @@ use crate::{
 use aidash_domain::{
 	RunControl, RunMetadata,
 	capabilities::operations::reconciliation::Snapshot,
-	external_agent::{ClaudeAuthMode, Delegation, Harness, JOBS_PATH, TOOL, permission},
+	external_agent::{
+		AcpProfileMode, ClaudeAuthMode, Delegation, Harness, JOBS_PATH, TOOL, permission,
+	},
 	registry::rules::digest,
 	tenant_secrets::UNAVAILABLE,
 };
@@ -192,6 +195,7 @@ pub fn view(id: Uuid, state: &str, result: &Value) -> Value {
 			object.insert("status".into(), json!(state));
 		}
 		object.remove("runner_acknowledged");
+		object.remove("runner_capabilities");
 		object.insert("operation_id".into(), json!(id));
 		object.entry("status").or_insert_with(|| json!(state));
 	}
@@ -212,6 +216,10 @@ struct Observation {
 	/// The harness's permission requests still waiting for an answer.
 	#[serde(default)]
 	permissions: Vec<PendingPermission>,
+	#[serde(default)]
+	effective_profile_mode: Option<AcpProfileMode>,
+	#[serde(default)]
+	credential_generation: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -253,6 +261,8 @@ struct Reply {
 	status: String,
 	reason: Option<String>,
 	resets_at_unix: Option<i64>,
+	#[serde(default)]
+	retry_after_secs: Option<u64>,
 	prompt_queued: bool,
 	agent_name: Option<String>,
 	agent_version: Option<String>,
@@ -365,6 +375,8 @@ impl Reply {
 			("stopped", _, _) => "completed",
 			("failed", Some("authentication_required"), _) => "authentication_required",
 			("failed", Some("allowance_exhausted"), _) => "allowance_exhausted",
+			("failed", Some("rate_limited"), _) => "rate_limited",
+			("failed", Some("api_key_rejected"), _) => "api_key_rejected",
 			("failed", _, true) => "uncertain",
 			_ => "failed",
 		};
@@ -373,7 +385,7 @@ impl Reply {
 			"stop_reason": self.reason, "response": response, "response_truncated": response_truncated,
 			"history_truncated": self.history_truncated, "prompt_queued": self.prompt_queued,
 			"effects_may_have_occurred": status == "uncertain" ||
-				matches!(status, "authentication_required" | "allowance_exhausted") && self.prompt_queued,
+				matches!(status, "authentication_required" | "allowance_exhausted" | "rate_limited" | "api_key_rejected") && self.prompt_queued,
 			"exchange_id": (!self.records.is_empty()).then_some(operation.id),
 			"termination_confirmed": true, "runner_acknowledged": false});
 		result["delegation_id"] = if operation.input["delegation_id"].is_null() {
@@ -397,6 +409,9 @@ impl Reply {
 				self.resets_at_unix
 					.and_then(|unix| chrono::DateTime::from_timestamp(unix, 0))
 			);
+		}
+		if let Some(secs) = self.retry_after_secs {
+			result["retry_after_secs"] = json!(secs);
 		}
 		result
 	}
@@ -558,6 +573,7 @@ pub(crate) async fn reconcile(
 					"External Agent runner is not ready",
 				));
 			}
+			let capabilities = RunnerCapabilities::from_value(&health["capabilities"]);
 			let identity = runner.request("GET", "/v1/health", None).await?;
 			let runner_instance = instance(&identity)?.to_owned();
 			let mut scope = repository.begin(snapshot).await?;
@@ -575,6 +591,9 @@ pub(crate) async fn reconcile(
 				operation.runner_instance = Some(runner_instance);
 				operation.state = "submitted".into();
 				operation.result = json!({"dispatch_pending": true});
+				if let Some(capabilities) = capabilities {
+					operation.result["runner_capabilities"] = serde_json::to_value(capabilities)?;
+				}
 				persist(&mut *scope, &operation, &before).await
 			}
 			.await;
@@ -644,7 +663,22 @@ pub(crate) async fn reconcile(
 					"profile_id": expected.input["profile_id"],
 					"job": expected.input["job"]
 				});
-				if expected.input["job"]["request"]["operation"] == "prompt"
+				let has_gateway = gateway.is_some();
+				let op_name = expected.input["job"]["request"]["operation"]
+					.as_str()
+					.unwrap_or("prompt");
+				if let Some(capabilities) =
+					RunnerCapabilities::from_value(&expected.result["runner_capabilities"])
+				{
+					body["profile_mode"] =
+						json!(capabilities.preferred_profile_mode(op_name, has_gateway));
+					if capabilities.credential_generation
+						&& let Some(generation) = expected.input["credential_generation"].as_u64()
+					{
+						body["credential_generation"] = json!(generation);
+					}
+				}
+				if op_name == "prompt"
 					&& let Some(wait) = permission_wait
 				{
 					body["job"]["permission_wait_seconds"] = json!(wait.clamp(1, 3_600));
@@ -665,6 +699,7 @@ pub(crate) async fn reconcile(
 			let mut staging_outcome = None;
 			let mut artifacts_outcome = None;
 			let mut sign_in_allowed = false;
+			let mut refreshed_capabilities = None;
 
 			match observation.state {
 				State::AwaitingFiles => {
@@ -715,8 +750,10 @@ pub(crate) async fn reconcile(
 							&& !claude_api_key_gateway
 							&& !cancelling
 						{
-							sign_in_allowed =
-								runner.request("GET", JOBS_PATH, None).await?["sign_in"] == true;
+							let jobs_health = runner.request("GET", JOBS_PATH, None).await?;
+							sign_in_allowed = jobs_health["sign_in"] == true;
+							refreshed_capabilities =
+								RunnerCapabilities::from_value(&jobs_health["capabilities"]);
 						}
 					}
 				}
@@ -753,7 +790,12 @@ pub(crate) async fn reconcile(
 					State::AwaitingFiles => match staging_outcome.expect("staging outcome") {
 						StagingOutcome::Started => {
 							operation.state = "running".into();
-							operation.result = json!({});
+							let mut next = json!({});
+							if !operation.result["runner_capabilities"].is_null() {
+								next["runner_capabilities"] =
+									operation.result["runner_capabilities"].clone();
+							}
+							operation.result = next;
 						}
 						StagingOutcome::FileChanged => {
 							settled(&mut operation, "failed", true);
@@ -768,7 +810,15 @@ pub(crate) async fn reconcile(
 								"missing ACP reply",
 							)
 						})?;
+						let prior_capabilities =
+							RunnerCapabilities::from_value(&operation.result["runner_capabilities"]);
 						let mut result = reply.result(&operation);
+						if let Some(mode) = observation.effective_profile_mode {
+							result["effective_profile_mode"] = json!(mode);
+						}
+						if let Some(generation) = observation.credential_generation {
+							result["credential_generation"] = json!(generation);
+						}
 						if let Some(retained) = artifacts_outcome {
 							match retained {
 								Ok(artifacts) => result["artifacts"] = artifacts,
@@ -790,12 +840,17 @@ pub(crate) async fn reconcile(
 								.record_external_agent_history(run_id, id, reply.records)
 								.await?;
 						}
+						let active_capabilities = refreshed_capabilities.or(prior_capabilities);
 						let disconnected =
 							matches!(reply.reason.as_deref(), Some("disconnected" | "timed_out"));
 						let recovering = !cancelling
 							&& disconnected
 							&& result["status"] == "uncertain"
-							&& replay::start(&mut result, reply.session.as_deref())?;
+							&& replay::start(
+								&mut result,
+								reply.session.as_deref(),
+								active_capabilities.clone(),
+							)?;
 						let claude_api_key_gateway = api_key_gateway_active(&*scope, &operation);
 						operation.state = match result["status"].as_str() {
 							Some("authentication_required") if claude_api_key_gateway => {
@@ -812,11 +867,25 @@ pub(crate) async fn reconcile(
 								});
 								"failed"
 							}
+							Some("api_key_rejected") if claude_api_key_gateway => {
+								result["status"] = json!("anthropic_api_key_rejected");
+								result["message"] = json!(
+									"Anthropic rejected the configured 'anthropic_api_key' Tenant Secret. Update the secret and try again."
+								);
+								"failed"
+							}
 							Some("authentication_required") if !cancelling && sign_in_allowed => {
-								result["login"] = serde_json::to_value(login::Login::new())?;
+								result["login"] = serde_json::to_value(login::Login::new(
+									active_capabilities,
+								))?;
 								"running"
 							}
-							Some("authentication_required" | "allowance_exhausted") => "failed",
+							Some(
+								"authentication_required"
+								| "allowance_exhausted"
+								| "rate_limited"
+								| "api_key_rejected",
+							) => "failed",
 							Some("uncertain") if recovering => "running",
 							Some(status) => status,
 							None => "failed",
@@ -827,6 +896,8 @@ pub(crate) async fn reconcile(
 					State::Cancelled => settled(&mut operation, "cancelled", true),
 					State::Failed => settled(&mut operation, "failed", true),
 					State::Uncertain => {
+						let prior_capabilities =
+							RunnerCapabilities::from_value(&operation.result["runner_capabilities"]);
 						settled(&mut operation, "uncertain", true);
 						let mut session = None;
 						if let Some(reply) =
@@ -836,6 +907,12 @@ pub(crate) async fn reconcile(
 							result["status"] = json!("uncertain");
 							result["effects_may_have_occurred"] = json!(true);
 							result["history_truncated"] = json!(true);
+							if let Some(mode) = observation.effective_profile_mode {
+								result["effective_profile_mode"] = json!(mode);
+							}
+							if let Some(generation) = observation.credential_generation {
+								result["credential_generation"] = json!(generation);
+							}
 							result["stop_reason"] = reply
 								.records
 								.iter()
@@ -864,7 +941,9 @@ pub(crate) async fn reconcile(
 						let known = session
 							.as_deref()
 							.or_else(|| operation.input["job"]["request"]["session"].as_str());
-						if !cancelling && replay::start(&mut operation.result, known)? {
+						if !cancelling
+							&& replay::start(&mut operation.result, known, prior_capabilities)?
+						{
 							operation.state = "running".into();
 							operation.result["status"] = json!("uncertain");
 						}
@@ -872,7 +951,12 @@ pub(crate) async fn reconcile(
 					State::Absent => settled(&mut operation, "uncertain", false),
 					State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
 						operation.state = if cancelling { "cancelling" } else { "running" }.into();
-						operation.result = json!({});
+						let mut next = json!({});
+						if !operation.result["runner_capabilities"].is_null() {
+							next["runner_capabilities"] =
+								operation.result["runner_capabilities"].clone();
+						}
+						operation.result = next;
 					}
 				}
 				persist(&mut *scope, &operation, &before).await

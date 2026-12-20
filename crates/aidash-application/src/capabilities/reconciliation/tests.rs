@@ -227,9 +227,15 @@ impl RunnerTransport for Repository {
 			return Ok(trace.health.clone());
 		}
 		if method == "GET" && path == aidash_domain::external_agent::JOBS_PATH {
-			return Ok(
-				json!({"protocol":"aidash-external-agent-jobs/1","verified":true, "sign_in": trace.health["sign_in"]}),
-			);
+			let mut response = json!({
+				"protocol": "aidash-external-agent-jobs/1",
+				"verified": true,
+				"sign_in": trace.health["sign_in"],
+			});
+			if !trace.health["capabilities"].is_null() {
+				response["capabilities"] = trace.health["capabilities"].clone();
+			}
+			return Ok(response);
 		}
 		if path.starts_with(aidash_domain::external_agent::JOBS_PATH) {
 			if path.ends_with("/ack") {
@@ -1679,4 +1685,167 @@ async fn cancellation_during_health_prevents_dispatch(repository: Repository) {
 			.iter()
 			.any(|call| call == "request:POST:/v1/operations")
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_negotiates_profile_mode_and_credential_generation_with_capable_runner(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::TOOL;
+	let id = Uuid::from_u128(1);
+	let capabilities = json!({
+		"profile_modes": ["ephemeral_snapshot", "master_serialized"],
+		"snapshot_strategy": "csi_clone",
+		"structured_failures": true,
+		"credential_generation": true,
+		"gateway_ephemeral_profile": true,
+	});
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.health["capabilities"] = capabilities.clone();
+		trace.health["sign_in"] = json!(true);
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "prepared".into();
+		trace.operation.runner_instance = None;
+		trace.operation.input = json!({
+			"profile_id": "person-hash",
+			"credential_generation": 4,
+			"job": {"harness": "codex", "request": {"operation": "prompt", "text": "Work"}}
+		});
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		let saved = trace.saved.pop().unwrap();
+		assert_eq!(saved.result["runner_capabilities"], capabilities);
+		assert!(
+			crate::external_agent::view(id, "submitted", &saved.result)
+				.get("runner_capabilities")
+				.is_none()
+		);
+		trace.operation = saved;
+		trace.observed = json!({"operation_id": id, "status": "accepted", "effective_profile_mode": "ephemeral_snapshot", "credential_generation": 4});
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		assert_eq!(trace.bodies[0]["profile_mode"], "ephemeral_snapshot");
+		assert_eq!(trace.bodies[0]["credential_generation"], 4);
+		trace.bodies.clear();
+		trace.operation = trace.saved.pop().unwrap();
+		trace.observed = json!({
+			"operation_id": id,
+			"status": "completed",
+			"effective_profile_mode": "ephemeral_snapshot",
+			"credential_generation": 4,
+			"reply": {
+				"status": "failed",
+				"reason": "authentication_required",
+				"prompt_queued": false,
+				"history_truncated": false,
+				"records": []
+			}
+		});
+	}
+	run(&repository).await.unwrap();
+	let login_job = {
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.pop().unwrap();
+		assert_eq!(
+			trace.operation.result["effective_profile_mode"],
+			"ephemeral_snapshot"
+		);
+		assert_eq!(trace.operation.result["credential_generation"], 4);
+		let job = crate::external_agent::login_job(&trace.operation.result).unwrap();
+		trace.observed = json!({"operation_id": job, "status": "accepted"});
+		job
+	};
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.bodies[0]["operation_id"], json!(login_job));
+	assert_eq!(trace.bodies[0]["profile_mode"], "master_serialized");
+	assert_eq!(trace.bodies[0]["credential_generation"], 4);
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_replay_sends_ephemeral_snapshot_when_runner_supports_it(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::TOOL;
+	let id = Uuid::from_u128(1);
+	let capabilities = json!({
+		"profile_modes": ["ephemeral_snapshot", "master_serialized"],
+		"snapshot_strategy": "csi_clone",
+		"structured_failures": true,
+		"credential_generation": true,
+		"gateway_ephemeral_profile": true,
+	});
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"person-hash","credential_generation":9,"job":{"harness":"claude_code"}});
+		trace.operation.result = json!({"runner_capabilities": capabilities});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"disconnected","prompt_queued":true,
+			"session":"sess-9","history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let replay_job = {
+		let mut trace = repository.0.lock().unwrap();
+		trace.operation = trace.saved.pop().unwrap();
+		let job = crate::external_agent::replay_job(&trace.operation.result).unwrap();
+		trace.observed = json!({"operation_id": job, "status": "accepted"});
+		job
+	};
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.bodies[0]["operation_id"], json!(replay_job));
+	assert_eq!(trace.bodies[0]["profile_mode"], "ephemeral_snapshot");
+	assert_eq!(trace.bodies[0]["credential_generation"], 9);
+}
+
+#[rstest]
+#[tokio::test]
+async fn external_agent_preserves_rate_limited_and_api_key_rejected_replies(
+	repository: Repository,
+) {
+	use aidash_domain::external_agent::{ClaudeAuthMode, TOOL};
+	let id = Uuid::from_u128(1);
+	{
+		let mut trace = repository.0.lock().unwrap();
+		trace.capabilities.external_agent = true;
+		trace.operation.kind = TOOL.into();
+		trace.operation.state = "running".into();
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"codex"}});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"rate_limited","retry_after_secs":30,"prompt_queued":true,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	{
+		let mut trace = repository.0.lock().unwrap();
+		let saved = trace.saved.pop().unwrap();
+		assert_eq!(saved.state, "failed");
+		assert_eq!(saved.result["status"], "rate_limited");
+		assert_eq!(saved.result["retry_after_secs"], 30);
+		assert_eq!(saved.result["effects_may_have_occurred"], true);
+		trace.claude_auth_mode = ClaudeAuthMode::ApiKeyGateway;
+		trace.operation.state = "running".into();
+		trace.operation.result = json!({});
+		trace.operation.input = json!({"profile_id":"person-hash","job":{"harness":"claude_code"}});
+		trace.observed = json!({"operation_id":id,"status":"completed","reply":{
+			"status":"failed","reason":"api_key_rejected","prompt_queued":false,
+			"history_truncated":false,"records":[]}});
+	}
+	run(&repository).await.unwrap();
+	let trace = repository.0.lock().unwrap();
+	let saved = trace.saved.last().unwrap();
+	assert_eq!(saved.state, "failed");
+	assert_eq!(saved.result["status"], "anthropic_api_key_rejected");
+	assert_eq!(saved.result["effects_may_have_occurred"], false);
 }

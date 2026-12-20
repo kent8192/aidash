@@ -33,9 +33,17 @@ class Kubernetes:
         self.claims = {}
         self.policies = []
         self.executions = []
+        self.pod_events = []
         self.running = Event()
         self.stopped = Event()
         self.pause = False
+        self.paused_ops = set()
+        self.op_running = {}
+        self.op_release = {}
+        self.snapshot_started = Event()
+        self.snapshot_release = Event()
+        self.snapshot_release.set()
+        self.wait_snapshot_gate = False
         self.permission_frames = []
         self.permission_answers = []
         self.answer_received = Event()
@@ -56,22 +64,46 @@ class Kubernetes:
             name = manifest['metadata']['name']
             if manifest['kind'] == 'Pod':
                 assert name not in self.pods
-                claim = manifest['spec']['volumes'][0]['persistentVolumeClaim']['claimName']
-                assert all(
-                    not any(volume.get('persistentVolumeClaim', {}).get('claimName') == claim
-                            for volume in pod.get('spec', {}).get('volumes', []))
-                    for pod in self.pods.values()
-                )
-                self.pods[name] = {**manifest, 'status': {'podIP': '10.10.10.10'}}
+                # Enforce real Kubernetes RWOP semantics across ALL volumes of ALL live Pods.
+                new_claims = [
+                    volume['persistentVolumeClaim']['claimName']
+                    for volume in manifest['spec'].get('volumes', [])
+                    if 'persistentVolumeClaim' in volume
+                ]
+                for claim in new_claims:
+                    assert all(
+                        not any(volume.get('persistentVolumeClaim', {}).get('claimName') == claim
+                                for volume in pod.get('spec', {}).get('volumes', []))
+                        for pod in self.pods.values()
+                    ), f'RWOP violation on claim {claim} while creating {name}'
+                self.pods[name] = {**manifest, 'status': {'podIP': '10.10.10.10', 'phase': 'Succeeded' if manifest['metadata'].get('annotations', {}).get('aidash/role') == 'profile_snapshotter' else 'Running'}}
+                self.pod_events.append(('create', name, new_claims))
+                if manifest['metadata'].get('annotations', {}).get('aidash/role') == 'profile_snapshotter':
+                    self.snapshot_started.set()
+                    if self.wait_snapshot_gate:
+                        self.snapshot_release.wait(3)
             else:
                 self.claims.setdefault(name, manifest)
         elif args[0] == 'get':
             source = self.pods if args[1] == 'pod' else self.claims
-            found = source.get(args[2])
-            reply = json.dumps(found).encode() if found else b''
+            if len(args) >= 4 and args[2] == '-l':
+                key, value = args[3].split('=', 1)
+                items = [
+                    item for item in source.values()
+                    if item.get('metadata', {}).get('labels', {}).get(key) == value
+                ]
+                reply = json.dumps({'items': items}).encode()
+            else:
+                found = source.get(args[2])
+                reply = json.dumps(found).encode() if found else b''
         elif args[0] == 'delete':
-            self.pods.pop(args[2], None)
-            self.stopped.set()
+            if args[1] == 'pod':
+                self.pods.pop(args[2], None)
+                self.pod_events.append(('delete_pod', args[2], []))
+                self.stopped.set()
+            else:
+                self.claims.pop(args[2], None)
+                self.pod_events.append(('delete_pvc', args[2], []))
         elif args[0] == 'exec':
             if args[1] != '-i':
                 assert args[1] in self.pods and args[-2:] == ['/opt/aidash/account_sign_in.py', '--read-challenge']
@@ -100,8 +132,13 @@ class Kubernetes:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(contents)
             self.executions.append((args, json.loads(data)))
+            op_name = args[2]
+            if op_name in self.op_running:
+                self.op_running[op_name].set()
             self.running.set()
-            if self.pause:
+            if op_name in self.op_release:
+                self.op_release[op_name].wait(3)
+            if self.pause or op_name in self.paused_ops:
                 self.stopped.wait(2)
                 return SimpleNamespace(returncode=1, stdout=b'', stderr=b'')
             reply = json.dumps({'status': 'stopped', 'reason': 'end_turn', 'records': []}).encode()
@@ -227,7 +264,18 @@ def test_runner_admits_one_fixed_launch_and_links_only_its_profile(runner_endpoi
     path = '/' + item['operation_id']
     status, _ = request('POST', '', item, authorized=False)
     assert status == 401
-    assert request('GET', '') == (200, {'protocol': 'aidash-external-agent-jobs/1', 'verified': True, 'sign_in': True})
+    assert request('GET', '') == (200, {
+        'protocol': 'aidash-external-agent-jobs/1',
+        'verified': True,
+        'sign_in': True,
+        'capabilities': {
+            'profile_modes': ['master_serialized'],
+            'snapshot_strategy': 'serialized',
+            'structured_failures': True,
+            'credential_generation': True,
+            'gateway_ephemeral_profile': True,
+        },
+    })
     assert request('POST', '', item)[0] == 200
     settled = terminal(lambda: request('GET', path)[1])
     assert settled['reply'] == {'status': 'stopped', 'reason': 'end_turn', 'records': []}
@@ -626,3 +674,327 @@ def test_runner_ignores_a_malformed_permission_frame():
     assert PermissionRelay.frame(b'{"permission_request":{"id":"p1","kind":3,"wait_seconds":1}}\n') is None
     assert PermissionRelay.frame(b'{"permission_request":{"id":"p1","kind":null,"wait_seconds":1}}\n') == {
         'id': 'p1', 'kind': None, 'title': None, 'locations': [], 'wait_seconds': 1}
+
+
+def _serve(tmp_path: Path, profile: dict):
+    kube = Kubernetes(tmp_path)
+    kube.external_agent_jobs = ExternalAgentJobs(kube, profile)
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.runner = kube
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def request(method, path, body=None):
+        headers = {'Authorization': 'Bearer ' + kube.token}
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        conn = HTTPConnection('127.0.0.1', server.server_port, timeout=4)
+        try:
+            conn.request(method, '/v3/external-agent-jobs' + path,
+                         None if body is None else json.dumps(body), headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def close():
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+    return kube, request, close
+
+
+def test_api_key_gateway_ephemeral_snapshot_runs_parallel_without_master_pvc(tmp_path: Path):
+    profile = {
+        **PROFILE,
+        'gateway_ip': '10.96.0.90',
+        'gateway_port': 8950,
+        'gateway_origin': 'http://10.96.0.90:8950',
+    }
+    kube, request, close = _serve(tmp_path, profile)
+    try:
+        first, second = str(uuid4()), str(uuid4())
+        kube.op_running['acp-job-' + first] = Event()
+        kube.op_running['acp-job-' + second] = Event()
+        release = Event()
+        kube.op_release['acp-job-' + first] = release
+        kube.op_release['acp-job-' + second] = release
+
+        for op in (first, second):
+            payload = {
+                'operation_id': op,
+                'profile_id': 'b' * 64,
+                'profile_mode': 'ephemeral_snapshot',
+                'credential_generation': 3,
+                'job': {
+                    'harness': 'claude_code',
+                    'timeout_seconds': 5,
+                    'request': {'operation': 'prompt', 'text': 'Gateway parallel'},
+                    'gateway': {
+                        'base_url': f'http://10.96.0.90:8950/v3/external-agent-gateway/{op}',
+                        'headers': {'x-aidash-external-agent-gateway': 'token-' + op},
+                    },
+                },
+            }
+            status, accepted = request('POST', '', payload)
+            assert status == 200
+            assert accepted['effective_profile_mode'] == 'ephemeral_snapshot'
+            assert accepted['credential_generation'] == 3
+
+        assert kube.op_running['acp-job-' + first].wait(2)
+        assert kube.op_running['acp-job-' + second].wait(2)
+        # Neither Pod mounts or creates any PVC.
+        assert not kube.claims
+        for pod in kube.pods.values():
+            assert all('persistentVolumeClaim' not in vol for vol in pod['spec']['volumes'])
+            env = {item['name']: item['value'] for item in pod['spec']['containers'][0]['env']}
+            assert env['AIDASH_ACP_SESSION_DIR'] == '/session'
+
+        release.set()
+        for op in (first, second):
+            settled = terminal(lambda op=op: request('GET', '/' + op)[1])
+            assert settled['status'] == 'completed'
+            assert settled['effective_profile_mode'] == 'ephemeral_snapshot'
+            assert settled['credential_generation'] == 3
+        assert not kube.pods and not kube.claims
+    finally:
+        close()
+
+
+def test_csi_clone_runs_parallel_pods_and_cleans_up_cloned_pvcs(tmp_path: Path):
+    profile = {**PROFILE, 'snapshot_strategy': 'csi_clone'}
+    kube, request, close = _serve(tmp_path, profile)
+    try:
+        health_status, health = request('GET', '')
+        assert health_status == 200
+        assert health['capabilities']['profile_modes'] == ['ephemeral_snapshot', 'master_serialized']
+        assert health['capabilities']['snapshot_strategy'] == 'csi_clone'
+
+        first, second = str(uuid4()), str(uuid4())
+        kube.op_running['acp-job-' + first] = Event()
+        kube.op_running['acp-job-' + second] = Event()
+        release = Event()
+        kube.op_release['acp-job-' + first] = release
+        kube.op_release['acp-job-' + second] = release
+
+        for op in (first, second):
+            item = {**job(operation=op), 'profile_mode': 'ephemeral_snapshot', 'credential_generation': 7}
+            status, accepted = request('POST', '', item)
+            assert status == 200
+            assert accepted['effective_profile_mode'] == 'ephemeral_snapshot'
+            assert accepted['credential_generation'] == 7
+
+        assert kube.op_running['acp-job-' + first].wait(2)
+        assert kube.op_running['acp-job-' + second].wait(2)
+
+        master_claims = [name for name in kube.claims if not name.startswith('acp-profile-job-')]
+        clone_claims = [name for name in kube.claims if name.startswith('acp-profile-job-')]
+        assert len(master_claims) == 1
+        assert len(clone_claims) == 2
+        for name in clone_claims:
+            assert kube.claims[name]['spec']['dataSource'] == {
+                'kind': 'PersistentVolumeClaim',
+                'name': master_claims[0],
+            }
+
+        release.set()
+        for op in (first, second):
+            settled = terminal(lambda op=op: request('GET', '/' + op)[1])
+            assert settled['status'] == 'completed'
+            assert request('POST', '/' + op + '/ack')[0] == 200
+        assert not kube.pods
+        # Cloned job PVCs are deleted while the master PVC remains.
+        assert list(kube.claims) == master_claims
+    finally:
+        close()
+
+
+def test_snapshotter_pod_releases_master_rwop_before_execution_and_runs_parallel(tmp_path: Path):
+    profile = {**PROFILE, 'snapshot_strategy': 'snapshotter_pod'}
+    kube, request, close = _serve(tmp_path, profile)
+    try:
+        first, second = str(uuid4()), str(uuid4())
+        kube.op_running['acp-job-' + first] = Event()
+        kube.op_running['acp-job-' + second] = Event()
+        release = Event()
+        kube.op_release['acp-job-' + first] = release
+        kube.op_release['acp-job-' + second] = release
+
+        for op in (first, second):
+            item = {**job(operation=op), 'profile_mode': 'ephemeral_snapshot'}
+            assert request('POST', '', item)[0] == 200
+
+        assert kube.op_running['acp-job-' + first].wait(2)
+        assert kube.op_running['acp-job-' + second].wait(2)
+        # Snapshotter Pods must be deleted before execution Pods start.
+        for op in (first, second):
+            snap_name = 'acp-snap-' + op
+            exec_name = 'acp-job-' + op
+            snap_del = next(i for i, e in enumerate(kube.pod_events) if e[:2] == ('delete_pod', snap_name))
+            exec_create = next(i for i, e in enumerate(kube.pod_events) if e[:2] == ('create', exec_name))
+            assert snap_del < exec_create
+            assert snap_name not in kube.pods
+
+        release.set()
+        for op in (first, second):
+            assert terminal(lambda op=op: request('GET', '/' + op)[1])['status'] == 'completed'
+        assert not kube.pods
+        assert all(not name.startswith('acp-profile-job-') for name in kube.claims)
+    finally:
+        close()
+
+
+def test_master_serialized_barrier_does_not_drain_running_snapshots_and_blocks_new_ones(tmp_path: Path):
+    profile = {**PROFILE, 'snapshot_strategy': 'snapshotter_pod'}
+    kube, request, close = _serve(tmp_path, profile)
+    try:
+        snap_a, master_m, snap_b = str(uuid4()), str(uuid4()), str(uuid4())
+        kube.op_running['acp-job-' + snap_a] = Event()
+        kube.op_running['acp-job-' + master_m] = Event()
+        kube.op_running['acp-job-' + snap_b] = Event()
+        release_a = Event()
+        release_m = Event()
+        kube.op_release['acp-job-' + snap_a] = release_a
+        kube.op_release['acp-job-' + master_m] = release_m
+
+        assert request('POST', '', {**job(operation=snap_a), 'profile_mode': 'ephemeral_snapshot'})[0] == 200
+        assert kube.op_running['acp-job-' + snap_a].wait(2)
+
+        # MasterSerialized starts immediately WITHOUT waiting for running snap_a execution Pod!
+        auth_job = {
+            **job(operation=master_m),
+            'profile_mode': 'master_serialized',
+            'job': {'harness': 'codex', 'timeout_seconds': 5, 'request': {'operation': 'authenticate'}},
+        }
+        assert request('POST', '', auth_job)[0] == 200
+        assert kube.op_running['acp-job-' + master_m].wait(2)
+        assert not release_a.is_set()
+
+        # New snapshot snap_b is blocked until master_m finishes.
+        assert request('POST', '', {**job(operation=snap_b), 'profile_mode': 'ephemeral_snapshot'})[0] == 200
+        assert not kube.op_running['acp-job-' + snap_b].wait(0.15)
+        assert 'acp-snap-' + snap_b not in kube.pods
+
+        # Finish master_m -> snap_b proceeds even if snap_a is still running.
+        release_m.set()
+        assert terminal(lambda: request('GET', '/' + master_m)[1])['status'] == 'completed'
+        assert kube.op_running['acp-job-' + snap_b].wait(2)
+
+        release_a.set()
+        assert terminal(lambda: request('GET', '/' + snap_a)[1])['status'] == 'completed'
+        assert terminal(lambda: request('GET', '/' + snap_b)[1])['status'] == 'completed'
+        assert not kube.pods
+    finally:
+        close()
+
+
+def test_master_serialized_waits_for_in_flight_snapshot_creation(tmp_path: Path):
+    profile = {**PROFILE, 'snapshot_strategy': 'snapshotter_pod'}
+    kube, request, close = _serve(tmp_path, profile)
+    try:
+        snap_a, master_m = str(uuid4()), str(uuid4())
+        kube.wait_snapshot_gate = True
+        kube.snapshot_release.clear()
+        kube.op_running['acp-job-' + master_m] = Event()
+
+        assert request('POST', '', {**job(operation=snap_a), 'profile_mode': 'ephemeral_snapshot'})[0] == 200
+        assert kube.snapshot_started.wait(2)
+
+        auth_job = {
+            **job(operation=master_m),
+            'job': {'harness': 'codex', 'timeout_seconds': 5, 'request': {'operation': 'authenticate'}},
+        }
+        assert request('POST', '', auth_job)[0] == 200
+        assert not kube.op_running['acp-job-' + master_m].wait(0.15)
+
+        kube.snapshot_release.set()
+        assert kube.op_running['acp-job-' + master_m].wait(2)
+        assert terminal(lambda: request('GET', '/' + snap_a)[1])['status'] == 'completed'
+        assert terminal(lambda: request('GET', '/' + master_m)[1])['status'] == 'completed'
+    finally:
+        close()
+
+
+def test_ephemeral_snapshot_fallback_validation_and_partial_history_permissions(tmp_path: Path):
+    # Exclude codex from cloneable_harnesses so it falls back to master_serialized.
+    profile = {**PROFILE, 'snapshot_strategy': 'csi_clone', 'cloneable_harnesses': ['claude_code']}
+    kube, request, close = _serve(tmp_path, profile)
+    try:
+        codex_item = {**job(harness='codex'), 'profile_mode': 'ephemeral_snapshot'}
+        status, accepted = request('POST', '', codex_item)
+        assert status == 200
+        assert accepted['effective_profile_mode'] == 'master_serialized'
+        assert terminal(lambda: request('GET', '/' + codex_item['operation_id'])[1])['status'] == 'completed'
+
+        # Invalid modes / authenticate with ephemeral_snapshot / invalid generation rejected.
+        bad_auth = {
+            **job(),
+            'profile_mode': 'ephemeral_snapshot',
+            'job': {'harness': 'claude_code', 'timeout_seconds': 5, 'request': {'operation': 'authenticate'}},
+        }
+        assert request('POST', '', bad_auth)[0] == 400
+        assert request('POST', '', {**job(), 'profile_mode': 'bogus'})[0] == 400
+        assert request('POST', '', {**job(), 'credential_generation': -1})[0] == 400
+        assert request('POST', '', {**job(), 'credential_generation': True})[0] == 400
+
+        # EphemeralSnapshot with claude_code preserves permission relay and partial history on cancel.
+        kube.permission_frames = [{'id': 'p1', 'kind': 'execute', 'title': 'ls', 'locations': ['/work'], 'wait_seconds': 60}]
+        kube.pause = True
+        perm_item = {**job(harness='claude_code'), 'profile_mode': 'ephemeral_snapshot'}
+        path = '/' + perm_item['operation_id']
+        assert request('POST', '', perm_item)[0] == 200
+        [pending] = asked(request, path)
+        assert pending['id'] == 'p1'
+        assert request('POST', path + '/permissions/p1', {'answer': 'allow_once'})[0] == 200
+        assert request('POST', path + '/cancel')[0] == 200
+        settled = terminal(lambda: request('GET', path)[1])
+        assert settled['status'] == 'uncertain'
+        assert settled['effective_profile_mode'] == 'ephemeral_snapshot'
+        assert settled['reply']['records'] == [queued_prompt(), first_reply()]
+        assert settled['reply']['history_truncated'] is True
+        assert not kube.pods
+        assert all(not name.startswith('acp-profile-job-') for name in kube.claims)
+    finally:
+        close()
+
+
+def test_restart_cleans_up_orphaned_snapshotter_pods_and_cloned_pvcs(tmp_path: Path):
+    kube = Kubernetes(tmp_path)
+    active_op = str(uuid4())
+    orphan_op = str(uuid4())
+    directory = tmp_path / 'external-agent-jobs'
+    directory.mkdir()
+    save(directory / (active_op + '.json'), {
+        'operation_id': active_op, 'profile': 'c' * 64, 'digest': 'act-digest',
+        'status': 'dispatching', 'cancel': False,
+        'effective_profile_mode': 'ephemeral_snapshot', 'snapshot_mechanism': 'snapshotter_pod',
+        'job': job(operation=active_op)['job'],
+    })
+    kube.pods['acp-job-' + active_op] = {'metadata': {'name': 'acp-job-' + active_op, 'annotations': {'aidash/digest': 'act-digest'}}}
+    kube.pods['acp-snap-' + active_op] = {'metadata': {'name': 'acp-snap-' + active_op,
+                                                        'labels': {'aidash-external-agent-job': 'true'},
+                                                        'annotations': {'aidash/digest': 'act-digest', 'aidash/operation': active_op}}}
+    kube.claims['acp-profile-job-' + active_op] = {'metadata': {'name': 'acp-profile-job-' + active_op,
+                                                                 'labels': {'aidash-external-agent-job': 'true'},
+                                                                 'annotations': {'aidash/operation': active_op}}}
+    kube.pods['acp-snap-' + orphan_op] = {'metadata': {'name': 'acp-snap-' + orphan_op,
+                                                        'labels': {'aidash-external-agent-job': 'true'},
+                                                        'annotations': {'aidash/digest': 'old', 'aidash/operation': orphan_op}}}
+    kube.claims['acp-profile-job-' + orphan_op] = {'metadata': {'name': 'acp-profile-job-' + orphan_op,
+                                                                 'labels': {'aidash-external-agent-job': 'true'},
+                                                                 'annotations': {'aidash/operation': orphan_op}}}
+    kube.claims['acp-profile-' + 'c' * 48] = {'metadata': {'name': 'acp-profile-' + 'c' * 48,
+                                                            'labels': {'aidash-external-agent': 'true'},
+                                                            'annotations': {'aidash/profile': 'c' * 64}}}
+
+    jobs = ExternalAgentJobs(kube, {**PROFILE, 'snapshot_strategy': 'snapshotter_pod'})
+    # Orphan resources were cleaned immediately on startup while master PVC remained.
+    assert 'acp-snap-' + orphan_op not in kube.pods
+    assert 'acp-profile-job-' + orphan_op not in kube.claims
+    assert 'acp-profile-' + 'c' * 48 in kube.claims
+
+    result = terminal(lambda: jobs.status(active_op))
+    assert result['status'] == 'uncertain'
+    assert not kube.pods
+    assert list(kube.claims) == ['acp-profile-' + 'c' * 48]

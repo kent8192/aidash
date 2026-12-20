@@ -1,7 +1,7 @@
 //! Recover transcript evidence without repeating an ACP prompt.
 use super::{
-	ExternalAgentGateway, State, acknowledge, authorize_scope, persist, state_matches,
-	verify_observation,
+	ExternalAgentGateway, RunnerCapabilities, State, acknowledge, authorize_scope, persist,
+	state_matches, verify_observation,
 };
 use crate::{
 	Result,
@@ -24,6 +24,8 @@ pub(super) struct Replay {
 	pub(super) session: String,
 	pub(super) submitted: bool,
 	pub(super) received: bool,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub(super) runner_capabilities: Option<RunnerCapabilities>,
 }
 
 pub fn job(result: &Value) -> Option<Uuid> {
@@ -34,7 +36,11 @@ pub(super) fn load(result: &Value) -> Result<Option<Replay>> {
 	Ok(serde_json::from_value(result[CHECKPOINT].clone())?)
 }
 
-pub(super) fn start(result: &mut Value, session: Option<&str>) -> Result<bool> {
+pub(super) fn start(
+	result: &mut Value,
+	session: Option<&str>,
+	runner_capabilities: Option<RunnerCapabilities>,
+) -> Result<bool> {
 	let Some(session) = session.filter(|id| !id.is_empty() && id.len() <= 1024) else {
 		result["history_recovery"] = json!("unavailable");
 		return Ok(false);
@@ -44,6 +50,7 @@ pub(super) fn start(result: &mut Value, session: Option<&str>) -> Result<bool> {
 		session: session.into(),
 		submitted: false,
 		received: false,
+		runner_capabilities,
 	})?;
 	result["history_recovery"] = json!("pending");
 	Ok(true)
@@ -113,9 +120,19 @@ impl Replay {
 		} else {
 			// The original exchange was committed before retiring its receipt.
 			acknowledge(runner, expected.id).await?;
+			let has_gateway = gateway.is_some();
 			let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
 				"job":{"harness":expected.input["job"]["harness"],"timeout_seconds":45,
 					"request":{"operation":"recover_history","session": self.session}}});
+			if let Some(capabilities) = &self.runner_capabilities {
+				body["profile_mode"] =
+					json!(capabilities.preferred_profile_mode("recover_history", has_gateway));
+				if capabilities.credential_generation
+					&& let Some(generation) = expected.input["credential_generation"].as_u64()
+				{
+					body["credential_generation"] = json!(generation);
+				}
+			}
 			if let Some(gateway) = gateway {
 				body["job"]["gateway"] = serde_json::to_value(gateway)?;
 			}
