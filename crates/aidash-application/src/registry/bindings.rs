@@ -291,7 +291,6 @@ pub async fn resolve_with_model(
 			ancestry: BTreeSet::new(),
 			lifecycle: None,
 		});
-		memory_provider = true;
 	}
 	while let Some(Pending {
 		normalized,

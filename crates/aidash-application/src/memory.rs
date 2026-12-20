@@ -23,6 +23,29 @@ pub struct Learned {
 	pub dropped: usize,
 }
 
+struct Budget(Allowance);
+impl Budget {
+	fn new(bounds: &Bounds) -> Self {
+		Self(Allowance {
+			calls: bounds.max_model_calls,
+		})
+	}
+	fn allowance(&self) -> Result<Allowance> {
+		if self.0.calls == 0 {
+			return Err(Error::Invalid("memory model budget exhausted".into()));
+		}
+		Ok(self.0)
+	}
+	fn charge(&mut self) -> Result<()> {
+		self.0.calls = self
+			.0
+			.calls
+			.checked_sub(1)
+			.ok_or_else(|| Error::Invalid("memory model call budget exceeded".into()))?;
+		Ok(())
+	}
+}
+
 /// Model-facing data for Built-in Memory.
 pub struct Engine<'a> {
 	pub provider: &'a EntityRef,

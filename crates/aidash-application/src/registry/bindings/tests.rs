@@ -666,12 +666,19 @@ fn memory_builtins_use_the_default_provider_without_an_explicit_provider() {
 			.collect()
 	};
 	let entries = crate::test_support::builtin_entries(node);
-	let saved = resolve(node, &agent("agent"), false, entries.clone());
+	let deferred = serde_json::to_value(aidash_domain::exposure::ExposurePolicy::Deferred(
+		Default::default(),
+	))
+	.unwrap();
+	let mut default_agent = agent("agent");
+	default_agent.config["exposure"] = deferred.clone();
+	let saved = resolve(node, &default_agent, false, entries.clone());
 	let reasons = memory_tools(&saved);
 	assert_eq!(reasons, vec![None; 4]);
 	saved.operation("memory_read").unwrap();
 
 	let mut root = agent("agent");
+	root.config["exposure"] = deferred;
 	root.config["bindings"] = json!([binding("tool", node, "aidash.memory_read")]);
 	let saved = resolve(node, &root, false, entries.clone());
 	assert_eq!(
@@ -2987,7 +2994,15 @@ async fn admitted_runs_keep_cached_history_across_summary_refresh_and_restart() 
 
 #[tokio::test]
 async fn preinstalled_memory_switch_rechecks_an_already_admitted_call() {
-	let run = bound_run(&agent_config()).await;
+	let mut config = agent_config();
+	config.exposure = Some(aidash_domain::exposure::ExposurePolicy::Deferred(
+		Default::default(),
+	));
+	let mut catalog = Catalog::new();
+	for op in ["memory_list", "memory_grep", "memory_read", "memory_amend"] {
+		catalog.core(op);
+	}
+	let run = snapshot_run(snapshot(&mut catalog, &config, false).await.unwrap());
 	let live = Arc::new(Live::new());
 	let resolver = execution::PinnedResolver {
 		providers: live.clone(),

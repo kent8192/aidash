@@ -126,7 +126,6 @@ impl MemoryScope for Scope {
 			} else {
 				vec![unit()]
 			},
-			graph: vec![],
 			authority_revision: "1".into(),
 		})
 	}
@@ -137,7 +136,6 @@ impl MemoryScope for Scope {
 		second.id = Uuid::from_u128(2);
 		Ok(Snapshot {
 			units: vec![first, second],
-			graph: vec![],
 			authority_revision: "1".into(),
 		})
 	}

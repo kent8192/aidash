@@ -753,6 +753,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		op if super::preinstalled::MEMORY_LOOKUP.contains(&op) => {
+			auth.flag = Some(AgentFlag::MemoryRead);
 			auth.requirements
 				.push(resource("memory.read", "memory", Agent));
 			behavior.effect = ToolEffect::ReadOnly;
@@ -760,6 +761,7 @@ pub fn builtin_contract(name: &str) -> Option<ToolContract> {
 			contract.disclosure = DisclosureBoundary::Local;
 		}
 		super::preinstalled::MEMORY_AMEND => {
+			auth.flag = Some(AgentFlag::MemoryWrite);
 			behavior.concurrency = Concurrency::MemoryEdit;
 			auth.requirements
 				.push(resource("memory.write", "memory", Agent));
