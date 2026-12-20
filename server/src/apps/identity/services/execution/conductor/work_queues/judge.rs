@@ -47,10 +47,6 @@ use uuid::Uuid;
 
 const MAX_JUDGE_NOT_YET: u32 = 3;
 const MAX_SETTLE_PASSES: usize = 32;
-/// Bounded wait for the Card head (and Thread row) when settling a judgment
-/// under a sweep pass: below PostgreSQL's default 1 s `deadlock_timeout` and
-/// well below the 500 ms sweep yield ceiling.
-const SETTLE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
 const SETTLE_RETRY: crate::database::retry::Bounded = crate::database::retry::Bounded {
 	max_attempts: 4,
 	first: std::time::Duration::from_millis(25),
@@ -84,6 +80,7 @@ fn unavailable(err: Error) -> Result<Decision> {
 
 #[derive(Clone)]
 struct JudgeCandidate {
+	tenant: String,
 	receipt: Option<JudgeReceipt>,
 	queue_name: String,
 	item_id: String,
@@ -165,7 +162,89 @@ impl JudgeReceipt {
 	}
 }
 
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Dispatch {
+	Started,
+	Revoked,
+}
+
 impl JudgeCandidate {
+	// The unique (run, call key) arbitrates cancellation against dispatch
+	// without needing the busy Card. Never overwrite the winner.
+	async fn fence(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+		value: Dispatch,
+	) -> Result<()> {
+		SubnodeOperationReceipt::save(
+			tx,
+			&self.tenant,
+			self.creator_run_id,
+			&format!("{}:dispatch", self.receipt_key()),
+			&self.receipt_identity(),
+			serde_json::to_value(value)?,
+		)
+		.await
+	}
+
+	async fn dispatch(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	) -> Result<Option<Dispatch>> {
+		if let Some(value) = SubnodeOperationReceipt::replay(
+			tx,
+			&self.tenant,
+			self.creator_run_id,
+			&format!("{}:dispatch", self.receipt_key()),
+			&self.receipt_identity(),
+		)
+		.await?
+		{
+			return Ok(Some(serde_json::from_value(value)?));
+		}
+		// Generations opened before dispatch fences already have a stable
+		// first physical attempt. Its existence precludes proving non-dispatch.
+		let existing: Option<Uuid> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("attempt_id"))
+				.from(Alias::new("inference_usage"))
+				.and_where(Expr::col("tenant").eq(Expr::value(self.tenant.clone())))
+				.and_where(
+					Expr::col("attempt_id").eq(Expr::value(judge_attempt_identity(self, 0).1)),
+				)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(tx)
+		.await?;
+		Ok(existing.map(|_| Dispatch::Started))
+	}
+
+	async fn revoke(
+		&self,
+		tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	) -> Result<bool> {
+		match self.dispatch(tx).await? {
+			Some(Dispatch::Started) => return Ok(false),
+			Some(Dispatch::Revoked) => return Ok(true),
+			None => {}
+		}
+		if SubnodeOperationReceipt::replay(
+			tx,
+			&self.tenant,
+			self.creator_run_id,
+			&self.receipt_key(),
+			&self.receipt_identity(),
+		)
+		.await?
+		.is_some()
+		{
+			return Ok(false);
+		}
+		self.fence(tx, Dispatch::Revoked).await?;
+		Ok(true)
+	}
+
 	fn receipt_key(&self) -> String {
 		format!(
 			"wq-judge-result:{}:a{}:g{}",
@@ -219,6 +298,12 @@ impl JudgeCandidate {
 	}
 
 	async fn reserve(&mut self, tx: &mut native::Transaction, state: &mut Saved) -> Result<()> {
+		if self.exec.judge_until.is_some() {
+			if !self.revoke(&mut **tx).await? {
+				return Err(batch::conflict());
+			}
+			self.lease(tx, state, JudgeAction::Release).await?;
+		}
 		self.lease(tx, state, JudgeAction::Reserve).await?;
 		self.exec = state.runtime.queues[&self.queue_name].executions[&self.item_id].clone();
 		Ok(())
@@ -354,7 +439,24 @@ async fn judge_item(
 			} else if let Some(judgment) = snapshot.refusal() {
 				Ok(Decision::Verdict(judgment))
 			} else if let Some(goal) = &candidate.goal {
-				run_item_goal_judge(f, scope, candidate, goal, &snapshot, nonblocking_lock).await
+				run_item_goal_judge(
+					f,
+					scope,
+					candidate,
+					goal,
+					&snapshot,
+					nonblocking_lock,
+					&|prepared| {
+						crate::bootstrap::admitted_model_provider(
+							&f.store,
+							prepared.config.clone(),
+							Some(prepared.run_id),
+							prepared.tenant.clone(),
+							None,
+						)
+					},
+				)
+				.await
 			} else {
 				Ok(Decision::Verdict(Judgment {
 					verdict: Verdict::Met,
@@ -455,7 +557,7 @@ async fn lock_and_load_state_for_settle(
 	access: &mut Access,
 	root_thread_id: Uuid,
 	nonblocking_lock: bool,
-	remaining: std::time::Duration,
+	deadline: tokio::time::Instant,
 ) -> Result<Option<Saved>> {
 	if !nonblocking_lock && !crate::database::sweep::active() {
 		return lock_and_load_state(access, root_thread_id, nonblocking_lock).await;
@@ -463,26 +565,18 @@ async fn lock_and_load_state_for_settle(
 	let previous =
 		crate::database::authority_change::current_setting(&mut **access.tx, "lock_timeout")
 			.await?;
-	if previous == "0" {
-		return lock_and_load_state(access, root_thread_id, nonblocking_lock).await;
-	}
-	let wait_ms = remaining.min(SETTLE_LOCK_WAIT).as_millis().max(1);
-	crate::database::authority_change::set_local(
-		&mut **access.tx,
-		"lock_timeout",
-		format!("{wait_ms}ms"),
-	)
-	.await?;
-	let loaded = lock_and_load_state(access, root_thread_id, nonblocking_lock).await?;
+	let loaded = if teams::lock_open_root_until(access, root_thread_id, deadline).await? {
+		super::super::saved(access, root_thread_id).await?
+	} else {
+		None
+	};
 	crate::database::authority_change::set_local(&mut **access.tx, "lock_timeout", previous)
 		.await?;
 	Ok(loaded)
 }
 
-/// Best-effort release of an unpaid judge lease after transient database
-/// failures exhaust retries, avoiding a 5-minute stall. Always re-checks
-/// `SubnodeOperationReceipt` in the database under the Card lock so a paid
-/// verdict committed during `run_item_goal_judge` keeps its replay lease.
+/// Persist cancellation before trying the Card. A subsequent sweep
+/// consumes the same generation's cancellation if this writer yields.
 async fn release_unpaid_judge_lease(
 	f: &Federation,
 	scope: &TenancyScope,
@@ -491,6 +585,19 @@ async fn release_unpaid_judge_lease(
 ) {
 	if candidate.receipt.is_some() {
 		return;
+	}
+	match f
+		.store
+		.control_pool
+		.atomic(scope, async |tx| candidate.revoke(tx).await)
+		.await
+	{
+		Ok(true) => {}
+		Ok(false) => return,
+		Err(error) => {
+			tracing::warn!(%error,"judge dispatch fence unavailable");
+			return;
+		}
 	}
 	let result: Result<bool> = batch::retry!(async {
 		let creator_run = match f.store.run(scope, candidate.creator_run_id).await {
@@ -971,7 +1078,17 @@ async fn next_judge_candidate(
 	root: Uuid,
 	held: &BTreeSet<Uuid>,
 ) -> Result<Option<JudgeCandidate>> {
-	let now = Utc::now();
+	next_judge_candidate_at(tx, state, creator_run_id, root, held, Utc::now()).await
+}
+
+async fn next_judge_candidate_at(
+	tx: &mut crate::database::native::Transaction,
+	state: &mut Saved,
+	creator_run_id: Uuid,
+	root: Uuid,
+	held: &BTreeSet<Uuid>,
+	now: chrono::DateTime<Utc>,
+) -> Result<Option<JudgeCandidate>> {
 	let journal_state = &state.state;
 	let candidate_keys: Vec<(String, String, Uuid, u32)> = state
 		.runtime
@@ -1046,6 +1163,12 @@ async fn next_judge_candidate(
 			})
 			.collect();
 		let mut candidate = JudgeCandidate {
+			tenant: state
+				.stream
+				.as_ref()
+				.ok_or(Error::Forbidden)?
+				.tenant
+				.clone(),
 			receipt: None,
 			queue_name,
 			item_id,
@@ -1072,8 +1195,12 @@ async fn next_judge_candidate(
 			.await?
 			.map(serde_json::from_value)
 			.transpose()?;
-			if candidate.receipt.is_none() && deadline > now {
-				continue;
+			if candidate.receipt.is_none() {
+				match candidate.dispatch(&mut **tx).await? {
+					Some(Dispatch::Started) => continue,
+					None if deadline > now => continue,
+					_ => {}
+				}
 			}
 		}
 		return Ok(Some(candidate));
@@ -1166,6 +1293,8 @@ where
 	Err(Error::Invalid(INVALID_JUDGMENT.into()))
 }
 
+type JudgeProvider = std::sync::Arc<dyn aidash_application::ports::ModelProvider>;
+
 async fn run_item_goal_judge(
 	f: &Federation,
 	scope: &TenancyScope,
@@ -1173,6 +1302,7 @@ async fn run_item_goal_judge(
 	goal: &str,
 	snapshot: &evidence::Snapshot,
 	nonblocking_lock: bool,
+	provider: &(impl Fn(&PreparedJudgeCall) -> Result<JudgeProvider> + Sync),
 ) -> Result<Decision> {
 	run_judge_attempts(|index| async move {
 		let mut prepared = match super::during_pass(
@@ -1185,13 +1315,7 @@ async fn run_item_goal_judge(
 			Ok(None) => return Ok(Some(Decision::Changed)),
 			Err(err) => return unavailable(err).map(Some),
 		};
-		let provider = crate::bootstrap::admitted_model_provider(
-			&f.store,
-			prepared.config.clone(),
-			Some(prepared.run_id),
-			prepared.tenant.clone(),
-			None,
-		)?;
+		let provider = provider(&prepared)?;
 		let mut observation = cache::Observation::new(
 			&f.store,
 			&prepared.scope,
@@ -1223,38 +1347,55 @@ async fn run_item_goal_judge(
 			.record(&f.store, &prepared.scope, observed.map(|r| &r.reported))
 			.await;
 
-		f.store
-			.control_pool
-			.atomic(&prepared.scope, async |tx| {
-				if model_calls::finish_auxiliary(tx, &prepared.receipt, &response).await? {
-					budgets::record_spend(
-						tx,
-						prepared.run_id,
-						observed
-							.as_ref()
-							.and_then(|r| r.reported.cost.map(|c| c.nanocredits)),
-						Utc::now(),
-					)
-					.await?;
-				}
-				if let Some(outcome) = RecordedOutcome::from_response(&response, index) {
-					let receipt = JudgeReceipt {
-						fingerprint: snapshot.fingerprint.clone(),
-						outcome,
-					};
-					SubnodeOperationReceipt::save(
+		// Retry only the atomic accounting and receipt write. The response
+		// remains owned here even if PostgreSQL refused the first commit.
+		crate::database::retry::transient("judge_receipt", || async {
+			f.store
+				.control_pool
+				.atomic(&prepared.scope, async |tx| {
+					if SubnodeOperationReceipt::replay(
 						tx,
 						&prepared.tenant,
 						candidate.creator_run_id,
 						&candidate.receipt_key(),
 						&candidate.receipt_identity(),
-						serde_json::to_value(receipt)?,
 					)
-					.await?;
-				}
-				Ok(())
-			})
-			.await?;
+					.await?
+					.is_some()
+					{
+						return Ok(());
+					}
+					if model_calls::finish_auxiliary(tx, &prepared.receipt, &response).await? {
+						budgets::record_spend(
+							tx,
+							prepared.run_id,
+							observed
+								.as_ref()
+								.and_then(|r| r.reported.cost.map(|c| c.nanocredits)),
+							Utc::now(),
+						)
+						.await?;
+					}
+					if let Some(outcome) = RecordedOutcome::from_response(&response, index) {
+						let receipt = JudgeReceipt {
+							fingerprint: snapshot.fingerprint.clone(),
+							outcome,
+						};
+						SubnodeOperationReceipt::save(
+							tx,
+							&prepared.tenant,
+							candidate.creator_run_id,
+							&candidate.receipt_key(),
+							&candidate.receipt_identity(),
+							serde_json::to_value(receipt)?,
+						)
+						.await?;
+					}
+					Ok(())
+				})
+				.await
+		})
+		.await?;
 
 		if let (Some(attribution), Some(usage)) = (prepared.attribution, observed) {
 			attribution.settle(usage).await?;
@@ -1366,36 +1507,11 @@ async fn prepare_judge_call(
 			run: Some(judge_run.id),
 			stint,
 		};
-		let (replay_id, mut attempt_id, mut prior_attempts) =
+		let (replay_id, attempt_id, prior_attempts) =
 			judge_attempt_identity(candidate, attempt_index);
-		// An earlier evaluation of this round may have persisted its attempts
-		// and then failed. Reopen that call under a new physical attempt
-		// instead of inserting the same deterministic ID again.
-		let known: Vec<Uuid> = (0_u8..2)
-			.map(|index| judge_attempt_identity(candidate, index).1)
-			.collect();
-		let persisted: Vec<Uuid> = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("attempt_id"))
-				.from(Alias::new("inference_usage"))
-				.and_where(Expr::col("tenant").eq(Expr::value(tenant.clone())))
-				.and_where(Expr::col("attempt_id").is_in(known.iter().copied().map(Expr::value)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_all(&mut **access.tx)
-		.await?;
-		// Both attempts of this round already ran. Do not pay for two more
-		// on every evaluation.
-		if attempt_index == 0 && known.iter().all(|id| persisted.contains(id)) {
-			return Err(Error::Invalid(INVALID_JUDGMENT.into()));
-		}
-		if persisted.contains(&attempt_id) {
-			attempt_id = Uuid::new_v4();
-		}
-		for id in persisted {
-			if !prior_attempts.contains(&id) {
-				prior_attempts.push(id);
-			}
+		if attempt_index == 0 {
+			// Commit the dispatch fence and usage together before any I/O.
+			candidate.fence(&mut **access.tx, Dispatch::Started).await?;
 		}
 		let timeout = std::time::Duration::from_secs(120);
 		let attribution =
@@ -1545,8 +1661,8 @@ async fn record_judge_failure(
 	let result = crate::database::retry::transient_bounded(
 		"judge_failure_record",
 		SETTLE_RETRY,
-		|remaining| {
-			record_judge_failure_once(f, scope, candidate, &error, nonblocking_lock, remaining)
+		|deadline| {
+			record_judge_failure_once(f, scope, candidate, &error, nonblocking_lock, deadline)
 		},
 	)
 	.await;
@@ -1562,7 +1678,7 @@ async fn record_judge_failure_once(
 	candidate: &JudgeCandidate,
 	error: &str,
 	nonblocking_lock: bool,
-	remaining: std::time::Duration,
+	deadline: tokio::time::Instant,
 ) -> Result<()> {
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
@@ -1583,7 +1699,7 @@ async fn record_judge_failure_once(
 				&mut access,
 				root_thread_id,
 				nonblocking_lock,
-				remaining,
+				deadline,
 			)
 			.await?
 			else {
@@ -1677,7 +1793,7 @@ async fn apply_judgment(
 	nonblocking_lock: bool,
 ) -> Result<()> {
 	let result =
-		crate::database::retry::transient_bounded("judge_apply", SETTLE_RETRY, |remaining| {
+		crate::database::retry::transient_bounded("judge_apply", SETTLE_RETRY, |deadline| {
 			apply_judgment_once(
 				f,
 				scope,
@@ -1685,7 +1801,7 @@ async fn apply_judgment(
 				decision,
 				snapshot,
 				nonblocking_lock,
-				remaining,
+				deadline,
 			)
 		})
 		.await;
@@ -1702,7 +1818,7 @@ async fn apply_judgment_once(
 	decision: &Decision,
 	snapshot: Option<&evidence::Snapshot>,
 	nonblocking_lock: bool,
-	remaining: std::time::Duration,
+	deadline: tokio::time::Instant,
 ) -> Result<()> {
 	let root_thread_id = candidate.root;
 	let creator_run_id = candidate.creator_run_id;
@@ -1731,7 +1847,7 @@ async fn apply_judgment_once(
 				&mut access,
 				root_thread_id,
 				nonblocking_lock,
-				remaining,
+				deadline,
 			)
 			.await?
 			else {
@@ -2189,7 +2305,9 @@ async fn apply_judgment_once(
 }
 
 #[cfg(test)]
+#[path = "judge/tests"]
 mod tests {
+	mod judge_recovery;
 	use super::super::{JournalChange, sync_queues};
 	use super::*;
 	use crate::apps::execution::test_database::{DatabaseFixture, database};
@@ -2334,6 +2452,7 @@ mod tests {
 	fn judge_attempt_identity_separates_not_yet_rounds_and_links_parse_retry() {
 		let item_task_id = Uuid::new_v4();
 		let mut candidate = JudgeCandidate {
+			tenant: "acme".into(),
 			receipt: None,
 			queue_name: "pages".into(),
 			item_id: "page-1".into(),
@@ -2814,7 +2933,12 @@ mod tests {
 			document: doc.clone(),
 			revision: 1,
 			subnode: Some(aidash_domain::subnodes::SubnodeId(card.id)),
-			stream: None,
+			stream: Some(crate::apps::execution::models::subnode_journal::Stream {
+				tenant: "acme".into(),
+				node: card.node.to_string(),
+				card: card.id,
+				subnode: card.id,
+			}),
 			state: Default::default(),
 			runtime: super::super::teams::Runtime::default(),
 		};
@@ -2984,6 +3108,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
+		crate::tenant_roots::approve_agent(&fed, "acme", &agent).await;
 		let token = authorization
 			.issue_credential("acme", "alice", 3600, "deployment_administrator")
 			.await

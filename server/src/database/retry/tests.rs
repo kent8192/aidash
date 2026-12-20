@@ -128,10 +128,13 @@ async fn transient_bounded_stops_once_budget_is_spent() {
 		budget: Duration::from_millis(200),
 	};
 	let attempts = &AtomicU32::new(0);
-	let err = transient_bounded::<(), _, _>("budget", policy, |remaining| async move {
-		assert_eq!(remaining, Duration::from_millis(200));
+	let err = transient_bounded::<(), _, _>("budget", policy, |deadline| async move {
+		assert_eq!(
+			deadline - tokio::time::Instant::now(),
+			Duration::from_millis(200)
+		);
 		attempts.fetch_add(1, Ordering::Relaxed);
-		tokio::time::sleep(Duration::from_millis(200)).await;
+		tokio::time::sleep(Duration::from_millis(199)).await;
 		Err(Error::SweepBusy("busy row"))
 	})
 	.await

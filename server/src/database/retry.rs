@@ -82,30 +82,32 @@ pub(crate) struct Bounded {
 }
 
 /// Run `attempt` with equal-jitter backoff until it succeeds, fails with an
-/// error waiting cannot fix, or exhausts `policy`. Passes the remaining wall
-/// budget to each attempt so bounded lock waits stay inside `policy.budget`.
+/// error waiting cannot fix, or exhausts `policy`. Passes the absolute wall-clock
+/// deadline to each attempt so bounded lock waits stay inside `policy.budget`.
 pub(crate) async fn transient_bounded<T, Attempt, Fut>(
 	what: &'static str,
 	policy: Bounded,
 	mut attempt: Attempt,
 ) -> Result<T>
 where
-	Attempt: FnMut(Duration) -> Fut,
+	Attempt: FnMut(tokio::time::Instant) -> Fut,
 	Fut: Future<Output = Result<T>>,
 {
-	let started = tokio::time::Instant::now();
+	if policy.budget.is_zero() || policy.max_attempts == 0 {
+		return Err(Error::SweepBusy("retry budget exhausted"));
+	}
+	let deadline = tokio::time::Instant::now() + policy.budget;
 	let mut ceiling = policy.first;
 	let mut attempt_no = 0;
 	loop {
 		attempt_no += 1;
-		let remaining = policy.budget.saturating_sub(started.elapsed());
 		// Boxed for the same reason as `until`.
-		let error = match Box::pin(attempt(remaining)).await {
+		let error = match Box::pin(attempt(deadline)).await {
 			Ok(value) => return Ok(value),
 			Err(error) if transient_error(&error) => error,
 			Err(error) => return Err(error),
 		};
-		let remaining = policy.budget.saturating_sub(started.elapsed());
+		let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
 		if attempt_no >= policy.max_attempts || remaining.is_zero() {
 			return Err(error);
 		}
@@ -117,7 +119,13 @@ where
 			%error,
 			"retrying after temporary database failure"
 		);
+		if delay >= remaining {
+			return Err(error);
+		}
 		tokio::time::sleep(delay).await;
+		if tokio::time::Instant::now() >= deadline {
+			return Err(error);
+		}
 		ceiling = ceiling.saturating_mul(2).min(policy.cap);
 	}
 }
