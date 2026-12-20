@@ -176,9 +176,13 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 		op if super::preinstalled::MEMORY_LOOKUP.contains(&op) => Some(ConcurrentCall {
 			claims: vec![],
 			output_bytes: if op == "memory_read" {
-				ceilings.read_bytes
+				ceilings
+					.read_bytes
+					.min(crate::memory::lookup::READ_OUTPUT_BYTES)
 			} else {
-				ceilings.search_bytes
+				ceilings
+					.search_bytes
+					.min(crate::memory::lookup::PAGE_OUTPUT_BYTES)
 			},
 			output: OutputKind::Json,
 		}),

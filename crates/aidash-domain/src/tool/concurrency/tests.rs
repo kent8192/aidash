@@ -194,3 +194,42 @@ fn only_calls_sharing_every_resource_take_shared_locks(
 ) {
 	assert_eq!(shares_every_resource(operation, &input), shared);
 }
+
+#[test]
+fn memory_lookups_use_their_own_json_output_bounds() {
+	let list = core_call("memory_list", &json!({"scope":"tenant"}), CEILINGS).unwrap();
+	let grep = core_call(
+		"memory_grep",
+		&json!({"scope":"tenant","query":"x"}),
+		CEILINGS,
+	)
+	.unwrap();
+	let read = core_call(
+		"memory_read",
+		&json!({"scope":"tenant","path":"guide.md"}),
+		CEILINGS,
+	)
+	.unwrap();
+	assert_eq!(list.output_bytes, crate::memory::lookup::PAGE_OUTPUT_BYTES);
+	assert_eq!(grep.output_bytes, crate::memory::lookup::PAGE_OUTPUT_BYTES);
+	assert_eq!(read.output_bytes, crate::memory::lookup::READ_OUTPUT_BYTES);
+	assert_eq!(list.output, OutputKind::Json);
+	assert_eq!(grep.output, OutputKind::Json);
+	assert_eq!(read.output, OutputKind::Json);
+	let narrow = ReadCeilings {
+		read_bytes: 512,
+		search_bytes: 1024,
+	};
+	assert_eq!(
+		core_call("memory_read", &json!({"scope":"tenant","path":"a"}), narrow)
+			.unwrap()
+			.output_bytes,
+		512
+	);
+	assert_eq!(
+		core_call("memory_list", &json!({"scope":"tenant"}), narrow)
+			.unwrap()
+			.output_bytes,
+		1024
+	);
+}

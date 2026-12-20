@@ -17,7 +17,33 @@ pub const SCAN: Limits = Limits {
 	max_total_scanned_bytes: 4 * 1024 * 1024,
 };
 pub const PAGE: usize = 20;
+/// Maximum serialized JSON bytes returned by `memory_list` / `memory_grep`.
+pub const PAGE_OUTPUT_BYTES: usize = 8192;
+/// Maximum serialized JSON bytes returned by `memory_read`.
+pub const READ_OUTPUT_BYTES: usize = 4096;
 const READ_TOKENS: usize = 2000;
+
+fn json_char_bytes(ch: char) -> usize {
+	match ch {
+		'"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+		c if (c as u32) < 0x20 => 6,
+		c => c.len_utf8(),
+	}
+}
+
+fn prefix_within_json_bytes(line: &str, limit: usize) -> (usize, usize) {
+	let mut byte_end = 0;
+	let mut used = 0;
+	for (idx, ch) in line.char_indices() {
+		let cost = json_char_bytes(ch);
+		if used + cost > limit {
+			return (idx, used);
+		}
+		used += cost;
+		byte_end = idx + ch.len_utf8();
+	}
+	(byte_end, used)
+}
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -195,12 +221,12 @@ impl Read {
 		};
 		let mut left = crate::context::bytes_within_tokens(READ_TOKENS);
 		loop {
-			if line.len() > left {
-				let i = line.floor_char_boundary(left);
-				result.text.push_str(&line[..i]);
+			let (byte_end, used) = prefix_within_json_bytes(line, left);
+			if byte_end < line.len() {
+				result.text.push_str(&line[..byte_end]);
 				result.next_line = Some(result.through_line);
 				result.char_offset = Some(
-					line[..i].chars().count()
+					line[..byte_end].chars().count()
 						+ if first == result.through_line {
 							offset
 						} else {
@@ -210,22 +236,22 @@ impl Read {
 				break;
 			}
 			result.text.push_str(line);
-			left -= line.len();
+			left -= used;
 			if result.through_line >= last || lines.peek().is_none() {
 				break;
 			}
-			if left <= 1
-				|| lines
-					.peek()?
-					.chars()
-					.next()
-					.is_some_and(|c| c.len_utf8() >= left)
-			{
+			let next_first = lines
+				.peek()?
+				.chars()
+				.next()
+				.map(json_char_bytes)
+				.unwrap_or(0);
+			if left < 2 + next_first {
 				result.next_line = Some(result.through_line + 1);
 				break;
 			}
 			result.text.push('\n');
-			left -= 1;
+			left -= 2;
 			result.through_line += 1;
 			line = lines.next()?;
 		}
@@ -259,5 +285,19 @@ mod tests {
 			.range(&format!("{}\nnext", "a".repeat(2000)), 7)
 			.unwrap();
 		assert_eq!((part.next_line, part.char_offset), (Some(2), None));
+	}
+
+	#[test]
+	fn memory_lookup_read_bounds_json_escaped_control_chars() {
+		let read: Read = serde_json::from_value(json!({"scope":"tenant","path":"a/b.md"})).unwrap();
+		let body = "\u{1}".repeat(2000);
+		let part = read.range(&body, 1).unwrap();
+		assert_eq!(part.next_line, Some(1));
+		assert_eq!(part.char_offset, Some(333));
+		let encoded = serde_json::to_string(&Output {
+			data: Data::Read(part),
+		})
+		.unwrap();
+		assert!(encoded.len() <= READ_OUTPUT_BYTES, "{}", encoded.len());
 	}
 }

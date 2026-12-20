@@ -12,7 +12,7 @@ use aidash_domain::{
 	memory::{
 		documents::{MemoryScope, PersonalOwner},
 		ere::Ere,
-		lookup::{Data, Entry, Hit, Lookup, PAGE, Page, SCAN, Scope},
+		lookup::{Data, Entry, Hit, Lookup, PAGE, PAGE_OUTPUT_BYTES, Page, SCAN, Scope},
 	},
 	nodes::{NodeAddress, NodeName},
 	tool::preinstalled::MemoryGroup,
@@ -286,6 +286,8 @@ pub(crate) async fn execute(
 	.await?;
 	let mut entries = Vec::new();
 	let mut hits = Vec::new();
+	let page_budget = PAGE_OUTPUT_BYTES.saturating_sub(512);
+	let mut page_bytes = 0usize;
 	let mut remaining = SCAN.max_total_scanned_bytes;
 	let mut truncated = false;
 	let mut last = None;
@@ -311,11 +313,20 @@ pub(crate) async fn execute(
 				db::record(tx, &tenant, reader, doc.id, revision, &scope, &sources).await?;
 				return Ok(Data::Read(range));
 			}
-			Lookup::List(_) => entries.push(Entry {
-				path: doc.path.clone(),
-				title: doc.title.clone(),
-				revision,
-			}),
+			Lookup::List(_) => {
+				let entry = Entry {
+					path: doc.path.clone(),
+					title: doc.title.chars().take(256).collect(),
+					revision,
+				};
+				let item_bytes = serde_json::to_string(&entry)?.len() + 1;
+				if !entries.is_empty() && page_bytes + item_bytes > page_budget {
+					truncated = true;
+					break;
+				}
+				page_bytes += item_bytes;
+				entries.push(entry);
+			}
 			Lookup::Grep(p) => {
 				if ere.is_some() {
 					if doc.bytes > remaining || start.elapsed() >= SCAN.max_scan_duration {
@@ -349,6 +360,12 @@ pub(crate) async fn execute(
 					last = Some(doc.id);
 					continue;
 				};
+				let item_bytes = serde_json::to_string(&hit)?.len() + 1;
+				if !hits.is_empty() && page_bytes + item_bytes > page_budget {
+					truncated = true;
+					break;
+				}
+				page_bytes += item_bytes;
 				hits.push(hit);
 			}
 		}
