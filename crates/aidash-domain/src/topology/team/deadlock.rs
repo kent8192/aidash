@@ -69,12 +69,132 @@ pub struct WaitEdge {
 	pub detail: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressOwner {
+	Runnable,
+	Resolver(crate::run_state::WaitResolverSummary),
+	HumanProtectedStop,
+	DeferredBusyRetry,
+	AwaitingRunEndConfirmation,
+	Terminal,
+	Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnresolvableReason {
+	MissingOwner,
+	UnregisteredLeaf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnresolvableWait {
+	pub node: WaitNode,
+	pub terminal_blocker: WaitNode,
+	pub path: Vec<WaitEdge>,
+	pub reason: UnresolvableReason,
+}
+
+pub fn format_unresolvable_wait(wait: &UnresolvableWait) -> String {
+	let path = if wait.path.is_empty() {
+		wait.node.label()
+	} else {
+		format_cycle(&wait.path)
+	};
+	let reason = match wait.reason {
+		UnresolvableReason::MissingOwner => "missing progress owner",
+		UnresolvableReason::UnregisteredLeaf => "unregistered blocker",
+	};
+	format!("{path}: {reason}")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WaitGraph {
+	nodes: BTreeMap<WaitNode, ProgressOwner>,
 	edges: Vec<WaitEdge>,
 }
 
 impl WaitGraph {
+	pub fn register_node(&mut self, node: WaitNode, owner: ProgressOwner) {
+		self.nodes.insert(node, owner);
+	}
+
+	pub fn owner(&self, node: &WaitNode) -> Option<&ProgressOwner> {
+		self.nodes.get(node)
+	}
+
+	pub fn nodes(&self) -> &BTreeMap<WaitNode, ProgressOwner> {
+		&self.nodes
+	}
+
+	/// Walk backwards from ownerless leaves. One shortest witness per waiter
+	/// suffices even for a Join, where every input is required. Edge-only
+	/// graphs have no ownership snapshot and support cycle checks alone.
+	pub fn find_unresolvable_waits(&self) -> Vec<UnresolvableWait> {
+		if self.nodes.is_empty() {
+			return Vec::new();
+		}
+		let mut incoming: BTreeMap<&WaitNode, Vec<&WaitEdge>> = BTreeMap::new();
+		let mut waiters = BTreeSet::new();
+		for edge in &self.edges {
+			incoming.entry(&edge.blocker).or_default().push(edge);
+			waiters.insert(&edge.waiter);
+		}
+		let mut next = BTreeMap::<&WaitNode, Option<&WaitEdge>>::new();
+		for node in self.nodes.keys().chain(incoming.keys().copied()) {
+			if waiters.contains(node) {
+				continue;
+			}
+			if self.owner(node) == Some(&ProgressOwner::Missing)
+				|| (self.owner(node).is_none() && !matches!(node, WaitNode::Request { .. }))
+			{
+				next.insert(node, None);
+			}
+		}
+		let mut todo: VecDeque<_> = next.keys().copied().collect();
+		while let Some(blocker) = todo.pop_front() {
+			for &edge in incoming.get(blocker).into_iter().flatten() {
+				// A stop supersedes retained asks. Its owner settles the Run independently.
+				if matches!(
+					self.owner(&edge.waiter),
+					Some(
+						ProgressOwner::HumanProtectedStop
+							| ProgressOwner::DeferredBusyRetry
+							| ProgressOwner::AwaitingRunEndConfirmation
+							| ProgressOwner::Terminal
+					)
+				) {
+					continue;
+				}
+				if let std::collections::btree_map::Entry::Vacant(slot) = next.entry(&edge.waiter) {
+					slot.insert(Some(edge));
+					todo.push_back(&edge.waiter);
+				}
+			}
+		}
+		next.keys()
+			.copied()
+			.map(|node| {
+				let mut path = Vec::new();
+				let mut leaf = node;
+				while let Some(edge) = next[leaf] {
+					path.push(edge.clone());
+					leaf = &edge.blocker;
+				}
+				UnresolvableWait {
+					node: node.clone(),
+					terminal_blocker: leaf.clone(),
+					path,
+					reason: if self.nodes.contains_key(leaf) {
+						UnresolvableReason::MissingOwner
+					} else {
+						UnresolvableReason::UnregisteredLeaf
+					},
+				}
+			})
+			.collect()
+	}
+
 	pub fn edges(&self) -> &[WaitEdge] {
 		&self.edges
 	}
@@ -459,3 +579,6 @@ pub fn affected_items(cycles: &[Vec<WaitEdge>]) -> BTreeSet<(String, String)> {
 	}
 	items
 }
+
+#[cfg(test)]
+mod tests;
