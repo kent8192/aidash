@@ -195,6 +195,9 @@ async fn invalidate_work(tx: &mut Transaction, root: Uuid) -> Result<(BTreeSet<U
 			&Query::update()
 				.table("tasks")
 				.value("status", "CANCELLED")
+				.value("goal_verdicts", Option::<Value>::None)
+				.value("goal_history", Option::<Value>::None)
+				.value("outcome_reason", Option::<String>::None)
 				.value_expr("revision", Expr::col("revision").add(1))
 				.and_where(Expr::col("id").eq(Expr::value(*task)))
 				.and_where(Expr::col("status").is_not_in([
@@ -319,6 +322,12 @@ async fn redact_evidence(
 				.value("goal_history", Option::<Value>::None)
 				.value("outcome_reason", Option::<String>::None)
 				.and_where(Expr::col("id").eq(Expr::value(*task)))
+				.cond_where(
+					Condition::any()
+						.add(Expr::col("goal_verdicts").is_not_null())
+						.add(Expr::col("goal_history").is_not_null())
+						.add(Expr::col("outcome_reason").is_not_null()),
+				)
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **tx)
