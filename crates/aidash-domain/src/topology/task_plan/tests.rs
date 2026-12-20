@@ -317,7 +317,7 @@ fn replace_only_records_explicit_invalidate_deliverables_and_surfaces_finished_t
 
 	let d_good = DeliverableId::new();
 	let d_bad = DeliverableId::new();
-	let digest = Sha256Digest::from_hex(&"a".repeat(64)).unwrap();
+	let digest = Sha256Digest::parse(&"a".repeat(64)).unwrap();
 	let now = Utc::now();
 	let mut graph = LineageGraph::new();
 	graph
