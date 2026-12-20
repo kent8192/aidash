@@ -325,7 +325,7 @@ impl ParticipantTransport for Adapter {
 			coordinator: share.coordinator.clone(),
 			digest: state.status.digest.clone(),
 			manifest: json!(share),
-			phase: operation.expected_phase(&state.status).into(),
+			phase: operation.expected_phase(&state.status).as_str().into(),
 			updated_at: state.status.created_at,
 		}))
 	}
