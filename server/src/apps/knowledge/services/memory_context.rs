@@ -348,7 +348,7 @@ pub(crate) trait CorpusReads: Send {
 }
 impl CorpusReads for crate::database::native::InScope<'_> {
 	fn executor(&mut self) -> impl crate::database::native::Executor + '_ {
-		*self
+		self.reborrow()
 	}
 }
 impl<T: reinhardt::db::backends::TransactionExecutor + ?Sized> CorpusReads for &mut T {

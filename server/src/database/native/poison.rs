@@ -65,10 +65,6 @@ pub(in crate::database) struct Remembering {
 	pub(super) memory: Arc<Fences>,
 	checkpoints: Vec<Checkpoint>,
 	marks: Vec<Arc<AtomicBool>>,
-	/// Counts this transaction toward its task's open transactions until it
-	/// commits, rolls back or drops (ADR 0224). It travels with the executor,
-	/// so an executor moved out by `into_executor` stays counted.
-	held: Option<crate::database::provider_io::Held>,
 }
 
 #[derive(Default)]
@@ -161,13 +157,7 @@ impl Remembering {
 			checkpoints: Vec::new(),
 			marks: Vec::new(),
 			recovery: None,
-			held: None,
 		}
-	}
-
-	/// Start counting this transaction for the task that opened it.
-	pub(in crate::database) fn hold(&mut self) {
-		self.held = Some(crate::database::provider_io::Held::enter());
 	}
 
 	/// Bind the writer policy to this PostgreSQL transaction before lending

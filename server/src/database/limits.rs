@@ -328,6 +328,7 @@ impl Bounded {
 			.await
 			.map_err(|error| named_acquire_error(self.name, self.size, error))?;
 		let mut tx = BoundedTransaction {
+			_held: super::provider_io::Held::enter(),
 			inner,
 			deadline: self.deadline,
 			unanswered: false,
@@ -563,6 +564,8 @@ struct BoundedTransaction {
 	/// more is sent on it, and dropping it returns its pool slot.
 	unanswered: bool,
 	_permit: Admission,
+	// Count the physical transaction through commit, rollback or cancellation.
+	_held: super::provider_io::Held,
 }
 
 impl BoundedTransaction {

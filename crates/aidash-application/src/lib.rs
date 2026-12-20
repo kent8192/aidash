@@ -23,6 +23,8 @@ pub mod model_calls;
 pub mod nodes;
 pub mod oauth_connections;
 pub mod org_chart;
+pub mod outside_tx;
+pub use outside_tx::OutsideTx;
 pub mod plan_connections;
 pub mod plugin_stdio;
 pub mod plugin_tools;

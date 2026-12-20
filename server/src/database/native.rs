@@ -2,6 +2,7 @@
 //! SQL is compiled by Reinhardt Query at the owning repository. Projection columns
 //! are explicit for tuples; database rows never acquire an invented field order.
 use crate::{Error, Result};
+use aidash_application::OutsideTx;
 use aidash_application::tenancy::TenancyScope;
 use async_trait::async_trait;
 use reinhardt::db::backends::{DatabaseConnection, QueryValue, TransactionExecutor};
@@ -205,6 +206,39 @@ impl Pool {
 			Some(scope.clone()),
 		))
 	}
+	/// Capability-bound version of [`Self::scoped`] for ADR 0234 callers.
+	pub async fn scoped_with<T>(
+		&self,
+		outside: &mut OutsideTx,
+		scope: &TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut Transaction) -> Result<T>,
+	) -> Result<T> {
+		outside
+			.exclusive(async || self.scoped(scope, work).await)
+			.await
+	}
+	/// Capability-bound version of [`Self::atomic`] for ADR 0234 callers.
+	pub async fn atomic_with<T>(
+		&self,
+		outside: &mut OutsideTx,
+		scope: &TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
+	) -> Result<T> {
+		outside
+			.exclusive(async || self.atomic(scope, work).await)
+			.await
+	}
+	/// Capability-bound version of [`Self::atomic_write`] for ADR 0234 callers.
+	pub async fn atomic_write_with<T>(
+		&self,
+		outside: &mut OutsideTx,
+		scope: &TenancyScope,
+		work: impl for<'t> AsyncFnOnce(&'t mut AtomicTransaction) -> Result<T>,
+	) -> Result<T> {
+		outside
+			.exclusive(async || self.atomic_write(scope, work).await)
+			.await
+	}
 	/// Run `work` in a transaction opened in `scope`, committing when it
 	/// succeeds. An error rolls the transaction back.
 	pub async fn scoped<T>(
@@ -243,7 +277,6 @@ impl Pool {
 			lease
 				.handle()
 				.atomic(async |tx| {
-					let _held = super::provider_io::Held::enter();
 					borrowed(async {
 						super::scope::enter(tx, scope).await?;
 						work(tx).await
@@ -266,7 +299,6 @@ impl Pool {
 			lease
 				.handle()
 				.atomic_write(async |tx| {
-					let _held = super::provider_io::Held::enter();
 					borrowed(async {
 						super::scope::enter(tx, scope).await?;
 						work(tx).await
@@ -280,7 +312,25 @@ impl Pool {
 	/// An executor that runs each statement in its own transaction opened in
 	/// `scope`, for a single statement that needs no surrounding transaction.
 	pub fn in_scope<'a>(&'a self, scope: &'a TenancyScope) -> InScope<'a> {
-		InScope { pool: self, scope }
+		InScope {
+			pool: self,
+			scope,
+			outside: None,
+		}
+	}
+
+	/// Retain the exclusive loan until the single statement finishes.
+	pub fn in_scope_with<'a>(
+		&'a self,
+		outside: &'a mut OutsideTx,
+		scope: &'a TenancyScope,
+	) -> InScope<'a> {
+		outside.assert_current_task("Pool::in_scope_with");
+		InScope {
+			pool: self,
+			scope,
+			outside: Some(outside),
+		}
 	}
 	pub async fn close(&self) {
 		self.driver.close().await;
@@ -320,14 +370,7 @@ impl std::ops::DerefMut for Transaction {
 }
 
 impl Transaction {
-	fn new(
-		mut executor: Box<poison::Remembering>,
-		pool: Pool,
-		scope: Option<TenancyScope>,
-	) -> Self {
-		// The executor carries the count, so a loan or `into_executor` moves it
-		// along instead of counting twice or dropping it early (ADR 0224).
-		executor.hold();
+	fn new(executor: Box<poison::Remembering>, pool: Pool, scope: Option<TenancyScope>) -> Self {
 		Self {
 			executor: Some(executor),
 			pool,
@@ -643,27 +686,42 @@ impl<T: TransactionExecutor + ?Sized> Executor for &mut T {
 }
 
 /// One statement in its own transaction opened in a tenancy scope.
-#[derive(Clone, Copy)]
 pub struct InScope<'a> {
 	pool: &'a Pool,
 	scope: &'a TenancyScope,
+	outside: Option<&'a mut OutsideTx>,
+}
+impl InScope<'_> {
+	pub(crate) fn reborrow(&mut self) -> InScope<'_> {
+		InScope {
+			pool: self.pool,
+			scope: self.scope,
+			outside: self.outside.as_deref_mut(),
+		}
+	}
+	async fn begin(&mut self) -> Result<Transaction> {
+		if let Some(outside) = self.outside.as_deref_mut() {
+			outside.assert_current_task("single statement");
+		}
+		self.pool.begin(self.scope).await
+	}
 }
 #[async_trait]
 impl Executor for InScope<'_> {
-	async fn rows(self, sql: &str, params: Vec<QueryValue>) -> Result<Vec<Row>> {
-		let mut tx = self.pool.begin(self.scope).await?;
+	async fn rows(mut self, sql: &str, params: Vec<QueryValue>) -> Result<Vec<Row>> {
+		let mut tx = self.begin().await?;
 		let rows = Executor::rows(&mut tx, sql, params).await?;
 		tx.commit().await?;
 		Ok(rows)
 	}
-	async fn optional(self, sql: &str, params: Vec<QueryValue>) -> Result<Option<Row>> {
-		let mut tx = self.pool.begin(self.scope).await?;
+	async fn optional(mut self, sql: &str, params: Vec<QueryValue>) -> Result<Option<Row>> {
+		let mut tx = self.begin().await?;
 		let row = Executor::optional(&mut tx, sql, params).await?;
 		tx.commit().await?;
 		Ok(row)
 	}
-	async fn execute(self, sql: &str, params: Vec<QueryValue>) -> Result<Execution> {
-		let mut tx = self.pool.begin(self.scope).await?;
+	async fn execute(mut self, sql: &str, params: Vec<QueryValue>) -> Result<Execution> {
+		let mut tx = self.begin().await?;
 		let execution = Executor::execute(&mut tx, sql, params).await?;
 		tx.commit().await?;
 		Ok(execution)

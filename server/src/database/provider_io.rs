@@ -12,7 +12,23 @@
 //!
 //! A task is a Tokio task, or the thread when the code runs outside one, such
 //! as a test body under `block_on`.
+use aidash_application::OutsideTx;
 use std::future::Future;
+
+/// Lend the server task's capability with strict transaction checks.
+pub async fn run_root<T>(work: impl for<'a> AsyncFnOnce(&'a mut OutsideTx) -> T) -> T {
+	OutsideTx::with_root(require_closed, work).await
+}
+
+/// Run a complete provider exchange, including response consumption.
+pub async fn dispatch<T>(outside: &mut OutsideTx, exchange: impl AsyncFnOnce() -> T) -> T {
+	outside
+		.exclusive(async || {
+			require_closed("provider dispatch");
+			exchange().await
+		})
+		.await
+}
 
 tokio::task_local! {
 	/// A path that still calls a provider inside its transaction. #1823's
@@ -60,11 +76,22 @@ where
 /// `call` names the call in the panic message.
 #[track_caller]
 pub(crate) fn require_no_transaction(call: &'static str) {
-	#[cfg(debug_assertions)]
+	#[cfg(any(debug_assertions, test))]
 	{
 		if KNOWN_EXCEPTION.try_with(|_| ()).is_ok() {
 			return;
 		}
+		require_closed(call);
+	}
+	#[cfg(not(any(debug_assertions, test)))]
+	let _ = call;
+}
+
+/// A legacy provider exception cannot authorize a capability root.
+#[track_caller]
+fn require_closed(call: &'static str) {
+	#[cfg(any(debug_assertions, test))]
+	{
 		let open = counted::open();
 		assert!(
 			open == 0,
@@ -72,27 +99,27 @@ pub(crate) fn require_no_transaction(call: &'static str) {
 			 commit or drop them before the provider call (ADR 0224)"
 		);
 	}
-	#[cfg(not(debug_assertions))]
+	#[cfg(not(any(debug_assertions, test)))]
 	let _ = call;
 }
 
 /// One transaction this task holds open. Dropping it, including when a
 /// cancelled future drops the transaction, closes the count.
 pub(crate) struct Held {
-	#[cfg(debug_assertions)]
+	#[cfg(any(debug_assertions, test))]
 	key: Option<counted::Key>,
 }
 
 impl Held {
 	pub(crate) fn enter() -> Self {
 		Self {
-			#[cfg(debug_assertions)]
+			#[cfg(any(debug_assertions, test))]
 			key: counted::enter(),
 		}
 	}
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 impl Drop for Held {
 	fn drop(&mut self) {
 		if let Some(key) = self.key.take() {
@@ -102,12 +129,12 @@ impl Drop for Held {
 }
 
 /// The number of transactions this task holds open, for tests.
-#[cfg(all(test, debug_assertions))]
+#[cfg(test)]
 pub(crate) fn open() -> usize {
 	counted::open()
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 mod counted {
 	use std::collections::{HashMap, HashSet};
 	use std::sync::{LazyLock, Mutex};
