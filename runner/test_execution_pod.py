@@ -4148,6 +4148,35 @@ class PythonSessionMappingTest(unittest.TestCase):
             self.assertTrue(result['session_replaced'])
             self.assertEqual(result['session_id'], session)
 
+    def test_retried_cell_with_a_new_credential_is_the_same_cell(self):
+        """#1822: a cell resent with a new Run Credential returns the journaled result; other changes conflict."""
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import Mock, patch
+        from execution_pod import ExecutionPodController, ExecutionPodError, request_fields, request_identity
+        session = 'e6ded09d-f783-4ce8-98e9-dbfca68884f1'
+        first = {'operation_id': 'e6ded09d-f783-4ce8-98e9-dbfca68884f2', 'scratch_space_id': 's', 'run_id': 'r',
+                 'code': '1', 'expected_session_id': session, 'proxy_credential': 'first-token'}
+        with tempfile.TemporaryDirectory() as directory:
+            controller = ExecutionPodController(Mock(root=Path(directory)), {}, admitted=True)
+            controller._command_path(first['operation_id']).write_text(json.dumps({
+                'operation_id': first['operation_id'], 'client_digest': request_identity(first),
+                'client_fields': request_fields(first), 'status': 'running',
+                'kind': 'python_cell', 'session_operation_id': session}))
+            controller.submit_command = Mock()
+            with patch('execution_pod.log') as log:
+                result = controller.python_cell(dict(first, proxy_credential='second-token'))
+                self.assertEqual((result['operation_id'], result['session_id']), (first['operation_id'], session))
+                controller.submit_command.assert_not_called()
+                log.warning.assert_not_called()
+                with self.assertRaises(ExecutionPodError) as error:
+                    controller.python_cell(dict(first, proxy_credential='second-token', code='2'))
+            self.assertEqual(error.exception.code, 'command_conflict')
+            (template, fields), _ = log.warning.call_args
+            self.assertIn('changed=code ', fields)
+            self.assertNotIn('token', fields)
+
     def test_stopped_session_on_replaced_pod_is_not_reported_as_lost(self):
         import json
         import tempfile

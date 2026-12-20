@@ -204,14 +204,9 @@ async fn context(
 	// to see it Running in its prepared step (#1731), not here, where the
 	// caller holds the Scratch Space.
 	crate::apps::execution::repositories::task_pods::outbox::wake();
-	let authority = ScratchAuthority::new(store.clone(), policy.clone());
-	let credential = authority.credential(tenant, space.id, run).await?;
-	// Only the Agent Browser needs it; without one, browser tools refuse and every other Pod
-	// use goes on (ADR 0163).
-	let browser_credential = authority
-		.browser_credential(tenant, space.id, run)
-		.await
-		.unwrap_or_default();
+	let credential = ScratchAuthority::new(store.clone(), policy.clone())
+		.credential(tenant, space.id, run)
+		.await?;
 	let runner =
 		crate::apps::execution::repositories::task_pods::bound_runner(store, tenant, binding)
 			.await?;
@@ -237,8 +232,30 @@ async fn context(
 		runtime,
 		settings,
 		credential: Some(EgressCredential(credential)),
-		browser_credential,
+		// Only the Agent Browser needs one; `browser_credential` adds it (#1822).
+		browser_credential: String::new(),
 	})
+}
+
+/// The Agent Browser credential for `run` in the Pod's Scratch Space. Empty when
+/// none can be issued: browser tools then refuse and every other Pod use goes
+/// on (ADR 0163).
+pub(crate) async fn browser_credential(
+	store: &Store,
+	tenant: &str,
+	pod: &PodContext,
+	run: Uuid,
+) -> String {
+	let Ok(space) = pod.scratch_space_id().parse::<Uuid>() else {
+		return String::new();
+	};
+	let Ok(policy) = policy(store) else {
+		return String::new();
+	};
+	ScratchAuthority::new(store.clone(), policy)
+		.browser_credential(tenant, space, run)
+		.await
+		.unwrap_or_default()
 }
 
 /// The Pod a Run's tools reach, from the Scratch Space bound to the Run as it
@@ -280,8 +297,9 @@ pub(crate) async fn recheck_attachment_space(
 	// bytes or Goal evidence read under the current placement and authority.
 	// Forbidden pauses the Run for a resume. A Conflict here would not retry:
 	// the worker classifies it as `ExecutionFailure::Other` and fails the Run.
-	// Each context issues a fresh random secret. Recheck the original
-	// credential against its durable Run and Space binding (#1466).
+	// Another server process, or this one after a long idle, holds a different
+	// secret. Recheck the original credential against its durable Run and
+	// Space binding (#1466).
 	let token = pod.credential.as_ref().ok_or(Error::Forbidden)?;
 	let owner = egress_credentials::lookup(store, &token.0)
 		.await
