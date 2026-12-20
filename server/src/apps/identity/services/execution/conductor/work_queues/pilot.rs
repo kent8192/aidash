@@ -7,8 +7,8 @@ use super::{
 };
 use crate::{
 	apps::{
-		drives, execution::models::subnode_journal::batch,
-		identity::services::access::SubjectIdentity, workspaces::repositories::lineage,
+		drives, execution::models::subnode_journal::batch, identity::SubjectIdentity,
+		workspaces::repositories::lineage,
 	},
 	database::{native, provider_io},
 	store::Store,
