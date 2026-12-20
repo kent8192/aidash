@@ -96,6 +96,39 @@ fn same_page(
 		&& a.reference_document == b.reference_document
 }
 
+fn find_page_image<'a>(
+	images: &'a [Value],
+	participant: &str,
+	source: &str,
+	page: u32,
+) -> Option<&'a Value> {
+	images.iter().rev().find(|i| {
+		i["participant"] == participant
+			&& i["page"] == page
+			&& i["source"].as_str().is_some_and(|recorded| {
+				aidash_domain::media::matches_page_image_source(recorded, source)
+			})
+	})
+}
+
+fn find_reading<'a>(
+	exec: &'a ItemExecution,
+	participant: &str,
+	source: &str,
+	page: u32,
+) -> Option<&'a aidash_domain::topology::work_queue::execution::FirstReading> {
+	let origin = exec
+		.participants
+		.get(participant)
+		.and_then(|p| p.source())?;
+	exec.readings.iter().find(|r| {
+		r.participant == participant
+			&& r.image.matches_source(source)
+			&& r.image.page == page
+			&& r.origin == origin
+	})
+}
+
 async fn submitted_file(
 	f: &Federation,
 	access: &mut Access,
@@ -299,9 +332,7 @@ pub(super) async fn assemble(
 				page,
 				participant,
 			} => {
-				let image = images.iter().rev().find(|i| {
-					i["participant"] == *participant && i["source"] == *source && i["page"] == *page
-				});
+				let image = find_page_image(&images, participant, source, *page);
 				(
 					image.cloned(),
 					Some(participant.clone()),
@@ -317,19 +348,7 @@ pub(super) async fn assemble(
 				let mut ids = BTreeSet::new();
 				for id in participants {
 					let run = runs.get(id).ok_or(Error::Forbidden)?;
-					let reading = exec
-						.readings
-						.iter()
-						.find(|r| {
-							r.participant == *id
-								&& r.image.source_path == *source
-								&& r.image.page == *page && exec
-								.participants
-								.get(id)
-								.and_then(|p| p.source())
-								.as_ref() == Some(&r.origin)
-						})
-						.ok_or(Error::Forbidden)?;
+					let reading = find_reading(exec, id, source, *page).ok_or(Error::Forbidden)?;
 					if !ids.insert(run.id)
 						|| !run.context.accepted_page_images.contains(&reading.image)
 						|| original.is_some_and(|other| !same_page(other, &reading.image))
@@ -407,5 +426,101 @@ mod tests {
 		exec.replace_participant("reviewer");
 		assert!(check(&exec).is_none());
 		assert!(handoff(&exec, "reader", "reviewer", "ask").is_none());
+	}
+
+	#[test]
+	fn page_image_and_reading_match_drive_prefixed_sources_while_preserving_same_page() {
+		use aidash_domain::{
+			media::PageImageSelection,
+			topology::work_queue::execution::{
+				FirstReading, ItemParticipant, ItemParticipantKind, ItemParticipantStatus,
+			},
+		};
+		use uuid::Uuid;
+
+		let plain = "bench1818/books/2oku-to-10oku.pdf";
+		let recorded = "Drive lucid-summit-is03dnoy:bench1818/books/2oku-to-10oku.pdf";
+		let other_node = "Drive other-node-12345678:bench1818/books/2oku-to-10oku.pdf";
+		let images = vec![
+			json!({"participant":"reader","source":recorded,"page":1,"source_digest":"src","image_digest":"img"}),
+			json!({"participant":"reader","source":"Drive node-a:/folder/doc.pdf/","page":2,"source_digest":"src2","image_digest":"img2"}),
+		];
+
+		assert_eq!(
+			find_page_image(&images, "reader", plain, 1).and_then(|v| v["source"].as_str()),
+			Some(recorded)
+		);
+		assert_eq!(
+			find_page_image(&images, "reader", recorded, 1).and_then(|v| v["source"].as_str()),
+			Some(recorded)
+		);
+		assert!(find_page_image(&images, "reader", "folder/doc.pdf", 2).is_some());
+		assert!(find_page_image(&images, "reader", "/folder/doc.pdf", 2).is_some());
+		assert!(find_page_image(&images, "reader", other_node, 1).is_none());
+		assert!(find_page_image(&images, "other", plain, 1).is_none());
+		assert!(find_page_image(&images, "reader", plain, 2).is_none());
+		assert!(find_page_image(&images, "reader", "bench1818/books/other.pdf", 1).is_none());
+
+		let entry_a = Uuid::from_u128(1);
+		let entry_b = Uuid::from_u128(2);
+		let mk_image = |source_path: &str, drive_entry: Uuid| PageImageSelection {
+			visual: None,
+			thread_attachment: None,
+			page_image: "img".into(),
+			page: 1,
+			source_path: source_path.into(),
+			source_digest: "src".into(),
+			drive_entry: Some(drive_entry),
+			reference_document: None,
+		};
+		let mut exec = ItemExecution::new("item", 1, BTreeSet::from(["left".into()]));
+		let left_task = Uuid::new_v4();
+		let left_run = Uuid::new_v4();
+		let right_task = Uuid::new_v4();
+		let right_run = Uuid::new_v4();
+		for (name, task, run) in [
+			("left", left_task, left_run),
+			("right", right_task, right_run),
+		] {
+			exec.participants.insert(
+				name.into(),
+				ItemParticipant {
+					name: name.into(),
+					kind: ItemParticipantKind::Agent,
+					task,
+					run: Some(run),
+					status: ItemParticipantStatus::Waiting,
+					attempts: 1,
+					wait_reason: None,
+					role_prompt: None,
+				},
+			);
+		}
+		let left_origin = exec.participants["left"].source().unwrap();
+		let right_origin = exec.participants["right"].source().unwrap();
+		let left_img = mk_image(recorded, entry_a);
+		let right_same = mk_image(recorded, entry_a);
+		let right_other_node = mk_image(other_node, entry_a);
+		let right_other_entry = mk_image(recorded, entry_b);
+		exec.readings.push(FirstReading {
+			participant: "left".into(),
+			origin: left_origin,
+			image: left_img.clone(),
+			text: "left text".into(),
+		});
+		exec.readings.push(FirstReading {
+			participant: "right".into(),
+			origin: right_origin,
+			image: right_same.clone(),
+			text: "right text".into(),
+		});
+
+		assert!(find_reading(&exec, "left", plain, 1).is_some());
+		assert!(find_reading(&exec, "left", recorded, 1).is_some());
+		assert!(find_reading(&exec, "left", other_node, 1).is_none());
+		assert!(find_reading(&exec, "left", "bench1818/books/other.pdf", 1).is_none());
+		assert!(same_page(&left_img, &right_same));
+		assert!(!same_page(&left_img, &right_other_node));
+		assert!(!same_page(&left_img, &right_other_entry));
 	}
 }

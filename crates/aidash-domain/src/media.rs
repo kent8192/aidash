@@ -92,6 +92,42 @@ pub struct PageImageSelection {
 	pub reference_document: Option<ReferenceDocumentSource>,
 }
 
+/// Match a recorded [`PageImageSelection::source_path`] against a required
+/// evidence source selector (ADR 0211).
+///
+/// Exact equality always matches, preserving node-qualified
+/// `"Drive <node>:<path>"` selectors and non-Drive paths. When `required` does
+/// not start with `"Drive "` and `recorded` has the `"Drive <node>:<path>"`
+/// format (with a single non-empty `<node>` containing no `/`, `:`, or
+/// whitespace), compare the path portions with leading and trailing `/` trimmed.
+pub fn matches_page_image_source(recorded: &str, required: &str) -> bool {
+	if recorded == required {
+		return true;
+	}
+	if required.starts_with("Drive ") {
+		return false;
+	}
+	let Some(rest) = recorded.strip_prefix("Drive ") else {
+		return false;
+	};
+	let Some((node, path)) = rest.split_once(':') else {
+		return false;
+	};
+	if node.is_empty() || node.contains(['/', ':']) || node.chars().any(char::is_whitespace) {
+		return false;
+	}
+	let normalized_recorded = path.trim_matches('/');
+	let normalized_required = required.trim_matches('/');
+	!normalized_recorded.is_empty() && normalized_recorded == normalized_required
+}
+
+impl PageImageSelection {
+	/// Return whether this selection's `source_path` satisfies `required`.
+	pub fn matches_source(&self, required: &str) -> bool {
+		matches_page_image_source(&self.source_path, required)
+	}
+}
+
 /// The Agent version a Reference Document belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -217,6 +253,74 @@ mod tests {
 		});
 		assert!(!image.supported_by(&["text".into()]));
 		assert!(image.supported_by(&["text".into(), "image".into()]));
+	}
+
+	#[test]
+	fn matches_page_image_source_handles_exact_drive_prefix_and_rejects_malformed_or_unrelated() {
+		let plain = "bench1818/books/2oku-to-10oku.pdf";
+		let qualified = "Drive lucid-summit-is03dnoy:bench1818/books/2oku-to-10oku.pdf";
+		let selection = PageImageSelection {
+			visual: None,
+			thread_attachment: None,
+			page_image: "a".repeat(64),
+			page: 1,
+			source_path: qualified.into(),
+			source_digest: "b".repeat(64),
+			drive_entry: Some(Uuid::nil()),
+			reference_document: None,
+		};
+
+		// Exact and valid Drive prefix matches (with slash trimming only for plain required paths).
+		for (recorded, required) in [
+			(plain, plain),
+			(qualified, qualified),
+			(qualified, plain),
+			("Drive node-a:/folder/doc.pdf", "folder/doc.pdf"),
+			("Drive node-a:folder/doc.pdf/", "/folder/doc.pdf"),
+			("Drive node-a:dir/a:b.pdf", "dir/a:b.pdf"),
+			("Drive node-a:dir/a:b.pdf", "Drive node-a:dir/a:b.pdf"),
+		] {
+			assert!(
+				matches_page_image_source(recorded, required),
+				"expected {recorded:?} to match {required:?}"
+			);
+		}
+		assert!(selection.matches_source(plain));
+		assert!(selection.matches_source(qualified));
+
+		// Mismatches, node-qualified mismatches, non-Drive slash drift, and malformed prefixes.
+		for (recorded, required) in [
+			(
+				qualified,
+				"Drive other-node-12345678:bench1818/books/2oku-to-10oku.pdf",
+			),
+			(
+				"Drive node-a:folder/doc.pdf",
+				"Drive node-a:/folder/doc.pdf",
+			),
+			(qualified, "bench1818/books/other.pdf"),
+			("Drive node-a:prefix/folder/doc.pdf", "folder/doc.pdf"),
+			("Drive :folder/doc.pdf", "folder/doc.pdf"),
+			("Drive a/b:folder/doc.pdf", "folder/doc.pdf"),
+			("Drive   :folder/doc.pdf", "folder/doc.pdf"),
+			("Drive node a:folder/doc.pdf", "folder/doc.pdf"),
+			("Drive node-a folder/doc.pdf", "folder/doc.pdf"),
+			("drive node-a:folder/doc.pdf", "folder/doc.pdf"),
+			("Other node-a:folder/doc.pdf", "folder/doc.pdf"),
+			("Drive node-a:", ""),
+			("Drive node-a:/", "/"),
+			("Drive node-a:", "/"),
+			("folder/doc.pdf", "/folder/doc.pdf"),
+			("Drive node-a:b:folder/doc.pdf", "folder/doc.pdf"),
+			(qualified, "Drive :bench1818/books/2oku-to-10oku.pdf"),
+		] {
+			assert!(
+				!matches_page_image_source(recorded, required),
+				"expected {recorded:?} NOT to match {required:?}"
+			);
+		}
+		assert!(!selection.matches_source("Drive node-b:bench1818/books/2oku-to-10oku.pdf"));
+		assert!(!selection.matches_source("bench1818/books/other.pdf"));
 	}
 
 	fn tool(

@@ -293,9 +293,15 @@ fn validate_file_read(
 				drive.get("node").and_then(Value::as_str),
 				drive.get("path").and_then(Value::as_str),
 			) {
-				(Some(node), Some(drive_path)) => {
+				(Some(node), Some(drive_path))
+					if !node.is_empty()
+						&& !node.contains(['/', ':'])
+						&& !node.chars().any(char::is_whitespace) =>
+				{
 					let source = format!("Drive {node}:{}", drive_path.trim_matches('/'));
-					pages.iter().any(|(src, p)| src == &source && *p == page)
+					pages.iter().any(|(src, p)| {
+						aidash_domain::media::matches_page_image_source(&source, src) && *p == page
+					})
 				}
 				_ => false,
 			}
@@ -387,7 +393,7 @@ pub(super) fn permits_selected_media(pages: &[(String, u32)], media: &ModelMedia
 	match media {
 		ModelMedia::PageImage(page) => pages
 			.iter()
-			.any(|(source, num)| source == &page.source_path && *num == page.page),
+			.any(|(source, num)| page.matches_source(source) && *num == page.page),
 		_ => false,
 	}
 }
@@ -1667,6 +1673,117 @@ mod tests {
 		assert!(!permits_selected_media(
 			&run.context.independent_pages,
 			&wrong_page_media
+		));
+	}
+
+	#[test]
+	fn drive_file_read_and_selected_media_match_plain_drive_sources_and_reject_mismatches() {
+		let mut run = isolated_run(RunState::Ready(ReadyState {}));
+		run.context.independent_pages = vec![
+			("bench1818/books/2oku-to-10oku.pdf".into(), 1),
+			("/folder/leading.pdf/".into(), 2),
+		];
+		let (tools, _, _, _) = default_tools();
+		let file_read = tools.get("file_read").unwrap().as_ref();
+
+		let plain_drive_read = ToolCall {
+			id: "pd1".into(),
+			name: "file_read".into(),
+			arguments: json!({
+				"drive": {"node": "lucid-summit-is03dnoy", "path": "/bench1818/books/2oku-to-10oku.pdf"},
+				"page": 1,
+				"representation": "page_image"
+			}),
+		};
+		assert!(validate_tool_call(&run, &plain_drive_read, file_read).is_ok());
+
+		let slash_drive_read = ToolCall {
+			id: "pd2".into(),
+			name: "file_read".into(),
+			arguments: json!({
+				"drive": {"node": "node-a", "path": "folder/leading.pdf"},
+				"page": 2,
+				"representation": "page_image"
+			}),
+		};
+		assert!(validate_tool_call(&run, &slash_drive_read, file_read).is_ok());
+
+		let bad_node_slash = ToolCall {
+			id: "pd3".into(),
+			name: "file_read".into(),
+			arguments: json!({
+				"drive": {"node": "node/a", "path": "bench1818/books/2oku-to-10oku.pdf"},
+				"page": 1,
+				"representation": "page_image"
+			}),
+		};
+		assert!(validate_tool_call(&run, &bad_node_slash, file_read).is_err());
+
+		let bad_node_colon = ToolCall {
+			id: "pd4".into(),
+			name: "file_read".into(),
+			arguments: json!({
+				"drive": {"node": "node:bench1818", "path": "books/2oku-to-10oku.pdf"},
+				"page": 1,
+				"representation": "page_image"
+			}),
+		};
+		assert!(validate_tool_call(&run, &bad_node_colon, file_read).is_err());
+
+		let wrong_drive_path = ToolCall {
+			id: "pd5".into(),
+			name: "file_read".into(),
+			arguments: json!({
+				"drive": {"node": "lucid-summit-is03dnoy", "path": "bench1818/books/other.pdf"},
+				"page": 1,
+				"representation": "page_image"
+			}),
+		};
+		assert!(validate_tool_call(&run, &wrong_drive_path, file_read).is_err());
+
+		let allowed_media = ModelMedia::PageImage(PageImageSelection {
+			visual: None,
+			thread_attachment: None,
+			page_image: "img".into(),
+			page: 1,
+			source_path: "Drive lucid-summit-is03dnoy:bench1818/books/2oku-to-10oku.pdf".into(),
+			source_digest: "src".into(),
+			drive_entry: Some(Uuid::nil()),
+			reference_document: None,
+		});
+		assert!(permits_selected_media(
+			&run.context.independent_pages,
+			&allowed_media
+		));
+
+		let wrong_path_media = ModelMedia::PageImage(PageImageSelection {
+			visual: None,
+			thread_attachment: None,
+			page_image: "img".into(),
+			page: 1,
+			source_path: "Drive lucid-summit-is03dnoy:other/books/2oku-to-10oku.pdf".into(),
+			source_digest: "src".into(),
+			drive_entry: Some(Uuid::nil()),
+			reference_document: None,
+		});
+		assert!(!permits_selected_media(
+			&run.context.independent_pages,
+			&wrong_path_media
+		));
+
+		let malformed_prefix_media = ModelMedia::PageImage(PageImageSelection {
+			visual: None,
+			thread_attachment: None,
+			page_image: "img".into(),
+			page: 1,
+			source_path: "Drive :bench1818/books/2oku-to-10oku.pdf".into(),
+			source_digest: "src".into(),
+			drive_entry: Some(Uuid::nil()),
+			reference_document: None,
+		});
+		assert!(!permits_selected_media(
+			&run.context.independent_pages,
+			&malformed_prefix_media
 		));
 	}
 }
