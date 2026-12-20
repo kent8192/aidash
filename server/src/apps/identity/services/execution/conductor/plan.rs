@@ -2289,7 +2289,7 @@ async fn apply_next_group(
 	let mut admitted_inputs: BTreeMap<String, BTreeSet<aidash_domain::settlement::DeliverableId>> =
 		BTreeMap::new();
 	let mut replace_taints = Vec::new();
-	if let (Some(root_id), Some(graph)) = (root_task_id, lineage_graph.as_mut()) {
+	if let (Some(_root_id), Some(graph)) = (root_task_id, lineage_graph.as_mut()) {
 		let changed_at = chrono::Utc::now();
 		for invalidation in &transition.invalidate_deliverables {
 			let source_event_id = Uuid::new_v5(
@@ -3238,7 +3238,7 @@ pub(crate) async fn release_waits(tx: &mut dyn TransactionExecutor, root: Uuid) 
 /// wake the live Conductor Run (if any) without blocking sibling tasks.
 pub(crate) async fn record_taint_dispute(
 	access: &mut Access,
-	store: &Store,
+	store: &crate::store::Store,
 	root_thread_id: Uuid,
 	conductor_run_id: Option<Uuid>,
 	dispute: aidash_domain::settlement::TaintDispute,
@@ -3282,7 +3282,7 @@ pub(crate) async fn record_taint_dispute(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn confirm_taint_dispute(
 	access: &mut Access,
-	store: &Store,
+	store: &crate::store::Store,
 	root_thread_id: Uuid,
 	conductor_run_id: Option<Uuid>,
 	source_event_id: Uuid,

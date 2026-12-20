@@ -1773,10 +1773,10 @@ async fn dispatch_queue_batch_at(
 	let subnode_id = state.subnode.ok_or(Error::Forbidden(
 		aidash_domain::settlement::ForbiddenReason::Unspecified,
 	))?;
-	let Some(stream) = &state.stream else {
+	let Some(stream_subnode) = state.stream.as_ref().map(|stream| stream.subnode) else {
 		return Err(Error::Internal("Missing Subnode stream".into()));
 	};
-	state.persist_in(&mut **access.tx, stream.subnode).await?;
+	state.persist_in(&mut **access.tx, stream_subnode).await?;
 	// Ask the Budgets only when an item could start: the gate reads every
 	// covering Budget.
 	let wants_items = state
@@ -1823,7 +1823,7 @@ async fn dispatch_queue_batch_at(
 		crate::apps::workspaces::repositories::lineage::owning_root_task_id_of_thread_in(
 			&mut **access.tx,
 			&access.identity.tenant,
-			stream.subnode,
+			stream_subnode,
 		)
 		.await?
 	{
@@ -1856,7 +1856,7 @@ async fn dispatch_queue_batch_at(
 					),
 					format!(
 						"wq-taint-hold:{}:{}:{}:{}",
-						stream.subnode,
+						stream_subnode,
 						queue_name,
 						blocked_id,
 						first.taint_id.as_uuid()
