@@ -369,7 +369,7 @@ pub(crate) async fn collect_card_projection(
 			continue;
 		}
 		access.begin_row();
-		let outcome = access.run_visible(run).await;
+		let outcome = access.run_visible(*run).await;
 		match access.classify_row(outcome).await? {
 			RowVisibility::Visible => {
 				paused_tasks.insert(run.task_id);
@@ -517,7 +517,7 @@ pub(crate) async fn collect_card_projection(
 		super::lineage::load_graph_in(&mut **access.tx, &access.identity.tenant, root.id).await?;
 	let mut tainted_task_ids = BTreeSet::new();
 	if !graph.taints().is_empty() {
-		let tainted_delivs: BTreeSet<DeliverableId> = graph.taints().keys().copied().collect();
+		let tainted_delivs: BTreeSet<DeliverableId> = graph.tainted_deliverables();
 		for &tid in &visible_task_ids {
 			let key = tid.to_string();
 			let produced_tainted = graph

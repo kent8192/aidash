@@ -11,7 +11,7 @@ use crate::apps::{
 		test_database::{DatabaseFixture, database},
 	},
 	identity::services::{access::Access, execution::conductor::plan},
-	workspaces::repositories::{kanban, lineage, topology_test_fixtures::FixtureEnv},
+	workspaces::repositories::{kanban, lineage, topology::test_fixtures::FixtureEnv},
 };
 use aidash_domain::{
 	NewTask, RunControl, TaskStatus,
@@ -231,10 +231,10 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 		subnode: subnode_thread.id,
 	};
 	let now = Utc::now();
-	let mut seq = 0_i64;
+	let mut seq = 0_u64;
 	let append = |stream: &Stream,
 	              tx: &mut crate::database::native::Transaction,
-	              seq: &mut i64,
+	              seq: &mut u64,
 	              key: &str,
 	              change: Change| {
 		let expected = *seq;
@@ -256,10 +256,16 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 				)
 				.await
 				.unwrap();
-			assert!(
-				matches!(res, Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_))),
-				"unexpected journal result for {key}: {res:?}"
-			);
+			match res {
+				Append::Written(ref ev, _, _) if !matches!(ev.change, Change::Refused(_)) => {}
+				Append::Written(ref ev, _, _) => {
+					panic!(
+						"unexpected refused journal event for {key}: {:?}",
+						ev.change
+					);
+				}
+				Append::Replay(_) => panic!("unexpected journal replay for {key}"),
+			}
 		}
 	};
 
@@ -417,7 +423,7 @@ async fn queue_progress_and_report_separate_failed_fold_conflict_and_cancelled(
 	.unwrap();
 	tx.commit().await.unwrap();
 
-	let cache = crate::cache::JournalCache::disabled();
+	let cache = crate::cache::JournalCache::in_memory_default();
 	let mut access = Access::begin(&env.store, &env.alice).await.unwrap();
 	let activity = plan::activity_cached(&mut **access.tx, card_thread, env.node.as_str(), &cache)
 		.await
