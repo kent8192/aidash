@@ -93,6 +93,16 @@ pub(super) fn pool_backend(
 	publication: crate::apps::execution::models::event_records::publication::Mode,
 ) -> Arc<Bounded> {
 	let deadline = deadline(pool.connect_options().as_ref());
+	pool_backend_with_deadline(pool, name, fair, publication, deadline)
+}
+
+pub(super) fn pool_backend_with_deadline(
+	pool: sqlx::PgPool,
+	name: Option<&'static str>,
+	fair: Option<Arc<FairShare>>,
+	publication: crate::apps::execution::models::event_records::publication::Mode,
+	deadline: Option<Duration>,
+) -> Arc<Bounded> {
 	let size = pool.options().get_max_connections() as usize;
 	// Always wrapped, even with no deadline or name: the Visibility Epoch
 	// check (ADR 0153) lives here.
@@ -163,16 +173,134 @@ fn unanswered() -> reinhardt::core::exception::Error {
 	.into()
 }
 
+pub(crate) const UNCONFIRMED_ROLLBACK_CODE: &str = "transaction_rollback_unconfirmed";
+
+fn classify_code(code: &str) -> Option<DatabaseErrorKind> {
+	if code.len() == 5 && (code.starts_with("08") || code.starts_with("57P0")) {
+		Some(DatabaseErrorKind::Connection)
+	} else if code == "57014" {
+		Some(DatabaseErrorKind::Timeout)
+	} else {
+		None
+	}
+}
+
+fn database_error_kind(source: &(dyn std::error::Error + 'static)) -> DatabaseErrorKind {
+	let mut current = Some(source);
+	while let Some(error) = current {
+		if let Some(framework) = error.downcast_ref::<reinhardt::core::exception::Error>()
+			&& let Some(db) = framework.database_error()
+		{
+			if matches!(
+				db.kind(),
+				DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
+			) {
+				return db.kind();
+			}
+			if let Some(kind) = db.code().and_then(classify_code) {
+				return kind;
+			}
+		}
+		if let Some(db) = error.downcast_ref::<DatabaseError>() {
+			if matches!(
+				db.kind(),
+				DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
+			) {
+				return db.kind();
+			}
+			if let Some(kind) = db.code().and_then(classify_code) {
+				return kind;
+			}
+		}
+		if let Some(crate_error) = error.downcast_ref::<crate::Error>() {
+			match crate_error {
+				crate::Error::Framework(framework) => {
+					if let Some(db) = framework.database_error() {
+						if matches!(
+							db.kind(),
+							DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
+						) {
+							return db.kind();
+						}
+						if let Some(kind) = db.code().and_then(classify_code) {
+							return kind;
+						}
+					}
+				}
+				crate::Error::Database(sqlx_error) => match sqlx_error {
+					sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
+						return DatabaseErrorKind::Connection;
+					}
+					sqlx::Error::PoolTimedOut => return DatabaseErrorKind::Timeout,
+					sqlx::Error::Database(db) => {
+						if let Some(kind) = db.code().as_deref().and_then(classify_code) {
+							return kind;
+						}
+					}
+					_ => {}
+				},
+				_ => {}
+			}
+		}
+		if let Some(sqlx_error) = error.downcast_ref::<sqlx::Error>() {
+			match sqlx_error {
+				sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => {
+					return DatabaseErrorKind::Connection;
+				}
+				sqlx::Error::PoolTimedOut => return DatabaseErrorKind::Timeout,
+				sqlx::Error::Database(db) => {
+					if let Some(kind) = db.code().as_deref().and_then(classify_code) {
+						return kind;
+					}
+				}
+				_ => {}
+			}
+		}
+		current = error.source();
+	}
+	DatabaseErrorKind::Transaction
+}
+
+fn strongest_kind(left: DatabaseErrorKind, right: DatabaseErrorKind) -> DatabaseErrorKind {
+	match (left, right) {
+		(DatabaseErrorKind::Connection, _) | (_, DatabaseErrorKind::Connection) => {
+			DatabaseErrorKind::Connection
+		}
+		(DatabaseErrorKind::Timeout, _) | (_, DatabaseErrorKind::Timeout) => {
+			DatabaseErrorKind::Timeout
+		}
+		_ => DatabaseErrorKind::Transaction,
+	}
+}
+
 pub(super) fn unconfirmed_rollback(
-	cause: impl std::error::Error + Send + Sync + 'static,
+	cause: reinhardt::core::exception::Error,
 ) -> reinhardt::core::exception::Error {
-	DatabaseError::new(
-		DatabaseErrorKind::Transaction,
-		"transaction rollback unconfirmed",
-	)
-	.with_code("transaction_rollback_unconfirmed")
-	.with_source(cause)
-	.into()
+	if cause
+		.database_error()
+		.is_some_and(|db| db.code() == Some(UNCONFIRMED_ROLLBACK_CODE))
+	{
+		return cause;
+	}
+	let kind = database_error_kind(&cause);
+	DatabaseError::new(kind, "transaction rollback unconfirmed")
+		.with_code(UNCONFIRMED_ROLLBACK_CODE)
+		.with_source(cause)
+		.into()
+}
+
+pub(super) fn unconfirmed_rollback_with(
+	cause: impl std::error::Error + Send + Sync + 'static,
+	rollback_error: impl std::error::Error + Send + Sync + 'static,
+) -> reinhardt::core::exception::Error {
+	let kind = strongest_kind(
+		database_error_kind(&cause),
+		database_error_kind(&rollback_error),
+	);
+	DatabaseError::new(kind, "transaction rollback unconfirmed")
+		.with_code(UNCONFIRMED_ROLLBACK_CODE)
+		.with_source(cause)
+		.into()
 }
 
 async fn timed<T>(
@@ -225,7 +353,7 @@ macro_rules! checked {
 				Err(error) => {
 					if let Err(rollback_error) = $tx.rollback().await {
 						tracing::warn!(%rollback_error, "rolling back a checked autocommit statement failed");
-						return Err(unconfirmed_rollback(error));
+						return Err(unconfirmed_rollback_with(error, rollback_error));
 					}
 					Err(error)
 				}
@@ -356,7 +484,7 @@ impl Bounded {
 		{
 			if let Err(rollback_error) = Box::new(tx).rollback().await {
 				tracing::warn!(%rollback_error, "rolling back after visibility check failed");
-				return Err(unconfirmed_rollback(error));
+				return Err(unconfirmed_rollback_with(error, rollback_error));
 			}
 			return Err(error);
 		}
@@ -364,7 +492,7 @@ impl Bounded {
 		if let Err(error) = owner.stage_events(self.publication).await {
 			if let Err(rollback_error) = owner.rollback().await {
 				tracing::warn!(%rollback_error, "rolling back after event staging failed");
-				return Err(unconfirmed_rollback(error));
+				return Err(unconfirmed_rollback_with(error, rollback_error));
 			}
 			return Err(error);
 		}
@@ -884,9 +1012,10 @@ impl TransactionExecutor for BoundedTransaction {
 		bounded(self.deadline, self.inner.commit()).await
 	}
 	async fn rollback(self: Box<Self>) -> DriverResult<()> {
-		// The server rolls back on its own once the connection is gone.
+		// The server rolls back on its own once the connection is gone, but
+		// disposal has not been confirmed before returning here.
 		if self.unanswered {
-			return Ok(());
+			return Err(unconfirmed_rollback(unanswered()));
 		}
 		bounded(self.deadline, self.inner.rollback()).await
 	}

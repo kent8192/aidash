@@ -226,7 +226,9 @@ impl Remembering {
 		if let Err(cause) = prepared {
 			if let Err(error) = self.inner.rollback().await {
 				tracing::warn!(%error, "rolling back an aborted transaction failed");
-				return Err(crate::database::limits::unconfirmed_rollback(cause).into());
+				return Err(
+					crate::database::limits::unconfirmed_rollback_with(cause, error).into(),
+				);
 			}
 			return Err(cause);
 		}

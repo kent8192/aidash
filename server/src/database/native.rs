@@ -90,6 +90,17 @@ impl Pool {
 		);
 		self
 	}
+	#[cfg(test)]
+	pub(super) fn with_deadline(mut self, deadline: std::time::Duration) -> Self {
+		self.backend = super::limits::pool_backend_with_deadline(
+			self.driver.clone(),
+			None,
+			self.fair.clone(),
+			crate::apps::execution::models::event_records::publication::Mode::Commit,
+			Some(deadline),
+		);
+		self
+	}
 	pub(crate) fn with_dashboard_policy(
 		mut self,
 		policy: Option<aidash_application::ports::authorization::dashboard::AccountPolicy>,
@@ -201,7 +212,7 @@ impl Pool {
 		if let Err(error) = super::scope::enter(executor.as_mut(), scope).await {
 			if let Err(rollback_error) = executor.rollback().await {
 				tracing::warn!(%rollback_error, "rolling back a failed scope entry failed");
-				return Err(super::limits::unconfirmed_rollback(error).into());
+				return Err(super::limits::unconfirmed_rollback_with(error, rollback_error).into());
 			}
 			return Err(error);
 		}
@@ -731,7 +742,7 @@ impl<T: TransactionExecutor + ?Sized> Executor for &mut T {
 
 fn is_unconfirmed_disposal(error: &Error) -> bool {
 	if error.has_database_code("event_rollback_unconfirmed")
-		|| error.has_database_code("transaction_rollback_unconfirmed")
+		|| error.has_database_code(super::limits::UNCONFIRMED_ROLLBACK_CODE)
 	{
 		return true;
 	}

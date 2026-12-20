@@ -698,6 +698,23 @@ impl Error {
 					error.kind(),
 					DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
 				) || error.code().is_some_and(retryable_code)
+					|| (error.code() == Some(crate::database::limits::UNCONFIRMED_ROLLBACK_CODE)
+						&& std::error::Error::source(error).is_some_and(|source| {
+							if let Some(crate_error) = source.downcast_ref::<Self>() {
+								crate_error.is_transient_database()
+							} else if let Some(framework) =
+								source.downcast_ref::<reinhardt::core::exception::Error>()
+							{
+								framework.database_error().is_some_and(|db| {
+									matches!(
+										db.kind(),
+										DatabaseErrorKind::Connection | DatabaseErrorKind::Timeout
+									) || db.code().is_some_and(retryable_code)
+								})
+							} else {
+								false
+							}
+						}))
 			}),
 			_ => false,
 		}
