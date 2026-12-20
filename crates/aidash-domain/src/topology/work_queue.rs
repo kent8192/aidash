@@ -2063,10 +2063,30 @@ mod tests {
 		let wave1: Vec<_> = (1..=5).map(|i| spec(&format!("w1-{i}"))).collect();
 		let wave2: Vec<_> = (1..=5).map(|i| spec(&format!("w2-{i}"))).collect();
 		q.enqueue_wave("worker", None, wave1).unwrap();
-		assert_eq!(q.next_dispatch_batch(admit(t(0))).len(), 5);
+		// AIMD starts at concurrency 4 even when the cap is 10; drain wave 1 completely
+		// to prove all 5 items dispatch before the cumulative threshold (10) is crossed.
+		let w1_first = q.next_dispatch_batch(admit(t(0)));
+		assert_eq!(w1_first.len(), 4);
+		for id in &w1_first {
+			q.record_success(id, None, None);
+		}
+		let w1_rest = q.next_dispatch_batch(admit(t(0)));
+		assert_eq!(w1_rest.len(), 1);
+		for id in &w1_rest {
+			q.record_success(id, None, None);
+		}
 		q.enqueue_wave("worker", None, wave2).unwrap();
 		assert_eq!(q.pilot_gate.cumulative_submitted_items, 10);
-		assert_eq!(q.next_dispatch_batch(admit(t(1))).len(), 5);
+		let w2_first = q.next_dispatch_batch(admit(t(1)));
+		assert_eq!(w2_first.len(), 4);
+		for id in &w2_first {
+			q.record_success(id, None, None);
+		}
+		let w2_rest = q.next_dispatch_batch(admit(t(1)));
+		assert_eq!(w2_rest.len(), 1);
+		for id in &w2_rest {
+			q.record_success(id, None, None);
+		}
 
 		// Third small wave (5 items) crosses cumulative threshold 10 -> 15.
 		let wave3: Vec<_> = (1..=5).map(|i| spec(&format!("w3-{i}"))).collect();
