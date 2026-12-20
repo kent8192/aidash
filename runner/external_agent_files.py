@@ -11,7 +11,17 @@ import sys
 import unicodedata
 import uuid
 
-from runner_journal import Rejected, identity
+
+class Rejected(Exception):
+    def __init__(self, code, message):
+        self.code, self.message = code, message
+
+
+def identity(value):
+    parsed = str(uuid.UUID(value))
+    if value != parsed:
+        raise Rejected(400, "canonical UUID required")
+    return parsed
 
 CHUNK_BYTES = 4 << 20
 WORK_BYTES = 1 << 30

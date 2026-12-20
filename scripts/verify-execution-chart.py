@@ -107,6 +107,12 @@ nodes:
         run(['helm', 'install', args.name, ROOT / 'deploy/helm/aidash', '--kubeconfig', kubeconfig,
              '-n', namespace, '-f', values_path])
         run(kube + ['-n', namespace, 'rollout', 'status', 'deployment/' + args.name + '-execution-runner', '--timeout=600s'])
+        for role, binary in (("runner", "aidash-runner"), ("guard", "aidash-node-guard")):
+            target = ("deployment/" if role == "runner" else "daemonset/") + args.name + "-execution-" + role
+            ns = namespace if role == "runner" else namespace + "-guard"
+            version = run(kube + ["-n", ns, "exec", target, "--", "/opt/aidash/" + binary,
+                                  "--version"], capture=True)
+            assert version.decode().startswith(binary + " "), version
         # Port zero asks kubectl for an unused local port. Its private log has
         # no bearer token or Kubernetes Secret contents.
         with (directory / 'port-forward.log').open('w') as log:
@@ -127,9 +133,11 @@ nodes:
         assert health['verified'] and health['python_verified'], health
         assert health['probe']['resources']['host_tasks'] == 512
         assert health['probe']['resources']['processes'] == 128
-        assert health['probe']['guest_capacity_verified'] == 112
+        # Rust verifies guest capacity before admitting, and returns the
+        # measured resource limits in the health response.
+        assert health['probe']['resources']['swap_bytes'] == 0
         (directory / 'health.json').write_text(json.dumps(health, indent=2) + '\n')
-        print('Chart verify_isolation and verify_freeze passed; resource evidence saved in health.json')
+        print('Chart isolation and freeze admission passed; resource evidence saved in health.json')
     finally:
         if forward:
             forward.terminate()

@@ -527,49 +527,17 @@ mod egress_credential_tests {
 	}
 
 	#[test]
-	fn every_literal_runner_error_code_is_known() {
-		let sources = [
-			(
-				"control.py",
-				include_str!("../../../../../runner/control.py"),
-			),
-			(
-				"execution_pod.py",
-				include_str!("../../../../../runner/execution_pod.py"),
-			),
-			(
-				"files_v2.py",
-				include_str!("../../../../../runner/files_v2.py"),
-			),
-			(
-				"mcp_session.py",
-				include_str!("../../../../../runner/mcp_session.py"),
-			),
-			(
-				"sandbox_v2.py",
-				include_str!("../../../../../runner/sandbox_v2.py"),
-			),
-			(
-				"system_changes.py",
-				include_str!("../../../../../runner/system_changes.py"),
-			),
-		];
-		let pattern = regex::Regex::new(r"ExecutionPodError\(\s*'([a-z_]+)'").unwrap();
-		let mut missing = Vec::new();
-		for (name, source) in sources {
-			for capture in pattern.captures_iter(source) {
-				let code = &capture[1];
-				if matches!(
-					ExecutionPodErrorCode::from(code),
-					ExecutionPodErrorCode::Unknown(_)
-				) {
-					missing.push(format!("{name}: {code}"));
-				}
-			}
+	fn runner_refusal_codes_round_trip_through_the_protocol() {
+		let source =
+			include_str!("../../../../../runner/crates/aidash-runner/src/execution_pod.rs");
+		let pattern = regex::Regex::new(r#"\bfail\(\s*"([a-z_0-9]+)""#).unwrap();
+		let mut codes = pattern.captures_iter(source).peekable();
+		assert!(codes.peek().is_some());
+		for capture in codes {
+			let wire = &capture[1];
+			let code = ExecutionPodErrorCode::from(wire);
+			assert!(!matches!(code, ExecutionPodErrorCode::Unknown(_)), "{wire}");
+			assert_eq!(code.as_str(), wire);
 		}
-		assert!(
-			missing.is_empty(),
-			"Runner error codes missing from ExecutionPodErrorCode: {missing:?}"
-		);
 	}
 }

@@ -5,8 +5,7 @@ from pathlib import Path
 import zlib
 
 ROOT = Path(__file__).resolve().parent
-MODULES = ('sandbox_v2', 'system_changes', 'execution_pod', 'pod_base', 'helper_protocol',
-           'files_v2', 'user_probe', 'network_probe', 'runner_log', 'fold_scope')
+MODULES = ('system_changes', 'pod_base', 'helper_protocol', 'user_probe', 'network_probe')
 
 
 @lru_cache(maxsize=1)
@@ -23,7 +22,7 @@ def prepare_helper_exec(arguments):
         return arguments, b''
     separator = arguments.index('--')
     command = arguments[separator + 1:]
-    if len(command) < 6 or command[5] != '/.aidash-helpers/sandbox_v2.py':
+    if len(command) < 6 or command[5] != '/.aidash-helpers/network_probe.py':
         return arguments, b''
     prefix = arguments[:separator]
     if '-i' not in prefix:

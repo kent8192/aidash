@@ -130,7 +130,7 @@ impl Target<'_> {
 		self.exec(&cmd, data, deadline).await
 	}
 	async fn browser(&self, run: &str, action: &str, timeout: Option<u64>, input: V) -> Reply<V> {
-		let mut cmd = vec!["python3", "-I", "/opt/aidash/browser/ctl.py", action, run];
+		let mut cmd = vec![crate::SANDBOX_TOOLS, "browser", "ctl", action, run];
 		let t = timeout.unwrap_or(75).to_string();
 		if timeout.is_some() {
 			cmd.push(&t)
@@ -689,7 +689,7 @@ impl Controller {
 		self.session_command(
 			b,
 			"mcp_session",
-			format!("exec python3 -I /opt/aidash/browser/session.py {run}"),
+			format!("exec {} browser session {run}", crate::SANDBOX_TOOLS),
 			&op,
 		)
 		.await?;

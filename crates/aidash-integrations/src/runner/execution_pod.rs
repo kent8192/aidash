@@ -13,11 +13,11 @@ const STOP_POLL: Duration = Duration::from_millis(300);
 
 fn pod_timeout(path: &str, body: &Value) -> Duration {
 	let seconds = match path {
-		// The preview start waits 60 s (runner/execution_pod.py:2638).
+		// The preview start waits 60 s.
 		"/v2/previews/start" => 75,
-		// The stdio process starts within a 300 s window (runner/execution_pod.py:2498).
+		// The stdio process starts within a 300 s window.
 		"/v2/mcp/start" => 315,
-		// The Runner gives the exchange timeout + 10 s (runner/execution_pod.py:2535).
+		// The Runner gives the exchange timeout + 10 s.
 		"/v2/mcp/call" => body
 			.get("timeout_seconds")
 			.and_then(Value::as_u64)
@@ -27,14 +27,14 @@ fn pod_timeout(path: &str, body: &Value) -> Duration {
 		"/v2/browser/start" => 120,
 		"/v2/browser/call" => 180,
 		"/v2/browser/state" | "/v2/browser/stop" => 60,
-		// These routes share the 60 s stop loop (runner/execution_pod.py:2287).
+		// These routes share the 60 s stop loop.
 		"/v2/runs/stop" | "/v2/mcp/stop_run" | "/v2/runs/stop_sessions" | "/v2/python/stop" => 75,
-		// Python start/cell cover Kubernetes lookup via kube() (runner/control.py:420).
+		// Python start/cell cover Kubernetes lookup via kube().
 		"/v2/python/start" | "/v2/python/cell" => 60,
-		// Pod creation includes the 1800 s readiness wait (runner/execution_pod.py:1017, ADR 0113).
+		// Pod creation includes the 1800 s readiness wait (ADR 0113).
 		"/v2/layer/checkpoint" | "/v2/layer/prune" | "/v2/files/usage" => 1900,
 		path if path.starts_with("/v2/pods/") => 1900,
-		// The default covers the 45 s kube() deadline (runner/control.py:420).
+		// The default covers the 45 s kube() deadline.
 		_ => 60,
 	};
 	Duration::from_secs(seconds)

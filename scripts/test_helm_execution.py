@@ -587,6 +587,10 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(runner_profile['runner']['uncertain_retention_seconds'], 23)
         runner_container = select(objects, 'Deployment', '-execution-runner')['spec']['template']['spec']['containers'][0]
         self.assertIn('runner', runner_container['command'])
+        self.assertIn('/opt/aidash/workload_enrol.py', runner_container['command'])
+        self.assertEqual(runner_container['command'][-1], '--')
+        self.assertEqual(runner_container['args'], ['/opt/aidash/aidash-runner'])
+        self.assertEqual(runner_profile['runner']['node_guard']['command'], ['/opt/aidash/aidash-node-guard'])
         self.assertIn('/run/aidash/workload', [m['mountPath'] for m in runner_container['volumeMounts']])
         service = select(objects, 'Service', '-execution-runner')
         profiles = []
@@ -1018,13 +1022,9 @@ class ChartsTest(unittest.TestCase):
                      'installer': {'enabled': True, 'image': 'trusted-installer' + DIGEST}}
         objects = render(self.aidash, dict(self.base, execution=execution,
                                            environment={'nodeSelector': {'pool': 'execution'}}))
-        native = render(self.aidash, dict(self.base, execution=dict(
-            execution, guard=dict(execution['guard'], rust=True),
-            installer=dict(execution['installer'], rust=True)),
-            environment={'nodeSelector': {'pool': 'execution'}}))
         binary = '/opt/aidash/aidash-node-guard'
         for role, args in [('-guard', ['watch']), ('-installer', ['gvisor-installer', 'install'])]:
-            container = select(native, 'DaemonSet', role)['spec']['template']['spec']['containers'][0]
+            container = select(objects, 'DaemonSet', role)['spec']['template']['spec']['containers'][0]
             self.assertEqual(container['command'], [binary, *args])
             if role == '-guard':
                 self.assertEqual(container['readinessProbe']['exec']['command'], [binary, 'ready'])
@@ -1159,7 +1159,7 @@ class ChartsTest(unittest.TestCase):
             self.assertEqual(path, '/var/lib/aidash-node-guard/' + release)
             self.assertIn({'name': 'AIDASH_GUARD_STATE', 'value': path}, container['env'])
             self.assertIn({'name': 'state', 'mountPath': path}, container['volumeMounts'])
-            self.assertIn(path + '/watch.lock', '\n'.join(container['readinessProbe']['exec']['command']))
+            self.assertEqual(container['readinessProbe']['exec']['command'], ['/opt/aidash/aidash-node-guard', 'ready'])
             states.append(path)
         self.assertEqual(len(set(states)), 2)
         custom = dict(values, execution=dict(execution, paths={'guardState': '/srv/guard'}))

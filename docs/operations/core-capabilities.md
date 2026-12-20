@@ -16,7 +16,7 @@ declarations and catalog approvals do not grant authority over target resources.
 
 Shell, Python and document parsing require the `aidash-runner/1` controller,
 Kubernetes, the `aidash-gvisor` RuntimeClass and the trusted node lifecycle adapter
-in `runner/node_guard.py`. The controller runs on a trusted service host; submitted
+in `runner/crates/aidash-node-guard`. The controller runs on a trusted service host; submitted
 Agent code runs only as UID 10000 in gVisor. It has no service-account token,
 control socket, host mount, node credentials or unrestricted network access.
 

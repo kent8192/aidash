@@ -294,10 +294,7 @@ impl Controller {
 					self.kube.as_ref(),
 					name,
 					"execution",
-					vec![
-						"/opt/aidash/aidash-sandbox-tools".into(),
-						"--capabilities".into(),
-					],
+					vec![crate::SANDBOX_TOOLS.into(), "--capabilities".into()],
 					vec![],
 					16384,
 					10,
@@ -352,8 +349,26 @@ impl Controller {
 			"resource evidence mismatch"
 		);
 		let kube = self.kube.as_ref();
-		let mut command=vec!["python3".into(),"-I".into(),"-B".into(),"-c".into(),
-            "import os,sys,resource; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_NPROC,(n,n)); os.execv(sys.executable,[sys.executable,'-I','-B']+sys.argv[2:])".into(),processes.to_string()];
+		// Apply the same hard process ceiling to the native renderer and the
+		// isolated Python entry points before replacing the launcher.
+		let launch = match &profile {
+			Profile::Document { args, .. }
+				if args.first().is_some_and(|s| s == crate::SANDBOX_TOOLS) =>
+			{
+				"os.execv(sys.argv[2],sys.argv[2:])"
+			}
+			_ => "os.execv(sys.executable,[sys.executable,'-I','-B']+sys.argv[2:])",
+		};
+		let mut command = vec![
+			"python3".into(),
+			"-I".into(),
+			"-B".into(),
+			"-c".into(),
+			format!(
+				"import os,sys,resource; n=int(sys.argv[1]); resource.setrlimit(resource.RLIMIT_NPROC,(n,n)); {launch}"
+			),
+			processes.to_string(),
+		];
 		match profile {
 			Profile::Admission => {
 				command.extend([

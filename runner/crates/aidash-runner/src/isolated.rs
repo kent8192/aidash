@@ -68,7 +68,8 @@ fn document(body: &V) -> Reply<Profile> {
 				return Err(bad());
 			}
 			vec![
-				"/opt/aidash/render.py".into(),
+				crate::SANDBOX_TOOLS.into(),
+				"render".into(),
 				page.to_string(),
 				URL_SAFE_NO_PAD.encode(options),
 			]

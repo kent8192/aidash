@@ -17,6 +17,8 @@ use serde::Serialize;
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 
+const SANDBOX_TOOLS: &str = "/opt/aidash/aidash-sandbox-tools";
+
 #[derive(Serialize)]
 pub struct Handshake {
 	#[serde(flatten)]

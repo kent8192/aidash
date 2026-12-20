@@ -69,7 +69,7 @@ mod tests {
 		let path = dir.path().join("operation.json");
 		let python = |script: &str| -> io::Result<()> {
 			let source = format!(
-				"import sys,json,pathlib,runner_journal\n\
+				"import sys,json,pathlib\n\
                  p=pathlib.Path(sys.argv[1])\n\
                  g=json.load(open('fixtures/wire-parity-golden.json'))['journal']\n\
                  {script}"
@@ -82,7 +82,7 @@ mod tests {
 			assert!(status.success());
 			Ok(())
 		};
-		python("runner_journal.save(p,g['record'])")?;
+		python("p.write_text(g['wire'])")?;
 		let record = read(&path)?;
 		let fixture: Value =
 			serde_json::from_str(include_str!("../../../fixtures/wire-parity-golden.json"))?;

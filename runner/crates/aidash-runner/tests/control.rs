@@ -4,6 +4,7 @@ mod cluster;
 #[path = "control/external.rs"]
 mod external;
 use aidash_runner::{Auth, Controller, serve};
+use aidash_runner_protocol::{CommandResult, control::Refusal, task::LeaseReport};
 use cluster::Cluster;
 use serde_json::{Value, json};
 use std::{
@@ -134,6 +135,7 @@ async fn server_requests_through_tcp() {
 	let cases = requests();
 	let expected = responses();
 	assert_eq!(cases.len(), 30);
+	assert_eq!(expected.len(), 42);
 	let submit = cases[1]["path"].as_str().unwrap().to_owned();
 	let secret = "do-not-persist-this-rotated-credential";
 	let mut python_session = Value::Null;
@@ -142,7 +144,7 @@ async fn server_requests_through_tcp() {
 		let reference = &expected[if i == 0 { 5 } else { i + 6 }];
 		assert_eq!(reference["path"], path);
 		let mut want = wire(reference);
-		// Mirror the independent checkpoint observations in test_contract_fixtures.py.
+		// Reproduce the independent checkpoint observations in the frozen response corpus.
 		let pod = wire(&expected[5]);
 		let name = pod["pod"].as_str().unwrap();
 		if path.ends_with("/layer/checkpoint") {
@@ -244,8 +246,11 @@ async fn health_and_allocation_ack() {
 	fs::write(root.path().join(format!("allocations/{id}.json")),json!({"allocation_id":id,"runner_instance":page["instance"],"receipt":receipt,"released":true}).to_string()).unwrap();
 	let server = Server::start(&Cluster::default(), root.path()).await;
 	assert_eq!(server.call("/v1/health", None).await, wire(&expected[0]));
-	for path in ["/v2/health", "/v3/health"] {
-		let h = server.call(path, None).await;
+	for case in &expected[1..=2] {
+		let h = server.call(case["path"].as_str().unwrap(), None).await;
+		for (key, value) in wire(case).as_object().unwrap() {
+			assert_eq!(h[key], *value);
+		}
 		assert_eq!(h["verified"], true);
 		assert_eq!(h["protocol"], "aidash-runner/3");
 		for key in ["runner", "helper", "sandbox", "acp", "node_guard"] {
@@ -254,8 +259,10 @@ async fn health_and_allocation_ack() {
 		}
 	}
 	let activity = server.call("/v1/activity", None).await;
-	assert_eq!(activity["protocol"], "aidash-runner-activity/1");
-	assert_eq!(activity["busy"], false);
+	let mut idle = wire(&expected[3]);
+	assert!(activity["last_work_completed"].is_number());
+	idle["last_work_completed"] = activity["last_work_completed"].clone();
+	assert_eq!(activity, idle);
 	let path = "/v1/allocations/receipts";
 	assert_eq!(server.call(path, None).await, page);
 	let ack = json!({"instance":page["instance"],"digest":receipt["digest"]});
@@ -364,6 +371,9 @@ async fn isolated_profiles_and_external_jobs() {
 		.call(&format!("{docs}/{job}/ack"), Some(&json!({})))
 		.await;
 	assert_eq!(ack["acknowledged"], true);
+	let render = json!({"job_id":Uuid::new_v4(),"kind":"render","input":"YQ==","page":1});
+	let rendered = server.call(docs, Some(&render)).await;
+	assert_eq!(rendered["summary"]["state"], "unsupported");
 	let jobs = "/v3/external-agent-jobs";
 	assert_eq!(server.call(jobs, None).await["verified"], true);
 	let submission = &requests()[29]["body"];
@@ -404,5 +414,23 @@ async fn incompatible_live_peer_refuses_new_work() {
 				.flatten()
 				.any(|v| v.ends_with("probe.py"))
 		);
+	}
+}
+
+#[test]
+fn lease_and_terminal_response_fixtures_preserve_wire_fields() {
+	let cases = responses();
+	let leases: LeaseReport = serde_json::from_value(wire(&cases[6])).unwrap();
+	assert_eq!(serde_json::to_value(leases).unwrap(), wire(&cases[6]));
+	for case in &cases[36..] {
+		let original = wire(case);
+		let encoded = match case["status"].as_u64().unwrap() {
+			200 => json!(serde_json::from_value::<CommandResult>(original.clone()).unwrap()),
+			409 => json!(serde_json::from_value::<Refusal>(original.clone()).unwrap()),
+			status => panic!("unexpected command result status {status}"),
+		};
+		for (key, value) in original.as_object().unwrap() {
+			assert_eq!(encoded.get(key), Some(value));
+		}
 	}
 }

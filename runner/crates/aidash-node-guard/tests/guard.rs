@@ -1,7 +1,7 @@
 use std::process::Command;
 
 #[test]
-fn python_runner_and_guard_cli() {
+fn guard_cli() {
 	assert!(
 		Command::new("python3")
 			.arg("tests/guard_cli.py")
