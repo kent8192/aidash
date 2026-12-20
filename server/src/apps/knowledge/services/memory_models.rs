@@ -809,20 +809,14 @@ impl Models {
 				"memory operation ID was reused with different input".into(),
 			));
 		}
-		// Observation retries rebuild their candidates from the live bank.
-		// Include the request digest in their replay key, retaining the job's
-		// aggregate call limit and the old answer for an identical request.
-		let mut history = Query::select();
-		history
-			.column(reinhardt::query::ColumnRef::Asterisk)
-			.from(Alias::new("memory_model_attempts"))
-			.and_where(Expr::col("operation_id").eq(Expr::value(self.operation)))
-			.and_where(Expr::col("ordinal").eq(ordinal));
-		if self.refreshed_observation_sources {
-			history.and_where(Expr::col("digest").eq(Expr::value(&digest)));
-		}
+		// A reclaimed Observation may rebuild its candidates. Live attempts and
+		// outage limits still cover the entire ordinal across all source revisions.
 		let attempts = native::query(
-			&history
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from(Alias::new("memory_model_attempts"))
+				.and_where(Expr::col("operation_id").eq(Expr::value(self.operation)))
+				.and_where(Expr::col("ordinal").eq(ordinal))
 				.order_by(Alias::new("created_at"), Order::Desc)
 				.to_string(PostgresQueryBuilder),
 		)
@@ -857,40 +851,48 @@ impl Models {
 				return Ok(Prepared::SkipOnReplay);
 			}
 		}
-		if let Some(last) = last {
-			if last.try_get::<String>("digest")? != digest {
+		let now = Utc::now();
+		let mut prior_attempts = Vec::new();
+		let mut cached = None;
+		for attempt in &attempts {
+			let matches_request = attempt.try_get::<String>("digest")? == digest;
+			if !matches_request && !self.refreshed_observation_sources {
 				return Err(Error::Conflict(
 					"memory model request changed during replay".into(),
 				));
 			}
-			if last_state.as_deref() == Some("purged")
+			let state = attempt.try_get::<String>("state")?;
+			if state == "purged"
 				|| op.try_get::<chrono::DateTime<Utc>>("created_at")?
 					+ Duration::days(i64::from(self.policy.retention.model_result_days))
-					<= Utc::now()
+					<= now
 			{
 				return Err(Error::Conflict(
 					"memory model result expired or was purged; use a new operation".into(),
 				));
 			}
-			if last_state.as_deref() == Some("complete") {
-				let output: Value = last.try_get("output")?;
-				tx.commit().await?;
-				return Ok(Prepared::Cached(serde_json::from_value(output)?));
-			}
-			// At most one live call. An expired attempt remains fully charged.
-			// Until its deadline passes the attempt may still answer, so a Run
-			// replaying it waits as `Pending`, which spends none of its outage
-			// retries (#233); only the next failed attempt counts as one.
-			if last.try_get::<chrono::DateTime<Utc>>("created_at")?
-				+ Duration::seconds(i64::from(self.policy.bounds.max_call_seconds) + 1)
-				> Utc::now()
+			if state == "pending"
+				&& attempt.try_get::<chrono::DateTime<Utc>>("created_at")?
+					+ Duration::seconds(i64::from(self.policy.bounds.max_call_seconds) + 1)
+					> now
 			{
 				return Err(Error::RemoteSemantic(
 					crate::semantic::remote::Failure::Pending,
 				));
 			}
+			if matches_request {
+				// Only the same request can reopen its logical model call or reuse its answer.
+				prior_attempts.push(attempt.try_get("id")?);
+				if state == "complete" && cached.is_none() {
+					cached = Some(attempt.try_get::<Value>("output")?);
+				}
+			}
 		}
-		// Every earlier attempt failed or expired, so the operation's own retry
+		if let Some(output) = cached {
+			tx.commit().await?;
+			return Ok(Prepared::Cached(serde_json::from_value(output)?));
+		}
+		// Without a matching answer, the operation's own retry
 		// ledger ends the outage retries: a Run pauses as `RetriesExhausted`
 		// instead of failing its Task (#233). Only the current Retry Cycle's
 		// attempts count, so an authorized manual retry gets a fresh ledger
@@ -974,10 +976,6 @@ impl Models {
 		.execute(&mut *tx)
 		.await?;
 		tx.commit().await?;
-		let prior_attempts = attempts
-			.iter()
-			.map(|attempt| attempt.try_get("id"))
-			.collect::<std::result::Result<Vec<_>, _>>()?;
 		Ok(Prepared::Reserved(Reservation { id, prior_attempts }))
 	}
 	pub async fn settle<T: Serialize>(

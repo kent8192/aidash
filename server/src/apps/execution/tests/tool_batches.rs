@@ -2508,11 +2508,13 @@ async fn observation_groups(b: &Batching, thread: Uuid, home: &Value) -> Vec<Vec
 /// call, is no longer complete. It must not narrow that Observation or add a
 /// second one: it reads the bank again and finds the group consolidated.
 #[rstest::rstest]
-#[case::larger_group(false)]
-#[case::corrected_neighbor(true)]
+#[case::larger_group(false, false)]
+#[case::corrected_neighbor(true, false)]
+#[case::reclaimed_during_call(true, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 	#[case] correct_neighbor: bool,
+	#[case] reclaim: bool,
 	#[future(awt)]
 	#[from(common::runtime)]
 	runtime: RuntimeFixture,
@@ -2699,6 +2701,38 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 		);
 		sqlx::query(&bump).execute(&mut *probe).await.unwrap();
 		probe.commit().await.unwrap();
+		let derivations = || {
+			b.requests
+				.lock()
+				.unwrap()
+				.iter()
+				.filter(|request| {
+					request
+						.to_string()
+						.contains("unverified typed Content observation")
+				})
+				.count()
+		};
+		let last_error = Query::select()
+			.column("last_error")
+			.from("memory_engine_jobs")
+			.and_where(Expr::col("id").eq(Expr::value(waiting)))
+			.to_string(PostgresQueryBuilder);
+		if reclaim {
+			// Reclaim A while its paid call is outstanding. B sees the correction.
+			due(waiting).await.unwrap();
+			aidash_server::semantic::worker::sweep(&b.f.store)
+				.await
+				.unwrap();
+			assert_eq!(derivations(), 1);
+			assert_eq!(
+				sqlx::query_scalar::<_, String>(&last_error)
+					.fetch_one(&pool)
+					.await
+					.unwrap(),
+				"model_call_pending"
+			);
+		}
 		b.gate.release.notify_one();
 		sweep.await.unwrap().unwrap();
 		assert_eq!(job_claim(&pool, waiting).await.0, "pending");
@@ -2716,8 +2750,59 @@ async fn a_consolidation_that_waited_on_its_model_rechecks_the_group(
 		b.responses
 			.lock()
 			.unwrap()
-			.push_back(kestrel_observation(&[&one, &corrected], false));
+			.push_back(kestrel_observation(&[&one, &corrected], reclaim));
 		due(waiting).await.unwrap();
+		if reclaim {
+			let store = b.f.store.clone();
+			let second =
+				tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
+			tokio::time::timeout(Duration::from_secs(60), b.gate.entered.notified())
+				.await
+				.expect("B must ask for its own answer after A settles");
+			assert_eq!(derivations(), 2);
+			let mut edit = pool.begin().await.unwrap();
+			sqlx::query(&lock("threads", task.thread_id, true))
+				.fetch_one(&mut *edit)
+				.await
+				.unwrap();
+			sqlx::query(&correction).execute(&mut *edit).await.unwrap();
+			sqlx::query(&bump).execute(&mut *edit).await.unwrap();
+			edit.commit().await.unwrap();
+			b.gate.release.notify_one();
+			second.await.unwrap().unwrap();
+			assert!(
+				observation_groups(&b, task.thread_id, &home)
+					.await
+					.is_empty()
+			);
+			// Revive only the job, leaving both paid attempts in the model ledger.
+			let revive = Query::update()
+				.table("memory_engine_jobs")
+				.value("state", "pending")
+				.value("attempts", 0)
+				.and_where(Expr::col("id").eq(Expr::value(waiting)))
+				.to_string(PostgresQueryBuilder);
+			sqlx::query(&revive).execute(&pool).await.unwrap();
+			due(waiting).await.unwrap();
+			aidash_server::semantic::worker::sweep(&b.f.store)
+				.await
+				.unwrap();
+			assert_eq!(
+				derivations(),
+				2,
+				"a third digest cannot reset the outage limit"
+			);
+			assert_eq!(job_claim(&pool, waiting).await.0, "failed");
+			assert_eq!(
+				sqlx::query_scalar::<_, String>(&last_error)
+					.fetch_one(&pool)
+					.await
+					.unwrap(),
+				"invalid_or_exhausted_work"
+			);
+			b.close().await;
+			return;
+		}
 		aidash_server::semantic::worker::sweep(&b.f.store)
 			.await
 			.unwrap();
