@@ -22,7 +22,11 @@ impl Executor<'_> {
 		run.state = RunState::Thinking(ThinkingState::default());
 		self.environment
 			.store()
-			.save_run(run, token, "execution.goal_changed")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::GoalChanged,
+			)
 			.await
 	}
 
@@ -164,7 +168,13 @@ impl Executor<'_> {
 			if run.context.goal_judging.consecutive_not_yet < 3 {
 				run.step += 1;
 				run.state = RunState::Thinking(ThinkingState::default());
-				store.save_run(run, token, "execution.goal_not_yet").await?;
+				store
+					.save_run(
+						run,
+						token,
+						aidash_domain::run_state::RunEventKind::GoalNotYet,
+					)
+					.await?;
 				return Ok(None);
 			}
 			format!(
@@ -196,7 +206,13 @@ impl Executor<'_> {
 			answer_by: None,
 			resume: ResumeState::Thinking(ThinkingState::default()),
 		}));
-		store.save_run(run, token, "execution.goal_waiting").await?;
+		store
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::GoalWaiting,
+			)
+			.await?;
 		Ok(None)
 	}
 

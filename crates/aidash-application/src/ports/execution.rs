@@ -181,10 +181,16 @@ pub trait ExecutionStore: Send + Sync {
 	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents>;
 	/// Number of locally created or delegated Tasks that remain unfinished.
 	async fn unfinished_owned_tasks(&self, run: &Run) -> Result<u64>;
-	/// Saving `model.completed` also closes the Run's pending Inference Attempt as
-	/// accepted, in the same transaction. When the stale-input check rejects the
-	/// save, the pending attempt is closed as discarded instead.
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()>;
+	/// Saving `RunEventKind::ModelCompleted` also closes the Run's pending
+	/// Inference Attempt as accepted, in the same transaction. When the
+	/// stale-input check rejects the save, the pending attempt is closed as
+	/// discarded instead.
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()>;
 	/// Closing Extraction keeps a prefix only for Runs whose Requester opted in.
 	async fn closing_prefix_enabled(&self, _run: &Run) -> Result<bool> {
 		Ok(false)
@@ -228,39 +234,70 @@ pub trait ExecutionStore: Send + Sync {
 	/// Persist inference inputs without ending the worker's current lease. Return
 	/// the updated Run revision so the response uses the same durable boundary.
 	async fn observe_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.sources_observed")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SourcesObserved,
+		)
+		.await
 	}
 	/// Persist a step that ran with Degraded context without ending the
 	/// worker's lease, and emit `execution.semantic_degraded` (ADR 0059).
 	async fn degrade_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.semantic_degraded")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SemanticDegraded,
+		)
+		.await
 	}
 	/// Journal platform notices and publish the Run event without ending the lease.
 	async fn checkpoint_memory_notices(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.memory_notice").await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::MemoryNotice,
+		)
+		.await
 	}
 	/// Persist a thread's recovery before a later memory failure reloads the
 	/// Run. Keep the current lease and adopt the saved Run revision.
 	async fn recover_sources(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.semantic_recovered")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::SemanticRecovered,
+		)
+		.await
 	}
 	/// Persist a newly pinned Estimate Snapshot without ending the worker's
 	/// lease, before the step relies on it, so a resumed step reuses it.
 	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.estimate_pinned").await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::EstimatePinned,
+		)
+		.await
 	}
 	/// Persist the plugin tools the Run just pinned without ending the worker's
 	/// lease, so a recovered Run never lists its servers again (ADR 0073).
 	async fn pin_plugin_tools(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.plugin_tools_pinned")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::PluginToolsPinned,
+		)
+		.await
 	}
 	/// A known MCP wire outcome or input answer, retaining the current lease.
 	async fn checkpoint_mcp(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.mcp_checkpoint").await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::McpCheckpoint,
+		)
+		.await
 	}
 	/// Publish a sampling completion and finish its attempt atomically.
 	async fn finish_sampling(

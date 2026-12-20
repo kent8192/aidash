@@ -238,9 +238,7 @@ impl StatusRecovery for Recovery {
 				.map_err(reinhardt::core::exception::Error::from)
 				.map_err(crate::Error::from)?
 				.pop()
-				.filter(|paused| {
-					paused.paused_for(aidash_domain::run_state::WaitKind::AccountSuspended)
-				});
+				.filter(|paused| paused.pending.0["recovery"]["account_suspension_epoch"].is_u64());
 			if let Some(paused_run) = paused_run {
 				let Some(epoch) =
 					paused_run.pending.0["recovery"]["account_suspension_epoch"].as_u64()

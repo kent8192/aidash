@@ -90,6 +90,22 @@ fn label<T: serde::Serialize>(value: T) -> Result<String> {
 		.ok_or_else(|| Error::Internal("invalid Intervention label".into()))
 }
 
+pub(crate) async fn apply_effect(
+	tx: &mut dyn TransactionExecutor,
+	run: Uuid,
+	effect: &aidash_domain::run_state::InterventionEffect,
+) -> Result<Option<(String, Uuid)>> {
+	use aidash_domain::run_state::InterventionEffect;
+	match effect {
+		InterventionEffect::Keep => Ok(None),
+		InterventionEffect::Open { kind, detail }
+		| InterventionEffect::Supersede { kind, detail } => {
+			transition(tx, run, Recovery::NeedsDecision(*kind), detail).await
+		}
+		InterventionEffect::Resolve => transition(tx, run, Recovery::Automatic, "").await,
+	}
+}
+
 pub(crate) async fn transition(
 	tx: &mut dyn TransactionExecutor,
 	run: Uuid,

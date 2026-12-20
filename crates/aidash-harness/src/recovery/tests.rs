@@ -1,7 +1,7 @@
 use super::*;
 use aidash_application::{authorization::refusal_note, recovery::AuthorityFailure};
 use aidash_domain::{
-	RecoveryState, ResumeState, Run, StateVersion, ThinkingState,
+	RecoveryState, ResumeState, RetryState, Run, StateVersion, ThinkingState,
 	context::{Context, recovery::Failure as ContextFailure},
 	tool::{AuthorityRefusal, RefusalCheck},
 };
@@ -64,10 +64,18 @@ impl ExecutionRecoveryStore for Repository {
 			.then(|| self.run.lock().unwrap().clone())
 			.flatten())
 	}
-	async fn save(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, self.token);
 		*self.run.lock().unwrap() = Some(run.clone());
-		self.writes.lock().unwrap().push(Write::Save(event.into()));
+		self.writes
+			.lock()
+			.unwrap()
+			.push(Write::Save(event.as_str().into()));
 		Ok(())
 	}
 	async fn pause(
@@ -81,8 +89,12 @@ impl ExecutionRecoveryStore for Repository {
 		assert_eq!(token, self.token);
 		*self.run.lock().unwrap() = Some(run.clone());
 		self.writes.lock().unwrap().push(match refusal {
-			Some(refusal) => Write::Refused(reason.into(), event.event().into(), refusal.clone()),
-			None => Write::Pause(reason.into(), event.event().into()),
+			Some(refusal) => Write::Refused(
+				reason.into(),
+				event.event().as_str().into(),
+				refusal.clone(),
+			),
+			None => Write::Pause(reason.into(), event.event().as_str().into()),
 		});
 		Ok(())
 	}
@@ -1854,7 +1866,9 @@ async fn a_declared_could_not_survives_a_database_failure_and_a_cancel(
 		Some(aidash_domain::run_state::WaitKind::Delivery)
 	);
 	// A restart reads the cause back from what the save wrote.
-	let saved = run.worker_snapshot("execution.failure_pending").unwrap();
+	let saved = run
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::FailurePending)
+		.unwrap();
 	assert_eq!(
 		saved.causes.ended_by(),
 		Some(aidash_domain::run_state::TerminalKind::CouldNot)

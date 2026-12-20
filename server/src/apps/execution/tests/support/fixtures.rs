@@ -124,7 +124,7 @@ pub async fn advance_provider_retry(store: &Store, run: &mut aidash_domain::Run,
 	assert_eq!(updated.rows_affected(), 1);
 
 	let pending = run
-		.worker_snapshot("execution.outage_waiting")
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::OutageWaiting)
 		.unwrap()
 		.pending;
 	let updated = sqlx::query(

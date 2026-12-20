@@ -10,7 +10,7 @@ mod interventions;
 use super::store::{Publication, RunFence, Store};
 use crate::apps::execution::models::{CardHead, RunInbox, RunInput, RunLease, SettleRequest};
 use crate::database::native;
-use crate::domain::{Run, RunState, TaskStatus, TerminalState};
+use crate::domain::{Run, TaskStatus};
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::deliverable::Completion;
@@ -101,8 +101,10 @@ pub(crate) async fn defer(
 		}
 		.validate()?;
 	}
+	let request_id = Uuid::new_v4();
 	let source = Query::select()
 		.expr(Expr::col("id"))
+		.expr(Expr::value(request_id))
 		.expr(Expr::col("tenant"))
 		.expr(Expr::value(card))
 		.expr(Expr::value(task_id))
@@ -122,6 +124,7 @@ pub(crate) async fn defer(
 			.columns(
 				[
 					"run_id",
+					"request_id",
 					"tenant",
 					"card_id",
 					"task_id",
@@ -144,21 +147,26 @@ pub(crate) async fn defer(
 			"the Run was cancelled before it ended".into(),
 		));
 	}
-	let wait = serde_json::to_value(aidash_domain::run_state::CurrentWait {
-		kind: aidash_domain::run_state::WaitKind::Settle,
-		detail: "Waiting for its Card to settle the work it held".into(),
-	})?;
+	let current = RunInput::read_run(&mut **tx, run).await?;
+	let transition = aidash_domain::run_state::machine::next(
+		aidash_domain::run_state::RunSlot::from_run(&current),
+		aidash_domain::run_state::RunEvent::EnterSettle {
+			request_id,
+			task_id,
+			card_id: card,
+		},
+		chrono::Utc::now(),
+	)?;
+	let pending =
+		aidash_domain::run_state::encode(&transition.slot.state, &transition.slot.recovery)?;
+	let causes = serde_json::to_value(&transition.slot.causes)?;
 	let updated = native::query(
 		&Query::update()
 			.table(Alias::new("task_executions"))
+			.value(Alias::new("phase"), transition.slot.state.phase().as_str())
+			.value(Alias::new("pending"), pending)
 			.value_expr(Alias::new("lease_owner"), Expr::cust("NULL"))
-			.value_expr(
-				Alias::new("causes"),
-				reinhardt::query::SimpleExpr::CustomWithExpr(
-					"jsonb_set(causes, '{current_wait}', ?::jsonb)".to_owned(),
-					vec![Expr::value(wait).into()],
-				),
-			)
+			.value(Alias::new("causes"), causes)
 			.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.and_where(Expr::col("id").eq(Expr::value(run)))
@@ -506,6 +514,7 @@ async fn next(tx: &mut native::Transaction, card: Uuid) -> Result<Option<SettleR
 	};
 	Ok(Some(SettleRequest {
 		run_id: row.try_get("run_id")?,
+		request_id: row.try_get("request_id")?,
 		tenant: row.try_get("tenant")?,
 		card_id: row.try_get("card_id")?,
 		task_id: row.try_get("task_id")?,
@@ -535,23 +544,43 @@ async fn forget(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
 	Ok(())
 }
 
-/// Gives a Run in Settle Wait back to the ordinary path: no lease, no
-/// Settle Wait. A worker then finishes it as it would have without the Card
-/// Writer, for example a cancellation, or a completion whose error it sees.
-async fn hand_back(tx: &mut native::Transaction, run: Uuid) -> Result<()> {
-	native::query(
+/// Gives a Run in Settle Wait back to the ordinary path: restores its
+/// pre-settle `ResumeState` and clears Settle Wait (ADR 0227 §1). A worker
+/// then finishes it as it would have without the Card Writer.
+async fn hand_back(tx: &mut native::Transaction, run: Uuid, request_id: Uuid) -> Result<()> {
+	let current = RunInput::read_run(&mut **tx, run).await?;
+	let transition = aidash_domain::run_state::machine::next(
+		aidash_domain::run_state::RunSlot::from_run(&current),
+		aidash_domain::run_state::RunEvent::HandBackSettle { request_id },
+		chrono::Utc::now(),
+	)?;
+	let pending =
+		aidash_domain::run_state::encode(&transition.slot.state, &transition.slot.recovery)?;
+	let causes = serde_json::to_value(&transition.slot.causes)?;
+	let updated = native::query(
 		&Query::update()
 			.table(Alias::new("task_executions"))
-			.value_expr(Alias::new("causes"), Expr::cust("causes - 'current_wait'"))
+			.value(Alias::new("phase"), transition.slot.state.phase().as_str())
+			.value(Alias::new("pending"), pending)
+			.value(Alias::new("causes"), causes)
 			.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
 			.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.and_where(Expr::col("lease_owner").is_null())
-			.and_where(Expr::cust("causes->'current_wait'->>'kind' = 'settle'"))
+			.and_where(reinhardt::query::SimpleExpr::CustomWithExpr(
+				"(phase = 'WAITING' AND pending->'data'->>'reason' = 'settle' AND pending->'data'->>'request_id' = ?)"
+					.to_owned(),
+				vec![Expr::value(request_id.to_string()).into()],
+			))
 			.to_string(PostgresQueryBuilder),
 	)
 	.execute(&mut **tx)
 	.await?;
+	if updated.rows_affected() != 1 {
+		return Err(Error::Conflict(
+			"Run left Settle Wait before handback".into(),
+		));
+	}
 	Ok(())
 }
 
@@ -571,9 +600,12 @@ async fn step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result
 			&Query::select()
 				.columns([Alias::new("control"), Alias::new("control_revision")])
 				.expr_as(
-					Expr::cust(
-						"lease_owner IS NULL AND causes->'current_wait'->>'kind' = 'settle' \
-						 AND phase NOT IN ('COMPLETED','FAILED','CANCELLED')",
+					reinhardt::query::SimpleExpr::CustomWithExpr(
+						"(lease_owner IS NULL AND phase = 'WAITING' \
+						 AND pending->'data'->>'reason' = 'settle' \
+						 AND pending->'data'->>'request_id' = ?)"
+							.to_owned(),
+						vec![Expr::value(request.request_id.to_string()).into()],
 					),
 					Alias::new("waiting"),
 				)
@@ -600,11 +632,10 @@ async fn step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result
 		|| revision != request.control_revision
 	{
 		// The authority the completion was made under changed while it
-		// waited. A worker finishes the Run under the authority it has now:
-		// a cancellation ends it cancelled and orphans its work, a pause
-		// waits, and a new owner refuses the completion.
+		// waited. Restore the pre-settle ResumeState so a worker finishes
+		// the Run under the authority it has now.
 		forget(tx, request.run_id).await?;
-		hand_back(tx, request.run_id).await?;
+		hand_back(tx, request.run_id, request.request_id).await?;
 		return Ok(Step::Done(task.thread_id, None));
 	}
 	let mut run = RunInput::read_run(&mut **tx, request.run_id).await?;
@@ -628,21 +659,21 @@ async fn step(store: &Store, tx: &mut native::Transaction, card: Uuid) -> Result
 		.await?;
 	// What the worker does after a completion it made itself.
 	let failed = message.failed();
+	let terminal_cause = TerminalCause::of_completion(&message)
+		.or_else(|| failed.then(|| TerminalCause::new(TerminalKind::HarnessFailure)));
 	run.context.final_completion = Some(Box::new(message));
-	run.state = if failed {
-		RunState::Failed(TerminalState {})
-	} else {
-		RunState::Completed(TerminalState {})
-	};
-	run.end_from_completion(None);
 	run.context.goal_transcript = None;
-	let kind = if failed {
-		"execution.failed"
-	} else {
-		"execution.completed"
-	};
+	let transition = aidash_domain::run_state::machine::next(
+		aidash_domain::run_state::RunSlot::from_run(&run),
+		aidash_domain::run_state::RunEvent::CompleteSettle {
+			request_id: request.request_id,
+			failed,
+			terminal_cause,
+		},
+		chrono::Utc::now(),
+	)?;
 	let (saved, closed) = store
-		.save_run_fenced(tx, &run, RunFence::Settle, kind)
+		.save_run_transition(tx, &run, RunFence::Settle(request.request_id), transition)
 		.await?;
 	forget(tx, request.run_id).await?;
 	Ok(Step::Done(
@@ -740,7 +771,7 @@ async fn abandon_request(
 			.execute(&mut **tx)
 			.await?;
 			if !fail_task {
-				hand_back(tx, request.run_id).await?;
+				hand_back(tx, request.run_id, request.request_id).await?;
 				return Ok(None);
 			}
 			let reason = format!(
@@ -770,12 +801,18 @@ async fn abandon_request(
 				)
 				.await?;
 			run.context.final_completion = Some(Box::new(message));
-			run.state = RunState::Failed(TerminalState {});
-			run.causes
-				.end(TerminalCause::new(TerminalKind::SettleFailed));
 			run.context.goal_transcript = None;
+			let transition = aidash_domain::run_state::machine::next(
+				aidash_domain::run_state::RunSlot::from_run(&run),
+				aidash_domain::run_state::RunEvent::CompleteSettle {
+					request_id: request.request_id,
+					failed: true,
+					terminal_cause: Some(TerminalCause::new(TerminalKind::SettleFailed)),
+				},
+				chrono::Utc::now(),
+			)?;
 			let (saved, closed) = store
-				.save_run_fenced(tx, &run, RunFence::Settle, "execution.failed")
+				.save_run_transition(tx, &run, RunFence::Settle(request.request_id), transition)
 				.await?;
 			Ok(Some(Ended {
 				before,

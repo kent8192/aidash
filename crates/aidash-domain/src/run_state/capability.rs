@@ -51,6 +51,8 @@ pub enum PersistedCapability {
 	OutageRetryState,
 	/// An external delegation waits for a subscription reset or new input.
 	ExternalAgentAllowanceWait,
+	/// A Run waits for the Card Writer to settle held Card work (ADR 0227 §1).
+	SettleWait,
 }
 impl PersistedCapability {
 	pub const ALL: &'static [Self] = &[
@@ -66,6 +68,7 @@ impl PersistedCapability {
 		Self::OutageWait,
 		Self::OutageRetryState,
 		Self::ExternalAgentAllowanceWait,
+		Self::SettleWait,
 	];
 
 	/// What this build can load. A worker only leases Runs whose state needs a subset.
@@ -86,6 +89,7 @@ impl PersistedCapability {
 			Self::OutageWait => "outage_wait",
 			Self::OutageRetryState => "outage_retry_state",
 			Self::ExternalAgentAllowanceWait => "external_agent_allowance_wait",
+			Self::SettleWait => "settle_wait",
 		}
 	}
 }
@@ -191,6 +195,10 @@ impl RunState {
 				| WaitingState::Human {
 					resume: ResumeState::ToolCall(s),
 					..
+				}
+				| WaitingState::Settle {
+					resume: ResumeState::ToolCall(s),
+					..
 				} => Some(s),
 				_ => None,
 			},
@@ -214,6 +222,7 @@ impl StateRequirements {
 			.chain(recovery.required_capabilities())
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Outage { .. })).then_some(PersistedCapability::OutageWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::ExternalAgentAllowance { .. })).then_some(PersistedCapability::ExternalAgentAllowanceWait))
+			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Settle { .. })).then_some(PersistedCapability::SettleWait))
 			.chain(matches!(state, RunState::Waiting(wait) if matches!(wait.as_ref(), WaitingState::Operation { .. } | WaitingState::TaskWait { .. })).then_some(PersistedCapability::EventWait))
 			.collect();
 		Self(needed.into_iter().map(|c| c.name().to_owned()).collect())

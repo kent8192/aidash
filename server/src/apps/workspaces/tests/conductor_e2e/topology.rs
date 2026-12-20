@@ -1403,8 +1403,9 @@ async fn a_member_that_could_not_settles_through_the_card_writer_while_its_card_
 	assert_eq!(
 		count(
 			"SELECT count(*) FROM task_executions te JOIN settle_requests sr ON sr.run_id = te.id \
-			 WHERE te.lease_owner IS NULL AND te.causes->'current_wait'->>'kind' = 'settle' \
-			 AND te.phase NOT IN ('COMPLETED','FAILED','CANCELLED')"
+			 WHERE te.lease_owner IS NULL AND te.phase = 'WAITING' \
+			 AND te.pending->'data'->>'reason' = 'settle' \
+			 AND te.pending->'data'->>'request_id' = sr.request_id::text"
 		)
 		.await,
 		1,

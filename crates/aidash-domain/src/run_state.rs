@@ -15,6 +15,18 @@ pub use causes::{
 	ACCOUNT_SUSPENDED, CurrentWait, IDENTITY_STATUS_UNAVAILABLE, RunCauses, TerminalCause,
 	TerminalKind, TransientError, UnrecordedCall, WaitKind,
 };
+pub mod contracts;
+pub use contracts::{
+	ActivationTrigger, AutoRecovery, EndingState, ExecutionLifecycle, HandoffBlock, HandoffContext,
+	HandoffReadiness, InputAdmission, InputDeferral, InputRefusal, ProgressContext,
+	ProgressContract, SchedulingContract, SettlementContract, TerminalOutcome,
+};
+pub mod machine;
+pub use machine::{
+	CardHandoffRequest, ControlEffect, EventPayload, InferenceCloseEffect, InterventionEffect,
+	LeaseEffect, OutageWaitRequest, RetryKind, RunEffects, RunEvent, RunEventKind, RunSlot,
+	RunTransition, StepObservation, next,
+};
 mod placement;
 pub use placement::PlacementWait;
 mod reads;
@@ -364,6 +376,12 @@ pub enum WaitingState {
 		key: String,
 		resume: Box<ToolCallState>,
 	},
+	/// Waiting for the Card Writer to settle held Card work and end the Run
+	/// (ADR 0222, ADR 0227 §1). Preserves `resume` so handback restores execution.
+	Settle {
+		request_id: Uuid,
+		resume: ResumeState,
+	},
 	FailureDelivery {
 		target: FailureTarget,
 		wake_at: DateTime<Utc>,
@@ -377,7 +395,7 @@ impl WaitingState {
 	/// that answers again (an Outage Wait) wakes it. A wait for a failure to be
 	/// delivered is the worker's own retry and keeps the Stint open. The database records Stints from the same rule.
 	pub fn ends_stint(&self) -> bool {
-		!matches!(self, Self::FailureDelivery { .. })
+		!matches!(self, Self::FailureDelivery { .. } | Self::Settle { .. })
 	}
 
 	/// The persisted name of this wait, which a Stint records as why it ended.
@@ -392,7 +410,15 @@ impl WaitingState {
 			Self::Human { .. } => "human",
 			Self::Approval { .. } => "approval",
 			Self::Reconciliation { .. } => "reconciliation",
+			Self::Settle { .. } => "settle",
 			Self::FailureDelivery { .. } => "failure_delivery",
+		}
+	}
+
+	pub fn settle_request_id(&self) -> Option<Uuid> {
+		match self {
+			Self::Settle { request_id, .. } => Some(*request_id),
+			_ => None,
 		}
 	}
 
@@ -433,7 +459,7 @@ pub const SEMANTIC_CONTEXT_OUTAGE: &str = "Semantic context";
 pub const OUTAGE_BOUND: chrono::Duration = chrono::Duration::hours(24);
 
 /// Retry interval for an external service or a plan allowance.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OutageCadence {
 	Service,
@@ -497,6 +523,15 @@ impl RunState {
 			Self::Cancelled(_) => RunPhase::Cancelled,
 		}
 	}
+	pub fn settle_wait(&self) -> Option<(Uuid, &ResumeState)> {
+		match self {
+			Self::Waiting(s) => match s.as_ref() {
+				WaitingState::Settle { request_id, resume } => Some((*request_id, resume)),
+				_ => None,
+			},
+			_ => None,
+		}
+	}
 	pub fn failure_delivery(&self) -> bool {
 		matches!(self, Self::Waiting(s) if matches!(**s, WaitingState::FailureDelivery{..}))
 	}
@@ -546,6 +581,10 @@ impl RunState {
 					..
 				}
 				| WaitingState::Human {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
+				| WaitingState::Settle {
 					resume: ResumeState::ToolCall(s),
 					..
 				} => check(s),
@@ -874,7 +913,15 @@ pub fn encode(state: &RunState, recovery: &RecoveryState) -> Result<Value> {
 		requires: StateRequirements::of(state, recovery),
 	})?)
 }
-pub fn decode(phase: RunPhase, mut pending: Value) -> Result<(RunState, RecoveryState)> {
+pub fn decode(phase: RunPhase, pending: Value) -> Result<(RunState, RecoveryState)> {
+	let (state, recovery, _) = decode_with_deletion(phase, pending)?;
+	Ok((state, recovery))
+}
+
+pub fn decode_with_deletion(
+	phase: RunPhase,
+	mut pending: Value,
+) -> Result<(RunState, RecoveryState, Option<Uuid>)> {
 	// Older persisted Runs carry a boolean instead of the recovery counter.
 	if let Some(recovery) = pending.get_mut("recovery").and_then(Value::as_object_mut)
 		&& let Some(Value::Bool(recovered)) = recovery.get("lease_recovered")
@@ -941,7 +988,7 @@ pub fn decode(phase: RunPhase, mut pending: Value) -> Result<(RunState, Recovery
 			"stored capability requirement does not cover the state".into(),
 		));
 	}
-	Ok((state, pending.recovery))
+	Ok((state, pending.recovery, pending.tenant_deletion))
 }
 impl Run {
 	/// Whether the Run's Home is its own executing Node in `deployment`.
@@ -1004,6 +1051,10 @@ impl Run {
 					..
 				}
 				| WaitingState::Outage {
+					resume: ResumeState::ToolCall(s),
+					..
+				}
+				| WaitingState::Settle {
 					resume: ResumeState::ToolCall(s),
 					..
 				} => s.included_input_seq,

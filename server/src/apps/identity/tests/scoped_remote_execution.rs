@@ -10149,7 +10149,12 @@ async fn node_deletion_blocks_cached_home_but_preserves_exact_finalization(
 			},
 		));
 		p.b.store
-			.save_run(&TEST_FIXTURE, &run, token, "execution.failure_pending")
+			.save_run(
+				&TEST_FIXTURE,
+				&run,
+				token,
+				aidash_domain::run_state::RunEventKind::FailurePending,
+			)
 			.await
 			.unwrap();
 	} else {

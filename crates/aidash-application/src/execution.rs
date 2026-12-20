@@ -725,7 +725,8 @@ pub fn defer_result(
 	fitting: ResultFitting,
 	call: &aidash_domain::provider::ToolCall,
 	selected_media: Vec<aidash_domain::media::ModelMedia>,
-) -> (ThinkingState, &'static str) {
+) -> (ThinkingState, aidash_domain::run_state::RunEventKind) {
+	use aidash_domain::run_state::RunEventKind;
 	let mut state = ThinkingState {
 		force_thread_read_compaction: true,
 		selected_media,
@@ -734,34 +735,34 @@ pub fn defer_result(
 	let event = match fitting {
 		ResultFitting::ThreadRecord => {
 			state.deferred_thread_read = Some(deferred_thread_read(call));
-			"execution.read_deferred"
+			RunEventKind::ReadDeferred
 		}
 		ResultFitting::SkillText => {
 			state.deferred_skill_read = Some(deferred_skill_read(call));
-			"execution.skill_read_deferred"
+			RunEventKind::SkillReadDeferred
 		}
 		ResultFitting::JournalText | ResultFitting::JournalSearch => {
 			state.deferred_skill_read = Some(Box::new(DeferredRead {
 				message: "Retry this Journal read after reducing the retained context; its result envelope did not fit.".into(),
 				call: call.clone(),
 			}));
-			"execution.journal_read_deferred"
+			RunEventKind::JournalReadDeferred
 		}
 		ResultFitting::SkillAsset => {
 			state.deferred_skill_read = Some(deferred_skill_asset_read(call));
-			"execution.skill_read_deferred"
+			RunEventKind::SkillReadDeferred
 		}
 		ResultFitting::CapabilityDescription => {
 			state.deferred_skill_read = Some(deferred_capability_description(call));
-			"execution.description_deferred"
+			RunEventKind::DescriptionDeferred
 		}
 		ResultFitting::CapabilitySearch => {
 			state.deferred_skill_read = Some(deferred_capability_search(call));
-			"execution.search_deferred"
+			RunEventKind::SearchDeferred
 		}
 		ResultFitting::Observation => {
 			state.deferred_thread_observation = Some(deferred_thread_observation(call));
-			"execution.observation_deferred"
+			RunEventKind::ObservationDeferred
 		}
 	};
 	(state, event)

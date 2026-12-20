@@ -411,7 +411,12 @@ async fn a_run_with_a_retired_pin_fails_at_the_next_worker_step(
 	};
 	leased.context.push(previous.clone());
 	store
-		.save_run(&ACME, &leased, token, "execution.fixture")
+		.save_run(
+			&ACME,
+			&leased,
+			token,
+			aidash_domain::run_state::RunEventKind::Thinking,
+		)
 		.await
 		.unwrap();
 	let before = store.run(&ACME, run.id).await.unwrap();

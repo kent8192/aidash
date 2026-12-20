@@ -1453,6 +1453,54 @@ class InterventionTests(unittest.TestCase):
                 self.assertTrue(static_checks.check_interventions(tree.root))
 
 
+class RunFsmGuardTests(unittest.TestCase):
+    def test_event_string_switches_and_raw_settle_cause_gates_fail(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "crates/aidash-domain/src/run_state/machine.rs",
+            "fn wait() { let _ = WaitKind::Settle; }\n",
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/settle.rs",
+            'fn ok() { let sql = "phase = \'WAITING\' AND pending->\'data\'->>\'reason\' = \'settle\'"; }\n',
+        )
+        self.assertEqual(static_checks.check_run_fsm_guards(tree.root), [])
+        for path, bad, expected in [
+            (
+                "crates/aidash-domain/src/run_state/persistence.rs",
+                'pub fn retains_lease(event: &str) -> bool { matches!(event, "execution.repeat_paused") }\n',
+                "event-name strings",
+            ),
+            (
+                "server/src/apps/execution/repositories/store.rs",
+                'fn f(kind: &str) { if kind == "model.completed" {} }\n',
+                "event-name strings",
+            ),
+            (
+                "crates/aidash-harness/src/agent.rs",
+                'async fn f() { store.save_run(run, token, "execution.waiting").await; }\n',
+                "event-name strings",
+            ),
+            (
+                "server/src/apps/execution/activation/repositories/scheduling.rs",
+                """let q = "causes->'current_wait'->>'kind' IS DISTINCT FROM 'settle'";\n""",
+                "causes->'current_wait'->>'kind'",
+            ),
+            (
+                "server/src/apps/execution/services/input_ledger.rs",
+                "fn closing(w: WaitKind) -> bool { w == WaitKind::Settle }\n",
+                "WaitKind::Settle",
+            ),
+        ]:
+            with self.subTest(path=path):
+                bad_tree = Tree()
+                self.addCleanup(bad_tree.cleanup)
+                bad_tree.write(path, bad)
+                errors = static_checks.check_run_fsm_guards(bad_tree.root)
+                self.assertTrue(any(expected in err for err in errors), errors)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

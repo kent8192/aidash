@@ -1866,7 +1866,75 @@ def check_interventions(root):
     return errors
 
 
+RUN_LIFECYCLE_EVENTS = (
+    "model.completed",
+    "context.summary_revoked",
+    "execution.repeat_paused",
+    "execution.retrying",
+    "execution.semantic_retrying",
+    "execution.decider_retrying",
+    "execution.node_retrying",
+    "execution.outage_waiting",
+    "execution.outage_resumed",
+    "execution.failure_pending",
+    "execution.failure_deferred_for_connection",
+    "execution.semantic_degraded",
+    "execution.plugin_tools_pinned",
+    "execution.sources_observed",
+    "execution.semantic_recovered",
+    "execution.estimate_pinned",
+    "execution.mcp_checkpoint",
+    "execution.memory_notice",
+    "execution.unassigned_tasks_abandoned",
+    "execution.settle_waiting",
+)
+RUN_EVENT_SWITCH = re.compile(
+    r'(?:==|!=)\s*"(?:' + "|".join(re.escape(e) for e in RUN_LIFECYCLE_EVENTS) + r')"'
+    r'|\bmatches!\s*\([^;{}]{0,120}"(?:' + "|".join(re.escape(e) for e in RUN_LIFECYCLE_EVENTS) + r')"'
+    r'|\b(?:save_run|save_run_in|save_run_fenced|worker_snapshot|retains_lease)\s*\([^;{}]{0,120}"[a-z_]+\.[a-z_]+"'
+    r'|\bpub\s+fn\s+retains_lease\s*\(\s*\w+\s*:\s*&str\s*\)'
+)
+RAW_SETTLE_CAUSE_GATE = re.compile(
+    r"""causes\s*->\s*'current_wait'\s*->>\s*'kind'\s*(?:=|!=|<>|IS\s+(?:NOT\s+)?DISTINCT\s+FROM)\s*'settle'""",
+    re.IGNORECASE,
+)
+WAIT_KIND_SETTLE_ALLOW = {
+    "crates/aidash-domain/src/run_state/machine.rs",
+    "crates/aidash-domain/src/run_state/causes.rs",
+}
+
+
+def check_run_fsm_guards(root):
+    """Forbid event-name string switches and raw causes.current_wait settle gating (ADR 0227 §1)."""
+    errors = []
+    for rel, path in rust_files_under(root, "crates", "server/src"):
+        if _is_test_path(rel) or rel.endswith("_tests.rs"):
+            continue
+        source = _strip_comments(_without_test_module(path.read_text()))
+        for match in RUN_EVENT_SWITCH.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not branch on Run event-name strings or pass string literals to "
+                "save_run/worker_snapshot; use RunEventKind and RunEffects (ADR 0227 §1)"
+            )
+        for match in RAW_SETTLE_CAUSE_GATE.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{rel}:{line}: do not gate on causes->'current_wait'->>'kind' = 'settle'; "
+                "match WaitingState::Settle (phase = 'WAITING' AND pending->'data'->>'reason' = 'settle') (ADR 0227 §1)"
+            )
+        if rel not in WAIT_KIND_SETTLE_ALLOW:
+            for match in re.finditer(r"\bWaitKind\s*::\s*Settle\b", source):
+                line = source.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{rel}:{line}: do not gate on WaitKind::Settle outside Run machine/causes; "
+                    "use ExecutionLifecycle / InputAdmission / SchedulingContract / SettlementContract (ADR 0227 §1–2)"
+                )
+    return errors
+
+
 CHECKS = {
+    "run-fsm-guards": check_run_fsm_guards,
     "interventions": check_interventions,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,

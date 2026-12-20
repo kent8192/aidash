@@ -90,7 +90,7 @@ async fn a_resumed_outage_is_claimed_only_by_workers_that_can_read_its_retry_sta
 		short_retries_exhausted: true,
 	});
 	row.pending = run
-		.worker_snapshot("execution.outage_resumed")
+		.worker_snapshot(aidash_domain::run_state::RunEventKind::OutageResumed)
 		.unwrap()
 		.pending;
 	*repository.0.run.lock().unwrap() = Some(row);

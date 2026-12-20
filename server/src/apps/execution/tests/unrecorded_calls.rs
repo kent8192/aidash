@@ -104,7 +104,7 @@ impl World {
 	async fn run(&self) -> crate::domain::Run {
 		self.store.run(&TEST_FIXTURE, self.id).await.unwrap()
 	}
-	async fn save(&self, state: RunState, kind: &str) {
+	async fn save(&self, state: RunState, kind: aidash_domain::run_state::RunEventKind) {
 		let mut run = self.run().await;
 		run.state = state;
 		self.store
@@ -163,7 +163,7 @@ async fn a_run_failed_by_an_internal_tool_error_leaves_its_calls_unrecorded(
 				wake_at: Utc::now() - Duration::seconds(1),
 				last_delivery_error: None,
 			})),
-			"execution.failure_pending",
+			aidash_domain::run_state::RunEventKind::FailurePending,
 		)
 		.await;
 	assert_eq!(world.statuses().await, ["STARTED", "STARTED"]);
@@ -198,7 +198,10 @@ async fn a_run_that_ends_in_its_own_save_leaves_its_calls_unrecorded(
 
 	// Act
 	world
-		.save(RunState::Cancelled(TerminalState {}), "execution.cancelled")
+		.save(
+			RunState::Cancelled(TerminalState {}),
+			aidash_domain::run_state::RunEventKind::Cancelled,
+		)
 		.await;
 
 	// Assert
@@ -223,7 +226,7 @@ async fn a_run_that_thinks_again_past_a_failed_call_leaves_its_calls_unrecorded(
 				answer_by: None,
 				resume: ResumeState::Thinking(Default::default()),
 			})),
-			"execution.failure_deferred_for_connection",
+			aidash_domain::run_state::RunEventKind::FailureDeferredForConnection,
 		)
 		.await;
 
@@ -249,7 +252,7 @@ async fn a_run_that_can_come_back_to_its_calls_keeps_them_started(
 				answer_by: None,
 				resume: ResumeState::ToolCall(Box::default()),
 			})),
-			"execution.waiting",
+			aidash_domain::run_state::RunEventKind::Waiting,
 		)
 		.await;
 
@@ -280,7 +283,7 @@ async fn a_new_input_that_discards_a_response_closes_only_unfinished_calls(
 	world
 		.save(
 			RunState::Thinking(Default::default()),
-			"execution.message_received",
+			aidash_domain::run_state::RunEventKind::MessageReceived,
 		)
 		.await;
 

@@ -346,6 +346,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0315_trigger_locks"),
 	("execution", "0316_card_effects"),
 	("execution", "0317_run_interventions"),
+	("execution", "0318_settle_wait_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -611,6 +612,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0315_trigger_locks"),
 	("execution", "0316_card_effects"),
 	("execution", "0317_run_interventions"),
+	("execution", "0318_settle_wait_state"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -894,6 +896,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0315_trigger_locks"),
 	("execution", "0316_card_effects"),
 	("execution", "0317_run_interventions"),
+	("execution", "0318_settle_wait_state"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1095,7 +1098,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
-	assert_eq!(head("execution"), ["0317_run_interventions"]);
+	assert_eq!(head("execution"), ["0318_settle_wait_state"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0146_scratch_space_heartbeats"]);
 	assert_eq!(
@@ -2428,12 +2431,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0318_policy_probe")
+		.get_migration("execution", "0319_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0317_run_interventions".to_owned())]
+		vec![("execution".to_owned(), "0318_settle_wait_state".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -2677,6 +2680,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -4941,6 +4945,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8334,6 +8339,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8598,6 +8604,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8870,6 +8877,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9605,6 +9613,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9784,6 +9793,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9940,6 +9950,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -10096,6 +10107,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10364,6 +10376,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 		])
 		.await;
 
@@ -10547,6 +10560,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11268,6 +11282,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0315_trigger_locks"),
 			("execution", "0316_card_effects"),
 			("execution", "0317_run_interventions"),
+			("execution", "0318_settle_wait_state"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -13158,6 +13173,14 @@ async fn run_leases_carry_over_lease_clocks_and_reverse(
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
+			"0318_settle_wait_state",
+		)])
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
 			"0317_run_interventions",
 		)])
 		.await
@@ -13328,6 +13351,14 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		.rollback_migrations(&[migration_in(
 			&history,
 			"execution",
+			"0318_settle_wait_state",
+		)])
+		.await
+		.unwrap();
+	executor
+		.rollback_migrations(&[migration_in(
+			&history,
+			"execution",
 			"0317_run_interventions",
 		)])
 		.await
@@ -13374,4 +13405,130 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 		let restored: Option<String> = sqlx::query_scalar(&select).fetch_one(&pool).await.unwrap();
 		assert_eq!(restored.as_deref(), error, "{control} {phase}");
 	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn settle_wait_migration_upgrades_in_flight_requests_and_rolls_back(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0318_settle_wait_state")])
+		.await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	let target = migration_in(&history, "execution", "0318_settle_wait_state");
+
+	let tenant = "acme";
+	fixture.tenant_root(tenant).await;
+	let node = aidash_domain::nodes::NodeName::derived(tenant).to_string();
+	let home = format!("aidash://migration/{node}");
+	let scratch = fixture.scratch_space(tenant).await;
+	let run_id = Uuid::new_v4();
+	let task_id = Uuid::new_v4();
+	let card_id = Uuid::new_v4();
+	let legacy_thinking = json!({
+		"state_version": 1,
+		"data": {
+			"force_thread_read_compaction": true,
+			"deferred_thread_read": null,
+			"deferred_skill_read": null,
+			"deferred_thread_observation": null,
+			"selected_media": [],
+			"media_intake_through_seq": null,
+			"deferred_run_message_reads": []
+		},
+		"recovery": {"retry": null}
+	});
+	sqlx::query(
+		"INSERT INTO threads (id, tenant, node, title, revision, scratch_space_id, created_by) \
+		 VALUES ($1, $2, $3, 'Legacy Card', 0, $4, 'alice')",
+	)
+	.bind(card_id)
+	.bind(tenant)
+	.bind(&node)
+	.bind(scratch)
+	.execute(&pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO tasks (id, tenant, thread_id, title, description, status, owner, revision, created_by) \
+		 VALUES ($1, $2, $3, 'Legacy Task', 'desc', 'RUNNING', 'alice', 0, 'alice')",
+	)
+	.bind(task_id)
+	.bind(tenant)
+	.bind(card_id)
+	.execute(&pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO task_executions (id, tenant, task_id, thread_id, node, home_node, agent_id, agent_version, \
+		 phase, control, control_source, context, pending, causes) \
+		 VALUES ($1, $2, $3, $4, $5, $6, 'agent', '1', \
+		 'THINKING', 'ACTIVE', 'tenant', '[]'::jsonb, $7, '{\"current_wait\":{\"kind\":\"settle\",\"detail\":\"Settling\"}}'::jsonb)",
+	)
+	.bind(run_id)
+	.bind(tenant)
+	.bind(task_id)
+	.bind(card_id)
+	.bind(&node)
+	.bind(&home)
+	.bind(&legacy_thinking)
+	.execute(&pool)
+	.await
+	.unwrap();
+	sqlx::query(
+		"INSERT INTO settle_requests (run_id, tenant, card_id, task_id, owner, completion_key, completion, abandon, tracked, control_revision) \
+		 VALUES ($1, $2, $3, $4, 'alice', 'legacy-key', '{}'::jsonb, '[]'::jsonb, false, 0)",
+	)
+	.bind(run_id)
+	.bind(tenant)
+	.bind(card_id)
+	.bind(task_id)
+	.execute(&pool)
+	.await
+	.unwrap();
+
+	// Forward migration upgrades the in-flight row into WaitingState::Settle.
+	fixture.migrate().await;
+	let (request_id, phase, pending): (Uuid, String, Value) = sqlx::query_as(
+		"SELECT sr.request_id, te.phase::text, te.pending \
+		 FROM settle_requests sr JOIN task_executions te ON te.id = sr.run_id \
+		 WHERE sr.run_id = $1",
+	)
+	.bind(run_id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(request_id, run_id);
+	assert_eq!(phase, "WAITING");
+	assert_eq!(pending["data"]["reason"], "settle");
+	assert_eq!(pending["data"]["request_id"], json!(run_id));
+	assert_eq!(pending["data"]["resume"]["phase"], "THINKING");
+	let (decoded, _) =
+		aidash_domain::run_state::decode(aidash_domain::RunPhase::Waiting, pending).unwrap();
+	assert!(matches!(
+		decoded.settle_wait(),
+		Some((id, aidash_domain::ResumeState::Thinking(t)))
+			if id == run_id && t.force_thread_read_compaction
+	));
+
+	// Backward migration restores the exact legacy THINKING state.
+	executor.rollback_migrations(&[target]).await.unwrap();
+	let (restored_phase, restored_pending, restored_causes): (String, Value, Value) =
+		sqlx::query_as("SELECT phase::text, pending, causes FROM task_executions WHERE id = $1")
+			.bind(run_id)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(restored_phase, "THINKING");
+	assert_eq!(restored_pending, legacy_thinking);
+	assert_eq!(restored_causes["current_wait"]["kind"], "settle");
 }

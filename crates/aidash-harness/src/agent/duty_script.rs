@@ -163,7 +163,7 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "execution.started")
+			.save_run(run, token, aidash_domain::run_state::RunEventKind::Started)
 			.await
 	}
 
@@ -257,7 +257,11 @@ impl Executor<'_> {
 					resume: Box::new(resume),
 				}));
 				return store
-					.save_run(run, token, "execution.waiting_for_approval")
+					.save_run(
+						run,
+						token,
+						aidash_domain::run_state::RunEventKind::WaitingForApproval,
+					)
 					.await;
 			}
 			FrameworkResult::Human(_) | FrameworkResult::Wait(_) => {
@@ -283,7 +287,13 @@ impl Executor<'_> {
 		}
 		if !last {
 			run.state.tool_mut()?.advance(cursor + 1);
-			return store.save_run(run, token, "execution.tool_recorded").await;
+			return store
+				.save_run(
+					run,
+					token,
+					aidash_domain::run_state::RunEventKind::ToolRecorded,
+				)
+				.await;
 		}
 		let text = self
 			.full_output(run, guard, &tools, invocation.language, &output)
@@ -304,7 +314,13 @@ impl Executor<'_> {
 			result => result?,
 		};
 		run.state = RunState::Completed(TerminalState {});
-		store.save_run(run, token, "execution.completed").await
+		store
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::Completed,
+			)
+			.await
 	}
 
 	async fn wait_for_operation(
@@ -322,7 +338,11 @@ impl Executor<'_> {
 		}));
 		self.environment
 			.store()
-			.save_run(run, token, "execution.waiting_for_operation")
+			.save_run(
+				run,
+				token,
+				aidash_domain::run_state::RunEventKind::WaitingForOperation,
+			)
 			.await
 	}
 

@@ -213,7 +213,12 @@ pub trait ExecutionRecoveryStore: Send + Sync {
 		Err(crate::Error::Forbidden)
 	}
 	async fn leased_run(&self, token: uuid::Uuid) -> Result<Option<aidash_domain::Run>>;
-	async fn save(&self, run: &aidash_domain::Run, token: uuid::Uuid, event: &str) -> Result<()>;
+	async fn save(
+		&self,
+		run: &aidash_domain::Run,
+		token: uuid::Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()>;
 	async fn pause(
 		&self,
 		run: &aidash_domain::Run,

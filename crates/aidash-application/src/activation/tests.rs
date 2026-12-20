@@ -338,7 +338,7 @@ async fn an_approval_awaiting_the_home_is_polled_not_rerun_at_once(
 	row.metadata.updated_at = now;
 	row.pending = aidash_domain::run_state::encode(
 		&RunState::Waiting(Box::new(WaitingState::Approval {
-			approval: ApprovalRef::Capability {
+			approval: aidash_domain::run_state::ApprovalRef::Capability {
 				approval_id: Uuid::from_u128(9),
 			},
 			resume: Box::default(),

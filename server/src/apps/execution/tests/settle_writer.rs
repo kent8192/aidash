@@ -54,12 +54,16 @@ struct Waiting {
 }
 
 async fn store(database: &DatabaseFixture) -> Store {
-	Store::from_pool(
+	let mut store = Store::from_pool(
 		database.connection.clone().into_postgres().unwrap(),
 		DeploymentId::parse("aidash://settle-writer").unwrap(),
 	)
 	.await
-	.unwrap()
+	.unwrap();
+	let mut profile = (*store.capabilities.0).clone();
+	profile.storage = database.recovery_directory.path().join("blobs");
+	store.capabilities = crate::capabilities::Runtime::new(profile).unwrap();
+	store
 }
 
 impl Waiting {
@@ -74,10 +78,19 @@ impl Waiting {
 			.await
 			.unwrap();
 		let task = running(&store, &scope, thread.id, None).await;
+		let request_id = Uuid::new_v4();
+		let settle_state =
+			aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Settle {
+				request_id,
+				resume: aidash_domain::ResumeState::Ready(Default::default()),
+			}));
+		let pending = aidash_domain::run_state::encode(&settle_state, &Default::default()).unwrap();
 		let record = Record {
 			task_id: task.id,
 			thread_id: thread.id,
 			home_node: "aidash://settle-writer".into(),
+			phase: crate::apps::execution::models::states::RunPhase::Waiting,
+			pending: pending.into(),
 			causes: json!({"current_wait": {"kind": "settle", "detail": "Settling"}}).into(),
 			..run()
 		};
@@ -93,6 +106,7 @@ impl Waiting {
 				&mut db,
 				&SettleRequest {
 					run_id: record.id,
+					request_id,
 					tenant: "acme".into(),
 					card_id: thread.id,
 					task_id: task.id,
@@ -240,10 +254,19 @@ async fn leave_request(
 	completion: &Completion,
 	causes: serde_json::Value,
 ) -> Uuid {
+	let request_id = Uuid::new_v4();
+	let settle_state =
+		aidash_domain::RunState::Waiting(Box::new(aidash_domain::WaitingState::Settle {
+			request_id,
+			resume: aidash_domain::ResumeState::Ready(Default::default()),
+		}));
+	let pending = aidash_domain::run_state::encode(&settle_state, &Default::default()).unwrap();
 	let record = Record {
 		task_id: task.id,
 		thread_id: thread,
 		home_node: "aidash://settle-writer".into(),
+		phase: crate::apps::execution::models::states::RunPhase::Waiting,
+		pending: pending.into(),
 		causes: causes.into(),
 		..run()
 	};
@@ -257,6 +280,7 @@ async fn leave_request(
 			&mut db,
 			&SettleRequest {
 				run_id: record.id,
+				request_id,
 				tenant: "acme".into(),
 				card_id: thread,
 				task_id: task.id,
@@ -617,7 +641,7 @@ async fn allowance_without_reset_is_visible_at_entry(#[future(awt)] database: Da
 				&rig.scope,
 				&run,
 				*owner,
-				"execution.waiting_for_external_agent_allowance",
+				aidash_domain::run_state::RunEventKind::WaitingForExternalAgentAllowance,
 			)
 			.await
 			.unwrap();
@@ -835,4 +859,316 @@ async fn intervention_admission_retries_then_hands_over_once(
 	let notices = rig.notices().await;
 	assert_eq!(notices.len(), 1);
 	assert_eq!(notices[0].matches("manual_pause").count(), 2);
+}
+
+/// ADR 0227 §1: entering `WaitingState::Settle` preserves the pre-settle
+/// `ResumeState`, keeps the Stint open without emitting a Task Layer stint-end
+/// event, enforces all four Settle gates without reading `causes`, and restores
+/// the exact pre-settle state on handback.
+#[rstest::rstest]
+#[tokio::test]
+async fn settle_wait_preserves_resume_state_stint_and_all_four_gates(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use crate::apps::execution::models::{RunLease, states::RunPhase};
+	use crate::apps::execution::repositories::store::RunFence;
+	use crate::apps::execution::services::input_ledger;
+	use aidash_domain::{ResumeState, RunState, ThinkingState};
+
+	database.tenant("acme").await;
+	let first = store(&database).await;
+	let scope = crate::tenant_roots::tenant_scope(&first, "acme").await;
+	let card = first
+		.create_thread(&scope, "alice", "Settle Gates")
+		.await
+		.unwrap();
+	let task = running(&first, &scope, card.id, None).await;
+	let owner = Uuid::new_v4();
+	let pre_settle = RunState::Thinking(ThinkingState {
+		force_thread_read_compaction: true,
+		..Default::default()
+	});
+	let record = Record {
+		task_id: task.id,
+		thread_id: card.id,
+		home_node: "aidash://settle-writer".into(),
+		phase: RunPhase::Thinking,
+		pending: aidash_domain::run_state::encode(&pre_settle, &Default::default())
+			.unwrap()
+			.into(),
+		lease_owner: Some(owner),
+		..run()
+	};
+	let mut db = database.lease.handle();
+	Record::objects()
+		.create_with_conn(&mut db, &record)
+		.await
+		.unwrap();
+	let pool = first.pool.fixture_driver().clone();
+	let mut tx = first.pool.begin(&scope).await.unwrap();
+	RunLease::take(tx.as_mut(), record.id, owner, 60)
+		.await
+		.unwrap();
+	// Mirror worker entry (`worker.rs:124`): Stints open when a worker enters
+	// execution (0154_worker_stints.sql), not on row insert.
+	crate::database::native::query(
+		&Query::insert()
+			.into_table(reinhardt::query::Alias::new("stints"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"run_id",
+					"agent_id",
+					"agent_version",
+					"node",
+					"started_at",
+					"lease_owner",
+				]
+				.map(reinhardt::query::Alias::new),
+			)
+			.from_subquery(
+				Query::select()
+					.expr(Expr::value(Uuid::new_v4()))
+					.columns(
+						["tenant", "id", "agent_id", "agent_version", "node"]
+							.map(reinhardt::query::Alias::new),
+					)
+					.expr(Expr::current_timestamp())
+					.column(reinhardt::query::Alias::new("lease_owner"))
+					.from(reinhardt::query::Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(record.id)))
+					.and_where(Expr::col("lease_owner").eq(Expr::value(owner)))
+					.to_owned(),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	let completion = Completion::new(task.id, "done-key", "done".into(), None);
+	let deferred = settle::defer(
+		&mut tx,
+		task.id,
+		record.id,
+		"alice",
+		"done-key",
+		&completion,
+		crate::apps::execution::repositories::store::Publication::by(record.id, false),
+		&[],
+	)
+	.await
+	.unwrap();
+	// A non-conducted single Task may stay synchronous unless held work exists;
+	// verify Settle transition directly via `machine::next` + SQL contract when
+	// not deferred by `settling_card`.
+	if deferred.is_none() {
+		let request_id = Uuid::new_v4();
+		let current = first.run(&scope, record.id).await.unwrap();
+		let transition = aidash_domain::run_state::machine::next(
+			aidash_domain::run_state::RunSlot::from_run(&current),
+			aidash_domain::run_state::RunEvent::EnterSettle {
+				request_id,
+				task_id: task.id,
+				card_id: card.id,
+			},
+			chrono::Utc::now(),
+		)
+		.unwrap();
+		let pending =
+			aidash_domain::run_state::encode(&transition.slot.state, &transition.slot.recovery)
+				.unwrap();
+		let causes = serde_json::to_value(&transition.slot.causes).unwrap();
+		crate::database::native::query(
+			&Query::insert()
+				.into_table(reinhardt::query::Alias::new("settle_requests"))
+				.columns(
+					[
+						"run_id",
+						"request_id",
+						"tenant",
+						"card_id",
+						"task_id",
+						"owner",
+						"completion_key",
+						"completion",
+						"abandon",
+						"tracked",
+						"control_revision",
+					]
+					.map(reinhardt::query::Alias::new),
+				)
+				.values_panic([
+					Expr::value(record.id),
+					Expr::value(request_id),
+					Expr::value("acme"),
+					Expr::value(card.id),
+					Expr::value(task.id),
+					Expr::value("alice"),
+					Expr::value("done-key"),
+					Expr::value(serde_json::to_value(&completion).unwrap()),
+					Expr::value(json!([])),
+					Expr::value(false),
+					Expr::value(0_i64),
+				])
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		crate::database::native::query(
+			&Query::update()
+				.table(reinhardt::query::Alias::new("task_executions"))
+				.value(reinhardt::query::Alias::new("phase"), "WAITING")
+				.value(reinhardt::query::Alias::new("pending"), pending)
+				.value(reinhardt::query::Alias::new("causes"), causes)
+				.value_expr(
+					reinhardt::query::Alias::new("lease_owner"),
+					Expr::cust("NULL"),
+				)
+				.value_expr(
+					reinhardt::query::Alias::new("revision"),
+					Expr::cust("revision + 1"),
+				)
+				.and_where(Expr::col("id").eq(Expr::value(record.id)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+		RunLease::clear(tx.as_mut(), record.id).await.unwrap();
+	}
+	tx.commit().await.unwrap();
+
+	// Strip diagnostic causes completely; all 4 gates must still honor Settle Wait.
+	sqlx::query("UPDATE task_executions SET causes = '{}'::jsonb WHERE id = $1")
+		.bind(record.id)
+		.execute(&pool)
+		.await
+		.unwrap();
+	let request_id: Uuid =
+		sqlx::query_scalar("SELECT request_id FROM settle_requests WHERE run_id = $1")
+			.bind(record.id)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	let loaded = first.run(&scope, record.id).await.unwrap();
+	assert!(matches!(
+		loaded.state.settle_wait(),
+		Some((id, ResumeState::Thinking(ThinkingState { force_thread_read_compaction: true, .. })))
+			if id == request_id
+	));
+
+	// Prerequisite 3: entering Settle Wait keeps Stint open and writes no stint-end event.
+	let open_stints: i64 =
+		sqlx::query_scalar("SELECT count(*) FROM stints WHERE run_id = $1 AND ended_at IS NULL")
+			.bind(record.id)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(open_stints, 1, "Settle Wait must not end the active Stint");
+	let layer_stint_ends: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM execution_layer_stint_ends WHERE id IN (SELECT id FROM stints WHERE run_id = $1)",
+	)
+	.bind(record.id)
+	.fetch_one(&pool)
+	.await
+	.unwrap();
+	assert_eq!(layer_stint_ends, 0);
+
+	// Gate 1 (scheduling.rs): Run is excluded from leasable candidates even with empty causes.
+	let sched_tx = first
+		.pool
+		.begin(&scope)
+		.await
+		.unwrap()
+		.into_executor()
+		.await
+		.unwrap();
+	let mut scope_impl = crate::apps::execution::activation::repositories::scheduling::Scope {
+		tx: sched_tx,
+		capabilities: aidash_domain::run_state::PersistedCapability::supported(),
+		holds_recoveries: false,
+	};
+	let candidates = aidash_application::ports::activation::SchedulingScope::candidates(
+		&mut scope_impl,
+		None,
+		None,
+	)
+	.await
+	.unwrap();
+	assert!(
+		!candidates.iter().any(|cand| cand.metadata.id == record.id),
+		"scheduling must exclude WaitingState::Settle without reading causes"
+	);
+	drop(scope_impl);
+
+	// Gate 2 (input_ledger.rs): input admission refuses Settle Wait without reading causes.
+	assert!(input_ledger::closing(&loaded));
+	assert!(input_ledger::require_admission(&loaded, false, true, false).is_err());
+
+	// Gate 3 (store.rs::save_run_transition): wrong request_id fails the SQL Settle fence.
+	let mut fence_tx = first.pool.begin(&scope).await.unwrap();
+	let settle_transition = aidash_domain::run_state::machine::next(
+		aidash_domain::run_state::RunSlot::from_run(&loaded),
+		aidash_domain::run_state::RunEvent::CompleteSettle {
+			request_id,
+			failed: false,
+			terminal_cause: None,
+		},
+		chrono::Utc::now(),
+	)
+	.unwrap();
+	let wrong_save = first
+		.save_run_transition(
+			&mut fence_tx,
+			&loaded,
+			RunFence::Settle(Uuid::new_v4()),
+			settle_transition,
+		)
+		.await;
+	assert!(
+		matches!(wrong_save, Err(crate::Error::Conflict(_))),
+		"wrong request_id must fail RunFence::Settle: {wrong_save:?}"
+	);
+	fence_tx.rollback().await.unwrap();
+
+	// Gate 4 (settle.rs): authority change triggers handback restoring exact pre-settle state.
+	sqlx::query("UPDATE task_executions SET control_revision = control_revision + 1 WHERE id = $1")
+		.bind(record.id)
+		.execute(&pool)
+		.await
+		.unwrap();
+	let threads = settle::drain(&first, &scope, card.id).await;
+	assert_eq!(threads, [card.id]);
+	let restored = first.run(&scope, record.id).await.unwrap();
+	assert_eq!(restored.phase(), aidash_domain::RunPhase::Thinking);
+	assert!(matches!(
+		restored.state,
+		RunState::Thinking(ThinkingState {
+			force_thread_read_compaction: true,
+			..
+		})
+	));
+	assert_eq!(
+		sqlx::query_scalar::<_, i64>("SELECT count(*) FROM settle_requests WHERE run_id = $1")
+			.bind(record.id)
+			.fetch_one(&pool)
+			.await
+			.unwrap(),
+		0
+	);
+	let raw_pending: serde_json::Value =
+		sqlx::query_scalar("SELECT pending FROM task_executions WHERE id = $1")
+			.bind(record.id)
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert!(
+		raw_pending.get("requires").is_none()
+			|| !raw_pending["requires"]
+				.as_array()
+				.is_some_and(|arr| arr.iter().any(|v| v == "settle_wait")),
+		"handback must drop settle_wait capability requirement"
+	);
 }

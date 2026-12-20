@@ -191,13 +191,18 @@ impl Store {
 		let (state, error, kind) = match result {
 			Ok(status) => {
 				let (state, kind) = match status {
-					TaskStatus::Completed => {
-						(RunState::Completed(TerminalState {}), "execution.completed")
-					}
-					TaskStatus::Failed => (RunState::Failed(TerminalState {}), "execution.failed"),
-					TaskStatus::Cancelled | TaskStatus::Abandoned => {
-						(RunState::Cancelled(TerminalState {}), "execution.cancelled")
-					}
+					TaskStatus::Completed => (
+						RunState::Completed(TerminalState {}),
+						aidash_domain::run_state::RunEventKind::Completed,
+					),
+					TaskStatus::Failed => (
+						RunState::Failed(TerminalState {}),
+						aidash_domain::run_state::RunEventKind::Failed,
+					),
+					TaskStatus::Cancelled | TaskStatus::Abandoned => (
+						RunState::Cancelled(TerminalState {}),
+						aidash_domain::run_state::RunEventKind::Cancelled,
+					),
 					TaskStatus::Open
 					| TaskStatus::Claimed
 					| TaskStatus::Running
@@ -223,7 +228,7 @@ impl Store {
 						last_delivery_error: Some(text.clone()),
 					})),
 					Some(text),
-					"execution.failure_pending",
+					aidash_domain::run_state::RunEventKind::FailurePending,
 				)
 			}
 		};
@@ -289,7 +294,7 @@ impl Store {
 			&mut tx,
 			m.id,
 			m.is_local(self.deployment.as_str()).then_some(m.thread_id),
-			kind,
+			kind.as_str(),
 			json!({"run_id":m.id,"task_id":m.task_id,"phase":state.phase(),"delivery_error":error}),
 		)
 		.await?;

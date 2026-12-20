@@ -1695,7 +1695,7 @@ async fn task_plan_reads_open_interventions_even_on_a_warm_journal(
 				&fx.scope,
 				&run,
 				owner,
-				"execution.waiting_for_external_agent_allowance",
+				aidash_domain::run_state::RunEventKind::WaitingForExternalAgentAllowance,
 			)
 			.await
 			.unwrap();

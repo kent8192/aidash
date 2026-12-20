@@ -51,14 +51,14 @@ fn observe_tool_result(
 	call: &aidash_domain::provider::ToolCall,
 	result: &mut Value,
 	fixable: bool,
-) {
+) -> Option<aidash_domain::run_state::StepObservation> {
 	let Some(message) = result
 		.get("error")
 		.and_then(Value::as_str)
 		.filter(|_| fixable)
 	else {
 		run.recovery.repeated_refusal = None;
-		return;
+		return None;
 	};
 	match run
 		.recovery
@@ -67,20 +67,19 @@ fn observe_tool_result(
 		2 => {
 			result["warning"] = json!(
 				"The same call was refused twice. Change the arguments or use another approach. A third identical refusal will pause this Run."
-			)
+			);
+			None
 		}
-		3 => {
-			run.control = RunControl::Paused;
-			run.causes.wait(
-				aidash_domain::run_state::WaitKind::Person,
-				format!(
+		3 => Some(
+			aidash_domain::run_state::StepObservation::RepeatRefusalLimit {
+				tool: call.name.clone(),
+				detail: format!(
 					"Repeat Pause: {} returned the same error three times. Review the tool results and resume the Run.",
 					call.name
 				),
-				None,
-			);
-		}
-		_ => {}
+			},
+		),
+		_ => None,
 	}
 }
 
@@ -310,6 +309,7 @@ impl<'a> Executor<'a> {
 		token: Uuid,
 		window: usize,
 		first: u64,
+		observation: Option<aidash_domain::run_state::StepObservation>,
 	) -> Result<()> {
 		let mut context = run.context.clone();
 		let batch = aidash_application::context::offload::intake(
@@ -352,10 +352,16 @@ impl<'a> Executor<'a> {
 			batch.record_compaction(&mut context, false);
 			run.context = context;
 		}
-		let event = if run.control == RunControl::Paused {
-			"execution.repeat_paused"
+		let event = if let Some(observation) = observation {
+			let transition = aidash_domain::run_state::machine::next(
+				aidash_domain::run_state::RunSlot::from_run(run),
+				aidash_domain::run_state::RunEvent::Observed(observation),
+				chrono::Utc::now(),
+			)?;
+			transition.slot.apply_to_run(run);
+			transition.effects.event_kind
 		} else {
-			"execution.tool_recorded"
+			aidash_domain::run_state::RunEventKind::ToolRecorded
 		};
 		store.save_run(run, token, event).await?;
 		if !batch.ranges.is_empty() {
@@ -387,7 +393,7 @@ impl<'a> Executor<'a> {
 	) -> Result<()> {
 		let mut output = json!({"error": message});
 		aidash_domain::provider::strip_nul(&mut output);
-		observe_tool_result(run, call, &mut output, fixable);
+		let observation = observe_tool_result(run, call, &mut output, fixable);
 		let window = run.state.tool()?.request_window;
 		let first = run.context.journal.head.saturating_add(1);
 		let mut context = run.context.clone();
@@ -398,7 +404,8 @@ impl<'a> Executor<'a> {
 			run.state.tool()?.request_tokens.saturating_add(growth);
 		run.context = context.clone();
 		run.state.tool_mut()?.advance(cursor + 1);
-		self.save_tool_result(run, token, window, first).await?;
+		self.save_tool_result(run, token, window, first, observation)
+			.await?;
 		Ok(())
 	}
 	async fn tool_invocation_error(
@@ -736,11 +743,15 @@ impl<'a> Executor<'a> {
 		let first = run.context.journal.head.saturating_add(1);
 		let mut context = run.context.clone();
 		capture_declared_coverage(&mut context, tools, false);
+		let mut repeat_observation = None;
 		for (offset, output) in outputs.into_iter().enumerate() {
 			let call = &calls[cursor + offset];
 			let mut output =
 				output.ok_or_else(|| Error::Conflict("batched call has no result".into()))?;
-			observe_tool_result(run, call, &mut output, fixable[offset]);
+			if let Some(observation) = observe_tool_result(run, call, &mut output, fixable[offset])
+			{
+				repeat_observation = Some(observation);
+			}
 			let contract = tool(call)?.contract();
 			if contract
 				.behavior
@@ -788,7 +799,8 @@ impl<'a> Executor<'a> {
 		progress.workspace_observation_plan = None;
 		progress.advance(end);
 		progress.batch_end = None;
-		self.save_tool_result(run, token, window, first).await?;
+		self.save_tool_result(run, token, window, first, repeat_observation)
+			.await?;
 		Ok(true)
 	}
 	/// Record a non-accepted outcome of an Inference Attempt.
@@ -857,7 +869,7 @@ impl<'a> Executor<'a> {
 			run.step += 1;
 			run.state = RunState::Thinking(ThinkingState::default());
 			store
-				.save_run(run, token, "execution.unassigned_tasks_told")
+				.save_run(run, token, RunEventKind::UnassignedTasksTold)
 				.await?;
 			return Ok(());
 		}
@@ -885,7 +897,7 @@ impl<'a> Executor<'a> {
 				}
 			}
 			store
-				.save_run(run, token, "execution.unassigned_tasks_abandoned")
+				.save_run(run, token, RunEventKind::UnassignedTasksAbandoned)
 				.await?;
 		}
 		if !answer.delivered {
@@ -929,7 +941,7 @@ impl<'a> Executor<'a> {
 			}
 		}
 		run.step += 1;
-		store.save_run(run, token, "execution.waiting").await?;
+		store.save_run(run, token, RunEventKind::Waiting).await?;
 		Ok(())
 	}
 	async fn publish_model_text(
@@ -998,7 +1010,7 @@ impl<'a> Executor<'a> {
 		run.context.recovery = recovery;
 		self.environment
 			.store()
-			.save_run(run, token, "execution.context_overflow")
+			.save_run(run, token, RunEventKind::ContextOverflow)
 			.await
 	}
 	/// Run one Summary Stage merge. Adoption saves the Run atomically and keeps
@@ -1624,7 +1636,7 @@ impl<'a> Executor<'a> {
 		aidash_application::context::record_stage("summary", "revoked");
 		run.context = context.clone();
 		store
-			.save_run(run, token, "context.summary_revoked")
+			.save_run(run, token, RunEventKind::ContextSummaryRevoked)
 			.await?;
 		Err(Error::Forbidden)
 	}
@@ -1716,9 +1728,9 @@ impl<'a> Executor<'a> {
 				}
 			};
 			let kind = if run.phase() == RunPhase::Failed {
-				"execution.failed"
+				RunEventKind::Failed
 			} else {
-				"execution.reconciled"
+				RunEventKind::Reconciled
 			};
 			run.end_from_completion(match task.status {
 				TaskStatus::Failed => Some(aidash_domain::run_state::TerminalKind::HarnessFailure),
@@ -1747,9 +1759,9 @@ impl<'a> Executor<'a> {
 					run,
 					token,
 					if target.task_status() == aidash_domain::TaskStatus::Failed {
-						"execution.failed"
+						RunEventKind::Failed
 					} else {
-						"execution.cancelled"
+						RunEventKind::Cancelled
 					},
 				)
 				.await?;
@@ -1784,7 +1796,7 @@ impl<'a> Executor<'a> {
 				.await?;
 			run.state = RunState::Cancelled(TerminalState {});
 			timings::outcome("cancelled");
-			store.save_run(run, token, "execution.cancelled").await?;
+			store.save_run(run, token, RunEventKind::Cancelled).await?;
 			return Ok(());
 		}
 		let entry = self
@@ -1822,7 +1834,7 @@ impl<'a> Executor<'a> {
 							resume: ReadyState {},
 						}));
 						timings::outcome("waiting_for_dependencies");
-						store.save_run(run, token, "execution.waiting").await?;
+						store.save_run(run, token, RunEventKind::Waiting).await?;
 						return Ok(());
 					}
 				}
@@ -1858,7 +1870,7 @@ impl<'a> Executor<'a> {
 					self.pin_plugin_tools(run, token, guard, visibility).await?;
 				}
 				run.state = RunState::Thinking(ThinkingState::default());
-				store.save_run(run, token, "execution.started").await?;
+				store.save_run(run, token, RunEventKind::Started).await?;
 			}
 			RunState::Thinking(thinking) => Box::pin(async {
 				// A Duty script Run never asks a model, whatever led it here (#1011).
@@ -1905,7 +1917,7 @@ impl<'a> Executor<'a> {
 				if task.status == aidash_domain::TaskStatus::Completed {
 					run.state = RunState::Completed(TerminalState {});
 					timings::outcome("completed_task");
-					store.save_run(run, token, "execution.recovered").await?;
+					store.save_run(run, token, RunEventKind::Recovered).await?;
 					return Ok(());
 				}
 				let isolated = run.context.is_independent_reading();
@@ -2804,7 +2816,7 @@ impl<'a> Executor<'a> {
                         persist_recorded_inputs(store, run, token, &context).await?;
                         store.journal_context(run, token).await?;
                         run.context = *candidate;
-                        store.save_run(run, token, "context.offloaded").await?;
+                        store.save_run(run, token, RunEventKind::ContextOffloaded).await?;
 						aidash_application::context::record_stage("offload", "applied");
                         timings::outcome("context_offload");
                         store.results_offloaded(run, &batch.ranges).await?;
@@ -2816,7 +2828,7 @@ impl<'a> Executor<'a> {
                         if !batch.ranges.is_empty() {
                             store.journal_context(run, token).await?;
                             run.context = plan.pruned.clone();
-                            store.save_run(run, token, "context.offloaded").await?;
+                            store.save_run(run, token, RunEventKind::ContextOffloaded).await?;
 							aidash_application::context::record_stage("offload", "applied");
                             timings::outcome("context_offload");
                             store.results_offloaded(run, &batch.ranges).await?;
@@ -2845,7 +2857,7 @@ impl<'a> Executor<'a> {
                             // Every exit of `summarize` settles its attempt first.
                             Err(Error::Context(_) | Error::SummaryExhausted(_) | Error::ContextOverflow) if forced => {
                                 run.context.offload_reads.release();
-                                store.save_run(run, token, "context.summary_skipped").await
+                                store.save_run(run, token, RunEventKind::ContextSummarySkipped).await
                             }
                             result => result.map_err(at_stage("compaction")).map_err(|error| remote_budget(guard, error)),
                         };
@@ -3167,7 +3179,7 @@ impl<'a> Executor<'a> {
 								.clone(),
 							..next_pending
 						});
-						store.save_run(run, token, "execution.message_received").await?;
+						store.save_run(run, token, RunEventKind::MessageReceived).await?;
 						return Ok(());
 					}
 					Inference::Interrupted(reason, error) => {
@@ -3207,7 +3219,7 @@ impl<'a> Executor<'a> {
 							}
 							recorded?;
 							run.context.exposure.fall_back();
-							return store.save_run(run, token, "exposure.fallback").await;
+							return store.save_run(run, token, RunEventKind::ExposureFallback).await;
 						}
 						// A failed record write never hides the inference error.
 						return Err(error.settled());
@@ -3367,9 +3379,15 @@ connection: None,
 					batch_end: None,
 					mcp: None,
 				}));
-				run.causes.current_wait = None;
 				record_provider_turn(run)?;
-				if let Err(error) = store.save_run(run, token, "model.completed").await {
+				if let Err(error) = store
+					.save_run(
+						run,
+						token,
+						aidash_domain::run_state::RunEventKind::ModelCompleted,
+					)
+					.await
+				{
 					run.context.accepted_page_images = previous_accepted_page_images;
 					return Err(error);
 				}
@@ -3462,7 +3480,7 @@ connection: None,
 					run.context = context.clone();
 
 					run.state = RunState::Thinking(next_pending);
-					store.save_run(run, token, "execution.message_received").await?;
+					store.save_run(run, token, RunEventKind::MessageReceived).await?;
 					return Ok(());
 				}
 				if !run.context.is_independent_reading()
@@ -3477,7 +3495,7 @@ connection: None,
 							run.state = if impossible { RunState::Failed(TerminalState {}) } else { RunState::Completed(TerminalState {}) };
 							run.end_from_completion(None);
 							run.context.goal_transcript = None;
-							return store.save_run(run, token, if impossible {"execution.failed"} else { "execution.completed" }).await;
+							return store.save_run(run, token, if impossible { RunEventKind::Failed } else { RunEventKind::Completed }).await;
 						}
 						Err(Error::Conflict(_)) | Err(Error::Domain(aidash_domain::Error::Conflict(_))) => {
 							run.state.tool_mut()?.finalizing = false;
@@ -3502,7 +3520,7 @@ connection: None,
 						run.step += 1;
 						run.state = RunState::Thinking(next_pending);
 						store
-							.save_run(run, token, "execution.media_observation_required")
+							.save_run(run, token, RunEventKind::MediaObservationRequired)
 							.await?;
 						return Ok(());
 					}
@@ -3526,7 +3544,7 @@ connection: None,
 						deferred_run_message_reads: pending.required_run_message_reads.clone(),
 						..Default::default()
 					});
-					store.save_run(run, token, "execution.media_deferred").await?;
+					store.save_run(run, token, RunEventKind::MediaDeferred).await?;
 					return Ok(());
 				}
 				let tools = self.environment.binding_resolver().tools(run).await?;
@@ -3570,7 +3588,7 @@ connection: None,
 					));
 					run.context = context.clone();
 					store
-						.save_run(run, token, "execution.message_read_required")
+						.save_run(run, token, RunEventKind::MessageReadRequired)
 						.await?;
 					return Ok(());
 				}
@@ -3587,7 +3605,7 @@ connection: None,
 					));
 					run.context = context.clone();
 					store
-						.save_run(run, token, "execution.message_read_required")
+						.save_run(run, token, RunEventKind::MessageReadRequired)
 						.await?;
 					return Ok(());
 				}
@@ -3608,7 +3626,7 @@ connection: None,
 						));
 						run.context = context.clone();
 						store
-							.save_run(run, token, "execution.message_summary_required")
+							.save_run(run, token, RunEventKind::MessageSummaryRequired)
 							.await?;
 						return Ok(());
 					}
@@ -3628,7 +3646,7 @@ connection: None,
 						));
 						run.context = context.clone();
 						store
-							.save_run(run, token, "execution.message_summary_required")
+							.save_run(run, token, RunEventKind::MessageSummaryRequired)
 							.await?;
 						return Ok(());
 					}
@@ -3667,7 +3685,7 @@ connection: None,
 						selected_media: pending_selected_media(run.state.tool()?),
 						..Default::default()
 					});
-					store.save_run(run, token, "execution.message_summarized").await?;
+					store.save_run(run, token, RunEventKind::MessageSummarized).await?;
 					return Ok(());
 				}
 				if !run_message_catchup && !result.tool_calls.is_empty() && informed_response {
@@ -3702,7 +3720,7 @@ connection: None,
 								selected_media: run.state.tool()?.deferred_selected_media.clone(),
 								..Default::default()
 							});
-							store.save_run(run, token, "execution.media_deferred").await?;
+							store.save_run(run, token, RunEventKind::MediaDeferred).await?;
 							return Ok(());
 						}
 						if run.context.is_independent_reading() {
@@ -3725,7 +3743,7 @@ connection: None,
 								cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 								resume: ResumeState::Thinking(ThinkingState::default()),
 							}));
-							store.save_run(run, token, "execution.waiting_for_handoff").await?;
+							store.save_run(run, token, RunEventKind::WaitingForHandoff).await?;
 							return Ok(());
 						}
 						let children = home.child_summary(run.task_id).await?;
@@ -3793,7 +3811,7 @@ connection: None,
 								run.context.push(ContextEvent::GoalFeedback { instruction });
 								run.step += 1;
 								run.state = RunState::Thinking(ThinkingState::default());
-								store.save_run(run, token, "execution.answer_invalid").await?;
+								store.save_run(run, token, RunEventKind::AnswerInvalid).await?;
 								return Ok(());
 							}
 						};
@@ -3811,7 +3829,7 @@ connection: None,
 							});
 							run.step += 1;
 							run.state = RunState::Thinking(ThinkingState::default());
-							store.save_run(run, token, "execution.held_work_notice").await?;
+							store.save_run(run, token, RunEventKind::HeldWorkNotice).await?;
 							return Ok(());
 						}
 						let task = home.task().await?;
@@ -3838,7 +3856,7 @@ connection: None,
 									cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 									resume: ResumeState::Thinking(ThinkingState::default()),
 								}));
-								store.save_run(run, token, "execution.waiting_for_team").await?;
+								store.save_run(run, token, RunEventKind::WaitingForTeam).await?;
 								return Ok(());
 							}
 							if !activity.not_started.is_empty() && !run.recovery.plan_not_started_told {
@@ -3852,7 +3870,7 @@ connection: None,
 								});
 								run.step += 1;
 								run.state = RunState::Thinking(ThinkingState::default());
-								store.save_run(run, token, "execution.plan_not_started_told").await?;
+								store.save_run(run, token, RunEventKind::PlanNotStartedTold).await?;
 								return Ok(());
 							}
 						}
@@ -3873,7 +3891,7 @@ connection: None,
 								});
 								run.step += 1;
 								run.state = RunState::Thinking(ThinkingState::default());
-								store.save_run(run, token, "execution.playbook_reasons_required").await?;
+								store.save_run(run, token, RunEventKind::PlaybookReasonsRequired).await?;
 								return Ok(());
 							}
 						}
@@ -3935,7 +3953,7 @@ connection: None,
 						if !store.begin_final_completion(run, token).await? {
 							run.state = RunState::Thinking(ThinkingState::default());
 
-							store.save_run(run, token, "execution.message_received").await?;
+							store.save_run(run, token, RunEventKind::MessageReceived).await?;
 							return Ok(());
 						}
 						// The final answer is a Model Turn without calls.
@@ -3994,10 +4012,10 @@ connection: None,
 						};
 						let event = if impossible {
 							run.state = RunState::Failed(TerminalState {});
-							"execution.failed"
+							RunEventKind::Failed
 						} else {
 							run.state = RunState::Completed(TerminalState {});
-							"execution.completed"
+							RunEventKind::Completed
 						};
 						run.end_from_completion(None);
 						run.context.goal_transcript = None;
@@ -4007,7 +4025,7 @@ connection: None,
 						let mut next = run.state.tool()?.deferred_reads.clone();
 						next.selected_media = pending_selected_media(run.state.tool()?);
 						run.state = RunState::Thinking(next);
-						store.save_run(run, token, "execution.thinking").await?;
+						store.save_run(run, token, RunEventKind::Thinking).await?;
 					}
 					return Ok(());
 				}
@@ -4307,7 +4325,7 @@ connection: None,
 									resume: Box::new(run.state.tool()?.clone()),
 								}));
 								store
-									.save_run(run, token, "execution.waiting_for_tool_approval")
+									.save_run(run, token, RunEventKind::WaitingForToolApproval)
 									.await?;
 								return Ok(());
 							}
@@ -4361,7 +4379,7 @@ connection: None,
 							resume: Box::new(run.state.tool()?.clone()),
 						}));
 						store
-							.save_run(run, token, "execution.waiting_for_tool_approval")
+							.save_run(run, token, RunEventKind::WaitingForToolApproval)
 							.await?;
 						return Ok(());
 					}
@@ -4401,7 +4419,7 @@ connection: None,
                         let request = home.human_request(run, "CONFIRMATION", &prompt, &format!("{key}:reconcile")).await?;
                         run.state = RunState::Waiting(Box::new(WaitingState::Reconciliation { request_id: request.id, key: key.clone(), resume: Box::new(run.state.tool()?.clone()) }));
                     }
-					store.save_run(run, token, "execution.waiting").await?;
+					store.save_run(run, token, RunEventKind::Waiting).await?;
 					return Ok(());
 				}
 				let unfinished_key = (invocation.status != "COMPLETED").then_some(key.as_str());
@@ -4437,7 +4455,7 @@ connection: None,
                         other => Self::tool_delivery_result(store, run, token, &key, DeliveredTool { name: &call.name, arguments: &call.arguments, index: cursor, replay_safe: contract.replay_safe() }, (other, note)).await?,
 					}
 				};
-				observe_tool_result(run, call, &mut output, fixable);
+				let repeat_observation = observe_tool_result(run, call, &mut output, fixable);
 				// PostgreSQL `jsonb` cannot store NUL; strip it before the
 				// invocation result, event and context are written (#1373).
 				aidash_domain::provider::strip_nul(&mut output);
@@ -4550,7 +4568,7 @@ connection: None,
 							resume: ResumeState::ToolCall(Box::new(run.state.tool()?.clone())),
 						}));
 						store
-							.save_run(run, token, "execution.waiting_for_thread")
+							.save_run(run, token, RunEventKind::WaitingForThread)
 							.await?;
 						return Ok(());
 					}
@@ -4581,7 +4599,7 @@ connection: None,
 						wake_at: chrono::Utc::now() + chrono::Duration::seconds(seconds),
 						resume: Box::new(run.state.tool()?.clone()),
 					}));
-					store.save_run(run, token, "execution.waiting_for_operation").await?;
+					store.save_run(run, token, RunEventKind::WaitingForOperation).await?;
 					return Ok(());
 				}
 				if let FrameworkResult::Wait(seconds) = framework && !resumed_operation {
@@ -4608,7 +4626,7 @@ connection: None,
 						cursor: run.recovery.thread_event_cursor.unwrap_or(0),
 						resume: ResumeState::ToolCall(Box::new(run.state.tool()?.clone())),
 					}));
-					store.save_run(run, token, "execution.waiting_for_thread").await?;
+					store.save_run(run, token, RunEventKind::WaitingForThread).await?;
 					return Ok(());
 				}
                 if contract.behavior.connection_request && let FrameworkResult::Human(request) = framework {
@@ -4623,7 +4641,7 @@ connection: None,
 							// The call runs again at once under the approval's own key.
 							approval::Judged::Allowed => {
 								run.state.tool_mut()?.approval = Some(approval_id);
-								store.save_run(run, token, "execution.approved_by_auto").await?;
+								store.save_run(run, token, RunEventKind::ApprovedByAuto).await?;
 								return Ok(());
 							}
 							approval::Judged::Blocked(reason) => {
@@ -4638,7 +4656,7 @@ connection: None,
 						approval: ApprovalRef::Capability { approval_id },
 						resume: Box::new(resume),
 					}));
-					store.save_run(run, token, "execution.waiting_for_approval").await?;
+					store.save_run(run, token, RunEventKind::WaitingForApproval).await?;
 					return Ok(());
 				}
 				// Load/Unload results are staged with the same save that records
@@ -4681,7 +4699,7 @@ connection: None,
 					output["allowance_wait_started_at_unix_ms"] = json!(chrono::Utc::now().timestamp_millis());
 					resume.wait_result = Some(output);
 					run.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance { resets_at, resume }));
-					store.save_run(run, token, "execution.waiting_for_external_agent_allowance").await?;
+					store.save_run(run, token, RunEventKind::WaitingForExternalAgentAllowance).await?;
 					return Ok(());
 				}
 				let window = run.state.tool()?.request_window;
@@ -4737,7 +4755,8 @@ connection: None,
 					json!({"run_id":run.id,"call":call,"result":context.history.last().expect("just appended tool result").durable_event()["result"]}),
 				)
 				.await?;
-				self.save_tool_result(run, token, window, first).await?;
+				self.save_tool_result(run, token, window, first, repeat_observation)
+					.await?;
 				Ok(())
 			})
 			.await?,
@@ -4753,7 +4772,7 @@ connection: None,
 						// A remote scheduler polls Home; an unanswered continuation
 						// remains waiting and advances the next polling deadline.
 						run.recovery.home_poll.observe(false);
-						store.save_run(run, token, "execution.waiting").await?;
+						store.save_run(run, token, RunEventKind::Waiting).await?;
 						return Ok(());
 					}
 					run.recovery.home_poll.observe(true);
@@ -4762,7 +4781,7 @@ connection: None,
 					{
 						if *answer_by > chrono::Utc::now() {
 							// Woken by a clock that runs ahead of this one.
-							store.save_run(run, token, "execution.waiting").await?;
+							store.save_run(run, token, RunEventKind::Waiting).await?;
 							return Ok(());
 						}
 						h = if h.kind == aidash_domain::oauth_connections::CONNECTION_REQUEST_KIND {
@@ -4896,7 +4915,7 @@ connection: None,
                                     cursor,
                                     resume,
                                 }));
-                                store.save_run(run, token, "execution.waiting_for_team").await?;
+                                store.save_run(run, token, RunEventKind::WaitingForTeam).await?;
                                 return Ok(());
                             }
                             if !person_only {
@@ -4914,7 +4933,7 @@ connection: None,
 								}
 								run.recovery.thread_event_cursor = Some(latest);
 								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
-								store.save_run(run,token,"execution.waiting_for_handoff").await?;
+								store.save_run(run,token,RunEventKind::WaitingForHandoff).await?;
 								return Ok(());
 							}
 							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
@@ -4934,7 +4953,7 @@ connection: None,
 						if !input && events.is_empty() && !remote_changed && chrono::Utc::now() < wake_at {
 							if let Some(summary) = remote { run.recovery.remote_task_fingerprint = Some(summary.fingerprint()); }
 							run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at, cursor, resume }));
-							store.save_run(run, token, "execution.waiting_for_thread").await?;
+							store.save_run(run, token, RunEventKind::WaitingForThread).await?;
 							return Ok(());
 						}
 						// One read of the children serves the ceiling check and the wake result.
@@ -4956,7 +4975,7 @@ connection: None,
 									cursor,
 									resume,
 								}));
-								store.save_run(run, token, "execution.waiting_for_thread").await?;
+								store.save_run(run, token, RunEventKind::WaitingForThread).await?;
 								return Ok(());
 							}
 						}
@@ -5005,9 +5024,32 @@ connection: None,
 						run.recovery.home_poll.observe(true);
 						resume.into_state()
 					}
-					WaitingState::Outage { service, resume, .. } => {
-						crate::recovery::restore_outage_wait(run, &service);
-						resume.into_state()
+					WaitingState::Outage {
+						service,
+						started_at,
+						wake_at,
+						cadence,
+						cause,
+						asked,
+						resume,
+					} => {
+						let mut slot = aidash_domain::run_state::RunSlot::from_run(run);
+						slot.state = RunState::Waiting(Box::new(WaitingState::Outage {
+							service,
+							started_at,
+							wake_at,
+							cadence,
+							cause,
+							asked,
+							resume,
+						}));
+						let transition = aidash_domain::run_state::machine::next(
+							slot,
+							aidash_domain::run_state::RunEvent::OutageWake,
+							chrono::Utc::now(),
+						)?;
+						transition.slot.apply_to_run(run);
+						run.state.clone()
 					}
 					WaitingState::Timer { resume, .. } | WaitingState::Human { resume, .. } => {
 						resume.into_state()
@@ -5087,13 +5129,13 @@ connection: None,
 					}
 					WaitingState::Approval { resume, .. }
 					| WaitingState::Reconciliation { resume, .. } => RunState::ToolCall(resume),
-					WaitingState::FailureDelivery { .. } => {
+					WaitingState::FailureDelivery { .. } | WaitingState::Settle { .. } => {
 						return Err(Error::Invalid(
-							"failure delivery requires terminal handling".into(),
+							"ending run requires terminal or Card Writer handling".into(),
 						));
 					}
 				};
-				store.save_run(run, token, if outage_resume { "execution.outage_resumed" } else { "execution.resumed" }).await?;
+				store.save_run(run, token, if outage_resume { RunEventKind::OutageResumed } else { RunEventKind::Resumed }).await?;
 				if let Some((elapsed, product, model, reason)) = allowance_wait {
 					metrics::histogram!("aidash_external_agent_allowance_wait_seconds",
 						"product" => product, "model" => model, "reason" => reason)

@@ -96,7 +96,12 @@ impl ExecutionRecoveryStore for RecoveryRepository {
 			.map(Some)
 			.map_err(Into::into)
 	}
-	async fn save(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		self.store
 			.save_run(&worker::claimed(), run, token, event)
 			.await

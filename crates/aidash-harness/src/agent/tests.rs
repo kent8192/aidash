@@ -478,33 +478,42 @@ impl ExecutionStore for Backend {
 		})
 	}
 	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.estimate_pinned")
-			.await?;
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::EstimatePinned,
+		)
+		.await?;
 		// Native persistence returns the saved projection, whose Research
 		// history contains immutable references rather than provider payloads.
 		*run = serde_json::from_value(serde_json::to_value(&*run)?)?;
 		Ok(())
 	}
-	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
+	async fn save_run(
+		&self,
+		run: &Run,
+		token: Uuid,
+		event: aidash_domain::run_state::RunEventKind,
+	) -> Result<()> {
 		assert_eq!(token, self.0.token);
 		if self
 			.0
 			.failing_save
 			.lock()
 			.unwrap()
-			.take_if(|kind| *kind == event)
+			.take_if(|kind| *kind == event.as_str())
 			.is_some()
 		{
 			return Err(Error::Unavailable("save failed".into()));
 		}
-		if event == "model.completed" {
+		if event == aidash_domain::run_state::RunEventKind::ModelCompleted {
 			// The store closes the pending attempt as accepted in the same transaction.
 			let mut attempts = self.0.attempts.lock().unwrap();
 			if let Some((_, outcomes)) = attempts.iter_mut().rfind(|(_, o)| o.is_empty()) {
 				outcomes.push(ProgressOutcome::Accepted);
 			}
 		}
-		self.persist(run, event, None)
+		self.persist(run, event.as_str(), None)
 	}
 	async fn start_inference(
 		&self,
@@ -701,8 +710,12 @@ impl ExecutionStore for Backend {
 				invocations.remove(key);
 			}
 		}
-		self.save_run(run, token, "execution.connection_refused")
-			.await
+		self.save_run(
+			run,
+			token,
+			aidash_domain::run_state::RunEventKind::ConnectionRefused,
+		)
+		.await
 	}
 	async fn finish_tool_result(
 		&self,
@@ -3689,7 +3702,7 @@ async fn long_context_preserves_the_newest_tool_result_when_it_fits(
 	let token = fixture.backend.0.token;
 	let window = fixture.run.state.tool().unwrap().request_window;
 	Executor::new(&fixture.backend)
-		.save_tool_result(&mut fixture.run, token, window, latest.seq)
+		.save_tool_result(&mut fixture.run, token, window, latest.seq, None)
 		.await
 		.unwrap();
 	assert!(
@@ -8881,15 +8894,99 @@ async fn recovered_step_emits_count_and_resets_it_only_when_the_step_ends(mut fi
 	// keeps it, so a crash after that checkpoint still reaches the bound.
 	assert_eq!(fixture.run.recovery.lease_recoveries, 2);
 	let writes = fixture.backend.0.writes.lock().unwrap();
+	let kind_of = |name: &str| {
+		use aidash_domain::run_state::RunEventKind::*;
+		[
+			Started,
+			Thinking,
+			ModelCompleted,
+			ToolRecorded,
+			RepeatPaused,
+			MessageReceived,
+			MessageReadRequired,
+			MessageSummaryRequired,
+			MessageSummarized,
+			MediaObservationRequired,
+			MediaDeferred,
+			IndependentReadingRequired,
+			ContextOverflow,
+			ContextOffloaded,
+			ContextSummarySkipped,
+			ContextCompacted,
+			ContextSummaryRevoked,
+			ExposureFallback,
+			AnswerInvalid,
+			GoalChanged,
+			GoalNotYet,
+			GoalWaiting,
+			HeldWorkNotice,
+			PlanNotStartedTold,
+			PlaybookReasonsRequired,
+			UnassignedTasksTold,
+			UnassignedTasksAbandoned,
+			ApprovedByAuto,
+			ReadDeferred,
+			SkillReadDeferred,
+			JournalReadDeferred,
+			DescriptionDeferred,
+			SearchDeferred,
+			ObservationDeferred,
+			SourcesObserved,
+			SemanticDegraded,
+			SemanticRecovered,
+			EstimatePinned,
+			PluginToolsPinned,
+			McpCheckpoint,
+			MemoryNotice,
+			Waiting,
+			WaitingForHandoff,
+			WaitingForTeam,
+			WaitingForThread,
+			WaitingForOperation,
+			WaitingForApproval,
+			WaitingForToolApproval,
+			WaitingForExternalAgentAllowance,
+			ConnectionWaiting,
+			ConnectionRefused,
+			McpWaiting,
+			SettleWaiting,
+			Resumed,
+			OutageResumed,
+			Recovered,
+			Retrying,
+			SemanticRetrying,
+			DeciderRetrying,
+			NodeRetrying,
+			OutageWaiting,
+			FailurePending,
+			FailureDeferredForConnection,
+			AuthorizationBlocked,
+			BudgetExhausted,
+			MediaRouteBlocked,
+			ServiceUnavailable,
+			PlanAllowanceExhausted,
+			NodeUnreachable,
+			SemanticBlocked,
+			ContextBlocked,
+			Completed,
+			Failed,
+			Cancelled,
+			Reconciled,
+		]
+		.into_iter()
+		.find(|kind| kind.as_str() == name)
+		.unwrap_or_else(|| panic!("unknown event {name}"))
+	};
 	assert!(
 		writes
 			.iter()
-			.any(|(kind, _)| !aidash_domain::run_state::persistence::retains_lease(kind))
+			.any(|(kind, _)| !kind_of(kind).retains_lease())
 	);
 	for (kind, run) in writes.iter() {
+		let event = kind_of(kind);
 		let stored =
-			run.worker_snapshot(kind).unwrap().pending["recovery"]["lease_recoveries"].clone();
-		if aidash_domain::run_state::persistence::retains_lease(kind) {
+			run.worker_snapshot(event).unwrap().pending["recovery"]["lease_recoveries"].clone();
+		if event.retains_lease() {
 			assert_eq!(stored, 2, "{kind}");
 		} else {
 			assert_eq!(stored, Value::Null, "{kind}");
@@ -8954,7 +9051,7 @@ async fn intake_keeps_parallel_results_in_the_journal_before_offloading(mut fixt
 	let original = fixture.run.context.history.clone();
 	let token = fixture.backend.0.token;
 	Executor::new(&fixture.backend)
-		.save_tool_result(&mut fixture.run, token, 1000, 1)
+		.save_tool_result(&mut fixture.run, token, 1000, 1, None)
 		.await
 		.unwrap();
 	let saved = fixture
@@ -9448,16 +9545,32 @@ fn only_trusted_consecutive_agent_refusals_cause_a_repeat_pause(mut fixture: Fix
 	let error = json!({"error":"offset must be positive"});
 	for trusted in [true, false, true] {
 		let mut output = error.clone();
-		observe_tool_result(run, &call, &mut output, trusted);
+		assert!(observe_tool_result(run, &call, &mut output, trusted).is_none());
 		assert!(output.get("warning").is_none());
 	}
 	let mut second = error.clone();
-	observe_tool_result(run, &call, &mut second, true);
+	assert!(observe_tool_result(run, &call, &mut second, true).is_none());
 	assert!(second.get("warning").is_some());
 	assert_eq!(run.control, RunControl::Active);
-	observe_tool_result(run, &call, &mut error.clone(), true);
-	assert_eq!(run.control, RunControl::Paused);
-	let wait = run.causes.current_wait.as_ref().unwrap();
+	let observation = observe_tool_result(run, &call, &mut error.clone(), true)
+		.expect("third refusal emits RepeatRefusalLimit observation");
+	assert_eq!(
+		run.control,
+		RunControl::Active,
+		"harness observation does not mutate Run control directly"
+	);
+	let transition = aidash_domain::run_state::machine::next(
+		aidash_domain::run_state::RunSlot::from_run(run),
+		aidash_domain::run_state::RunEvent::Observed(observation),
+		chrono::Utc::now(),
+	)
+	.unwrap();
+	assert_eq!(transition.slot.control, RunControl::Paused);
+	assert_eq!(
+		transition.effects.event_kind,
+		aidash_domain::run_state::RunEventKind::RepeatPaused
+	);
+	let wait = transition.slot.causes.current_wait.as_ref().unwrap();
 	assert_eq!(wait.kind, aidash_domain::run_state::WaitKind::Person);
 	assert!(wait.detail.contains("Repeat Pause"));
 }
