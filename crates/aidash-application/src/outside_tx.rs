@@ -64,37 +64,117 @@ pub struct OutsideTx {
 	poisoned: Option<&'static str>,
 }
 
-struct PoisonOnDrop<'a> {
+/// Keeps an execution owner's disposal fences alive across sequential
+/// [`OutsideTx::with_root`] calls and releases owner-scoped fences when the
+/// owner tears down.
+pub struct OwnerScope {
+	owner: tracking::Owner,
+	_not_sync: PhantomData<Cell<()>>,
+}
+
+impl Drop for OwnerScope {
+	fn drop(&mut self) {
+		tracking::leave_owner(self.owner);
+	}
+}
+
+/// Attests to one in-flight physical disposal for an [`OutsideTx`] owner.
+///
+/// While activated and alive, the owner cannot issue a new root or dispatch.
+/// Dropping it after physical disposal completes removes the fence (and the
+/// registry entry once no fences or owner-scoped poisons remain).
+pub struct DisposalFence {
+	owner: tracking::Owner,
+	operation: &'static str,
+	active: bool,
+}
+
+impl DisposalFence {
+	/// Activate this fence for its owner. Idempotent when already active.
+	pub fn activate(&mut self) {
+		if !self.active {
+			self.active = true;
+			tracking::add_disposal(self.owner, self.operation);
+		}
+	}
+
+	/// Confirm physical disposal completed and release this fence.
+	pub fn confirm(self) {
+		drop(self);
+	}
+
+	/// Convert an active disposal fence into an owner-scoped fence when the
+	/// underlying physical channel closed without confirmation. Clears on
+	/// [`OwnerScope`] teardown so the registry stays bounded.
+	pub fn transfer_to_owner(mut self) {
+		if self.active {
+			self.active = false;
+			tracking::transfer_disposal_to_owner(self.owner, self.operation);
+		}
+	}
+}
+
+impl Drop for DisposalFence {
+	fn drop(&mut self) {
+		if self.active {
+			self.active = false;
+			tracking::remove_disposal(self.owner);
+		}
+	}
+}
+
+struct OwnerPoll<F> {
+	owner: tracking::Owner,
+	_scope: OwnerScope,
+	future: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for OwnerPoll<F> {
+	type Output = F::Output;
+
+	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+		assert_eq!(self.owner, tracking::current(), "OutsideTx crossed tasks");
+		self.future.as_mut().poll(cx)
+	}
+}
+
+struct PoisonOnDrop<'a, F: FnOnce() -> bool> {
 	owner: tracking::Owner,
 	poisoned: &'a mut Option<&'static str>,
 	operation: &'static str,
+	fence_owner: Option<F>,
 	armed: bool,
 }
 
-impl<'a> PoisonOnDrop<'a> {
+impl<'a, F: FnOnce() -> bool> PoisonOnDrop<'a, F> {
 	fn new(
 		owner: tracking::Owner,
 		poisoned: &'a mut Option<&'static str>,
 		operation: &'static str,
+		fence_owner: F,
 	) -> Self {
 		Self {
 			owner,
 			poisoned,
 			operation,
+			fence_owner: Some(fence_owner),
 			armed: true,
 		}
 	}
 
 	fn disarm(&mut self) {
 		self.armed = false;
+		self.fence_owner = None;
 	}
 }
 
-impl Drop for PoisonOnDrop<'_> {
+impl<F: FnOnce() -> bool> Drop for PoisonOnDrop<'_, F> {
 	fn drop(&mut self) {
 		if self.armed {
 			*self.poisoned = Some(self.operation);
-			tracking::poison(self.owner, self.operation);
+			if self.fence_owner.take().is_some_and(|check| check()) {
+				tracking::poison_owner(self.owner, self.operation);
+			}
 		}
 	}
 }
@@ -114,6 +194,38 @@ impl<F: Future> Future for ExclusivePoll<F> {
 }
 
 impl OutsideTx {
+	/// Establish an owner lifetime guard that keeps unconfirmed-disposal fences
+	/// across sequential roots and cleans up owner-scoped fences on teardown.
+	pub fn owner_scope() -> OwnerScope {
+		let owner = tracking::enter_owner();
+		OwnerScope {
+			owner,
+			_not_sync: PhantomData,
+		}
+	}
+
+	/// Run `work` inside an owner lifetime scope bound to the current task or
+	/// thread. Moving the suspended future onto another task panics on resume.
+	pub async fn with_owner<T>(work: impl Future<Output = T>) -> T {
+		let scope = Self::owner_scope();
+		let owner = scope.owner;
+		OwnerPoll {
+			owner,
+			_scope: scope,
+			future: Box::pin(work),
+		}
+		.await
+	}
+
+	/// Create an inactive disposal fence bound to this root's owner.
+	pub fn disposal_fence(&self, operation: &'static str) -> DisposalFence {
+		DisposalFence {
+			owner: self.owner,
+			operation,
+			active: false,
+		}
+	}
+
 	/// Only task execution roots may issue a loan. Supply the backend's
 	/// strict open-transaction check, including at root issuance.
 	pub async fn with_root<T>(
@@ -142,22 +254,35 @@ impl OutsideTx {
 	}
 
 	/// Hold the loan through the entire operation, including cleanup.
-	/// Dropping or unwinding before completion poisons this task.
+	/// Dropping or unwinding before completion poisons this owner.
 	pub async fn exclusive<T>(&mut self, work: impl AsyncFnOnce() -> T) -> T {
 		self.exclusive_disposing("exclusive operation", async || (work().await, true))
 			.await
 	}
 
-	/// Hold the loan for a named operation and keep this task poisoned if the
+	/// Hold the loan for a named operation and keep this owner poisoned if the
 	/// future is dropped, unwinds, or fails to confirm disposal (`false`).
 	pub async fn exclusive_disposing<T>(
 		&mut self,
 		operation: &'static str,
 		work: impl AsyncFnOnce() -> (T, bool),
 	) -> T {
+		self.exclusive_disposing_checked(operation, || true, work)
+			.await
+	}
+
+	/// Hold the loan for a named operation, consulting `should_fence_owner` on
+	/// unconfirmed disposal so backends that transferred an active
+	/// [`DisposalFence`] rely on that fence instead of outliving cleanup.
+	pub async fn exclusive_disposing_checked<T>(
+		&mut self,
+		operation: &'static str,
+		should_fence_owner: impl FnOnce() -> bool,
+		work: impl AsyncFnOnce() -> (T, bool),
+	) -> T {
 		self.assert_current_task(operation);
 		let owner = self.owner;
-		let mut guard = PoisonOnDrop::new(owner, &mut self.poisoned, operation);
+		let mut guard = PoisonOnDrop::new(owner, &mut self.poisoned, operation, should_fence_owner);
 		let (output, disposed) = ExclusivePoll {
 			owner,
 			future: Box::pin(work()),
@@ -186,34 +311,141 @@ mod tracking {
 			.unwrap_or_else(|| Owner::Thread(std::thread::current().id()))
 	}
 
+	#[derive(Debug)]
+	struct PoisonEntry {
+		operation: &'static str,
+		disposals: usize,
+		owner_fenced: bool,
+	}
+
 	// Task locals alone miss sibling futures polled by the same task. Keep
-	// unconfirmed-disposal fences past Root::drop so a later root on the same
-	// task cannot clear an in-flight rollback fence.
+	// unconfirmed-disposal fences past Root::drop until either every active
+	// DisposalFence completes or the enclosing OwnerScope tears down.
 	#[derive(Default)]
 	struct State {
 		active: HashSet<Owner>,
-		poisoned: HashMap<Owner, &'static str>,
+		owner_scopes: HashMap<Owner, usize>,
+		poisoned: HashMap<Owner, PoisonEntry>,
 	}
 
 	static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 
-	pub(super) fn poison(owner: Owner, operation: &'static str) {
+	fn lock() -> std::sync::MutexGuard<'static, State> {
 		STATE
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	pub(super) fn enter_owner() -> Owner {
+		let owner = current();
+		*lock().owner_scopes.entry(owner).or_default() += 1;
+		owner
+	}
+
+	pub(super) fn leave_owner(owner: Owner) {
+		let mut state = lock();
+		let Some(count) = state.owner_scopes.get_mut(&owner) else {
+			return;
+		};
+		*count -= 1;
+		if *count == 0 {
+			state.owner_scopes.remove(&owner);
+			if let Some(entry) = state.poisoned.get_mut(&owner) {
+				entry.owner_fenced = false;
+				if entry.disposals == 0 {
+					state.poisoned.remove(&owner);
+				}
+			}
+		}
+	}
+
+	pub(super) fn poison_owner(owner: Owner, operation: &'static str) {
+		let mut state = lock();
+		if state.owner_scopes.get(&owner).copied().unwrap_or(0) == 0 {
+			return;
+		}
+		state
 			.poisoned
 			.entry(owner)
-			.or_insert(operation);
+			.and_modify(|entry| entry.owner_fenced = true)
+			.or_insert(PoisonEntry {
+				operation,
+				disposals: 0,
+				owner_fenced: true,
+			});
+	}
+
+	pub(super) fn add_disposal(owner: Owner, operation: &'static str) {
+		let mut state = lock();
+		state
+			.poisoned
+			.entry(owner)
+			.and_modify(|entry| entry.disposals += 1)
+			.or_insert(PoisonEntry {
+				operation,
+				disposals: 1,
+				owner_fenced: false,
+			});
+	}
+
+	pub(super) fn remove_disposal(owner: Owner) {
+		let mut state = lock();
+		if let Some(entry) = state.poisoned.get_mut(&owner) {
+			entry.disposals = entry.disposals.saturating_sub(1);
+			if entry.disposals == 0 && !entry.owner_fenced {
+				state.poisoned.remove(&owner);
+			}
+		}
+	}
+
+	pub(super) fn transfer_disposal_to_owner(owner: Owner, operation: &'static str) {
+		let mut state = lock();
+		let has_owner = state.owner_scopes.get(&owner).copied().unwrap_or(0) > 0;
+		if let Some(entry) = state.poisoned.get_mut(&owner) {
+			entry.disposals = entry.disposals.saturating_sub(1);
+			if has_owner {
+				entry.owner_fenced = true;
+			}
+			if entry.disposals == 0 && !entry.owner_fenced {
+				state.poisoned.remove(&owner);
+			}
+		} else if has_owner {
+			state.poisoned.insert(
+				owner,
+				PoisonEntry {
+					operation,
+					disposals: 0,
+					owner_fenced: true,
+				},
+			);
+		}
+	}
+
+	#[cfg(test)]
+	pub(super) fn is_poisoned(owner: Owner) -> bool {
+		lock().poisoned.contains_key(&owner)
+	}
+
+	#[cfg(test)]
+	pub(super) fn has_owner_scope(owner: Owner) -> bool {
+		lock().owner_scopes.contains_key(&owner)
+	}
+
+	#[cfg(test)]
+	pub(super) fn is_active(owner: Owner) -> bool {
+		lock().active.contains(&owner)
 	}
 
 	pub(super) struct Root(pub(super) Owner);
 	impl Root {
 		pub(super) fn enter() -> Self {
 			let owner = current();
-			let mut state = STATE
-				.lock()
-				.unwrap_or_else(std::sync::PoisonError::into_inner);
-			if let Some(prior) = state.poisoned.get(&owner).copied() {
+			let mut state = lock();
+			assert!(
+				state.owner_scopes.get(&owner).copied().unwrap_or(0) > 0,
+				"OutsideTx::with_root requires an active OutsideTx::with_owner or owner_scope"
+			);
+			if let Some(prior) = state.poisoned.get(&owner).map(|entry| entry.operation) {
 				panic!("OutsideTx cannot issue root after unconfirmed disposal of {prior}");
 			}
 			let inserted = state.active.insert(owner);
@@ -223,11 +455,7 @@ mod tracking {
 	}
 	impl Drop for Root {
 		fn drop(&mut self) {
-			STATE
-				.lock()
-				.unwrap_or_else(std::sync::PoisonError::into_inner)
-				.active
-				.remove(&self.0);
+			lock().active.remove(&self.0);
 		}
 	}
 }
@@ -246,39 +474,46 @@ mod tests {
 
 	#[tokio::test]
 	async fn a_cancelled_or_panicking_root_releases_issuance() {
-		let pending = OutsideTx::with_root(|_| {}, async |_| std::future::pending::<()>().await);
-		let mut first = Box::pin(pending);
-		assert!(futures_util::poll!(&mut first).is_pending());
-		let sibling = OutsideTx::with_root(|_| {}, async |_| {});
-		assert!(AssertUnwindSafe(sibling).catch_unwind().await.is_err());
-		drop(first);
+		OutsideTx::with_owner(async {
+			let pending =
+				OutsideTx::with_root(|_| {}, async |_| std::future::pending::<()>().await);
+			let mut first = Box::pin(pending);
+			assert!(futures_util::poll!(&mut first).is_pending());
+			let sibling = OutsideTx::with_root(|_| {}, async |_| {});
+			assert!(AssertUnwindSafe(sibling).catch_unwind().await.is_err());
+			drop(first);
 
-		let nested = OutsideTx::with_root(
-			|_| {},
-			async |_| {
-				OutsideTx::with_root(|_| {}, async |_| {}).await;
-			},
-		);
-		assert!(AssertUnwindSafe(nested).catch_unwind().await.is_err());
-		OutsideTx::with_root(|_| {}, async |_| {}).await;
+			let nested = OutsideTx::with_root(
+				|_| {},
+				async |_| {
+					OutsideTx::with_root(|_| {}, async |_| {}).await;
+				},
+			);
+			assert!(AssertUnwindSafe(nested).catch_unwind().await.is_err());
+			OutsideTx::with_root(|_| {}, async |_| {}).await;
+		})
+		.await;
 	}
 
 	#[tokio::test]
 	async fn a_suspended_loan_cannot_resume_dispatch_on_another_task() {
 		let (send, receive) = tokio::sync::oneshot::channel();
-		let mut root = Box::pin(OutsideTx::with_root(
-			|_| {},
-			async move |token| {
-				receive.await.unwrap();
-				token.exclusive(async || {}).await;
-			},
-		));
+		let mut root = Box::pin(OutsideTx::with_owner(async move {
+			OutsideTx::with_root(
+				|_| {},
+				async move |token| {
+					receive.await.unwrap();
+					token.exclusive(async || {}).await;
+				},
+			)
+			.await;
+		}));
 		assert!(futures_util::poll!(&mut root).is_pending());
 		send.send(()).unwrap();
 		let error = tokio::spawn(root).await.unwrap_err().into_panic();
 		let message = error.downcast::<String>().unwrap();
 		assert!(message.contains("OutsideTx crossed tasks"));
-		OutsideTx::with_root(|_| {}, async |_| {}).await;
+		OutsideTx::with_owner(OutsideTx::with_root(|_| {}, async |_| {})).await;
 	}
 
 	#[tokio::test]
@@ -289,7 +524,7 @@ mod tests {
 		}
 
 		// Resuming on the same task rechecks ownership without rerunning `check`.
-		tokio::spawn(async {
+		tokio::spawn(OutsideTx::with_owner(async {
 			CHECK_CALLS.store(0, Ordering::SeqCst);
 			let (send, receive) = tokio::sync::oneshot::channel();
 			let mut root = Box::pin(OutsideTx::with_root(count_check, async move |token| {
@@ -305,7 +540,7 @@ mod tests {
 			send.send(()).unwrap();
 			root.await;
 			assert_eq!(CHECK_CALLS.load(Ordering::SeqCst), 2);
-		})
+		}))
 		.await
 		.unwrap();
 
@@ -315,18 +550,21 @@ mod tests {
 		let resumed_flag = resumed_on_other.clone();
 		let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
 		let (send, receive) = tokio::sync::oneshot::channel();
-		let mut root = Box::pin(OutsideTx::with_root(
-			|_| {},
-			async move |token| {
-				token
-					.exclusive(async move || {
-						entered_tx.send(()).unwrap();
-						receive.await.unwrap();
-						resumed_flag.store(true, Ordering::SeqCst);
-					})
-					.await;
-			},
-		));
+		let mut root = Box::pin(OutsideTx::with_owner(async move {
+			OutsideTx::with_root(
+				|_| {},
+				async move |token| {
+					token
+						.exclusive(async move || {
+							entered_tx.send(()).unwrap();
+							receive.await.unwrap();
+							resumed_flag.store(true, Ordering::SeqCst);
+						})
+						.await;
+				},
+			)
+			.await;
+		}));
 		tokio::select! {
 			() = &mut root => panic!("root completed before suspension"),
 			result = entered_rx => result.unwrap(),
@@ -340,7 +578,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn cancelled_unconfirmed_or_panicking_exclusive_poisons_the_task_across_roots() {
-		tokio::spawn(async {
+		tokio::spawn(OutsideTx::with_owner(async {
 			OutsideTx::with_root(
 				|_| {},
 				async |token| {
@@ -380,11 +618,11 @@ mod tests {
 			let message = error.downcast::<String>().unwrap();
 			assert!(message.contains("unconfirmed disposal of test scope"));
 			assert!(!ran.load(Ordering::SeqCst));
-		})
+		}))
 		.await
 		.unwrap();
 
-		tokio::spawn(async {
+		tokio::spawn(OutsideTx::with_owner(async {
 			OutsideTx::with_root(
 				|_| {},
 				async |token| {
@@ -400,11 +638,11 @@ mod tests {
 				},
 			)
 			.await;
-		})
+		}))
 		.await
 		.unwrap();
 
-		tokio::spawn(async {
+		tokio::spawn(OutsideTx::with_owner(async {
 			OutsideTx::with_root(
 				|_| {},
 				async |token| {
@@ -423,8 +661,127 @@ mod tests {
 				},
 			)
 			.await;
-		})
+		}))
 		.await
 		.unwrap();
+	}
+
+	#[tokio::test]
+	async fn repeated_cancelled_tasks_clean_up_owner_and_poison_registries() {
+		let mut owners = Vec::new();
+		for _ in 0..32 {
+			let owner = tokio::spawn(OutsideTx::with_owner(async {
+				let owner = tracking::current();
+				OutsideTx::with_root(
+					|_| {},
+					async |token| {
+						let mut op =
+							Box::pin(token.exclusive_disposing("loop scope", async || {
+								std::future::pending::<()>().await;
+								((), true)
+							}));
+						assert!(futures_util::poll!(&mut op).is_pending());
+						drop(op);
+					},
+				)
+				.await;
+				// Still fenced while the owning scope lives.
+				assert!(tracking::is_poisoned(owner));
+				let next = AssertUnwindSafe(OutsideTx::with_root(|_| {}, async |_| {}))
+					.catch_unwind()
+					.await;
+				assert!(next.is_err());
+				owner
+			}))
+			.await
+			.unwrap();
+			owners.push(owner);
+		}
+		for owner in owners {
+			assert!(!tracking::is_poisoned(owner));
+			assert!(!tracking::has_owner_scope(owner));
+			assert!(!tracking::is_active(owner));
+		}
+	}
+
+	#[test]
+	fn thread_owner_scope_cleans_up_after_cancellation() {
+		let handle = std::thread::spawn(|| {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.build()
+				.unwrap();
+			let owner = tracking::current();
+			{
+				let _scope = OutsideTx::owner_scope();
+				runtime.block_on(async {
+					OutsideTx::with_root(
+						|_| {},
+						async |token| {
+							let mut op =
+								Box::pin(token.exclusive_disposing("thread scope", async || {
+									std::future::pending::<()>().await;
+									((), true)
+								}));
+							assert!(futures_util::poll!(&mut op).is_pending());
+							drop(op);
+						},
+					)
+					.await;
+					assert!(tracking::is_poisoned(owner));
+					let next = AssertUnwindSafe(OutsideTx::with_root(|_| {}, async |_| {}))
+						.catch_unwind()
+						.await;
+					assert!(next.is_err());
+				});
+			}
+			assert!(!tracking::is_poisoned(owner));
+			assert!(!tracking::has_owner_scope(owner));
+			// A later unrelated owner on the same thread succeeds.
+			let _scope = OutsideTx::owner_scope();
+			runtime.block_on(OutsideTx::with_root(|_| {}, async |_| {}));
+		});
+		handle.join().unwrap();
+	}
+
+	#[tokio::test]
+	async fn multiple_disposal_fences_keep_owner_fenced_until_all_complete() {
+		tokio::spawn(OutsideTx::with_owner(async {
+			let owner = tracking::current();
+			let (mut first, mut second) = OutsideTx::with_root(
+				|_| {},
+				async |token| {
+					(
+						token.disposal_fence("first"),
+						token.disposal_fence("second"),
+					)
+				},
+			)
+			.await;
+			first.activate();
+			second.activate();
+			assert!(tracking::is_poisoned(owner));
+
+			first.confirm();
+			assert!(tracking::is_poisoned(owner));
+			let blocked = AssertUnwindSafe(OutsideTx::with_root(|_| {}, async |_| {}))
+				.catch_unwind()
+				.await;
+			assert!(blocked.is_err());
+
+			second.confirm();
+			assert!(!tracking::is_poisoned(owner));
+			OutsideTx::with_root(|_| {}, async |_| {}).await;
+		}))
+		.await
+		.unwrap();
+	}
+
+	#[test]
+	#[should_panic(expected = "requires an active OutsideTx::with_owner")]
+	fn root_without_owner_scope_is_rejected() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.build()
+			.unwrap();
+		runtime.block_on(OutsideTx::with_root(|_| {}, async |_| {}));
 	}
 }
