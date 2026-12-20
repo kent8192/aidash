@@ -168,7 +168,7 @@ fn access() -> Access {
 		tenant: "acme".into(),
 		subject: "alice".into(),
 	};
-	let snapshot = Snapshot {
+	let snapshot = PolicySnapshot {
 		revision: 1,
 		bundle: serde_json::from_value(json!({
 			"tenant":"acme", "subjects":{"alice":{"kind":"user"}},
