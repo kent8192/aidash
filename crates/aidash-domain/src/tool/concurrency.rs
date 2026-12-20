@@ -4,7 +4,7 @@
 use super::{Continuation, ToolBehavior, ToolEffect};
 use crate::capabilities::{
 	files::{FileRead, FileSearch, Representation},
-	skills::{SkillList, SkillLoad},
+	skills::{SkillList, SkillLoadCall},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -184,7 +184,7 @@ pub fn core_call(operation: &str, input: &Value, ceilings: ReadCeilings) -> Opti
 			})
 		}
 		"skill_load" => {
-			SkillLoad::deserialize(input).ok()?;
+			SkillLoadCall::deserialize(input).ok()?;
 			// Loading rewrites the pinned record's loaded markers, and its
 			// transaction locks the Working Area row exclusively, so it also
 			// excludes file reads of the same Run.

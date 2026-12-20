@@ -1,5 +1,8 @@
 //! Optional evidence never shares the settlement transaction or changes admission.
 use super::*;
+use aidash_domain::capabilities::skills::{SkillLoadCall, SkillLoadOutcome, release_skill_id};
+use aidash_domain::context::source::SourceContribution;
+
 use aidash_application::ports::{
 	InferenceProgressSink,
 	cache::{CacheProbe, previous_or_gap, settle_with_diagnostic},
@@ -86,60 +89,65 @@ pub(super) async fn settle(
 	.await
 }
 
-fn release_skill_id(source: &aidash_domain::registry::bindings::QualifiedRef) -> Uuid {
-	Uuid::new_v5(&Uuid::NAMESPACE_URL, source.resource_id().as_bytes())
+/// Read pre-#1859 receipts only. A malformed current ID must never downgrade
+/// to a digest-only match, and a shared revision alone cannot identify a Skill.
+fn legacy_release<'a>(
+	arguments: &Value,
+	result: &Value,
+	candidates: impl Iterator<Item = &'a SourceContribution>,
+) -> Option<&'a SourceContribution> {
+	let skill = result.get("skill")?.as_object()?;
+	if skill.contains_key("skill_id") || !result.get("loaded")?.as_bool()? {
+		return None;
+	}
+	let digest = arguments.get("expected_digest")?.as_str()?;
+	if skill.get("digest")?.as_str()? != digest {
+		return None;
+	}
+	let id = match arguments.get("skill_id") {
+		Some(value) => Some(Uuid::parse_str(value.as_str()?).ok()?),
+		None => None,
+	};
+	let mut matches = candidates.filter(|old| {
+		old.identity.revision == digest
+			&& id.is_none_or(|id| release_skill_id(&old.identity.source) == id)
+	});
+	let first = matches.next()?;
+	matches.next().is_none().then_some(first)
 }
 
-/// A release Skill is loaded by receipt, outside both deferred exposure and
-/// the mounted Skills record. Keep only identities and digests for successful
-/// loads since the last assistant turn, before source refresh replaces them.
+/// Only a confirmed release receipt since the last assistant turn can
+/// authorize rebuilding its own previously fetched block.
 pub(super) fn release_loads(ctx: &Context) -> Vec<(context::source::CandidateIdentity, String)> {
 	let mut loads = Vec::new();
 	for entry in ctx.history.iter().rev() {
-		match &entry.event {
+		let (call, result) = match &entry.event {
 			ContextEvent::Assistant { .. } => break,
-			ContextEvent::Tool { call, result, .. }
-				if call.name == "skill_load"
-					&& result.get("loaded").and_then(Value::as_bool) == Some(true) =>
-			{
-				if let Some(digest) = call
-					.arguments
-					.get("expected_digest")
-					.and_then(Value::as_str)
-				{
-					if result.pointer("/skill/digest").and_then(Value::as_str) != Some(digest) {
-						continue;
-					}
-					for old in &ctx.source_contributions {
-						if old.identity.item.starts_with("registry_skills/")
-							&& old.identity.revision == digest
-						{
-							loads.push((old.identity.clone(), old.fetched_digest.clone()));
-						}
-					}
-				} else if let Some(skill_id) = call
-					.arguments
-					.get("skill_id")
-					.and_then(Value::as_str)
-					.and_then(|value| Uuid::parse_str(value).ok())
-				{
-					let confirmed = result
-						.pointer("/skill/skill_id")
-						.and_then(Value::as_str)
-						.and_then(|value| Uuid::parse_str(value).ok());
-					if confirmed != Some(skill_id) {
-						continue;
-					}
-					for old in &ctx.source_contributions {
-						if old.identity.item.starts_with("registry_skills/")
-							&& release_skill_id(&old.identity.source) == skill_id
-						{
-							loads.push((old.identity.clone(), old.fetched_digest.clone()));
-						}
-					}
+			ContextEvent::Tool { call, result, .. } if call.name == "skill_load" => (call, result),
+			_ => continue,
+		};
+		let mut candidates = ctx
+			.source_contributions
+			.iter()
+			.filter(|old| old.identity.item.starts_with("registry_skills/"));
+		let confirmed = match serde_json::from_value::<SkillLoadOutcome>(result.clone()) {
+			Ok(SkillLoadOutcome::Release(receipt)) => {
+				let Ok(request) = serde_json::from_value::<SkillLoadCall>(call.arguments.clone())
+				else {
+					continue;
+				};
+				if !receipt.loaded || request.skill_id != receipt.skill.skill_id {
+					continue;
 				}
+				candidates.find(|old| release_skill_id(&old.identity.source) == request.skill_id)
 			}
-			_ => {}
+			Ok(SkillLoadOutcome::Pinned(_)) => None,
+			Err(_) => legacy_release(&call.arguments, result, candidates),
+		};
+		if let Some(old) = confirmed
+			&& !loads.iter().any(|(id, _)| id == &old.identity)
+		{
+			loads.push((old.identity.clone(), old.fetched_digest.clone()));
 		}
 	}
 	loads
@@ -206,6 +214,28 @@ mod tests {
 		assert!(!release_head_changed(&ctx, &refused));
 		assert!(release_head_changed(&ctx, &accepted));
 		assert!(!release_head_changed(&ctx, &release_loads(&ctx)));
+		let id = release_skill_id(&ctx.source_contributions[0].identity.source);
+		let mut other = ctx.source_contributions[0].clone();
+		other.identity.source = QualifiedRef::builtin("aidash://node", "other");
+		other.identity.item = "registry_skills/other".into();
+		ctx.source_contributions.push(other);
+		assert!(release_loads(&ctx).is_empty());
+		let legacy = |skill| {
+			ContextEvent::tool(
+				aidash_domain::provider::ToolCall {
+					id: "legacy".into(),
+					name: "skill_load".into(),
+					arguments: json!({"skill_id":id,"expected_digest":"r1"}),
+				},
+				json!({"loaded":true,"skill":skill}),
+			)
+		};
+		ctx.push(legacy(json!({"skill_id":"invalid","digest":"r1"})));
+		assert!(release_loads(&ctx).is_empty());
+		ctx.push(legacy(json!({"digest":"r1"})));
+		let identified = release_loads(&ctx);
+		assert_eq!(identified.len(), 1);
+		assert_eq!(identified[0].0, ctx.source_contributions[0].identity);
 	}
 
 	#[test]
@@ -231,26 +261,66 @@ mod tests {
 			}
 			.into()
 		};
-		let load = |loaded: bool, arg_id: Uuid, result_id: Uuid| {
-			ContextEvent::tool(
-				aidash_domain::provider::ToolCall {
-					id: "call".into(),
-					name: "skill_load".into(),
-					arguments: json!({"skill_id": arg_id.to_string(), "expected_digest": null}),
-				},
-				json!({"loaded": loaded, "skill": {"skill_id": result_id.to_string(), "name": "PDF"}}),
-			)
+		use aidash_domain::capabilities::skills::{
+			PinnedSkillLoad, PublicSkillMetadata, ReleaseSkillLoad,
 		};
+		let metadata = |skill_id| PublicSkillMetadata {
+			skill_id,
+			name: "PDF".into(),
+			description: "Read PDFs".into(),
+			origin: source.resource_id(),
+			license: None,
+		};
+		let load =
+			|loaded: bool, arg_id: Uuid, result_id: Uuid, expected_digest: Option<String>| {
+				ContextEvent::tool(
+					aidash_domain::provider::ToolCall {
+						id: "call".into(),
+						name: "skill_load".into(),
+						arguments: json!(SkillLoadCall {
+							skill_id: arg_id,
+							expected_digest
+						}),
+					},
+					json!(SkillLoadOutcome::Release(ReleaseSkillLoad {
+						skill: metadata(result_id),
+						files: vec![],
+						loaded
+					})),
+				)
+			};
 		let mut ctx = Context::default();
 		ctx.source_contributions.push(block("sha256:r1", "summary"));
-		ctx.push(load(false, skill_id, skill_id));
-		ctx.push(load(true, skill_id, other_id));
-		ctx.push(load(true, other_id, other_id));
+		ctx.push(load(false, skill_id, skill_id, None));
+		ctx.push(load(true, skill_id, other_id, None));
+		ctx.push(load(true, other_id, other_id, None));
+		ctx.push(ContextEvent::tool(
+			aidash_domain::provider::ToolCall {
+				id: "pinned".into(),
+				name: "skill_load".into(),
+				arguments: json!({"skill_id":skill_id}),
+			},
+			json!(SkillLoadOutcome::Pinned(PinnedSkillLoad {
+				skill: metadata(skill_id),
+				path: "SKILL.md".into(),
+				content: "Body".into(),
+				next_offset: None,
+				truncated: false,
+				files: vec![]
+			})),
+		));
 		let ignored = release_loads(&ctx);
 		assert!(ignored.is_empty());
 
-		ctx.push(load(true, skill_id, skill_id));
+		ctx.push(load(true, skill_id, skill_id, Some("sha256:r1".into())));
+		assert_eq!(release_loads(&ctx).len(), 1);
+		ctx.push(load(true, skill_id, skill_id, None));
+		let mut unrelated = ctx.source_contributions[0].clone();
+		unrelated.identity.source = QualifiedRef::builtin("aidash://node", "aidash.other");
+		unrelated.identity.item = "registry_skills/aidash.other".into();
+		ctx.source_contributions.push(unrelated);
 		let accepted = release_loads(&ctx);
+		assert_eq!(accepted[0].0.source, source);
 		assert_eq!(accepted.len(), 1);
 
 		// A definition change (different revision) must still not permit rebuild.
