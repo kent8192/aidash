@@ -131,7 +131,7 @@ spec:
         - name: installer
           image: {{ $e.installer.image | quote }}
           imagePullPolicy: {{ $e.imagePullPolicy }}
-          command: [python3, -I, /opt/aidash/gvisor_installer.py]
+          command: {{ if $e.installer.rust }}[/opt/aidash/aidash-node-guard, gvisor-installer, install]{{ else }}[python3, -I, /opt/aidash/gvisor_installer.py]{{ end }}
           securityContext: { privileged: true }
           env:
             - name: CLUSTER_NODE_NAME
@@ -170,7 +170,7 @@ spec:
         - name: guard
           image: {{ $e.guard.image | quote }}
           imagePullPolicy: {{ $e.imagePullPolicy }}
-          command: [python3, -I, /opt/aidash/node_guard.py, watch]
+          command: {{ if $e.guard.rust }}[/opt/aidash/aidash-node-guard, watch]{{ else }}[python3, -I, /opt/aidash/node_guard.py, watch]{{ end }}
           securityContext: { privileged: true }
           env:
             - { name: AIDASH_SANDBOX_NAMESPACE, value: {{ $sandbox | quote }} }
@@ -187,6 +187,9 @@ spec:
             - { name: AIDASH_SENTRY_BINARIES, value: {{ toJson $sentries | quote }} }
           readinessProbe:
             exec:
+              {{- if $e.guard.rust }}
+              command: [/opt/aidash/aidash-node-guard, ready]
+              {{- else }}
               command:
                 - python3
                 - -c
@@ -198,6 +201,7 @@ spec:
                   except BlockingIOError:
                       exit(0)
                   exit(1)
+              {{- end }}
             periodSeconds: 5
           volumeMounts:
             - { name: node-cache, mountPath: {{ $nodeCache }} }

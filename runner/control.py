@@ -1112,9 +1112,14 @@ class Runner(AllocationJournal):
                              for c in pod.get('status', {}).get('conditions', []))]
             if len(ready) != 1:
                 raise RuntimeError('exact Cluster Node guard unavailable; termination remains unconfirmed')
-            arguments = self.command + ['--namespace', arguments['namespace'], 'exec', '-i',
+            prefix = self.command + ['--namespace', arguments['namespace'], 'exec', '-i',
                          ready[0]['metadata']['name'], '-c', arguments.get('container', 'guard'),
-                         '--', *arguments['command']]
+                         '--']
+        from base_transfer import guard_command
+        arguments, native = guard_command(
+            prefix if remote else [], arguments['command'] if remote else arguments, action,
+            self.environment if remote else None, ready[0] if remote else None,
+            arguments.get('container', 'guard') if remote else 'guard')
         request = dict(container_id=record["container_id"], pod_uid=record["pod_uid"],
                        area_id=record["area_id"], epoch=record["epoch"], image=image,
                        action=action, **fields)
@@ -1124,6 +1129,8 @@ class Runner(AllocationJournal):
         value = json.loads(result.stdout)
         if result.returncode:
             raise RuntimeError("node lifecycle adapter: " + str(value.get("error", "failed")))
+        if native and action == 'v2_limits':
+            value['guard_generation'] = 1
         return value
 
     def _execution_pod_guard_record(self, pod, container_name, container_id, epoch):

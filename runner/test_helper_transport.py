@@ -92,9 +92,15 @@ for name in sys.argv[1:]:
     def test_image_sources_are_explicit_runner_files_from_repo_root(self):
         for name in ('Dockerfile', 'control.Dockerfile'):
             for line in (ROOT / name).read_text().replace('\\\n', ' ').splitlines():
-                if line.startswith('COPY '):
+                if line.startswith('COPY --from='):
+                    self.assertEqual(line, 'COPY --from=guard-build /build/runner/target/release/aidash-node-guard /opt/aidash/aidash-node-guard')
+                elif line.startswith('COPY '):
                     for source in line.split()[1:-1]:
                         path = (ROOT.parent / source).resolve()
+                        if name == 'control.Dockerfile' and source in (
+                                'Cargo.toml', 'crates/aidash-runner-protocol', 'runner/crates'):
+                            self.assertTrue(path.exists())
+                            continue
                         self.assertTrue(path.is_relative_to(ROOT) and path.is_file(), source)
 
     def test_control_image_copies_all_helper_modules(self):
@@ -103,6 +109,8 @@ for name in sys.argv[1:]:
         bases = set()
         for line in dockerfile.replace('\\\n', ' ').splitlines():
             match line.split():
+                case ['FROM', base, 'AS', 'guard-build']:
+                    self.assertRegex(base, r'^rust:.*@sha256:[0-9a-f]{64}$')
                 case ['FROM', base, 'AS', stage]:
                     self.assertRegex(base, r'^python:.*@sha256:[0-9a-f]{64}$')
                     bases.add(base)
