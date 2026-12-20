@@ -381,15 +381,16 @@ impl<E: Executor> SchedulingScope for Scope<E> {
 		seq: i64,
 		filter: aidash_domain::run_input::InputWakeFilter,
 	) -> aidash_application::Result<bool> {
-		let newer = Query::select()
+		let mut newer = Query::select()
 			.expr(Expr::value(1_i64))
 			.from(Alias::new("run_inputs"))
 			.and_where(Expr::col("run_id").eq(Expr::value(run)))
 			.and_where(Expr::col("seq").gt(Expr::value(seq)))
-			.cond_where(crate::apps::execution::repositories::wait_events::inputs(
-				filter,
-			))
 			.to_owned();
+		let condition = crate::apps::execution::repositories::wait_events::inputs(filter);
+		if !condition.is_empty() {
+			newer.cond_where(condition);
+		}
 		exists(self.tx.executor(), newer).await.map_err(Into::into)
 	}
 	async fn operation_finished(
