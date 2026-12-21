@@ -366,8 +366,11 @@ def test_startup_refuses_work_until_the_previous_runner_drains_its_operations(cl
     assert {name: path.read_bytes() for name, path in paths.items()} == before
     runner.sweep_uncertain_output()
     assert {name: path.read_bytes() for name, path in paths.items()} == before
-    # The Cell must not be stopped as idle while that work is unfinished.
+    # The Cell must not be stopped as idle while that work is unfinished: each
+    # entry counts, including settled operations awaiting harvest or receipt
+    # and the session file.
     assert runner.activity()['busy']
+    assert runner.activity()['counts']['runner'] == len(runner.cutover_pending)
 
 
 def test_an_interrupted_drain_is_refused_until_stop_and_receipt_complete(cluster):
@@ -444,3 +447,18 @@ def test_restart_leaves_a_pod_that_replaced_the_verified_one_intact(cluster):
     assert (probe, 'abandoned-uid') in cluster.preconditions
     assert ('retire', probe) not in cluster.events
     assert not (cluster.path / (probe + '.admission')).exists()
+
+
+def test_settled_pre_cutover_work_still_keeps_the_cell_busy(cluster):
+    restarted(cluster)
+    journal, session = str(uuid.uuid4()), str(uuid.uuid4())
+    # An acknowledged, frozen evaluation whose session Pod was never stopped.
+    journaled(cluster, dict(operation_id=journal, profile='journal_eval', status='completed', executed=True,
+                            writer_frozen=True, termination_confirmed=False, output_harvested=True,
+                            acknowledged=True))
+    (cluster.path / ('session-' + session + '.json')).write_text(json.dumps(dict(
+        session_id=session, operation_id=journal, pod_operation=journal, termination_confirmed=False)))
+    with untouched(cluster):
+        runner = cluster.start()
+    assert runner.cutover_pending == ['session-' + session + '.json']
+    assert runner.activity()['busy']

@@ -2083,6 +2083,11 @@ while True:
         the aggregate only: no journal file is opened and the lock is held for two reads."""
         with self.lock:
             busy, completed = len(self.aggregate.unsettled), self.aggregate.last_completed
+            # Undrained pre-cutover work keeps the Cell up for the rollback that
+            # finishes it, even where its operation already counts as settled
+            # (awaiting harvest or acknowledgement) or is a session file.
+            busy += sum(1 for name in self.cutover_pending
+                        if name.removesuffix('.json') not in self.aggregate.unsettled)
         jobs = getattr(self, 'external_agent_jobs', None)
         if jobs:
             active, last = jobs.activity()
