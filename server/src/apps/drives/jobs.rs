@@ -686,7 +686,7 @@ async fn publish_exchange(
 	}
 	owner.require(access.tx.as_mut()).await?;
 	db::publish_checked(
-		access.tx.as_mut(),
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&job.plan.base,
@@ -1014,7 +1014,7 @@ async fn publish_prepared(
 	prepared.revalidate(access, run, &drive, &grant).await?;
 	evidence.append(&mut prepared.evidence);
 	let mut result = db::publish_checked(
-		access.tx.as_mut(),
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&prepared.base,

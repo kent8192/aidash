@@ -6,10 +6,11 @@ use reinhardt::commands::{
 use std::path::{Path, PathBuf};
 
 mod playbooks;
+mod run_leases;
 
 pub struct MigrationSeeds;
 
-fn assets() -> [(&'static str, String); 59] {
+fn assets() -> [(&'static str, String); 62] {
 	use crate::apps::{
 		federation::services::migration_seed as federation,
 		marketplace::services::migration_seed as marketplace,
@@ -18,6 +19,50 @@ fn assets() -> [(&'static str, String); 59] {
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 	[
+		("execution/sql/forward/0303_journal_backfill.sql", {
+			let terminal = "phase IN ('COMPLETED', 'FAILED', 'CANCELLED')";
+			let runs = Query::select()
+				.columns(["id", "tenant"])
+				.expr(Expr::cust(format!(
+					"CASE WHEN {terminal} THEN 'Closed' ELSE 'Active' END"
+				)))
+				.expr(Expr::cust(
+					"CASE WHEN phase = 'CANCELLED' THEN 'not_applicable' ELSE 'pending' END",
+				))
+				.expr(Expr::cust(
+					"COALESCE((SELECT MAX(seq) FROM run_context_events WHERE run_id = task_executions.id), 0)",
+				))
+				.expr(Expr::cust(format!(
+					"CASE WHEN {terminal} THEN updated_at END"
+				)))
+				.expr(Expr::cust(format!(
+					"CASE WHEN {terminal} THEN updated_at + interval '7 days' END"
+				)))
+				.from("task_executions")
+				.to_owned();
+			let backfill = Query::insert()
+				.into_table("run_context_journals")
+				.columns([
+					"run_id",
+					"tenant",
+					"journal_state",
+					"extraction_outcome",
+					"last_seq",
+					"closed_at",
+					"grace_until",
+				])
+				.from_subquery(runs)
+				.to_string(PostgresQueryBuilder);
+			format!("SET LOCAL aidash.scope = 'deployment';\n{backfill};\n")
+		}),
+		(
+			"execution/sql/forward/0311_run_leases.sql",
+			run_leases::forward(),
+		),
+		(
+			"execution/sql/backward/0311_run_leases.sql",
+			run_leases::backward(),
+		),
 		(
 			"identity/sql/forward/0179_cell_notices.sql",
 			format!(

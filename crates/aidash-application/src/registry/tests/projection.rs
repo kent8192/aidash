@@ -219,8 +219,7 @@ fn model_definitions_admit_explicit_cache_mode_only_for_allowlisted_slugs(
 	}
 }
 
-/// A Token Encoding is named from the closed list and never checked against
-/// the slug, which Keyless endpoints choose freely (ADR 0017).
+/// Retired inference estimator overrides are invalid on every model.
 #[rstest]
 #[case::bytes(json!("bytes"), false)]
 #[case::calibrated(json!("calibrated"), false)]

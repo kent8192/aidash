@@ -31,6 +31,7 @@ impl State {
 			| Evaluated { queue, .. }
 			| LimitChanged { queue, .. }
 			| HoldReleased { queue, .. }
+			| BreakerResumed { queue, .. }
 			| Readmitted { queue, .. }
 			| JudgeLease { queue, .. }
 			| JudgeFailed { queue, .. }
@@ -52,7 +53,7 @@ impl State {
 			.as_bytes(),
 		);
 		let q = self.queues.get_mut(name).ok_or(Refusal::UnknownQueue)?;
-		if q.state.stopped {
+		if q.state.stopped && !matches!(change, QueueDelivered { .. }) {
 			return Err(Refusal::Stopped);
 		}
 		match change {
@@ -259,6 +260,7 @@ impl State {
 				item,
 				task,
 				budget_refused,
+				thread,
 				..
 			} => {
 				if q.has_earlier_runnable_item(item) {
@@ -288,12 +290,16 @@ impl State {
 				if !self.used_tasks.insert(*task) {
 					return Err(Refusal::DuplicateTask);
 				}
-				q.state.bind_child_task(item, *task);
+				q.state.bind_child_task(item, *task, *thread);
 				// Keep prior bindings on their attempt for late Run acknowledgements.
 				// They cannot receive work or contribute evidence on the new Task.
 				if q.attempts.contains_key(item)
 					&& let Some(exec) = q.executions.get_mut(item)
 				{
+					if exec.phase.is_terminal() {
+						let rev = exec.revision;
+						exec.retry(rev);
+					}
 					exec.participants.clear();
 					exec.judge_until = None;
 					exec.judge_not_yet_attempts = 0;
@@ -305,6 +311,7 @@ impl State {
 			Taken {
 				tasks,
 				budget_refused,
+				thread,
 				..
 			} => {
 				let ids = q.state.next_dispatch_batch(DispatchAdmission {
@@ -321,7 +328,7 @@ impl State {
 					if !self.used_tasks.insert(*task) {
 						return Err(Refusal::DuplicateTask);
 					}
-					q.state.bind_child_task(item, *task);
+					q.state.bind_child_task(item, *task, *thread);
 					start_attempt(q, item, *task);
 				}
 				q.last_evaluated_at.get_or_insert(now);
@@ -731,6 +738,19 @@ impl State {
 					q.state.resume_after_outage();
 				}
 			}
+			BreakerResumed { by, .. } => {
+				let by = match by {
+					LiftBy::Person { subject } if !subject.is_empty() => BreakerResumer::Person,
+					LiftBy::Person { .. } => return Err(Refusal::PersonRequired),
+					LiftBy::Agent => BreakerResumer::Conductor,
+				};
+				q.state
+					.resume_breaker(by)
+					.map_err(|refusal| match refusal {
+						ResumeRefusal::PersonRequired => Refusal::PersonRequired,
+						ResumeRefusal::NotHeld => Refusal::Invalid(refusal.message().into()),
+					})?;
+			}
 			_ => return Err(Refusal::UnknownQueue),
 		}
 		Ok((vec![], vec![]))
@@ -758,7 +778,7 @@ impl State {
 			}
 			i.attempts
 		};
-		let circuit_cancelled = outcome.settle_item_with_cancelled(&mut q.state, item)?;
+		outcome.settle_item(&mut q.state, item)?;
 		if !matches!(outcome, Outcome::CapacityReturned) {
 			q.settled_trees.push((task, now));
 		}
@@ -856,16 +876,6 @@ impl State {
 				}
 			}
 		}
-		for sibling in circuit_cancelled {
-			self.cancel_item_with_effects(
-				queue_name,
-				&sibling,
-				"Circuit breaker tripped.",
-				now,
-				true,
-				&mut effects,
-			);
-		}
 		for (run, run_task) in runs_to_cancel {
 			self.record_unconfirmed_end(UnconfirmedEnd {
 				kind: EndKind::Run,
@@ -941,49 +951,40 @@ fn start_attempt(q: &mut Queue, item: &str, task: Uuid) {
 
 impl Outcome {
 	/// Apply the classified outcome after the Journal has checked the running child Task.
+	/// Apply the classified outcome to `state`.
+	///
+	/// Under ADR 0244, a tripped circuit breaker places the queue on hold
+	/// rather than cancelling sibling items.
 	pub fn settle_item(&self, state: &mut WorkQueueState, item: &str) -> Result<(), Refusal> {
-		let _ = self.settle_item_with_cancelled(state, item)?;
-		Ok(())
-	}
-
-	/// Apply the classified outcome and return any sibling item IDs cancelled by the circuit breaker.
-	pub fn settle_item_with_cancelled(
-		&self,
-		state: &mut WorkQueueState,
-		item: &str,
-	) -> Result<Vec<String>, Refusal> {
 		let attempts = state.items.get(item).ok_or(Refusal::UnknownItem)?.attempts;
-		let cancelled = match self {
+		match self {
 			Outcome::CapacityReturned => {
 				state.record_capacity_return(item);
-				Vec::new()
 			}
 			Outcome::Completed { summary, acp } => {
 				state.record_success(item, summary.clone(), acp.clone());
-				Vec::new()
 			}
 			Outcome::Conflict(error) => {
 				state.record_fold_conflict(item, error.clone());
-				Vec::new()
 			}
-			Outcome::Failed(error) => state.record_logical_failure(item, error.clone()),
+			Outcome::Failed(error) => {
+				let _ = state.record_logical_failure(item, error.clone());
+			}
 			Outcome::Retry(error) if attempts >= 3 => {
 				let reason = format!(
 					"Failed {} times for infrastructure reasons: {error}",
 					attempts
 				);
-				state.record_logical_failure(item, reason)
+				let _ = state.record_logical_failure(item, reason);
 			}
 			Outcome::Retry(error) => {
 				state.record_transient_failure(item, error.clone());
-				Vec::new()
 			}
 			Outcome::SignIn {
 				profile,
 				request_id,
 			} => {
 				state.record_acp_sign_in_required(item, profile.clone(), request_id.clone());
-				Vec::new()
 			}
 			Outcome::Outage {
 				profile,
@@ -996,14 +997,12 @@ impl Outcome {
 					reset_at.clone(),
 					reason.clone(),
 				);
-				Vec::new()
 			}
 			Outcome::Reconcile(reason) => {
 				state.record_acp_unknown_disconnect(item, reason.clone());
-				Vec::new()
 			}
-		};
-		Ok(cancelled)
+		}
+		Ok(())
 	}
 }
 

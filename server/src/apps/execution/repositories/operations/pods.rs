@@ -426,15 +426,21 @@ pub(crate) async fn context_for_tool(
 	else {
 		return Ok(None);
 	};
+	// Placement commits its own capacity record and the Pod's credentials are
+	// issued on their own connections while this authority holds the Space.
+	// Neither may wait on what the authority holds (ADR 0220, #1847).
 	Ok(Some(
-		resolve_context(
-			store,
-			&policy,
-			&space,
-			&tenant,
-			run.id,
-			run.task_id,
-			allocate,
+		crate::database::native::beside(
+			"tool_pod_context",
+			resolve_context(
+				store,
+				&policy,
+				&space,
+				&tenant,
+				run.id,
+				run.task_id,
+				allocate,
+			),
 		)
 		.await?,
 	))
@@ -459,7 +465,12 @@ pub(crate) async fn inspection_context(
 	if !space.may_use(&starter) || space.node != run.node {
 		return Err(NativeError::Forbidden.into());
 	}
-	Ok(context(store, &policy, &space, &tenant, run.id, target, false).await?)
+	// See `context_for_tool`: the lookup must not wait on this authority.
+	Ok(crate::database::native::beside(
+		"inspection_pod_context",
+		context(store, &policy, &space, &tenant, run.id, target, false),
+	)
+	.await?)
 }
 
 /// The Run's Task selects the Duty directory when a Duty started it.

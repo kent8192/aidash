@@ -1,4 +1,4 @@
-//! #1823: Offload Extraction of a working Run through the Run's own Plan
+//! #1823: Legacy Offload Extraction of a working Run through the Run's own Plan
 //! Connection. The incident's job held the Run, Thread and Journal rows
 //! while its Plan call recorded the disclosure on the same Run row.
 use super::*;
@@ -126,6 +126,81 @@ fn plan_router(
 		.into_server_router()
 }
 
+/// Restore the first part of a pre-versioned OffloadedRange job. The live
+/// worker has already bound this Run's bank and delegation chain at startup.
+async fn seed_legacy_offload(f: &Federation, run: &aidash_domain::Run, from: i64, through: i64) {
+	use aidash_domain::registry::bindings::memory_defaults;
+	let grant = Query::select()
+		.columns(["credential_id", "tenant", "root_subject", "subject_chain"])
+		.from("authorization_execution")
+		.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+		.to_string(PostgresQueryBuilder);
+	let (credential, tenant, subject, subjects): (Uuid, String, String, Vec<String>) =
+		sqlx::query_as(&grant)
+			.fetch_one(f.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	let authority = json!({
+		"credential": credential, "tenant": tenant, "subject": subject, "subjects": subjects
+	});
+	let input = json!({"kind": "offloaded_range", "run": run.id, "from": from, "through": through});
+	let now = chrono::Utc::now();
+	let job = Query::select()
+		.expr(Expr::value(Uuid::now_v7()))
+		.column(("memory_banks", "id"))
+		.column(("memory_banks", "tenant"))
+		.column(("memory_run_bindings", "provider_id"))
+		.column(("memory_run_bindings", "provider_version"))
+		.expr(Expr::value("learn"))
+		.expr(Expr::value(input))
+		.expr(Expr::value(authority))
+		.expr(Expr::value("pending"))
+		.expr(Expr::value(0_i32))
+		.expr(Expr::value(now))
+		.expr(Expr::value(now))
+		.expr(Expr::value(now))
+		.from("memory_run_bindings")
+		.inner_join(
+			"memory_banks",
+			Expr::col(("memory_banks", "participant_id"))
+				.equals(("memory_run_bindings", "participant_id")),
+		)
+		.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+		.and_where(Expr::col("thread_id").eq(Expr::value(run.thread_id)))
+		.and_where(Expr::col(("memory_banks", "tenant")).eq(tenant.as_str()))
+		.and_where(Expr::col("provider_id").eq(memory_defaults::MEMORY_ID))
+		.and_where(Expr::col("provider_version").eq(memory_defaults::VERSION))
+		.to_owned();
+	let insert = Query::insert()
+		.into_table("memory_engine_jobs")
+		.columns([
+			"id",
+			"bank_id",
+			"tenant",
+			"provider_id",
+			"provider_version",
+			"kind",
+			"input",
+			"authority",
+			"state",
+			"attempts",
+			"next_attempt",
+			"created_at",
+			"updated_at",
+		])
+		.from_subquery(job)
+		.to_string(PostgresQueryBuilder);
+	let written = sqlx::query(&insert)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(
+		written.rows_affected(),
+		1,
+		"the Run has one built-in memory bank"
+	);
+}
+
 /// The offloaded parts queued for `run`'s range at `from`, as (state, part).
 async fn offloaded_jobs(pool: &sqlx::PgPool, run: Uuid, from: i64) -> Vec<(String, i64)> {
 	sqlx::query_as(
@@ -179,7 +254,7 @@ async fn offload_extraction_waits_on_the_plan_without_holding_the_run(
 	let token = credential["token"].as_str().unwrap();
 
 	// A file whose escaped text exceeds a quarter of the model window, so the
-	// Run offloads the read and queues Offload Extraction for it.
+	// Run offloads the read to the Journal.
 	let content = format!("{FACT} {}", "\u{0001}".repeat(7000));
 	let (status, added) = common::tus_reference(
 		&fixture.app,
@@ -262,7 +337,7 @@ async fn offload_extraction_waits_on_the_plan_without_holding_the_run(
 	};
 	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 
-	// The Run reads the file; the read is offloaded and its range queued.
+	// The Run reads the file. New offloads no longer enqueue extraction (ADR 0242).
 	for _ in 0..10 {
 		tokio::time::timeout(Duration::from_secs(60), worker.worker_once())
 			.await
@@ -286,25 +361,29 @@ async fn offload_extraction_waits_on_the_plan_without_holding_the_run(
 		RunPhase::Completed,
 		"the Run is still working"
 	);
-	let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-	let (from, through): (i64, i64) = loop {
-		let range = sqlx::query_as(
-			"SELECT (input->>'from')::bigint, (input->>'through')::bigint FROM memory_engine_jobs \
-			 WHERE input->>'kind' = 'offloaded_range' AND input->>'run' = $1 LIMIT 1",
-		)
-		.bind(run.id.to_string())
-		.fetch_optional(&pool)
-		.await
-		.unwrap();
-		if let Some(range) = range {
-			break range;
-		}
-		assert!(
-			tokio::time::Instant::now() < deadline,
-			"the offloaded read queues Offload Extraction"
-		);
-		tokio::time::sleep(Duration::from_millis(50)).await;
-	};
+	let marker = current
+		.context
+		.events()
+		.find_map(|event| match event {
+			aidash_domain::context::ContextEvent::Tool { call, result, .. }
+				if call.id == "offload-read" =>
+			{
+				Some(result)
+			}
+			_ => None,
+		})
+		.expect("the file read is in the working context");
+	assert!(
+		aidash_domain::context::offload::is_marker(marker),
+		"{marker}"
+	);
+	let from = marker["journal"]["from_seq"].as_i64().unwrap();
+	let through = marker["journal"]["through_seq"].as_i64().unwrap();
+	assert!(
+		offloaded_jobs(&pool, run.id, from).await.is_empty(),
+		"offloading must not start extraction before Run completion"
+	);
+	seed_legacy_offload(&fixture.f, &current, from, through).await;
 
 	let store = fixture.f.store.clone();
 	let sweep = tokio::spawn(async move { aidash_server::semantic::worker::sweep(&store).await });
@@ -365,11 +444,13 @@ async fn offload_extraction_waits_on_the_plan_without_holding_the_run(
 
 	gate.release.notify_one();
 	sweep.await.unwrap().unwrap();
-	// Later parts, or a retry after the Run moved on, settle on later passes.
+	// A retry after the Run moved on settles on a later pass.
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
 	loop {
 		let jobs = offloaded_jobs(&pool, run.id, from).await;
-		if jobs.iter().all(|(state, _)| state == "complete") {
+		assert_eq!(jobs.len(), 1, "only the legacy job may run: {jobs:?}");
+		assert_eq!(jobs[0].1, 0);
+		if jobs[0].0 == "complete" {
 			break;
 		}
 		assert!(

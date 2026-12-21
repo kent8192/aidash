@@ -3,7 +3,7 @@
 use crate::apps::execution::{
 	capabilities::models::CoreOperations,
 	models::{
-		context_journal::RunContextEvent,
+		context_journal::{RunContextEvent, RunContextJournal},
 		task_pods::{TaskLayer, TaskPod},
 	},
 	repositories::task_pods::{
@@ -484,6 +484,19 @@ async fn load_journal_entries(
 	access: &mut Access,
 	run: &Run,
 ) -> Result<Option<Vec<JournalRecord>>> {
+	// A retained projection cannot replace expired execution evidence.
+	match RunContextJournal::require_events(
+		&mut **access.tx,
+		run.id,
+		reinhardt::query::LockType::Share,
+	)
+	.await
+	{
+		Err(Error::JournalExpired) => return Ok(None),
+		other => {
+			other?;
+		}
+	}
 	let tenant = access.identity.tenant.clone();
 	let err = reinhardt::core::exception::Error::from;
 	let rows = RunContextEvent::objects()

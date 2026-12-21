@@ -229,7 +229,10 @@ impl Snapshot {
 					}
 				};
 				let mut reader = runner
-					.snapshot_stream(&serde_json::json!({"stint_id": self.id}), &self.binding)
+					.snapshot_stream(
+						&aidash_application::ports::capabilities::runner::stint_snapshot(self.id),
+						&self.binding,
+					)
 					.await
 					.map_err(external)?;
 				let temp = tokio::task::spawn_blocking(tempfile::tempfile)

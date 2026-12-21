@@ -34,9 +34,8 @@ fn raw(now: DateTime<Utc>) -> RawRun {
 			ledger_worker_ready: false,
 			control_revision: 0,
 			control_source: Default::default(),
-			error: None,
+			causes: Default::default(),
 			lease_owner: None,
-			lease_until: None,
 			updated_at: now,
 		},
 		context: serde_json::to_value(Context::default()).unwrap(),
@@ -435,6 +434,10 @@ struct State {
 	lease_recovery_limit: Mutex<Option<u32>>,
 	/// The capability approval record a Run waits on, when one exists.
 	approval: Mutex<Option<Approval>>,
+	/// Lease clocks by Run, kept apart from the Run as the database keeps them.
+	leases: Mutex<std::collections::HashMap<Uuid, DateTime<Utc>>>,
+	/// Runs whose single-row lock probe returns `None` to simulate lock contention.
+	locked_candidates: Mutex<std::collections::HashSet<Uuid>>,
 }
 impl State {
 	fn record(&self, event: impl Into<String>) {
@@ -478,6 +481,8 @@ fn repository(now: DateTime<Utc>) -> Repository {
 		holds_recoveries: AtomicBool::new(false),
 		lease_recovery_limit: Mutex::new(None),
 		approval: Mutex::new(None),
+		leases: Mutex::default(),
+		locked_candidates: Mutex::default(),
 	}))
 }
 struct Scope {
@@ -511,6 +516,9 @@ impl SchedulingScope for Scope {
 		self.state.record("now");
 		Ok(self.state.now)
 	}
+	async fn lease_until(&mut self, run: Uuid) -> Result<Option<DateTime<Utc>>> {
+		Ok(self.state.leases.lock().unwrap().get(&run).copied())
+	}
 	async fn candidates(&mut self, target: Option<Uuid>, _: RecoveryCursor) -> Result<Vec<RawRun>> {
 		self.state.record(format!(
 			"candidates:{}",
@@ -526,6 +534,20 @@ impl SchedulingScope for Scope {
 			.into_iter()
 			.filter(|r| target.is_none_or(|id| r.id == id))
 			.collect())
+	}
+	async fn lock_candidate(&mut self, candidate: &RawRun) -> Result<Option<RawRun>> {
+		self.state
+			.record(format!("lock_candidate:{}", candidate.metadata.id));
+		if self
+			.state
+			.locked_candidates
+			.lock()
+			.unwrap()
+			.contains(&candidate.metadata.id)
+		{
+			return Ok(None);
+		}
+		Ok(Some(candidate.clone()))
 	}
 	async fn human_answered(&mut self, _: Uuid) -> Result<bool> {
 		self.state.record("answered");
@@ -579,7 +601,10 @@ impl SchedulingScope for Scope {
 		}
 		let mut run = run.clone();
 		run.lease_owner = Some(token);
-		run.lease_until = Some(self.state.now + chrono::Duration::seconds(seconds.into()));
+		self.state.leases.lock().unwrap().insert(
+			run.id,
+			self.state.now + chrono::Duration::seconds(seconds.into()),
+		);
 		run.revision += 1;
 		Ok(Some(run))
 	}
@@ -992,7 +1017,15 @@ async fn ownership_and_control_precede_state_decoding(
 	row.metadata.control = control;
 	row.context = serde_json::json!("broken");
 	row.pending = serde_json::json!("broken");
-	row.metadata.lease_until = owned.then_some(now + chrono::Duration::seconds(60));
+	if owned {
+		row.metadata.lease_owner = Some(Uuid::new_v4());
+		repository
+			.0
+			.leases
+			.lock()
+			.unwrap()
+			.insert(row.metadata.id, now + chrono::Duration::seconds(60));
+	}
 	let mut scope = Scope {
 		state: repository.0.clone(),
 		committed: false,
@@ -1235,7 +1268,12 @@ async fn consecutive_lease_recoveries_are_bounded(
 ) {
 	let mut row = raw(now);
 	row.metadata.lease_owner = Some(Uuid::new_v4());
-	row.metadata.lease_until = Some(now);
+	repository
+		.0
+		.leases
+		.lock()
+		.unwrap()
+		.insert(row.metadata.id, now);
 	row.pending["recovery"]["lease_recoveries"] = serde_json::json!(count);
 	*repository.0.run.lock().unwrap() = Some(row);
 	let mut scope = Scope {
@@ -1280,7 +1318,12 @@ async fn a_tenant_sets_its_own_lease_recovery_limit(
 	*repository.0.lease_recovery_limit.lock().unwrap() = Some(2);
 	let mut row = raw(now);
 	row.metadata.lease_owner = Some(Uuid::new_v4());
-	row.metadata.lease_until = Some(now);
+	repository
+		.0
+		.leases
+		.lock()
+		.unwrap()
+		.insert(row.metadata.id, now);
 	row.pending["recovery"]["lease_recoveries"] = serde_json::json!(count);
 	*repository.0.run.lock().unwrap() = Some(row);
 	let mut scope = Scope {
@@ -1353,7 +1396,12 @@ async fn an_expired_lease_is_left_to_its_owner_after_an_outage(
 	let mut row = raw(now);
 	if owned {
 		row.metadata.lease_owner = Some(Uuid::new_v4());
-		row.metadata.lease_until = Some(now - chrono::Duration::seconds(5));
+		repository
+			.0
+			.leases
+			.lock()
+			.unwrap()
+			.insert(row.metadata.id, now - chrono::Duration::seconds(5));
 	}
 	row.metadata.control = control;
 	*repository.0.run.lock().unwrap() = Some(row);
@@ -1396,7 +1444,12 @@ async fn a_notification_for_a_held_run_comes_back_after_the_hold(
 	// Arrange
 	let mut row = raw(now);
 	row.metadata.lease_owner = Some(Uuid::new_v4());
-	row.metadata.lease_until = Some(now - chrono::Duration::seconds(5));
+	repository
+		.0
+		.leases
+		.lock()
+		.unwrap()
+		.insert(row.metadata.id, now - chrono::Duration::seconds(5));
 	*repository.0.run.lock().unwrap() = Some(row);
 	repository.0.holds_recoveries.store(true, Ordering::Release);
 	let envelope = repository
@@ -1503,5 +1556,113 @@ async fn sweep_busy_publish_receipt_preserves_the_epoch_and_drains_sibling_sends
 			.filter(|e| e.as_str() == "published:3")
 			.count(),
 		1
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn waiting_runs_are_never_locked_while_checking_due_and_only_due_run_is_locked(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Arrange: an un-due WAITING Run precedes a due READY Run.
+	let mut waiting = raw(now);
+	waiting.metadata.id = Uuid::from_u128(10);
+	waiting.metadata.phase = RunPhase::Waiting;
+	waiting.pending = aidash_domain::run_state::encode(
+		&RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: now + chrono::Duration::hours(1),
+			cursor: 0,
+			resume: aidash_domain::ResumeState::ToolCall(Box::default()),
+		})),
+		&Default::default(),
+	)
+	.unwrap();
+	let mut ready = raw(now);
+	ready.metadata.id = Uuid::from_u128(11);
+	*repository.0.rows.lock().unwrap() = Some(vec![waiting.clone(), ready.clone()]);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+
+	// Act
+	let claimed = lease(
+		&mut scope,
+		Uuid::new_v4(),
+		30,
+		None,
+		repository.node_id(),
+		&mut None,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+
+	// Assert: only the chosen READY Run is locked; the un-due WAITING Run is not.
+	assert_eq!(claimed.id, ready.metadata.id);
+	let events = repository.0.events.lock().unwrap();
+	assert!(
+		!events
+			.iter()
+			.any(|e| e == &format!("lock_candidate:{}", waiting.metadata.id))
+	);
+	assert!(
+		events
+			.iter()
+			.any(|e| e == &format!("lock_candidate:{}", ready.metadata.id))
+	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn locked_full_page_stops_when_next_scan_returns_only_already_seen_runs(
+	repository: Repository,
+	now: DateTime<Utc>,
+) {
+	// Arrange: a full 128-row READY page where every candidate is locked and the
+	// fake ignores cursors (simulating a vanished cursor restarting from the front).
+	let rows: Vec<_> = (1..=128)
+		.map(|index| {
+			let mut row = raw(now);
+			row.metadata.id = Uuid::from_u128(index as u128);
+			row
+		})
+		.collect();
+	{
+		let mut locked = repository.0.locked_candidates.lock().unwrap();
+		for row in &rows {
+			locked.insert(row.metadata.id);
+		}
+	}
+	*repository.0.rows.lock().unwrap() = Some(rows);
+	let mut scope = Scope {
+		state: repository.0.clone(),
+		committed: false,
+	};
+	let mut cursor = None;
+
+	// Act
+	let claimed = lease(
+		&mut scope,
+		Uuid::new_v4(),
+		30,
+		None,
+		repository.node_id(),
+		&mut cursor,
+	)
+	.await
+	.unwrap();
+
+	// Assert: stops after the duplicate page instead of looping forever.
+	assert!(claimed.is_none());
+	assert_eq!(cursor, None);
+	let events = repository.0.events.lock().unwrap();
+	assert_eq!(
+		events
+			.iter()
+			.filter(|e| e.as_str() == "candidates:all")
+			.count(),
+		2
 	);
 }

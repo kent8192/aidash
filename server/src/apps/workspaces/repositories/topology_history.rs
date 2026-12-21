@@ -759,6 +759,7 @@ pub(crate) async fn history(
 			.as_str()
 			.or_else(|| event.data["prompt"].as_str())
 			.or_else(|| event.data["error"].as_str())
+			.or_else(|| event.data["causes"]["current_wait"]["detail"].as_str())
 			.or_else(|| event.data["delivery_error"].as_str())
 			.or_else(|| event.data["phase"].as_str())
 			.unwrap_or(&event.kind)

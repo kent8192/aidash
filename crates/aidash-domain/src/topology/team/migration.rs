@@ -746,6 +746,60 @@ mod tests {
 	}
 
 	#[test]
+	fn keyed_pass_rejoins_and_only_one_logical_target_can_be_implicit() {
+		let doc = make_doc(
+			vec![agent("a"), agent("b"), agent("c"), agent("d"), agent("e")],
+			&["a"],
+			&["a", "e"],
+			vec![
+				thread("t", &["a", "b"], &[("a", "b")], &[]),
+				thread("bc", &["b", "c"], &[], &[("b", "c")]),
+				thread("bd", &["b", "d"], &[], &[("b", "d")]),
+				thread("ce", &["c", "e"], &[], &[("c", "e")]),
+				thread("de", &["d", "e"], &[], &[("d", "e")]),
+			],
+		);
+		let mut work = Work::default();
+		work.handoff(&doc, "root").unwrap();
+		work.ask_request(&doc, "a", "t", "b", "read", "host")
+			.unwrap();
+		let pass = work.pass(&doc, "b", "forward", None, 10).unwrap();
+		assert_eq!(pass.notices.len(), 2);
+		for n in pass.notices {
+			assert_eq!(n.messages, ["[request_id: host]\nforward"]);
+		}
+		work.pass(&doc, "c", "left", None, 10).unwrap();
+		let joined = work.pass(&doc, "d", "right", None, 10).unwrap();
+		assert_eq!(
+			joined.notices[0].messages,
+			["[request_id: host]\nleft", "[request_id: host]\nright"]
+		);
+		let mut mixed = work.clone();
+		mixed.receive("e", None, None, "");
+		let mut queued = mixed.clone();
+		queued.bind_queue("e", "item").unwrap();
+		let notices = queued.settle_bound_to(
+			&doc,
+			"item",
+			&BTreeSet::from(["e".to_owned()]),
+			BTreeMap::new(),
+			"result",
+		);
+		assert_eq!(
+			notices[0].messages,
+			["result", "[request_id: host]\nresult"]
+		);
+		assert!(mixed.answer(&doc, "e", "ambiguous").is_err());
+		mixed.answer_request(&doc, "e", "host", "ok").unwrap();
+		assert!(mixed.held_by("e"));
+		mixed.answer(&doc, "e", "done").unwrap();
+		work.receive("e", Some("a".into()), Some("t".into()), "");
+		assert!(work.answer(&doc, "e", "ambiguous").is_err());
+		work.answer_request(&doc, "e", "host", "ok").unwrap();
+		assert_eq!(work.held_requests("e")[0].request_id, None);
+		work.answer(&doc, "e", "legacy").unwrap();
+	}
+	#[test]
 	fn ask_split_preserves_request_id_waiting_holder_and_collects_all_answers() {
 		let old_doc = make_doc(
 			vec![agent("a"), agent("b")],
@@ -791,6 +845,11 @@ mod tests {
 			)
 			.unwrap();
 		assert_eq!(notices.len(), 2);
+		assert!(
+			notices
+				.iter()
+				.all(|n| n.messages[0].starts_with("[request_id: req-ch3]\n"))
+		);
 		assert_eq!(work.waiting_for("a"), vec!["c", "d"]);
 
 		// First answer buffers while `a` keeps waiting on `d`.
@@ -1127,7 +1186,7 @@ mod tests {
 			handoff_notices,
 			vec![Notice {
 				recipient: Some("d".into()),
-				messages: vec!["Finish part 2".into()],
+				messages: vec!["[request_id: req-1]\nFinish part 2".into()],
 			}]
 		);
 		let final_notices = work.answer_request(&doc, "d", "req-1", "ans-2").unwrap();

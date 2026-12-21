@@ -8,6 +8,14 @@ use reinhardt::query::{
 };
 use sha2::Digest as _;
 
+async fn renew(
+	tx: &mut crate::database::native::Transaction,
+	report: &Renewal,
+	now: DateTime<Utc>,
+) -> Result<bool> {
+	Ok(renew_confirmation(tx, report, now).await?.is_some())
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn placement_serializes_capacity_and_fences_a_lost_writer(
@@ -272,6 +280,132 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 				.unwrap()
 				.is_some()
 		);
+		tx.rollback().await.unwrap();
+	}
+	// Base-update window survives republish/restart in observations::ingest,
+	// drains at the original deadline, stays Draining on unproven stop, and
+	// replaces only after confirmed termination (#1818 / ADR 0235).
+	{
+		use aidash_application::ports::capabilities::execution_pod::task::{
+			BaseObservation, LiveProcess,
+		};
+		use aidash_domain::scratch::base_update::BaseUpdate;
+		use aidash_domain::scratch::lifecycle::Command;
+		let mut tx = store.control_pool.begin(&scope).await.unwrap();
+		let now = Utc::now();
+		let first = now.timestamp() - 3600;
+		let pod_uid = Uuid::new_v4();
+		let mut report = pod_report(
+			&resumed,
+			2,
+			ObservationKind::PodStarted {
+				uid: pod_uid.to_string(),
+				node: "n1".into(),
+				ready: true,
+				claim_uid: "c1".into(),
+			},
+		);
+		report.observation.observed_at = now;
+		report.base = Some(BaseObservation {
+			pod_uid,
+			base_digest: format!("sha256:{}", "a".repeat(64)),
+			compatible: true,
+			update_pending: true,
+			immediate_update_requested: false,
+			first_update_detected_at: Some(first),
+			compatibility_status: Some("compatible".into()),
+			update_deadline: Some(first + 86400),
+			live_processes: vec![LiveProcess {
+				operation_id: Uuid::new_v4(),
+				background: true,
+				deadline: Some(now.timestamp() + 100),
+			}],
+		});
+		ingest(&mut tx, &resumed, &report).await;
+		let pod_row = TaskPod::objects()
+			.filter(TaskPod::field_id().eq(resumed.fence.pod_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		let persisted: BaseUpdate =
+			serde_json::from_value(pod_row.base_update.clone().unwrap().0).unwrap();
+		assert!(!persisted.replace);
+		assert_eq!(persisted.update_deadline, first + 86400);
+		assert_eq!(pod_row.state, "running");
+		assert_eq!(
+			pod_row.stop_at,
+			DateTime::<Utc>::from_timestamp(first + 86400, 0)
+		);
+
+		// Simulate republish + Runner restart (no cached first_update_detected_at):
+		// the server keeps the original 24-hour deadline.
+		let base = report.base.as_mut().unwrap();
+		base.base_digest = format!("sha256:{}", "b".repeat(64));
+		base.first_update_detected_at = None;
+		base.update_deadline = None;
+		ingest(&mut tx, &resumed, &report).await;
+		let replayed = TaskPod::objects()
+			.filter(TaskPod::field_id().eq(resumed.fence.pod_id))
+			.all_with_executor(&mut *tx)
+			.await
+			.unwrap()
+			.pop()
+			.unwrap();
+		let replayed_update: BaseUpdate =
+			serde_json::from_value(replayed.base_update.clone().unwrap().0).unwrap();
+		assert_eq!(replayed_update.update_deadline, first + 86400);
+		assert!(!replayed_update.replace);
+
+		// Reaching the original deadline via Tick drains the Pod and queues StopPod;
+		// without confirmed termination it remains Draining and cannot be replaced.
+		let deadline_at = DateTime::<Utc>::from_timestamp(first + 86400, 0).unwrap();
+		let tick_applied = lifecycle::apply(&mut tx, resumed.layer_id, &Event::Tick, deadline_at)
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(tick_applied.rows.pod.as_ref().unwrap().state, "draining");
+		assert!(tick_applied.step.commands.contains(&Command::StopPod {
+			pod_generation: NonZeroU64::new(2).unwrap(),
+		}));
+		let place_while_draining = lifecycle::apply(
+			&mut tx,
+			resumed.layer_id,
+			&Event::Place {
+				pod_id: resumed.fence.pod_id,
+			},
+			deadline_at,
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		assert!(place_while_draining.step.ignored.is_some());
+
+		// Confirmed termination completes the stop and allows generation 3 replacement.
+		let stopped = pod_report(
+			&resumed,
+			2,
+			ObservationKind::TerminationConfirmed {
+				uid: pod_uid.to_string(),
+			},
+		);
+		ingest(&mut tx, &resumed, &stopped).await;
+		let replaced = lifecycle::apply(
+			&mut tx,
+			resumed.layer_id,
+			&Event::Place {
+				pod_id: resumed.fence.pod_id,
+			},
+			deadline_at,
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		let new_pod = replaced.rows.pod.as_ref().unwrap();
+		assert_eq!(new_pod.generation, 3);
+		assert_eq!(new_pod.state, "provisioning");
+		assert_eq!(new_pod.stop_at, None);
 		tx.rollback().await.unwrap();
 	}
 	// Apply snapshot facts as the poll does.
@@ -659,6 +793,7 @@ async fn placement_serializes_capacity_and_fences_a_lost_writer(
 		.reservation_cpu_millis(Some(250))
 		.reservation_memory_bytes(Some(512 << 20))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.uid(Some("warm-uid".into()))
@@ -1226,6 +1361,7 @@ fn reservation_pod(state: &str, start_cpu_millis: i32, start_memory_bytes: i64) 
 		.reservation_cpu_millis(Some(start_cpu_millis))
 		.reservation_memory_bytes(Some(start_memory_bytes))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.uid(None)
@@ -1444,6 +1580,7 @@ async fn released_layer_placement_uses_reservation_and_drains_spare_pool_pod(
 		.reservation_cpu_millis(Some(500))
 		.reservation_memory_bytes(Some(1 << 30))
 		.ready_since(None)
+		.base_update(None)
 		.placement_backoff_ms(0)
 		.next_placement_at(None)
 		.uid(Some("warm-uid".into()))

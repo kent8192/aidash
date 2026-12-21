@@ -242,11 +242,11 @@ async fn a_worker_without_the_pinned_salt_cannot_start_an_attempt(
 	assert!(attempts.is_empty(), "recorded unsent attempts {attempts:?}");
 	assert!(
 		recovered
-			.error
-			.as_deref()
+			.causes
+			.explanation()
 			.is_some_and(|reason| reason.contains("Cache Salt Key v1")),
 		"{:?}",
-		recovered.error
+		recovered.causes
 	);
 	s.cleanup().await;
 }
@@ -291,7 +291,7 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 			retry.at
 		);
 		assert_eq!(run.control.as_str(), "ACTIVE");
-		assert!(run.error.is_some(), "{run:?}");
+		assert!(run.causes.current_wait.is_some(), "{run:?}");
 		// Not due yet: a worker pass sends nothing.
 		s.step().await;
 		assert_eq!(s.sent(), attempt as usize);
@@ -300,7 +300,7 @@ async fn retryable_provider_failures_back_off_five_times_then_fail_the_run(
 	let run = s.settle().await;
 	assert_eq!(s.sent(), 6);
 	assert_eq!(run.phase(), RunPhase::Failed, "{run:?}");
-	let error = run.error.clone().unwrap_or_default();
+	let error = run.causes.wait_detail().unwrap_or_default().to_owned();
 	assert!(!error.is_empty(), "{run:?}");
 	if matches!(failure, Answer::Status(_) | Answer::Limited) {
 		assert!(
@@ -853,8 +853,8 @@ async fn provider_credential_calls_follow_the_tenants_data_protection_level(
 	assert!(server.calls_to("/v1/endpoints/zdr").count() >= 1);
 	assert!(
 		refused
-			.error
-			.as_deref()
+			.causes
+			.explanation()
 			.unwrap_or_default()
 			.contains("Zero Data Retention"),
 		"{refused:?}"

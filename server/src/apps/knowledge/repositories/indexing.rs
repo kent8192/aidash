@@ -660,6 +660,7 @@ impl SemanticIndexingSession for Session {
 		text: &str,
 		entry: Uuid,
 	) -> Result<Box<dyn embedding::PendingEmbedding>> {
+		crate::database::held::check_released("embedding");
 		if let Some(row) = &self.entry
 			&& matches!(
 				serde_json::from_value::<Source>(row.source.clone())?,

@@ -32,6 +32,8 @@ pub struct RunInput {
 	pub delivery_retry_at: Option<DateTime<Utc>>,
 	#[field(default = false)]
 	pub reference_only: bool,
+	#[field(null = true)]
+	pub ask_delivery: Option<reinhardt::db::orm::Json<serde_json::Value>>,
 }
 
 impl RunInput {}

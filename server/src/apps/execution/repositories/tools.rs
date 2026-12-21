@@ -259,6 +259,16 @@ impl ToolOperations for Operations {
 		.await
 		.map_err(operation_error)
 	}
+	async fn collection(&self, key: &str, name: &str, input: Value) -> Result<Value> {
+		crate::apps::collections::tools::execute(
+			&self.0.home.federation,
+			&self.0.run,
+			key,
+			name,
+			input,
+		)
+		.await
+	}
 
 	async fn connection_person(&self) -> Result<bool> {
 		// A Run executing for another Home has no authority here to look the chain root up;
@@ -629,6 +639,29 @@ impl ToolOperations for Operations {
 		} else {
 			Err(aidash_application::Error::Forbidden)
 		}
+	}
+	async fn memory_lookup(
+		&self,
+		request: aidash_domain::memory::lookup::Lookup,
+		ere: Option<aidash_domain::memory::ere::Ere>,
+	) -> Result<aidash_domain::memory::lookup::Data> {
+		use aidash_domain::memory::lookup::Lookup;
+		let ctx = &self.0;
+		if !ctx.home.local() {
+			let (op, input) = match request {
+				Lookup::List(p) => ("memory_list", json!(p)),
+				Lookup::Grep(p) => ("memory_grep", json!(p)),
+				Lookup::Read(p) => ("memory_read", json!(p)),
+			};
+			return ctx
+				.home
+				.command(op, json!({"run_id":ctx.run.id,"input":input}))
+				.await
+				.map_err(Into::into);
+		}
+		crate::apps::knowledge::services::memory_lookup::local(&ctx.store, &ctx.run, request, ere)
+			.await
+			.map_err(Into::into)
 	}
 	async fn memory_recall(
 		&self,

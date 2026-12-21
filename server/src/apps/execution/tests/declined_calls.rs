@@ -4,7 +4,7 @@ use super::Store;
 use super::targeted_leases::run_fixtures::{self, run};
 use crate::Error;
 use crate::apps::execution::models::{
-	Run as Record,
+	Run as Record, RunLease,
 	states::{RunControl, RunPhase},
 };
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
@@ -55,12 +55,23 @@ async fn world(database: DatabaseFixture, run: Record) -> World {
 		control: RunControl::Active,
 		pending: run_fixtures::pending(state, RecoveryState::default()).into(),
 		lease_owner: Some(worker),
-		lease_until: Some(Utc::now() + Duration::minutes(1)),
 		..run
 	};
 	let mut db = database.lease.handle();
 	Record::objects()
 		.create_with_conn(&mut db, &record)
+		.await
+		.unwrap();
+	RunLease::objects()
+		.create_with_conn(
+			&mut db,
+			&RunLease {
+				run_id: record.id,
+				tenant: record.tenant.clone(),
+				owner: worker,
+				until: Utc::now() + Duration::minutes(1),
+			},
+		)
 		.await
 		.unwrap();
 	World {
@@ -143,7 +154,7 @@ impl World {
 				&run,
 				self.worker,
 				"task_delegate: task.delegate was denied",
-				"execution.authorization_blocked",
+				aidash_application::recovery::Pause::Authority,
 				Some(refusal),
 			)
 			.await
@@ -475,14 +486,23 @@ async fn standing_decline_only_answers_matching_later_refusals(
 		.execute(&mut *fixture_tx)
 		.await
 		.unwrap();
-	sqlx::query("UPDATE task_executions SET pending = $1, lease_owner = $2, lease_until = $3, ledger_worker_ready = true WHERE id = $4")
+	sqlx::query("UPDATE task_executions SET pending = $1, lease_owner = $2, ledger_worker_ready = true WHERE id = $3")
 		.bind(run_fixtures::pending(state, recovery))
 		.bind(w.worker)
-		.bind(Utc::now() + Duration::minutes(1))
 		.bind(w.id)
 		.execute(&mut *fixture_tx)
 		.await
 		.unwrap();
+	sqlx::query(
+		"INSERT INTO run_leases (run_id, tenant, owner, until) \
+		 SELECT id, tenant, lease_owner, $1 FROM task_executions WHERE id = $2 \
+		 ON CONFLICT (run_id) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until",
+	)
+	.bind(Utc::now() + Duration::minutes(1))
+	.bind(w.id)
+	.execute(&mut *fixture_tx)
+	.await
+	.unwrap();
 	fixture_tx.commit().await.unwrap();
 	let mut refusal = w.refusal(check, true);
 	refusal.tool = tool.into();

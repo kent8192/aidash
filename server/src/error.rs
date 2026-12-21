@@ -61,6 +61,9 @@ pub enum Error {
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity")]
 	TaskPodCapacityPending(aidash_application::CapacityPending),
+	/// A Settle Request now holds the completion (ADR 0222).
+	#[error("SETTLING")]
+	Settling,
 	#[error(transparent)]
 	PlacementContention(aidash_application::PlacementContention),
 	/// Someone else decided the approval first (ADR 0135); 409 naming who and how.
@@ -163,6 +166,8 @@ pub enum Error {
 	ProviderUnbound { provider: String },
 	#[error("native memory is closed until its last write is reconciled; it reopens by itself")]
 	MemoryClosed,
+	#[error("journal_expired")]
+	JournalExpired,
 	#[error("{message}")]
 	BudgetExhausted { stop: bool, message: String },
 	#[error("{0}")]
@@ -175,6 +180,8 @@ pub enum Error {
 	DeciderOutage,
 	#[error("the provider reported that the request exceeded its context window")]
 	ContextOverflow,
+	#[error("The Enterprise Broker rejected the request body before sending it to the provider")]
+	BrokerRequestBodyTooLarge,
 	#[error("Kubernetes observations unavailable; check service account and API connectivity")]
 	OrchestrationUnavailable,
 	/// A call to an outside service failed (ADR 0196); see
@@ -215,6 +222,8 @@ pub enum Error {
 	},
 	#[error("OpenRouter returned {status}: {reason}")]
 	ProviderRejected { status: u16, reason: String },
+	#[error("{reason}")]
+	ProviderInputTooLarge { status: u16, reason: String },
 	/// A Plan Connection could not serve a call (ADR 0007); never retried.
 	#[error("{0}")]
 	Plan(#[from] aidash_domain::plan_connections::Failure),
@@ -265,6 +274,8 @@ impl Error {
 					s.as_str(),
 					"tenant_configurator_administrator_required"
 						| "tenant_configurator_remote_grant_forbidden"
+				) || s.starts_with(
+					aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
 				) =>
 			{
 				(StatusCode::FORBIDDEN, s.clone())
@@ -297,6 +308,7 @@ impl Error {
 			Self::QueueLimit | Self::ApprovalDecided { .. } => {
 				(StatusCode::CONFLICT, self.to_string())
 			}
+			Self::Settling => (StatusCode::ACCEPTED, self.to_string()),
 			Self::NotFound(s) => (StatusCode::NOT_FOUND, s.clone()),
 			Self::TaskModel(_) => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
 			Self::Unprocessable(s) => (StatusCode::UNPROCESSABLE_ENTITY, s.clone()),
@@ -346,6 +358,7 @@ impl Error {
 			| Self::SemanticUnavailable
 			| Self::MemoryClosed
 			| Self::OrchestrationUnavailable => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
+			Self::JournalExpired => (StatusCode::GONE, self.to_string()),
 			Self::ProviderUnbound { .. } => (StatusCode::CONFLICT, self.to_string()),
 			Self::BudgetExhausted { .. } => (StatusCode::PAYMENT_REQUIRED, self.to_string()),
 			Self::RemoteSemantic(reason) => (
@@ -370,11 +383,12 @@ impl Error {
 			Self::DeciderOutage | Self::NodeUnreachable { .. } => {
 				(StatusCode::SERVICE_UNAVAILABLE, self.to_string())
 			}
+			Self::BrokerRequestBodyTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, self.to_string()),
 			Self::ContextOverflow => (
 				StatusCode::BAD_REQUEST,
 				"the request exceeded the model context window".into(),
 			),
-			Self::ProviderRejected { status, .. } => (
+			Self::ProviderRejected { status, .. } | Self::ProviderInputTooLarge { status, .. } => (
 				StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_GATEWAY),
 				self.to_string(),
 			),
@@ -495,6 +509,7 @@ impl Error {
 			Self::Plan(aidash_domain::plan_connections::Failure::Unavailable(reason)) => {
 				json!({"error": message, "code": reason})
 			}
+			Self::JournalExpired => json!({"error": message, "code": "journal_expired"}),
 			Self::MediaDecoderBusy => json!({"error": message, "code": "media_decoder_busy"}),
 			Self::MediaDecodeTimeout => json!({"error": message, "code": "media_decode_timeout"}),
 			Self::ReadTimeout(_) => json!({"error": message, "code": "read_timeout"}),
@@ -509,6 +524,25 @@ impl Error {
 			Self::ScratchSettings(refusal) => {
 				use crate::apps::workspaces::serializers::scratch::ScratchSettingsError;
 				json!(ScratchSettingsError::new(&message, refusal))
+			}
+			Self::Invalid(s)
+				if s.starts_with(
+					aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
+				) =>
+			{
+				let blocked_reasons: Vec<&str> = s
+					.strip_prefix(
+						aidash_domain::memory::promotion::EPISODE_PROMOTION_BLOCKED_PREFIX,
+					)
+					.unwrap_or("")
+					.split(',')
+					.filter(|part| !part.is_empty())
+					.collect();
+				json!({
+					"error": s,
+					"code": "episode_promotion_blocked",
+					"blocked_reasons": blocked_reasons,
+				})
 			}
 			Self::Invalid(s)
 				if matches!(
@@ -776,6 +810,7 @@ impl From<aidash_application::Error> for Error {
 				Self::TaskPodCapacityPending(pending)
 			}
 			ApplicationError::QueueLimit => Self::QueueLimit,
+			ApplicationError::Settling => Self::Settling,
 			ApplicationError::ApprovalDecided {
 				decided_by,
 				outcome,
@@ -844,11 +879,16 @@ impl From<aidash_application::Error> for Error {
 				Self::Context(reason)
 			}
 			ApplicationError::SummaryExhausted(block) => Self::SummaryExhausted(block),
+			ApplicationError::BrokerRequestBodyTooLarge => Self::BrokerRequestBodyTooLarge,
 			ApplicationError::ContextOverflow => Self::ContextOverflow,
+			ApplicationError::ProviderInputTooLarge { status, reason } => {
+				Self::ProviderInputTooLarge { status, reason }
+			}
 			ApplicationError::DeciderOutage => Self::DeciderOutage,
 			ApplicationError::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			ApplicationError::SemanticUnavailable => Self::SemanticUnavailable,
 			ApplicationError::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			ApplicationError::JournalExpired => Self::JournalExpired,
 			ApplicationError::MemoryClosed => Self::MemoryClosed,
 			ApplicationError::BudgetExhausted { stop, message } => {
 				Self::BudgetExhausted { stop, message }
@@ -1016,6 +1056,7 @@ impl From<Error> for aidash_application::Error {
 			}
 			Error::Conflict(message) => Self::Conflict(message),
 			Error::QueueLimit => Self::QueueLimit,
+			Error::Settling => Self::Settling,
 			Error::TaskPodCapacityPending(pending) => Self::TaskPodCapacityPending(pending),
 			Error::PlacementContention(busy) => busy.into(),
 			Error::ApprovalDecided {
@@ -1070,13 +1111,18 @@ impl From<Error> for aidash_application::Error {
 			Error::Context(reason) => Self::Context(reason),
 			Error::SummaryExhausted(block) => Self::SummaryExhausted(block),
 			Error::DeciderOutage => Self::DeciderOutage,
+			Error::BrokerRequestBodyTooLarge => Self::BrokerRequestBodyTooLarge,
 			Error::ContextOverflow => Self::ContextOverflow,
+			Error::ProviderInputTooLarge { status, reason } => {
+				Self::ProviderInputTooLarge { status, reason }
+			}
 			Error::ProjectionRetired(reason) => Self::ProjectionRetired(reason),
 			Error::MediaRouteUnavailable { model, candidates } => {
 				Self::MediaRouteUnavailable { model, candidates }
 			}
 			Error::SemanticUnavailable => Self::SemanticUnavailable,
 			Error::ProviderUnbound { provider } => Self::ProviderUnbound { provider },
+			Error::JournalExpired => Self::JournalExpired,
 			Error::MemoryClosed => Self::MemoryClosed,
 			Error::BudgetExhausted { stop, message } => Self::BudgetExhausted { stop, message },
 			Error::IdentityStatusUnavailable => Self::IdentityStatusUnavailable,

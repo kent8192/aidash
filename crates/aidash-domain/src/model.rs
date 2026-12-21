@@ -61,15 +61,17 @@ pub struct ModelConfig {
 	/// immutable, so the choice holds for the whole Run.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reasoning_passback: Option<bool>,
+	/// Planning reference. Only the provider can reject an oversized input.
 	pub context_window: usize,
 	/// Compaction Threshold for ordinary Run inference (ADR 0125). Omitted
 	/// means Automatic (`min(400_000, context_window)`), `"maximum"` means the
-	/// entire `context_window`, and a positive integer sets a custom ceiling up
+	/// entire `context_window`, and a positive integer sets a custom trigger up
 	/// to `context_window`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub compaction_threshold: Option<CompactionThreshold>,
 	/// Maximum completion size supported by the provider.
-	pub provider_max_output_tokens: u32,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub provider_max_output_tokens: Option<u32>,
 	pub modalities: Vec<String>,
 	/// Maximum images accepted in one request. Omitted when the route has no declared cap.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,14 +90,10 @@ pub struct ModelConfig {
 	/// Only `explicit` lets an opted-in Agent send cache breakpoints.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub cache_mode: Option<CacheMode>,
-	/// Separate frozen inputs for request-size diagnostics. These snapshots
-	/// never select the estimator used for execution or compaction.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub estimate_diagnostics: Option<EstimateDiagnostics>,
 }
 
 /// The provider API a model route speaks. The transport never switches
-/// implicitly, so a Run's prompt prefix, Request Estimate and digests do not
+/// implicitly, so a Run's prompt prefix and digests do not
 /// change mid-Run (ADR 0103).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -209,6 +207,10 @@ pub enum ReasoningEffort {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MediaRouteEvidence {
+	/// Administrator's time-bounded verification that the OpenRouter account
+	/// and this route honor the context-compression opt-out (ADR 0245).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub compression_opt_out: Option<String>,
 	/// A leaf endpoint tag: no other endpoint tag may be nested under it.
 	pub tag: String,
 	/// Image MIME types or OpenRouter input_audio format names.
@@ -216,6 +218,14 @@ pub struct MediaRouteEvidence {
 	pub source: String,
 	pub verified_at: chrono::DateTime<chrono::Utc>,
 	pub expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl MediaRouteEvidence {
+	fn covers(&self, formats: &[&str]) -> bool {
+		formats
+			.iter()
+			.all(|format| self.formats.iter().any(|approved| approved == format))
+	}
 }
 
 /// Time-bounded approval of an upstream route. The adapter checks the current
@@ -230,75 +240,7 @@ pub struct ProviderRouteEvidence {
 	pub expires_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Opt-in observational inputs, pinned in the immutable model version.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct EstimateDiagnostics {
-	/// Explicit encoding selection; never inferred from an upstream model slug.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub token_encoding: Option<crate::provider::estimate::TokenEncoding>,
-	/// Independently frozen calibration inputs keyed by projection. A key with
-	/// fewer than the required samples has no calibrated diagnostic result.
-	#[serde(default)]
-	pub calibrations: std::collections::BTreeMap<
-		crate::projection::ProjectionVersion,
-		crate::provider::estimate::Calibration,
-	>,
-}
-
 impl ModelConfig {
-	pub fn validate_estimate_diagnostics(&self) -> Result<()> {
-		use crate::provider::estimate::{CALIBRATION_WINDOW, PPM};
-		if self
-			.estimate_diagnostics
-			.as_ref()
-			.is_some_and(|diagnostics| {
-				diagnostics.calibrations.values().any(|calibration| {
-					calibration.ratio_ppm == 0
-						|| u64::from(calibration.ratio_ppm) > PPM
-						|| calibration.samples as usize > CALIBRATION_WINDOW
-				})
-			}) {
-			return Err(Error::Invalid(
-				"estimate_diagnostics requires bounded implemented projection calibrations".into(),
-			));
-		}
-		Ok(())
-	}
-
-	/// Observational snapshots of the same request, separate from execution's
-	/// selected snapshot. Missing calibration and encodings remain inapplicable.
-	pub fn diagnostic_snapshots(
-		&self,
-		projection: crate::projection::ProjectionVersion,
-		step: i32,
-	) -> Vec<crate::provider::estimate::EstimateSnapshot> {
-		use crate::provider::estimate::{CALIBRATION_MINIMUM, EstimateSnapshot};
-		let mut snapshots = vec![EstimateSnapshot::conservative(step)];
-		let Some(diagnostics) = &self.estimate_diagnostics else {
-			return snapshots;
-		};
-		let calibration = diagnostics
-			.calibrations
-			.get(&projection)
-			.copied()
-			.filter(|calibration| calibration.samples as usize >= CALIBRATION_MINIMUM);
-		if let Some(calibration) = calibration {
-			snapshots.push(EstimateSnapshot::calibrated(
-				step,
-				calibration.ratio_ppm,
-				calibration.samples,
-			));
-		}
-		if let Some(encoding) = diagnostics
-			.token_encoding
-			.filter(|encoding| encoding.available())
-		{
-			snapshots.push(EstimateSnapshot::tokenized(step, encoding, calibration));
-		}
-		snapshots
-	}
-
 	/// Explicit restrictions are supported only on OpenRouter and never
 	/// silently disappear on another adapter or after their approval expires.
 	pub fn validate_provider_route(&self) -> Result<()> {
@@ -395,30 +337,13 @@ impl ModelConfig {
 					fields.remove("cache_mode");
 				}
 			}
-			let legacy_limit = fields.remove("max_output_tokens");
-			if fields
-				.get("provider_max_output_tokens")
-				.is_none_or(Value::is_null)
+			fields.remove("estimate_diagnostics");
+			if let Some(limit) = fields.remove("max_output_tokens")
+				&& fields
+					.get("provider_max_output_tokens")
+					.is_none_or(Value::is_null)
 			{
-				// Older snapshots may have neither limit. Retain the old safe
-				// fallback until the operator registers a known provider maximum.
-				let maximum = legacy_limit.filter(|limit| !limit.is_null()).or_else(|| {
-					fields
-						.get("context_window")
-						.and_then(Value::as_u64)
-						.map(|window| Value::from((window / 8).clamp(256, 4096)))
-				});
-				if let Some(maximum) = maximum {
-					fields.insert("provider_max_output_tokens".into(), maximum);
-				}
-			}
-			if let Some(calibrations) = fields
-				.get_mut("estimate_diagnostics")
-				.and_then(|diagnostics| diagnostics.get_mut("calibrations"))
-				.and_then(Value::as_object_mut)
-			{
-				calibrations.remove("legacy");
-				calibrations.remove("ordered");
+				fields.insert("provider_max_output_tokens".into(), limit);
 			}
 		}
 		Ok(serde_json::from_value(value)?)
@@ -696,11 +621,61 @@ impl ModelConfig {
 		if formats.is_empty() || self.uses_plan_connection() {
 			return true;
 		}
-		self.current_media_routes().any(|route| {
-			formats
-				.iter()
-				.all(|format| route.formats.iter().any(|supported| supported == format))
-		})
+		self.current_media_routes()
+			.any(|route| route.covers(&formats))
+	}
+
+	/// ADR 0211 evidence requires every possible fallback to honor the opt-out.
+	/// Dispatch still uses the ordinary media approvals and live leaf-tag checks.
+	pub fn permits_delivery_evidence(
+		&self,
+		parts: &[crate::provider::ContentPart],
+		credential: Option<(uuid::Uuid, i64)>,
+	) -> bool {
+		if !self.is_openrouter() {
+			return true;
+		}
+		let Some((id, revision)) = credential else {
+			return false;
+		};
+		if self.provider_credential.as_deref() != Some("openrouter")
+			|| self.endpoint != crate::provider_credentials::Provider::Openrouter.base_url()
+			|| id.is_nil()
+			|| revision < 1
+		{
+			return false;
+		}
+		let formats: Vec<_> = parts
+			.iter()
+			.filter_map(crate::provider::ContentPart::route_format)
+			.collect();
+		let mut eligible = self
+			.current_media_routes()
+			.filter(|route| route.covers(&formats))
+			.peekable();
+		!formats.is_empty()
+			&& eligible.peek().is_some()
+			&& eligible.all(|route| {
+				let Some(approval) = route.compression_opt_out.as_ref() else {
+					return false;
+				};
+				// A route approval must not follow a different credential, key
+				// rotation, model, API, endpoint tag, or extended approval period.
+				let expected = crate::registry::rules::digest(&serde_json::json!([
+					"openrouter/context-compression:disabled/v1",
+					id,
+					revision,
+					self.model_id,
+					self.wire_api.unwrap_or(WireApi::Chat),
+					self.provider_route.as_ref().map(|pin| &pin.tag),
+					route.tag,
+					route.formats,
+					route.source,
+					route.verified_at.timestamp_millis(),
+					route.expires_at.timestamp_millis(),
+				]));
+				*approval == expected
+			})
 	}
 
 	fn current_media_routes(&self) -> impl Iterator<Item = &MediaRouteEvidence> {
@@ -807,12 +782,6 @@ impl ModelConfig {
 			));
 		}
 		Ok(Duration::from_secs(u64::from(seconds)))
-	}
-
-	/// Space compaction keeps available for a reply.
-	pub fn reply_room(&self, window: usize) -> u32 {
-		self.provider_max_output_tokens
-			.min(u32::try_from(window / 4).unwrap_or(u32::MAX))
 	}
 
 	/// Validate that a custom Compaction Threshold is a positive integer within

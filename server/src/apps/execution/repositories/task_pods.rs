@@ -393,6 +393,7 @@ pub(crate) async fn place(
 /// Place a Task Pod while owning the short placement transactions so any saved
 /// checkpoint download, tar extraction, and blob upload run outside every DB
 /// transaction and lock (#2101, ADR 0220).
+#[cfg(test)]
 pub(crate) async fn try_place_owned(
 	store: &Store,
 	scope: &aidash_application::tenancy::TenancyScope,
@@ -529,14 +530,15 @@ pub(super) async fn place_for_tool_step(
 	.await;
 	// Nonblocking advisory refusals have the same allocation semantics as NOWAIT.
 	match result {
-		Err(Error::SweepBusy(resource)) => Err(Error::Framework(
+		Err(Error::SweepBusy(resource)) => Err(Error::Framework({
+			crate::database::contention::refused_by_aidash("task_pod_placement");
 			DatabaseError::new(
 				DatabaseErrorKind::Transaction,
 				format!("Task Pod placement blocked on {resource}"),
 			)
 			.with_code("55P03")
-			.into(),
-		)),
+			.into()
+		})),
 		result => result,
 	}
 }

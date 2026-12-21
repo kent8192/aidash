@@ -132,6 +132,44 @@ pub(crate) async fn board(access: &mut Access, node: NodeName, cursors: &Cursors
 	Ok(board)
 }
 
+/// Maps each readable top-level Card Thread in `node` (both regular and Duty
+/// Cards, with no 30-day cutoff) to its exact Kanban column for the viewer.
+pub(crate) async fn card_columns(
+	access: &mut Access,
+	node: NodeName,
+) -> Result<BTreeMap<Uuid, Column>> {
+	let resource = access
+		.node_resource(&node)
+		.await
+		.map_err(|error| match error {
+			crate::Error::NotFound(_) => crate::Error::Forbidden,
+			other => other,
+		})?;
+	access
+		.require(
+			&resource,
+			aidash_domain::identity::tenant_administration::NODE_READ,
+		)
+		.await?;
+	access.set_node(node.clone());
+	let mut q = candidates(access, &node);
+	q.and_where(Expr::col("archived_at").is_null())
+		.order_by(Alias::new("card_number"), Order::Desc);
+	let rows: Vec<Candidate> = native::query_as(&q.to_string(PostgresQueryBuilder))
+		.fetch_all(&mut **access.tx)
+		.await?;
+	let mut out = BTreeMap::new();
+	for row in rows {
+		if !access.allowed(row.id, "thread.read").await? {
+			continue;
+		}
+		if let Some(card) = card(access, row, None).await? {
+			out.insert(card.thread_id, card.column);
+		}
+	}
+	Ok(out)
+}
+
 /// One page of the Cards that work in a named Scratch Space (#724), newest
 /// first. It lists exactly the Cards the caller may read with `thread.read`,
 /// skipping any other without a trace. Closed Cards stay until they are
@@ -342,8 +380,7 @@ pub(crate) fn last_write(
 /// Whether an unanswered question or a pending approval anywhere in the Card
 /// of `card` still waits on a person who can act. A question whose Run no
 /// longer waits for it and that names no participant is owed by nobody, so it
-/// must not keep the Card open forever. The Kanban column derives from this
-/// same predicate and narrows it to its viewer.
+/// must not keep the Card open forever. This predicate belongs to Thread retention only.
 pub(crate) fn waits_on_person(
 	card: impl Into<reinhardt::query::SimpleExpr>,
 ) -> reinhardt::query::SimpleExpr {
@@ -387,6 +424,43 @@ pub(super) fn approval_wait() -> reinhardt::query::SimpleExpr {
 		.and(Expr::cust("COALESCE(pending #>> '{data,reason}', '')").eq("approval"))
 }
 
+// Card, Task Plan Subnode and internal Participant Threads.
+fn progress_threads(
+	card: impl Into<reinhardt::query::SimpleExpr>,
+) -> reinhardt::query::SelectStatement {
+	let card = card.into();
+	Query::select()
+		.column("id")
+		.from_as("threads", Alias::new("nested"))
+		.and_where(
+			Expr::col(("nested", "id")).eq(card.clone()).or(Expr::col((
+				"nested",
+				"card_thread_id",
+			))
+			.in_subquery(card_threads(card))),
+		)
+		.to_owned()
+}
+
+fn has_intervention() -> reinhardt::query::SimpleExpr {
+	Expr::exists(
+		Query::select()
+			.expr(Expr::value(1))
+			.from("run_interventions")
+			.inner_join(
+				"task_executions",
+				Expr::col(("task_executions", "id")).equals(("run_interventions", "run_id")),
+			)
+			.and_where(Expr::col(("run_interventions", "state")).eq("open"))
+			.and_where(
+				Expr::col(("task_executions", "thread_id"))
+					.in_subquery(progress_threads(Expr::col(("threads", "id")))),
+			)
+			.to_owned(),
+	)
+	.into()
+}
+
 // Narrow each independent cursor to possible matches before applying the
 // caller's Task, Run and human-request visibility to each Card.
 fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
@@ -411,10 +485,34 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 		Column::Doing => Expr::col("conducted")
 			.eq(false)
 			.or(root_has_team())
+			.or(has_intervention())
 			.and(ended.not()),
-		Column::YourTurn => root_has_team().or(waits_on_person(Expr::col(thread_id.clone()))),
+		Column::YourTurn => has_intervention()
+			.or(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from("human_requests")
+					.and_where(
+						Expr::col("thread_id")
+							.in_subquery(progress_threads(Expr::col(thread_id.clone()))),
+					)
+					.and_where(Expr::col("response").is_null())
+					.to_owned(),
+			))
+			.or(Expr::exists(
+				Query::select()
+					.expr(Expr::value(1))
+					.from("task_executions")
+					.and_where(
+						Expr::col("thread_id")
+							.in_subquery(progress_threads(Expr::col(thread_id.clone()))),
+					)
+					.and_where(approval_wait())
+					.to_owned(),
+			)),
 		Column::Stuck => Expr::subquery(root_status)
 			.is_in(["BLOCKED", "FAILED"])
+			.or(has_intervention())
 			.or(Expr::exists(
 				Query::select()
 					.expr(Expr::value(1))
@@ -424,6 +522,111 @@ fn column_candidates(column: Column) -> reinhardt::query::SimpleExpr {
 					.to_owned(),
 			)),
 	}
+}
+
+async fn progress(
+	access: &mut Access,
+	root: Uuid,
+	ids: &HashSet<Uuid>,
+) -> Result<(Vec<aidash_domain::intervention::Summary>, bool, bool)> {
+	use aidash_domain::{
+		RunState, WaitingState,
+		intervention::Resolver,
+		run_state::{RawRun, decode},
+	};
+	// Avoid fetching execution contexts on the ordinary, unblocked path.
+	let affected = native::query_scalar::<Uuid>(
+		&Query::select()
+			.column(("run_interventions", "run_id"))
+			.from("run_interventions")
+			.inner_join(
+				"task_executions",
+				Expr::col(("task_executions", "id")).equals(("run_interventions", "run_id")),
+			)
+			.and_where(
+				Expr::col(("task_executions", "task_id"))
+					.is_in(ids.iter().copied().map(Expr::value)),
+			)
+			.and_where(Expr::col(("run_interventions", "state")).eq("open"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut **access.tx)
+	.await?;
+	if affected.is_empty() {
+		return Ok((Vec::new(), false, false));
+	}
+	let live: Vec<RawRun> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from("task_executions")
+			.and_where(Expr::col("task_id").is_in(ids.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
+			.and_where(Expr::col("control").ne("CANCELLED"))
+			.order_by("id", Order::Asc)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+
+	let mut open =
+		crate::apps::execution::repositories::interventions::summaries(&mut **access.tx, &affected)
+			.await?;
+	if open.is_empty() {
+		return Ok((Vec::new(), false, false));
+	}
+	let mut progress = Progress::default();
+	let mut summaries = Vec::new();
+	let mut actions = HashSet::new();
+	let tasks: HashSet<_> = live.iter().map(|r| r.metadata.task_id).collect();
+	for raw in live {
+		let m = raw.metadata.clone();
+		if let Some(summary) = open.remove(&m.id) {
+			if !access.run_visible(&m).await? {
+				continue;
+			}
+			let thread = access.thread(m.thread_id).await?;
+			let resource = access.resource("run", m.id, thread.attributes);
+			if summary.resolvers.contains(&Resolver::RunControl)
+				&& access.decide(&resource, "run.control").await?
+				|| summary.resolvers.contains(&Resolver::SendInput)
+					&& access.decide(&resource, "run.message").await?
+				|| summary.resolvers.contains(&Resolver::DeclineCall)
+					&& m.control == aidash_domain::RunControl::Paused
+					&& raw.paused_call().is_some()
+					&& crate::apps::identity::repositories::execution::details::may_decline_run(
+						access,
+						&raw.inspect(),
+					)
+					.await?
+			{
+				actions.insert(m.task_id);
+			}
+			progress.blocked.insert(m.task_id);
+			summaries.push(summary);
+		} else if let Ok((RunState::Waiting(wait), recovery)) = decode(m.phase, raw.pending)
+			&& matches!(*wait, WaitingState::TaskWait { .. })
+			&& recovery.team_wait
+		{
+			progress.waits.insert(
+				m.task_id,
+				recovery
+					.team_tasks
+					.into_iter()
+					.filter(|t| tasks.contains(t))
+					.collect(),
+			);
+		} else {
+			progress.independent.insert(m.task_id);
+		}
+	}
+	let blocked = progress.stalled(root);
+	let can_act = blocked
+		&& if progress.blocked.contains(&root) {
+			actions.contains(&root)
+		} else {
+			!actions.is_empty()
+		};
+	Ok((summaries, blocked, can_act))
 }
 
 async fn card(
@@ -521,6 +724,17 @@ async fn card(
 			.await?;
 		work.extend(tasks);
 	}
+	let nested: Vec<Task> = crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from("tasks")
+			.and_where(Expr::col("thread_id").in_subquery(progress_threads(Expr::value(row.id))))
+			.and_where(Expr::col("thread_id").ne(Expr::value(row.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	work.extend(nested);
 	let mut ids = HashSet::new();
 	let mut counts = BTreeMap::new();
 	while let Some(task) = work.pop() {
@@ -528,7 +742,9 @@ async fn card(
 			work.extend(children);
 		}
 		if task.id == root.id || access.task_visible(&task).await? {
-			ids.insert(task.id);
+			if !ids.insert(task.id) {
+				continue;
+			}
 			*counts.entry(task.status.as_str().to_owned()).or_default() += 1;
 		}
 	}
@@ -556,6 +772,7 @@ async fn card(
 		.fetch_all(&mut **access.tx)
 		.await?;
 	let (mut questions, mut approvals) = (0, 0);
+	let mut actionable = false;
 	let sql = Query::select()
 		.column(ColumnRef::Asterisk)
 		.from(Alias::new("task_executions"))
@@ -563,16 +780,48 @@ async fn card(
 		.and_where(approval_wait())
 		.and_where(Expr::col("pending_human_request_id").is_null())
 		.to_string(PostgresQueryBuilder);
-	let waiting: Vec<crate::domain::RunMetadata> = crate::database::query_as(&sql)
+	let waiting: Vec<aidash_domain::RawRun> = crate::database::query_as(&sql)
 		.fetch_all(&mut **access.tx)
 		.await?;
 	for run in waiting {
-		if access.run_visible(&run).await? {
+		if access.run_visible(&run.metadata).await? {
 			approvals += 1;
+			use aidash_domain::{RunState, WaitingState, run_state::ApprovalRef};
+			if let Ok((RunState::Waiting(wait), _)) =
+				aidash_domain::run_state::decode(run.metadata.phase, run.pending)
+				&& let WaitingState::Approval {
+					approval: ApprovalRef::Capability { approval_id },
+					..
+				} = *wait
+			{
+				let record: Option<
+					crate::apps::execution::capabilities::services::records::Record,
+				> = native::query_as(
+					&Query::select()
+						.column(ColumnRef::Asterisk)
+						.from("core_records")
+						.and_where(Expr::col("id").eq(Expr::value(approval_id)))
+						.and_where(Expr::col("state").eq("pending"))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_optional(&mut **access.tx)
+				.await?;
+				if let Some(record) = record {
+					let saved = access.context.clone();
+					let reader = crate::apps::execution::capabilities::services::approvals::reader(
+						access, &record,
+					)
+					.await;
+					access.context = saved;
+					actionable |= reader?.approver;
+				}
+			}
 		}
 	}
 	for req in requests {
 		if access.human_visible(&req).await? {
+			let resource = access.human_resource(&req).await?;
+			actionable |= access.decide(&resource, "human.answer").await?;
 			if req.kind == "APPROVAL_REQUIRED" || req.kind == "CONFIRMATION" {
 				approvals += 1;
 			} else {
@@ -591,18 +840,24 @@ async fn card(
 	let latest: Option<crate::domain::RunMetadata> = crate::database::query_as(&sql)
 		.fetch_optional(&mut **access.tx)
 		.await?;
-	let root_paused = if let Some(run) = latest {
-		run.control == aidash_domain::RunControl::Paused && access.run_visible(&run).await?
-	} else {
-		false
-	};
+	let legacy_pause =
+		if let Some(run) = latest {
+			run.control == aidash_domain::RunControl::Paused
+				&& !run.causes.current_wait.as_ref().is_some_and(|wait| {
+					wait.kind == aidash_domain::run_state::WaitKind::IdentityStatus
+				}) && access.run_visible(&run).await?
+		} else {
+			false
+		};
+	let (interventions, blocked, can_act) = progress(access, root.id, &ids).await?;
+	let root_paused = blocked || legacy_pause && interventions.is_empty();
 	let column = CardState {
 		conducted: row.conducted,
 		closed: row.closed_at.is_some(),
 		root: root.status,
 		root_paused,
-		waiting_for_person: questions + approvals > 0,
-		has_team: row.has_team,
+		waiting_for_person: actionable || can_act,
+		has_team: row.has_team || !interventions.is_empty(),
 	}
 	.column();
 	let sql = Query::select()
@@ -650,6 +905,7 @@ async fn card(
 		ending,
 		open_questions: questions,
 		open_approvals: approvals,
+		interventions,
 		tasks_by_status: counts,
 		last_changed_at: last,
 		closed_at: at,

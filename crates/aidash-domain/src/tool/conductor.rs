@@ -1,6 +1,11 @@
 //! Operations available to the built-in Conductor of a conducted Thread.
 pub const ID: &str = "aidash.conductor";
-pub const VERSION: &str = "0.1.13";
+pub const VERSION: &str = "0.1.15";
+/// Structured media evidence, Queue inputs, and Keyed Asks (ADR 0232, ADR 0239),
+/// before the Item Output Folder and the Breaker Hold resume (#1846, #1849).
+pub const MEDIA_EVIDENCE_VERSION: &str = "0.1.14";
+/// Settlement through Host Return and Orphaned Work (ADR 0216).
+pub const SETTLEMENT_VERSION: &str = "0.1.13";
 /// Topology Migration planning (ADR 0213), before held-work settlement
 /// through Host Return and Orphaned Work (ADR 0216).
 pub const MIGRATION_VERSION: &str = "0.1.12";
@@ -34,8 +39,10 @@ pub const TASK_PLAN_TOOLS: &[&str] = &[
 pub const HANDOFF_VERSION: &str = "0.1.2";
 pub const PLANNING_VERSION: &str = "0.1.1";
 pub const PREVIOUS_VERSION: &str = "0.1.0";
-pub const SUPPORTED_VERSIONS: [&str; 14] = [
+pub const SUPPORTED_VERSIONS: [&str; 16] = [
 	VERSION,
+	MEDIA_EVIDENCE_VERSION,
+	SETTLEMENT_VERSION,
 	MIGRATION_VERSION,
 	ASK_VERIFICATION_VERSION,
 	WORK_QUEUE_ITEMS_VERSION,
@@ -62,6 +69,8 @@ pub fn uses_playbooks(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| MEDIA_EVIDENCE_VERSION
+			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
 			| WORK_QUEUE_ITEMS_VERSION
@@ -75,6 +84,8 @@ pub fn is_intake_version(version: &str) -> bool {
 	matches!(
 		version,
 		VERSION
+			| MEDIA_EVIDENCE_VERSION
+			| SETTLEMENT_VERSION
 			| MIGRATION_VERSION
 			| ASK_VERIFICATION_VERSION
 			| WORK_QUEUE_ITEMS_VERSION
@@ -141,8 +152,13 @@ pub fn allows(operation: &str) -> bool {
 				| "drive_search"
 				| "agent_discover"
 				| "queue_wave_read"
+				| BREAKER_RESUME
 		)
 }
+
+/// The Conductor resumes its own Work Queue's Breaker Hold. Only the current
+/// version binds it, and no other agent may resume a hold.
+pub const BREAKER_RESUME: &str = "queue_resume";
 
 /// Conductor operations unavailable to a receiving team with an agreed Goal.
 pub fn remote_exclusion(operation: &str) -> Option<&'static str> {
@@ -299,9 +315,14 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 				}
 				&& (matches!(
 					version,
-					VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+					VERSION
+					| MEDIA_EVIDENCE_VERSION
+					| SETTLEMENT_VERSION
+					| MIGRATION_VERSION
+					| ASK_VERIFICATION_VERSION
 				)
-					|| operation != "queue_wave_read"))
+					|| operation != "queue_wave_read")
+				&& (version == VERSION || operation != BREAKER_RESUME))
 				|| (is_intake_version(version)
 					&& (crate::registry::bindings::EXPOSURE_TOOLS.contains(&operation)
 						|| operation == crate::registry::bindings::SKILL_ASSET_READ)))
@@ -309,7 +330,251 @@ pub fn permits(agent: &str, version: &str, operation: &str) -> bool {
 		!TOOLS.contains(&operation)
 			&& !LEGACY_TOOLS.contains(&operation)
 			&& !TASK_PLAN_TOOLS.contains(&operation)
+			&& operation != BREAKER_RESUME
 	}
+}
+
+/// Apply to every lookup, including explicitly aliased bindings. A narrower
+/// Agent scope stays narrower. Admission and snapshot validation share this rule.
+pub fn restrict_memory(
+	agent: &str,
+	operation: &str,
+	narrow: &mut crate::registry::bindings::Narrowing,
+) -> crate::Result<()> {
+	if agent == ID && super::preinstalled::MEMORY_LOOKUP.contains(&operation) {
+		let mut permitted = crate::registry::bindings::Narrowing::default();
+		permitted
+			.scope
+			.insert("scope".into(), ["tenant".into(), "node".into()].into());
+		*narrow = narrow.intersect(&permitted)?;
+	}
+	Ok(())
+}
+
+/// Argument rules for one version of the Conductor's `goal_propose` tool (#1312).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoalProposeMode {
+	SavedTopology { allow_latest: bool },
+	PlaybooksExactVersion,
+	PlaybooksOptionalVersion,
+}
+
+impl GoalProposeMode {
+	fn pinned(agent_version: &str, tool_version: Option<&str>) -> Self {
+		if !uses_playbooks(agent_version) {
+			// Only the original 1.0.0 declaration allowed a non-exact selector.
+			Self::SavedTopology {
+				allow_latest: tool_version == Some("1.0.0"),
+			}
+		} else if agent_version == PLAYBOOK_VERSION {
+			Self::PlaybooksExactVersion
+		} else {
+			Self::PlaybooksOptionalVersion
+		}
+	}
+}
+
+/// The Run pins the selection contract even if the provider schema cannot compile.
+pub fn validate_goal_propose_arguments(
+	run: &crate::Run,
+	input: &serde_json::Value,
+) -> crate::Result<()> {
+	let tool_version = run
+		.context
+		.binding_snapshot
+		.as_ref()
+		.and_then(|snapshot| {
+			snapshot.bindings.iter().find(|binding| {
+				binding.excluded_reason.is_none()
+					&& binding.identity.id == "aidash.goal_propose"
+					&& binding.definition.config["operation"] == "goal_propose"
+			})
+		})
+		.map(|binding| binding.identity.version.as_str());
+	validate_goal_propose_with_mode(
+		GoalProposeMode::pinned(&run.agent_version, tool_version),
+		input,
+	)
+}
+
+fn validate_goal_propose_with_mode(
+	mode: GoalProposeMode,
+	input: &serde_json::Value,
+) -> crate::Result<()> {
+	use crate::Error;
+	let object = input
+		.as_object()
+		.ok_or_else(|| Error::Invalid("invalid arguments: /: expected object".into()))?;
+	let (allowed, unexpected) = match mode {
+		GoalProposeMode::SavedTopology { .. } => ("saved_topology", "playbooks"),
+		GoalProposeMode::PlaybooksExactVersion | GoalProposeMode::PlaybooksOptionalVersion => {
+			("playbooks", "saved_topology")
+		}
+	};
+	if object.contains_key(unexpected) {
+		return Err(Error::Invalid(format!(
+			"invalid arguments: /{unexpected}: unexpected property; use {allowed} or omit it"
+		)));
+	}
+	reject_unexpected_properties(object, "/", &["goal", allowed])?;
+	match object.get("goal") {
+		Some(serde_json::Value::String(goal)) => {
+			if crate::goal::validate_goal(Some(goal)).is_err() {
+				return Err(Error::Invalid(
+					"invalid arguments: /goal: expected non-empty text".into(),
+				));
+			}
+			if goal.chars().count() > crate::goal::MAX_GOAL_CHARACTERS {
+				return Err(Error::Invalid(format!(
+					"invalid arguments: /goal: expected at most {} characters",
+					crate::goal::MAX_GOAL_CHARACTERS
+				)));
+			}
+		}
+		Some(_) => {
+			return Err(Error::Invalid(
+				"invalid arguments: /goal: expected string".into(),
+			));
+		}
+		None => {
+			return Err(Error::Invalid(
+				"invalid arguments: /: missing required property \"goal\"".into(),
+			));
+		}
+	}
+	let Some(selector) = object.get(allowed).filter(|v| !v.is_null()) else {
+		return Ok(());
+	};
+	match mode {
+		GoalProposeMode::SavedTopology { allow_latest } => {
+			validate_saved_topology(selector, allow_latest)
+		}
+		GoalProposeMode::PlaybooksExactVersion => validate_playbooks(selector, true),
+		GoalProposeMode::PlaybooksOptionalVersion => validate_playbooks(selector, false),
+	}
+}
+
+fn validate_saved_topology(value: &serde_json::Value, allow_latest: bool) -> crate::Result<()> {
+	use crate::Error;
+	let object = value.as_object().ok_or_else(|| {
+		Error::Invalid("invalid arguments: /saved_topology: expected object or null".into())
+	})?;
+	reject_unexpected_properties(object, "/saved_topology", &["id", "version"])?;
+	validate_entity_id(object.get("id"), "/saved_topology", "id")?;
+	if allow_latest
+		&& object
+			.get("version")
+			.is_some_and(|v| v == crate::registry::LATEST)
+	{
+		return Ok(());
+	}
+	validate_exact_semver(
+		object.get("version"),
+		"/saved_topology",
+		"expected an exact semantic version such as 1.2.3 (or omit saved_topology / set it to null when no saved Topology is selected)",
+	)
+}
+
+fn validate_playbooks(value: &serde_json::Value, exact: bool) -> crate::Result<()> {
+	use crate::Error;
+	let items = value.as_array().ok_or_else(|| {
+		Error::Invalid("invalid arguments: /playbooks: expected array or null".into())
+	})?;
+	if items.len() > crate::threads::playbooks::MAX_ITEMS {
+		return Err(Error::Invalid(format!(
+			"invalid arguments: /playbooks: expected at most {} items",
+			crate::threads::playbooks::MAX_ITEMS
+		)));
+	}
+	for (index, item) in items.iter().enumerate() {
+		let path = format!("/playbooks/{index}");
+		let object = item
+			.as_object()
+			.ok_or_else(|| Error::Invalid(format!("invalid arguments: {path}: expected object")))?;
+		reject_unexpected_properties(object, &path, &["id", "version"])?;
+		validate_entity_id(object.get("id"), &path, "id")?;
+		let version = object.get("version");
+		if !exact && version.is_none_or(|v| v.is_null() || v == crate::registry::LATEST) {
+			continue;
+		}
+		validate_exact_semver(
+			version,
+			&path,
+			if exact {
+				"expected an exact semantic version such as 1.2.3"
+			} else {
+				"expected latest or an exact semantic version such as 1.2.3"
+			},
+		)?;
+	}
+	Ok(())
+}
+
+fn validate_entity_id(
+	value: Option<&serde_json::Value>,
+	parent_path: &str,
+	field: &str,
+) -> crate::Result<()> {
+	use crate::Error;
+	match value {
+		Some(serde_json::Value::String(id)) if is_valid_entity_id(id) => Ok(()),
+		Some(serde_json::Value::String(_)) => Err(Error::Invalid(format!(
+			"invalid arguments: {parent_path}/{field}: expected a non-empty identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]*$"
+		))),
+		Some(_) => Err(Error::Invalid(format!(
+			"invalid arguments: {parent_path}/{field}: expected string"
+		))),
+		None => Err(Error::Invalid(format!(
+			"invalid arguments: {parent_path}: missing required property \"{field}\""
+		))),
+	}
+}
+
+fn validate_exact_semver(
+	value: Option<&serde_json::Value>,
+	parent_path: &str,
+	hint: &str,
+) -> crate::Result<()> {
+	use crate::Error;
+	match value {
+		Some(serde_json::Value::String(version)) if semver::Version::parse(version).is_ok() => {
+			Ok(())
+		}
+		Some(serde_json::Value::String(_)) => Err(Error::Invalid(format!(
+			"invalid arguments: {parent_path}/version: {hint}"
+		))),
+		Some(_) => Err(Error::Invalid(format!(
+			"invalid arguments: {parent_path}/version: expected string"
+		))),
+		None => Err(Error::Invalid(format!(
+			"invalid arguments: {parent_path}: missing required property \"version\""
+		))),
+	}
+}
+
+fn reject_unexpected_properties(
+	object: &serde_json::Map<String, serde_json::Value>,
+	path: &str,
+	allowed: &[&str],
+) -> crate::Result<()> {
+	let unexpected = object
+		.keys()
+		.filter(|key| !allowed.contains(&key.as_str()))
+		.cloned()
+		.collect::<Vec<_>>();
+	if unexpected.is_empty() {
+		return Ok(());
+	}
+	Err(crate::Error::Invalid(format!(
+		"invalid arguments: {path}: unexpected properties {}",
+		unexpected.join(", ")
+	)))
+}
+
+fn is_valid_entity_id(id: &str) -> bool {
+	let mut bytes = id.bytes();
+	bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
+		&& bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// A Preinstalled binding must be read-only for every call the descriptor
@@ -322,6 +587,11 @@ pub fn permits_tool(
 ) -> bool {
 	if agent != ID {
 		return permits(agent, version, &descriptor.operation);
+	}
+	if let Some(super::preinstalled::Preinstalled::Internal(group)) = descriptor.preinstalled() {
+		return is_intake_version(version)
+			&& group == super::preinstalled::MemoryGroup::Lookup
+			&& contract.behavior.effect == super::ToolEffect::ReadOnly;
 	}
 	match descriptor.preinstalled_effect() {
 		Some(effect) => {
@@ -439,7 +709,9 @@ mod tests {
 
 	#[test]
 	fn work_queue_items_version_keeps_pinned_playbooks_and_threads_versions_supported() {
-		assert_eq!(VERSION, "0.1.13");
+		assert_eq!(VERSION, "0.1.15");
+		assert_eq!(MEDIA_EVIDENCE_VERSION, "0.1.14");
+		assert_eq!(SETTLEMENT_VERSION, "0.1.13");
 		assert_eq!(MIGRATION_VERSION, "0.1.12");
 		assert_eq!(ASK_VERIFICATION_VERSION, "0.1.11");
 		assert_eq!(WORK_QUEUE_ITEMS_VERSION, "0.1.10");
@@ -449,6 +721,8 @@ mod tests {
 		assert_eq!(THREADS_VERSION, "0.1.6");
 		for version in [
 			VERSION,
+			MEDIA_EVIDENCE_VERSION,
+			SETTLEMENT_VERSION,
 			MIGRATION_VERSION,
 			ASK_VERIFICATION_VERSION,
 			WORK_QUEUE_ITEMS_VERSION,
@@ -462,6 +736,8 @@ mod tests {
 		}
 		for version in [
 			VERSION,
+			MEDIA_EVIDENCE_VERSION,
+			SETTLEMENT_VERSION,
 			MIGRATION_VERSION,
 			ASK_VERIFICATION_VERSION,
 			WORK_QUEUE_ITEMS_VERSION,
@@ -478,15 +754,21 @@ mod tests {
 				permits(ID, version, "queue_wave_read"),
 				matches!(
 					version,
-					VERSION | MIGRATION_VERSION | ASK_VERIFICATION_VERSION
+					VERSION
+						| MEDIA_EVIDENCE_VERSION
+						| SETTLEMENT_VERSION
+						| MIGRATION_VERSION
+						| ASK_VERIFICATION_VERSION
 				)
 			);
+			assert_eq!(permits(ID, version, BREAKER_RESUME), version == VERSION);
 		}
 		for op in ["queue_delivery_read", "queue_delivery_decide"] {
 			assert!(!permits(ID, VERSION, op), "{op}");
 			assert!(permits("worker", VERSION, op), "{op}");
 		}
 		assert!(permits("worker", VERSION, "queue_wave_read"));
+		assert!(!permits("worker", VERSION, BREAKER_RESUME));
 		for version in [REGISTRY_VERSION, THREADS_VERSION] {
 			assert!(!uses_playbooks(version), "{version}");
 			assert_eq!(tools_for(version), LEGACY_TOOLS, "{version}");
@@ -496,6 +778,125 @@ mod tests {
 			for op in ["playbook_search", "playbook_read", "playbook_draft"] {
 				assert!(!permits(ID, version, op), "{version}: {op}");
 			}
+		}
+	}
+
+	#[test]
+	fn goal_propose_validator_enforces_version_aware_semantic_rules() {
+		use serde_json::json;
+
+		let legacy = GoalProposeMode::pinned(REGISTRY_VERSION, Some("1.0.0"));
+		let nullable = GoalProposeMode::pinned(REGISTRY_VERSION, Some("1.1.0"));
+		let exact = GoalProposeMode::pinned(PLAYBOOK_VERSION, Some("1.2.0"));
+		let current = GoalProposeMode::pinned(VERSION, Some("1.3.0"));
+		let latest = json!({"goal":"Check.", "saved_topology":{"id":"review","version":"latest"}});
+		assert!(validate_goal_propose_with_mode(legacy, &latest).is_ok());
+		assert!(validate_goal_propose_with_mode(nullable, &latest).is_err());
+		assert!(
+			validate_goal_propose_with_mode(
+				GoalProposeMode::pinned(REGISTRY_VERSION, None),
+				&latest
+			)
+			.is_err()
+		);
+		for mode in [legacy, nullable] {
+			for valid in [
+				json!({"goal": "Check the report."}),
+				json!({"goal": "界".repeat(crate::goal::MAX_GOAL_CHARACTERS)}),
+				json!({"goal": "Check the report.", "saved_topology": null}),
+				json!({"goal": "Check the report.", "saved_topology": {"id": "review_1.0-a", "version": "1.2.3"}}),
+				json!({"goal": "Check the report.", "saved_topology": {"id": "review", "version": "2.0.0-rc.1+build.7"}}),
+			] {
+				assert!(
+					validate_goal_propose_with_mode(mode, &valid).is_ok(),
+					"{mode:?} rejected {valid}"
+				);
+			}
+			for invalid in [
+				json!("not an object"),
+				json!({}),
+				json!({"goal": ""}),
+				json!({"goal": "   \n\t"}),
+				json!({"goal": "界".repeat(crate::goal::MAX_GOAL_CHARACTERS + 1)}),
+				json!({"goal": "Check.", "extra": true}),
+				json!({"goal": "Check.", "playbooks": []}),
+				json!({"goal": "Check.", "playbooks": null}),
+				json!({"goal": "Check.", "saved_topology": ""}),
+				json!({"goal": "Check.", "saved_topology": {"id": "", "version": ""}}),
+				json!({"goal": "Check.", "saved_topology": {"id": "   ", "version": "1.2.3"}}),
+				json!({"goal": "Check.", "saved_topology": {"id": ".hidden", "version": "1.2.3"}}),
+				json!({"goal": "Check.", "saved_topology": {"id": "review", "version": "   "}}),
+				json!({"goal": "Check.", "saved_topology": {"id": "review", "version": "1.2.3foo"}}),
+				json!({"goal": "Check.", "saved_topology": {"id": "review"}}),
+				json!({"goal": "Check.", "saved_topology": {"version": "1.2.3"}}),
+				json!({"goal": "Check.", "saved_topology": {"id": "review", "version": "1.2.3", "extra": 1}}),
+			] {
+				assert!(
+					validate_goal_propose_with_mode(mode, &invalid).is_err(),
+					"{mode:?} accepted {invalid}"
+				);
+			}
+		}
+
+		// An optional selection may be null, but each 1.2.0 reference must be exact.
+		for valid in [
+			json!({"goal": "Check."}),
+			json!({"goal": "Check.", "playbooks": null}),
+			json!({"goal": "Check.", "playbooks": []}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "1.2.3"}]}),
+		] {
+			assert!(
+				validate_goal_propose_with_mode(exact, &valid).is_ok(),
+				"{valid}"
+			);
+		}
+		for invalid in [
+			json!({"goal": "   "}),
+			json!({"goal": "Check.", "saved_topology": null}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review"}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": null}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": ""}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "latest"}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "2.x"}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "", "version": "1.2.3"}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "1.2.3", "extra": 1}]}),
+			json!({"goal": "Check.", "playbooks": [
+				{"id": "a", "version": "1.0.0"},
+				{"id": "b", "version": "1.0.0"},
+				{"id": "c", "version": "1.0.0"},
+				{"id": "d", "version": "1.0.0"}
+			]}),
+		] {
+			assert!(
+				validate_goal_propose_with_mode(exact, &invalid).is_err(),
+				"{invalid}"
+			);
+		}
+
+		// Strict provider placeholders are allowed for optional fields.
+		for valid in [
+			json!({"goal": "Check."}),
+			json!({"goal": "Check.", "playbooks": []}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review"}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "latest"}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "2.0.0-rc.1+build.7"}]}),
+			json!({"goal": "Check.", "playbooks": null}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": null}]}),
+		] {
+			assert!(validate_goal_propose_with_mode(current, &valid).is_ok());
+		}
+		for invalid in [
+			json!({"goal": "Check.", "saved_topology": {"id": "review", "version": "1.2.3"}}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": ""}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "   "}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "2.x"}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "review", "version": "1.2.3foo"}]}),
+			json!({"goal": "Check.", "playbooks": [{"id": "", "version": "latest"}]}),
+		] {
+			assert!(
+				validate_goal_propose_with_mode(current, &invalid).is_err(),
+				"{invalid}"
+			);
 		}
 	}
 }

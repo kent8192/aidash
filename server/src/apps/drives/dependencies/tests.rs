@@ -141,7 +141,7 @@ impl Fixture {
 			.await
 			.unwrap();
 		let result = db::publish_checked(
-			access.tx.as_mut(),
+			access.tx.native_mut(),
 			&drive,
 			&grant,
 			&PublishBase::Paths(BTreeMap::from([(path.into(), base)])),

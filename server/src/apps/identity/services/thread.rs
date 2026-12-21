@@ -473,6 +473,15 @@ impl Threads {
 			next_cursors: state.next_cursors,
 		})
 		.map_err(Into::into);
+		let result = match result {
+			Ok(mut state) => crate::apps::execution::repositories::interventions::listed(
+				&mut **access.tx,
+				&mut state.runs,
+			)
+			.await
+			.map(|()| state),
+			Err(error) => Err(error),
+		};
 		access.finish(result).await
 	}
 
