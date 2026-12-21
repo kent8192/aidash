@@ -357,13 +357,13 @@ async fn initial(
 	{
 		let rows = native::query(
 			&Query::select()
-				.columns(["entry_key", "entry_version"])
+				.columns(["entry_id", "entry_version"])
 				.from("authorization_catalog")
 				.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
 				.and_where(Expr::col("node").eq(node.as_str()))
 				.and_where(Expr::col("enabled").eq(true))
 				.and_where(
-					Expr::col("entry_key").in_subquery(
+					Expr::col("entry_id").in_subquery(
 						Query::select()
 							.column("id")
 							.from("registry")
@@ -371,7 +371,7 @@ async fn initial(
 							.to_owned(),
 					),
 				)
-				.order_by("entry_key", Order::Asc)
+				.order_by("entry_id", Order::Asc)
 				.order_by("entry_version", Order::Desc)
 				.to_string(PostgresQueryBuilder),
 		)
@@ -379,7 +379,7 @@ async fn initial(
 		.await?;
 		for row in rows {
 			let root = EntityRef {
-				id: row.try_get("entry_key")?,
+				id: row.try_get("entry_id")?,
 				version: row.try_get("entry_version")?,
 			};
 			let model = match approved_model(access, node, &root).await {
@@ -515,3 +515,6 @@ pub(crate) async fn authorize(
 		allowance: Some(Allowance { owner, limit }),
 	})
 }
+
+#[cfg(test)]
+mod tests;
