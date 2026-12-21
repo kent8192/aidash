@@ -169,6 +169,15 @@ def pre_cutover(record):
     return not settled(record) or not record.get('acknowledged')
 
 
+def drained_legacy(record):
+    """A legacy operation the previous Runner finished and released: stopped
+    and acknowledged, or an undelivered-cancel refusal. No remaining route can
+    start, stop or serve it, so for the server it is as absent as one this
+    journal never held."""
+    return (record.get('sidecar') != SIDECAR and not record.get('profile') and not record.get('admission_probe')
+            and settled(record) and not pre_cutover(record))
+
+
 class ActivityAggregate:
     """Aggregate of the operation journal for /v1/activity.
 
@@ -297,6 +306,9 @@ class Runner(AllocationJournal):
             detail = str(failure) or type(failure).__name__
             self.execution_pods.admission_error = 'Runner isolation proof failed: ' + detail
             log.warning(f"Deployment Administrator: isolation proof failed, so new work is refused: {detail}")
+
+    def drained_legacy(self, record):
+        return drained_legacy(record)
 
     def pre_cutover_work(self):
         """Journal entries the previous Runner must drain before this one may

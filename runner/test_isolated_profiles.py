@@ -513,3 +513,25 @@ def test_an_original_larger_than_the_working_quota_is_staged_on_disk(service):
     runner.require_disk.side_effect = [None, Rejected(507, 'runner_disk_full')]
     call(JOBS, full, 507)
     assert not runner.path(full['operation_id']).exists() or runner.get(full['operation_id'])['status'] != 'accepted'
+
+
+@pytest.mark.parametrize('legacy, message', [
+    # Stopped and acknowledged on the previous Runner, or an undelivered-cancel refusal.
+    (dict(status='completed', executed=True, termination_confirmed=True, acknowledged=True,
+          request={}), 'operation unavailable'),
+    (dict(status='cancelled', executed=False, termination_confirmed=True, request={}), 'operation unavailable'),
+    # Not drained: still running, or finished but never acknowledged.
+    (dict(status='running', executed=True, termination_confirmed=False, request={'kind': 'shell'}),
+     'unknown document job'),
+    (dict(status='completed', executed=True, termination_confirmed=True, request={'kind': 'shell'}),
+     'unknown document job'),
+])
+def test_a_drained_legacy_operation_reads_as_absent(service, legacy, message):
+    runner, call = service
+    op = identifier()
+    save(runner.path(op), dict(legacy, operation_id=op))
+    for route, body in [(JOBS + '/' + op, None), (JOBS + '/' + op + '/cancel', {})]:
+        assert call(route, body, 404)['message'] == message
+    # This Runner's own records never read as drained legacy work.
+    assert not runner.drained_legacy(dict(legacy, operation_id=op, sidecar='aidash-profile-io/1'))
+    call(JOBS + '/' + identifier(), None, 404)

@@ -353,7 +353,11 @@ def dispatch(handler, path):
                 return refuse_document(runner, op, body)
             record = runner.get(op)
             if record.get('profile') != DOCUMENT:
-                raise Rejected(404, 'unknown document job')
+                # A drained pre-cutover operation answers like one never
+                # received, so the server settles its Reference row; anything
+                # else under this ID is not a Document job.
+                raise Rejected(404, 'operation unavailable' if runner.drained_legacy(record)
+                               else 'unknown document job')
             if post and match[2] == '/cancel':
                 # A received job follows its own record; the intent body only
                 # matters when the operation is absent. An upload the caller
