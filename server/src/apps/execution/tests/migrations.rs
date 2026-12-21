@@ -1191,11 +1191,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0136_app_kind_and_tools"]);
-	assert_eq!(
-		head("registry"),
-		["0131_merge_registry_tools_and_keyless_output"]
-	);
+	assert_eq!(head("registry"), ["0137_app_kind_state"]);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
 	assert_eq!(head("execution"), ["0325_app_previews_state"]);
 	assert_eq!(head("knowledge"), ["0082_merge_drive_and_tenant_dreaming"]);
@@ -1215,7 +1211,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		194
+		195
 	);
 	let tables = migrations
 		.iter()
@@ -3401,7 +3397,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		194
+		195
 	);
 }
 

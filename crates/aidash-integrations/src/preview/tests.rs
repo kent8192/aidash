@@ -1005,6 +1005,8 @@ async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event
 	assert_eq!(authority.app_calls.load(Ordering::Relaxed), 0);
 	assert_eq!(authority.event_calls.load(Ordering::Relaxed), 1);
 
+	assert_eq!(app::sanitize_last_event_id("ok\nevent:evil"), None);
+
 	let injected = dispatch_with_headers(
 		&authority,
 		Some("app.aidashusercontent.app"),
@@ -1013,7 +1015,7 @@ async fn reserved_events_route_streams_pointer_only_sse_and_sanitizes_last_event
 		"",
 		&header_map(&[
 			("cookie", "__Host-aidash-preview=session"),
-			("last-event-id", "ok\nevent:evil"),
+			("last-event-id", "ok\tevent:evil"),
 		]),
 	)
 	.await;

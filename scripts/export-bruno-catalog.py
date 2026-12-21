@@ -138,6 +138,23 @@ ADDITIONS = {
     ("POST", "/api/threads/{thread}/memory/promotions"): ("memory-promotion-create", "server/src/apps/knowledge/views/memory.rs"),
     ("GET", "/api/memory/grants"): ("memory-grants-list", "server/src/apps/knowledge/views/memory.rs"),
     ("POST", "/api/memory/grants/{grant}/unshare"): ("memory-grant-unshare", "server/src/apps/knowledge/views/memory.rs"),
+    # Tenant Apps and App Placements (#1658).
+    ("GET", "/api/tenant-apps"): ("tenant-app-list", "server/src/apps/tenant_apps/views.rs"),
+    ("POST", "/api/tenant-apps/install"): ("tenant-app-install", "server/src/apps/tenant_apps/views.rs"),
+    ("GET", "/api/tenant-apps/{app_id}"): ("tenant-app-get", "server/src/apps/tenant_apps/views.rs"),
+    ("POST", "/api/tenant-apps/{app_id}/serving-version"): ("tenant-app-serving-version", "server/src/apps/tenant_apps/views.rs"),
+    ("POST", "/api/tenant-apps/{app_id}/versions/{version}/withdraw"): ("tenant-app-version-withdraw", "server/src/apps/tenant_apps/views.rs"),
+    ("PATCH", "/api/tenant-apps/{app_id}/always-on"): ("tenant-app-always-on", "server/src/apps/tenant_apps/views.rs"),
+    ("GET", "/api/app-placements"): ("app-placement-list", "server/src/apps/tenant_apps/views.rs"),
+    ("POST", "/api/app-placements"): ("app-placement-create", "server/src/apps/tenant_apps/views.rs"),
+    ("POST", "/api/app-placements/warm"): ("app-placement-warm", "server/src/apps/tenant_apps/views.rs"),
+    ("GET", "/api/app-placements/{id}"): ("app-placement-get", "server/src/apps/tenant_apps/views.rs"),
+    ("PATCH", "/api/app-placements/{id}"): ("app-placement-update", "server/src/apps/tenant_apps/views.rs"),
+    ("DELETE", "/api/app-placements/{id}"): ("app-placement-delete", "server/src/apps/tenant_apps/views.rs"),
+    ("GET", "/api/app-placements/{id}/audit"): ("app-placement-audit", "server/src/apps/tenant_apps/views.rs"),
+    ("POST", "/api/app-placements/{id}/ticket"): ("app-placement-ticket", "server/src/apps/tenant_apps/views.rs"),
+    ("POST", "/api/app-placements/{id}/pin"): ("app-placement-pin", "server/src/apps/tenant_apps/views.rs"),
+    ("DELETE", "/api/app-placements/{id}/pin"): ("app-placement-unpin", "server/src/apps/tenant_apps/views.rs"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.

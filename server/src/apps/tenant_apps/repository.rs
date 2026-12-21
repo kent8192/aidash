@@ -3,6 +3,7 @@
 use super::models::{
 	AppPinRow, AppPlacementChangeRow, AppPlacementRow, AppRecentOpenRow, AppServingVersionRow,
 };
+use crate::database::native;
 use crate::{Error, Result};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{
@@ -605,7 +606,7 @@ pub async fn list_placement_changes(
 		.all_with_executor(tx)
 		.await
 		.map_err(framework)?;
-	rows.sort_by(|left, right| right.changed_at.cmp(&left.changed_at));
+	rows.sort_by_key(|right| std::cmp::Reverse(right.changed_at));
 	Ok(rows
 		.into_iter()
 		.map(|row| StoredPlacementChange {
@@ -761,7 +762,7 @@ pub async fn list_recent_opens_since(
 			last_opened_at: row.last_opened_at,
 		})
 		.collect();
-	items.sort_by(|left, right| right.last_opened_at.cmp(&left.last_opened_at));
+	items.sort_by_key(|right| std::cmp::Reverse(right.last_opened_at));
 	Ok(items)
 }
 

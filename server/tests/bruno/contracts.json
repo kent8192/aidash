@@ -87704,5 +87704,2136 @@
     },
     "source": "server/src/apps/knowledge/views/memory.rs",
     "uuid_parameters": ["thread"]
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "app-placement-delete",
+    "path": "/api/app-placements/{id}",
+    "query_parameters": [],
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "DELETE",
+    "name": "app-placement-unpin",
+    "path": "/api/app-placements/{id}/pin",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AppPlacementDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "app-placement-list",
+    "path": "/api/app-placements",
+    "query_parameters": ["node"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/AppPlacementDto"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "app-placement-get",
+    "path": "/api/app-placements/{id}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AppPlacementDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "app-placement-audit",
+    "path": "/api/app-placements/{id}/audit",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "PlacementAuditEntryDto": {
+            "description": "DTO matching `PlacementAuditEntry` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "actor": {
+                "type": "string"
+              },
+              "changed_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "placement_id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "restriction_changed": {
+                "type": "boolean"
+              },
+              "settings_changed": {
+                "type": "boolean"
+              },
+              "summary": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "placement_id",
+              "actor",
+              "changed_at",
+              "summary",
+              "settings_changed",
+              "restriction_changed"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/PlacementAuditEntryDto"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "tenant-app-list",
+    "path": "/api/tenant-apps",
+    "query_parameters": ["node"],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "AppVersionDto": {
+            "description": "DTO matching `AppVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "approved": {
+                "type": "boolean"
+              },
+              "approved_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "bundled_tools": {
+                "items": {
+                  "$ref": "#/components/schemas/BundledScriptToolDto"
+                },
+                "type": "array"
+              },
+              "cdn_urls": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "settings_schema": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "version": {
+                "type": "string"
+              },
+              "withdrawn": {
+                "type": "boolean"
+              },
+              "withdrawn_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "source",
+              "name",
+              "description",
+              "declared_effects",
+              "bundled_tools",
+              "settings_schema",
+              "approved",
+              "approved_at",
+              "withdrawn",
+              "withdrawn_at",
+              "created_at",
+              "cdn_urls"
+            ],
+            "type": "object"
+          },
+          "BundledScriptToolDto": {
+            "description": "DTO matching `BundledScriptTool` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "runtime": {
+                "type": "string"
+              }
+            },
+            "required": ["name", "runtime", "description", "declared_effects"],
+            "type": "object"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ServingVersionDto": {
+            "description": "DTO matching `ServingVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "always_on": {
+                "type": "boolean"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "previous_version": {
+                "type": ["string", "null"]
+              },
+              "selected_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "selected_by": {
+                "type": ["string", "null"]
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "app_id",
+              "version",
+              "selected_by",
+              "selected_at",
+              "previous_version",
+              "pod_status",
+              "always_on"
+            ],
+            "type": "object"
+          },
+          "TenantAppSummaryDto": {
+            "description": "DTO matching `TenantAppSummary` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "placements": {
+                "items": {
+                  "$ref": "#/components/schemas/AppPlacementDto"
+                },
+                "type": "array"
+              },
+              "serving": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ServingVersionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "versions": {
+                "items": {
+                  "$ref": "#/components/schemas/AppVersionDto"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "name",
+              "description",
+              "versions",
+              "serving",
+              "placements"
+            ],
+            "type": "object"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "items": {
+            "$ref": "#/components/schemas/TenantAppSummaryDto"
+          },
+          "type": "array"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "GET",
+    "name": "tenant-app-get",
+    "path": "/api/tenant-apps/{app_id}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "AppVersionDto": {
+            "description": "DTO matching `AppVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "approved": {
+                "type": "boolean"
+              },
+              "approved_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "bundled_tools": {
+                "items": {
+                  "$ref": "#/components/schemas/BundledScriptToolDto"
+                },
+                "type": "array"
+              },
+              "cdn_urls": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "settings_schema": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "version": {
+                "type": "string"
+              },
+              "withdrawn": {
+                "type": "boolean"
+              },
+              "withdrawn_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "source",
+              "name",
+              "description",
+              "declared_effects",
+              "bundled_tools",
+              "settings_schema",
+              "approved",
+              "approved_at",
+              "withdrawn",
+              "withdrawn_at",
+              "created_at",
+              "cdn_urls"
+            ],
+            "type": "object"
+          },
+          "BundledScriptToolDto": {
+            "description": "DTO matching `BundledScriptTool` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "runtime": {
+                "type": "string"
+              }
+            },
+            "required": ["name", "runtime", "description", "declared_effects"],
+            "type": "object"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ServingVersionDto": {
+            "description": "DTO matching `ServingVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "always_on": {
+                "type": "boolean"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "previous_version": {
+                "type": ["string", "null"]
+              },
+              "selected_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "selected_by": {
+                "type": ["string", "null"]
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "app_id",
+              "version",
+              "selected_by",
+              "selected_at",
+              "previous_version",
+              "pod_status",
+              "always_on"
+            ],
+            "type": "object"
+          },
+          "TenantAppSummaryDto": {
+            "description": "DTO matching `TenantAppSummary` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "placements": {
+                "items": {
+                  "$ref": "#/components/schemas/AppPlacementDto"
+                },
+                "type": "array"
+              },
+              "serving": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ServingVersionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "versions": {
+                "items": {
+                  "$ref": "#/components/schemas/AppVersionDto"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "name",
+              "description",
+              "versions",
+              "serving",
+              "placements"
+            ],
+            "type": "object"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TenantAppSummaryDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "PATCH",
+    "name": "app-placement-update",
+    "path": "/api/app-placements/{id}",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AppPlacementDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "PATCH",
+    "name": "tenant-app-always-on",
+    "path": "/api/tenant-apps/{app_id}/always-on",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ServingVersionDto": {
+            "description": "DTO matching `ServingVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "always_on": {
+                "type": "boolean"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "previous_version": {
+                "type": ["string", "null"]
+              },
+              "selected_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "selected_by": {
+                "type": ["string", "null"]
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "app_id",
+              "version",
+              "selected_by",
+              "selected_at",
+              "previous_version",
+              "pod_status",
+              "always_on"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ServingVersionDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "app-placement-create",
+    "path": "/api/app-placements",
+    "query_parameters": [],
+    "responses": {
+      "201": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AppPlacementDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "app-placement-warm",
+    "path": "/api/app-placements/warm",
+    "query_parameters": ["node"],
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "app-placement-pin",
+    "path": "/api/app-placements/{id}/pin",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AppPlacementDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "app-placement-ticket",
+    "path": "/api/app-placements/{id}/ticket",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "AppTicketResponseDto": {
+            "description": "DTO matching `AppTicketResponse` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "expires_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "url": {
+                "type": "string"
+              }
+            },
+            "required": ["url", "origin", "expires_at", "pod_status"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/AppTicketResponseDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": ["id"]
+  },
+  {
+    "json": false,
+    "method": "POST",
+    "name": "tenant-app-install",
+    "path": "/api/tenant-apps/install",
+    "query_parameters": [],
+    "responses": {
+      "201": {
+        "definitions": {
+          "AppPlacementDto": {
+            "description": "DTO matching `AppPlacement` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "allowed_nodes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "app_name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "last_opened_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "name": {
+                "type": "string"
+              },
+              "node": {
+                "type": ["string", "null"]
+              },
+              "origin": {
+                "type": "string"
+              },
+              "pinned": {
+                "type": "boolean"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "revision": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PlacementScopeKind"
+              },
+              "serving_version": {
+                "type": ["string", "null"]
+              },
+              "settings": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "updated_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "updated_by": {
+                "type": ["string", "null"]
+              },
+              "viewer_restriction": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ViewerRestrictionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "app_id",
+              "app_name",
+              "source",
+              "scope",
+              "node",
+              "allowed_nodes",
+              "name",
+              "origin",
+              "settings",
+              "viewer_restriction",
+              "pinned",
+              "serving_version",
+              "pod_status",
+              "last_opened_at",
+              "updated_at",
+              "updated_by",
+              "revision"
+            ],
+            "type": "object"
+          },
+          "AppSource": {
+            "description": "Origin of a Tenant App package (#1658 d25).",
+            "enum": ["builtin", "marketplace"],
+            "type": "string"
+          },
+          "AppVersionDto": {
+            "description": "DTO matching `AppVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "approved": {
+                "type": "boolean"
+              },
+              "approved_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "bundled_tools": {
+                "items": {
+                  "$ref": "#/components/schemas/BundledScriptToolDto"
+                },
+                "type": "array"
+              },
+              "cdn_urls": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "created_at": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "settings_schema": {},
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "version": {
+                "type": "string"
+              },
+              "withdrawn": {
+                "type": "boolean"
+              },
+              "withdrawn_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              }
+            },
+            "required": [
+              "id",
+              "version",
+              "source",
+              "name",
+              "description",
+              "declared_effects",
+              "bundled_tools",
+              "settings_schema",
+              "approved",
+              "approved_at",
+              "withdrawn",
+              "withdrawn_at",
+              "created_at",
+              "cdn_urls"
+            ],
+            "type": "object"
+          },
+          "BundledScriptToolDto": {
+            "description": "DTO matching `BundledScriptTool` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "declared_effects": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "name": {
+                "type": "string"
+              },
+              "runtime": {
+                "type": "string"
+              }
+            },
+            "required": ["name", "runtime", "description", "declared_effects"],
+            "type": "object"
+          },
+          "PlacementScopeKind": {
+            "description": "Whether an App Placement belongs to one Node or to the entire Tenant (#1658 d27, d28).",
+            "enum": ["node", "tenant"],
+            "type": "string"
+          },
+          "ServingVersionDto": {
+            "description": "DTO matching `ServingVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "always_on": {
+                "type": "boolean"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "previous_version": {
+                "type": ["string", "null"]
+              },
+              "selected_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "selected_by": {
+                "type": ["string", "null"]
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "app_id",
+              "version",
+              "selected_by",
+              "selected_at",
+              "previous_version",
+              "pod_status",
+              "always_on"
+            ],
+            "type": "object"
+          },
+          "TenantAppSummaryDto": {
+            "description": "DTO matching `TenantAppSummary` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "description": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "placements": {
+                "items": {
+                  "$ref": "#/components/schemas/AppPlacementDto"
+                },
+                "type": "array"
+              },
+              "serving": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ServingVersionDto"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "source": {
+                "$ref": "#/components/schemas/AppSource"
+              },
+              "versions": {
+                "items": {
+                  "$ref": "#/components/schemas/AppVersionDto"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "id",
+              "source",
+              "name",
+              "description",
+              "versions",
+              "serving",
+              "placements"
+            ],
+            "type": "object"
+          },
+          "ViewerRestrictionDto": {
+            "description": "DTO matching `ViewerRestriction` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "groups": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subjects": {
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              }
+            },
+            "required": ["subjects", "groups"],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/TenantAppSummaryDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "tenant-app-serving-version",
+    "path": "/api/tenant-apps/{app_id}/serving-version",
+    "query_parameters": [],
+    "responses": {
+      "200": {
+        "definitions": {
+          "ServingVersionDto": {
+            "description": "DTO matching `ServingVersion` in `web/src/tenant-apps/model.ts`.",
+            "properties": {
+              "always_on": {
+                "type": "boolean"
+              },
+              "app_id": {
+                "type": "string"
+              },
+              "pod_status": {
+                "type": "string"
+              },
+              "previous_version": {
+                "type": ["string", "null"]
+              },
+              "selected_at": {
+                "format": "date-time",
+                "type": ["string", "null"]
+              },
+              "selected_by": {
+                "type": ["string", "null"]
+              },
+              "version": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "app_id",
+              "version",
+              "selected_by",
+              "selected_at",
+              "previous_version",
+              "pod_status",
+              "always_on"
+            ],
+            "type": "object"
+          }
+        },
+        "schema": {
+          "$ref": "#/components/schemas/ServingVersionDto"
+        }
+      }
+    },
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
+  },
+  {
+    "json": true,
+    "method": "POST",
+    "name": "tenant-app-version-withdraw",
+    "path": "/api/tenant-apps/{app_id}/versions/{version}/withdraw",
+    "query_parameters": [],
+    "source": "server/src/apps/tenant_apps/views.rs",
+    "uuid_parameters": []
   }
 ]

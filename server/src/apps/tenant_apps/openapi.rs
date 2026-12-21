@@ -21,7 +21,11 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		json,
 	)?;
 
-	contracts.binary_request_as(document, views::install_marketplace, "multipart/form-data")?;
+	contracts.binary_request_as(
+		document,
+		views::install_marketplace,
+		"application/octet-stream",
+	)?;
 	contracts.response::<_, TenantAppSummaryDto>(
 		document,
 		views::install_marketplace,
