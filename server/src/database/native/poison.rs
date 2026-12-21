@@ -167,7 +167,11 @@ impl Remembering {
 	/// Bind the writer policy to this PostgreSQL transaction before lending
 	/// the executor. PostgreSQL restores the marker and buffered rows together
 	/// on ROLLBACK TO, including nested ORM and erased executor savepoints.
-	pub(in crate::database) async fn stage_events(&mut self, mode: Mode) -> Result<()> {
+	pub(in crate::database) async fn stage_events(
+		&mut self,
+		mode: Mode,
+		probe_options: &Arc<sqlx::postgres::PgConnectOptions>,
+	) -> Result<()> {
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{PostgresQueryBuilder, Query, QueryStatementBuilder};
 		if crate::database::disposal::should_track() {
@@ -185,11 +189,18 @@ impl Remembering {
 			let backend_pid = row
 				.get::<i32>("backend_pid")
 				.map_err(FrameworkError::from)?;
+			let backend_start = row
+				.get::<String>("backend_start")
+				.map_err(FrameworkError::from)?;
 			let key = crate::database::disposal::BackendKey {
 				system_id,
 				backend_pid,
 			};
-			self.disposal = crate::database::disposal::take_slot(key);
+			self.disposal = crate::database::disposal::take_slot_with_probe(
+				key,
+				Some(backend_start),
+				Some(Arc::clone(probe_options)),
+			);
 		} else {
 			let (sql, values) = Query::select()
 				.expr(crate::database::scope::set_config(
