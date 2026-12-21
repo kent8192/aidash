@@ -254,16 +254,21 @@ impl MarketplaceManagement {
 	) -> Result<Response> {
 		let f = self.runtime.clone();
 		let mut access = begin(&f.store, subject(&actor)?, true).await?;
-		let (result, announcements) =
-			match distribution::share(&f.store, &mut access, key, redistributor, input).await {
-				Ok(shared) => (Ok(shared.audience), shared.announcements),
-				Err(error) => (Err(error), vec![]),
-			};
+		let prepared = async {
+			let shared =
+				distribution::share(&f.store, &mut access, key, redistributor, input).await?;
+			distribution::prepare(&mut access, key, shared).await
+		}
+		.await;
+		let (result, ticket) = match prepared {
+			Ok((audience, ticket)) => (Ok(audience), ticket),
+			Err(error) => (Err(error), None),
+		};
 		let response = handoff(&f.store, access, result).await?;
-		// The change is committed and each recipient still reads the package
-		// through its audience, so a failed delivery loses a notification only.
-		if let Err(error) = distribution::deliver(&f.store, announcements).await {
-			tracing::error!(%error, "audience events were not delivered");
+		if let Some(ticket) = ticket
+			&& let Err(error) = super::deliver(&f.store, &ticket).await
+		{
+			tracing::info!(%error, "audience committed with a pending Marketplace delivery");
 		}
 		Ok(response)
 	}

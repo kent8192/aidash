@@ -355,7 +355,9 @@ pub struct CommandRefusal {
 
 pub mod canonical;
 pub mod control;
+pub mod isolated;
 pub mod job;
+pub use isolated::*;
 pub mod task;
 pub mod version;
 

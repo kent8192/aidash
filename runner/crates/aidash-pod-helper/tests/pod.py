@@ -1,0 +1,229 @@
+"""Disposable Linux container test. Mount the static helper at /helper and
+runner at /runner, set PYTHONPATH=/runner, AIDASH_POD_UID=pod,
+AIDASH_PROCESS_LIMIT=128 and no-new-privileges. Use a separate 8 MiB tmpfs
+at /scratch-system/scratch and python:3.13-slim with networking disabled.
+"""
+import base64
+import hashlib
+import json
+import sys
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import time
+import uuid
+
+from execution_pod import verify_adopted_result
+from helper_protocol import validate_manifest
+from files_v2 import FileService
+
+state = Path('/scratch-system')
+root = state / 'image-root/rootfs'
+scratch = state / 'scratch'
+proof = b'1' * 64
+
+
+def invoke(*args, data=b''):
+    result = subprocess.run(['/helper', *args], input=data, capture_output=True, timeout=12)
+    assert not result.returncode, (args, result.stderr)
+    return result
+
+
+def call(*args, data=b''):
+    return json.loads(invoke(*args, data=data).stdout)
+
+
+def operation(code, seconds='4', kind='command', mode='normal'):
+    op = str(uuid.uuid4())
+    token = b'2' * 64 + b'\n' if mode == 'docker' else b''
+    result = invoke('supervise', mode, kind, op, '東京🚀', '.', seconds, 'pod', code,
+                    '3', 'proof-stdin', data=token + proof + b'\n')
+    if kind == 'background':
+        assert json.loads(result.stdout) == {'started': True}
+    return op, result
+
+
+def receipt(op):
+    for _ in range(250):
+        if (state / 'operations' / (op + '.json')).exists():
+            result = call('result', op)
+            assert verify_adopted_result(result, proof), result
+            assert result['protocol_version'] == '2.1.0'
+            return result
+        time.sleep(.02)
+    raise AssertionError(op)
+
+
+def files(op, **q):
+    return call('files', op, 'pod', data=json.dumps(q).encode())
+
+
+def test_files():
+    service = FileService(scratch, state / 'file-writes')
+    assert scratch.stat().st_dev != state.stat().st_dev
+    dest = scratch / 'sample'
+    dest.write_bytes(b'original')
+    q = dict(path='sample', run_id='run', offset=0, final=False, data='YWJjCg==')
+    assert files('write', **q) == {'result': {'size': 4}}
+    assert dest.read_bytes() == b'original'
+    assert files('write', **dict(q, offset=4, final=True)) == {'result': {'size': 8}}
+    assert dest.read_bytes() == b'abc\nabc\n'
+    (scratch / 'alias').symlink_to(state)
+    for path in ('alias/file', '../file', '/file', 'a//x', 'alias'):
+        assert files('write', **dict(q, path=path, final=True))['error']['code'] == 'invalid_path'
+    (scratch / '.gitignore').write_text('*.log\n')
+    (scratch / 'ignored.log').write_text('abc')
+    (scratch / 'kept.log').write_text('abc')
+    for op, request in [('read', dict(path='sample', offset=2, limit=3)),
+                        ('usage', {}),
+                        ('manifest', dict(ignore_files=['.gitignore'], include=['kept.log'], exclude=[])),
+                        ('search', dict(path='.', glob='s*', pattern='^a(?=bc)', regex=True, max_results=1))]:
+        expected = getattr(service, op)(request)
+        assert files(op, **request) == {'result': expected}, op
+        if op == 'search':
+            assert expected['next'] == {'path': 'sample', 'line': 1}
+            request.update(after=expected['next'], regex=False, pattern='abc')
+            assert files(op, **request)['result'] == service.search(request)
+    patch = dict(claim_id=str(uuid.uuid4()), run_id='東京', apply=True,
+                 patch='*** Begin Patch\n*** Update File: sample\n@@\n-abc\n+new\n*** End Patch')
+    assert files('patch', **patch, dry_run=True)['result']['changed'] == ['sample']
+    assert dest.read_bytes() == b'abc\nabc\n'
+    assert files('patch', **patch)['result'] == service.patch(dict(patch, apply=False))
+    assert dest.read_bytes() == b'new\nabc\n'
+    assert files('patch', **dict(patch, apply=False))['result']['changed'] == ['sample']
+    assert files('patch', **dict(patch, claim_id=str(uuid.uuid4()), patch=patch['patch'].replace(
+        'sample', 'alias/a')))['error']['code'] == 'invalid_path'
+    # Split a Japanese character across the 131076-byte search buffer boundary and compare both pages.
+    jp_file = scratch / 'boundary.txt'
+    jp_file.write_bytes(b'a' * 131075 + 'あ\n目標1\n目標2\n'.encode())
+    first_query = dict(path='boundary.txt', pattern='目標', regex=False, max_results=1)
+    first_expected = service.search(first_query)
+    first_actual = files('search', **first_query)['result']
+    assert first_actual == first_expected
+    second_query = dict(first_query, after=first_actual['next'])
+    assert files('search', **second_query)['result'] == service.search(second_query)
+    jp_file.unlink()
+    # Non-ASCII patch over 2 MiB on the wire when JSON-escaped must apply identically across ABIs.
+    big_text = 'あ' * 400_000
+    big_patch = dict(claim_id=str(uuid.uuid4()), run_id='東京', apply=True,
+                     patch=f'*** Begin Patch\n*** Add File: big.txt\n+{big_text}\n*** End Patch')
+    assert len(json.dumps(big_patch).encode()) > 2 * 1048576
+    assert files('patch', **big_patch)['result'] == {'changed': ['big.txt']}
+    assert (scratch / 'big.txt').read_text() == big_text + '\n'
+    assert service.patch(dict(big_patch, apply=False)) == {'changed': ['big.txt']}
+    assert files('patch', **dict(big_patch, apply=False))['result'] == {'changed': ['big.txt']}
+    (scratch / 'big.txt').unlink()
+    thread = str(uuid.uuid4())
+    folder = scratch / 'threads' / thread
+    folder.mkdir(parents=True)
+    (folder / 'link').symlink_to(dest)
+    assert files('clear_thread', thread_id=thread)['result']['cleared']
+    assert not folder.exists() and dest.exists()
+    # The staging mount has room, the destination mount does not.
+    block = base64.b64encode(bytes(1 << 20)).decode()
+    for n in range(9):
+        result = files('write', **dict(q, offset=n << 20, final=n == 8, data=block))
+    assert result['error']['code'] == 'scratch_disk_full'
+    assert dest.read_bytes() == b'new\nabc\n'
+    print('files: parity, EXDEV, ENOSPC, confinement, patch replay passed')
+
+
+def test_supervise():
+    (root / 'work').mkdir(parents=True)
+    (root / "dev").mkdir()
+    (root / "dev/null").touch()
+    (root.parent / 'environment.json').write_text('{"PATH":"/bin"}')
+    for path in ['/bin/sh', '/bin/sleep', '/lib', '/lib64']:
+        if Path(path).is_dir():
+            shutil.copytree(path, root / path[1:], symlinks=True)
+        elif Path(path).exists():
+            (root / 'bin').mkdir(exist_ok=True)
+            shutil.copy(path, root / path[1:])
+    op, out = operation(r"printf '\377\000xY'; exit 7", mode='docker')
+    result = receipt(op)
+    assert out.stdout == b'\xff\0xY' and result['exit_code'] == 7, (out, result)
+    assert result['output_truncated']
+    assert result['saved_output']['stdout'] == dict(bytes=3, sha256=hashlib.sha256(out.stdout[:3]).hexdigest())
+    assert base64.b64decode(call('output', op, 'stdout', '0', '3')['data']) == out.stdout[:3]
+    assert json.loads(out.stderr.split(b'\x1eaidash-result:' + b'2'*64 + b':')[1]) == result
+    op, timed = operation('echo $$ > pid; sleep 30 & wait', '1')
+    assert receipt(op)["status"] == "timed_out", (receipt(op), timed)
+    assert not Path('/proc', (root / 'work/pid').read_text().strip()).exists()
+    op, _ = operation('sleep 30', '10', 'background')
+    marker = call('running', op)['supervisor']
+    assert verify_adopted_result(marker, proof)
+    invoke('stop', op, 'pod')
+    assert receipt(op)['status'] == 'stopped'
+    op, _ = operation('sleep 3 & exit 4')
+    assert receipt(op)['left_running'] == op + '.left'
+    assert receipt(op + '.left')['status'] == 'completed'
+    op, _ = operation("echo 'sh: cannot fork' >&2; exit 1", 'background', 'background')
+    assert receipt(op)['error_code'] == 'pod_process_limit'
+    poll = {op: dict(claim=False, offsets=dict(stdout=0, stderr=0))}
+    row = call('results', 'pod', '32', data=json.dumps(poll).encode())[op]
+    assert row['result'] == receipt(op) and row['output']['stderr']['data'] == 'c2g6'
+    invoke('forget', op, 'pod')
+    assert call('claim', op, 'pod', 'recover')['created']
+    print('supervise: guest-exec, proof, binary output, timeout, stop, adoption, diagnostics passed')
+
+
+def test_probe():
+    invoke('probe', 'image-volume', '/runner')
+    with socket.socket() as server, socket.socket() as closed:
+        server.bind(('127.0.0.1', 0))
+        server.listen()
+        closed.bind(('127.0.0.1', 0))
+        targets = {k: dict(address='127.0.0.1', port=closed.getsockname()[1])
+                   for k in ('metadata', 'peer', 'internet', 'node')}
+        targets['gateway'] = dict(address='127.0.0.1', port=server.getsockname()[1])
+        result = call('probe', 'normal', str(root), 'network', json.dumps(targets))
+        assert result == dict(gateway=True, metadata=False, peer=False, internet=False,
+                              node=False, raw_sent=False)
+    print('probe: read-only volume and guest loopback controls passed')
+
+
+def test_browser():
+    helpers = Path('/.aidash-helpers')
+    helpers.mkdir()
+    (helpers / 'aidash-pod-helper').symlink_to('/helper')
+    (helpers / 'manifest.json').write_bytes(invoke('manifest').stdout)
+    Path('/run/aidash').mkdir()
+    sys.path.insert(0, '/runner/browser')
+    import session
+    path = session.mcp_socket('test')
+    script = """
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if 'id' in m:
+        print(json.dumps(dict(id=m['id'], result={'content': [
+            {'type':'text','text':m.get('params', {}).get('name','init')}]})), flush=True)
+"""
+    config = dict(command=[sys.executable, '-c', script], install='', env={}, plugin_data='.')
+    with subprocess.Popen([*session.mcp_bridge.command(), 'serve', path, json.dumps(config)],
+                          cwd=scratch) as bridge:
+        try:
+            for _ in range(200):
+                if Path(path).exists():
+                    break
+                time.sleep(.02)
+            session.Browser.initialize_mcp(path)
+            answer = subprocess.run([sys.executable, '/runner/browser/ctl.py', 'call', 'test', '3'],
+                                    input=b'{"tool":"browser_snapshot"}', check=True,
+                                    capture_output=True, timeout=8)
+            assert json.loads(answer.stdout) == dict(is_error=False, content=[
+                dict(type='text', text='browser_snapshot')])
+        finally:
+            bridge.terminate()
+            assert bridge.wait(timeout=7) == 0
+    assert not Path(path).exists()
+    print('browser: session initialization and ctl.py CLI with mounted Rust bridge passed')
+
+
+if __name__ == '__main__':
+    validate_manifest(call('manifest'))
+    test_files()
+    test_supervise()
+    test_probe()
+    test_browser()

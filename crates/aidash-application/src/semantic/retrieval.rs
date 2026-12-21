@@ -524,15 +524,28 @@ async fn search_or_outage(
 		Err(error) if outage(&error) => return Ok(Retrieval::Outage(OutageCause::VectorBackend)),
 		Err(error) => return Err(error),
 	}
-	let embedding = match if let Some(image) = &query_image {
+	let pending = if let Some(image) = &query_image {
 		scope
-			.embed_image(thread, &prepared.spec.embedding, image, run)
+			.prepare_embed_image(thread, &prepared.spec.embedding, image, run)
 			.await
 	} else {
 		scope
-			.embed(thread, &prepared.spec.embedding, &input.query, run)
+			.prepare_embed(thread, &prepared.spec.embedding, &input.query, run)
 			.await
-	} {
+	};
+	// The query embedding runs with no transaction open (ADR 0224). Only the
+	// vector crosses the gap: the index, its candidates and their sources
+	// are read again afterwards, and delivery checks each match once more.
+	let embedding = match pending {
+		Ok(pending) => {
+			scope.leave().await?;
+			let embedding = pending.embed().await;
+			scope.reenter().await?;
+			embedding
+		}
+		Err(error) => Err(error),
+	};
+	let embedding = match embedding {
 		Err(error) if outage(&error) => {
 			return Ok(Retrieval::Outage(OutageCause::EmbeddingProvider));
 		}
@@ -541,6 +554,28 @@ async fn search_or_outage(
 		}
 		embedding => embedding?,
 	};
+	let before = prepared;
+	let prepared = prepare_reads(scope, thread, input, controls, partial).await?;
+	if prepared.index.revision != before.index.revision
+		|| prepared.spec.embedding != before.spec.embedding
+	{
+		// The index switched while the query was embedded: the vector belongs
+		// to the old generation. A Run waits and retries; a caller retries.
+		if controls.is_some() {
+			return Err(Error::RemoteSemantic(Failure::Unavailable));
+		}
+		return Err(Error::Conflict(
+			"semantic index changed during the query embedding; retry".into(),
+		));
+	}
+	let found = if prepared.incomplete {
+		Retrieval::Incomplete
+	} else {
+		Retrieval::Found
+	};
+	if prepared.allowed.is_empty() {
+		return Ok(found(prepared.result));
+	}
 	let max_image_bytes = prepared.spec.max_image_bytes;
 	match finish(vector, scope, prepared, &embedding, false).await {
 		Err(error) if outage(&error) => Ok(Retrieval::Outage(OutageCause::VectorBackend)),

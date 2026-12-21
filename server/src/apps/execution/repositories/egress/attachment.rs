@@ -65,7 +65,11 @@ pub(crate) async fn authorize<'a>(
 		Some(authority) => Some(authority.pool.begin(&tenant).await?),
 		None => None,
 	};
-	let mut tx = store.pool.begin(&tenant).await?;
+	let mut tx = if home_tx.is_some() {
+		store.pool.begin_in_cell(&tenant).await?
+	} else {
+		store.pool.begin(&tenant).await?
+	};
 	let mut record = RequestRecord::objects()
 		.filter(RequestRecord::field_id().eq(id))
 		.filter(RequestRecord::field_tenant().eq(scope.id.tenant.clone()))

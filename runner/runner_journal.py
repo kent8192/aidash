@@ -3,6 +3,12 @@ import json
 import os
 import uuid
 
+# Marks journal records this Runner generation created. Their Pods run the
+# `profile_io.py` sidecar; older records belong to the retired `/v1` routes or
+# to profile Pods whose sidecar is `collector.py` (ADR 0237 cutover).
+SIDECAR = "aidash-profile-io/1"
+
+
 class Rejected(Exception):
     def __init__(self, code, message):
         self.code, self.message = code, message
