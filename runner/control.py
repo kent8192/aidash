@@ -406,9 +406,11 @@ class Runner(AllocationJournal):
         # Record ownership before the Pod can exist: a crash after create must
         # still leave startup a record naming it.
         save(owner, ownership)
+        uid = None
         try:
             created = self.kube_json(["create", "-f", "-", "-o", "json"], json.dumps(manifest).encode())
-            save(owner, dict(ownership, pod_uid=created["metadata"]["uid"]))
+            uid = created["metadata"]["uid"]
+            save(owner, dict(ownership, pod_uid=uid))
             self.kube(["wait", "--for=condition=Ready", "pod/" + name, "--timeout=60s"], timeout=70)
             pod = self.kube_json(["get", "pod", name, "-o", "json"])
             if (pod["metadata"]["uid"] != created["metadata"]["uid"]
@@ -425,20 +427,53 @@ class Runner(AllocationJournal):
                 if self.guard(binding, "terminate").get("termination_confirmed") is not True:
                     raise RuntimeError("admission Pod termination unconfirmed")
         finally:
-            # A waited deletion returns only after the kubelet stopped every
-            # container and the object is gone; a failure keeps the record.
-            self.kube(["delete", "pod", name, "--ignore-not-found", "--wait=true", "--timeout=60s"], timeout=70)
+            # A failure keeps the record, so the next startup retries.
+            self.delete_admission_pod(name, uid, area)
             owner.unlink(missing_ok=True)
             sync_directory(self.root)
 
     def admission_owner(self, name):
         return self.root / (name + ".admission")
 
+    def live_admission_pod(self, name):
+        found = self.kube(["get", "pod", name, "-o", "json", "--ignore-not-found"]).stdout
+        return json.loads(found) if found.strip() else None
+
+    def delete_admission_pod(self, name, uid, area):
+        """Delete one admission Pod incarnation and wait until it is gone.
+
+        Kubernetes checks the UID precondition atomically, so a replacement that
+        took the name after our Pod disappeared is never deleted. Without a
+        recorded UID (create did not return), only a live Pod with this Runner's
+        label and area is ours, and its UID becomes the precondition."""
+        if uid is None:
+            pod = self.live_admission_pod(name)
+            labels = pod.get("metadata", {}).get("labels", {}) if pod else {}
+            if not (pod and labels.get(ADMISSION_LABEL) == self.instance and labels.get("aidash-area") == area):
+                return
+            uid = pod["metadata"]["uid"]
+        path = "/api/v1/namespaces/" + self.config["namespace"] + "/pods/" + name
+        try:
+            self.kube(["delete", "--raw", path, "-f", "-"], json.dumps({"preconditions": {"uid": uid}}).encode(),
+                      check=True)
+        except Exception:
+            current = self.live_admission_pod(name)
+            if current and current["metadata"]["uid"] == uid:
+                raise
+            return  # Already gone, or the name now belongs to another Pod.
+        # The object stays until the kubelet stopped every container.
+        deadline = time.monotonic() + 60
+        while (current := self.live_admission_pod(name)) and current["metadata"]["uid"] == uid:
+            if time.monotonic() > deadline:
+                raise RuntimeError("admission Pod deletion unconfirmed")
+            time.sleep(1)
+
     def retire_admission_pods(self):
         """Delete disposable admission Pods a crash or restart left behind. They
         have no operation journal and no finalizer, so only their ownership
         record names them. Delete only the exact Pod the record names: same
-        name, this Runner's label and area, and the recorded UID once known.
+        name, this Runner's label and area, and the recorded UID once known,
+        with that UID as the deletion precondition.
         Operation Pods are never selected. A record stays until a waited
         deletion confirms the Pod is gone, and a failure is retried at the next
         startup."""
@@ -448,12 +483,12 @@ class Runner(AllocationJournal):
             if owner != self.admission_owner(name) or record.get("instance") != self.instance:
                 log.warning(f"Deployment Administrator: ignoring unexpected admission record {owner.name}")
                 continue
-            found = self.kube(["get", "pod", name, "-o", "json", "--ignore-not-found"]).stdout
-            pod = json.loads(found) if found.strip() else None
+            pod = self.live_admission_pod(name)
             labels = pod.get("metadata", {}).get("labels", {}) if pod else {}
             if (pod and labels.get(ADMISSION_LABEL) == self.instance and labels.get("aidash-area") == record["area_id"]
                     and record.get("pod_uid") in (None, pod["metadata"]["uid"])):
-                self.kube(["delete", "pod", name, "--ignore-not-found", "--wait=true", "--timeout=60s"], timeout=70)
+                # The verified UID, so a replacement created meanwhile survives.
+                self.delete_admission_pod(name, pod["metadata"]["uid"], record["area_id"])
             # Absent, or another object under the name: the recorded Pod is gone.
             owner.unlink()
             sync_directory(self.root)
