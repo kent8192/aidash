@@ -4,9 +4,10 @@ use std::{
 	process::Command,
 	sync::atomic::{AtomicBool, Ordering},
 };
-mod guest;
+pub(crate) mod guest;
 mod layer;
 mod observer;
+mod probe;
 const V: &str = "/scratch-system";
 const ROOT: &str = "/scratch-system/image-root/rootfs";
 const BINDING: &str = "/scratch-system/operations/.task-placement";
@@ -120,6 +121,7 @@ fn bootstrap() -> Result<()> {
 }
 pub fn run(args: &[&str]) -> Result<()> {
 	match args {
+		["probe", args @ ..] => return probe::run(args),
 		["guest-exec", args @ ..] => return guest::exec(args),
 		["image-environment"] => {
 			let vars = env::vars()

@@ -153,6 +153,9 @@ fn environment(root: &Path, cmd: &mut Command) -> Result<()> {
 	Ok(())
 }
 pub fn exec(args: &[&str]) -> Result<()> {
+	Err(enter(args)?.exec().into())
+}
+pub(super) fn enter(args: &[&str]) -> Result<Command> {
 	let (mut n, mut args) = (ceiling()?, args);
 	if let ["--probe-ceiling", s, rest @ ..] = args {
 		n = n.min(limit(s)?);
@@ -204,5 +207,5 @@ pub fn exec(args: &[&str]) -> Result<()> {
 			return Err(io::Error::last_os_error().into());
 		}
 	}
-	Err(cmd.exec().into())
+	Ok(cmd)
 }
