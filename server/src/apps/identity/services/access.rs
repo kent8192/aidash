@@ -1151,7 +1151,17 @@ impl Access {
 		let mut tx = pool.begin_under_lease(&lease.identity.tenancy()?).await?;
 		// The lease retains its distribution lock until this authority is done with it.
 		tx.inherit_distribution(lease.tx.distribution_hold());
-		Ok(Self {
+		Ok(Self::fork(lease, pool, AccessTransaction::new(tx), true))
+	}
+
+	/// Copy the worker identity into a suspended scope. Resume must acquire
+	/// its own locks and refresh the policy before any authorization check.
+	pub(super) fn for_inference_recheck(&self) -> Self {
+		Self::fork(self, &self.pool, AccessTransaction::default(), false)
+	}
+
+	fn fork(lease: &Self, pool: &Pool, tx: AccessTransaction, inherited_lease: bool) -> Self {
+		Self {
 			marketplace_audit: None,
 			core_gc_complete: false,
 			remote_read_cache: Default::default(),
@@ -1175,7 +1185,7 @@ impl Access {
 			node_id: lease.node_id.clone(),
 			node: lease.node.clone(),
 			node_address: lease.node_address.clone(),
-			tx: AccessTransaction::new(tx),
+			tx,
 			identity: lease.identity.clone(),
 			snapshot: lease.snapshot.clone(),
 			subjects: lease.subjects.clone(),
@@ -1183,7 +1193,7 @@ impl Access {
 			durable_audit: false,
 			audit: true,
 			context: lease.context.clone(),
-			inherited_lease: true,
+			inherited_lease,
 			approved_catalog: lease.approved_catalog.clone(),
 			cached_runs: Default::default(),
 			cached_humans: Default::default(),
@@ -1203,7 +1213,7 @@ impl Access {
 			home_corpus_digest: None,
 			home_tool_request: None,
 			environment: lease.environment.clone(),
-		})
+		}
 	}
 
 	pub(crate) async fn resume_inherited(&mut self) -> Result<()> {
@@ -1216,6 +1226,63 @@ impl Access {
 				.install(self.pool.begin(&self.identity.tenancy()?).await?);
 		}
 		Ok(())
+	}
+
+	/// Come back to the database after [`Self::suspend`] around a provider
+	/// call (ADR 0224), with this authority checked again in a new
+	/// transaction:
+	/// - a Run's worker authority is refreshed as a tool's return refreshes
+	///   the Run's own lease, and the Run must still be valid;
+	/// - an authority inherited under a lease resumes as it does after an
+	///   embedding reservation;
+	/// - a Subject's binding is checked and its policy snapshot taken again.
+	///
+	/// Reads cached under the old transaction are dropped. What the work
+	/// left out and whether it lists stay, so its caller still reports them.
+	pub(crate) async fn rejoin(&mut self, store: &Store) -> Result<()> {
+		if self.tx.is_active() {
+			return Ok(());
+		}
+		if self.inherited_lease {
+			// The outer lease keeps its worker authority, but nothing held the
+			// policy or the Run during the call: take the snapshot again, drop
+			// cached reads and recheck the Run this authority reads for.
+			self.resume_inherited().await?;
+			self.snapshot = self.identity.lock_with_mode(&mut self.tx, false).await?;
+			self.clear_read_caches();
+			if self.read_run.is_some() {
+				return crate::apps::identity::services::execution::recheck_run(self).await;
+			}
+			return Ok(());
+		}
+		if self.read_run.is_some() {
+			return crate::apps::identity::services::execution::rejoin_run(self, store).await;
+		}
+		// A recovery proof revalidates without retiring live identities, as
+		// `begin_proof` did when it opened.
+		if self.audit {
+			self.identity.check_binding(&self.pool).await?;
+		} else {
+			self.identity.check_binding_read_only(&self.pool).await?;
+		}
+		self.tx
+			.install(self.pool.begin(&self.identity.tenancy()?).await?);
+		self.snapshot = self.identity.lock_with_mode(&mut self.tx, false).await?;
+		self.clear_read_caches();
+		Ok(())
+	}
+
+	/// Reads cached under a transaction that has ended. What the work left
+	/// out and whether it lists stay, so its caller still reports them.
+	fn clear_read_caches(&mut self) {
+		self.remote_read_cache.clear();
+		self.unavailable_peers.clear();
+		self.checking_reads.clear();
+		self.read_verdicts.clear();
+		self.read_block = None;
+		self.read_lookups = Default::default();
+		self.cached_runs.clear();
+		self.cached_humans.clear();
 	}
 
 	/// Commit the completed authorization checks and release their row locks

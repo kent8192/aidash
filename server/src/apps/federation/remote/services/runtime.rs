@@ -1347,9 +1347,8 @@ impl Home {
 			.as_ref()
 			.filter(|cause| cause.kind == aidash_domain::run_state::TerminalKind::CouldNot)
 			.map(|cause| cause.detail.clone());
-		let declared_reason = declared.clone().flatten();
-		let reason = reason.or(declared_reason.as_deref());
 		if self.local() {
+			let reason = reason.or_else(|| declared.as_ref().and_then(|detail| detail.as_deref()));
 			let store = &self.federation.store;
 			let mut tx = store.pool.begin(&scope).await?;
 			let card = crate::authorization::execution::conductor::settlement::lock_card(
@@ -1359,27 +1358,13 @@ impl Home {
 			let mut ended = store
 				.transition_in(&mut tx, task.id, task.revision, &self.owner(), next)
 				.await?;
-			if let Some(detail) = declared.filter(|_| next == TaskStatus::Failed) {
-				use reinhardt::query::{ExprTrait, QueryStatementBuilder};
-				let outcome = aidash_domain::goal::TaskOutcome::CouldNot;
-				crate::database::native::query(
-					&reinhardt::query::Query::update()
-						.table(reinhardt::query::Alias::new("tasks"))
-						.value(reinhardt::query::Alias::new("outcome"), outcome.as_str())
-						.value(
-							reinhardt::query::Alias::new("outcome_reason"),
-							detail.clone(),
-						)
-						.and_where(
-							reinhardt::query::Expr::col("id")
-								.eq(reinhardt::query::Expr::value(ended.id)),
-						)
-						.to_string(reinhardt::query::PostgresQueryBuilder),
+			if let Some(detail) = declared.as_ref().filter(|_| next == TaskStatus::Failed) {
+				crate::authorization::execution::conductor::settlement::could_not(
+					&mut *tx,
+					&mut ended,
+					detail.clone(),
 				)
-				.execute(&mut *tx)
 				.await?;
-				ended.outcome = Some(outcome);
-				ended.outcome_reason = detail;
 			}
 			crate::authorization::execution::conductor::settlement::failed(
 				store,
@@ -1399,6 +1384,11 @@ impl Home {
 			"run_id":self.run.id,
 			"keys":[],
 			"through_seq":through_seq
+		});
+		// Only the declared kind crosses the Node boundary (#1848).
+		let reason = reason.or_else(|| {
+			(next == TaskStatus::Failed && declared.is_some())
+				.then(|| aidash_domain::goal::TaskOutcome::CouldNot.as_str())
 		});
 		if let Some(reason) = reason {
 			data["reason"] = json!(reason);
@@ -1481,7 +1471,22 @@ impl Home {
 					return Err(Error::Settling);
 				}
 			};
-			if let Err(error) =
+			if let Some(authority) = &self.authority {
+				authority
+					.outside_transaction(&self.federation.store, self.execution.as_ref(), async {
+						if let Err(error) =
+							crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+								&self.federation,
+								&scope,
+								task.thread_id,
+							)
+							.await
+						{
+							tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+						}
+					})
+					.await?;
+			} else if let Err(error) =
 				crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
 					&self.federation,
 					&scope,

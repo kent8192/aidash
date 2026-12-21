@@ -492,12 +492,11 @@ impl<'a> Executor<'a> {
 				continue;
 			}
 			// A call with wrong arguments leaves a fresh batch and is rejected on the sequential
-			// path, as an authority denial does (#1165).
-			if let Err(Error::Invalid(message)) = check_call_arguments(
-				&call.name,
-				&tool(call)?.specification().parameters,
-				&call.arguments,
-			) {
+			// path, as an authority denial does (#1165, #1312).
+			let called_tool = tool(call)?;
+			if let Err(Error::Invalid(message)) =
+				validate_call_arguments(run, call, called_tool.as_ref())
+			{
 				if !resumed {
 					end = index;
 					break;
@@ -1032,6 +1031,15 @@ impl<'a> Executor<'a> {
 		let Some(allowance) = fitting.policy.summary_allowance() else {
 			return Err(unavailable());
 		};
+		// The summary renders the same Skill envelopes as the main request. Saved
+		// before the attempt records its base revision.
+		cache::pin_public_skill_rendering(
+			store,
+			run,
+			token,
+			cache::renders_skill_envelopes(&plan.pruned),
+		)
+		.await?;
 		// Thread records other than messages are filtered one by one, and a
 		// summary rechecks only message sources: they stay verbatim instead.
 		aidash_application::context::retain_summarizable_turns(&mut plan.absorbed, |event| {
@@ -1362,6 +1370,8 @@ impl<'a> Executor<'a> {
 					probe.compactions = plan.pruned.prefix_rewrites();
 					probe.generation = u64::from(plan.pruned.exposure.head_generation);
 					probe.fallback = plan.pruned.exposure.fallback;
+					// The continuation repeats the main request's Run attachments.
+					probe.rebuild = cache::skill_rendering_changed(&probe.previous, &plan.pruned);
 					HistoryWindow::ContinuedSummary { through: last.seq }
 				} else {
 					HistoryWindow::StandaloneSummary
@@ -2903,6 +2913,8 @@ impl<'a> Executor<'a> {
 				let withhold_progress = context.execution_summary.is_some();
 				let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 				let mut media_replay = media_replay;
+				// Fence pinned renderers off before any provider sees the public envelopes.
+				cache::pin_public_skill_rendering(store, run, token, cache::renders_skill_envelopes(isolated_delivery_context)).await?;
 				let (inference, attempt, reservation, progress, started, resumed, recorded) = loop {
 					// Each provider call is a new Inference Attempt. Its Usage Record is
 					// durable before provider I/O and is keyed apart from the lease; its
@@ -2975,7 +2987,8 @@ impl<'a> Executor<'a> {
 							key.seq.saturating_mul(1 << 16).saturating_add(key.index as u64));
 						probe.omissions = std::mem::take(&mut media_replay.omissions);
 						probe.journal_tools = journal_tools;
-						probe.rebuild = compatibility_rebuild;
+						probe.rebuild = compatibility_rebuild
+							|| cache::skill_rendering_changed(&probe.previous, &run.context);
 						probe.strict = cache_features.rendering;
 					}
 					let provider = async {
@@ -4144,8 +4157,8 @@ connection: None,
 					return self.record_refusal(run, token, &call, cursor, message, true).await;
 				}
 				// Arguments that do not match the schema the model was shown make a Rejected Call
-				// before any check reads them (#1165).
-				if let Err(Error::Invalid(message)) = check_call_arguments(&call.name, &tool.specification().parameters, &call.arguments) {
+				// before any check reads them (#1165, #1312).
+				if let Err(Error::Invalid(message)) = validate_call_arguments(run, &call, tool.as_ref()) {
 					return self.record_refusal(run, token, &call, cursor, message, true).await;
 				}
 				let contract = tool.contract().for_call(&call.arguments);
@@ -4865,24 +4878,27 @@ connection: None,
 						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
 						let mut returned = None;
                         let team_was_out = run.recovery.team_wait;
-                        if run.recovery.team_wait {
-                            let failed = events.iter().any(|event| run.recovery.team_tasks.contains(&event.task_id)
-                                && matches!(event.status.as_str(), "COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
+                        let handoff_ready = run.recovery.handoff_task
+                            .is_some_and(|child| events.iter().any(|event| event.ends_wait_for(child)));
+                        if team_was_out {
+                            let member_ready = run.recovery.team_tasks.iter()
+                                .any(|&member| events.iter().any(|event| event.ends_wait_for(member)));
                             let duty = events.iter().any(|event| event.duty_event.is_some());
                             let waking = || inputs.iter().filter(|msg| msg.seq > observed && msg.wakes_team());
-                            let wake = failed || duty || waking().next().is_some();
+                            let task_ready = member_ready || handoff_ready;
+                            let wake = task_ready || duty || waking().next().is_some();
                             // A person's message wakes the Conductor once; the team is still
                             // out, so later waits keep watching only for its return, as a
                             // one-Participant hand-over always did (#1271 decision 16, #1384).
                             let person_only = run.agent_id == aidash_domain::tool::conductor::ID
-                                && wake && !failed && !duty && waking().all(|msg| !msg.is_data);
+                                && wake && !task_ready && !duty && waking().all(|msg| !msg.is_data);
                             if person_only {
                                 let latest = events.last().map_or(cursor, |e| e.generation);
                                 events.clear();
                                 run.recovery.thread_event_cursor = Some(latest);
                             }
                             // The first ceiling stays (#1418 decision 4). The cursor stays too:
-                            // only a terminal team event or a Duty event can end this wait, so
+                            // only a watched result or a Duty event can end this wait, so
                             // moving it would only change the saved state and activate the Run
                             // again. At the ceiling the model wakes with the times.
                             if !wake && chrono::Utc::now() < wake_at {
@@ -4899,25 +4915,32 @@ connection: None,
                                 store.save_run(run, token, "execution.waiting_for_team").await?;
                                 return Ok(());
                             }
-                            if !person_only {
+                            // A handoff alone leaves the team outstanding, just as a
+                            // member result alone leaves a different handoff outstanding.
+                            let handoff_only = handoff_ready && !member_ready && !duty;
+                            if !person_only && !handoff_only {
                                 run.recovery.team_wait = false;
                                 run.recovery.team_tasks.clear();
                             }
                         }
 						if let Some(child) = run.recovery.handoff_task {
-							let latest = events.last().map_or(cursor, |e| e.generation);
-							events.retain(|event| event.duty_event.is_some() || event.task_id == child && matches!(event.status.as_str(),"COMPLETED" | "FAILED" | "CANCELLED" | "ABANDONED" | "BLOCKED"));
-							let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
-							if !person_input && events.is_empty() {
-								if let ResumeState::ToolCall(state) = &mut resume {
-									state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
+							// A team wake already selected its members. Filtering again for
+							// a single handoff would discard the result and advance past it.
+							if !team_was_out {
+								let latest = events.last().map_or(cursor, |e| e.generation);
+								events.retain(|event| event.duty_event.is_some() || event.ends_wait_for(child));
+								let person_input = inputs.iter().any(|msg| msg.seq > observed && msg.wakes_team());
+								if !person_input && events.is_empty() {
+									if let ResumeState::ToolCall(state) = &mut resume {
+										state.included_input_seq = inputs.last().map_or(observed,|last| last.seq.max(observed));
+									}
+									run.recovery.thread_event_cursor = Some(latest);
+									run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
+									store.save_run(run,token,"execution.waiting_for_handoff").await?;
+									return Ok(());
 								}
-								run.recovery.thread_event_cursor = Some(latest);
-								run.state = RunState::Waiting(Box::new(WaitingState::TaskWait { wake_at:chrono::Utc::now()+chrono::Duration::hours(1), cursor:latest, resume }));
-								store.save_run(run,token,"execution.waiting_for_handoff").await?;
-								return Ok(());
 							}
-							if events.iter().any(|event| event.task_id == child && event.duty_event.is_none()) {
+							if handoff_ready {
 								returned = home.handoff_answer(child).await?.map(|answer| json!({"kind":"work_return","task_id":child,"answer":answer}));
 								run.recovery.handoff_task = None;
 							}
@@ -5240,6 +5263,19 @@ fn told_tasks(run: &Run) -> std::collections::BTreeSet<Uuid> {
 		})
 		.flatten()
 		.collect()
+}
+
+/// Replay the original response after a Card Writer reloads the worker's
+/// checkpoint. The Completion Message may include additional outcome text.
+pub fn record_final_turn(run: &mut Run) -> Result<()> {
+	if let Ok(tool) = run.state.tool()
+		&& tool.finalizing
+		&& tool.response.tool_calls.is_empty()
+	{
+		let text = tool.response.text.clone();
+		record_model_turn(run, &text, &[])?;
+	}
+	Ok(())
 }
 
 /// Open the Model Turn of a response, with the text it may keep and its
@@ -5642,6 +5678,56 @@ async fn invoke_sequential(
 	guard.resume().await?;
 	resumed?;
 	Ok(outcome)
+}
+
+fn is_conductor_goal_propose(
+	run: &Run,
+	call: &aidash_domain::provider::ToolCall,
+	identity: &ToolIdentity,
+) -> bool {
+	if run.agent_id != aidash_domain::tool::conductor::ID {
+		return false;
+	}
+	if call.name == "goal_propose" {
+		return true;
+	}
+	match identity {
+		ToolIdentity::Builtin(name) => name == "builtin:goal_propose",
+		ToolIdentity::Descriptor(descriptor) => run
+			.context
+			.binding_snapshot
+			.as_ref()
+			.and_then(|snapshot| {
+				snapshot
+					.bindings
+					.iter()
+					.find(|binding| binding.identity == *descriptor)
+			})
+			.is_some_and(|binding| {
+				let config = &binding.definition.config;
+				config["operation"] == "goal_propose"
+					&& aidash_domain::tool::providers::core_provider("goal_propose")
+						.is_some_and(|provider| config["provider"] == provider)
+			}),
+		ToolIdentity::Registry(_) | ToolIdentity::AgentPlugin(_) => false,
+	}
+}
+
+fn validate_call_arguments(
+	run: &Run,
+	call: &aidash_domain::provider::ToolCall,
+	tool: &dyn ExecutionTool,
+) -> Result<()> {
+	let specification = tool.specification();
+	check_call_arguments(&call.name, &specification.parameters, &call.arguments)?;
+	if is_conductor_goal_propose(run, call, &tool.contract().identity) {
+		aidash_domain::tool::conductor::validate_goal_propose_arguments(run, &call.arguments)
+			.map_err(|error| match error {
+				aidash_domain::Error::Invalid(message) => Error::Invalid(message),
+				other => other.into(),
+			})?;
+	}
+	Ok(())
 }
 
 fn pod_file_call(run: &Run, identity: &ToolIdentity, input: &Value) -> bool {

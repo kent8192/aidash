@@ -23,16 +23,10 @@ impl Run {
 			.map_err(FrameworkError::from)?
 			.pop()
 			.ok_or_else(|| Error::Conflict("run unavailable".into()))?;
-		let (sql, values) = Query::select()
-			.expr_as(
-				Expr::cust(super::RunLease::live_now_sql(Self::table_name())),
-				Alias::new("leased"),
-			)
-			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.build(PostgresQueryBuilder);
-		let row = tx.fetch_one(&sql, convert_values(values)).await?;
-		Ok((run, row.get("leased").map_err(FrameworkError::from)?))
+		// Treat an in-flight renewal as leased. A successful quiescence
+		// check holds the expired clock until FinishRun commits.
+		let leased = !super::RunLease::lock_quiescent(tx, id).await?;
+		Ok((run, leased))
 	}
 
 	/// Complete only after the caller has locked and validated the execution.

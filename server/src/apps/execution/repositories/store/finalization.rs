@@ -24,13 +24,12 @@ fn advisory_busy(resource: &'static str) -> Error {
 pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<Task> {
 	let location = native::query(
 		&Query::select()
-			.columns([("threads", "id"), ("threads", "conducted")])
-			// The worker may not UPDATE Directory rows. Use the same scoped
-			// NOWAIT key locks as event staging, before acquiring the Task.
-			.expr_as(
-				Expr::cust("public.aidash_lock_event_keys(threads.tenant, threads.node, threads.id) IS NOT NULL"),
-				"keys_locked",
-			)
+			.columns([
+				("threads", "id"),
+				("threads", "conducted"),
+				("threads", "tenant"),
+				("threads", "node"),
+			])
 			.from("threads")
 			.and_where(
 				Expr::col(("threads", "id")).in_subquery(
@@ -41,12 +40,30 @@ pub(crate) async fn task(tx: &mut dyn TransactionExecutor, id: Uuid) -> Result<T
 						.to_owned(),
 				),
 			)
+			.lock(LockType::KeyShare)
+			.lock_tables(["threads"])
+			.lock_behavior(LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.fetch_optional(&mut *tx)
 	.await?
 	.ok_or_else(|| Error::NotFound("task".into()))?;
 	let thread: Uuid = location.try_get("id")?;
+	// Only the scoped security-definer function can lock Directory rows as a worker.
+	native::query(
+		&Query::select()
+			.expr(SimpleExpr::CustomWithExpr(
+				"public.aidash_lock_event_keys(?, ?, ?)".into(),
+				vec![
+					Expr::value(location.try_get::<String>("tenant")?).into(),
+					Expr::value(location.try_get::<String>("node")?).into(),
+					Expr::value(thread).into(),
+				],
+			))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
 	if location.try_get::<bool>("conducted")? {
 		lock_conducted(tx, thread).await?;
 	}
@@ -210,7 +227,8 @@ pub(crate) async fn after_runs(tx: &mut dyn TransactionExecutor, task: &Task) ->
 
 /// A new Task's conducted Thread must stay open until the insert commits.
 /// guard_conducted_task_write shares the row; take it first, without
-/// waiting. Since #1847 an INSERT takes no hierarchy key (execution 0315).
+/// waiting. The trigger takes the Thread hierarchy key only for an INSERT
+/// with both a parent and dependencies (execution 0315).
 pub(super) async fn insert_target(tx: &mut dyn TransactionExecutor, thread: Uuid) -> Result<()> {
 	let conducted = native::query_scalar::<bool>(
 		&Query::select()

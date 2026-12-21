@@ -1568,8 +1568,17 @@ fn database_waits_back_off_with_jitter(
 
 /// #1847: any retry that does not wait for the database starts the count again.
 #[rstest]
+#[case::deferred(ExecutionFailure::Deferred)]
+#[case::capacity(ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
+	reason: "storage 0.0 GiB free".into(),
+	waited_seconds: 0,
+}))]
 #[tokio::test]
-async fn another_kind_of_retry_resets_database_waits(repository: Repository, now: DateTime<Utc>) {
+async fn another_kind_of_retry_resets_database_waits(
+	repository: Repository,
+	now: DateTime<Utc>,
+	#[case] interruption: ExecutionFailure,
+) {
 	// Arrange
 	for _ in 0..3 {
 		recover(
@@ -1582,17 +1591,16 @@ async fn another_kind_of_retry_resets_database_waits(repository: Repository, now
 		.unwrap();
 	}
 	// Act
-	recover(
-		&repository,
-		repository.token,
-		ExecutionFailure::TaskPodCapacityPending(aidash_application::CapacityPending {
-			reason: "storage 0.0 GiB free".into(),
-			waited_seconds: 0,
-		}),
-		now,
-	)
-	.await
-	.unwrap();
+	let deferred = matches!(interruption, ExecutionFailure::Deferred);
+	recover(&repository, repository.token, interruption, now)
+		.await
+		.unwrap();
+	if deferred {
+		let saved = repository.run.lock().unwrap();
+		let retry = saved.as_ref().unwrap().recovery.retry.as_ref().unwrap();
+		assert_eq!(retry.waits, 0);
+		assert_eq!(retry.at - now, chrono::Duration::seconds(1));
+	}
 	recover(
 		&repository,
 		repository.token,
@@ -1803,7 +1811,7 @@ async fn tool_retry_follows_outage_cadence_past_five_retries_and_pauses_after_24
 
 #[rstest]
 #[case::failed(RunControl::Active, FailureTarget::Failed)]
-#[case::cancelled(RunControl::Cancelled, FailureTarget::Cancelled)]
+#[case::cancelled(RunControl::Cancelled, FailureTarget::Failed)]
 #[tokio::test]
 async fn a_declared_could_not_survives_a_database_failure_and_a_cancel(
 	repository: Repository,

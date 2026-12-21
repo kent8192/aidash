@@ -382,7 +382,7 @@ fn a_permanent_database_error_still_fails_the_run(database_error: DatabaseError)
 	// Assert
 	assert!(matches!(
 		failure,
-		aidash_application::recovery::ExecutionFailure::Other(_)
+		aidash_application::recovery::ExecutionFailure::Database(_)
 	));
 }
 

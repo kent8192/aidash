@@ -52,7 +52,7 @@ BEGIN
     RETURN;
   END IF;
   FOR g IN SELECT * FROM (VALUES
-    ('aidash_egress', 'SELECT', ARRAY['reinhardt_migrations','workload_egress_credentials','tenant_secrets','scratch_spaces','scratch_space_settings','scratch_space_members','tenant_deletions','node_deletions','egress_run_revocations','subnodes','authorization_remote_admissions','core_operations','registry','authorization_catalog','marketplace_plugin_recalls','agent_plugin_copies','authorization_execution','authorization_bundles','budgets','budget_lineage','threads']),
+    ('aidash_egress', 'SELECT', ARRAY['reinhardt_migrations','workload_egress_credentials','tenant_secrets','scratch_spaces','scratch_space_heartbeats','scratch_space_settings','scratch_space_members','tenant_deletions','node_deletions','egress_run_revocations','subnodes','authorization_remote_admissions','core_operations','registry','authorization_catalog','marketplace_plugin_recalls','agent_plugin_copies','authorization_execution','authorization_bundles','budgets','budget_lineage','threads']),
     ('aidash_egress', 'SELECT (id, tenant, duty_id, parent_id, thread_id, node_handoff_card_id)', ARRAY['tasks']),
     ('aidash_egress', 'SELECT, INSERT, UPDATE', ARRAY['run_interventions']),
     ('aidash_egress', 'INSERT', ARRAY['card_intervention_requests']),

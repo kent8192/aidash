@@ -192,7 +192,10 @@ impl Snapshot {
 					} => return download_verified_blob(blobs.as_ref(), tenant, *digest).await,
 				};
 				let mut reader = runner
-					.snapshot_stream(&serde_json::json!({"stint_id": self.id}), &self.binding)
+					.snapshot_stream(
+						&aidash_application::ports::capabilities::runner::stint_snapshot(self.id),
+						&self.binding,
+					)
 					.await
 					.map_err(external)?;
 				let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);

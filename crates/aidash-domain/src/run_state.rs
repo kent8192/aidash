@@ -625,6 +625,11 @@ pub struct RecoveryState {
 	/// resets it; a second tool-less turn end then reaches the Goal judge.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub plan_not_started_told: bool,
+	/// A provider saw this Run's Skill source envelopes without their integrity pins
+	/// (#2014). Kept for the rest of the Run, so a Worker that renders them pinned
+	/// never resumes it (ADR 0203 rollback boundary).
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub public_skill_rendering: bool,
 	/// A new delivery or movement of held work starts a new notice count.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub held_work_revision: Option<u64>,
@@ -783,6 +788,25 @@ pub struct RepeatedRefusal {
 }
 
 impl RecoveryState {
+	/// A team and a pending handoff share one event cursor. Both must be
+	/// visible before it advances. An empty team still watches Duty events.
+	pub fn watched_tasks(&self) -> Option<std::borrow::Cow<'_, [Uuid]>> {
+		use std::borrow::Cow;
+		if !self.team_wait {
+			return self
+				.handoff_task
+				.as_ref()
+				.map(|id| Cow::Borrowed(std::slice::from_ref(id)));
+		}
+		let mut tasks = Cow::Borrowed(self.team_tasks.as_slice());
+		if let Some(child) = self.handoff_task
+			&& !tasks.contains(&child)
+		{
+			tasks.to_mut().push(child);
+		}
+		Some(tasks)
+	}
+
 	/// Observe a refusal classified by the tool adapter, before projecting it into model output.
 	pub fn record_agent_refusal(
 		&mut self,

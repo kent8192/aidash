@@ -136,7 +136,19 @@ async fn worker_cancellation_retires_provisioning_and_keeps_the_layer(
 		.await
 		.unwrap();
 	let other = hold(&rig, "tasks", task.id, LockType::Update).await;
-	let cancel = || rig.store.cancel_execution(&rig.scope, &run, worker);
+	let url = crate::apps::execution::test_database::with_login(&db.url, "aidash_worker");
+	let mut worker_store = Store::from_pool(
+		crate::database::runtime::connect(&url, 2)
+			.await
+			.unwrap()
+			.into_postgres()
+			.unwrap(),
+		rig.store.deployment.clone(),
+	)
+	.await
+	.unwrap();
+	worker_store.capabilities = rig.store.capabilities.clone();
+	let cancel = || worker_store.cancel_execution(&rig.scope, &run, worker);
 	let error = timeout(LIMIT, cancel()).await.unwrap().unwrap_err();
 	assert!(error.has_database_code("55P03"), "{error:?}");
 	other.rollback().await.unwrap();
@@ -333,11 +345,13 @@ async fn delegated_task_yields_to_the_activation_trigger_and_wakes_once(
 	let run = rig.insert_run(source.id, "reader", "WAITING", None).await;
 	let task = running(&rig.store, &rig.scope, rig.thread_id, Some(source.id)).await;
 	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
-	crate::apps::identity::services::run_inputs::record_delegated_task_output(
-		tx.as_mut(),
+	Store::insert_output_in_to(
+		&mut tx,
 		run,
 		rig.thread_id,
+		"delegated_task",
 		task.id,
+		aidash_domain::provenance::Audience::Thread(rig.thread_id),
 	)
 	.await
 	.unwrap();
@@ -487,4 +501,47 @@ async fn delayed_mount_yields_to_retirement_and_rejects_the_old_fence(
 	assert!(layer.has_volume);
 	assert_eq!(layer.state, "saving");
 	tx.commit().await.unwrap();
+}
+
+#[rstest::rstest]
+#[case("COMPLETED", None)]
+#[case("FAILED", Some(aidash_domain::run_state::TerminalKind::HarnessFailure))]
+#[tokio::test]
+async fn cancellation_cleanup_reconciles_an_already_terminal_task(
+	#[future] database: DatabaseFixture,
+	#[case] status: &'static str,
+	#[case] cause: Option<aidash_domain::run_state::TerminalKind>,
+) {
+	let db = database.await;
+	let rig = Rig::new(&db).await;
+	let task = running(&rig.store, &rig.scope, rig.thread_id, None).await;
+	let worker = Uuid::new_v4();
+	let id = rig
+		.insert_run(task.id, "reader", "THINKING", Some(worker))
+		.await;
+	let run = rig.store.run(&rig.scope, id).await.unwrap();
+	rig.store
+		.control(&rig.scope, id, RunControlAction::Cancel)
+		.await
+		.unwrap();
+	let mut tx = rig.store.control_pool.begin(&rig.scope).await.unwrap();
+	crate::database::native::query(
+		&Query::update()
+			.table("tasks")
+			.value("status", status)
+			.and_where(Expr::col("id").eq(Expr::value(task.id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	rig.store
+		.cancel_execution(&rig.scope, &run, worker)
+		.await
+		.unwrap();
+	let saved = rig.store.run(&rig.scope, id).await.unwrap();
+	assert_eq!(saved.phase().as_str(), status);
+	assert!(saved.causes.current_wait.is_none());
+	assert_eq!(saved.causes.terminal_cause.map(|c| c.kind), cause);
 }

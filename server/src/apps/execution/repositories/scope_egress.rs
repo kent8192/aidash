@@ -27,7 +27,7 @@ use crate::{Error, Result, store::Store};
 mod accounting;
 mod authority;
 use accounting::Traffic;
-pub use authority::ScratchAuthority;
+pub use authority::{RunCredentials, ScratchAuthority};
 
 const INITIALIZED_KEPT: usize = 4096;
 

@@ -9,6 +9,66 @@ use reinhardt::query::{
 use serde_json::json;
 use uuid::Uuid;
 
+// Run evidence hashes ordered JSON. Retain the previous writer's bytes for
+// rollback. Match the exact final fields so nested payloads are never edited.
+fn proof_snapshot(run: &aidash_domain::Run, current: &str) -> Result<String> {
+	if run.lease_owner.is_some() {
+		return Err(Error::Conflict("completed Run still has a lease".into()));
+	}
+	let updated = serde_json::to_string(&run.updated_at)?;
+	let causes = serde_json::to_string(&run.causes)?;
+	let suffix = format!(r#","causes":{causes},"lease_owner":null,"updated_at":{updated}}}"#);
+	let prefix = current
+		.strip_suffix(&suffix)
+		.ok_or_else(|| Error::Conflict("unexpected Run proof format".into()))?;
+	let field = if run.causes == Default::default() {
+		// Before 0310 a successful Run always had a null error.
+		r#""error":null"#.to_owned()
+	} else {
+		// Never drop diagnostic fields that the legacy format cannot express.
+		format!(r#""causes":{causes}"#)
+	};
+	Ok(format!(
+		r#"{prefix},{field},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
+	))
+}
+
+pub(super) fn run_proof_digest(run: &aidash_domain::Run) -> Result<String> {
+	Ok(aidash_domain::semantic::indexing::content_digest(
+		&proof_snapshot(run, &serde_json::to_string(run)?)?,
+	))
+}
+
+pub(super) fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Result<bool> {
+	use aidash_domain::semantic::indexing::content_digest;
+	let current = serde_json::to_string(run)?;
+	if content_digest(&current) == digest {
+		return Ok(true);
+	}
+	if run.lease_owner.is_some() {
+		return Ok(false);
+	}
+	// 0310 also issued proofs using causes with the nullable lease clock.
+	let updated = serde_json::to_string(&run.updated_at)?;
+	let suffix = format!(r#","lease_owner":null,"updated_at":{updated}}}"#);
+	if let Some(prefix) = current.strip_suffix(&suffix) {
+		let with_clock =
+			format!(r#"{prefix},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#);
+		if content_digest(&with_clock) == digest {
+			return Ok(true);
+		}
+	}
+	Ok(content_digest(&proof_snapshot(run, &current)?) == digest)
+}
+
+/// A recovered transient error alone does not disqualify a completed Run.
+/// An unsafe call with unknown effects does, even after invocation retention.
+pub(super) fn clean_evidence(causes: &aidash_domain::run_state::RunCauses) -> bool {
+	causes.terminal_cause.is_none()
+		&& causes.current_wait.is_none()
+		&& causes.unrecorded_calls.is_empty()
+}
+
 fn run_memory_visible(reader: Option<Uuid>, run: Uuid, terminal: bool) -> bool {
 	terminal || reader.is_none_or(|reader| reader == run)
 }
@@ -721,8 +781,7 @@ pub(crate) fn sources_in_reader<'a>(
 						.fetch_one(&mut **lease.tx())
 						.await?;
 						// A Run that waited or ended without its goal is not clean evidence.
-						if run.causes.terminal_cause.is_some() || run.causes.current_wait.is_some()
-						{
+						if !clean_evidence(&run.causes) {
 							return Err(Error::Conflict(
 								"memory Run evidence has a failed outcome".into(),
 							));
@@ -837,10 +896,7 @@ pub(crate) fn sources_in_reader<'a>(
 							));
 						}
 						visibility.require(lease.access(), run.metadata()).await?;
-						if aidash_domain::semantic::indexing::content_digest(
-							&serde_json::to_string(&run)?,
-						) != digest
-						{
+						if !run_digest_matches(&run, &digest)? {
 							return Err(Error::Conflict(
 								"memory Run evidence digest changed".into(),
 							));

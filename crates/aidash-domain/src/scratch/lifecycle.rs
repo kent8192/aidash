@@ -132,6 +132,10 @@ pub enum Event {
 	},
 	/// Server clock.
 	Tick,
+	/// A base-image update window or immediate replacement decision (ADR 0235).
+	BaseUpdate {
+		stop_at: DateTime<Utc>,
+	},
 	Observed(Observation),
 }
 
@@ -154,6 +158,7 @@ impl Event {
 			Self::GrowthRefused => "growth_refused",
 			Self::Sample { .. } => "sample",
 			Self::Tick => "tick",
+			Self::BaseUpdate { .. } => "base_update",
 			Self::Observed(_) => "observed",
 		}
 	}
@@ -486,6 +491,10 @@ impl Run {
 				}
 			}
 			Event::Tick => self.tick(),
+			Event::BaseUpdate { stop_at } => {
+				let now = self.now;
+				self.with_pod(|pod, effects| pod.schedule_stop(*stop_at, now, effects));
+			}
 			Event::Observed(observation) => self.observe(observation),
 		}
 		Ok(())

@@ -587,6 +587,88 @@ async fn a_cancel_before_the_runner_holds_the_command(
 	p.close().await;
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Journaled {
+	/// The Runner holds the request the server sent.
+	AsSent,
+	/// The Runner holds the id under another request.
+	Differently,
+	/// Another request holds the id, and its record cannot be read.
+	Unreadable,
+}
+
+/// #1822: the Runner journaled a command, but its reply was lost. The resend
+/// carries the same Run credential, so the Runner answers it as the same
+/// command. When the Runner holds the id under another request, its record
+/// decides; without a record the command never claims to have had no effects.
+#[rstest::rstest]
+#[case::as_sent(Journaled::AsSent, "completed")]
+#[case::differently(Journaled::Differently, "completed")]
+#[case::unreadable(Journaled::Unreadable, "uncertain")]
+#[tokio::test]
+async fn a_resend_after_a_lost_reply_follows_the_runners_record(
+	#[case] journaled: Journaled,
+	#[case] state: &str,
+	#[future] pod: Pod,
+) {
+	// Arrange
+	let p = pod.await;
+	let run = p.admit().await;
+	p.scratch_space(&run).await;
+	{
+		let mut runner = p.runner.lock();
+		runner.submit_reply_lost = true;
+		if !matches!(journaled, Journaled::AsSent) {
+			runner.journaled_credential = Some("earlier-credential".into());
+		}
+		runner.forgot = matches!(journaled, Journaled::Unreadable);
+	}
+	let _worker = CapabilityWorker::start(&p);
+
+	// Act
+	let (status, admitted) = p.shell(run.id, shell_input("echo once")).await;
+	assert_eq!(status, 200, "{admitted}");
+	let operation = admitted["operation_id"].clone();
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+	let (ended, result) = loop {
+		let (current, result) = p.operation(&operation).await;
+		if ["completed", "failed", "uncertain", "cancelled"].contains(&current.as_str()) {
+			break (current, result);
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"operation stayed {current}: {result}"
+		);
+		tokio::time::sleep(Duration::from_millis(100)).await;
+	};
+
+	// Assert
+	assert_eq!(ended, state, "{result}");
+	let submits = p.runner.bodies("/v2/commands/submit");
+	assert_eq!(
+		submits.len(),
+		2,
+		"the lost reply is resent once: {submits:?}"
+	);
+	assert_eq!(
+		submits[0]["proxy_credential"], submits[1]["proxy_credential"],
+		"a Run keeps one Run credential"
+	);
+	if matches!(journaled, Journaled::Unreadable) {
+		assert_eq!(result["error"]["code"], "EXECUTION_UNVERIFIED", "{result}");
+		assert_eq!(result["effects_may_have_occurred"], true);
+		assert_eq!(result["termination_confirmed"], false);
+	} else {
+		assert_eq!(result["runner_acknowledged"], true, "{result}");
+		assert_eq!(result["termination_confirmed"], true, "{result}");
+	}
+	assert!(result.get("dispatch_pending").is_none(), "{result}");
+	// An ended operation is never sent again.
+	tokio::time::sleep(Duration::from_millis(900)).await;
+	assert_eq!(p.runner.calls("/v2/commands/submit"), 2);
+	p.close().await;
+}
+
 /// An explicit cancel stops only that command and waits for the Runner to
 /// show it ended.
 #[rstest::rstest]
@@ -814,7 +896,7 @@ async fn a_conducted_skill_author_can_load_and_read_the_bound_package_with_a_nar
 		run,
 		"skill_load",
 		json!({
-			"skill_id":skill["skill_id"], "expected_digest":skill["digest"]
+			"skill_id":skill["skill_id"]
 		}),
 	)
 	.await;
