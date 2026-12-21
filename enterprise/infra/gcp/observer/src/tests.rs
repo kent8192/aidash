@@ -113,10 +113,10 @@ async fn database_snapshot_covers_all_rows_and_fails_closed() -> Result<(), Erro
 				("phase", "text"),
 				("control", "text"),
 				("pending", "json"),
-				("lease_until", "time"),
 				("updated_at", "time"),
 			],
 		),
+		("run_leases", vec![("until", "time"), ("tenant", "text")]),
 		("human_requests", vec![("id", "uuid"), ("response", "json")]),
 		(
 			"core_records",
@@ -171,10 +171,17 @@ async fn database_snapshot_covers_all_rows_and_fails_closed() -> Result<(), Erro
 	))
 	.execute(&admin)
 	.await?;
-	let policies = policies(&tenant_owned);
+	let mut policies = policies(&tenant_owned);
+	let migration =
+		include_str!("../../../../../server/migrations/execution/sql/forward/0311_run_leases.sql");
+	let start = migration
+		.find("ALTER TABLE public.run_leases ENABLE")
+		.unwrap();
+	let end = migration.find("INSERT INTO public.run_leases").unwrap();
+	policies.push_str(&migration[start..end]);
 	assert_eq!(
 		policies.matches("CREATE POLICY").count(),
-		tenant_owned.len()
+		tenant_owned.len() + 1
 	);
 	sqlx::raw_sql(&policies).execute(&admin).await?;
 	sqlx::raw_sql(&std::env::var("AIDASH_OBSERVER_TEST_ROLE_SQL")?)
@@ -207,6 +214,18 @@ async fn database_snapshot_covers_all_rows_and_fails_closed() -> Result<(), Erro
 			.as_f64()
 			.unwrap() > 1_000_000_000.0
 	);
+	sqlx::query(
+		"INSERT INTO run_leases (tenant, until) VALUES ('acme', now() + interval '1 hour')",
+	)
+	.execute(&admin)
+	.await?;
+	let leased = observe(&role_url).await?;
+	assert_eq!(leased["counts"]["leases"], 1);
+	assert_eq!(leased["busy"], true);
+	sqlx::query("UPDATE run_leases SET until = now() - interval '1 hour'")
+		.execute(&admin)
+		.await?;
+	assert_eq!(observe(&url).await?["busy"], false);
 	let previous = observe(&url).await?["last_work_completed"]
 		.as_f64()
 		.unwrap();
