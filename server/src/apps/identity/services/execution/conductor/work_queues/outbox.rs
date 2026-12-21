@@ -996,7 +996,8 @@ async fn try_deliver_conductor_notice(
 	let Some(conductor) = state.runtime.conductor else {
 		return Ok(Some(BLOCKER_MISSING));
 	};
-	let run = match RunInput::locked_run(&mut **tx, conductor).await {
+	// A busy recipient refuses at once and the owner retries (ADR 0215).
+	let run = match RunInput::queue_receiver(&mut **tx, conductor).await {
 		Ok(run) => run,
 		Err(Error::NotFound(_)) => return Ok(Some(BLOCKER_ENDED)),
 		Err(err) => return Err(err),
@@ -2982,5 +2983,65 @@ mod tests {
 			super::super::item_notice_key(first, "pages", "page-1", "queue", 0)
 		);
 		assert_ne!(card_notice_key(first, &raw), card_notice_key(second, &raw));
+	}
+
+	#[rstest::rstest]
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn conductor_notice_refuses_a_busy_conductor_instead_of_waiting(
+		#[future] database: DatabaseFixture,
+	) {
+		let fx = OutboxFixture::new(database.await).await;
+		let conductor_thread = fx.create_thread("ConductorThread").await;
+		let (_, conductor_run) = fx
+			.seed_member_run(conductor_thread, "conductor", SeedState::Live)
+			.await;
+		let mut saved = empty_saved(collector_topology(), Some(conductor_run));
+		let notice = || Notice {
+			recipient: None,
+			messages: vec!["page 1 done".into()],
+		};
+		let key = format!("{TEAM_NOTICE_PREFIX}queue:pages:p1:0");
+
+		let mut holder = fx.store.pool.begin(&fx.scope).await.unwrap();
+		RunInput::locked_run(&mut *holder, conductor_run)
+			.await
+			.unwrap();
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let err = tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			try_deliver_conductor_notice(
+				&fx.store,
+				access.tx.native_mut(),
+				&mut saved,
+				fx.card_id,
+				notice(),
+				&key,
+			),
+		)
+		.await
+		.expect("outbox waited on a busy Conductor Run")
+		.unwrap_err();
+		assert!(
+			err.has_database_code("55P03") && err.is_transient_database(),
+			"{err:?}"
+		);
+		let _ = access.finish(Err::<(), _>(err)).await;
+		holder.rollback().await.unwrap();
+
+		let mut access = Access::begin(&fx.store, &fx.identity).await.unwrap();
+		let blocker = try_deliver_conductor_notice(
+			&fx.store,
+			access.tx.native_mut(),
+			&mut saved,
+			fx.card_id,
+			notice(),
+			&key,
+		)
+		.await
+		.unwrap();
+		assert_eq!(blocker, None);
+		assert_eq!(run_input_count(&mut **access.tx, conductor_run).await, 1);
+		access.finish(Ok(())).await.unwrap();
 	}
 }
