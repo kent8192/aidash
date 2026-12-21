@@ -1,0 +1,187 @@
+//! Optional per-dispatch witness hand-off. No sink can request another inference.
+use super::InferenceProgressSink;
+use aidash_domain::{
+	media::MediaKey,
+	projection::CacheScope,
+	provider::{
+		cache::{Diagnostic, HistoryWindow, Previous},
+		progress::InferenceProgress,
+	},
+};
+use std::sync::{Mutex, PoisonError};
+use uuid::Uuid;
+
+#[derive(Debug, Eq, PartialEq)]
+enum IoFailure {
+	Store,
+	Timeout,
+}
+
+// Errors can include private request or database data. Only the coarse
+// failure category may leave this boundary. A timed-out commit can still
+// take effect, so only the persisted rows establish measurement coverage.
+async fn bounded<T, E>(operation: impl Future<Output = Result<T, E>>) -> Result<T, IoFailure> {
+	tokio::time::timeout(std::time::Duration::from_millis(250), operation)
+		.await
+		.map_err(|_| IoFailure::Timeout)?
+		.map_err(|_| IoFailure::Store)
+}
+
+/// Never treat an unavailable previous request as the first in its chain.
+pub async fn previous_or_gap<E>(
+	attempt: Uuid,
+	lookup: impl Future<Output = Result<Previous, E>>,
+) -> Previous {
+	bounded(lookup).await.unwrap_or_else(|reason| {
+		tracing::warn!(%attempt, ?reason, "cache diagnostic lookup unavailable");
+		Previous::Gap
+	})
+}
+
+/// Diagnostic storage is independent of Usage settlement.
+pub async fn write_diagnostic<E>(attempt: Uuid, write: impl Future<Output = Result<(), E>>) {
+	if let Err(reason) = bounded(write).await {
+		tracing::warn!(%attempt, ?reason, "cache diagnostic unavailable");
+	}
+}
+
+/// Settle a dispatched attempt with an independent, bounded witness write.
+pub async fn settle_with_diagnostic<T, E>(
+	attempt: Uuid,
+	settlement: impl Future<Output = T>,
+	write: impl Future<Output = Result<(), E>>,
+) -> T {
+	// Give the ledger first access to a scarce pool slot. Only the witness
+	// has a deadline. Await both before admitting a retry or the next turn.
+	let (result, ()) = tokio::join!(biased; settlement, write_diagnostic(attempt, write));
+	result
+}
+
+/// Anchors omitted by this request's replay checks. Only their keyed
+/// digests survive the request, so a continuing denial is not a new rewrite.
+#[derive(Default)]
+pub struct MediaOmissions {
+	pub unavailable: Vec<MediaKey>,
+	pub unsupported: Vec<MediaKey>,
+}
+
+/// Transient labels for portions of the Request Head. Neither this structure
+/// nor any of its inputs is serialized or submitted to the diagnostic store.
+pub struct CacheProbe {
+	pub previous: Previous,
+	pub scope: CacheScope,
+	pub window: Option<HistoryWindow>,
+	pub compactions: u64,
+	pub generation: u64,
+	pub fallback: bool,
+	pub media_epoch: u64,
+	pub omissions: MediaOmissions,
+	/// Count of authorized Journal definitions at the end of the function
+	/// list. Only V5 head-rebuild routes can gain them after first offload.
+	pub journal_tools: Option<usize>,
+	pub rebuild: bool,
+	pub strict: bool,
+	/// Bytes of the immutable instruction contract, excluding the transport's salt.
+	pub fixed_instruction_bytes: usize,
+	pub index: String,
+	pub skills: Vec<String>,
+	witness: Mutex<Option<Diagnostic>>,
+}
+
+impl CacheProbe {
+	pub fn new(scope: CacheScope, previous: Previous) -> Self {
+		Self {
+			previous,
+			scope,
+			window: None,
+			compactions: 0,
+			generation: 0,
+			fallback: false,
+			media_epoch: 0,
+			omissions: MediaOmissions::default(),
+			journal_tools: None,
+			rebuild: false,
+			strict: false,
+			fixed_instruction_bytes: 0,
+			index: String::new(),
+			skills: Vec::new(),
+			witness: Mutex::new(None),
+		}
+	}
+
+	pub fn offer(&self, diagnostic: Diagnostic) {
+		*self.witness.lock().unwrap_or_else(PoisonError::into_inner) = Some(diagnostic);
+	}
+
+	pub fn take(&self) -> Option<Diagnostic> {
+		self.witness
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.take()
+	}
+}
+
+impl InferenceProgressSink for CacheProbe {
+	fn offer(&self, _: InferenceProgress) {}
+	fn cache_probe(&self) -> Option<&CacheProbe> {
+		Some(self)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::future::{pending, ready};
+
+	#[tokio::test(start_paused = true)]
+	async fn the_witness_overlaps_settlement_and_only_the_witness_times_out() {
+		use tokio::time::{Duration, Instant, sleep};
+		let start = Instant::now();
+		let receipt = settle_with_diagnostic(
+			Uuid::nil(),
+			async {
+				sleep(Duration::from_millis(300)).await;
+				Ok::<_, ()>(7)
+			},
+			pending::<Result<(), ()>>(),
+		)
+		.await;
+		assert_eq!(receipt, Ok(7));
+		assert_eq!(start.elapsed(), Duration::from_millis(300));
+
+		let mut events = Vec::new();
+		let result = settle_with_diagnostic(Uuid::nil(), ready(Ok::<_, ()>(8)), async {
+			sleep(Duration::from_millis(40)).await;
+			events.push("attempted");
+			Err::<(), _>("diagnostic")
+		})
+		.await;
+		assert_eq!(result, Ok(8));
+		assert_eq!(events, ["attempted"]);
+
+		let mut wrote = false;
+		let failure = settle_with_diagnostic(Uuid::nil(), ready(Err::<(), _>("ledger")), async {
+			wrote = true;
+			Err::<(), _>("diagnostic")
+		})
+		.await;
+		assert!(wrote);
+		assert_eq!(failure, Err("ledger"));
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn cache_io_distinguishes_late_storage_from_an_error_without_exposing_it() {
+		struct Private;
+		assert_eq!(bounded(ready(Ok::<_, Private>(7))).await, Ok(7));
+		assert_eq!(
+			bounded(ready(Err::<(), _>(Private))).await,
+			Err(IoFailure::Store)
+		);
+		let start = tokio::time::Instant::now();
+		assert_eq!(
+			bounded(pending::<Result<(), Private>>()).await,
+			Err(IoFailure::Timeout)
+		);
+		assert_eq!(start.elapsed(), std::time::Duration::from_millis(250));
+	}
+}

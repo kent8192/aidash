@@ -51,7 +51,7 @@ impl ToolOperations for Operations {
 		Ok([
 			(1, "alpha secret".to_string()),
 			(2, "beta Needle".to_string()),
-			(3, "gamma needle".to_string()),
+			(3, format!("{}İgamma needle", "東💡".repeat(38_000))),
 			(4, "💡".repeat(10_000)),
 		]
 		.into_iter()
@@ -553,6 +553,34 @@ fn journal_tool_selection_uses_the_deployment_runner_configuration() {
 		crate::registry::system::journal_tools(false),
 		&["journal_search", "journal_read"]
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn journal_hit_seeks_to_the_match_in_one_bounded_read(fixture: Fixture) {
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	let search = builtins().remove("journal_search").unwrap();
+	let result = search
+		.invoke(&ctx, json!({"query":"NEEDLE"}), "")
+		.await
+		.unwrap();
+	let hit = &result["results"][1];
+	assert_eq!(hit["seq"], 3);
+	assert!(hit["offset"].as_u64().is_some_and(|offset| offset > 76_000));
+	let page = builtins()
+		.remove("journal_read")
+		.unwrap()
+		.invoke(
+			&ctx,
+			json!({"from_seq":hit["seq"],"through_seq":hit["seq"],"offset":hit["offset"],"max_chars":6}),
+			"",
+		)
+		.await
+		.unwrap();
+	assert_eq!(page["text"], "needle");
 }
 
 #[rstest]

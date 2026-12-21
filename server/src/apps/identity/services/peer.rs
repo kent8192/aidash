@@ -8,6 +8,8 @@ pub(crate) mod admission;
 pub(crate) mod discovery;
 #[path = "peer/execution.rs"]
 pub(crate) mod execution;
+#[path = "peer/parent.rs"]
+pub(crate) mod parent;
 #[path = "peer/reads.rs"]
 pub(crate) mod reads;
 

@@ -38,5 +38,10 @@ pub trait WorkerStep: Send {
 	async fn invoke(&mut self, token: Uuid) -> Result<()>;
 	/// Finish the retained authority boundary with the original operation outcome.
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()>;
+	/// Called after authority has ended and ordinary visibility has resumed.
+	/// Re-read the fenced Run and release the lease with its placement intent.
+	async fn defer_placement(&mut self, _token: Uuid, _space: Uuid) -> Result<()> {
+		Err(Error::Invalid("placement recovery unavailable".into()))
+	}
 	async fn resume_visibility(&mut self) -> Result<()>;
 }

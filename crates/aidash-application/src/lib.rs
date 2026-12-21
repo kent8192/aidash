@@ -48,6 +48,32 @@ pub mod web_request;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A required placement resource was busy before this Pod could be used.
+/// A retry needs a new authorization boundary. The caller must still reconcile
+/// any other effects already issued for the invocation or its siblings.
+#[derive(Debug, thiserror::Error)]
+#[error("Task Pod placement is busy")]
+pub struct PlacementContention {
+	pub space: uuid::Uuid,
+	#[source]
+	source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl PlacementContention {
+	pub fn new(space: uuid::Uuid, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+		Self {
+			space,
+			source: Box::new(source),
+		}
+	}
+}
+
+impl From<PlacementContention> for Error {
+	fn from(contention: PlacementContention) -> Self {
+		Self::TemporaryDatabase(Box::new(contention))
+	}
+}
+
 /// Errors at the use-case boundary contain no transport or database types.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -255,6 +281,9 @@ pub enum Error {
 	/// Another transaction holds the Run row during an activation claim.
 	#[error("Run row lock contended")]
 	RunLockContended,
+	/// An activation delivery must retry the exact obligation after rollback.
+	#[error("Activation obligation busy")]
+	ActivationObligationBusy,
 	/// The Tenant Secret broker could not serve the call. A person cannot repair
 	/// this: the message names no broker reason, only the Deployment Administrator-side fault
 	/// and the correlation the broker logged.
@@ -281,6 +310,18 @@ pub enum Error {
 }
 
 impl Error {
+	/// Only the placement owner can identify the resource that caused a wait.
+	pub fn placement_contention(&self) -> Option<&PlacementContention> {
+		match self {
+			Self::TemporaryDatabase(source) => source.downcast_ref(),
+			_ => None,
+		}
+	}
+
+	pub fn is_placement_contention(&self) -> bool {
+		self.placement_contention().is_some()
+	}
+
 	/// An outside call failed, a Runner refused, or a local failure occurred
 	/// that recovery treats the same way (ADR 0196).
 	pub fn is_external(&self) -> bool {
@@ -343,6 +384,11 @@ impl Error {
 			}
 			_ => false,
 		}
+	}
+
+	/// Only the gate that precedes provider I/O can attest to this.
+	pub fn provider_dispatch_blocked(&self) -> bool {
+		matches!(self, Self::Port(source) if source.is::<recovery::ProviderAdmissionWait>())
 	}
 
 	/// The provider's refusal to take the request now (#1403).

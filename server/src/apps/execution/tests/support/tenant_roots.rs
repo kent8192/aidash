@@ -186,6 +186,19 @@ pub async fn tenant_scope(
 	scope
 }
 
+/// The Cache Salt Key a test Store needs before it can queue a Native Run.
+#[allow(dead_code)]
+pub fn cache_salt() -> aidash_integrations::inference::CacheSaltKeys {
+	aidash_integrations::inference::CacheSaltKeys::new(
+		&[aidash_integrations::inference::CacheSaltKey {
+			version: 1,
+			secret: "fixture-cache-salt-secret".into(),
+		}],
+		1,
+	)
+	.unwrap()
+}
+
 #[allow(dead_code)]
 pub async fn local_run(
 	store: &aidash_server::store::Store,
@@ -202,7 +215,7 @@ pub async fn local_run(
 		store
 			.claim(scope, task.id, task.revision, &owner, agent)
 			.await
-			.expect("the local Run is queued");
+			.expect("the local Run is queued; build the Store with `.with_cache_salt(Some(tenant_roots::cache_salt()))`");
 	}
 	store
 		.runs(scope)

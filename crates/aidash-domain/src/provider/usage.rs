@@ -251,6 +251,13 @@ pub enum UsageOutcome {
 }
 
 impl UsageOutcome {
+	/// The attempt was recorded locally but could not reach the provider.
+	pub fn not_dispatched() -> Self {
+		Self::Rejected {
+			class: "not_dispatched".into(),
+		}
+	}
+
 	pub fn as_str(&self) -> &'static str {
 		match self {
 			Self::Completed(_) => "completed",

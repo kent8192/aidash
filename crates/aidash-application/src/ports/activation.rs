@@ -30,6 +30,17 @@ pub trait SchedulingScope: Send {
 	fn holds_recoveries(&self) -> bool {
 		false
 	}
+	/// A targeted notification may arrive ahead of an older eligible waiter.
+	async fn placement_turn(
+		&mut self,
+		_run: Uuid,
+		_space: Uuid,
+		_now: DateTime<Utc>,
+	) -> Result<bool> {
+		Err(crate::Error::Invalid(
+			"placement ordering unavailable".into(),
+		))
+	}
 	async fn now(&mut self) -> Result<DateTime<Utc>>;
 	/// The Lease Recovery limit of the Tenant that owns `run` (#1009).
 	async fn lease_recovery_limit(&mut self, _run: Uuid) -> Result<u32> {
