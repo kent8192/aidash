@@ -95,6 +95,8 @@ pub enum Route {
 		text: String,
 	},
 	Asked {
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		request_id: Option<String>,
 		from: String,
 		thread: String,
 		to: String,
@@ -851,9 +853,26 @@ pub enum Decision {
 	Duplicate,
 }
 
+/// Compatibility switch for two-phase keyed Ask rollout (ADR 0239).
+/// Defaults to phase 1 (`keyed_asks = false`): readers accept both keyed and
+/// legacy plain Asks while new admissions stay unkeyed until phase 2 is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdmissionPolicy {
+	pub keyed_asks: bool,
+}
+
 /// The Topology is the last resolved document in state, or the document
 /// supplied by TopologyApplied. Refusals are appendable at the current head.
 pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
+	decide_with(state, command, AdmissionPolicy::default())
+}
+
+/// Decide a command under an explicit admission policy (ADR 0239).
+pub fn decide_with(
+	state: &State,
+	command: Command,
+	policy: AdmissionPolicy,
+) -> Result<Decision, Refusal> {
 	state.check_identity(command.trace_id, &command.dedup_key)?;
 	if state.seen.contains_key(&command.dedup_key) {
 		return Ok(Decision::Duplicate);
@@ -872,11 +891,56 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 		send_hold: None,
 		additional_send_holds: vec![],
 	};
+	// Admission only. Historical events without a key stay unkeyed in append.
+	// Phase-1 rollout (`keyed_asks = false`) keeps new admissions unkeyed so
+	// mixed-version readers never observe keyed routes before every reader is upgraded.
+	if let Change::Routed(Route::Asked { request_id, .. }) = &mut event.change {
+		if policy.keyed_asks {
+			request_id.get_or_insert_with(|| {
+				super::team::ask_request_id(event.trace_id, &event.dedup_key)
+			});
+		} else {
+			*request_id = None;
+		}
+	}
 	let result = if state.sequence != command.expected_sequence {
 		Err(Refusal::StaleHolder)
 	} else {
 		let mut next = state.clone();
 		next.apply_transition(&event)
+			.and_then(|outcome| {
+				// Replay accepts historical implicit returns (`Work::answer_held`).
+				// A new participant return may omit its ID only for one logical target
+				// while a keyed Ask is ready. Without one (phase 1 of the ADR 0239
+				// upgrade, or plain Asks admitted before it) no ID exists to select a
+				// target, so an omission keeps the historical rule and answers every
+				// plain Ask and Handoff held; a supplied ID is still checked.
+				// Task-bound Node completions (`node_task: Some(_)`) identify their
+				// delivered batch by Task via `Work::answer_node`, so they stay exempt.
+				if let Change::Routed(Route::Answered {
+					from,
+					request_id,
+					node_task: None,
+					..
+				}) = &event.change
+				{
+					let ready: Vec<_> = state.work.ready_origins(from, None).collect();
+					let keyed = ready.iter().any(|origin| {
+						matches!(
+							origin,
+							super::team::PieceOrigin::Ask {
+								request_id: Some(_),
+								..
+							}
+						)
+					});
+					if request_id.is_some() || keyed {
+						super::team::resolve_reply(request_id.as_deref(), ready)
+							.map_err(routing::route_refusal)?;
+					}
+				}
+				Ok(outcome)
+			})
 			.map(|(mut notices, holds, effects)| {
 				notices.extend(holds.iter().map(SendHold::notice));
 				let mut holds = holds.into_iter();

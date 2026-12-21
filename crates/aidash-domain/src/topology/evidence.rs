@@ -889,42 +889,85 @@ fn can_work_return(ctx: &QueueContext<'_>, from: &str, to: &str) -> bool {
 		.flat_map(|t| t.ask.iter())
 		.filter_map(|[asker, asked]| (asker == to).then_some(asked.as_str()))
 		.collect();
-	for asked in initial_asked {
-		if asked == from {
-			return true;
-		}
-		// Forwarding a held Ask via Pass stays on the same side of the queue boundary.
-		let asked_in = ctx.members.contains(asked);
-		if asked_in != ctx.members.contains(from) {
-			continue;
-		}
-		let mut seen = BTreeSet::from([asked]);
-		let mut todo = VecDeque::from([asked]);
-		while let Some(cur) = todo.pop_front() {
-			for thread in &ctx.doc.threads {
-				if !thread.writers.iter().any(|w| w == cur) {
-					continue;
-				}
-				for [a, b] in &thread.pass {
-					if a == cur {
-						let target = b.as_str();
-						let same_scope = if asked_in {
-							ctx.members.contains(target)
-						} else {
-							!ctx.all_queue_members.contains(target)
-						};
-						if same_scope {
-							if target == from {
-								return true;
-							}
-							if seen.insert(target) {
-								todo.push_back(target);
-							}
+	initial_asked
+		.into_iter()
+		.any(|asked| can_forward(ctx.doc, &ctx.members, ctx.all_queue_members, asked, from))
+}
+
+/// Check the actual Ask target as well as the final holder against the pinned route.
+pub fn reply_route(
+	doc: &Topology,
+	entries: &BTreeSet<String>,
+	asker: &str,
+	asked: &str,
+	holder: &str,
+) -> bool {
+	let Some(queue) = doc
+		.load_balancing
+		.iter()
+		.find(|q| q.members.iter().any(|m| entries.contains(m)))
+	else {
+		return false;
+	};
+	let members = queue
+		.members
+		.iter()
+		.map(String::as_str)
+		.collect::<BTreeSet<_>>();
+	let all = doc
+		.load_balancing
+		.iter()
+		.flat_map(|q| q.members.iter().map(String::as_str))
+		.collect();
+	(members.contains(asker) || members.contains(holder))
+		&& doc
+			.threads
+			.iter()
+			.any(|t| team::Work::declared_ask(doc, asker, &t.id, asked))
+		&& can_forward(doc, &members, &all, asked, holder)
+}
+fn can_forward(
+	doc: &Topology,
+	members: &BTreeSet<&str>,
+	all_queue_members: &BTreeSet<&str>,
+	asked: &str,
+	from: &str,
+) -> bool {
+	if asked == from {
+		return true;
+	}
+	// Forwarding a held Ask via Pass stays on the same side of the queue boundary.
+	let asked_in = members.contains(asked);
+	if asked_in != members.contains(from) {
+		return false;
+	}
+	let mut seen = BTreeSet::from([asked]);
+	let mut todo = VecDeque::from([asked]);
+	while let Some(cur) = todo.pop_front() {
+		for thread in &doc.threads {
+			if !thread.writers.iter().any(|w| w == cur) {
+				continue;
+			}
+			for [a, b] in &thread.pass {
+				if a == cur {
+					let target = b.as_str();
+					let same_scope = if asked_in {
+						members.contains(target)
+					} else {
+						!all_queue_members.contains(target)
+					};
+					if same_scope {
+						if target == from {
+							return true;
+						}
+						if seen.insert(target) {
+							todo.push_back(target);
 						}
 					}
 				}
 			}
 		}
 	}
+
 	false
 }

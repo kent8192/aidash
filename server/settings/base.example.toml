@@ -81,6 +81,10 @@ upload_expiry_seconds = 86400
 # token-bearing request. Exchange between Nodes of this Deployment is not
 # affected.
 federation = true
+# Two-phase keyed Ask rollout gate (ADR 0239). Keep false during phase-1
+# reader-first deployment; enable once every API, Worker and recovery process
+# understands keyed Asks and nullable ask_delivery records.
+keyed_asks_enabled = false
 
 # Scratch Spaces start with public package hosts. A Tenant can add hosts or
 # select all hosts when no Deployment host policy is configured.

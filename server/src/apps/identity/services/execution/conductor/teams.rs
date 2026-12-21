@@ -1847,6 +1847,10 @@ pub(super) async fn deliver_queue_notice(
 			state.cause(),
 		)
 		.await?;
+		if store.keyed_asks_enabled() {
+			work_queues::expert::AskDelivery::bind_initial(&mut **tx, run, &key, member.task)
+				.await?;
+		}
 		None
 	} else {
 		let message = Message::publish_message(
@@ -2064,7 +2068,7 @@ fn find_external_item_request(
 	who: &str,
 	request_id: Option<&str>,
 ) -> Result<Option<ExternalItemTarget>> {
-	let outer_held = !state.runtime.work.held_requests(who).is_empty();
+	use topology::team::{PieceOrigin, resolve_reply};
 	let mut matches = Vec::new();
 	for (queue, rt) in &state.runtime.queues {
 		for (item, exec) in &rt.executions {
@@ -2084,11 +2088,19 @@ fn find_external_item_request(
 	let Some((queue, item, exec, req)) = matches.first().copied() else {
 		return Ok(None);
 	};
-	if request_id.is_none() && (matches.len() > 1 || outer_held) {
-		return Err(Error::Refused(
-			"Multiple requests are waiting for a reply. Specify request_id.".into(),
-		));
-	}
+	resolve_reply(
+		request_id,
+		state
+			.runtime
+			.work
+			.ready_origins(who, None)
+			.chain(matches.iter().map(|(_, _, _, r)| PieceOrigin::Ask {
+				asker: &r.asker,
+				thread: Some(&r.thread),
+				request_id: Some(&r.request_id),
+			})),
+	)
+	.map_err(|e| Error::Refused(e.message().into()))?;
 	let link_thread = exec
 		.links
 		.get(&req.thread)
@@ -2790,6 +2802,8 @@ pub(super) fn participate<'a>(
 	Box::pin(participate_inner(access, f, run, op, input, key))
 }
 
+use topology::team::ask_request_id;
+
 async fn participate_inner(
 	access: &mut Access,
 	f: &Federation,
@@ -3150,6 +3164,9 @@ async fn participate_inner(
 	let request_key = format!("team-request:{key}");
 	let request =
 		(op == "topology_request").then(|| Message::keyed_id(run.thread_id, &request_key));
+	let ask_id =
+		(op == "ask" && f.store.keyed_asks_enabled()).then(|| ask_request_id(run.id, &key));
+	let mut post_body = text.to_owned();
 	let route = match op {
 		"ask" => {
 			let to = content(&input, "to")?;
@@ -3195,6 +3212,7 @@ async fn participate_inner(
 				return Ok(result);
 			}
 			Route::Asked {
+				request_id: ask_id.clone(),
 				from: who.clone(),
 				thread: written.into(),
 				to: to.into(),
@@ -3278,14 +3296,16 @@ async fn participate_inner(
 			result: content(&input, "result")?.into(),
 			text: text.into(),
 		},
-		"work_return" if !state.runtime.work.unfinished(&who) => Route::NoteRead {
-			participant: who.clone(),
-			result: state
-				.document
-				.exit_points
-				.contains(&who)
-				.then(|| text.into()),
-		},
+		"work_return" if request_id.is_none() && !state.runtime.work.unfinished(&who) => {
+			Route::NoteRead {
+				participant: who.clone(),
+				result: state
+					.document
+					.exit_points
+					.contains(&who)
+					.then(|| text.into()),
+			}
+		}
 		"work_return" => {
 			if let Some(req_id) = request_id
 				&& !state.state.send_holds.contains_key(&who)
@@ -3320,12 +3340,15 @@ async fn participate_inner(
 		_ => return Err(Error::Forbidden),
 	};
 	let (event, mut notices) = state
-		.append(
+		.append_with_policy(
 			&mut **access.tx,
 			JournalChange::Routed(route),
 			key.clone(),
 			Some(run.task_id),
 			chrono::Utc::now(),
+			topology::journal::AdmissionPolicy {
+				keyed_asks: f.store.keyed_asks_enabled(),
+			},
 		)
 		.await?;
 	if let JournalChange::Refused(reason) = &event.change {
@@ -3372,6 +3395,7 @@ async fn participate_inner(
 	// Recover the exact Thread destinations from the same pre-event work
 	// and round ceiling. Only an accepted Journal decision may post them.
 	if let Some((mut prior, choice, max_rounds)) = pass_work {
+		post_body = prior.render_pass(&who, text);
 		let pass = prior
 			.pass(&state.document, &who, text, choice, max_rounds)
 			.map_err(|reason| Error::Refused(reason.into()))?;
@@ -3451,6 +3475,16 @@ async fn participate_inner(
 	}
 	if let Some(link) = link {
 		let recipients = if op == "ask" {
+			let committed_ask_id = match &event.change {
+				JournalChange::Routed(Route::Asked { request_id, .. }) => request_id.as_deref(),
+				_ => ask_id.as_deref(),
+			};
+			post_body = topology::team::PieceOrigin::Ask {
+				asker: &who,
+				thread: Some(written),
+				request_id: committed_ask_id,
+			}
+			.render(text);
 			vec![content(&input, "to")?.into()]
 		} else {
 			notices.iter().filter_map(|n| n.recipient.clone()).collect()
@@ -3607,7 +3641,7 @@ async fn participate_inner(
 					{
 						notices.push(Notice {
 							recipient: Some(reader),
-							messages: vec![format!("Board note from {who}: {text}")],
+							messages: vec![format!("Board note from {who}: {post_body}")],
 						});
 					}
 				}
@@ -3639,7 +3673,7 @@ async fn participate_inner(
 			&run.metadata()
 				.executor_subject(f.config.deployment.as_str()),
 			thread,
-			text,
+			&post_body,
 			&post_key,
 			state.cause(),
 			aidash_domain::provenance::Audience::Thread(thread),
@@ -3729,6 +3763,9 @@ async fn participate_inner(
 	} else {
 		json!({"sent":true,"dispatch":dispatch})
 	};
+	if let Some(id) = ask_id {
+		result["request_id"] = json!(id);
+	}
 	if let Some(version) = confirmed {
 		result["confirmed_version"] = json!(version);
 	}
@@ -4097,6 +4134,10 @@ pub(crate) async fn generated(
 		.fetch_one(&mut **access.tx)
 		.await?;
 		admit_notice(access, f, id, &message, &key).await?;
+		if f.store.keyed_asks_enabled() {
+			work_queues::expert::AskDelivery::bind_initial(&mut **access.tx, id, &key, task)
+				.await?;
+		}
 	}
 	state
 		.change(
@@ -4455,6 +4496,14 @@ mod tests {
 		assert_eq!(link_memberships(&saved), before);
 	}
 
+	#[test]
+	fn admission_retry_preserves_the_request_id_only_for_the_same_run_and_operation() {
+		let run = Uuid::new_v4();
+		let first = ask_request_id(run, "operation");
+		assert_eq!(first, ask_request_id(run, "operation"));
+		assert_ne!(first, ask_request_id(run, "next"));
+		assert_ne!(first, ask_request_id(Uuid::new_v4(), "operation"));
+	}
 	#[test]
 	fn find_external_item_request_prefers_item_link_and_disambiguates_multiple_requests() {
 		let doc = queue_with_external_expert_doc();

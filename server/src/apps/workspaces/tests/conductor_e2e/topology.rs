@@ -3034,6 +3034,7 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 		],
 	)
 	.await;
+	scenario.runtime.store.set_keyed_asks(true);
 	script_participants(&scenario, scripts, vec![]);
 	let card = tick_until(&scenario, |_| {
 		scenario.requests.lock().unwrap().iter().any(|request| {
@@ -3050,6 +3051,20 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	)
 	.await;
 	assert_eq!(status, 200, "{history}");
+	let ask = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|m| m["message"]["content"].as_str())
+		.find(|body| body.ends_with("Check the amount."))
+		.unwrap();
+	let (header, body) = ask.split_once('\n').unwrap();
+	assert!(header.starts_with("[request_id: req-") && header.ends_with(']'));
+	assert_eq!(body, "Check the amount.");
+	assert!(scenario.requests.lock().unwrap().iter().any(|request| {
+		let messages = request["messages"].to_string();
+		messages.contains(header) && messages.contains(&format!("Your Participant id is {sender}."))
+	}));
 	let replies: Vec<_> = history["messages"]
 		.as_array()
 		.unwrap()
@@ -3064,6 +3079,249 @@ async fn an_ask_reply_from_a_non_writer_is_relayed_by_the_host(
 	assert!(
 		provenance.contains(sender) && provenance.contains("Run"),
 		"{provenance}"
+	);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn legacy_plain_ask_refuses_guessed_request_id_and_rollout_switch_keys_subsequent_asks(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	use aidash_domain::topology::{
+		journal::{Change, Event, Route},
+		team::ReplyRefusal,
+	};
+	use aidash_server::database::native::query_scalar;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+
+	let mut origin = thread(
+		"question",
+		&["lead", "reader"],
+		json!([["lead", "reader"]]),
+		json!([]),
+	);
+	origin["writers"] = json!(["lead"]);
+	let team = doc(&["lead", "reader"], json!([origin]), &["lead"], &["lead"]);
+	let scenario = Scenario::open(
+		&fixture,
+		false,
+		vec![
+			call(
+				"goal_propose",
+				json!({"goal":"Confirm invoice amount and tax."}),
+			),
+			call("topology_apply", json!({"document":team.to_string()})),
+			call(
+				"work_handoff",
+				json!({"instruction":"Confirm amount then tax."}),
+			),
+			ask_user("Approve the invoice?"),
+		],
+	)
+	.await;
+	// Phase 1 default: keyed_asks_enabled starts off.
+	assert!(!scenario.runtime.store.keyed_asks_enabled());
+
+	let store = scenario.runtime.store.clone();
+	let lead_turn = Arc::new(Mutex::new(0usize));
+	let reader_turn = Arc::new(Mutex::new(0usize));
+	let reader_tool_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+	let reader_tool_errors_ref = reader_tool_errors.clone();
+
+	scenario.respond_with(move |request| {
+		if request["tools"].as_array().is_none_or(Vec::is_empty)
+			|| request["tools"].to_string().contains("goal_propose")
+		{
+			return None;
+		}
+		if run_message_catch_up(request) {
+			return Some(say("Check outstanding team messages."));
+		}
+		let text = request["messages"].to_string();
+		let own = participant_id(&text)?;
+		let last_tool_result = request["messages"]
+			.as_array()
+			.into_iter()
+			.flatten()
+			.rev()
+			.find(|m| m["role"] == "tool")
+			.map(|m| match m["content"].as_str() {
+				Some(s) => s.to_owned(),
+				None => m["content"].to_string(),
+			});
+		match own {
+			"lead" => {
+				let mut turn = lead_turn.lock().unwrap();
+				*turn += 1;
+				match *turn {
+					1 => Some(call(
+						"ask",
+						json!({"thread":"question","to":"reader","content":"Check the amount."}),
+					)),
+					2 => Some(call(
+						"ask",
+						json!({"thread":"question","to":"reader","content":"Confirm the tax."}),
+					)),
+					3 => Some(call("work_return", json!({"content":"All confirmed."}))),
+					_ => Some(say("Done.")),
+				}
+			}
+			"reader" => {
+				let mut turn = reader_turn.lock().unwrap();
+				*turn += 1;
+				match *turn {
+					1 => {
+						// Phase-1 Ask arrived without a request_id header.
+						assert!(
+							!text.contains("[request_id:"),
+							"phase-1 plain Ask must carry no request_id header: {text}"
+						);
+						// Simulate restart / rollout flip into phase 2 while the legacy
+						// plain Ask is open in the Subnode Journal.
+						store.set_keyed_asks(true);
+						// First call guesses a request_id against the unkeyed Ask.
+						Some(call(
+							"work_return",
+							json!({"request_id":"req-guessed","content":"The amount is 120 yen."}),
+						))
+					}
+					2 => {
+						let err = last_tool_result.unwrap_or_default();
+						reader_tool_errors_ref.lock().unwrap().push(err.clone());
+						assert!(
+							err.contains(ReplyRefusal::Unkeyed.message()),
+							"expected Unkeyed refusal telling caller to null request_id and question, got: {err}"
+						);
+						// Retry with both request_id and question set to null.
+						Some(call(
+							"work_return",
+							json!({"request_id":null,"question":null,"content":"The amount is 120 yen."}),
+						))
+					}
+					3 => {
+						// Phase-2 Ask carries a host-minted [request_id: req-...] header.
+						assert!(
+							text.contains("[request_id: req-"),
+							"phase-2 Ask must carry a request_id header: {text}"
+						);
+						Some(call(
+							"work_return",
+							json!({"request_id":"req-wrong","content":"Tax is 12 yen."}),
+						))
+					}
+					4 => {
+						let err = last_tool_result.unwrap_or_default();
+						reader_tool_errors_ref.lock().unwrap().push(err.clone());
+						assert!(
+							err.contains(ReplyRefusal::Unknown.message()),
+							"expected Unknown refusal for wrong keyed ID, got: {err}"
+						);
+						let (_, after) = text
+							.rsplit_once("[request_id: ")
+							.expect("keyed Ask header present");
+						let req_id = after.split(']').next().expect("closing bracket");
+						Some(call(
+							"work_return",
+							json!({"request_id":req_id,"question":null,"content":"Tax is 12 yen."}),
+						))
+					}
+					_ => Some(say("Done.")),
+				}
+			}
+			_ => None,
+		}
+	});
+
+	let card = tick_until(&scenario, |_| {
+		scenario.requests.lock().unwrap().iter().any(|request| {
+			let messages = request["messages"].to_string();
+			messages.contains("Your Participant id is lead.") && messages.contains("Tax is 12 yen.")
+		})
+	})
+	.await;
+	assert_eq!(reader_tool_errors.lock().unwrap().len(), 2);
+
+	// Verify persisted Subnode Journal events: phase-1 Ask still has request_id: None
+	// (no manufactured IDs across the switch), while phase-2 Ask has Some("req-...").
+	let sql = Query::select()
+		.column(Alias::new("event"))
+		.from(Alias::new("subnode_journal_events"))
+		.and_where(Expr::col("subnode").eq(Expr::value(scenario.thread)))
+		.order_by(Alias::new("sequence"), Order::Asc)
+		.to_string(PostgresQueryBuilder);
+	let raw_events: Vec<Value> = query_scalar(&sql)
+		.scalar_all(scenario.runtime.store.pool.in_scope(&TEST_FIXTURE))
+		.await
+		.unwrap();
+	let asked: Vec<(Option<String>, String)> = raw_events
+		.into_iter()
+		.map(|v| serde_json::from_value::<Event>(v).unwrap())
+		.filter_map(|e| match e.change {
+			Change::Routed(Route::Asked {
+				request_id, text, ..
+			}) => Some((request_id, text)),
+			_ => None,
+		})
+		.collect();
+	assert_eq!(asked.len(), 2, "{asked:?}");
+	assert_eq!(asked[0], (None, "Check the amount.".to_owned()));
+	assert!(
+		asked[1]
+			.0
+			.as_deref()
+			.is_some_and(|id| id.starts_with("req-")),
+		"phase-2 Ask must persist a minted request_id: {:?}",
+		asked[1]
+	);
+	assert_eq!(asked[1].1, "Confirm the tax.");
+
+	// Verify thread history: plain Ask has no header, keyed Ask has header,
+	// and each reply succeeded exactly once.
+	let link = card["thread_ids"]["question"].as_str().unwrap();
+	let (status, history) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{link}/message-history"),
+	)
+	.await;
+	assert_eq!(status, 200, "{history}");
+	let contents: Vec<&str> = history["messages"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.filter_map(|m| m["message"]["content"].as_str())
+		.collect();
+	assert!(
+		contents.contains(&"Check the amount."),
+		"phase-1 Ask post must be plain text: {contents:?}"
+	);
+	let keyed_header = format!(
+		"[request_id: {}]\nConfirm the tax.",
+		asked[1].0.as_deref().unwrap()
+	);
+	assert!(
+		contents.contains(&keyed_header.as_str()),
+		"phase-2 Ask post must carry its minted header: {contents:?}"
+	);
+	assert_eq!(
+		contents
+			.iter()
+			.filter(|c| c.contains("The amount is 120 yen."))
+			.count(),
+		1,
+		"legacy plain Ask reply must succeed exactly once: {contents:?}"
+	);
+	assert_eq!(
+		contents
+			.iter()
+			.filter(|c| c.contains("Tax is 12 yen."))
+			.count(),
+		1,
+		"phase-2 keyed Ask reply must succeed exactly once: {contents:?}"
 	);
 }
 

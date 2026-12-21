@@ -1488,3 +1488,7 @@ placement wait fence and cache retention. Both are empty migrations. Keep
 the existing names on both sides so an upgrade from either branch can apply
 the missing dependencies once. Schedule a write pause for cache retention
 index creation on the usage ledger before restarting workers.
+
+`execution/0310_ask_delivery` adds nullable delivery metadata to Run Inputs.
+Apply it before deploying the readers in ADR 0239. Roll back writers and
+readers before reversing the column addition. Reversal loses delivery proof.

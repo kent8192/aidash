@@ -97,6 +97,9 @@ fn handoff(
 	let eligible = |e: &&aidash_domain::topology::work_queue::QueueEvent| e.seq >= start;
 	use HandoffOperation::*;
 	let reply = *operation == WorkReturn;
+	if reply && exec.phase == aidash_domain::topology::work_queue::execution::ItemPhase::Cancelled {
+		return None;
+	}
 	let ask = if reply {
 		let e = exec.history.iter().rev().filter(eligible).find(|e| {
 			e.operation == "ask"
@@ -110,6 +113,16 @@ fn handoff(
 							&& matches!(r.operation.as_str(), "host_return" | "work_return")
 					}))
 		})?;
+		if let Some(doc) = &exec.document
+			&& !aidash_domain::topology::evidence::reply_route(
+				doc,
+				&exec.entries,
+				to,
+				e.to.as_deref()?,
+				from,
+			) {
+			return None;
+		}
 		Some((e.seq, e.request_id.as_deref()?))
 	} else {
 		None
@@ -659,5 +672,16 @@ mod tests {
 		assert!(handoff(&exec, "b", "c", &HandoffOperation::Pass).is_some());
 		assert!(handoff(&exec, "b", "d", &HandoffOperation::Pass).is_none());
 		assert!(handoff(&exec, "b", "d", &HandoffOperation::BackPass).is_some());
+		exec.phase = aidash_domain::topology::work_queue::execution::ItemPhase::Cancelled;
+		exec.push_event(
+			"work_return",
+			Some("c".into()),
+			Some("a".into()),
+			None,
+			None,
+			Some("id".into()),
+			None,
+		);
+		assert!(handoff(&exec, "c", "a", &HandoffOperation::WorkReturn).is_none());
 	}
 }
