@@ -430,6 +430,44 @@ async fn incomplete_usage_is_recorded_without_blocking_the_test(
 		"calls: {calls:?}"
 	);
 
+	// Both dispatches stay visible with incomplete usage. They belong to
+	// distinct logical calls, so neither is the other's previous request.
+	let rows = Query::select()
+		.columns(["run_id", "model_call_id", "body"])
+		.from("cache_diagnostics")
+		.and_where(Expr::col("tenant").eq(Expr::value("acme")))
+		.to_string(PostgresQueryBuilder);
+	let diagnostics: Vec<(Option<uuid::Uuid>, uuid::Uuid, Value)> = sqlx::query_as(&rows)
+		.fetch_all(wb.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(diagnostics.len(), 2);
+	assert_ne!(diagnostics[0].1, diagnostics[1].1);
+	for (run, _, body) in &diagnostics {
+		assert!(run.is_none());
+		assert_eq!(body["evidence"]["cause"], "initial");
+		assert!(body["evidence"]["previous"].is_null());
+		assert!(!body.to_string().contains("Use the tool"));
+	}
+	let future = chrono::Utc::now() + chrono::Duration::days(31);
+	assert_eq!(wb.f.store.prune_cache_diagnostics(future).await.unwrap(), 2);
+	let groups = Query::select()
+		.columns(["run_id", "model_call_id", "body"])
+		.from("cache_daily")
+		.and_where(Expr::col("tenant").eq(Expr::value("acme")))
+		.to_string(PostgresQueryBuilder);
+	let sums: Vec<(Option<uuid::Uuid>, uuid::Uuid, Value)> = sqlx::query_as(&groups)
+		.fetch_all(wb.f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	assert_eq!(sums.len(), 2);
+	for (run, owner, body) in sums {
+		assert!(run.is_none());
+		assert!(diagnostics.iter().any(|entry| entry.1 == owner));
+		assert_eq!(body["attempts"], 1);
+		assert!(body.get("snapshot").is_none());
+	}
+
 	wb.cleanup().await;
 }
 

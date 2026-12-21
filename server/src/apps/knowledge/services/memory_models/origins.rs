@@ -166,7 +166,7 @@ impl Models {
 		Ok(None)
 	}
 	/// Check before cached results, provider I/O, and publication after I/O.
-	pub(super) async fn require_origins(&self, model: Option<&EntityRef>) -> Result<()> {
+	pub(crate) async fn require_origins(&self, model: Option<&EntityRef>) -> Result<()> {
 		let mut authorities = self.inference.lock().await;
 		authorities.require_leases()?;
 		for OriginLease { run, access } in &mut authorities.leases {

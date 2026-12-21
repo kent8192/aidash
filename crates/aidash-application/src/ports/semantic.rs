@@ -71,13 +71,15 @@ pub trait SemanticIndexingSession: Send {
 	) -> Result<Option<IndexImageRead>> {
 		Err(crate::Error::Forbidden)
 	}
-	async fn embed_image(
+	/// Check and reserve an image embedding in this transaction; the caller
+	/// sends it after [`Self::leave`].
+	async fn prepare_embed_image(
 		&mut self,
 		_thread: Uuid,
 		_config: &EmbeddingConfig,
 		_image: &IndexImage,
 		_entry: Uuid,
-	) -> Result<Vec<f32>> {
+	) -> Result<Box<dyn embedding::PendingEmbedding>> {
 		Err(crate::Error::Forbidden)
 	}
 	async fn unsupported(&mut self, _id: Uuid, _reason: UnsupportedReason) -> Result<()> {
@@ -98,13 +100,35 @@ pub trait SemanticIndexingSession: Send {
 	async fn rotate(&mut self, id: Uuid, point: Uuid) -> Result<IndexingEntry>;
 	async fn schedule_point(&mut self, collection: &str) -> Result<()>;
 	/// Retain the same restored authority through generation allowance accounting.
-	async fn embed(
+	/// Check and reserve the entry's embedding in this transaction; the
+	/// caller sends it after [`Self::leave`].
+	async fn prepare_embed(
 		&mut self,
 		thread: Uuid,
 		config: &EmbeddingConfig,
 		text: &str,
 		entry: Uuid,
-	) -> Result<Vec<f32>>;
+	) -> Result<Box<dyn embedding::PendingEmbedding>>;
+	/// Hold the locked entry for `seconds` past the database clock, so no
+	/// other indexer takes it while its embedding is under way, and return
+	/// the claim. The entry stays due again once the claim expires.
+	async fn claim(&mut self, _id: Uuid, _seconds: i64) -> Result<String> {
+		Ok(String::new())
+	}
+	/// Lock the entry again after a provider call, but only while `claim` is
+	/// still its own. `None`: the claim expired or the entry was rescheduled
+	/// or removed, and the work publishes nothing.
+	async fn reclaim(&mut self, id: Uuid, _claim: &str) -> Result<Option<IndexingEntry>> {
+		self.lock_entry(id).await
+	}
+	/// Commit before the embedding call (ADR 0224).
+	async fn leave(&mut self) -> Result<()> {
+		Ok(())
+	}
+	/// Come back after the embedding call with the authority checked again.
+	async fn reenter(&mut self) -> Result<()> {
+		Ok(())
+	}
 	async fn record_digest(&mut self, point: Uuid, digest: &str) -> Result<()>;
 	async fn ready(&mut self, id: Uuid) -> Result<()>;
 	async fn failed(&mut self, id: Uuid, attempts: i32, delay: f64) -> Result<()>;

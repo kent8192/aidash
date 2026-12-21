@@ -4,7 +4,7 @@ use crate::apps::identity::policy::Evaluation;
 use crate::apps::identity::serializers::policies::{
 	AuthorizationPage, AuthorizationUpdate, CatalogApprovals, CatalogImpactQuery, CatalogInput,
 	CatalogMailPreference, CatalogQuery, CatalogRequestDecline, CatalogRequestInput,
-	CatalogRequestPage, CatalogReviewQuery, CredentialInput, CredentialPage,
+	CatalogRequestPage, CatalogReviewQuery, CredentialInput, CredentialPage, DecisionPage,
 };
 use crate::apps::identity::services::policies::PolicyAdministration;
 use crate::authorization::identity::Actor;
@@ -351,7 +351,7 @@ pub async fn decisions(
 	#[inject] actor: Actor,
 	#[inject] origin: Option<BrowserOrigin>,
 	Path(tenant): Path<String>,
-	Query(page): Query<AuthorizationPage>,
+	Query(page): Query<DecisionPage>,
 ) -> ViewResult<Response> {
 	crate::http::json(service.decisions(actor, origin, tenant, page).await)
 }

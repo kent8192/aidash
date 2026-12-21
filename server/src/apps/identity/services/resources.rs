@@ -145,16 +145,17 @@ impl Access {
 		.scalar_optional(&mut **self.tx)
 		.await
 	}
+	pub(crate) async fn person_visible_task(&mut self, task: &Task) -> Result<bool> {
+		aidash_application::authorization::visibility::resources::person_visible_task(
+			&mut crate::bootstrap::run_visibility_scope(self),
+			task,
+		)
+		.await
+		.map_err(Into::into)
+	}
 	pub(crate) async fn task_visible(&mut self, task: &Task) -> Result<bool> {
-		if let Some(run) = self.walking_run.or(self.read_run)
-			&& crate::apps::execution::repositories::work_queue_signals::is_sibling_item_task(
-				&mut **self.tx,
-				run,
-				task.id,
-			)
-			.await?
-		{
-			return Ok(false);
+		if self.walking_run.or(self.read_run).is_some() {
+			return self.person_visible_task(task).await;
 		}
 		aidash_application::authorization::visibility::resources::task_visible(
 			&mut crate::bootstrap::run_visibility_scope(self),
@@ -163,6 +164,8 @@ impl Access {
 		.await
 		.map_err(Into::into)
 	}
+	/// A person also needs every producer's reads (output provenance); a Run's
+	/// own reads are filtered by its Run Inputs instead.
 	pub(crate) async fn task_summary_visible(
 		&mut self,
 		thread: &Resource,
@@ -170,10 +173,30 @@ impl Access {
 		task_id: Uuid,
 		created_by: &str,
 	) -> Result<bool> {
+		if self.walking_run.or(self.read_run).is_some() {
+			return self
+				.person_visible_task_summary(thread, task_id, created_by)
+				.await;
+		}
 		aidash_application::authorization::visibility::resources::task_summary_visible(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			thread,
 			thread_id,
+			task_id,
+			created_by,
+		)
+		.await
+		.map_err(Into::into)
+	}
+	pub(crate) async fn person_visible_task_summary(
+		&mut self,
+		thread: &Resource,
+		task_id: Uuid,
+		created_by: &str,
+	) -> Result<bool> {
+		aidash_application::authorization::visibility::resources::person_visible_task_summary(
+			&mut crate::bootstrap::run_visibility_scope(self),
+			thread,
 			task_id,
 			created_by,
 		)
@@ -201,6 +224,9 @@ impl Access {
 		kind: &str,
 		id: Uuid,
 	) -> Result<bool> {
+		if self.walking_run.or(self.read_run).is_some() {
+			return Ok(true);
+		}
 		aidash_application::authorization::visibility::provenance::output_visible(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			thread,
@@ -240,40 +266,24 @@ impl Access {
 		Ok(self.resource("memory", id, attributes))
 	}
 
-	pub(crate) async fn message_visible(&mut self, message: &Message) -> Result<bool> {
-		aidash_application::authorization::visibility::resources::message_visible(
+	pub(crate) async fn person_visible_message(&mut self, message: &Message) -> Result<bool> {
+		aidash_application::authorization::visibility::resources::person_visible_message(
 			&mut crate::bootstrap::run_visibility_scope(self),
 			message,
 		)
 		.await
 		.map_err(Into::into)
 	}
-	pub(crate) async fn message_delivery_visible(&mut self, message: &Message) -> Result<bool> {
-		// Inside a walk the question is whether the publication reached the Run whose reads are
-		// being checked, not the reader's own Run (#1430).
-		let Some(run) = self.walking_run.or(self.read_run) else {
-			return Ok(true);
-		};
-		// The host publishes the Fold summary as an Item Task completion,
-		// separate from the team notice admitted to the downstream Run.
-		if let Some(details) = &message.completion
-			&& crate::apps::execution::repositories::work_queue_signals::is_sibling_item_task(
-				&mut **self.tx,
-				run,
-				details.task_id,
-			)
-			.await?
-		{
-			return Ok(false);
+	pub(crate) async fn message_visible(&mut self, message: &Message) -> Result<bool> {
+		if self.walking_run.or(self.read_run).is_some() {
+			return self.person_visible_message(message).await;
 		}
-		if message.run_id == Some(run) {
-			return Ok(true);
-		}
-		if let Some(delivered) = self.walk_exchange_delivered(run, message) {
-			return Ok(delivered);
-		}
-		crate::apps::execution::models::RunInput::exchange_visible(&mut **self.tx, run, message)
-			.await
+		aidash_application::authorization::visibility::resources::message_visible(
+			&mut crate::bootstrap::run_visibility_scope(self),
+			message,
+		)
+		.await
+		.map_err(Into::into)
 	}
 	pub(crate) async fn resource_event_visible(&mut self, event: &Event) -> Result<Option<bool>> {
 		aidash_application::authorization::visibility::resources::event_visible(
@@ -341,40 +351,21 @@ impl Access {
 		if !self.inherited_lease {
 			return Ok(false);
 		}
-		let threads = match self.subnode_threads.get(&run) {
-			Some(threads) => threads.clone(),
-			None => {
-				let threads =
-					crate::apps::execution::models::subnodes::SubnodeRecord::threads_of_run(
-						&mut **self.tx,
-						&self.identity.tenant,
-						run,
-					)
-					.await?;
-				self.subnode_threads.insert(run, threads.clone());
-				threads
-			}
-		};
-		if threads.is_empty() {
+		let threads = self.tx.run_threads(&self.identity.tenant, run).await?;
+		if threads.owned.is_empty() && threads.delivered.is_empty() {
 			return Ok(false);
 		}
-		let mut reachable = Vec::new();
-		for (id, delivered_input) in &threads {
-			if *delivered_input {
-				reachable.extend(
-					super::execution::conductor::teams::delivery_proof_threads(self, *id).await?,
-				);
-			} else {
-				reachable.push(*id);
-			}
+		let mut reachable = threads.owned;
+		for &id in threads.delivered.iter() {
+			let inputs =
+				super::execution::conductor::teams::delivery_proof_threads(self, id).await?;
+			std::sync::Arc::make_mut(&mut reachable).extend(inputs);
 		}
 		self.recheck_threads.push(reachable);
 		let decision = async {
-			for (id, delivered_input) in threads {
-				if delivered_input {
-					let thread = self.thread(id).await?;
-					self.require(&thread, "thread.read").await?;
-				}
+			for &id in threads.delivered.iter() {
+				let thread = self.thread(id).await?;
+				self.require(&thread, "thread.read").await?;
 			}
 			Ok(())
 		}
@@ -385,48 +376,20 @@ impl Access {
 		}
 		Ok(true)
 	}
+	pub(crate) fn open_recheck_thread(&mut self, thread: Uuid) {
+		self.recheck_threads
+			.push(std::sync::Arc::new(std::collections::BTreeSet::from([
+				thread,
+			])));
+	}
 	pub(crate) fn close_run_reads(&mut self) {
 		self.recheck_threads.pop();
 	}
 	pub(crate) fn recheck_reaches(&self, id: Uuid) -> bool {
 		self.recheck_threads
 			.iter()
-			.flatten()
-			.any(|opened| *opened == id)
-	}
-	/// The producers of a record in `thread` whose reads this reader checks. A
-	/// Run working in a Subnode's Thread leaves out the Run that created it:
-	/// what the creator puts there is its deliberate handoff, and the members
-	/// cannot read what the creator had read (ADR 0110). Anyone else checks it.
-	pub(crate) async fn producers_to_check(
-		&mut self,
-		thread: Uuid,
-		mut producers: Vec<Uuid>,
-	) -> Result<Vec<Uuid>> {
-		if producers.is_empty()
-			|| self.read_run.is_none()
-			|| self.context["thread_id"] != serde_json::json!(thread.to_string())
-		{
-			return Ok(producers);
-		}
-		let creator = match self.subnode_creators.get(&thread) {
-			Some(creator) => *creator,
-			None => {
-				let creator =
-					crate::apps::execution::models::subnodes::SubnodeRecord::creator_of_thread(
-						&mut **self.tx,
-						&self.identity.tenant,
-						thread,
-					)
-					.await?;
-				self.subnode_creators.insert(thread, creator);
-				creator
-			}
-		};
-		if let Some(creator) = creator {
-			producers.retain(|producer| *producer != creator);
-		}
-		Ok(producers)
+			.rev()
+			.any(|opened| opened.contains(&id))
 	}
 	/// Walk recorded run dependencies iteratively; cycles between observation
 	/// journals must terminate without skipping any resource's current policy.
@@ -441,6 +404,7 @@ impl Access {
 		let Some(_visit) = self.checking_reads.enter(key.clone()) else {
 			return Ok(true);
 		};
+		let _recheck = aidash_harness::execution::timings::read_recheck();
 		let walk = self.begin_read_walk(DecisionOwner::Run(run), outermost);
 		let coordinator = self.dependency_frontier.is_none();
 		if coordinator {
@@ -458,6 +422,7 @@ impl Access {
 		}
 		// A `false` reached while a Node did not answer may be that Node's
 		// silence; it is kept like an abandoned check, not as a verdict (#751).
+		let result = self.end_read_walk(walk, result).await;
 		let unconfirmed = matches!(result, Ok(false)) && !self.unavailable_peers.is_empty();
 		match result {
 			Ok(_) if unconfirmed && outermost => self.read_verdicts.abandon(),
@@ -466,7 +431,7 @@ impl Access {
 			Err(_) if outermost => self.read_verdicts.abandon(),
 			Err(_) => {}
 		}
-		self.end_read_walk(walk, result).await
+		result
 	}
 	async fn run_reads_visible_in(&mut self, run: Uuid) -> Result<bool> {
 		let block = aidash_application::authorization::visibility::provenance::run_reads_block(

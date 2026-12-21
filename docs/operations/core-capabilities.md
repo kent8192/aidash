@@ -258,9 +258,37 @@ node-guard capacity validation and the Runner's deletion-finalizer check, then
 the PV disappeared after PVC deletion. In this kind node, udev is not running;
 LVM needed `activation/udev_sync = 0` and `activation/udev_rules = 0` to create
 device nodes itself. These are node-wide settings, so use this procedure only
-on a dedicated disposable node. Record the loop file, device and volume group;
-never reuse or remove another workload's devices. This kind result is not a
-substitute for the required real-cloud-disk proof before production enablement.
+on a dedicated node. This kind result is not a substitute for the required
+real-cloud-disk proof before production enablement.
+
+`scripts/setup-capability-test-pods.sh` creates the volume group with
+`scripts/kind_scratch_volumes.py`, installed in the node as
+`/opt/aidash/kind_scratch_volumes.py`. Loop devices and device-mapper tables are
+kernel state of the Docker VM: an engine or VM restart detaches them, and a loop
+device number can later belong to another node's file. The tool therefore
+records each backing file's path, size and PV UUID, and the volume group's UUID,
+in `/var/lib/aidash-scratch-volumes.json`. The `aidash-scratch-volumes` unit runs
+`restore` before kubelet on every node start. It reuses or attaches a loop device
+only for a file whose LVM label matches the record, limits LVM to those devices,
+activates the group and creates its device nodes. When a file is missing, resized
+or carries another label, it creates and detaches nothing, writes the reason to
+`/var/lib/aidash-scratch-volumes.status.json` and lets kubelet start; volumes stay
+unavailable until the cause is fixed and `systemctl restart aidash-scratch-volumes`
+verifies again. TopoLVM's `lvmd` and `node` Pods crash-loop while the group is
+inactive; after the unit verifies, delete them so they start now instead of after
+the crash-loop backoff. Until the `node` Pod registers the `topolvm.io` driver
+again, mounts fail with "driver name topolvm.io not found". Add capacity only with
+`kind_scratch_volumes.py grow FILE BYTES`; a file added by hand is not in the
+record, so the next restart refuses the whole group.
+
+When the storage driver leaves a claim unbound for 120 s after the scheduler
+selects its node, the Runner reports `volume_unprovisionable` instead of waiting
+for the 300 s startup gate. Startup admission also writes, flushes and reads back
+16 MiB on its disposable volume. Before starting rig work on a long-lived
+cluster, run `scripts/check-rig-scratch-storage.py` with a fresh `/v3/health`
+reply. It refuses unless the node verified its storage in the current VM boot,
+a new 1 GiB claim binds, takes a 16 MiB write and is released within 120 s each,
+and the Runner reports admitted Execution Pods. It repairs nothing.
 
 Known limits of this runtime, which no tool uses yet. Keep it disabled in
 production until wave 2 of #697 has verified it on a real cloud disk:

@@ -116,7 +116,7 @@ impl GenerationVisibility for Scope {
 	async fn task(&mut self, _: Uuid, _: Uuid) -> Result<Option<Task>> {
 		panic!("foreign request visibility uses qualified task authority")
 	}
-	async fn task_visible(&mut self, _: &Task) -> Result<bool> {
+	async fn person_visible_task(&mut self, _: &Task) -> Result<bool> {
 		panic!("foreign request visibility uses qualified task authority")
 	}
 	async fn decide(&mut self, resource: &Resource, action: &str) -> Result<bool> {

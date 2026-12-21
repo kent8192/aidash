@@ -5,26 +5,36 @@
 //! (#1176).
 use super::*;
 
-const LEASE_CONFIRMATIONS: &str = "/v3/task-pods/leases/confirm";
-
-async fn wait_for_confirmation(p: &Pod, placement: &Value, field: &str, after: usize) {
-	let fence = json!({"pod_id": placement["pod_id"], "generation": placement["pod_generation"]});
+/// Wait until the server's row for the Pod of `placement` satisfies `done`,
+/// given its state and generation. The observation poll moves it (#1731).
+async fn wait_for_pod(p: &Pod, placement: &Value, what: &str, done: impl Fn(&str, i64) -> bool) {
+	let id: Uuid = placement["pod_id"].as_str().unwrap().parse().unwrap();
 	let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 	loop {
-		let batches = p.runner.bodies(LEASE_CONFIRMATIONS);
-		if batches.iter().skip(after).any(|batch| {
-			batch[field]
-				.as_array()
-				.is_some_and(|rows| rows.contains(&fence))
-		}) {
+		let (state, generation): (String, i64) =
+			sqlx::query_as("SELECT state, generation FROM execution_task_pods WHERE id = $1")
+				.bind(id)
+				.fetch_one(p.f.store.pool.fixture_driver())
+				.await
+				.unwrap();
+		if done(&state, generation) {
 			return;
 		}
 		assert!(
 			tokio::time::Instant::now() < deadline,
-			"Runner never received {field} for {fence}. Lease batches: {batches:?}"
+			"the server never saw the Pod {what}: {state} at generation {generation}"
 		);
 		tokio::time::sleep(Duration::from_millis(100)).await;
 	}
+}
+
+/// The server saw the Pod of `placement` run (a Stint starts only then).
+async fn wait_until_running(p: &Pod, placement: &Value) {
+	let generation = placement["pod_generation"].as_i64().unwrap();
+	wait_for_pod(p, placement, "run", |state, current| {
+		state == "running" && current == generation
+	})
+	.await;
 }
 
 #[rstest::rstest]
@@ -151,7 +161,6 @@ async fn task_outcome_attaches_a_file_from_a_cold_pod(#[future] pod: Pod) {
 #[tokio::test]
 async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Pod) {
 	// A write places the Task Layer that the model reads and searches.
-	use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
 	let p = pod.await;
 	let worker = CapabilityWorker::start(&p);
 	let run = p.admit().await;
@@ -170,27 +179,20 @@ async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Po
 	let initial = p.runner.bodies("/v2/files/patch").pop().unwrap();
 	let placed = &initial["placement"];
 	assert_eq!(placed["task_id"], run.task_id.to_string());
-	wait_for_confirmation(&p, placed, "pods", 0).await;
+	wait_until_running(&p, placed).await;
 
-	// Lose the writer after its patch. The old generation must retire before
-	// the Run can read the retained Layer from a replacement Pod.
+	// Lose the writer after its patch: the Runner no longer lists it. The old
+	// generation ends before the Run can read the retained Layer from a
+	// replacement Pod.
 	let generation = placed["pod_generation"].as_i64().unwrap();
-	let expired = aidash_server::database::native::query(
-		&Query::update()
-			.table("execution_task_pods")
-			.value(
-				"lease_expires_at",
-				chrono::Utc::now() - chrono::Duration::seconds(1),
-			)
-			.and_where(Expr::col("task_id").eq(Expr::value(run.task_id)))
-			.and_where(Expr::col("generation").eq(generation))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(p.f.store.pool.in_scope(&TEST_FIXTURE))
-	.await
-	.unwrap();
-	assert_eq!(expired.rows_affected(), 1);
-	wait_for_confirmation(&p, placed, "retire", 0).await;
+	p.runner
+		.lock()
+		.pods
+		.remove(placed["pod_id"].as_str().unwrap());
+	wait_for_pod(&p, placed, "end", |state, current| {
+		current > generation && state != "running"
+	})
+	.await;
 	p.runner.script([
 		call("file_read", json!({"path":"notes/a.txt","max_bytes":8})),
 		call(
@@ -244,7 +246,7 @@ async fn scratch_file_tools_read_and_search_through_the_runner(#[future] pod: Po
 	let replacement = &reads.last().unwrap()["placement"];
 	assert_eq!(replacement["layer_id"], placed["layer_id"]);
 	assert!(replacement["pod_generation"].as_i64().unwrap() > generation);
-	wait_for_confirmation(&p, replacement, "pods", 0).await;
+	wait_until_running(&p, replacement).await;
 	assert_eq!(p.runner.calls("/v2/commands/submit"), 0);
 	worker.stop().await;
 	p.close().await;
@@ -534,8 +536,7 @@ async fn star_spokes_return_exact_files_to_the_hub(#[future] pod: Pod) {
 			.expect("the hub imported its own attachment");
 		// The second import may reuse the first generation. Require a new
 		// confirmation for each write, even if both share the same fence.
-		let before = p.runner.calls(LEASE_CONFIRMATIONS);
-		wait_for_confirmation(&p, &write["placement"], "pods", before).await;
+		wait_until_running(&p, &write["placement"]).await;
 	}
 	let commands = p.runner.bodies("/v2/commands/submit");
 	let [command] = commands.as_slice() else {
