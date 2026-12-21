@@ -289,7 +289,7 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 	operation.set_id().unwrap();
 	let scope = aidash_application::tenancy::TenancyScope::tenant("acme").unwrap();
 	let repository = crate::apps::knowledge::repositories::remote_journal::Repository {
-		store: &store,
+		store: std::borrow::Cow::Borrowed(&store),
 		scope: scope.clone(),
 	};
 	let prepared = journal::prepare(&repository, &operation, &binding)

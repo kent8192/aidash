@@ -2685,7 +2685,10 @@ pub(crate) fn semantic_journal_repository(
 	store: &Store,
 	scope: aidash_application::tenancy::TenancyScope,
 ) -> crate::apps::knowledge::repositories::remote_journal::Repository<'_> {
-	crate::apps::knowledge::repositories::remote_journal::Repository { store, scope }
+	crate::apps::knowledge::repositories::remote_journal::Repository {
+		store: std::borrow::Cow::Borrowed(store),
+		scope,
+	}
 }
 pub(crate) fn semantic_journal_scope<'a>(
 	store: &'a Store,
@@ -2839,15 +2842,18 @@ pub(crate) fn source_semantic_provenance_scope(
 }
 
 /// Home semantic disclosure shares the production journal, dispatch, settlement and provider ports.
-pub(crate) fn source_semantic_search_repository<'a>(
-	runtime: &'a Federation,
+pub(crate) fn source_semantic_search_repository(
+	runtime: &Federation,
 	home: &aidash_domain::nodes::NodeAddress,
 	scope: aidash_application::tenancy::TenancyScope,
-) -> crate::apps::identity::repositories::remote_grants::search::Repository<'a> {
+) -> crate::apps::identity::repositories::remote_grants::search::Repository {
 	crate::apps::identity::repositories::remote_grants::search::Repository {
-		runtime,
+		runtime: runtime.clone(),
 		home: home.to_string(),
-		journal: semantic_journal_repository(&runtime.store, scope.clone()),
+		journal: crate::apps::knowledge::repositories::remote_journal::Repository {
+			store: std::borrow::Cow::Owned(runtime.store.clone()),
+			scope: scope.clone(),
+		},
 		dispatch: crate::apps::execution::generation::repositories::dispatch::NativeDispatch {
 			store: runtime.store.clone(),
 			scope,

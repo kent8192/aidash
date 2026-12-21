@@ -34,11 +34,11 @@ use aidash_domain::{
 };
 use async_trait::async_trait;
 use uuid::Uuid;
-pub(crate) struct Repository<'a> {
-	pub(crate) runtime: &'a Federation,
+pub(crate) struct Repository {
+	pub(crate) runtime: Federation,
 	/// The address of the Home Node the search arrived at.
 	pub(crate) home: String,
-	pub(crate) journal: Journal<'a>,
+	pub(crate) journal: Journal<'static>,
 	pub(crate) dispatch: NativeDispatch,
 	pub(crate) settlement: NativeSettlement,
 	pub(crate) transport: crate::apps::knowledge::repositories::postgres_vector::Transport,
@@ -54,7 +54,7 @@ impl Scope<'_> {
 	}
 }
 #[async_trait]
-impl SemanticSearchRepository for Repository<'_> {
+impl SemanticSearchRepository for Repository {
 	type Scope<'a>
 		= Scope<'a>
 	where
@@ -96,7 +96,7 @@ impl SemanticSearchRepository for Repository<'_> {
 	) -> Result<(Self::Scope<'a>, Description)> {
 		outside.assert_current_task("SemanticSearchRepository::description");
 		let (access, description) =
-			crate::authorization::remote::description_lease(self.runtime, node, grant).await?;
+			crate::authorization::remote::description_lease(&self.runtime, node, grant).await?;
 		Ok((
 			Scope {
 				_outside: outside,
@@ -120,7 +120,7 @@ impl SemanticSearchRepository for Repository<'_> {
 			return Ok(None);
 		};
 		let (mut access, _) =
-			crate::authorization::remote::description_lease(self.runtime, node, grant).await?;
+			crate::authorization::remote::description_lease(&self.runtime, node, grant).await?;
 		access.worker();
 		access.durable_audit = true;
 		access.read_grant = Some(grant);
@@ -130,7 +130,7 @@ impl SemanticSearchRepository for Repository<'_> {
 		.await?;
 		Ok(Some(
 			crate::apps::knowledge::services::remote_memory::retrieve(
-				self.runtime,
+				&self.runtime,
 				outside,
 				&saved,
 				node,
@@ -144,14 +144,14 @@ impl SemanticSearchRepository for Repository<'_> {
 	}
 	async fn verify_operation(&self, node: &str, operation: &Operation) -> Result<bool> {
 		let sender = crate::authorization::peer::usage_sender(
-			self.runtime,
+			&self.runtime,
 			operation.admission_id,
 			operation.grant_id,
 			node,
 		)
 		.await?;
 		crate::authorization::peer::authority_request(
-			self.runtime,
+			&self.runtime,
 			&sender,
 			node,
 			"/scoped/semantic/verify-operation",
@@ -162,14 +162,14 @@ impl SemanticSearchRepository for Repository<'_> {
 	}
 	async fn receiver_reservations(&self, node: &str, input: &Input) -> Result<Vec<Reserved>> {
 		let sender = crate::authorization::peer::usage_sender(
-			self.runtime,
+			&self.runtime,
 			input.usage.admission_id,
 			input.usage.grant_id,
 			node,
 		)
 		.await?;
 		crate::authorization::peer::authority_request(
-			self.runtime,
+			&self.runtime,
 			&sender,
 			node,
 			"/scoped/usage/reserve",

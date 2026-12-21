@@ -104,7 +104,7 @@ impl From<State> for Record {
 	}
 }
 pub(crate) struct Repository<'a> {
-	pub(crate) store: &'a Store,
+	pub(crate) store: std::borrow::Cow<'a, Store>,
 	/// The Tenant of the Run whose remote semantic operations this journals.
 	pub(crate) scope: aidash_application::tenancy::TenancyScope,
 }
@@ -129,13 +129,13 @@ impl JournalRepository for Repository<'_> {
 	async fn begin(&self) -> Result<Box<dyn JournalScope + '_>> {
 		let tx = self.store.pool.begin(&self.scope).await?;
 		Ok(Box::new(Scope {
-			store: self.store,
+			store: self.store.as_ref(),
 			transaction: Transaction::Owned(tx),
 		}))
 	}
 	async fn bound(&self, id: Uuid) -> Result<State> {
 		let result: NativeResult<Record> = async {
-			let store = self.store;
+			let store = self.store.as_ref();
 			let record: Record = crate::database::native::query_as(&sql(Query::select()
 				.column(Asterisk)
 				.from(a("semantic_remote_operations"))
@@ -154,7 +154,7 @@ impl JournalRepository for Repository<'_> {
 	}
 	async fn expire_cached(&self, id: Uuid) -> Result<()> {
 		let result: NativeResult<()> = async {
-			let store = self.store;
+			let store = self.store.as_ref();
 			{
 				let query_bind_1 = id;
 				crate::database::native::query(
