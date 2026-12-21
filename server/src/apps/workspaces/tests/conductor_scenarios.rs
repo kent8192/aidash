@@ -723,6 +723,18 @@ impl Scenario {
 			aidash_server::database::scope::begin_fixture_deployment(store.pool.fixture_driver())
 				.await
 				.unwrap();
+		if goal_version.is_some() {
+			// Use Recheck compares the historical pin with the Catalog definition.
+			let historical = Query::update()
+				.table(Alias::new("registry"))
+				.value(Alias::new("metadata"), json!(entry))
+				.and_where(Expr::col(Alias::new("tenant")).eq("acme"))
+				.and_where(Expr::col(Alias::new("id")).eq(entry.id.clone()))
+				.and_where(Expr::col(Alias::new("version")).eq(version.to_owned()))
+				.to_string(PostgresQueryBuilder);
+			let changed = sqlx::query(&historical).execute(&mut *tx).await.unwrap();
+			assert_eq!(changed.rows_affected(), 1);
+		}
 		for statement in [delegation, claim, update] {
 			let changed = sqlx::query(&statement).execute(&mut *tx).await.unwrap();
 			assert_eq!(changed.rows_affected(), 1);
