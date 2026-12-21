@@ -402,6 +402,13 @@ pub async fn execute(
 				{
 					Some(aidash_domain::capabilities::sessions::QUEUE_LIMIT)
 				}
+				Some(value)
+					if input.operation == "run_message_terminal_transition"
+						&& next == TaskStatus::Failed
+						&& value == aidash_domain::goal::TaskOutcome::CouldNot.as_str() =>
+				{
+					Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str())
+				}
 				Some(_) => return Err(Error::Invalid("invalid remote failure reason".into())),
 			};
 			let through = if input.operation == "run_message_terminal_transition" {

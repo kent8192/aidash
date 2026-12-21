@@ -2048,7 +2048,7 @@ async fn account_suspension_resume_audits_a_repeated_owner_refusal_once(
 	use aidash_application::ports::authorization::dashboard::Accounts;
 	let mut fixture = fixture(database.await, 1).await;
 	let source = bind_common_account(&mut fixture, false).await;
-	sqlx::query("UPDATE task_executions SET control='PAUSED', error='account_suspended', pending=jsonb_set(pending,'{recovery}','{\"account_suspension_epoch\":1}') WHERE id=$1")
+	sqlx::query("UPDATE task_executions SET control='PAUSED', causes=jsonb_set(causes,'{current_wait}',jsonb_build_object('kind','account_suspended','detail','account_suspended'),true), pending=jsonb_set(pending,'{recovery}','{\"account_suspension_epoch\":1}') WHERE id=$1")
 		.bind(fixture.run).execute(fixture.driver()).await.unwrap();
 	fixture.set_policy(1, Some(("reader", "run.control"))).await;
 	let config = crate::config::runtime::Config {

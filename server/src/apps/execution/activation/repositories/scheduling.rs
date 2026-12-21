@@ -7,7 +7,7 @@ use crate::{Error, Result};
 use aidash_application::ports::activation::{Approval, RecoveryCursor, SchedulingScope};
 use aidash_domain::{
 	Run, RunMetadata, RunState, TaskStatus,
-	run_state::{PersistedCapability, RawRun},
+	run_state::{PersistedCapability, RawRun, TerminalCause, TerminalKind, WaitKind},
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -253,13 +253,23 @@ impl<E: Executor> Scope<E> {
 		Ok(waiting.unsigned_abs())
 	}
 	/// Hands a repair-leased Run to failure delivery and releases the lease.
+	/// A `failure` ends the Run as failed and is what it waits to deliver;
+	/// without one, the Run was cancelled (#1848).
 	async fn deliver_failure(
 		&mut self,
 		owned: &RunMetadata,
 		token: Uuid,
 		state: &RunState,
-		error: Option<&str>,
+		failure: Option<&str>,
 	) -> Result<()> {
+		let mut causes = owned.causes.clone();
+		match failure {
+			Some(failure) => {
+				causes.end(TerminalCause::failed(TerminalKind::HarnessFailure, failure));
+				causes.wait(WaitKind::Delivery, failure, None);
+			}
+			None => causes.end(TerminalCause::new(TerminalKind::Cancelled)),
+		}
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
 			.value(Alias::new("phase"), "WAITING")
@@ -267,7 +277,7 @@ impl<E: Executor> Scope<E> {
 				Alias::new("pending"),
 				aidash_domain::run_state::encode(state, &Default::default())?,
 			)
-			.value(Alias::new("error"), error)
+			.value(Alias::new("causes"), serde_json::to_value(&causes)?)
 			.value_expr(
 				Alias::new("revision"),
 				Expr::col("revision").add(Expr::value(1_i64)),

@@ -23,7 +23,9 @@ pub struct RunMetadata {
 	pub revision: i64,
 	pub observed_input_seq: i64,
 	pub ledger_worker_ready: bool,
-	pub error: Option<String>,
+	/// Why the Run waits, last tried again, and ended (#1848).
+	#[serde(default)]
+	pub causes: RunCauses,
 	pub lease_owner: Option<Uuid>,
 	pub lease_until: Option<DateTime<Utc>>,
 	pub updated_at: DateTime<Utc>,
@@ -60,7 +62,7 @@ impl RawRun {
 			revision: m.revision,
 			observed_input_seq: m.observed_input_seq,
 			ledger_worker_ready: m.ledger_worker_ready,
-			error: m.error.clone(),
+			causes: m.causes.clone(),
 			lease_owner: m.lease_owner,
 			lease_until: m.lease_until,
 			updated_at: m.updated_at,
@@ -144,7 +146,7 @@ impl Run {
 			revision: self.revision,
 			observed_input_seq: self.observed_input_seq,
 			ledger_worker_ready: self.ledger_worker_ready,
-			error: self.error.clone(),
+			causes: self.causes.clone(),
 			lease_owner: self.lease_owner,
 			lease_until: self.lease_until,
 			updated_at: self.updated_at,

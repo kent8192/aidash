@@ -886,7 +886,7 @@ async fn a_throttle_halves_the_queue_holds_dispatch_and_makes_the_item_wait_with
 	let q = queue(&s).await;
 	let runs = item_runs(&s, &q).await;
 	let waiting = &runs["i01"];
-	assert!(!waiting.phase().is_terminal(), "{:?}", waiting.error);
+	assert!(!waiting.phase().is_terminal(), "{:?}", waiting.causes);
 	let retry = waiting
 		.recovery
 		.retry
@@ -1033,7 +1033,7 @@ async fn an_ordinary_run_that_is_throttled_waits_in_a_shared_outage(
 	}
 	assert_eq!(throttle_rows(&s).await, 1);
 	let run = s.runtime.store.run(&TEST_FIXTURE, s.run).await.unwrap();
-	assert!(!run.phase().is_terminal(), "{:?}", run.error);
+	assert!(!run.phase().is_terminal(), "{:?}", run.causes);
 	assert_eq!(
 		count(
 			&s,
@@ -1382,7 +1382,7 @@ async fn a_document_that_carries_a_limit_is_refused_with_the_rule(
 		panic!(
 			"no topology_apply refusal; phase {:?}, error {:?}, state {:.800}, events {events:#?}",
 			run.phase(),
-			run.error,
+			run.causes,
 			format!("{:?}", run.state)
 		)
 	};

@@ -443,7 +443,7 @@ async fn a_run_with_a_retired_pin_fails_at_the_next_worker_step(
 	let harness = aidash_server::harness::Harness { federation };
 	assert!(harness.worker_once().await.unwrap());
 	let failed = store.run(&ACME, run.id).await.unwrap();
-	let error = failed.error.as_deref().unwrap_or_default();
+	let error = failed.causes.end_detail().unwrap_or_default();
 	assert!(
 		error.starts_with("PROJECTION_RETIRED:") && error.contains(retired),
 		"{failed:?}"
@@ -1009,7 +1009,10 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 	let outage_pause = Query::update()
 		.table(Alias::new("task_executions"))
 		.value(Alias::new("control"), "PAUSED")
-		.value(Alias::new("error"), "identity status unavailable")
+		.value(
+			Alias::new("causes"),
+			json!({"current_wait":{"kind":"identity_status","detail":"identity status unavailable"}}),
+		)
 		.and_where(Expr::col(Alias::new("id")).eq(Expr::value(run.id)))
 		.to_string(PostgresQueryBuilder);
 	sqlx::query(&outage_pause)
@@ -1025,7 +1028,7 @@ async fn human_requests_controls_and_cancellation_keep_decisions_durable(
 		.await
 		.unwrap();
 	assert_eq!(explicitly_paused.control.as_str(), "PAUSED");
-	assert_eq!(explicitly_paused.error, None);
+	assert_eq!(explicitly_paused.causes.current_wait, None);
 	assert!(!harness.worker_once().await.unwrap());
 	assert_eq!(
 		store
@@ -1493,10 +1496,7 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("error"),
-					reinhardt::query::Expr::cust("'prior transient error'"),
-				)
+				.value(Alias::new("causes"), json!({"current_wait":{"kind":"tool_endpoint","detail":"prior transient error"},"last_transient_error":"tool_endpoint"}))
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(task_id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -1529,7 +1529,7 @@ async fn successful_tool_retry_resets_the_next_invocation_budget(
 	.unwrap();
 	assert_eq!(json!(run.state)["data"]["cursor"], 1);
 	assert!(run.recovery.retry.is_none());
-	assert!(run.error.is_none());
+	assert!(run.causes.current_wait.is_none());
 	harness.worker_once().await.unwrap();
 	let run = store.run(&ACME, run.id).await.unwrap();
 	assert_eq!(run.phase().as_str(), "TOOL_CALL");
@@ -1603,7 +1603,7 @@ async fn integration_failures_reach_the_agent_without_replay_or_schema_escape(
 		run.phase().as_str(),
 		"COMPLETED",
 		"error={:?}, pending={}, history={}",
-		run.error,
+		run.causes,
 		json!(run.state)["data"],
 		json!(run.context.history)
 	);
@@ -1719,7 +1719,7 @@ async fn a_run_that_hits_a_statement_timeout_waits_and_completes(
 		run.phase().as_str(),
 		"COMPLETED",
 		"error={:?}, pending={}",
-		run.error,
+		run.causes,
 		json!(run.state)["data"]
 	);
 	assert!(

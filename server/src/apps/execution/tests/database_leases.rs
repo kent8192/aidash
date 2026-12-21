@@ -326,7 +326,7 @@ async fn fourth_lease_recovery_enters_failure_delivery_and_records_crash_loop(
 	assert_eq!(saved.phase, RunPhase::Waiting);
 	assert_eq!(saved.pending.0["data"]["reason"], "failure_delivery");
 	assert_eq!(
-		saved.error.as_deref(),
+		saved.run_causes().wait_detail(),
 		Some(
 			"This step was taken over from its worker 5 times in a row because the worker stopped, stalled or was cut off from the database, so Aidash stopped retrying it."
 		)

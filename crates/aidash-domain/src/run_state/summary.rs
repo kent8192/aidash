@@ -35,9 +35,12 @@ impl From<RunInspection> for RunSummary {
 				.filter(|entry| matches!(entry.event, ContextEvent::Tool { .. }))
 				.count()
 		});
+		let mut metadata = run.metadata;
+		// A list shows why a Run ended, not the message that says so (#1848).
+		metadata.causes = metadata.causes.listed();
 		Self {
 			state_version: run.state_version,
-			metadata: run.metadata,
+			metadata,
 			state: run.state,
 			recovery: run.recovery,
 			state_error: run.state_error,
@@ -107,7 +110,15 @@ mod tests {
 				revision: 0,
 				observed_input_seq: 0,
 				ledger_worker_ready: true,
-				error: None,
+				causes: crate::run_state::RunCauses {
+					terminal_cause: Some(crate::run_state::TerminalCause {
+						message: Some(Uuid::from_u128(4)),
+						..crate::run_state::TerminalCause::new(
+							crate::run_state::TerminalKind::CouldNot,
+						)
+					}),
+					..Default::default()
+				},
 				lease_owner: None,
 				lease_until: None,
 				updated_at: chrono::Utc::now(),
@@ -129,5 +140,15 @@ mod tests {
 		assert_eq!(summary["tool_calls"], 2);
 		assert!(summary.get("context").is_none());
 		assert!(full["context"].to_string().contains("not in a list"));
+		// A list names why the Run ended; the message that says so is read
+		// under its own checks (#1848).
+		assert_eq!(
+			summary["causes"]["terminal_cause"],
+			json!({"kind": "could_not"})
+		);
+		assert_eq!(
+			full["causes"]["terminal_cause"]["message"],
+			json!(Uuid::from_u128(4))
+		);
 	}
 }

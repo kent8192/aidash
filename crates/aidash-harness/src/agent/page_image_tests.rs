@@ -727,7 +727,7 @@ fn fixture_run(selected_media: Vec<ModelMedia>) -> (Run, HarnessBackend) {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
 		lease_until: Some(now),
 		updated_at: now,

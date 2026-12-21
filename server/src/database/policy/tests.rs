@@ -109,6 +109,8 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"execution.0250_invocation_unrecorded forward",
 	"execution.0113_content_object_references backward",
 	"execution.0113_content_object_references forward",
+	"execution.0310_run_causes backward",
+	"execution.0310_run_causes forward",
 	"federation.0033_retire_artifact_reads forward",
 	"federation.0034_completion_settlement_v2 forward",
 	"identity.0067_scratch_member_policy forward",

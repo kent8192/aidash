@@ -1768,6 +1768,15 @@ async fn requirements_constraints_and_strict_run_codec_reject_wrong_shapes(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	// A Run's causes stay an object: JSON `null` would not decode (#1848).
+	check_rejected(
+		sqlx::query("UPDATE task_executions SET causes = 'null'::jsonb WHERE id = $1")
+			.bind(run.id)
+			.execute(f.store.pool.fixture_driver())
+			.await
+			.map(|_| ()),
+		"task_executions_causes_object",
+	);
 	cleanup(f, &url, &schema).await;
 }
 

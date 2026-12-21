@@ -369,7 +369,7 @@ The most recent failure that Aidash retries on its own, such as a busy database 
 _Avoid_: error (unqualified), failure reason
 
 **Terminal Cause** (#1848):
-Why a Run ended: the Agent's declared outcome (`could_not` or an impossible Goal), a harness failure, a budget stop, a cancellation, Orphaned Work, a failed Settle, or a database failure that retrying cannot fix. A declaration the Agent made before a later cancellation stays the cause.
+Why a Run ended: the Agent's declared outcome (`could_not` or an impossible Goal), a harness failure, a budget stop, a cancellation, Orphaned Work, a failed Settle, or a database failure that retrying cannot fix. A declaration the Agent made before a later cancellation stays the cause. A failure no Completion Message describes keeps its own words in the Run's details; lists and other Nodes show only which cause it was.
 _Avoid_: error, last error, failure reason
 
 **Sandboxed**:

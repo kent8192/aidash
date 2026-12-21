@@ -546,7 +546,7 @@ async fn a_restarted_worker_continues_in_the_stopped_workers_task_layer(#[future
 		assert!(
 			tokio::time::Instant::now() < deadline,
 			"worker did not return its work: {:?} {:?}",
-			current.error,
+			current.causes,
 			tool_results(&current)
 		);
 		if !harness.worker_once().await.unwrap() {

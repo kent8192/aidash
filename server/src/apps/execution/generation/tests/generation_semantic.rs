@@ -179,7 +179,7 @@ impl Fixture {
 				.into_iter()
 				.map(|run| {
 					let phase = run.phase();
-					(run.agent_id, phase, run.control, run.error)
+					(run.agent_id, phase, run.control, run.causes)
 				})
 				.collect();
 			panic!(

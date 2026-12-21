@@ -303,7 +303,18 @@ async fn stop_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> Result<()>
 	let (sql, values) = Query::update()
 		.table(Alias::new("task_executions"))
 		.value_expr(Alias::new("control"), Expr::value("PAUSED"))
-		.value_expr(Alias::new("error"), Expr::value(RUN_REASON))
+		.value_expr(
+			Alias::new("causes"),
+			SimpleExpr::CustomWithExpr(
+				"jsonb_set(causes, '{current_wait}', ?::jsonb, true)".into(),
+				vec![
+					Expr::value(serde_json::to_value(
+						aidash_domain::run_state::CurrentWait::paused(RUN_REASON),
+					)?)
+					.into(),
+				],
+			),
+		)
 		.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
 		.value_expr(Alias::new("updated_at"), Expr::cust("CURRENT_TIMESTAMP"))
 		.and_where(SimpleExpr::CustomWithExpr(
@@ -329,7 +340,10 @@ async fn cancel_stopped_runs(tx: &mut dyn TransactionExecutor, tenant: &str) -> 
 		.value_expr(Alias::new("revision"), Expr::cust("revision + 1"))
 		.value_expr(Alias::new("updated_at"), Expr::cust("CURRENT_TIMESTAMP"))
 		.and_where(SimpleExpr::CustomWithExpr(
-			format!("({}) AND control = 'PAUSED' AND error = ?", tenant_runs()),
+			format!(
+				"({}) AND control = 'PAUSED' AND causes->'current_wait'->>'detail' = ?",
+				tenant_runs()
+			),
 			vec![
 				Expr::value(tenant).into(),
 				Expr::value(tenant).into(),

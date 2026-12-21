@@ -198,7 +198,7 @@ async fn verify_audio_batches(
 				.run(&TEST_FIXTURE, audio_run.id)
 				.await
 				.unwrap()
-				.error
+				.causes
 		);
 		while let Ok(body) = received.try_recv() {
 			let parts = chat_media_parts(&body);
@@ -975,7 +975,7 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		media_batches.len(),
 		final_member_run.phase().as_str(),
 		final_member_run.control,
-		final_member_run.error,
+		final_member_run.causes,
 		final_member_run.state,
 		final_member_run.lease_owner,
 		final_member_run.lease_until,
@@ -1948,7 +1948,7 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 	panic!(
 		"missing result of {call}: phase {:?}, error {:?}",
 		saved.phase(),
-		saved.error
+		saved.causes
 	)
 }
 

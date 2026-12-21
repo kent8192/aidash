@@ -19,8 +19,12 @@ use rstest::rstest;
 use serde_json::json;
 use uuid::Uuid;
 
-const STOPPED: &str = "Tool workspace_write did not record its outcome before the Run stopped and may have partly happened.";
-const MOVED_ON: &str = "Tool workspace_write did not record its outcome before the Run moved on and may have partly happened.";
+fn unrecorded(moved_on: bool) -> Vec<aidash_domain::run_state::UnrecordedCall> {
+	vec![aidash_domain::run_state::UnrecordedCall {
+		tool: "workspace_write".into(),
+		moved_on,
+	}]
+}
 
 struct World {
 	store: Store,
@@ -89,10 +93,9 @@ impl World {
 	async fn run(&self) -> crate::domain::Run {
 		self.store.run(&TEST_FIXTURE, self.id).await.unwrap()
 	}
-	async fn save(&self, state: RunState, error: Option<&str>, kind: &str) {
+	async fn save(&self, state: RunState, kind: &str) {
 		let mut run = self.run().await;
 		run.state = state;
-		run.error = error.map(str::to_owned);
 		self.store
 			.save_run(&TEST_FIXTURE, &run, self.worker, kind)
 			.await
@@ -128,8 +131,8 @@ impl World {
 		}
 		statuses
 	}
-	async fn error(&self) -> Option<String> {
-		self.run().await.error
+	async fn unrecorded(&self) -> Vec<aidash_domain::run_state::UnrecordedCall> {
+		self.run().await.causes.unrecorded_calls
 	}
 }
 
@@ -149,7 +152,6 @@ async fn a_run_failed_by_an_internal_tool_error_leaves_its_calls_unrecorded(
 				wake_at: Utc::now() - Duration::seconds(1),
 				last_delivery_error: None,
 			})),
-			Some("boom"),
 			"execution.failure_pending",
 		)
 		.await;
@@ -169,12 +171,9 @@ async fn a_run_failed_by_an_internal_tool_error_leaves_its_calls_unrecorded(
 		.await
 		.unwrap();
 
-	// Assert: only the call that is not replay-safe is named in the Run's error.
+	// Assert: only the call that is not replay-safe is listed on the Run.
 	assert_eq!(world.statuses().await, ["UNRECORDED", "UNRECORDED"]);
-	assert_eq!(
-		world.error().await.as_deref(),
-		Some(&*format!("boom {STOPPED}"))
-	);
+	assert_eq!(world.unrecorded().await, unrecorded(false));
 }
 
 #[rstest]
@@ -188,16 +187,12 @@ async fn a_run_that_ends_in_its_own_save_leaves_its_calls_unrecorded(
 
 	// Act
 	world
-		.save(
-			RunState::Cancelled(TerminalState {}),
-			None,
-			"execution.cancelled",
-		)
+		.save(RunState::Cancelled(TerminalState {}), "execution.cancelled")
 		.await;
 
 	// Assert
 	assert_eq!(world.statuses().await, ["UNRECORDED", "UNRECORDED"]);
-	assert_eq!(world.error().await.as_deref(), Some(STOPPED));
+	assert_eq!(world.unrecorded().await, unrecorded(false));
 }
 
 #[rstest]
@@ -217,14 +212,13 @@ async fn a_run_that_thinks_again_past_a_failed_call_leaves_its_calls_unrecorded(
 				answer_by: None,
 				resume: ResumeState::Thinking(Default::default()),
 			})),
-			None,
 			"execution.failure_deferred_for_connection",
 		)
 		.await;
 
 	// Assert
 	assert_eq!(world.statuses().await, ["UNRECORDED", "UNRECORDED"]);
-	assert_eq!(world.error().await.as_deref(), Some(MOVED_ON));
+	assert_eq!(world.unrecorded().await, unrecorded(true));
 }
 
 #[rstest]
@@ -244,14 +238,13 @@ async fn a_run_that_can_come_back_to_its_calls_keeps_them_started(
 				answer_by: None,
 				resume: ResumeState::ToolCall(Box::default()),
 			})),
-			None,
 			"execution.waiting",
 		)
 		.await;
 
 	// Assert
 	assert_eq!(world.statuses().await, ["STARTED", "STARTED"]);
-	assert_eq!(world.error().await, None);
+	assert!(world.unrecorded().await.is_empty());
 }
 
 #[rstest]
@@ -276,11 +269,93 @@ async fn a_new_input_that_discards_a_response_closes_only_unfinished_calls(
 	world
 		.save(
 			RunState::Thinking(Default::default()),
-			None,
 			"execution.message_received",
 		)
 		.await;
 
 	assert_eq!(world.statuses().await, ["UNRECORDED", "COMPLETED"]);
-	assert_eq!(world.error().await.as_deref(), Some(MOVED_ON));
+	assert_eq!(world.unrecorded().await, unrecorded(true));
+}
+
+#[rstest]
+#[case::retry(false)]
+#[case::already_completed(true)]
+#[tokio::test]
+async fn failure_delivery_reconciles_the_authoritative_outcome(
+	#[case] completed: bool,
+	#[future] database: DatabaseFixture,
+	run: Record,
+) {
+	use aidash_domain::run_state::{TerminalCause, TerminalKind, TransientError, WaitKind};
+	let world = world(database.await, run).await;
+	let mut saved = world.run().await;
+	let cause = TerminalCause::failed(TerminalKind::CouldNot, "unreadable page");
+	saved.causes.end(cause.clone());
+	saved.causes.wait(
+		WaitKind::Delivery,
+		"original failure",
+		Some(TransientError::Provider),
+	);
+	saved.state = RunState::Waiting(Box::new(WaitingState::FailureDelivery {
+		target: FailureTarget::Failed,
+		wake_at: Utc::now() - Duration::seconds(1),
+		last_delivery_error: None,
+	}));
+	world
+		.store
+		.save_run(
+			&TEST_FIXTURE,
+			&saved,
+			world.worker,
+			"execution.failure_pending",
+		)
+		.await
+		.unwrap();
+	let worker = Uuid::new_v4();
+	let delivery = world
+		.store
+		.claim_failure_delivery(worker, 30)
+		.await
+		.unwrap()
+		.unwrap();
+	if completed {
+		world
+			.store
+			.finish_failure_delivery(&TEST_FIXTURE, &delivery, worker, Ok(TaskStatus::Completed))
+			.await
+			.unwrap();
+		let ended = world.run().await;
+		assert!(matches!(ended.state, RunState::Completed(_)));
+		assert!(ended.causes.current_wait.is_none());
+		assert!(ended.causes.terminal_cause.is_none());
+		assert_eq!(
+			ended.causes.last_transient_error,
+			Some(TransientError::Provider)
+		);
+		assert_eq!(ended.causes.unrecorded_calls, unrecorded(false));
+		return;
+	}
+	let error = crate::Error::Conflict("delivery target busy".into());
+	let detail = error.to_string();
+	world
+		.store
+		.finish_failure_delivery(&TEST_FIXTURE, &delivery, worker, Err(error))
+		.await
+		.unwrap();
+	let retried = world.run().await;
+	let wait = retried.causes.current_wait.unwrap();
+	assert_eq!(wait.kind, WaitKind::Delivery);
+	assert_eq!(wait.detail, detail);
+	assert_eq!(
+		retried.causes.last_transient_error,
+		Some(TransientError::Delivery)
+	);
+	assert_eq!(retried.causes.terminal_cause, Some(cause));
+	let RunState::Waiting(pending) = retried.state else {
+		panic!("expected a delivery retry")
+	};
+	assert!(
+		matches!(*pending, WaitingState::FailureDelivery { last_delivery_error: Some(ref message), .. } if message == &detail)
+	);
+	assert_eq!(world.statuses().await, ["STARTED", "STARTED"]);
 }
