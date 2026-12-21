@@ -1417,7 +1417,7 @@ impl Store {
 			return Err(Error::Invalid("requirements must be an object".into()));
 		}
 		aidash_domain::deliverable::search_requirements(&input.requirements)?;
-		finalization::hierarchy(tx, thread).await?;
+		finalization::insert_target(tx, thread).await?;
 		// Conducted admission seals the Thread after inserting its sole Root Task.
 		if crate::apps::workspaces::models::Thread::lock_for_task(&mut **tx, thread).await?
 			&& input.parent_id.is_none()
@@ -1740,7 +1740,7 @@ impl Store {
 			));
 		}
 		super::node_cancellations::require_task_open(&mut **tx, id).await?;
-		finalization::runs(tx, id).await?;
+		finalization::run_inboxes(tx, id).await?;
 		let task = &locked;
 		let mut requirements: Search =
 			aidash_domain::deliverable::search_requirements(&task.requirements)?;
@@ -4248,7 +4248,7 @@ impl Store {
 			if task.thread_id != run.thread_id {
 				return Err(Error::Conflict("worker lease lost".into()));
 			}
-			finalization::runs(&mut tx, task.id).await?;
+			finalization::run_inboxes(&mut tx, task.id).await?;
 			Some((card, task))
 		} else {
 			None
@@ -5833,8 +5833,8 @@ impl Store {
 			return Ok(task);
 		}
 		// Any concurrently reserved key that was not admitted by this executor is
-		// intentionally left active; gate_remote_task_terminal then rejects this
-		// update instead of losing the correction.
+		// intentionally left active; gate_remote_task_terminal (execution 0315)
+		// then rejects this update instead of losing the correction.
 		let updated: Task = { let query_bind_1 = id; let query_bind_2 = revision; let query_bind_3 = owner; let query_bind_4 = next; aidash_server::database::query_as(&reinhardt::query::Query::update()
 				.table(reinhardt::query::Alias::new("tasks")).value_expr(reinhardt::query::Alias::new("status"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into()])).value_expr(reinhardt::query::Alias::new("owner"), SimpleExpr::CustomWithExpr("(CASE WHEN ? = 'OPEN' THEN NULL ELSE ? END)".to_owned(), vec![Expr::value(query_bind_4.as_str()).into(), Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1"))
 				.and_where(SimpleExpr::CustomWithExpr("(id = ? AND revision = ? AND (owner = ? OR (owner IS NULL AND status = 'OPEN' AND ? IN ('CANCELLED', 'FAILED'))))".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into(), Expr::value(query_bind_2.to_owned()).into(), Expr::value(query_bind_3.to_owned()).into(), Expr::value(query_bind_4.as_str()).into()]))
@@ -5946,17 +5946,6 @@ impl Store {
 			) {
 			return Err(Error::Conflict("home task is terminal".into()));
 		}
-		// The database gate rejects the old home-write path during rolling
-		// upgrades. Only the ledger-backed delivery endpoint sets this marker.
-		crate::database::native::query_scalar::<String>(
-			&reinhardt::query::Query::select()
-				.expr(reinhardt::query::Expr::cust(
-					"set_config('aidash.run_message_delivery', 'true', true)",
-				))
-				.to_string(reinhardt::query::PostgresQueryBuilder),
-		)
-		.scalar_one(&mut **tx)
-		.await?;
 		let message = self
 			.message_in(tx, thread, sender, content, Some(message_key))
 			.await?;

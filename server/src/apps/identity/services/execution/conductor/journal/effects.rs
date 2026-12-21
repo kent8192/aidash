@@ -42,7 +42,7 @@ async fn reserve_effects(tx: &mut dyn TransactionExecutor, effects: &[Effect]) -
 		)
 		.await?;
 		for task in active {
-			finalization::runs(tx, task.id).await?;
+			finalization::run_inboxes(tx, task.id).await?;
 		}
 	}
 	for run in runs {
