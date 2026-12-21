@@ -1962,3 +1962,151 @@ fn a_pass_between_queues_is_an_exit_and_an_entry_in_document_order() {
 	assert_eq!(slots[1].entries, ["c".to_owned()].into());
 	assert!(slots[1].exits.is_empty());
 }
+
+/// Two askers, `a` and `c`, each declare an Ask to `b`.
+fn two_asker_team() -> (State, Vec<Event>) {
+	let agents = ["a", "b", "c"].map(|id| json!({"id":id,"agent":"worker@1.0.0","why":"review"}));
+	let thread = |from: &str| {
+		json!({
+			"id":format!("{from}-b"), "participants":[from,"b"], "writers":[from,"b"],
+			"ask":[[from,"b"]], "pass":[], "why":"review"
+		})
+	};
+	let (mut s, mut events) = start_team(
+		json!({
+			"participants":agents, "threads":[thread("a"), thread("c")],
+			"entry_points":["a","c"], "exit_points":["a","c"], "why_entry_exit":"review"
+		}),
+		&["a", "b", "c"],
+	);
+	events.push(accept(
+		&mut s,
+		Change::Routed(Route::HandedOff {
+			text: "review".into(),
+		}),
+	));
+	(s, events)
+}
+
+/// Admit an Ask, then store it as a binary before keyed Asks wrote it.
+fn plain_ask(s: &mut State, from: &str) -> Event {
+	let Decision::Accepted { mut event, .. } = decide(
+		s,
+		command(
+			s,
+			Change::Routed(Route::Asked {
+				request_id: None,
+				from: from.into(),
+				thread: format!("{from}-b"),
+				to: "b".into(),
+				text: "question".into(),
+			}),
+		),
+	)
+	.unwrap() else {
+		panic!("declared ask was refused")
+	};
+	if let Change::Routed(Route::Asked { request_id, .. }) = &mut event.change {
+		*request_id = None;
+	}
+	s.apply(&event).unwrap();
+	event
+}
+
+fn answered(request_id: Option<&str>) -> Change {
+	Change::Routed(Route::Answered {
+		request_id: request_id.map(Into::into),
+		from: "b".into(),
+		node_task: None,
+		text: "answer".into(),
+	})
+}
+
+fn refusal(s: &State, change: Change) -> Refusal {
+	match decide(s, command(s, change)).unwrap() {
+		Decision::Refused { reason, .. } => reason,
+		other => panic!(
+			"expected a refusal, got {}",
+			matches!(other, Decision::Accepted { .. })
+		),
+	}
+}
+
+#[test]
+fn a_historical_implicit_return_to_several_plain_asks_still_replays() {
+	let (mut s, mut events) = two_asker_team();
+	events.push(plain_ask(&mut s, "a"));
+	events.push(plain_ask(&mut s, "c"));
+	assert!(
+		s.work
+			.held_requests("b")
+			.iter()
+			.all(|held| held.request_id.is_none()),
+		"historical Asks carry no ID"
+	);
+	// A new implicit return cannot tell the two addresses apart.
+	assert_eq!(
+		refusal(&s, answered(None)),
+		Refusal::Invalid(topology::team::ReplyRefusal::Ambiguous.message().into())
+	);
+	// The previous binary accepted one implicit return for both Asks.
+	let cmd = command(&s, answered(None));
+	events.push(Event {
+		sender_task: cmd.sender_task,
+		sequence: s.sequence + 1,
+		cause: cmd.cause,
+		dedup_key: cmd.dedup_key,
+		trace_id: cmd.trace_id,
+		at: cmd.at,
+		change: cmd.change,
+		send_hold: None,
+		additional_send_holds: vec![],
+	});
+	let stored: Vec<Event> = serde_json::from_slice(&serde_json::to_vec(&events).unwrap()).unwrap();
+	let replayed = fold(&stored).unwrap();
+	assert!(replayed.work.held_requests("b").is_empty());
+	assert!(replayed.work.waiting_for("a").is_empty());
+	assert!(replayed.work.waiting_for("c").is_empty());
+}
+
+#[test]
+fn a_guessed_id_for_a_plain_ask_says_to_omit_it_and_the_omission_answers_once() {
+	let (mut s, mut events) = two_asker_team();
+	events.push(plain_ask(&mut s, "a"));
+	let unkeyed = Refusal::Invalid(topology::team::ReplyRefusal::Unkeyed.message().into());
+	assert_eq!(refusal(&s, answered(Some("req-guessed"))), unkeyed);
+	assert!(
+		!s.work.held_requests("b").is_empty(),
+		"a refusal consumes nothing"
+	);
+	events.push(accept(&mut s, answered(None)));
+	assert!(s.work.waiting_for("a").is_empty());
+	assert_eq!(refusal(&s, answered(None)), Refusal::StaleHolder);
+	assert_eq!(
+		value(&fold(&events).unwrap()),
+		value(&s),
+		"the accepted return replays"
+	);
+
+	// A wrong ID for a keyed Ask still names the header to copy, and a
+	// mixed set of targets is never consumed by a guess or an omission.
+	let (mut s, _) = two_asker_team();
+	plain_ask(&mut s, "a");
+	accept(
+		&mut s,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			from: "c".into(),
+			thread: "c-b".into(),
+			to: "b".into(),
+			text: "keyed".into(),
+		}),
+	);
+	let unknown = Refusal::Invalid(topology::team::ReplyRefusal::Unknown.message().into());
+	assert_eq!(refusal(&s, answered(Some("req-wrong"))), unknown);
+	assert_eq!(
+		refusal(&s, answered(None)),
+		Refusal::Invalid(topology::team::ReplyRefusal::Ambiguous.message().into())
+	);
+	assert_eq!(s.work.held_requests("b").len(), 2);
+}

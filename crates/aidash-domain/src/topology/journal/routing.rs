@@ -332,11 +332,6 @@ impl State {
 				if !self.work.unfinished(from) {
 					return Err(Refusal::StaleHolder);
 				}
-				team::resolve_reply(
-					request_id.as_deref(),
-					self.work.ready_origins(from, *node_task),
-				)
-				.map_err(route_refusal)?;
 				let result = match node_task {
 					Some(task) if self.has_unconfirmed_node_stop(*task) => {
 						return Err(Refusal::Stopped);
@@ -445,10 +440,12 @@ impl State {
 fn invalid(reason: &str) -> Refusal {
 	Refusal::Invalid(reason.into())
 }
-fn route_refusal(reason: team::ReplyRefusal) -> Refusal {
+pub(super) fn route_refusal(reason: team::ReplyRefusal) -> Refusal {
 	match reason {
 		team::ReplyRefusal::Stale => Refusal::StaleHolder,
-		team::ReplyRefusal::Unknown | team::ReplyRefusal::Ambiguous => invalid(reason.message()),
+		team::ReplyRefusal::Unknown
+		| team::ReplyRefusal::Unkeyed
+		| team::ReplyRefusal::Ambiguous => invalid(reason.message()),
 	}
 }
 
@@ -468,7 +465,7 @@ mod tests {
 		assert_eq!(resolve_reply(None, [ask, Handoff]), Err(Ambiguous));
 		assert_eq!(resolve_reply(Some("k"), [ask, ask, Handoff]), Ok(()));
 		assert_eq!(route_refusal(Stale), Refusal::StaleHolder);
-		for reason in [Unknown, Ambiguous] {
+		for reason in [Unknown, Unkeyed, Ambiguous] {
 			let expected = invalid(reason.message());
 			assert_eq!(route_refusal(reason), expected);
 		}

@@ -25,7 +25,11 @@ and historical plain Asks keep their original text.
 A Participant may omit the ID only when exactly one logical reply target
 is ready. Branches of the same Ask that rejoin share an address. A Handoff
 and an Ask count separately. An explicit ID selects only its own Ask.
-Reject stale, unknown and ambiguous targets before consuming work.
+Reject stale, unknown and ambiguous targets before consuming work. When
+the only ready target is a historical plain Ask, refuse a supplied ID and
+tell the Participant to omit it. These rules govern admission. Replay
+keeps the recorded outcome of a historical implicit return, which answered
+every plain Ask and Handoff its holder held.
 
 ## Delivery and evidence
 

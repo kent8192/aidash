@@ -884,6 +884,24 @@ pub fn decide(state: &State, command: Command) -> Result<Decision, Refusal> {
 	} else {
 		let mut next = state.clone();
 		next.apply_transition(&event)
+			.and_then(|outcome| {
+				// Replay accepts historical implicit returns (`Work::answer_held`).
+				// A new return may omit its ID only for one logical target.
+				if let Change::Routed(Route::Answered {
+					from,
+					request_id,
+					node_task,
+					..
+				}) = &event.change
+				{
+					super::team::resolve_reply(
+						request_id.as_deref(),
+						state.work.ready_origins(from, *node_task),
+					)
+					.map_err(routing::route_refusal)?;
+				}
+				Ok(outcome)
+			})
 			.map(|(mut notices, holds, effects)| {
 				notices.extend(holds.iter().map(SendHold::notice));
 				let mut holds = holds.into_iter();

@@ -4307,6 +4307,11 @@ async fn participate_in_item_inner(
 				};
 				queue_rt
 					.update_progress(&item_id, |prog| -> Result<_> {
+						aidash_domain::topology::team::resolve_reply(
+							req_id,
+							prog.work.ready_origins(who, None),
+						)
+						.map_err(|e| Error::Refused(e.message().into()))?;
 						let held = prog.work.held_requests(who);
 						let reply_to = held
 							.iter()

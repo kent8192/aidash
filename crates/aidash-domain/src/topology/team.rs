@@ -106,6 +106,9 @@ impl Piece {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReadyReplyTargets {
 	Empty,
+	/// No Ask carries the supplied ID; the one ready target is a historical
+	/// plain Ask, which has no ID to copy.
+	Unkeyed,
 	One,
 	Multiple,
 }
@@ -113,6 +116,7 @@ pub enum ReadyReplyTargets {
 pub enum ReplyRefusal {
 	Stale,
 	Unknown,
+	Unkeyed,
 	Ambiguous,
 }
 impl ReplyRefusal {
@@ -121,6 +125,9 @@ impl ReplyRefusal {
 			Self::Stale => "No matching handoff is ready for this return.",
 			Self::Unknown => {
 				"No matching request is ready for this return. Check the current Ask header [request_id: ...]. Copy only its identifier into request_id and retry work_return with question set to null. Each new Ask has its own identifier."
+			}
+			Self::Unkeyed => {
+				"The request waiting for this reply was sent before request IDs and has none. Retry work_return with both request_id and question set to null."
 			}
 			Self::Ambiguous => "Multiple requests are waiting for a reply; specify request_id.",
 		}
@@ -132,15 +139,27 @@ pub fn resolve_reply<'a>(
 	targets: impl IntoIterator<Item = PieceOrigin<'a>>,
 ) -> Result<(), ReplyRefusal> {
 	use ReadyReplyTargets::*;
-	let matches: BTreeSet<_> = targets
-		.into_iter()
+	let ready: BTreeSet<_> = targets.into_iter().collect();
+	let matches = ready
+		.iter()
 		.filter(|origin| {
 			provided.is_none_or(
 				|id| matches!(origin, PieceOrigin::Ask{request_id:Some(key),..} if *key==id),
 			)
 		})
-		.collect();
-	let ready = match matches.len() {
+		.count();
+	let unkeyed = || {
+		ready.len() == 1
+			&& matches!(
+				ready.first(),
+				Some(PieceOrigin::Ask {
+					request_id: None,
+					..
+				})
+			)
+	};
+	let ready = match matches {
+		0 if provided.is_some() && unkeyed() => Unkeyed,
 		0 => Empty,
 		1 => One,
 		_ => Multiple,
@@ -148,6 +167,7 @@ pub fn resolve_reply<'a>(
 	match (provided, ready) {
 		(None, Empty) => Err(ReplyRefusal::Stale),
 		(Some(_), Empty) => Err(ReplyRefusal::Unknown),
+		(_, Unkeyed) => Err(ReplyRefusal::Unkeyed),
 		(None, One) | (Some(_), One) => Ok(()),
 		(None, Multiple) | (Some(_), Multiple) => Err(ReplyRefusal::Ambiguous),
 	}
@@ -1370,9 +1390,31 @@ impl Work {
 				&& p.queue_item.is_none()
 				&& p.node_task == task
 		};
-		resolve_reply(request_id, self.ready_origins(from, task)).map_err(|e| e.message())?;
+		// Replay shares this path. Before keyed Asks, one implicit return
+		// answered every plain Ask and Handoff it held, so only a keyed Ask
+		// makes an omitted ID ambiguous here. Admission applies the stricter
+		// `resolve_reply` first (Subnode Journal `decide`, Work Queue returns).
+		if task.is_none()
+			&& request_id.is_none()
+			&& self.ready_origins(from, None).any(|origin| {
+				matches!(
+					origin,
+					PieceOrigin::Ask {
+						request_id: Some(_),
+						..
+					}
+				)
+			}) {
+			resolve_reply(None, self.ready_origins(from, None)).map_err(|e| e.message())?;
+		}
 		let held =
 			|p: &Piece| ready(p) && request_id.is_none_or(|id| p.request_id.as_deref() == Some(id));
+		if !self.pieces.iter().any(held) {
+			return Err(resolve_reply(request_id, self.ready_origins(from, task))
+				.err()
+				.unwrap_or(ReplyRefusal::Stale)
+				.message());
+		}
 		if !doc.exit_points.iter().any(|id| id == from)
 			&& self
 				.pieces
