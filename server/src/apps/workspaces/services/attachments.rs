@@ -69,13 +69,13 @@ pub(crate) async fn render_wav(media_type: &str, bytes: &[u8]) -> Result<Vec<u8>
 	decode(move || aidash_integrations::media::render_wav(&media_type, &bytes)).await
 }
 
-/// Transcode audio from disk into a dedicated disk-backed worker spool file
+/// Transcode spooled audio into a dedicated disk-backed worker spool file
 /// (`AIDASH_WORKER_SPOOL_DIR`, never memory-backed `/tmp`, ADR 0228).
 pub(crate) async fn render_wav_to_spool(
 	spool: &Arc<aidash_application::worker_budget::WorkerSpool>,
 	tenant: &str,
 	media_type: &str,
-	input_path: std::path::PathBuf,
+	input: aidash_application::worker_budget::SpoolFile,
 ) -> Result<(
 	aidash_application::worker_budget::SpoolFile,
 	aidash_integrations::media::RenderedWav,
@@ -88,16 +88,18 @@ pub(crate) async fn render_wav_to_spool(
 		)
 		.map_err(aidash_application::Error::from)?;
 	let media_type = media_type.to_owned();
-	// The blocking writer owns the spool file, so its reservation and cleanup
-	// last as long as the writer does: a cancelled or timed-out transcode keeps
-	// running detached, and drops (removes) the file only when it finishes.
+	// The blocking decoder owns both spool files, so their reservations and
+	// cleanup last as long as its I/O does: a cancelled or timed-out transcode
+	// keeps running detached, and only when it finishes does it release the
+	// input and drop (remove) the output.
 	decode(move || {
 		let rendered = aidash_integrations::media::render_wav_to_spool(
 			&media_type,
-			&input_path,
+			input.path(),
 			output_file.path(),
-		)?;
-		Ok((output_file, rendered))
+		);
+		drop(input);
+		Ok((output_file, rendered?))
 	})
 	.await
 }
@@ -404,6 +406,44 @@ mod tests {
 		let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
 		assert_eq!(body["code"], "media_decoder_busy");
 		assert!(body["error"].as_str().unwrap().contains("10 seconds"));
+	}
+
+	/// A timed-out decode keeps running detached, so the spool files it owns
+	/// stay reserved until it exits, and are released exactly once.
+	#[tokio::test]
+	async fn a_timed_out_decoder_keeps_its_spool_reservations_until_it_exits() {
+		use aidash_application::worker_budget::WorkerSpool;
+		let dir = std::env::temp_dir().join(format!("aidash-decode-spool-{}", Uuid::new_v4()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let spool = WorkerSpool::new(dir.clone(), 1024).unwrap();
+		let input = spool.try_create("tenant", 300, "test_input").unwrap();
+		let output = spool.try_create("tenant", 700, "test_output").unwrap();
+		let (release, parked) = std::sync::mpsc::channel::<()>();
+		let result = decode_bounded(
+			Arc::new(Semaphore::new(1)),
+			Duration::from_millis(50),
+			move || {
+				let _ = parked.recv();
+				drop(input);
+				Ok(output)
+			},
+		)
+		.await;
+		assert!(matches!(result, Err(crate::Error::MediaDecodeTimeout)));
+		assert_eq!(
+			spool.snapshot().used_bytes,
+			1000,
+			"the parked decoder still owns both files"
+		);
+		release.send(()).unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while spool.snapshot().used_bytes != 0 {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("both reservations return when the decoder exits");
+		let _ = std::fs::remove_dir_all(dir);
 	}
 
 	#[tokio::test]

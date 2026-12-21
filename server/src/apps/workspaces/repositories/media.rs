@@ -537,10 +537,9 @@ impl MediaAttachments for ScopedMedia<'_> {
 					spool,
 					&tenant,
 					&meta.media_type,
-					source_spool.path().to_path_buf(),
+					source_spool,
 				)
 				.await?;
-			drop(source_spool);
 			let mut cache_access = Access::under_lease(self.access).await?;
 			let cached: NativeResult<aidash_domain::media::MediaHandle> = async {
 				let locked = Query::select()
