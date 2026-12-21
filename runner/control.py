@@ -27,7 +27,7 @@ import uuid
 # supplies its journal helpers; sandbox paths and environment imports stay excluded.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
-from runner_journal import Rejected, identity, save, sync_directory
+from runner_journal import SIDECAR, Rejected, identity, save, sync_directory
 import isolated_profiles as profiles
 import runner_log
 import workload_tls
@@ -151,6 +151,24 @@ def settled(record):
     return record['status'] in TERMINAL and bool(record.get('termination_confirmed') or record.get('writer_frozen'))
 
 
+def pre_cutover(record):
+    """Unfinished work a Runner before the isolated-profile cutover journaled.
+
+    This Runner cannot stop, harvest or acknowledge it: the `/v1/operations`
+    and `/v1/sessions` routes are gone, and its profile Pods run the old
+    `collector.py` sidecar. An undelivered-cancel refusal ran nothing and holds
+    nothing, and startup itself retires the old admission probes."""
+    if record.get('sidecar') == SIDECAR or record.get('admission_probe'):
+        return False
+    if record.get('profile'):
+        # Done once stopped, harvested and any result acknowledged.
+        return (not settled(record) or bool(record.get('executed') and not record.get('output_harvested'))
+                or bool(record.get('result_digest') and not record.get('acknowledged')))
+    if not record.get('executed') and not record.get('request') and record['status'] in TERMINAL:
+        return False
+    return not settled(record) or not record.get('acknowledged')
+
+
 class ActivityAggregate:
     """Aggregate of the operation journal for /v1/activity.
 
@@ -178,6 +196,9 @@ class Runner(AllocationJournal):
     # no new work. Dispatched commands retain their watchers and stop paths.
     proven = False
     _pending_admission_probe = None
+    # Journal file names from before the isolated-profile cutover that startup
+    # found unfinished; this Runner leaves them to the previous one.
+    cutover_pending = ()
 
     def __init__(self, config):
         self.config = config
@@ -231,7 +252,11 @@ class Runner(AllocationJournal):
             self.retire_admission_pods()
         except Exception as failure:
             log.warning(f"Admission Pod retirement failed: {failure}")
-        self.verify_admission()
+        self.cutover_pending = self.pre_cutover_work()
+        if self.cutover_pending:
+            self.refuse_before_drain()
+        else:
+            self.verify_admission()
         try:
             self.retire_admission_probes()
         except Exception as failure:
@@ -273,6 +298,36 @@ class Runner(AllocationJournal):
             self.execution_pods.admission_error = 'Runner isolation proof failed: ' + detail
             log.warning(f"Deployment Administrator: isolation proof failed, so new work is refused: {detail}")
 
+    def pre_cutover_work(self):
+        """Journal entries the previous Runner must drain before this one may
+        admit work (ADR 0237): unfinished pre-cutover operations and receipts,
+        and sessions whose Pod runs the old sidecar and is not yet stopped."""
+        pending = [path.name for path in self.operation_files() if pre_cutover(json.loads(path.read_bytes()))]
+        for path in self.root.glob("session-*.json"):
+            session = json.loads(path.read_bytes())
+            if session.get("termination_confirmed") is True:
+                continue
+            owner = self.path(identity(session.get("pod_operation") or session["operation_id"]))
+            if owner.exists() and json.loads(owner.read_bytes()).get("sidecar") == SIDECAR:
+                continue
+            pending.append(path.name)
+        return sorted(pending)
+
+    def refuse_before_drain(self):
+        """Refuse all new work and leave pre-cutover entries untouched, so that
+        rolling back to the previous Runner can still stop, harvest and
+        acknowledge them. Activity keeps counting them, so the Cell is not
+        stopped as idle. Restart after the drain to admit work again."""
+        self.execution_pods.admitted = False
+        self.proven = self.verified = self.python_verified = False
+        self.probe = None
+        shown = ", ".join(self.cutover_pending[:5])
+        more = len(self.cutover_pending) - 5
+        error = ("Drain work from before the isolated-profile cutover on the previous Runner first: "
+                 + shown + (f" and {more} more" if more > 0 else ""))
+        self.execution_pods.admission_error = error
+        log.warning("Deployment Administrator: " + error)
+
     def operation_files(self):
         for path in self.root.glob("*.json"):
             if not path.name.startswith(("area-", "session-")):
@@ -287,6 +342,8 @@ class Runner(AllocationJournal):
             record = json.loads(path.read_bytes())
             with self.lock:
                 self.aggregate.track(path.stem, record)
+            if path.name in self.cutover_pending:
+                continue  # Only the previous Runner can supervise it.
             if record.get('output_harvested') and record['status'] in TERMINAL:
                 self.allocation_harvested(record, idle=record['status'] != 'uncertain' and record.get('writer_frozen') is True)
             if (resume or record.get("executed")) and record["status"] not in TERMINAL and record["status"] != "awaiting_files":
@@ -312,6 +369,8 @@ class Runner(AllocationJournal):
         for path in self.operation_files():
             try:
                 record = json.loads(path.read_bytes())
+                if path.name in self.cutover_pending:
+                    continue
                 if self.release_collected(record):
                     continue
                 if record.get('startup_cleanup_pending'):
@@ -868,7 +927,7 @@ while True:
                       "digest": request["digest"], "wire_digest": wire_digest, "status": "awaiting_files",
                       "request": request, "created_at": time.time(), "cancel_requested": False,
                       "termination_confirmed": False, "stdout": "", "truncated": False,
-                      "files": [], "error": None, "executed": False,
+                      "files": [], "error": None, "executed": False, "sidecar": SIDECAR,
                       # A one-shot document's record goes after acknowledgement.
                       "release_on_ack": request.get("release_on_ack") is True}
             if request["kind"] == "journal":

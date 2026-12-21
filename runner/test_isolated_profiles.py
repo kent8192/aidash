@@ -14,7 +14,7 @@ import pytest
 import test_serve
 import profile_io as collector
 import journal_access
-from control import ActivityAggregate, save
+from control import ActivityAggregate, pre_cutover, save
 from handler_fixture import Handler
 from isolated_profiles import JOBS, SESSIONS, document_command
 
@@ -381,6 +381,8 @@ def test_cancel_settles_an_intent_that_never_arrived(service):
     assert len(receipt['result_digest']) == 64
     assert call(path + '/cancel', refusal) == receipt
     assert not call('/v1/activity')['busy']
+    # The refusal is this Runner's own record, so its next start does not wait for a drain.
+    assert not pre_cutover(json.loads(runner.path(op).read_bytes()))
     # The delayed submission of the same intent is answered, never started.
     assert call(JOBS, body) == receipt
     call(JOBS, dict(body, seconds=11), 409)

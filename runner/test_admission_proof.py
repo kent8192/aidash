@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 
-from control import PROBE_BOOTSTRAP, Rejected, Runner
+from control import PROBE_BOOTSTRAP, SIDECAR, Rejected, Runner
 from execution_pod import ExecutionPodController, verify_user_probe
 from handler_fixture import Handler
 from task_pods import allocation_key
@@ -203,7 +203,7 @@ def test_only_dispatched_operations_are_watched_after_failed_proof(cluster, tmp_
     cluster.runtime = 'runc'
     for status, executed in [('accepted', False), ('running', True)]:
         (tmp_path / (status + '.json')).write_text(json.dumps(
-            dict(operation_id=status, status=status, executed=executed)))
+            dict(operation_id=status, status=status, executed=executed, sidecar=SIDECAR)))
     with patch.object(Runner, 'start') as start:
         runner = cluster.start()
         start.assert_called_once_with('running')
@@ -238,7 +238,8 @@ def test_restart_retires_only_the_abandoned_admission_pod(cluster):
     cluster.objects[ordinary] = dict(metadata=dict(name=ordinary, uid='ordinary-uid', labels={
         'aidash-sandbox': 'true', 'aidash-area': str(uuid.uuid4())}))
     (cluster.path / (operation + '.json')).write_text(json.dumps(
-        dict(operation_id=operation, status='completed', executed=True, termination_confirmed=True)))
+        dict(operation_id=operation, status='completed', executed=True, termination_confirmed=True,
+             sidecar=SIDECAR)))
     probe = abandoned(cluster, instance)
     # Created before its UID was recorded: label and area still identify it.
     unrecorded = abandoned(cluster, instance, recorded_uid=None)
@@ -290,3 +291,95 @@ def test_failed_probe_deletion_keeps_the_ownership_record(cluster):
     owners = [json.loads(path.read_bytes()) for path in cluster.path.glob('*.admission')]
     assert [owner['pod_uid'] for owner in owners] == [cluster.pods[0]['metadata']['uid']]
     assert owners[0]['name'] == cluster.pods[0]['metadata']['name']
+
+
+def journaled(cluster, record):
+    path = cluster.path / (record['operation_id'] + '.json')
+    path.write_text(json.dumps(record))
+    return path
+
+
+def pre_cutover_work(cluster):
+    """Work a Runner from before the isolated-profile cutover left behind."""
+    document, journal, legacy, tombstone = (str(uuid.uuid4()) for _ in range(4))
+    session = str(uuid.uuid4())
+    paths = dict(
+        # Finished, but its output is still in the old `collector.py` sidecar.
+        document=journaled(cluster, dict(operation_id=document, profile='document', status='completed',
+                                         executed=True, termination_confirmed=True, output_harvested=False)),
+        # A live Journal evaluation session on the old sidecar.
+        journal=journaled(cluster, dict(operation_id=journal, profile='journal_eval', status='running',
+                                        executed=True, termination_confirmed=False)),
+        # A `/v1/operations` result whose receipt nobody has acknowledged yet.
+        legacy=journaled(cluster, dict(operation_id=legacy, status='completed', executed=True,
+                                       termination_confirmed=True, request={'kind': 'shell'})),
+        # An undelivered-cancel refusal ran nothing and holds nothing.
+        tombstone=journaled(cluster, dict(operation_id=tombstone, status='cancelled', executed=False,
+                                          termination_confirmed=True)),
+    )
+    paths['session'] = cluster.path / ('session-' + session + '.json')
+    paths['session'].write_text(json.dumps(dict(session_id=session, operation_id=journal,
+                                                pod_operation=journal, termination_confirmed=False)))
+    return paths
+
+
+def untouched(cluster):
+    return patch.multiple(Runner, start=Mock(side_effect=AssertionError('pre-cutover work resumed')),
+                          exec_collector=Mock(side_effect=AssertionError('old sidecar called')))
+
+
+def test_startup_refuses_work_until_the_previous_runner_drains_its_operations(cluster):
+    instance = restarted(cluster)
+    cluster.events.clear()
+    probes = len(cluster.pods)
+    paths = pre_cutover_work(cluster)
+    before = {name: path.read_bytes() for name, path in paths.items()}
+    with untouched(cluster):
+        runner = cluster.start()
+    assert not runner.proven and not runner.execution_pods.admitted
+    assert runner.instance == instance
+    error = runner.execution_pods.admission_error
+    assert error.startswith('Drain work from before the isolated-profile cutover')
+    assert sorted(runner.cutover_pending) == sorted(paths[name].name for name in
+                                                    ('document', 'journal', 'legacy', 'session'))
+    # No isolation probe ran, and the journal is exactly as the previous Runner left it,
+    # so rolling back to it can still stop, harvest and acknowledge everything.
+    assert 'exec' not in cluster.events and len(cluster.pods) == probes
+    assert {name: path.read_bytes() for name, path in paths.items()} == before
+    runner.sweep_uncertain_output()
+    assert {name: path.read_bytes() for name, path in paths.items()} == before
+    # The Cell must not be stopped as idle while that work is unfinished.
+    assert runner.activity()['busy']
+
+
+def test_an_interrupted_drain_is_refused_until_stop_and_receipt_complete(cluster):
+    restarted(cluster)
+    paths = pre_cutover_work(cluster)
+
+    def update(name, **changes):
+        record = json.loads(paths[name].read_bytes())
+        paths[name].write_text(json.dumps(record | changes))
+
+    def restart():
+        with untouched(cluster):
+            runner = cluster.start()
+        runner.owner.close()
+        cluster.reads = ['MQ==', 'MQ==']
+        return runner
+
+    # The previous Runner stopped the session and harvested the document, but the
+    # stopped evaluation and the legacy result still wait for their receipts.
+    update('journal', status='cancelled', termination_confirmed=True, output_harvested=True,
+           result_digest='a' * 64)
+    update('session', termination_confirmed=True)
+    update('document', output_harvested=True)
+    runner = restart()
+    assert not runner.proven
+    assert sorted(runner.cutover_pending) == sorted([paths['journal'].name, paths['legacy'].name])
+    update('journal', acknowledged=True)
+    runner = restart()
+    assert sorted(runner.cutover_pending) == [paths['legacy'].name]
+    update('legacy', acknowledged=True)
+    runner = restart()
+    assert runner.proven and runner.cutover_pending == []
+    assert 'exec' in cluster.events

@@ -12,7 +12,7 @@ import time
 import uuid
 from urllib.parse import parse_qs, urlsplit
 
-from runner_journal import Rejected, identity, save
+from runner_journal import SIDECAR, Rejected, identity, save
 
 JOURNAL = 'journal_eval'
 DOCUMENT = 'document'
@@ -280,7 +280,7 @@ def refuse_document(runner, op, body):
     record = dict(operation_id=op, profile=DOCUMENT, digest=refused, refused_intent=refused,
                   wire_digest=None, status='cancelled', request={}, created_at=time.time(),
                   cancel_requested=True, termination_confirmed=True, writer_frozen=False,
-                  stdout='', truncated=False, files=[], error=None, executed=False)
+                  stdout='', truncated=False, files=[], error=None, executed=False, sidecar=SIDECAR)
     record['result_digest'] = result_digest(record)
     save(runner.path(op), record)
     runner.aggregate.track(op, record)
