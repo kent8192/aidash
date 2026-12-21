@@ -541,12 +541,10 @@ pub async fn call_script_tool(
 						.and_where(Expr::col("kind").eq(Expr::value("app")))
 						.and_where(Expr::col("id").eq(Expr::value(bundled.id.as_str())))
 						.and_where(Expr::col("version").eq(Expr::value(bundled.version.as_str())))
-						.and_where(Expr::cust_with_values(
-							"metadata->>'version_id' = $1",
-							[reinhardt::db::backends::QueryValue::String(Some(Box::new(
-								calling_version_id.to_string(),
-							)))],
-						))
+						.and_where(
+							Expr::cust("metadata->>'version_id'")
+								.eq(Expr::value(calling_version_id.to_string())),
+						)
 						.to_string(PostgresQueryBuilder),
 				)
 				.scalar_optional(&mut **access.tx)
@@ -971,7 +969,7 @@ pub async fn generate_with_model(
 		instructions: input.instructions.unwrap_or_default(),
 		context: ModelContext::native_data(&input.input.0),
 		tools: Vec::new(),
-		max_output_tokens,
+		max_output_tokens: Some(max_output_tokens),
 		response_format: input.schema.as_ref().map(|s| s.0.clone()),
 		..Default::default()
 	};

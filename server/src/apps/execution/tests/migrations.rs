@@ -1193,7 +1193,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.collect::<Vec<_>>()
 	};
 	assert_eq!(head("federation"), ["0034_completion_settlement_v2"]);
-	assert_eq!(head("registry"), ["0136_app_kind_and_tools"]);
+	assert_eq!(head("registry"), ["0137_app_kind_state"]);
 	assert_eq!(
 		head("identity"),
 		["0187_merge_cache_placement_and_time_zones"]
@@ -1216,7 +1216,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		194
+		195
 	);
 	let tables = migrations
 		.iter()
@@ -3402,7 +3402,7 @@ async fn preserved_baseline_does_not_generate_table_recreation(
 			.iter()
 			.filter(|migration| migration.state_only)
 			.count(),
-		194
+		195
 	);
 }
 

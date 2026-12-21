@@ -14,7 +14,6 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_POD_DIR = pathlib.Path(__file__).resolve().parent
 if str(APP_POD_DIR) not in sys.path:

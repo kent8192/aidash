@@ -640,6 +640,7 @@ fn serving_dto_for_app(
 	})
 }
 
+#[allow(clippy::too_many_arguments)]
 fn placement_dto(
 	f: &Federation,
 	placement: &StoredPlacement,
@@ -808,7 +809,7 @@ pub async fn list_tenant_apps(
 			.map(|row| (row.app_id.clone(), row))
 			.collect();
 		let marketplace_versions =
-			repository::list_all_app_versions(&mut **access.tx, &tenant).await?;
+			repository::list_all_app_versions(access.tx.native_mut(), &tenant).await?;
 		let placements = repository::list_placements_for_tenant(&mut **access.tx, &tenant).await?;
 		let labels = repository::list_app_preview_labels(access.tx.native_mut(), &tenant).await?;
 		let pinned = repository::list_pinned_ids(&mut **access.tx, &tenant, &viewer).await?;
@@ -1284,7 +1285,7 @@ pub async fn list_placements(
 			.map(|row| (row.app_id.clone(), row))
 			.collect();
 		let marketplace_versions =
-			repository::list_all_app_versions(&mut **access.tx, &tenant).await?;
+			repository::list_all_app_versions(access.tx.native_mut(), &tenant).await?;
 		let mut out = Vec::new();
 		for placement in placements {
 			if !can_view_placement_in_node(

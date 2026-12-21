@@ -281,38 +281,32 @@ impl<B: AppPodBackend> AppPodManager<B> {
 			if state.withdrawn.contains(key) {
 				return Err(Error::Refused(format!("app version {key} is withdrawn")));
 			}
-			if let Some(entry) = state.pods.get_mut(key) {
-				match entry.state {
-					AppPodState::Ready { .. } | AppPodState::Starting { .. } => {
-						if always_on {
-							entry.set_always_on(true);
-						}
-						return Ok((entry.state.clone(), false));
-					}
-					AppPodState::Draining { .. } => {
-						let attempt = state.take_attempt();
-						let effective_always_on = entry.always_on || always_on;
-						entry.attempt = attempt;
-						entry.set_always_on(effective_always_on);
-						entry.state = AppPodState::Starting { started_at: now };
-						state.pending_stops.remove(key);
-						StartDecision {
-							attempt,
-							stop_draining_first: true,
-						}
-					}
-					AppPodState::Stopped | AppPodState::Failed { .. } => {
-						let attempt = state.take_attempt();
-						let effective_always_on = entry.always_on || always_on;
-						entry.attempt = attempt;
-						entry.set_always_on(effective_always_on);
-						entry.state = AppPodState::Starting { started_at: now };
-						state.pending_stops.remove(key);
-						StartDecision {
-							attempt,
-							stop_draining_first: false,
-						}
-					}
+			let existing = state.pods.get(key).map(|entry| {
+				(
+					matches!(
+						entry.state,
+						AppPodState::Ready { .. } | AppPodState::Starting { .. }
+					),
+					matches!(entry.state, AppPodState::Draining { .. }),
+				)
+			});
+			if let Some((true, _)) = existing {
+				let entry = state.pods.get_mut(key).expect("pod entry present");
+				if always_on {
+					entry.set_always_on(true);
+				}
+				return Ok((entry.state.clone(), false));
+			} else if let Some((false, stop_draining_first)) = existing {
+				let attempt = state.take_attempt();
+				let entry = state.pods.get_mut(key).expect("pod entry present");
+				let effective_always_on = entry.always_on || always_on;
+				entry.attempt = attempt;
+				entry.set_always_on(effective_always_on);
+				entry.state = AppPodState::Starting { started_at: now };
+				state.pending_stops.remove(key);
+				StartDecision {
+					attempt,
+					stop_draining_first,
 				}
 			} else {
 				let attempt = state.take_attempt();
@@ -562,14 +556,17 @@ impl<B: AppPodBackend> AppPodManager<B> {
 			}) {
 				state.pending_switches.remove(&app_key);
 			}
-			if let Some(entry) = state.pods.get_mut(&key) {
-				let should_stop = matches!(
+			let should_stop = state.pods.get(&key).map(|entry| {
+				matches!(
 					entry.state,
 					AppPodState::Starting { .. }
 						| AppPodState::Ready { .. }
 						| AppPodState::Draining { .. }
-				);
+				)
+			});
+			if let Some(should_stop) = should_stop {
 				let attempt = state.take_attempt();
+				let entry = state.pods.get_mut(&key).expect("pod entry present");
 				entry.attempt = attempt;
 				entry.state = AppPodState::Stopped;
 				if should_stop { Some(attempt) } else { None }
@@ -627,13 +624,15 @@ impl<B: AppPodBackend> AppPodManager<B> {
 	pub async fn evict(&self, key: &AppPodKey, timeout: Duration, now: Instant) -> Result<bool> {
 		let attempt = {
 			let mut state = self.lock();
-			let Some(entry) = state.pods.get_mut(key) else {
-				return Ok(false);
-			};
-			if !matches!(entry.state, AppPodState::Ready { .. }) {
+			if !state
+				.pods
+				.get(key)
+				.is_some_and(|entry| matches!(entry.state, AppPodState::Ready { .. }))
+			{
 				return Ok(false);
 			}
 			let attempt = state.take_attempt();
+			let entry = state.pods.get_mut(key).expect("pod entry present");
 			entry.attempt = attempt;
 			entry.state = AppPodState::Stopped;
 			attempt

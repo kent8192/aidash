@@ -467,7 +467,7 @@ fn bridge_script(frame_ancestor: &str) -> Option<String> {
 	))
 }
 
-fn sanitize_last_event_id(raw: &str) -> Option<String> {
+pub(super) fn sanitize_last_event_id(raw: &str) -> Option<String> {
 	let trimmed = raw.trim();
 	if trimmed.is_empty()
 		|| trimmed.len() > MAX_LAST_EVENT_ID_BYTES
