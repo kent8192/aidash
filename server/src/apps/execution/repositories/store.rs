@@ -3923,7 +3923,7 @@ impl Store {
 		kind: &str,
 	) -> Result<Run> {
 		let mut tx = self.pool.begin(scope).await?;
-		let (saved, closed) = match self.save_run_in(&mut tx, run, worker, kind).await {
+		let (saved, closed, wakes) = match self.save_run_in(&mut tx, run, worker, kind).await {
 			// The stale response's attempt closes as discarded once the save
 			// that would have accepted it is rolled back.
 			Err(Error::StaleInference) => {
@@ -3934,6 +3934,7 @@ impl Store {
 			result => result?,
 		};
 		tx.commit().await?;
+		wakes.deliver(self);
 		if let Some(wait) = run.recovery.placement.as_ref()
 			&& saved.recovery.placement.is_none()
 		{
@@ -3947,15 +3948,19 @@ impl Store {
 	}
 	/// Lease-fenced Context Projection save. New Context Journal entries are
 	/// appended in the caller's transaction, so the journal never trails it.
-	/// Returns the Inference Attempt outcomes it closed; the caller records them
-	/// as interruptions only after committing.
+	/// Returns the Inference Attempt outcomes it closed and any post-commit
+	/// Card Writer wakes; the caller delivers them only after committing.
 	pub(crate) async fn save_run_in(
 		&self,
 		tx: &mut crate::database::native::Transaction,
 		run: &Run,
 		worker: Uuid,
 		kind: &str,
-	) -> Result<(Run, Vec<aidash_domain::provider::progress::ProgressOutcome>)> {
+	) -> Result<(
+		Run,
+		Vec<aidash_domain::provider::progress::ProgressOutcome>,
+		super::interventions::PostCommitWakes,
+	)> {
 		self.save_run_fenced(tx, run, RunFence::Worker(worker), kind)
 			.await
 	}
@@ -3968,7 +3973,11 @@ impl Store {
 		run: &Run,
 		fence: RunFence,
 		kind: &str,
-	) -> Result<(Run, Vec<aidash_domain::provider::progress::ProgressOutcome>)> {
+	) -> Result<(
+		Run,
+		Vec<aidash_domain::provider::progress::ProgressOutcome>,
+		super::interventions::PostCommitWakes,
+	)> {
 		let worker = match fence {
 			RunFence::Worker(worker) => Some(worker),
 			RunFence::Settle => None,
@@ -3976,6 +3985,7 @@ impl Store {
 		let aidash_domain::run_state::persistence::WorkerSnapshot { pending, causes } =
 			run.worker_snapshot(kind)?;
 		let causes = serde_json::to_value(&causes)?;
+		let mut wakes = super::interventions::PostCommitWakes::empty();
 		if kind == "execution.repeat_paused" {
 			let worker = worker
 				.ok_or_else(|| Error::Invalid("only a worker pauses a repeated Run".into()))?;
@@ -4001,15 +4011,17 @@ impl Store {
 					"worker lease or Run control changed".into(),
 				));
 			}
-			super::interventions::transition(
-				&mut **tx,
-				run.id,
-				aidash_domain::intervention::Recovery::NeedsDecision(
-					aidash_domain::intervention::Kind::RepeatPause,
-				),
-				"",
-			)
-			.await?;
+			wakes.extend(
+				super::interventions::transition(
+					&mut **tx,
+					run.id,
+					aidash_domain::intervention::Recovery::NeedsDecision(
+						aidash_domain::intervention::Kind::RepeatPause,
+					),
+					"",
+				)
+				.await?,
+			);
 		}
 		if kind == "model.completed" {
 			// A response is durable only when every accepted input was present in
@@ -4064,8 +4076,10 @@ impl Store {
 		// poll can continue the Run immediately.
 		let retain_lease = aidash_domain::run_state::persistence::retains_lease(kind);
 		let safe_context = run.context.clone();
+		// A gateway Pause or a Resume can commit after the worker read pending.
+		// Keep the control-owned Egress flag from the locked row in either case.
 		let saved: Run = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = run.phase(); let query_bind_4 = &safe_context; let query_bind_5 = &pending; let query_bind_6 = run.step; let query_bind_7 = &causes; let query_bind_8 = kind != "model.completed"; let query_bind_9 = run.observed_input_seq; aidash_server::database::query_as(&reinhardt::query::Query::update()
-				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_3.as_str()).into()])).value_expr(reinhardt::query::Alias::new("context"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(serde_json::to_value(query_bind_4)?).into()])).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_5.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("step"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_6.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("((?::jsonb - 'unrecorded_calls') || jsonb_strip_nulls(jsonb_build_object('unrecorded_calls', causes->'unrecorded_calls')))".to_owned(), vec![Expr::value(query_bind_7.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("observed_input_seq"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_9.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust(if retain_lease { "lease_owner" } else { "NULL" }))
+				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_3.as_str()).into()])).value_expr(reinhardt::query::Alias::new("context"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(serde_json::to_value(query_bind_4)?).into()])).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(CASE WHEN pending #>> '{recovery,egress_budget_paused}' = 'true' THEN jsonb_set(?::jsonb, '{recovery,egress_budget_paused}', 'true'::jsonb, true) ELSE ?::jsonb #- '{recovery,egress_budget_paused}' END)".to_owned(), vec![Expr::value(query_bind_5.to_owned()).into(),Expr::value(query_bind_5.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("step"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_6.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("((?::jsonb - 'unrecorded_calls') || jsonb_strip_nulls(jsonb_build_object('unrecorded_calls', causes->'unrecorded_calls')))".to_owned(), vec![Expr::value(query_bind_7.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("observed_input_seq"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_9.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust(if retain_lease { "lease_owner" } else { "NULL" }))
 				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
 				.and_where(match query_bind_2 {
 					Some(worker) => Expr::col("lease_owner")
@@ -4093,14 +4107,23 @@ impl Store {
 			crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		}
 		if saved.phase().is_terminal() || saved.control == RunControl::Active {
-			super::interventions::transition(
-				&mut **tx,
-				saved.id,
-				aidash_domain::intervention::Recovery::waiting(&saved.state),
-				"",
-			)
-			.await?;
+			wakes.extend(
+				super::interventions::transition(
+					&mut **tx,
+					saved.id,
+					aidash_domain::intervention::Recovery::waiting(&saved.state),
+					"",
+				)
+				.await?,
+			);
 		}
+		super::interventions::verify_wait_resolver(
+			&mut **tx,
+			&saved,
+			self.deployment.as_str(),
+			self.pool.dashboard_policy().is_some(),
+		)
+		.await?;
 		let mut saved = saved;
 		// A new input can discard a response while its tool waits for capacity.
 		// Thinking uses a fresh response epoch, so those calls cannot resume
@@ -4208,7 +4231,7 @@ impl Store {
 			data,
 		)
 		.await?;
-		Ok((saved, closed))
+		Ok((saved, closed, wakes))
 	}
 	pub async fn release_lease(&self, scope: &TenancyScope, id: Uuid, worker: Uuid) -> Result<()> {
 		let mut tx = self.pool.begin(scope).await?.into_executor().await?;
@@ -4522,7 +4545,7 @@ impl Store {
 			crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		};
 		InferenceUsage::abandon_at_end(tx.as_mut(), run.id).await?;
-		super::interventions::transition(
+		let wakes = super::interventions::transition(
 			&mut *tx,
 			run.id,
 			aidash_domain::intervention::Recovery::Automatic,
@@ -4574,6 +4597,7 @@ impl Store {
 		)
 		.await?;
 		tx.commit().await?;
+		wakes.deliver(self);
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		self.close_plugin_sessions_soon(run.id);
 		Ok(())
@@ -4607,12 +4631,22 @@ impl Store {
 		id: Uuid,
 		action: RunControlAction,
 	) -> Result<RunInspection> {
-		let run = crate::apps::execution::models::subnode_journal::batch::transaction!(
+		let (run, wakes) = crate::apps::execution::models::subnode_journal::batch::transaction!(
 			&self.pool,
 			scope,
-			async |tx| self.control_in(tx, id, action).await,
+			async |tx| {
+				self.control_in_as_with_recompaction_wakes(
+					tx,
+					id,
+					action,
+					ControlSource::Tenant,
+					None,
+				)
+				.await
+			},
 		)
 		.await?;
+		wakes.deliver(self);
 		self.run_control_committed(run.id, run.control);
 		Ok(run)
 	}
@@ -4684,6 +4718,23 @@ impl Store {
 		source: ControlSource,
 		manual_recompaction: Option<Uuid>,
 	) -> Result<RunInspection> {
+		let (run, wakes) = self
+			.control_in_as_with_recompaction_wakes(tx, id, action, source, manual_recompaction)
+			.await?;
+		// Callers owning an outer transaction executor rely on Card Writer's
+		// 5-second sweep when they do not collect PostCommitWakes directly.
+		wakes.defer_to_sweep();
+		Ok(run)
+	}
+
+	async fn control_in_as_with_recompaction_wakes(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		action: RunControlAction,
+		source: ControlSource,
+		manual_recompaction: Option<Uuid>,
+	) -> Result<(RunInspection, super::interventions::PostCommitWakes)> {
 		// A cancelled Conductor Run closes the Work Queues of the teams it
 		// conducts first, taking their Thread locks in the Conductor's order
 		// (Thread before Run) (#1396), applying Stop::Parent effects inside tx.
@@ -4715,14 +4766,14 @@ impl Store {
 			RunControlAction::Resume => (super::subnodes::lock_for_resume(tx, id).await?, None),
 			RunControlAction::Pause => (false, None),
 		};
-		let run = self
+		let (run, wakes) = self
 			.control_one_in_as_with_recompaction(tx, id, action, source, manual_recompaction)
 			.await?;
 		if cascade {
 			self.subnode_control_in(tx, id, action, source, reason)
 				.await?;
 		}
-		Ok(run)
+		Ok((run, wakes))
 	}
 
 	pub(crate) async fn control_one_in_as(
@@ -4732,6 +4783,20 @@ impl Store {
 		action: RunControlAction,
 		source: ControlSource,
 	) -> Result<RunInspection> {
+		let (run, wakes) = self
+			.control_one_in_as_with_wakes(tx, id, action, source)
+			.await?;
+		wakes.defer_to_sweep();
+		Ok(run)
+	}
+
+	pub(crate) async fn control_one_in_as_with_wakes(
+		&self,
+		tx: &mut dyn TransactionExecutor,
+		id: Uuid,
+		action: RunControlAction,
+		source: ControlSource,
+	) -> Result<(RunInspection, super::interventions::PostCommitWakes)> {
 		self.control_one_in_as_with_recompaction(tx, id, action, source, None)
 			.await
 	}
@@ -4743,7 +4808,7 @@ impl Store {
 		action: RunControlAction,
 		source: ControlSource,
 		manual_recompaction: Option<Uuid>,
-	) -> Result<RunInspection> {
+	) -> Result<(RunInspection, super::interventions::PostCommitWakes)> {
 		if manual_recompaction.is_some()
 			&& (action != RunControlAction::Resume || source != ControlSource::Tenant)
 		{
@@ -4807,12 +4872,21 @@ impl Store {
 				ControlSource::Tenant => Kind::ManualPause,
 				ControlSource::System => Kind::BudgetStop,
 			}),
-			RunControlAction::Resume => Recovery::waiting(
-				&aidash_domain::run_state::decode(r.metadata.phase, r.pending.clone())?.0,
-			),
+			RunControlAction::Resume => {
+				let (state, _) =
+					aidash_domain::run_state::decode(r.metadata.phase, r.pending.clone())?;
+				super::interventions::verify_wait_backing(
+					tx,
+					id,
+					&state,
+					r.is_local(self.deployment.as_str()),
+				)
+				.await?;
+				Recovery::waiting(&state)
+			}
 			RunControlAction::Cancel => Recovery::Automatic,
 		};
-		super::interventions::transition(tx, id, decision, "").await?;
+		let wakes = super::interventions::transition(tx, id, decision, "").await?;
 		if action != RunControlAction::Resume {
 			super::outages::detach(tx, id).await?;
 		}
@@ -4883,7 +4957,7 @@ impl Store {
 			},
 		)
 		.await?;
-		Ok(r.inspect())
+		Ok((r.inspect(), wakes))
 	}
 
 	/// Run the cascade in the creator's transaction after locking the creator.
@@ -6695,7 +6769,7 @@ impl Store {
 		let changed = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = serde_json::to_value(aidash_domain::run_state::CurrentWait::paused(reason))?; crate::database::native::query(&reinhardt::query::Query::update()
 				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("pending"), pending).value_expr(reinhardt::query::Alias::new("control"), reinhardt::query::Expr::cust(
 						"CASE WHEN control = 'CANCELLED' THEN control ELSE 'PAUSED' END",
-					)).value_expr(reinhardt::query::Alias::new("control_source"), reinhardt::query::Expr::cust("CASE WHEN control = 'ACTIVE' THEN 'system' ELSE control_source END")).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN control = 'PAUSED' AND (causes->'current_wait'->>'kind') IS DISTINCT FROM 'identity_status' THEN causes ELSE jsonb_set(causes, '{current_wait}', ?::jsonb, true) END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust("NULL"))
+					)).value_expr(reinhardt::query::Alias::new("control_revision"), reinhardt::query::Expr::cust("CASE WHEN control = 'ACTIVE' THEN control_revision + 1 ELSE control_revision END")).value_expr(reinhardt::query::Alias::new("control_source"), reinhardt::query::Expr::cust("CASE WHEN control = 'ACTIVE' THEN 'system' ELSE control_source END")).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("(CASE WHEN control = 'PAUSED' AND (causes->'current_wait'->>'kind') IS DISTINCT FROM 'identity_status' THEN causes ELSE jsonb_set(causes, '{current_wait}', ?::jsonb, true) END)".to_owned(), vec![Expr::value(query_bind_3.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust("NULL"))
 				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
 				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
 				.and_where(crate::apps::execution::models::RunLease::live("task_executions"))
@@ -6713,21 +6787,7 @@ impl Store {
 			let recovery = match kind {
 				Kind::IdentityStatusUnavailable => {
 					let scheduled = self.pool.dashboard_policy().is_some()
-						&& crate::database::native::query_scalar::<Uuid>(
-							&Query::select()
-								.column("run_id")
-								.from("dashboard_execution_origins")
-								.inner_join(
-									"dashboard_identities",
-									Expr::col("identity_id").equals(("dashboard_identities", "id")),
-								)
-								.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-								.and_where(Expr::col("disabled_at").is_null())
-								.to_string(PostgresQueryBuilder),
-						)
-						.scalar_optional(&mut *tx)
-						.await?
-						.is_some();
+						&& super::interventions::refreshable_origin(&mut *tx, run.id).await?;
 					Recovery::identity(kind, scheduled)
 				}
 				Kind::AccountSuspended => Recovery::identity(kind, false),
@@ -6735,7 +6795,7 @@ impl Store {
 			};
 			super::interventions::transition(&mut *tx, run.id, recovery, reason).await?
 		} else {
-			None
+			super::interventions::PostCommitWakes::empty()
 		};
 		crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		super::outages::detach(tx.as_mut(), run.id).await?;
@@ -6769,9 +6829,7 @@ impl Store {
 		)
 		.await?;
 		tx.commit().await?;
-		if let Some((tenant, card)) = wake {
-			super::settle::wake_interventions(self, TenancyScope::tenant(&tenant)?, card);
-		}
+		wake.deliver(self);
 		crate::apps::execution::repositories::inference::record_interruptions(&closed);
 		Ok(())
 	}

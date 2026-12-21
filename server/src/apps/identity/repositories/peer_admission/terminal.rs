@@ -235,7 +235,7 @@ async fn project(
 			.lock(LockType::Update)
 			.to_string(PostgresQueryBuilder),
 	)
-	.fetch_optional(tx)
+	.fetch_optional(&mut *tx)
 	.await?;
 	let (
 		phase,
@@ -245,6 +245,7 @@ async fn project(
 		summary_exhaustion,
 		causes,
 		declinable_call,
+		wait,
 	) = if let Some(raw) = raw {
 		let state: State = Record {
 			cancelled: record.cancelled,
@@ -263,6 +264,11 @@ async fn project(
 			return Err(blocked());
 		}
 		let run = raw.inspect();
+		// Only cancellation delivery and terminal Runs can be projected here.
+		if !run.phase().is_terminal() && run.control != aidash_domain::RunControl::Cancelled {
+			return Err(blocked());
+		}
+		let wait = project_wait(tx, &run, false).await?;
 		let summary_exhaustion = (run.control == aidash_domain::RunControl::Paused
 			&& !run.phase().is_terminal())
 		.then_some(run.recovery.as_ref())
@@ -280,6 +286,7 @@ async fn project(
 			summary_exhaustion,
 			run.causes.redact(REMOTE_WAIT_SENTENCE),
 			run.declinable_call.clone(),
+			wait,
 		)
 	} else if record.cancelled {
 		(
@@ -290,11 +297,14 @@ async fn project(
 			None,
 			Default::default(),
 			None,
+			PeerWait::default(),
 		)
 	} else {
 		return Err(blocked());
 	};
 	Ok(Activation {
+		wait_resolver: wait.wait_resolver,
+		intervention: wait.intervention,
 		grant_id: record.grant_id,
 		admission_id: record.id,
 		run_id: record.id,

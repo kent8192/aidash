@@ -463,7 +463,8 @@ pub(crate) async fn restart(
 		aidash_domain::intervention::Recovery::Automatic,
 		"",
 	)
-	.await?;
+	.await?
+	.defer_to_sweep();
 	run.step = next;
 	run.revision += 1;
 	run.control = aidash_domain::RunControl::Active;

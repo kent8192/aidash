@@ -257,7 +257,7 @@ impl ResumeState {
 	}
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, schemars::JsonSchema)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FailureTarget {
 	Failed,
@@ -592,6 +592,9 @@ impl HomePollBackoff {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryState {
+	/// Only an Egress hard limit stops background traffic during a pause.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub egress_budget_paused: bool,
 	/// No change to the Run phase or its admitted Queue slot.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub placement: Option<PlacementWait>,
@@ -898,7 +901,16 @@ pub fn encode(state: &RunState, recovery: &RecoveryState) -> Result<Value> {
 		requires: StateRequirements::of(state, recovery),
 	})?)
 }
-pub fn decode(phase: RunPhase, mut pending: Value) -> Result<(RunState, RecoveryState)> {
+pub fn decode(phase: RunPhase, pending: Value) -> Result<(RunState, RecoveryState)> {
+	let (state, recovery, _) = decode_with_deletion(phase, pending)?;
+	Ok((state, recovery))
+}
+
+/// Decode the Tenant Deletion owner alongside the worker continuation.
+pub fn decode_with_deletion(
+	phase: RunPhase,
+	mut pending: Value,
+) -> Result<(RunState, RecoveryState, Option<Uuid>)> {
 	// Older persisted Runs carry a boolean instead of the recovery counter.
 	if let Some(recovery) = pending.get_mut("recovery").and_then(Value::as_object_mut)
 		&& let Some(Value::Bool(recovered)) = recovery.get("lease_recovered")
@@ -965,7 +977,7 @@ pub fn decode(phase: RunPhase, mut pending: Value) -> Result<(RunState, Recovery
 			"stored capability requirement does not cover the state".into(),
 		));
 	}
-	Ok((state, pending.recovery))
+	Ok((state, pending.recovery, pending.tenant_deletion))
 }
 impl Run {
 	/// Whether the Run's Home is its own executing Node in `deployment`.
@@ -1076,3 +1088,8 @@ impl Run {
 }
 
 pub mod persistence;
+pub mod resolver;
+pub use resolver::{
+	ActivationWatchKind, AllowanceWait, HumanWaitKind, IdentityAutoRecoveryKind, PauseOwner,
+	RunActivity, RunControlState, TimerWaitKind, WaitResolver, WaitResolverSummary,
+};

@@ -12,7 +12,7 @@ pub enum State {
 	Superseded,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "InterventionKind")]
 pub enum Kind {
@@ -43,7 +43,7 @@ impl From<Failure> for Kind {
 	}
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "InterventionProtection")]
 pub enum Protection {
@@ -63,7 +63,7 @@ impl Protection {
 	}
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "InterventionResolver")]
 pub enum Resolver {

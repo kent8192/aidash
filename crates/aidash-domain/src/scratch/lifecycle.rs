@@ -15,6 +15,7 @@
 pub mod layer;
 pub mod observation;
 pub mod pod;
+pub mod resolver;
 
 pub use layer::{
 	Checkpoint, CheckpointState, Layer, LayerState, Outcome, Purpose, SAVE_ATTEMPTS, Storage,
@@ -22,6 +23,9 @@ pub use layer::{
 };
 pub use observation::{CheckpointKey, Observation, ObservationKind, PodEndReason};
 pub use pod::{Incarnation, Pod, PodState};
+pub use resolver::{
+	LayerWaitResolver, PodActivity, PodWaitResolver, SlotActivity, SlotWaitResolver,
+};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -330,7 +334,7 @@ pub fn next(slot: &Slot, event: &Event, now: DateTime<Utc>) -> Result<Step, Refu
 	{
 		for copy in &mut run.slot.checkpoints {
 			if copy.requested && !matches!(copy.key, CheckpointKey::Final(_)) {
-				copy.request(now);
+				copy.request(now, run.slot.layer.task_generation);
 				run.commands.push(Command::TakeSnapshot {
 					checkpoint: copy.key,
 					task_generation: run.slot.layer.task_generation,
@@ -641,7 +645,7 @@ impl Run {
 			return;
 		}
 		let mut checkpoint = Checkpoint::pending(key);
-		checkpoint.request(self.now);
+		checkpoint.request(self.now, self.slot.layer.task_generation);
 		self.slot.checkpoints.push(checkpoint);
 		self.commands.push(Command::TakeSnapshot {
 			checkpoint: key,
@@ -748,7 +752,7 @@ impl Run {
 				continue;
 			}
 			if has_volume {
-				checkpoint.request(now);
+				checkpoint.request(now, task_generation);
 				requests.push(Command::TakeSnapshot {
 					checkpoint: checkpoint.key,
 					task_generation,
@@ -934,7 +938,7 @@ impl Run {
 				CheckpointState::Pending | CheckpointState::Lost
 					if !checkpoint.requested && due =>
 				{
-					checkpoint.request(now);
+					checkpoint.request(now, task_generation);
 					self.commands.push(Command::TakeSnapshot {
 						checkpoint: key,
 						task_generation,

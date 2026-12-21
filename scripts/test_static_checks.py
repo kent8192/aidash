@@ -1608,6 +1608,55 @@ class InterventionTests(unittest.TestCase):
                 self.assertTrue(static_checks.check_interventions(tree.root))
 
 
+class WaitResolverTests(unittest.TestCase):
+    def test_direct_pause_revision_is_checked_per_statement(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        pause = 'Query::update().table("task_executions").value("control", "PAUSED")'
+        tree.write(
+            "server/src/apps/identity/models/dashboard_execution_origins.rs",
+            pause + '.value("control_revision", 1);\n'
+            + pause + '.value_expr("control_revision", Expr::cust("control_revision + 1"));\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/store.rs",
+            """Query::update().table("task_executions").value_expr("control",
+                Expr::cust("CASE WHEN active THEN 'PAUSED' ELSE control END"));""",
+        )
+        tree.write("server/src/apps/identity/repositories/tenant_deletions.rs", pause + ";")
+        tree.commit()
+        errors = static_checks.check_wait_resolvers(tree.root)
+        self.assertEqual(len(errors), 2, errors)
+        for path in ("store.rs", "dashboard_execution_origins.rs"):
+            self.assertTrue(any(path in e and "control_revision" in e for e in errors), errors)
+
+
+    def test_forbids_diagnostic_detail_gates_and_unauthorized_paused_writes(self):
+        tree = Tree()
+        self.addCleanup(tree.cleanup)
+        tree.write(
+            "server/src/apps/execution/repositories/scope_egress/accounting.rs",
+            'let q = "causes->\'current_wait\'->>\'detail\' = ?";\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/rogue.rs",
+            'Query::update().table("task_executions").value("control", "PAUSED");\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/store.rs",
+            'Query::update().table("task_executions").value("control", "PAUSED");\n',
+        )
+        tree.write(
+            "server/src/apps/execution/repositories/reader.rs",
+            'Query::select().from("task_executions").and_where(Expr::col("control").eq(Expr::value("PAUSED")));\n',
+        )
+        tree.commit()
+        errors = static_checks.check_wait_resolvers(tree.root)
+        self.assertEqual(len(errors), 3, errors)
+        self.assertTrue(any("current_wait.detail" in e and "accounting.rs" in e for e in errors), errors)
+        self.assertTrue(any("unauthorized direct PAUSED write" in e and "rogue.rs" in e for e in errors), errors)
+
+
 class CommandTests(unittest.TestCase):
     def test_the_repository_passes_every_check(self):
         self.assertEqual(static_checks.main(["all", "--root", str(ROOT)]), 0)

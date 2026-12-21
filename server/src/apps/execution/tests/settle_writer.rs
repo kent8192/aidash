@@ -839,6 +839,186 @@ async fn intervention_admission_retries_then_hands_over_once(
 	assert_eq!(notices[0].matches("manual_pause").count(), 2);
 }
 
+impl Readers {
+	async fn persisted_run(&self, id: Uuid) -> serde_json::Value {
+		sqlx::query_scalar("SELECT to_jsonb(r) FROM task_executions r WHERE id=$1")
+			.bind(id)
+			.fetch_one(self.store.pool.fixture_driver())
+			.await
+			.unwrap()
+	}
+
+	async fn rejected_wait(
+		&self,
+		run: &crate::domain::Run,
+		worker: Uuid,
+		event: &str,
+		expected: &str,
+	) {
+		let before = self.persisted_run(run.id).await;
+		let result = self.store.save_run(&self.scope, run, worker, event).await;
+		assert!(
+			matches!(&result,Err(crate::Error::Conflict(message)) if message.contains(expected)),
+			"expected {expected} conflict, got {result:?}"
+		);
+		assert_eq!(self.persisted_run(run.id).await, before);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn worker_finishes_after_human_pause_and_resolves_intervention(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::run_state::{RunState, TerminalState};
+	let rig = Readers::new(database, 1).await;
+	let (mut run, worker) = rig.readers[0].clone();
+	// The worker holds its pre-Pause snapshot and lease while human control commits.
+	rig.store
+		.control(&rig.scope, run.id, aidash_domain::RunControlAction::Pause)
+		.await
+		.unwrap();
+	assert_eq!(rig.persisted_run(run.id).await["control"], "PAUSED");
+	run.state = RunState::Completed(TerminalState {});
+	rig.store
+		.save_run(&rig.scope, &run, worker, "execution.completed")
+		.await
+		.unwrap();
+	assert_eq!(rig.persisted_run(run.id).await["phase"], "COMPLETED");
+	let states: Vec<String> =
+		sqlx::query_scalar("SELECT state FROM run_interventions WHERE run_id=$1")
+			.bind(run.id)
+			.fetch_all(rig.store.pool.fixture_driver())
+			.await
+			.unwrap();
+	assert_eq!(states, vec!["resolved"]);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn pause_cannot_hide_a_missing_human_request(#[future(awt)] database: DatabaseFixture) {
+	use aidash_domain::run_state::{ResumeState, RunState, WaitingState};
+	let rig = Readers::new(database, 1).await;
+	let (mut run, worker) = rig.readers[0].clone();
+	rig.store
+		.control(&rig.scope, run.id, aidash_domain::RunControlAction::Pause)
+		.await
+		.unwrap();
+	assert_eq!(rig.persisted_run(run.id).await["control"], "PAUSED");
+	run.state = RunState::Waiting(Box::new(WaitingState::Human {
+		request_id: Uuid::new_v4(),
+		answer_by: None,
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	rig.rejected_wait(&run, worker, "execution.waiting", "HumanRequest")
+		.await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn capability_approval_must_belong_to_the_waiting_run(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::run_state::{ApprovalRef, RunState, ToolCallState, WaitingState};
+	let rig = Readers::new(database, 2).await;
+	let (mut run, worker) = rig.readers[0].clone();
+	let approval_id = Uuid::new_v4();
+	let pool = rig.store.pool.fixture_driver();
+	sqlx::query("INSERT INTO core_records (id,tenant,owner,kind,state,revision,data) VALUES ($1,'acme','alice',$2,'approved',1,$3)").bind(approval_id).bind(aidash_application::capabilities::approvals::KINDS[0]).bind(json!({"run_id":rig.readers[1].0.id})).execute(pool).await.unwrap();
+	run.state = RunState::Waiting(Box::new(WaitingState::Approval {
+		approval: ApprovalRef::Capability { approval_id },
+		resume: Box::new(ToolCallState::default()),
+	}));
+	rig.rejected_wait(
+		&run,
+		worker,
+		"execution.waiting_for_approval",
+		"CapabilityApproval",
+	)
+	.await;
+	sqlx::query("UPDATE core_records SET data=$2 WHERE id=$1")
+		.bind(approval_id)
+		.bind(json!({"run_id":run.id}))
+		.execute(pool)
+		.await
+		.unwrap();
+	rig.store
+		.save_run(&rig.scope, &run, worker, "execution.waiting_for_approval")
+		.await
+		.expect("matching decided approval");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn save_run_enforces_atomic_wait_resolver_backing_rows(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::run_state::{
+		ApprovalRef, ResumeState, RunState, ToolCallState, WaitingState,
+	};
+
+	let rig = Readers::new(database, 2).await;
+	let (reader, worker) = &rig.readers[0];
+	let mut missing_human = reader.clone();
+	missing_human.state = RunState::Waiting(Box::new(WaitingState::Human {
+		request_id: Uuid::new_v4(),
+		answer_by: None,
+		resume: ResumeState::Ready(Default::default()),
+	}));
+	rig.rejected_wait(&missing_human, *worker, "execution.waiting", "HumanRequest")
+		.await;
+
+	let mut missing_approval = reader.clone();
+	missing_approval.state = RunState::Waiting(Box::new(WaitingState::Approval {
+		approval: ApprovalRef::Capability {
+			approval_id: Uuid::new_v4(),
+		},
+		resume: Box::new(ToolCallState::default()),
+	}));
+	rig.rejected_wait(
+		&missing_approval,
+		*worker,
+		"execution.waiting_for_approval",
+		"CapabilityApproval",
+	)
+	.await;
+
+	let mut missing_operation = reader.clone();
+	missing_operation.state = RunState::Waiting(Box::new(WaitingState::Operation {
+		operation_id: Uuid::new_v4(),
+		wake_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+		resume: Box::new(ToolCallState::default()),
+	}));
+	rig.rejected_wait(
+		&missing_operation,
+		*worker,
+		"execution.waiting_for_operation",
+		"Operation",
+	)
+	.await;
+
+	let (reader2, worker2) = &rig.readers[1];
+	let mut allowance = reader2.clone();
+	allowance.state = RunState::Waiting(Box::new(WaitingState::ExternalAgentAllowance {
+		resets_at: None,
+		resume: Box::new(ToolCallState::default()),
+	}));
+	rig.store
+		.save_run(
+			&rig.scope,
+			&allowance,
+			*worker2,
+			"execution.waiting_for_external_agent_allowance",
+		)
+		.await
+		.expect("ExternalAgentAllowance(None) opens its Intervention atomically");
+	let restarted = store(&rig.database).await;
+	settle::drain(&restarted, &rig.scope, rig.card).await;
+	let notices = rig.notices().await;
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].contains("external_agent_allowance"));
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database: DatabaseFixture) {

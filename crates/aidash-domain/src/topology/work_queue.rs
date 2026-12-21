@@ -3,6 +3,12 @@
 //! concurrency and Shared Outage contracts (ADR 0193).
 pub mod delivery;
 pub mod execution;
+pub mod resolver;
+
+pub use resolver::{
+	ItemActivity, ItemWaitResolver, ParticipantActivity, ParticipantWaitResolver,
+	QueueAdmissionWait,
+};
 
 use super::{QueueItemInput, QueueItemSpec};
 use chrono::{DateTime, Utc};
@@ -795,22 +801,7 @@ impl WorkQueueState {
 	}
 
 	pub(super) fn available_slots(&self, admission: DispatchAdmission) -> usize {
-		if self.stopped
-			|| self.circuit_breaker.tripped
-			|| self.sign_in_hold.is_some()
-			|| self.outage_hold.is_some()
-			|| admission.budget_refused
-			|| admission.capacity_waiting
-			|| self
-				.scaler
-				.dispatch_hold_until
-				.is_some_and(|until| admission.now < until)
-		{
-			return 0;
-		}
-		let limit = self.scaler.effective_limit() as usize;
-		let running = self.running_count();
-		limit.saturating_sub(running)
+		self.dispatch_slots(admission).unwrap_or_default()
 	}
 
 	fn take_pending(&mut self, admission: DispatchAdmission, maximum: usize) -> Vec<String> {

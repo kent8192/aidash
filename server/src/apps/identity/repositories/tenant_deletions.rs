@@ -369,7 +369,8 @@ async fn cancel_stopped_runs(
 			aidash_domain::intervention::Recovery::Automatic,
 			"",
 		)
-		.await?;
+		.await?
+		.defer_to_sweep();
 		crate::apps::execution::models::HumanRequest::close_for_run(tx, run).await?;
 	}
 	Ok(())

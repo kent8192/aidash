@@ -777,9 +777,12 @@ async fn step(
 	} else {
 		"execution.completed"
 	};
-	let (saved, closed) = store
+	let (saved, closed, wakes) = store
 		.save_run_fenced(tx, &run, RunFence::Settle, kind)
 		.await?;
+	// Card Writer is already running on this Card; any resolution notice is
+	// picked up on the Card Writer's next intervention turn.
+	wakes.defer_to_sweep();
 	forget(tx, request.run_id).await?;
 	Ok(Step::Done(
 		thread,
@@ -915,9 +918,10 @@ async fn abandon_request(
 			run.causes.terminal_cause = Some(TerminalCause::new(TerminalKind::SettleFailed));
 			run.causes.current_wait = None;
 			run.context.goal_transcript = None;
-			let (saved, closed) = store
+			let (saved, closed, wakes) = store
 				.save_run_fenced(tx, &run, RunFence::Settle, "execution.failed")
 				.await?;
+			wakes.defer_to_sweep();
 			Ok(Some(Ended {
 				before,
 				saved,
