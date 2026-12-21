@@ -125,6 +125,10 @@ ADDITIONS = {
     ("POST", "/api/duties/{id}/events/{event}/redeliver"): ("duty-event-redeliver", "server/src/apps/workspaces/views/duty_events.rs"),
     ("POST", "/api/app"): ("app-graphql", "server/src/apps/collections/graphql.rs"),
     ("GET", "/api/app/drive/content"): ("app-drive-content", "server/src/apps/collections/drive_content.rs"),
+    ("GET", "/api/registry/{id}/{version}/script/effects"): ("script-tool-effects", "registry/script_tools"),
+    ("GET", "/api/registry/{id}/{version}/script/tests"): ("script-tool-tests", "registry/script_tools"),
+    ("GET", "/api/registry/{id}/{version}/script/invocations"): ("script-tool-invocations", "registry/script_tools"),
+    ("POST", "/api/registry/{id}/{version}/script/try"): ("script-tool-try", "registry/script_tools"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.
