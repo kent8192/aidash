@@ -4225,15 +4225,6 @@ impl Store {
 			.ok()
 			.and_then(|saved| saved.context.task_outcome)
 			.filter(|declared| declared.outcome == aidash_domain::goal::TaskOutcome::CouldNot);
-		let mut causes = saved.causes.clone();
-		if let Some(could_not) =
-			aidash_domain::run_state::TerminalCause::declared(declared.as_ref())
-		{
-			causes.end(could_not);
-		}
-		causes.end(aidash_domain::run_state::TerminalCause::new(
-			aidash_domain::run_state::TerminalKind::Cancelled,
-		));
 		let phase = if let Some((card, task)) = local {
 			let mut phase = match task.status {
 				crate::domain::TaskStatus::Completed => "COMPLETED",
@@ -4309,6 +4300,21 @@ impl Store {
 			"CANCELLED"
 		};
 
+		use aidash_domain::run_state::{TerminalCause, TerminalKind};
+		let mut causes = saved.causes.clone();
+		causes.current_wait = None;
+		if phase != "COMPLETED" {
+			let fallback = if phase == "FAILED" {
+				TerminalKind::HarnessFailure
+			} else {
+				TerminalKind::Cancelled
+			};
+			causes.end(
+				TerminalCause::declared(declared.as_ref())
+					.unwrap_or_else(|| TerminalCause::new(fallback)),
+			);
+		}
+
 		{
 			let query_bind_1 = run.id;
 			let query_bind_2 = worker;
@@ -4316,7 +4322,7 @@ impl Store {
 			let query_bind_4 = crate::domain::run_state::encode(
 				&match phase {
 					"COMPLETED" => RunState::Completed(TerminalState {}),
-					"FAILED" if declared.is_some() => RunState::Failed(TerminalState {}),
+					"FAILED" => RunState::Failed(TerminalState {}),
 					_ => RunState::Cancelled(TerminalState {}),
 				},
 				&RecoveryState::default(),
