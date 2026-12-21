@@ -34,15 +34,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-fn queue_topology_doc(item_count: usize) -> serde_json::Value {
-	let items: Vec<_> = (1..=item_count)
-		.map(|i| {
-			json!({
-				"item_id": format!("item-{i}"),
-				"instruction": format!("Process item {i}")
-			})
-		})
-		.collect();
+fn queue_topology_doc(_item_count: usize) -> serde_json::Value {
 	json!({
 		"participants": [
 			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits queue items"},
@@ -56,7 +48,6 @@ fn queue_topology_doc(item_count: usize) -> serde_json::Value {
 		"load_balancing": [{
 			"queue": "ocr",
 			"members": ["worker"],
-			"source": {"items": items},
 			"completion_criteria": "All items settled",
 			"why": "PR 4 reporting test"
 		}],
@@ -71,16 +62,18 @@ async fn set_task_status(
 	task_id: Uuid,
 	status: TaskStatus,
 ) {
-	native::query(
-		&Query::update()
-			.table(Alias::new("tasks"))
-			.value(Alias::new("status"), status.as_str())
-			.and_where(Expr::col("id").eq(Expr::value(task_id)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.execute(&mut **tx)
-	.await
-	.unwrap();
+	let mut update = Query::update();
+	update
+		.table(Alias::new("tasks"))
+		.value(Alias::new("status"), status.as_str())
+		.and_where(Expr::col("id").eq(Expr::value(task_id)));
+	if matches!(status, TaskStatus::Claimed | TaskStatus::Running) {
+		update.value(Alias::new("owner"), "alice");
+	}
+	native::query(&update.to_string(PostgresQueryBuilder))
+		.execute(&mut **tx)
+		.await
+		.unwrap();
 }
 
 async fn seed_child_task(
