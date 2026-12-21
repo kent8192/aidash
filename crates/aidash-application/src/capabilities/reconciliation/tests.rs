@@ -28,9 +28,9 @@ struct Trace {
 	calls: Vec<String>,
 	saved: Vec<Snapshot>,
 	events: Vec<Value>,
-
 	external_history: Vec<(Uuid, Uuid, Vec<Value>)>,
 	commit: bool,
+	scopes: usize,
 	failure: Option<(String, bool)>,
 	/// Request bodies sent to the runner.
 	bodies: Vec<Value>,
@@ -41,7 +41,10 @@ struct Trace {
 }
 #[derive(Clone)]
 struct Repository(Arc<Mutex<Trace>>);
-struct Scope(Repository);
+struct Scope {
+	repository: Repository,
+	pending: Option<Snapshot>,
+}
 #[fixture]
 fn repository() -> Repository {
 	Repository(Arc::new(Mutex::new(Trace {
@@ -106,7 +109,7 @@ fn repository() -> Repository {
 			python: true,
 			..Default::default()
 		},
-		health: json!({"instance":"runner"}),
+		health: json!({"instance":"runner","protocol":"aidash-runner/1","verified":true,"image":"image","runtime_class":"runsc","probe":{"resources":{"cpu":1,"memory_bytes":100,"swap_bytes":0,"processes":20,"working_bytes":200,"temporary_bytes":300}}}),
 		observed: json!({"status":"running","stdout":""}),
 		download: Value::Null,
 		files: vec![],
@@ -114,9 +117,9 @@ fn repository() -> Repository {
 		calls: vec![],
 		saved: vec![],
 		events: vec![],
-
 		external_history: vec![],
 		commit: false,
+		scopes: 0,
 		failure: None,
 		bodies: vec![],
 		claude_auth_mode: aidash_domain::external_agent::ClaudeAuthMode::SubscriptionOAuth,
@@ -144,11 +147,28 @@ impl Repository {
 }
 impl Drop for Scope {
 	fn drop(&mut self) {
-		self.0.0.lock().unwrap().calls.push("drop".into());
+		let mut trace = self.repository.0.lock().unwrap();
+		trace.scopes -= 1;
+		trace.calls.push("drop".into());
 	}
 }
 #[async_trait]
 impl OperationReconciliationRepository for Repository {
+	fn health_profile(
+		&self,
+	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
+		Ok(
+			aidash_domain::capabilities::operations::runner::HealthProfile {
+				image: "image".into(),
+				runtime_class: "runsc".into(),
+				cpu: 1,
+				memory_bytes: 100,
+				processes: 20,
+				working_bytes: 200,
+				temporary_bytes: 300,
+			},
+		)
+	}
 	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
 		assert_eq!(id, Uuid::from_u128(1));
 		self.call("snapshot")?;
@@ -156,64 +176,49 @@ impl OperationReconciliationRepository for Repository {
 	}
 	async fn begin(&self, _: &Snapshot) -> Result<Box<dyn OperationReconciliationScope + '_>> {
 		self.call("begin")?;
-		Ok(Box::new(Scope(self.clone())))
+		self.0.lock().unwrap().scopes += 1;
+		Ok(Box::new(Scope {
+			repository: self.clone(),
+			pending: None,
+		}))
 	}
 	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()> {
 		assert_eq!(snapshot.id, Uuid::from_u128(1));
 		assert_eq!(snapshot.area_id, Uuid::from_u128(2));
 		self.call("withdraw")
 	}
+	async fn read_external_material(
+		&self,
+		_: &Snapshot,
+		_material: &crate::external_agent::ResolvedMaterial,
+		_offset: u64,
+	) -> Result<Vec<u8>> {
+		assert_eq!(
+			self.0.lock().unwrap().scopes,
+			0,
+			"read_external_material called while scope is open"
+		);
+		Ok(b"wrong version".to_vec())
+	}
 }
 #[async_trait]
-impl OperationReconciliationScope for Scope {
-	fn limits(&self) -> Limits {
-		self.0.0.lock().unwrap().limits
-	}
-	fn timeout_ceiling(&self, _: &str) -> Option<u64> {
-		self.0.0.lock().unwrap().timeout_ceiling
-	}
-	async fn load(&mut self, _: Uuid, run: Uuid) -> Result<Loaded> {
-		assert_eq!(run, Uuid::from_u128(3));
-		self.0.call("load")?;
-		let trace = self.0.0.lock().unwrap();
-		Ok(Loaded {
-			run: trace.run.clone(),
-			area: trace.area.clone(),
-			operation: trace.operation.clone(),
-		})
-	}
-	async fn configuration(&mut self) -> Result<CoreCapabilities> {
-		self.0.call("configuration")?;
-		Ok(self.0.0.lock().unwrap().capabilities.clone())
-	}
-	async fn require_builtin(&mut self, kind: &str) -> Result<()> {
-		self.0.call(&format!("require:{kind}"))
-	}
-	async fn set_area(&mut self, state: &str) -> Result<()> {
-		self.0.call(&format!("area:{state}"))
-	}
-	async fn persist(&mut self, operation: &Snapshot) -> Result<()> {
-		self.0.call("persist")?;
-		self.0.0.lock().unwrap().saved.push(operation.clone());
-		Ok(())
-	}
-	async fn health(&mut self, cancelling: bool, python: bool) -> Result<Value> {
-		self.0.call(&format!("health:{cancelling}:{python}"))?;
-		Ok(self.0.0.lock().unwrap().health.clone())
-	}
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		self.0.call(&format!("request:{method}:{path}"))?;
+impl RunnerTransport for Repository {
+	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+		assert_eq!(
+			self.0.lock().unwrap().scopes,
+			0,
+			"Runner called while OperationReconciliationScope is open"
+		);
+		self.call(&format!("request:{method}:{path}"))?;
 		// Tests that set no download read the `abc` output chunk.
-		if method == "GET"
-			&& path.contains("/files/")
-			&& self.0.0.lock().unwrap().download.is_null()
+		if method == "GET" && path.contains("/files/") && self.0.lock().unwrap().download.is_null()
 		{
 			return Ok(
 				json!({"data":STANDARD.encode("abc"),"offset":0,"size":3,"digest":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}),
 			);
 		}
-		let mut trace = self.0.0.lock().unwrap();
-		trace.bodies.extend(body);
+		let mut trace = self.0.lock().unwrap();
+		trace.bodies.extend(body.cloned());
 		if path == "/v1/health" {
 			return Ok(trace.health.clone());
 		}
@@ -242,17 +247,57 @@ impl OperationReconciliationScope for Scope {
 		}
 		Ok(trace.observed.clone())
 	}
+}
+#[async_trait]
+impl OperationReconciliationScope for Scope {
+	fn limits(&self) -> Limits {
+		self.repository.0.lock().unwrap().limits
+	}
+	fn timeout_ceiling(&self, _: &str) -> Option<u64> {
+		self.repository.0.lock().unwrap().timeout_ceiling
+	}
+	async fn load(&mut self, _: Uuid, run: Uuid) -> Result<Loaded> {
+		assert_eq!(run, Uuid::from_u128(3));
+		self.repository.call("load")?;
+		let trace = self.repository.0.lock().unwrap();
+		Ok(Loaded {
+			run: trace.run.clone(),
+			area: trace.area.clone(),
+			operation: trace.operation.clone(),
+		})
+	}
+	async fn configuration(&mut self) -> Result<CoreCapabilities> {
+		self.repository.call("configuration")?;
+		Ok(self.repository.0.lock().unwrap().capabilities.clone())
+	}
+	async fn require_builtin(&mut self, kind: &str) -> Result<()> {
+		self.repository.call(&format!("require:{kind}"))
+	}
+	async fn set_area(&mut self, state: &str) -> Result<()> {
+		self.repository.call(&format!("area:{state}"))
+	}
+	async fn persist(&mut self, operation: &Snapshot) -> Result<()> {
+		self.repository.call("persist")?;
+		self.repository
+			.0
+			.lock()
+			.unwrap()
+			.saved
+			.push(operation.clone());
+		self.pending = Some(operation.clone());
+		Ok(())
+	}
 	async fn dispatch_files(&mut self, _: &Snapshot) -> Result<Vec<MountedFile>> {
-		self.0.call("dispatch_files")?;
-		Ok(self.0.0.lock().unwrap().files.clone())
+		self.repository.call("dispatch_files")?;
+		Ok(self.repository.0.lock().unwrap().files.clone())
 	}
 	async fn upload_files(&mut self, _: &Snapshot) -> Result<Vec<MountedFile>> {
-		self.0.call("upload_files")?;
-		Ok(self.0.0.lock().unwrap().files.clone())
+		self.repository.call("upload_files")?;
+		Ok(self.repository.0.lock().unwrap().files.clone())
 	}
 	async fn read_chunk(&mut self, _: &MountedFile, _: u64) -> Result<Vec<u8>> {
-		self.0.call("read_chunk")?;
-		let mut trace = self.0.0.lock().unwrap();
+		self.repository.call("read_chunk")?;
+		let mut trace = self.repository.0.lock().unwrap();
 		Ok(if trace.chunks.is_empty() {
 			vec![]
 		} else {
@@ -265,21 +310,14 @@ impl OperationReconciliationScope for Scope {
 		exchange: Uuid,
 		records: Vec<Value>,
 	) -> Result<()> {
-		self.0.call("external_history")?;
-		self.0
+		self.repository.call("external_history")?;
+		self.repository
 			.0
 			.lock()
 			.unwrap()
 			.external_history
 			.push((run, exchange, records));
 		Ok(())
-	}
-	async fn read_external_material(
-		&mut self,
-		_material: &crate::external_agent::ResolvedMaterial,
-		_offset: u64,
-	) -> Result<Vec<u8>> {
-		Ok(b"wrong version".to_vec())
 	}
 	async fn open_external_agent_sign_in(
 		&mut self,
@@ -289,16 +327,16 @@ impl OperationReconciliationScope for Scope {
 	) -> Result<Uuid> {
 		assert_eq!(operation, Uuid::from_u128(1));
 		assert_eq!(harness, "codex");
-		self.0.call("open_external_agent_sign_in")?;
+		self.repository.call("open_external_agent_sign_in")?;
 		Ok(Uuid::from_u128(88))
 	}
 	async fn close_external_agent_sign_in(&mut self, request: Uuid, done: bool) -> Result<()> {
 		assert_eq!(request, Uuid::from_u128(88));
 		assert!(done);
-		self.0.call("close_external_agent_sign_in")
+		self.repository.call("close_external_agent_sign_in")
 	}
 	fn external_agent_claude_auth_mode(&self) -> aidash_domain::external_agent::ClaudeAuthMode {
-		self.0.0.lock().unwrap().claude_auth_mode
+		self.repository.0.lock().unwrap().claude_auth_mode
 	}
 	fn external_agent_permission_wait_seconds(&self) -> Option<u64> {
 		Some(86_400)
@@ -307,7 +345,7 @@ impl OperationReconciliationScope for Scope {
 		&mut self,
 		request: crate::ports::capabilities::reconciliation::ExternalAgentPermission,
 	) -> Result<crate::ports::capabilities::reconciliation::PermissionVerdict> {
-		let mut trace = self.0.0.lock().unwrap();
+		let mut trace = self.repository.0.lock().unwrap();
 		trace.permissions_asked.push(request);
 		Ok(trace.permission_verdict)
 	}
@@ -316,8 +354,8 @@ impl OperationReconciliationScope for Scope {
 		operation: Uuid,
 	) -> Result<Option<crate::external_agent::ExternalAgentGateway>> {
 		assert_eq!(operation, Uuid::from_u128(1));
-		self.0.call("external_agent_claude_gateway")?;
-		let trace = self.0.0.lock().unwrap();
+		self.repository.call("external_agent_claude_gateway")?;
+		let trace = self.repository.0.lock().unwrap();
 		match &trace.claude_gateway {
 			Some(Ok(gateway)) => Ok(gateway.clone()),
 			Some(Err(error)) => Err(Error::Invalid(error.to_string())),
@@ -325,19 +363,25 @@ impl OperationReconciliationScope for Scope {
 		}
 	}
 	async fn event(&mut self, data: Value) -> Result<()> {
-		self.0.call("event")?;
-		self.0.0.lock().unwrap().events.push(data);
+		self.repository.call("event")?;
+		self.repository.0.lock().unwrap().events.push(data);
 		Ok(())
 	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
-		self.0.call("finish")?;
-		self.0.0.lock().unwrap().commit = result.is_ok();
+		self.repository.call("finish")?;
+		let mut trace = self.repository.0.lock().unwrap();
+		trace.commit = result.is_ok();
+		if result.is_ok()
+			&& let Some(operation) = &self.pending
+		{
+			trace.operation = operation.clone();
+		}
 		result
 	}
 }
 
 async fn run(repository: &Repository) -> Result<()> {
-	drive(repository, Uuid::from_u128(1)).await
+	drive(repository, repository, Uuid::from_u128(1)).await
 }
 #[rstest]
 #[tokio::test]
@@ -352,7 +396,13 @@ async fn a_prepared_generic_operation_cannot_start(repository: Repository) {
 	assert_eq!(trace.saved.len(), 1);
 	assert_eq!(trace.saved[0].state, "failed");
 	assert_eq!(trace.saved[0].result["runner_acknowledged"], true);
-	assert!(!trace.calls.iter().any(|call| call.starts_with("request:")));
+	// Only the identity read reaches the Runner; nothing is dispatched.
+	assert!(
+		!trace
+			.calls
+			.iter()
+			.any(|call| call.starts_with("request:") && call != "request:GET:/v1/health")
+	);
 	assert!(trace.events.is_empty());
 	assert!(trace.commit);
 }
@@ -406,7 +456,7 @@ async fn withdrawn_authority_narrows_to_cancellation_instead_of_driving_effects(
 #[case::snapshot("snapshot")]
 #[case::begin("begin")]
 #[case::current_run("load")]
-#[case::runner("health:false:false")]
+#[case::runner("request:GET:/v1/health")]
 #[case::persist("persist")]
 #[case::finish("finish")]
 #[tokio::test]
@@ -415,12 +465,22 @@ async fn external_failures_keep_their_identity_without_impersonating_withdrawal(
 	#[case] boundary: &str,
 ) {
 	repository.0.lock().unwrap().failure = Some((boundary.into(), false));
-	assert!(
-		matches!(run(&repository).await,Err(Error::Internal(message)) if message==format!("fault:{boundary}"))
-	);
+	let outcome = run(&repository).await;
+	if boundary == "request:GET:/v1/health" {
+		assert!(
+			matches!(outcome, Err(Error::Conflict(message)) if message.starts_with("RUNTIME_UNAVAILABLE"))
+		);
+	} else {
+		assert!(
+			matches!(outcome, Err(Error::Internal(message)) if message==format!("fault:{boundary}"))
+		);
+	}
 	let trace = repository.0.lock().unwrap();
 	assert!(!trace.calls.contains(&"withdraw".into()));
-	assert!(!trace.commit);
+	assert!(trace.saved.is_empty());
+	if boundary != "request:GET:/v1/health" {
+		assert!(!trace.commit);
+	}
 }
 #[rstest]
 #[tokio::test]
@@ -428,13 +488,13 @@ async fn mismatched_writer_fences_stop_before_health_or_dispatch(repository: Rep
 	repository.0.lock().unwrap().area.epoch += 1;
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
-	assert!(!trace.calls.iter().any(|call| call.starts_with("health")));
+	assert!(!trace.calls.iter().any(|call| call.starts_with("request:")));
 	assert_eq!(trace.calls.last().unwrap(), "withdraw");
 }
 #[rstest]
 #[tokio::test]
 async fn changed_runner_identity_records_uncertainty_without_resubmitting(repository: Repository) {
-	repository.0.lock().unwrap().health = json!({"instance":"replacement"});
+	repository.0.lock().unwrap().health["instance"] = json!("replacement");
 	run(&repository).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	assert_eq!(trace.saved[0].state, "uncertain");
@@ -444,7 +504,12 @@ async fn changed_runner_identity_records_uncertainty_without_resubmitting(reposi
 	);
 	assert!(trace.calls.contains(&"area:uncertain".into()));
 	assert!(trace.events.is_empty());
-	assert!(!trace.calls.iter().any(|call| call.starts_with("request:")));
+	assert!(
+		!trace
+			.calls
+			.iter()
+			.any(|call| call.contains("/v1/operations"))
+	);
 }
 #[rstest]
 #[tokio::test]
@@ -455,8 +520,15 @@ async fn retired_writer_stays_uncertain_without_a_stop_receipt(repository: Repos
 	assert_eq!(trace.saved[0].state, "uncertain");
 	assert_eq!(trace.saved[0].result["termination_confirmed"], false);
 	assert!(trace.calls.contains(&"area:uncertain".into()));
-	assert!(!trace.calls.iter().any(|call| call.starts_with("request:")));
+	// Only the identity read reaches the Runner; no retired route is asked.
+	assert!(
+		!trace
+			.calls
+			.iter()
+			.any(|call| call.starts_with("request:") && call != "request:GET:/v1/health")
+	);
 }
+
 #[rstest]
 #[tokio::test]
 async fn external_agent_opt_out_prevents_dispatch_of_a_prepared_operation(repository: Repository) {
@@ -993,7 +1065,6 @@ async fn external_agent_permission_requests_are_answered_by_the_persons_decision
 		trace.operation.kind = TOOL.into();
 		trace.operation.state = "running".into();
 		trace.operation.runner_instance = Some("runner".into());
-		trace.health = json!({"instance":"runner"});
 		trace.operation.input = json!({"profile_id":"person-hash", "job":{"harness":"codex",
 			"request":{"operation":"prompt","text":"Build it"}}});
 		trace.permission_verdict = verdict;
@@ -1030,4 +1101,35 @@ async fn external_agent_permission_requests_are_answered_by_the_persons_decision
 		.flat_map(|answer| [json!({"answer": answer}), json!({"answer": answer})])
 		.collect();
 	assert_eq!(trace.bodies, expected);
+}
+
+#[rstest]
+#[tokio::test]
+async fn cancellation_during_health_prevents_dispatch(repository: Repository) {
+	struct CancelOnHealth(Repository);
+	#[async_trait]
+	impl RunnerTransport for CancelOnHealth {
+		async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+			if path == "/v1/health" {
+				self.0.0.lock().unwrap().operation.state = "cancelling".into();
+			}
+			self.0.request(method, path, body).await
+		}
+	}
+	repository.0.lock().unwrap().operation.result = json!({"dispatch_pending":true});
+	drive(
+		&repository,
+		&CancelOnHealth(repository.clone()),
+		Uuid::from_u128(1),
+	)
+	.await
+	.unwrap();
+	let trace = repository.0.lock().unwrap();
+	assert_eq!(trace.operation.state, "cancelling");
+	assert!(
+		!trace
+			.calls
+			.iter()
+			.any(|call| call == "request:POST:/v1/operations")
+	);
 }

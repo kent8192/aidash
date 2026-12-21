@@ -61,6 +61,11 @@ fn repository() -> Repository {
 }
 #[async_trait]
 impl OperationReconciliationRepository for Repository {
+	fn health_profile(
+		&self,
+	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
+		Err(Error::Forbidden)
+	}
 	async fn snapshot(&self, id: Uuid) -> Result<Snapshot> {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push(format!("snapshot:{id}"));
@@ -78,6 +83,12 @@ impl OperationReconciliationRepository for Repository {
 	async fn withdraw(&self, _: &Snapshot) -> Result<()> {
 		self.0.lock().unwrap().calls.push("withdraw".into());
 		Ok(())
+	}
+}
+#[async_trait]
+impl RunnerTransport for Repository {
+	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+		self.runner_request(method, path, body.cloned()).await
 	}
 }
 #[async_trait]
@@ -230,7 +241,7 @@ async fn an_empty_receipt_page_wraps_the_cursor_back_to_nil(repository: Reposito
 async fn receipt_failure_does_not_terminate_a_reconciliation_batch(repository: Repository) {
 	repository.0.lock().unwrap().health_failure = true;
 	assert!(
-		sweep(&repository, &mut ReceiptCursor::default())
+		sweep(&repository, &repository, &mut ReceiptCursor::default())
 			.await
 			.is_ok()
 	);
@@ -242,7 +253,7 @@ async fn failed_operation_reconciliation_does_not_starve_following_ids_or_receip
 	repository: Repository,
 ) {
 	repository.0.lock().unwrap().active = vec![Uuid::from_u128(2), Uuid::from_u128(3)];
-	sweep(&repository, &mut ReceiptCursor::default())
+	sweep(&repository, &repository, &mut ReceiptCursor::default())
 		.await
 		.unwrap();
 	let trace = repository.0.lock().unwrap();
@@ -268,7 +279,7 @@ async fn domain_quota_failures_retain_the_same_blocked_publication_disclosure(
 		trace.active = vec![Uuid::from_u128(2)];
 		trace.quota = true;
 	}
-	sweep(&repository, &mut ReceiptCursor::default())
+	sweep(&repository, &repository, &mut ReceiptCursor::default())
 		.await
 		.unwrap();
 	let trace = repository.0.lock().unwrap();
@@ -292,7 +303,7 @@ async fn fatal_scan_and_blocked_update_errors_stop_the_batch_before_receipt_work
 		trace.active = vec![Uuid::from_u128(2)];
 	}
 	assert!(
-		matches!(sweep(&repository,&mut ReceiptCursor::default()).await,Err(Error::Internal(message)) if message==format!("{failure} failed"))
+		matches!(sweep(&repository,&repository,&mut ReceiptCursor::default()).await,Err(Error::Internal(message)) if message==format!("{failure} failed"))
 	);
 	assert!(
 		!repository
@@ -363,8 +374,8 @@ async fn allocation_polling_depends_on_runner_configuration(
 		trace.rows.clear();
 	}
 	let mut cursor = ReceiptCursor::default();
-	sweep(&repository, &mut cursor).await.unwrap();
-	sweep(&repository, &mut cursor).await.unwrap();
+	sweep(&repository, &repository, &mut cursor).await.unwrap();
+	sweep(&repository, &repository, &mut cursor).await.unwrap();
 	assert_eq!(
 		repository.0.lock().unwrap().allocation_scans,
 		expected_scans
@@ -382,9 +393,9 @@ async fn unavailable_runner_delays_only_allocation_polling_for_sixty_seconds(
 		trace.rows.clear();
 	}
 	let mut cursor = ReceiptCursor::default();
-	sweep(&repository, &mut cursor).await.unwrap();
+	sweep(&repository, &repository, &mut cursor).await.unwrap();
 	tokio::time::advance(Duration::from_millis(59_999)).await;
-	sweep(&repository, &mut cursor).await.unwrap();
+	sweep(&repository, &repository, &mut cursor).await.unwrap();
 	{
 		let mut trace = repository.0.lock().unwrap();
 		assert_eq!(trace.allocation_scans, 1);
@@ -393,9 +404,9 @@ async fn unavailable_runner_delays_only_allocation_polling_for_sixty_seconds(
 	}
 
 	tokio::time::advance(Duration::from_millis(1)).await;
-	sweep(&repository, &mut cursor).await.unwrap();
+	sweep(&repository, &repository, &mut cursor).await.unwrap();
 	assert_eq!(repository.0.lock().unwrap().allocation_scans, 2);
-	sweep(&repository, &mut cursor).await.unwrap();
+	sweep(&repository, &repository, &mut cursor).await.unwrap();
 	assert_eq!(repository.0.lock().unwrap().allocation_scans, 3);
 }
 
@@ -408,8 +419,8 @@ async fn pending_evidence_does_not_delay_the_next_page_of_a_scan(repository: Rep
 		trace.rows.clear();
 	}
 	let mut cursor = ReceiptCursor::default();
-	sweep(&repository, &mut cursor).await.unwrap();
-	sweep(&repository, &mut cursor).await.unwrap();
+	sweep(&repository, &repository, &mut cursor).await.unwrap();
+	sweep(&repository, &repository, &mut cursor).await.unwrap();
 	assert_eq!(repository.0.lock().unwrap().allocation_scans, 2);
 	assert!(cursor.allocation_retry_at.is_none());
 }

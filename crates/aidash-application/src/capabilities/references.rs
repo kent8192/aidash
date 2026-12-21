@@ -2,7 +2,7 @@
 use crate::{
 	Error, Result,
 	capabilities::extraction,
-	ports::capabilities::references::{ReferenceRepository, ReferenceScope},
+	ports::capabilities::references::{ReferenceRepository, ReferenceScope, StagedText},
 };
 use aidash_domain::{
 	capabilities::{
@@ -18,7 +18,6 @@ use aidash_domain::{
 	},
 	registry::AgentConfig,
 };
-
 use chrono::Utc;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -296,17 +295,81 @@ pub async fn bound_files(
 	}
 	Ok(files)
 }
-/// A Reference file's extraction target: Runner requests with the uploader's
-/// authority, and the stored object its text is written to in parts.
-struct ExtractionTarget<'a> {
-	scope: &'a mut dyn ReferenceScope,
-	original: &'a FileEntry,
+/// Read and publish only while the same extraction is still authorized.
+/// The Runner sees the committed operation identity and no open scope.
+struct Extraction<'a> {
+	repository: &'a dyn ReferenceRepository,
+	expected: Record,
+	output: Option<Box<dyn StagedText>>,
 	size: u64,
-	stored: Option<(Uuid, String)>,
+	digest: Option<String>,
+}
+
+impl Extraction<'_> {
+	async fn checked(&self) -> Result<Box<dyn ReferenceScope + '_>> {
+		let mut scope = self.repository.begin(&self.expected).await?;
+		let current = get(scope.as_mut(), self.expected.id, "reference.upload").await?;
+		if current.revision != self.expected.revision
+			|| current.state != "extracting"
+			|| current.data != self.expected.data
+			|| current.owner != self.expected.owner
+		{
+			return Err(Error::Conflict("REFERENCE_CHANGED".into()));
+		}
+		Ok(scope)
+	}
+
+	async fn read_chunk(&self, file: &FileEntry, offset: u64) -> Result<Vec<u8>> {
+		let mut scope = self.checked().await?;
+		let bytes = scope.read_chunk(file, offset).await?;
+		scope.finish(Ok(())).await?;
+		Ok(bytes)
+	}
+
+	async fn request(&self, method: &str, path: &str, mut body: Option<Value>) -> Result<Value> {
+		if method == "POST"
+			&& path == extraction::JOBS
+			&& let Some(input) = &mut body
+		{
+			input["usage_tenant"] = json!(self.expected.tenant);
+		}
+		self.repository.request(method, path, body).await
+	}
+
+	async fn update(&mut self, record: &mut Record) -> Result<()> {
+		let mut output = self.output.take();
+		let mut scope = self.checked().await?;
+		let result = async {
+            if let Some(text) = output.as_mut() {
+                let digest = self.digest.as_deref().ok_or(Error::Forbidden)?;
+                scope.begin_object("reference_extraction", self.size).await?;
+                let mut offset = 0;
+                while offset < self.size {
+                    let part = text.read_part(offset).await?;
+                    if part.is_empty() { return Err(Error::Conflict("EXTRACTION_OUTPUT_CHANGED".into())); }
+                    scope.write_original(&part).await?;
+                    offset += part.len() as u64;
+                }
+                let (file_id, stored) = scope.finish_original(digest).await?;
+                record.data["extraction"] = json!(FileEntry {
+                    file_id, path: "extracted.txt".into(), size: self.size, digest: stored,
+                    media_type: "text/plain; charset=utf-8".into(), scope: FileScope::References,
+                    provenance: json!({"kind":"reference","id":record.id,"locations":"page, slide or sheet/cell labels; pages are separated by form feeds"}),
+                });
+            }
+            scope.update(record).await
+        }.await;
+		scope.finish(result).await
+	}
+}
+
+struct ExtractionTarget<'a, 'r> {
+	scope: &'a mut Extraction<'r>,
+	original: &'a FileEntry,
 }
 
 #[async_trait::async_trait]
-impl extraction::OriginalSource for ExtractionTarget<'_> {
+impl extraction::OriginalSource for ExtractionTarget<'_, '_> {
 	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
 		if offset >= self.original.size {
 			return Ok(Vec::new());
@@ -337,19 +400,33 @@ fn disk_full(error: &Error) -> Option<String> {
 }
 
 #[async_trait::async_trait]
-impl extraction::OutputTransfer for ExtractionTarget<'_> {
+impl extraction::OutputTransfer for ExtractionTarget<'_, '_> {
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
 		self.scope.request(method, path, body).await
 	}
 	async fn begin(&mut self, size: u64) -> Result<()> {
-		self.size = size;
-		self.scope.begin_object("reference_extraction", size).await
+		let mut output = self.scope.repository.stage_text()?;
+		output.begin(size).await?;
+		self.scope.output = Some(output);
+		self.scope.size = size;
+		Ok(())
 	}
 	async fn write(&mut self, bytes: &[u8]) -> Result<()> {
-		self.scope.write_original(bytes).await
+		self.scope
+			.output
+			.as_mut()
+			.ok_or(Error::Forbidden)?
+			.write(bytes)
+			.await
 	}
 	async fn finish(&mut self, digest: &str) -> Result<()> {
-		self.stored = Some(self.scope.finish_original(digest).await?);
+		self.scope
+			.output
+			.as_mut()
+			.ok_or(Error::Forbidden)?
+			.finish(digest)
+			.await?;
+		self.scope.digest = Some(digest.to_owned());
 		Ok(())
 	}
 }
@@ -362,21 +439,20 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 	let snapshot = repository.snapshot(id).await?;
 	let mut scope = repository.begin(&snapshot).await?;
 	let limits = scope.limits()?;
-	let result = Box::pin(advance(&mut *scope, id, limits)).await;
-	scope.finish(result).await
-}
-async fn advance(
-	scope: &mut dyn ReferenceScope,
-	id: Uuid,
-	limits: crate::ports::capabilities::references::Limits,
-) -> Result<()> {
-	let mut record = get(scope, id, "reference.upload").await?;
+	let mut record = get(&mut *scope, id, "reference.upload").await?;
+	scope.finish(Ok(())).await?;
+	let mut scope = Extraction {
+		repository,
+		expected: record.clone(),
+		output: None,
+		size: 0,
+		digest: None,
+	};
 	if record.state != "extracting" {
 		return Ok(());
 	}
 	let original: FileEntry = serde_json::from_value(record.data["original"].clone())?;
 	let operation: Uuid = serde_json::from_value(record.data["operation_id"].clone())?;
-
 	let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
 	if !limits.admission && record.data["instance"].is_null() {
 		// No dispatch intent was committed, so rollback can stop this
@@ -387,7 +463,7 @@ async fn advance(
 		return scope.update(&mut record).await;
 	}
 	let health = if limits.admission {
-		match scope.verified_health().await {
+		match repository.verified_health().await {
 			Ok(health) => health,
 			Err(_) => {
 				// Keep the original and retry after whoever runs the Deployment repairs the
@@ -408,10 +484,8 @@ async fn advance(
 		// (#1168 decision 6). A document the count cannot open settles now.
 		let counted = {
 			let mut target = ExtractionTarget {
-				scope: &mut *scope,
+				scope: &mut scope,
 				original: &original,
-				size: 0,
-				stored: None,
 			};
 			extraction::count(
 				&mut target,
@@ -443,10 +517,8 @@ async fn advance(
 		// The command and its time, from the counted pages, are pinned with it.
 		let seconds = extraction::rules::document_seconds(units);
 		let mut target = ExtractionTarget {
-			scope: &mut *scope,
+			scope: &mut scope,
 			original: &original,
-			size: 0,
-			stored: None,
 		};
 		let job = extraction::manifest(
 			&mut target,
@@ -492,10 +564,8 @@ async fn advance(
 			.await?
 	} else if record.data["dispatch_pending"] == true {
 		let mut target = ExtractionTarget {
-			scope: &mut *scope,
+			scope: &mut scope,
 			original: &original,
-			size: 0,
-			stored: None,
 		};
 		match extraction::upload(
 			&mut target,
@@ -533,10 +603,8 @@ async fn advance(
 				return scope.update(&mut record).await;
 			}
 			let mut target = ExtractionTarget {
-				scope: &mut *scope,
+				scope: &mut scope,
 				original: &original,
-				size: 0,
-				stored: None,
 			};
 			let Some(extracted) =
 				extraction::settle_extraction(&mut target, operation, &observed).await?
@@ -544,18 +612,6 @@ async fn advance(
 				finish_extraction(&mut record, "extraction_failed", &digest);
 				return scope.update(&mut record).await;
 			};
-			let size = target.size;
-			if let Some((file_id, stored)) = target.stored.take() {
-				record.data["extraction"] = json!(FileEntry {
-					file_id,
-					path: "extracted.txt".into(),
-					size,
-					digest: stored,
-					media_type: "text/plain; charset=utf-8".into(),
-					scope: FileScope::References,
-					provenance: json!({"kind":"reference","id":id,"locations":"page, slide or sheet/cell labels; pages are separated by form feeds"}),
-				});
-			}
 			record.data["pages_without_text"] = json!(extracted.summary.pages_without_text);
 			record.data["skipped_pages"] = json!(extracted.summary.skipped_pages);
 			// Top-level PDF bookmarks, for a Reference Document's table of contents.

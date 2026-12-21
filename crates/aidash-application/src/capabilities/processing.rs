@@ -1,5 +1,8 @@
 //! Reconciliation batches keep isolated receipts retryable without repeating execution.
-use crate::{Error, Result, ports::capabilities::processing::OperationProcessingRepository};
+use crate::{
+	Error, Result,
+	ports::capabilities::{processing::OperationProcessingRepository, runner::RunnerTransport},
+};
 use aidash_domain::capabilities::operations::processing::{journal_lost, storage_blockage};
 use serde_json::Value;
 use std::time::Duration;
@@ -25,6 +28,7 @@ pub fn blocked_publication(error: &Error) -> Option<Value> {
 }
 pub async fn sweep(
 	repository: &dyn OperationProcessingRepository,
+	runner: &dyn RunnerTransport,
 	cursor: &mut ReceiptCursor,
 ) -> Result<()> {
 	if let Some(usage) = repository.pod_usage()
@@ -45,7 +49,7 @@ pub async fn sweep(
 	}
 	let ids = repository.active_operations().await?;
 	for id in ids {
-		if let Err(error) = Box::pin(super::reconciliation::drive(repository, id)).await {
+		if let Err(error) = Box::pin(super::reconciliation::drive(repository, runner, id)).await {
 			if let Some(detail) = blocked_publication(&error) {
 				repository.storage_blocked(id, detail).await?;
 			}

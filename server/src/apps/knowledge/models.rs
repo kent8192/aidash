@@ -1,5 +1,7 @@
 //! Persistent records owned by the semantic app.
 pub(crate) mod cleanup;
+mod embedding_attempt;
+pub use embedding_attempt::EmbeddingAttempt;
 mod index_configuration;
 mod memory_decay;
 mod memory_journal_proof;

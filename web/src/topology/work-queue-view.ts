@@ -224,6 +224,17 @@ export function resolveSelectedItem(
   return summary.items.find((item) => item.item_id === selectedItemId);
 }
 
+// Older clients can display the server's plain-English wait reason verbatim.
+export function queueWaitReason(
+  t: (key: string) => string,
+  reason: string,
+): string {
+  return reason ===
+    "Waiting for Task Pod placement while the Scratch Space is busy. Retrying automatically."
+    ? t("wqPlacementWait")
+    : reason;
+}
+
 export function translateItemLabel(
   t: (key: string) => string,
   prefix: string,

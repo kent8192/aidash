@@ -61,7 +61,15 @@ jobs:
       - name: Test the static checks
         if: steps.scope.outputs.mode == 'full'
         run: python3 -m unittest scripts/test_static_checks.py
-      - name: Check migrations, crate boundaries and file rules without a build or database
+      - name: Verify the offline Native cache protocol
+        if: steps.scope.outputs.mode == 'full'
+        run: python3 -m unittest discover -s scripts -p test_native_cache_evaluation.py
+      - name: Check the transaction trial decisions and Work Queue fixture
+        if: steps.scope.outputs.mode == 'full'
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*transaction_trial*.py'
+          python3 -m unittest discover -s scripts -p test_e2e_work_queue_stop_settle.py
+      - name: Check migrations, crate boundaries, conductor journal rules and file rules without a build or database
         if: steps.scope.outputs.mode == 'full'
         run: python3 scripts/static_checks.py all
   gcp-infrastructure:
@@ -194,7 +202,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.mode == 'full'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -206,6 +214,27 @@ jobs:
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           cargo check --manifest-path runner/Cargo.toml --locked -p aidash-pod-helper \
             --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+      - run: python3 -m unittest scripts/test_check_control_image.py
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # The repository-root recipe, its TARGETARCH mapping and the bundled
+      # gVisor archive together, per architecture; no cluster is involved.
+      - name: Build the control image for both architectures and check its contents
+        run: |
+          for arch in amd64 arm64; do
+            docker buildx build --platform "linux/$arch" --target control -f runner/control.Dockerfile \
+              --output "type=local,dest=$RUNNER_TEMP/control-$arch" .
+          done
+          python3 scripts/check-control-image.py \
+            "amd64=$RUNNER_TEMP/control-amd64" "arm64=$RUNNER_TEMP/control-arm64"
+      - name: Start the control modules inside the image
+        run: |
+          docker buildx build --platform linux/amd64 --target control -f runner/control.Dockerfile \
+            --load -t aidash-control:ci .
+          docker run --rm --entrypoint python3 aidash-control:ci -I -c \
+            "import sys; sys.path.insert(0, '/opt/aidash'); import control, task_pods, task_pod_watch"
   isolated-runner:
     name: Isolated Runner integration tests
     needs: scope
@@ -563,6 +592,9 @@ jobs:
       - run: python3 -m unittest discover -s scripts -p test_ci_success_aggregate.py
       - run: python3 -m unittest discover -s scripts -p test_develop_red.py
       - run: python3 -m unittest discover -s scripts -p test_e2e_coverage_gate.py
+      # kind rig storage that survives an engine restart, and its preflight (#1832).
+      - run: python3 -m unittest discover -s scripts -p test_kind_scratch_volumes.py
+      - run: python3 -m unittest discover -s scripts -p test_check_rig_scratch_storage.py
       # Fixed-task evaluator (#122): deterministic corpus, oracles and guard rails; no Docker or credentials.
       - run: python3 -m unittest discover -s scripts -p test_fixed_task_evaluation.py
       # Matched projection campaign import, statistical gates and shared limits (#181).

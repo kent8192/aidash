@@ -129,13 +129,15 @@ pub trait FileScopePort: Send {
 		Ok(Vec::new())
 	}
 	async fn unusable_references(&mut self, ids: &[Uuid]) -> Result<BTreeSet<Uuid>>;
+	/// A missing page result asks the caller to draw the staged document
+	/// after commit and repeat admission with the answer.
 	/// Read a location in an attachment under the Run's Thread authority.
 	async fn attachment_page(
 		&mut self,
 		_id: Uuid,
 		_expected: Option<&str>,
 		_target: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<Value> {
+	) -> Result<Option<Value>> {
 		Err(crate::Error::Forbidden)
 	}
 	/// Read a location in a Reference file.
@@ -143,7 +145,7 @@ pub trait FileScopePort: Send {
 		&mut self,
 		_file: &MountedFile,
 		_page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<aidash_domain::capabilities::extraction::PageView> {
+	) -> Result<Option<aidash_domain::capabilities::extraction::PageView>> {
 		Err(crate::Error::Conflict(
 			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
 		))
@@ -153,10 +155,12 @@ pub trait FileScopePort: Send {
 		&mut self,
 		_file: &MountedFile,
 		_page: &aidash_domain::capabilities::extraction::PageTarget,
-	) -> Result<(
-		aidash_domain::registry::DocumentOriginal,
-		aidash_domain::capabilities::extraction::PageView,
-	)> {
+	) -> Result<
+		Option<(
+			aidash_domain::registry::DocumentOriginal,
+			aidash_domain::capabilities::extraction::PageView,
+		)>,
+	> {
 		Err(crate::Error::Conflict(
 			"RUNTIME_UNAVAILABLE: page images need the Runner".into(),
 		))

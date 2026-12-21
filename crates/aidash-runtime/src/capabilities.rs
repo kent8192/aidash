@@ -9,18 +9,22 @@ use aidash_application::{
 	},
 	ports::capabilities::{
 		processing::OperationProcessingRepository, read_recheck::ReadRecheckRepository,
+		runner::RunnerTransport,
 	},
 };
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 pub async fn execution_loop(
 	repository: &dyn OperationProcessingRepository,
+	runner: &dyn RunnerTransport,
 	mut stopping: watch::Receiver<bool>,
 ) -> Result<()> {
 	let mut cursor = ReceiptCursor::default();
 	let mut passes = Passes::new("capabilities.execution", Duration::from_millis(300));
 	while !*stopping.borrow() {
-		passes.run(processing::sweep(repository, &mut cursor)).await;
+		passes
+			.run(processing::sweep(repository, runner, &mut cursor))
+			.await;
 		passes.pause(&mut stopping).await;
 	}
 	Ok(())
