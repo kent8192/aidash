@@ -1038,8 +1038,9 @@ class ChartsTest(unittest.TestCase):
         self.assertEqual(select(objects, 'Namespace', '-sandbox')['metadata']['labels']['pod-security.kubernetes.io/enforce'], 'restricted')
         rule = select(objects, 'ClusterRole', '-installer')['rules']
         self.assertEqual(rule, [{'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get', 'patch']}])
-        guard_role = select(objects, 'Role', '-guard')['rules']
-        self.assertEqual(guard_role[1], {'apiGroups': [''], 'resources': ['pods/exec'], 'verbs': ['create']})
+        for suffix in ('-sandbox', '-guard'):
+            rules = select(objects, 'Role', suffix)['rules']
+            self.assertIn({'apiGroups': [''], 'resources': ['pods/exec'], 'verbs': ['get', 'create']}, rules)
         for role in ('installer', 'guard'):
             pod = select(objects, 'DaemonSet', '-' + role)['spec']['template']['spec']
             self.assertTrue(pod['hostPID'])
