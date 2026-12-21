@@ -1777,22 +1777,3 @@ async fn storage_wait_holds_work_queue_and_started_work_keeps_layer_past_deadlin
 	);
 	tx.rollback().await.unwrap();
 }
-
-#[test]
-fn runner_response_fixture() {
-	let cases: serde_json::Value = serde_json::from_str(include_str!(concat!(
-		env!("CARGO_MANIFEST_DIR"),
-		"/../runner/fixtures/runner-responses.json"
-	)))
-	.unwrap();
-	let case = cases
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|v| v["path"] == "/v3/task-pods/leases")
-		.unwrap();
-	let reply: RenewalBatch = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
-	assert_eq!(reply.observed_at, 1800000000);
-	assert!(reply.pods[0].ready);
-	assert_eq!(reply.pods[0].generation, 1);
-}

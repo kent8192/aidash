@@ -10,7 +10,6 @@ use aidash_application::{
 };
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::json;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -76,11 +75,10 @@ impl PodUsageRepository for Repository<'_> {
 			.runner_request(
 				"POST",
 				&format!("/v1/allocations/{}/ack", receipt.allocation_id),
-				Some(json!({"instance":receipt.runner_instance, "digest":receipt.digest})),
+				Some(aidash_application::ports::capabilities::runner::allocation_ack(receipt)),
 			)
 			.await?;
-		if ack
-			!= json!({"allocation_id":receipt.allocation_id,"instance":receipt.runner_instance,"digest":receipt.digest,"acknowledged":true})
+		if !aidash_application::ports::capabilities::runner::allocation_acknowledged(receipt, &ack)
 		{
 			return Err(Error::upstream(
 				aidash_application::upstream::Service::Runner,
@@ -108,4 +106,30 @@ fn runner_response_fixture() {
 	let reply: Page = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
 	assert_eq!(reply.receipts[0].runner_instance, reply.instance);
 	assert_eq!(reply.pending_evidence, 0);
+	// The Python handler's acknowledgement passes the production check, and a
+	// later listing no longer carries the receipt (ADR 0237).
+	let receipt = &reply.receipts[0];
+	let ack = cases
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|v| v["path"] == format!("/v1/allocations/{}/ack", receipt.allocation_id))
+		.unwrap();
+	let ack: serde_json::Value = serde_json::from_str(ack["wire"].as_str().unwrap()).unwrap();
+	assert!(
+		aidash_application::ports::capabilities::runner::allocation_acknowledged(receipt, &ack)
+	);
+	let relisted: Page = serde_json::from_str(
+		cases
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|v| v["path"] == "/v1/allocations/receipts")
+			.nth(1)
+			.unwrap()["wire"]
+			.as_str()
+			.unwrap(),
+	)
+	.unwrap();
+	assert!(relisted.receipts.is_empty());
 }
