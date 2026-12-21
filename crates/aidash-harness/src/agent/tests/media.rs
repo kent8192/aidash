@@ -690,7 +690,6 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 		Some(&backend),
 		&small,
 		&Default::default(),
-		small.context_window,
 		&mut request,
 	)
 	.await
@@ -757,7 +756,6 @@ async fn a_missing_image_source_changes_the_authorization_boundary() {
 		Some(&backend),
 		&route,
 		&Default::default(),
-		route.context_window,
 		&mut request,
 	)
 	.await

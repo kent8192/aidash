@@ -362,73 +362,87 @@ impl MediaOpener for StoreMediaOpener {
 					}
 					let mut access = self.begin_access().await?;
 					let out: Result<()> = async {
-						if let Some(source) = &page.reference_document {
-							let run = self.run.metadata();
-							if run.agent_id != source.agent_id
-								|| run.agent_version != source.agent_version
-							{
-								return Err(Error::Forbidden);
-							}
-							let Some(snapshot) = self.run.context.binding_snapshot.as_deref()
-							else {
-								return Err(Error::Forbidden);
-							};
-							if !crate::apps::execution::repositories::files::reference_documents::holds_original(
-								&mut access,
-								snapshot,
-								&page.source_digest,
-							)
-							.await?
-							{
-								return Err(Error::Forbidden);
-							}
-						} else if let Some(attachment) = &page.thread_attachment {
-							if !self
-								.run
-								.context
-								.binding_snapshot
-								.as_deref()
-								.is_some_and(|snap| snap.supports_thread_attachment_selection())
-							{
-								return Err(Error::Forbidden);
-							}
-							let record = access
-								.tool_thread_record(
-									self.run.thread_id,
-									self.run.thread_id,
-									"attachment",
-									attachment.attachment_id,
+						use aidash_domain::media::PageImageOrigin;
+						match &page.origin {
+							PageImageOrigin::ReferenceDocument { source, .. } => {
+								let run = self.run.metadata();
+								if run.agent_id != source.agent_id
+									|| run.agent_version != source.agent_version
+								{
+									return Err(Error::Forbidden);
+								}
+								let Some(snapshot) = self.run.context.binding_snapshot.as_deref()
+								else {
+									return Err(Error::Forbidden);
+								};
+								if !crate::apps::execution::repositories::files::reference_documents::holds_original(
+									&mut access,
+									snapshot,
+									&page.source_digest,
 								)
-								.await?;
-							if record["message_id"] != serde_json::json!(attachment.message_id)
-								|| record["sha256"] != page.source_digest
-								|| attachment.expected_digest != page.source_digest
-							{
-								return Err(Error::Forbidden);
-							}
-						} else if let Some(entry) = page.drive_entry {
-							if !crate::apps::drives::repository::source_visible(&mut access, entry)
 								.await?
-							{
-								return Err(Error::Forbidden);
+								{
+									return Err(Error::Forbidden);
+								}
 							}
-						} else {
-							use aidash_application::{
-								capabilities::files, ports::capabilities::files::FileScopePort as _,
-							};
-							let mut scope = crate::bootstrap::file_scope(
-								Some(&self.store),
-								&mut access,
-								Some(&self.run),
-							);
-							let config = files::settings(&mut scope, &self.run.metadata()).await?;
-							let readable = scope
-								.bound_references(&config)
+							PageImageOrigin::ThreadAttachment { attachment, .. } => {
+								if !self
+									.run
+									.context
+									.binding_snapshot
+									.as_deref()
+									.is_some_and(|snap| snap.supports_thread_attachment_selection())
+								{
+									return Err(Error::Forbidden);
+								}
+								let record = access
+									.tool_thread_record(
+										self.run.thread_id,
+										self.run.thread_id,
+										"attachment",
+										attachment.attachment_id,
+									)
+									.await?;
+								if record["message_id"] != serde_json::json!(attachment.message_id)
+									|| record["sha256"] != page.source_digest
+									|| attachment.expected_digest != page.source_digest
+								{
+									return Err(Error::Forbidden);
+								}
+							}
+							PageImageOrigin::Drive {
+								entry_id: entry, ..
+							} => {
+								if !crate::apps::drives::repository::source_visible(
+									&mut access,
+									*entry,
+								)
 								.await?
-								.into_iter()
-								.any(|file| file.digest == page.source_digest);
-							if !readable {
-								return Err(Error::Forbidden);
+								{
+									return Err(Error::Forbidden);
+								}
+							}
+							PageImageOrigin::Reference { path } => {
+								use aidash_application::{
+									capabilities::files,
+									ports::capabilities::files::FileScopePort as _,
+								};
+								let mut scope = crate::bootstrap::file_scope(
+									Some(&self.store),
+									&mut access,
+									Some(&self.run),
+								);
+								let config =
+									files::settings(&mut scope, &self.run.metadata()).await?;
+								let readable =
+									scope.bound_references(&config).await?.into_iter().any(
+										|file| {
+											file.path == *path && file.digest == page.source_digest
+										},
+									);
+								if !readable {
+									return Err(Error::Forbidden);
+								}
 							}
 						}
 						Ok(())
