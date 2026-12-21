@@ -139,8 +139,13 @@ impl ReclamationScope for Scope {
 		Ok(())
 	}
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		assert_eq!(method, "POST");
 		let mut state = self.state.lock().unwrap();
+		if method == "GET" {
+			assert!(body.is_none());
+			state.calls.push(format!("GET {path}"));
+			return Ok(state.observed.clone());
+		}
+		assert_eq!(method, "POST");
 		state.calls.push(path.into());
 		if path.ends_with("/ack") {
 			assert_eq!(body.unwrap(), json!({"result_digest":"a".repeat(64)}));
@@ -339,6 +344,51 @@ async fn an_unconfirmed_parser_stop_cannot_delete_the_reference_original(reposit
 	assert_eq!(state.calls.len(), 3);
 	assert_eq!(state.calls[2], "rollback");
 	assert_eq!(state.record.data["original"], json!(file()));
+	assert_eq!(state.scopes, 0);
+}
+
+#[rstest]
+#[case::absent(json!({"status":"absent"}), true)]
+#[case::still_held(json!({"status":"cancelling","termination_confirmed":false}), false)]
+#[tokio::test]
+async fn a_pre_cutover_row_settles_only_on_a_verified_absence(
+	repository: Repository,
+	#[case] observed: Value,
+	#[case] released: bool,
+) {
+	reference(&repository);
+	{
+		let mut state = repository.0.lock().unwrap();
+		state.record.data.as_object_mut().unwrap().remove("chunks");
+		// Committed before #2054, so it names no isolated Document job.
+		state
+			.record
+			.data
+			.as_object_mut()
+			.unwrap()
+			.remove("document_job");
+		state.observed = observed;
+	}
+	let result = reclaim(&repository, Uuid::from_u128(1)).await;
+	let state = repository.0.lock().unwrap();
+	let get = format!("GET /v2/document-jobs/{}", Uuid::from_u128(3));
+	assert!(state.calls.contains(&get));
+	assert!(
+		!state
+			.calls
+			.iter()
+			.any(|path| path.ends_with("/cancel") || path.ends_with("/ack"))
+	);
+	if released {
+		result.unwrap();
+		assert_eq!(state.record.data["runner_released"], true);
+		assert!(state.record.data["original"].is_null());
+	} else {
+		assert!(
+			matches!(result, Err(Error::Conflict(message)) if message == "EXTRACTOR_STOP_PENDING")
+		);
+		assert_eq!(state.record.data["original"], json!(file()));
+	}
 	assert_eq!(state.scopes, 0);
 }
 

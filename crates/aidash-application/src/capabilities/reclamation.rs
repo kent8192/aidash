@@ -77,40 +77,48 @@ pub async fn reclaim(repository: &dyn ReclamationRepository, id: Uuid) -> Result
 				{
 					let operation: Uuid =
 						serde_json::from_value(record.data["operation_id"].clone())?;
-					if !record.data["document_job"].is_object() {
-						return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
-					}
 					let path = super::extraction::path(operation);
-					let observed = scope
-						.request(
-							"POST",
-							&format!("{path}/cancel"),
-							Some(super::extraction::cancel_body(&record.data)?),
-						)
-						.await?;
-					let undispatched_absent =
-						observed["status"] == "absent" && record.data["dispatch_pending"] == true;
-					if observed["termination_confirmed"] != true && !undispatched_absent {
-						return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
-					}
-					if undispatched_absent {
-						// This committed intent was never submitted to the runner, so a
-						// verified absence is terminal and needs no acknowledgement.
-						record.data["dispatch_pending"] = json!(false);
-					} else if observed["acknowledged"] != true {
-						let receipt = super::extraction::verify(operation, observed)?;
-						let proof = super::extraction::proof(
-							receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
-						);
-						if scope
-							.request("POST", &format!("{path}/ack"), Some(proof))
-							.await?["acknowledged"]
-							!= true
-						{
+					if !record.data["document_job"].is_object() {
+						// A row from before the isolated-profile cutover (ADR 0237). No
+						// Runner route can start it any more, so an absence this Runner
+						// verifies settles it; work the Runner still holds, or a Runner
+						// refusing until its drain, keeps the row and its bytes.
+						if scope.request("GET", &path, None).await?["status"] != "absent" {
 							return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
 						}
+						record.data["runner_released"] = json!(true);
 					}
-					record.data["runner_released"] = json!(true);
+					if record.data["runner_released"] != true {
+						let observed = scope
+							.request(
+								"POST",
+								&format!("{path}/cancel"),
+								Some(super::extraction::cancel_body(&record.data)?),
+							)
+							.await?;
+						let undispatched_absent = observed["status"] == "absent"
+							&& record.data["dispatch_pending"] == true;
+						if observed["termination_confirmed"] != true && !undispatched_absent {
+							return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+						}
+						if undispatched_absent {
+							// This committed intent was never submitted to the runner, so a
+							// verified absence is terminal and needs no acknowledgement.
+							record.data["dispatch_pending"] = json!(false);
+						} else if observed["acknowledged"] != true {
+							let receipt = super::extraction::verify(operation, observed)?;
+							let proof = super::extraction::proof(
+								receipt["result_digest"].as_str().ok_or(Error::Forbidden)?,
+							);
+							if scope
+								.request("POST", &format!("{path}/ack"), Some(proof))
+								.await?["acknowledged"] != true
+							{
+								return Err(Error::Conflict("EXTRACTOR_STOP_PENDING".into()));
+							}
+						}
+						record.data["runner_released"] = json!(true);
+					}
 				}
 				if !removing && !matches!(record.state.as_str(), "ready" | "extracting") {
 					return Ok(false);

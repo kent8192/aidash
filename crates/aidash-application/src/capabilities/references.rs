@@ -470,10 +470,18 @@ async fn advance(
 		record.data["extraction_state"] = json!("runtime_lost");
 		return scope.update(&mut record).await;
 	}
-	if !record.data["document_job"].is_object() {
-		return Err(Error::Conflict("Missing document job identity".into()));
-	}
 	let path = extraction::path(operation);
+	if !record.data["document_job"].is_object() {
+		// A row from before the isolated-profile cutover (ADR 0237). No Runner
+		// route can start it any more, so an absence this Runner verifies means
+		// the extraction is lost; work the Runner still holds waits for the drain.
+		if scope.request("GET", &path, None).await?["status"] != "absent" {
+			return Err(Error::Conflict("Missing document job identity".into()));
+		}
+		record.state = "failed".into();
+		record.data["extraction_state"] = json!("runtime_lost");
+		return scope.update(&mut record).await;
+	}
 	let observed = if !limits.admission {
 		scope
 			.request(
