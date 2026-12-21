@@ -442,6 +442,63 @@ class ChartsTest(unittest.TestCase):
             self.assertIn({'name': 'tmp', 'mountPath': '/tmp'}, container['volumeMounts'])
             self.assertIn({'name': 'tmp', 'emptyDir': {'sizeLimit': '64Mi'}}, pod['volumes'])
 
+    def test_worker_spool_is_private_disk_with_room_for_tmp_and_logs(self):
+        custom = {
+            'spool': {'path': '/data/inference', 'sizeLimit': '768Mi', 'maxBytes': 700000000},
+            'resources': {'requests': {'ephemeral-storage': '1Gi'}, 'limits': {'ephemeral-storage': '1536Mi'}},
+        }
+        for kind, worker, path, size, budget, request, limit in (
+            ('Deployment', {}, '/var/lib/aidash/spool', '2Gi', 2 * 1024**3, '3Gi', '3Gi'),
+            ('Deployment', {'spool': {'sizeLimit': '768Mi'}}, '/var/lib/aidash/spool',
+             '768Mi', 768 * 1024**2, '3Gi', '3Gi'),
+            ('StatefulSet', custom, '/data/inference', '768Mi', 700000000, '1Gi', '1536Mi'),
+        ):
+            with self.subTest(kind=kind, worker=worker):
+                objects = render(self.aidash, dict(self.base, workloadKind=kind, worker=worker))
+                pod = select(objects, kind, '-aidash-worker')['spec']['template']['spec']
+                container = pod['containers'][0]
+                env = {item['name']: item.get('value') for item in container['env']}
+                self.assertEqual(env['AIDASH_WORKER_SPOOL_DIR'], path)
+                self.assertEqual(env['AIDASH_WORKER_SPOOL_MAX_BYTES'], str(budget))
+                mount = next(m for m in container['volumeMounts'] if m['mountPath'] == path)
+                self.assertFalse(mount.get('readOnly', False))
+                volume = next(v for v in pod['volumes'] if v['name'] == mount['name'])
+                self.assertEqual(volume['emptyDir'], {'sizeLimit': size})
+                resources = container['resources']
+                self.assertEqual(resources['requests']['ephemeral-storage'], request)
+                self.assertEqual(resources['limits']['ephemeral-storage'], limit)
+                self.assertEqual(resources['limits']['memory'], '1Gi')
+                self.assertEqual(env['AIDASH_WORKER_SLOTS'], '64')
+                self.assertTrue(container['securityContext']['readOnlyRootFilesystem'])
+                server = select(objects, kind, '-aidash-server')['spec']['template']['spec']
+                self.assertNotIn(mount['name'], [v['name'] for v in server['volumes']])
+                self.assertFalse(any(e['name'].startswith('AIDASH_WORKER_SPOOL_')
+                                     for e in server['containers'][0]['env']))
+
+    def test_disabled_worker_spool_omits_mount_volume_and_environment(self):
+        objects = render(self.aidash, dict(self.base, worker={'spool': {'enabled': False}}))
+        pod = select(objects, 'Deployment', '-aidash-worker')['spec']['template']['spec']
+        self.assertNotIn('worker-spool', [v['name'] for v in pod['volumes']])
+        self.assertNotIn('/var/lib/aidash/spool', [m['mountPath'] for m in pod['containers'][0]['volumeMounts']])
+        self.assertFalse(any(name.startswith('AIDASH_WORKER_SPOOL_') for name in self.container_env(objects, '-aidash-worker')))
+
+    def test_worker_spool_rejects_unsafe_storage(self):
+        for worker in (
+            {'spool': {'medium': 'Memory'}},
+            {'spool': {'path': 'relative'}},
+            {'spool': {'path': '/tmp'}},
+            {'spool': {'path': '/var/lib/aidash/capabilities/objects'}},
+            {'spool': {'sizeLimit': '0Mi'}},
+            {'spool': {'maxBytes': 0}},
+            {'spool': {'sizeLimit': '1Gi', 'maxBytes': 1024**3 + 1}},
+            {'spool': {'sizeLimit': '3008Mi'}},  # 3Gi minus /tmp leaves no room for logs.
+            {'resources': {'requests': {'ephemeral-storage': '0'}}},
+            {'resources': {'requests': {'ephemeral-storage': '4Gi'}}},
+            {'resources': {'limits': {'ephemeral-storage': None}}},
+        ):
+            with self.subTest(worker=worker), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, worker=worker))
+
     def test_server_worker_google_identities_are_separate(self):
         objects = render(self.aidash, dict(self.base,
             server={'serviceAccount': {'annotations': {'iam.gke.io/gcp-service-account': 'server@example'}}},
