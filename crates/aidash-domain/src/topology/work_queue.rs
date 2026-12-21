@@ -1941,10 +1941,6 @@ mod tests {
 
 	fn verified_receipt(
 		deliverable_id: crate::settlement::DeliverableId,
-		producer: &str,
-		consumer: &str,
-		tools: &str,
-		dest: &str,
 		config_gen: u64,
 		ch: char,
 		at: DateTime<Utc>,
@@ -1952,14 +1948,14 @@ mod tests {
 		let digest = crate::settlement::Sha256Digest::parse(&ch.to_string().repeat(64)).unwrap();
 		crate::settlement::ConsumerReceipt::new(
 			deliverable_id,
-			producer,
-			consumer,
-			tools,
-			dest,
+			"worker",
+			"collector",
+			"tools-v1",
+			"drive://out",
 			config_gen,
 			digest,
 			crate::settlement::VerificationAuthority::IntendedConsumerRole {
-				role: consumer.into(),
+				role: "collector".into(),
 			},
 			at,
 		)
@@ -2009,10 +2005,6 @@ mod tests {
 					"item-0001",
 					verified_receipt(
 						crate::settlement::DeliverableId::new(),
-						"worker",
-						"collector",
-						"tools-v1",
-						"drive://out",
 						q.pilot_gate.config_generation,
 						'a',
 						t(2),
@@ -2027,10 +2019,6 @@ mod tests {
 		};
 		let receipt = verified_receipt(
 			crate::settlement::DeliverableId::new(),
-			"worker",
-			"collector",
-			"tools-v1",
-			"drive://out",
 			q.pilot_gate.config_generation,
 			'a',
 			t(2),
