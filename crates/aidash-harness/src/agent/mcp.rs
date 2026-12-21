@@ -658,7 +658,7 @@ impl Executor<'_> {
 		}
 		call.guard.inference().await?;
 		model.reasoning_effort = Some(aidash_domain::model::ReasoningEffort::None);
-		let request = ModelRequest {
+		let mut request = ModelRequest {
 			instructions: sample.system_prompt,
 			input_format: aidash_domain::provider::InputFormat::for_model(&model),
 			context: ModelContext::Sampling(SamplingContext {

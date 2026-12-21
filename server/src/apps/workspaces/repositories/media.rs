@@ -966,16 +966,18 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				if !self.run.is_local(self.store.deployment.as_str()) {
 					return Err(aidash_application::Error::Forbidden);
 				}
-				let readable = match (&page_sel.reference_document, page_sel.drive_entry) {
-					(Some(source), _) => {
+				use aidash_domain::media::PageImageOrigin;
+				let readable = match &page_sel.origin {
+					PageImageOrigin::ReferenceDocument { source, .. } => {
 						self.reference_document_readable(source, &page_sel.source_digest)
 							.await?
 					}
-					(None, Some(_)) => true,
-					(None, None) if page_sel.thread_attachment.is_some() => true,
-					(None, None) => files
+					PageImageOrigin::Drive { .. } | PageImageOrigin::ThreadAttachment { .. } => {
+						true
+					}
+					PageImageOrigin::Reference { path } => files
 						.iter()
-						.any(|file| file.digest == page_sel.source_digest),
+						.any(|file| file.path == *path && file.digest == page_sel.source_digest),
 				};
 				if !readable {
 					return Err(aidash_application::Error::NotFound(
@@ -989,7 +991,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					.lease
 					.as_mut()
 					.ok_or(aidash_application::Error::Forbidden)?;
-				if let Some(attachment) = &page_sel.thread_attachment {
+				if let PageImageOrigin::ThreadAttachment { attachment, .. } = &page_sel.origin {
 					if !self
 						.run
 						.context
@@ -1014,7 +1016,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						return Err(aidash_application::Error::Forbidden);
 					}
 				}
-				if let Some(entry) = page_sel.drive_entry
+				if let PageImageOrigin::Drive {
+					entry_id: entry, ..
+				} = page_sel.origin
 					&& !crate::apps::drives::repository::source_visible(access, entry).await?
 				{
 					return Err(aidash_application::Error::Forbidden);
@@ -1024,18 +1028,15 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					read_page_image_header(self.store, &tenant, &page_sel.page_image).await?;
 				let media_type = aidash_domain::capabilities::extraction::PAGE_IMAGE_MEDIA_TYPE;
 				aidash_domain::provider::validate_media_header(media_type, &head)?;
+				let path = page_sel.origin.source_ref();
 				let label = match page_sel.visual.as_ref() {
 					Some(visual) if let Some(sheet) = &visual.sheet => match &visual.cell_range {
-						Some(cells) => format!("{}, {sheet}!{cells}", page_sel.source_path),
-						None => format!(
-							"Printed page {} of {}, sheet {sheet}",
-							page_sel.page, page_sel.source_path
-						),
+						Some(cells) => format!("{path}, {sheet}!{cells}"),
+						None => format!("Printed page {} of {path}, sheet {sheet}", page_sel.page),
 					},
 					_ => format!(
-						"Page {} of {} (drawn at {} dpi)",
+						"Page {} of {path} (drawn at {} dpi)",
 						page_sel.page,
-						page_sel.source_path,
 						aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI
 					),
 				};

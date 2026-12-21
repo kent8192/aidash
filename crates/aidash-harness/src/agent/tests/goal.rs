@@ -204,7 +204,6 @@ fn a_long_transcript_is_cut_from_the_oldest_messages_to_fit_the_judge() {
 			Some(&cache),
 		)
 		.unwrap();
-		request.ensure_fits(window).unwrap();
 		let ModelContext::Native(cut) = request.context else {
 			panic!("expected Native")
 		};

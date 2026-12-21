@@ -6526,6 +6526,7 @@ pub(crate) use crate::apps::federation::remote::models::input_fences::TerminalIn
 
 use reinhardt::query::{ArrayType, Value as SqlValue};
 
+#[derive(Clone)]
 enum PauseAction<'a> {
 	Refusal(&'a aidash_domain::tool::AuthorityRefusal),
 	ContextRetry(ContextRetryIntervention),
@@ -6725,7 +6726,7 @@ impl Store {
 					reason,
 					pause,
 					recovery_reason.clone(),
-					action,
+					action.clone(),
 				)
 				.await;
 			if !result.as_ref().is_err_and(event_records::yielded)

@@ -269,7 +269,12 @@ mod tests {
 		ctx.exposure.head_generation = 2;
 		fallback(&request, &ctx, &model);
 		ctx.exposure = Default::default();
-		ctx.independent_pages.push(("file.pdf".into(), 1));
+		ctx.independent_pages.push((
+			aidash_domain::media::MediaSourceRef::Reference {
+				path: "file.pdf".into(),
+			},
+			1,
+		));
 		fallback(&request, &ctx, &model);
 		ctx.independent_pages.clear();
 		ctx.compactions += 1;

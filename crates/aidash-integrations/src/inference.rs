@@ -647,11 +647,20 @@ impl ModelProvider for OpenRouterProvider {
 				progress,
 			)?;
 			let (wire_body, session, parts_for_stream) = match replayed {
-				Some((body, replay_session)) => (
-					aidash_domain::provider::wire::WireBody::from_json_value(&body)?,
-					replay_session,
-					Vec::new(),
-				),
+				Some((body, replay_session)) => {
+					let wire_body =
+						aidash_domain::provider::wire::WireBody::from_json_value(&body)?;
+					cache::observe_wire_body(
+						&wire_body,
+						&[],
+						&request,
+						&self.config.provider,
+						replay_session.as_deref(),
+						self.cache_salt.as_ref(),
+						progress,
+					)?;
+					(wire_body, replay_session, Vec::new())
+				}
 				None => {
 					let wire_body = aidash_domain::provider::wire::build_chat_wire_body(
 						&request,
@@ -665,6 +674,15 @@ impl ModelProvider for OpenRouterProvider {
 							explicit_cache_only: self.config.explicit_cache_only(),
 							streaming,
 						},
+					)?;
+					cache::observe_wire_body(
+						&wire_body,
+						&request.content_parts,
+						&request,
+						&self.config.provider,
+						session.as_deref(),
+						self.cache_salt.as_ref(),
+						progress,
 					)?;
 					(wire_body, session, request.content_parts)
 				}

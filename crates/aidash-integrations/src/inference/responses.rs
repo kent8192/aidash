@@ -429,142 +429,147 @@ impl ResponsesProvider {
 		let in_history_exposure = request.in_history_exposure;
 		// OpenAI may reject an access token that has not expired; one
 		// forced refresh may follow before the owner is asked to reconnect.
-		// On retry, rebuild lightweight segments and reopen every MediaHandle
-		// after rechecking authority (ADR 0246 — no buffered body retained).
-		for attempt in 0..2 {
-			let (wire_body, parts_ref): (aidash_domain::provider::wire::WireBody, &[ContentPart]) =
-				match &replayed {
-					Some((body, _)) => (
-						aidash_domain::provider::wire::WireBody::from_json_value(body)?,
-						&[],
-					),
-					None => (
-						aidash_domain::provider::wire::build_responses_wire_body(
-							request,
-							&aidash_domain::provider::wire::ResponsesWireControls {
-								model: &self.config.model_id,
-								salt: salt.as_deref(),
-								is_plan: true,
-								provider_tools: &request.provider_tools,
-								reasoning_passback: self.config.reasoning_passback(),
-								reasoning_effort: self.config.reasoning_effort,
-								provider_preferences: None,
-								session_id: effective_session.as_deref(),
-								streaming: true,
-							},
-						)?,
-						&request.content_parts,
-					),
-				};
-			let content_length = wire_body.content_length(parts_ref)?;
-			// Rechecks current execution authority and pre-egress integrity on
-			// BOTH initial send (attempt 0) and 401 refresh retry (attempt 1).
-			let prepared_media = super::streaming_body::prepare_media(
-				&wire_body,
-				parts_ref,
-				self.media_opener.as_deref(),
-			)
-			.await?;
-			let capture_sink = if wire_body.is_text_only()
-				&& content_length <= aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64
-			{
-				progress.begin_request_capture(
-					aidash_domain::model::WireApi::Responses,
-					&self.config.provider,
-					effective_session.as_deref(),
-					content_length,
-				)
-			} else {
-				None
+		// On retry, the caller re-enters with `retry` carrying the deadline
+		// and `ModelRequest` (ADR 0246 — no buffered body retained).
+		let (wire_body, parts_ref): (aidash_domain::provider::wire::WireBody, &[ContentPart]) =
+			match &replayed {
+				Some((body, _)) => (
+					aidash_domain::provider::wire::WireBody::from_json_value(body)?,
+					&[],
+				),
+				None => (
+					aidash_domain::provider::wire::build_responses_wire_body(
+						request,
+						&aidash_domain::provider::wire::ResponsesWireControls {
+							model: &self.config.model_id,
+							salt: salt.as_deref(),
+							is_plan: true,
+							provider_tools: &request.provider_tools,
+							reasoning_passback: self.config.reasoning_passback(),
+							reasoning_effort: self.config.reasoning_effort,
+							provider_preferences: None,
+							session_id: effective_session.as_deref(),
+							streaming: true,
+						},
+					)?,
+					&request.content_parts,
+				),
 			};
-			let access = self
-				.access
-				.resolve(&context, &self.config.endpoint, &source)
-				.await?;
-			#[cfg(feature = "test-support")]
-			let access = plan_endpoint_for_test::apply(&self.config.model_id, access);
-			let client = self.clients.select(&access)?;
-			let (body, upload_progress) = super::streaming_body::build_streaming_body(
-				wire_body,
+		let content_length = wire_body.content_length(parts_ref)?;
+		super::cache::observe_wire_body(
+			&wire_body,
+			parts_ref,
+			request,
+			&self.config.provider,
+			effective_session.as_deref(),
+			self.cache_salt.as_ref(),
+			progress,
+		)?;
+		// Rechecks current execution authority and pre-egress integrity on
+		// BOTH initial send and 401 refresh retry.
+		let prepared_media = super::streaming_body::prepare_media(
+			&wire_body,
+			parts_ref,
+			self.media_opener.as_deref(),
+		)
+		.await?;
+		let capture_sink = if wire_body.is_text_only()
+			&& content_length <= aidash_domain::memory::closing::MAX_WIRE_REQUEST_BYTES as u64
+		{
+			progress.begin_request_capture(
+				aidash_domain::model::WireApi::Responses,
+				&self.config.provider,
+				effective_session.as_deref(),
 				content_length,
-				prepared_media,
-				capture_sink,
-				stall,
-			);
-			let mut call = client
-				.post(format!(
-					"{}/responses",
-					access.endpoint.trim_end_matches('/')
-				))
-				.timeout(deadline)
-				.bearer_auth(access.bearer.expose_secret());
-			if let Some(session) = &effective_session {
-				call = call.header("session-id", session);
-			}
-			let call = super::streaming_body::apply_streaming_body(call, content_length, body);
-			let started = std::time::Instant::now();
-			let response = super::streaming_body::send_with_timeouts(
-				call,
-				upload_progress,
-				true,
-				stall,
-				stall,
 			)
+		} else {
+			None
+		};
+		let access = self
+			.access
+			.resolve(&context, &self.config.endpoint, &source)
 			.await?;
-			metrics::histogram!("aidash_model_response_headers_seconds")
-				.record(started.elapsed().as_secs_f64());
-			if response.status().is_success() {
-				let result = read_stream(response, progress, stall, false).await;
-				// A rejected bearer reported after the stream opened still
-				// needs its refresh or reconnection. Progress was shown, so
-				// this call is not replayed; a refreshed token serves the
-				// next attempt.
-				let disposition = match result {
-					Err(Error::Plan(Failure::Ineligible)) => Some(Disposition::MarkIneligible),
-					Err(Error::Plan(Failure::NeedsReconnection)) => {
-						Some(Disposition::RefreshThenReconnect)
-					}
-					_ => None,
-				};
-				if let Some(disposition) = disposition
-					&& self.access.plan_rejected(&context, disposition).await?
-				{
-					return Err(plan_unavailable());
-				}
-				return result;
-			}
-			let status = response.status().as_u16();
-			let body = crate::response::json::<Value>(response, 16_384).await.ok();
-			if let Some(error) =
-				super::exposure_rejection_flag(status, body.as_ref(), in_history_exposure)
-			{
-				return Err(error);
-			}
-			let rejection = plan_rejection(status, body.as_ref());
-			match rejection.disposition {
-				Some(Disposition::RefreshThenReconnect) if attempt == 0 => {
-					if self
-						.access
-						.plan_rejected(&context, Disposition::RefreshThenReconnect)
-						.await?
-					{
-						continue;
-					}
-				}
-				// OpenAI asks for a new sign-in only after a terminal refresh
-				// error or a confirmed revocation; a freshly refreshed token's
-				// rejection is neither, so it is retried as unavailability.
-				Some(Disposition::RefreshThenReconnect) => return Err(plan_unavailable()),
-				Some(Disposition::MarkIneligible) => {
-					self.access
-						.plan_rejected(&context, Disposition::MarkIneligible)
-						.await?;
-				}
-				_ => {}
-			}
-			return Err(rejection.error);
+		#[cfg(feature = "test-support")]
+		let access = plan_endpoint_for_test::apply(&self.config.model_id, access);
+		let client = self.clients.select(&access)?;
+		let (body, upload_progress) = super::streaming_body::build_streaming_body(
+			wire_body,
+			content_length,
+			prepared_media,
+			capture_sink,
+			stall,
+		);
+		let remaining = until.saturating_duration_since(std::time::Instant::now());
+		if remaining.is_zero() {
+			return Err(Error::InferenceStalled);
 		}
-		Err(plan_unavailable())
+		let mut call = client
+			.post(format!(
+				"{}/responses",
+				access.endpoint.trim_end_matches('/')
+			))
+			.timeout(remaining)
+			.bearer_auth(access.bearer.expose_secret());
+		if let Some(session) = &effective_session {
+			call = call.header("session-id", session);
+		}
+		let call = super::streaming_body::apply_streaming_body(call, content_length, body);
+		let started = std::time::Instant::now();
+		let response =
+			super::streaming_body::send_with_timeouts(call, upload_progress, true, stall, stall)
+				.await?;
+		metrics::histogram!("aidash_model_response_headers_seconds")
+			.record(started.elapsed().as_secs_f64());
+		if response.status().is_success() {
+			let result = read_stream(response, progress, stall, false).await;
+			// A rejected bearer reported after the stream opened still
+			// needs its refresh or reconnection. Progress was shown, so
+			// this call is not replayed; a refreshed token serves the
+			// next attempt.
+			let disposition = match result {
+				Err(Error::Plan(Failure::Ineligible)) => Some(Disposition::MarkIneligible),
+				Err(Error::Plan(Failure::NeedsReconnection)) => {
+					Some(Disposition::RefreshThenReconnect)
+				}
+				_ => None,
+			};
+			if let Some(disposition) = disposition
+				&& self.access.plan_rejected(&context, disposition).await?
+			{
+				return Err(plan_unavailable());
+			}
+			return result;
+		}
+		let status = response.status().as_u16();
+		let body = crate::response::json::<Value>(response, 16_384).await.ok();
+		if let Some(error) =
+			super::exposure_rejection_flag(status, body.as_ref(), in_history_exposure)
+		{
+			return Err(error);
+		}
+		let rejection = plan_rejection(status, body.as_ref());
+		match rejection.disposition {
+			Some(Disposition::RefreshThenReconnect) if retry.deadline().is_none() => {
+				if self
+					.access
+					.plan_rejected(&context, Disposition::RefreshThenReconnect)
+					.await?
+				{
+					return Err(retry.refreshed(std::mem::take(request), until));
+				}
+			}
+			// OpenAI asks for a new sign-in only after a terminal refresh
+			// error or a confirmed revocation; a freshly refreshed token's
+			// rejection is neither, so it is retried as unavailability.
+			Some(Disposition::RefreshThenReconnect) => return Err(plan_unavailable()),
+			Some(Disposition::MarkIneligible) => {
+				self.access
+					.plan_rejected(&context, Disposition::MarkIneligible)
+					.await?;
+			}
+			_ => {}
+		}
+		Err(rejection.error)
 	}
 
 	/// OpenRouter's Responses API, authenticated by the Tenant's Provider
@@ -697,6 +702,15 @@ impl ResponsesProvider {
 			),
 		};
 		let content_length = wire_body.content_length(parts_ref)?;
+		super::cache::observe_wire_body(
+			&wire_body,
+			parts_ref,
+			request,
+			&self.config.provider,
+			session.as_deref(),
+			self.cache_salt.as_ref(),
+			progress,
+		)?;
 		let prepared_media = super::streaming_body::prepare_media(
 			&wire_body,
 			parts_ref,
