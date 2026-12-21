@@ -213,7 +213,14 @@ impl Store {
 				} else {
 					None
 				};
-				(state, error, kind, Expr::cust("causes - 'current_wait'"))
+				// Home may have completed the Task before failure delivery.
+				// Retain retries and unsafe call warnings in either case.
+				let causes = if status == TaskStatus::Completed {
+					Expr::cust("causes - 'current_wait' - 'terminal_cause'")
+				} else {
+					Expr::cust("causes - 'current_wait'")
+				};
+				(state, error, kind, causes)
 			}
 			Err(error) => {
 				let text: String = error.to_string().chars().take(512).collect();
