@@ -59,19 +59,25 @@ pub(crate) fn terminal(run: &Run) -> bool {
 }
 
 async fn events(lease: &mut Lease<'_>, run: Uuid) -> Result<Vec<HistoryEntry>> {
-	let rows = native::query(
-		&Query::select()
-			.columns(["seq", "event"].map(Alias::new))
-			.from(Alias::new(
-				crate::apps::execution::repositories::context_journal::EVENTS,
-			))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.order_by(Alias::new("seq"), Order::Asc)
-			.limit(MAX_EVENTS + 1)
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.columns(["seq", "event"].map(Alias::new))
+		.from(Alias::new(
+			crate::apps::execution::repositories::context_journal::EVENTS,
+		))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)))
+		.order_by(Alias::new("seq"), Order::Asc)
+		.limit(MAX_EVENTS + 1);
+	let rows = lock_order::query_all(
+		lease.tx().as_mut(),
+		LockResource::RunContextEvents,
+		vec![LockKey::All],
+		LockMode::Share,
+		None,
+		query,
+		None,
+		None,
 	)
-	.fetch_all(&mut **lease.tx())
 	.await?;
 	if rows.len() as u64 > MAX_EVENTS {
 		return Err(Error::Invalid(

@@ -1,10 +1,11 @@
 //! A finite discovery cycle prevents a revoked/full oldest bank from starving later Runs.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{Result, database::native, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, Condition, Expr, ExprTrait, LockBehavior, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Condition, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -35,16 +36,20 @@ pub(super) async fn page(store: &Store) -> Result<Vec<Uuid>> {
 	)
 	.execute(&mut *tx)
 	.await?;
-	let Some(cursor) = native::query(
-		&Query::select()
-			.columns(["cursor_updated", "cursor_id", "cycle_before"].map(Alias::new))
-			.from(Alias::new("memory_learning_discovery"))
-			.and_where(Expr::col("deployment").eq(store.deployment.as_str()))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+	let mut cursor_query = Query::select();
+	cursor_query
+		.columns(["cursor_updated", "cursor_id", "cycle_before"].map(Alias::new))
+		.from(Alias::new("memory_learning_discovery"))
+		.and_where(Expr::col("deployment").eq(store.deployment.as_str()));
+	let Some(cursor) = lock_order::query_optional(
+		tx.as_mut(),
+		LockResource::MemoryLearningDiscovery,
+		vec![LockKey::Text(store.deployment.as_str().to_owned())],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		cursor_query,
+		None,
 	)
-	.fetch_optional(&mut *tx)
 	.await?
 	else {
 		return Ok(vec![]);

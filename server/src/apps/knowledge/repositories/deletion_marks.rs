@@ -1,9 +1,10 @@
 //! Reverse lineage for a person's deletion in Built-in Memory.
 use super::{access::Lease, units};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, SortedIds};
 use crate::{Error, Result, database::native};
 use aidash_domain::memory::{Bank, DeletionMark, DeletionNotice, Evidence, MarkedFact, Unit};
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use uuid::Uuid;
@@ -28,6 +29,40 @@ pub(crate) async fn impact(lease: &mut Lease<'_>, root: Uuid, cap: usize) -> Res
 }
 
 async fn walk(lease: &mut Lease<'_>, root: Uuid, cap: usize, marking: bool) -> Result<Impact> {
+	// Discover the impact set first, then lock non-root units in SortedIds
+	// order when marking so concurrent deletions never invert row IDs.
+	let impact = discover_impact(lease, root, cap).await?;
+	if marking && !impact.facts.is_empty() {
+		let ids: SortedIds<Uuid> = impact.facts.iter().copied().collect();
+		let mut query = Query::select();
+		query
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+			.order_by(Alias::new("id"), Order::Asc);
+		lock_order::query_all(
+			lease.tx().as_mut(),
+			LockResource::MemoryUnits,
+			ids.iter().copied().map(LockKey::Uuid).collect(),
+			LockMode::Update,
+			None,
+			query,
+			None,
+			Some("id"),
+		)
+		.await?;
+		let verified = discover_impact(lease, root, cap).await?;
+		if verified.facts != impact.facts {
+			return Err(Error::Conflict(
+				"memory deletion impact changed while locking dependents".into(),
+			));
+		}
+		return Ok(verified);
+	}
+	Ok(impact)
+}
+
+async fn discover_impact(lease: &mut Lease<'_>, root: Uuid, cap: usize) -> Result<Impact> {
 	let mut pending = VecDeque::from([root]);
 	let mut seen = BTreeSet::from([root]);
 	let mut readers = BTreeMap::<Uuid, BTreeSet<Uuid>>::new();
@@ -36,20 +71,6 @@ async fn walk(lease: &mut Lease<'_>, root: Uuid, cap: usize, marking: bool) -> R
 	while let Some(id) = pending.pop_front() {
 		visits += 1;
 		check_bound(visits, cap)?;
-		if marking && id != root {
-			// Close this Unit's delivery boundary before enumerating its readers.
-			// A read that waits on the mark receives it with the Unit instead.
-			native::query(
-				&Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("memory_units"))
-					.and_where(Expr::col("id").eq(Expr::value(id)))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
-			)
-			.fetch_optional(&mut **lease.tx())
-			.await?;
-		}
 		let mut runs: Vec<Uuid> = native::query_scalar(
 			&Query::select()
 				.distinct()
@@ -175,19 +196,41 @@ pub(crate) async fn apply(lease: &mut Lease<'_>, root: &Unit, cap: usize) -> Res
 		}
 		check_bound(unit.deletion_marks.len() + 1, cap)?;
 		unit.deletion_marks.push(mark.clone());
-		native::query(
-			&Query::update()
-				.table(Alias::new("memory_units"))
-				.value(
-					Alias::new("deletion_marks"),
-					serde_json::to_value(&unit.deletion_marks)?,
-				)
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
+		let encoded_marks = serde_json::to_value(&unit.deletion_marks)?;
+		lock_order::execute_update_for(
+			lease.tx().as_mut(),
+			LockResource::MemoryUnits,
+			vec![LockKey::Uuid(id)],
+			false,
+			|update| {
+				update
+					.value(Alias::new("deletion_marks"), encoded_marks)
+					.and_where(Expr::col("id").eq(Expr::value(id)));
+			},
 		)
-		.execute(&mut **lease.tx())
 		.await?;
 		marked.insert(id, unit.content.text);
+	}
+	// Update gates (2860, 2865) before read rows (2870, 2880), matching
+	// memory_reads::record_in and remote_memory_reads::record.
+	for (run, reads) in impact.readers {
+		let Some(metadata) = super::memory_impact::run(lease, run).await? else {
+			continue;
+		};
+		if metadata.phase.is_terminal() || metadata.control == aidash_domain::RunControl::Cancelled
+		{
+			continue;
+		}
+		if let Some(notice) = notice(root, &reads, &marked) {
+			queue(lease, run, notice).await?;
+		}
+	}
+	for (grant, reads) in impact.remote_readers {
+		if active_remote_thread(lease, grant).await?.is_some()
+			&& let Some(notice) = notice(root, &reads, &marked)
+		{
+			append_notice(lease, "memory_remote_read_gates", "grant_id", grant, notice).await?;
+		}
 	}
 	let affected: Vec<Uuid> = std::iter::once(root.id)
 		.chain(marked.keys().copied())
@@ -209,25 +252,6 @@ pub(crate) async fn apply(lease: &mut Lease<'_>, root: &Unit, cap: usize) -> Res
 		)
 		.execute(&mut **lease.tx())
 		.await?;
-	}
-	for (run, reads) in impact.readers {
-		let Some(metadata) = super::memory_impact::run(lease, run).await? else {
-			continue;
-		};
-		if metadata.phase.is_terminal() || metadata.control == aidash_domain::RunControl::Cancelled
-		{
-			continue;
-		}
-		if let Some(notice) = notice(root, &reads, &marked) {
-			queue(lease, run, notice).await?;
-		}
-	}
-	for (grant, reads) in impact.remote_readers {
-		if active_remote_thread(lease, grant).await?.is_some()
-			&& let Some(notice) = notice(root, &reads, &marked)
-		{
-			append_notice(lease, "memory_remote_read_gates", "grant_id", grant, notice).await?;
-		}
 	}
 	Ok(())
 }
@@ -498,17 +522,23 @@ pub(crate) async fn inherited(
 						.to_owned();
 					// A cross-Thread learner shares the source boundary with recall.
 					// If deletion held that boundary, the next statement sees its causes.
-					let locked = native::query(
-						&Query::select()
-							.column(Alias::new("id"))
-							.from(Alias::new("memory_units"))
-							.and_where(Expr::col("id").in_subquery(read_units))
-							.order_by(Alias::new("id"), Order::Asc)
-							.limit(cap as u64 + 1)
-							.lock(LockType::Share)
-							.to_string(PostgresQueryBuilder),
+					let mut lock_query = Query::select();
+					lock_query
+						.column(Alias::new("id"))
+						.from(Alias::new("memory_units"))
+						.and_where(Expr::col("id").in_subquery(read_units))
+						.order_by(Alias::new("id"), Order::Asc)
+						.limit(cap as u64 + 1);
+					let locked = lock_order::query_all(
+						lease.tx().as_mut(),
+						LockResource::MemoryUnits,
+						vec![LockKey::All],
+						LockMode::Share,
+						None,
+						lock_query,
+						None,
+						Some("id"),
 					)
-					.fetch_all(&mut **lease.tx())
 					.await?;
 					check_bound(locked.len(), cap)?;
 					let reads: Vec<Option<Vec<Uuid>>> = native::query_scalar(
@@ -557,49 +587,64 @@ pub(crate) async fn inherited(
 /// `Some` is what identifies a person's deletion for later inherited marks and
 /// for remote reads of the tombstone.
 pub(crate) async fn redact(lease: &mut Lease<'_>, unit: Uuid) -> Result<()> {
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_units"))
-			.value(Alias::new("deleted_quote"), DeletionMark::PURGED_TEXT)
-			.and_where(Expr::col("id").eq(Expr::value(unit)))
-			.and_where(Expr::col("deleted_quote").is_not_null())
-			.to_string(PostgresQueryBuilder),
+	lock_order::execute_update_for(
+		lease.tx().as_mut(),
+		LockResource::MemoryUnits,
+		vec![LockKey::Uuid(unit)],
+		true,
+		|update| {
+			update
+				.value(Alias::new("deleted_quote"), DeletionMark::PURGED_TEXT)
+				.and_where(Expr::col("id").eq(Expr::value(unit)))
+				.and_where(Expr::col("deleted_quote").is_not_null());
+		},
 	)
-	.execute(&mut **lease.tx())
 	.await?;
 	// Marks and notices share the `deleted_unit` and `deleted_text` fields.
-	for (table, column) in [
-		("memory_units", "deletion_marks"),
-		("memory_run_read_gates", "deletion_notices"),
-		("memory_remote_read_gates", "deletion_notices"),
+	// Order matches the DAG: memory_units (2800) -> memory_run_read_gates (2860)
+	// -> memory_remote_read_gates (2865).
+	for (table, column, resource) in [
+		("memory_units", "deletion_marks", LockResource::MemoryUnits),
+		(
+			"memory_run_read_gates",
+			"deletion_notices",
+			LockResource::MemoryRunReadGates,
+		),
+		(
+			"memory_remote_read_gates",
+			"deletion_notices",
+			LockResource::MemoryRemoteReadGates,
+		),
 	] {
-		native::query(
-			&Query::update()
-				.table(Alias::new(table))
-				.value_expr(
-					Alias::new(column),
-					Expr::cust_with_values(
-						format!(
-							"(SELECT jsonb_agg(CASE WHEN item->>'deleted_unit' = ? \
-							 THEN jsonb_set(item, '{{deleted_text}}', to_jsonb(?::text)) \
-							 ELSE item END ORDER BY position) \
-							 FROM jsonb_array_elements({column}) WITH ORDINALITY AS items(item, position))"
-						),
-						[
-							Expr::value(unit.to_string()),
-							Expr::value(DeletionMark::PURGED_TEXT),
-						],
+		let mut update = Query::update();
+		update
+			.table(Alias::new(table))
+			.value_expr(
+				Alias::new(column),
+				Expr::cust_with_values(
+					format!(
+						"(SELECT jsonb_agg(CASE WHEN item->>'deleted_unit' = ? \
+						 THEN jsonb_set(item, '{{deleted_text}}', to_jsonb(?::text)) \
+						 ELSE item END ORDER BY position) \
+						 FROM jsonb_array_elements({column}) WITH ORDINALITY AS items(item, position))"
 					),
-				)
-				.and_where(Expr::col(Alias::new(column)).binary(
-					reinhardt::query::BinOper::PgOperator(
-						reinhardt::query::types::PgBinOper::Contains,
-					),
-					Expr::value(serde_json::json!([{ "deleted_unit": unit }])),
-				))
-				.to_string(PostgresQueryBuilder),
+					[
+						Expr::value(unit.to_string()),
+						Expr::value(DeletionMark::PURGED_TEXT),
+					],
+				),
+			)
+			.and_where(Expr::col(Alias::new(column)).binary(
+				reinhardt::query::BinOper::PgOperator(reinhardt::query::types::PgBinOper::Contains),
+				Expr::value(serde_json::json!([{ "deleted_unit": unit }])),
+			));
+		lock_order::queries::execute_update(
+			lease.tx().as_mut(),
+			resource,
+			vec![LockKey::All],
+			&update,
+			true,
 		)
-		.execute(&mut **lease.tx())
 		.await?;
 	}
 	Ok(())

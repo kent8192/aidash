@@ -1,0 +1,920 @@
+//! Typed query, gateway, advisory-lock and core-table DML entry points for
+//! `database::lock_order` (ADR 0231). Every call flows through
+//! `poison::Remembering` so rank/mode checks and savepoint marks survive
+//! `lend()/restore()` and erased `dyn TransactionExecutor` boundaries.
+use super::{
+	FreshInsert, LockKey, LockMode, LockResource, NonBlocking, Reply, Request, RequestEntry,
+	run_scoped,
+};
+use crate::database::{Record, gateway_locks, native};
+use crate::{Error, Result};
+use reinhardt::db::backends::TransactionExecutor;
+use reinhardt::query::{
+	Alias, DeleteStatement, Expr, InsertStatement, LockBehavior, PostgresQueryBuilder, Query,
+	QueryStatementBuilder, SelectStatement, SimpleExpr, UpdateStatement,
+};
+use uuid::Uuid;
+
+pub(crate) enum GatewayLock {
+	BankSettings(Uuid),
+	Unit(Uuid),
+	Bank(Uuid),
+	Participant(Uuid),
+	RunBinding(Uuid),
+	Publication(Uuid),
+	JournalProof(Uuid),
+	RemoteGrant(Uuid),
+	Message { id: Uuid, thread: Uuid },
+	HumanResponse { id: Uuid, thread: Uuid },
+	OauthConnection(Uuid),
+	ExternalInvocation(String),
+	Tenant(String),
+	Sharing(String),
+	SourceThread(Uuid),
+	Requester(Uuid),
+	JournalRange { run: Uuid, from: i64, through: i64 },
+	RunReads { run: Uuid, limit: i64 },
+	InvocationStatuses { run: Uuid, limit: i64 },
+}
+
+impl GatewayLock {
+	fn entries(&self) -> Vec<RequestEntry> {
+		use LockResource::*;
+		let entry = |resource, key, mode| RequestEntry {
+			resource,
+			key,
+			mode,
+		};
+		match self {
+			Self::BankSettings(id) => vec![entry(
+				MemoryBankSettings,
+				LockKey::Uuid(*id),
+				LockMode::Share,
+			)],
+			Self::Unit(id) => vec![entry(MemoryUnits, LockKey::Uuid(*id), LockMode::Share)],
+			Self::Bank(id) => vec![entry(MemoryBanks, LockKey::Uuid(*id), LockMode::Share)],
+			Self::Participant(id) => vec![entry(
+				MemoryParticipants,
+				LockKey::Uuid(*id),
+				LockMode::Share,
+			)],
+			Self::RunBinding(id) => vec![entry(
+				MemoryRunBindings,
+				LockKey::Uuid(*id),
+				LockMode::Share,
+			)],
+			Self::Publication(id) => vec![entry(
+				MemoryPublications,
+				LockKey::Uuid(*id),
+				LockMode::Share,
+			)],
+			Self::JournalProof(id) => vec![entry(
+				MemoryJournalProofs,
+				LockKey::Uuid(*id),
+				LockMode::Share,
+			)],
+			Self::RemoteGrant(id) => vec![entry(
+				AuthorizationRemoteGrants,
+				LockKey::Uuid(*id),
+				LockMode::Share,
+			)],
+			Self::Message { id, .. } => vec![entry(Messages, LockKey::Uuid(*id), LockMode::Share)],
+			Self::HumanResponse { id, .. } => {
+				vec![entry(HumanRequests, LockKey::Uuid(*id), LockMode::Share)]
+			}
+			Self::OauthConnection(id) => {
+				vec![entry(OauthConnections, LockKey::Uuid(*id), LockMode::Share)]
+			}
+			Self::ExternalInvocation(key) => {
+				vec![entry(
+					Invocations,
+					LockKey::Text(key.clone()),
+					LockMode::Share,
+				)]
+			}
+			Self::Tenant(name) => vec![entry(
+				Tenants,
+				LockKey::Text(name.clone()),
+				LockMode::KeyShare,
+			)],
+			Self::Sharing(tenant) => {
+				vec![entry(
+					MemoryTenantScope,
+					LockKey::Text(tenant.clone()),
+					LockMode::Share,
+				)]
+			}
+			Self::SourceThread(id) => vec![entry(Threads, LockKey::Uuid(*id), LockMode::Share)],
+			Self::Requester(id) => vec![
+				entry(Threads, LockKey::Uuid(*id), LockMode::Share),
+				entry(AuthorizationThreads, LockKey::Uuid(*id), LockMode::Share),
+			],
+			Self::JournalRange { run, from, through } => vec![entry(
+				RunContextEvents,
+				LockKey::Range(*run, *from, *through),
+				LockMode::Share,
+			)],
+			Self::RunReads { run, .. } => {
+				vec![entry(MemoryRunReads, LockKey::Uuid(*run), LockMode::Share)]
+			}
+			Self::InvocationStatuses { run, .. } => {
+				vec![entry(Invocations, LockKey::Uuid(*run), LockMode::Share)]
+			}
+		}
+	}
+
+	fn sql_call(&self) -> (&'static str, Vec<SimpleExpr>) {
+		match self {
+			Self::BankSettings(id) => (
+				"public.aidash_lock_bank_settings(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::Unit(id) => ("public.aidash_lock_unit(?)", vec![Expr::value(*id).into()]),
+			Self::Bank(id) => ("public.aidash_lock_bank(?)", vec![Expr::value(*id).into()]),
+			Self::Participant(id) => (
+				"public.aidash_lock_participant(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::RunBinding(id) => (
+				"public.aidash_lock_run_binding(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::Publication(id) => (
+				"public.aidash_lock_publication(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::JournalProof(id) => (
+				"public.aidash_lock_journal_proof(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::RemoteGrant(id) => (
+				"public.aidash_lock_remote_grant(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::Message { id, thread } => (
+				"public.aidash_lock_message(?, ?)",
+				vec![Expr::value(*id).into(), Expr::value(*thread).into()],
+			),
+			Self::HumanResponse { id, thread } => (
+				"public.aidash_lock_human_response(?, ?)",
+				vec![Expr::value(*id).into(), Expr::value(*thread).into()],
+			),
+			Self::OauthConnection(id) => (
+				"public.aidash_lock_oauth_connection(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::ExternalInvocation(key) => (
+				"public.aidash_lock_external_invocation(?)",
+				vec![Expr::value(key.as_str()).into()],
+			),
+			Self::Tenant(_) => ("public.aidash_lock_tenant()", vec![]),
+			Self::Sharing(_) => ("public.aidash_lock_sharing()", vec![]),
+			Self::SourceThread(id) => (
+				"public.aidash_lock_source_thread(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::Requester(id) => (
+				"public.aidash_lock_requester(?)",
+				vec![Expr::value(*id).into()],
+			),
+			Self::JournalRange { run, from, through } => (
+				"public.aidash_lock_journal_range(?, ?, ?)",
+				vec![
+					Expr::value(*run).into(),
+					Expr::value(*from).into(),
+					Expr::value(*through).into(),
+				],
+			),
+			Self::RunReads { run, limit } => (
+				"public.aidash_lock_run_reads(?, ?)",
+				vec![Expr::value(*run).into(), Expr::value(*limit).into()],
+			),
+			Self::InvocationStatuses { run, limit } => (
+				"public.aidash_lock_invocation_statuses(?, ?)",
+				vec![Expr::value(*run).into(), Expr::value(*limit).into()],
+			),
+		}
+	}
+}
+
+fn make_request(
+	entries: Vec<RequestEntry>,
+	blocking: bool,
+	record_column: Option<(LockResource, LockMode, &'static str)>,
+	record_true_only: bool,
+	record_if_affected: bool,
+) -> (Request, Reply) {
+	make_request_fresh(
+		entries,
+		blocking,
+		record_column,
+		record_true_only,
+		record_if_affected,
+		None,
+	)
+}
+
+fn make_request_fresh(
+	entries: Vec<RequestEntry>,
+	blocking: bool,
+	record_column: Option<(LockResource, LockMode, &'static str)>,
+	record_true_only: bool,
+	record_if_affected: bool,
+	fresh_insert: Option<FreshInsert>,
+) -> (Request, Reply) {
+	let reply = Reply::default();
+	let request = Request {
+		entries,
+		blocking,
+		proof_column: None,
+		record_column,
+		record_true_only,
+		record_if_affected,
+		fresh_insert,
+		reply: reply.clone(),
+	};
+	(request, reply)
+}
+
+fn apply_lock(
+	query: &mut SelectStatement,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	lock_tables: Option<&[&str]>,
+) {
+	query.lock(mode.sql());
+	if let Some(tables) = lock_tables {
+		query.lock_tables(tables.iter().copied().map(Alias::new));
+	}
+	if let Some(wait) = behavior {
+		query.lock_behavior(match wait {
+			NonBlocking::Nowait => LockBehavior::Nowait,
+			NonBlocking::SkipLocked => LockBehavior::SkipLocked,
+		});
+	}
+}
+
+fn entry_vec(resource: LockResource, keys: Vec<LockKey>, mode: LockMode) -> Vec<RequestEntry> {
+	keys.into_iter()
+		.map(|key| RequestEntry {
+			resource,
+			key,
+			mode,
+		})
+		.collect()
+}
+
+/// Run a boolean `public.aidash_lock_*` gateway check inside the rank tracker.
+/// The SQL gateway functions in 0285_gateway_row_locks.sql take blocking row locks.
+pub(crate) async fn gateway_found(
+	tx: &mut dyn TransactionExecutor,
+	lock: GatewayLock,
+) -> Result<bool> {
+	let (function, args) = lock.sql_call();
+	let sql = Query::select()
+		.expr_as(
+			SimpleExpr::CustomWithExpr(function.into(), args),
+			Alias::new("locked_ok"),
+		)
+		.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(lock.entries(), true, None, true, false);
+	let result = super::REQUEST
+		.scope(
+			std::cell::RefCell::new(Some(request)),
+			tx.fetch_one(&sql, vec![]),
+		)
+		.await;
+	let receipt = std::sync::Arc::into_inner(reply).and_then(|cell| cell.into_inner());
+	if matches!(receipt, Some(Err(_))) {
+		return Err(Error::LockOrderViolation);
+	}
+	let row = result?;
+	receipt.ok_or(Error::LockOrderViolation)??;
+	row.get::<bool>("locked_ok")
+		.map_err(|error| Error::Framework(error.into()))
+}
+
+/// Attach a row lock directly in Deployment scope, or invoke the corresponding
+/// Tenant-scoped `public.aidash_lock_*` gateway function, recording the exact
+/// target resources and modes with `Remembering`.
+pub(crate) async fn gateway_select(
+	tx: &mut native::Transaction,
+	mut query: SelectStatement,
+	lock: GatewayLock,
+) -> Result<Vec<native::Row>> {
+	let entries = lock.entries();
+	if gateway_locks::deployment(tx) {
+		let mode = entries.first().map_or(LockMode::Share, |entry| entry.mode);
+		apply_lock(&mut query, mode, None, None);
+		let sql = query.to_string(PostgresQueryBuilder);
+		let (request, reply) = make_request(entries, true, None, false, false);
+		let (rows, receipt) =
+			run_scoped_native(request, reply, native::query(&sql).fetch_all(&mut **tx)).await?;
+		receipt.ok_or(Error::LockOrderViolation)?;
+		return Ok(rows);
+	}
+	if !gateway_found(tx.as_mut(), lock).await? {
+		return Ok(Vec::new());
+	}
+	let sql = query.to_string(PostgresQueryBuilder);
+	native::query(&sql).fetch_all(&mut **tx).await
+}
+
+pub(crate) async fn gateway_select_optional(
+	tx: &mut native::Transaction,
+	query: SelectStatement,
+	lock: GatewayLock,
+) -> Result<Option<native::Row>> {
+	Ok(gateway_select(tx, query, lock).await?.into_iter().next())
+}
+
+/// Invoke a set-returning `public.aidash_lock_*` gateway function (or its
+/// equivalent Deployment-scope locked `SELECT`) under the rank tracker.
+pub(crate) async fn gateway_rows(
+	tx: &mut native::Transaction,
+	direct: SelectStatement,
+	lock: GatewayLock,
+	scalar_column: Option<&'static str>,
+) -> Result<Vec<native::Row>> {
+	let entries = lock.entries();
+	let sql = if gateway_locks::deployment(tx) {
+		let mut query = direct;
+		let mode = entries.first().map_or(LockMode::Share, |entry| entry.mode);
+		apply_lock(&mut query, mode, None, None);
+		query.to_string(PostgresQueryBuilder)
+	} else {
+		let (function, args) = lock.sql_call();
+		gateway_locks::locked_rows(function, args, scalar_column)
+	};
+	let (request, reply) = make_request(entries, true, None, false, false);
+	let (rows, receipt) =
+		run_scoped_native(request, reply, native::query(&sql).fetch_all(&mut **tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(rows)
+}
+
+async fn run_scoped_native<T, F>(
+	request: Request,
+	reply: Reply,
+	fut: F,
+) -> Result<(T, Option<super::Receipt>)>
+where
+	F: std::future::Future<Output = Result<T>>,
+{
+	let result = super::REQUEST
+		.scope(std::cell::RefCell::new(Some(request)), fut)
+		.await;
+	let receipt = std::sync::Arc::into_inner(reply).and_then(|cell| cell.into_inner());
+	if matches!(receipt, Some(Err(_))) {
+		return Err(Error::LockOrderViolation);
+	}
+	let value = result?;
+	let receipt = receipt.transpose()?;
+	Ok((value, receipt))
+}
+
+/// Execute a transaction-scoped advisory lock (`pg_advisory_xact_lock` or
+/// `pg_try_advisory_xact_lock`) tracked under its registered logical resource.
+pub(crate) async fn advisory(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	expr: SimpleExpr,
+	try_lock: bool,
+) -> Result<bool> {
+	let sql = Query::select()
+		.expr_as(expr, Alias::new("locked_ok"))
+		.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(
+		vec![RequestEntry {
+			resource,
+			key,
+			mode: LockMode::Update,
+		}],
+		!try_lock,
+		None,
+		try_lock,
+		false,
+	);
+	let (row, receipt) = run_scoped(request, reply, tx.fetch_one(&sql, vec![])).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	if try_lock {
+		row.get::<bool>("locked_ok")
+			.map_err(|error| Error::Framework(error.into()))
+	} else {
+		Ok(true)
+	}
+}
+
+/// Acquire a blocking transaction-scoped advisory lock tracked under `resource`.
+pub(crate) async fn advisory_xact(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	args: Vec<SimpleExpr>,
+) -> Result<()> {
+	use reinhardt::query::IntoIden;
+	advisory(
+		tx,
+		resource,
+		key,
+		SimpleExpr::FunctionCall("pg_advisory_xact_lock".into_iden(), args),
+		false,
+	)
+	.await?;
+	Ok(())
+}
+
+/// Try to acquire a nonblocking transaction-scoped advisory lock tracked under `resource`.
+pub async fn try_advisory_xact(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	args: Vec<SimpleExpr>,
+) -> Result<bool> {
+	use reinhardt::query::IntoIden;
+	advisory(
+		tx,
+		resource,
+		key,
+		SimpleExpr::FunctionCall("pg_try_advisory_xact_lock".into_iden(), args),
+		true,
+	)
+	.await
+}
+
+/// Execute a locked `SELECT ... FOR <mode> [NOWAIT|SKIP LOCKED]` returning all rows.
+pub async fn query_all(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	mut query: SelectStatement,
+	lock_tables: Option<&[&str]>,
+	record_column: Option<&'static str>,
+) -> Result<Vec<native::Row>> {
+	let blocking = behavior.is_none();
+	apply_lock(&mut query, mode, behavior, lock_tables);
+	let sql = query.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(
+		entry_vec(resource, keys, mode),
+		blocking,
+		record_column.map(|col| (resource, mode, col)),
+		false,
+		false,
+	);
+	let (rows, receipt) =
+		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(rows)
+}
+
+/// Execute a locked `SELECT ...` with multiple registered resource entries
+/// (for joined lock queries such as `retention::sweep` discovery).
+pub(crate) async fn query_all_multi(
+	tx: &mut dyn TransactionExecutor,
+	entries: Vec<(LockResource, LockKey, LockMode)>,
+	behavior: Option<NonBlocking>,
+	mut query: SelectStatement,
+) -> Result<Vec<native::Row>> {
+	let blocking = behavior.is_none();
+	let mode = entries
+		.first()
+		.map_or(LockMode::Share, |(_, _, mode)| *mode);
+	apply_lock(&mut query, mode, behavior, None);
+	let sql = query.to_string(PostgresQueryBuilder);
+	let request_entries = entries
+		.into_iter()
+		.map(|(resource, key, mode)| RequestEntry {
+			resource,
+			key,
+			mode,
+		})
+		.collect();
+	let (request, reply) = make_request(request_entries, blocking, None, false, false);
+	let (rows, receipt) =
+		run_scoped_native(request, reply, native::query(&sql).fetch_all(tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(rows)
+}
+
+/// Execute a locked `SELECT ...` returning at most one row.
+pub async fn query_optional(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	mut query: SelectStatement,
+	lock_tables: Option<&[&str]>,
+) -> Result<Option<native::Row>> {
+	let blocking = behavior.is_none();
+	apply_lock(&mut query, mode, behavior, lock_tables);
+	let sql = query.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(
+		entry_vec(resource, keys, mode),
+		blocking,
+		None,
+		false,
+		false,
+	);
+	let (row, receipt) =
+		run_scoped_native(request, reply, native::query(&sql).fetch_optional(tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(row)
+}
+
+/// Execute a locked `SELECT ...` returning exactly one row.
+pub(crate) async fn query_one(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	mut query: SelectStatement,
+) -> Result<native::Row> {
+	let blocking = behavior.is_none();
+	apply_lock(&mut query, mode, behavior, None);
+	let sql = query.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(
+		entry_vec(resource, keys, mode),
+		blocking,
+		None,
+		false,
+		false,
+	);
+	let (row, receipt) =
+		run_scoped_native(request, reply, native::query(&sql).fetch_one(tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(row)
+}
+
+/// Execute a locked `SELECT` returning an optional scalar.
+pub async fn scalar_optional<T>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	mut query: SelectStatement,
+) -> Result<Option<T>>
+where
+	T: serde::de::DeserializeOwned + Send + 'static,
+{
+	let blocking = behavior.is_none();
+	apply_lock(&mut query, mode, behavior, None);
+	let sql = query.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(
+		entry_vec(resource, keys, mode),
+		blocking,
+		None,
+		false,
+		false,
+	);
+	let (value, receipt) = run_scoped_native(
+		request,
+		reply,
+		native::query_scalar(&sql).scalar_optional(tx),
+	)
+	.await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(value)
+}
+
+/// Execute a locked `SELECT` returning one scalar.
+pub(crate) async fn scalar_one<T>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	mut query: SelectStatement,
+) -> Result<T>
+where
+	T: serde::de::DeserializeOwned + Send + 'static,
+{
+	let blocking = behavior.is_none();
+	apply_lock(&mut query, mode, behavior, None);
+	let sql = query.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request(
+		entry_vec(resource, keys, mode),
+		blocking,
+		None,
+		false,
+		false,
+	);
+	let (value, receipt) =
+		run_scoped_native(request, reply, native::query_scalar(&sql).scalar_one(tx)).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(value)
+}
+
+/// Execute a locked `SELECT` decoding all rows via `native::Decode`.
+pub(crate) async fn query_all_as<T>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+	record_column: Option<&'static str>,
+) -> Result<Vec<T>>
+where
+	T: native::Decode,
+{
+	let rows = query_all(
+		tx,
+		resource,
+		keys,
+		mode,
+		behavior,
+		query,
+		None,
+		record_column,
+	)
+	.await?;
+	rows.iter().map(|row| T::decode(row, &[])).collect()
+}
+
+/// Execute a locked `SELECT` decoding at most one row via `native::Decode`.
+pub(crate) async fn query_optional_as<T>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+) -> Result<Option<T>>
+where
+	T: native::Decode,
+{
+	let row = query_optional(tx, resource, keys, mode, behavior, query, None).await?;
+	row.as_ref().map(|row| T::decode(row, &[])).transpose()
+}
+
+/// Execute a locked `SELECT` decoding at most one row with explicit column names.
+pub(crate) async fn query_optional_columns<T>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+	columns: &[&str],
+) -> Result<Option<T>>
+where
+	T: native::Decode,
+{
+	let row = query_optional(tx, resource, keys, mode, behavior, query, None).await?;
+	row.as_ref().map(|row| T::decode(row, columns)).transpose()
+}
+
+/// Execute a locked `SELECT` decoding one row with explicit column names.
+pub(crate) async fn query_one_columns<T>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+	columns: &[&str],
+) -> Result<T>
+where
+	T: native::Decode,
+{
+	let row = query_one(tx, resource, keys, mode, behavior, query).await?;
+	T::decode(&row, columns)
+}
+
+/// Execute a locked `SELECT` decoding one row via `native::Decode`.
+pub(crate) async fn query_one_as<T>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+) -> Result<T>
+where
+	T: native::Decode,
+{
+	let row = query_one(tx, resource, keys, mode, behavior, query).await?;
+	T::decode(&row, &[])
+}
+
+/// Execute a locked `SELECT` decoding at most one domain `Record`.
+pub(crate) async fn query_optional_record<T: Record>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+) -> Result<Option<T>> {
+	let row = query_optional(tx, resource, keys, mode, behavior, query, None).await?;
+	row.as_ref().map(T::decode).transpose()
+}
+
+/// Execute a locked `SELECT` decoding one domain `Record`.
+pub(crate) async fn query_one_record<T: Record>(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	behavior: Option<NonBlocking>,
+	query: SelectStatement,
+) -> Result<T> {
+	let row = query_one(tx, resource, keys, mode, behavior, query).await?;
+	T::decode(&row)
+}
+
+/// Execute a guarded `UPDATE`/`DELETE`/`INSERT` on a core table tracked by
+/// `Remembering`.
+pub(crate) async fn execute_dml(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	mode: LockMode,
+	sql: &str,
+	record_if_affected: bool,
+) -> Result<u64> {
+	let (request, reply) = make_request(
+		entry_vec(resource, keys, mode),
+		true,
+		None,
+		false,
+		record_if_affected,
+	);
+	let (result, receipt) = run_scoped(request, reply, tx.execute(sql, vec![])).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(result.rows_affected)
+}
+
+/// Execute a tracked `INSERT` for a brand-new row (no `ON CONFLICT DO UPDATE`).
+/// Callers must already hold the owning parent boundary lock (e.g. `Threads`).
+pub(crate) async fn execute_new_row(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	insert: &InsertStatement,
+) -> Result<u64> {
+	let sql = insert.to_string(PostgresQueryBuilder);
+	execute_dml(tx, resource, vec![key], LockMode::Update, &sql, true).await
+}
+
+/// Execute a guarded `UPDATE` on a core table.
+pub(crate) async fn execute_update(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	update: &UpdateStatement,
+	record_if_affected: bool,
+) -> Result<u64> {
+	let sql = update.to_string(PostgresQueryBuilder);
+	execute_dml(
+		tx,
+		resource,
+		keys,
+		LockMode::Update,
+		&sql,
+		record_if_affected,
+	)
+	.await
+}
+
+/// Execute a guarded `DELETE` on a core table.
+pub(crate) async fn execute_delete(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	delete: &DeleteStatement,
+	record_if_affected: bool,
+) -> Result<u64> {
+	let sql = delete.to_string(PostgresQueryBuilder);
+	execute_dml(
+		tx,
+		resource,
+		keys,
+		LockMode::Update,
+		&sql,
+		record_if_affected,
+	)
+	.await
+}
+
+fn table_name(resource: LockResource) -> Result<&'static str> {
+	let name = resource.name();
+	if name.starts_with('@') {
+		return Err(Error::LockOrderViolation);
+	}
+	Ok(name)
+}
+
+/// Build and execute a tracked `INSERT` whose target table is fixed to `resource`.
+pub(crate) async fn execute_insert_for(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	record_if_affected: bool,
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
+	let mut insert = Query::insert();
+	insert.into_table(Alias::new(table_name(resource)?));
+	build(&mut insert);
+	let sql = insert.to_string(PostgresQueryBuilder);
+	execute_dml(
+		tx,
+		resource,
+		keys,
+		LockMode::Update,
+		&sql,
+		record_if_affected,
+	)
+	.await
+}
+
+/// Build and execute a tracked `INSERT` for a fresh uncommitted row (either a
+/// root table with a fresh UUID v7 key and no secondary unique index, or a
+/// child row whose immutable parent was inserted in this same transaction).
+pub async fn execute_fresh_row(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	parent: Option<(LockResource, LockKey)>,
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
+	let mut insert = Query::insert();
+	insert.into_table(Alias::new(table_name(resource)?));
+	build(&mut insert);
+	let sql = insert.to_string(PostgresQueryBuilder);
+	let fresh = match parent {
+		None => FreshInsert::Root,
+		Some((parent_res, parent_key)) => FreshInsert::ChildOf(parent_res, parent_key),
+	};
+	let (request, reply) = make_request_fresh(
+		entry_vec(resource, vec![key], LockMode::Update),
+		true,
+		None,
+		false,
+		true,
+		Some(fresh),
+	);
+	let (result, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(result.rows_affected)
+}
+
+/// Build and execute a rank-checked `INSERT` (e.g. `ON CONFLICT DO NOTHING`)
+/// that records `(resource, key)` in `Tracker::created` when a new row is
+/// actually inserted.
+pub(crate) async fn execute_checked_insert_for(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	key: LockKey,
+	build: impl FnOnce(&mut InsertStatement),
+) -> Result<u64> {
+	let mut insert = Query::insert();
+	insert.into_table(Alias::new(table_name(resource)?));
+	build(&mut insert);
+	let sql = insert.to_string(PostgresQueryBuilder);
+	let (request, reply) = make_request_fresh(
+		entry_vec(resource, vec![key], LockMode::Update),
+		true,
+		None,
+		false,
+		true,
+		Some(FreshInsert::Checked),
+	);
+	let (result, receipt) = run_scoped(request, reply, tx.execute(&sql, vec![])).await?;
+	receipt.ok_or(Error::LockOrderViolation)?;
+	Ok(result.rows_affected)
+}
+
+/// Build and execute a tracked `UPDATE` whose target table is fixed to `resource`.
+pub async fn execute_update_for(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	record_if_affected: bool,
+	build: impl FnOnce(&mut UpdateStatement),
+) -> Result<u64> {
+	let mut update = Query::update();
+	update.table(Alias::new(table_name(resource)?));
+	build(&mut update);
+	execute_update(tx, resource, keys, &update, record_if_affected).await
+}
+
+/// Build and execute a tracked `DELETE` whose target table is fixed to `resource`.
+pub(crate) async fn execute_delete_for(
+	tx: &mut dyn TransactionExecutor,
+	resource: LockResource,
+	keys: Vec<LockKey>,
+	record_if_affected: bool,
+	build: impl FnOnce(&mut DeleteStatement),
+) -> Result<u64> {
+	let mut delete = Query::delete();
+	delete.from_table(Alias::new(table_name(resource)?));
+	build(&mut delete);
+	execute_delete(tx, resource, keys, &delete, record_if_affected).await
+}

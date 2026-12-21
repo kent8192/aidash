@@ -2,12 +2,13 @@
 use super::{SemanticCollection, SemanticEntry, SemanticHistory, SemanticIndexe, SemanticPoint};
 use crate::Result;
 use crate::apps::knowledge::serializers::contracts::{Entry, Index};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use reinhardt::core::exception::Error as FrameworkError;
 use reinhardt::db::backends::TransactionExecutor;
 use reinhardt::db::orm::{Model, QueryRow, execution::convert_values};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, Func, IntoIden, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, ColumnRef, Expr, ExprTrait, Func, IntoIden, OnConflict, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder, SimpleExpr,
 };
 use serde_json::Value;
 use uuid::Uuid;
@@ -22,21 +23,32 @@ impl SemanticIndexe {
 		thread: Uuid,
 		exclusive: bool,
 	) -> Result<Option<Index>> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new(Self::table_name()))
-			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
-			.lock(if exclusive {
-				LockType::Update
-			} else {
-				LockType::Share
-			})
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_optional(&sql, convert_values(values))
-			.await?
-			.map(|row| serde_json::from_value(QueryRow::from_backend_row(row).data))
-			.transpose()?)
+			.and_where(Expr::col("thread_id").eq(Expr::value(thread)));
+		let mode = if exclusive {
+			LockMode::Update
+		} else {
+			LockMode::Share
+		};
+		lock_order::query_optional(
+			tx,
+			LockResource::SemanticIndexes,
+			vec![LockKey::Uuid(thread)],
+			mode,
+			None,
+			query,
+			None,
+		)
+		.await?
+		.map(|row| {
+			Ok(serde_json::from_value(
+				QueryRow::from_backend_row(row.into_inner()).data,
+			)?)
+		})
+		.transpose()
 	}
 
 	pub(crate) async fn replace_generation(
@@ -124,20 +136,31 @@ impl SemanticEntry {
 		tx: &mut dyn TransactionExecutor,
 		thread: Uuid,
 	) -> Result<Vec<Entry>> {
-		let (sql, values) = Query::select()
+		let mut query = Query::select();
+		query
 			.column(ColumnRef::Asterisk)
 			.from(Alias::new(Self::table_name()))
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(Expr::col("deleted").eq(reinhardt::query::Expr::value(false)))
-			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::Update)
-			.build(PostgresQueryBuilder);
-		Ok(tx
-			.fetch_all(&sql, convert_values(values))
-			.await?
-			.into_iter()
-			.map(|row| serde_json::from_value(QueryRow::from_backend_row(row).data))
-			.collect::<std::result::Result<_, _>>()?)
+			.order_by(Alias::new("id"), Order::Asc);
+		lock_order::query_all(
+			tx,
+			LockResource::SemanticEntries,
+			vec![LockKey::All],
+			LockMode::Update,
+			None,
+			query,
+			None,
+			Some("id"),
+		)
+		.await?
+		.into_iter()
+		.map(|row| {
+			Ok(serde_json::from_value(
+				QueryRow::from_backend_row(row.into_inner()).data,
+			)?)
+		})
+		.collect()
 	}
 
 	pub(crate) async fn reconfigure(

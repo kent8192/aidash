@@ -1,19 +1,28 @@
 //! ADR 0231. A scope checks local order at monomorphization. Reopening a
 //! scope cannot reset the physical executor's high-water mark.
-#![allow(dead_code)] // Repository callers migrate in #2016 PRs 2–4.
+#![allow(dead_code)] // Remaining repository callers migrate in #2016 PRs 3–4.
 
+pub(crate) mod queries;
 mod resources;
 use super::native::{SavepointMark, Transaction};
 use crate::{Error, Result};
+pub(crate) use queries::{
+	GatewayLock, advisory_xact, execute_checked_insert_for, execute_insert_for, gateway_found,
+	gateway_rows, query_one, scalar_one,
+};
+pub use queries::{
+	execute_fresh_row, execute_update_for, query_all, query_optional, scalar_optional,
+	try_advisory_xact,
+};
 use reinhardt::db::backends::{Row, TransactionExecutor};
 use reinhardt::query::{
 	Alias, Expr, ExprTrait, LockBehavior, LockType, Order, PostgresQueryBuilder, Query,
 	QueryStatementBuilder,
 };
-pub(crate) use resources::{LockResource, Rank};
+pub use resources::{LockResource, Rank};
 use std::{
 	cell::RefCell,
-	collections::BTreeMap,
+	collections::{BTreeMap, BTreeSet},
 	marker::PhantomData,
 	sync::{
 		Arc,
@@ -22,8 +31,18 @@ use std::{
 };
 use uuid::Uuid;
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LockKey {
+	Int(i64),
+	Text(String),
+	Uuid(Uuid),
+	Pair(Uuid, Uuid),
+	Range(Uuid, i64, i64),
+	All,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LockMode {
+pub enum LockMode {
 	KeyShare,
 	Share,
 	NoKeyUpdate,
@@ -33,6 +52,14 @@ pub(crate) enum LockMode {
 impl LockMode {
 	pub fn covers(self, required: Self) -> bool {
 		self == Self::Update || required == Self::KeyShare || self == required
+	}
+	pub(crate) fn sql(self) -> LockType {
+		match self {
+			Self::KeyShare => LockType::KeyShare,
+			Self::Share => LockType::Share,
+			Self::NoKeyUpdate => LockType::NoKeyUpdate,
+			Self::Update => LockType::Update,
+		}
 	}
 }
 
@@ -80,10 +107,23 @@ macro_rules! entities {
         }
     )*}
 }
-entities!(CardHeads => "card_id", Threads => "id", Tasks => "id",
-    TaskExecutions => "id", Subnodes => "id", MemoryBankSettings => "bank_id",
-    MemoryBanks => "id", MemoryParticipants => "id", MemoryUnits => "id",
-    MemoryEngineJobs => "id", RunInboxHeads => "run_id");
+entities!(CardHeads => "card_id", Threads => "id", AuthorizationThreads => "thread_id",
+    AuthorizationRemoteGrants => "id", OauthConnections => "id", Tasks => "id",
+    TaskExecutions => "id", Subnodes => "id", Messages => "id", HumanRequests => "id",
+    Drives => "id", DriveEntries => "id", DriveIndexRequests => "id",
+    DriveIndexBuilds => "id", DriveIndexInputs => "id",
+    MemoryBankSettings => "bank_id", MemoryBanks => "id", MemoryReceipts => "operation_id",
+    MemoryBankDecay => "bank_id", MemoryTaskParticipants => "task_id",
+    MemoryRunBindings => "run_id", MemoryParticipants => "id",
+    SemanticIndexes => "thread_id", SemanticEntries => "id", SemanticPoints => "id",
+    SemanticVectors => "id", MemoryUnits => "id", MemoryUnitRetention => "unit_id",
+    MemoryPublications => "id", MemoryJournalProofs => "id",
+    MemoryRunReadGates => "run_id", MemoryRemoteReadGates => "grant_id",
+    MemoryRunReads => "run_id", MemoryRemoteReads => "grant_id",
+    MemoryReceiverCaches => "run_id", MemoryCandidates => "id",
+    MemoryLearningEnrollments => "id", MemoryModelOperations => "id",
+    MemoryModelAttempts => "id", MemoryPurgeJobs => "unit_id",
+    SemanticRemoteOperations => "id", MemoryEngineJobs => "id", RunInboxHeads => "run_id");
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SortedIds<T>(Vec<T>);
@@ -95,6 +135,17 @@ impl<T: Ord> FromIterator<T> for SortedIds<T> {
 		Self(keys)
 	}
 }
+impl<T> SortedIds<T> {
+	pub(crate) fn as_slice(&self) -> &[T] {
+		&self.0
+	}
+	pub(crate) fn is_empty(&self) -> bool {
+		self.0.is_empty()
+	}
+	pub(crate) fn iter(&self) -> std::slice::Iter<'_, T> {
+		self.0.iter()
+	}
+}
 
 pub(crate) struct LockProof<'tx, E, M> {
 	owner: u64,
@@ -103,21 +154,101 @@ pub(crate) struct LockProof<'tx, E, M> {
 	kind: PhantomData<&'tx (E, M)>,
 }
 
+/// Owned handle for a verified row lock carried across mutable `Lease` borrows.
+/// Still bound at runtime to the owning physical transaction, entity ID,
+/// savepoint mark, and PostgreSQL lock-mode lattice.
+pub(crate) struct HeldProof<E, M> {
+	owner: u64,
+	id: Uuid,
+	mark: SavepointMark,
+	kind: PhantomData<(E, M)>,
+}
+
 impl<E: Entity, M: Mode> LockProof<'_, E, M> {
 	pub fn id(&self) -> Uuid {
 		self.id
 	}
-	pub fn require<N: Mode>(&self, tx: &mut Transaction, id: Uuid) -> Result<()> {
-		let tracker = tx.lock_tracker();
-		tracker.usable()?;
-		if self.owner != tracker.id
-			|| self.id != id
-			|| !self.mark.valid()
-			|| !M::MODE.covers(N::MODE)
-		{
-			return tracker.reject(E::RESOURCE);
+	pub fn into_held(self) -> HeldProof<E, M> {
+		HeldProof {
+			owner: self.owner,
+			id: self.id,
+			mark: self.mark,
+			kind: PhantomData,
 		}
-		Ok(())
+	}
+	pub fn require<N: Mode>(&self, tx: &mut Transaction, id: Uuid) -> Result<()> {
+		require_proof::<E, M, N>(tx, self.owner, self.id, &self.mark, id)
+	}
+}
+
+impl<E: Entity, M: Mode> HeldProof<E, M> {
+	pub fn id(&self) -> Uuid {
+		self.id
+	}
+	pub fn require<N: Mode>(&self, tx: &mut Transaction, id: Uuid) -> Result<()> {
+		require_proof::<E, M, N>(tx, self.owner, self.id, &self.mark, id)
+	}
+}
+
+fn require_proof<E: Entity, M: Mode, N: Mode>(
+	tx: &mut Transaction,
+	owner: u64,
+	proof_id: Uuid,
+	mark: &SavepointMark,
+	id: Uuid,
+) -> Result<()> {
+	let tracker = tx.lock_tracker();
+	tracker.usable()?;
+	if owner != tracker.id || proof_id != id || !mark.valid() || !M::MODE.covers(N::MODE) {
+		return tracker.reject(E::RESOURCE);
+	}
+	Ok(())
+}
+
+/// Read-only inspection of whether the current transaction already holds a
+/// lock covering `required` on `(resource, key)`.
+pub(crate) fn is_held(
+	tx: &mut Transaction,
+	resource: LockResource,
+	key: &LockKey,
+	required: LockMode,
+) -> bool {
+	let history = &tx.lock_tracker().history;
+	let pair = (resource, key.clone());
+	history.created.contains(&pair)
+		|| history
+			.held
+			.get(&pair)
+			.is_some_and(|mode| mode.covers(required))
+}
+
+/// Read-only inspection of whether this transaction inserted `key` as a new
+/// uncommitted row via `execute_fresh_row` or `execute_checked_insert_for`.
+pub(crate) fn is_created(tx: &mut Transaction, resource: LockResource, key: &LockKey) -> bool {
+	tx.lock_tracker()
+		.history
+		.created
+		.contains(&(resource, key.clone()))
+}
+
+#[cfg(test)]
+pub(crate) fn set_production(tx: &mut Transaction, production: bool) {
+	tx.lock_tracker().production = production;
+}
+
+/// Read-only inspection of whether `resource` is strictly below the current
+/// transaction's high-water mark (so a late-discovered row must use `NOWAIT`).
+pub(crate) fn below_high_water(
+	tx: &mut Transaction,
+	resource: LockResource,
+	key: Option<&LockKey>,
+) -> bool {
+	let Some((last_res, last_key)) = tx.lock_tracker().history.last_committed() else {
+		return false;
+	};
+	match key {
+		Some(key) => (*last_res, last_key) > (resource, key),
+		None => *last_res > resource,
 	}
 }
 
@@ -141,7 +272,8 @@ impl LateGuard {
 	}
 }
 
-pub(crate) enum NonBlocking {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NonBlocking {
 	Nowait,
 	SkipLocked,
 }
@@ -162,6 +294,19 @@ pub(crate) async fn lock_erased<E: Entity, M: Mode>(
 	ids: SortedIds<Uuid>,
 ) -> Result<Vec<LockProof<'_, E, M>>> {
 	acquire(tx, ids, None).await
+}
+
+/// Lock one entity row inside a transaction and return an owned proof handle.
+pub(crate) async fn lock_one_held<E: Entity, M: Mode>(
+	tx: &mut Transaction,
+	id: Uuid,
+) -> Result<Option<HeldProof<E, M>>> {
+	let ids: SortedIds<Uuid> = [id].into_iter().collect();
+	Ok(acquire::<E, M>(tx.as_mut(), ids, None)
+		.await?
+		.into_iter()
+		.next()
+		.map(LockProof::into_held))
 }
 
 impl<'tx, R: Level> LockedTx<'tx, R> {
@@ -207,6 +352,20 @@ pub(super) fn pending() -> Option<Request> {
 		.flatten()
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct RequestEntry {
+	pub(super) resource: LockResource,
+	pub(super) key: LockKey,
+	pub(super) mode: LockMode,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum FreshInsert {
+	Root,
+	ChildOf(LockResource, LockKey),
+	Checked,
+}
+
 struct Receipt {
 	owner: u64,
 	mark: SavepointMark,
@@ -214,11 +373,28 @@ struct Receipt {
 }
 type Reply = Arc<std::sync::OnceLock<Result<Receipt>>>;
 pub(super) struct Request {
-	resource: LockResource,
-	ids: SortedIds<Uuid>,
-	mode: LockMode,
+	entries: Vec<RequestEntry>,
 	blocking: bool,
+	proof_column: Option<&'static str>,
+	record_column: Option<(LockResource, LockMode, &'static str)>,
+	record_true_only: bool,
+	record_if_affected: bool,
+	fresh_insert: Option<FreshInsert>,
 	reply: Reply,
+}
+
+async fn run_scoped<T, F>(request: Request, reply: Reply, fut: F) -> Result<(T, Option<Receipt>)>
+where
+	F: std::future::Future<Output = reinhardt::db::backends::error::Result<T>>,
+{
+	let result = REQUEST.scope(RefCell::new(Some(request)), fut).await;
+	let receipt = Arc::into_inner(reply).and_then(|cell| cell.into_inner());
+	if matches!(receipt, Some(Err(_))) {
+		return Err(Error::LockOrderViolation);
+	}
+	let value = result?;
+	let receipt = receipt.transpose()?;
+	Ok((value, receipt))
 }
 
 async fn acquire<'tx, E: Entity, M: Mode>(
@@ -245,24 +421,30 @@ async fn acquire<'tx, E: Entity, M: Mode>(
 	}
 	let reply = Reply::default();
 	let request = Request {
-		resource: E::RESOURCE,
-		ids,
-		mode: M::MODE,
+		entries: ids
+			.0
+			.into_iter()
+			.map(|id| RequestEntry {
+				resource: E::RESOURCE,
+				key: LockKey::Uuid(id),
+				mode: M::MODE,
+			})
+			.collect(),
 		blocking,
+		proof_column: Some("locked_id"),
+		record_column: None,
+		record_true_only: false,
+		record_if_affected: false,
+		fresh_insert: None,
 		reply: reply.clone(),
 	};
-	let result = REQUEST
-		.scope(
-			RefCell::new(Some(request)),
-			tx.fetch_all_generated(query.build(PostgresQueryBuilder), None),
-		)
-		.await;
-	let receipt = Arc::into_inner(reply).and_then(|cell| cell.into_inner());
-	if matches!(receipt, Some(Err(_))) {
-		return Err(Error::LockOrderViolation);
-	}
-	result?;
-	let receipt = receipt.ok_or(Error::LockOrderViolation)??;
+	let (_, receipt) = run_scoped(
+		request,
+		reply,
+		tx.fetch_all_generated(query.build(PostgresQueryBuilder), None),
+	)
+	.await?;
+	let receipt = receipt.ok_or(Error::LockOrderViolation)?;
 	Ok(receipt
 		.ids
 		.into_iter()
@@ -276,7 +458,20 @@ async fn acquire<'tx, E: Entity, M: Mode>(
 }
 
 #[derive(Clone, Default)]
-pub(super) struct History(Arc<BTreeMap<(LockResource, Uuid), LockMode>>);
+pub(super) struct History {
+	held: Arc<BTreeMap<(LockResource, LockKey), LockMode>>,
+	created: Arc<BTreeSet<(LockResource, LockKey)>>,
+}
+
+impl History {
+	fn last_committed(&self) -> Option<(&LockResource, &LockKey)> {
+		self.held
+			.iter()
+			.rev()
+			.find(|(key, _)| !self.created.contains(*key))
+			.map(|((res, key), _)| (res, key))
+	}
+}
 
 pub(super) static VIOLATIONS: AtomicU64 = AtomicU64::new(0);
 pub(super) struct Tracker {
@@ -324,18 +519,47 @@ impl Tracker {
 	}
 
 	pub(super) fn check(&mut self, request: &Request) -> Result<()> {
-		let held = &self.history.0;
-		for &id in &request.ids.0 {
-			let key = (request.resource, id);
-			let allowed = match held.get(&key) {
-				Some(mode) => mode.covers(request.mode),
-				None => {
-					!request.blocking || held.last_key_value().is_none_or(|(last, _)| *last < key)
+		let held = &self.history.held;
+		let created = &self.history.created;
+		let mut high = self
+			.history
+			.last_committed()
+			.map(|(resource, key)| (*resource, key.clone()));
+		let exempt_fresh = match &request.fresh_insert {
+			Some(FreshInsert::Root) => true,
+			Some(FreshInsert::ChildOf(parent_res, parent_key)) => {
+				created.contains(&(*parent_res, parent_key.clone()))
+			}
+			Some(FreshInsert::Checked) | None => false,
+		};
+		for entry in &request.entries {
+			let key = (entry.resource, entry.key.clone());
+			if exempt_fresh || created.contains(&key) {
+				continue;
+			}
+			let allowed = if matches!(entry.key, LockKey::All) {
+				match held.get(&key) {
+					Some(mode) => mode.covers(entry.mode),
+					None => {
+						!request.blocking
+							|| high.as_ref().is_none_or(|(res, _)| *res < entry.resource)
+					}
+				}
+			} else {
+				match held.get(&key) {
+					Some(mode) => mode.covers(entry.mode),
+					None => !request.blocking || high.as_ref().is_none_or(|last| *last < key),
 				}
 			};
 			if !allowed {
 				let _ = request.reply.set(Err(Error::LockOrderViolation));
-				return self.reject(request.resource);
+				return self.reject(entry.resource);
+			}
+			if !held.contains_key(&key)
+				&& request.blocking
+				&& high.as_ref().is_none_or(|last| *last < key)
+			{
+				high = Some(key);
 			}
 		}
 		Ok(())
@@ -347,16 +571,68 @@ impl Tracker {
 		rows: &[Row],
 		mark: SavepointMark,
 	) -> Result<()> {
-		let mut ids = Vec::with_capacity(rows.len());
-		for row in rows {
-			let Ok(id) = row.get::<Uuid>("locked_id") else {
-				let _ = request.reply.set(Err(Error::LockOrderViolation));
-				return self.reject(request.resource);
-			};
-			Arc::make_mut(&mut self.history.0)
-				.entry((request.resource, id))
-				.or_insert(request.mode);
-			ids.push(id);
+		if request.record_true_only {
+			let ok = rows
+				.first()
+				.and_then(|row| row.get::<bool>("locked_ok").ok())
+				.unwrap_or(false);
+			if !ok {
+				let _ = request.reply.set(Ok(Receipt {
+					owner: self.id,
+					mark,
+					ids: Vec::new(),
+				}));
+				return Ok(());
+			}
+		}
+		let mut ids = Vec::new();
+		if let Some(col) = request.proof_column {
+			ids.reserve(rows.len());
+			for row in rows {
+				let Ok(id) = row.get::<Uuid>(col) else {
+					let _ = request.reply.set(Err(Error::LockOrderViolation));
+					let resource = request
+						.entries
+						.first()
+						.map_or(LockResource::Threads, |entry| entry.resource);
+					return self.reject(resource);
+				};
+				let resource = request
+					.entries
+					.first()
+					.map_or(LockResource::Threads, |entry| entry.resource);
+				let mode = request
+					.entries
+					.first()
+					.map_or(LockMode::Share, |entry| entry.mode);
+				Arc::make_mut(&mut self.history.held)
+					.entry((resource, LockKey::Uuid(id)))
+					.or_insert(mode);
+				ids.push(id);
+			}
+		} else if let Some((resource, mode, col)) = request.record_column {
+			for row in rows {
+				if let Ok(id) = row.get::<Uuid>(col) {
+					let key = (resource, LockKey::Uuid(id));
+					if !self.history.created.contains(&key)
+						&& let Some(existing) = self.history.held.get(&key)
+						&& !existing.covers(mode)
+					{
+						let _ = request.reply.set(Err(Error::LockOrderViolation));
+						return self.reject(resource);
+					}
+					Arc::make_mut(&mut self.history.held)
+						.entry(key)
+						.or_insert(mode);
+					ids.push(id);
+				}
+			}
+		} else {
+			for entry in request.entries {
+				Arc::make_mut(&mut self.history.held)
+					.entry((entry.resource, entry.key))
+					.or_insert(entry.mode);
+			}
 		}
 		let _ = request.reply.set(Ok(Receipt {
 			owner: self.id,
@@ -364,6 +640,41 @@ impl Tracker {
 			ids,
 		}));
 		Ok(())
+	}
+
+	pub(super) fn record_affected(
+		&mut self,
+		request: Request,
+		affected: u64,
+		mark: SavepointMark,
+	) -> Result<()> {
+		if !request.record_if_affected || affected > 0 {
+			if request.fresh_insert.is_some() {
+				for entry in request.entries {
+					Arc::make_mut(&mut self.history.created).insert((entry.resource, entry.key));
+				}
+			} else {
+				for entry in request.entries {
+					Arc::make_mut(&mut self.history.held)
+						.entry((entry.resource, entry.key))
+						.or_insert(entry.mode);
+				}
+			}
+		}
+		let _ = request.reply.set(Ok(Receipt {
+			owner: self.id,
+			mark,
+			ids: Vec::new(),
+		}));
+		Ok(())
+	}
+
+	pub(super) fn record_none(&mut self, request: Request, mark: SavepointMark) {
+		let _ = request.reply.set(Ok(Receipt {
+			owner: self.id,
+			mark,
+			ids: Vec::new(),
+		}));
 	}
 }
 

@@ -119,6 +119,8 @@ pub(crate) struct ReadLookups {
 	passes: Passes,
 	/// Evaluations already allowed under this authority (`Access::repeat_key`).
 	pub(super) allowed: BTreeSet<String>,
+	/// Runs already confirmed to have no `memory_run_bindings` row in this transaction.
+	absent_bindings: BTreeSet<Uuid>,
 }
 
 /// Raw rows loaded only for the dashboard read. Every row is still checked by
@@ -1065,6 +1067,15 @@ impl Access {
 		let rows = self.current_state_rows()?;
 		rows.metadata(run)?;
 		Some(rows.binding_runs.contains(&run))
+	}
+	pub(crate) fn binding_absent(&self, run: Uuid) -> bool {
+		self.read_lookups.absent_bindings.contains(&run)
+	}
+	pub(crate) fn remember_absent_binding(&mut self, run: Uuid) {
+		self.read_lookups.absent_bindings.insert(run);
+	}
+	pub(crate) fn clear_absent_binding(&mut self, run: Uuid) {
+		self.read_lookups.absent_bindings.remove(&run);
 	}
 	pub(crate) fn state_memory_reads(&mut self, run: Uuid) -> Option<bool> {
 		let rows = self.current_state_rows()?;

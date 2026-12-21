@@ -486,9 +486,21 @@ impl TransactionExecutor for Remembering {
 		self.status.observe(result)
 	}
 	async fn execute(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<QueryResult> {
+		let request = lock_order::pending();
+		if let Some(request) = &request {
+			self.ensure_usable().map_err(framework)?;
+			self.order.check(request).map_err(framework)?;
+		}
 		self.status.start()?;
 		let result = self.inner.execute(sql, params).await;
-		self.status.observe(result)
+		let executed = self.status.observe(result)?;
+		if let Some(request) = request {
+			let mark = self.mark();
+			self.order
+				.record_affected(request, executed.rows_affected, mark)
+				.map_err(framework)?;
+		}
+		Ok(executed)
 	}
 	async fn execute_with_context(
 		&mut self,
@@ -501,9 +513,21 @@ impl TransactionExecutor for Remembering {
 		self.status.observe(result)
 	}
 	async fn fetch_one(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Row> {
+		let request = lock_order::pending();
+		if let Some(request) = &request {
+			self.ensure_usable().map_err(framework)?;
+			self.order.check(request).map_err(framework)?;
+		}
 		self.status.start()?;
 		let result = self.inner.fetch_one(sql, params).await;
-		self.status.observe(result)
+		let row = self.status.observe(result)?;
+		if let Some(request) = request {
+			let mark = self.mark();
+			self.order
+				.record(request, std::slice::from_ref(&row), mark)
+				.map_err(framework)?;
+		}
+		Ok(row)
 	}
 	async fn fetch_one_with_context(
 		&mut self,
@@ -519,9 +543,19 @@ impl TransactionExecutor for Remembering {
 		self.status.observe(result)
 	}
 	async fn fetch_all(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Vec<Row>> {
+		let request = lock_order::pending();
+		if let Some(request) = &request {
+			self.ensure_usable().map_err(framework)?;
+			self.order.check(request).map_err(framework)?;
+		}
 		self.status.start()?;
 		let result = self.inner.fetch_all(sql, params).await;
-		self.status.observe(result)
+		let rows = self.status.observe(result)?;
+		if let Some(request) = request {
+			let mark = self.mark();
+			self.order.record(request, &rows, mark).map_err(framework)?;
+		}
+		Ok(rows)
 	}
 	async fn fetch_all_with_context(
 		&mut self,
@@ -560,9 +594,25 @@ impl TransactionExecutor for Remembering {
 		)
 	}
 	async fn fetch_optional(&mut self, sql: &str, params: Vec<QueryValue>) -> Result<Option<Row>> {
+		let request = lock_order::pending();
+		if let Some(request) = &request {
+			self.ensure_usable().map_err(framework)?;
+			self.order.check(request).map_err(framework)?;
+		}
 		self.status.start()?;
 		let result = self.inner.fetch_optional(sql, params).await;
-		self.status.observe(result)
+		let row = self.status.observe(result)?;
+		if let Some(request) = request {
+			let mark = self.mark();
+			match &row {
+				Some(found) => self
+					.order
+					.record(request, std::slice::from_ref(found), mark)
+					.map_err(framework)?,
+				None => self.order.record_none(request, mark),
+			}
+		}
+		Ok(row)
 	}
 	async fn fetch_optional_with_context(
 		&mut self,

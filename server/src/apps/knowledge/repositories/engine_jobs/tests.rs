@@ -237,17 +237,26 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 			duty: None,
 		};
 		let mut lease = claimed.read().await?;
-		let loaded = units::load(&mut lease, unit_id, false).await?;
-		assert!(loaded.is_some());
 		let listed = repository::list(&mut lease, &reader_bank, 32, 32).await?;
 		assert_eq!(listed.len(), 1);
+		let loaded = units::load(&mut lease, unit_id, false).await?;
+		assert!(loaded.is_some());
 		lease.finish(Ok::<(), Error>(())).await
 	});
 
 	use crate::apps::knowledge::repositories::contention;
 	let writer_pid = contention::pid(&mut writer).await;
 	contention::waiter(&store, writer_pid).await;
-	repository::bump_bank(&mut writer, bank_id).await.unwrap();
+	let bank_proof = crate::database::lock_order::lock_one_held::<
+		crate::database::lock_order::MemoryBanks,
+		crate::database::lock_order::Update,
+	>(writer.tx(), bank_id)
+	.await
+	.unwrap()
+	.unwrap();
+	repository::bump_bank_locked(&mut writer, &bank_proof)
+		.await
+		.unwrap();
 	writer.finish(Ok::<(), Error>(())).await.unwrap();
 
 	// Assert: both transactions complete cleanly with no deadlock.
@@ -256,4 +265,230 @@ async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
 		.expect("reader must complete once writer releases the thread lock")
 		.unwrap()
 		.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn claimed_write_locks_thread_settings_bank_before_job(#[future] database: DatabaseFixture) {
+	use super::{Claimed, Input};
+	use crate::apps::knowledge::repositories::{
+		access::Lease, fixture, native_memory as repository,
+	};
+	use crate::apps::knowledge::services::native_memory as memory;
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
+	use crate::database::native;
+	use aidash_domain::registry::{EntityRef, bindings::memory_defaults};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	};
+	use uuid::Uuid;
+
+	let database = database.await;
+	let bounds = fixture::bounds();
+	let (store, _, thread) = fixture::setup(&database, bounds).await;
+	let actor = fixture::administrator(&store).await;
+	let provider = EntityRef {
+		id: memory_defaults::MEMORY_ID.into(),
+		version: memory_defaults::VERSION.into(),
+	};
+	let participant = memory::create_participant(
+		&store,
+		&actor,
+		thread,
+		memory::CreateParticipant {
+			agent: fixture::reference("a"),
+		},
+	)
+	.await
+	.unwrap();
+	let bank = participant.bank;
+	let unit_id = Uuid::now_v7();
+	let mutation = fixture::with_provenance(
+		&store,
+		fixture::mutation(
+			&bank,
+			aidash_domain::memory::Change::Add {
+				id: unit_id,
+				content: fixture::content("fact"),
+			},
+		),
+	)
+	.await;
+	let units_written = memory::mutate(&store, &actor, mutation).await.unwrap();
+	let mut seed_lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let bank_id = repository::bank_id(&mut seed_lease, &bank, false)
+		.await
+		.unwrap()
+		.unwrap();
+	let authority = seed_lease.saved().unwrap();
+	let policy = memory::policy(&mut seed_lease, &bank.tenant, &provider)
+		.await
+		.unwrap();
+	let job_id = Uuid::now_v7();
+	let claim = Uuid::now_v7();
+	let input = Input::Observation {
+		source: units_written[0].evidence(),
+		origin_run: None,
+	};
+	super::enqueue(
+		&mut seed_lease,
+		&bank,
+		&provider,
+		&policy,
+		job_id,
+		input,
+		"pending",
+		None,
+	)
+	.await
+	.unwrap();
+	native::query(
+		&Query::update()
+			.table(Alias::new("memory_engine_jobs"))
+			.value(Alias::new("state"), "running")
+			.value(Alias::new("claim"), claim)
+			.value(Alias::new("attempts"), 1_i32)
+			.and_where(Expr::col("id").eq(Expr::value(job_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **seed_lease.tx())
+	.await
+	.unwrap();
+	seed_lease.finish(Ok::<(), Error>(())).await.unwrap();
+
+	let claimed = Claimed {
+		store: &store,
+		bank: &bank,
+		provider: &provider,
+		id: job_id,
+		claim,
+		authority: &authority,
+		run: None,
+		duty: None,
+	};
+	let mut lease = claimed.write().await.unwrap();
+	assert!(lock_order::is_held(
+		lease.tx(),
+		LockResource::Threads,
+		&LockKey::Uuid(thread),
+		LockMode::NoKeyUpdate,
+	));
+	assert!(lock_order::is_held(
+		lease.tx(),
+		LockResource::MemoryBankSettings,
+		&LockKey::Uuid(bank_id),
+		LockMode::Share,
+	));
+	assert!(lock_order::is_held(
+		lease.tx(),
+		LockResource::MemoryBanks,
+		&LockKey::Uuid(bank_id),
+		LockMode::Share,
+	));
+	assert!(lock_order::is_held(
+		lease.tx(),
+		LockResource::MemoryEngineJobs,
+		&LockKey::Uuid(job_id),
+		LockMode::Update,
+	));
+	// A subsequent blocking lock on `memory_bank_settings` after
+	// `memory_engine_jobs` (rank 3070 > 2650) must be rejected and poison the tx.
+	lock_order::set_production(lease.tx(), true);
+	let mut late_settings = Query::select();
+	late_settings
+		.column(Alias::new("bank_id"))
+		.from(Alias::new("memory_bank_settings"))
+		.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)));
+	let err = lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryBankSettings,
+		vec![LockKey::Uuid(bank_id)],
+		LockMode::Update,
+		None,
+		late_settings,
+		None,
+	)
+	.await
+	.err()
+	.expect("late lock on memory_bank_settings must fail");
+	assert!(matches!(err, Error::LockOrderViolation), "{err:?}");
+	assert!(matches!(
+		lease.finish(Ok::<(), Error>(())).await,
+		Err(Error::LockOrderViolation)
+	));
+}
+
+#[rstest]
+#[tokio::test]
+async fn bump_bank_locked_rejects_foreign_or_rolled_back_proofs(
+	#[future] database: DatabaseFixture,
+) {
+	use crate::apps::knowledge::repositories::{
+		access::Lease, fixture, native_memory as repository,
+	};
+	use crate::apps::knowledge::services::native_memory as memory;
+	use crate::database::lock_order::{self, MemoryBanks, Update};
+
+	let database = database.await;
+	let (store, _, thread) = fixture::setup(&database, fixture::bounds()).await;
+	let actor = fixture::administrator(&store).await;
+	let participant = memory::create_participant(
+		&store,
+		&actor,
+		thread,
+		memory::CreateParticipant {
+			agent: fixture::reference("a"),
+		},
+	)
+	.await
+	.unwrap();
+	let bank = participant.bank;
+	let mut owner = Lease::begin(&store, &actor, thread).await.unwrap();
+	let bank_id = repository::bank_id(&mut owner, &bank, false)
+		.await
+		.unwrap()
+		.unwrap();
+	let proof = lock_order::lock_one_held::<MemoryBanks, Update>(owner.tx(), bank_id)
+		.await
+		.unwrap()
+		.unwrap();
+	repository::bump_bank_locked(&mut owner, &proof)
+		.await
+		.unwrap();
+	owner.finish(Ok::<(), Error>(())).await.unwrap();
+
+	// Foreign transaction proof is rejected without panicking in production mode.
+	let mut foreign = Lease::begin(&store, &actor, thread).await.unwrap();
+	lock_order::set_production(foreign.tx(), true);
+	assert!(matches!(
+		repository::bump_bank_locked(&mut foreign, &proof).await,
+		Err(Error::LockOrderViolation)
+	));
+	assert!(matches!(
+		foreign.finish(Ok::<(), Error>(())).await,
+		Err(Error::LockOrderViolation)
+	));
+
+	// Savepoint-rolled-back proof is rejected even on the owning transaction.
+	let mut rolled_back = Lease::begin(&store, &actor, thread).await.unwrap();
+	lock_order::set_production(rolled_back.tx(), true);
+	rolled_back.tx().savepoint("bank_bump").await.unwrap();
+	let sp_proof = lock_order::lock_one_held::<MemoryBanks, Update>(rolled_back.tx(), bank_id)
+		.await
+		.unwrap()
+		.unwrap();
+	rolled_back
+		.tx()
+		.as_mut()
+		.rollback_to_savepoint("bank_bump")
+		.await
+		.unwrap();
+	assert!(matches!(
+		repository::bump_bank_locked(&mut rolled_back, &sp_proof).await,
+		Err(Error::LockOrderViolation)
+	));
+	assert!(matches!(
+		rolled_back.finish(Ok::<(), Error>(())).await,
+		Err(Error::LockOrderViolation)
+	));
 }

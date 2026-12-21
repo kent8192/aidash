@@ -19,8 +19,7 @@ use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use reinhardt::db::orm::AtomicTransaction;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, OnConflict, Order, PostgresQueryBuilder, Query,
-	QueryStatementBuilder,
+	Alias, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -630,15 +629,12 @@ impl Models {
 			.await?;
 		// The lock order of `prepare`: the bank's ledger gate, then the rows.
 		let gate = i64::from_be_bytes(self.bank_id.as_bytes()[..8].try_into().unwrap()) ^ 125_0015;
-		native::query(
-			&Query::select()
-				.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-					"pg_advisory_xact_lock(?)".into(),
-					vec![Expr::value(gate).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryMemoryModel,
+			crate::database::lock_order::LockKey::Int(gate),
+			vec![Expr::value(gate).into()],
 		)
-		.execute(&mut *tx)
 		.await?;
 		let removed = native::query(
 			&Query::delete()
@@ -739,15 +735,12 @@ impl Models {
 		// A ledger gate is independent of source row leases, preventing a nested
 		// lock upgrade while serializing the per-bank storage capacity check.
 		let gate = i64::from_be_bytes(self.bank_id.as_bytes()[..8].try_into().unwrap()) ^ 125_0015;
-		native::query(
-			&Query::select()
-				.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-					"pg_advisory_xact_lock(?)".into(),
-					vec![Expr::value(gate).into()],
-				))
-				.to_string(PostgresQueryBuilder),
+		crate::database::lock_order::advisory_xact(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::AdvisoryMemoryModel,
+			crate::database::lock_order::LockKey::Int(gate),
+			vec![Expr::value(gate).into()],
 		)
-		.execute(&mut *tx)
 		.await?;
 		let exists = native::query(
 			&Query::select()
@@ -814,15 +807,19 @@ impl Models {
 		)
 		.execute(&mut *tx)
 		.await?;
-		let op = native::query(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("memory_model_operations"))
-				.and_where(Expr::col("id").eq(Expr::value(self.operation)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut op_query = Query::select();
+		op_query
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("memory_model_operations"))
+			.and_where(Expr::col("id").eq(Expr::value(self.operation)));
+		let op = crate::database::lock_order::query_one(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::MemoryModelOperations,
+			vec![crate::database::lock_order::LockKey::Uuid(self.operation)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			op_query,
 		)
-		.fetch_one(&mut *tx)
 		.await?;
 		if op.try_get::<String>("digest")? != self.digest
 			|| op.try_get::<Uuid>("bank_id")? != self.bank_id
@@ -1015,26 +1012,34 @@ impl Models {
 			.await?;
 		// Keep lock order identical to prepare. Only a known successful response
 		// releases unused allowance; incomplete and crashed attempts stay charged.
-		let op = native::query(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("memory_model_operations"))
-				.and_where(Expr::col("id").eq(Expr::value(self.operation)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut op_query = Query::select();
+		op_query
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("memory_model_operations"))
+			.and_where(Expr::col("id").eq(Expr::value(self.operation)));
+		let op = crate::database::lock_order::query_one(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::MemoryModelOperations,
+			vec![crate::database::lock_order::LockKey::Uuid(self.operation)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			op_query,
 		)
-		.fetch_one(&mut *tx)
 		.await?;
-		let attempt = native::query(
-			&Query::select()
-				.column(reinhardt::query::ColumnRef::Asterisk)
-				.from(Alias::new("memory_model_attempts"))
-				.and_where(Expr::col("id").eq(Expr::value(reservation.id)))
-				.and_where(Expr::col("operation_id").eq(Expr::value(self.operation)))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		let mut attempt_query = Query::select();
+		attempt_query
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("memory_model_attempts"))
+			.and_where(Expr::col("id").eq(Expr::value(reservation.id)))
+			.and_where(Expr::col("operation_id").eq(Expr::value(self.operation)));
+		let attempt = crate::database::lock_order::query_one(
+			tx.as_mut(),
+			crate::database::lock_order::LockResource::MemoryModelAttempts,
+			vec![crate::database::lock_order::LockKey::Uuid(reservation.id)],
+			crate::database::lock_order::LockMode::Update,
+			None,
+			attempt_query,
 		)
-		.fetch_one(&mut *tx)
 		.await?;
 		let encoded = serde_json::to_value(output)?;
 		if attempt.try_get::<String>("state")? == "complete" {

@@ -1,6 +1,7 @@
 //! External input boundaries and canonical intake through an explicitly
 //! selected Tool version and Connection.
 use super::{access::Lease, units::RunVisibility};
+use crate::database::lock_order::{self, GatewayLock};
 use crate::{Error, Result, authorization::access::Access, database::native};
 use aidash_domain::{
 	Run,
@@ -12,7 +13,7 @@ use aidash_domain::{
 };
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query,
+	Alias, BinOper, ColumnRef, Condition, Expr, ExprTrait, PostgresQueryBuilder, Query,
 	QueryStatementBuilder, types::PgBinOper,
 };
 use serde_json::Value;
@@ -119,33 +120,27 @@ async fn require_connection(
 	endpoint: &str,
 	declared_scopes: Option<&[String]>,
 ) -> Result<()> {
-	let row = native::query(
-		&crate::database::gateway_locks::select(
-			&mut access.tx,
-			Query::select()
-				.columns(
-					[
-						"subject",
-						"resource",
-						"scopes",
-						"refresh_expires_at",
-						"access_expires_at",
-					]
-					.map(Alias::new),
-				)
-				.from(Alias::new("oauth_connections"))
-				.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("state").eq("active"))
-				.to_owned(),
-			LockType::Share,
-			"public.aidash_lock_oauth_connection(?)",
-			vec![Expr::value(id).into()],
+	let mut query = Query::select();
+	query
+		.columns(
+			[
+				"subject",
+				"resource",
+				"scopes",
+				"refresh_expires_at",
+				"access_expires_at",
+			]
+			.map(Alias::new),
 		)
-		.await?
-		.to_string(PostgresQueryBuilder),
+		.from(Alias::new("oauth_connections"))
+		.and_where(Expr::col("tenant").eq(access.identity.tenant.as_str()))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("state").eq("active"));
+	let row = lock_order::queries::gateway_select_optional(
+		&mut access.tx,
+		query,
+		GatewayLock::OauthConnection(id),
 	)
-	.fetch_optional(&mut *access.tx)
 	.await?
 	.ok_or(Error::Forbidden)?;
 	let owner: String = row.try_get("subject")?;
@@ -179,29 +174,22 @@ pub(super) async fn source(
 	key: &str,
 	visibility: RunVisibility,
 ) -> Result<(Evidence, String)> {
-	let invocation = native::query(
-		&crate::database::gateway_locks::select(
-			lease.tx(),
-			Query::select()
-				.columns(["run_id", "tool", "result", "connection_id"].map(Alias::new))
-				.from(Alias::new("invocations"))
-				.and_where(Expr::col("idempotency_key").eq(key))
-				.and_where(Expr::col("status").eq("COMPLETED"))
-				.and_where(Expr::col("connection_id").is_not_null())
-				.to_owned(),
-			LockType::Share,
-			"public.aidash_lock_external_invocation(?)",
-			vec![Expr::value(key).into()],
-		)
+	// Discover the invocation unlocked first so OauthConnections (730) is
+	// locked before Invocations (3250), then lock and re-verify the row.
+	let mut inv_query = Query::select();
+	inv_query
+		.columns(["run_id", "tool", "result", "connection_id"].map(Alias::new))
+		.from(Alias::new("invocations"))
+		.and_where(Expr::col("idempotency_key").eq(key))
+		.and_where(Expr::col("status").eq("COMPLETED"))
+		.and_where(Expr::col("connection_id").is_not_null());
+	let discovered = native::query(&inv_query.to_string(PostgresQueryBuilder))
+		.fetch_optional(&mut **lease.tx())
 		.await?
-		.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **lease.tx())
-	.await?
-	.ok_or_else(|| Error::Conflict("memory external source removed".into()))?;
-	let run_id: Uuid = invocation.try_get("run_id")?;
-	let alias: String = invocation.try_get("tool")?;
-	let result: Value = invocation.try_get("result")?;
+		.ok_or_else(|| Error::Conflict("memory external source removed".into()))?;
+	let run_id: Uuid = discovered.try_get("run_id")?;
+	let alias: String = discovered.try_get("tool")?;
+	let result: Value = discovered.try_get("result")?;
 	if !citable_tool_result(&result) {
 		return Err(Error::Forbidden);
 	}
@@ -238,9 +226,24 @@ pub(super) async fn source(
 			id: binding.identity.id.clone(),
 			version: binding.identity.version.clone(),
 		},
-		connection: invocation.try_get("connection_id")?,
+		connection: discovered.try_get("connection_id")?,
 	};
 	require_connection(access, scope.connection, &endpoint, scopes.as_deref()).await?;
+	let invocation = lock_order::queries::gateway_select_optional(
+		lease.tx(),
+		inv_query,
+		GatewayLock::ExternalInvocation(key.to_owned()),
+	)
+	.await?
+	.ok_or_else(|| Error::Conflict("memory external source removed".into()))?;
+	if invocation.try_get::<Uuid>("run_id")? != run_id
+		|| invocation.try_get::<String>("tool")? != alias
+		|| invocation.try_get::<Uuid>("connection_id")? != scope.connection
+		|| invocation.try_get::<Value>("result")? != result
+	{
+		return Err(Error::Conflict("memory external source changed".into()));
+	}
+	let access = lease.access().ok_or(Error::Forbidden)?;
 	let current =
 		crate::apps::identity::services::catalog::entry(access, &scope.tool, "tool.invoke").await?;
 	if current.config != binding.definition.config {

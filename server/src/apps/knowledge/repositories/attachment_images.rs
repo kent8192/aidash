@@ -317,12 +317,19 @@ pub(crate) async fn enqueue(
 	else {
 		return Ok(0);
 	};
-	let admission = Query::select()
-		.expr(Expr::cust(format!(
-			"pg_advisory_xact_lock({ADMISSION_LOCK}, hashtext('{thread}'::text))"
-		)))
-		.to_string(PostgresQueryBuilder);
-	native::query(&admission).execute(&mut **lease.tx()).await?;
+	crate::database::lock_order::advisory_xact(
+		lease.tx().as_mut(),
+		crate::database::lock_order::LockResource::AdvisoryAttachmentImage,
+		crate::database::lock_order::LockKey::Uuid(thread),
+		vec![
+			Expr::value(ADMISSION_LOCK).into(),
+			reinhardt::query::SimpleExpr::FunctionCall(
+				reinhardt::query::IntoIden::into_iden("hashtext"),
+				vec![Expr::value(thread.to_string()).into()],
+			),
+		],
+	)
+	.await?;
 	let spec: IndexingSpec = serde_json::from_value(index.spec.clone())?;
 	if !spec.enabled {
 		return Ok(0);

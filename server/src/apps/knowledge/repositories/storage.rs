@@ -1,8 +1,9 @@
 //! Original leased Query primitives for semantic index and point persistence.
 use crate::apps::knowledge::services::core::{Entry, Index};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+	Alias, ColumnRef, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 
@@ -13,32 +14,28 @@ pub(crate) async fn index(
 	thread: Uuid,
 	exclusive: bool,
 ) -> Result<Index> {
-	{
-		let query_bind_1 = thread;
-		crate::database::native::query_as(&if exclusive {
-			Query::select()
-				.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-				.from(Alias::new("semantic_indexes"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(thread_id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder)
-		} else {
-			Query::select()
-				.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
-				.from(Alias::new("semantic_indexes"))
-				.and_where(SimpleExpr::CustomWithExpr(
-					"(thread_id = ?)".to_owned(),
-					vec![Expr::value(query_bind_1.to_owned()).into()],
-				))
-				.lock(LockType::Share)
-				.to_string(PostgresQueryBuilder)
-		})
-		.fetch_optional(&mut **tx)
-		.await?
-	}
+	let mut query = Query::select();
+	query
+		.expr(SimpleExpr::from(Expr::col(ColumnRef::Asterisk)))
+		.from(Alias::new("semantic_indexes"))
+		.and_where(SimpleExpr::CustomWithExpr(
+			"(thread_id = ?)".to_owned(),
+			vec![Expr::value(thread).into()],
+		));
+	let mode = if exclusive {
+		LockMode::Update
+	} else {
+		LockMode::Share
+	};
+	lock_order::queries::query_optional_as(
+		tx.as_mut(),
+		LockResource::SemanticIndexes,
+		vec![LockKey::Uuid(thread)],
+		mode,
+		None,
+		query,
+	)
+	.await?
 	.ok_or_else(|| Error::NotFound("semantic index".into()))
 }
 

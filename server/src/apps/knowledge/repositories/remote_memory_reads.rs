@@ -10,8 +10,8 @@ use aidash_domain::{
 };
 use reinhardt::db::{backends::TransactionExecutor, orm::execution::convert_values};
 use reinhardt::query::{
-	Alias, ColumnRef, Condition, Expr, ExprTrait, Func, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr,
+	Alias, ColumnRef, Condition, Expr, ExprTrait, Func, OnConflict, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder, SimpleExpr,
 };
 use uuid::Uuid;
 /// A grant can span Runs. Every admitted recall contributes at most max_results
@@ -208,14 +208,23 @@ async fn invalidate_receipts_in(
 	let scope = Expr::col("tenant")
 		.eq(Expr::value(tenant))
 		.and(affected.clone());
-	let (sql, values) = Query::select()
+	let mut lock_query = Query::select();
+	lock_query
 		.column(Alias::new("id"))
 		.from(Alias::new("semantic_remote_operations"))
 		.and_where(scope.clone())
-		.order_by(Alias::new("id"), Order::Asc)
-		.lock(LockType::Update)
-		.build(PostgresQueryBuilder);
-	tx.fetch_all(&sql, convert_values(values)).await?;
+		.order_by(Alias::new("id"), Order::Asc);
+	crate::database::lock_order::query_all(
+		tx,
+		crate::database::lock_order::LockResource::SemanticRemoteOperations,
+		vec![crate::database::lock_order::LockKey::All],
+		crate::database::lock_order::LockMode::Update,
+		None,
+		lock_query,
+		None,
+		Some("id"),
+	)
+	.await?;
 	let c = |t: &str, f: &str| Expr::col((Alias::new(t), Alias::new(f)));
 	let journals = Query::select()
 		.expr(Expr::value(1_i32))
@@ -266,6 +275,55 @@ pub(crate) async fn record(
 	context: &NativeContext,
 	capacity: usize,
 ) -> Result<()> {
+	use crate::database::lock_order::{self, LockKey, LockMode, LockResource, SortedIds};
+	let mut unit_ids = Vec::new();
+	for item in &context.banks {
+		if !binding
+			.banks
+			.iter()
+			.any(|declared| declared.bank == item.bank && declared.provider.entry == item.provider)
+		{
+			return Err(Error::Forbidden);
+		}
+		if let Recall::Ready { units } = &item.recall {
+			for unit in units {
+				if unit.bank != item.bank || !unit.visible() {
+					return Err(Error::Forbidden);
+				}
+				unit_ids.push(unit.id);
+			}
+		}
+	}
+	// Lock memory_units (2800) in ascending ID order BEFORE
+	// memory_remote_read_gates (2865), matching `deletion_marks::apply`.
+	let sorted_units: SortedIds<Uuid> = unit_ids.into_iter().collect();
+	if !sorted_units.is_empty() {
+		let mut unit_query = Query::select();
+		unit_query
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("id").is_in(sorted_units.iter().copied().map(Expr::value)))
+			.and_where(Expr::col("tenant").eq(crate::database::scope::tenant_of(
+				"authorization_remote_grants",
+				"id",
+				grant,
+			)))
+			.order_by(Alias::new("id"), Order::Asc);
+		let locked = lock_order::query_all(
+			tx.as_mut(),
+			LockResource::MemoryUnits,
+			sorted_units.iter().copied().map(LockKey::Uuid).collect(),
+			LockMode::KeyShare,
+			None,
+			unit_query,
+			None,
+			Some("id"),
+		)
+		.await?;
+		if locked.len() != sorted_units.as_slice().len() {
+			return Err(Error::RemoteSemantic(Failure::Invalidated));
+		}
+	}
 	native::query(
 		&Query::insert()
 			.into_table(Alias::new("memory_remote_read_gates"))
@@ -289,50 +347,23 @@ pub(crate) async fn record(
 	)
 	.execute(&mut **tx)
 	.await?;
-	native::query(
-		&Query::select()
-			.column(Alias::new("grant_id"))
-			.from(Alias::new("memory_remote_read_gates"))
-			.and_where(Expr::col("grant_id").eq(Expr::value(grant)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	let mut gate_query = Query::select();
+	gate_query
+		.column(Alias::new("grant_id"))
+		.from(Alias::new("memory_remote_read_gates"))
+		.and_where(Expr::col("grant_id").eq(Expr::value(grant)));
+	lock_order::query_one(
+		tx.as_mut(),
+		LockResource::MemoryRemoteReadGates,
+		vec![LockKey::Uuid(grant)],
+		LockMode::Update,
+		None,
+		gate_query,
 	)
-	.fetch_one(&mut **tx)
 	.await?;
 	for item in &context.banks {
-		if !binding
-			.banks
-			.iter()
-			.any(|declared| declared.bank == item.bank && declared.provider.entry == item.provider)
-		{
-			return Err(Error::Forbidden);
-		}
 		if let Recall::Ready { units } = &item.recall {
 			for unit in units {
-				if unit.bank != item.bank || !unit.visible() {
-					return Err(Error::Forbidden);
-				}
-				// Replace the source-lifetime FK with its insertion-time guarantee.
-				// The grant supplies Tenant authority; a historical revision remains
-				// valid provenance even when it differs from the current Unit revision.
-				let (sql, values) = Query::select()
-					.column(Alias::new("id"))
-					.from(Alias::new("memory_units"))
-					.and_where(Expr::col("id").eq(Expr::value(unit.id)))
-					.and_where(Expr::col("tenant").eq(crate::database::scope::tenant_of(
-						"authorization_remote_grants",
-						"id",
-						grant,
-					)))
-					.lock(LockType::KeyShare)
-					.build(PostgresQueryBuilder);
-				if (**tx)
-					.fetch_optional(&sql, convert_values(values))
-					.await?
-					.is_none()
-				{
-					return Err(Error::RemoteSemantic(Failure::Invalidated));
-				}
 				native::query(
 					&Query::insert()
 						.into_table(Alias::new("memory_remote_reads"))
@@ -397,23 +428,20 @@ pub(crate) async fn visible(access: &mut Access, grant: Uuid) -> Result<()> {
 	let Some(_visit) = access.authority_read_visit("native-memory-grant", grant) else {
 		return Err(Error::RemoteSemantic(Failure::Invalidated));
 	};
-	let semantic: Option<serde_json::Value> = native::query_scalar(
-		&crate::database::gateway_locks::select(
+	let mut grant_query = Query::select();
+	grant_query
+		.column(Alias::new("semantic"))
+		.from(Alias::new("authorization_remote_grants"))
+		.and_where(Expr::col("id").eq(Expr::value(grant)));
+	let semantic: Option<serde_json::Value> =
+		crate::database::lock_order::queries::gateway_select_optional(
 			&mut access.tx,
-			Query::select()
-				.column(Alias::new("semantic"))
-				.from(Alias::new("authorization_remote_grants"))
-				.and_where(Expr::col("id").eq(Expr::value(grant)))
-				.to_owned(),
-			LockType::Share,
-			"public.aidash_lock_remote_grant(?)",
-			vec![Expr::value(grant).into()],
+			grant_query,
+			crate::database::lock_order::GatewayLock::RemoteGrant(grant),
 		)
 		.await?
-		.to_string(PostgresQueryBuilder),
-	)
-	.scalar_optional(&mut **access.tx)
-	.await?;
+		.map(|row| row.try_get("semantic"))
+		.transpose()?;
 	let semantic: Binding = serde_json::from_value(semantic.ok_or(Error::Forbidden)?)?;
 	let home = access.node_id.clone();
 	let mut lease = Lease::Inherited(access);

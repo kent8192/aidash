@@ -14,7 +14,7 @@ use aidash_domain::semantic::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, Query,
+	Alias, ColumnRef::Asterisk, Expr, ExprTrait as _, PostgresQueryBuilder, Query,
 	QueryStatementBuilder as _, SimpleExpr,
 };
 use serde_json::Value;
@@ -233,16 +233,19 @@ impl JournalScope for Scope<'_> {
 	async fn shared(&mut self, id: Uuid) -> Result<State> {
 		let result: NativeResult<State> = async {
 			let tx = self.connection();
-			let record: Record = crate::database::native::query_as(&sql(Query::select()
+			let mut query = Query::select();
+			query
 				.column(Asterisk)
 				.from(a("semantic_remote_operations"))
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(a("id"))).eq(Expr::cust("$1")),
-				)
-				.lock(LockType::Share)
-				.to_owned()))
-			.bind(id)
-			.fetch_one(&mut *tx)
+				.and_where(Expr::col(a("id")).eq(Expr::value(id)));
+			let record: Record = crate::database::lock_order::queries::query_one_as(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::SemanticRemoteOperations,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Share,
+				None,
+				query,
+			)
 			.await?;
 			Ok(record.into())
 		}
@@ -252,16 +255,19 @@ impl JournalScope for Scope<'_> {
 	async fn locked(&mut self, id: Uuid) -> Result<State> {
 		let result: NativeResult<State> = async {
 			let tx = self.connection();
-			let record: Record = crate::database::native::query_as(&sql(Query::select()
+			let mut query = Query::select();
+			query
 				.column(Asterisk)
 				.from(a("semantic_remote_operations"))
-				.and_where(
-					reinhardt::query::SimpleExpr::from(Expr::col(a("id"))).eq(Expr::cust("$1")),
-				)
-				.lock(LockType::Update)
-				.to_owned()))
-			.bind(id)
-			.fetch_one(&mut *tx)
+				.and_where(Expr::col(a("id")).eq(Expr::value(id)));
+			let record: Record = crate::database::lock_order::queries::query_one_as(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::SemanticRemoteOperations,
+				vec![crate::database::lock_order::LockKey::Uuid(id)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+			)
 			.await?;
 			Ok(record.into())
 		}
@@ -440,18 +446,25 @@ impl JournalScope for Scope<'_> {
 	async fn current(&mut self, attempt: &Attempt) -> Result<State> {
 		let result: NativeResult<Record> = async {
 			let tx = self.connection();
-			crate::database::native::query_as(&sql(Query::select()
+			let mut query = Query::select();
+			query
 				.column(Asterisk)
 				.from(a("semantic_remote_operations"))
-				.and_where(Expr::cust(
-					"id=$1 AND attempt_id=$2 AND fence=$3 AND state='ACTIVE' AND lease_until > CLOCK_TIMESTAMP()",
-				))
-				.lock(LockType::Update)
-				.to_owned()))
-			.bind(attempt.operation_id)
-			.bind(attempt.id)
-			.bind(attempt.fence)
-			.fetch_optional(&mut *tx)
+				.and_where(Expr::col(a("id")).eq(Expr::value(attempt.operation_id)))
+				.and_where(Expr::col(a("attempt_id")).eq(Expr::value(attempt.id)))
+				.and_where(Expr::col(a("fence")).eq(Expr::value(attempt.fence)))
+				.and_where(Expr::col(a("state")).eq("ACTIVE"))
+				.and_where(Expr::col(a("lease_until")).gt(Expr::cust("CLOCK_TIMESTAMP()")));
+			crate::database::lock_order::queries::query_optional_as(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::SemanticRemoteOperations,
+				vec![crate::database::lock_order::LockKey::Uuid(
+					attempt.operation_id,
+				)],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+			)
 			.await?
 			.ok_or(NativeError::RemoteSemantic(Failure::Pending))
 		}
@@ -700,16 +713,22 @@ impl JournalScope for Scope<'_> {
 	async fn resume_records(&mut self, grant: Uuid, admission: Uuid) -> Result<Vec<State>> {
 		let result: NativeResult<Vec<State>> = async {
 			let tx = self.connection();
-			let records: Vec<Record> = crate::database::native::query_as(&sql(Query::select()
+			let mut query = Query::select();
+			query
 				.column(Asterisk)
 				.from(a("semantic_remote_operations"))
-				.and_where(Expr::cust("grant_id=$1 AND admission_id=$2"))
-				.order_by(a("id"), reinhardt::query::Order::Asc)
-				.lock(LockType::Update)
-				.to_owned()))
-			.bind(grant)
-			.bind(admission)
-			.fetch_all(&mut *tx)
+				.and_where(Expr::col(a("grant_id")).eq(Expr::value(grant)))
+				.and_where(Expr::col(a("admission_id")).eq(Expr::value(admission)))
+				.order_by(a("id"), reinhardt::query::Order::Asc);
+			let records: Vec<Record> = crate::database::lock_order::queries::query_all_as(
+				tx.as_mut(),
+				crate::database::lock_order::LockResource::SemanticRemoteOperations,
+				vec![crate::database::lock_order::LockKey::All],
+				crate::database::lock_order::LockMode::Update,
+				None,
+				query,
+				Some("id"),
+			)
 			.await?;
 			Ok(records.into_iter().map(Into::into).collect())
 		}

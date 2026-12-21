@@ -440,17 +440,48 @@ async fn conversation_member_recalls_empty_bank_after_reading_coordinator(
 		// While the provider answers, the Run's and the Thread's writers take
 		// their rows at once, and no transaction waits on the provider.
 		let pool = f.store.pool.fixture_driver().clone();
-		let mut writer = pool.begin().await.unwrap();
-		sqlx::query("SELECT 1 FROM task_executions WHERE id = $1 FOR UPDATE NOWAIT")
-			.bind(member.id)
-			.execute(&mut *writer)
-			.await
-			.expect("the Run row is free during the recall embedding");
-		sqlx::query("SELECT 1 FROM threads WHERE id = $1 FOR NO KEY UPDATE NOWAIT")
-			.bind(conversation.thread.id)
-			.execute(&mut *writer)
-			.await
-			.expect("the Thread row is free during the recall embedding");
+		let mut writer = f.store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let mut thread_query = reinhardt::query::Query::select();
+		thread_query
+			.expr(reinhardt::query::Expr::value(1_i32))
+			.from(reinhardt::query::Alias::new("threads"))
+			.and_where(
+				reinhardt::query::Expr::col("id")
+					.eq(reinhardt::query::Expr::value(conversation.thread.id)),
+			);
+		aidash_server::database::lock_order::query_optional(
+			writer.as_mut(),
+			aidash_server::database::lock_order::LockResource::Threads,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				conversation.thread.id,
+			)],
+			aidash_server::database::lock_order::LockMode::NoKeyUpdate,
+			Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+			thread_query,
+			None,
+		)
+		.await
+		.expect("the Thread row is free during the recall embedding");
+		let mut run_query = reinhardt::query::Query::select();
+		run_query
+			.expr(reinhardt::query::Expr::value(1_i32))
+			.from(reinhardt::query::Alias::new("task_executions"))
+			.and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(member.id)),
+			);
+		aidash_server::database::lock_order::query_optional(
+			writer.as_mut(),
+			aidash_server::database::lock_order::LockResource::TaskExecutions,
+			vec![aidash_server::database::lock_order::LockKey::Uuid(
+				member.id,
+			)],
+			aidash_server::database::lock_order::LockMode::Update,
+			Some(aidash_server::database::lock_order::NonBlocking::Nowait),
+			run_query,
+			None,
+		)
+		.await
+		.expect("the Run row is free during the recall embedding");
 		writer.rollback().await.unwrap();
 		// A transaction held across the call would be idle for longer than
 		// 500 ms by now.

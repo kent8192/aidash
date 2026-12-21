@@ -23,8 +23,8 @@ use reinhardt::{
 		orm::{Model, execution::convert_values},
 	},
 	query::{
-		Alias, Expr, ExprTrait, IntoIden, LockBehavior, LockType, PostgresQueryBuilder, Query,
-		QueryStatementBuilder, SelectStatement, SimpleExpr,
+		Alias, Expr, ExprTrait, IntoIden, PostgresQueryBuilder, Query, QueryStatementBuilder,
+		SelectStatement, SimpleExpr,
 	},
 };
 use schemars::JsonSchema;

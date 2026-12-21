@@ -34,15 +34,29 @@ async fn node_purge_source_record_retains_tenant_existence_and_historical_revisi
 		thread,
 		participant: None,
 	};
-	sqlx::query(
-		"INSERT INTO memory_banks (id,tenant,home,thread_id,revision) VALUES ($1,'acme',$2,$3,1)",
+	let mut setup_tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	crate::database::lock_order::execute_fresh_row(
+		setup_tx.as_mut(),
+		crate::database::lock_order::LockResource::MemoryBanks,
+		crate::database::lock_order::LockKey::Uuid(bank_id),
+		None,
+		|insert| {
+			insert
+				.columns(["id", "tenant", "home", "thread_id", "revision"].map(Alias::new))
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(bank_id))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(&bank.home))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				);
+		},
 	)
-	.bind(bank_id)
-	.bind(&bank.home)
-	.bind(thread)
-	.execute(pool)
 	.await
 	.unwrap();
+	setup_tx.commit().await.unwrap();
 	let unit_id = Uuid::new_v4();
 	let mut source_bank = bank_id;
 	if scenario == "foreign" {
@@ -61,17 +75,64 @@ async fn node_purge_source_record_retains_tenant_existence_and_historical_revisi
 			pool, "other", &foreign, "reader",
 		)
 		.await;
-		sqlx::query("INSERT INTO threads (id,tenant,node,title,revision,scratch_space_id,created_by) VALUES ($1,'other',$2,'Other',1,$3,'reader')").bind(other_thread).bind(foreign).bind(scratch).execute(pool).await.unwrap();
-		source_bank = Uuid::new_v4();
-		sqlx::query(
-			"INSERT INTO memory_banks (id,tenant,home,thread_id,revision) VALUES ($1,'other',$2,$3,1)",
+		let mut other_tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			other_tx.as_mut(),
+			crate::database::lock_order::LockResource::Threads,
+			crate::database::lock_order::LockKey::Uuid(other_thread),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"node",
+							"title",
+							"revision",
+							"scratch_space_id",
+							"created_by",
+						]
+						.map(Alias::new),
+					)
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(other_thread))
+							.expr(Expr::value("other"))
+							.expr(Expr::value(&foreign))
+							.expr(Expr::value("Other"))
+							.expr(Expr::value(1_i64))
+							.expr(Expr::value(scratch))
+							.expr(Expr::value("reader"))
+							.to_owned(),
+					);
+			},
 		)
-		.bind(source_bank)
-		.bind(&bank.home)
-		.bind(other_thread)
-		.execute(pool)
 		.await
 		.unwrap();
+		source_bank = Uuid::new_v4();
+		crate::database::lock_order::execute_fresh_row(
+			other_tx.as_mut(),
+			crate::database::lock_order::LockResource::MemoryBanks,
+			crate::database::lock_order::LockKey::Uuid(source_bank),
+			None,
+			|insert| {
+				insert
+					.columns(["id", "tenant", "home", "thread_id", "revision"].map(Alias::new))
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(source_bank))
+							.expr(Expr::value("other"))
+							.expr(Expr::value(&bank.home))
+							.expr(Expr::value(other_thread))
+							.expr(Expr::value(1_i64))
+							.to_owned(),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		other_tx.commit().await.unwrap();
 	}
 	if scenario != "missing" {
 		let tenant = if scenario == "foreign" {
@@ -79,12 +140,100 @@ async fn node_purge_source_record_retains_tenant_existence_and_historical_revisi
 		} else {
 			"acme"
 		};
-		sqlx::query("INSERT INTO memory_units (id,tenant,bank_id,revision,text,kind,learning,verification,entities,evidence,links,learned_at,updated_at,deleted,stale) VALUES ($1,$2,$3,2,'body','world','fact','unverified','[]','[]','[]',clock_timestamp(),clock_timestamp(),false,false)").bind(unit_id).bind(tenant).bind(source_bank).execute(pool).await.unwrap();
+		let mut unit_tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		crate::database::lock_order::execute_fresh_row(
+			unit_tx.as_mut(),
+			crate::database::lock_order::LockResource::MemoryUnits,
+			crate::database::lock_order::LockKey::Uuid(unit_id),
+			None,
+			|insert| {
+				insert
+					.columns(
+						[
+							"id",
+							"tenant",
+							"bank_id",
+							"revision",
+							"text",
+							"kind",
+							"learning",
+							"verification",
+							"entities",
+							"evidence",
+							"links",
+							"learned_at",
+							"updated_at",
+							"deleted",
+							"stale",
+						]
+						.map(Alias::new),
+					)
+					.from_subquery(
+						Query::select()
+							.expr(Expr::value(unit_id))
+							.expr(Expr::value(tenant))
+							.expr(Expr::value(source_bank))
+							.expr(Expr::value(2_i64))
+							.expr(Expr::value("body"))
+							.expr(Expr::value("world"))
+							.expr(Expr::value("fact"))
+							.expr(Expr::value("unverified"))
+							.expr(Expr::cust("'[]'::jsonb"))
+							.expr(Expr::cust("'[]'::jsonb"))
+							.expr(Expr::cust("'[]'::jsonb"))
+							.expr(Expr::cust("clock_timestamp()"))
+							.expr(Expr::cust("clock_timestamp()"))
+							.expr(Expr::value(false))
+							.expr(Expr::value(false))
+							.to_owned(),
+					);
+			},
+		)
+		.await
+		.unwrap();
+		unit_tx.commit().await.unwrap();
 	}
 	let credential = Uuid::new_v4();
 	sqlx::query("INSERT INTO authorization_credentials (id,tenant,subject,token_hash,created_at,expires_at,issued_by) VALUES ($1,'acme','reader',$2,clock_timestamp(),clock_timestamp()+interval '1 day','fixture')").bind(credential).bind(vec![1u8;32]).execute(pool).await.unwrap();
 	let task = Uuid::new_v4();
-	sqlx::query("INSERT INTO tasks (id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'reader','reader','OPEN',1,'reader')").bind(task).bind(thread).execute(pool).await.unwrap();
+	let mut task_tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	crate::database::lock_order::execute_fresh_row(
+		task_tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		crate::database::lock_order::LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"status",
+						"revision",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(task))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(thread))
+						.expr(Expr::value("reader"))
+						.expr(Expr::value("reader"))
+						.expr(Expr::value("OPEN"))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value("reader"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	task_tx.commit().await.unwrap();
 	let grant = Uuid::new_v4();
 	sqlx::query("INSERT INTO authorization_remote_grants (id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'reader',ARRAY['reader'],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')").bind(grant).bind(task).bind(thread).bind(node).bind(credential).execute(pool).await.unwrap();
 	let provider = Provider {
@@ -140,26 +289,46 @@ async fn node_purge_source_record_retains_tenant_existence_and_historical_revisi
 	let result = record(&mut tx, grant, &binding, &context, 4).await;
 	if scenario == "history" {
 		result.unwrap();
-		let sql = Query::select()
+		let mut probe = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		let mut query = Query::select();
+		query
 			.column(Alias::new("id"))
 			.from(Alias::new("memory_units"))
 			.and_where(Expr::col("tenant").eq(Expr::value("acme")))
-			.and_where(Expr::col("id").eq(Expr::value(unit_id)))
-			.lock(LockType::Update)
-			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
-			.to_string(PostgresQueryBuilder);
-		let blocked = sqlx::query(&sql).fetch_optional(pool).await.unwrap_err();
-		assert_eq!(
-			blocked.as_database_error().unwrap().code().as_deref(),
-			Some("55P03"),
-			"source KeyShare lives until read INSERT commits"
+			.and_where(Expr::col("id").eq(Expr::value(unit_id)));
+		let blocked = crate::database::lock_order::query_optional(
+			probe.as_mut(),
+			crate::database::lock_order::LockResource::MemoryUnits,
+			vec![crate::database::lock_order::LockKey::Uuid(unit_id)],
+			crate::database::lock_order::LockMode::Update,
+			Some(crate::database::lock_order::NonBlocking::Nowait),
+			query,
+			None,
+		)
+		.await
+		.err()
+		.expect("source KeyShare must block Update NOWAIT");
+		assert!(
+			blocked.has_database_code("55P03"),
+			"source KeyShare lives until read INSERT commits: {blocked:?}"
 		);
+		probe.rollback().await.unwrap();
 		tx.commit().await.unwrap();
-		sqlx::query("DELETE FROM memory_units WHERE tenant='acme' AND id=$1")
-			.bind(unit_id)
-			.execute(pool)
-			.await
-			.unwrap();
+		let mut del_tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+		crate::database::lock_order::queries::execute_delete_for(
+			del_tx.as_mut(),
+			crate::database::lock_order::LockResource::MemoryUnits,
+			vec![crate::database::lock_order::LockKey::Uuid(unit_id)],
+			false,
+			|delete| {
+				delete
+					.and_where(Expr::col("tenant").eq(Expr::value("acme")))
+					.and_where(Expr::col("id").eq(Expr::value(unit_id)));
+			},
+		)
+		.await
+		.unwrap();
+		del_tx.commit().await.unwrap();
 		let revision: i64 =
 			sqlx::query_scalar("SELECT revision FROM memory_remote_reads WHERE grant_id=$1")
 				.bind(grant)
@@ -223,13 +392,91 @@ async fn node_purge_entry_only_cache_invalidation_fences_real_reply_persistence(
 	let credential = Uuid::new_v4();
 	let grant = Uuid::new_v4();
 	sqlx::query("INSERT INTO authorization_credentials(id,tenant,subject,token_hash,created_at,expires_at,issued_by) VALUES ($1,'acme','reader',$2,clock_timestamp(),clock_timestamp()+interval '1 day','fixture')").bind(credential).bind(vec![9u8;32]).execute(pool).await.unwrap();
-	sqlx::query("INSERT INTO tasks(id,tenant,thread_id,title,description,status,revision,created_by) VALUES ($1,'acme',$2,'reader','reader','COMPLETED',1,'reader')").bind(task).bind(thread).execute(pool).await.unwrap();
 	let pending = aidash_domain::run_state::encode(
 		&aidash_domain::run_state::RunState::Completed(aidash_domain::run_state::TerminalState {}),
 		&aidash_domain::run_state::RecoveryState::default(),
 	)
 	.unwrap();
-	sqlx::query("INSERT INTO task_executions(id,tenant,task_id,thread_id,node,home_node,agent_id,agent_version,phase,pending,revision) VALUES ($1,'acme',$2,$3,$4,$5,'a','1.0.0','COMPLETED',$6,1)").bind(run).bind(task).bind(thread).bind(node.as_str()).bind(&home).bind(pending).execute(pool).await.unwrap();
+	let mut seed_tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
+	crate::database::lock_order::execute_fresh_row(
+		seed_tx.as_mut(),
+		crate::database::lock_order::LockResource::Tasks,
+		crate::database::lock_order::LockKey::Uuid(task),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"thread_id",
+						"title",
+						"description",
+						"status",
+						"revision",
+						"created_by",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(task))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(thread))
+						.expr(Expr::value("reader"))
+						.expr(Expr::value("reader"))
+						.expr(Expr::value("COMPLETED"))
+						.expr(Expr::value(1_i64))
+						.expr(Expr::value("reader"))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	crate::database::lock_order::execute_fresh_row(
+		seed_tx.as_mut(),
+		crate::database::lock_order::LockResource::TaskExecutions,
+		crate::database::lock_order::LockKey::Uuid(run),
+		None,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"tenant",
+						"task_id",
+						"thread_id",
+						"node",
+						"home_node",
+						"agent_id",
+						"agent_version",
+						"phase",
+						"pending",
+						"revision",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(run))
+						.expr(Expr::value("acme"))
+						.expr(Expr::value(task))
+						.expr(Expr::value(thread))
+						.expr(Expr::value(node.as_str()))
+						.expr(Expr::value(&home))
+						.expr(Expr::value("a"))
+						.expr(Expr::value("1.0.0"))
+						.expr(Expr::value("COMPLETED"))
+						.expr(Expr::value(pending))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				);
+		},
+	)
+	.await
+	.unwrap();
+	seed_tx.commit().await.unwrap();
 	sqlx::query("INSERT INTO authorization_remote_grants(id,tenant,task_id,task_revision,thread_id,node,node_id,credential_id,root_subject,subject_chain,inspection,expires_at,revoked,semantic) VALUES ($1,'acme',$2,1,$3,$4,'aidash://peer',$5,'reader',ARRAY['reader'],'{}',clock_timestamp()+interval '1 day',false,'{\"mode\":\"disabled\"}')").bind(grant).bind(task).bind(thread).bind(node.as_str()).bind(credential).execute(pool).await.unwrap();
 	// A fixture Entry written as system work in the Tenant: knowledge is
 	// Tenant content and a Deployment Administrator holds none (#484).

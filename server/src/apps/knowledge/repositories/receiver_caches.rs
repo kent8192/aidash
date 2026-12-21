@@ -1,11 +1,12 @@
 //! Disposable receiver quotations have a Home-pinned deadline and durable cleanup intent.
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native, store::Store};
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{RunMetadata, semantic::remote::Receipt};
 use chrono::{Duration, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef, Condition, Expr, ExprTrait, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Condition, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 use uuid::Uuid;
 
@@ -53,15 +54,20 @@ pub(super) struct Gate {
 	pub expires_at: chrono::DateTime<Utc>,
 }
 pub(super) async fn lock(tx: &mut native::Transaction, run: Uuid) -> Result<Option<Gate>> {
-	let row = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_receiver_caches"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_receiver_caches"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)));
+	let row = lock_order::query_optional(
+		tx.as_mut(),
+		LockResource::MemoryReceiverCaches,
+		vec![LockKey::Uuid(run)],
+		LockMode::Update,
+		None,
+		query,
+		None,
 	)
-	.fetch_optional(&mut **tx)
 	.await?;
 	row.map(|row| {
 		Ok(Gate {
@@ -74,15 +80,20 @@ pub(super) async fn lock(tx: &mut native::Transaction, run: Uuid) -> Result<Opti
 }
 
 pub(crate) async fn readable(tx: &mut native::Transaction, run: Uuid) -> Result<bool> {
-	let row = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_receiver_caches"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_receiver_caches"))
+		.and_where(Expr::col("run_id").eq(Expr::value(run)));
+	let row = lock_order::query_optional(
+		tx.as_mut(),
+		LockResource::MemoryReceiverCaches,
+		vec![LockKey::Uuid(run)],
+		LockMode::Share,
+		None,
+		query,
+		None,
 	)
-	.fetch_optional(&mut **tx)
 	.await?;
 	let Some(row) = row else { return Ok(true) };
 	Ok(row.try_get::<String>("state")? == "pending"
@@ -210,16 +221,21 @@ pub(super) async fn purge(store: &Store, run: &RunMetadata) -> Result<()> {
 		Err(error) => {
 			let scope = store.run_tenancy(run.id).await?;
 			let mut tx = store.control_pool.begin(&scope).await?;
-			if let Some(row) = native::query(
-				&Query::select()
-					.column(ColumnRef::Asterisk)
-					.from(Alias::new("memory_receiver_caches"))
-					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-					.and_where(Expr::col("state").eq("pending"))
-					.lock(LockType::Update)
-					.to_string(PostgresQueryBuilder),
+			let mut query = Query::select();
+			query
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("memory_receiver_caches"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("state").eq("pending"));
+			if let Some(row) = lock_order::query_optional(
+				tx.as_mut(),
+				LockResource::MemoryReceiverCaches,
+				vec![LockKey::Uuid(run.id)],
+				LockMode::Update,
+				None,
+				query,
+				None,
 			)
-			.fetch_optional(&mut *tx)
 			.await?
 			{
 				let attempts = row.try_get::<i32>("attempts")?.saturating_add(1);

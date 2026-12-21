@@ -1,13 +1,13 @@
 //! ADR 0231. Explicit linear extension of the wait graph. Atomic gate trigger is
 //! NOWAIT-only. Event FK checks use Tenants, NodeNames and Threads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct Rank(pub u16);
+pub struct Rank(pub u16);
 
 macro_rules! resources {
     ($($variant:ident = $rank:literal => $name:literal,)*) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
         #[repr(u16)]
-        pub(crate) enum LockResource { $($variant = $rank,)* }
+        pub enum LockResource { $($variant = $rank,)* }
         impl LockResource {
             pub const fn rank(self) -> Rank {Rank(self as u16)}
             pub const fn name(self) -> &'static str {match self {$(Self::$variant => $name,)*}}
@@ -278,18 +278,18 @@ resources! {
 	DriveTrash = 2600 => "drive_trash",
 	AdvisoryMemoryModel = 2610 => "@memory_model bank-prefix-xor-1250015",
 	AdvisoryPaidAdmission = 2620 => "@paid_admission hash(tenant/key,1267001)",
-	AdvisoryAttachmentImage = 2630 => "@attachment_image 71003250,hashtext(thread)",
+	AdvisoryLegacyReembedding = 2630 => "@legacy_reembedding hash(tenant,1019022)",
 	MemoryTenantScope = 2640 => "memory_tenant_scope",
 	MemoryBankSettings = 2650 => "memory_bank_settings",
 	MemoryBanks = 2660 => "memory_banks",
 	MemoryReceipts = 2670 => "memory_receipts",
-	MemoryRemoteReadGates = 2680 => "memory_remote_read_gates",
 	MemoryBankDecay = 2690 => "memory_bank_decay",
 	MemoryBankPolicyChanges = 2700 => "memory_bank_policy_changes",
 	MemoryTaskParticipants = 2710 => "memory_task_participants",
 	MemoryRunBindings = 2720 => "memory_run_bindings",
 	MemoryParticipants = 2730 => "memory_participants",
 	SemanticIndexes = 2740 => "semantic_indexes",
+	AdvisoryAttachmentImage = 2745 => "@attachment_image 71003250,hashtext(thread)",
 	SemanticCollections = 2750 => "semantic_collections",
 	SemanticEntries = 2760 => "semantic_entries",
 	SemanticPoints = 2770 => "semantic_points",
@@ -302,6 +302,7 @@ resources! {
 	MemoryPublications = 2840 => "memory_publications",
 	MemoryJournalProofs = 2850 => "memory_journal_proofs",
 	MemoryRunReadGates = 2860 => "memory_run_read_gates",
+	MemoryRemoteReadGates = 2865 => "memory_remote_read_gates",
 	MemoryRunReads = 2870 => "memory_run_reads",
 	MemoryRemoteReads = 2880 => "memory_remote_reads",
 	MemoryReceiverCaches = 2890 => "memory_receiver_caches",
@@ -366,5 +367,5 @@ resources! {
 	DemoDataLoads = 3480 => "demo_data_loads",
 	Events = 3490 => "events",
 	RunInboxHeads = 3500 => "run_inbox_heads",
-	AdvisoryEventPublicationSequence = 3510 => "@event_publication_sequence 71003201",
+	AdvisoryEventPublicationSequence = 3510 => "@event_publication_sequence",
 }

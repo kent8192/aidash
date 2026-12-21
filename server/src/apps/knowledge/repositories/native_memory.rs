@@ -1,12 +1,13 @@
 //! Unit changes, exact-request receipts and dependent fences share one authority transaction.
 use super::{access::Lease, units};
+use crate::database::lock_order::{self, GatewayLock, HeldProof, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native};
 use aidash_application::ports::memory::KeywordQuery;
 use aidash_domain::memory::*;
 use chrono::{SubsecRound, Utc};
 use reinhardt::query::{
-	Alias, ArrayType, ColumnRef, Expr, ExprTrait, Func, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder, SimpleExpr, Value,
+	Alias, ArrayType, ColumnRef, Expr, ExprTrait, Func, OnConflict, Order, PostgresQueryBuilder,
+	Query, QueryStatementBuilder, SimpleExpr, Value,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -21,23 +22,29 @@ pub(crate) async fn lock_thread(
 	thread: Uuid,
 	exclusive: bool,
 ) -> Result<()> {
-	let found = native::query(
-		&Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("threads"))
-			.and_where(Expr::col("id").eq(Expr::value(thread)))
-			// Memory locks the Thread before reading Runs; a Run step may
-			// lock its Run before inserting an event referencing the Thread.
-			// NO KEY UPDATE still serializes memory writers but permits the
-			// foreign key's KEY SHARE, avoiding the inverse-order deadlock.
-			.lock(if exclusive {
-				LockType::NoKeyUpdate
-			} else {
-				LockType::Share
-			})
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.column(Alias::new("id"))
+		.from(Alias::new("threads"))
+		.and_where(Expr::col("id").eq(Expr::value(thread)));
+	// Memory locks the Thread before reading Runs; a Run step may
+	// lock its Run before inserting an event referencing the Thread.
+	// NO KEY UPDATE still serializes memory writers but permits the
+	// foreign key's KEY SHARE, avoiding the inverse-order deadlock.
+	let mode = if exclusive {
+		LockMode::NoKeyUpdate
+	} else {
+		LockMode::Share
+	};
+	let found = lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::Threads,
+		vec![LockKey::Uuid(thread)],
+		mode,
+		None,
+		query,
+		None,
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?;
 	if found.is_none() {
 		return Err(Error::Forbidden);
@@ -73,33 +80,39 @@ pub(crate) async fn bank_id(
 		return Ok(found);
 	}
 	let id = Uuid::now_v7();
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("memory_banks"))
-			.columns(
-				[
-					"id",
-					"home",
-					"tenant",
-					"thread_id",
-					"participant_id",
-					"revision",
-				]
-				.map(Alias::new),
-			)
-			.from_subquery(
-				Query::select()
-					.expr(Expr::value(id))
-					.expr(Expr::value(&bank.home))
-					.expr(Expr::value(&bank.tenant))
-					.expr(Expr::value(bank.thread))
-					.expr(Expr::value(bank.participant))
-					.expr(Expr::value(1_i64))
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
+	let parent = bank
+		.participant
+		.map(|participant| (LockResource::MemoryParticipants, LockKey::Uuid(participant)));
+	lock_order::execute_fresh_row(
+		lease.tx().as_mut(),
+		LockResource::MemoryBanks,
+		LockKey::Uuid(id),
+		parent,
+		|insert| {
+			insert
+				.columns(
+					[
+						"id",
+						"home",
+						"tenant",
+						"thread_id",
+						"participant_id",
+						"revision",
+					]
+					.map(Alias::new),
+				)
+				.from_subquery(
+					Query::select()
+						.expr(Expr::value(id))
+						.expr(Expr::value(&bank.home))
+						.expr(Expr::value(&bank.tenant))
+						.expr(Expr::value(bank.thread))
+						.expr(Expr::value(bank.participant))
+						.expr(Expr::value(1_i64))
+						.to_owned(),
+				);
+		},
 	)
-	.execute(&mut **lease.tx())
 	.await?;
 	Ok(Some(id))
 }
@@ -113,6 +126,27 @@ enum MutationSource {
 }
 
 /// Exact receipts contain identities/revisions, not a second copy of memory bodies.
+pub(crate) async fn lock_receipt(
+	lease: &mut Lease<'_>,
+	operation_id: Uuid,
+) -> Result<Option<native::Row>> {
+	let mut receipt_query = Query::select();
+	receipt_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_receipts"))
+		.and_where(Expr::col("operation_id").eq(Expr::value(operation_id)));
+	lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryReceipts,
+		vec![LockKey::Uuid(operation_id)],
+		LockMode::Share,
+		None,
+		receipt_query,
+		None,
+	)
+	.await
+}
+
 pub(crate) async fn mutate(
 	lease: &mut Lease<'_>,
 	mutation: &Mutation,
@@ -122,12 +156,49 @@ pub(crate) async fn mutate(
 	mutate_origin(lease, mutation, bounds, origin).await
 }
 
-pub(crate) async fn mutate_by_person(
+pub(crate) async fn mutate_with_receipt(
 	lease: &mut Lease<'_>,
 	mutation: &Mutation,
 	bounds: &Bounds,
+	receipt: Option<native::Row>,
+	eviction_receipt: Option<native::Row>,
+	inherited_projection: Option<PreloadedProjection>,
 ) -> Result<Vec<Unit>> {
-	mutate_from(lease, mutation, bounds, None, MutationSource::Person, None).await
+	let origin = lease.access().and_then(|access| access.read_run);
+	mutate_from(
+		lease,
+		mutation,
+		bounds,
+		origin,
+		MutationSource::Automatic,
+		None,
+		Some(receipt),
+		Some(eviction_receipt),
+		inherited_projection,
+	)
+	.await
+}
+
+pub(crate) async fn mutate_by_person_with_receipt(
+	lease: &mut Lease<'_>,
+	mutation: &Mutation,
+	bounds: &Bounds,
+	receipt: Option<native::Row>,
+	eviction_receipt: Option<native::Row>,
+	inherited_projection: Option<PreloadedProjection>,
+) -> Result<Vec<Unit>> {
+	mutate_from(
+		lease,
+		mutation,
+		bounds,
+		None,
+		MutationSource::Person,
+		None,
+		Some(receipt),
+		Some(eviction_receipt),
+		inherited_projection,
+	)
+	.await
 }
 pub(crate) async fn mutate_by_agent(
 	lease: &mut Lease<'_>,
@@ -135,7 +206,18 @@ pub(crate) async fn mutate_by_agent(
 	bounds: &Bounds,
 ) -> Result<Vec<Unit>> {
 	let origin = lease.access().and_then(|access| access.read_run);
-	mutate_from(lease, mutation, bounds, origin, MutationSource::Agent, None).await
+	mutate_from(
+		lease,
+		mutation,
+		bounds,
+		origin,
+		MutationSource::Agent,
+		None,
+		None,
+		None,
+		None,
+	)
+	.await
 }
 
 pub(crate) async fn mutate_origin(
@@ -150,6 +232,9 @@ pub(crate) async fn mutate_origin(
 		bounds,
 		origin,
 		MutationSource::Automatic,
+		None,
+		None,
+		None,
 		None,
 	)
 	.await
@@ -168,6 +253,9 @@ pub(super) async fn mutate_versioned(
 		None,
 		MutationSource::VersionedSource,
 		Some(duty),
+		None,
+		None,
+		None,
 	)
 	.await
 }
@@ -250,6 +338,89 @@ async fn without_deleted_facts(
 	Ok(filtered)
 }
 
+pub(crate) type PreloadedProjection = (
+	Option<crate::apps::knowledge::serializers::contracts::Index>,
+	BTreeMap<Uuid, Option<crate::apps::knowledge::services::core::Entry>>,
+);
+
+/// Pre-lock `semantic_indexes` (2740, Update) and `semantic_entries` (2760,
+/// Update) in ascending UUID order before any caller locks `memory_units`
+/// (2800), avoiding 2800 -> 2740 / 2760 inversions.
+pub(crate) async fn preload_projection(
+	lease: &mut Lease<'_>,
+	bank_id: Option<Uuid>,
+	mutation: &Mutation,
+	policy: &Policy,
+	builtin: bool,
+) -> Result<Option<PreloadedProjection>> {
+	if policy.embedding.is_none() && !policy.thread_index_embedding {
+		return Ok(None);
+	}
+	let index = crate::apps::knowledge::models::SemanticIndexe::locked(
+		&mut **lease.tx(),
+		mutation.bank.thread,
+		true,
+	)
+	.await?;
+	let mut entries = BTreeMap::new();
+	if index.is_some() {
+		let mut entry_ids: BTreeSet<Uuid> = mutation.changes.iter().map(Change::id).collect();
+		if builtin && let Some(bank_id) = bank_id {
+			let count: i64 = native::query_scalar(
+				&Query::select()
+					.expr(Func::count(Expr::col(ColumnRef::Asterisk).into()))
+					.from(Alias::new("memory_units"))
+					.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
+					.and_where(Expr::col("deleted").eq(false))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **lease.tx())
+			.await?;
+			let retained = usize::try_from(count)
+				.map_err(|_| Error::Invalid("corrupt memory count".into()))?;
+			let additions = mutation
+				.changes
+				.iter()
+				.filter(|change| matches!(change, Change::Add { .. }))
+				.count();
+			if retained.saturating_add(additions) > policy.bounds.max_units {
+				let live_rows = native::query(
+					&Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new("memory_units"))
+						.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
+						.and_where(Expr::col("deleted").eq(false))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_all(&mut **lease.tx())
+				.await?;
+				for row in live_rows {
+					entry_ids.insert(row.try_get("id")?);
+				}
+			}
+		}
+		for entry_id in entry_ids {
+			let mut entry_query = Query::select();
+			entry_query
+				.column(ColumnRef::Asterisk)
+				.from(Alias::new("semantic_entries"))
+				.and_where(Expr::col("id").eq(Expr::value(entry_id)));
+			let prior: Option<crate::apps::knowledge::services::core::Entry> =
+				lock_order::queries::query_optional_as(
+					lease.tx().as_mut(),
+					LockResource::SemanticEntries,
+					vec![LockKey::Uuid(entry_id)],
+					LockMode::Update,
+					None,
+					entry_query,
+				)
+				.await?;
+			entries.insert(entry_id, prior);
+		}
+	}
+	Ok(Some((index, entries)))
+}
+
 async fn mutate_from(
 	lease: &mut Lease<'_>,
 	mutation: &Mutation,
@@ -257,26 +428,113 @@ async fn mutate_from(
 	origin: Option<Uuid>,
 	source: MutationSource,
 	duty: Option<&crate::apps::knowledge::services::memory_learning::DutyPin>,
+	checked_receipt: Option<Option<native::Row>>,
+	checked_eviction_receipt: Option<Option<native::Row>>,
+	inherited_projection: Option<PreloadedProjection>,
 ) -> Result<Vec<Unit>> {
 	mutation.validate_bounds(bounds)?;
 	lock_thread(lease, mutation.bank.thread, true).await?;
-	units::authorize(lease, &mutation.bank, "memory.write").await?;
-	let bank_id = bank_id(lease, &mutation.bank, true)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	super::bank_settings::ensure(lease, &mutation.bank, &mutation.provider).await?;
+	let existing_bank = bank_id(lease, &mutation.bank, false).await?;
+	if let Some(id) = existing_bank
+		&& !lock_order::is_held(
+			lease.tx(),
+			LockResource::MemoryBankSettings,
+			&LockKey::Uuid(id),
+			LockMode::KeyShare,
+		) {
+		// Opportunistically hold settings for Update (SKIP LOCKED) before
+		// ensure/authorize take Share, avoiding Share -> Update if fencing
+		// later schedules maintenance.
+		let _ = super::bank_settings::try_lock_for_update_skip_locked(lease, id).await?;
+	}
+	// Resolve settings (2650), lock `memory_banks` (2660, Update), and lock
+	// `memory_receipts` (2670, Share) BEFORE `units::authorize` locks
+	// `memory_participants` (2730), avoiding 2730 -> 2660, 2730 -> 2670, and
+	// Share -> Update upgrades.
 	let digest =
 		aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(mutation)?);
-	let receipt = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_receipts"))
-			.and_where(Expr::col("operation_id").eq(Expr::value(mutation.operation_id)))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **lease.tx())
-	.await?;
+	let (bank_id, bank_proof, receipt, prepared_settings) = match existing_bank {
+		Some(id) => {
+			if let Some(settings) = super::bank_settings::get_by_id(lease, id).await? {
+				if settings.provider != mutation.provider {
+					return Err(Error::Conflict(
+						"memory bank policy changed; select its exact Registry version".into(),
+					));
+				}
+				let proof =
+					lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(
+						lease.tx(),
+						id,
+					)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let receipt = match checked_receipt {
+					Some(receipt) => receipt,
+					None => lock_receipt(lease, mutation.operation_id).await?,
+				};
+				units::authorize(lease, &mutation.bank, "memory.write").await?;
+				(id, proof, receipt, None)
+			} else {
+				if checked_receipt.as_ref().is_some_and(Option::is_some) {
+					return Err(Error::Conflict(
+						"memory operation ID was reused with a different request".into(),
+					));
+				}
+				// Existing bank without settings: prepare_set claims 2650, locks
+				// memory_banks 2660 (Update), and locks memory_bank_decay 2690
+				// in canonical order before authorization touches 2730+.
+				let prepared =
+					super::bank_settings::prepare_set(lease, &mutation.bank, &mutation.provider, 0)
+						.await?;
+				let proof =
+					lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(
+						lease.tx(),
+						id,
+					)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				if mutation.bank.participant.is_none() {
+					use aidash_domain::registry::bindings::memory_defaults;
+					if mutation.provider.id == memory_defaults::MEMORY_ID
+						&& mutation.provider.version == memory_defaults::VERSION
+					{
+						units::authorize_initial_builtin(lease, &mutation.bank, "memory.configure")
+							.await?;
+					} else {
+						units::authorize(lease, &mutation.bank, "memory.configure").await?;
+					}
+				}
+				units::authorize(lease, &mutation.bank, "memory.write").await?;
+				(id, proof, None, Some(prepared))
+			}
+		}
+		None => {
+			if checked_receipt.as_ref().is_some_and(Option::is_some) {
+				return Err(Error::Conflict(
+					"memory operation ID was reused with a different request".into(),
+				));
+			}
+			super::bank_settings::ensure(lease, &mutation.bank, &mutation.provider).await?;
+			let id = bank_id(lease, &mutation.bank, false)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			let proof = lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(
+				lease.tx(),
+				id,
+			)
+			.await?
+			.ok_or(Error::Forbidden)?;
+			let receipt = match checked_receipt {
+				Some(receipt) => receipt,
+				None => lock_receipt(lease, mutation.operation_id).await?,
+			};
+			units::authorize(lease, &mutation.bank, "memory.write").await?;
+			(id, proof, receipt, None)
+		}
+	};
+	if let Some(prepared) = prepared_settings {
+		super::bank_settings::apply_set(lease, prepared).await?;
+	}
 	if let Some(receipt) = receipt {
 		if receipt.try_get::<Uuid>("bank_id")? != bank_id
 			|| receipt.try_get::<String>("digest")? != digest
@@ -286,14 +544,26 @@ async fn mutate_from(
 			));
 		}
 		let outcome: Vec<Evidence> = receipt.try_get("outcome")?;
+		let mut load_ids = BTreeSet::new();
+		for evidence in &outcome {
+			let Evidence::Unit { id, .. } = evidence else {
+				return Err(Error::Invalid("corrupt memory receipt".into()));
+			};
+			load_ids.insert(*id);
+		}
+		let mut loaded = BTreeMap::new();
+		for unit_id in load_ids {
+			let unit = units::load(lease, unit_id, false)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			loaded.insert(unit_id, unit);
+		}
 		let mut result = Vec::new();
 		for evidence in outcome {
 			let Evidence::Unit { bank, id, revision } = evidence else {
 				return Err(Error::Invalid("corrupt memory receipt".into()));
 			};
-			let unit = units::load(lease, id, false)
-				.await?
-				.ok_or(Error::Forbidden)?;
+			let unit = loaded.remove(&id).ok_or(Error::Forbidden)?;
 			// A receipt proves the operation; it cannot authorize delivery of an obsolete body.
 			if unit.bank != bank || unit.revision != revision || unit.stale {
 				return Err(Error::Conflict(
@@ -389,6 +659,13 @@ async fn mutate_from(
 	// Units a write left exactly as they were (#127): returned and receipted,
 	// but never saved, fenced or reindexed.
 	let mut unchanged = Vec::new();
+	// Pre-lock SemanticIndexes (2740, Update) and SemanticEntries (2760,
+	// Update) in ascending UUID order BEFORE `units::load(id, true)` locks
+	// MemoryUnits (2800), avoiding 2800 -> 2740 and 2800 -> 2760 in `project`.
+	let preloaded_projection = match inherited_projection {
+		Some(projection) => Some(projection),
+		None => preload_projection(lease, Some(bank_id), mutation, &policy, builtin).await?,
+	};
 	// PostgreSQL's timestamp input rounds nanoseconds. Canonicalize before
 	// admission so the pending fence, returned unit and persisted row agree.
 	let now = Utc::now().trunc_subsecs(6);
@@ -592,6 +869,7 @@ async fn mutate_from(
 			&actor,
 			Some(&mutation.provider),
 			origin,
+			preloaded_projection.as_ref(),
 		)
 		.await?;
 		if matches!(change, Change::Correct { .. }) {
@@ -605,28 +883,27 @@ async fn mutate_from(
 			}
 		}
 		if unit.deleted {
-			native::query(
-				&Query::update()
-					.table(Alias::new("memory_units"))
-					.value(
-						Alias::new("removed_by"),
-						if source == MutationSource::Person {
-							"person"
-						} else {
-							"automatic"
-						},
-					)
-					.value(
-						Alias::new("deleted_quote"),
-						person_deletions
-							.last()
-							.filter(|root| root.id == id)
-							.map(|root| root.content.text.clone()),
-					)
-					.and_where(Expr::col("id").eq(Expr::value(id)))
-					.to_string(PostgresQueryBuilder),
+			let removed_by = if source == MutationSource::Person {
+				"person"
+			} else {
+				"automatic"
+			};
+			let deleted_quote = person_deletions
+				.last()
+				.filter(|root| root.id == id)
+				.map(|root| root.content.text.clone());
+			lock_order::execute_update_for(
+				lease.tx().as_mut(),
+				LockResource::MemoryUnits,
+				vec![LockKey::Uuid(id)],
+				false,
+				|update| {
+					update
+						.value(Alias::new("removed_by"), removed_by)
+						.value(Alias::new("deleted_quote"), deleted_quote)
+						.and_where(Expr::col("id").eq(Expr::value(id)));
+				},
 			)
-			.execute(&mut **lease.tx())
 			.await?;
 			super::purge::schedule(lease, bank_id, &unit, &policy.retention).await?;
 		}
@@ -649,20 +926,33 @@ async fn mutate_from(
 			protected.extend(supporting_units(lease, unit, bounds.max_graph_visits).await?);
 		}
 		let needed = retained - bounds.max_units;
-		let rows = native::query(
-			&Query::select()
-				.columns(["id", "revision"].map(Alias::new))
-				.from(Alias::new("memory_units"))
-				.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
-				.and_where(Expr::col("deleted").eq(false))
-				.order_by(Alias::new("updated_at"), Order::Asc)
-				.order_by(Alias::new("id"), Order::Asc)
-				.limit(retained as u64)
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
+		// Lock candidate units in ascending ID order, then sort by LRU
+		// `(updated_at, id)` in memory so lock order is deterministic.
+		let mut evict_query = Query::select();
+		evict_query
+			.columns(["id", "revision", "updated_at"].map(Alias::new))
+			.from(Alias::new("memory_units"))
+			.and_where(Expr::col("bank_id").eq(Expr::value(bank_id)))
+			.and_where(Expr::col("deleted").eq(false))
+			.order_by(Alias::new("id"), Order::Asc)
+			.limit(retained as u64);
+		let mut rows = lock_order::query_all(
+			lease.tx().as_mut(),
+			LockResource::MemoryUnits,
+			vec![LockKey::All],
+			LockMode::Update,
+			None,
+			evict_query,
+			None,
+			Some("id"),
 		)
-		.fetch_all(&mut **lease.tx())
 		.await?;
+		rows.sort_by_key(|row| {
+			(
+				row.try_get::<chrono::DateTime<Utc>>("updated_at").ok(),
+				row.try_get::<Uuid>("id").ok(),
+			)
+		});
 		let mut changes = Vec::with_capacity(needed);
 		for row in rows {
 			let id: Uuid = row.try_get("id")?;
@@ -706,21 +996,33 @@ async fn mutate_from(
 			bank: mutation.bank.clone(),
 			changes,
 		};
-		Box::pin(mutate_origin(lease, &eviction, bounds, origin)).await?;
+		Box::pin(mutate_from(
+			lease,
+			&eviction,
+			bounds,
+			origin,
+			MutationSource::Automatic,
+			None,
+			checked_eviction_receipt,
+			None,
+			preloaded_projection,
+		))
+		.await?;
 	}
 	for deleted in &person_deletions {
-		native::query(
-			&Query::update()
-				.table(Alias::new("memory_units"))
-				.value(
-					Alias::new("deleted_text_digest"),
-					deleted_text_digest(&deleted.content.text),
-				)
-				.and_where(Expr::col("id").eq(Expr::value(deleted.id)))
-				.and_where(Expr::col("deleted").eq(true))
-				.to_string(PostgresQueryBuilder),
+		let digest = deleted_text_digest(&deleted.content.text);
+		lock_order::execute_update_for(
+			lease.tx().as_mut(),
+			LockResource::MemoryUnits,
+			vec![LockKey::Uuid(deleted.id)],
+			false,
+			|update| {
+				update
+					.value(Alias::new("deleted_text_digest"), digest)
+					.and_where(Expr::col("id").eq(Expr::value(deleted.id)))
+					.and_where(Expr::col("deleted").eq(true));
+			},
 		)
-		.execute(&mut **lease.tx())
 		.await?;
 		super::deletion_marks::apply(lease, deleted, bounds.max_graph_visits).await?;
 	}
@@ -770,7 +1072,7 @@ async fn mutate_from(
 		}
 	}
 	if !changed.is_empty() {
-		bump_bank(lease, bank_id).await?;
+		bump_bank_locked(lease, &bank_proof).await?;
 		super::engine_jobs::changed(
 			lease,
 			&mutation.bank,
@@ -892,19 +1194,22 @@ pub(crate) async fn restore_body(lease: &mut Lease<'_>, bank_id: Uuid, unit: &Un
 	admission.expr(Expr::value(true));
 	let mut admission_columns = columns.clone();
 	admission_columns.push(Alias::new("request_scoped"));
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("memory_units"))
-			.columns(admission_columns)
-			.from_subquery(admission)
-			.on_conflict(
-				OnConflict::column(Alias::new("id"))
-					.update_columns(columns.iter().skip(2).cloned())
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
+	lock_order::execute_insert_for(
+		lease.tx().as_mut(),
+		LockResource::MemoryUnits,
+		vec![LockKey::Uuid(unit.id)],
+		false,
+		|insert| {
+			insert
+				.columns(admission_columns)
+				.from_subquery(admission)
+				.on_conflict(
+					OnConflict::column(Alias::new("id"))
+						.update_columns(columns.iter().skip(2).cloned())
+						.to_owned(),
+				);
+		},
 	)
-	.execute(&mut **lease.tx())
 	.await?;
 	Ok(())
 }
@@ -917,7 +1222,10 @@ pub(crate) async fn save(
 	provider: Option<&aidash_domain::registry::EntityRef>,
 ) -> Result<()> {
 	let origin = lease.access().and_then(|access| access.read_run);
-	save_origin(lease, bank_id, unit, operation, actor, provider, origin).await
+	save_origin(
+		lease, bank_id, unit, operation, actor, provider, origin, None,
+	)
+	.await
 }
 async fn save_origin(
 	lease: &mut Lease<'_>,
@@ -927,6 +1235,7 @@ async fn save_origin(
 	actor: &str,
 	provider: Option<&aidash_domain::registry::EntityRef>,
 	origin: Option<Uuid>,
+	preloaded_projection: Option<&PreloadedProjection>,
 ) -> Result<()> {
 	let builtin = super::bank_settings::is_builtin(lease, &unit.bank).await?;
 	if !builtin {
@@ -956,33 +1265,37 @@ async fn save_origin(
 	admission.expr(Expr::value(builtin));
 	let mut admission_columns = columns.clone();
 	admission_columns.push(Alias::new("request_scoped"));
-	native::query(
-		&Query::insert()
-			.into_table(Alias::new("memory_units"))
-			.columns(admission_columns)
-			.from_subquery(admission)
-			.on_conflict(
-				OnConflict::column(Alias::new("id"))
-					.update_columns(columns.iter().skip(2).cloned())
-					.to_owned(),
-			)
-			.to_string(PostgresQueryBuilder),
+	lock_order::execute_insert_for(
+		lease.tx().as_mut(),
+		LockResource::MemoryUnits,
+		vec![LockKey::Uuid(unit.id)],
+		false,
+		|insert| {
+			insert
+				.columns(admission_columns)
+				.from_subquery(admission)
+				.on_conflict(
+					OnConflict::column(Alias::new("id"))
+						.update_columns(columns.iter().skip(2).cloned())
+						.to_owned(),
+				);
+		},
 	)
-	.execute(&mut **lease.tx())
 	.await?;
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_units"))
-			.value(
-				Alias::new("deletion_marks"),
-				(!unit.deletion_marks.is_empty())
-					.then(|| serde_json::to_value(&unit.deletion_marks))
-					.transpose()?,
-			)
-			.and_where(Expr::col("id").eq(Expr::value(unit.id)))
-			.to_string(PostgresQueryBuilder),
+	let encoded_marks = (!unit.deletion_marks.is_empty())
+		.then(|| serde_json::to_value(&unit.deletion_marks))
+		.transpose()?;
+	lock_order::execute_update_for(
+		lease.tx().as_mut(),
+		LockResource::MemoryUnits,
+		vec![LockKey::Uuid(unit.id)],
+		false,
+		|update| {
+			update
+				.value(Alias::new("deletion_marks"), encoded_marks)
+				.and_where(Expr::col("id").eq(Expr::value(unit.id)));
+		},
 	)
-	.execute(&mut **lease.tx())
 	.await?;
 	columns[0] = Alias::new("unit_id");
 	columns.extend(["operation_id", "actor"].map(Alias::new));
@@ -1012,7 +1325,7 @@ async fn save_origin(
 		None
 	};
 	super::unit_origins::record(lease, unit, origin, max_origins).await?;
-	project(lease, unit, actor, provider).await?;
+	project_with_preloaded(lease, unit, actor, provider, preloaded_projection).await?;
 	Ok(())
 }
 pub(crate) async fn refresh_dependencies(
@@ -1114,6 +1427,16 @@ pub(crate) async fn project(
 	actor: &str,
 	provider: Option<&aidash_domain::registry::EntityRef>,
 ) -> Result<()> {
+	project_with_preloaded(lease, unit, actor, provider, None).await
+}
+
+async fn project_with_preloaded(
+	lease: &mut Lease<'_>,
+	unit: &Unit,
+	actor: &str,
+	provider: Option<&aidash_domain::registry::EntityRef>,
+	preloaded_projection: Option<&PreloadedProjection>,
+) -> Result<()> {
 	use crate::apps::knowledge::services::core;
 	use aidash_domain::semantic::{Source, mutations::Entry};
 	let policy_provider = match provider {
@@ -1148,26 +1471,47 @@ pub(crate) async fn project(
 		}
 		optional = config.policy.thread_index_embedding;
 	}
-	let Some(index) = crate::apps::knowledge::models::SemanticIndexe::locked(
-		&mut **lease.tx(),
-		unit.bank.thread,
-		true,
-	)
-	.await?
-	else {
-		return Ok(());
+	let loaded_index;
+	let index = match preloaded_projection {
+		Some((Some(index), _)) => index,
+		Some((None, _)) => return Ok(()),
+		None => {
+			let Some(index) = crate::apps::knowledge::models::SemanticIndexe::locked(
+				&mut **lease.tx(),
+				unit.bank.thread,
+				true,
+			)
+			.await?
+			else {
+				return Ok(());
+			};
+			loaded_index = index;
+			&loaded_index
+		}
 	};
 	let spec = index.configuration()?;
-	let prior: Option<core::Entry> = native::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("semantic_entries"))
-			.and_where(Expr::col("id").eq(Expr::value(unit.id)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_optional(&mut **lease.tx())
-	.await?;
+	let loaded_prior;
+	let prior: Option<&core::Entry> =
+		match preloaded_projection.and_then(|(_, entries)| entries.get(&unit.id)) {
+			Some(prior) => prior.as_ref(),
+			None => {
+				let mut entry_query = Query::select();
+				entry_query
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("semantic_entries"))
+					.and_where(Expr::col("id").eq(Expr::value(unit.id)));
+				loaded_prior = lock_order::queries::query_optional_as(
+					lease.tx().as_mut(),
+					LockResource::SemanticEntries,
+					vec![LockKey::Uuid(unit.id)],
+					LockMode::Update,
+					None,
+					entry_query,
+				)
+				.await?;
+				loaded_prior.as_ref()
+			}
+		};
 	// A deletion or revocation always reaches an existing projection; only a
 	// new or changed visible Unit waits for an enabled index.
 	if optional && !spec.enabled && (prior.is_none() || unit.visible()) {
@@ -1389,15 +1733,23 @@ pub(crate) async fn backfill_builtin(lease: &mut Lease<'_>, thread: Uuid) -> Res
 	}
 	Ok(())
 }
-pub(crate) async fn bump_bank(lease: &mut Lease<'_>, id: Uuid) -> Result<()> {
-	native::query(
-		&Query::update()
-			.table(Alias::new("memory_banks"))
-			.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.to_string(PostgresQueryBuilder),
+pub(crate) async fn bump_bank_locked(
+	lease: &mut Lease<'_>,
+	proof: &HeldProof<lock_order::MemoryBanks, lock_order::Update>,
+) -> Result<()> {
+	let id = proof.id();
+	proof.require::<lock_order::Update>(lease.tx(), id)?;
+	lock_order::execute_update_for(
+		lease.tx().as_mut(),
+		LockResource::MemoryBanks,
+		vec![LockKey::Uuid(id)],
+		false,
+		|update| {
+			update
+				.value_expr(Alias::new("revision"), Expr::col("revision").add(1_i64))
+				.and_where(Expr::col("id").eq(Expr::value(id)));
+		},
 	)
-	.execute(&mut **lease.tx())
 	.await?;
 	Ok(())
 }
@@ -1507,8 +1859,34 @@ async fn fence_dependents(
 				let bank = bank_id(lease, &unit.bank, false)
 					.await?
 					.ok_or(Error::Forbidden)?;
+				let dep_proof = if lock_order::is_held(
+					lease.tx(),
+					LockResource::MemoryBanks,
+					&LockKey::Uuid(bank),
+					LockMode::Update,
+				) {
+					lock_order::lock_one_held::<lock_order::MemoryBanks, lock_order::Update>(
+						lease.tx(),
+						bank,
+					)
+					.await?
+					.ok_or(Error::Forbidden)?
+				} else {
+					let mut scope = lease.tx().lock_scope();
+					let ids: lock_order::SortedIds<Uuid> = [bank].into_iter().collect();
+					scope
+						.try_escalate_nowait::<lock_order::MemoryBanks, lock_order::Update>(
+							ids,
+							lock_order::NonBlocking::Nowait,
+						)
+						.await?
+						.into_iter()
+						.next()
+						.map(lock_order::LockProof::into_held)
+						.ok_or(Error::Forbidden)?
+				};
 				save(lease, bank, &unit, operation, actor, None).await?;
-				bump_bank(lease, bank).await?;
+				bump_bank_locked(lease, &dep_proof).await?;
 				super::bank_settings::schedule_maintenance(lease, bank, Utc::now()).await?;
 				pending.push_back(unit.id);
 			}
@@ -1541,6 +1919,41 @@ pub(crate) async fn list_mode(
 	mode: ListMode,
 ) -> Result<Vec<Unit>> {
 	lock_thread(lease, bank.thread, false).await?;
+	if let Some(id) = bank_id(lease, bank, false).await? {
+		let rows = native::query(
+			&Query::select()
+				.column(Alias::new("evidence"))
+				.from(Alias::new("memory_units"))
+				.and_where(Expr::col("bank_id").eq(Expr::value(id)))
+				.and_where(Expr::col("deleted").eq(false))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		let mut seeds = Vec::new();
+		for row in rows {
+			seeds.extend(row.try_get::<Vec<Evidence>>("evidence")?);
+		}
+		let binding_runs =
+			units::prelock_evidence_sources(lease, bank.thread, &seeds, None).await?;
+		let _ = super::bank_settings::get_by_id(lease, id).await?;
+		let mut bank_query = Query::select();
+		bank_query
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_banks"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+		let _ = lock_order::queries::gateway_select_optional(
+			lease.tx(),
+			bank_query,
+			GatewayLock::Bank(id),
+		)
+		.await?;
+		let mut extra_participants = BTreeSet::new();
+		if let Some(participant) = bank.participant {
+			extra_participants.insert(participant);
+		}
+		units::prelock_run_bindings(lease, &binding_runs, &extra_participants).await?;
+	}
 	units::authorize(lease, bank, "memory.read").await?;
 	if matches!(mode, ListMode::Dormant) {
 		units::authorize(lease, bank, "memory.read_dormant").await?;
@@ -1643,6 +2056,41 @@ pub(crate) async fn recall_including_dormant(
 	max_graph_visits: usize,
 ) -> Result<(Vec<Unit>, Vec<Unit>)> {
 	lock_thread(lease, bank.thread, false).await?;
+	if let Some(id) = bank_id(lease, bank, false).await? {
+		let rows = native::query(
+			&Query::select()
+				.column(Alias::new("evidence"))
+				.from(Alias::new("memory_units"))
+				.and_where(Expr::col("bank_id").eq(Expr::value(id)))
+				.and_where(Expr::col("deleted").eq(false))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		let mut seeds = Vec::new();
+		for row in rows {
+			seeds.extend(row.try_get::<Vec<Evidence>>("evidence")?);
+		}
+		let binding_runs =
+			units::prelock_evidence_sources(lease, bank.thread, &seeds, None).await?;
+		let _ = super::bank_settings::get_by_id(lease, id).await?;
+		let mut bank_query = Query::select();
+		bank_query
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_banks"))
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+		let _ = lock_order::queries::gateway_select_optional(
+			lease.tx(),
+			bank_query,
+			GatewayLock::Bank(id),
+		)
+		.await?;
+		let mut extra_participants = BTreeSet::new();
+		if let Some(participant) = bank.participant {
+			extra_participants.insert(participant);
+		}
+		units::prelock_run_bindings(lease, &binding_runs, &extra_participants).await?;
+	}
 	units::authorize(lease, bank, "memory.read").await?;
 	units::authorize(lease, bank, "memory.read_dormant").await?;
 	let Some(bank_id) = bank_id(lease, bank, false).await? else {

@@ -13,50 +13,55 @@ pub(super) async fn schedule(store: &Store) -> Result<()> {
 	// their scan interval, so they cannot displace work owned by this Cell.
 	let tenant = Expr::col(("memory_learning_enrollments", "tenant"));
 	let node = Expr::col(("memory_learning_enrollments", "node"));
-	let rows = native::query(
-		&Query::select()
-			.columns(
-				[
-					"id",
-					"tenant",
-					"node",
-					"requester",
-					"duty_id",
-					"revision",
-					"message_cursor",
-					"drive_cursor",
-					"run_cursor",
-					"human_cursor",
-					"external_cursor",
-					"source_event_cursor",
-					"published_drive_version",
-					"published_drive_entry",
-				]
-				.map(Alias::new),
-			)
-			.from(Alias::new("memory_learning_enrollments"))
-			.and_where(Expr::col("selection").is_not_null())
-			.and_where(Expr::col("duty_id").is_not_null())
-			.and_where(Expr::col("payer").is_not_null())
-			.and_where(Expr::col("next_scan").lte(Expr::value(Utc::now())))
-			.and_where(
-				crate::apps::identity::repositories::nodes::live_node_condition(
-					tenant.clone().into(),
-					node.clone().into(),
-				),
-			)
-			.and_where(SimpleExpr::FunctionCall(
-				"public.aidash_node_writable".into_iden(),
-				vec![tenant.into(), node.into()],
-			))
-			.order_by(Alias::new("next_scan"), Order::Asc)
-			.order_by(Alias::new("id"), Order::Asc)
-			.limit(4)
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+	let mut schedule_query = Query::select();
+	schedule_query
+		.columns(
+			[
+				"id",
+				"tenant",
+				"node",
+				"requester",
+				"duty_id",
+				"revision",
+				"message_cursor",
+				"drive_cursor",
+				"run_cursor",
+				"human_cursor",
+				"external_cursor",
+				"source_event_cursor",
+				"published_drive_version",
+				"published_drive_entry",
+			]
+			.map(Alias::new),
+		)
+		.from(Alias::new("memory_learning_enrollments"))
+		.and_where(Expr::col("selection").is_not_null())
+		.and_where(Expr::col("duty_id").is_not_null())
+		.and_where(Expr::col("payer").is_not_null())
+		.and_where(Expr::col("next_scan").lte(Expr::value(Utc::now())))
+		.and_where(
+			crate::apps::identity::repositories::nodes::live_node_condition(
+				tenant.clone().into(),
+				node.clone().into(),
+			),
+		)
+		.and_where(SimpleExpr::FunctionCall(
+			"public.aidash_node_writable".into_iden(),
+			vec![tenant.into(), node.into()],
+		))
+		.order_by(Alias::new("next_scan"), Order::Asc)
+		.order_by(Alias::new("id"), Order::Asc)
+		.limit(4);
+	let rows = lock_order::query_all(
+		tx.as_mut(),
+		LockResource::MemoryLearningEnrollments,
+		vec![LockKey::All],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		schedule_query,
+		None,
+		Some("id"),
 	)
-	.fetch_all(&mut *tx)
 	.await?;
 	let ids: Vec<Uuid> = rows
 		.iter()
@@ -589,8 +594,7 @@ async fn enqueue_source(
 		access.use_node(node.clone()).await?;
 		access.require_thread(thread, "thread.read").await?;
 		access.worker();
-		let enrollment =
-			super::super::memory_enrollment::read_for_dispatch(&mut access, node).await?;
+		let enrollment = super::super::memory_enrollment::read(&mut access, node).await?;
 		if enrollment.revision != duty.revision
 			|| enrollment.duty != Some(duty.duty)
 			|| enrollment.payer.is_none()
@@ -707,6 +711,18 @@ async fn enqueue_source(
 		crate::semantic::native_memory::scope(store, &mut lease, &bank, "memory.write").await?;
 		let policy =
 			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, &provider).await?;
+		// Lock and re-verify the enrollment (2950) after Threads (1560),
+		// bank_settings (2650), and source locks, before enqueue (3070).
+		let verified = {
+			let access = lease.access().ok_or(Error::Forbidden)?;
+			super::super::memory_enrollment::read_for_dispatch(access, node).await?
+		};
+		if verified.revision != duty.revision
+			|| verified.duty != Some(duty.duty)
+			|| verified.payer.is_none()
+		{
+			return Err(Error::Forbidden);
+		}
 		let source_key =
 			aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(&source)?);
 		let job_seed = crate::semantic::native_memory::request_id(

@@ -1,6 +1,7 @@
 //! Home-owned bounded engine jobs. Claims, attempts and outcomes survive process cuts.
 //! Inputs contain exact evidence identities, never a second copy of memory bodies.
 use super::{access::Lease, native_memory as repository, units};
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource, NonBlocking};
 use crate::{
 	Error, Result,
 	apps::knowledge::services::memory_learning::{self, DutyPin, LearningStage},
@@ -11,8 +12,8 @@ use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_domain::{memory::*, registry::EntityRef};
 use chrono::{Duration, Utc};
 use reinhardt::query::{
-	Alias, ColumnRef, Expr, ExprTrait, LockBehavior, LockType, OnConflict, Order,
-	PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, ColumnRef, Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query,
+	QueryStatementBuilder,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -131,15 +132,20 @@ async fn enqueue(
 	let bank_id = repository::bank_id(lease, bank, false)
 		.await?
 		.ok_or(Error::Forbidden)?;
-	if let Some(existing) = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_engine_jobs"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.lock(LockType::Update)
-			.to_string(PostgresQueryBuilder),
+	let mut job_query = Query::select();
+	job_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_engine_jobs"))
+		.and_where(Expr::col("id").eq(Expr::value(id)));
+	if let Some(existing) = lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::MemoryEngineJobs,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		None,
+		job_query,
+		None,
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?
 	{
 		if existing.try_get::<Uuid>("bank_id")? != bank_id
@@ -286,6 +292,9 @@ pub(crate) async fn changed(
 	origin_run: Option<Uuid>,
 	duty: Option<&DutyPin>,
 ) -> Result<()> {
+	// Collect all pending jobs and enqueue in ascending job ID order so
+	// multiple `memory_engine_jobs` row locks never invert.
+	let mut pending_jobs = std::collections::BTreeMap::<Uuid, Input>::new();
 	for unit in changed {
 		if policy.maintain_observations
 			&& !unit.deleted
@@ -296,11 +305,7 @@ pub(crate) async fn changed(
 				unit.id,
 				&format!("observation:{}", unit.revision),
 			)?;
-			enqueue(
-				lease,
-				bank,
-				provider,
-				policy,
+			pending_jobs.insert(
 				id,
 				if let Some(duty) = duty {
 					Input::ManagedObservation {
@@ -316,17 +321,20 @@ pub(crate) async fn changed(
 						origin_run,
 					}
 				},
-				"pending",
-				None,
-			)
-			.await?;
+			);
 		}
 	}
 	if duty.is_some() {
+		for (id, input) in pending_jobs {
+			enqueue(lease, bank, provider, policy, id, input, "pending", None).await?;
+		}
 		return Ok(());
 	}
 	consolidation::repairs(lease, bank, provider, policy, changed, origin_run).await?;
 	if !policy.refresh_mental_models {
+		for (id, input) in pending_jobs {
+			enqueue(lease, bank, provider, policy, id, input, "pending", None).await?;
+		}
 		return Ok(());
 	}
 	let bank_id = repository::bank_id(lease, bank, false)
@@ -351,10 +359,43 @@ pub(crate) async fn changed(
 			"mental model queue exceeds bank capacity".into(),
 		));
 	}
+	// Discover all mental-model and source unit IDs unlocked, then load
+	// every needed unit in ascending ID order.
+	let mut model_ids = Vec::with_capacity(rows.len());
+	let mut to_lock = std::collections::BTreeSet::new();
 	for row in rows {
-		let model = units::load(lease, row.try_get("id")?, false)
-			.await?
-			.ok_or(Error::Forbidden)?;
+		let model_id: Uuid = row.try_get("id")?;
+		model_ids.push(model_id);
+		to_lock.insert(model_id);
+	}
+	if !model_ids.is_empty() {
+		let evidence_rows = native::query(
+			&Query::select()
+				.column(Alias::new("evidence"))
+				.from(Alias::new("memory_units"))
+				.and_where(Expr::col("id").is_in(model_ids.iter().copied().map(Expr::value)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_all(&mut **lease.tx())
+		.await?;
+		for row in evidence_rows {
+			if let Ok(evidences) = row.try_get::<Vec<Evidence>>("evidence") {
+				for evidence in evidences {
+					if let Evidence::Unit { id, .. } = evidence {
+						to_lock.insert(id);
+					}
+				}
+			}
+		}
+	}
+	let mut loaded = std::collections::BTreeMap::new();
+	for unit_id in to_lock {
+		if let Some(unit) = units::load(lease, unit_id, false).await? {
+			loaded.insert(unit_id, unit);
+		}
+	}
+	for model_id in model_ids {
+		let model = loaded.get(&model_id).ok_or(Error::Forbidden)?;
 		if model
 			.content
 			.mental_model
@@ -370,7 +411,7 @@ pub(crate) async fn changed(
 				eligible = false;
 				break;
 			};
-			let Some(source) = units::load(lease, *id, false).await? else {
+			let Some(source) = loaded.get(id) else {
 				eligible = false;
 				break;
 			};
@@ -385,11 +426,7 @@ pub(crate) async fn changed(
 				model.id,
 				&format!("mental-model:{}", model.revision),
 			)?;
-			enqueue(
-				lease,
-				bank,
-				provider,
-				policy,
+			pending_jobs.insert(
 				id,
 				Input::MentalModel {
 					target: model.id,
@@ -397,11 +434,11 @@ pub(crate) async fn changed(
 					sources,
 					origin_run,
 				},
-				"pending",
-				None,
-			)
-			.await?;
+			);
 		}
+	}
+	for (id, input) in pending_jobs {
+		enqueue(lease, bank, provider, policy, id, input, "pending", None).await?;
 	}
 	Ok(())
 }
@@ -518,18 +555,22 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 
 async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	let mut claim_tx = store.pool.begin(&MAINTENANCE).await?;
-	let Some(row) = native::query(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("memory_engine_jobs"))
-			.and_where(Expr::col("id").eq(Expr::value(id)))
-			.and_where(Expr::col("state").is_in(["pending", "running"]))
-			.and_where(Expr::col("next_attempt").lte(Expr::value(Utc::now())))
-			.lock(LockType::Update)
-			.lock_behavior(LockBehavior::SkipLocked)
-			.to_string(PostgresQueryBuilder),
+	let mut claim_query = Query::select();
+	claim_query
+		.column(ColumnRef::Asterisk)
+		.from(Alias::new("memory_engine_jobs"))
+		.and_where(Expr::col("id").eq(Expr::value(id)))
+		.and_where(Expr::col("state").is_in(["pending", "running"]))
+		.and_where(Expr::col("next_attempt").lte(Expr::value(Utc::now())));
+	let Some(row) = lock_order::query_optional(
+		claim_tx.as_mut(),
+		LockResource::MemoryEngineJobs,
+		vec![LockKey::Uuid(id)],
+		LockMode::Update,
+		Some(NonBlocking::SkipLocked),
+		claim_query,
+		None,
 	)
-	.fetch_optional(&mut *claim_tx)
 	.await?
 	else {
 		return Ok(false);
@@ -773,6 +814,7 @@ struct Claimed<'a> {
 	/// The Run whose authority the job carries.
 	run: Option<Uuid>,
 	/// The Duty that pays for and authorizes a managed job.
+	#[cfg_attr(not(test), allow(dead_code))]
 	duty: Option<&'a DutyPin>,
 }
 
@@ -787,8 +829,52 @@ impl Claimed<'_> {
 			// `repository::list` (`threads`) (#1932).
 			repository::lock_thread(&mut lease, self.bank.thread, false).await?;
 			self.require_claim(&mut lease, false).await?;
-			crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
+			if let Some(id) = repository::bank_id(&mut lease, self.bank, false).await? {
+				let rows = native::query(
+					&Query::select()
+						.column(Alias::new("evidence"))
+						.from(Alias::new("memory_units"))
+						.and_where(Expr::col("bank_id").eq(Expr::value(id)))
+						.and_where(Expr::col("deleted").eq(false))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_all(&mut **lease.tx())
+				.await?;
+				let mut seeds = Vec::new();
+				for row in rows {
+					seeds.extend(row.try_get::<Vec<aidash_domain::memory::Evidence>>("evidence")?);
+				}
+				let binding_runs =
+					units::prelock_evidence_sources(&mut lease, self.bank.thread, &seeds, None)
+						.await?;
+				let settings = super::bank_settings::get_by_id(&mut lease, id).await?;
+				let mut bank_query = Query::select();
+				bank_query
+					.column(Alias::new("id"))
+					.from(Alias::new("memory_banks"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+				let _ = crate::database::lock_order::queries::gateway_select_optional(
+					lease.tx(),
+					bank_query,
+					crate::database::lock_order::GatewayLock::Bank(id),
+				)
+				.await?;
+				let mut extra_participants = std::collections::BTreeSet::new();
+				if let Some(participant) = self.bank.participant {
+					extra_participants.insert(participant);
+				}
+				units::prelock_run_bindings(&mut lease, &binding_runs, &extra_participants).await?;
+				crate::semantic::native_memory::bank_provider_with_settings(
+					&mut lease,
+					self.bank,
+					self.provider,
+					settings.as_ref(),
+				)
 				.await
+			} else {
+				crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
+					.await
+			}
 		}
 		.await;
 		match checked {
@@ -797,16 +883,82 @@ impl Claimed<'_> {
 		}
 	}
 
+	#[cfg(test)]
 	async fn write(&self) -> Result<Lease<'static>> {
 		let mut lease =
 			Lease::restore(self.store, self.authority.clone(), self.bank.thread).await?;
 		let checked = async {
+			// Canonical order (ADR 0231): threads (1560) -> memory_bank_settings (2650)
+			// -> memory_banks (2660) -> memory_learning_enrollments (2950)
+			// -> memory_engine_jobs (3070).
 			repository::lock_thread(&mut lease, self.bank.thread, true).await?;
-			// Hold the exact claim through admission, so an expired worker cannot publish.
-			self.require_claim(&mut lease, true).await?;
 			crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
 				.await?;
-			self.inherit(&mut lease).await
+			if let Some(bank_id) = repository::bank_id(&mut lease, self.bank, false).await? {
+				let mut bank_query = Query::select();
+				bank_query
+					.column(Alias::new("id"))
+					.from(Alias::new("memory_banks"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(bank_id)));
+				let _ = crate::database::lock_order::queries::gateway_select_optional(
+					lease.tx(),
+					bank_query,
+					crate::database::lock_order::GatewayLock::Bank(bank_id),
+				)
+				.await?;
+			}
+			self.inherit(&mut lease).await?;
+			// Hold the exact claim through admission, so an expired worker cannot publish.
+			self.require_claim(&mut lease, true).await
+		}
+		.await;
+		match checked {
+			Ok(()) => Ok(lease),
+			Err(error) => lease.finish(Err(error)).await,
+		}
+	}
+
+	/// Variant used by `memory_scope::Reopen` before unit mutations: keeps
+	/// `threads (1560) -> memory_bank_settings (2650) -> memory_banks (2660)`
+	/// locked without taking `memory_learning_enrollments (2950)` or
+	/// `memory_engine_jobs (3070)` ahead of `memory_units (2800)`. The caller
+	/// re-checks and locks the exact claim at completion in the same transaction.
+	async fn write_for_work(&self) -> Result<Lease<'static>> {
+		let mut lease =
+			Lease::restore(self.store, self.authority.clone(), self.bank.thread).await?;
+		let checked = async {
+			repository::lock_thread(&mut lease, self.bank.thread, true).await?;
+			crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
+				.await?;
+			if let Some(bank_id) = repository::bank_id(&mut lease, self.bank, false).await? {
+				let mut bank_query = Query::select();
+				bank_query
+					.column(Alias::new("id"))
+					.from(Alias::new("memory_banks"))
+					.and_where(Expr::col(Alias::new("id")).eq(Expr::value(bank_id)));
+				let _ = crate::database::lock_order::queries::gateway_select_optional(
+					lease.tx(),
+					bank_query,
+					crate::database::lock_order::GatewayLock::Bank(bank_id),
+				)
+				.await?;
+			}
+			self.require_claim(&mut lease, false).await?;
+			if let Some(run) = self.run {
+				let record: aidash_domain::Run = crate::database::query_as(
+					&Query::select()
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("id").eq(Expr::value(run)))
+						.to_string(PostgresQueryBuilder),
+				)
+				.fetch_one(&mut **lease.tx())
+				.await?;
+				if let Some(access) = lease.access() {
+					crate::authorization::execution::inherit_run_authority(access, &record).await?;
+				}
+			}
+			Ok(())
 		}
 		.await;
 		match checked {
@@ -823,17 +975,35 @@ impl Claimed<'_> {
 			.and_where(Expr::col("id").eq(Expr::value(self.id)))
 			.and_where(Expr::col("claim").eq(Expr::value(self.claim)))
 			.and_where(Expr::col("state").eq("running"));
-		if lock {
-			select.lock(LockType::Update);
-		}
-		native::query(&select.to_string(PostgresQueryBuilder))
-			.fetch_optional(&mut **lease.tx())
+		let found = if lock {
+			let behavior = lock_order::below_high_water(
+				lease.tx(),
+				LockResource::MemoryEngineJobs,
+				Some(&LockKey::Uuid(self.id)),
+			)
+			.then_some(NonBlocking::Nowait);
+			lock_order::query_optional(
+				lease.tx().as_mut(),
+				LockResource::MemoryEngineJobs,
+				vec![LockKey::Uuid(self.id)],
+				LockMode::Update,
+				behavior,
+				select,
+				None,
+			)
 			.await?
+		} else {
+			native::query(&select.to_string(PostgresQueryBuilder))
+				.fetch_optional(&mut **lease.tx())
+				.await?
+		};
+		found
 			.map(|_| ())
 			.ok_or_else(|| Error::Conflict("engine claim was replaced".into()))
 	}
 
 	/// The authority the read transaction inherited, inherited again.
+	#[cfg(test)]
 	async fn inherit(&self, lease: &mut Lease<'_>) -> Result<()> {
 		if let Some(run) = self.run {
 			let record: aidash_domain::Run = crate::database::query_as(
@@ -868,7 +1038,7 @@ impl Claimed<'_> {
 #[async_trait::async_trait]
 impl super::memory_scope::Reopen for Claimed<'_> {
 	async fn reopen(&self, lease: &mut Lease<'_>) -> Result<()> {
-		*lease = self.write().await?;
+		*lease = self.write_for_work().await?;
 		Ok(())
 	}
 }
@@ -1154,15 +1324,19 @@ async fn execute(
 					if !policy.learn_from_runs {
 						return Err(Error::Forbidden);
 					}
-					let record: aidash_domain::Run = crate::database::query_as(
-						&Query::select()
-							.column(ColumnRef::Asterisk)
-							.from(Alias::new("task_executions"))
-							.and_where(Expr::col("id").eq(Expr::value(*run)))
-							.lock(LockType::Share)
-							.to_string(PostgresQueryBuilder),
+					let mut learn_run = Query::select();
+					learn_run
+						.column(ColumnRef::Asterisk)
+						.from(Alias::new("task_executions"))
+						.and_where(Expr::col("id").eq(Expr::value(*run)));
+					let record: aidash_domain::Run = lock_order::queries::query_one_record(
+						scope.lease.tx().as_mut(),
+						LockResource::TaskExecutions,
+						vec![LockKey::Uuid(*run)],
+						LockMode::Share,
+						None,
+						learn_run,
 					)
-					.fetch_one(&mut **scope.lease.tx())
 					.await?;
 					if !record.is_local(store.deployment.as_str())
 						|| record.thread_id != bank.thread
@@ -1348,9 +1522,21 @@ async fn execute(
 					if !policy.refresh_mental_models {
 						return Err(Error::Forbidden);
 					}
-					let target_unit = units::load(scope.lease, *target, false)
-						.await?
-						.ok_or(Error::Forbidden)?;
+					let mut unit_ids = std::collections::BTreeSet::from([*target]);
+					for source in sources {
+						let Evidence::Unit { id, .. } = source else {
+							return Err(Error::Invalid("recurring question source".into()));
+						};
+						unit_ids.insert(*id);
+					}
+					let mut loaded_units = std::collections::BTreeMap::new();
+					for unit_id in unit_ids {
+						let unit = units::load(scope.lease, unit_id, false)
+							.await?
+							.ok_or(Error::Forbidden)?;
+						loaded_units.insert(unit_id, unit);
+					}
+					let target_unit = loaded_units.remove(target).ok_or(Error::Forbidden)?;
 					if target_unit.bank != *bank
 						|| target_unit.revision != *revision
 						|| target_unit.deleted
@@ -1367,13 +1553,11 @@ async fn execute(
 						let Evidence::Unit { id, revision, .. } = source else {
 							return Err(Error::Invalid("recurring question source".into()));
 						};
-						let unit = units::load(scope.lease, *id, false)
-							.await?
-							.ok_or(Error::Forbidden)?;
+						let unit = loaded_units.get(id).ok_or(Error::Forbidden)?;
 						if unit.bank != *bank || unit.revision != *revision {
 							return Err(Error::Conflict("question source changed".into()));
 						}
-						current.push(unit);
+						current.push(unit.clone());
 					}
 					engine
 						.maintain(
@@ -1412,6 +1596,19 @@ async fn execute(
 		};
 		// Claim outcome and publication commit together; a crash after commit is idempotent.
 		scope.writing().await?;
+		if let Some(duty) = duty {
+			let access = scope.lease.access().ok_or(Error::Forbidden)?;
+			let node = access.thread_node(bank.thread).await?;
+			match memory_learning::duty_authority(store, access, &node, duty).await {
+				Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
+					return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
+				}
+				result => {
+					result?;
+				}
+			}
+		}
+		claimed.require_claim(scope.lease, true).await?;
 		let completed = native::query(
 			&Query::update()
 				.table(Alias::new("memory_engine_jobs"))

@@ -507,6 +507,9 @@ impl AsMut<dyn TransactionExecutor> for Transaction {
 
 pub struct Row(reinhardt::db::backends::Row);
 impl Row {
+	pub(crate) fn into_inner(self) -> reinhardt::db::backends::Row {
+		self.0
+	}
 	pub fn try_get<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
 		let native = self
 			.0

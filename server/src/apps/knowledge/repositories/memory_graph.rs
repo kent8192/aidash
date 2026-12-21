@@ -1,10 +1,11 @@
 //! Disposable semantic graph edges use only fully authorized current source generations.
 use super::access::Lease;
+use crate::database::lock_order::{self, LockKey, LockMode, LockResource};
 use crate::{Error, Result, database::native};
 use aidash_domain::memory::{Policy, Unit, graph::Edge};
 use aidash_domain::semantic::EmbeddingConfig;
 use reinhardt::query::{
-	Alias, Expr, ExprTrait, LockType, PostgresQueryBuilder, Query, QueryStatementBuilder,
+	Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 };
 use std::collections::BTreeMap;
 
@@ -33,16 +34,21 @@ async fn vector(
 	unit: &Unit,
 	embedding: &EmbeddingConfig,
 ) -> Result<Option<Vec<f32>>> {
-	let Some(entry) = native::query(
-		&Query::select()
-			.columns(["point_id", "state", "metadata", "index_revision"].map(Alias::new))
-			.from(Alias::new("semantic_entries"))
-			.and_where(Expr::col("id").eq(Expr::value(unit.id)))
-			.and_where(Expr::col("deleted").eq(false))
-			.lock(LockType::Share)
-			.to_string(PostgresQueryBuilder),
+	let mut query = Query::select();
+	query
+		.columns(["point_id", "state", "metadata", "index_revision"].map(Alias::new))
+		.from(Alias::new("semantic_entries"))
+		.and_where(Expr::col("id").eq(Expr::value(unit.id)))
+		.and_where(Expr::col("deleted").eq(false));
+	let Some(entry) = lock_order::query_optional(
+		lease.tx().as_mut(),
+		LockResource::SemanticEntries,
+		vec![LockKey::Uuid(unit.id)],
+		LockMode::Share,
+		None,
+		query,
+		None,
 	)
-	.fetch_optional(&mut **lease.tx())
 	.await?
 	else {
 		return Ok(None);
