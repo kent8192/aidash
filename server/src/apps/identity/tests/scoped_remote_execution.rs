@@ -4965,8 +4965,9 @@ impl Pair {
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
 		sqlx::query(
-			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', control_source = 'system', lease_owner = NULL, \
-			 lease_until = NULL, causes = jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', \
+			"WITH released AS (DELETE FROM run_leases WHERE run_id = $3) \
+			 UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', control_source = 'system', lease_owner = NULL, \
+			 causes = jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', \
 			 'detail', 'task_delegate: the other Node refused'), true) WHERE id = $3",
 		)
 		.bind(encode(&state, &recovery).unwrap())
@@ -5668,8 +5669,9 @@ impl Pair {
 		};
 		let phase = serde_json::to_value(state.phase()).unwrap();
 		sqlx::query(
-			"UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', lease_owner = NULL, \
-			 lease_until = NULL, causes = jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', \
+			"WITH released AS (DELETE FROM run_leases WHERE run_id = $3) \
+			 UPDATE task_executions SET pending = $1, phase = $2, control = 'PAUSED', lease_owner = NULL, \
+			 causes = jsonb_set(causes, '{current_wait}', jsonb_build_object('kind', 'person', \
 			 'detail', 'task_delegate: the other Node refused'), true) WHERE id = $3",
 		)
 		.bind(encode(&state, &recovery).unwrap())
@@ -8706,6 +8708,12 @@ async fn run_progress(p: &Pair) -> String {
 		.await
 	}
 	.unwrap();
+	let lease_until: Option<chrono::DateTime<chrono::Utc>> =
+		sqlx::query_scalar("SELECT until FROM run_leases WHERE run_id = $1")
+			.bind(p.admission)
+			.fetch_optional(p.b.store.pool.fixture_driver())
+			.await
+			.unwrap();
 	let now = chrono::Utc::now();
 	format!(
 		"run phase={} control={} step={} revision={} updated {:.1}s ago, lease_owner={:?} lease_remaining={:?}s, lease_recoveries={}, error={:?}, retry={:?}; activation claims={} last_pid={:?} last_claim {:?}s ago; peer responses={} last {:.1?} ago; provider requests={}",
@@ -8715,7 +8723,7 @@ async fn run_progress(p: &Pair) -> String {
 		run.revision,
 		(now - run.updated_at).as_seconds_f64(),
 		run.lease_owner,
-		run.lease_until.map(|until| (until - now).as_seconds_f64()),
+		lease_until.map(|until| (until - now).as_seconds_f64()),
 		run.recovery.lease_recoveries,
 		run.causes,
 		run.recovery.retry,
@@ -8802,13 +8810,13 @@ async fn process_sigkill_preserves_remote_receipt_and_uncertain_origin_charges(
 		let query_bind_1 = p.admission;
 		sqlx::query(
 			&Query::update()
-				.table(Alias::new("task_executions"))
+				.table(Alias::new("run_leases"))
 				.value_expr(
-					Alias::new("lease_until"),
+					Alias::new("until"),
 					Expr::cust("CLOCK_TIMESTAMP()-INTERVAL '1 second'"),
 				)
 				.and_where(SimpleExpr::CustomWithExpr(
-					"(id=?)".to_owned(),
+					"(run_id=?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
 				))
 				.to_string(PostgresQueryBuilder),

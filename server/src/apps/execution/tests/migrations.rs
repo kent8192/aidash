@@ -338,6 +338,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_run_causes"),
+	("execution", "0311_run_leases"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -595,6 +596,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_run_causes"),
+	("execution", "0311_run_leases"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -869,6 +871,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
 	("execution", "0310_run_causes"),
+	("execution", "0311_run_leases"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1070,7 +1073,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(head("identity"), ["0185_cache_placement"]);
-	assert_eq!(head("execution"), ["0310_run_causes"]);
+	assert_eq!(head("execution"), ["0311_run_leases"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0145_drop_task_plan_node_stops"]);
 	assert_eq!(
@@ -2403,12 +2406,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0311_policy_probe")
+		.get_migration("execution", "0312_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![("execution".to_owned(), "0310_run_causes".to_owned())]
+		vec![("execution".to_owned(), "0311_run_leases".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -2644,6 +2647,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -4900,6 +4904,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8286,6 +8291,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8542,6 +8548,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8806,6 +8813,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9532,6 +9540,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9704,6 +9713,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9853,6 +9863,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -10002,6 +10013,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10263,6 +10275,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 		])
 		.await;
 
@@ -10439,6 +10452,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11153,6 +11167,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
 			("execution", "0310_run_causes"),
+			("execution", "0311_run_leases"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -12928,6 +12943,137 @@ async fn placement_downgrade_requires_drain_and_old_command_submission_is_fenced
 	rollback.rollback().await.unwrap();
 }
 
+/// #1847: the lease clocks live workers hold move to `run_leases` with their
+/// owners, expired ones included, so a claim still charges the Lease Recovery
+/// it owes. Rolling back puts each clock back on its Run.
+#[rstest]
+#[tokio::test]
+async fn run_leases_carry_over_lease_clocks_and_reverse(
+	#[future] fresh_database: MigrationFixture,
+) {
+	let fixture = fresh_database.await;
+	fixture
+		.migrate_excluding(&[("execution", "0311_run_leases")])
+		.await;
+	// The copied leases root at their Tenant (run_leases_tenant_fkey).
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	// Postgres keeps microseconds; compare what it can store.
+	let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 6);
+	let rows = [
+		Some(now + chrono::Duration::minutes(5)),
+		Some(now - chrono::Duration::minutes(5)),
+		None,
+	]
+	.map(|until| (Uuid::new_v4(), until.map(|until| (Uuid::new_v4(), until))));
+	// Seed beside the Run triggers, which need a Task and a Thread this
+	// history does not otherwise create.
+	let mut seed = pool.begin().await.unwrap();
+	sqlx::query("SET LOCAL session_replication_role = replica")
+		.execute(&mut *seed)
+		.await
+		.unwrap();
+	for &(id, lease) in &rows {
+		let insert = Query::insert()
+			.into_table(Alias::new("task_executions"))
+			.columns(
+				[
+					"id",
+					"tenant",
+					"task_id",
+					"thread_id",
+					"node",
+					"home_node",
+					"agent_id",
+					"agent_version",
+					"phase",
+					"control",
+					"control_source",
+					"context",
+					"pending",
+					"lease_owner",
+					"lease_until",
+				]
+				.map(Alias::new),
+			)
+			.values_panic::<_, reinhardt::query::Value>([
+				id.into(),
+				"acme".into(),
+				Uuid::new_v4().into(),
+				Uuid::new_v4().into(),
+				"acme".into(),
+				"aidash://migration/acme".into(),
+				"agent".into(),
+				"1".into(),
+				"THINKING".into(),
+				"ACTIVE".into(),
+				"tenant".into(),
+				json!([]).into(),
+				json!({}).into(),
+				reinhardt::query::Value::Uuid(lease.map(|(owner, _)| Box::new(owner))),
+				// An untyped literal; the column casts it to timestamptz.
+				reinhardt::query::Value::String(
+					lease.map(|(_, until)| Box::new(until.to_rfc3339())),
+				),
+			])
+			.to_string(PostgresQueryBuilder);
+		sqlx::query(&insert).execute(&mut *seed).await.unwrap();
+	}
+	seed.commit().await.unwrap();
+
+	fixture.migrate().await;
+
+	let leases: BTreeMap<Uuid, (Uuid, chrono::DateTime<chrono::Utc>)> =
+		sqlx::query_as::<_, (Uuid, Uuid, chrono::DateTime<chrono::Utc>)>(
+			"SELECT run_id, owner, until FROM run_leases",
+		)
+		.fetch_all(&pool)
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|(run, owner, until)| (run, (owner, until)))
+		.collect();
+	let expected: BTreeMap<_, _> = rows
+		.iter()
+		.filter_map(|&(id, lease)| lease.map(|lease| (id, lease)))
+		.collect();
+	// Postgres keeps microseconds; compare at that precision.
+	let micros = |leases: &BTreeMap<Uuid, (Uuid, chrono::DateTime<chrono::Utc>)>| {
+		leases
+			.iter()
+			.map(|(run, (owner, until))| (*run, *owner, until.timestamp_micros()))
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(micros(&leases), micros(&expected));
+
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
+		.with_migration_history(history.clone());
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0311_run_leases")])
+		.await
+		.unwrap();
+	for &(id, lease) in &rows {
+		let restored: (Option<Uuid>, Option<chrono::DateTime<chrono::Utc>>) =
+			sqlx::query_as("SELECT lease_owner, lease_until FROM task_executions WHERE id = $1")
+				.bind(id)
+				.fetch_one(&pool)
+				.await
+				.unwrap();
+		assert_eq!(
+			(restored.0, restored.1.map(|until| until.timestamp_micros())),
+			(
+				lease.map(|(owner, _)| owner),
+				lease.map(|(_, until)| until.timestamp_micros())
+			),
+		);
+	}
+}
+
 /// A Run paused or ended before #1848 keeps its reason in `causes`, so a
 /// resumed Deployment still finds Runs paused by a Budget, a tenant deletion
 /// or an identity check. Rolling back puts the text back in `error`.
@@ -13095,6 +13241,11 @@ async fn run_causes_carry_over_paused_and_ended_errors_and_reverse(
 			.unwrap();
 	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone())
 		.with_migration_history(history.clone());
+	// 0311 depends on 0310, so it goes back first.
+	executor
+		.rollback_migrations(&[migration_in(&history, "execution", "0311_run_leases")])
+		.await
+		.unwrap();
 	executor
 		.rollback_migrations(&[migration_in(&history, "execution", "0310_run_causes")])
 		.await

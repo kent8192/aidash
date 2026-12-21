@@ -2239,12 +2239,12 @@ fn initial_memory_reads_obey_commit_and_authority_boundaries_router(
 				if let Some((store, run)) = invalidation {
 					aidash_server::database::native::query(
 						&Query::update()
-							.table(Alias::new("task_executions"))
+							.table(Alias::new("run_leases"))
 							.value(
-								Alias::new("lease_until"),
+								Alias::new("until"),
 								chrono::Utc::now() - chrono::Duration::seconds(1),
 							)
-							.and_where(Expr::col("id").eq(Expr::value(run)))
+							.and_where(Expr::col("run_id").eq(Expr::value(run)))
 							.to_string(PostgresQueryBuilder),
 					)
 					.execute(store.pool.in_scope(&TEST_FIXTURE))

@@ -14,7 +14,7 @@ fn run() -> Run {
 		"id":id(1),"task_id":id(2),"thread_id":id(3),"node":"brave-otter-k3m9q2xa","home_node":"aidash://home",
 		"agent_id":"agent","agent_version":"1","phase":"READY","control":"CANCELLED",
 		"step":4,"revision":7,"observed_input_seq":9,"ledger_worker_ready":true,
-		"causes":{"current_wait":{"kind":"database","detail":"old error"},"last_transient_error":"database"},"lease_owner":id(5),"lease_until":"2030-01-01T00:00:00Z",
+		"causes":{"current_wait":{"kind":"database","detail":"old error"},"last_transient_error":"database"},"lease_owner":id(5),
 		"updated_at":"2030-01-01T00:00:00Z","context":Context::default(),
 		"pending":{"state_version":1,"data":{},"recovery":{"retry":null,"lease_recoveries":1}}
 	}))

@@ -522,13 +522,18 @@ async fn expire_worker_lease_and_admitted_approval(world: &World, approval: uuid
 		.store
 		.pool
 		.atomic(&TEST_FIXTURE, async |tx| {
-			let mut record = Run::objects().get(world.run.id).get_with_db(tx).await?;
+			let record = Run::objects().get(world.run.id).get_with_db(tx).await?;
 			assert!(
 				record.lease_owner.is_some(),
 				"live callbacks retain their worker lease"
 			);
-			record.lease_until = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
-			Run::objects().update_with_conn(tx, &record).await?;
+			use aidash_server::apps::execution::models::RunLease;
+			let mut lease = RunLease::objects()
+				.get(world.run.id)
+				.get_with_db(tx)
+				.await?;
+			lease.until = chrono::Utc::now() - chrono::Duration::seconds(1);
+			RunLease::objects().update_with_conn(tx, &lease).await?;
 			let mut admitted = CoreRecords::objects().get(approval).get_with_db(tx).await?;
 			assert_eq!(admitted.kind, "tool_call");
 			assert_eq!(admitted.state, "consumed");
@@ -1483,9 +1488,15 @@ async fn modern_inputs_release_the_lease_resume_serially_and_charge_each_samplin
 			record.pending = waiting.stored_pending().unwrap().into();
 			record.context = serde_json::to_value(&waiting.context)?.into();
 			record.lease_owner = None;
-			record.lease_until = None;
 			record.ledger_worker_ready = true;
 			RunRecord::objects().update_with_conn(tx, &record).await?;
+			{
+				use aidash_server::apps::execution::models::RunLease;
+				RunLease::objects()
+					.filter(RunLease::field_run_id().eq(world.run.id))
+					.delete_with_conn(tx)
+					.await?;
+			}
 			Ok(())
 		})
 		.await

@@ -55,7 +55,9 @@ pub async fn due(
 	if m.phase.is_terminal() || m.control == RunControl::Paused {
 		return Ok(None);
 	}
-	if let Some(until) = m.lease_until.filter(|d| *d > now) {
+	if m.lease_owner.is_some()
+		&& let Some(until) = scope.lease_until(m.id).await?.filter(|d| *d > now)
+	{
 		return Ok(Some(until));
 	}
 	if m.control == RunControl::Cancelled {
@@ -411,9 +413,9 @@ pub async fn claim(repository: &dyn ActivationRepository, envelope: &Envelope) -
 	if scope.holds_recoveries()
 		&& refreshed.metadata.control != RunControl::Cancelled
 		&& refreshed.metadata.lease_owner.is_some()
-		&& refreshed
-			.metadata
-			.lease_until
+		&& scope
+			.lease_until(refreshed.metadata.id)
+			.await?
 			.is_some_and(|until| until <= now)
 	{
 		// `lease` left this expired lease for its owner after an outage. Come back

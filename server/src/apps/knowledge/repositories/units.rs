@@ -12,14 +12,12 @@ use uuid::Uuid;
 // Run evidence hashes ordered JSON. Retain the previous writer's bytes for
 // rollback. Match the exact final fields so nested payloads are never edited.
 fn proof_snapshot(run: &aidash_domain::Run, current: &str) -> Result<String> {
-	if run.lease_owner.is_some() || run.lease_until.is_some() {
+	if run.lease_owner.is_some() {
 		return Err(Error::Conflict("completed Run still has a lease".into()));
 	}
 	let updated = serde_json::to_string(&run.updated_at)?;
 	let causes = serde_json::to_string(&run.causes)?;
-	let suffix = format!(
-		r#","causes":{causes},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#
-	);
+	let suffix = format!(r#","causes":{causes},"lease_owner":null,"updated_at":{updated}}}"#);
 	let prefix = current
 		.strip_suffix(&suffix)
 		.ok_or_else(|| Error::Conflict("unexpected Run proof format".into()))?;
@@ -47,8 +45,18 @@ pub(super) fn run_digest_matches(run: &aidash_domain::Run, digest: &str) -> Resu
 	if content_digest(&current) == digest {
 		return Ok(true);
 	}
-	if run.lease_owner.is_some() || run.lease_until.is_some() {
+	if run.lease_owner.is_some() {
 		return Ok(false);
+	}
+	// 0310 also issued proofs using causes with the nullable lease clock.
+	let updated = serde_json::to_string(&run.updated_at)?;
+	let suffix = format!(r#","lease_owner":null,"updated_at":{updated}}}"#);
+	if let Some(prefix) = current.strip_suffix(&suffix) {
+		let with_clock =
+			format!(r#"{prefix},"lease_owner":null,"lease_until":null,"updated_at":{updated}}}"#);
+		if content_digest(&with_clock) == digest {
+			return Ok(true);
+		}
 	}
 	Ok(content_digest(&proof_snapshot(run, &current)?) == digest)
 }

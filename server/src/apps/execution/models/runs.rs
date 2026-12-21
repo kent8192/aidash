@@ -52,10 +52,10 @@ pub struct Run {
 	/// `aidash_domain::run_state::RunCauses`.
 	#[field(default = "{}")]
 	pub causes: Json<Value>,
+	/// The worker that holds the Run; its lease clock is in `run_leases`
+	/// (#1847).
 	#[field(null = true)]
 	pub lease_owner: Option<uuid::Uuid>,
-	#[field(null = true)]
-	pub lease_until: Option<DateTime<Utc>>,
 	/// Creation time; Runs predating this field use their last update at migration.
 	#[field(auto_now_add = true)]
 	pub created_at: DateTime<Utc>,

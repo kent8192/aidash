@@ -113,7 +113,9 @@ impl Step {
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(self.run.id)))
 			.and_where(Expr::col("lease_owner").eq(Expr::value(token)))
-			.and_where(Expr::col("lease_until").gt(Expr::current_timestamp()))
+			.and_where(crate::apps::execution::models::RunLease::live(
+				"task_executions",
+			))
 			.and_where(Expr::col("control").eq("ACTIVE"))
 			.and_where(Expr::exists(open).not())
 			.lock(reinhardt::query::LockType::NoKeyUpdate)

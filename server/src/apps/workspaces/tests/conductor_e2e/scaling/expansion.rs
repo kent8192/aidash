@@ -17,11 +17,15 @@ struct LeaseObservations {
 }
 
 impl LeaseObservations {
-	fn observe(&mut self, runs: &BTreeMap<String, Run>) {
+	fn observe(
+		&mut self,
+		runs: &BTreeMap<String, Run>,
+		leases: &BTreeMap<Uuid, (Option<Uuid>, Option<chrono::DateTime<Utc>>)>,
+	) {
 		let now = Utc::now();
 		for run in runs.values() {
 			assert_eq!(run.recovery.lease_recoveries, 0, "recovery for {}", run.id);
-			match (run.lease_owner, run.lease_until) {
+			match leases[&run.id] {
 				(None, None) => {
 					self.absent.insert(run.id);
 					self.active.remove(&run.id);
@@ -117,13 +121,13 @@ async fn participant_passes_and_an_eight_to_sixteen_expansion_keep_renewing(
 	let _subscriber = publications.observe();
 	let stopping = AtomicBool::new(false);
 	let mut observations = LeaseObservations::default();
-	observations.observe(&item_runs(&s, &initial).await);
+	observations.observe(&item_runs(&s, &initial).await, &lease_clocks(&s).await);
 	let control = async {
 		let items = [arrived.recv().await.unwrap(), arrived.recv().await.unwrap()];
 		assert_ne!(items[0], items[1]);
 		loop {
 			let runs = item_runs(&s, &initial).await;
-			observations.observe(&runs);
+			observations.observe(&runs, &lease_clocks(&s).await);
 			if items
 				.iter()
 				.all(|id| observations.renewed.contains(&runs[id].id))
@@ -134,7 +138,7 @@ async fn participant_passes_and_an_eight_to_sixteen_expansion_keep_renewing(
 		}
 		// A real claim updated the two Runs on wall time. Prepare the fixture
 		// for the simulated round boundary before either reply can return.
-		// Leave lease_owner, lease_until and the heartbeat clock untouched.
+		// Leave lease_owner, the lease clock and the heartbeat clock untouched.
 		refresh_due_runs(&s, next).await;
 		// Both HTTP replies are pending at this point. Let the real Tasks
 		// advance concurrently with dispatch. Keep evaluating if the Card is
@@ -146,7 +150,7 @@ async fn participant_passes_and_an_eight_to_sixteen_expansion_keep_renewing(
 			let replay = folded_queue(&s).await;
 			let card = queue(&s).await;
 			let runs = item_runs(&s, &card).await;
-			observations.observe(&runs);
+			observations.observe(&runs, &lease_clocks(&s).await);
 			assert_eq!(n(&card, "failed"), 0);
 			assert_eq!(n(&card, "cancelled"), 0);
 			if n(&card, "current_concurrency") == 16
@@ -175,7 +179,10 @@ async fn participant_passes_and_an_eight_to_sixteen_expansion_keep_renewing(
 	.await
 	.expect("the two Participants, their renewals and all new dispatches must progress");
 	let replay = folded_queue(&s).await;
-	observations.observe(&item_runs(&s, &queue(&s).await).await);
+	observations.observe(
+		&item_runs(&s, &queue(&s).await).await,
+		&lease_clocks(&s).await,
+	);
 	assert_eq!(replay.state.scaler.current_limit, 16);
 	for id in items {
 		let count = replay.executions[&id]

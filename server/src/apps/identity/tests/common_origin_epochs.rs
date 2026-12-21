@@ -308,10 +308,25 @@ async fn restored_authority_does_not_rebind_old_work_and_manual_resume_retains_i
 		.value(Alias::new("control"), "ACTIVE")
 		.value(Alias::new("causes"), serde_json::json!({}))
 		.value(Alias::new("lease_owner"), worker)
-		.value(Alias::new("lease_until"), now + Duration::minutes(5))
 		.and_where(Expr::col("id").eq(Expr::value(run)))
 		.to_string(PostgresQueryBuilder);
 	crate::database::native::query(&update)
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let lease = Query::insert()
+		.into_table(Alias::new("run_leases"))
+		.columns(["run_id", "tenant", "owner", "until"].map(Alias::new))
+		.from_subquery(
+			Query::select()
+				.columns(["id", "tenant", "lease_owner"].map(Alias::new))
+				.expr(Expr::value(now + Duration::minutes(5)))
+				.from(Alias::new("task_executions"))
+				.and_where(Expr::col("id").eq(Expr::value(run)))
+				.to_owned(),
+		)
+		.to_string(PostgresQueryBuilder);
+	crate::database::native::query(&lease)
 		.execute(&mut *tx)
 		.await
 		.unwrap();

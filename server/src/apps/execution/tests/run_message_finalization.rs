@@ -47,6 +47,21 @@ async fn root_run(
 	run
 }
 
+/// Starts the lease clock for the Run's current `lease_owner`, ending at the
+/// SQL expression `until`. The clock lives in run_leases, apart from the Run
+/// row (#1847).
+async fn lease_clock(pool: &sqlx::PgPool, run: Uuid, until: &str) {
+	sqlx::query(&format!(
+		"INSERT INTO run_leases (run_id, tenant, owner, until) \
+		 SELECT id, tenant, lease_owner, {until} FROM task_executions WHERE id = $1 \
+		 ON CONFLICT (run_id) DO UPDATE SET owner = EXCLUDED.owner, until = EXCLUDED.until"
+	))
+	.bind(run)
+	.execute(pool)
+	.await
+	.unwrap();
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn old_worker_cannot_lease_after_input_ledger_admission(
@@ -65,10 +80,6 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 			reinhardt::query::Alias::new("lease_owner"),
 			reinhardt::query::Expr::cust("$2"),
 		)
-		.value_expr(
-			reinhardt::query::Alias::new("lease_until"),
-			reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-		)
 		.and_where(reinhardt::query::Expr::cust("id = $1"))
 		.to_string(reinhardt::query::PostgresQueryBuilder);
 	sqlx::query(&old_lease)
@@ -77,6 +88,12 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.execute(f.store.pool.fixture_driver())
 		.await
 		.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	let limit = f.run_message_limit(&run).await.unwrap();
 	assert!(matches!(
@@ -177,7 +194,8 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 			.await
 			.unwrap()
 	);
-	// An old worker cannot extend an upgraded worker's lease either.
+	// An old worker cannot extend an upgraded worker's lease either: its
+	// renewal writes task_executions.lease_until, which #1847 removed.
 	assert!(
 		{
 			let query_bind_1 = run.id;
@@ -220,10 +238,6 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 					reinhardt::query::Alias::new("lease_owner"),
 					Expr::value(query_bind_2.to_owned()),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-				)
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(id = ? AND set_config('aidash.input_ledger_worker', 'true', true) = 'true')"
 						.into(),
@@ -235,6 +249,12 @@ async fn old_worker_cannot_lease_after_input_ledger_admission(
 		.await
 	}
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let mut stale = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	stale.state = aidash_server::domain::RunState::Thinking(Default::default());
 	let error = f
@@ -325,10 +345,6 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-				)
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -339,6 +355,12 @@ async fn upgraded_control_updates_remain_available_while_a_legacy_worker_is_fenc
 		.await
 	}
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query_scalar::<_, String>(
 		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
@@ -426,10 +448,6 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 						vec![Expr::value(query_bind_2.to_owned()).into()],
 					),
 				)
-				.value_expr(
-					reinhardt::query::Alias::new("lease_until"),
-					reinhardt::query::Expr::cust("CURRENT_TIMESTAMP + INTERVAL '30 seconds'"),
-				)
 				.and_where(SimpleExpr::CustomWithExpr(
 					"(id = ?)".to_owned(),
 					vec![Expr::value(query_bind_1.to_owned()).into()],
@@ -440,6 +458,12 @@ async fn old_worker_cannot_start_tool_invocation_after_input_backfill(
 		.await
 	}
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
+	)
+	.await;
 	let input_key = format!("human:{}:{}", run.id, Uuid::new_v4());
 	let mut backfill = f.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query_scalar::<_, String>(
@@ -543,14 +567,18 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 	let run = root_run(&f, &app, &token, "Reclaim a legacy lease", "Reply").await;
 	assert!(!run.ledger_worker_ready);
 	let old_worker = Uuid::new_v4();
-	sqlx::query(
-		"UPDATE task_executions SET lease_owner = $2, lease_until = CURRENT_TIMESTAMP + INTERVAL '30 seconds' WHERE id = $1",
+	sqlx::query("UPDATE task_executions SET lease_owner = $2 WHERE id = $1")
+		.bind(run.id)
+		.bind(old_worker)
+		.execute(f.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP + INTERVAL '30 seconds'",
 	)
-	.bind(run.id)
-	.bind(old_worker)
-	.execute(f.store.pool.fixture_driver())
-	.await
-	.unwrap();
+	.await;
 	let mut tx = f.store.pool.fixture_driver().begin().await.unwrap();
 	sqlx::query_scalar::<_, String>(
 		"SELECT set_config('aidash.input_ledger_worker', 'true', true)",
@@ -568,7 +596,7 @@ async fn upgraded_worker_reclaims_an_expired_legacy_lease_after_input_backfill(
 	.unwrap();
 	tx.commit().await.unwrap();
 	sqlx::query(
-		"UPDATE task_executions SET lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE id = $1",
+		"UPDATE run_leases SET until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE run_id = $1",
 	)
 	.bind(run.id)
 	.execute(f.store.pool.fixture_driver())
@@ -2325,15 +2353,17 @@ async fn expired_worker_lease_cannot_begin_final_completion(
 				reinhardt::query::Alias::new("lease_owner"),
 				SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_2.to_owned()).into()]),
 			)
-			.value_expr(
-				reinhardt::query::Alias::new("lease_until"),
-				reinhardt::query::Expr::cust("CURRENT_TIMESTAMP - INTERVAL '1 second'"),
-			)
 			.and_where(SimpleExpr::CustomWithExpr("(id = ?)".to_owned(), vec![Expr::value(query_bind_1.to_owned()).into()]))
 			.to_string(reinhardt::query::PostgresQueryBuilder))
 	.execute(f.store.pool.fixture_driver())
 	.await }
 	.unwrap();
+	lease_clock(
+		f.store.pool.fixture_driver(),
+		run.id,
+		"CURRENT_TIMESTAMP - INTERVAL '1 second'",
+	)
+	.await;
 	let stale = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert!(matches!(
 		f.store

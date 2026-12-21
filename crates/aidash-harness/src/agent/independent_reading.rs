@@ -1296,7 +1296,6 @@ mod tests {
 			control_source: Default::default(),
 			causes: Default::default(),
 			lease_owner: Some(Uuid::new_v4()),
-			lease_until: Some(now),
 			updated_at: now,
 		}
 	}

@@ -1587,7 +1587,6 @@ async fn bound_run(config: &AgentBindings) -> Run {
 		control_source: Default::default(),
 		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	run.bind(saved).unwrap();
@@ -2285,7 +2284,6 @@ fn snapshot_run(saved: BindingSnapshot) -> Run {
 		control_source: Default::default(),
 		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	run.bind(saved).unwrap();

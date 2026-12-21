@@ -172,7 +172,7 @@ mod tests {
 			"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa",
 			"agent_id":"producer","agent_version":"1","phase":"WAITING","control":"CANCELLED",
 			"step":3,"revision":7,"observed_input_seq":0,"ledger_worker_ready":true,"error":"saved failure",
-			"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z",
+			"lease_owner":null,"updated_at":"2030-01-01T00:00:00Z",
 			"context":crate::context::Context::default(),"pending":pending
 		}))
 		.unwrap();
@@ -223,7 +223,7 @@ mod tests {
 			"node":"brave-otter-k3m9q2xa","home_node":"aidash://home/brave-otter-k3m9q2xa",
 			"agent_id":"producer","agent_version":"1","phase":"TOOL_CALL","control":"CANCELLED",
 			"step":3,"revision":7,"observed_input_seq":0,"ledger_worker_ready":true,"error":null,
-			"lease_owner":null,"lease_until":null,"updated_at":"2030-01-01T00:00:00Z",
+			"lease_owner":null,"updated_at":"2030-01-01T00:00:00Z",
 			"context":{"final_completion": crate::deliverable::Completion::new(
 				Uuid::from_u128(2), &format!("{run}:complete"),
 				crate::unassigned::completion_answer(text, &[], &state.tool().unwrap().abandoning), None,

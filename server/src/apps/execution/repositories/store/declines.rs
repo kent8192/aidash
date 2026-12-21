@@ -312,10 +312,6 @@ impl Store {
 				.table(Alias::new("task_executions"))
 				.value_expr(Alias::new("pending"), Expr::value(pending))
 				.value(Alias::new("lease_owner"), Option::<Uuid>::None)
-				.value(
-					Alias::new("lease_until"),
-					Option::<chrono::DateTime<chrono::Utc>>::None,
-				)
 				.value_expr(
 					Alias::new("revision"),
 					Expr::col(Alias::new("revision")).add(Expr::value(1)),
@@ -323,7 +319,9 @@ impl Store {
 				.value_expr(Alias::new("updated_at"), Expr::current_timestamp())
 				.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 				.and_where(Expr::col(Alias::new("lease_owner")).eq(Expr::value(worker)))
-				.and_where(Expr::col(Alias::new("lease_until")).gt(Expr::current_timestamp()))
+				.and_where(crate::apps::execution::models::RunLease::live(
+					"task_executions",
+				))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **tx)
@@ -332,6 +330,7 @@ impl Store {
 		if changed == 0 {
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
+		crate::apps::execution::models::RunLease::release(tx.as_mut(), id, worker).await?;
 		let thread = raw
 			.metadata
 			.is_local(self.deployment.as_str())

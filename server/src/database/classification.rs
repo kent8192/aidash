@@ -230,6 +230,8 @@ pub const TABLES: &[Table] = &[
 	table("execution", "run_activations", TenantOwned),
 	table("execution", "run_context_events", TenantOwned),
 	table("execution", "run_inputs", TenantOwned),
+	// a Run's worker lease clock, one row per leased Run (#1847)
+	table("execution", "run_leases", TenantOwned),
 	// Safety Stop audit and replay receipts; no key to a Run (ADR 0101)
 	audit("execution", "run_safety_stops"),
 	table("execution", "run_task_snapshots", TenantOwned),

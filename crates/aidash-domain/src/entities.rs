@@ -459,8 +459,9 @@ pub struct Run {
 	/// Why the Run waits, last tried again, and ended (#1848).
 	#[serde(default)]
 	pub causes: crate::run_state::RunCauses,
+	/// The worker that holds the Run. Its lease clock is kept apart, so
+	/// renewing it does not write the Run (#1847).
 	pub lease_owner: Option<Uuid>,
-	pub lease_until: Option<DateTime<Utc>>,
 	pub updated_at: DateTime<Utc>,
 }
 
