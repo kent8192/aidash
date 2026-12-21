@@ -738,11 +738,7 @@ impl<T: 'static> TaskGroup<T> {
 		first_panic
 	}
 
-	/// Wait for the first child to finish, cancel/abort every remaining sibling,
-	/// and join them all before returning the winner (ADR 0234). Panics from
-	/// either the winner or any sibling during drain propagate with
-	/// `resume_unwind`.
-	pub async fn join_first(mut self) -> IsolatedOutput<T>
+	async fn join_first_inner(mut self, allow_supervisor_cancel: bool) -> Option<IsolatedOutput<T>>
 	where
 		T: Send + 'static,
 	{
@@ -769,9 +765,19 @@ impl<T: 'static> TaskGroup<T> {
 				(None, Some(panic), None)
 			}
 			Err(error) => {
+				let by_supervisor = allow_supervisor_cancel
+					&& error.is_cancelled()
+					&& self.children.iter().any(|child| {
+						!child.done
+							&& child.abort.id() == error.id()
+							&& child
+								.supervisor
+								.as_ref()
+								.is_some_and(|(supervisor, _)| supervisor.is_draining())
+					});
 				self.cancel_remaining();
 				let panic = self.drain_remaining().await;
-				(None, panic, Some(error.to_string()))
+				(None, panic, (!by_supervisor).then(|| error.to_string()))
 			}
 		};
 		self.finished = true;
@@ -781,7 +787,32 @@ impl<T: 'static> TaskGroup<T> {
 		if let Some(detail) = first_cancelled {
 			panic!("isolated task cancelled unexpectedly: {detail}");
 		}
-		winner.expect("winning child produced an output")
+		winner
+	}
+
+	/// Wait for the first child to finish, cancel/abort every remaining sibling,
+	/// and join them all before returning the winner (ADR 0234). Panics from
+	/// either the winner or any sibling during drain propagate with
+	/// `resume_unwind`.
+	pub async fn join_first(self) -> IsolatedOutput<T>
+	where
+		T: Send + 'static,
+	{
+		self.join_first_inner(false)
+			.await
+			.expect("winning child produced an output")
+	}
+
+	/// Like [`Self::join_first`], returning `None` when the winning child was
+	/// cancelled because its registered [`DrainSupervisor`] is draining (for
+	/// example during same-process generation takeover). Genuine panics from
+	/// either the winner or any sibling during drain still propagate via
+	/// `resume_unwind`.
+	pub async fn join_first_unless_draining(self) -> Option<IsolatedOutput<T>>
+	where
+		T: Send + 'static,
+	{
+		self.join_first_inner(true).await
 	}
 
 	/// Cancel/abort every unfinished child and join them all before returning.

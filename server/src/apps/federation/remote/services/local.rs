@@ -290,16 +290,25 @@ async fn dispatch(
 				body,
 				aidash_domain::topology::migration::nodes::RereadRequest
 			);
-			respond(
-				boxed(|| {
-					crate::apps::identity::services::execution::conductor::migration::nodes::handle_reread(
+			// Isolate from caller's OutsideTx root (for example reconciliation running
+			// reread_from_coordinator -> Wire::local on the same task) while inheriting
+			// any active DrainSupervisor.
+			let result = match crate::database::provider_io::try_isolated_root(move |outside| {
+				Box::pin(
+					crate::apps::identity::services::execution::conductor::migration::nodes::handle_reread_with(
+						outside,
 						f,
 						admitted,
 						input,
-					)
-				})
-				.await,
-			)
+					),
+				)
+			})
+			.await
+			{
+				Ok(result) => result,
+				Err(error) => Err(Error::Conflict(error.to_string())),
+			};
+			respond(result)
 		}
 		("POST", ["scoped", "previews", "tickets"]) => {
 			let input = input!(body, aidash_domain::federation::preview::TicketRequest);

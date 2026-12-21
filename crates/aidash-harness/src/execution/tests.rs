@@ -1046,3 +1046,99 @@ async fn keepalive_drop_holds_run_drain_until_blocked_child_cleans_up_and_guards
 	RunDrains::drain_if_current(&run_drain, &active_sup).await;
 	assert!(!run_drain.lock().await.is_draining());
 }
+
+#[rstest]
+#[tokio::test]
+async fn keepalive_returns_lost_when_drain_and_advance_cancels_active_generation(leases: Leases) {
+	use aidash_application::task_group::RunDrains;
+
+	let leases = Arc::new(leases);
+	let run = leases.run;
+	let run_drain = leases.run_drain(run);
+	let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+	let work_leases = leases.clone();
+
+	let old_keepalive = tokio::spawn(async move {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				keepalive(
+					outside,
+					aidash_application::ports::execution::worker::noop_task_scope(),
+					async move {
+						let _ = entered_tx.send(());
+						std::future::pending::<Result<()>>().await
+					},
+					work_leases,
+					run,
+					Uuid::nil(),
+					60,
+				)
+				.await
+			},
+		))
+		.await
+	});
+
+	entered_rx.await.unwrap();
+	let previous = run_drain.lock().await.clone();
+	let next = RunDrains::drain_and_advance(&run_drain).await;
+	assert!(!next.same_instance(&previous));
+	assert_eq!(previous.active_count(), 0);
+
+	let outcome = tokio::time::timeout(Duration::from_secs(2), old_keepalive)
+		.await
+		.expect("old keepalive must exit cleanly after generation takeover")
+		.expect("old keepalive must not panic on supervisor-driven cancellation")
+		.unwrap();
+	assert!(matches!(outcome, Completion::Lost));
+}
+
+#[rstest]
+#[tokio::test]
+async fn keepalive_propagates_genuine_child_panic_even_under_supervisor(leases: Leases) {
+	let leases = Arc::new(leases);
+	let run = leases.run;
+
+	let handle = tokio::spawn(async move {
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async move |outside| {
+				keepalive(
+					outside,
+					aidash_application::ports::execution::worker::noop_task_scope(),
+					async move {
+						panic!("keepalive child exploded");
+						#[allow(unreachable_code)]
+						Ok::<(), Error>(())
+					},
+					leases,
+					run,
+					Uuid::nil(),
+					60,
+				)
+				.await
+			},
+		))
+		.await
+	});
+
+	let join_error = match tokio::time::timeout(Duration::from_secs(2), handle)
+		.await
+		.expect("keepalive must join and propagate genuine child panic")
+	{
+		Err(error) => error,
+		Ok(_) => panic!("genuine child panic must propagate instead of becoming Completion::Lost"),
+	};
+	assert!(join_error.is_panic());
+	let payload = join_error.into_panic();
+	let message = payload
+		.downcast_ref::<&str>()
+		.copied()
+		.or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+		.unwrap_or("");
+	assert!(
+		message.contains("keepalive child exploded"),
+		"unexpected panic payload: {message}"
+	);
+}
