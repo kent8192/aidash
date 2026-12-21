@@ -1178,8 +1178,15 @@ while True:
         collector_mounts = [{"name": m["name"], "mountPath": m["mountPath"]} for m in worker_mounts if m["name"] != "temp"]
         collector_mounts.append({"name": "control-temp", "mountPath": "/tmp"})
         worker = container("execution", profiles.worker_command(record), profile["cpu"], profile["memory_bytes"], worker_mounts)
-        # No probe: `isolated_worker.py` serves no health endpoint, and a
-        # startup probe would kill a long document job (ADR 0237).
+        # `profile_io.py` answers /health on the Pod's shared port 7070 and fails
+        # it at the deadline or on cancellation; this probe stops the worker.
+        worker["livenessProbe"] = {"httpGet": {"path": "/health", "port": 7070}, "periodSeconds": 1,
+                                   "timeoutSeconds": 1, "failureThreshold": 1, "terminationGracePeriodSeconds": 1}
+        worker["startupProbe"] = {"httpGet": {"path": "/health", "port": 7070}, "periodSeconds": 1,
+                                  "timeoutSeconds": 1, "failureThreshold": 120}
+        if record["request"]["kind"] in ("python", "journal"):
+            worker.pop("livenessProbe")
+            worker.pop("startupProbe")
         collector = container("collector", ["python", "-I", "/opt/aidash/profile_io.py", "serve", record["profile"]], "250m", "256Mi", collector_mounts)
         collector["env"].append({"name": "AIDASH_OUTPUT_BYTES", "value": str(profile["output_bytes"])})
         volumes = [{"name": name, "emptyDir": {"medium": "Memory", "sizeLimit": str(size)}} for name, size in (

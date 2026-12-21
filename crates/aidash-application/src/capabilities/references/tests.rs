@@ -52,12 +52,40 @@ async fn a_receipt_that_cannot_be_read_does_not_hold_back_the_rest_of_the_batch(
 }
 
 /// A Runner whose first acknowledgement of a stopped Document job harvests
-/// output it had not collected, which changes the job's result digest.
+/// output it had not collected, which changes the job's result digest. With
+/// `lose_reply`, the acknowledgement that succeeds loses its reply once.
 struct Harvesting {
 	operation: Uuid,
 	digest: Mutex<&'static str>,
+	acked: Mutex<bool>,
+	lose_reply: Mutex<bool>,
 	calls: Mutex<Vec<(String, String, Option<Value>)>>,
 	acknowledged: Mutex<Vec<Uuid>>,
+}
+impl Harvesting {
+	fn new(lose_reply: bool) -> Self {
+		Self {
+			operation: Uuid::from_u128(3),
+			digest: Mutex::new("a"),
+			acked: Mutex::new(false),
+			lose_reply: Mutex::new(lose_reply),
+			calls: Mutex::default(),
+			acknowledged: Mutex::default(),
+		}
+	}
+	fn path(&self) -> String {
+		format!("/v2/document-jobs/{}", self.operation)
+	}
+	fn ack(&self, digest: &str) -> (String, String, Option<Value>) {
+		(
+			"POST".into(),
+			format!("{}/ack", self.path()),
+			Some(json!({"result_digest": digest.repeat(64)})),
+		)
+	}
+	fn get(&self) -> (String, String, Option<Value>) {
+		("GET".into(), self.path(), None)
+	}
 }
 #[async_trait]
 impl ReferenceRepository for Harvesting {
@@ -71,6 +99,7 @@ impl ReferenceRepository for Harvesting {
 		Ok(vec![])
 	}
 	async fn receipts(&self, _: Uuid) -> Result<Vec<(Uuid, Value)>> {
+		// The settled Reference keeps the proof it persisted before the harvest.
 		Ok(vec![(
 			Uuid::from_u128(1),
 			json!({"operation_id": self.operation, "document_job": {}, "result_digest": "a".repeat(64)}),
@@ -86,13 +115,16 @@ impl ReferenceRepository for Harvesting {
 			.unwrap()
 			.push((method.into(), path.into(), body.clone()));
 		let mut digest = self.digest.lock().unwrap();
+		let mut acked = self.acked.lock().unwrap();
 		if method == "GET" {
-			return Ok(
-				json!({"profile": "document", "operation_id": self.operation,
+			// The Runner's receipt drops the proof once it is acknowledged.
+			let mut receipt = json!({"profile": "document", "operation_id": self.operation,
 				"status": "uncertain", "termination_confirmed": true, "writer_frozen": false,
-				"acknowledged": false, "result_digest": digest.repeat(64), "stdout": "",
-				"truncated": true, "files": [], "error": null}),
-			);
+				"acknowledged": *acked, "error": null});
+			if !*acked {
+				receipt["result_digest"] = json!(digest.repeat(64));
+			}
+			return Ok(receipt);
 		}
 		if body != Some(json!({"result_digest": digest.repeat(64)})) {
 			return Err(Error::Conflict("document receipt mismatch".into()));
@@ -103,6 +135,12 @@ impl ReferenceRepository for Harvesting {
 				"harvested output must be persisted before acknowledgement".into(),
 			));
 		}
+		*acked = true;
+		let mut lose_reply = self.lose_reply.lock().unwrap();
+		if *lose_reply {
+			*lose_reply = false;
+			return Err(Error::Conflict("connection reset".into()));
+		}
 		Ok(json!({"acknowledged": true}))
 	}
 }
@@ -110,28 +148,36 @@ impl ReferenceRepository for Harvesting {
 #[tokio::test]
 async fn a_receipt_changed_by_harvest_at_acknowledgement_is_refreshed_and_acknowledged() {
 	// Arrange
-	let operation = Uuid::from_u128(3);
-	let repository = Harvesting {
-		operation,
-		digest: Mutex::new("a"),
-		calls: Mutex::default(),
-		acknowledged: Mutex::default(),
-	};
+	let repository = Harvesting::new(false);
 	// Act
 	sweep(&repository, &mut Cursor::default()).await.unwrap();
 	// Assert
-	let path = format!("/v2/document-jobs/{operation}");
-	let ack = |digest: &str| {
-		(
-			"POST".to_string(),
-			format!("{path}/ack"),
-			Some(json!({"result_digest": digest.repeat(64)})),
-		)
-	};
 	assert_eq!(
 		*repository.calls.lock().unwrap(),
-		[ack("a"), ("GET".to_string(), path.clone(), None), ack("b")]
+		[repository.ack("a"), repository.get(), repository.ack("b")]
 	);
+	assert_eq!(
+		*repository.acknowledged.lock().unwrap(),
+		[Uuid::from_u128(1)]
+	);
+}
+
+#[tokio::test]
+async fn a_lost_reply_to_the_refreshed_acknowledgement_clears_at_the_next_sweep() {
+	// Arrange
+	let repository = Harvesting::new(true);
+	sweep(&repository, &mut Cursor::default()).await.unwrap();
+	assert!(repository.acknowledged.lock().unwrap().is_empty());
+	repository.calls.lock().unwrap().clear();
+	// Act: the process restarted, and the Reference still holds the old proof.
+	sweep(&repository, &mut Cursor::default()).await.unwrap();
+	// Assert: the same operation's acknowledged receipt clears it, with no
+	// further harvest or acknowledgement.
+	assert_eq!(
+		*repository.calls.lock().unwrap(),
+		[repository.ack("a"), repository.get()]
+	);
+	assert_eq!(*repository.digest.lock().unwrap(), "b");
 	assert_eq!(
 		*repository.acknowledged.lock().unwrap(),
 		[Uuid::from_u128(1)]

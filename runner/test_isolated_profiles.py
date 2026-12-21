@@ -214,8 +214,11 @@ def test_document_staging_guard_and_cleanup(service, limit):
     assert call('/v1/activity')['counts']['runner'] == 1
     execution, spec = worker(runner, op)
     assert '/opt/aidash/extract.py' in execution['command'] and '/bin/sh' not in execution['command']
-    # No sandbox HTTP server answers a probe in the isolated worker.
-    assert not {'livenessProbe', 'startupProbe', 'readinessProbe'} & set(execution)
+    # The collector answers /health on the Pod's shared port 7070 and fails it at
+    # the deadline or on cancellation; this liveness probe is what stops the worker.
+    for probe in ('livenessProbe', 'startupProbe'):
+        assert execution[probe]['httpGet'] == {'path': '/health', 'port': 7070}
+    assert execution['livenessProbe']['failureThreshold'] == 1
     assert next(m for m in execution['volumeMounts'] if m['mountPath'] == '/references')['readOnly']
     assert next(v for v in spec['volumes'] if v['name'] == 'work')['emptyDir']['sizeLimit'] == '65536'
     assert {'name': 'AIDASH_OUTPUT_BYTES', 'value': str(limit)} in spec['containers'][1]['env']
