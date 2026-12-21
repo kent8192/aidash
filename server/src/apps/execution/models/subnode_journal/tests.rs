@@ -395,6 +395,7 @@ async fn scripted_subnode_appends_rebuild_each_projection(
 		};
 		let ask = |thread: &str| {
 			Change::Routed(Route::Asked {
+				request_id: None,
 				from: "lead".into(),
 				thread: thread.into(),
 				to: "worker".into(),
@@ -1170,4 +1171,194 @@ async fn failed_item_notification_is_recoverable_without_readmitting_the_task(
 		assert_eq!(rows[0].record.0["attempts"], 1);
 		fresh.commit().await.unwrap();
 	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn keyed_asks_rollout_gate_controls_persisted_ids_and_restart_transition(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::topology::journal::{AdmissionPolicy, Route};
+
+	database.tenant("acme").await;
+	let store = crate::store::Store::from_pool(
+		database.connection.clone().into_postgres().unwrap(),
+		aidash_domain::nodes::DeploymentId::parse("aidash://journal").unwrap(),
+	)
+	.await
+	.unwrap();
+	let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+	let pool = database.pool().await;
+	let card = store
+		.create_thread(&scope, "alice", "Keyed asks rollout gate")
+		.await
+		.unwrap();
+	let stream = Stream {
+		tenant: "acme".into(),
+		node: card.node.to_string(),
+		card: card.id,
+		subnode: card.id,
+	};
+	let doc: aidash_domain::topology::Topology = serde_json::from_value(json!({
+		"participants": [
+			{"id": "a", "agent": "worker@1.0.0", "why": "review"},
+			{"id": "b", "agent": "worker@1.0.0", "why": "review"},
+			{"id": "c", "agent": "worker@1.0.0", "why": "review"}
+		],
+		"threads": [
+			{"id": "a-b", "participants": ["a", "b"], "writers": ["a", "b"], "ask": [["a", "b"]], "pass": [], "why": "review"},
+			{"id": "c-b", "participants": ["c", "b"], "writers": ["c", "b"], "ask": [["c", "b"]], "pass": [], "why": "review"}
+		],
+		"entry_points": ["a", "c"],
+		"exit_points": ["a", "c"],
+		"why_entry_exit": "review"
+	}))
+	.unwrap();
+	let tasks: BTreeMap<&str, Uuid> = ["a", "b", "c"]
+		.into_iter()
+		.map(|id| (id, Uuid::new_v4()))
+		.collect();
+	let mut seq = 0u64;
+	let mut setup = vec![(
+		"apply",
+		None,
+		Change::TopologyApplied(Box::new(AppliedTopology {
+			document: doc,
+			conductor: card.id,
+			links: BTreeMap::from([
+				("a-b".into(), Uuid::new_v4()),
+				("c-b".into(), Uuid::new_v4()),
+			]),
+			limits: Default::default(),
+			bindings: Default::default(),
+		})),
+	)];
+	for (&id, &task) in &tasks {
+		setup.push((
+			id,
+			None,
+			Change::ParticipantJoined {
+				participant: id.into(),
+				task,
+			},
+		));
+	}
+	setup.push((
+		"handoff",
+		None,
+		Change::Routed(Route::HandedOff {
+			text: "Review".into(),
+		}),
+	));
+	for (key, sender_task, change) in setup {
+		let mut tx = pool.begin(&scope).await.unwrap();
+		let command = Command {
+			expected_sequence: seq,
+			sender_task,
+			trace_id: stream.card,
+			cause: (seq > 0).then_some(seq),
+			at: chrono::Utc::now(),
+			dedup_key: format!("setup-{key}"),
+			change,
+		};
+		let Append::Written(event, _, _) = stream.append(&mut *tx, command, None).await.unwrap()
+		else {
+			panic!("expected write for {key}");
+		};
+		assert!(!matches!(event.change, Change::Refused(_)), "{event:?}");
+		seq = event.sequence;
+		tx.commit().await.unwrap();
+	}
+
+	// Phase 1 (default off): persisted Ask keeps request_id = None.
+	let mut tx = pool.begin(&scope).await.unwrap();
+	let plain_cmd = Command {
+		expected_sequence: seq,
+		sender_task: Some(tasks["a"]),
+		trace_id: stream.card,
+		cause: Some(seq),
+		at: chrono::Utc::now(),
+		dedup_key: "ask-phase-1".into(),
+		change: Change::Routed(Route::Asked {
+			request_id: Some("req-ignored-in-phase-1".into()),
+			from: "a".into(),
+			thread: "a-b".into(),
+			to: "b".into(),
+			text: "phase 1".into(),
+		}),
+	};
+	let Append::Written(plain_event, _, _) =
+		stream.append(&mut *tx, plain_cmd, None).await.unwrap()
+	else {
+		panic!("expected phase 1 ask write");
+	};
+	assert!(matches!(
+		plain_event.change,
+		Change::Routed(Route::Asked {
+			request_id: None,
+			..
+		})
+	));
+	tx.commit().await.unwrap();
+
+	// Simulate restart with phase 2 enabled: reload from PostgreSQL, verify the
+	// phase-1 Ask stays unkeyed, and admit a new keyed Ask.
+	let mut tx = pool.begin(&scope).await.unwrap();
+	let before_switch = stream.decode(stream.rows(&mut *tx).await.unwrap()).unwrap();
+	let state_before = journal::fold(&before_switch).unwrap();
+	assert_eq!(state_before.work.held_requests("b").len(), 1);
+	assert_eq!(state_before.work.held_requests("b")[0].request_id, None);
+	let keyed_cmd = Command {
+		expected_sequence: state_before.sequence,
+		sender_task: Some(tasks["c"]),
+		trace_id: stream.card,
+		cause: Some(state_before.sequence),
+		at: chrono::Utc::now(),
+		dedup_key: "ask-phase-2".into(),
+		change: Change::Routed(Route::Asked {
+			request_id: None,
+			from: "c".into(),
+			thread: "c-b".into(),
+			to: "b".into(),
+			text: "phase 2".into(),
+		}),
+	};
+	let expected_id = aidash_domain::topology::team::ask_request_id(stream.card, "ask-phase-2");
+	let Append::Written(keyed_event, _, _) = stream
+		.append_with_policy(
+			&mut *tx,
+			keyed_cmd,
+			None,
+			AdmissionPolicy { keyed_asks: true },
+		)
+		.await
+		.unwrap()
+	else {
+		panic!("expected phase 2 ask write");
+	};
+	assert!(matches!(
+		&keyed_event.change,
+		Change::Routed(Route::Asked {
+			request_id: Some(id),
+			..
+		}) if id == &expected_id
+	));
+	tx.commit().await.unwrap();
+
+	// Reload fresh after commit: phase-1 Ask still has no manufactured ID, phase-2 has its ID.
+	let mut fresh = pool.begin(&scope).await.unwrap();
+	let replayed_events = stream
+		.decode(stream.rows(&mut *fresh).await.unwrap())
+		.unwrap();
+	let replayed = journal::fold(&replayed_events).unwrap();
+	let held = replayed.work.held_requests("b");
+	assert_eq!(held.len(), 2);
+	assert!(
+		held.iter()
+			.any(|h| h.asker.as_deref() == Some("a") && h.request_id.is_none())
+	);
+	assert!(held.iter().any(|h| {
+		h.asker.as_deref() == Some("c") && h.request_id.as_deref() == Some(expected_id.as_str())
+	}));
+	fresh.commit().await.unwrap();
 }

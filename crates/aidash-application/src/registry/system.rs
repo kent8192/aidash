@@ -590,6 +590,51 @@ fn legacy_conducted_tool_entries(
 	let mut legacy = Vec::new();
 	for mut entry in entries(validation, node)? {
 		let operation = entry.id.trim_start_matches("aidash.");
+		use crate::tools::conductor::{prior_media_schema, restore_evidence};
+		let prior_version = match operation {
+			"queue_enqueue" => {
+				let fields =
+					&mut entry.schema["properties"]["items"]["items"]["oneOf"][1]["properties"];
+				fields["inputs"]["items"] = serde_json::json!({"type":"string"});
+				let evidence = &mut fields["evidence_requirements"]["items"];
+				restore_evidence(evidence);
+				evidence["$schema"] =
+					serde_json::json!("https://json-schema.org/draft/2020-12/schema");
+				evidence["title"] = serde_json::json!("EvidenceRequirement");
+				Some("1.1.0")
+			}
+			"work_return" => {
+				entry.schema["properties"]["independent_reading"]["properties"]["source"] =
+					serde_json::json!({"type":"string","minLength":1});
+				Some("1.1.0")
+			}
+			"topology_check" | "task_plan_apply" => {
+				let description = entry
+					.description
+					.get_mut("en")
+					.expect("English tool description");
+				let schema = if operation == "topology_check" {
+					aidash_domain::topology::task_plan::schema()
+				} else {
+					aidash_domain::topology::task_plan::change_schema()
+				};
+				*description = description.replace(
+					&serde_json::to_string(schema)?,
+					&serde_json::to_string(&prior_media_schema(schema))?,
+				);
+				Some(if operation == "topology_check" {
+					"1.3.0"
+				} else {
+					"1.2.0"
+				})
+			}
+			"topology_apply" => Some("1.3.0"),
+			_ => None,
+		};
+		if let Some(version) = prior_version {
+			entry.version = version.into();
+			legacy.push(entry.clone());
+		}
 		for (version, spec) in [
 			specs.get(operation).map(|spec| ("1.0.0", spec)),
 			playbook_specs
@@ -1029,6 +1074,8 @@ pub fn builtin_reference(reference: &aidash_domain::registry::EntityRef) -> bool
 	(reference.version == current.version
 		|| pre_scratch_tool_version(operation) == Some(reference.version.as_str())
 		|| reference.version == "1.0.0"
+		|| (reference.version == "1.1.0" && matches!(operation, "queue_enqueue" | "work_return"))
+		|| (reference.version == "1.2.0" && operation == "task_plan_apply")
 		|| (reference.version == "1.2.0"
 			&& matches!(
 				reference.id.as_str(),

@@ -76,7 +76,7 @@ pub fn normalize_item(input: &QueueItemInput, index: usize) -> QueueItemSpec {
 			QueueItemSpec {
 				item_id,
 				instruction: format!("Process input: {value}"),
-				inputs: vec![value.clone()],
+				inputs: vec![super::QueueItemInputValue::Text(value.clone())],
 				completion_criteria: None,
 				evidence_requirements: vec![],
 			}
@@ -1170,7 +1170,9 @@ mod tests {
 		QueueItemSpec {
 			item_id: id.into(),
 			instruction: format!("Analyze {id}"),
-			inputs: vec![format!("docs/{id}.pdf")],
+			inputs: vec![crate::topology::QueueItemInputValue::Text(format!(
+				"docs/{id}.pdf"
+			))],
 			completion_criteria: Some("Verified markdown report".into()),
 			evidence_requirements: vec![],
 		}

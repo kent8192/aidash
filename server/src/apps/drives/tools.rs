@@ -330,22 +330,79 @@ async fn page_image(
 			});
 		}
 	};
+
+	Ok(Read::Ready(drive_page_result(entry, node, target, view)))
+}
+fn drive_page_result(
+	entry: &db::Entry,
+	node: &NodeName,
+	target: &aidash_domain::capabilities::extraction::PageTarget,
+	view: aidash_domain::capabilities::extraction::PageView,
+) -> Value {
 	let mut result =
 		aidash_application::capabilities::files::document_view(target, view, |page_image| {
 			aidash_domain::media::PageImageSelection {
 				page_image,
 				page: target.page,
-				source_path: format!("Drive {node}:{}", entry.file.path),
+				origin: aidash_domain::media::PageImageOrigin::Drive {
+					node: node.to_string(),
+					path: entry.file.path.trim_matches('/').into(),
+					entry_id: entry.id,
+				},
 				visual: (target.visual != Default::default()).then(|| target.visual.clone()),
 				source_digest: entry.file.digest.clone(),
-				drive_entry: Some(entry.id),
-				reference_document: None,
-				thread_attachment: None,
 			}
 		});
 	result["status"] = json!("completed");
 	result["file"] = json!(entry.file);
-	Ok(Read::Ready(result))
+	result
+}
+#[test]
+fn rendered_drive_page_binds_only_the_requested_node_and_version() {
+	use aidash_domain::{
+		capabilities::extraction::{PageTarget, PageView, RenderedPage},
+		media::ModelMedia,
+		tool::builtin_contract,
+		topology::{EvidenceRequirement, EvidenceSource},
+	};
+	let node = NodeName::parse("able-oak-abcd1234").unwrap();
+	let entry = db::Entry {
+		id: Uuid::new_v4(),
+		file: aidash_domain::drive::File {
+			path: "books/a.pdf".into(),
+			digest: "doc".into(),
+			size: 512,
+			media_type: "application/pdf".into(),
+			added_in_version: 1,
+		},
+		removed_in_version: None,
+		indexed: true,
+	};
+	let target = PageTarget::new(Some(2), Default::default(), false).unwrap();
+	let view = PageView::Image(RenderedPage {
+		digest: "image".into(),
+		size: 64,
+		page_count: Some(3),
+	});
+	let mut result = drive_page_result(&entry, &node, &target, view);
+	let mut call = json!({"drive":{"node":node,"path":"/books/a.pdf/"},"page":2,"representation":"page_image","expected_digest":"doc"});
+	let behavior = builtin_contract("file_read").unwrap().behavior;
+	let Some(ModelMedia::PageImage(selection)) =
+		behavior.model_media_selection(&call, &result).unwrap()
+	else {
+		panic!("missing rendered page")
+	};
+	let req:EvidenceRequirement=serde_json::from_value(json!({"kind":"independent_reading","source":{"kind":"drive","node":node,"path":"books/a.pdf"},"page":2,"participants":["a","b"]})).unwrap();
+	assert!(
+		matches!(req,EvidenceRequirement::IndependentReading{source:EvidenceSource::Bound(source),page,..} if source==selection.origin.source_ref()&&page==selection.page)
+	);
+	call["drive"]["node"] = json!("able-oak-abcd1235");
+	assert!(behavior.model_media_selection(&call, &result).is_err());
+	call["drive"]["node"] = json!(node);
+	result["selection"]["source_digest"] = json!("new");
+	assert!(behavior.model_media_selection(&call, &result).is_err());
+	result["selection"] = json!({});
+	assert!(behavior.model_media_selection(&call, &result).is_err());
 }
 /// Drive content one `file_search` call reads. Above it the call returns what
 /// it found with a cursor, so a search of a large Drive answers in parts

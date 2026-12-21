@@ -1428,7 +1428,7 @@ A Participant of a Subnode that returns results to the Conductor.
 _Avoid_: leader, exitpoint
 
 **Ask** (from stage 2):
-To hand work to a neighbouring Participant and get its result back. Declaring an Ask gives the sender the choice to use it.
+To hand work to a neighbouring Participant and get its result back. Declaring an Ask gives the sender the choice to use it. The host gives each Ask a unique request identity, distinct from a Handoff.
 _Avoid_: delegate (a Remote Grant, or a policy subject's delegation), call
 
 **Host Return** (ADRs 0209, 0212 and 0216):

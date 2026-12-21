@@ -337,6 +337,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0303_cache_diagnostics"),
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
+	("execution", "0310_ask_delivery"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -593,6 +594,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0303_cache_diagnostics"),
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
+	("execution", "0310_ask_delivery"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -865,6 +867,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0303_cache_diagnostics"),
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
+	("execution", "0310_ask_delivery"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1066,7 +1069,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(head("identity"), ["0184_merge_decisions_and_inputs"]);
-	assert_eq!(head("execution"), ["0309_merge_placement_and_cache"]);
+	assert_eq!(head("execution"), ["0310_ask_delivery"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0145_drop_task_plan_node_stops"]);
 	assert_eq!(
@@ -2399,15 +2402,12 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0310_policy_probe")
+		.get_migration("execution", "0311_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"execution".to_owned(),
-			"0309_merge_placement_and_cache".to_owned()
-		)]
+		vec![("execution".to_owned(), "0310_ask_delivery".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }
@@ -2642,6 +2642,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -4897,6 +4898,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8282,6 +8284,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8537,6 +8540,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8800,6 +8804,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9525,6 +9530,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9696,6 +9702,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9844,6 +9851,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9992,6 +10000,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10252,6 +10261,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 		])
 		.await;
 
@@ -10427,6 +10437,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11140,6 +11151,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_ask_delivery"),
 		])
 		.await;
 	let tenant = "call-owner";
@@ -13063,4 +13075,46 @@ async fn populated_upgrade_preserves_checkpoints_and_blocks_unconfirmed_stops(
 	assert_eq!(saved, digest);
 	assert!(sqlx::query_scalar::<_,bool>("SELECT relforcerowsecurity AND to_regprocedure('public.aidash_record_stint_end()') IS NOT NULL FROM pg_class WHERE oid='public.execution_layer_checkpoints'::regclass").fetch_one(&mut *tx).await.unwrap());
 	tx.commit().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn ask_delivery_column_roundtrips(#[future] fresh_database: MigrationFixture) {
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	let history =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.all_migrations()
+			.await
+			.unwrap();
+	let migration = migration_in(&history, "execution", "0310_ask_delivery");
+	let mut executor =
+		DatabaseMigrationExecutor::new(fixture.connection.clone()).with_migration_history(history);
+	let pool = PgPool::connect(&fixture.url).await.unwrap();
+	let column = Query::select()
+		.column(Alias::new("data_type"))
+		.from(("information_schema", "columns"))
+		.and_where(Expr::col("table_schema").eq(Expr::value("public")))
+		.and_where(Expr::col("table_name").eq(Expr::value("run_inputs")))
+		.and_where(Expr::col("column_name").eq(Expr::value("ask_delivery")))
+		.and_where(Expr::col("is_nullable").eq(Expr::value("YES")))
+		.to_string(PostgresQueryBuilder);
+	for (step, expected) in [Some("jsonb"), None, Some("jsonb")].into_iter().enumerate() {
+		let ty: Option<String> = sqlx::query_scalar(&column)
+			.fetch_optional(&pool)
+			.await
+			.unwrap();
+		assert_eq!(ty.as_deref(), expected);
+		if expected.is_none() {
+			executor
+				.apply_migrations(std::slice::from_ref(&migration))
+				.await
+				.unwrap();
+		} else if step == 0 {
+			executor
+				.rollback_migrations(std::slice::from_ref(&migration))
+				.await
+				.unwrap();
+		}
+	}
 }

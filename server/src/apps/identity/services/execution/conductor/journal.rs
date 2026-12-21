@@ -777,6 +777,7 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 		policy: EffectPolicy,
+		admission: journal::AdmissionPolicy,
 	) -> Result<(Event, Vec<Notice>, Vec<Effect>)> {
 		let stream = self
 			.stream
@@ -793,7 +794,7 @@ impl Saved {
 			change,
 		};
 		match stream
-			.append_checked(tx, command, self.subnode.map(|s| s.0), policy)
+			.append_checked_with_policy(tx, command, self.subnode.map(|s| s.0), policy, admission)
 			.await?
 		{
 			Append::Written(event, notices, effects) => {
@@ -850,8 +851,36 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
+		self.append_with_policy(
+			tx,
+			change,
+			key,
+			sender_task,
+			at,
+			journal::AdmissionPolicy::default(),
+		)
+		.await
+	}
+
+	pub(crate) async fn append_with_policy(
+		&mut self,
+		tx: &mut dyn TransactionExecutor,
+		change: Change,
+		key: String,
+		sender_task: Option<Uuid>,
+		at: chrono::DateTime<chrono::Utc>,
+		admission: journal::AdmissionPolicy,
+	) -> Result<(Event, Vec<Notice>)> {
 		let (event, notices, _) = self
-			.append_raw(tx, change, key, sender_task, at, EffectPolicy::RequireNone)
+			.append_raw(
+				tx,
+				change,
+				key,
+				sender_task,
+				at,
+				EffectPolicy::RequireNone,
+				admission,
+			)
 			.await?;
 		Ok((event, notices))
 	}
@@ -866,7 +895,17 @@ impl Saved {
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
 		let (event, notices, effects) = self
-			.append_raw(tx, change, key, sender_task, at, EffectPolicy::Return)
+			.append_raw(
+				tx,
+				change,
+				key,
+				sender_task,
+				at,
+				EffectPolicy::Return,
+				journal::AdmissionPolicy {
+					keyed_asks: store.keyed_asks_enabled(),
+				},
+			)
 			.await?;
 		if !effects.is_empty() {
 			effects::apply_effects(tx, store, &effects).await?;
