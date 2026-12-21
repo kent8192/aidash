@@ -30,6 +30,15 @@ fn execution() -> ItemExecution {
 	.unwrap()
 }
 
+/// Participant `a` waits for work it asked upstream seat `up` to deliver.
+fn upstream_work() -> crate::topology::team::Work {
+	from_value(json!({
+		"pieces": [{"holder": "up", "asker": "a", "rounds": {}, "message": "help"}],
+		"waiting": ["a"], "answers": {}
+	}))
+	.unwrap()
+}
+
 fn activity(
 	q: &WorkQueueState,
 	item: &QueueItemRecord,
@@ -83,7 +92,7 @@ fn releasing_overlapping_gates_exposes_the_next_dispatch_condition() {
 	let check = |q: &WorkQueueState, input, gate| {
 		assert!(!q.can_start(input));
 		assert_eq!(
-			q.item_activity_with_admission(&item, None, &BTreeMap::new(), input),
+			q.item_activity_with_admission(&item, None, &BTreeMap::new(), input, None),
 			Suspended(Wait::QueueAdmission(gate))
 		);
 	};
@@ -216,7 +225,13 @@ fn phase_witnesses_advance_through_judgment_routing_and_fold() {
 				generation: 7,
 			},
 		),
-		(ReadyToJudge, Wait::ReadyToJudge { generation: 7 }),
+		(
+			ReadyToJudge,
+			Wait::JudgeDispatchUnknown {
+				generation: 7,
+				lease_expired_at: NOW,
+			},
+		),
 		(ReadyForCrossQueue, Wait::ReconciliationRequired),
 		(AwaitingFold, Wait::AwaitingFold),
 	] {
@@ -330,6 +345,10 @@ fn running_item_waits_only_when_no_participant_can_advance() {
 	exec.participants.get_mut("b").unwrap().status = ItemParticipantStatus::Completed;
 	assert_eq!(observe(&exec), Suspended(Wait::OpenRequests { count: 1 }));
 	exec.open_requests.clear();
+	// With nothing left in flight the Conductor moves the item to judgment.
+	assert!(exec.transition_due());
+	assert_eq!(observe(&exec), Runnable);
+	exec.work = upstream_work();
 	let waiting = observe(&exec);
 	assert_eq!(
 		waiting,
@@ -337,7 +356,7 @@ fn running_item_waits_only_when_no_participant_can_advance() {
 			"a".into(),
 			ParticipantWait::UpstreamExchange {
 				task: Uuid::nil(),
-				blockers: vec![]
+				blockers: vec!["up".into()]
 			}
 		)])))
 	);
@@ -383,4 +402,99 @@ fn suspended_run_blocks_only_its_current_participant_and_item() {
 	);
 	exec.participants.get_mut("a").unwrap().run = Some(Uuid::from_u128(3));
 	assert_eq!(observe(&exec), Runnable);
+}
+
+#[test]
+fn conductor_transition_work_keeps_a_waiting_item_runnable() {
+	use ItemParticipantStatus::*;
+	let mut q = WorkQueueState::new("q", None);
+	let mut item = record();
+	item.status = QueueItemStatus::Running;
+	let mut exec = execution();
+	exec.work = upstream_work();
+	exec.participants.get_mut("a").unwrap().status = Waiting;
+	let suspended = Suspended(Wait::ParticipantActivity(BTreeMap::from([(
+		"a".into(),
+		ParticipantWait::UpstreamExchange {
+			task: Uuid::nil(),
+			blockers: vec!["up".into()],
+		},
+	)])));
+	assert_eq!(activity(&q, &item, Some(&exec)), suspended);
+	// A deliverable notice resumes `a` on the next transition pass.
+	exec.pending_notices.push(PendingItemNotice {
+		recipient: Some("a".into()),
+		messages: vec!["reply".into()],
+	});
+	assert!(exec.transition_due());
+	assert_eq!(activity(&q, &item, Some(&exec)), Runnable);
+	// A stopped queue runs no transition pass.
+	q.stopped = true;
+	assert_eq!(activity(&q, &item, Some(&exec)), suspended);
+	q.stopped = false;
+	exec.pending_notices.clear();
+	exec.participants.get_mut("a").unwrap().status = RetryPending;
+	assert!(exec.transition_due());
+	assert_eq!(activity(&q, &item, Some(&exec)), Runnable);
+	exec.participants.get_mut("a").unwrap().status = Waiting;
+	exec.work = Default::default();
+	assert_eq!(exec.ready_phase(), Some(ItemPhase::ReadyToJudge));
+	assert_eq!(activity(&q, &item, Some(&exec)), Runnable);
+}
+
+#[test]
+fn judge_attempt_progresses_through_lease_unknown_dispatch_and_receipt() {
+	let q = WorkQueueState::new("q", None);
+	let mut item = record();
+	item.status = QueueItemStatus::Running;
+	let mut exec = execution();
+	exec.phase = ItemPhase::ReadyToJudge;
+	exec.judge_generation = 3;
+	let sibling = exec.clone();
+	let at = |e: &ItemExecution, now, receipt| {
+		let admission = DispatchAdmission {
+			now,
+			budget_refused: false,
+			capacity_waiting: false,
+		};
+		q.item_activity_with_admission(&item, Some(e), &BTreeMap::new(), admission, receipt)
+	};
+	assert_eq!(
+		at(&exec, NOW, None),
+		Suspended(Wait::ReadyToJudge { generation: 3 })
+	);
+	// A judge pass reserves the next generation under a bounded lease.
+	let until = NOW + chrono::Duration::seconds(60);
+	exec.judge_generation = 4;
+	exec.judge_until = Some(until);
+	assert_eq!(
+		at(&exec, NOW, None),
+		Suspended(Wait::JudgeLeased {
+			generation: 4,
+			until
+		})
+	);
+	// After expiry with no receipt the original dispatch is unresolved. It is
+	// not advertised as eligible, so no second provider call is invited.
+	let later = until + chrono::Duration::seconds(1);
+	let unknown = Suspended(Wait::JudgeDispatchUnknown {
+		generation: 4,
+		lease_expired_at: until,
+	});
+	assert_eq!(at(&exec, later, None), unknown);
+	// A late receipt from the previous generation settles nothing.
+	assert_eq!(at(&exec, later, Some(3)), unknown);
+	assert_eq!(
+		at(&exec, later, Some(4)),
+		Suspended(Wait::JudgeReceiptRecorded { generation: 4 })
+	);
+	assert_eq!(
+		at(&exec, NOW, Some(4)),
+		Suspended(Wait::JudgeReceiptRecorded { generation: 4 })
+	);
+	// A sibling item with no attempt stays eligible throughout.
+	assert_eq!(
+		at(&sibling, later, None),
+		Suspended(Wait::ReadyToJudge { generation: 3 })
+	);
 }
