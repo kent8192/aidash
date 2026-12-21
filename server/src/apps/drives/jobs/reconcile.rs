@@ -129,7 +129,10 @@ struct Candidate {
 	csv_key: Option<String>,
 }
 
-pub(super) async fn prepare(store: &Store, run: &Run, job: &Job) -> Result<Prepared> {
+pub(super) async fn prepare(staging: &Staging<'_>, owner: &mut Claim<'_>) -> Result<Prepared> {
+	let job = owner.job;
+	let run = staging.run;
+	let store = staging.store;
 	let mut prepared = Prepared {
 		base: job.plan.base.clone(),
 		changes: job.plan.changes.clone(),
@@ -247,14 +250,18 @@ pub(super) async fn prepare(store: &Store, run: &Run, job: &Job) -> Result<Prepa
 			observation.proposed_digest.as_deref(),
 			observation.current_digest.as_deref(),
 		];
-		let result = match resolve(
-			store,
-			&grant.tenant,
-			&path,
-			digests,
-			candidate.csv_key.as_deref(),
-		)
-		.await
+		let result = match owner
+			.during(
+				store,
+				resolve(
+					store,
+					&grant.tenant,
+					&path,
+					digests,
+					candidate.csv_key.as_deref(),
+				),
+			)
+			.await
 		{
 			Ok(resolution) => resolution,
 			Err(Error::NotFound(_)) => {
@@ -284,21 +291,17 @@ pub(super) async fn prepare(store: &Store, run: &Run, job: &Job) -> Result<Prepa
 			}
 			Resolution::Merged(bytes) => {
 				let size = bytes.len() as u64;
-				let _slot = store
-					.scratch_upload_slots
-					.acquire()
-					.await
-					.map_err(|error| Error::Internal(error.to_string()))?;
-				let mut tx = store
-					.scratch_upload_pool
-					.begin(&TenancyScope::tenant(&grant.tenant)?)
+				let (_slot, mut tx) = owner.during(store, staging.begin()).await?;
+				let sealed = owner
+					.during(store, async {
+						let mut pending = store
+							.capabilities
+							.begin_object_for(&mut tx, &grant.tenant, None, "drive", size, false)
+							.await?;
+						pending.write_block(&bytes).await?;
+						pending.seal(None).await
+					})
 					.await?;
-				let mut pending = store
-					.capabilities
-					.begin_object_for(&mut tx, &grant.tenant, None, "drive", size, false)
-					.await?;
-				pending.write_block(&bytes).await?;
-				let sealed = pending.seal(None).await?;
 				let Change::Put {
 					digest, size: len, ..
 				} = change
@@ -309,24 +312,7 @@ pub(super) async fn prepare(store: &Store, run: &Run, job: &Job) -> Result<Prepa
 				};
 				*digest = sealed.digest().to_owned();
 				*len = size as i64;
-				// Transfer the reservation to the same durable job ownership as
-				// the original candidate before releasing the staging transaction.
-				dependencies::put(
-					tx.as_mut(),
-					"drive_job_blobs",
-					["id", "tenant", "job_id", "digest"],
-					[
-						Uuid::new_v4().into(),
-						grant.tenant.clone().into(),
-						job.id.into(),
-						sealed.digest().into(),
-					],
-					OnConflict::columns(["job_id", "digest"].map(Alias::new))
-						.do_nothing()
-						.to_owned(),
-				)
-				.await?;
-				tx.commit().await?;
+				staging.adopt(tx, owner, &[sealed.digest()]).await?;
 			}
 			Resolution::TakeTheirs | Resolution::Identical | Resolution::Unchanged => {
 				let requested_index = matches!(change, Change::Put { index: true, .. });

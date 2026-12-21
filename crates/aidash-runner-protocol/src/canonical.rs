@@ -1,8 +1,6 @@
 //! Python json.dumps(sort_keys=True, separators=(',', ':')).
 //! Work on the original JSON so additive fields and explicit nulls remain signed.
-use hmac::{Hmac, Mac};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
 pub fn canonical_json(value: &Value, ascii: bool) -> String {
@@ -73,32 +71,9 @@ fn excluding(value: &Value, field: &str, ascii: bool) -> String {
 pub fn request_wire(request: &Value) -> String {
 	excluding(request, "proxy_credential", true)
 }
-pub fn request_identity(request: &Value) -> String {
-	hex::encode(Sha256::digest(request_wire(request)))
-}
 pub fn allocation_wire(receipt: &Value) -> String {
 	excluding(receipt, "digest", false)
 }
-pub fn allocation_digest(receipt: &Value) -> String {
-	hex::encode(Sha256::digest(allocation_wire(receipt)))
-}
 pub fn receipt_wire(result: &Value) -> String {
 	excluding(result, "auth", true)
-}
-fn proof(result: &Value, key: &[u8]) -> Hmac<Sha256> {
-	let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
-	mac.update(receipt_wire(result).as_bytes());
-	mac
-}
-pub fn sign_receipt(result: &Value, key: &[u8]) -> String {
-	hex::encode(proof(result, key).finalize().into_bytes())
-}
-pub fn verify_receipt(result: &Value, key: &[u8]) -> bool {
-	let Some(auth) = result.get("auth").and_then(Value::as_str) else {
-		return false;
-	};
-	let mut bytes = [0; 32];
-	!auth.bytes().any(|c| c.is_ascii_uppercase())
-		&& hex::decode_to_slice(auth, &mut bytes).is_ok()
-		&& proof(result, key).verify_slice(&bytes).is_ok()
 }

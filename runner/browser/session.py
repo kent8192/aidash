@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proxy as forward_proxy  # noqa: E402
+import mcp_bridge  # noqa: E402
 import tabs  # noqa: E402
 import tokens  # noqa: E402
 
@@ -40,8 +41,6 @@ PROXY_VARIABLES = ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'AL
                    'NO_PROXY', 'no_proxy', 'NODE_USE_ENV_PROXY')
 # One worker thread runs every blocking check, so the supervisor adds one thread to the Pod, not a pool.
 BLOCKING = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-HELPER = ['/.aidash-helpers/loader', '--library-path', '/.aidash-helpers/lib:/.aidash-helpers/python/lib',
-          '/.aidash-helpers/python/bin/python3', '-I']
 
 
 def run_dir(run_id):
@@ -249,7 +248,6 @@ class Browser:
             raise RuntimeError('could not load the saved sign-in into the browser')
 
     async def start_mcp(self):
-        sys.path.insert(0, '/.aidash-helpers')
         socket_path = mcp_socket(self.run_id)
         try:
             os.unlink(socket_path)
@@ -259,17 +257,26 @@ class Browser:
                    '--output-dir', os.path.join(self.dir, 'out')]
         # `.` is the working directory (/scratch), so serve creates nothing in the Scratch Space.
         config = {'install': '', 'command': command, 'env': {}, 'plugin_data': '.'}
-        self.spawn('mcp', HELPER + ['/.aidash-helpers/mcp_session.py', 'serve', socket_path,
+        self.spawn('mcp', mcp_bridge.command() + ['serve', socket_path,
                                     json.dumps(config, separators=(',', ':'))], clean_environment())
         await self.wait_for(lambda: os.path.exists(socket_path), 'the Playwright MCP socket', 30)
         await asyncio.get_running_loop().run_in_executor(BLOCKING, self.initialize_mcp, socket_path)
 
     @staticmethod
     def initialize_mcp(socket_path):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location('aidash_mcp_session', '/.aidash-helpers/mcp_session.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = mcp_bridge.load_mcp_session()
+        # bind publishes the socket before listen. Retry only the readiness
+        # check, since initialize may have taken effect even if its reply is lost.
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                if module.ping(socket_path):
+                    break
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeError('MCP bridge did not become ready')
+            time.sleep(.02)
         module.call(socket_path, {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
             'protocolVersion': '2025-06-18', 'capabilities': {},
             'clientInfo': {'name': 'aidash-agent-browser', 'version': '1'}}}, 60)

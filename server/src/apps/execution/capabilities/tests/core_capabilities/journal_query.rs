@@ -45,6 +45,8 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let executor = c.f.store.for_run(TEST_FIXTURE);
 	let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
 	let records = calls.clone();
+	let terminal_stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	let observed_stops = terminal_stops.clone();
 	let change_during_cell = Arc::new(AtomicBool::new(false));
 	let interrupt_stop = Arc::new(AtomicBool::new(false));
 	let stop_unconfirmed = Arc::new(AtomicBool::new(false));
@@ -100,12 +102,45 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		};
 		let change = path.ends_with("/query") && change.swap(false, Ordering::SeqCst);
 		let driver = driver.clone();
+		let terminal_stops = observed_stops.clone();
 		async move {
 			if response["status"] == "cancelling" && body.get("chunk").is_none() {
 				// Step through the polling budget in increments below the HTTP timeout.
 				tokio::time::pause();
 				tokio::time::advance(std::time::Duration::from_secs(5)).await;
 				tokio::time::resume();
+			}
+			if path.starts_with("/v1/sessions/") || path.ends_with("/cancel") || path.ends_with("/ack") {
+				// An independent writer must be able to take both locks before
+				// the Runner answers, even during reclamation.
+				use reinhardt::query::{LockBehavior, LockType};
+				for (table, filter) in [
+					("task_executions", Expr::col("id").eq(Expr::value(run_id))),
+					("core_records", Expr::col("kind").eq("journal_session")),
+				] {
+					let query = Query::select()
+						.column(Alias::new("id"))
+						.from(Alias::new(table))
+						.and_where(filter)
+						.lock(LockType::Update)
+						.lock_behavior(LockBehavior::Nowait)
+						.to_string(PostgresQueryBuilder);
+					sqlx::query(&query).fetch_one(&driver).await
+						.unwrap_or_else(|error| panic!("{table} locked during {path}: {error}"));
+				}
+			}
+			if path.ends_with("/stop") {
+				let phase: String = sqlx::query_scalar(&Query::select()
+					.column(Alias::new("phase")).from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(run_id)))
+					.to_string(PostgresQueryBuilder)).fetch_one(&driver).await.unwrap();
+				if phase == "COMPLETED" && terminal_stops.fetch_add(1, Ordering::SeqCst) == 0 {
+					// A concurrent revision must survive this reply and force another pass.
+					sqlx::query(&Query::update().table(Alias::new("core_records"))
+						.value_expr(Alias::new("revision"), Expr::col("revision").add(Expr::value(1)))
+						.and_where(Expr::col("kind").eq("journal_session"))
+						.to_string(PostgresQueryBuilder)).execute(&driver).await.unwrap();
+				}
 			}
 			if change {
 				let event = serde_json::to_value(ContextEvent::ModelMediaObservation {
@@ -590,6 +625,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		);
 		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 	}
+	assert!(terminal_stops.load(Ordering::SeqCst) >= 2);
 	stop.send(true).unwrap();
 	cleanup.await.unwrap().unwrap();
 	assert!(

@@ -1,7 +1,9 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { setup, fixture } from "./collaboration-fixture";
 import { defaultNode } from "./registry-fixture";
 import type { ChannelMessagePage } from "../src/generated/models";
+import type { Snapshot } from "../src/topology/api";
+import type { Topology } from "../src/topology/document";
 
 test("the requester can resume an impossible Goal from the Task detail", async ({
   page,
@@ -3011,6 +3013,7 @@ test("Scratch Space shows Task layer usage, attributed changes and shared Pod re
                   may_clear: true,
                   unsaved: false,
                   may_discard: false,
+                  may_save_again: false,
                   discarded_at: null,
                   discarded_by: null,
                 },
@@ -3022,6 +3025,7 @@ test("Scratch Space shows Task layer usage, attributed changes and shared Pod re
             may_clear: false,
             unsaved: false,
             may_discard: false,
+            may_save_again: false,
             discarded_at: null,
             discarded_by: null,
           },
@@ -5267,3 +5271,625 @@ for (const locale of ["ja-JP", "en-US"] as const) {
     expect(errors).toEqual([]);
   });
 }
+
+test.describe("Task Pod placement #1746", () => {
+  const wireReason =
+    "Waiting for Task Pod placement while the Scratch Space is busy. Retrying automatically.";
+  const rawDiagnostics =
+    /55P03|lock_not_available|placement_wait|wqPlacementWait|Waiting for Task Pod placement while the Scratch Space is busy|\b(?:TOOL_CALL|ACTIVE|CANCELLED)\b/;
+  const {
+    runs: [readerRun],
+    threads: [thread],
+  } = fixture();
+  const readerTask = readerRun.task_id;
+  const reviewerTask = "45e9cc8e-2936-4ada-8176-0fdc8d239301";
+  const itemTask = "45e9cc8e-2936-4ada-8176-0fdc8d239302";
+  const document: Topology = {
+    participants: ["feeder", "reader", "reviewer", "collector"].map((id) => ({
+      id,
+      agent: id === "reader" ? "researcher@1.0.0" : id + "@1",
+      why: "Process one page at a time",
+    })),
+    threads: [
+      ["feeder", "reader"],
+      ["reader", "reviewer"],
+      ["reviewer", "collector"],
+    ].map(([from, to]): Topology["threads"][number] => ({
+      id: "handoff-" + from + "-" + to,
+      participants: [from, to],
+      writers: [from, to],
+      ask: [],
+      pass: [[from, to]],
+      why: "Hand off the page",
+    })),
+    entry_points: ["feeder"],
+    exit_points: ["collector"],
+    why_entry_exit: "Collect each reviewed page",
+    load_balancing: [
+      {
+        queue: "ocr-pages",
+        members: ["reader", "reviewer"],
+        scaling: { mode: "dynamic" },
+        completion_criteria: "Review each transcription",
+        why: "Keep page outputs separate",
+      },
+    ],
+  };
+
+  // A live Card exposes the projected reason, never a collision counter.
+  // Losing access to a participant hides its Task and the item's live
+  // reasons and topology. Losing the item Task also removes all participants.
+  type CardState =
+    | "running"
+    | "parked"
+    | "reader-hidden"
+    | "item-hidden"
+    | "cancelled";
+
+  function card(state: CardState): Snapshot {
+    const cancelled = state === "cancelled";
+    const reason = state === "parked" ? wireReason : null;
+    const hidden = state === "item-hidden" || state === "reader-hidden";
+    return {
+      conducted: true,
+      conductor: {
+        state: "awake",
+        model: null,
+        cost_nanocredits: 0,
+        goal: { goal: "Transcribe the pages" },
+      },
+      participants: [],
+      topology: { revision: 1, document },
+      work_queues: [
+        {
+          queue: "ocr-pages",
+          current_wave: "wave-1",
+          total: 2,
+          pending: 1,
+          running: cancelled ? 0 : 1,
+          waiting_outage: 0,
+          completed: 0,
+          failed: 0,
+          fold_conflicts: 0,
+          cancelled: cancelled ? 1 : 0,
+          current_concurrency: cancelled ? 0 : 1,
+          max_concurrency: 1,
+          capacity_waiting: false,
+          circuit_broken: false,
+          items: [
+            {
+              item_id: "page-01",
+              wave: "wave-1",
+              status: cancelled ? "cancelled" : "running",
+              attempts: 1,
+              revision: 1,
+              output_dir: "/work/queues/ocr-pages/page-01/",
+              child_task_id: state === "item-hidden" ? null : itemTask,
+              wait_reason: reason,
+              topology: hidden ? null : document,
+              participants:
+                state === "item-hidden"
+                  ? []
+                  : [
+                      {
+                        id: "reader",
+                        status: cancelled ? "cancelled" : "running",
+                        task_id: hidden ? null : readerTask,
+                        wait_reason: reason,
+                      },
+                      {
+                        id: "reviewer",
+                        status: cancelled ? "cancelled" : "pending",
+                        task_id: reviewerTask,
+                      },
+                    ],
+            },
+            {
+              item_id: "page-02",
+              wave: "wave-1",
+              status: "pending",
+              attempts: 0,
+              output_dir: "/work/queues/ocr-pages/page-02/",
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  type Collision = 1 | 2 | 3 | 4;
+  const operation = `${readerRun.id}:3:0:None:0:0`;
+  const ticket = (count: Collision) =>
+    `32773461-4a5a-468a-bb59-00000000000${count}`;
+  const toolState = {
+    phase: "TOOL_CALL",
+    data: {
+      response: {
+        text: "",
+        tool_calls: [
+          {
+            id: "read-page",
+            name: "file_read",
+            arguments: { path: "page.txt" },
+          },
+        ],
+        input_tokens: 70,
+        output_tokens: 12,
+        usage_complete: true,
+      },
+      response_epoch: 3,
+      cursor: 0,
+      included_input_seq: 0,
+      request_window: 4096,
+      request_tokens: 70,
+      finalizing: false,
+      media_inferred_seq_before_response: 0,
+      observed_input_seq_before_response: 0,
+      inferred_selected_media: [],
+      deferred_selected_media: [],
+      selected_media: [],
+      deferred_human_media: false,
+      media_inferred_through_seq: null,
+      media_intake_through_seq: 0,
+      required_run_message_reads: [],
+      references_read_at_inference: false,
+      run_message_catchup: false,
+      run_message_summary_end_seq: 0,
+      run_message_summary_limit: 0,
+      deferred_reads: {
+        force_thread_read_compaction: false,
+        deferred_thread_read: null,
+        deferred_skill_read: null,
+        deferred_thread_observation: null,
+        selected_media: [],
+        media_intake_through_seq: null,
+        deferred_run_message_reads: [],
+      },
+      thread_read_plan: null,
+      skill_read_plan: null,
+      workspace_observation_plan: null,
+      home_approval: null,
+      approval: null,
+    },
+  };
+
+  async function installRun(page: Page, initial: Collision) {
+    let collisions: Collision | null = initial;
+    let readable = true;
+    let cancelled = false;
+    function run() {
+      if (collisions === null) {
+        return {
+          ...readerRun,
+          revision: 10,
+          updated_at: "2026-09-22T10:01:08Z",
+        };
+      }
+      const retry = { 1: "01", 2: "02", 3: "07", 4: "12" }[collisions];
+      const blocked = { 1: "00", 2: "01", 3: "02", 4: "07" }[collisions];
+      return {
+        ...readerRun,
+        phase: toolState.phase,
+        state: toolState,
+        revision: 2 * collisions + Number(cancelled),
+        updated_at: `2026-09-22T10:01:${cancelled ? "08" : blocked}Z`,
+        control: cancelled ? "CANCELLED" : "ACTIVE",
+        control_source: "tenant",
+        control_revision: Number(cancelled),
+        recovery: {
+          ...readerRun.recovery,
+          placement: {
+            space: thread.scratch_space_id,
+            operation,
+            ticket: ticket(collisions),
+            since: "2026-09-22T10:01:00Z",
+            retry_at: `2026-09-22T10:01:${retry}Z`,
+            collisions,
+            warned_at: null,
+            released_at: null,
+          },
+        },
+      };
+    }
+    // Keep the channel's live list and the selected Run in sync. Only the
+    // detail endpoint returns context. A denied read has no fallback data.
+    await page.route(
+      /\/api\/threads\/thread-one\/executions(?:\?.*)?$/,
+      (route) => {
+        if (route.request().method() !== "GET") return route.fallback();
+        const { context, ...metadata } = run();
+        const summary = {
+          ...metadata,
+          input_tokens: 70,
+          output_tokens: 12,
+          tool_calls: context == null ? null : 1,
+        };
+        return route.fulfill({
+          json: { items: readable ? [summary] : [], next_cursor: null },
+        });
+      },
+    );
+    await page.route(/\/api\/executions\/run-0(?:\?.*)?$/, (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      if (!readable) {
+        return route.fulfill({ status: 403, json: { error: "forbidden" } });
+      }
+      return route.fulfill({
+        json: {
+          run: run(),
+          invocations: [],
+          media_input_routes: [],
+          memory: {},
+        },
+      });
+    });
+    return {
+      run,
+      advance(next: Collision | null) {
+        collisions = next;
+      },
+      revoke() {
+        readable = false;
+      },
+      cancel() {
+        // Control changes first. The worker has not yet cleared pending.
+        cancelled = true;
+      },
+    };
+  }
+
+  for (const locale of ["en-US", "ja-JP"] as const) {
+    const ja = locale === "ja-JP";
+    const reason = ja
+      ? "Scratch Space を使用中のため、Task Pod の配置を待っています。自動で再試行します。"
+      : "The Scratch Space is busy. Task Pod placement will retry automatically.";
+    const waiting = `${ja ? "待機理由" : "Waiting"}: ${reason}`;
+    const running = ja ? "実行中" : "Running";
+    const concurrency = ja ? "同時実行数" : "Concurrency";
+
+    async function openQueue(page: Page, initial: CardState) {
+      const { errors } = await setup(page, {
+        subject: true,
+        locale,
+        threadCard: { card_number: 17, conducted: true },
+      });
+      let state = initial;
+      await page.route("**/api/threads/thread-one/topology", (route) =>
+        route.fulfill({ json: card(state) }),
+      );
+      await page.goto("/collaboration?channel=thread-one");
+      await page.getByRole("tab", { name: "Graph View" }).click();
+      const queue = ja ? "ワークキュー" : "Work Queue";
+      const badge = page.getByRole("button", { name: `${queue}: ocr-pages` });
+      await badge.click();
+      const panel = page.getByRole("region", {
+        name: `${queue} · ocr-pages`,
+        exact: true,
+      });
+      const row = panel.getByRole("listitem").filter({
+        has: page.getByRole("button", { name: /^page-01 / }),
+      });
+      const expand = panel.getByRole("button", {
+        name: ja ? "page-01 項目を展開" : "page-01 Expand item",
+        exact: true,
+      });
+      const details = panel.getByRole("region", {
+        name: ja
+          ? "ワークキュー項目の詳細 · page-01"
+          : "Work Queue item details · page-01",
+        exact: true,
+      });
+      const members = details.getByRole("list", {
+        name: ja ? "項目の参加者 · page-01" : "Item Participants · page-01",
+      });
+      const member = (id: string) =>
+        members.getByRole("listitem").filter({
+          has: page.getByText(id, { exact: true }),
+        });
+      return {
+        errors,
+        badge,
+        panel,
+        row,
+        expand,
+        details,
+        reader: member("reader"),
+        reviewer: member("reviewer"),
+        show(next: CardState) {
+          state = next;
+        },
+      };
+    }
+
+    test(`Graph View associates a placement wait with one Item and participant until recovery in ${locale}`, async ({
+      page,
+    }) => {
+      const {
+        errors,
+        badge,
+        panel,
+        row,
+        expand,
+        details,
+        reader,
+        reviewer,
+        show,
+      } = await openQueue(page, "running");
+      await expect(row).toContainText(itemTask);
+      await expect(panel).not.toContainText(reason);
+      show("parked");
+      await expect(row.getByText(waiting, { exact: true })).toBeVisible();
+      await expect(row.getByText(running, { exact: true })).toBeVisible();
+      await expect(row).toContainText(ja ? "試行回数: 1" : "Attempts: 1");
+      await expect(badge).toContainText(`${running} 1`);
+      await expect(badge).toContainText(`${concurrency} 1/1`);
+      await expect(panel).not.toContainText(
+        ja
+          ? /リソース空き待ち|障害停止|障害復旧待ち/
+          : /Capacity waiting|Outage|Waiting \(outage\)/,
+      );
+      const sibling = panel.getByRole("listitem").filter({
+        has: page.getByRole("button", { name: /^page-02 / }),
+      });
+      await expect(sibling).toContainText(ja ? "待機中" : "Pending");
+      await expect(sibling).not.toContainText(reason);
+
+      await expand.click();
+      await expect(details).toContainText(
+        `${ja ? "項目タスク" : "Item Task"}: ${itemTask}`,
+      );
+      await expect(details.locator("p").filter({ hasText: reason })).toHaveText(
+        waiting,
+      );
+      await expect(reader).toContainText(readerTask);
+      await expect(reader.getByText(waiting, { exact: true })).toBeVisible();
+      await expect(reviewer).toContainText(reviewerTask);
+      await expect(reviewer).not.toContainText(reason);
+      const readerNode = details.getByRole("button").filter({
+        has: page.getByText("reader", { exact: true }),
+      });
+      await expect(readerNode.getByText(reason, { exact: true })).toBeVisible();
+      const reviewerNode = details.getByRole("button").filter({
+        has: page.getByText("reviewer", { exact: true }),
+      });
+      await expect(reviewerNode).toBeVisible();
+      await expect(reviewerNode).not.toContainText(reason);
+      await expect(panel).not.toContainText(rawDiagnostics);
+
+      // Let the live query replace the snapshot without closing the item.
+      show("running");
+      await expect(panel).not.toContainText(reason);
+      await expect(reader).toContainText(readerTask);
+      await expect(readerNode).toContainText(running);
+      await expect(badge).toContainText(`${concurrency} 1/1`);
+      await expect(panel).not.toContainText(rawDiagnostics);
+      expect(errors).toEqual([]);
+    });
+
+    test(`Graph View drops stale placement details on permission changes in ${locale}`, async ({
+      page,
+    }) => {
+      const { errors, panel, expand, details, reader, reviewer, show } =
+        await openQueue(page, "parked");
+      await expand.click();
+      await expect(reader.getByText(waiting, { exact: true })).toBeVisible();
+      await expect(reader).toContainText(readerTask);
+      await expect(details).toContainText(itemTask);
+      show("reader-hidden");
+      await expect(panel).not.toContainText(readerTask);
+      await expect(reader).toContainText(running);
+      await expect(reviewer).toContainText(reviewerTask);
+      await expect(details).toContainText(itemTask);
+      await expect(details.getByRole("button")).toHaveCount(0);
+      await expect(panel).not.toContainText(reason);
+      await expect(panel).not.toContainText(rawDiagnostics);
+
+      show("item-hidden");
+      await expect(panel).not.toContainText(itemTask);
+      await expect(panel).not.toContainText(reviewerTask);
+      await expect(details).toContainText("/work/queues/ocr-pages/page-01/");
+      await expect(reader).toHaveCount(0);
+      const redacted = await panel.ariaSnapshot();
+      for (const value of [readerTask, reviewerTask, itemTask, reason]) {
+        expect(redacted).not.toContain(value);
+      }
+      await expect(panel).not.toContainText(reason);
+      await expect(panel).not.toContainText(rawDiagnostics);
+      expect(errors).toEqual([]);
+    });
+
+    const phase = ja ? "ツール実行" : "Tool call";
+    const active = ja ? "稼働中" : "Active";
+
+    async function inspectReader(page: Page) {
+      await page
+        .getByRole("button", {
+          name: ja ? "状況を表示" : "Show channel status",
+          exact: true,
+        })
+        .click();
+      const history = ja ? "実行履歴" : "Execution history";
+      await page.getByRole("tab", { name: history, exact: true }).click();
+      const activity = page.getByRole("tabpanel", { name: history });
+      const entry = activity
+        .getByRole("button")
+        .filter({ hasText: "Researcher" });
+      await expect(entry).toContainText(phase);
+      await expect(activity).not.toContainText(reason);
+      await expect(activity).not.toContainText(rawDiagnostics);
+      await entry.click();
+      const dialog = page.getByRole("dialog", {
+        name: ja ? "実行状況" : "Execution",
+        exact: true,
+      });
+      await expect(
+        dialog.getByRole("heading", { name: /Researcher/ }),
+      ).toBeVisible();
+      await expect(dialog.getByText(phase, { exact: true })).toBeVisible();
+      return dialog;
+    }
+
+    async function expectNoDiagnostics(view: Locator, count: Collision) {
+      await expect(view).not.toContainText(rawDiagnostics);
+      const accessible = await view.ariaSnapshot();
+      expect(accessible).not.toMatch(rawDiagnostics);
+      const privateValues = [thread.scratch_space_id, operation, ticket(count)];
+      for (const value of privateValues) {
+        await expect(view).not.toContainText(value);
+        expect(accessible).not.toContain(value);
+      }
+    }
+
+    async function expectRun(dialog: Locator, count: Collision) {
+      await expect(dialog.getByText(active, { exact: true })).toBeVisible();
+      await expect(
+        dialog.getByRole("button", {
+          name: ja ? "一時停止" : "Pause",
+          exact: true,
+        }),
+      ).toBeEnabled();
+      await expect(
+        dialog.getByRole("button", {
+          name: ja ? "再開" : "Resume",
+          exact: true,
+        }),
+      ).toHaveCount(0);
+      if (count < 3) {
+        await expect(dialog).not.toContainText(reason);
+      } else {
+        const hint = dialog.getByRole("status").filter({ hasText: reason });
+        await expect(hint).toBeVisible();
+        await expect(hint).toHaveText(reason);
+      }
+      await expectNoDiagnostics(dialog, count);
+    }
+
+    test(`Run hides the first two placement collisions, announces the third and clears it on recovery in ${locale}`, async ({
+      page,
+    }) => {
+      const { errors, submissions } = await setup(page, {
+        subject: true,
+        locale,
+      });
+      const api = await installRun(page, 1);
+      await page.goto("/collaboration?channel=thread-one");
+      await expectRun(await inspectReader(page), 1);
+
+      // No count is displayed. Start a fresh detail read so the second
+      // negative assertion cannot pass on the first response still in view.
+      api.advance(2);
+      await page.reload();
+      const dialog = await inspectReader(page);
+      await expectRun(dialog, 2);
+      api.advance(3);
+      await expectRun(dialog, 3);
+      api.advance(null);
+      await expect(
+        dialog.getByText(ja ? "推論中" : "Thinking", { exact: true }),
+      ).toBeVisible();
+      await expect(dialog.getByText(active, { exact: true })).toBeVisible();
+      await expect(dialog).not.toContainText(reason);
+      await expectNoDiagnostics(dialog, 3);
+      expect(
+        submissions.filter((item) => item.path.endsWith("/control")),
+      ).toEqual([]);
+      expect(errors).toEqual([]);
+    });
+
+    test(`Cancelling the reader Run after a fourth collision clears placement in Graph View and Run details in ${locale}`, async ({
+      page,
+    }) => {
+      const { errors, panel, row, expand, reader, show } = await openQueue(
+        page,
+        "parked",
+      );
+      const api = await installRun(page, 4);
+      const actions: unknown[] = [];
+      await page.route("**/api/executions/run-0/control", (route) => {
+        const request = route.request();
+        if (request.method() !== "POST") return route.fallback();
+        const action = request.postDataJSON();
+        actions.push(action);
+        if (action.action !== "cancel") {
+          return route.fulfill({
+            status: 400,
+            json: { error: "Unexpected action" },
+          });
+        }
+        api.cancel();
+        show("cancelled");
+        return route.fulfill({ json: api.run() });
+      });
+
+      await expand.click();
+      await expect(reader).toContainText(readerRun.task_id);
+      await expect(reader.getByText(waiting, { exact: true })).toBeVisible();
+      await expectNoDiagnostics(panel, 4);
+      const dialog = await inspectReader(page);
+      await expectRun(dialog, 4);
+      page.once("dialog", (confirmation) => confirmation.accept());
+      await dialog
+        .getByRole("button", {
+          name: ja ? "キャンセル" : "Cancel",
+          exact: true,
+        })
+        .click();
+      await expect(dialog).toHaveCount(0);
+      expect(actions).toEqual([{ action: "cancel" }]);
+      await expect(reader).toContainText(ja ? "キャンセル" : "Cancelled");
+      await expect(row).toContainText(itemTask);
+      await expect(panel).toContainText(`${concurrency} 0/1`);
+      await expect(panel).not.toContainText(reason);
+      await expectNoDiagnostics(panel, 4);
+
+      // The cancellation is visible before the worker finishes the Tool
+      // phase. Pending still contains the fourth collision at this point.
+      const cancelled = await inspectReader(page);
+      await expect(
+        cancelled.getByText(ja ? "取消済み" : "Cancelled", { exact: true }),
+      ).toBeVisible();
+      await expect(cancelled).not.toContainText(reason);
+      await expectNoDiagnostics(cancelled, 4);
+      expect(errors).toEqual([]);
+    });
+
+    test(`A denied Run refresh removes the placement hint and private controls in ${locale}`, async ({
+      page,
+    }) => {
+      const { errors } = await setup(page, { subject: true, locale });
+      const api = await installRun(page, 3);
+      await page.route("**/api/executions/run-0/management", (route) =>
+        route.fulfill({
+          json: {
+            id: readerRun.id,
+            phase: "TOOL_CALL",
+            control: "ACTIVE",
+            control_source: "tenant",
+            may_control: false,
+          },
+        }),
+      );
+      await page.goto("/collaboration?channel=thread-one");
+      const dialog = await inspectReader(page);
+      await expectRun(dialog, 3);
+      api.revoke();
+      const management = dialog.getByRole("region", {
+        name: ja ? "実行の管理" : "Execution management",
+      });
+      await expect(management).toBeVisible();
+      await expect(management.getByRole("button")).toHaveCount(0);
+      await expect(
+        dialog.getByRole("heading", { name: /Researcher/ }),
+      ).toHaveCount(0);
+      await expect(
+        dialog.getByRole("button", {
+          name: ja ? "キャンセル" : "Cancel",
+          exact: true,
+        }),
+      ).toHaveCount(0);
+      await expect(dialog).not.toContainText(reason);
+      await expectNoDiagnostics(dialog, 3);
+      expect(errors).toEqual([]);
+    });
+  }
+});

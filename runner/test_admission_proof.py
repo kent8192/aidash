@@ -184,6 +184,9 @@ def test_failed_startup_recovers_background_watch_and_delivers_stop(cluster, tmp
     (directory / (operation + '.json')).write_text(json.dumps(record))
     with patch.object(ExecutionPodController, '_watch_background') as watch:
         runner = cluster.start()
+        # Command recovery runs from the Pod watch whatever the proof says; a
+        # failed proof must not keep it from reattaching the background watch.
+        runner.task_pods.controller(binding).recover_commands()
         watch.assert_called_once_with(record, claim=True)
     controller = runner.task_pods.controller(binding)
     assert not controller.admitted and not runner.proven

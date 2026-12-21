@@ -21,6 +21,8 @@ fn route(case: &Value) -> &str {
 			assert_eq!(body["placement"]["task_id"], id)
 		}
 		route
+	} else if path.starts_with("/v1/allocations/") && path.ends_with("/ack") {
+		"/v1/allocations/{id}/ack"
 	} else {
 		path
 	}
@@ -35,7 +37,7 @@ fn round_trip<T: Serialize + DeserializeOwned>(value: &Value) -> Value {
 fn server_requests() {
 	let cases = fixture!("server-requests");
 	let requests = cases.as_array().unwrap();
-	assert_eq!(requests.len(), 33);
+	assert_eq!(requests.len(), 40);
 	for case in requests {
 		let body = &case["body"];
 		let encode: fn(&Value) -> Value = match route(case) {
@@ -57,12 +59,15 @@ fn server_requests() {
 			"browser/start" => round_trip::<TaskRequest<BrowserStartRequest>>,
 			"browser/call" => round_trip::<TaskRequest<BrowserCallRequest>>,
 			"browser/state" | "browser/stop" => round_trip::<TaskRequest<BrowserRequest>>,
-			"layer/checkpoint" => round_trip::<TaskRequest<CheckpointRequest>>,
-			"layer/manifest" => round_trip::<TaskRequest<LayerManifestRequest>>,
+			"layer/quiesce" => round_trip::<TaskRequest<Quiesce>>,
+			"layer/checkpoint" => round_trip::<TaskRequest<SnapshotRequest>>,
 			"layer/release" => round_trip::<TaskRequest<LayerRelease>>,
 			"layer/prune-chunk" => round_trip::<TaskRequest<PruneChunk>>,
 			"layer/prune" => round_trip::<TaskRequest<Prune>>,
-			"pods/delete" => round_trip::<TaskRequest<SpaceRequest>>,
+			"pods/stop" | "pods/delete" => round_trip::<TaskRequest<PodLifecycle>>,
+			"/v3/task-pods/expand" => round_trip::<ExpandRequest>,
+			"/v3/task-pool/reconcile" => round_trip::<PoolRequest>,
+			"/v1/allocations/{id}/ack" => round_trip::<AllocationAck>,
 			"/v3/legacy-spaces/purge" => round_trip::<SpaceRequest>,
 			"/v3/external-agent-jobs" => round_trip::<JobRequest>,
 			"/v2/journal-eval/sessions" => round_trip::<CreateJournalSession>,
@@ -78,8 +83,19 @@ fn server_requests() {
 fn runner_responses() {
 	let cases = fixture!("runner-responses");
 	let replies = cases.as_array().unwrap();
-	assert_eq!(replies.len(), 45);
+	assert_eq!(replies.len(), 55);
+	let mut streams = 0;
 	for case in replies {
+		if let Some(stream) = case.get("stream") {
+			// A snapshot is a tar archive, not JSON (#1731).
+			assert_eq!(
+				(route(case), &case["status"]),
+				("layer/checkpoint", &json!(200))
+			);
+			assert!(stream.as_str().is_some_and(|data| !data.is_empty()));
+			streams += 1;
+			continue;
+		}
 		let body: Value = serde_json::from_str(case["wire"].as_str().unwrap()).unwrap();
 		if case["status"] == 409 {
 			let refusal: Refusal = serde_json::from_value(body.clone()).unwrap();
@@ -96,7 +112,10 @@ fn runner_responses() {
 			"/v1/activity" => round_trip::<Activity>,
 			"/v2/health" | "/v3/health" => round_trip::<PodHealth>,
 			"/v1/allocations/receipts" => round_trip::<ReceiptPage>,
-			"/v3/task-pods/leases" => round_trip::<LeaseReport>,
+			"/v1/allocations/{id}/ack" => round_trip::<AllocationAcknowledgement>,
+			"/v3/task-pods/observations" => round_trip::<ObservationPoll>,
+			"/v3/task-pods/expand" => round_trip::<ExpandResponse>,
+			"/v3/task-pool/reconcile" => round_trip::<PoolResponse>,
 			"/v3/external-agent-jobs" => round_trip::<JobResponse>,
 			"pods/ensure" => round_trip::<PodReceipt>,
 			"commands/submit" | "commands/result" | "python/cell" => round_trip::<CommandResult>,
@@ -115,11 +134,11 @@ fn runner_responses() {
 			"browser/call" => round_trip::<BrowserCallResult>,
 			"browser/state" => round_trip::<BrowserState>,
 			"browser/stop" => round_trip::<BrowserStopped>,
-			"layer/checkpoint" => round_trip::<CheckpointObservation>,
-			"layer/manifest" => round_trip::<LayerManifest>,
+			"layer/quiesce" => round_trip::<Quiescent>,
 			"layer/release" => round_trip::<Released>,
 			"layer/prune-chunk" | "layer/prune" => round_trip::<bool>,
-			"pods/delete" | "/v3/legacy-spaces/purge" => round_trip::<Deleted>,
+			"pods/stop" | "pods/delete" => round_trip::<PodEnded>,
+			"/v3/legacy-spaces/purge" => round_trip::<Deleted>,
 			"/v2/journal-eval/sessions" => round_trip::<JournalSession>,
 			path if path.ends_with("/query") || path == "/v2/document-jobs" => {
 				round_trip::<IsolatedReceipt>
@@ -133,6 +152,7 @@ fn runner_responses() {
 		}
 		assert_eq!(encoded, body, "{}", route(case));
 	}
+	assert_eq!(streams, 2);
 }
 
 #[test]
@@ -140,24 +160,14 @@ fn golden_bytes_and_proofs() {
 	let vectors = fixture!("wire-parity-golden");
 	for case in vectors["identities"].as_array().unwrap() {
 		assert_eq!(request_wire(&case["request"]), case["wire"]);
-		assert_eq!(request_identity(&case["request"]), case["sha256"]);
 	}
+	// Digests and HMAC proofs over these bytes are checked where they are
+	// computed, in aidash-application (ADR 0236 limits this crate's dependencies).
 	for case in vectors["proofs"].as_array().unwrap() {
-		let key = case["key"].as_str().unwrap().as_bytes();
-		let mut result = case["result"].clone();
-		assert_eq!(receipt_wire(&result), case["wire"]);
-		assert_eq!(sign_receipt(&result, key), case["auth"]);
-		result["auth"] = case["auth"].clone();
-		assert!(verify_receipt(&result, key));
-		result["exit_code"] = json!(0);
-		assert!(!verify_receipt(&result, key));
+		assert_eq!(receipt_wire(&case["result"]), case["wire"]);
 	}
 	let allocation = &vectors["allocation"];
 	assert_eq!(allocation_wire(&allocation["receipt"]), allocation["wire"]);
-	assert_eq!(
-		allocation_digest(&allocation["receipt"]),
-		allocation["sha256"]
-	);
 	let journal = &vectors["journal"];
 	assert_eq!(canonical_json(&journal["record"], true), journal["wire"]);
 	assert_eq!(
@@ -240,27 +250,54 @@ fn job_files_are_bounded_and_disjoint() {
 
 #[test]
 fn acknowledgement_binds_the_journal_and_digest() {
+	let find = |cases: &Value, path: &str| -> Vec<Value> {
+		cases
+			.as_array()
+			.unwrap()
+			.iter()
+			.filter(|case| route(case) == path)
+			.cloned()
+			.collect()
+	};
 	let replies = fixture!("runner-responses");
-	let page = replies
-		.as_array()
-		.unwrap()
-		.iter()
-		.find(|r| r["path"] == "/v1/allocations/receipts")
-		.unwrap();
-	let page: ReceiptPage = serde_json::from_str(page["wire"].as_str().unwrap()).unwrap();
+	let wire =
+		|case: &Value| -> Value { serde_json::from_str(case["wire"].as_str().unwrap()).unwrap() };
+	let pages = find(&replies, "/v1/allocations/receipts");
+	let [listed, after] = &pages[..] else {
+		panic!("expected the listing before and after the acknowledgement")
+	};
+	let page: ReceiptPage = serde_json::from_value(wire(listed)).unwrap();
 	let receipt = &page.receipts[0];
-	let digest = allocation_digest(&serde_json::to_value(receipt).unwrap());
-	assert_eq!(digest, receipt.digest);
-	let ack = AllocationAck {
-		instance: page.instance,
-		digest,
+	assert_eq!(receipt.runner_instance, page.instance);
+	// The server sends the identity the Runner listed, at the receipt's path.
+	let [request] = &find(&fixture!("server-requests"), "/v1/allocations/{id}/ack")[..] else {
+		panic!("expected one acknowledgement request")
 	};
 	assert_eq!(
-		serde_json::to_value(ack).unwrap(),
-		json!({"instance":receipt.runner_instance,"digest":receipt.digest})
+		request["path"],
+		format!("/v1/allocations/{}/ack", receipt.allocation_id)
 	);
-	let reply = json!({"instance":page.instance,"digest":receipt.digest,"allocation_id":receipt.allocation_id,"acknowledged":true});
-	assert_eq!(round_trip::<AllocationAcknowledgement>(&reply), reply);
+	let ack: AllocationAck = serde_json::from_value(request["body"].clone()).unwrap();
+	assert_eq!(
+		(ack.instance, &ack.digest),
+		(page.instance, &receipt.digest)
+	);
+	// The Runner echoes that identity, and the receipt leaves the listing.
+	let [reply] = &find(&replies, "/v1/allocations/{id}/ack")[..] else {
+		panic!("expected one acknowledgement reply")
+	};
+	let reply: AllocationAcknowledgement = serde_json::from_value(wire(reply)).unwrap();
+	assert_eq!(
+		(
+			reply.allocation_id,
+			reply.instance,
+			&reply.digest,
+			reply.acknowledged
+		),
+		(receipt.allocation_id, page.instance, &receipt.digest, true)
+	);
+	let after: ReceiptPage = serde_json::from_value(wire(after)).unwrap();
+	assert!(after.receipts.is_empty());
 }
 
 #[test]

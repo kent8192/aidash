@@ -599,3 +599,25 @@ async fn permanent_control_routes_remain_available() {
 	);
 	assert_eq!(keys.peers().len(), 4);
 }
+
+#[test]
+fn runner_request_timeouts_match_route_budgets() {
+	for (path, seconds) in [
+		("/v2/pods/ensure", 1900),
+		("/v2/health", 30),
+		("/v3/task-pool/reconcile", 60),
+		("/v3/task-pods/expand", 60),
+		(
+			"/v3/task-pods/observations?boot=00000000-0000-0000-0000-000000000000&after=0",
+			10,
+		),
+		("/v3/health", 10),
+		("/v1/health", 10),
+	] {
+		assert_eq!(
+			request_timeout(path),
+			Duration::from_secs(seconds),
+			"{path}"
+		);
+	}
+}

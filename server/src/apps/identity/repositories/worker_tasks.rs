@@ -106,14 +106,21 @@ impl WorkerTaskScope for WorkerTasks<'_> {
 		.map_err(Into::into)
 	}
 	async fn record_output(&mut self, source: &RunMetadata, kind: &str, id: Uuid) -> Result<()> {
+		let audience = crate::store::Store::resolve_run_audience(
+			self.access.tx.native_mut(),
+			Some(source.id),
+			source.thread_id,
+		)
+		.await?;
 		self.federation
 			.store
-			.record_output_in(
+			.record_output_in_to(
 				&mut self.access.tx,
 				Some(source.id),
 				source.thread_id,
 				kind,
 				id,
+				audience,
 			)
 			.await
 			.map_err(Into::into)

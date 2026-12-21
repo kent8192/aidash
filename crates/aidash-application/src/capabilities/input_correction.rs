@@ -24,7 +24,10 @@ pub fn guidance(code: &str) -> Option<&'static str> {
 			"What is wrong: a display is malformed or undecodable. Allowed: a base64 image with its media kind and dimensions. Example: {\"kind\":\"image/png\",\"data\":\"iVBOR...\",\"width\":640,\"height\":480}."
 		}
 		"INVALID_SKILL_DIGEST" => {
-			"What is wrong: the Skill digest is malformed. Allowed: sha256: followed by 64 lowercase hexadecimal digits. Example: call skill_list with {}, find the same skill_id and copy its full digest unchanged into expected_digest for skill_load or digest for skill_read."
+			"What is wrong: the Skill digest is malformed. Allowed: no digest at all, since skill_id alone selects the Skill this Run pinned. Example: call skill_load with {\"skill_id\":\"<skill_id from skill_list>\"} and leave out expected_digest, or leave out digest for skill_read."
+		}
+		"SKILL_CONTENT_CHANGED" => {
+			"What is wrong: the given Skill digest is not the content this Run pinned. Allowed: no digest at all, since skill_id alone selects the pinned Skill. Example: call skill_load with {\"skill_id\":\"<skill_id from skill_list>\"} and leave out expected_digest, or leave out digest for skill_read."
 		}
 		"INVALID_SKILL_ENCODING" => {
 			"What is wrong: the Skill file is not UTF-8 text. Allowed: UTF-8 encoded text. Example: rewrite the file as UTF-8 before loading it."
@@ -50,6 +53,7 @@ pub const AGENT_CODES: &[&str] = &[
 	"DISPLAY_LIMIT",
 	"INVALID_DISPLAY",
 	"INVALID_SKILL_DIGEST",
+	"SKILL_CONTENT_CHANGED",
 	"INVALID_SKILL_ENCODING",
 	"PAGE_IMAGE_UNSUPPORTED",
 	"PAGE_IMAGE_RANGE",

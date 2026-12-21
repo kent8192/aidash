@@ -146,6 +146,104 @@ impl OperationReconciliationRepository for Repository<'_> {
 		)
 		.await
 	}
+	fn health_profile(
+		&self,
+	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
+		crate::bootstrap::runner_health_profile(self.store).map_err(Into::into)
+	}
+	async fn read_external_material(
+		&self,
+		snapshot: &Snapshot,
+		material: &aidash_application::external_agent::ResolvedMaterial,
+		offset: u64,
+	) -> Result<Vec<u8>> {
+		let identity = SubjectIdentity {
+			http_session: None,
+			credential_id: snapshot.credential_id,
+			tenant: snapshot.tenant.clone(),
+			subject: snapshot.principal.clone(),
+		};
+		let mut access = Access::begin(self.store, &identity).await?;
+		access.subjects = serde_json::from_value(snapshot.subjects.clone())?;
+		let plan = async {
+			let mut check = access.rechecking(snapshot.run_id);
+			let run = check.run_for_continued_use(snapshot.run_id).await?;
+			crate::apps::execution::repositories::subnodes::require_writable(
+				check.tx.native_mut(),
+				run.thread_id,
+			)
+			.await?;
+			drop(check);
+			aidash_application::external_agent::prepare_material_part(
+				&mut crate::bootstrap::file_scope(Some(self.store), &mut access, Some(&run)),
+				&run.metadata(),
+				material,
+				offset,
+			)
+			.await
+			.map_err(crate::Error::from)
+		}
+		.await;
+		let plan = access.finish(plan).await?;
+		aidash_application::external_agent::finish_material_part(plan).await
+	}
+	async fn retain_external_artifacts(
+		&self,
+		snapshot: &Snapshot,
+		runner: &dyn aidash_application::ports::capabilities::runner::RunnerTransport,
+		job: Uuid,
+		files: &[aidash_application::external_agent::TransferFile],
+	) -> Result<Value> {
+		let identity = SubjectIdentity {
+			http_session: None,
+			credential_id: snapshot.credential_id,
+			tenant: snapshot.tenant.clone(),
+			subject: snapshot.principal.clone(),
+		};
+		let mut access = Access::begin(self.store, &identity).await?;
+		access.subjects = serde_json::from_value(snapshot.subjects.clone())?;
+		let pod_result = async {
+			let mut check = access.rechecking(snapshot.run_id);
+			let run = check.run_for_continued_use(snapshot.run_id).await?;
+			crate::apps::execution::repositories::subnodes::require_writable(
+				check.tx.native_mut(),
+				run.thread_id,
+			)
+			.await?;
+			let area = sessions::for_run(&mut check, &run).await?;
+			drop(check);
+			sessions::authorize(&mut access, &area, "file.write").await?;
+			let tenant = access.identity.tenant.clone();
+			crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
+				self.store,
+				&tenant,
+				run.task_id,
+			)
+			.await?;
+			crate::apps::execution::repositories::operations::pods::tool_context(
+				self.store,
+				&mut access,
+				&run.metadata(),
+			)
+			.await
+		}
+		.await;
+		let pod = access
+			.finish(pod_result.map_err(crate::Error::from))
+			.await?
+			.ok_or_else(|| {
+				aidash_application::Error::Conflict("Scratch Space is unavailable".into())
+			})?;
+		super::external_agent_artifacts::retain(
+			runner,
+			&pod,
+			snapshot.run_id,
+			job,
+			self.store.capabilities.0.working_bytes,
+			files,
+		)
+		.await
+	}
 }
 #[async_trait]
 impl OperationReconciliationScope for Scope<'_> {
@@ -315,20 +413,6 @@ impl OperationReconciliationScope for Scope<'_> {
 		}
 		Ok(())
 	}
-	async fn health(&mut self, cancelling: bool, python: bool) -> Result<Value> {
-		if cancelling {
-			operations::remote(self.store, reqwest::Method::GET, "/v1/health", None).await
-		} else {
-			operations::verified_health(self.store, python).await
-		}
-		.map_err(Into::into)
-	}
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-		crate::bootstrap::operation_runner(self.store)?
-			.request(method, path, body.as_ref())
-			.await
-	}
 	async fn dispatch_files(&mut self, _operation: &Snapshot) -> Result<Vec<MountedFile>> {
 		let run = self.run.as_ref().expect("reconciliation scope loaded").id;
 		operations::request_files(&mut self.access, run)
@@ -345,55 +429,6 @@ impl OperationReconciliationScope for Scope<'_> {
 			.read_chunk(&mut self.access, &file.clone().into(), offset)
 			.await
 			.map_err(Into::into)
-	}
-	async fn read_external_material(
-		&mut self,
-		material: &aidash_application::external_agent::ResolvedMaterial,
-		offset: u64,
-	) -> Result<Vec<u8>> {
-		let run = self.run.as_ref().expect("reconciliation scope loaded");
-		aidash_application::external_agent::read_material_part(
-			&mut crate::bootstrap::file_scope(Some(self.store), &mut self.access, Some(run)),
-			&run.metadata(),
-			material,
-			offset,
-		)
-		.await
-	}
-	async fn retain_external_artifacts(
-		&mut self,
-		job: Uuid,
-		files: &[aidash_application::external_agent::TransferFile],
-	) -> Result<Value> {
-		let run = self.run.as_ref().expect("reconciliation scope loaded");
-		let area = self.area.as_ref().expect("reconciliation scope loaded");
-		sessions::authorize(&mut self.access, area, "file.write").await?;
-		let tenant = self.access.identity.tenant.clone();
-		crate::apps::execution::repositories::operations::pods::require_app_writable_storage(
-			self.store,
-			&tenant,
-			run.task_id,
-		)
-		.await?;
-		let pod = crate::apps::execution::repositories::operations::pods::tool_context(
-			self.store,
-			&mut self.access,
-			&run.metadata(),
-		)
-		.await?
-		.ok_or_else(|| {
-			aidash_application::Error::Conflict("Scratch Space is unavailable".into())
-		})?;
-		let runner = crate::bootstrap::operation_runner(self.store)?;
-		super::external_agent_artifacts::retain(
-			&runner,
-			&pod,
-			run.id,
-			job,
-			self.store.capabilities.0.working_bytes,
-			files,
-		)
-		.await
 	}
 	async fn record_external_agent_history(
 		&mut self,

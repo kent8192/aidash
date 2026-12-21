@@ -9,6 +9,12 @@ struct Receipts {
 }
 #[async_trait]
 impl ReferenceRepository for Receipts {
+	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
+		unreachable!()
+	}
+	async fn verified_health(&self) -> Result<Value> {
+		unreachable!()
+	}
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
 		unreachable!("no active reference work")
 	}
@@ -89,6 +95,12 @@ impl Harvesting {
 }
 #[async_trait]
 impl ReferenceRepository for Harvesting {
+	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
+		unreachable!()
+	}
+	async fn verified_health(&self) -> Result<Value> {
+		unreachable!()
+	}
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
 		unreachable!("no active reference work")
 	}
@@ -326,12 +338,6 @@ impl ReferenceScope for One {
 		unreachable!()
 	}
 	async fn finish_original(&mut self, _: &str) -> Result<(Uuid, String)> {
-		unreachable!()
-	}
-	async fn verified_health(&mut self) -> Result<Value> {
-		unreachable!()
-	}
-	async fn request(&mut self, _: &str, _: &str, _: Option<Value>) -> Result<Value> {
 		unreachable!()
 	}
 	async fn finish(self: Box<Self>, _: Result<()>) -> Result<()> {

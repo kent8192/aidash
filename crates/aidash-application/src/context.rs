@@ -84,7 +84,7 @@ pub fn compact(
 	let mut batch = offload::intake(&mut candidate, intake_window, 1, step);
 	if fitting.fits(&candidate) {
 		if !batch.ranges.is_empty() {
-			candidate.compactions = candidate.compactions.saturating_add(1);
+			batch.record_compaction(&mut candidate, false);
 		}
 		if candidate.offload_reads.summary_pending {
 			// Repeated retrieval asks to summarize older material even when the
@@ -136,7 +136,7 @@ pub fn compact(
 		.sort_by_key(|range| (range.from_seq, range.through_seq));
 	batch.ranges.dedup();
 	if !batch.ranges.is_empty() || reasoning_dropped || older_changed {
-		candidate.compactions = candidate.compactions.saturating_add(1);
+		batch.record_compaction(&mut candidate, reasoning_dropped || older_changed);
 	}
 	if fitting.fits(&candidate) {
 		return Ok(Compaction::Offloaded {

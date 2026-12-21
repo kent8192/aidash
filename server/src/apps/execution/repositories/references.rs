@@ -17,7 +17,7 @@ use crate::{
 use aidash_application::tenancy::{DeploymentScopeReason, TenancyScope};
 use aidash_application::{
 	Error, Result,
-	ports::capabilities::references::{Limits, ReferenceRepository, ReferenceScope},
+	ports::capabilities::references::{Limits, ReferenceRepository, ReferenceScope, StagedText},
 };
 use aidash_domain::capabilities::{
 	operations::MountedFile, records::Record, references::lifecycle::Reference,
@@ -134,6 +134,16 @@ impl From<aidash_domain::capabilities::references::lifecycle::Added>
 }
 #[async_trait]
 impl ReferenceRepository for Repository<'_> {
+	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
+		Ok(Box::new(
+			crate::apps::execution::capabilities::services::extraction::StagedText::new()?,
+		))
+	}
+	async fn verified_health(&self) -> Result<Value> {
+		operations::verified_health(self.store, false)
+			.await
+			.map_err(Into::into)
+	}
 	async fn snapshot(&self, id: Uuid) -> Result<Record> {
 		let result: NativeResult<Record> = async {
 			let snapshot: NativeRecord = {
@@ -429,24 +439,6 @@ impl ReferenceScope for Scope<'_> {
 			.finish(self.authority.get_mut(), Some(digest))
 			.await
 			.map_err(Into::into)
-	}
-	async fn verified_health(&mut self) -> Result<Value> {
-		operations::verified_health(self.store.ok_or_else(missing)?, false)
-			.await
-			.map_err(Into::into)
-	}
-	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		let mut body = body;
-		if method == "POST"
-			&& path == "/v2/document-jobs"
-			&& let Some(input) = &mut body
-		{
-			input["usage_tenant"] = json!(self.authority.get().identity.tenant);
-		}
-		use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-		crate::bootstrap::operation_runner(self.store.ok_or_else(missing)?)?
-			.request(method, path, body.as_ref())
-			.await
 	}
 	async fn finish(self: Box<Self>, result: Result<()>) -> Result<()> {
 		let Scope { authority, .. } = *self;
