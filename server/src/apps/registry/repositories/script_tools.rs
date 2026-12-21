@@ -2,7 +2,7 @@
 //! invocation audit records (#1657).
 //!
 //! Covers `script_tool_dependencies`, `script_tool_tests`, and
-//! `script_tool_invocations` created by `registry/0132_script_tools.rs`.
+//! `script_tool_invocations` created by `registry/0133_script_tools.rs`.
 //! Uses `pg_advisory_xact_lock` + `reinhardt::query` to serialize idempotency
 //! checks per `(tenant, tool_id, tool_version, idempotency_key)` and enforce
 //! ADR 0106 replay semantics without raw SQL.

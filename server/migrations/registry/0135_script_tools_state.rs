@@ -1,10 +1,10 @@
 // reinhardt-migration-source: 1
-// ORM state for the three Script tool tables added in 0132_script_tools (#1657).
+// ORM state for the three Script tool tables added in 0133_script_tools (#1657).
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0134_script_tools_state", "registry")
-		.add_dependency("registry", "0133_script_tools_rls")
+	Migration::new("0135_script_tools_state", "registry")
+		.add_dependency("registry", "0134_script_tools_rls")
 		.state_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
