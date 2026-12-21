@@ -131,6 +131,7 @@ pub(super) struct Ticket {
 	lease: Option<Uuid>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Gate {
 	pool: crate::database::native::Pool,
 	tenant: String,
@@ -509,7 +510,11 @@ pub(super) struct PodGates {
 
 #[async_trait::async_trait]
 impl PodAdmission for PodGates {
-	async fn ensure(&self, pod: &PodContext) -> execution_pod::Result<PodReceipt> {
+	async fn ensure(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		pod: &PodContext,
+	) -> execution_pod::Result<PodReceipt> {
 		// Ensure is idempotent. Command submission and receipt reconciliation
 		// stay outside the gate and retain their own delivery evidence.
 		let timeout = Duration::seconds(1900);
@@ -522,17 +527,16 @@ impl PodAdmission for PodGates {
 			}
 		};
 		let response = {
-			let renewal = async {
+			let runner_gate = self.runner.clone();
+			let pod_gate = self.pod.clone();
+			let _renewal = aidash_application::task_group::spawn_isolated(outside, async move {
 				loop {
 					tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-					self.runner.renew(runner_ticket).await;
-					self.pod.renew(pod_ticket).await;
+					runner_gate.renew(runner_ticket).await;
+					pod_gate.renew(pod_ticket).await;
 				}
-			};
-			tokio::select! {
-				response = pod.runtime.ensure(&pod.settings) => response,
-				_ = renewal => unreachable!("the lease renewal loop never finishes"),
-			}
+			});
+			pod.runtime.ensure(outside, &pod.settings).await
 		};
 		let runner_failure = match &response {
 			Err(ExecutionPodError::Transport(aidash_application::Error::Port(error)))
@@ -963,6 +967,7 @@ pub(crate) async fn list(
 impl aidash_application::ports::decision::ApprovalRecovery for Gate {
 	async fn judge(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		gate: &aidash_application::decision::DecisionGate<'_>,
 		judgement: &aidash_application::decision::Judgement<'_>,
 	) -> aidash_application::Result<aidash_application::decision::Ruling> {
@@ -970,7 +975,7 @@ impl aidash_application::ports::decision::ApprovalRecovery for Gate {
 		let ticket = self.admit(Duration::seconds(60 * routes)).await?;
 		// The worker step suspends its authority transaction around this
 		// judgement, as around inference (ADR 0224).
-		let result = gate.judge_approval(judgement).await;
+		let result = gate.judge_approval(outside, judgement).await;
 		match &result {
 			Err(aidash_application::Error::DeciderOutage) => {
 				if let Some(wait) = self.failed(ticket, "unavailable", Duration::zero()).await? {

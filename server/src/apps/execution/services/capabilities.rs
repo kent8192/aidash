@@ -99,6 +99,7 @@ impl Tool for Builtin {
 		let operations = crate::apps::execution::repositories::tools::Operations(ctx.clone());
 		self.0
 			.invoke(
+				outside,
 				&aidash_application::tools::ToolContext {
 					operations: &operations,
 					run: &ctx.run,

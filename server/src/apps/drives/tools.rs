@@ -1,5 +1,5 @@
 //! Agent Drive operations derive their scope from admitted executions.
-use super::{index, jobs, repository as db, transfer};
+use super::{jobs, repository as db, transfer};
 use crate::apps::execution::capabilities::serializers::contracts::{
 	ReadRepresentation as Representation, SearchMode, ToolFileRead,
 };
@@ -35,6 +35,7 @@ pub struct Status {
 }
 
 pub(crate) async fn invoke(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	mut access: Access,
 	run: &Run,
@@ -55,7 +56,7 @@ pub(crate) async fn invoke(
 			Ok(input) => input,
 			Err(error) => return access.finish(Err(error.into())).await,
 		};
-		return super::copy::copy(store, access, run, input).await;
+		return super::copy::copy(outside, store, access, run, input).await;
 	}
 	let result = match name {
 		"drive_search" => Err(Error::Invalid(

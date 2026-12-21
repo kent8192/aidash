@@ -411,6 +411,13 @@ pub trait ExecutionStore: Send + Sync {
 		output: &Value,
 		agent_refusal: bool,
 	) -> Result<Value>;
+	async fn acknowledge_journal_query(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+	) -> Result<()> {
+		Ok(())
+	}
 	async fn reconciliation_request(
 		&self,
 		run: &mut Run,
@@ -815,7 +822,11 @@ pub trait ExecutionAuthority: Send + Sync {
 		approval: Uuid,
 		settlement: crate::ports::capabilities::approvals::Settlement,
 	) -> Result<bool>;
-	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>>;
+	async fn model_media(
+		&self,
+		outside: &mut crate::OutsideTx,
+		request: MediaRequest<'_>,
+	) -> Result<Vec<ContentPart>>;
 	async fn human_message_media(
 		&self,
 		messages: &[(i64, Uuid, usize)],
@@ -929,6 +940,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	}
 	async fn goal_evidence(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		run: &Run,
 		goal: Option<&str>,
 		_attachments: &[String],

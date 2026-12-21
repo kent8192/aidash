@@ -605,6 +605,16 @@ impl ExecutionStore for RunStore {
 			.await
 			.map_err(Into::into)
 	}
+	async fn acknowledge_journal_query(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
+		self.store
+			.acknowledge_journal_query(outside, run)
+			.await
+			.map_err(Into::into)
+	}
 	async fn reconciliation_request(
 		&self,
 		run: &mut Run,
@@ -1184,9 +1194,13 @@ impl ExecutionAuthority for Authority<'_> {
 			.await
 			.map_err(Into::into)
 	}
-	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+	async fn model_media(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: MediaRequest<'_>,
+	) -> Result<Vec<ContentPart>> {
 		self.guard
-			.model_media(&self.federation.store, request)
+			.model_media(outside, &self.federation.store, request)
 			.await
 			.map_err(Into::into)
 	}
@@ -1703,11 +1717,13 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn goal_evidence(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		goal: Option<&str>,
 		attachments: &[String],
 	) -> Result<aidash_domain::goal::evidence::Evidence> {
 		super::goal_evidence::collect(
+			outside,
 			&self.federation.store,
 			&self.run_store.scope,
 			self.authority

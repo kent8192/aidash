@@ -708,6 +708,7 @@ pub(crate) async fn reconcile(
 						artifacts_outcome = Some(
 							repository
 								.retain_external_artifacts(
+									outside,
 									snapshot,
 									runner,
 									id,

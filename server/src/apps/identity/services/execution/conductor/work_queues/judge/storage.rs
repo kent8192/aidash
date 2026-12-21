@@ -438,18 +438,26 @@ async fn inspect_live_pod(f: &Federation, target: LivePodTarget) -> Result<Stora
 		) => return Ok(StorageProbe::Unavailable),
 		Err(error) => return Err(error),
 	};
-	let manifest = match runner
-		.file_manifest(&FileManifestRequest {
-			scratch_space_id: space_id.to_string(),
-			root: rel.to_owned(),
-			ignore_files: Vec::new(),
-			exclude: Vec::new(),
-			include: Vec::new(),
-			max_files: Some(2),
-			after: None,
-			missing_ok: true,
-		})
-		.await
+	let manifest = match crate::database::provider_io::run_owner(
+		crate::database::provider_io::run_root(async |outside| {
+			runner
+				.file_manifest(
+					outside,
+					&FileManifestRequest {
+						scratch_space_id: space_id.to_string(),
+						root: rel.to_owned(),
+						ignore_files: Vec::new(),
+						exclude: Vec::new(),
+						include: Vec::new(),
+						max_files: Some(2),
+						after: None,
+						missing_ok: true,
+					},
+				)
+				.await
+		}),
+	)
+	.await
 	{
 		Ok(result) => result,
 		Err(error) => return Ok(classify_manifest_error(&error)),

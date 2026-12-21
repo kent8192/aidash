@@ -180,7 +180,11 @@ async fn dispatch(
 	let request = match access.finish(result).await? {
 		Invocation::Complete(output) => return Ok(*output),
 		Invocation::Page(plan) => {
-			let drawn = plan.execute(&f.store).await?;
+			let drawn =
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async |outside| plan.execute(&f.store, outside).await,
+				))
+				.await?;
 			let (mut access, run) = run_access(&f, actor, id).await?;
 			let result = async {
 				if access.snapshot.revision != policy_revision {
@@ -198,7 +202,10 @@ async fn dispatch(
 		}
 		Invocation::Pod(request) => request,
 	};
-	let ran = request.execute(&run.metadata()).await;
+	let ran = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| request.execute(outside, &run.metadata()).await,
+	))
+	.await;
 	let (mut access, run) = run_access(&f, actor, id).await?;
 	let result = async {
 		if access.snapshot.revision != policy_revision {
@@ -1308,10 +1315,19 @@ pub(crate) async fn handover_ticket(
 		access.finish(result).await?
 	};
 	let runner = crate::bootstrap::operation_runner(&f.store)?;
-	let address = runner
-		.browser_address(&screen.scratch_space_id.to_string(), &screen.run_id)
-		.await
-		.map_err(|_| Error::Conflict("BROWSER_UNAVAILABLE".into()))?;
+	let address = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			runner
+				.browser_address(
+					outside,
+					&screen.scratch_space_id.to_string(),
+					&screen.run_id,
+				)
+				.await
+		},
+	))
+	.await
+	.map_err(|_| Error::Conflict("BROWSER_UNAVAILABLE".into()))?;
 	let pod_host = usable_pod_address(&address)
 		.ok_or_else(|| Error::Conflict("BROWSER_UNAVAILABLE".into()))?
 		.to_string();

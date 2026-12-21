@@ -469,7 +469,12 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		self.files = files;
 		Ok(selected)
 	}
-	async fn scratch_snapshot(&mut self, path: &str, max_bytes: u64) -> Result<(String, Vec<u8>)> {
+	async fn scratch_snapshot(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		path: &str,
+		max_bytes: u64,
+	) -> Result<(String, Vec<u8>)> {
 		if self.lease.is_none() {
 			self.lease = Some(self.access.clone().write_owned().await);
 		}
@@ -484,7 +489,24 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 		)
 		.await?
 		.ok_or_else(|| aidash_application::Error::NotFound("Execution Pod".into()))?;
-		aidash_application::capabilities::pod::files::read_snapshot(&pod, path, max_bytes).await
+		let was_active = access.tx.is_active();
+		if was_active {
+			access.suspend().await?;
+		}
+		let read = aidash_application::capabilities::pod::files::read_snapshot(
+			outside, &pod, path, max_bytes,
+		)
+		.await
+		.map_err(crate::Error::from);
+		if was_active {
+			crate::apps::identity::services::execution::restore_outer(
+				access, self.store, self.run, read,
+			)
+			.await
+			.map_err(Into::into)
+		} else {
+			read.map_err(Into::into)
+		}
 	}
 	async fn reference_document_readable(
 		&mut self,

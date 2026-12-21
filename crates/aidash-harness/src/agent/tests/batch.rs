@@ -1042,7 +1042,11 @@ impl ExecutionAuthority for Bench {
 	) -> Result<bool> {
 		unexpected("ExecutionAuthority.settle_judgement")
 	}
-	async fn model_media(&self, _request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+	async fn model_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_request: MediaRequest<'_>,
+	) -> Result<Vec<ContentPart>> {
 		unexpected("ExecutionAuthority.model_media")
 	}
 	async fn human_message_media(

@@ -1308,9 +1308,14 @@ impl ExecutionAuthority for Backend {
 		self.0.settlements.lock().unwrap().push(settlement);
 		Ok(true)
 	}
-	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+	async fn model_media(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: MediaRequest<'_>,
+	) -> Result<Vec<ContentPart>> {
 		if let Some(mut scratch) = self.0.scratch {
-			return aidash_application::execution::media::selected(&mut scratch, request).await;
+			return aidash_application::execution::media::selected(outside, &mut scratch, request)
+				.await;
 		}
 		self.0
 			.media_resolver

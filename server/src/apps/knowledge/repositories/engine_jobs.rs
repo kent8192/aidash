@@ -1176,7 +1176,7 @@ async fn execute(
 					};
 					parts
 						.get(*part)
-						.cloned()
+						.map(|value| (*value).to_owned())
 						.ok_or_else(|| Error::Conflict("offloaded range part changed".into()))
 				}
 				.await;

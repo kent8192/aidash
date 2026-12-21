@@ -28,12 +28,14 @@ fn record_id(run: Uuid) -> Uuid {
 }
 
 async fn acknowledge_runner(
+	outside: &mut aidash_application::OutsideTx,
 	transport: &dyn RunnerTransport,
 	operation: &str,
 	proof: Value,
 ) -> Result<()> {
 	let reply = transport
 		.request(
+			outside,
 			"POST",
 			&format!("/v1/operations/{operation}/ack"),
 			Some(&proof),
@@ -131,12 +133,16 @@ async fn receipt_ready(tx: &mut Transaction, record: &Record) -> Result<bool> {
 	Ok(status.as_deref() == Some("COMPLETED"))
 }
 
-async fn send_receipt(transport: &dyn RunnerTransport, record: &Record) -> Result<()> {
+async fn send_receipt(
+	outside: &mut aidash_application::OutsideTx,
+	transport: &dyn RunnerTransport,
+	record: &Record,
+) -> Result<()> {
 	let operation = record.data["operation_id"]
 		.as_str()
 		.ok_or(Error::Forbidden)?;
 	let digest = record.data["digest"].as_str().ok_or(Error::Forbidden)?;
-	acknowledge_runner(transport, operation, json!({"digest":digest})).await
+	acknowledge_runner(outside, transport, operation, json!({"digest":digest})).await
 }
 
 /// The admission port stages changes on a detached copy. Only a fresh
@@ -164,16 +170,21 @@ impl JournalSessions for Admission<'_> {
 				.into(),
 		}))
 	}
-	async fn stop(&mut self, session: Uuid) -> Result<bool> {
+	async fn stop(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		session: Uuid,
+	) -> Result<bool> {
 		match self.record.state.as_str() {
 			DISCARD_PENDING => {
-				finish_discard(self.transport, &mut self.record).await?;
+				finish_discard(outside, self.transport, &mut self.record).await?;
 				return Ok(true);
 			}
 			DISCARDED => return Ok(true),
 			_ => {}
 		}
 		stop_session(
+			outside,
 			self.transport,
 			&self.record,
 			session,
@@ -202,6 +213,7 @@ impl JournalSessions for Admission<'_> {
 }
 
 async fn stop_session(
+	outside: &mut aidash_application::OutsideTx,
 	transport: &dyn RunnerTransport,
 	record: &Record,
 	session: Uuid,
@@ -218,6 +230,7 @@ async fn stop_session(
 			.ok_or(Error::Forbidden)?;
 		let observed = transport
 			.request(
+				outside,
 				"POST",
 				&format!("/v1/operations/{operation}/cancel"),
 				Some(&json!({"digest":digest,"instance":instance})),
@@ -233,6 +246,7 @@ async fn stop_session(
 		.map(|instance| json!({"instance":instance}));
 	let stopped = transport
 		.request(
+			outside,
 			"POST",
 			&format!("/v1/sessions/{session}/stop"),
 			expected.as_ref(),
@@ -253,7 +267,7 @@ async fn stop_session(
 		{
 			proof["output_digest"] = json!(output_digest);
 		}
-		acknowledge_runner(transport, operation, proof).await?;
+		acknowledge_runner(outside, transport, operation, proof).await?;
 	}
 	Ok(true)
 }
@@ -375,13 +389,13 @@ pub(crate) async fn execute(
 		&& !scope.record.data["operation_id"].is_null()
 	{
 		let live = transport
-			.request("GET", &format!("/v1/sessions/{session}"), None)
+			.request(outside, "GET", &format!("/v1/sessions/{session}"), None)
 			.await?;
 		if live["live"] != true {
 			scope.record.data["fingerprint"] = json!("interpreter_lost_or_idle");
 		}
 	}
-	let opened = journal_query::open_session(&mut scope, &authority).await?;
+	let opened = journal_query::open_session(outside, &mut scope, &authority).await?;
 	let session = match opened {
 		OpenSession::Ready { session_id } | OpenSession::Reset { session_id } => session_id,
 	};
@@ -406,7 +420,7 @@ pub(crate) async fn execute(
 		if !ready {
 			return Err(Error::Conflict("JOURNAL_RECEIPT_PENDING".into()));
 		}
-		send_receipt(&transport, &expected).await?;
+		send_receipt(outside, &transport, &expected).await?;
 		scope.record.data["receipt_pending"] = json!(false);
 	}
 	let mut access = authorized(store, run).await?;
@@ -463,7 +477,7 @@ pub(crate) async fn execute(
 		seconds: profile.operation_seconds,
 		export: &export,
 	};
-	let mut observed = runner::submit(&transport, &cell).await?;
+	let mut observed = runner::submit(outside, &transport, &cell).await?;
 	let deadline = tokio::time::Instant::now()
 		+ std::time::Duration::from_secs(profile.maximum_seconds.saturating_add(90));
 	while matches!(
@@ -480,7 +494,7 @@ pub(crate) async fn execute(
 		}
 		tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 		observed = transport
-			.request("GET", &format!("/v1/operations/{operation}"), None)
+			.request(outside, "GET", &format!("/v1/operations/{operation}"), None)
 			.await?;
 	}
 	let output = match runner::output(&observed, text_limit) {
@@ -489,7 +503,7 @@ pub(crate) async fn execute(
 			if matches!(
 				observed["status"].as_str(),
 				Some("failed" | "cancelled" | "uncertain")
-			) && !reset_failed(store, run, &transport, &admitted).await?
+			) && !reset_failed(store, outside, run, &transport, &admitted).await?
 			{
 				// The kernel may still run. Fence the operation for
 				// reclamation and let the Run continue with a call error.
@@ -516,7 +530,7 @@ pub(crate) async fn execute(
 	};
 	if let Some(withdrawn) = withdrawn {
 		if discard_operation(store, run.id, &admitted, None).await? {
-			recover(store, &transport, record_id(run.id), run.id, false).await?;
+			recover(store, outside, &transport, record_id(run.id), run.id, false).await?;
 		}
 		return Err(withdrawn);
 	}
@@ -588,7 +602,11 @@ async fn discard_operation(
 	Ok(true)
 }
 
-async fn finish_discard(transport: &dyn RunnerTransport, record: &mut Record) -> Result<()> {
+async fn finish_discard(
+	outside: &mut aidash_application::OutsideTx,
+	transport: &dyn RunnerTransport,
+	record: &mut Record,
+) -> Result<()> {
 	let session = record.data["session_id"]
 		.as_str()
 		.and_then(|id| Uuid::parse_str(id).ok())
@@ -596,7 +614,7 @@ async fn finish_discard(transport: &dyn RunnerTransport, record: &mut Record) ->
 	record.data["runner_instance"]
 		.as_str()
 		.ok_or(Error::Forbidden)?;
-	if !stop_session(transport, record, session, true).await? {
+	if !stop_session(outside, transport, record, session, true).await? {
 		return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 	}
 	record.data["pending"] = json!(false);
@@ -609,6 +627,7 @@ async fn finish_discard(transport: &dyn RunnerTransport, record: &mut Record) ->
 /// does not confirm the stop.
 async fn reset_failed(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	run: &aidash_domain::Run,
 	transport: &dyn RunnerTransport,
 	admitted: &Record,
@@ -621,6 +640,7 @@ async fn reset_failed(
 	access.finish(Ok(())).await?;
 	let session = serde_json::from_value(expected.data["session_id"].clone())?;
 	if !stop_session(
+		outside,
 		transport,
 		&expected,
 		session,
@@ -643,7 +663,11 @@ async fn reset_failed(
 	Ok(true)
 }
 
-pub(crate) async fn acknowledge(store: &Store, run: &aidash_domain::Run) -> Result<()> {
+pub(crate) async fn acknowledge(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	run: &aidash_domain::Run,
+) -> Result<()> {
 	let mut access = authorized(store, run).await?;
 	let expected = core_records::get(&mut access, record_id(run.id), "journal_session").await?;
 	if expected.data["run"] != json!(run.id) {
@@ -654,7 +678,12 @@ pub(crate) async fn acknowledge(store: &Store, run: &aidash_domain::Run) -> Resu
 	if !ready {
 		return Ok(());
 	}
-	send_receipt(&crate::bootstrap::operation_runner(store)?, &expected).await?;
+	send_receipt(
+		outside,
+		&crate::bootstrap::operation_runner(store)?,
+		&expected,
+	)
+	.await?;
 	let mut access = authorized(store, run).await?;
 	let mut record = core_records::get(&mut access, expected.id, "journal_session").await?;
 	if unchanged(&record, &expected) && receipt_ready(access.tx.native_mut(), &record).await? {
@@ -704,7 +733,12 @@ pub(crate) async fn reap(store: &Store, cursor: &mut Uuid) -> Result<()> {
 				|| snapshot.state == DISCARD_PENDING
 				|| snapshot.data["receipt_pending"] == true
 			{
-				recover(store, &transport, snapshot.id, run, terminal).await?;
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async |outside| {
+						recover(store, outside, &transport, snapshot.id, run, terminal).await
+					},
+				))
+				.await?;
 			}
 			Ok(())
 		}
@@ -759,6 +793,7 @@ async fn cleanup_record(
 
 async fn recover(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	transport: &dyn RunnerTransport,
 	id: Uuid,
 	run: Uuid,
@@ -775,14 +810,15 @@ async fn recover(
 	};
 	let mut result = expected.clone();
 	if expected.state == DISCARD_PENDING {
-		finish_discard(transport, &mut result).await?;
+		finish_discard(outside, transport, &mut result).await?;
 	} else if !terminal {
-		send_receipt(transport, &expected).await?;
+		send_receipt(outside, transport, &expected).await?;
 		result.data["receipt_pending"] = json!(false);
 	} else if expected.state != DISCARDED {
 		if let Some(session) = expected.data["session_id"].as_str() {
 			let session = Uuid::parse_str(session).map_err(|_| Error::Forbidden)?;
 			if !stop_session(
+				outside,
 				transport,
 				&expected,
 				session,
@@ -858,15 +894,31 @@ mod tests {
 	#[tokio::test]
 	async fn absent_runner_operation_is_not_an_acknowledgement() {
 		let proof = json!({"digest":"intent"});
-		assert!(
-			acknowledge_runner(&Transport(json!({"status":"absent"})), "op", proof.clone())
-				.await
-				.is_err()
-		);
-		assert!(
-			acknowledge_runner(&Transport(json!({"acknowledged":true})), "op", proof)
-				.await
-				.is_ok()
-		);
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				assert!(
+					acknowledge_runner(
+						outside,
+						&Transport(json!({"status":"absent"})),
+						"op",
+						proof.clone(),
+					)
+					.await
+					.is_err()
+				);
+				assert!(
+					acknowledge_runner(
+						outside,
+						&Transport(json!({"acknowledged":true})),
+						"op",
+						proof,
+					)
+					.await
+					.is_ok()
+				);
+			},
+		))
+		.await;
 	}
 }

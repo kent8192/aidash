@@ -190,6 +190,7 @@ impl OperationReconciliationRepository for Repository {
 	}
 	async fn read_external_material(
 		&self,
+		_: &mut crate::OutsideTx,
 		_: &Snapshot,
 		_material: &crate::external_agent::ResolvedMaterial,
 		_offset: u64,

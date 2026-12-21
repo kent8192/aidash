@@ -5424,7 +5424,6 @@ impl Store {
 				"worker lease lost while recording tool result".into(),
 			));
 		}
-		let journal_query = result["contract"] == "aidash.journal.query/1";
 		if InvocationRecord::complete(tx.as_mut(), run.id, key, result, agent_refusal).await? {
 			event_records::append_run(
 				tx.as_mut(),
@@ -5445,10 +5444,18 @@ impl Store {
 			.await?;
 		}
 		tx.commit().await?;
-		if journal_query && let Err(error) = super::journal_query::acknowledge(self, run).await {
+		Ok(result.clone())
+	}
+	/// Send an eager Journal Query receipt acknowledgement outside any database transaction.
+	pub async fn acknowledge_journal_query(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+	) -> Result<()> {
+		if let Err(error) = super::journal_query::acknowledge(self, outside, run).await {
 			tracing::warn!(%error, run = %run.id, "Journal Query receipt remains pending");
 		}
-		Ok(result.clone())
+		Ok(())
 	}
 	/// Durable before provider I/O. Like other worker writes, a lost lease
 	/// cannot dispatch; this lease supersedes every attempt left dispatched.

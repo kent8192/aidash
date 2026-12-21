@@ -316,7 +316,13 @@ impl ToolOperations for Operations {
 	async fn binding_specifications(&self) -> Result<BTreeMap<String, ToolSpec>> {
 		panic!("unexpected tool effect: binding_specifications")
 	}
-	async fn conduct(&self, operation: &str, input: Value, key: &str) -> Result<Value> {
+	async fn conduct(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		operation: &str,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		self.record("conduct");
 		self.inputs.lock().unwrap().push((
 			key.to_owned(),

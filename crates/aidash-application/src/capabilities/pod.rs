@@ -848,7 +848,9 @@ pub async fn drive(
 		// active forever, so it ends with an unknown outcome.
 		Err(Error::Forbidden | Error::NotFound(_) | Error::Unauthorized) => {
 			if operation.input["background"] == true
-				&& let Some(reply) = repository.background_after_context_lost(&operation).await?
+				&& let Some(reply) = repository
+					.background_after_context_lost(outside, &operation)
+					.await?
 			{
 				if !matches!(reply.status.as_str(), "queued" | "running") {
 					let (state, result) = observe(&operation, &reply, now());

@@ -226,35 +226,42 @@ async fn handle_once(
 			}
 			Err(error) => return Err(error),
 		};
-		let value = crate::database::provider_io::run_owner(
-			crate::database::provider_io::run_root(async |outside| match next {
-				External::Replay(_) => unreachable!(),
-				External::Search { thread, query } => {
-					crate::apps::identity::repositories::remote_commands::search::thread_search(
-						outside, &saved, &f.store, thread, &query,
-					)
-					.await
-				}
-				External::Memory {
-					key,
-					query,
-					reflect,
-				} => {
-					crate::apps::knowledge::services::remote_memory::tools::recall(
-						&f.store,
-						outside,
-						&saved,
-						input.grant_id,
-						input.admission_id,
-						&key,
-						query,
-						reflect,
-					)
-					.await
-				}
-			}),
-		)
-		.await?;
+		let store = f.store.clone();
+		let grant_id = input.grant_id;
+		let admission_id = input.admission_id;
+		let (value, saved) =
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async move |outside| {
+					let value = match next {
+						External::Replay(_) => unreachable!(),
+						External::Search { thread, query } => Box::pin(
+							crate::apps::identity::repositories::remote_commands::search::thread_search(
+								outside, &saved, &store, thread, &query,
+							),
+						)
+						.await?,
+						External::Memory {
+							key,
+							query,
+							reflect,
+						} => Box::pin(
+							crate::apps::knowledge::services::remote_memory::tools::recall(
+								&store,
+								outside,
+								&saved,
+								grant_id,
+								admission_id,
+								&key,
+								query,
+								reflect,
+							),
+						)
+						.await?,
+					};
+					Ok::<_, crate::Error>((value, saved))
+				},
+			))
+			.await?;
 		let mut check = saved.open(&f.store, Uuid::nil()).await?;
 		let live = crate::authorization::remote::live(
 			check.access().ok_or(crate::Error::Forbidden)?,

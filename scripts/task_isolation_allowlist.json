@@ -1476,14 +1476,6 @@
     },
     {
       "path": "server/src/apps/execution/repositories/outages.rs",
-      "site": "impl PodAdmission for PodGates::ensure",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "server/src/apps/execution/repositories/outages.rs",
       "site": "impl RunProvider::note_throttle",
       "kind": "tx-owner",
       "count": 1,

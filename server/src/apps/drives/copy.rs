@@ -56,7 +56,13 @@ enum Admission {
 	Answer(Value),
 }
 
-pub(super) async fn copy(store: &Store, access: Access, run: &Run, input: Copy) -> Result<Value> {
+pub(super) async fn copy(
+	outside: &mut aidash_application::OutsideTx,
+	store: &Store,
+	access: Access,
+	run: &Run,
+	input: Copy,
+) -> Result<Value> {
 	let mut phases = Phases {
 		store,
 		access: Some(access),
@@ -64,7 +70,7 @@ pub(super) async fn copy(store: &Store, access: Access, run: &Run, input: Copy) 
 		input,
 		tenant: String::new(),
 	};
-	three_phases(&mut phases).await
+	three_phases(outside, &mut phases).await
 }
 
 /// The three phases of a copy, apart so their order can be checked without a
@@ -79,15 +85,27 @@ trait CopyPhases: Send {
 	/// Open the Drive file. Nothing has reached the destination yet.
 	async fn open(&mut self, admitted: &Self::Admitted) -> Result<Self::Reader>;
 	/// Phase 2, with no transaction open: stream the bytes.
-	async fn stream(&mut self, admitted: &Self::Admitted, reader: Self::Reader) -> Result<u64>;
+	async fn stream(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Self::Admitted,
+		reader: Self::Reader,
+	) -> Result<u64>;
 	/// Phase 3, in a second short transaction: admit the copy again and record
 	/// its result.
 	async fn complete(&mut self, admitted: &Self::Admitted, written: u64) -> Result<Value>;
 	/// Leave the destination empty.
-	async fn empty(&mut self, admitted: &Self::Admitted) -> Result<()>;
+	async fn empty(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Self::Admitted,
+	) -> Result<()>;
 }
 
-async fn three_phases<P: CopyPhases>(phases: &mut P) -> Result<Value> {
+async fn three_phases<P: CopyPhases>(
+	outside: &mut aidash_application::OutsideTx,
+	phases: &mut P,
+) -> Result<Value> {
 	let admitted = match phases.admit().await? {
 		Ok(admitted) => admitted,
 		Err(answer) => return Ok(answer),
@@ -98,7 +116,7 @@ async fn three_phases<P: CopyPhases>(phases: &mut P) -> Result<Value> {
 	let copied = match phases.open(&admitted).await {
 		Ok(reader) => {
 			began = true;
-			phases.stream(&admitted, reader).await
+			phases.stream(outside, &admitted, reader).await
 		}
 		Err(error) => Err(error),
 	};
@@ -116,7 +134,7 @@ async fn three_phases<P: CopyPhases>(phases: &mut P) -> Result<Value> {
 			Ok(value)
 		}
 		other if began => {
-			if let Err(error) = phases.empty(&admitted).await {
+			if let Err(error) = phases.empty(outside, &admitted).await {
 				tracing::warn!(%error, "a refused Drive copy could not be emptied");
 			}
 			other
@@ -160,12 +178,14 @@ impl CopyPhases for Phases<'_> {
 	}
 	async fn stream(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		admitted: &Box<Admitted>,
 		reader: aidash_application::ports::blob_store::BlobReader,
 	) -> Result<u64> {
 		let size = u64::try_from(admitted.entry.file.size)
 			.map_err(|_| Error::Conflict("OBJECT_INTEGRITY".into()))?;
 		files::write_stream(
+			outside,
 			&admitted.pod,
 			&self.run.id.to_string(),
 			&admitted.path,
@@ -187,8 +207,12 @@ impl CopyPhases for Phases<'_> {
 		)
 		.await
 	}
-	async fn empty(&mut self, admitted: &Box<Admitted>) -> Result<()> {
-		empty(admitted, self.run).await.map(|_| ())
+	async fn empty(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		admitted: &Box<Admitted>,
+	) -> Result<()> {
+		empty(outside, admitted, self.run).await.map(|_| ())
 	}
 }
 
@@ -216,8 +240,13 @@ async fn finish(
 
 /// Leave the destination empty, so a copy that was refused or failed after
 /// its bytes moved discloses nothing.
-async fn empty(copied: &Admitted, run: &Run) -> Result<u64> {
+async fn empty(
+	outside: &mut aidash_application::OutsideTx,
+	copied: &Admitted,
+	run: &Run,
+) -> Result<u64> {
 	files::write_stream(
+		outside,
 		&copied.pod,
 		&run.id.to_string(),
 		&copied.path,

@@ -38,7 +38,7 @@ pub async fn sweep(
 			.is_none_or(|retry_at| Instant::now() >= retry_at)
 	{
 		cursor.allocation_retry_at = None;
-		if let Err(error) = super::pod_usage::sweep(usage, &mut cursor.allocation).await {
+		if let Err(error) = super::pod_usage::sweep(outside, usage, &mut cursor.allocation).await {
 			tracing::warn!(%error, "allocation usage delivery pending");
 			cursor.allocation_retry_at = Some(Instant::now() + ALLOCATION_RETRY_INTERVAL);
 		}
@@ -61,12 +61,13 @@ pub async fn sweep(
 			tracing::warn!(%id,%error,"capability operation reconciliation pending");
 		}
 	}
-	if let Err(error) = acknowledge(repository, cursor).await {
+	if let Err(error) = acknowledge(outside, repository, cursor).await {
 		tracing::warn!(%error,"runner receipt acknowledgement pending");
 	}
 	Ok(())
 }
 pub async fn acknowledge(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationProcessingRepository,
 	cursor: &mut ReceiptCursor,
 ) -> Result<()> {
@@ -76,12 +77,16 @@ pub async fn acknowledge(
 	}
 	for receipt in rows {
 		cursor.operation = receipt.id;
-		let health = repository.runner_request("GET", "/v1/health", None).await?;
+		let health = repository
+			.runner_request(outside, "GET", "/v1/health", None)
+			.await?;
 		let lost = journal_lost(receipt.runner_instance.as_deref(), &health);
 		if receipt.external_agent {
 			if !lost {
 				let path = crate::external_agent::runner_acknowledgement(receipt.id);
-				let reply = repository.runner_request("POST", &path, None).await?;
+				let reply = repository
+					.runner_request(outside, "POST", &path, None)
+					.await?;
 				if reply["acknowledged"] == true {
 					repository.mark_acknowledged(receipt.id).await?;
 				}
@@ -96,7 +101,7 @@ pub async fn acknowledge(
 			// output proof, so the Runner's own outcome selects the protocol.
 			let path = format!("/v1/operations/{}/ack", receipt.id);
 			if repository
-				.runner_request("POST", &path, Some(ack.clone()))
+				.runner_request(outside, "POST", &path, Some(ack.clone()))
 				.await
 				.is_ok()
 			{
@@ -104,7 +109,12 @@ pub async fn acknowledge(
 				continue;
 			}
 			let Ok(observed) = repository
-				.runner_request("GET", &format!("/v1/operations/{}", receipt.id), None)
+				.runner_request(
+					outside,
+					"GET",
+					&format!("/v1/operations/{}", receipt.id),
+					None,
+				)
 				.await
 			else {
 				continue;
@@ -123,13 +133,14 @@ pub async fn acknowledge(
 			if lost {
 				continue;
 			}
-			match super::stopped_logs::adopt(repository, &receipt).await {
+			match super::stopped_logs::adopt(outside, repository, &receipt).await {
 				Ok(Some(proof)) => ack["output_digest"] = json!(proof),
 				Ok(None) => {
 					// This request only harvests, and deliberately cannot drain a
 					// newly recovered snapshot before server adoption.
 					let _ = repository
 						.runner_request(
+							outside,
 							"POST",
 							&format!("/v1/operations/{}/ack", receipt.id),
 							Some(ack),
@@ -146,6 +157,7 @@ pub async fn acknowledge(
 		if !lost {
 			let response = repository
 				.runner_request(
+					outside,
 					"POST",
 					&format!("/v1/operations/{}/ack", receipt.id),
 					Some(ack.clone()),
@@ -164,7 +176,9 @@ pub async fn acknowledge(
 				{
 					continue;
 				}
-				let health = repository.runner_request("GET", "/v1/health", None).await?;
+				let health = repository
+					.runner_request(outside, "GET", "/v1/health", None)
+					.await?;
 				if health["instance"].as_str() != receipt.runner_instance.as_deref() {
 					continue;
 				}

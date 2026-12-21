@@ -633,13 +633,19 @@ pub(crate) async fn allocation(
 	};
 	authorize_generation(f, &identity, id, generation).await?;
 	let runner = crate::bootstrap::operation_runner(&f.store)?;
-	let value = runner
-		.request(
-			"POST",
-			"/v2/pods/health",
-			Some(&json!({"scratch_space_id": id})),
-		)
-		.await;
+	let value = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			runner
+				.request(
+					outside,
+					"POST",
+					"/v2/pods/health",
+					Some(&json!({"scratch_space_id": id})),
+				)
+				.await
+		},
+	))
+	.await;
 	authorize_generation(f, &identity, id, generation).await?;
 	Ok(serde_json::from_value(value?)?)
 }
@@ -725,13 +731,19 @@ async fn send_system_reset(store: &crate::store::Store, id: Uuid, pod_uid: Uuid)
 	use aidash_application::ports::capabilities::runner::RunnerTransport;
 
 	let runner = crate::bootstrap::operation_runner(store)?;
-	let receipt = runner
-		.request(
-			"POST",
-			"/v2/pods/request-system-reset",
-			Some(&json!({"scratch_space_id": id, "pod_uid": pod_uid})),
-		)
-		.await?;
+	let receipt = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			runner
+				.request(
+					outside,
+					"POST",
+					"/v2/pods/request-system-reset",
+					Some(&json!({"scratch_space_id": id, "pod_uid": pod_uid})),
+				)
+				.await
+		},
+	))
+	.await?;
 	if receipt["sent"] != true {
 		return Err(Error::Conflict("System reset was not acknowledged".into()));
 	}

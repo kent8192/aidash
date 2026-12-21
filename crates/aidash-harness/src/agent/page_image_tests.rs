@@ -495,7 +495,11 @@ impl ExecutionAuthority for HarnessBackend {
 	) -> Result<bool> {
 		Ok(true)
 	}
-	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>> {
+	async fn model_media(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		request: MediaRequest<'_>,
+	) -> Result<Vec<ContentPart>> {
 		let mut parts = Vec::new();
 		for selection in request.selections() {
 			let label = match selection {

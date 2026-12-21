@@ -64,7 +64,14 @@ pub async fn allocations(
 			}
 			let runner = crate::bootstrap::operation_runner(store)?;
 			Ok(serde_json::from_value(
-				runner.request("GET", "/v2/allocations", None).await?,
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async |outside| {
+						runner
+							.request(outside, "GET", "/v2/allocations", None)
+							.await
+					},
+				))
+				.await?,
 			)?)
 		}
 		.await,

@@ -349,7 +349,13 @@ async fn cloud_chat_accepts_the_full_raw_media_allowance_after_base64_encoding()
 	let size = request.input_body().to_string().len();
 	assert!(size > REQUEST_LIMIT && size < CHAT_REQUEST_LIMIT);
 	assert_eq!(
-		provider.infer(request, &NoProgress).await.unwrap().text,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request, &NoProgress).await
+		))
+		.await
+		.unwrap()
+		.text,
 		"ok"
 	);
 	// The ZDR list may already be cached for this Tenant by another test.
@@ -376,8 +382,11 @@ async fn transient_signing_failure_is_external_and_recovers_before_any_broker_ca
 	)
 	.unwrap();
 	c.signer.unavailable.store(true, Ordering::SeqCst);
-	let error = provider
-		.infer(Cloud::request(), &NoProgress)
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await,
+		))
 		.await
 		.unwrap_err();
 	assert!(matches!(error, aidash_application::Error::Upstream(_)));
@@ -387,11 +396,13 @@ async fn transient_signing_failure_is_external_and_recovers_before_any_broker_ca
 	assert_eq!(c.fixture.source.reads.load(Ordering::SeqCst), 0);
 	c.signer.unavailable.store(false, Ordering::SeqCst);
 	assert_eq!(
-		provider
-			.infer(Cloud::request(), &NoProgress)
-			.await
-			.unwrap()
-			.text,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await
+		))
+		.await
+		.unwrap()
+		.text,
 		"ok"
 	);
 	assert_eq!(c.signer.claims.lock().unwrap().len(), 2);
@@ -410,11 +421,13 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 	)
 	.unwrap();
 	assert_eq!(
-		provider
-			.infer(Cloud::request(), &NoProgress)
-			.await
-			.unwrap()
-			.text,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await
+		))
+		.await
+		.unwrap()
+		.text,
 		"ok"
 	);
 	let mut config = c.config();
@@ -440,28 +453,42 @@ async fn cloud_mint_routes_chat_media_discovery_embeddings_and_early_streaming()
 			bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
 		});
 	assert_eq!(
-		provider.infer(request, &NoProgress).await.unwrap().text,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request, &NoProgress).await
+		))
+		.await
+		.unwrap()
+		.text,
 		"ok"
 	);
-	let embedding = aidash_integrations::semantic::embed(
-		c.access.as_ref(),
-		&c.context,
-		&clients(client.clone()),
-		&aidash_domain::semantic::EmbeddingConfig {
-			provider: "openrouter".into(),
-			endpoint: Provider::Openrouter.base_url().into(),
-			provider_credential: Some("openrouter".into()),
-			model: "author/model".into(),
-			model_version: "1".into(),
-			dimensions: 2,
-			inputs: [aidash_domain::semantic::EmbeddingInputKind::Text]
-				.into_iter()
-				.collect(),
-		},
-		"test",
-	)
-	.await
-	.unwrap();
+	let embedding =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				aidash_integrations::semantic::embed(
+					outside,
+					c.access.as_ref(),
+					&c.context,
+					&clients(client.clone()),
+					&aidash_domain::semantic::EmbeddingConfig {
+						provider: "openrouter".into(),
+						endpoint: Provider::Openrouter.base_url().into(),
+						provider_credential: Some("openrouter".into()),
+						model: "author/model".into(),
+						model_version: "1".into(),
+						dimensions: 2,
+						inputs: [aidash_domain::semantic::EmbeddingInputKind::Text]
+							.into_iter()
+							.collect(),
+					},
+					"test",
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
 	assert_eq!(embedding.vector, vec![1.0, 0.0]);
 	let access =
 		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
@@ -713,7 +740,13 @@ async fn expired_capability_is_non_retryable_without_remint_or_key_read() {
 	.unwrap();
 	let mut request = Cloud::request();
 	request.instructions = CANARY.into();
-	let error = provider.infer(request, &NoProgress).await.unwrap_err();
+	let error =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, request, &NoProgress).await,
+		))
+		.await
+		.unwrap_err();
 	assert!(matches!(error, aidash_application::Error::Invalid(_)));
 	assert!(error.to_string().contains("capability_expired"));
 	assert!(!error.to_string().contains(CANARY));
@@ -950,11 +983,13 @@ async fn runless_memory_inference_mints_exact_purposes_and_rebinds_per_call() {
 		)
 		.unwrap();
 		assert_eq!(
-			provider
-				.infer(Cloud::request(), &NoProgress)
-				.await
-				.unwrap()
-				.text,
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await
+			))
+			.await
+			.unwrap()
+			.text,
 			"ok"
 		);
 		let claim = c.signer.claims.lock().unwrap().last().unwrap().clone();
@@ -986,13 +1021,20 @@ async fn runless_memory_inference_mints_exact_purposes_and_rebinds_per_call() {
 			.into_iter()
 			.collect(),
 	};
-	aidash_integrations::semantic::embed(
-		c.access.as_ref(),
-		&context,
-		&clients(reqwest::Client::new()),
-		&config,
-		"test",
-	)
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			aidash_integrations::semantic::embed(
+				outside,
+				c.access.as_ref(),
+				&context,
+				&clients(reqwest::Client::new()),
+				&config,
+				"test",
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	let claim = c.signer.claims.lock().unwrap().last().unwrap().clone();
@@ -1019,11 +1061,13 @@ async fn keyless_configurations_stay_direct_and_send_no_key() {
 	)
 	.unwrap();
 	assert_eq!(
-		provider
-			.infer(Cloud::request(), &NoProgress)
-			.await
-			.unwrap()
-			.text,
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| provider.infer(outside, Cloud::request(), &NoProgress).await
+		))
+		.await
+		.unwrap()
+		.text,
 		"ok"
 	);
 	let bearers = c.fixture.provider.bearer.lock().unwrap().clone();

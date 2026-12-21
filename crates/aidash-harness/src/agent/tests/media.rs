@@ -120,30 +120,38 @@ async fn prepare_media(
 	selections: &[ModelMedia],
 	backend: Backend,
 ) -> Result<(ModelRequest, media_history::Replay)> {
-	let mut batch = resolve_model_input_media(
-		&backend,
-		Some(&backend),
-		selections,
-		&[],
-		model.context_window,
-		model,
-	)
-	.await?;
-	let mut request = ModelRequest {
-		context: ModelContext::Native(native_context(context, &Value::Null)),
-		..Default::default()
-	};
-	let pending = media_history::bind_new(context, selections, &mut batch, &mut request);
-	let replay = media_history::replay(
-		context,
-		Some(&backend),
-		model,
-		&pending,
-		model.context_window,
-		&mut request,
-	)
-	.await?;
-	Ok((request, replay))
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			let mut batch = resolve_model_input_media(
+				outside,
+				&backend,
+				Some(&backend),
+				selections,
+				&[],
+				model.context_window,
+				model,
+			)
+			.await?;
+			let mut request = ModelRequest {
+				context: ModelContext::Native(native_context(context, &Value::Null)),
+				..Default::default()
+			};
+			let pending = media_history::bind_new(context, selections, &mut batch, &mut request);
+			let replay = media_history::replay(
+				outside,
+				context,
+				Some(&backend),
+				model,
+				&pending,
+				model.context_window,
+				&mut request,
+			)
+			.await?;
+			Ok((request, replay))
+		},
+	))
+	.await
 }
 
 fn after_read<'a>(body: &'a Value, id: &str) -> &'a [Value] {
@@ -235,7 +243,12 @@ pub(super) enum Scratch {
 
 #[async_trait]
 impl aidash_application::ports::execution::media::SelectedMediaScope for Scratch {
-	async fn scratch_snapshot(&mut self, path: &str, _: u64) -> Result<(String, Vec<u8>)> {
+	async fn scratch_snapshot(
+		&mut self,
+		_outside: &mut aidash_application::OutsideTx,
+		path: &str,
+		_: u64,
+	) -> Result<(String, Vec<u8>)> {
 		assert_eq!(path, "plot.png");
 		let Scratch::Version(version) = self else {
 			return Err(Error::Conflict("FILE_CHANGED".into()));
@@ -674,16 +687,24 @@ async fn cache_image_pilot_compacts_pages_keeps_notes_and_rechecks_the_original_
 		context: ModelContext::Native(native_context(&context, &Value::Null)),
 		..Default::default()
 	};
-	let replay = media_history::replay(
-		&context,
-		Some(&backend),
-		&small,
-		&Default::default(),
-		small.context_window,
-		&mut request,
-	)
-	.await
-	.unwrap();
+	let replay =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				media_history::replay(
+					outside,
+					&context,
+					Some(&backend),
+					&small,
+					&Default::default(),
+					small.context_window,
+					&mut request,
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
 	assert!(media_history::accepted_page_images(&request).is_empty());
 	assert!(replay.state.left_out_through.is_some());
 	context.media_replay = replay.state;
@@ -739,16 +760,24 @@ async fn a_missing_image_source_changes_the_authorization_boundary() {
 		..Default::default()
 	};
 	let route = model();
-	let report = media_history::replay(
-		&context,
-		Some(&backend),
-		&route,
-		&Default::default(),
-		route.context_window,
-		&mut request,
-	)
-	.await
-	.unwrap();
+	let report =
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				media_history::replay(
+					outside,
+					&context,
+					Some(&backend),
+					&route,
+					&Default::default(),
+					route.context_window,
+					&mut request,
+				)
+				.await
+			},
+		))
+		.await
+		.unwrap();
 	assert!(!request.input_body().to_string().contains("base64,"));
 	assert_eq!(report.omissions.unavailable.len(), 1);
 	assert!(report.omissions.unsupported.is_empty());

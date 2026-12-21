@@ -259,9 +259,10 @@ async fn browse_inner(
 		&& let Ok(runner) = crate::bootstrap::operation_runner(&f.store)
 	{
 		use futures_util::{StreamExt, TryStreamExt, stream};
+		let runner = std::sync::Arc::new(runner);
 		// Limit the total measurement, including all batches of Spaces.
 		let usage = stream::iter(spaces.into_iter().map(|space| {
-			let runner = runner.clone();
+			let runner = std::sync::Arc::clone(&runner);
 			async move {
 				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
 					async |outside| runner.scratch_bytes(outside, space).await,

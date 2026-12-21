@@ -33,6 +33,7 @@ pub trait SelectedMediaScope: Send {
 	/// Return the verified digest and bytes of a single complete snapshot.
 	async fn scratch_snapshot(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		_path: &str,
 		_max_bytes: u64,
 	) -> Result<(String, Vec<u8>)> {

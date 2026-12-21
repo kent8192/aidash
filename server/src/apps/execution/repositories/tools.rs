@@ -216,7 +216,13 @@ impl ToolOperations for Operations {
 		.map_err(Into::into)
 	}
 
-	async fn conduct(&self, op: &str, input: Value, key: &str) -> Result<Value> {
+	async fn conduct(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		op: &str,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		let home = &self.0.home;
 		if !home.local() {
 			match op {
@@ -241,7 +247,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.or(home.receiver.as_ref())
 			.ok_or(aidash_application::Error::Forbidden)?
-			.conduct_from_tool(&home.federation, &self.0.run, op, input, key)
+			.conduct_from_tool(outside, &home.federation, &self.0.run, op, input, key)
 			.await
 			.map_err(operation_error)
 	}
@@ -514,7 +520,11 @@ impl ToolOperations for Operations {
 			}}),
 		)
 	}
-	async fn attachment_copy(&self, input: Value) -> Result<Value> {
+	async fn attachment_copy(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		input: Value,
+	) -> Result<Value> {
 		if !self.0.run.is_local(self.0.store.deployment.as_str()) {
 			// The receiving Node's readers cannot inherit the Home's authority.
 			return Ok(aidash_application::scratch::copy_would_disclose());
@@ -526,7 +536,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		authority
-			.copy_thread_attachment(&self.0.store, &self.0.run, &self.0.home, input)
+			.copy_thread_attachment(outside, &self.0.store, &self.0.run, &self.0.home, input)
 			.await
 			.map_err(|error| match error {
 				crate::Error::Forbidden => error.into(),

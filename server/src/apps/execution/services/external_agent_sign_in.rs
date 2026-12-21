@@ -97,15 +97,16 @@ async fn fetch_challenge(
 ) -> Result<Challenge> {
 	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
 	let path = format!("{JOBS_PATH}/{}/auth", facts.external_agent_job);
-	let raw = runner
-		.request("GET", &path, None)
-		.await
-		.map_err(|error| match error {
-			aidash_application::Error::Conflict(_) => {
-				Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
-			}
-			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
-		})?;
+	let raw = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| runner.request(outside, "GET", &path, None).await,
+	))
+	.await
+	.map_err(|error| match error {
+		aidash_application::Error::Conflict(_) => {
+			Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
+		}
+		_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
+	})?;
 	let challenge: Challenge = serde_json::from_value(raw)
 		.map_err(|_| Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()))?;
 	validate_challenge(facts.harness, &challenge)
@@ -134,16 +135,17 @@ pub(crate) async fn deliver_callback(
 	let runner = crate::bootstrap::operation_runner(&runtime.store)?;
 	let path = format!("{JOBS_PATH}/{}/auth/callback", facts.external_agent_job);
 	let body = json!({ "callback_url": input.callback_url });
-	runner
-		.request("POST", &path, Some(&body))
-		.await
-		.map_err(|error| match error {
-			aidash_application::Error::Invalid(message) => Error::Invalid(message),
-			aidash_application::Error::Conflict(_) => {
-				Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
-			}
-			_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
-		})?;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| runner.request(outside, "POST", &path, Some(&body)).await,
+	))
+	.await
+	.map_err(|error| match error {
+		aidash_application::Error::Invalid(message) => Error::Invalid(message),
+		aidash_application::Error::Conflict(_) => {
+			Error::Conflict("EXTERNAL_AGENT_SIGN_IN_ALREADY_DELIVERED".into())
+		}
+		_ => Error::Conflict("EXTERNAL_AGENT_SIGN_IN_UNAVAILABLE".into()),
+	})?;
 	Ok(CallbackAccepted { accepted: true })
 }
 

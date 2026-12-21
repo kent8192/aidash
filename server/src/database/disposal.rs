@@ -217,7 +217,7 @@ fn update_flag(map: &HashMap<BackendKey, Entry>) {
 	HAS_IN_FLIGHT.store(!map.is_empty(), Ordering::Release);
 }
 
-pub(super) async fn run_owner<T>(work: impl Future<Output = T>) -> T {
+pub(crate) async fn run_owner<T>(work: impl Future<Output = T>) -> T {
 	if ACTIVE_OWNER.try_with(|_| ()).is_ok() {
 		return work.await;
 	}

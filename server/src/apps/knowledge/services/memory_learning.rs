@@ -358,16 +358,20 @@ async fn current_payer(
 				..Context::default()
 			};
 			for model in &models {
-				if !matches!(
-					aidash_integrations::openrouter::structured_output_available(
-						&store.provider_clients,
-						&provider_access,
-						&context,
-						&model.model_id,
-					)
-					.await,
-					Ok(true)
-				) {
+				let available = crate::database::provider_io::run_owner(
+					crate::database::provider_io::run_root(async |outside| {
+						aidash_integrations::openrouter::structured_output_available(
+							outside,
+							&store.provider_clients,
+							&provider_access,
+							&context,
+							&model.model_id,
+						)
+						.await
+					}),
+				)
+				.await;
+				if !matches!(available, Ok(true)) {
 					return Ok(None);
 				}
 			}

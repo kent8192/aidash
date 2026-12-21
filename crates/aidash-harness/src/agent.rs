@@ -683,6 +683,7 @@ impl<'a> Executor<'a> {
 		// interrupts a batch, as it never interrupts a sequential call, so no
 		// accepted input sequence can supersede this wait.
 		let mut finished = Vec::with_capacity(remaining);
+		let mut journal_query_ack = false;
 		while remaining > 0 {
 			let item = tokio::select! {
 				biased;
@@ -730,10 +731,18 @@ impl<'a> Executor<'a> {
 				}
 				Err(error) => Err(error),
 			};
+			if let Ok((_, ref output, _)) = result
+				&& output["contract"] == "aidash.journal.query/1"
+			{
+				journal_query_ack = true;
+			}
 			let _ = ack_tx.send(());
 			finished.push(result);
 		}
 		let _ = group.join_all_ordered().await;
+		if journal_query_ack {
+			store.acknowledge_journal_query(outside, run).await?;
+		}
 		// Every call has finished or failed. Honor the longest delay requested by
 		// any sibling; all their delivery outcomes have already been journaled.
 		let mut retry: Option<(String, u32, Option<std::time::Duration>)> = None;
@@ -2559,6 +2568,7 @@ impl<'a> Executor<'a> {
 					}
 				}
 				let mut media = Box::pin(resolve_model_input_media(
+					outside,
 					self.environment,
 					guard,
 					if run_message_catchup {
@@ -2927,6 +2937,7 @@ impl<'a> Executor<'a> {
 				let replay_headroom = window.saturating_sub(request.estimated_total_tokens());
 				let isolated_replay = isolated.then(|| context.isolated_for_independent_reading());
 				let media_replay = Box::pin(media_history::replay(
+					outside,
 					isolated_replay.as_ref().unwrap_or(&context),
 					guard,
 					&model_cfg,
@@ -3175,12 +3186,12 @@ impl<'a> Executor<'a> {
 						again.content_parts.clear();
 						again.media_anchors.clear();
 						let mut refreshed = Box::pin(resolve_model_input_media(
-							self.environment, guard, if run_message_catchup { &[] } else { &selected_media },
+							outside, self.environment, guard, if run_message_catchup { &[] } else { &selected_media },
 							&new_messages, media_headroom, &model_cfg,
 						)).await?;
 						let anchors = media_history::bind_new(&mut context, &selected_media, &mut refreshed, &mut again);
 						media_replay = Box::pin(media_history::replay(
-							isolated_replay.as_ref().unwrap_or(&context), guard, &model_cfg,
+							outside, isolated_replay.as_ref().unwrap_or(&context), guard, &model_cfg,
 							&anchors, replay_headroom, &mut again,
 						)).await?;
 						if again.inference_digest() != original {
@@ -3952,7 +3963,7 @@ connection: None,
 								return Ok(());
 							}
 						}
-						let evidence = Box::pin(self.environment.goal_evidence(run, judged_goal.as_deref(), &answer.attachments)).await?;
+						let evidence = Box::pin(self.environment.goal_evidence(outside, run, judged_goal.as_deref(), &answer.attachments)).await?;
 						// The harness's own status comes first. A publish that failed
 						// and was never retried to the same destination ends the Task
 						// as failed, whether the Agent declared nothing or `could_not`.
@@ -4562,7 +4573,7 @@ connection: None,
 							)
 							.await;
 					};
-					let mut parts = tool_step!(*call, Box::pin(guard.model_media(MediaRequest::Selected(&selections))), unfinished_key);
+					let mut parts = tool_step!(*call, Box::pin(guard.model_media(outside, MediaRequest::Selected(&selections))), unfinished_key);
 					// Headroom checks the Run's admitted Sources, including private
 					// References. A withdrawn Source still stops the Run.
 					let headroom = self.environment.run_request_headroom(run).await?;
@@ -4570,7 +4581,7 @@ connection: None,
 					let model = run_model_config(run,model_entry.config)?;
 					if let Some(adjusted) = aidash_application::execution::media::route_selected_renditions(&model, &selections, &parts)
 						&& adjusted != selections {
-						parts = tool_step!(*call, Box::pin(guard.model_media(MediaRequest::Selected(&adjusted))), unfinished_key);
+						parts = tool_step!(*call, Box::pin(guard.model_media(outside, MediaRequest::Selected(&adjusted))), unfinished_key);
 						selections = adjusted;
 					}
 					anchor = selections.last().cloned().map(|selection| {
@@ -4598,7 +4609,11 @@ connection: None,
 						)
 					});
                 let output = if !reraised && invocation.status != "COMPLETED" && run.state.tool()?.connection.as_ref().is_none_or(|state|state.cause.is_none()) {
-                    store.finish_tool_result(run, token, &key, &output, fixable).await?
+                    let saved = store.finish_tool_result(run, token, &key, &output, fixable).await?;
+                    if saved["contract"] == "aidash.journal.query/1" {
+                        store.acknowledge_journal_query(outside, run).await?;
+                    }
+                    saved
                 } else { output };
                 let Some(output) = tool_step!(*call, self.connection_result(
 					run, token, connections::RefusedCall { call, tool: tool.as_ref(), guard, key: &key }, output,
@@ -5556,6 +5571,7 @@ async fn prepare_tool_result(
 	})
 }
 async fn resolve_model_input_media(
+	outside: &mut aidash_application::OutsideTx,
 	environment: &dyn ExecutionEnvironment,
 	guard: Option<&dyn ExecutionAuthority>,
 	selections: &[ModelMedia],
@@ -5568,7 +5584,7 @@ async fn resolve_model_input_media(
 	} else {
 		guard
 			.ok_or(Error::Forbidden)?
-			.model_media(MediaRequest::Selected(selections))
+			.model_media(outside, MediaRequest::Selected(selections))
 			.await?
 	};
 	let has_human_media = environment

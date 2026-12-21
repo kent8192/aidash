@@ -5,11 +5,17 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 pub(super) async fn adopt(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationProcessingRepository,
 	receipt: &Receipt,
 ) -> Result<Option<String>> {
 	let observed = repository
-		.runner_request("GET", &format!("/v1/operations/{}", receipt.id), None)
+		.runner_request(
+			outside,
+			"GET",
+			&format!("/v1/operations/{}", receipt.id),
+			None,
+		)
 		.await?;
 	if observed["operation_id"] != json!(receipt.id)
 		|| observed["digest"] != receipt.digest
@@ -26,7 +32,9 @@ pub(super) async fn adopt(
 			.as_str()
 			.ok_or(Error::Forbidden)?;
 		let output = if observed["output_discarded"] == true {
-			let health = repository.runner_request("GET", "/v1/health", None).await?;
+			let health = repository
+				.runner_request(outside, "GET", "/v1/health", None)
+				.await?;
 			if health["instance"] != instance {
 				return Err(Error::Forbidden);
 			}
@@ -82,7 +90,9 @@ pub(super) async fn adopt(
 		displays.push(json!({"file_id":id,"path":format!("display-{}-{index}.png", receipt.id),"digest":digest,"size":bytes.len(),
 			"media_type":"image/png","scope":"working","provenance":{"kind":"stopped_operation","operation_id":receipt.id}}));
 	}
-	let health = repository.runner_request("GET", "/v1/health", None).await?;
+	let health = repository
+		.runner_request(outside, "GET", "/v1/health", None)
+		.await?;
 	if health["instance"] != instance {
 		return Err(Error::Forbidden);
 	}

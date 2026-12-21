@@ -190,10 +190,14 @@ impl super::StepAuthority {
 			let mut access = self.0.access.write().await;
 			super::refresh_access_for_run(&mut access, &f.store, run).await?;
 		}
-		let result = self
-			.0
-			.conduct_from_tool(f, run, operation, input, key)
-			.await;
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				self.0
+					.conduct_from_tool(outside, f, run, operation, input, key)
+					.await
+			}),
+		)
+		.await;
 		let mut access = self.0.access.write().await;
 		if access.tx.is_active() {
 			access.suspend().await?;
@@ -223,10 +227,14 @@ impl super::StepAuthority {
 			let mut access = self.0.access.write().await;
 			super::refresh_access_for_run(&mut access, &f.store, run).await?;
 		}
-		let result = self
-			.0
-			.conduct_from_tool(f, run, operation, input, key)
-			.await;
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				self.0
+					.conduct_from_tool(outside, f, run, operation, input, key)
+					.await
+			}),
+		)
+		.await;
 		let mut access = self.0.access.write().await;
 		if access.tx.is_active() {
 			access.suspend().await?;
@@ -291,16 +299,21 @@ impl super::StepAuthority {
 			let mut access = self.0.access.write().await;
 			super::refresh_access_for_run(&mut access, &f.store, run).await?;
 		}
-		let result = self
-			.0
-			.conduct_from_tool(
-				f,
-				run,
-				"team_stop",
-				serde_json::json!({"reason":reason}),
-				key,
-			)
-			.await;
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				self.0
+					.conduct_from_tool(
+						outside,
+						f,
+						run,
+						"team_stop",
+						serde_json::json!({"reason":reason}),
+						key,
+					)
+					.await
+			}),
+		)
+		.await;
 		let mut access = self.0.access.write().await;
 		if access.tx.is_active() {
 			access.suspend().await?;

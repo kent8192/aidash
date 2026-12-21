@@ -186,13 +186,12 @@ pub(crate) async fn poll(store: &Store) -> Result<()> {
 	// establish a claim while this request is in flight. Never infer absence
 	// for that new claim from this request's older inventory.
 	let (pods, layers) = candidates(store).await?;
-	let reply = crate::bootstrap::operation_runner(store)?
-		.request(
-			"GET",
-			&format!("/v3/task-pods/observations?boot={boot}&after={after}"),
-			None,
-		)
-		.await?;
+	let runner = crate::bootstrap::operation_runner(store)?;
+	let path = format!("/v3/task-pods/observations?boot={boot}&after={after}");
+	let reply = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| runner.request(outside, "GET", &path, None).await,
+	))
+	.await?;
 	let poll: Poll = serde_json::from_value(reply)?;
 	let (Some(observed_at), Some(settled_at)) = (
 		DateTime::<Utc>::from_timestamp(poll.observed_at, 0),

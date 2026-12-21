@@ -109,32 +109,176 @@ struct NativeRetrievalPhases<'a> {
 	saved: &'a crate::apps::knowledge::services::native_memory::SavedLease,
 }
 
+struct NativeRetrievalPhase<'a> {
+	store: &'a Store,
+	saved: &'a crate::apps::knowledge::services::native_memory::SavedLease,
+	lease: Lease<'static>,
+}
+
+impl aidash_application::ports::authorization::visibility::RowOutcome for NativeRetrievalPhase<'_> {
+	fn begin_row(&mut self) {
+		self.lease.begin_row();
+	}
+	fn row_silence(&self) -> Option<String> {
+		self.lease.row_silence()
+	}
+	fn take_row_silence(&mut self) -> Option<String> {
+		self.lease.take_row_silence()
+	}
+}
+
+#[async_trait::async_trait]
+impl aidash_application::ports::semantic::retrieval::SemanticRetrievalSession
+	for NativeRetrievalPhase<'_>
+{
+	async fn thread(&mut self, thread: Uuid, action: &str) -> aidash_application::Result<()> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.thread(thread, action)
+			.await
+	}
+	async fn index(
+		&mut self,
+		thread: Uuid,
+	) -> aidash_application::Result<aidash_domain::semantic::mutations::Index> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.index(thread)
+			.await
+	}
+	async fn configured(
+		&mut self,
+		thread: Uuid,
+	) -> aidash_application::Result<Option<aidash_domain::semantic::mutations::Index>> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.configured(thread)
+			.await
+	}
+	async fn candidates(
+		&mut self,
+		thread: Uuid,
+	) -> aidash_application::Result<Vec<aidash_domain::semantic::mutations::Entry>> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.candidates(thread)
+			.await
+	}
+	async fn permits(
+		&mut self,
+		entry: &aidash_domain::semantic::mutations::Entry,
+		action: &str,
+	) -> aidash_application::Result<bool> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.permits(entry, action)
+			.await
+	}
+	async fn source(
+		&mut self,
+		thread: Uuid,
+		source: &aidash_domain::semantic::Source,
+	) -> aidash_application::Result<Option<String>> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.source(thread, source)
+			.await
+	}
+	async fn image_pointer(
+		&mut self,
+		thread: Uuid,
+		source: &aidash_domain::semantic::Source,
+	) -> aidash_application::Result<Option<serde_json::Value>> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.image_pointer(thread, source)
+			.await
+	}
+	async fn attachment_seen(
+		&mut self,
+		query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
+	) -> aidash_application::Result<bool> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.attachment_seen(query)
+			.await
+	}
+	async fn query_attachment(
+		&mut self,
+		thread: Uuid,
+		query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
+		max_bytes: usize,
+	) -> aidash_application::Result<aidash_application::ports::semantic::IndexImage> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.query_attachment(thread, query, max_bytes)
+			.await
+	}
+	async fn prepare_embed_image(
+		&mut self,
+		thread: Uuid,
+		config: &aidash_domain::semantic::EmbeddingConfig,
+		image: &aidash_application::ports::semantic::IndexImage,
+		run: Option<Uuid>,
+	) -> aidash_application::Result<
+		Box<dyn aidash_application::ports::semantic::embedding::PendingEmbedding>,
+	> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.prepare_embed_image(thread, config, image, run)
+			.await
+	}
+	async fn digest(&mut self, point: Uuid) -> aidash_application::Result<String> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.digest(point)
+			.await
+	}
+	async fn prepare_embed(
+		&mut self,
+		thread: Uuid,
+		config: &aidash_domain::semantic::EmbeddingConfig,
+		text: &str,
+		run: Option<Uuid>,
+	) -> aidash_application::Result<
+		Box<dyn aidash_application::ports::semantic::embedding::PendingEmbedding>,
+	> {
+		crate::bootstrap::semantic_retrieval_scope(self.store, &mut self.lease)
+			.prepare_embed(thread, config, text, run)
+			.await
+	}
+}
+
+#[async_trait::async_trait]
+impl aidash_application::ports::semantic::retrieval::SemanticRetrievalPhase
+	for NativeRetrievalPhase<'_>
+{
+	async fn commit(mut self: Box<Self>) -> aidash_application::Result<()> {
+		self.saved.drain(&mut self.lease);
+		self.lease.finish(Ok(())).await.map_err(Into::into)
+	}
+	async fn rollback(
+		mut self: Box<Self>,
+		error: aidash_application::Error,
+	) -> aidash_application::Error {
+		self.saved.drain(&mut self.lease);
+		match self
+			.lease
+			.finish::<()>(Err(crate::Error::from(error)))
+			.await
+		{
+			Ok(()) => unreachable!("rollback passed Err"),
+			Err(error) => error.into(),
+		}
+	}
+}
+
+#[async_trait::async_trait]
 impl aidash_application::ports::semantic::retrieval::SemanticRetrievalPhases
 	for NativeRetrievalPhases<'_>
 {
-	fn run<T: Send>(
+	async fn open(
 		&mut self,
 		outside: &mut aidash_application::OutsideTx,
-		work: impl for<'s> FnOnce(
-			&'s mut dyn aidash_application::ports::semantic::retrieval::SemanticRetrievalSession,
-		) -> std::pin::Pin<
-			Box<dyn std::future::Future<Output = aidash_application::Result<T>> + Send + 's>,
-		> + Send,
-	) -> impl std::future::Future<Output = aidash_application::Result<T>> + Send {
-		let store = self.store;
-		let thread = self.thread;
-		let saved = self.saved;
-		async move {
-			outside.assert_current_task("NativeRetrievalPhases::run");
-			let mut lease = saved.open(store, thread).await?;
-			let mut scope = crate::bootstrap::semantic_retrieval_scope(store, &mut lease);
-			let result = work(&mut scope).await;
-			saved.drain(&mut lease);
-			lease
-				.finish(result.map_err(crate::Error::from))
-				.await
-				.map_err(Into::into)
-		}
+	) -> aidash_application::Result<
+		Box<dyn aidash_application::ports::semantic::retrieval::SemanticRetrievalPhase + '_>,
+	> {
+		outside.assert_current_task("NativeRetrievalPhases::open");
+		let lease = self.saved.open(self.store, self.thread).await?;
+		Ok(Box::new(NativeRetrievalPhase {
+			store: self.store,
+			saved: self.saved,
+			lease,
+		}))
 	}
 }
 

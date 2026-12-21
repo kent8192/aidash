@@ -14,6 +14,7 @@ use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 use uuid::Uuid;
 
 pub(super) async fn retain(
+	outside: &mut aidash_application::OutsideTx,
 	runner: &dyn RunnerTransport,
 	pod: &PodContext,
 	run: Uuid,
@@ -44,14 +45,24 @@ pub(super) async fn retain(
 		.collect::<Result<Vec<_>>>()?;
 	let mut retained = Vec::with_capacity(files.len());
 	for (file, path) in files.iter().zip(destinations) {
-		let bytes = download(runner, job, file).await?;
-		scratch::write_stream(pod, &run.to_string(), &path, bytes, file.size, None).await?;
+		let bytes = download(outside, runner, job, file).await?;
+		scratch::write_stream(
+			outside,
+			pod,
+			&run.to_string(),
+			&path,
+			bytes,
+			file.size,
+			None,
+		)
+		.await?;
 		retained.push(json!({"path":path,"digest":file.digest,"size":file.size}));
 	}
 	Ok(json!(retained))
 }
 
 async fn download(
+	outside: &mut aidash_application::OutsideTx,
 	runner: &dyn RunnerTransport,
 	job: Uuid,
 	file: &TransferFile,
@@ -62,7 +73,7 @@ async fn download(
 	let mut offset = 0;
 	while offset < file.size {
 		let path = format!("{JOBS_PATH}/{job}/artifacts/{}?offset={offset}", file.id);
-		let chunk = runner.request("GET", &path, None).await?;
+		let chunk = runner.request(outside, "GET", &path, None).await?;
 		let bytes = STANDARD
 			.decode(chunk["data"].as_str().ok_or_else(integrity)?)
 			.map_err(|_| integrity())?;

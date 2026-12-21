@@ -196,7 +196,9 @@ pub(crate) async fn call(
 /// own poll frame, about 1 MiB of a debug stack under each in-process peer
 /// request (#645).
 #[inline(never)]
-fn boxed<F: Future>(future: impl FnOnce() -> F) -> Pin<Box<F>> {
+fn boxed<'a, F: Future + Send + 'a>(
+	future: impl FnOnce() -> F,
+) -> Pin<Box<dyn Future<Output = F::Output> + Send + 'a>> {
 	Box::pin(future())
 }
 

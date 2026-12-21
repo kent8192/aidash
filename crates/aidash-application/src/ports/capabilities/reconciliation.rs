@@ -53,6 +53,7 @@ pub trait OperationReconciliationRepository: Send + Sync {
 	fn health_profile(&self) -> Result<HealthProfile>;
 	async fn read_external_material(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_snapshot: &Snapshot,
 		_source: &crate::external_agent::ResolvedMaterial,
 		_offset: u64,
@@ -61,6 +62,7 @@ pub trait OperationReconciliationRepository: Send + Sync {
 	}
 	async fn retain_external_artifacts(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_snapshot: &Snapshot,
 		_runner: &dyn super::runner::RunnerTransport,
 		_job: Uuid,

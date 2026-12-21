@@ -18,6 +18,7 @@ pub fn fingerprint(authority: &Authority) -> String {
 }
 
 pub async fn open_session(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn JournalSessions,
 	authority: &Authority,
 ) -> Result<OpenSession> {
@@ -29,7 +30,7 @@ pub async fn open_session(
 				session_id: session.id,
 			});
 		}
-		if !scope.stop(session.id).await? {
+		if !scope.stop(outside, session.id).await? {
 			return Err(Error::Conflict("JOURNAL_TERMINATION_UNCONFIRMED".into()));
 		}
 	}

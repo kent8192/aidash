@@ -19,6 +19,7 @@ use reinhardt::query::{
 use uuid::Uuid;
 
 use crate::apps::knowledge::repositories::{
+	access::Lease,
 	bindings, memory_reads,
 	memory_scope::{NativePhases, Scope},
 };

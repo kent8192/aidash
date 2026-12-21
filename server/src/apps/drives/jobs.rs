@@ -745,7 +745,11 @@ async fn manifest(
 			missing_ok: selector.sync,
 		};
 		loop {
-			let result = pod_files::manifest_page(context, &request).await?;
+			let result =
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async |outside| pod_files::manifest_page(outside, context, &request).await,
+				))
+				.await?;
 			let next = result.files.last().map(|file| file.path.clone());
 			for file in result.files {
 				files.insert(file.path.clone(), file);
@@ -1100,7 +1104,11 @@ async fn upload(
 ) -> Result<SealedObject> {
 	let mut offset = 0;
 	while offset < file.size {
-		let bytes = pod_files::read_part(context, file, offset).await?;
+		let bytes =
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| pod_files::read_part(outside, context, file, offset).await,
+			))
+			.await?;
 		pending.write_block(&bytes).await?;
 		offset += bytes.len() as u64;
 	}

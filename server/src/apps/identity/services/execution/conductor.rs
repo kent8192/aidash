@@ -966,29 +966,24 @@ impl WorkerAuthority {
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
-		self.conduct_inner(SettlementMode::Inline(outside), f, run, op, input, key)
-			.await
+		self.conduct_inner(outside, f, run, op, input, key).await
 	}
 
-	/// Pre-PR 6 bridge for `ExecutionTool::conduct`, which does not yet thread
-	/// `&mut OutsideTx`. Suspends the authority transaction on this task before
-	/// dispatching queue settlement in an isolated root so it never nests an
-	/// `OutsideTx` root inside the worker step's keepalive child.
 	pub(crate) async fn conduct_from_tool(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		run: &Run,
 		op: &str,
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
-		self.conduct_inner(SettlementMode::Isolated, f, run, op, input, key)
-			.await
+		self.conduct_inner(outside, f, run, op, input, key).await
 	}
 
 	async fn conduct_inner(
 		&self,
-		settlement: SettlementMode<'_>,
+		outside: &mut aidash_application::OutsideTx,
 		f: &Federation,
 		run: &Run,
 		op: &str,
@@ -1027,6 +1022,7 @@ impl WorkerAuthority {
 				));
 			}
 			self.completion_attachments_for(
+				outside,
 				&f.store,
 				run,
 				None,
@@ -1231,31 +1227,10 @@ impl WorkerAuthority {
 			let task_id = run.task_id;
 			let thread_id = run.thread_id;
 			self.outside_transaction(&f.store, Some(run), async {
-				let settled = match settlement {
-					SettlementMode::Inline(outside) => {
-						Box::pin(work_queues::dispatch_pending_for_thread(
-							outside, f, &scope, thread_id,
-						))
-						.await
-					}
-					SettlementMode::Isolated => {
-						let f = f.clone();
-						let scope = scope.clone();
-						match crate::database::provider_io::try_isolated_root(move |outside| {
-							Box::pin(async move {
-								work_queues::dispatch_pending_for_thread(
-									outside, &f, &scope, thread_id,
-								)
-								.await
-							})
-						})
-						.await
-						{
-							Ok(result) => result,
-							Err(error) => Err(Error::Conflict(error.to_string())),
-						}
-					}
-				};
+				let settled = Box::pin(work_queues::dispatch_pending_for_thread(
+					outside, f, &scope, thread_id,
+				))
+				.await;
 				if let Err(error) = settled {
 					tracing::warn!(task = %task_id, %error, "Work Queue settlement deferred until the next evaluation");
 				}
@@ -1264,11 +1239,6 @@ impl WorkerAuthority {
 		}
 		Ok(output)
 	}
-}
-
-enum SettlementMode<'a> {
-	Inline(&'a mut aidash_application::OutsideTx),
-	Isolated,
 }
 
 pub(super) async fn invoke(

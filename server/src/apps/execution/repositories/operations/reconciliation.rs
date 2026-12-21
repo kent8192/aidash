@@ -158,6 +158,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 	}
 	async fn read_external_material(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		snapshot: &Snapshot,
 		material: &aidash_application::external_agent::ResolvedMaterial,
 		offset: u64,
@@ -190,10 +191,11 @@ impl OperationReconciliationRepository for Repository<'_> {
 		}
 		.await;
 		let plan = access.finish(plan).await?;
-		aidash_application::external_agent::finish_material_part(plan).await
+		aidash_application::external_agent::finish_material_part(outside, plan).await
 	}
 	async fn retain_external_artifacts(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		snapshot: &Snapshot,
 		runner: &dyn aidash_application::ports::capabilities::runner::RunnerTransport,
 		job: Uuid,
@@ -240,6 +242,7 @@ impl OperationReconciliationRepository for Repository<'_> {
 				aidash_application::Error::Conflict("Scratch Space is unavailable".into())
 			})?;
 		super::external_agent_artifacts::retain(
+			outside,
 			runner,
 			&pod,
 			snapshot.run_id,

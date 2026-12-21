@@ -1072,7 +1072,7 @@ impl Builtin {
 				}
 				ctx.operations.thread_search(outside, input).await
 			}
-			"attachment_copy" => ctx.operations.attachment_copy(input).await,
+			"attachment_copy" => ctx.operations.attachment_copy(outside, input).await,
 			"task_outcome" => {
 				let declaration: aidash_domain::goal::OutcomeDeclaration =
 					serde_json::from_value(input)?;
@@ -1216,7 +1216,7 @@ impl Builtin {
 				|| aidash_domain::tool::conductor::TASK_PLAN_TOOLS.contains(&op)
 				|| aidash_domain::topology::team::TOOLS.contains(&op) =>
 			{
-				ctx.operations.conduct(op, input, key).await
+				ctx.operations.conduct(outside, op, input, key).await
 			}
 			op if aidash_domain::tool::configurator::TOOLS.contains(&op) => {
 				ctx.operations.configure(op, input).await

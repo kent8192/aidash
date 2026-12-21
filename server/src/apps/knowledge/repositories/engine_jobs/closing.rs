@@ -7,7 +7,7 @@ use aidash_domain::{
 	memory::closing::{self, Answer, Citation},
 	run_state::RunState,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{collections::BTreeSet, ops::RangeInclusive};
 
 const MAX_EVENTS: u64 = 10_000;

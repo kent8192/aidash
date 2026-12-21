@@ -33,6 +33,7 @@ use uuid::Uuid;
 use super::operations::Operation;
 
 pub(super) async fn collect(
+	outside: &mut aidash_application::OutsideTx,
 	store: &Store,
 	scope: &TenancyScope,
 	authority: Option<WorkerAuthority>,
@@ -84,7 +85,7 @@ pub(super) async fn collect(
 	if !attachments.is_empty() && evidence.veto().is_none() {
 		evidence.attachments = authority
 			.ok_or(Error::Forbidden)?
-			.goal_attachments(store, run, attachments)
+			.goal_attachments(outside, store, run, attachments)
 			.await?;
 	}
 	Ok(evidence)

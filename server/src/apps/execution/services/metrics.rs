@@ -55,11 +55,16 @@ async fn sample_runner(runner: Option<aidash_integrations::runner::RunnerHttp>) 
 	tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 	loop {
 		tick.tick().await;
-		let sample = runner
-			.request("GET", "/v2/capacity-metrics", None)
-			.await
-			.ok()
-			.and_then(|value| serde_json::from_value::<CapacitySample>(value).ok());
+		let sample = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				runner
+					.request(outside, "GET", "/v2/capacity-metrics", None)
+					.await
+			}),
+		)
+		.await
+		.ok()
+		.and_then(|value| serde_json::from_value::<CapacitySample>(value).ok());
 		let Some(sample) = sample else {
 			metrics::gauge!("aidash_runner_capacity_sample_available").set(0.0);
 			continue;

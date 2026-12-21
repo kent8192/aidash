@@ -831,13 +831,19 @@ async fn legacy_purge_space(store: &Store, space: Uuid) -> Result<()> {
 	use aidash_application::ports::capabilities::runner::RunnerTransport;
 
 	let transport = crate::bootstrap::operation_runner(store)?;
-	let reply = transport
-		.request(
-			"POST",
-			"/v3/legacy-spaces/purge",
-			Some(&serde_json::json!({"scratch_space_id": space})),
-		)
-		.await?;
+	let reply = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			transport
+				.request(
+					outside,
+					"POST",
+					"/v3/legacy-spaces/purge",
+					Some(&serde_json::json!({"scratch_space_id": space})),
+				)
+				.await
+		},
+	))
+	.await?;
 	if reply["deleted"] != true {
 		return Err(Error::Conflict(
 			"legacy Scratch Space retirement unconfirmed".into(),
@@ -1050,22 +1056,29 @@ async fn execute_thread_wipe(store: &Store, wipe: &PendingThreadWipe) -> Result<
 		// already on their way to this Pod before removing the directory, so
 		// they cannot recreate it after the wipe.
 		let runner = crate::bootstrap::operation_runner(store)?;
-		for run in &wipe.runs {
-			runner
-				.stop_run(
-					&wipe.space_id.to_string(),
-					&run.to_string(),
-					RunStopReason::RunCancelled,
-				)
-				.await
-				.map_err(|error| {
-					Error::upstream(
-						aidash_application::upstream::Service::Runner,
-						"stop Run",
-						error.to_string(),
-					)
-				})?;
-		}
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				for run in &wipe.runs {
+					runner
+						.stop_run(
+							outside,
+							&wipe.space_id.to_string(),
+							&run.to_string(),
+							RunStopReason::RunCancelled,
+						)
+						.await
+						.map_err(|error| {
+							Error::upstream(
+								aidash_application::upstream::Service::Runner,
+								"stop Run",
+								error.to_string(),
+							)
+						})?;
+				}
+				Ok::<(), Error>(())
+			},
+		))
+		.await?;
 	}
 	let request = crate::apps::execution::repositories::task_pods::ThreadWipe {
 		tenant: &wipe.tenant,

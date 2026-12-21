@@ -157,10 +157,11 @@ pub(super) async fn stop_if_ended(
 		return Ok(());
 	}
 	let runner = crate::bootstrap::operation_runner(store)?;
-	runner
-		.stop_sessions(space, &run.to_string())
-		.await
-		.map_err(Error::from)?;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| runner.stop_sessions(outside, space, &run.to_string()).await,
+	))
+	.await
+	.map_err(Error::from)?;
 
 	let mut tx = store.pool.begin(&scope).await?;
 	crate::database::native::query(

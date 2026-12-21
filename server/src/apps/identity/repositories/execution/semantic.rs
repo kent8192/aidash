@@ -91,9 +91,10 @@ impl RunSemanticScope for Scope<'_> {
 			self.access.suspend().await?;
 		}
 		let result: NativeResult<_> = async {
+			let run_metadata = self.run.metadata();
 			let access = crate::apps::identity::services::execution::access_for_run(
 				self.store,
-				&self.run.metadata(),
+				&run_metadata,
 				true,
 			)
 			.await?

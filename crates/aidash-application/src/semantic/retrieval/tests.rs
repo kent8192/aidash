@@ -328,24 +328,100 @@ fn controls(memory: bool, thread: bool) -> AgentConfig {
 
 struct TestPhases<'a>(&'a mut Scope);
 
+struct TestPhase<'a>(&'a mut Scope);
+
+impl crate::ports::authorization::visibility::RowOutcome for TestPhase<'_> {
+	fn begin_row(&mut self) {
+		self.0.begin_row();
+	}
+	fn row_silence(&self) -> Option<String> {
+		self.0.row_silence()
+	}
+	fn take_row_silence(&mut self) -> Option<String> {
+		self.0.take_row_silence()
+	}
+}
+
+#[async_trait]
+impl SemanticRetrievalSession for TestPhase<'_> {
+	async fn thread(&mut self, thread: Uuid, action: &str) -> Result<()> {
+		self.0.thread(thread, action).await
+	}
+	async fn index(&mut self, thread: Uuid) -> Result<Index> {
+		self.0.index(thread).await
+	}
+	async fn configured(&mut self, thread: Uuid) -> Result<Option<Index>> {
+		self.0.configured(thread).await
+	}
+	async fn candidates(&mut self, thread: Uuid) -> Result<Vec<Entry>> {
+		self.0.candidates(thread).await
+	}
+	async fn permits(&mut self, entry: &Entry, action: &str) -> Result<bool> {
+		self.0.permits(entry, action).await
+	}
+	async fn source(&mut self, thread: Uuid, source: &Source) -> Result<Option<String>> {
+		self.0.source(thread, source).await
+	}
+	async fn image_pointer(&mut self, thread: Uuid, source: &Source) -> Result<Option<Value>> {
+		self.0.image_pointer(thread, source).await
+	}
+	async fn attachment_seen(
+		&mut self,
+		query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
+	) -> Result<bool> {
+		self.0.attachment_seen(query).await
+	}
+	async fn query_attachment(
+		&mut self,
+		thread: Uuid,
+		query: &aidash_domain::semantic::retrieval::AttachmentImageQuery,
+		max_bytes: usize,
+	) -> Result<crate::ports::semantic::IndexImage> {
+		self.0.query_attachment(thread, query, max_bytes).await
+	}
+	async fn prepare_embed_image(
+		&mut self,
+		thread: Uuid,
+		config: &EmbeddingConfig,
+		image: &crate::ports::semantic::IndexImage,
+		run: Option<Uuid>,
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
+		self.0.prepare_embed_image(thread, config, image, run).await
+	}
+	async fn digest(&mut self, point: Uuid) -> Result<String> {
+		self.0.digest(point).await
+	}
+	async fn prepare_embed(
+		&mut self,
+		thread: Uuid,
+		config: &EmbeddingConfig,
+		text: &str,
+		run: Option<Uuid>,
+	) -> Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>> {
+		self.0.prepare_embed(thread, config, text, run).await
+	}
+}
+
+#[async_trait]
+impl crate::ports::semantic::retrieval::SemanticRetrievalPhase for TestPhase<'_> {
+	async fn commit(self: Box<Self>) -> Result<()> {
+		self.0.calls.lock().unwrap().push("phase_close");
+		Ok(())
+	}
+	async fn rollback(self: Box<Self>, error: Error) -> Error {
+		self.0.calls.lock().unwrap().push("phase_close");
+		error
+	}
+}
+
+#[async_trait]
 impl SemanticRetrievalPhases for TestPhases<'_> {
-	fn run<T: Send>(
+	async fn open(
 		&mut self,
 		_outside: &mut crate::OutsideTx,
-		work: impl for<'s> FnOnce(
-			&'s mut dyn SemanticRetrievalSession,
-		) -> std::pin::Pin<
-			Box<dyn std::future::Future<Output = Result<T>> + Send + 's>,
-		> + Send,
-	) -> impl std::future::Future<Output = Result<T>> + Send {
-		let calls = self.0.calls.clone();
-		let fut = work(self.0);
-		async move {
-			calls.lock().unwrap().push("phase_open");
-			let result = fut.await;
-			calls.lock().unwrap().push("phase_close");
-			result
-		}
+	) -> Result<Box<dyn crate::ports::semantic::retrieval::SemanticRetrievalPhase + '_>> {
+		self.0.calls.lock().unwrap().push("phase_open");
+		Ok(Box::new(TestPhase(self.0)))
 	}
 }
 

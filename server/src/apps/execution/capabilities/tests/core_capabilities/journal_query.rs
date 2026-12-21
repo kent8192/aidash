@@ -194,6 +194,15 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 			.invocation_finish(&TEST_FIXTURE, &run, worker, &key, &output)
 			.await
 			.unwrap();
+		if output["contract"] == "aidash.journal.query/1" {
+			aidash_server::database::provider_io::run_owner(
+				aidash_server::database::provider_io::run_root(async |outside| {
+					c.f.store.acknowledge_journal_query(outside, &run).await
+				}),
+			)
+			.await
+			.unwrap();
+		}
 	}
 	// A withdrawal in the exported Journal ends the old heap before another
 	// cell can run, then a subsequent invocation receives a fresh session.
@@ -252,6 +261,13 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.invocation_finish(&TEST_FIXTURE, &run, worker, "journal-fresh", &fresh)
 		.await
 		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			c.f.store.acknowledge_journal_query(outside, &run).await
+		}),
+	)
+	.await
+	.unwrap();
 	let requests = calls.lock().unwrap().clone();
 	let sessions: Vec<_> = requests
 		.iter()
@@ -341,6 +357,13 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.invocation_finish(&TEST_FIXTURE, &run, worker, key, &fresh)
 		.await
 		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			c.f.store.acknowledge_journal_query(outside, &run).await
+		}),
+	)
+	.await
+	.unwrap();
 	let requests = calls.lock().unwrap().clone();
 	let submitted: Vec<_> = requests
 		.iter()
@@ -387,6 +410,15 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.invocation_finish(&TEST_FIXTURE, &run, worker, key, &output)
 		.await
 		.unwrap();
+	if output["contract"] == "aidash.journal.query/1" {
+		aidash_server::database::provider_io::run_owner(
+			aidash_server::database::provider_io::run_root(async |outside| {
+				c.f.store.acknowledge_journal_query(outside, &run).await
+			}),
+		)
+		.await
+		.unwrap();
+	}
 	let finished =
 		c.f.store
 			.invocation_start(
@@ -494,6 +526,13 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.invocation_finish(&TEST_FIXTURE, &run, worker, key, &resumed)
 		.await
 		.unwrap();
+	aidash_server::database::provider_io::run_owner(
+		aidash_server::database::provider_io::run_root(async |outside| {
+			c.f.store.acknowledge_journal_query(outside, &run).await
+		}),
+	)
+	.await
+	.unwrap();
 	let requests = calls.lock().unwrap().clone();
 	let ack_index = requests
 		.iter()

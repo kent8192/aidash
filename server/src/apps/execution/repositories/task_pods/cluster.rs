@@ -108,10 +108,15 @@ pub(crate) async fn refresh(store: &Store) -> Option<u64> {
 	store.capabilities.0.runner.as_ref()?;
 	let runner = crate::bootstrap::operation_runner(store).ok()?;
 	let started = Instant::now();
-	let value = runner
-		.request("GET", "/v2/storage-capacity", None)
-		.await
-		.unwrap_or_default();
+	let value = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			runner
+				.request(outside, "GET", "/v2/storage-capacity", None)
+				.await
+		},
+	))
+	.await
+	.unwrap_or_default();
 	observe(store, started, &value).and_then(|reading| reading.free)
 }
 

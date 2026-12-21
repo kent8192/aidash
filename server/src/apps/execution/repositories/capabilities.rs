@@ -29,6 +29,10 @@ pub(crate) struct Admission<'a> {
 	pub(crate) access: &'a mut Access,
 	pub(crate) run: &'a Run,
 	pub(crate) area: &'a mut Area,
+	pub(crate) external_scratch: std::collections::BTreeMap<
+		(String, String),
+		aidash_application::external_agent::ResolvedMaterial,
+	>,
 }
 impl From<Shell> for ShellRequest {
 	fn from(input: Shell) -> Self {
@@ -195,12 +199,44 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 		&mut self,
 		source: aidash_domain::external_agent::Material,
 	) -> Result<aidash_application::external_agent::ResolvedMaterial> {
-		aidash_application::external_agent::resolve_material(
+		let plan = aidash_application::external_agent::prepare_material(
 			&mut crate::bootstrap::file_scope(Some(self.store), self.access, Some(self.run)),
 			&self.run.metadata(),
 			source,
 		)
-		.await
+		.await?;
+		match plan {
+			aidash_application::external_agent::MaterialPlan::Ready(material) => Ok(material),
+			aidash_application::external_agent::MaterialPlan::Scratch {
+				path,
+				expected_digest,
+				..
+			} => self
+				.external_scratch
+				.get(&(path, expected_digest))
+				.map(
+					|material| aidash_application::external_agent::ResolvedMaterial {
+						source: match &material.source {
+							aidash_domain::external_agent::Material::File {
+								file_id,
+								expected_digest,
+							} => aidash_domain::external_agent::Material::File {
+								file_id: *file_id,
+								expected_digest: expected_digest.clone(),
+							},
+							aidash_domain::external_agent::Material::Scratch {
+								path,
+								expected_digest,
+							} => aidash_domain::external_agent::Material::Scratch {
+								path: path.clone(),
+								expected_digest: expected_digest.clone(),
+							},
+						},
+						file: material.file.clone(),
+					},
+				)
+				.ok_or_else(|| aidash_application::Error::Conflict("FILE_CHANGED".into())),
+		}
 	}
 	async fn external_agent_continuation(
 		&mut self,

@@ -308,13 +308,11 @@ pub async fn list_tools(
 		}
 		(None, None) => None,
 	};
-	list_for_attach(
-		&crate::apps::execution::repositories::mcp_connections::session_manager(store)
-			.scoped(&identity.tenant),
-		&server,
-		&config,
-		auth.as_ref(),
-	)
+	let sessions = crate::apps::execution::repositories::mcp_connections::session_manager(store)
+		.scoped(&identity.tenant);
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| list_for_attach(outside, &sessions, &server, &config, auth.as_ref()).await,
+	))
 	.await
 	.map_err(Into::into)
 }

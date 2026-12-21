@@ -98,10 +98,10 @@ struct CapturedTaskScope {
 	label: Option<&'static str>,
 }
 impl aidash_application::ports::execution::worker::TaskScope for CapturedTaskScope {
-	fn run(
+	fn run<'a>(
 		&self,
-		work: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>>,
-	) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+		work: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
 		let operation = self.operation.clone();
 		let audit = self.audit.clone();
 		let label = self.label;

@@ -76,7 +76,7 @@ impl Tool for CoreTool {
 		// call holds a transaction across its Federation requests.
 		if self.name == "outbound_get" && !ctx.run.is_local(ctx.store.deployment.as_str()) {
 			return authority
-				.outbound_to_home(outside, &ctx.store, &ctx.run, &ctx.home, input, key)
+				.outbound_to_home(&ctx.store, &ctx.run, &ctx.home, input, key)
 				.await;
 		}
 		if crate::apps::drives::tools::handles(self.name, &input) {

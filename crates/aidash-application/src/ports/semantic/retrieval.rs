@@ -67,16 +67,20 @@ pub trait SemanticRetrievalSession:
 	) -> Result<Box<dyn super::embedding::PendingEmbedding>>;
 }
 
+/// One short-lived Read or Verify retrieval session. Call [`Self::commit`] or
+/// [`Self::rollback`] before any external I/O (ADR 0234).
+#[async_trait]
+pub trait SemanticRetrievalPhase: SemanticRetrievalSession + Send {
+	async fn commit(self: Box<Self>) -> Result<()>;
+	async fn rollback(self: Box<Self>, error: crate::Error) -> crate::Error;
+}
+
 /// Opens fresh short-lived retrieval sessions for each Read / Verify phase,
 /// ensuring no database transaction spans the query embedding call (ADR 0234).
+#[async_trait]
 pub trait SemanticRetrievalPhases: Send {
-	fn run<T: Send>(
+	async fn open(
 		&mut self,
 		outside: &mut crate::OutsideTx,
-		work: impl for<'s> FnOnce(
-			&'s mut dyn SemanticRetrievalSession,
-		) -> std::pin::Pin<
-			Box<dyn std::future::Future<Output = Result<T>> + Send + 's>,
-		> + Send,
-	) -> impl std::future::Future<Output = Result<T>> + Send;
+	) -> Result<Box<dyn SemanticRetrievalPhase + '_>>;
 }

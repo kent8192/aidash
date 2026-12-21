@@ -1073,9 +1073,11 @@ async fn keepalive_returns_lost_when_drain_and_advance_cancels_active_generation
 				keepalive(
 					outside,
 					aidash_application::ports::execution::worker::noop_task_scope(),
-					async move {
-						let _ = entered_tx.send(());
-						std::future::pending::<Result<()>>().await
+					move |_child| {
+						Box::pin(async move {
+							let _ = entered_tx.send(());
+							std::future::pending::<Result<()>>().await
+						})
 					},
 					work_leases,
 					run,
@@ -1115,10 +1117,12 @@ async fn keepalive_propagates_genuine_child_panic_even_under_supervisor(leases: 
 				keepalive(
 					outside,
 					aidash_application::ports::execution::worker::noop_task_scope(),
-					async move {
-						panic!("keepalive child exploded");
-						#[allow(unreachable_code)]
-						Ok::<(), Error>(())
+					move |_child| {
+						Box::pin(async move {
+							panic!("keepalive child exploded");
+							#[allow(unreachable_code)]
+							Ok::<(), Error>(())
+						})
 					},
 					leases,
 					run,

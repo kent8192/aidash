@@ -665,10 +665,12 @@ impl PodOperationRepository for Repository<'_> {
 
 	async fn background_after_context_lost(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		operation: &PodOperation,
 	) -> Result<Option<CommandResult>> {
 		let runner = crate::bootstrap::operation_runner(self.store)?;
-		match runner.result(&operation.id.to_string()).await {
+		let op_id = operation.id.to_string();
+		match runner.result(outside, &op_id).await {
 			Ok(reply) => Ok(Some(reply)),
 			Err(ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::CommandNotFound,

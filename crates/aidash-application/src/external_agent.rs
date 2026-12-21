@@ -41,8 +41,9 @@ pub(crate) async fn authorize_direction(
 pub mod findings;
 mod jobs;
 pub use jobs::files::{
-	MaterialPartPlan, finish_part as finish_material_part, prepare_part as prepare_material_part,
-	resolve as resolve_material,
+	MaterialPartPlan, MaterialPlan, finish_material, finish_part as finish_material_part,
+	prepare_material, prepare_part as prepare_material_part, resolve as resolve_material,
+	resolved_material,
 };
 pub use jobs::{
 	Continuation, ExternalAgentGateway, ResolvedMaterial, TransferFile, admit, cancel, login_job,

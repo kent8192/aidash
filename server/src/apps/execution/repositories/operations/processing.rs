@@ -209,10 +209,15 @@ impl OperationProcessingRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn runner_request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+	async fn runner_request(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value> {
 		use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-		crate::bootstrap::operation_runner(self.store)?
-			.request(method, path, body.as_ref())
-			.await
+		let runner = crate::bootstrap::operation_runner(self.store)?;
+		runner.request(outside, method, path, body.as_ref()).await
 	}
 }

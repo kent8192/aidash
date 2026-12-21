@@ -149,6 +149,7 @@ pub(super) struct Replay {
 }
 
 pub(super) async fn replay(
+	outside: &mut aidash_application::OutsideTx,
 	context: &Context,
 	guard: Option<&dyn ExecutionAuthority>,
 	model: &ModelConfig,
@@ -204,12 +205,12 @@ pub(super) async fn replay(
 			let resolution = async {
 				let guard = guard.ok_or(Error::Forbidden)?;
 				let parts = guard
-					.model_media(MediaRequest::Replay(&reference.selection))
+					.model_media(outside, MediaRequest::Replay(&reference.selection))
 					.await?;
 				if let Some(wav) = media::replay_wav(model, &reference.selection, &parts, &admitted)
 				{
 					drop(parts);
-					return guard.model_media(MediaRequest::Replay(&wav)).await;
+					return guard.model_media(outside, MediaRequest::Replay(&wav)).await;
 				}
 				Ok(parts)
 			}

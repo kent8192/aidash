@@ -114,12 +114,13 @@ impl OperationReconciliationRepository for Repository {
 impl RunnerTransport for Repository {
 	async fn request(
 		&self,
-		_outside: &mut crate::OutsideTx,
+		outside: &mut crate::OutsideTx,
 		method: &str,
 		path: &str,
 		body: Option<&Value>,
 	) -> Result<Value> {
-		self.runner_request(method, path, body.cloned()).await
+		self.runner_request(outside, method, path, body.cloned())
+			.await
 	}
 }
 #[async_trait]
@@ -186,7 +187,13 @@ impl OperationProcessingRepository for Repository {
 			Ok(())
 		}
 	}
-	async fn runner_request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+	async fn runner_request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value> {
 		let mut trace = self.0.lock().unwrap();
 		trace.calls.push(format!("{method}:{path}"));
 		if method == "GET" {
@@ -208,11 +215,31 @@ impl OperationProcessingRepository for Repository {
 		}
 	}
 }
+async fn run_acknowledge(
+	repository: &dyn OperationProcessingRepository,
+	cursor: &mut ReceiptCursor,
+) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| acknowledge(outside, repository, cursor).await,
+	))
+	.await
+}
+async fn run_adopt(
+	repository: &dyn OperationProcessingRepository,
+	receipt: &Receipt,
+) -> Result<Option<String>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::super::stopped_logs::adopt(outside, repository, receipt).await,
+	))
+	.await
+}
 #[rstest]
 #[tokio::test]
 async fn acknowledgement_keeps_health_send_and_database_mark_in_order(repository: Repository) {
 	let mut cursor = ReceiptCursor::default();
-	acknowledge(&repository, &mut cursor).await.unwrap();
+	run_acknowledge(&repository, &mut cursor).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	assert_eq!(
 		trace.calls,
@@ -232,7 +259,7 @@ async fn a_proven_changed_runner_identity_marks_committed_data_without_contactin
 	repository: Repository,
 ) {
 	repository.0.lock().unwrap().health = json!({"instance":"replacement"});
-	acknowledge(&repository, &mut ReceiptCursor::default())
+	run_acknowledge(&repository, &mut ReceiptCursor::default())
 		.await
 		.unwrap();
 	let trace = repository.0.lock().unwrap();
@@ -246,7 +273,7 @@ async fn failed_acknowledgement_keeps_the_database_receipt_retryable_and_advance
 ) {
 	repository.0.lock().unwrap().ack_failure = true;
 	let mut cursor = ReceiptCursor::default();
-	acknowledge(&repository, &mut cursor).await.unwrap();
+	run_acknowledge(&repository, &mut cursor).await.unwrap();
 	let trace = repository.0.lock().unwrap();
 	assert!(trace.marked.is_empty());
 	assert_eq!(cursor.operation, Uuid::from_u128(1));
@@ -263,7 +290,7 @@ async fn a_withdrawn_receipt_the_runner_holds_as_uncertain_requires_output_adopt
 		trace.operation = json!({"operation_id":id,"digest":"digest-one","status":"uncertain",
 			"termination_confirmed":true,"output_harvested":true});
 	}
-	acknowledge(&repository, &mut ReceiptCursor::default())
+	run_acknowledge(&repository, &mut ReceiptCursor::default())
 		.await
 		.unwrap();
 	let trace = repository.0.lock().unwrap();
@@ -307,9 +334,7 @@ async fn stopped_output_keeps_logs_without_adopting_working_files(repository: Re
 		uncertain: true,
 		external_agent: false,
 	};
-	let adopted = super::super::stopped_logs::adopt(&repository, &receipt)
-		.await
-		.unwrap();
+	let adopted = run_adopt(&repository, &receipt).await.unwrap();
 	assert_eq!(adopted.as_deref(), Some(proof.as_str()));
 	let trace = repository.0.lock().unwrap();
 	let (_, output) = trace.adopted.as_ref().unwrap();
@@ -344,9 +369,7 @@ async fn discarded_output_is_recorded_before_the_runner_acknowledgement(reposito
 		uncertain: true,
 		external_agent: false,
 	};
-	let result = super::super::stopped_logs::adopt(&repository, &receipt)
-		.await
-		.unwrap();
+	let result = run_adopt(&repository, &receipt).await.unwrap();
 	assert_eq!(result.as_deref(), Some(proof.as_str()));
 	let trace = repository.0.lock().unwrap();
 	assert_eq!(trace.adopted.as_ref().unwrap().1, json!({"discarded":true}));
@@ -372,7 +395,7 @@ async fn discarded_output_from_a_replacement_runner_is_not_adopted(repository: R
 		external_agent: false,
 	};
 	assert!(matches!(
-		super::super::stopped_logs::adopt(&repository, &receipt).await,
+		run_adopt(&repository, &receipt).await,
 		Err(Error::Forbidden)
 	));
 	assert!(repository.0.lock().unwrap().adopted.is_none());
@@ -392,7 +415,7 @@ async fn failed_health_or_mark_preserves_the_error_and_cursor_without_a_false_re
 	}
 	let mut cursor = ReceiptCursor::default();
 	assert!(
-		matches!(acknowledge(&repository,&mut cursor).await,Err(Error::Internal(message)) if message==format!("{failure} failed"))
+		matches!(run_acknowledge(&repository,&mut cursor).await,Err(Error::Internal(message)) if message==format!("{failure} failed"))
 	);
 	let trace = repository.0.lock().unwrap();
 	assert!(trace.marked.is_empty());
@@ -402,9 +425,9 @@ async fn failed_health_or_mark_preserves_the_error_and_cursor_without_a_false_re
 #[tokio::test]
 async fn an_empty_receipt_page_wraps_the_cursor_back_to_nil(repository: Repository) {
 	let mut cursor = ReceiptCursor::default();
-	acknowledge(&repository, &mut cursor).await.unwrap();
-	acknowledge(&repository, &mut cursor).await.unwrap();
-	acknowledge(&repository, &mut cursor).await.unwrap();
+	run_acknowledge(&repository, &mut cursor).await.unwrap();
+	run_acknowledge(&repository, &mut cursor).await.unwrap();
+	run_acknowledge(&repository, &mut cursor).await.unwrap();
 	assert_eq!(
 		repository.0.lock().unwrap().after,
 		vec![Uuid::nil(), Uuid::from_u128(1), Uuid::nil()]
@@ -517,7 +540,11 @@ fn publication_disclosure_preserves_conflict_classification_across_the_domain_bo
 
 #[async_trait]
 impl PodUsageRepository for Repository {
-	async fn pending_allocations(&self, _: Option<Uuid>) -> Result<AllocationPage> {
+	async fn pending_allocations(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: Option<Uuid>,
+	) -> Result<AllocationPage> {
 		let mut trace = self.0.lock().unwrap();
 		trace.allocation_scans += 1;
 		if !trace.runner_configured || trace.allocation_scan_failure {
@@ -540,7 +567,11 @@ impl PodUsageRepository for Repository {
 	async fn deliver_allocation(&self, _: crate::usage::PodTime) -> Result<()> {
 		Err(Error::Forbidden)
 	}
-	async fn acknowledge_allocation(&self, _: &AllocationReceipt) -> Result<()> {
+	async fn acknowledge_allocation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &AllocationReceipt,
+	) -> Result<()> {
 		Err(Error::Forbidden)
 	}
 }

@@ -183,14 +183,20 @@ async fn retire_ended_background(
 	let Ok(runner) = crate::bootstrap::operation_runner(store) else {
 		return Ok(());
 	};
-	let evidence = runner
-		.background_ended(
-			space,
-			&snapshot.run_id.to_string(),
-			&snapshot.id.to_string(),
-			snapshot.result["pod_uid"].as_str(),
-		)
-		.await;
+	let evidence = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			runner
+				.background_ended(
+					outside,
+					space,
+					&snapshot.run_id.to_string(),
+					&snapshot.id.to_string(),
+					snapshot.result["pod_uid"].as_str(),
+				)
+				.await
+		},
+	))
+	.await;
 	if !matches!(evidence, Ok(true)) {
 		return Ok(());
 	}
@@ -345,20 +351,26 @@ pub(crate) async fn stop_pending_run_with_runner(
 			default_space_id(&mut *tx, tenant, &run.node).await?
 		};
 	tx.commit().await?;
-	runner
-		.stop_run(
-			&space.to_string(),
-			&run_id.to_string(),
-			aidash_application::ports::capabilities::execution_pod::RunStopReason::RunAuthorityRevoked,
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			runner
+				.stop_run(
+					outside,
+					&space.to_string(),
+					&run_id.to_string(),
+					aidash_application::ports::capabilities::execution_pod::RunStopReason::RunAuthorityRevoked,
+				)
+				.await
+		},
+	))
+	.await
+	.map_err(|error| {
+		aidash_application::Error::upstream(
+			aidash_application::upstream::Service::Runner,
+			"stop Run",
+			format!("Run stop failed: {error}"),
 		)
-		.await
-		.map_err(|error| {
-			aidash_application::Error::upstream(
-				aidash_application::upstream::Service::Runner,
-				"stop Run",
-				format!("Run stop failed: {error}"),
-			)
-		})?;
+	})?;
 	// If this update fails, the next sweep repeats the idempotent Runner stop.
 	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
 	let (sql, values) = Query::update()
@@ -477,7 +489,12 @@ impl ReadRecheckRepository for Repository<'_> {
 			Target::Operation(id) => {
 				let snapshot = self.snapshot(id).await?;
 				let pod_stop = stop_pod_run(self.store, &snapshot.tenant, snapshot.run_id).await;
-				let legacy_stop = self.withdraw(&snapshot).await;
+				let legacy_stop = crate::database::provider_io::run_owner(
+					crate::database::provider_io::run_root(async |outside| {
+						self.withdraw(outside, &snapshot).await
+					}),
+				)
+				.await;
 				pod_stop.and(legacy_stop)
 			}
 			Target::LivePreview(id) => {

@@ -32,37 +32,22 @@ pub struct ResolvedMaterial {
 	pub file: TransferFile,
 }
 
-pub async fn resolve(
-	outside: &mut crate::OutsideTx,
-	scope: &mut dyn FileScopePort,
-	run: &RunMetadata,
+pub enum MaterialPlan {
+	Ready(ResolvedMaterial),
+	Scratch {
+		pod: Box<PodContext>,
+		path: String,
+		expected_digest: String,
+	},
+}
+
+pub fn resolved_material(
 	source: Material,
+	id: Uuid,
+	path: &str,
+	digest: String,
+	size: u64,
 ) -> Result<ResolvedMaterial> {
-	let area = scope.for_run(run).await?;
-	scope.authorize(&area, "file.read").await?;
-	let (id, path, digest, size) = match &source {
-		Material::File {
-			file_id,
-			expected_digest,
-		} => {
-			let file = mounted(scope, run, &area, *file_id).await?;
-			if &file.digest != expected_digest {
-				return Err(Error::Conflict("FILE_CHANGED".into()));
-			}
-			(file.file_id, file.path, file.digest, file.size)
-		}
-		Material::Scratch {
-			path,
-			expected_digest,
-		} => {
-			let pod = scope.pod(run).await?.ok_or_else(unavailable)?;
-			let file = scratch::snapshot_file(outside, &pod, path).await?;
-			if &file.sha256 != expected_digest {
-				return Err(Error::Conflict("FILE_CHANGED".into()));
-			}
-			(Uuid::new_v4(), file.path, file.sha256, file.size)
-		}
-	};
 	let name = path.rsplit('/').next().expect("file path");
 	let path = format!("materials/{id}/{name}");
 	validate_path(&path)?;
@@ -75,6 +60,78 @@ pub async fn resolve(
 			size,
 		},
 	})
+}
+
+pub async fn prepare_material(
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	source: Material,
+) -> Result<MaterialPlan> {
+	let area = scope.for_run(run).await?;
+	scope.authorize(&area, "file.read").await?;
+	match &source {
+		Material::File {
+			file_id,
+			expected_digest,
+		} => {
+			let file = mounted(scope, run, &area, *file_id).await?;
+			if &file.digest != expected_digest {
+				return Err(Error::Conflict("FILE_CHANGED".into()));
+			}
+			Ok(MaterialPlan::Ready(resolved_material(
+				source,
+				file.file_id,
+				&file.path,
+				file.digest,
+				file.size,
+			)?))
+		}
+		Material::Scratch {
+			path,
+			expected_digest,
+		} => {
+			let pod = scope.pod(run).await?.ok_or_else(unavailable)?;
+			Ok(MaterialPlan::Scratch {
+				pod: Box::new(pod),
+				path: path.clone(),
+				expected_digest: expected_digest.clone(),
+			})
+		}
+	}
+}
+
+pub async fn finish_material(
+	outside: &mut crate::OutsideTx,
+	plan: MaterialPlan,
+) -> Result<ResolvedMaterial> {
+	match plan {
+		MaterialPlan::Ready(material) => Ok(material),
+		MaterialPlan::Scratch {
+			pod,
+			path,
+			expected_digest,
+		} => {
+			let file = scratch::snapshot_file(outside, &pod, &path).await?;
+			if file.sha256 != expected_digest {
+				return Err(Error::Conflict("FILE_CHANGED".into()));
+			}
+			let source = Material::Scratch {
+				path: file.path.clone(),
+				expected_digest: expected_digest.clone(),
+			};
+			resolved_material(source, Uuid::new_v4(), &file.path, file.sha256, file.size)
+		}
+	}
+}
+
+pub async fn resolve(
+	outside: &mut crate::OutsideTx,
+	scope: &mut dyn FileScopePort,
+	run: &RunMetadata,
+	source: Material,
+) -> Result<ResolvedMaterial> {
+	let plan = prepare_material(scope, run, source).await?;
+	finish_material(outside, plan).await
 }
 
 async fn mounted(
@@ -220,7 +277,7 @@ pub(super) async fn upload(
 		let mut offset = 0;
 		loop {
 			let bytes = repository
-				.read_external_material(snapshot, material, offset)
+				.read_external_material(outside, snapshot, material, offset)
 				.await?;
 			let length = bytes.len() as u64;
 			if (length == 0 && offset < file.size)

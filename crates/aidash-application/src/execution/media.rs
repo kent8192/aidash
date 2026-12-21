@@ -402,6 +402,7 @@ impl MediaMemory {
 /// current execution authority. A request of page images alone, the Run's own
 /// evidence, needs no file access (ADR 0053).
 pub async fn selected(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn crate::ports::execution::media::SelectedMediaScope,
 	request: MediaRequest<'_>,
 ) -> Result<Vec<ContentPart>> {
@@ -448,7 +449,7 @@ pub async fn selected(
 			}
 			ModelMedia::ScratchImage(selection) => {
 				let (digest, bytes) = scope
-					.scratch_snapshot(&selection.scratch_path, memory.remaining())
+					.scratch_snapshot(outside, &selection.scratch_path, memory.remaining())
 					.await?;
 				// A complete new version is distinct from a change during the read.
 				if digest != selection.expected_digest {

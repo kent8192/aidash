@@ -277,7 +277,11 @@ async fn ensure_output(
 ) -> Result<&'static str> {
 	// A Runner response or error can contain arbitrary text, including credentials.
 	// A successful ensure means the Pod is ready; print no Runner-supplied text.
-	runner.ensure(settings).await.map_err(|error| {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| runner.ensure(outside, settings).await,
+	))
+	.await
+	.map_err(|error| {
 		let code = match error {
 			ExecutionPodError::Remote {
 				code: ExecutionPodErrorCode::Unknown(_),

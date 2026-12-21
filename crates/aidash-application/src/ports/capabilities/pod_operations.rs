@@ -121,6 +121,7 @@ pub trait PodOperationRepository: Send + Sync {
 	/// Recover a previously admitted Background receipt after its Space or authority ended.
 	async fn background_after_context_lost(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_operation: &PodOperation,
 	) -> Result<Option<CommandResult>> {
 		Ok(None)

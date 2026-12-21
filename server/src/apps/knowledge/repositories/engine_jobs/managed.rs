@@ -615,13 +615,19 @@ async fn enqueue_source(
 			return lease.finish(Ok(())).await;
 		}
 		prepared = Some(
-			super::super::learning::drive_text(
-				store,
-				lease,
-				thread,
-				proof,
-				MAX_VERSIONED_SOURCE_BYTES,
-			)
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					super::super::learning::drive_text(
+						store,
+						outside,
+						lease,
+						thread,
+						proof,
+						MAX_VERSIONED_SOURCE_BYTES,
+					)
+					.await
+				},
+			))
 			.await?,
 		);
 		(access, enrollment) = authorize().await?;

@@ -809,7 +809,7 @@ async fn run_layer_with_outside(
 			});
 			let runner = crate::bootstrap::operation_runner(store)?;
 			match runner
-				.lifecycle_call("/v2/layer/release", &body, &placement)
+				.lifecycle_call(outside, "/v2/layer/release", &body, &placement)
 				.await
 			{
 				// Deleted or absent: the volume is gone, as the server named it.
@@ -854,8 +854,9 @@ async fn run_layer_with_outside(
 				"target_bytes": target,
 			});
 			use aidash_application::ports::capabilities::runner::RunnerTransport as _;
-			let answer = crate::bootstrap::operation_runner(store)?
-				.request("POST", "/v3/task-pods/expand", Some(&body))
+			let runner = crate::bootstrap::operation_runner(store)?;
+			let answer = runner
+				.request(outside, "POST", "/v3/task-pods/expand", Some(&body))
 				.await;
 			match answer {
 				// Only a definitive refusal of this exact request releases
@@ -1010,9 +1011,14 @@ async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> R
 				"scratch_space_id": found.scratch_space_id,
 				"settings": settings,
 			});
-			match runner
-				.request("POST", "/v3/task-pool/reconcile", Some(&body))
-				.await
+			match crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					runner
+						.request(outside, "POST", "/v3/task-pool/reconcile", Some(&body))
+						.await
+				},
+			))
+			.await
 			{
 				Ok(_) => Ok(Outcome::Answered(Some(Answer::WarmEnsured(
 					pod_id,
@@ -1036,9 +1042,14 @@ async fn run_warm(store: &Store, row: &TaskLayerCommand, command: &Command) -> R
 				"generation": pod_generation,
 				"scratch_space_id": found.scratch_space_id,
 			});
-			match runner
-				.request("POST", "/v3/task-pool/reconcile", Some(&body))
-				.await
+			match crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					runner
+						.request(outside, "POST", "/v3/task-pool/reconcile", Some(&body))
+						.await
+				},
+			))
+			.await
 			{
 				Ok(reply) if reply["retired"] == true => {
 					let reason = if matches!(command, Command::StopPod { .. }) {
