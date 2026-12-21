@@ -465,6 +465,14 @@ def test_files_are_verified_before_dispatch_and_artifacts_remain_until_ack(runne
                       'digest': hashlib.sha256(source).hexdigest()}]
     kube.generated = {'answer/deck.pptx': result}
     (kube.work / 'excluded-link').symlink_to(kube.work / 'materials/brief.txt')
+    # Empty tool-created directories with out-of-contract paths must not abort collection on either ABI.
+    import sys
+    (kube.work / 'empty\\cache').mkdir()
+    if sys.platform.startswith('linux'):
+        deep_empty = kube.work / 'cache'
+        for _ in range(45):
+            deep_empty = deep_empty / ('a' * 30)
+        deep_empty.mkdir(parents=True)
     assert request('POST', '', item)[1]['status'] == 'awaiting_files'
     assert request('POST', path + '/start')[0] == 409
     assert not kube.executions

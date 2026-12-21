@@ -4,7 +4,7 @@ use aidash_runner_protocol::job::{self, CHUNK_BYTES, Manifest, WORK_BYTES};
 use rustix::fs::{self, AtFlags, FileType, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::{
-	ffi::OsString,
+	ffi::{CString, OsString},
 	fs::File,
 	io::{self, Read, Write},
 	os::fd::OwnedFd,
@@ -14,6 +14,8 @@ use uuid::Uuid;
 const DIRECTORY: OFlags = OFlags::DIRECTORY
 	.union(OFlags::NOFOLLOW)
 	.union(OFlags::CLOEXEC);
+const MAX_TRAVERSAL_DIRS: usize = 8192;
+const MAX_TRAVERSAL_DEPTH: usize = 128;
 
 fn invalid() -> io::Error {
 	io::ErrorKind::InvalidData.into()
@@ -54,39 +56,52 @@ fn transfer(mut src: impl Read, mut dest: impl Write, mut remaining: u64) -> io:
 
 fn scan(
 	dir: &OwnedFd,
-	prefix: &str,
+	prefix: Option<&str>,
+	depth: usize,
+	visited_dirs: &mut usize,
 	files: &mut Vec<job::File>,
 	budget: &mut u64,
 ) -> io::Result<()> {
-	let mut folders = Vec::new();
-	let mut names = Vec::new();
+	if depth > MAX_TRAVERSAL_DEPTH {
+		return Err(invalid());
+	}
+	let mut folders: Vec<CString> = Vec::new();
+	let mut names: Vec<CString> = Vec::new();
 	for entry in fs::Dir::read_from(dir)? {
 		let entry = entry?;
-		let name = entry.file_name().to_str().map_err(|_| invalid())?;
-		if matches!(name, "." | "..") {
+		let raw = entry.file_name();
+		if matches!(raw.to_bytes(), b"." | b"..") {
 			continue;
 		}
 		let kind =
-			FileType::from_raw_mode(fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode);
+			FileType::from_raw_mode(fs::statat(dir, raw, AtFlags::SYMLINK_NOFOLLOW)?.st_mode);
 		match kind {
-			FileType::Directory => folders.push(name.to_owned()),
+			FileType::Directory => {
+				*visited_dirs += 1;
+				if *visited_dirs > MAX_TRAVERSAL_DIRS {
+					return Err(invalid());
+				}
+				folders.push(raw.to_owned());
+			}
 			FileType::RegularFile => {
 				if files.len() + names.len() >= 1024 {
 					return Err(invalid());
 				}
-				names.push(name.to_owned())
+				names.push(raw.to_owned());
 			}
 			_ => {}
 		}
 	}
 	names.sort();
 	folders.sort();
-	for name in names {
+	for raw in names {
+		let prefix = prefix.ok_or_else(invalid)?;
+		let name = raw.to_str().map_err(|_| invalid())?;
 		let path = format!("{prefix}{name}");
 		if !job::valid_path(&path) {
 			return Err(invalid());
 		}
-		let file = open_file(dir, &name, false)?;
+		let file = open_file(dir, name, false)?;
 		let size = file.metadata()?.len();
 		*budget = budget.checked_sub(size).ok_or_else(invalid)?;
 		files.push(job::File {
@@ -96,13 +111,17 @@ fn scan(
 			digest: transfer(file, io::sink(), size)?,
 		});
 	}
-	for name in folders {
-		let path = format!("{prefix}{name}");
-		if !job::valid_path(&path) {
-			return Err(invalid());
-		}
-		let child = fs::openat(dir, name.as_str(), DIRECTORY, Mode::empty())?;
-		scan(&child, &format!("{path}/"), files, budget)?;
+	for raw in folders {
+		let child_prefix = prefix.and_then(|p| raw.to_str().ok().map(|name| format!("{p}{name}/")));
+		let child = fs::openat(dir, raw.as_c_str(), DIRECTORY, Mode::empty())?;
+		scan(
+			&child,
+			child_prefix.as_deref(),
+			depth + 1,
+			visited_dirs,
+			files,
+			budget,
+		)?;
 	}
 	Ok(())
 }
@@ -112,7 +131,15 @@ pub fn run(args: &[OsString]) -> io::Result<()> {
 	if args == ["manifest"] {
 		let mut files = Vec::new();
 		let mut budget = WORK_BYTES;
-		scan(&dir, "", &mut files, &mut budget)?;
+		let mut visited_dirs = 0;
+		scan(
+			&dir,
+			Some(""),
+			0,
+			&mut visited_dirs,
+			&mut files,
+			&mut budget,
+		)?;
 		println!(
 			"{}",
 			serde_json::to_string(&Manifest::try_from(files).map_err(|_| invalid())?)?
