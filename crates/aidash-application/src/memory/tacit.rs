@@ -1,5 +1,5 @@
 //! Pure planning helpers for Tenant tacit-knowledge Dreaming and automatic
-//! Skill/Playbook candidate drafting (ADR 0205 and ADR 0218).
+//! Skill/Playbook candidate drafting (ADR 0205 and ADR 0242).
 use aidash_domain::{
 	Result,
 	memory::{

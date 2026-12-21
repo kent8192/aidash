@@ -266,11 +266,96 @@ impl ToolBehavior {
 			other => other,
 		}
 	}
-	pub fn model_media_result(&self, input: &Value, output: &Value) -> bool {
-		self.model_media_selection(input, output).is_some()
+	pub fn checked_page_image(
+		input: &Value,
+		output: &Value,
+	) -> crate::Result<crate::media::PageImageSelection> {
+		use crate::media::{PageImageOrigin, PageImageSelection};
+		let invalid =
+			|| crate::Error::Invalid("page image does not match file_read selector".into());
+		let selection: PageImageSelection = serde_json::from_value(output["selection"].clone())
+			.map_err(|e| crate::Error::Invalid(format!("invalid page image: {e}")))?;
+		let visual: Option<crate::capabilities::extraction::VisualOptions> =
+			serde_json::from_value(input["visual"].clone()).map_err(|_| invalid())?;
+		let page = input["page"]
+			.as_u64()
+			.or_else(|| input["visual"]["cell_range"].as_str().map(|_| 1));
+		let expected = if matches!(selection.origin, PageImageOrigin::ReferenceDocument { .. }) {
+			output["metadata"]["digest"].as_str()
+		} else {
+			Some(selection.source_digest.as_str())
+		};
+		let target = match &selection.origin {
+			PageImageOrigin::Drive { node, path, .. } => {
+				input["drive"]["node"].as_str().is_some_and(|value| {
+					value == node
+						|| crate::nodes::NodeAddress::parse(value)
+							.is_ok_and(|address| address.node.as_str() == node)
+				}) && input["drive"]["path"]
+					.as_str()
+					.is_some_and(|p| p.trim_matches('/') == path)
+					&& input["scope"].is_null()
+					&& input["attachment_id"].is_null()
+					&& input["file_id"].is_null()
+					&& input["path"].is_null()
+			}
+			PageImageOrigin::ThreadAttachment { attachment, .. } => {
+				input["attachment_id"] == serde_json::json!(attachment.attachment_id)
+					&& attachment.expected_digest == selection.source_digest
+					&& input["drive"].is_null()
+					&& input["file_id"].is_null()
+					&& input["scope"].is_null()
+					&& input["path"].is_null()
+			}
+			PageImageOrigin::Reference { path }
+			| PageImageOrigin::ReferenceDocument { path, .. } => {
+				let private = matches!(selection.origin, PageImageOrigin::ReferenceDocument { .. });
+				input["drive"].is_null()
+					&& input["attachment_id"].is_null()
+					&& (if private {
+						input["scope"] == "reference_documents"
+					} else {
+						input["scope"].is_null() || input["scope"] == "references"
+					}) && !input["file_id"].is_null()
+					&& input["file_id"] == output["metadata"]["file_id"]
+					&& output["metadata"]["path"] == *path
+					&& input["path"].is_null()
+			}
+		};
+		if !target
+			|| (!output["image"]["digest"].is_null()
+				&& output["image"]["digest"] != selection.page_image)
+			|| (!output["page"].is_null() && output["page"] != selection.page)
+			|| selection.page == 0
+			|| page != Some(selection.page.into())
+			|| visual.unwrap_or_default() != selection.visual.clone().unwrap_or_default()
+			|| (!input["expected_digest"].is_null()
+				&& input["expected_digest"].as_str() != expected)
+		{
+			return Err(invalid());
+		}
+		Ok(selection)
 	}
-	/// The model input selected by a completed file or Thread Attachment read.
 	pub fn model_media_selection(
+		&self,
+		input: &Value,
+		output: &Value,
+	) -> crate::Result<Option<crate::media::ModelMedia>> {
+		if self.yields_model_media
+			&& input["representation"] == "page_image"
+			&& output["status"] == "completed"
+		{
+			if output.get("selection").is_none()
+				&& (output["sheets"].is_array() || output["visual_details_verified"] == false)
+			{
+				return Ok(None);
+			}
+			return Self::checked_page_image(input, output)
+				.map(|image| Some(crate::media::ModelMedia::PageImage(image)));
+		}
+		Ok(self.other_media_selection(input, output))
+	}
+	fn other_media_selection(
 		&self,
 		input: &Value,
 		output: &Value,
@@ -280,34 +365,6 @@ impl ToolBehavior {
 			|| self.fitting == Some(ResultFitting::ThreadRecord) && input["kind"] == "attachment")
 		{
 			return None;
-		}
-		if self.yields_model_media
-			&& input["representation"] == "page_image"
-			&& output["status"] == "completed"
-		{
-			return serde_json::from_value::<crate::media::PageImageSelection>(
-				output["selection"].clone(),
-			)
-			.ok()
-			.filter(|selection| {
-				input["page"]
-					.as_u64()
-					.or_else(|| input["visual"]["cell_range"].as_str().map(|_| 1))
-					== Some(u64::from(selection.page))
-					&& serde_json::from_value::<
-						Option<crate::capabilities::extraction::VisualOptions>,
-					>(input["visual"].clone())
-					.is_ok_and(|visual| {
-						visual.unwrap_or_default() == selection.visual.clone().unwrap_or_default()
-					}) && input["attachment_id"]
-					== serde_json::json!(
-						selection
-							.thread_attachment
-							.as_ref()
-							.map(|item| item.attachment_id)
-					)
-			})
-			.map(ModelMedia::PageImage);
 		}
 		if self.yields_model_media
 			&& !input["drive"].is_null()
@@ -1768,6 +1825,7 @@ mod tests {
 			.unwrap()
 			.behavior
 			.model_media_selection(&input, &output)
+			.unwrap()
 			.unwrap();
 		assert_eq!(
 			serde_json::to_value(selected).unwrap(),
@@ -1778,6 +1836,7 @@ mod tests {
 			.unwrap()
 			.behavior
 			.model_media_selection(&old_input, &output)
+			.unwrap()
 			.unwrap();
 		assert_eq!(
 			serde_json::to_value(old).unwrap(),
@@ -1835,11 +1894,16 @@ mod tests {
 			"selection":{"scratch_path":"shared/chart.png", "expected_digest":"abc"},
 		});
 		assert!(matches!(
-			behavior.model_media_selection(&input, &output),
+			behavior.model_media_selection(&input, &output).unwrap(),
 			Some(crate::media::ModelMedia::ScratchImage(_))
 		));
 		output["selection"]["scratch_path"] = serde_json::json!("other.png");
-		assert!(behavior.model_media_selection(&input, &output).is_none());
+		assert!(
+			behavior
+				.model_media_selection(&input, &output)
+				.unwrap()
+				.is_none()
+		);
 	}
 	#[test]
 	fn thread_attachment_selection_requires_matching_completed_model_input() {
@@ -1852,16 +1916,24 @@ mod tests {
 			"attachment_id":id, "message_id":message_id, "expected_digest":"sha256:abc", "wav":false
 		}});
 		assert!(behavior.fitting_for(&input).is_none());
-		assert!(matches!(behavior.model_media_selection(&input, &output),
-			Some(crate::media::ModelMedia::ThreadAttachment(selection)) if selection.attachment_id == id && selection.message_id == message_id));
+		assert!(
+			matches!(behavior.model_media_selection(&input, &output).unwrap(),
+			Some(crate::media::ModelMedia::ThreadAttachment(selection)) if selection.attachment_id == id && selection.message_id == message_id)
+		);
 		let mut mismatch = output.clone();
 		mismatch["selection"]["attachment_id"] = serde_json::json!(uuid::Uuid::from_u128(3));
-		assert!(behavior.model_media_selection(&input, &mismatch).is_none());
+		assert!(
+			behavior
+				.model_media_selection(&input, &mismatch)
+				.unwrap()
+				.is_none()
+		);
 		let mut metadata_only = input.clone();
 		metadata_only["representation"] = serde_json::json!("metadata");
 		assert!(
 			behavior
 				.model_media_selection(&metadata_only, &output)
+				.unwrap()
 				.is_none()
 		);
 		assert!(

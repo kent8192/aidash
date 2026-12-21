@@ -276,6 +276,21 @@ pub(crate) fn acp_profile_mode(for_sign_in_or_refresh: bool) -> AcpProfileMode {
 	}
 }
 
+/// Participant Tasks inside attempts are not persistent team members.
+/// Expose their identity only to the same visibility pass as member Tasks.
+pub(super) fn plan_participants(
+	team: &Saved,
+) -> impl Iterator<Item = (Uuid, String, Option<Uuid>)> + '_ {
+	team.runtime
+		.queues
+		.values()
+		.flat_map(|queue| queue.executions.values())
+		.filter(|exec| !exec.phase.is_terminal())
+		.flat_map(|exec| exec.participants.values())
+		.filter(|participant| !participant.status.is_terminal())
+		.map(|participant| (participant.task, participant.name.clone(), participant.run))
+}
+
 impl WorkQueueRuntime {
 	pub(crate) fn new(queue: impl Into<String>, limit: Option<u32>, slot: QueuedSlot) -> Self {
 		Self {
@@ -746,7 +761,9 @@ fn sync_queue<'a>(saved: &'a mut Saved, name: &str) -> Result<&'a mut WorkQueueR
 }
 
 pub(super) fn sync_all_after_stop(state: &mut Saved, reason: &str) {
-	state.runtime.pending_nodes.clear();
+	if state.state.deferred_stops.is_empty() {
+		state.runtime.pending_nodes.clear();
+	}
 	state.runtime.node_tasks.clone_from(&state.state.node_tasks);
 	state.runtime.stopped.clone_from(&state.state.stopped);
 	state
@@ -754,17 +771,21 @@ pub(super) fn sync_all_after_stop(state: &mut Saved, reason: &str) {
 		.draining_members
 		.retain(|id, _| state.state.draining.contains_key(id));
 	let names: Vec<String> = state.runtime.queues.keys().cloned().collect();
+	let deferred = !state.state.deferred_stops.is_empty();
 	for name in names {
 		if let Ok(queue_rt) = sync_queue(state, &name) {
 			queue_rt.map_progress(|existing, prog| {
 				if existing.phase == ItemPhase::Cancelled {
 					clear_cancelled_progress(prog, reason);
-				} else {
+				} else if !deferred {
 					outbox::clear_progress_on_stop(prog);
 				}
 			});
 			emit_queue_gauges(&queue_rt.state);
 		}
+	}
+	if deferred {
+		return;
 	}
 	for item_id in state
 		.runtime
@@ -1321,7 +1342,7 @@ pub(super) async fn enqueue_pass_notices(
 			"pass"
 		};
 		let sender = source_link.as_ref().and_then(|l| l.member.clone());
-		let entry_list: String = entries.iter().cloned().collect::<Vec<_>>().join(",");
+		let entry_list = entries.clone();
 		// Outside settlement can produce new shared work in this transaction.
 		// Record it before the Journal binds all holders to the same item.
 		if initial_work.is_none() {
@@ -1348,16 +1369,18 @@ pub(super) async fn enqueue_pass_notices(
 			.update_progress(&item_id, |prog| {
 				prog.source_link = source_link.clone();
 				prog.files = carried_files;
-				push_progress_event(
-					prog,
-					op_name,
-					sender,
-					Some(entry_list),
-					None,
-					None,
-					None,
-					None,
-				);
+				for target in &entry_list {
+					push_progress_event(
+						prog,
+						op_name,
+						sender.clone(),
+						Some(target.clone()),
+						None,
+						None,
+						None,
+						None,
+					);
+				}
 			})
 			.ok_or_else(|| Error::Internal("Missing admitted pass execution".into()))?;
 		emit_queue_gauges(&queue_rt.state);
@@ -1482,8 +1505,7 @@ pub(crate) async fn enqueue(
 	queue_rt
 		.wave_waiters
 		.insert(wave_id.clone(), Some(caller.to_owned()));
-	let entry_list: Vec<String> = entries.iter().cloned().collect();
-	let entry_joined = entry_list.join(",");
+
 	for item_id in &added {
 		queue_rt.ensure_execution_with_progress(
 			item_id,
@@ -1491,16 +1513,18 @@ pub(crate) async fn enqueue(
 			|prog| {
 				prog.submitter_task = Some(run.task_id);
 				prog.entries = entries.clone();
-				push_progress_event(
-					prog,
-					"enqueue",
-					Some(caller.to_owned()),
-					Some(entry_joined.clone()),
-					None,
-					None,
-					None,
-					None,
-				);
+				for target in &entries {
+					push_progress_event(
+						prog,
+						"enqueue",
+						Some(caller.to_owned()),
+						Some(target.clone()),
+						None,
+						None,
+						None,
+						None,
+					);
+				}
 			},
 		);
 	}
@@ -1630,23 +1654,25 @@ pub(crate) async fn handoff_sources(
 			.ok_or(Error::Forbidden)?;
 		let added: Vec<_> = specs.into_iter().map(|s| s.item_id).collect();
 		queue_rt.wave_waiters.insert(wave_id.clone(), None);
-		let entry_joined = entries.iter().cloned().collect::<Vec<_>>().join(",");
+
 		for item_id in &added {
 			queue_rt.ensure_execution_with_progress(
 				item_id,
 				|| ItemExecution::new(item_id.clone(), revision, entries.clone()),
 				|prog| {
 					prog.entries = entries.clone();
-					push_progress_event(
-						prog,
-						"enqueue",
-						Some("conductor".to_owned()),
-						Some(entry_joined.clone()),
-						None,
-						None,
-						None,
-						None,
-					);
+					for target in &entries {
+						push_progress_event(
+							prog,
+							"enqueue",
+							Some("conductor".to_owned()),
+							Some(target.clone()),
+							None,
+							None,
+							None,
+							None,
+						);
+					}
 				},
 			);
 		}
@@ -1879,7 +1905,8 @@ async fn dispatch_queue_batch_at(
 		if !was_recovery && needs_runtime_init {
 			let revision = state.revision;
 			let playbook_instructions = &state.state.playbook_instructions;
-			let evidence_requirements = balancing.effective_evidence(spec);
+			let evidence_requirements =
+				balancing.effective_evidence(spec).map_err(Error::Refused)?;
 			if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 				let members = queue_rt.slot.members.clone();
 				queue_rt.ensure_execution_with_progress(
@@ -1960,8 +1987,8 @@ async fn dispatch_queue_batch_at(
 		let revision = state.revision;
 		let bound_rounds = state.runtime.work.bound_rounds(&item_id);
 		let playbook_instructions = &state.state.playbook_instructions;
-		let evidence_requirements = balancing.effective_evidence(spec);
-		let entry_joined = entries.iter().cloned().collect::<Vec<_>>().join(",");
+		let evidence_requirements = balancing.effective_evidence(spec).map_err(Error::Refused)?;
+
 		if let Some(queue_rt) = state.runtime.queues.get_mut(queue_name) {
 			let members = queue_rt.slot.members.clone();
 			let corrected = queue_rt.state.items[&item_id].awaiting_correction;
@@ -2024,16 +2051,18 @@ async fn dispatch_queue_batch_at(
 						});
 					}
 					readings::stage(prog);
-					push_progress_event(
-						prog,
-						"start",
-						None,
-						Some(entry_joined),
-						None,
-						None,
-						None,
-						Some(format!("attempt {attempts}")),
-					);
+					for target in &entries {
+						push_progress_event(
+							prog,
+							"start",
+							None,
+							Some(target.clone()),
+							None,
+							None,
+							None,
+							Some(format!("attempt {attempts}")),
+						);
+					}
 				},
 			);
 		}
@@ -2449,7 +2478,12 @@ async fn deliver_pending_item_work_inner(
 				run.context.role_prompt = role_prompt.clone();
 			} else {
 				run.context.role_prompt = None;
-				run.context.independent_pages = assigned.clone();
+				run.context.independent_pages = assigned
+					.iter()
+					.map(|(source, page)| {
+						Ok((source.bound().ok_or(Error::Forbidden)?.clone(), *page))
+					})
+					.collect::<Result<Vec<_>>>()?;
 			}
 			native::query(
 				&Query::update()
@@ -2536,7 +2570,7 @@ pub(super) async fn deliver_item_notice_in(
 	publisher: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let _receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
+	let _receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = Message::publish_message(
 		&mut **tx,
@@ -2892,6 +2926,36 @@ fn closes_choice_loop(doc: &Topology, who: &str) -> bool {
 	doc.threads.iter().flat_map(|t| &t.back).any(|back| {
 		back.pair[0] == who && back.control() == aidash_domain::topology::LoopControl::BreakContinue
 	})
+}
+
+fn record_pass_routes(
+	exec: &mut ItemExecutionProgress,
+	pinned_doc: &Topology,
+	who: &str,
+	destinations: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<()> {
+	let round_val = exec.work.item_rounds().values().copied().max();
+	for (thread_id, targets) in destinations {
+		let thread = pinned_doc
+			.threads
+			.iter()
+			.find(|t| &t.id == thread_id)
+			.ok_or(Error::Forbidden)?;
+		for to in targets {
+			let back = thread.back.iter().any(|b| b.pair == [who, to]);
+			push_progress_event(
+				exec,
+				if back { "back_pass" } else { "pass" },
+				Some(who.into()),
+				Some(to.clone()),
+				Some(thread_id.clone()),
+				round_val,
+				None,
+				None,
+			);
+		}
+	}
+	Ok(())
 }
 
 fn pass_instruction(doc: &Topology, who: &str) -> &'static str {
@@ -3782,6 +3846,9 @@ async fn participate_in_item_inner(
 			.get(&queue_name)
 			.and_then(|q| q.executions.get(&item_id))
 			.ok_or(Error::Forbidden)?;
+		if exec.phase.is_terminal() {
+			return Err(Error::Refused("The Work Queue item has ended.".into()));
+		}
 		if exec
 			.participants
 			.get(who)
@@ -3803,7 +3870,7 @@ async fn participate_in_item_inner(
 			.and_then(|q| q.executions.get(&item_id))
 			.ok_or(Error::Forbidden)?
 			.clone();
-		let (out, complete) = state
+		let receipt = state
 			.runtime
 			.queues
 			.get_mut(&queue_name)
@@ -3813,7 +3880,7 @@ async fn participate_in_item_inner(
 				})
 			})
 			.ok_or(Error::Forbidden)??;
-		if complete {
+		if receipt != aidash_domain::media::IndependentReadingReceipt::MorePages {
 			journal_item_participant_updated(
 				&f.store,
 				&mut **access.tx,
@@ -3827,7 +3894,29 @@ async fn participate_in_item_inner(
 			)
 			.await?;
 		}
-		return Ok(out);
+		if receipt == aidash_domain::media::IndependentReadingReceipt::AllReleased {
+			// Readers reached through a later Pass may have no deferred notice yet.
+			// Release those peers too, without manufacturing a work message.
+			let exec = &state.runtime.queues[&queue_name].executions[&item_id];
+			let peers: Vec<_> = exec
+				.participants
+				.iter()
+				.filter(|(name, _)| {
+					name.as_str() != who
+						&& !readings::pages(exec, name).is_empty()
+						&& !exec
+							.pending_notices
+							.iter()
+							.any(|notice| notice.recipient.as_ref() == Some(*name))
+				})
+				.filter_map(|(_, part)| part.run)
+				.collect();
+			for peer in peers {
+				readings::release(access, peer).await?;
+			}
+			deliver_pending_item_work(access, f, state, run, &queue_name, &item_id).await?;
+		}
+		return Ok(json!(receipt));
 	}
 	let text = input
 		.get(if op == "topology_request" {
@@ -3963,7 +4052,7 @@ async fn participate_in_item_inner(
 					"Cannot ask across Work Queue boundaries; use pass instead.".into(),
 				));
 			}
-			let req_id = format!("req-{}", Uuid::new_v4().simple());
+			let req_id = aidash_domain::topology::team::ask_request_id(run.id, &key);
 			if let Err(cycle) = deadlock::check_proposed_ask(
 				state,
 				&queue_name,
@@ -3983,7 +4072,12 @@ async fn participate_in_item_inner(
 				}));
 			}
 
-			let delivered_text = format!("[request_id: {req_id}]\n{text}");
+			let delivered_text = aidash_domain::topology::team::PieceOrigin::Ask {
+				asker: who,
+				thread: Some(written),
+				request_id: Some(&req_id),
+			}
+			.render(text);
 			let is_node = pinned_doc
 				.participants
 				.iter()
@@ -4003,7 +4097,7 @@ async fn participate_in_item_inner(
 					q.update_progress(&item_id, |prog| -> Result<Vec<Notice>> {
 						let notices = prog
 							.work
-							.ask_request(&pinned_doc, who, written, to, &delivered_text, &req_id)
+							.ask_request(&pinned_doc, who, written, to, text, &req_id)
 							.map_err(|e| Error::Refused(e.into()))?;
 						prog.open_requests.push(OpenRequest {
 							request_id: req_id.clone(),
@@ -4041,30 +4135,28 @@ async fn participate_in_item_inner(
 			)
 			.await?;
 
-			if let Some(&link_thread) = item_links.get(written) {
-				let audience = state
-					.runtime
-					.queues
-					.get(&queue_name)
-					.and_then(|q| q.state.items.get(&item_id))
-					.and_then(|rec| rec.child_task_id)
-					.map(Audience::Item)
-					.ok_or_else(|| {
-						Error::Conflict("a started Work Queue item has no child Task".into())
-					})?;
-				teams::post_to_thread(
-					access,
-					run,
-					&sender_subject,
-					link_thread,
-					&delivered_text,
-					&format!("wq-ask-post:{key}:{link_thread}"),
-					state.cause(),
-					audience,
-				)
-				.await?;
-			}
-
+			let link_thread = *item_links.get(written).ok_or(Error::Forbidden)?;
+			let audience = state
+				.runtime
+				.queues
+				.get(&queue_name)
+				.and_then(|q| q.state.items.get(&item_id))
+				.and_then(|rec| rec.child_task_id)
+				.map(Audience::Item)
+				.ok_or_else(|| {
+					Error::Conflict("a started Work Queue item has no child Task".into())
+				})?;
+			let (post, _) = teams::post_to_thread(
+				access,
+				run,
+				&sender_subject,
+				link_thread,
+				&delivered_text,
+				&format!("wq-ask-post:{key}:{link_thread}"),
+				state.cause(),
+				audience,
+			)
+			.await?;
 			for (idx, notice) in notices.into_iter().enumerate() {
 				if notice.recipient.as_deref() == Some(to) && !target_in_same_item {
 					if let Some(Participant::Node { node, agent, .. }) =
@@ -4109,15 +4201,26 @@ async fn participate_in_item_inner(
 							});
 						}
 					} else {
+						let member = state
+							.runtime
+							.members
+							.get(to)
+							.or_else(|| state.runtime.draining_members.get(to))
+							.ok_or(Error::Forbidden)?;
+						let delivery = expert::AskDelivery::initial(
+							&queue_name,
+							&item_id,
+							&req_id,
+							to,
+							member.task,
+							post.id,
+						);
 						teams::deliver_queue_notice(
 							&f.store,
 							access.tx.native_mut(),
 							state,
 							notice,
-							format!(
-								"{}wq-ext-ask:{key}:{idx}",
-								aidash_domain::run_input::TEAM_NOTICE_PREFIX
-							),
+							delivery.pending_key()?,
 							Some(run.id),
 						)
 						.await?;
@@ -4225,13 +4328,16 @@ async fn participate_in_item_inner(
 				};
 				queue_rt
 					.update_progress(&item_id, |prog| -> Result<_> {
+						aidash_domain::topology::team::resolve_reply(
+							req_id,
+							prog.work.ready_origins(who, None),
+						)
+						.map_err(|e| Error::Refused(e.message().into()))?;
 						let held = prog.work.held_requests(who);
-						if req_id.is_none() && held.len() > 1 {
-							return Err(Error::Refused(
-								"Multiple requests are waiting for a reply; specify request_id."
-									.into(),
-							));
-						}
+						let reply_to = held
+							.iter()
+							.find(|h| req_id.is_none_or(|id| h.request_id.as_deref() == Some(id)))
+							.and_then(|h| h.asker.clone());
 						let notices = match req_id {
 							Some(id) => prog
 								.work
@@ -4256,7 +4362,7 @@ async fn participate_in_item_inner(
 							prog,
 							"work_return",
 							Some(who.to_owned()),
-							notices.first().and_then(|n| n.recipient.clone()),
+							reply_to,
 							None,
 							None,
 							resolved_req,
@@ -4373,6 +4479,7 @@ async fn participate_in_item_inner(
 				})
 				.transpose()?;
 
+			let mut pass_body = String::new();
 			let (pass_res, next_phase) = {
 				let queue_rt = state
 					.runtime
@@ -4388,8 +4495,8 @@ async fn participate_in_item_inner(
 				};
 				queue_rt
 					.update_progress(&item_id, |prog| -> Result<_> {
-						let before = prog.work.clone();
-						let pass_res = prog
+						let before = prog.work.clone();pass_body=before.render_pass(who,text);
+ let pass_res = prog
 							.work
 							.pass(&pinned_doc, who, text, choice, u64::from(max_rounds))
 							.map_err(|e| Error::Refused(e.into()))?;
@@ -4451,28 +4558,7 @@ async fn participate_in_item_inner(
 						}
 
 						record_progress_output(prog, origin, who, text.to_owned());
-						let round_val = prog.work.item_rounds().values().copied().max();
-						let dest_str = pass_res
-							.destinations
-							.values()
-							.flat_map(|s| s.iter().cloned())
-							.collect::<Vec<_>>()
-							.join(",");
-						push_progress_event(
-							prog,
-							if back_routes.is_empty() {
-								"pass"
-							} else {
-								"back_pass"
-							},
-							Some(who.to_owned()),
-							(!dest_str.is_empty()).then_some(dest_str),
-							pass_res.destinations.keys().next().cloned(),
-							round_val,
-							None,
-							Some(text.to_owned()),
-						);
-
+						record_pass_routes(prog, &pinned_doc, who, &pass_res.destinations)?;
 						if let Some((back_q, back_entries)) = back_routes.first() {
 							// Only corrective pieces leave now. Forward pieces of the
 							// same Pass wait for the Goal judgment and Fold.
@@ -4620,7 +4706,7 @@ async fn participate_in_item_inner(
 						run,
 						&sender_subject,
 						link_thread,
-						text,
+						&pass_body,
 						&format!("wq-pass-post:{key}:{link_thread}"),
 						state.cause(),
 						audience,
@@ -4959,7 +5045,12 @@ fn item_task_instruction(
 		text.push_str("\n\nInputs:\n");
 		for input in &spec.inputs {
 			text.push_str("- ");
-			text.push_str(input);
+			match input {
+				aidash_domain::topology::QueueItemInputValue::Text(value) => text.push_str(value),
+				aidash_domain::topology::QueueItemInputValue::Media(source) => {
+					text.push_str(&json!(source).to_string())
+				}
+			}
 			text.push('\n');
 		}
 	}
@@ -5904,11 +5995,11 @@ async fn settle_in_tx_inner(
 								let mut part_upd: Option<(ItemParticipantStatus, Option<String>)> =
 									None;
 								let held = prog.work.held_requests(&participant_name);
-								if held.len() > 1 {
+								if matches!(aidash_domain::topology::team::resolve_reply(None,prog.work.ready_origins(&participant_name,None)),Err(aidash_domain::topology::team::ReplyRefusal::Ambiguous)){
 									host_err = Some(format!(
 										"Ambiguous Host Return for {participant_name}: holds multiple open requests without request_id."
 									));
-								} else if held.len() == 1 && held[0].asker.is_some() {
+								} else if held.first().is_some_and(|h|h.asker.is_some()) {
 									match prog.work.answer(
 										&pinned_doc,
 										&participant_name,
@@ -5932,8 +6023,8 @@ async fn settle_in_tx_inner(
 												prog,
 												"host_return",
 												Some(participant_name.clone()),
-												notices.first().and_then(|n| n.recipient.clone()),
-												None,
+												held[0].asker.clone(),
+ None,
 												None,
 												rid,
 												Some(completion.text.clone()),
@@ -6961,7 +7052,7 @@ async fn notify_run_caused(
 	key: String,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::queue_receiver(&mut **tx, run_id).await?;
+	let receiver = RunInput::inbox_receiver(&mut **tx, run_id).await?;
 	if crate::apps::execution::services::input_ledger::closing(&receiver) {
 		return Ok(());
 	}
@@ -7048,7 +7139,7 @@ pub(super) fn item_producer_run(state: &Saved, queue_name: &str, item_id: &str) 
 
 /// Put a system notice into the receiving Run's Thread and admit it to the
 /// input ledger of `run_id`, which a team wait treats as a reason to wake.
-pub(super) async fn deliver_notice_in(
+pub(crate) async fn deliver_notice_in(
 	store: &Store,
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	run_id: Uuid,
@@ -7057,7 +7148,7 @@ pub(super) async fn deliver_notice_in(
 	producer: Option<Uuid>,
 	cause: Option<(i64, &str, Uuid)>,
 ) -> Result<()> {
-	let receiver = RunInput::queue_receiver(&mut *tx, run_id).await?;
+	let receiver = RunInput::inbox_receiver(&mut *tx, run_id).await?;
 	let thread = notice_thread(&mut *tx, store.deployment.as_str(), &receiver).await?;
 	let limit = 1_048_576_usize.max(content.len().saturating_add(4096));
 	let message = Message::publish_message(
@@ -7710,6 +7801,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc, &limits(Some(2)), &mut saved.runtime).unwrap();
@@ -7892,7 +7984,9 @@ mod tests {
 		QueueItemSpec {
 			item_id: id.into(),
 			instruction: format!("Author section {id}"),
-			inputs: vec![format!("inputs/{id}.md")],
+			inputs: vec![aidash_domain::topology::QueueItemInputValue::Text(format!(
+				"inputs/{id}.md"
+			))],
 			evidence_requirements: vec![],
 			completion_criteria: Some("Verified markdown deliverable".into()),
 		}
@@ -8638,6 +8732,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc, &limits(Some(2)), &mut state.runtime).unwrap();
@@ -8719,6 +8814,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc_v1, &limits(Some(2)), &mut saved.runtime).unwrap();
@@ -8886,6 +8982,32 @@ mod tests {
 	}
 
 	#[test]
+	fn mixed_pass_records_one_direction_per_thread_destination() {
+		let mut doc = queued_doc();
+		doc.threads[0]
+			.pass
+			.push(["worker".into(), "collector".into()]);
+		let mut exec =
+			ItemExecutionProgress::from_execution(&ItemExecution::new("item", 1, BTreeSet::new()));
+		let destinations = BTreeMap::from([(
+			"dispatch".into(),
+			BTreeSet::from(["lead".into(), "collector".into()]),
+		)]);
+		record_pass_routes(&mut exec, &doc, "worker", &destinations).unwrap();
+		let routes: Vec<_> = exec
+			.history
+			.iter()
+			.map(|e| (e.thread.as_deref(), e.to.as_deref(), e.operation.as_str()))
+			.collect();
+		assert_eq!(
+			routes,
+			vec![
+				(Some("dispatch"), Some("collector"), "pass"),
+				(Some("dispatch"), Some("lead"), "back_pass")
+			]
+		);
+	}
+	#[test]
 	fn pass_instruction_matches_the_receiving_participants_back_pass() {
 		let ordinary = pass_instruction(&multi_member_queue_doc(), "reader");
 		assert!(ordinary.contains("Omit the loop argument"));
@@ -8987,6 +9109,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: Default::default(),
+			pending_stop_effects: false,
 			runtime: teams::Runtime::default(),
 		};
 		sync_queues(&doc, &limits(Some(2)), &mut saved.runtime).unwrap();

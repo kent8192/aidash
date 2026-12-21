@@ -1,4 +1,4 @@
-//! Release-owned JSON contracts for the document Memory providers (ADR 0217).
+//! Release-owned JSON contracts for the document Memory providers (ADR 0241).
 use aidash_domain::{
 	registry::{Entry, bindings::QualifiedRef},
 	tool::{preinstalled::MemoryGroup, providers::core_descriptor},

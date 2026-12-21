@@ -121,46 +121,133 @@ impl ExecutionStore for RunStore {
 		Ok(activity)
 	}
 	async fn workspace_events(&self, run: &Run, after: i64) -> Result<ThreadEvents> {
+		use crate::apps::execution::activation::repositories::scheduling;
 		use reinhardt::db::orm::execution::convert_values;
 		use reinhardt::query::{
-			Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, QueryStatementBuilder,
+			Alias, Expr, ExprTrait, Func, IntoIden, Order, PostgresQueryBuilder, Query,
+			QueryStatementBuilder, SimpleExpr,
 		};
-		let task_events = match run.recovery.handoff_task {
-			Some(task) => format!("thread_task:{task}:%"),
-			None => "thread_task:%".to_owned(),
+		let watched = run.recovery.watched_tasks();
+		let reasons = if let Some(tasks) = watched.as_deref() {
+			scheduling::team_wait_event_condition(tasks)
+		} else {
+			reinhardt::query::Condition::any()
+				.add(Expr::col("reason").like("thread_task:%"))
+				.add(scheduling::deliverable_duty_event_condition())
 		};
-		let reasons = reinhardt::query::Condition::any()
-			.add(Expr::col("reason").like(task_events))
-			.add(Expr::col("reason").like("duty_event:%"));
-		let mut query = Query::select();
-		query
-			.columns([Alias::new("generation"), Alias::new("reason")])
-			.from(Alias::new("run_activations"))
-			.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-			.and_where(Expr::col("generation").gt(Expr::value(after)))
-			.cond_where(reasons.clone());
-		let (sql, values) = query
-			.order_by(Alias::new("generation"), Order::Desc)
-			.limit(THREAD_EVENT_WINDOW)
-			.build(PostgresQueryBuilder);
+		// When waiting on watched Tasks, keep only the newest terminal
+		// activation per Task before taking the window so repeated transitions
+		// of one Task (such as a reopened handoff) cannot crowd out another
+		// watched member and advance the cursor past it (#2008).
+		let deduped = watched.is_some().then(|| {
+			let reason = Expr::col((Alias::new("run_activations"), Alias::new("reason")));
+			let dedup_key: SimpleExpr = Expr::case()
+				.when(
+					reason.clone().like("thread_task:%"),
+					SimpleExpr::FunctionCall(
+						"substr".into_iden(),
+						vec![
+							reason.into(),
+							Expr::value(1_i32).into(),
+							Expr::value(48_i32).into(),
+						],
+					),
+				)
+				.else_result(
+					SimpleExpr::from(Expr::col((
+						Alias::new("run_activations"),
+						Alias::new("generation"),
+					)))
+					.cast_as("text"),
+				)
+				.into();
+			let mut eligible = Query::select();
+			eligible
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.expr_as(dedup_key, Alias::new("dedup_key"))
+				.from(Alias::new("run_activations"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("generation").gt(Expr::value(after)))
+				.cond_where(reasons.clone());
+			let mut latest = Query::select();
+			latest
+				.distinct_on([Alias::new("dedup_key")])
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.from_subquery(eligible, Alias::new("eligible"))
+				.order_by(Alias::new("dedup_key"), Order::Asc)
+				.order_by(Alias::new("generation"), Order::Desc);
+			latest
+		});
+		let (sql, values) = if let Some(source) = deduped.clone() {
+			Query::select()
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.from_subquery(source, Alias::new("latest"))
+				.order_by(Alias::new("generation"), Order::Desc)
+				.limit(THREAD_EVENT_WINDOW)
+				.build(PostgresQueryBuilder)
+		} else {
+			Query::select()
+				.columns([Alias::new("generation"), Alias::new("reason")])
+				.from(Alias::new("run_activations"))
+				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+				.and_where(Expr::col("generation").gt(Expr::value(after)))
+				.cond_where(reasons.clone())
+				.order_by(Alias::new("generation"), Order::Desc)
+				.limit(THREAD_EVENT_WINDOW)
+				.build(PostgresQueryBuilder)
+		};
 		let mut tx = self.store.pool.begin(&self.scope).await?;
 		let rows = tx
 			.fetch_all(&sql, convert_values(values))
 			.await
 			.map_err(crate::Error::from)?;
+		let decode = |row: reinhardt::db::backends::Row| -> crate::Result<(i64, String)> {
+			Ok((
+				row.get("generation")
+					.map_err(reinhardt::core::exception::Error::from)?,
+				row.get("reason")
+					.map_err(reinhardt::core::exception::Error::from)?,
+			))
+		};
+		let mut rows = rows
+			.into_iter()
+			.map(decode)
+			.collect::<crate::Result<Vec<_>>>()?;
+		let window_full = rows.len() as u64 == THREAD_EVENT_WINDOW;
+		let oldest_generation = rows.last().map(|row| row.0);
+		// A handoff remains pending until its own result is consumed. Reserve
+		// a slot if other eligible changes filled the entire window first.
+		if window_full
+			&& let Some(child) = run.recovery.handoff_task
+			&& let Some(oldest) = oldest_generation
+		{
+			let terminal = scheduling::terminal_task_reasons(child);
+			if !rows.iter().any(|(_, reason)| terminal.contains(reason)) {
+				let (sql, values) = Query::select()
+					.columns([Alias::new("generation"), Alias::new("reason")])
+					.from(Alias::new("run_activations"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("generation").gt(Expr::value(after)))
+					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
+					.and_where(Expr::col("reason").is_in(terminal))
+					.order_by(Alias::new("generation"), Order::Desc)
+					.limit(1)
+					.build(PostgresQueryBuilder);
+				if let Some(row) = tx
+					.fetch_optional(&sql, convert_values(values))
+					.await
+					.map_err(crate::Error::from)?
+				{
+					rows.pop();
+					rows.push(decode(row)?);
+				}
+			}
+		}
 		let mut events = Vec::with_capacity(rows.len());
 		// A Task may be reopened and fail again before this wake. Only its
 		// newest activation can refer to the Task's current completion key.
 		let mut seen = std::collections::BTreeSet::new();
-		for row in rows {
-			let generation: i64 = row
-				.get("generation")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
-			let reason: String = row
-				.get("reason")
-				.map_err(reinhardt::core::exception::Error::from)
-				.map_err(crate::Error::from)?;
+		for (generation, reason) in rows {
 			if let Some(event) =
 				crate::apps::workspaces::repositories::duty_events::event_of_activation(&reason)
 			{
@@ -242,25 +329,32 @@ impl ExecutionStore for RunStore {
 			});
 		}
 		events.reverse();
-		// The window holds the newest events, and the caller moves its cursor to
-		// the newest one it got. Whatever lies between the cursor and the oldest
-		// event returned is never delivered, so count exactly that: an event
-		// committed since the first query is newer and comes with the next wake.
+		// Count before the original window. Swapping in an older handoff
+		// displaces exactly one event, so the number dropped is unchanged.
 		let mut dropped = 0;
-		if events.len() as u64 == THREAD_EVENT_WINDOW
-			&& let Some(oldest) = events.first()
-		{
-			let (sql, values) = Query::select()
-				.expr_as(
-					Func::count(Expr::col("generation").into()),
-					Alias::new("dropped"),
-				)
-				.from(Alias::new("run_activations"))
-				.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
-				.and_where(Expr::col("generation").gt(Expr::value(after)))
-				.and_where(Expr::col("generation").lt(Expr::value(oldest.generation)))
-				.cond_where(reasons)
-				.build(PostgresQueryBuilder);
+		if window_full && let Some(oldest) = oldest_generation {
+			let (sql, values) = if let Some(source) = deduped {
+				Query::select()
+					.expr_as(
+						Func::count(Expr::col("generation").into()),
+						Alias::new("dropped"),
+					)
+					.from_subquery(source, Alias::new("latest"))
+					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
+					.build(PostgresQueryBuilder)
+			} else {
+				Query::select()
+					.expr_as(
+						Func::count(Expr::col("generation").into()),
+						Alias::new("dropped"),
+					)
+					.from(Alias::new("run_activations"))
+					.and_where(Expr::col("run_id").eq(Expr::value(run.id)))
+					.and_where(Expr::col("generation").gt(Expr::value(after)))
+					.and_where(Expr::col("generation").lt(Expr::value(oldest)))
+					.cond_where(reasons)
+					.build(PostgresQueryBuilder)
+			};
 			let row = tx
 				.fetch_one(&sql, convert_values(values))
 				.await
@@ -314,6 +408,17 @@ impl ExecutionStore for RunStore {
 			run,
 			token,
 			"execution.estimate_pinned",
+		)
+		.await?;
+		Ok(())
+	}
+	async fn pin_skill_rendering(&self, run: &mut Run, token: Uuid) -> Result<()> {
+		*run = Store::save_run(
+			&self.store,
+			&self.scope,
+			run,
+			token,
+			"execution.skill_rendering_pinned",
 		)
 		.await?;
 		Ok(())
@@ -375,10 +480,13 @@ impl ExecutionStore for RunStore {
 			.map_err(Into::into)
 	}
 	async fn save_run(&self, run: &Run, token: Uuid, event: &str) -> Result<()> {
-		Store::save_run(&self.store, &self.scope, run, token, event)
-			.await
-			.map(|_| ())
-			.map_err(Into::into)
+		crate::database::contention::operation(
+			"save_run",
+			Store::save_run(&self.store, &self.scope, run, token, event),
+		)
+		.await
+		.map(|_| ())
+		.map_err(Into::into)
 	}
 	async fn closing_prefix_enabled(&self, run: &Run) -> Result<bool> {
 		Ok(crate::apps::knowledge::repositories::closing_prefixes::enabled(self, run.id).await?)
@@ -1625,6 +1733,12 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	fn tool_slots(&self) -> Option<&ToolSlots> {
 		Some(&self.federation.store.tool_slots)
+	}
+	fn tool_call<'a>(
+		&self,
+		call: futures_util::future::BoxFuture<'a, ()>,
+	) -> futures_util::future::BoxFuture<'a, ()> {
+		Box::pin(crate::database::held::flow(call))
 	}
 	async fn collect_deliverable(
 		&self,

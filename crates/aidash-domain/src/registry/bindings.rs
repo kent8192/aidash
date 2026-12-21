@@ -592,6 +592,7 @@ impl Entry {
 				&& !matches!(
 					self.version.as_str(),
 					conductor::VERSION
+						| conductor::SETTLEMENT_VERSION
 						| conductor::MIGRATION_VERSION
 						| conductor::ASK_VERIFICATION_VERSION
 						| conductor::WORK_QUEUE_ITEMS_VERSION
@@ -855,16 +856,15 @@ impl QualifiedRef {
 			// versioned learning sources (#1205) added Evidence kinds to
 			// memory_mutate after the Topology's 1.2.0.
 			version: match operation {
-				"subnode_task" => "1.4.0",
+				"subnode_task" | "topology_check" | "topology_apply" => "1.4.0",
 				"workspace_read" | "task_create" | "task_delegate" | "memory_mutate"
 				| "file_read" | "duty_create" | "duty_update" | "agent_discover"
-				| "goal_propose" | "topology_check" | "topology_apply" => "1.3.0",
+				| "goal_propose" | "task_plan_apply" => "1.3.0",
 				"workspace_search" | "workspace_message" | "thread_read" | "file_search"
-				| "task_plan_apply" | "skill_read" => "1.2.0",
+				| "skill_read" | "work_return" | "queue_enqueue" => "1.2.0",
 				"workspace_observe" | "thread_observe" | "thread_search" | "thread_message"
 				| "attachment_copy" | "task_assign" | "workspace_wait" | "human_request"
-				| "work_handoff" | "pass" | "playbook_read" | "work_return" | "queue_enqueue"
-				| "skill_list" | "skill_load" => "1.1.0",
+				| "skill_list" | "skill_load" | "work_handoff" | "pass" | "playbook_read" => "1.1.0",
 				_ => "1.0.0",
 			}
 			.into(),

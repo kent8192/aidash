@@ -1,3 +1,4 @@
+import type { Run } from "../src/types";
 import type { Unconfirmed } from "../src/unconfirmed";
 import type { Page } from "@playwright/test";
 import { installBearerDashboard } from "./auth-fixture";
@@ -104,9 +105,8 @@ export function fixture(reference = false) {
     ledger_worker_ready: true,
     step: 1,
     revision: 1,
-    error: null,
+    causes: {},
     lease_owner: null,
-    lease_until: null,
     updated_at: task.created_at,
   }));
   const data = {
@@ -239,6 +239,9 @@ export async function setup(
     dashboardContext?: string | null;
     olderMessages?: number;
     runMemory?: boolean;
+    /** The first Run keeps a wait, an end, a retry error and an unrecorded
+     *  call apart (#1848). */
+    runCauses?: Run["causes"];
     planModel?: boolean;
     latestMessageChangesOnPoll?: boolean;
     messageAttachment?: boolean;
@@ -388,6 +391,15 @@ export async function setup(
     data.runs[0].recovery.summary_exhaustion =
       options.contextPause.exhaustion ?? null;
   }
+  // Lists carry only which cause ended the Run; its words come with the Run's
+  // own details, as the server's `RunCauses::listed` does (#1848).
+  if (options.runCauses)
+    data.runs[0].causes = {
+      ...options.runCauses,
+      terminal_cause: options.runCauses.terminal_cause && {
+        kind: options.runCauses.terminal_cause.kind,
+      },
+    };
   let declinable: Record<string, string> | null = options.declinableCall
     ? { call: "run-0:3:0", tool: "task_delegate", kind: "policy" }
     : null;
@@ -979,7 +991,10 @@ export async function setup(
     if (run)
       return route.fulfill({
         json: {
-          run,
+          run:
+            options.runCauses && run.id === "run-0"
+              ? { ...run, causes: options.runCauses }
+              : run,
           ...(declinable && run.id === "run-0"
             ? { declinable_call: declinable }
             : {}),

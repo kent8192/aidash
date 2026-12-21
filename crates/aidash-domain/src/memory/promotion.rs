@@ -1,4 +1,4 @@
-//! Host-owned opt-in Episode Promotion and non-escalation rules (ADR 0218).
+//! Host-owned opt-in Episode Promotion and non-escalation rules (ADR 0242).
 use super::documents::{MemoryScope, PersonalOwner};
 use crate::{Error, Result, nodes::NodeName};
 use schemars::JsonSchema;

@@ -15,6 +15,7 @@ pub enum Root {
 	Request,
 	Bank,
 	MemoryDocument,
+	MemoryDistilledCandidate,
 	Unit,
 	Entry,
 	Grant,
@@ -116,9 +117,10 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "identity_approval_rules" => Subject("subject"),
 		"registry_requests" | "core_requests" => Subject("principal"),
 		"subnode_members" => Link("subnode_id", Subnode),
-		"scratch_space_settings" | "scratch_space_members" => Link("space_id", ScratchSpace),
+		"scratch_space_settings" | "scratch_space_members" | "scratch_space_heartbeats" => Link("space_id", ScratchSpace),
 		"agent_plugin_data" => Link("scratch_space_id", ScratchSpace),
 		"identity_thread_approval_modes" | "thread_queue_limits" => Link("thread_id", Thread),
+		"card_heads" | "card_effects" => Link("card_id", Thread),
 		"approval_observations" | "approval_observation_population" => Approvals,
 		"approval_observation_attempts" => Link("observation", Observation),
 		"tasks"
@@ -190,6 +192,11 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		| "inference_attempts"
 		| "invocations"
 		| "run_inputs"
+		| "run_leases"
+		| "run_inbox_heads"
+		| "run_interventions"
+		| "card_intervention_requests"
+		| "settle_requests"
 		| "run_task_snapshots"
 		| "subnode_operation_receipts" => Link("run_id", Run),
 		"generation_budgets" => Link("request_id", Request),
@@ -210,7 +217,11 @@ pub fn ownership(name: &str) -> Result<Ownership> {
 		"semantic_remote_attempts" => Link("operation_id", SemanticOperation),
 		"semantic_remote_receipts" => Link("run_id", Run),
 		"semantic_points" => Link("entry_id", Entry),
-		"memory_document_versions" | "memory_document_sources" | "memory_amendments" => Link("document_id", MemoryDocument),
+		"memory_document_versions"
+		| "memory_document_sources"
+		| "memory_amendments"
+		| "memory_distilled_candidates" => Link("document_id", MemoryDocument),
+		"memory_distilled_candidate_sources" => Link("candidate_id", MemoryDistilledCandidate),
 		// Canonical identities, grants and fences must survive removal of a target Node.
 		"memory_synonyms"
 		| "memory_dreaming_routes"

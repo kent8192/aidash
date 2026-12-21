@@ -1216,9 +1216,12 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			stopped.control,
 			aidash_domain::RunControl::Paused,
 			"{:?}",
-			stopped.error
+			stopped.causes
 		);
-		assert!(stopped.error.is_some(), "the authority refusal is recorded");
+		assert!(
+			stopped.causes.current_wait.is_some(),
+			"the authority refusal is recorded"
+		);
 		let reads: Vec<Uuid> = aidash_server::database::native::query_scalar(
 			&Query::select()
 				.column("unit_id")
@@ -1275,9 +1278,9 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 			requests.len(),
 			1,
 			"the excluded Bank must not block inference: {:?}",
-			accepted.error
+			accepted.causes
 		);
-		assert_eq!(accepted.error, None);
+		assert_eq!(accepted.causes.current_wait, None);
 		let primary_text = "東京の地下鉄を利用する。 Use the subway in Tokyo.";
 		let shared_text = "Shared Tokyo subway source";
 		let request = requests[0].to_string();
@@ -1340,11 +1343,11 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		);
 		assert!(
 			stored
-				.error
-				.as_deref()
+				.causes
+				.end_detail()
 				.is_some_and(|error| error.contains("fixture context")),
 			"the injected recall failure must be observed: {:?}",
-			stored.error
+			stored.causes
 		);
 		drop(provider);
 		return;
@@ -1386,11 +1389,11 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		if delivery == "accepted_save_failure" {
 			assert!(
 				stored
-					.error
-					.as_deref()
+					.causes
+					.explanation()
 					.is_some_and(|error| error.contains("fixture context")),
 				"the injected acceptance failure must be reached: {:?}",
-				stored.error
+				stored.causes
 			);
 		}
 		drop(provider);
@@ -1431,7 +1434,7 @@ async fn initial_memory_reads_obey_commit_and_authority_boundaries(
 		drop(provider);
 		return;
 	}
-	let run_error = f.store.run(&TEST_FIXTURE, run.id).await.unwrap().error;
+	let run_error = f.store.run(&TEST_FIXTURE, run.id).await.unwrap().causes;
 	assert_eq!(
 		captured.lock().unwrap().len(),
 		1,
@@ -2236,12 +2239,12 @@ fn initial_memory_reads_obey_commit_and_authority_boundaries_router(
 				if let Some((store, run)) = invalidation {
 					aidash_server::database::native::query(
 						&Query::update()
-							.table(Alias::new("task_executions"))
+							.table(Alias::new("run_leases"))
 							.value(
-								Alias::new("lease_until"),
+								Alias::new("until"),
 								chrono::Utc::now() - chrono::Duration::seconds(1),
 							)
-							.and_where(Expr::col("id").eq(Expr::value(run)))
+							.and_where(Expr::col("run_id").eq(Expr::value(run)))
 							.to_string(PostgresQueryBuilder),
 					)
 					.execute(store.pool.in_scope(&TEST_FIXTURE))

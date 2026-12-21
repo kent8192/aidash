@@ -1,6 +1,6 @@
 //! Single-Cell multi-Node Tenant Dreaming orchestration, Registry/Catalog
 //! Approval candidate drafting, and Erasure suspension of approved definitions
-//! (ADR 0205 and ADR 0218).
+//! (ADR 0205 and ADR 0242).
 use super::*;
 use crate::apps::{
 	identity::repositories::{catalog_mutation::NativeMutation, catalog_requests, nodes},
@@ -275,7 +275,7 @@ pub(super) async fn maybe_draft(
 /// Withdraw unapproved candidates or suspend approved definitions in the exact
 /// same transaction as `fences::withdraw`.
 ///
-/// Per ADR 0218:
+/// Per ADR 0242:
 /// - `AccessLoss` hides reads only for the losing subject and does not revoke
 ///   Tenant candidates globally.
 /// - `Erasure` disables approved `authorization_catalog` rows, withdraws open

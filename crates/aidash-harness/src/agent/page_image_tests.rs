@@ -14,13 +14,10 @@ use std::sync::{Arc, Mutex};
 fn page(path: &str, page: u32, source_digest: &str, page_image: &str) -> PageImageSelection {
 	PageImageSelection {
 		visual: None,
-		thread_attachment: None,
 		page_image: page_image.into(),
 		page,
-		source_path: path.into(),
+		origin: aidash_domain::media::PageImageOrigin::Reference { path: path.into() },
 		source_digest: source_digest.into(),
-		drive_entry: None,
-		reference_document: None,
 	}
 }
 
@@ -38,12 +35,12 @@ fn push_page_read(context: &mut Context, selection: &PageImageSelection) {
 		call: ToolCall {
 			id,
 			name: "file_read".into(),
-			arguments: json!({"path": selection.source_path, "page": selection.page, "representation": "page_image"}),
+			arguments: json!({"path": selection.origin.source_ref(), "page": selection.page, "representation": "page_image"}),
 		},
 		result: json!({"status": "completed"}),
 		media: Some(Box::new(MediaReference {
 			selection: ModelMedia::PageImage(selection.clone()),
-			name: format!("Page {} of {}", selection.page, selection.source_path),
+			name: format!("Page {} of {}", selection.page, selection.origin.source_ref()),
 			audio: false,
 		})),
 	});
@@ -500,7 +497,7 @@ impl ExecutionAuthority for HarnessBackend {
 		for selection in request.selections() {
 			let label = match selection {
 				ModelMedia::PageImage(page) => {
-					format!("Page {} of {}", page.page, page.source_path)
+					format!("Page {} of {}", page.page, page.origin.source_ref())
 				}
 				_ => "Selected media".into(),
 			};
@@ -727,9 +724,8 @@ fn fixture_run(selected_media: Vec<ModelMedia>) -> (Run, HarnessBackend) {
 		ledger_worker_ready: true,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: Some(token),
-		lease_until: Some(now),
 		updated_at: now,
 	};
 	let backend = HarnessBackend::new(&run);

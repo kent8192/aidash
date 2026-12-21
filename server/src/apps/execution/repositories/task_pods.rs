@@ -434,14 +434,15 @@ pub(super) async fn place_for_tool(
 	.await;
 	// Nonblocking advisory refusals have the same allocation semantics as NOWAIT.
 	match result {
-		Err(Error::SweepBusy(resource)) => Err(Error::Framework(
+		Err(Error::SweepBusy(resource)) => Err(Error::Framework({
+			crate::database::contention::refused_by_aidash("task_pod_placement");
 			DatabaseError::new(
 				DatabaseErrorKind::Transaction,
 				format!("Task Pod placement blocked on {resource}"),
 			)
 			.with_code("55P03")
-			.into(),
-		)),
+			.into()
+		})),
 		result => result,
 	}
 }

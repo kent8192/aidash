@@ -1,4 +1,4 @@
-//! ADR 0217. Local calls own independent transactions, including in a Tool
+//! ADR 0241. Local calls own independent transactions, including in a Tool
 //! Batch. A Remote Grant is served and journaled only by its Home.
 use crate::apps::{
 	identity::{

@@ -180,7 +180,13 @@ pub async fn inspect_in(
 	} else {
 		Vec::new()
 	};
+	let (intervention, intervention_detail) = scope
+		.intervention(id, run.is_local(scope.node_id()))
+		.await?
+		.map_or((None, None), |(summary, detail)| (Some(summary), detail));
 	Ok(RunDetails {
+		intervention,
+		intervention_detail,
 		memory_notice_received: scope.memory_notice_received(id).await?,
 		provider_tool_activity: scope.provider_tool_activity(id, offset).await?,
 		egress_requests: scope.egress_requests(id, offset).await?,

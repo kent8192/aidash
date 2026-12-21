@@ -53,7 +53,7 @@ impl Executor<'_> {
 		}
 		let mut plan_retry = aidash_application::model_calls::PlanRetry::default();
 		let mut request = request;
-		let (result, attempt, progress, reservation) = loop {
+		let (result, attempt, progress, reservation, checked) = loop {
 			if let Some(guard) = guard {
 				guard.inference().await?;
 			}
@@ -101,12 +101,7 @@ impl Executor<'_> {
 				guard.suspend().await?;
 			}
 			visibility.suspend().await?;
-			let recheck = async {
-				match guard {
-					Some(guard) => wait_for_inference_refusal(guard).await,
-					None => std::future::pending().await,
-				}
-			};
+			let mut recheck = InferenceRecheck::default();
 			let mut probe = cache::prepare(
 				store,
 				run,
@@ -121,6 +116,8 @@ impl Executor<'_> {
 			{
 				probe.window = window;
 				probe.compactions = run.context.prefix_rewrites();
+				// A windowed call continues the main request's Run attachments.
+				probe.rebuild = cache::skill_rendering_changed(&probe.previous, &run.context);
 			}
 			let progress = cache::Silent(probe);
 			let result = tokio::select! {
@@ -128,13 +125,14 @@ impl Executor<'_> {
 				interrupted = self.environment.wait_for_inference_interruption(run.id, run.included_input_seq()) => {
 					interrupted.and(Err(Error::TransactionPending))
 				}
-				error = recheck => Err(error),
+				error = recheck.wait(guard) => Err(error),
 				// An auxiliary call has no turn in which the model could correct broken
 				// arguments (#1193).
 				result = timings::model(provider.infer_attempt(request, &progress, &mut plan_retry)) => {
 					result.and_then(aidash_application::model_calls::require_parsed_arguments)
 				}
 			};
+			let checked = recheck.finish().await;
 			if let Some(guard) = guard {
 				let suspended = guard.suspend().await;
 				if let Err(error) = suspended {
@@ -143,7 +141,7 @@ impl Executor<'_> {
 				}
 			}
 			let Some(again) = plan_retry.take() else {
-				break (result, attempt, progress, reservation);
+				break (result, attempt, progress, reservation, checked);
 			};
 			let refused = usage_outcome(&result);
 			let recorded = cache::settle(
@@ -161,6 +159,7 @@ impl Executor<'_> {
 			}
 			resumed?;
 			recorded?;
+			checked?;
 			if let Some(guard) = guard {
 				guard.resume().await?;
 			}
@@ -196,6 +195,7 @@ impl Executor<'_> {
 		}
 		resumed?;
 		recorded?;
+		checked?;
 		if let Some(guard) = guard {
 			guard.resume().await?;
 		}

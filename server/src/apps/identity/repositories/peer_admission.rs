@@ -7,7 +7,7 @@ use aidash_application::{
 	Result,
 	ports::authorization::peer::{
 		AdmissionMessages, PeerAdmissionRecords, PeerAdmissionRepository, PeerAdmissionScope,
-		PeerInspectionScope, PeerReceiverScope,
+		PeerInspectionScope, PeerReceiverScope, PeerWait,
 	},
 };
 use aidash_domain::{
@@ -35,6 +35,47 @@ use serde_json::Value;
 use std::{borrow::Borrow, ops::DerefMut};
 use uuid::Uuid;
 pub(crate) mod terminal;
+/// Project only typed evidence. Older or unreadable continuations stay
+/// opaque when there is no independently persisted pause owner.
+async fn project_wait(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: &RunInspection,
+	refresh_enabled: bool,
+) -> NativeResult<PeerWait> {
+	use crate::apps::execution::repositories::interventions;
+	use aidash_domain::{
+		RunControl,
+		run_state::{RunActivity, RunControlState, WaitKind, WaitResolver},
+	};
+	if run.phase().is_terminal() {
+		return Ok(PeerWait::default());
+	}
+	let intervention = interventions::summaries(tx, &[run.id])
+		.await?
+		.remove(&run.id);
+	let kind = run.causes.current_wait.as_ref().map(|w| w.kind);
+	let owner = if run.control == RunControl::Paused {
+		interventions::pause_owner(tx, run.id, kind, intervention.as_ref(), refresh_enabled).await?
+	} else {
+		None
+	};
+	let settle = kind == Some(WaitKind::Settle);
+	let wait_resolver = match (&run.state, &run.recovery) {
+		(Some(state), Some(recovery)) if run.control != RunControl::Paused || owner.is_some() => {
+			let control = RunControlState::from_parts(run.control, owner)?;
+			RunActivity::derive(state, recovery, control, settle.then_some(None))
+				.resolver()
+				.map(WaitResolver::summary)
+		}
+		_ if settle => Some(aidash_domain::run_state::WaitResolverSummary::CardSettle),
+		_ => owner.map(|owner| WaitResolver::from_pause_owner(owner).summary()),
+	};
+	Ok(PeerWait {
+		wait_resolver,
+		intervention,
+	})
+}
+
 struct Record {
 	cancelled: bool,
 	id: Uuid,
@@ -532,6 +573,18 @@ where
 		request: Option<aidash_domain::federation::tool_lists::FederationToolRequest>,
 	) {
 		self.access.home_tool_request = request
+	}
+	async fn activation_wait(&mut self, run: &RunInspection) -> Result<PeerWait> {
+		let refresh_enabled = self
+			.runtime
+			.borrow()
+			.store
+			.pool
+			.dashboard_policy()
+			.is_some();
+		project_wait(&mut **self.access.tx, run, refresh_enabled)
+			.await
+			.map_err(Into::into)
 	}
 	async fn activation_run(&mut self, id: Uuid) -> Result<Option<Run>> {
 		let result: NativeResult<Option<Run>> = async {
@@ -1116,9 +1169,16 @@ impl PeerAdmissionRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn status_run(&self, id: Uuid, source: &str) -> Result<Option<RunInspection>> {
-		let result: NativeResult<Option<RunInspection>> = async {
+	async fn status_run(
+		&self,
+		id: Uuid,
+		source: &str,
+	) -> Result<Option<(RunInspection, PeerWait)>> {
+		let result: NativeResult<Option<(RunInspection, PeerWait)>> = async {
 			let f = self.runtime;
+			// Read the Run and its Intervention from one MVCC snapshot, even
+			// when a concurrent control decision replaces the pause.
+			let mut tx = f.store.pool.begin_serializable(&inbound()).await?;
 			let record_id = id;
 			let raw: Option<crate::domain::run_state::RawRun> = {
 				let query_bind_1 = record_id;
@@ -1136,10 +1196,19 @@ impl PeerAdmissionRepository for Repository<'_> {
 						))
 						.to_string(PostgresQueryBuilder),
 				)
-				.fetch_optional(f.store.pool.in_scope(&inbound()))
+				.fetch_optional(&mut *tx)
 				.await?
 			};
-			Ok(raw.map(crate::domain::run_state::RawRun::inspect))
+			let projection = if let Some(raw) = raw {
+				let run = raw.inspect();
+				let wait =
+					project_wait(&mut *tx, &run, f.store.pool.dashboard_policy().is_some()).await?;
+				Some((run, wait))
+			} else {
+				None
+			};
+			tx.commit().await?;
+			Ok(projection)
 		}
 		.await;
 		result.map_err(Into::into)
@@ -1288,7 +1357,7 @@ impl PeerAdmissionRepository for Repository<'_> {
 		id: Uuid,
 		action: &RemoteExecutionControl,
 		tool_ask: Option<&ToolAskTarget>,
-	) -> Result<RunInspection> {
+	) -> Result<(RunInspection, PeerWait)> {
 		let store = &self.runtime.store;
 		let scope = store.run_tenancy(id).await?;
 		crate::apps::execution::models::subnode_journal::batch::transaction!(
@@ -1322,7 +1391,9 @@ impl PeerAdmissionRepository for Repository<'_> {
 					_ => store.control_in(tx, id, action.action()).await?,
 				};
 
-				Ok(run)
+				let wait =
+					project_wait(&mut **tx, &run, store.pool.dashboard_policy().is_some()).await?;
+				Ok((run, wait))
 			},
 		)
 		.await
@@ -1334,7 +1405,11 @@ impl PeerAdmissionRepository for Repository<'_> {
 		call: &str,
 		rest_of_run: bool,
 		tool_ask_key: Option<&str>,
-	) -> Result<(RunInspection, aidash_domain::run_state::PausedCall)> {
+	) -> Result<(
+		RunInspection,
+		PeerWait,
+		aidash_domain::run_state::PausedCall,
+	)> {
 		let store = &self.runtime.store;
 		let scope = store.run_tenancy(id).await?;
 		let mut tx = store.pool.begin(&scope).await?;
@@ -1348,9 +1423,15 @@ impl PeerAdmissionRepository for Repository<'_> {
 		let declined = store
 			.decline_call_in(&mut tx, id, call, "home", rest_of_run)
 			.await?;
+		let wait = project_wait(
+			&mut *tx,
+			&declined.run,
+			store.pool.dashboard_policy().is_some(),
+		)
+		.await?;
 		tx.commit().await?;
 		store.run_control_committed(id, declined.run.control);
-		Ok((declined.run, declined.call))
+		Ok((declined.run, wait, declined.call))
 	}
 	fn messages(&self, run: &Run) -> Box<dyn AdmissionMessages + '_> {
 		Box::new(crate::federation::Home::new(

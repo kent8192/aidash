@@ -197,14 +197,14 @@ async fn attachment_rechecks_membership_and_placement_after_pod_ensure(
 				"{message}"
 			);
 		}
-		assert_eq!(current.control, RunControl::Paused, "{:?}", current.error);
+		assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
 	} else if change == DuringAttachmentRead::RevokeMembership {
-		assert_eq!(current.control, RunControl::Paused, "{:?}", current.error);
+		assert_eq!(current.control, RunControl::Paused, "{:?}", current.causes);
 		assert_eq!(p.runner.calls("/v2/files/manifest"), 2);
 		assert!(!judged, "revoked evidence reached the Goal judge");
 		assert_eq!(p.runner.calls("/v2/files/read"), 0);
 	} else {
-		assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.error);
+		assert_eq!(current.phase(), RunPhase::Completed, "{:?}", current.causes);
 		assert!(judged);
 		assert_eq!(p.runner.calls("/v2/files/read"), 1);
 	}

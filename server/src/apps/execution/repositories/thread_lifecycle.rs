@@ -259,7 +259,7 @@ impl ThreadScope for Scope<'_> {
 			)
 			.await?;
 			for task in &tasks {
-				finalization::runs(&mut **self.access.tx, task.id).await?;
+				finalization::run_inboxes(&mut **self.access.tx, task.id).await?;
 			}
 			let terminal = ["COMPLETED", "FAILED", "CANCELLED"];
 			let runs: Vec<Uuid> = crate::database::native::query_scalar(
@@ -303,7 +303,14 @@ impl ThreadScope for Scope<'_> {
 				)
 				.scalar_one(&mut **self.access.tx)
 				.await?;
-				if open {
+				if open
+					&& !super::subnodes::protected_child(
+						&mut **self.access.tx,
+						run,
+						aidash_domain::ControlSource::Tenant,
+					)
+					.await?
+				{
 					store
 						.control_in_as(
 							&mut **self.access.tx,
@@ -315,6 +322,11 @@ impl ThreadScope for Scope<'_> {
 				}
 			}
 			for task in tasks {
+				if super::interventions::task_protected(&mut **self.access.tx, task.id, true)
+					.await?
+				{
+					continue;
+				}
 				store
 					.transition_in(
 						&mut self.access.tx,

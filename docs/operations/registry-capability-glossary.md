@@ -248,7 +248,7 @@ One provider call for one Run step or for one Sampling approval. It has a public
 _Avoid_: attempt (unqualified), request, claim
 
 **Tool call approval**:
-An eligible person's authorization for an exact tool call. For External Preinstalled tools this applies to operations with effects (Internal Preinstalled tools follow their own confirmation contracts, such as ADR 0217). It is decided by an Eligible approver and may be given once or as a Run grant. A call to a remote MCP server of an Agent Plugin needs one too; a call to its stdio MCP server does not, because that server is Sandboxed.
+An eligible person's authorization for an exact tool call. For External Preinstalled tools this applies to operations with effects (Internal Preinstalled tools follow their own confirmation contracts, such as ADR 0241). It is decided by an Eligible approver and may be given once or as a Run grant. A call to a remote MCP server of an Agent Plugin needs one too; a call to its stdio MCP server does not, because that server is Sandboxed.
 _Avoid_: External approval, workbench approval, external write approval
 
 **Sampling approval**:

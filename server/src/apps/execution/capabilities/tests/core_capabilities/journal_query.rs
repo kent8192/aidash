@@ -1,4 +1,4 @@
-//! Builtin-to-Runner/1 integration with a recording protocol peer.
+//! Builtin-to-isolated-Runner integration with a recording protocol peer.
 use super::*;
 use aidash_application::ports::execution::ExecutionStore as _;
 use aidash_domain::context::ContextEvent;
@@ -11,7 +11,7 @@ use std::sync::{
 fn runner_health(profile: &Profile) -> Value {
 	json!({"protocol":"aidash-runner/1","verified":true,"python_verified":true,
 		"image":"fixture@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-		"runtime_class":"fixture","instance":"runner-one","probe":{"resources":{
+		"runtime_class":"fixture","instance":"00000000-0000-0000-0000-000000000001","probe":{"resources":{
 		"cpu":profile.cpu,"memory_bytes":profile.memory_bytes,"swap_bytes":0,"processes":profile.processes,
 		"working_bytes":profile.working_bytes,"temporary_bytes":profile.temporary_bytes}}})
 }
@@ -48,10 +48,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let terminal_stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 	let observed_stops = terminal_stops.clone();
 	let change_during_cell = Arc::new(AtomicBool::new(false));
-	let interrupt_ack = Arc::new(AtomicBool::new(false));
+	let interrupt_stop = Arc::new(AtomicBool::new(false));
 	let stop_unconfirmed = Arc::new(AtomicBool::new(false));
 	let change = change_during_cell.clone();
-	let interrupt = interrupt_ack.clone();
+	let interrupt = interrupt_stop.clone();
 	let stuck = stop_unconfirmed.clone();
 	let cell_uncertain = Arc::new(AtomicBool::new(false));
 	let uncertain = cell_uncertain.clone();
@@ -64,34 +64,47 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		let body = request.json::<Value>().unwrap_or(Value::Null);
 		let mut calls = records.lock().unwrap();
 		calls.push(json!({"path":path,"body":body}));
-		let response = if path == "/v1/health" { health.clone() }
-		else if path == "/v1/operations" { json!({"status":"awaiting_files"}) }
-		else if path.contains("/inputs/") { json!({"received":true}) }
-		else if path.ends_with("/start") && uncertain.load(Ordering::SeqCst) {
-			json!({"status":"uncertain"})
-		} else if path.ends_with("/start") && stuck.load(Ordering::SeqCst) {
-			json!({"status":"cancelling"})
-		} else if path.ends_with("/start") {
-			let uploaded = calls.iter().rev().find(|call| call["path"].as_str().is_some_and(|path| path.contains("/inputs/"))).unwrap();
-			let bytes = STANDARD.decode(uploaded["body"]["data"].as_str().unwrap()).unwrap();
-			let latest = std::str::from_utf8(&bytes).unwrap().lines().last().unwrap_or("");
-			json!({"status":"completed","writer_frozen":true,"stdout":STANDARD.encode(latest),"truncated":false})
-		} else if path.ends_with("/cancel") {
-			if stuck.load(Ordering::SeqCst) {
-				json!({"status":"cancelling","termination_confirmed":false})
+		let response = if path == "/v1/health" {
+			health.clone()
+		} else if path == "/v2/journal-eval/sessions" {
+			json!({"session_id":Uuid::new_v4(),"instance":health["instance"],"run_id":body["run_id"]})
+		} else if path.ends_with("/query") {
+			let mut reply = json!({"profile":"journal_eval","operation_id":body["operation_id"],"termination_confirmed":false,"acknowledged":false,"writer_frozen":false});
+			if uncertain.load(Ordering::SeqCst) {
+				reply["status"] = json!("uncertain");
+			} else if stuck.load(Ordering::SeqCst) {
+				reply["status"] = json!("cancelling");
 			} else {
-				json!({"status":"cancelled","termination_confirmed":true,"output_digest":"stopped-cell"})
+				let bytes = STANDARD
+					.decode(body["chunk"]["data"].as_str().unwrap())
+					.unwrap();
+				let latest = std::str::from_utf8(&bytes)
+					.unwrap()
+					.lines()
+					.last()
+					.unwrap_or("");
+				reply["status"] = json!("completed");
+				reply["writer_frozen"] = json!(true);
+				reply["result_digest"] = json!("proof");
+				reply["stdout"] = json!(STANDARD.encode(latest));
+				reply["truncated"] = json!(false);
 			}
-		} else if path.starts_with("/v1/sessions/") && !path.ends_with("/stop") { json!({"live":true}) }
-		else if path.ends_with("/stop") { json!({"termination_confirmed":true}) }
-		else if path.ends_with("/ack") { json!({"acknowledged":!interrupt.swap(false, Ordering::SeqCst)}) }
-		else if path.starts_with("/v1/operations/") { json!({"status":"cancelling"}) }
-		else { panic!("unexpected runner request: {path}") };
-		let change = path.ends_with("/start") && change.swap(false, Ordering::SeqCst);
+			reply
+		} else if path.ends_with("/stop") {
+			json!({"termination_confirmed":!stuck.load(Ordering::SeqCst) && !interrupt.swap(false,Ordering::SeqCst)})
+		} else if path.ends_with("/ack") {
+			assert_eq!(body["result_digest"], "proof");
+			json!({"acknowledged":true})
+		} else if path.starts_with("/v2/journal-eval/sessions/") {
+			json!({"live":true})
+		} else {
+			panic!("unexpected runner request: {path}")
+		};
+		let change = path.ends_with("/query") && change.swap(false, Ordering::SeqCst);
 		let driver = driver.clone();
 		let terminal_stops = observed_stops.clone();
 		async move {
-			if response["status"] == "cancelling" && !path.ends_with("/start") && !path.ends_with("/cancel") {
+			if response["status"] == "cancelling" && body.get("chunk").is_none() {
 				// Step through the polling budget in increments below the HTTP timeout.
 				tokio::time::pause();
 				tokio::time::advance(std::time::Duration::from_secs(5)).await;
@@ -255,16 +268,19 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let requests = calls.lock().unwrap().clone();
 	let sessions: Vec<_> = requests
 		.iter()
-		.filter(|call| call["path"] == "/v1/operations")
-		.map(|call| call["body"]["session_id"].clone())
+		.filter(|call| call["body"]["chunk"].is_object())
+		.map(|call| json!(call["path"].as_str().unwrap().split('/').nth(4).unwrap()))
 		.collect();
 	for request in requests
 		.iter()
-		.filter(|call| call["path"] == "/v1/operations")
+		.filter(|call| call["body"]["chunk"].is_object())
 	{
-		assert_eq!(request["body"]["kind"], "journal");
-		assert_eq!(request["body"]["runner_instance"], "runner-one");
-		assert_eq!(request["body"]["files"][0]["scope"], "journal");
+		assert_eq!(request["body"]["profile"], "journal_eval");
+		assert_eq!(
+			request["body"]["instance"],
+			"00000000-0000-0000-0000-000000000001"
+		);
+		assert_eq!(request["body"]["input"]["path"], "journal.jsonl");
 		assert!(request["body"].get("egress").is_none());
 	}
 	assert_eq!(sessions.len(), 3);
@@ -281,7 +297,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 			.filter(|call| call["path"]
 				.as_str()
 				.is_some_and(|path| path.ends_with("/stop")))
-			.all(|call| call["body"]["instance"] == "runner-one")
+			.all(|call| call["body"]["instance"] == "00000000-0000-0000-0000-000000000001")
 	);
 	assert_eq!(
 		requests
@@ -292,7 +308,7 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 			.count(),
 		3
 	);
-	// Change the generation after the cell runs, then lose the first receipt.
+	// Change the generation after the cell runs, then lose the first stop confirmation.
 	// Restoring exactly the old Journal makes the old authority fingerprint
 	// match again, so only the durable discard can force a fresh session.
 	let driver = c.f.store.pool.fixture_driver();
@@ -318,10 +334,12 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.await
 		.unwrap();
 	change_during_cell.store(true, Ordering::SeqCst);
-	interrupt_ack.store(true, Ordering::SeqCst);
+	interrupt_stop.store(true, Ordering::SeqCst);
 	let error = tool.invoke(&context, input.clone(), key).await.unwrap_err();
 	assert!(
-		error.to_string().contains("JOURNAL_RECEIPT_UNCONFIRMED"),
+		error
+			.to_string()
+			.contains("JOURNAL_TERMINATION_UNCONFIRMED"),
 		"{error}"
 	);
 	sqlx::query("UPDATE run_context_events SET event=$1, digest=$2 WHERE run_id=$3 AND seq=$4")
@@ -344,23 +362,32 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let requests = calls.lock().unwrap().clone();
 	let submitted: Vec<_> = requests
 		.iter()
-		.filter(|call| call["path"] == "/v1/operations")
+		.filter(|call| call["body"]["chunk"].is_object())
 		.collect();
 	assert_eq!(submitted.len(), 5);
 	let discarded = &submitted[3]["body"];
-	let ack = format!(
-		"/v1/operations/{}/ack",
-		discarded["operation_id"].as_str().unwrap()
-	);
+	let stopped = submitted[3]["path"]
+		.as_str()
+		.unwrap()
+		.replace("/query", "/stop");
 	assert_eq!(
-		requests.iter().filter(|call| call["path"] == ack).count(),
+		requests
+			.iter()
+			.filter(|call| call["path"] == stopped)
+			.count(),
 		2
 	);
 	assert_ne!(
 		discarded["operation_id"],
 		submitted[4]["body"]["operation_id"]
 	);
-	assert_eq!(submitted[4]["body"]["session_id"], recovered["session_id"]);
+	assert_eq!(
+		submitted[4]["path"],
+		format!(
+			"/v2/journal-eval/sessions/{}/query",
+			recovered["session_id"].as_str().unwrap()
+		)
+	);
 
 	let input = json!({"code":"journal()"});
 	let key = "journal-stop-unconfirmed";
@@ -406,27 +433,26 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let key = "journal-during-stop";
 	let busy = tool.invoke(&context, input.clone(), key).await.unwrap();
 	assert_eq!(busy["error"]["code"], "JOURNAL_TERMINATION_UNCONFIRMED");
-	let (operation_id, session_id, digest) = {
+	let session_id = {
 		let calls = calls.lock().unwrap();
 		let submissions: Vec<_> = calls
 			.iter()
-			.filter(|call| call["path"] == "/v1/operations")
+			.filter(|call| call["body"]["chunk"].is_object())
 			.collect();
 		assert_eq!(
 			submissions.len(),
 			6,
 			"the stuck kernel must not accept another cell"
 		);
-		let request = &submissions[5]["body"];
-		(
-			request["operation_id"].as_str().unwrap().to_owned(),
-			request["session_id"].as_str().unwrap().to_owned(),
-			request["digest"].clone(),
-		)
+		submissions[5]["path"]
+			.as_str()
+			.unwrap()
+			.split('/')
+			.nth(4)
+			.unwrap()
+			.to_owned()
 	};
-	let cancel = format!("/v1/operations/{operation_id}/cancel");
-	let session_stop = format!("/v1/sessions/{session_id}/stop");
-	let ack = format!("/v1/operations/{operation_id}/ack");
+	let session_stop = format!("/v2/journal-eval/sessions/{session_id}/stop");
 	let (stop, stopping) = tokio::sync::watch::channel(false);
 	let cleanup = tokio::spawn(aidash_server::capabilities::reclamation::run(
 		c.f.store.clone(),
@@ -435,15 +461,10 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
 		let requests = calls.lock().unwrap().clone();
-		assert!(
-			!requests
-				.iter()
-				.any(|call| call["path"] == ack || call["path"] == session_stop)
-		);
-		if let Some(request) = requests.iter().find(|call| call["path"] == cancel) {
+		if let Some(request) = requests.iter().find(|call| call["path"] == session_stop) {
 			assert_eq!(
 				request["body"],
-				json!({"digest":digest,"instance":"runner-one"})
+				json!({"run_id":run_id,"instance":"00000000-0000-0000-0000-000000000001"})
 			);
 			break;
 		}
@@ -453,9 +474,22 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		);
 		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 	}
+	let prior = calls
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|call| call["path"] == session_stop)
+		.count();
 	stop_unconfirmed.store(false, Ordering::SeqCst);
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-	while !calls.lock().unwrap().iter().any(|call| call["path"] == ack) {
+	while calls
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|call| call["path"] == session_stop)
+		.count()
+		<= prior
+	{
 		assert!(
 			tokio::time::Instant::now() < deadline,
 			"termination was not acknowledged"
@@ -495,20 +529,12 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 		.await
 		.unwrap();
 	let requests = calls.lock().unwrap().clone();
-	let ack_index = requests
-		.iter()
-		.position(|call| call["path"] == ack)
-		.unwrap();
 	assert!(
-		requests[..ack_index]
+		requests
 			.iter()
-			.any(|call| call["path"] == session_stop)
+			.filter(|call| call["path"] == session_stop)
+			.count() >= 2
 	);
-	assert_eq!(
-		requests[ack_index]["body"],
-		json!({"digest":digest,"output_digest":"stopped-cell"})
-	);
-
 	// An uncertain cell whose stop the Runner does not confirm is a call
 	// error too; reclamation finishes the stop while the Run continues.
 	cell_uncertain.store(true, Ordering::SeqCst);
@@ -519,37 +545,45 @@ async fn builtin_sends_the_current_journal_to_the_same_run_session(
 	assert_eq!(output["error"]["retryable"], false);
 	let replay = tool.invoke(&context, input.clone(), key).await.unwrap();
 	assert_eq!(replay, output);
-	let (operation_id, digest) = {
-		let calls = calls.lock().unwrap();
-		let request = &calls
-			.iter()
-			.rev()
-			.find(|call| call["path"] == "/v1/operations")
-			.unwrap()["body"];
-		(
-			request["operation_id"].as_str().unwrap().to_owned(),
-			request["digest"].clone(),
-		)
-	};
-	let ack = format!("/v1/operations/{operation_id}/ack");
+	let session_stop = calls
+		.lock()
+		.unwrap()
+		.iter()
+		.rev()
+		.find(|call| call["body"]["chunk"].is_object())
+		.unwrap()["path"]
+		.as_str()
+		.unwrap()
+		.replace("/query", "/stop");
 	cell_uncertain.store(false, Ordering::SeqCst);
+	let prior = calls
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|call| call["path"] == session_stop)
+		.count();
 	stop_unconfirmed.store(false, Ordering::SeqCst);
 	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-	while !calls.lock().unwrap().iter().any(|call| call["path"] == ack) {
+	while calls
+		.lock()
+		.unwrap()
+		.iter()
+		.filter(|call| call["path"] == session_stop)
+		.count()
+		<= prior
+	{
 		assert!(
 			tokio::time::Instant::now() < deadline,
 			"the uncertain cell's termination was not acknowledged"
 		);
 		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 	}
-	assert_eq!(
+	assert!(
 		calls
 			.lock()
 			.unwrap()
 			.iter()
-			.find(|call| call["path"] == ack)
-			.unwrap()["body"],
-		json!({"digest":digest,"output_digest":"stopped-cell"})
+			.any(|call| call["path"] == session_stop && call["body"]["run_id"] == json!(run_id))
 	);
 	let reset = tool
 		.invoke(&context, input, "journal-after-uncertain")
@@ -658,18 +692,30 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 		}
 	}));
 	runner.handle(
-		rest::post("/v1/operations")
+		rest::post("/v2/journal-eval/sessions")
 			.expect(1)
-			.respond(MockResponse::json(json!({"status":"awaiting_files"}))),
+			.respond_with(|request| {
+				let body: Value = request.body_json().unwrap();
+				MockResponse::json(json!({
+					"run_id":body["run_id"],
+					"instance":"00000000-0000-0000-0000-000000000001",
+					"session_id":Uuid::new_v4()
+				}))
+			}),
 	);
 	runner.handle(
-		rest::post("/v1/operations/:op/inputs/:file")
+		rest::post("/v2/journal-eval/sessions/:sid/query")
 			.expect(1)
-			.respond(MockResponse::json(json!({"received":true}))),
+			.respond_with(|request| {
+				let body: Value = request.body_json().unwrap();
+				MockResponse::json(json!({
+					"profile":"journal_eval","operation_id":body["operation_id"],
+					"termination_confirmed":false,"acknowledged":false,"status":"completed",
+					"writer_frozen":true,"result_digest":"proof",
+					"stdout":STANDARD.encode("東京の調査"),"truncated":false
+				}))
+			}),
 	);
-	runner.handle(rest::post("/v1/operations/:op/start").expect(1).respond(MockResponse::json(json!({
-		"status":"completed","writer_frozen":true,"stdout":STANDARD.encode("東京の調査"),"truncated":false
-	}))));
 	runner.start().await;
 	let secure = aidash_integrations::runner::fixture::Fixture::new(&runner.url()).await;
 	set_runner(&mut profile, &secure.endpoint);
@@ -709,10 +755,12 @@ async fn journal_pages_and_cells_export_only_the_selected_public_event(
 	let uploaded = runner
 		.all_calls()
 		.into_iter()
-		.find(|call| call.url.contains("/inputs/"))
+		.find(|call| call.url.ends_with("/query"))
 		.unwrap();
 	let payload: Value = uploaded.body_json().unwrap();
-	let bytes = STANDARD.decode(payload["data"].as_str().unwrap()).unwrap();
+	let bytes = STANDARD
+		.decode(payload["chunk"]["data"].as_str().unwrap())
+		.unwrap();
 	let expected: Value = serde_json::from_slice(&bytes).unwrap();
 	assert_eq!(expected["seq"], seq);
 	assert_eq!(expected["text"], "東京の調査");

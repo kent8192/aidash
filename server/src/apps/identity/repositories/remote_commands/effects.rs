@@ -323,6 +323,14 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 							.transition_in(&mut self.access.tx, task.id, revision, owner, next)
 							.await?
 					};
+					if reason == Some(aidash_domain::goal::TaskOutcome::CouldNot.as_str()) {
+						crate::authorization::execution::conductor::settlement::could_not(
+							&mut **self.access.tx,
+							&mut value,
+							None,
+						)
+						.await?;
+					}
 					if next.is_terminal() {
 						crate::authorization::execution::conductor::settlement::failed(
 							store,

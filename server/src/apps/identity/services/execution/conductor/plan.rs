@@ -281,11 +281,13 @@ fn refresh(state: &mut State, teams: &Teams) {
 			continue;
 		};
 		let team = &teams[stream];
-		entry.execution = if team.state.orphaned_by.is_some() {
+		entry.execution = if !team.state.deferred_stops.is_empty() {
+			Execution::Stopping
+		} else if team.state.orphaned_by.is_some() {
 			// Orphaned Work failed the team; its other work is being stopped (ADR 0216).
 			Execution::Failed
 		} else if team.state.stopped.is_some() {
-			if team.state.is_stop_settled() {
+			if team.is_stop_settled() {
 				Execution::Stopped
 			} else {
 				Execution::Stopping
@@ -653,6 +655,7 @@ async fn member_details(
 	team: &Saved,
 	attempts: &BTreeMap<Uuid, (Task, Option<Uuid>)>,
 	runs: &BTreeMap<Uuid, aidash_domain::RunMetadata>,
+	interventions: &BTreeMap<Uuid, aidash_domain::intervention::Summary>,
 	sources: &mut Option<Box<PlanSources>>,
 	silent_node: &mut Option<String>,
 ) -> Result<Vec<Value>> {
@@ -663,13 +666,19 @@ async fn member_details(
 			member.run,
 		)
 	});
-	let nodes = team
-		.runtime
-		.node_tasks
-		.iter()
-		.map(|(id, seat)| (*id, seat.clone(), None));
+	let nodes = team.runtime.node_tasks.iter().map(|(id, seat)| {
+		(
+			*id,
+			seat.clone(),
+			runs.values()
+				.find(|r| r.task_id == *id && interventions.contains_key(&r.id))
+				.map(|r| r.id),
+		)
+	});
+	let internal = work_queues::plan_participants(team)
+		.filter(|(_, _, run)| run.is_some_and(|id| interventions.contains_key(&id)));
 	let mut details = Vec::new();
-	for (index, (id, agent, member_run_id)) in local.chain(nodes).enumerate() {
+	for (index, (id, agent, member_run_id)) in local.chain(nodes).chain(internal).enumerate() {
 		let (task, completion) = attempts.get(&id).ok_or(Error::Forbidden)?;
 		let member_run = member_run_id.and_then(|rid| runs.get(&rid));
 		let read_threads: Vec<Uuid> = member_run
@@ -729,11 +738,15 @@ async fn member_details(
 				continue;
 			}
 		}
-		details.push(json!({
-			"task_id":id,"agent":agent,"status":task.status,"outcome":task.outcome,
-			"outcome_reason":task.outcome_reason,"thread_id":task.thread_id,
-			"completion_message_id":completion,
-		}));
+		let mut detail = json!({
+				   "task_id":id,"agent":agent,"status":task.status,"outcome":task.outcome,
+				   "outcome_reason":task.outcome_reason,"thread_id":task.thread_id,
+				   "completion_message_id":completion,
+		});
+		if let Some(summary) = member_run_id.and_then(|id| interventions.get(&id)) {
+			detail["intervention"] = json!(summary);
+		}
+		details.push(detail);
 	}
 	Ok(details)
 }
@@ -890,17 +903,48 @@ async fn view_state(
 					.values()
 					.map(|member| member.task)
 					.chain(team.runtime.node_tasks.keys().copied())
+					.chain(work_queues::plan_participants(team).map(|p| p.0))
 			})
 			.collect();
-		let run_ids: Vec<Uuid> = teams
+		let mut run_ids: Vec<Uuid> = teams
 			.values()
 			.flat_map(|team| {
 				team.runtime
 					.members
 					.values()
 					.filter_map(|member| member.run)
+					.chain(work_queues::plan_participants(team).filter_map(|p| p.2))
 			})
 			.collect();
+		let node_tasks: Vec<_> = teams
+			.values()
+			.flat_map(|team| team.runtime.node_tasks.keys().copied())
+			.collect();
+		if !node_tasks.is_empty() {
+			run_ids.extend(
+				native::query_scalar::<Uuid>(
+					&Query::select()
+						.column("id")
+						.from("task_executions")
+						.and_where(
+							Expr::col("task_id").is_in(node_tasks.into_iter().map(Expr::value)),
+						)
+						.and_where(Expr::col("phase").is_not_in([
+							"COMPLETED",
+							"CANCELLED",
+							"FAILED",
+						]))
+						.to_string(PostgresQueryBuilder),
+				)
+				.scalar_all(&mut **access.tx)
+				.await?,
+			);
+		}
+		let interventions = crate::apps::execution::repositories::interventions::summaries(
+			&mut **access.tx,
+			&run_ids,
+		)
+		.await?;
 		let attempts =
 			goals::member_attempts(&mut **access.tx, &access.identity.tenant, ids).await?;
 		let runs = batch_member_runs(&mut **access.tx, &run_ids).await?;
@@ -919,6 +963,7 @@ async fn view_state(
 							&teams[&card],
 							&attempts,
 							&runs,
+							&interventions,
 							&mut sources,
 							&mut silent_node,
 						))

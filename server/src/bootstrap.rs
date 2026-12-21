@@ -83,6 +83,9 @@ pub fn management_commands() -> reinhardt::commands::CommandRegistry {
 	registry.register_capability(Box::new(
 		crate::apps::identity::services::embedding_settings_command::Command,
 	));
+	registry.register_capability(Box::new(
+		crate::authorization::execution::conductor::work_queues::judge::command::Command,
+	));
 	registry
 }
 
@@ -526,6 +529,13 @@ impl RuntimeTasks {
 				)),
 			);
 		}
+		tasks.spawn_service(
+			"card writer sweep",
+			runtime_task(crate::apps::execution::repositories::settle::sweep(
+				federation.clone(),
+				receiver.clone(),
+			)),
+		);
 		if let Some(provider_credentials) = federation.store.provider_credentials.clone() {
 			let mut stopping = receiver.clone();
 			let connections = event_streams
@@ -2438,6 +2448,8 @@ pub(crate) fn remote_command_scope<'a>(
 }
 
 pub(crate) fn operation_runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
+	// ADR 0219: the server never calls the runner while a transaction is open.
+	crate::database::held::check_released("runner_call");
 	let runner = store.capabilities.0.runner.as_ref().ok_or_else(|| {
 		crate::Error::Conflict("RUNTIME_UNAVAILABLE: no isolated runner configured".into())
 	})?;
@@ -2980,6 +2992,7 @@ pub(crate) fn activation_scheduling_scope(
 		tx,
 		capabilities: aidash_domain::run_state::PersistedCapability::supported(),
 		holds_recoveries,
+		candidate_savepoint: false,
 	}
 }
 

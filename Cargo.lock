@@ -81,6 +81,7 @@ version = "0.1.0"
 dependencies = [
  "aidash-capability",
  "aidash-domain",
+ "aidash-runner-protocol",
  "async-trait",
  "base64 0.22.1",
  "chrono",
@@ -189,6 +190,7 @@ dependencies = [
  "aidash-application",
  "aidash-capability",
  "aidash-domain",
+ "aidash-runner-protocol",
  "aidash-runtime",
  "async-nats",
  "async-stream",
@@ -249,6 +251,15 @@ dependencies = [
  "url",
  "uuid",
  "x509-parser",
+]
+
+[[package]]
+name = "aidash-runner-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

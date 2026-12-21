@@ -1,5 +1,5 @@
 //! Persistence and fail-closed non-escalation inspection for opt-in Episode
-//! Promotion and deterministic Unshare (ADR 0218).
+//! Promotion and deterministic Unshare (ADR 0242).
 use super::{
 	external_memory,
 	memory_documents::{

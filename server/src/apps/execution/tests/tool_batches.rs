@@ -579,7 +579,7 @@ async fn complete(f: &Federation, run: Uuid) -> Vec<Step> {
 			),
 			"run stopped: phase={} error={:?}",
 			after.phase(),
-			after.error
+			after.causes
 		);
 		steps.push(Step {
 			before,
@@ -1004,7 +1004,7 @@ async fn a_policy_change_must_wait_for_the_running_batch_and_fence_the_next_one(
 	} else {
 		assert_eq!(after.control, aidash_domain::RunControl::Paused);
 		assert_eq!(
-			after.error.as_deref(),
+			after.causes.wait_detail(),
 			Some("file_read: tool.invoke was denied")
 		);
 		2
@@ -1220,7 +1220,7 @@ async fn rejected_batch_admission_writes_nothing(
 		Rejection::OtherWorker => worker = Uuid::new_v4(),
 		Rejection::ExpiredLease => {
 			sqlx::query(
-				"UPDATE task_executions SET lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE id = $1",
+				"UPDATE run_leases SET until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE run_id = $1",
 			)
 			.bind(run.id)
 			.execute(driver)
@@ -1494,7 +1494,7 @@ async fn tool_batch_latency_benchmark(
 		}
 		separate.push(started.elapsed());
 		sqlx::query(
-			"UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL, lease_until = NULL WHERE id = $1",
+			"WITH released AS (DELETE FROM run_leases WHERE run_id = $1) UPDATE task_executions SET phase = 'COMPLETED', lease_owner = NULL WHERE id = $1",
 		)
 		.bind(run.id)
 		.execute(b.f.store.pool.fixture_driver())
@@ -1661,7 +1661,7 @@ async fn offloaded_result_remains_in_the_journal_without_an_extraction_job(
 								&& job["run"] == json!(run.id))
 					);
 					let after = b.f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
-					assert_ne!(after.phase(), RunPhase::Failed, "{:?}", after.error);
+					assert_ne!(after.phase(), RunPhase::Failed, "{:?}", after.causes);
 					b.close().await;
 				});
 		})
@@ -3932,7 +3932,7 @@ async fn a_recalled_builtin_unit_leaving_the_bank_does_not_stop_the_run(
 
 					// Assert
 					let reader = b.f.store.run(&TEST_FIXTURE, reader.id).await.unwrap();
-					assert_eq!(reader.phase(), RunPhase::Completed, "{:?}", reader.error);
+					assert_eq!(reader.phase(), RunPhase::Completed, "{:?}", reader.causes);
 					let requests = b.requests.lock().unwrap()[seen..].to_vec();
 					assert!(!requests.is_empty());
 					for request in &requests {
@@ -4028,7 +4028,7 @@ async fn tenant_agent_scope_recalls_the_same_agents_facts_from_another_thread(
 						"the explicit Thread scope stays within one Thread"
 					);
 					let widened = b.f.store.run(&TEST_FIXTURE, widened.id).await.unwrap();
-					assert_eq!(widened.phase(), RunPhase::Completed, "{:?}", widened.error);
+					assert_eq!(widened.phase(), RunPhase::Completed, "{:?}", widened.causes);
 					assert_eq!(
 						start_recall_units(&widened),
 						vec![units[1], units[0]],
@@ -4569,7 +4569,7 @@ async fn person_deletion_marks_transitive_facts_and_notifies_the_active_reader(
 					let request_start = b.requests.lock().unwrap().len();
 					complete(&b.f, active.id).await;
 					let active = b.f.store.run(&TEST_FIXTURE, active.id).await.unwrap();
-					assert_eq!(active.phase(), RunPhase::Completed, "{:?}", active.error);
+					assert_eq!(active.phase(), RunPhase::Completed, "{:?}", active.causes);
 					let notices: Vec<_> = active
 						.context
 						.events()

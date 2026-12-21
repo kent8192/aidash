@@ -1594,9 +1594,8 @@ async fn bound_run(config: &AgentBindings) -> Run {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	run.bind(saved).unwrap();
@@ -2292,9 +2291,8 @@ fn snapshot_run(saved: BindingSnapshot) -> Run {
 		ledger_worker_ready: false,
 		control_revision: 0,
 		control_source: Default::default(),
-		error: None,
+		causes: Default::default(),
 		lease_owner: None,
-		lease_until: None,
 		updated_at: chrono::Utc::now(),
 	};
 	run.bind(saved).unwrap();

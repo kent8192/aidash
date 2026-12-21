@@ -1,5 +1,5 @@
 //! Pure rules for single-Cell multi-Node Tenant tacit-knowledge Dreaming and
-//! Skill/Playbook candidate distillation (ADR 0205 and ADR 0218).
+//! Skill/Playbook candidate distillation (ADR 0205 and ADR 0242).
 use super::{Verification, documents::KnowledgeMaturity};
 use crate::{
 	Error, Result,
@@ -85,7 +85,7 @@ impl CandidateState {
 	}
 }
 
-/// Outcome of evaluating maturity separately from verification (ADR 0218).
+/// Outcome of evaluating maturity separately from verification (ADR 0242).
 ///
 /// `verification` is structurally forbidden from being [`Verification::Verified`]
 /// because Dreaming can never confer host-only human verification.

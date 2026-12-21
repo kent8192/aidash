@@ -453,7 +453,24 @@ pub(super) async fn start_task(
 		return Ok(Vec::new());
 	}
 	let space = layer.scratch_space_id;
-	locks::space(&mut *tx, tenant, space).await?;
+	locks::space(&mut *tx, tenant, space)
+		.await
+		.map_err(|error| match error {
+			Error::TransactionPending => {
+				// The advisory try-lock returned false. Like NOWAIT on the Layer,
+				// retry the Stint, without parking an unsent Tool placement.
+				use reinhardt::core::exception::{DatabaseError, DatabaseErrorKind};
+				Error::Framework(
+					DatabaseError::new(
+						DatabaseErrorKind::Transaction,
+						"Space capacity ledger is locked",
+					)
+					.with_code("55P03")
+					.into(),
+				)
+			}
+			other => other,
+		})?;
 	locks::layers(&mut *tx, space, task_id, true).await?;
 	let blobs = store.capabilities.blob_store().await?;
 	let mut locked = Locked::space(tx, tenant, space).await?.with_blobs(blobs);

@@ -1,4 +1,4 @@
-//! Document identity and Run-start index budgets (ADR 0217 and 0218).
+//! Document identity and Run-start index budgets (ADR 0241 and 0218).
 use crate::{Error, Result, nodes::NodeName};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

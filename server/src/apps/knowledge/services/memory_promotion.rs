@@ -1,4 +1,4 @@
-//! Host-owned opt-in Episode Promotion and deterministic Unshare service (ADR 0218).
+//! Host-owned opt-in Episode Promotion and deterministic Unshare service (ADR 0242).
 use crate::{
 	Error, Result,
 	apps::{
@@ -310,7 +310,7 @@ pub(crate) async fn promote(
 		}
 		let target_scope = input.target.resolve_scope(&ctx.node);
 		authorize_target(&mut access, store, &target_scope).await?;
-		// Host Non-Escalation Guard (ADR 0218 P0): unconditionally reject on any
+		// Host Non-Escalation Guard (ADR 0242 P0): unconditionally reject on any
 		// restricted/cross-scope/unverifiable read dependency. No confirmation bypass.
 		let (blocks, inherited) = collect_all_blocks(&mut access, &ctx, &target_scope).await?;
 		if !blocks.is_empty() {

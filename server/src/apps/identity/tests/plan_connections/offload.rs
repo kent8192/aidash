@@ -337,7 +337,7 @@ async fn offload_extraction_waits_on_the_plan_without_holding_the_run(
 	};
 	let run = fixture.f.store.runs(&TEST_FIXTURE).await.unwrap().remove(0);
 
-	// The Run reads the file. New offloads no longer enqueue extraction (ADR 0218).
+	// The Run reads the file. New offloads no longer enqueue extraction (ADR 0242).
 	for _ in 0..10 {
 		tokio::time::timeout(Duration::from_secs(60), worker.worker_once())
 			.await

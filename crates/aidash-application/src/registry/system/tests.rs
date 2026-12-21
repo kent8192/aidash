@@ -439,6 +439,8 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 	let roles = configurator::definitions(NODE).unwrap();
 	let agents = agents::definitions(NODE).unwrap();
 	let conductor = conductor::definitions(NODE).unwrap();
+	let settlement_conductor =
+		conductor::definitions_for_version(NODE, conductor::SETTLEMENT_VERSION).unwrap();
 	let migration_conductor =
 		conductor::definitions_for_version(NODE, conductor::MIGRATION_VERSION).unwrap();
 	let ask_verification_conductor =
@@ -473,6 +475,7 @@ fn every_tenant_gets_the_builtin_embedding_and_context_defaults() {
 		roles.as_slice(),
 		agents.as_slice(),
 		conductor.as_slice(),
+		settlement_conductor.as_slice(),
 		migration_conductor.as_slice(),
 		ask_verification_conductor.as_slice(),
 		work_queue_items_conductor.as_slice(),
@@ -610,7 +613,16 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			(conductor::WORK_QUEUE_ITEMS_VERSION, "1.2.0", true),
 			(conductor::ASK_VERIFICATION_VERSION, "1.2.0", true),
 			(conductor::MIGRATION_VERSION, latest, true),
-			(conductor::VERSION, latest, true),
+			(conductor::SETTLEMENT_VERSION, latest, true),
+			(
+				conductor::VERSION,
+				if name == "task_plan_apply" {
+					"1.3.0"
+				} else {
+					"1.4.0"
+				},
+				true,
+			),
 		] {
 			let conductor = &declarations[&format!("{}@{version}", conductor::ID)];
 			let binding = conductor.config["bindings"]
@@ -623,10 +635,14 @@ fn the_first_playbook_conductor_keeps_its_node_only_topology_schemas() {
 			let entry = &declarations[&format!("{id}@{expected}")];
 			assert!(builtin_reference(&EntityRef::from(entry)));
 			let description = if name == "topology_apply"
-				&& matches!(version, conductor::VERSION | conductor::MIGRATION_VERSION)
-			{
+				&& matches!(
+					version,
+					conductor::VERSION
+						| conductor::SETTLEMENT_VERSION
+						| conductor::MIGRATION_VERSION
+				) {
 				assert!(entry.description["en"].contains("topology_check ($defs.Topology)"));
-				&declarations["aidash.topology_check@1.3.0"].description["en"]
+				&declarations[&format!("aidash.topology_check@{expected}")].description["en"]
 			} else {
 				&entry.description["en"]
 			};
@@ -1758,17 +1774,19 @@ async fn topology_migration_tools_bump_to_1_3_0_and_preserve_prior_pinned_declar
 		.await
 		.unwrap();
 	assert!(plan_apply.schema["properties"].get("migration").is_none());
-	assert!(matches!(
-		writer.definition("aidash.task_plan_apply", "1.3.0").await,
-		Err(crate::Error::NotFound(_))
-	));
+	let typed = writer
+		.definition("aidash.task_plan_apply", "1.3.0")
+		.await
+		.unwrap();
+	assert!(typed.description["en"].contains("MediaSourceRef"));
+	assert!(!plan_apply.description["en"].contains("MediaSourceRef"));
 
 	let prior_conductor = writer
 		.definition(conductor::ID, conductor::ASK_VERIFICATION_VERSION)
 		.await
 		.unwrap();
 	let current_conductor = writer
-		.definition(conductor::ID, conductor::VERSION)
+		.definition(conductor::ID, conductor::SETTLEMENT_VERSION)
 		.await
 		.unwrap();
 	for id in ["aidash.topology_check", "aidash.topology_apply"] {
