@@ -178,19 +178,23 @@ pub(crate) fn record(method: &Method, path: &str, elapsed: Duration, r: &Respons
 			)],
 		);
 	}
-	macro_rules! line {
-		($level:expr) => {
-			tracing::event!(
-				$level, %method, path, status, ms = elapsed.as_millis() as u64,
-				task = f.task, pod = f.pod, generation = f.generation,
-				task_generation = f.task_generation, code, %trace_id, request_id,
-				"runner_request"
-			)
-		};
-	}
-	if method == Method::GET && status < 400 {
-		line!(tracing::Level::DEBUG)
-	} else {
-		line!(tracing::Level::INFO)
-	}
+	// Emit every request and refusal at INFO under a dedicated access target so
+	// default verbosity (`aidash_runner=info`) preserves required request records
+	// while keeping optional diagnostics independently filterable.
+	tracing::event!(
+		target: "aidash_runner::access",
+		tracing::Level::INFO,
+		%method,
+		path,
+		status,
+		ms = elapsed.as_millis() as u64,
+		task = f.task,
+		pod = f.pod,
+		generation = f.generation,
+		task_generation = f.task_generation,
+		code,
+		%trace_id,
+		request_id,
+		"runner_request"
+	);
 }

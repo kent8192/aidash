@@ -28,6 +28,7 @@ struct Controller {
 	accepted: Notify,
 	release: Notify,
 	done: Notify,
+	chunks: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
 }
 #[async_trait::async_trait]
 impl ControlPlane for Controller {
@@ -108,6 +109,33 @@ impl ControlPlane for Controller {
 		if parts.uri.path() == "/v2/large" {
 			return Ok(vec![0u8; 8 << 20].into_response());
 		}
+		if parts.uri.path() == "/v2/refuse" {
+			return Err(Failure(
+				axum::http::StatusCode::CONFLICT,
+				Refusal {
+					code: aidash_runner_protocol::error::ExecutionPodErrorCode::StaleGeneration,
+					message: "placement retired".into(),
+					detail: None,
+				},
+			));
+		}
+		if (parts.uri.path() == "/v2/document-jobs"
+			|| (parts.uri.path().starts_with("/v2/journal-eval/sessions/")
+				&& parts.uri.path().ends_with("/query")))
+			&& let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body)
+			&& let Some(op) = v["operation_id"].as_str()
+			&& let Some(data) = v["chunk"]["data"].as_str()
+		{
+			let decoded = decode_b64(data);
+			let mut map = self.chunks.lock().unwrap();
+			map.entry(op.to_owned())
+				.or_default()
+				.extend_from_slice(&decoded);
+			let total = map[op].len();
+			return Ok(serde_json::json!({"received": total})
+				.to_string()
+				.into_response());
+		}
 		let trace = tracing::Span::current()
 			.context()
 			.span()
@@ -165,6 +193,11 @@ async fn limits_and_trace() {
 	}
 	for (route, size) in [
 		("POST /v2/commands/submit", 2 << 20),
+		("POST /v2/document-jobs", 6 << 20),
+		(
+			"POST /v2/journal-eval/sessions/00000000-0000-0000-0000-000000000000/query",
+			6 << 20,
+		),
 		("POST /v2/mcp/call", 6 << 20),
 		("PATCH /v2/base/chunk", 16 << 20),
 	] {
@@ -176,6 +209,161 @@ async fn limits_and_trace() {
 		.await;
 		assert!(r.starts_with("HTTP/1.1 413"), "{r}");
 	}
+}
+
+fn encode_b64(bytes: &[u8]) -> String {
+	const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+	for chunk in bytes.chunks(3) {
+		let b0 = chunk[0] as u32;
+		let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+		let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+		let n = (b0 << 16) | (b1 << 8) | b2;
+		out.push(T[((n >> 18) & 63) as usize] as char);
+		out.push(T[((n >> 12) & 63) as usize] as char);
+		out.push(if chunk.len() > 1 {
+			T[((n >> 6) & 63) as usize] as char
+		} else {
+			'='
+		});
+		out.push(if chunk.len() > 2 {
+			T[(n & 63) as usize] as char
+		} else {
+			'='
+		});
+	}
+	out
+}
+
+fn decode_b64(s: &str) -> Vec<u8> {
+	let val = |b: u8| match b {
+		b'A'..=b'Z' => b - b'A',
+		b'a'..=b'z' => b - b'a' + 26,
+		b'0'..=b'9' => b - b'0' + 52,
+		b'+' => 62,
+		b'/' => 63,
+		_ => 0,
+	};
+	let mut out = Vec::with_capacity(s.len() * 3 / 4);
+	for q in s.as_bytes().chunks(4) {
+		let n = ((val(q[0]) as u32) << 18)
+			| ((val(q[1]) as u32) << 12)
+			| ((val(q[2]) as u32) << 6)
+			| (val(q[3]) as u32);
+		out.push(((n >> 16) & 0xff) as u8);
+		if q[2] != b'=' {
+			out.push(((n >> 8) & 0xff) as u8);
+		}
+		if q[3] != b'=' {
+			out.push((n & 0xff) as u8);
+		}
+	}
+	out
+}
+
+#[tokio::test]
+async fn isolated_profile_6mib_chunk_contract() {
+	let (addr, plane) = start(Auth::Loopback).await;
+	let first_chunk: Vec<u8> = (0..(4 << 20)).map(|i| (i % 251) as u8).collect();
+	let second_chunk: Vec<u8> = (0..65536).map(|i| ((i * 7) % 251) as u8).collect();
+	let expected = [first_chunk.as_slice(), second_chunk.as_slice()].concat();
+
+	for (label, route) in [
+		("document", "POST /v2/document-jobs"),
+		(
+			"journal",
+			"POST /v2/journal-eval/sessions/11111111-1111-1111-1111-111111111111/query",
+		),
+	] {
+		let op = Uuid::new_v4().to_string();
+		for (offset, chunk) in [(0usize, &first_chunk), (first_chunk.len(), &second_chunk)] {
+			let payload = serde_json::json!({
+				"profile": if label == "document" { "document" } else { "journal_eval" },
+				"operation_id": op,
+				"input": {"path": if label == "document" { "original" } else { "journal.jsonl" }, "size": expected.len(), "digest": "a".repeat(64)},
+				"chunk": {"offset": offset, "data": encode_b64(chunk)},
+			})
+			.to_string();
+			assert!(payload.len() > (2 << 20) || offset > 0);
+			assert!(payload.len() <= (6 << 20));
+			let r = send(
+				TcpStream::connect(addr).await.unwrap(),
+				route,
+				payload.as_bytes(),
+			)
+			.await;
+			assert!(
+				r.starts_with("HTTP/1.1 200"),
+				"{label} offset={offset}: {r}"
+			);
+		}
+		assert_eq!(
+			plane.chunks.lock().unwrap()[&op],
+			expected,
+			"{label} bytes mismatch"
+		);
+	}
+}
+
+#[tokio::test]
+async fn default_stderr_logs_successful_get_and_refusal() {
+	if std::env::var_os("AIDASH_TEST_STDERR_CHILD").is_some() {
+		let (addr, _) = start(Auth::Loopback).await;
+		let get_resp = send(
+			TcpStream::connect(addr).await.unwrap(),
+			"GET /v1/health",
+			b"",
+		)
+		.await;
+		assert!(get_resp.starts_with("HTTP/1.1 200"), "{get_resp}");
+		let ref_resp = send(
+			TcpStream::connect(addr).await.unwrap(),
+			"POST /v2/refuse",
+			b"{}",
+		)
+		.await;
+		assert!(ref_resp.starts_with("HTTP/1.1 409"), "{ref_resp}");
+		return;
+	}
+	let exe = std::env::current_exe().unwrap();
+	let output = std::process::Command::new(exe)
+		.args([
+			"--exact",
+			"default_stderr_logs_successful_get_and_refusal",
+			"--nocapture",
+		])
+		.env("AIDASH_TEST_STDERR_CHILD", "1")
+		.env_remove("RUST_LOG")
+		.output()
+		.unwrap();
+	assert!(output.status.success(), "{output:?}");
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	let events: Vec<serde_json::Value> = stderr
+		.lines()
+		.filter_map(|line| serde_json::from_str(line).ok())
+		.filter(|v: &serde_json::Value| v["fields"]["message"] == "runner_request")
+		.collect();
+	let get_event = events
+		.iter()
+		.find(|v| v["fields"]["method"] == "GET" && v["fields"]["path"] == "/v1/health")
+		.unwrap_or_else(|| panic!("missing GET /v1/health stderr record in:\n{stderr}"));
+	assert_eq!(get_event["fields"]["status"], 200);
+	assert_eq!(get_event["fields"]["code"], "");
+	assert_eq!(
+		get_event["fields"]["trace_id"],
+		"0123456789abcdef0123456789abcdef"
+	);
+
+	let ref_event = events
+		.iter()
+		.find(|v| v["fields"]["method"] == "POST" && v["fields"]["path"] == "/v2/refuse")
+		.unwrap_or_else(|| panic!("missing POST /v2/refuse stderr record in:\n{stderr}"));
+	assert_eq!(ref_event["fields"]["status"], 409);
+	assert_eq!(ref_event["fields"]["code"], "stale_generation");
+	assert_eq!(
+		ref_event["fields"]["trace_id"],
+		"0123456789abcdef0123456789abcdef"
+	);
 }
 
 #[tokio::test]
