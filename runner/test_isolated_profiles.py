@@ -394,3 +394,14 @@ def test_a_retried_acknowledgement_of_recovered_output_succeeds(service):
     # The first reply was lost: the retry is confirmed, not refused.
     assert call(JOBS + '/' + op + '/ack', ack)['acknowledged']
     call(JOBS + '/' + op + '/ack', dict(result_digest='0' * 64), 409)
+
+
+def test_an_original_larger_than_the_working_quota_is_staged_on_disk(service):
+    runner, call = service
+    runner.config['working_bytes'] = 3
+    body = dict(job(), disk_bytes=3)
+    assert body['input']['size'] > runner.config['working_bytes']
+    assert call(JOBS, body)['status'] == 'accepted'
+    # Staging is bounded by the node disk instead.
+    runner.require_disk.assert_called()
+    call(JOBS, dict(job(), disk_bytes=4), 400)
