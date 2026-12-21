@@ -49,7 +49,7 @@ pub trait OperationReconciliationRepository: Send + Sync {
 		&self,
 		snapshot: &Snapshot,
 	) -> Result<Box<dyn OperationReconciliationScope + '_>>;
-	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()>;
+	async fn withdraw(&self, outside: &mut crate::OutsideTx, snapshot: &Snapshot) -> Result<()>;
 	fn health_profile(&self) -> Result<HealthProfile>;
 	async fn read_external_material(
 		&self,

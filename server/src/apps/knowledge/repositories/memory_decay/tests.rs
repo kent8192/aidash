@@ -147,7 +147,18 @@ async fn competing_receipt_request(
 			.map(memory::Outcome::Units);
 	}
 	assert_eq!(kind, "control");
-	memory::operate_staged(store, lease, request.clone(), None, &mut Vec::new()).await
+	let digest =
+		aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(request).unwrap());
+	super::control(
+		lease,
+		&request.bank,
+		id,
+		Some(true),
+		request.operation_id,
+		&digest,
+	)
+	.await
+	.map(|unit| memory::Outcome::Units(vec![unit]))
 }
 
 #[rstest]

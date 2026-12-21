@@ -61,8 +61,17 @@ struct LocalResponses {
 }
 #[async_trait]
 impl ProviderAccess for LocalResponses {
-	async fn resolve(&self, context: &Context, endpoint: &str, source: &Source) -> Result<Access> {
-		let mut access = self.admitted.resolve(context, endpoint, source).await?;
+	async fn resolve(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<Access> {
+		let mut access = self
+			.admitted
+			.resolve(outside, context, endpoint, source)
+			.await?;
 		assert_eq!(access.endpoint, Provider::Chatgpt.base_url());
 		access.endpoint.clone_from(&self.endpoint);
 		Ok(access)

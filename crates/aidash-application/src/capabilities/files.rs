@@ -189,17 +189,26 @@ pub async fn invoke(
 			require_scratch_read(scope, run, &area).await?;
 			context.admission = Some(std::sync::Arc::new(InspectionOnly));
 			let limits = scope.limits()?;
-			let mut value = if name == "file_read" {
-				pod_files::read(&context, parse(input)?, limits.read_bytes).await
+			let operation = if name == "file_read" {
+				PodFile::Read(parse(input.clone())?, limits.read_bytes)
 			} else {
-				pod_files::search(&context, parse(input)?, limits).await
-			}
-			.map_err(stale_read)?;
-			value["read"] = read;
-			if !unfolded.is_empty() {
-				value["unfolded"] = json!(unfolded);
-			}
-			return Ok(Invocation::Complete(envelope(scope, &area, key, value)?));
+				PodFile::Search(parse(input.clone())?, limits)
+			};
+			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
+				operation,
+				access: PodFileAccess {
+					area,
+					pod: *context,
+					run_id: run.id,
+					policy_revision: scope.policy_revision(),
+					source: PodSource::Elsewhere {
+						task: named,
+						read,
+						unfolded,
+					},
+				},
+				input,
+			})));
 		}
 	}
 	let pod = if scratch || POD_TOOLS.contains(&name) {
@@ -230,6 +239,7 @@ pub async fn invoke(
 					pod: pod.clone(),
 					run_id: run.id,
 					policy_revision: scope.policy_revision(),
+					source: PodSource::OwnTaskLayer,
 				},
 				input,
 			}))),
@@ -237,13 +247,45 @@ pub async fn invoke(
 	}
 	let result = match (name, pod.as_ref()) {
 		("process_list", Some(pod)) => {
-			super::pod::processes::list(pod, &run.id.to_string()).await?
+			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
+				operation: PodFile::ProcessList,
+				access: PodFileAccess {
+					area,
+					pod: pod.clone(),
+					run_id: run.id,
+					policy_revision: scope.policy_revision(),
+					source: PodSource::OwnTaskLayer,
+				},
+				input,
+			})));
 		}
 		("process_log", Some(pod)) => {
-			super::pod::processes::log(pod, &run.id.to_string(), parse(input)?).await?
+			let log_input = parse(input.clone())?;
+			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
+				operation: PodFile::ProcessLog(log_input),
+				access: PodFileAccess {
+					area,
+					pod: pod.clone(),
+					run_id: run.id,
+					policy_revision: scope.policy_revision(),
+					source: PodSource::OwnTaskLayer,
+				},
+				input,
+			})));
 		}
 		("process_stop", Some(pod)) => {
-			super::pod::processes::stop(pod, &run.id.to_string(), parse(input)?).await?
+			let stop_input = parse(input.clone())?;
+			return Ok(Invocation::Pod(Box::new(DeferredPodFile {
+				operation: PodFile::ProcessStop(stop_input),
+				access: PodFileAccess {
+					area,
+					pod: pod.clone(),
+					run_id: run.id,
+					policy_revision: scope.policy_revision(),
+					source: PodSource::OwnTaskLayer,
+				},
+				input,
+			})));
 		}
 		_ => match dispatch(scope, run, name, &mut area, legacy_input(name, input), key).await? {
 			Some(result) => result,
@@ -302,6 +344,18 @@ enum PodFile {
 		claim: Uuid,
 		apply: bool,
 	},
+	ProcessList,
+	ProcessLog(super::pod::processes::ProcessLog),
+	ProcessStop(super::pod::processes::ProcessStop),
+}
+
+enum PodSource {
+	OwnTaskLayer,
+	Elsewhere {
+		task: Option<String>,
+		read: Value,
+		unfolded: Vec<Value>,
+	},
 }
 
 struct PodFileAccess {
@@ -309,6 +363,7 @@ struct PodFileAccess {
 	area: Area,
 	run_id: Uuid,
 	policy_revision: i64,
+	source: PodSource,
 }
 
 pub fn scratch_access_denied(run: Uuid, check: &'static str) -> Error {
@@ -362,10 +417,25 @@ impl PodFileAccess {
 			Some(run.id),
 			"Working Area access was denied",
 		))?;
-		let pod = scope.recheck_pod(run).await.map_err(scratch_check(
-			Some(run.id),
-			"Execution Pod access was denied",
-		))?;
+		let pod =
+			match &self.source {
+				PodSource::OwnTaskLayer => scope.recheck_pod(run).await.map_err(scratch_check(
+					Some(run.id),
+					"Execution Pod access was denied",
+				))?,
+				PodSource::Elsewhere { task, read, .. } => {
+					match scope.scratch_source(run, task.as_deref()).await.map_err(
+						scratch_check(Some(run.id), "Scratch source access was denied"),
+					)? {
+						ScratchSource::Elsewhere {
+							context,
+							read: current_read,
+							..
+						} if &current_read == read => Some(*context),
+						_ => None,
+					}
+				}
+			};
 		let moved = match &pod {
 			None => Some("the Run's Execution Pod"),
 			Some(pod) if !pod.settings.same_pod(&self.pod.settings) => {
@@ -399,6 +469,7 @@ pub struct DeferredPodFile {
 
 enum PodFileResult {
 	Read(Value),
+	Process(Value),
 	Patch {
 		value: Value,
 		key: Uuid,
@@ -496,7 +567,11 @@ async fn require_scratch_write(
 
 impl DeferredPodFile {
 	/// Run the Pod calls with the authority and Working Area transactions released.
-	pub async fn execute(self, run: &RunMetadata) -> Result<CompletedPodFile> {
+	pub async fn execute(
+		self,
+		outside: &mut crate::OutsideTx,
+		run: &RunMetadata,
+	) -> Result<CompletedPodFile> {
 		let Self {
 			operation,
 			access,
@@ -504,21 +579,31 @@ impl DeferredPodFile {
 		} = self;
 		let pod = &access.pod;
 		// Every Scratch Space read says what it read (#1384 decision 4).
-		let own = || json!({"source": "own_task_layer", "task": run.task_id});
+		let apply_label = |value: &mut Value| match &access.source {
+			PodSource::OwnTaskLayer => {
+				value["read"] = json!({"source": "own_task_layer", "task": run.task_id});
+			}
+			PodSource::Elsewhere { read, unfolded, .. } => {
+				value["read"] = read.clone();
+				if !unfolded.is_empty() {
+					value["unfolded"] = json!(unfolded);
+				}
+			}
+		};
 		let result = match operation {
 			PodFile::Read(read, bytes) => PodFileResult::Read({
-				let mut value = pod_files::read(pod, read, bytes)
+				let mut value = pod_files::read(outside, pod, read, bytes)
 					.await
 					.map_err(stale_read)?;
-				value["read"] = own();
+				apply_label(&mut value);
 				value
 			}),
 			// The Runner stops at the slice and answers with a cursor; it never refuses for time.
 			PodFile::Search(search, limits) => PodFileResult::Read({
-				let mut value = pod_files::search(pod, search, limits)
+				let mut value = pod_files::search(outside, pod, search, limits)
 					.await
 					.map_err(stale_read)?;
-				value["read"] = own();
+				apply_label(&mut value);
 				value
 			}),
 			PodFile::Patch {
@@ -528,11 +613,21 @@ impl DeferredPodFile {
 				claim,
 				apply,
 			} => PodFileResult::Patch {
-				value: pod_files::patch(pod, &run.id.to_string(), patch, claim, apply).await?,
+				value: pod_files::patch(outside, pod, &run.id.to_string(), patch, claim, apply)
+					.await?,
 				key,
 				digest,
 				claim,
 			},
+			PodFile::ProcessList => PodFileResult::Process(
+				super::pod::processes::list(outside, pod, &run.id.to_string()).await?,
+			),
+			PodFile::ProcessLog(input) => PodFileResult::Process(
+				super::pod::processes::log(outside, pod, &run.id.to_string(), input).await?,
+			),
+			PodFile::ProcessStop(input) => PodFileResult::Process(
+				super::pod::processes::stop(outside, pod, &run.id.to_string(), input).await?,
+			),
 		};
 		Ok(CompletedPodFile {
 			result,
@@ -548,7 +643,11 @@ struct InspectionOnly;
 
 #[async_trait::async_trait]
 impl PodAdmission for InspectionOnly {
-	async fn ensure(&self, _: &PodContext) -> execution_pod::Result<execution_pod::PodReceipt> {
+	async fn ensure(
+		&self,
+		_: &mut crate::OutsideTx,
+		_: &PodContext,
+	) -> execution_pod::Result<execution_pod::PodReceipt> {
 		Err(stale_task_read().into())
 	}
 }
@@ -590,6 +689,7 @@ impl CompletedPodFile {
 				require_scratch_read(scope, run, &area).await?;
 				value
 			}
+			PodFileResult::Process(value) => value,
 			PodFileResult::Patch {
 				value,
 				key,
@@ -1295,38 +1395,32 @@ pub struct MessageFiles {
 }
 impl MessageFiles {
 	/// The bytes of file `index` from `offset`, at most one Runner part.
-	pub async fn part(&self, index: usize, offset: u64) -> Result<Vec<u8>> {
+	pub async fn part(
+		&self,
+		outside: &mut crate::OutsideTx,
+		index: usize,
+		offset: u64,
+	) -> Result<Vec<u8>> {
 		let (_, file) = self
 			.files
 			.get(index)
 			.ok_or_else(|| Error::Invalid("message file index out of range".into()))?;
-		pod_files::read_part(&self.pod, file, offset).await
+		pod_files::read_part(outside, &self.pod, file, offset).await
 	}
 }
-/// Name each requested Scratch Space file for a message.
-/// A committed message receipt is checked before reading mutable files; the
-/// owner must cache the receipt in the same transaction as the message.
-pub async fn snapshot_message_files_once(
+/// Check the receipt and resolve the Execution Pod for a message's Scratch Space
+/// files while inside the authority transaction. Call [`snapshot_message_files`]
+/// after releasing the transaction.
+pub async fn prepare_message_files_once(
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	key: Uuid,
 	digest: &str,
 	committed: bool,
-	paths: &[String],
-) -> Result<Option<MessageFiles>> {
+) -> Result<Option<PodContext>> {
 	if scope.cached(key, digest).await?.is_some() || committed {
 		return Ok(None);
 	}
-	snapshot_message_files(scope, run, paths).await.map(Some)
-}
-
-pub async fn snapshot_message_files(
-	scope: &mut dyn FileScopePort,
-	run: &RunMetadata,
-	paths: &[String],
-) -> Result<MessageFiles> {
-	// No count or size cap: Tenant storage bounds the attachments these become
-	// (#1168 decision 12).
 	if !settings(scope, run).await?.core_capabilities.files {
 		return Err(Error::Forbidden);
 	}
@@ -1334,14 +1428,26 @@ pub async fn snapshot_message_files(
 		.pod(run)
 		.await?
 		.ok_or_else(|| Error::Conflict("RUNTIME_UNAVAILABLE: no Execution Pod".into()))?;
+	Ok(Some(pod))
+}
+
+/// Name each requested Scratch Space file for a message outside any database
+/// transaction.
+pub async fn snapshot_message_files(
+	outside: &mut crate::OutsideTx,
+	pod: PodContext,
+	paths: &[String],
+) -> Result<MessageFiles> {
+	// No count or size cap: Tenant storage bounds the attachments these become
+	// (#1168 decision 12).
 	let mut files = Vec::with_capacity(paths.len());
 	for path in paths {
-		let file = pod_files::snapshot_file(&pod, path).await?;
+		let file = pod_files::snapshot_file(outside, &pod, path).await?;
 		// The first part tells an image by its signature.
 		let head = if file.size == 0 {
 			Vec::new()
 		} else {
-			pod_files::read_part(&pod, &file, 0).await?
+			pod_files::read_part(outside, &pod, &file, 0).await?
 		};
 		let entry = FileEntry {
 			file_id: Uuid::new_v4(),

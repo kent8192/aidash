@@ -480,15 +480,21 @@ async fn absent_drive_page_keeps_the_original_step_lease(
 	assert_eq!(size, 1);
 	let lease = Arc::new(RwLock::new(lease));
 	let worker = WorkerAuthority::with_local_lease(lease.clone());
-	let result = worker
-		.drive_tool(
-			&f.store,
-			&reader,
-			"file_read",
-			json!({"drive":{"node": f.node, "path":"missing.pdf"}, "representation":"page_image", "page":1}),
-			"absent-page",
-		)
-		.await;
+	let result = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			worker
+				.drive_tool(
+					outside,
+					&f.store,
+					&reader,
+					"file_read",
+					json!({"drive":{"node": f.node, "path":"missing.pdf"}, "representation":"page_image", "page":1}),
+					"absent-page",
+				)
+				.await
+		},
+	))
+	.await;
 	let mut observer = f.database.begin_fixture().await;
 	let held: Result<i64> = native::query_scalar(&marker)
 		.scalar_one(&mut *observer)

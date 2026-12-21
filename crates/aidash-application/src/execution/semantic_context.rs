@@ -13,6 +13,7 @@ use serde_json::Value;
 /// `degrade`: a local thread outage yields the Degraded context marker
 /// instead of an error (ADR 0059). A remote Run never degrades.
 pub async fn retrieve(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn RunSemanticRepository,
 	task: &Task,
 	inputs: &[(InputRead, String)],
@@ -24,9 +25,10 @@ pub async fn retrieve(
 		query.push('\n');
 		query.push_str(text);
 	}
-	retrieve_with_query(repository, task, inputs, &query, budget, degrade).await
+	retrieve_with_query(outside, repository, task, inputs, &query, budget, degrade).await
 }
 pub async fn retrieve_with_query(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn RunSemanticRepository,
 	task: &Task,
 	inputs: &[(InputRead, String)],
@@ -50,7 +52,7 @@ pub async fn retrieve_with_query(
 		}));
 	}
 	let mut scope = repository.local_scope().await?;
-	let (result, incomplete) = match scope.retrieve(query, budget, degrade).await? {
+	let (result, incomplete) = match scope.retrieve(outside, query, budget, degrade).await? {
 		// A degraded slot read no entry, so it begins no dependency journal.
 		ThreadContext::Unavailable(cause) if degrade => return Ok(Some(marker(cause))),
 		// The READY part of an incomplete index still depends on what it read.

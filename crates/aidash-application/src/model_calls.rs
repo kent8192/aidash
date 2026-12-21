@@ -36,14 +36,21 @@ impl PlanRetry {
 
 	/// Direct adapter probes have no Usage Record to settle between sends.
 	pub async fn unmetered(
+		outside: &mut crate::OutsideTx,
 		provider: &dyn crate::ports::ModelProvider,
 		request: ModelRequest,
 		progress: &dyn crate::ports::InferenceProgressSink,
 	) -> Result<ModelResponse> {
 		let mut plan = Self::default();
-		let result = provider.infer_attempt(request, progress, &mut plan).await;
+		let result = provider
+			.infer_attempt(outside, request, progress, &mut plan)
+			.await;
 		match plan.take() {
-			Some(request) => provider.infer_attempt(request, progress, &mut plan).await,
+			Some(request) => {
+				provider
+					.infer_attempt(outside, request, progress, &mut plan)
+					.await
+			}
 			None => result,
 		}
 	}

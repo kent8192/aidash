@@ -34,6 +34,7 @@ struct PlanAccess {
 impl ProviderAccess for PlanAccess {
 	async fn resolve(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Context,
 		_: &str,
 		source: &Source,

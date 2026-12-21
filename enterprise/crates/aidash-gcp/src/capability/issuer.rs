@@ -90,7 +90,12 @@ impl CapabilityIssuer {
 }
 #[async_trait::async_trait]
 impl TokenIssuer for CapabilityIssuer {
-	async fn mint(&self, context: &Context, credential: &ProviderCredential) -> Result<Access> {
+	async fn mint(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		context: &Context,
+		credential: &ProviderCredential,
+	) -> Result<Access> {
 		let request = context.inference.as_ref().ok_or_else(|| {
 			Error::Invalid("Capability Token has no approved inference scope".into())
 		})?;

@@ -88,6 +88,18 @@ impl PreparedSwitch {
 }
 
 async fn prepare(store: &Store, tenant: &str, revision: i64) -> Result<Option<PreparedSwitch>> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| prepare_with_outside(store, outside, tenant, revision).await,
+	))
+	.await
+}
+
+async fn prepare_with_outside(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	revision: i64,
+) -> Result<Option<PreparedSwitch>> {
 	let scope = TenancyScope::tenant(tenant)?;
 	// This commit must survive every later error, including an unavailable
 	// registry, a blocked build and cancellation while awaiting a provider.
@@ -140,7 +152,7 @@ async fn prepare(store: &Store, tenant: &str, revision: i64) -> Result<Option<Pr
 				renewed = Instant::now();
 			}
 			let digest = if needs_vector(&spec, &source)? {
-				Some(Box::pin(reembed(store, &claim, &source, &spec)).await?)
+				Some(Box::pin(reembed(store, outside, &claim, &source, &spec)).await?)
 			} else {
 				None
 			};

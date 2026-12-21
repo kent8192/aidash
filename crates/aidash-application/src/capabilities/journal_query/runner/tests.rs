@@ -7,7 +7,13 @@ struct Transport(Mutex<Vec<(String, String, Option<Value>)>>);
 
 #[async_trait]
 impl RunnerTransport for Transport {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
 		self.0
 			.lock()
 			.unwrap()
@@ -37,7 +43,12 @@ async fn submits_the_exact_export_as_a_dedicated_read_only_journal_input() {
 		export: b"{\"seq\":1}\n",
 	};
 	assert_eq!(
-		submit(&transport, &cell).await.unwrap()["status"],
+		crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+			|_| {},
+			async |outside| { submit(outside, &transport, &cell).await }
+		))
+		.await
+		.unwrap()["status"],
 		"accepted"
 	);
 	let calls = transport.0.lock().unwrap();

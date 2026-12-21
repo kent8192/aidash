@@ -177,6 +177,7 @@ impl StdioPluginHost for StdioHost {
 
 	async fn load_data(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pod: &StdioPod,
 		plugin: &PluginName,
 	) -> Result<Option<Vec<PluginFile>>> {
@@ -186,7 +187,9 @@ impl StdioPluginHost for StdioHost {
 			plugin.as_str()
 		);
 		self.authorize_data(pod).await?;
-		if let Some(files) = aidash_application::plugin_stdio::read_layer_data(pod, &path).await? {
+		if let Some(files) =
+			aidash_application::plugin_stdio::read_layer_data(outside, pod, &path).await?
+		{
 			return Ok(Some(files));
 		}
 		// Read under the Run's lease, after the same checks as a call.
@@ -222,6 +225,7 @@ impl StdioPluginHost for StdioHost {
 
 	async fn save_data(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		pod: &StdioPod,
 		plugin: &PluginName,
 		files: Vec<PluginFile>,
@@ -232,7 +236,8 @@ impl StdioPluginHost for StdioHost {
 			stdio_session::saved_data_directory(&self.run.agent_id),
 			plugin.as_str()
 		);
-		aidash_application::plugin_stdio::save_layer_data(pod, self.run.id, &path, &files).await
+		aidash_application::plugin_stdio::save_layer_data(outside, pod, self.run.id, &path, &files)
+			.await
 	}
 
 	async fn data_not_saved(&self, plugin: &PluginName, cause: &str) {

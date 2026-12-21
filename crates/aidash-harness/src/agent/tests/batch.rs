@@ -180,7 +180,13 @@ impl ExecutionTool for Probe {
 	fn replay_safe(&self) -> bool {
 		self.contract.replay_safe()
 	}
-	async fn invoke(&self, _run: &Run, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		self.execute("invoke", input, key).await
 	}
 	fn concurrent_call(&self, input: &Value) -> Option<ConcurrentCall> {
@@ -188,7 +194,12 @@ impl ExecutionTool for Probe {
 			.clone()
 			.filter(|_| !aidash_domain::tool::concurrency::scratch_file_read(self.name, input))
 	}
-	async fn admit(&self, _run: &Run, input: Value) -> Result<Value> {
+	async fn admit(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		input: Value,
+	) -> Result<Value> {
 		let path = scripted_path(&input);
 		self.lab
 			.events
@@ -216,7 +227,13 @@ impl ExecutionTool for Probe {
 		}
 		Ok(input)
 	}
-	async fn dispatch(&self, _run: &Run, admitted: Value, key: &str) -> Result<Value> {
+	async fn dispatch(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_run: &Run,
+		admitted: Value,
+		key: &str,
+	) -> Result<Value> {
 		self.execute("dispatch", admitted, key).await
 	}
 }
@@ -521,7 +538,14 @@ fn progress(run: &Run) -> (usize, Option<usize>) {
 async fn advance(bench: &Bench, run: &mut Run) -> Result<()> {
 	tokio::time::timeout(
 		PATIENCE,
-		Executor::new(bench).advance(run, bench.0.token, &mut bench.clone()),
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(bench)
+					.advance(outside, run, bench.0.token, &mut bench.clone())
+					.await
+			},
+		)),
 	)
 	.await
 	.expect("advance finishes without deadlock")
@@ -1070,6 +1094,7 @@ impl ExecutionEnvironment for Bench {
 	}
 	async fn context_source(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		source: &ContextSourceHandle,
 		_worker: Uuid,
@@ -1614,6 +1639,16 @@ async fn interruption_with_saved_running_and_queued_reads_preserves_the_batch(
 			assert!(tokio::time::timeout(Duration::ZERO, step).await.is_err());
 		}
 	}
+	if !cancelled {
+		// Isolated batch child tasks abort when `step` drops above; let the scheduler unwind them.
+		tokio::time::timeout(RENDEZVOUS, async {
+			while lab.dropped.load(SeqCst) < 2 || lab.in_flight.load(SeqCst) > 0 {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("dropped batch child tasks finished unwinding");
+	}
 	assert_eq!(progress(&run), (0, Some(5)));
 	assert_eq!(lab.dropped.load(SeqCst), 2);
 	assert_eq!(lab.in_flight.load(SeqCst), 0);
@@ -1896,11 +1931,24 @@ async fn concurrent_runs_share_the_node_ceiling_without_deadlock() {
 	let slots = ToolSlots::new(2);
 	let (first, mut first_run) = bench(&lab, &["file_read", "file_read"], 2, Some(slots.clone()));
 	let (second, mut second_run) = bench(&lab, &["file_search", "file_search"], 2, Some(slots));
-	// Act
-	let (first_result, second_result) = tokio::join!(
-		advance(&first, &mut first_run),
-		advance(&second, &mut second_run)
-	);
+	// Act: each Run executes on its own Tokio task with its own OutsideTx root.
+	let first_handle = tokio::spawn({
+		let first = first.clone();
+		async move {
+			let result = advance(&first, &mut first_run).await;
+			(result, first_run)
+		}
+	});
+	let second_handle = tokio::spawn({
+		let second = second.clone();
+		async move {
+			let result = advance(&second, &mut second_run).await;
+			(result, second_run)
+		}
+	});
+	let (first_done, second_done) = tokio::join!(first_handle, second_handle);
+	let ((first_result, first_run), (second_result, second_run)) =
+		(first_done.unwrap(), second_done.unwrap());
 	// Assert
 	first_result.unwrap();
 	second_result.unwrap();

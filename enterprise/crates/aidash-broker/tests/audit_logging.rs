@@ -74,12 +74,24 @@ struct AccessFixture {
 }
 #[async_trait::async_trait]
 impl ProviderAccess for AccessFixture {
-	async fn resolve(&self, context: &Context, endpoint: &str, source: &Source) -> Result<Access> {
+	async fn resolve(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		context: &Context,
+		endpoint: &str,
+		source: &Source,
+	) -> Result<Access> {
 		assert_eq!(endpoint, Provider::Openrouter.base_url());
 		assert!(matches!(source, Source::Tenant { provider } if provider == "openrouter"));
 		self.issuer.mint(context, &self.credential).await
 	}
-	async fn check(&self, _: &Context, _: &str, _: &Source) -> Result<()> {
+	async fn check(
+		&self,
+		_outside: &mut aidash_application::OutsideTx,
+		_: &Context,
+		_: &str,
+		_: &Source,
+	) -> Result<()> {
 		unreachable!("inference never preflights a credential")
 	}
 }

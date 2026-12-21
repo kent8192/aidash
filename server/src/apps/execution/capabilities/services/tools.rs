@@ -27,12 +27,18 @@ impl Tool for CoreTool {
 	fn replay_safe(&self) -> bool {
 		self.contract().replay_safe()
 	}
-	async fn invoke(&self, ctx: &ToolContext, input: Value, key: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		ctx: &ToolContext,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
 		if self.name == "skill_read" && input.get("skill").is_some() {
 			return crate::tool::builtins()
 				.get("skill_read")
 				.expect("legacy Skill reader")
-				.invoke(ctx, input, key)
+				.invoke(outside, ctx, input, key)
 				.await;
 		}
 		if self.name == "mcp_stdio" {
@@ -55,6 +61,7 @@ impl Tool for CoreTool {
 				.store
 				.browser_sessions
 				.invoke(
+					outside,
 					ctx.run.id,
 					authority.browser_host(&ctx.store, &ctx.run),
 					self.name,
@@ -69,23 +76,31 @@ impl Tool for CoreTool {
 		// call holds a transaction across its Federation requests.
 		if self.name == "outbound_get" && !ctx.run.is_local(ctx.store.deployment.as_str()) {
 			return authority
-				.outbound_to_home(&ctx.store, &ctx.run, &ctx.home, input, key)
+				.outbound_to_home(outside, &ctx.store, &ctx.run, &ctx.home, input, key)
 				.await;
 		}
 		if crate::apps::drives::tools::handles(self.name, &input) {
 			return authority
-				.drive_tool(&ctx.store, &ctx.run, self.name, input, key)
+				.drive_tool(outside, &ctx.store, &ctx.run, self.name, input, key)
 				.await;
 		}
 		if self.name == aidash_domain::external_agent::TOOL {
 			return authority
-				.external_agent(&ctx.store, &ctx.run, self.name, input, key)
+				.external_agent(outside, &ctx.store, &ctx.run, self.name, input, key)
 				.await;
 		}
 		let shared_read = aidash_domain::tool::concurrency::batchable(&self.contract.behavior)
 			&& aidash_domain::tool::concurrency::shares_every_resource(self.name, &input);
 		authority
-			.core_tool(&ctx.store, &ctx.run, self.name, input, key, shared_read)
+			.core_tool(
+				outside,
+				&ctx.store,
+				&ctx.run,
+				self.name,
+				input,
+				key,
+				shared_read,
+			)
 			.await
 	}
 }

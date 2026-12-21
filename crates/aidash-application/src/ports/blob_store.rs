@@ -8,6 +8,7 @@ use tokio::io::AsyncRead;
 use crate::Result;
 
 pub type BlobReader = Pin<Box<dyn AsyncRead + Send + Unpin>>;
+pub type BorrowedBlobReader<'a> = Pin<Box<dyn AsyncRead + Send + Unpin + 'a>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutResult {
@@ -40,7 +41,11 @@ pub trait BlobStore: Send + Sync {
 	/// have. Returns that digest and the size. An object store writes the
 	/// stream to a temporary object, never to local disk; this default holds
 	/// it in memory and suits only small test stores.
-	async fn put_stream(&self, tenant: &str, mut input: BlobReader) -> Result<StreamedBlob> {
+	async fn put_stream(
+		&self,
+		tenant: &str,
+		mut input: BorrowedBlobReader<'_>,
+	) -> Result<StreamedBlob> {
 		use sha2::{Digest as _, Sha256};
 		use tokio::io::AsyncReadExt as _;
 		let mut bytes = Vec::new();

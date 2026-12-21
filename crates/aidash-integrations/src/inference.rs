@@ -57,14 +57,17 @@ impl OpenRouterProvider {
 
 /// Evaluate current catalog evidence and the Tenant requirement for either wire API.
 pub(crate) async fn verified_routes(
+	outside: &mut aidash_application::OutsideTx,
 	clients: &crate::keyless::Clients,
 	config: &ModelConfig,
 	access: &dyn ProviderAccess,
 	context: &Context,
 	request: &ModelRequest,
 ) -> Result<Vec<String>> {
-	let mut media_routes = verified_media_routes(clients, config, access, context, request).await?;
+	let mut media_routes =
+		verified_media_routes(outside, clients, config, access, context, request).await?;
 	let routes = crate::data_protection::zdr_routes(
+		outside,
 		access,
 		context,
 		clients,
@@ -196,6 +199,7 @@ fn evidence_candidates(
 }
 
 async fn verified_media_routes(
+	outside: &mut aidash_application::OutsideTx,
 	clients: &crate::keyless::Clients,
 	config: &ModelConfig,
 	access: &dyn ProviderAccess,
@@ -228,7 +232,9 @@ async fn verified_media_routes(
 	evidence_candidates(config, &formats, chrono::Utc::now())?;
 	let access = access
 		.resolve(
-			&crate::data_protection::context(access, &discovery_context(context, config)).await?,
+			outside,
+			&crate::data_protection::context(outside, access, &discovery_context(context, config))
+				.await?,
 			&config.endpoint,
 			&Source::configured(&config.provider_credential, &None),
 		)
@@ -263,33 +269,38 @@ async fn verified_media_routes(
 		endpoints = endpoints.bearer_auth(access.bearer.expose_secret());
 		zdr = zdr.map(|request| request.bearer_auth(access.bearer.expose_secret()));
 	}
-	let (endpoints, zdr) = tokio::try_join!(endpoints.send(), async {
-		match zdr {
-			Some(request) => request.send().await.map(Some),
-			None => Ok(None),
-		}
-	})
-	.map_err(crate::keyless::send_error)?;
-	if !endpoints.status().is_success() {
-		return Err(crate::response::provider_rejection(
-			endpoints,
-			config.provider_credential.is_some(),
-		)
-		.await);
-	}
-	let zdr = if let Some(response) = zdr {
-		if !response.status().is_success() {
-			return Err(crate::response::provider_rejection(
-				response,
-				config.provider_credential.is_some(),
-			)
-			.await);
-		}
-		Some(crate::response::json::<Value>(response, 8 * 1024 * 1024).await?)
-	} else {
-		None
-	};
-	let endpoints = crate::response::json::<Value>(endpoints, 2 * 1024 * 1024).await?;
+	let (endpoints, zdr) = outside
+		.exclusive(async || {
+			let (endpoints, zdr) = tokio::try_join!(endpoints.send(), async {
+				match zdr {
+					Some(request) => request.send().await.map(Some),
+					None => Ok(None),
+				}
+			})
+			.map_err(crate::keyless::send_error)?;
+			if !endpoints.status().is_success() {
+				return Err(crate::response::provider_rejection(
+					endpoints,
+					config.provider_credential.is_some(),
+				)
+				.await);
+			}
+			let zdr = if let Some(response) = zdr {
+				if !response.status().is_success() {
+					return Err(crate::response::provider_rejection(
+						response,
+						config.provider_credential.is_some(),
+					)
+					.await);
+				}
+				Some(crate::response::json::<Value>(response, 8 * 1024 * 1024).await?)
+			} else {
+				None
+			};
+			let endpoints = crate::response::json::<Value>(endpoints, 2 * 1024 * 1024).await?;
+			Ok::<_, Error>((endpoints, zdr))
+		})
+		.await?;
 	let modalities = endpoints
 		.pointer("/data/architecture/input_modalities")
 		.and_then(Value::as_array)
@@ -552,6 +563,7 @@ pub fn salted_provider(
 impl ModelProvider for OpenRouterProvider {
 	async fn infer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
@@ -605,6 +617,7 @@ impl ModelProvider for OpenRouterProvider {
 				}
 			}
 			let context = crate::data_protection::context(
+				outside,
 				self.access.as_ref(),
 				&self.call_context(
 					Operation::Chat,
@@ -620,6 +633,7 @@ impl ModelProvider for OpenRouterProvider {
 				&request.provider_tools,
 			)?;
 			let media_routes = verified_routes(
+				outside,
 				&self.clients,
 				&self.config,
 				self.access.as_ref(),
@@ -650,6 +664,7 @@ impl ModelProvider for OpenRouterProvider {
 			let access = self
 				.access
 				.resolve(
+					outside,
 					&context,
 					&self.config.endpoint,
 					&Source::configured(&self.config.provider_credential, &None),
@@ -677,25 +692,29 @@ impl ModelProvider for OpenRouterProvider {
 				session.as_deref(),
 			);
 			let started = std::time::Instant::now();
-			let response = if streaming {
-				// Response headers are the first sign of life of a streamed call.
-				tokio::time::timeout(stall, call.send())
-					.await
-					.map_err(|_| Error::InferenceStalled)?
-			} else {
-				call.send().await
-			}
-			.map_err(crate::keyless::send_error)?;
-			metrics::histogram!("aidash_model_response_headers_seconds")
-				.record(started.elapsed().as_secs_f64());
-			if !response.status().is_success() {
-				return Err(model_rejection(response, &self.config, &request).await);
-			}
-			let result = if streaming {
-				read_stream(response, progress, stall).await
-			} else {
-				parse_openai(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?)
-			};
+			let result = outside
+				.exclusive(async || {
+					let response = if streaming {
+						// Response headers are the first sign of life of a streamed call.
+						tokio::time::timeout(stall, call.send())
+							.await
+							.map_err(|_| Error::InferenceStalled)?
+					} else {
+						call.send().await
+					}
+					.map_err(crate::keyless::send_error)?;
+					metrics::histogram!("aidash_model_response_headers_seconds")
+						.record(started.elapsed().as_secs_f64());
+					if !response.status().is_success() {
+						return Err(model_rejection(response, &self.config, &request).await);
+					}
+					if streaming {
+						read_stream(response, progress, stall).await
+					} else {
+						parse_openai(&crate::response::bytes(response, MAX_RESPONSE_BYTES).await?)
+					}
+				})
+				.await;
 			// Unknown usage is absent, never a zero sample; a truncated or
 			// refused completion is still billed.
 			if let Some(usage) = billed_usage(&result) {

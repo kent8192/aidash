@@ -139,8 +139,8 @@ impl ReferenceRepository for Repository<'_> {
 			crate::apps::execution::capabilities::services::extraction::StagedText::new()?,
 		))
 	}
-	async fn verified_health(&self) -> Result<Value> {
-		operations::verified_health(self.store, false)
+	async fn verified_health(&self, outside: &mut aidash_application::OutsideTx) -> Result<Value> {
+		operations::verified_health(self.store, outside, false)
 			.await
 			.map_err(Into::into)
 	}
@@ -273,10 +273,16 @@ impl ReferenceRepository for Repository<'_> {
 		.await;
 		result.map_err(Into::into)
 	}
-	async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value> {
 		use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 		crate::bootstrap::operation_runner(self.store)?
-			.request(method, path, body.as_ref())
+			.request(outside, method, path, body.as_ref())
 			.await
 	}
 }

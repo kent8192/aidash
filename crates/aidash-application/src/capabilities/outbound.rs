@@ -1,14 +1,15 @@
 //! Outbound execution commits intent before I/O and never retries an uncertain external effect.
 use crate::{
-	Error, Result,
+	Error, OutsideTx, Result,
 	ports::capabilities::outbound::{OutboundRepository, OutboundTransport},
+	task_group::spawn_isolated_root,
 };
 use aidash_domain::capabilities::{
 	outbound::{attempted, completed},
 	records::Record,
 };
 use chrono::{Duration, Utc};
-use std::time::Duration as StdDuration;
+use std::{sync::Arc, time::Duration as StdDuration};
 use uuid::Uuid;
 async fn withdrawn(repository: &dyn OutboundRepository, record: &Record) -> Result<()> {
 	let mut waiting = false;
@@ -40,8 +41,9 @@ async fn withdrawn(repository: &dyn OutboundRepository, record: &Record) -> Resu
 	}
 }
 pub async fn drive(
+	outside: &mut OutsideTx,
 	repository: &dyn OutboundRepository,
-	transport: &dyn OutboundTransport,
+	transport: Arc<dyn OutboundTransport>,
 	id: Uuid,
 ) -> Result<()> {
 	let snapshot = repository.snapshot(id).await?;
@@ -64,13 +66,24 @@ pub async fn drive(
 		return Ok(());
 	};
 	let policy = repository.fetch_policy();
-	let fetch = async {
-		let url = record.data["url"].as_str().ok_or(Error::Forbidden)?;
-		transport.fetch(url, &record.data["targets"], &policy).await
-	};
-	let outcome = tokio::select! {
-		result=tokio::time::timeout(StdDuration::from_secs(60),fetch)=>result.map_err(|_|Error::upstream(crate::upstream::Service::Web, "fetch outbound document", "outbound timeout"))?,
-		_=withdrawn(repository,&record)=>Err(Error::Forbidden),
+	let outcome = match record.data["url"].as_str().map(str::to_owned) {
+		Some(url) => {
+			let targets = record.data["targets"].clone();
+			// Run the HTTP fetch in an isolated child root so the DB withdrawal poll
+			// never shares a task or transaction boundary with external I/O (ADR 0234).
+			let fetch = spawn_isolated_root(outside, move |child| {
+				Box::pin(async move { transport.fetch(child, &url, &targets, &policy).await })
+			});
+			tokio::select! {
+				result = tokio::time::timeout(StdDuration::from_secs(60), fetch.join()) => {
+					let output = result.map_err(|_| Error::upstream(crate::upstream::Service::Web, "fetch outbound document", "outbound timeout"))?;
+					output.apply_refusal_note();
+					output.value
+				}
+				_ = withdrawn(repository, &record) => Err(Error::Forbidden),
+			}
+		}
+		None => Err(Error::Forbidden),
 	};
 	let (status, bytes, final_url) = match outcome {
 		Ok(result) => result,
@@ -93,11 +106,12 @@ pub async fn drive(
 	scope.finish(result).await.map(|_| ())
 }
 pub async fn reconcile(
+	outside: &mut OutsideTx,
 	repository: &dyn OutboundRepository,
-	transport: &dyn OutboundTransport,
+	transport: Arc<dyn OutboundTransport>,
 	id: Uuid,
 ) {
-	if let Err(error) = Box::pin(drive(repository, transport, id)).await {
+	if let Err(error) = Box::pin(drive(outside, repository, transport, id)).await {
 		// The database, not the operation, stopped this pass. An unattempted record stays
 		// approved for the next pass, and an attempted one stays for uncertainty recovery.
 		if matches!(error, Error::TemporaryDatabase(_)) {

@@ -31,10 +31,14 @@ impl Cell<'_> {
 }
 
 /// Submitting the same persisted cell may be retried after a lost reply.
-pub async fn submit(transport: &dyn RunnerTransport, cell: &Cell<'_>) -> Result<Value> {
+pub async fn submit(
+	outside: &mut crate::OutsideTx,
+	transport: &dyn RunnerTransport,
+	cell: &Cell<'_>,
+) -> Result<Value> {
 	let request = cell.request();
 	let observed = transport
-		.request("POST", "/v1/operations", Some(&request))
+		.request(outside, "POST", "/v1/operations", Some(&request))
 		.await?;
 	if observed["status"] != "awaiting_files" {
 		return Ok(observed);
@@ -45,6 +49,7 @@ pub async fn submit(transport: &dyn RunnerTransport, cell: &Cell<'_>) -> Result<
 		let body = json!({"data":""});
 		transport
 			.request(
+				outside,
 				"POST",
 				&format!("{path}/inputs/{}?offset=0", cell.file),
 				Some(&body),
@@ -55,6 +60,7 @@ pub async fn submit(transport: &dyn RunnerTransport, cell: &Cell<'_>) -> Result<
 			let body = json!({"data":STANDARD.encode(bytes)});
 			transport
 				.request(
+					outside,
 					"POST",
 					&format!(
 						"{path}/inputs/{}?offset={}",
@@ -67,7 +73,7 @@ pub async fn submit(transport: &dyn RunnerTransport, cell: &Cell<'_>) -> Result<
 		}
 	}
 	transport
-		.request("POST", &format!("{path}/start"), None)
+		.request(outside, "POST", &format!("{path}/start"), None)
 		.await
 }
 

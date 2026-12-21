@@ -245,6 +245,7 @@ impl Environment<'_> {
 
 	pub(super) async fn native_context_payload(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		slot: Slot,
 		frame: ContextSourceFrame<'_>,
@@ -293,7 +294,7 @@ impl Environment<'_> {
 					.text;
 					authority
 						.guard
-						.reference_image_context(&self.federation.store, &query)
+						.reference_image_context(outside, &self.federation.store, &query)
 						.await
 						.map_err(Into::into)
 				}
@@ -308,6 +309,7 @@ impl Environment<'_> {
 			Slot::Semantic => {
 				return self
 					.semantic_context(
+						outside,
 						run,
 						frame.task,
 						frame.inputs,

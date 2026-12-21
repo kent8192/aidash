@@ -104,6 +104,7 @@ impl InferenceProgressSink for NoProgress {
 pub trait ModelProvider: Send + Sync {
 	async fn infer(
 		&self,
+		outside: &mut crate::OutsideTx,
 		request: aidash_domain::provider::ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> Result<aidash_domain::provider::ModelResponse>;
@@ -113,11 +114,12 @@ pub trait ModelProvider: Send + Sync {
 	/// caller for a fresh admission after settling the refused attempt.
 	async fn infer_attempt(
 		&self,
+		outside: &mut crate::OutsideTx,
 		request: aidash_domain::provider::ModelRequest,
 		progress: &dyn InferenceProgressSink,
 		_retry: &mut crate::model_calls::PlanRetry,
 	) -> Result<aidash_domain::provider::ModelResponse> {
-		self.infer(request, progress).await
+		self.infer(outside, request, progress).await
 	}
 }
 
@@ -137,6 +139,7 @@ pub trait DeploymentObserver: Send + Sync {
 pub trait EmbeddingProvider: Send + Sync {
 	async fn embed(
 		&self,
+		outside: &mut crate::OutsideTx,
 		config: &aidash_domain::semantic::EmbeddingConfig,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> Result<aidash_domain::semantic::Embedding>;

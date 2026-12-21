@@ -521,7 +521,16 @@ async fn forward(State(broker): State<Arc<TenantSecretBroker>>, request: Request
 	} else {
 		call
 	};
-	let upstream = match tokio::time::timeout_at(deadline, call.send()).await {
+	// Stateless broker root: `aidash-broker` holds no database pool. The
+	// upstream header wait runs under `outside.exclusive`; Axum streams the
+	// response body after the handler returns.
+	let upstream = match crate::broker_root(async |outside| {
+		outside
+			.exclusive(async || tokio::time::timeout_at(deadline, call.send()).await)
+			.await
+	})
+	.await
+	{
 		Ok(Ok(response)) => response,
 		Ok(Err(error)) if aidash_integrations::keyless::refused(&error) => {
 			return guard.error(StatusCode::FORBIDDEN, DESTINATION_REFUSED, jti);

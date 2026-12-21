@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub async fn sweep(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn SemanticIndexingRepository,
 	vector: &dyn VectorIndex,
 ) -> Result<usize> {
@@ -20,7 +21,7 @@ pub async fn sweep(
 	let mut processed = 0;
 	for id in ids {
 		let _visibility = repository.begin_visibility().await?;
-		match process(repository, vector, id).await {
+		match process(outside, repository, vector, id).await {
 			Ok(true) => processed += 1,
 			Ok(false) => {}
 			// An Atomic Transaction committed mid-entry (ADR 0153); the entry
@@ -37,6 +38,7 @@ pub async fn sweep(
 }
 
 pub async fn process(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn SemanticIndexingRepository,
 	vector: &dyn VectorIndex,
 	id: Uuid,
@@ -44,7 +46,7 @@ pub async fn process(
 	let Some((thread, authority)) = repository.initial(id).await? else {
 		return Ok(false);
 	};
-	let mut scope = match repository.restore(thread, &authority).await {
+	let mut scope = match repository.restore(outside, thread, &authority).await {
 		Ok(scope) => scope,
 		Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
 			repository.revoke(thread, id, &authority).await?;
@@ -53,8 +55,58 @@ pub async fn process(
 		Err(error) => return Err(error),
 	};
 	scope.durable();
-	let result = index(scope.as_mut(), vector, thread, id, &authority).await;
+	let prepared = prepare_index(scope.as_mut(), vector, thread, id, &authority).await;
+	let phase = match prepared {
+		Ok(PreparedIndexOutcome::Ready(phase)) => scope.finish(Ok(true)).await.map(|_| Some(phase)),
+		Ok(PreparedIndexOutcome::Handled) => return scope.finish(Ok(true)).await,
+		Ok(PreparedIndexOutcome::Skipped) => return scope.finish(Ok(false)).await,
+		Err(error) => return scope.finish(Err(error)).await,
+	}?;
+	let Some(phase) = phase else {
+		return Ok(true);
+	};
+	// Phase 2: call the embedding provider outside both database transactions (ADR 0234).
+	let embedding = match phase.pending {
+		Ok(pending) => pending.embed(outside).await,
+		Err(error) => Err(error),
+	};
+	// Phase 3: reopen a fresh scope and reclaim before publishing anything.
+	let mut scope = match repository.restore(outside, thread, &authority).await {
+		Ok(scope) => scope,
+		Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
+			return Ok(true);
+		}
+		Err(error) => return Err(error),
+	};
+	scope.durable();
+	let result = publish_index(
+		scope.as_mut(),
+		vector,
+		thread,
+		id,
+		&authority,
+		phase.plan,
+		phase.entry,
+		phase.digest,
+		phase.claim,
+		embedding,
+	)
+	.await;
 	scope.finish(result).await
+}
+
+enum PreparedIndexOutcome {
+	Ready(PreparedIndex),
+	Handled,
+	Skipped,
+}
+
+struct PreparedIndex {
+	plan: indexing::IndexingPlan,
+	entry: indexing::IndexingEntry,
+	digest: String,
+	claim: Option<String>,
+	pending: Result<Box<dyn crate::ports::semantic::embedding::PendingEmbedding>>,
 }
 
 enum IndexContent {
@@ -62,13 +114,13 @@ enum IndexContent {
 	Image(IndexImage),
 }
 
-async fn index(
+async fn prepare_index(
 	scope: &mut dyn SemanticIndexingSession,
 	vector: &dyn VectorIndex,
 	thread: Uuid,
 	id: Uuid,
 	authority: &Value,
-) -> Result<bool> {
+) -> Result<PreparedIndexOutcome> {
 	let thread_allowed = match scope.thread_write(thread).await {
 		Ok(()) => true,
 		Err(Error::Forbidden) => false,
@@ -76,10 +128,10 @@ async fn index(
 	};
 	let plan = scope.plan(thread).await?;
 	let Some(mut entry) = scope.lock_entry(id).await? else {
-		return Ok(false);
+		return Ok(PreparedIndexOutcome::Skipped);
 	};
 	if scope.authority(id).await? != *authority {
-		return Ok(false);
+		return Ok(PreparedIndexOutcome::Skipped);
 	}
 	let spec: IndexingSpec = serde_json::from_value(plan.spec.clone())?;
 	let source = (!aidash_domain::semantic::retired_working_image(&entry.source))
@@ -108,7 +160,7 @@ async fn index(
 								"image source unavailable; durable retry scheduled",
 							)
 							.await?;
-						return Ok(true);
+						return Ok(PreparedIndexOutcome::Handled);
 					}
 				};
 				match image {
@@ -124,7 +176,7 @@ async fn index(
 						scope
 							.history(thread, id, entry.revision, "UNSUPPORTED", reason.as_str())
 							.await?;
-						return Ok(true);
+						return Ok(PreparedIndexOutcome::Handled);
 					}
 					Some(IndexImageRead::Image(image))
 						if !supported || image.bytes.len() > spec.max_image_bytes =>
@@ -139,7 +191,7 @@ async fn index(
 						scope
 							.history(thread, id, entry.revision, "UNSUPPORTED", reason.as_str())
 							.await?;
-						return Ok(true);
+						return Ok(PreparedIndexOutcome::Handled);
 					}
 					Some(IndexImageRead::Image(image)) => Some(IndexContent::Image(image)),
 				}
@@ -172,7 +224,7 @@ async fn index(
 				)
 				.await?;
 		}
-		return Ok(true);
+		return Ok(PreparedIndexOutcome::Handled);
 	};
 	let digest = match &content {
 		IndexContent::Text(text) => indexing::content_digest(text),
@@ -191,7 +243,7 @@ async fn index(
 			.unwrap_or(false)
 	{
 		scope.defer(id).await?;
-		return Ok(true);
+		return Ok(PreparedIndexOutcome::Handled);
 	}
 	if indexing::needs_new_point(&old, &digest) {
 		entry = scope.rotate(id, Uuid::new_v4()).await?;
@@ -206,9 +258,9 @@ async fn index(
 			)
 			.await?;
 		// The fresh physical identity commits before any external write.
-		return Ok(true);
+		return Ok(PreparedIndexOutcome::Handled);
 	}
-	let prepared = async {
+	let pending = async {
 		match &content {
 			IndexContent::Text(text) => indexing::validate_text(text, spec.max_input_bytes)?,
 			IndexContent::Image(image) => image.input().validate(&spec.embedding)?,
@@ -228,42 +280,59 @@ async fn index(
 		}
 	}
 	.await;
-	// The embedding runs with no transaction open (ADR 0224). The entry is
-	// claimed first, so no other indexer embeds it meanwhile, and the claim
-	// is confirmed after the call: a lost claim publishes nothing. An entry
-	// whose revision, authority or index changed during the call is not
-	// published either; it is due again shortly.
-	let result = match prepared {
-		Ok(pending) => {
-			let claim = scope.claim(id, INDEX_CLAIM_SECONDS).await?;
-			scope.leave().await?;
-			let embedding = pending.embed().await;
-			scope.reenter().await?;
-			// Match configuration and Unit writers: Thread, index, then entry.
-			let current_plan = scope.plan(thread).await?;
-			let Some(current) = scope.reclaim(id, &claim).await? else {
-				return Ok(true);
-			};
-			if current_plan.revision != plan.revision
-				|| !unchanged(scope, thread, id, authority, &entry, &current).await?
-			{
-				scope.defer(id).await?;
-				return Ok(true);
-			}
-			match embedding {
-				Ok(embedding) => {
-					vector
-						.upsert(
-							&spec.vector,
-							&plan.collection,
-							entry.point_id,
-							&embedding,
-							json!({"entry_id":id,"revision":entry.revision,"index_revision":plan.revision,"thread_id":thread,"tenant":plan.tenant}),
-						)
-						.await
-				}
-				Err(error) => Err(error),
-			}
+	let claim = match &pending {
+		Ok(_) => Some(scope.claim(id, INDEX_CLAIM_SECONDS).await?),
+		Err(_) => None,
+	};
+	Ok(PreparedIndexOutcome::Ready(PreparedIndex {
+		plan,
+		entry,
+		digest,
+		claim,
+		pending,
+	}))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_index(
+	scope: &mut dyn SemanticIndexingSession,
+	vector: &dyn VectorIndex,
+	thread: Uuid,
+	id: Uuid,
+	authority: &Value,
+	plan: indexing::IndexingPlan,
+	entry: indexing::IndexingEntry,
+	digest: String,
+	claim: Option<String>,
+	embedding: Result<Vec<f32>>,
+) -> Result<bool> {
+	let spec: IndexingSpec = serde_json::from_value(plan.spec.clone())?;
+	// Match configuration and Unit writers: Thread, index, then entry.
+	let current_plan = scope.plan(thread).await?;
+	let current = match &claim {
+		Some(claim) => scope.reclaim(id, claim).await?,
+		None => scope.lock_entry(id).await?,
+	};
+	let Some(current) = current else {
+		return Ok(true);
+	};
+	if current_plan.revision != plan.revision
+		|| !unchanged(scope, thread, id, authority, &entry, &current).await?
+	{
+		scope.defer(id).await?;
+		return Ok(true);
+	}
+	let result = match embedding {
+		Ok(embedding) => {
+			vector
+				.upsert(
+					&spec.vector,
+					&plan.collection,
+					entry.point_id,
+					&embedding,
+					json!({"entry_id":id,"revision":entry.revision,"index_revision":plan.revision,"thread_id":thread,"tenant":plan.tenant}),
+				)
+				.await
 		}
 		Err(error) => Err(error),
 	};

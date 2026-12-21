@@ -20,6 +20,7 @@ pub(super) struct Call<'a> {
 impl Executor<'_> {
 	pub(super) async fn infer_auxiliary<T: Send>(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		token: Uuid,
 		visibility: &mut dyn ExecutionVisibility,
@@ -122,7 +123,25 @@ impl Executor<'_> {
 				probe.window = window;
 				probe.compactions = run.context.prefix_rewrites();
 			}
-			let progress = cache::Silent(probe);
+			let progress = std::sync::Arc::new(cache::Silent(probe));
+			let infer_provider = std::sync::Arc::clone(&provider);
+			let infer_progress = std::sync::Arc::clone(&progress);
+			let infer_request = request.clone();
+			let mut infer_retry = std::mem::take(&mut plan_retry);
+			let infer =
+				aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+					Box::pin(async move {
+						let result = timings::model(infer_provider.infer_attempt(
+							child,
+							infer_request,
+							infer_progress.as_ref(),
+							&mut infer_retry,
+						))
+						.await
+						.and_then(aidash_application::model_calls::require_parsed_arguments);
+						(result, infer_retry)
+					})
+				});
 			let result = tokio::select! {
 				biased;
 				interrupted = self.environment.wait_for_inference_interruption(run.id, run.included_input_seq()) => {
@@ -131,8 +150,11 @@ impl Executor<'_> {
 				error = recheck => Err(error),
 				// An auxiliary call has no turn in which the model could correct broken
 				// arguments (#1193).
-				result = timings::model(provider.infer_attempt(request, &progress, &mut plan_retry)) => {
-					result.and_then(aidash_application::model_calls::require_parsed_arguments)
+				output = infer.join() => {
+					output.apply_refusal_note();
+					let (result, retry) = output.value;
+					plan_retry = retry;
+					result
 				}
 			};
 			if let Some(guard) = guard {

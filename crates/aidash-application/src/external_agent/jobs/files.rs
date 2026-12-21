@@ -33,6 +33,7 @@ pub struct ResolvedMaterial {
 }
 
 pub async fn resolve(
+	outside: &mut crate::OutsideTx,
 	scope: &mut dyn FileScopePort,
 	run: &RunMetadata,
 	source: Material,
@@ -55,7 +56,7 @@ pub async fn resolve(
 			expected_digest,
 		} => {
 			let pod = scope.pod(run).await?.ok_or_else(unavailable)?;
-			let file = scratch::snapshot_file(&pod, path).await?;
+			let file = scratch::snapshot_file(outside, &pod, path).await?;
 			if &file.sha256 != expected_digest {
 				return Err(Error::Conflict("FILE_CHANGED".into()));
 			}
@@ -169,7 +170,10 @@ pub async fn prepare_part(
 	}
 }
 
-pub async fn finish_part(plan: MaterialPartPlan) -> Result<Vec<u8>> {
+pub async fn finish_part(
+	outside: &mut crate::OutsideTx,
+	plan: MaterialPartPlan,
+) -> Result<Vec<u8>> {
 	match plan {
 		MaterialPartPlan::Ready(bytes) => Ok(bytes),
 		MaterialPartPlan::Scratch {
@@ -181,13 +185,14 @@ pub async fn finish_part(plan: MaterialPartPlan) -> Result<Vec<u8>> {
 		} => {
 			let remaining = size.saturating_sub(offset);
 			if remaining == 0 {
-				let file = scratch::snapshot_file(&pod, &path).await?;
+				let file = scratch::snapshot_file(outside, &pod, &path).await?;
 				if file.sha256 != expected_digest || file.size != size {
 					return Err(Error::Conflict("FILE_CHANGED".into()));
 				}
 				return Ok(Vec::new());
 			}
 			scratch::read_part(
+				outside,
 				&pod,
 				&crate::ports::capabilities::execution_pod::ManifestFile {
 					path,
@@ -202,6 +207,7 @@ pub async fn finish_part(plan: MaterialPartPlan) -> Result<Vec<u8>> {
 }
 
 pub(super) async fn upload(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	snapshot: &Snapshot,
@@ -227,6 +233,7 @@ pub(super) async fn upload(
 			let path = format!("{job_path}/inputs/{}?offset={offset}", file.id);
 			runner
 				.request(
+					outside,
 					"POST",
 					&path,
 					Some(&json!({"data": STANDARD.encode(bytes)})),

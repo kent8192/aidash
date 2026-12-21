@@ -112,6 +112,7 @@ pub fn fit_with(
 /// Follow only the declared exact Tool and immutable item revision. Providers
 /// must still check current resource and Tool authority independently.
 pub async fn detail(
+	outside: &mut crate::OutsideTx,
 	provider: &dyn ContextSourceProvider,
 	request: &DetailRequest,
 ) -> Result<SourceBatch> {
@@ -124,7 +125,7 @@ pub async fn detail(
 			"detail request differs from source Tool or revision".into(),
 		));
 	}
-	let batch = provider.detail(request).await?;
+	let batch = provider.detail(outside, request).await?;
 	batch.validate(
 		&request.request.source,
 		&request.request.declaration,

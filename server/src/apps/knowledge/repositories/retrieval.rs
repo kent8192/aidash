@@ -226,16 +226,6 @@ impl SemanticRetrievalSession for Retrieval<'_, '_> {
 		.await?;
 		Ok(Box::new(call))
 	}
-	async fn leave(&mut self) -> Result<()> {
-		self.entries.lease.leave().await.map_err(Into::into)
-	}
-	async fn reenter(&mut self) -> Result<()> {
-		self.entries
-			.lease
-			.rejoin(&self.store)
-			.await
-			.map_err(Into::into)
-	}
 }
 impl From<&native::Search> for Search {
 	fn from(input: &native::Search) -> Self {

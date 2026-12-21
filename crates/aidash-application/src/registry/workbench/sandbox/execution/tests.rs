@@ -21,6 +21,14 @@ use std::{
 	collections::{BTreeMap, VecDeque},
 	sync::Mutex,
 };
+async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Result<TestOutcome> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::simulate(outside, execution, session_id, job).await,
+	))
+	.await
+}
+
 struct State {
 	active: bool,
 	commits: usize,
@@ -394,6 +402,7 @@ struct Model {
 impl ModelProvider for Model {
 	async fn infer(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		request: ModelRequest,
 		_: &dyn crate::ports::InferenceProgressSink,
 	) -> Result<ModelResponse> {
@@ -1058,14 +1067,21 @@ async fn plugin_repository(
 	);
 	repository.state.get_mut().unwrap().session.scenario =
 		json!({"binding_snapshot":snapshot.clone().for_workbench_test()});
-	let sessions = crate::test_support::FakeSessions::default();
+	let sessions = Arc::new(crate::test_support::FakeSessions::default());
 	sessions.script(
 		"docs",
 		crate::test_support::Listed::Tools(vec![crate::test_support::listed_tool("search")]),
 	);
-	let pinned = crate::plugin_tools::pin_for_run(&sessions, Uuid::new_v4(), &snapshot)
-		.await
-		.unwrap();
+	let dyn_sessions: Arc<dyn crate::ports::tools::PluginSessions> = sessions;
+	let pinned = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			crate::plugin_tools::pin_for_run(outside, &dyn_sessions, Uuid::new_v4(), &snapshot)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(pinned.servers[0].tools[0].alias, PLUGIN_TOOL);
 	(repository, snapshot, pinned)
 }

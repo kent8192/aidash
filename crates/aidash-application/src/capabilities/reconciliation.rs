@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub async fn drive(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	id: Uuid,
@@ -23,15 +24,15 @@ pub async fn drive(
 	let snapshot = repository.snapshot(id).await?;
 	let outcome = if snapshot.kind == aidash_domain::external_agent::TOOL {
 		Box::pin(crate::external_agent::reconcile(
-			repository, runner, &snapshot, id,
+			outside, repository, runner, &snapshot, id,
 		))
 		.await
 	} else {
-		Box::pin(reconcile(repository, runner, &snapshot, id)).await
+		Box::pin(reconcile(outside, repository, runner, &snapshot, id)).await
 	};
 	match outcome {
 		Err(Error::Forbidden | Error::Unauthorized | Error::NotFound(_)) => {
-			repository.withdraw(&snapshot).await
+			repository.withdraw(outside, &snapshot).await
 		}
 		other => other,
 	}
@@ -114,6 +115,7 @@ async fn validate_and_authorize(
 }
 
 async fn reconcile(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	snapshot: &Snapshot,
@@ -145,9 +147,10 @@ async fn reconcile(
 	};
 
 	let health = if cancelling {
-		runner.request("GET", "/v1/health", None).await?
+		runner.request(outside, "GET", "/v1/health", None).await?
 	} else {
-		super::runner::verified_health(runner, &repository.health_profile()?, false).await?
+		super::runner::verified_health(outside, runner, &repository.health_profile()?, false)
+			.await?
 	};
 	let instance = health["instance"].as_str().ok_or_else(|| {
 		Error::upstream(
@@ -226,6 +229,7 @@ async fn reconcile(
 		);
 		runner
 			.request(
+				outside,
 				"POST",
 				&format!("/v1/operations/{id}/cancel"),
 				refusal.as_ref(),
@@ -239,11 +243,11 @@ async fn reconcile(
 		// JSONB may reorder object keys between the initial commit and a retry.
 		request.sort_all_objects();
 		runner
-			.request("POST", "/v1/operations", Some(&request))
+			.request(outside, "POST", "/v1/operations", Some(&request))
 			.await?
 	} else {
 		runner
-			.request("GET", &format!("/v1/operations/{id}"), None)
+			.request(outside, "GET", &format!("/v1/operations/{id}"), None)
 			.await?
 	};
 
@@ -253,11 +257,11 @@ async fn reconcile(
 		return Err(Error::Conflict("IDEMPOTENCY_CONFLICT".into()));
 	}
 	if observed["status"] == "awaiting_files" {
-		if cancelling || !Box::pin(upload_inputs(repository, runner, &expected)).await? {
+		if cancelling || !Box::pin(upload_inputs(outside, repository, runner, &expected)).await? {
 			return Ok(());
 		}
 		runner
-			.request("POST", &format!("/v1/operations/{id}/start"), None)
+			.request(outside, "POST", &format!("/v1/operations/{id}/start"), None)
 			.await?;
 	}
 
@@ -385,6 +389,7 @@ async fn reconcile(
 }
 
 async fn upload_inputs(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	expected: &Snapshot,
@@ -445,6 +450,7 @@ async fn upload_inputs(
 			}
 			runner
 				.request(
+					outside,
 					"POST",
 					&format!(
 						"/v1/operations/{id}/inputs/{}?offset={offset}",

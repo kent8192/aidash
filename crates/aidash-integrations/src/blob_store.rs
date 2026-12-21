@@ -144,7 +144,11 @@ impl BlobStore for ObjectBlobStore {
 		cleanup.map_err(external)?;
 		result
 	}
-	async fn put_stream(&self, tenant: &str, mut input: BlobReader) -> Result<StreamedBlob> {
+	async fn put_stream(
+		&self,
+		tenant: &str,
+		mut input: aidash_application::ports::blob_store::BorrowedBlobReader<'_>,
+	) -> Result<StreamedBlob> {
 		// Hash while uploading to a temporary object, then publish it under the
 		// digest it turned out to have (#1731: no staging on local disk).
 		let tenant_hash = format!("{:x}", Sha256::digest(tenant.as_bytes()));
@@ -263,7 +267,11 @@ impl BlobStore for LocalBlobStore {
 	) -> Result<PutResult> {
 		self.0.put_if_absent(tenant, digest, size, input).await
 	}
-	async fn put_stream(&self, tenant: &str, input: BlobReader) -> Result<StreamedBlob> {
+	async fn put_stream(
+		&self,
+		tenant: &str,
+		input: aidash_application::ports::blob_store::BorrowedBlobReader<'_>,
+	) -> Result<StreamedBlob> {
 		self.0.put_stream(tenant, input).await
 	}
 	async fn get(

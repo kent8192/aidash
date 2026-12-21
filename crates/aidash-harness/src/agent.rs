@@ -419,7 +419,13 @@ impl<'a> Executor<'a> {
 	/// Execute the Tool Batch `[cursor, end)` and adopt its results in call
 	/// order. Returns `false`, having persisted nothing, when authority checks
 	/// shrink a fresh plan below two calls; the cursor call then runs alone.
-	async fn execute_batch(&self, run: &mut Run, token: Uuid, step: BatchStep<'_>) -> Result<bool> {
+	async fn execute_batch(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &mut Run,
+		token: Uuid,
+		step: BatchStep<'_>,
+	) -> Result<bool> {
 		let BatchStep {
 			home,
 			guard,
@@ -582,7 +588,8 @@ impl<'a> Executor<'a> {
 						replay_safe: true,
 					};
 					let outcome =
-						refusal_note::scoped(tool.admit(run, call.arguments.clone())).await;
+						refusal_note::scoped(tool.admit(outside, run, call.arguments.clone()))
+							.await;
 					fixable[offset] = agent_fixable(&outcome.0);
 					match Self::tool_step_result(run, key, delivered, outcome) {
 						Err(Error::AuthorityRefused(refusal)) => {
@@ -616,65 +623,117 @@ impl<'a> Executor<'a> {
 			};
 			dispatch.push((offset, tool, input, fixable[offset]));
 		}
-		let slots = self.environment.tool_slots();
-		let admitted: &Run = run;
-		let keys = &keys;
-		let calls_in_flight =
-			dispatch
-				.into_iter()
-				.map(|(offset, tool, input, mut rejected)| async move {
-					let key = &keys[offset];
-					// The slot covers every database connection of the call,
-					// including the one that records its result.
+		let slots = self.environment.tool_slots().cloned();
+		let mut group = aidash_application::TaskGroup::new();
+		let (done_tx, mut done_rx) = tokio::sync::mpsc::channel(dispatch.len().max(1));
+		let mut remaining = dispatch.len();
+		for (offset, tool, input, rejected) in dispatch {
+			let key = keys[offset].clone();
+			let admitted_run = run.clone();
+			let slots = slots.clone();
+			let done_tx = done_tx.clone();
+			group.spawn_root(outside, move |child| {
+				Box::pin(async move {
+					// Keep the Node slot held until the parent persists the
+					// finished delivery result (matching sequential execution).
 					let _permit = match slots {
-						Some(slots) => Some(slots.acquire().await?),
+						Some(slots) => match slots.acquire().await {
+							Ok(permit) => Some(permit),
+							Err(error) => {
+								let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+								let _ = done_tx
+									.send((
+										offset,
+										key,
+										rejected,
+										Some((Err(error), None)),
+										None,
+										ack_tx,
+									))
+									.await;
+								let _ = ack_rx.await;
+								return;
+							}
+						},
 						None => None,
 					};
-					let output = match input {
-						Err(message) => json!({"error":message}),
+					let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+					let message = match input {
+						Err(message) => (offset, key, rejected, None, Some(message), ack_tx),
 						Ok(input) => {
-							let outcome = refusal_note::scoped(timings::tool(
-								tool.dispatch(admitted, input, key),
-							))
+							let outcome = refusal_note::scoped(timings::tool(tool.dispatch(
+								child,
+								&admitted_run,
+								input,
+								&key,
+							)))
 							.await;
-							rejected = agent_fixable(&outcome.0);
-							Self::tool_delivery_result(
-								store,
-								admitted,
-								token,
-								key,
-								DeliveredTool {
-									name: &calls[cursor + offset].name,
-									arguments: &calls[cursor + offset].arguments,
-									index: cursor + offset,
-									replay_safe: true,
-								},
-								outcome,
-							)
-							.await?
+							(offset, key, rejected, Some(outcome), None, ack_tx)
 						}
 					};
-					let mut output = output;
-					// A tool result is display text; a NUL in provider or shell
-					// output must never reach `jsonb` (#1373).
-					aidash_domain::provider::strip_nul(&mut output);
-					let output = store
-						.finish_tool_result(admitted, token, key, &output, rejected)
-						.await?;
-					Ok((offset, output, rejected))
-				});
+					if done_tx.send(message).await.is_ok() {
+						let _ = ack_rx.await;
+					}
+				})
+			});
+		}
+		drop(done_tx);
 		// Read-only calls may be dropped on cancellation; nothing is adopted and
 		// the next step observes the cancelled Run. A newer input never
 		// interrupts a batch, as it never interrupts a sequential call, so no
 		// accepted input sequence can supersede this wait.
-		let finished = tokio::select! {
-			biased;
-			interrupted = self.environment.wait_for_inference_interruption(admitted.id, i64::MAX) => {
-				interrupted?;
-				return Err(Error::Conflict("run cancelled during tool batch".into()));
-			}
-			finished = futures_util::future::join_all(calls_in_flight) => finished,
-		};
+		let mut finished = Vec::with_capacity(remaining);
+		while remaining > 0 {
+			let item = tokio::select! {
+				biased;
+				interrupted = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => {
+					group.abort_and_join().await;
+					interrupted?;
+					return Err(Error::Conflict("run cancelled during tool batch".into()));
+				}
+				item = done_rx.recv() => item,
+			};
+			let Some((offset, key, mut rejected, dispatched, denied, ack_tx)) = item else {
+				break;
+			};
+			remaining -= 1;
+			let output = match (dispatched, denied) {
+				(_, Some(message)) => Ok(json!({"error": message})),
+				(Some(outcome), None) => {
+					rejected = agent_fixable(&outcome.0);
+					Self::tool_delivery_result(
+						store,
+						run,
+						token,
+						&key,
+						DeliveredTool {
+							name: &calls[cursor + offset].name,
+							arguments: &calls[cursor + offset].arguments,
+							index: cursor + offset,
+							replay_safe: true,
+						},
+						outcome,
+					)
+					.await
+				}
+				(None, None) => unreachable!("batch entry had neither dispatch nor denial"),
+			};
+			let result = match output {
+				Ok(mut output) => {
+					// A tool result is display text; a NUL in provider or shell
+					// output must never reach `jsonb` (#1373).
+					aidash_domain::provider::strip_nul(&mut output);
+					store
+						.finish_tool_result(run, token, &key, &output, rejected)
+						.await
+						.map(|output| (offset, output, rejected))
+				}
+				Err(error) => Err(error),
+			};
+			let _ = ack_tx.send(());
+			finished.push(result);
+		}
+		let _ = group.join_all_ordered().await;
 		// Every call has finished or failed. Honor the longest delay requested by
 		// any sibling; all their delivery outcomes have already been journaled.
 		let mut retry: Option<(String, u32, Option<std::time::Duration>)> = None;
@@ -995,6 +1054,7 @@ impl<'a> Executor<'a> {
 	#[allow(clippy::too_many_arguments)]
 	async fn summarize(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		guard: Option<&dyn ExecutionAuthority>,
@@ -1355,7 +1415,25 @@ impl<'a> Executor<'a> {
 					HistoryWindow::StandaloneSummary
 				});
 			}
-			let progress = cache::Silent(probe);
+			let progress = std::sync::Arc::new(cache::Silent(probe));
+			let infer_provider = std::sync::Arc::clone(&provider);
+			let infer_progress = std::sync::Arc::clone(&progress);
+			let infer_request = request.clone();
+			let mut infer_retry = std::mem::take(&mut plan_retry);
+			let infer =
+				aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+					Box::pin(async move {
+						let result = timings::model(infer_provider.infer_attempt(
+							child,
+							infer_request,
+							infer_progress.as_ref(),
+							&mut infer_retry,
+						))
+						.await
+						.and_then(aidash_application::model_calls::require_parsed_arguments);
+						(result, infer_retry)
+					})
+				});
 			// Only cancellation interrupts a summary: no input sequence is newer
 			// than `i64::MAX`, and new input does not change the summarized range.
 			let result = tokio::select! {
@@ -1365,7 +1443,12 @@ impl<'a> Executor<'a> {
 					Err(error) => Err(error),
 				},
 				// A summary has no turn in which the model could correct broken arguments (#1193).
-				result = timings::model(provider.infer_attempt(request, &progress, &mut plan_retry)) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
+				output = infer.join() => {
+					output.apply_refusal_note();
+					let (result, retry) = output.value;
+					plan_retry = retry;
+					result
+				}
 			};
 			// Persist provider facts before resuming authorization or validating the
 			// summary. Refusal, truncation and post-I/O revocation still incur work.
@@ -1456,6 +1539,7 @@ impl<'a> Executor<'a> {
 					if keep > 0 && keep < plan.absorbed.len() {
 						plan.absorbed.truncate(keep);
 						return Box::pin(self.summarize(
+							outside,
 							run,
 							token,
 							guard,
@@ -1618,13 +1702,16 @@ impl<'a> Executor<'a> {
 	}
 	pub async fn advance(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		visibility: &mut dyn ExecutionVisibility,
 	) -> Result<()> {
-		self.advance_step(run, token, visibility).await?;
+		self.advance_step(outside, run, token, visibility).await?;
 		if run.phase().is_terminal() {
-			self.environment.close_plugin_sessions(run.id).await;
+			self.environment
+				.close_plugin_sessions(outside, run.id)
+				.await;
 		}
 		Ok(())
 	}
@@ -1633,6 +1720,7 @@ impl<'a> Executor<'a> {
 	/// crash before the save lists again.
 	async fn pin_plugin_tools(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		guard: Option<&dyn ExecutionAuthority>,
@@ -1651,7 +1739,7 @@ impl<'a> Executor<'a> {
 			guard.suspend().await?;
 		}
 		visibility.suspend().await?;
-		let pinned = self.environment.pin_plugin_tools(run).await;
+		let pinned = self.environment.pin_plugin_tools(outside, run).await;
 		let resumed = visibility.resume().await;
 		if let Some(guard) = guard {
 			guard.resume().await?;
@@ -1665,6 +1753,7 @@ impl<'a> Executor<'a> {
 	}
 	async fn advance_step(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		visibility: &mut dyn ExecutionVisibility,
@@ -1824,7 +1913,7 @@ impl<'a> Executor<'a> {
 						matches!(entry.event, context::ContextEvent::MemoryRecall { .. })
 					})
 				{
-					match self.environment.run_start_memory(run, &task).await {
+					match self.environment.run_start_memory(outside, run, &task).await {
 						Ok(Some(memory)) => run.context.push(context::ContextEvent::MemoryRecall {
 							sources: memory.sources,
 							content: Some(memory.content),
@@ -1836,7 +1925,8 @@ impl<'a> Executor<'a> {
 					}
 				}
 				if !run.context.is_independent_reading() {
-					self.pin_plugin_tools(run, token, guard, visibility).await?;
+					self.pin_plugin_tools(outside, run, token, guard, visibility)
+						.await?;
 				}
 				run.state = RunState::Thinking(ThinkingState::default());
 				store.save_run(run, token, "execution.started").await?;
@@ -2047,12 +2137,26 @@ impl<'a> Executor<'a> {
 					}
 					let text = if source.cache == ContextSourceCache::Revision {
 						let (text, observed) = self
-							.revisioned_instruction_source(run, token, &binding_digest, source, source_frame)
+							.revisioned_instruction_source(
+								outside,
+								run,
+								token,
+								&binding_digest,
+								source,
+								source_frame,
+							)
 							.await?;
 						skill_read = observed;
 						text
 					} else {
-						read_planned_source(self.environment, run, token, source, source_frame)
+						read_planned_source(
+							outside,
+							self.environment,
+							run,
+							token,
+							source,
+							source_frame,
+						)
 							.await?
 							.and_then(|value| value.as_str().map(str::to_owned))
 							.unwrap_or_default()
@@ -2166,6 +2270,7 @@ impl<'a> Executor<'a> {
 					serde_json::Map::new()
 				} else {
 					collect_data_phase(
+						outside,
 						self.environment,
 						run,
 						token,
@@ -2185,6 +2290,7 @@ impl<'a> Executor<'a> {
 					serde_json::Map::new()
 				} else {
 					collect_data_phase(
+						outside,
 						self.environment,
 						run,
 						token,
@@ -2380,7 +2486,7 @@ impl<'a> Executor<'a> {
 					&& !run_message_catchup
 					&& let Some(target) = aidash_domain::deliverable::ExternalAgentFindingsRequest::from_requirements(&task.requirements)?
 				{
-					let findings = Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, target)).await?;
+					let findings = Box::pin(self.extract_external_agent_findings(outside, run, token, visibility, &agent, target)).await?;
 					pinned["external_agent_extraction"] = json!({
 						"source":target,
 						"finding_count":findings.as_ref().map(|result| result.items.len()),
@@ -2710,6 +2816,7 @@ impl<'a> Executor<'a> {
 				if !isolated {
 					let collected = self
 						.semantic_sources(
+							outside,
 							run,
 							token,
 							&source_plan,
@@ -2804,7 +2911,7 @@ impl<'a> Executor<'a> {
                         // request fit (ADR 0125): a failed summary is dropped and
                         // the step goes on with the projection it already has.
                         let forced = plan.pruned.offload_reads.summary_pending && plan.before_tokens <= fitting.budget.window;
-                        return match Box::pin(self.summarize(run, token, guard, visibility, home.as_ref(), &fitting, &agent.model, agent.harness_contract, *plan, &tools, None, explicit_cache)).await {
+                        return match Box::pin(self.summarize(outside, run, token, guard, visibility, home.as_ref(), &fitting, &agent.model, agent.harness_contract, *plan, &tools, None, explicit_cache)).await {
                             // Every exit of `summarize` settles its attempt first.
                             Err(Error::Context(_) | Error::SummaryExhausted(_) | Error::ContextOverflow) if forced => {
                                 run.context.offload_reads.release();
@@ -2941,10 +3048,33 @@ impl<'a> Executor<'a> {
 						probe.rebuild = compatibility_rebuild;
 						probe.strict = cache_features.rendering;
 					}
+					let progress = std::sync::Arc::new(progress);
+					let infer_model = std::sync::Arc::clone(&model);
+					let infer_progress = std::sync::Arc::clone(&progress);
+					let infer_request = request.clone();
+					let mut infer_retry = std::mem::take(&mut plan_retry);
+					let infer_handle = aidash_application::task_group::spawn_isolated_root(
+						outside,
+						move |child| {
+							Box::pin(async move {
+								let result = timings::model(infer_model.infer_attempt(
+									child,
+									infer_request,
+									infer_progress.as_ref(),
+									&mut infer_retry,
+								))
+								.await;
+								infer_progress.finish();
+								(result, infer_retry)
+							})
+						},
+					);
 					let provider = async {
 						let infer = async {
-							let result = timings::model(model.infer_attempt(request, &progress, &mut plan_retry)).await;
-							progress.finish();
+							let output = infer_handle.join().await;
+							output.apply_refusal_note();
+							let (result, retry) = output.value;
+							plan_retry = retry;
 							result
 						};
 						if withhold_progress {
@@ -3341,7 +3471,7 @@ connection: None,
 						return Err(duty_script::gone());
 					};
 					return self
-						.duty_script_step(run, token, home.as_ref(), guard, &invocation)
+						.duty_script_step(outside, run, token, home.as_ref(), guard, &invocation)
 						.await;
 				}
 				// Recover a pending response written before activity was journaled.
@@ -3836,7 +3966,7 @@ connection: None,
 						let verdict = if could_not || holding {
 							None
 						} else {
-							let Some(verdict) = Box::pin(self.judge_goal(run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, judged_goal.clone())).await? else {
+							let Some(verdict) = Box::pin(self.judge_goal(outside, run, token, &agent, home.as_ref(), visibility, &result.text, &evidence, judged_goal.clone())).await? else {
 								return Ok(());
 							};
 							verdict
@@ -3862,7 +3992,7 @@ connection: None,
 								completion.text
 							);
 						}
-						self.environment.collect_deliverable(run, &mut completion, &answer.attachments).await?;
+						self.environment.collect_deliverable(outside, run, &mut completion, &answer.attachments).await?;
 						if let Some(guard) = guard {
 							guard.action("task.complete", "task", run.task_id).await?;
 							// A Run on another Node cannot name a Task but its own;
@@ -4011,7 +4141,7 @@ connection: None,
 						end,
 						policy: &policy,
 					};
-					if self.execute_batch(run, token, step).await? {
+					if self.execute_batch(outside, run, token, step).await? {
 						return Ok(());
 					}
 				}
@@ -4154,7 +4284,7 @@ connection: None,
 							remaining_calls: result.tool_calls.len().saturating_sub(cursor + 1),
 						};
 						let fitted = tool_step!(call, prepare_tool_result(
-							home.as_ref(), tool.as_ref(), run, &context, &call, fitting, budget,
+							outside, home.as_ref(), tool.as_ref(), run, &context, &call, fitting, budget,
 						));
 						match fitted {
 							PreparedResult::Skip => {},
@@ -4237,7 +4367,7 @@ connection: None,
 						if let ToolCallApproval::Pending { approval_id, .. } = outcome {
 							let pending = approval::PendingCall { call, tool: tool.as_ref(), contract: &contract, instructions: &agent.instructions };
 							// Asked again, the approval answers as the Decider settled it.
-							if tool_step!(*call, self.judge_approval(run, token, guard, &pending, approval_id)).settled() {
+							if tool_step!(*call, self.judge_approval(outside, run, token, guard, &pending, approval_id)).settled() {
 								outcome = tool_step!(*call, guard.tool_call_approval(run, request));
 							}
 						}
@@ -4312,7 +4442,7 @@ connection: None,
                     InvocationOutcome { agent_refusal: false, status:"COMPLETED".into(), result:Some(refused), uncertain_reason: None, retrying: false, unexecuted: false }
                 } else if tool.mcp_rounds() {
                     let Some(guard) = guard else { return self.tool_error(run, token, call, cursor, "MCP inputs require local authority".into()).await; };
-                    let output = match self.mcp_call(run, token, mcp::Call { tool: tool.as_ref(), call, key: &key, agent: &agent, guard, visibility }).await {
+                    let output = match self.mcp_call(outside, run, token, mcp::Call { tool: std::sync::Arc::clone(tool), call, key: &key, agent: &agent, guard, visibility }).await {
                         Ok(Some(output))=>output, Ok(None)=>return Ok(()),
                         Err(Error::Connection(_))=>run.state.tool()?.connection.as_ref().and_then(|state|state.refused.clone()).ok_or_else(||Error::Conflict("typed MCP refusal was not checkpointed".into()))?,
                         Err(error)=>return Err(error),
@@ -4365,7 +4495,7 @@ connection: None,
 					output
 				} else {
 					let (invoked, note) = invoke_sequential(
-						tool.as_ref(), run, call, &key, &contract, guard, visibility,
+						outside, tool.as_ref(), run, call, &key, &contract, guard, visibility,
 					).await?;
 					fixable = agent_fixable(&invoked);
 					match invoked {
@@ -4561,7 +4691,7 @@ connection: None,
 				if let FrameworkResult::Approval(approval_id) = framework {
 					if let Some(guard) = guard {
 						let pending = approval::PendingCall { call, tool: tool.as_ref(), contract: &contract, instructions: &agent.instructions };
-						match tool_step!(*call, self.judge_approval(run, token, guard, &pending, approval_id)) {
+						match tool_step!(*call, self.judge_approval(outside, run, token, guard, &pending, approval_id)) {
 							// The call runs again at once under the approval's own key.
 							approval::Judged::Allowed => {
 								run.state.tool_mut()?.approval = Some(approval_id);
@@ -4600,7 +4730,7 @@ connection: None,
 						.into_iter().flatten()
 					{
 						let target = aidash_domain::deliverable::ExternalAgentFindingsRequest { run_id: run.id, exchange_id: exchange };
-						match Box::pin(self.extract_external_agent_findings(run, token, visibility, &agent, target)).await {
+						match Box::pin(self.extract_external_agent_findings(outside, run, token, visibility, &agent, target)).await {
 							Ok(Some(findings)) if !findings.items.is_empty()
 								&& output.get("findings_exchange_id").is_none() =>
 							{
@@ -4762,7 +4892,7 @@ connection: None,
 						}
 						_ => {}
 					}
-                    let connection_answered = self.connection_answer(run, &mut waiting, id, &response, guard, visibility).await?;
+                    let connection_answered = self.connection_answer(outside, run, &mut waiting, id, &response, guard, visibility).await?;
 					// MCP form data is disclosed to its server, not to the model.
 					if !connection_answered && h.kind != "MCP_ELICITATION"
 						&& !matches!(waiting, WaitingState::Reconciliation { .. })
@@ -5004,10 +5134,10 @@ connection: None,
 						resume.wait_result = Some(if let Some(poll) = poll {
 							let poll_call = aidash_domain::provider::ToolCall { id: call.id.clone(), name: poll.0.clone(), arguments: arguments.clone() };
 							if let Some(guard) = guard { guard.tool(&poll_call, &poll.1.contract()).await?; }
-							timings::tool(poll.1.invoke(run, arguments, "")).await?
+							timings::tool(poll.1.invoke(outside, run, arguments, "")).await?
 						} else {
 							if let Some(guard) = guard { guard.tool(call, &original.contract()).await?; }
-							self.environment.poll_operation(run, poll_name, arguments).await?
+							self.environment.poll_operation(outside, run, poll_name, arguments).await?
 						});
 						if operation == aidash_domain::external_agent::TOOL
 							&& resume.wait_result.as_ref().is_some_and(|value| matches!(value["status"].as_str(), Some("prepared" | "submitted" | "running" | "cancelling"))) {
@@ -5280,6 +5410,7 @@ fn capture_declared_coverage(context: &mut Context, tools: &Tools, inference: bo
 
 /// Source-specific adapters share fitting, prepared-state reuse and deferral.
 async fn prepare_tool_result(
+	outside: &mut aidash_application::OutsideTx,
 	home: &dyn ExecutionHome,
 	tool: &dyn ExecutionTool,
 	run: &Run,
@@ -5323,7 +5454,8 @@ async fn prepare_tool_result(
 			)
 		}
 		ResultFitting::SkillText => {
-			let output = timings::tool(tool.invoke(run, call.arguments.clone(), "")).await?;
+			let output =
+				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
 			let size = fit_tool_result(context, call, "max_chars", budget, 1, |chars| {
 				skill_read_result(&output, chars)
 			});
@@ -5333,7 +5465,8 @@ async fn prepare_tool_result(
 			)
 		}
 		ResultFitting::JournalText => {
-			let output = timings::tool(tool.invoke(run, call.arguments.clone(), "")).await?;
+			let output =
+				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
 			let result = |chars| {
 				let mut value = skill_read_result(&output, chars);
 				if value["deferred"] == true {
@@ -5347,7 +5480,8 @@ async fn prepare_tool_result(
 			("max_chars", size.map(|chars| (chars, result(chars))))
 		}
 		ResultFitting::SkillAsset => {
-			let output = timings::tool(tool.invoke(run, call.arguments.clone(), "")).await?;
+			let output =
+				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
 			let returned = output["content"]
 				.as_str()
 				.map_or(0, |text| text.chars().count());
@@ -5364,7 +5498,8 @@ async fn prepare_tool_result(
 			)
 		}
 		ResultFitting::CapabilityDescription => {
-			let output = timings::tool(tool.invoke(run, call.arguments.clone(), "")).await?;
+			let output =
+				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
 			let event = ContextEvent::tool(call.clone(), output.clone());
 			return Ok(if tool_event_fits(context, &event, budget) {
 				PreparedResult::Fitted {
@@ -5376,7 +5511,8 @@ async fn prepare_tool_result(
 			});
 		}
 		ResultFitting::CapabilitySearch | ResultFitting::JournalSearch => {
-			let output = timings::tool(tool.invoke(run, call.arguments.clone(), "")).await?;
+			let output =
+				timings::tool(tool.invoke(outside, run, call.arguments.clone(), "")).await?;
 			return Ok(
 				match fit_capability_search(context, call, &output, budget) {
 					Some(mut result) => {
@@ -5527,6 +5663,7 @@ fn remote_budget(guard: Option<&dyn ExecutionAuthority>, error: Error) -> Error 
 /// A bound Authority Change needs the Run's lease to validate and narrow
 /// the call. Dispatch then needs that lease released to change policy.
 async fn invoke_sequential(
+	outside: &mut aidash_application::OutsideTx,
 	tool: &dyn ExecutionTool,
 	run: &Run,
 	call: &aidash_domain::provider::ToolCall,
@@ -5535,20 +5672,28 @@ async fn invoke_sequential(
 	guard: Option<&dyn ExecutionAuthority>,
 	visibility: &mut dyn ExecutionVisibility,
 ) -> Result<(Result<Value>, Option<RefusalNote>)> {
-	let invoke =
-		|| refusal_note::scoped(timings::tool(tool.invoke(run, call.arguments.clone(), key)));
+	let mut invoke = async || {
+		refusal_note::scoped(timings::tool(tool.invoke(
+			outside,
+			run,
+			call.arguments.clone(),
+			key,
+		)))
+		.await
+	};
 	let Some(guard) = guard else {
 		return Ok(invoke().await);
 	};
 	let outcome = if contract.behavior.authority_change {
-		let (admitted, note) = refusal_note::scoped(tool.admit(run, call.arguments.clone())).await;
+		let (admitted, note) =
+			refusal_note::scoped(tool.admit(outside, run, call.arguments.clone())).await;
 		let admitted = match admitted {
 			Ok(input) => input,
 			Err(error) => return Ok((Err(error), note)),
 		};
 		guard.suspend().await?;
 		visibility.suspend().await?;
-		refusal_note::scoped(timings::tool(tool.dispatch(run, admitted, key))).await
+		refusal_note::scoped(timings::tool(tool.dispatch(outside, run, admitted, key))).await
 	} else if contract.is_web_request() || pod_file_call(run, &contract.identity, &call.arguments) {
 		// The file tool releases authority at its Runner boundary and
 		// reacquires it to settle. Drop it before retaking visibility.

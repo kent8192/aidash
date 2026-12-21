@@ -127,6 +127,151 @@ async fn handle_once(
 		version: &agent.version,
 		request: request.as_ref(),
 	};
+	if matches!(
+		input.operation.as_str(),
+		"thread_search" | "memory_recall" | "memory_reflect"
+	) {
+		enum External {
+			Replay(Value),
+			Search {
+				thread: Uuid,
+				query: Value,
+			},
+			Memory {
+				key: String,
+				query: aidash_domain::memory::RecallQuery,
+				reflect: bool,
+			},
+		}
+		let only_fields = |data: &Value, allowed: &[&str]| -> Result<()> {
+			let Some(object) = data.as_object() else {
+				return Err(crate::Error::Invalid(
+					"request data must be an object".into(),
+				));
+			};
+			if let Some(unknown) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+				return Err(crate::Error::Invalid(format!(
+					"unknown request field: {unknown}"
+				)));
+			}
+			Ok(())
+		};
+		let next =
+			match aidash_application::authorization::commands::prepare(&mut command_scope, command)
+				.await
+				.map_err(crate::Error::from)
+			{
+				Ok(aidash_application::authorization::commands::Admission::Replay(result)) => {
+					Ok(External::Replay(result))
+				}
+				Ok(aidash_application::authorization::commands::Admission::Ready(prepared)) => {
+					let task = prepared.task;
+					if input.operation == "thread_search" {
+						async {
+							only_fields(&input.data, &["run_id", "input"])?;
+							let resource = command_scope.thread(task.thread_id).await?;
+							command_scope.require(&resource, "thread.read").await?;
+							if input.data["input"]
+								.get("image")
+								.is_some_and(|image| !image.is_null())
+							{
+								return Err(crate::Error::Invalid(
+								"a Run executing for another Home searches this Thread by text only"
+									.into(),
+							));
+							}
+							Ok(External::Search {
+								thread: task.thread_id,
+								query: input.data["input"].clone(),
+							})
+						}
+						.await
+					} else {
+						async {
+							only_fields(&input.data, &["run_id", "key", "query"])?;
+							let key = input.data["key"]
+								.as_str()
+								.ok_or_else(|| crate::Error::Invalid("missing key".into()))?
+								.to_owned();
+							let query: aidash_domain::memory::RecallQuery =
+								serde_json::from_value(input.data["query"].clone())?;
+							Ok(External::Memory {
+								key,
+								query,
+								reflect: input.operation == "memory_reflect",
+							})
+						}
+						.await
+					}
+				}
+				Err(error) => Err(error),
+			};
+		let next = match next {
+			Ok(next) => next,
+			Err(error) => return access.finish(Err(error)).await,
+		};
+		if let External::Replay(result) = next {
+			return access.finish(Ok(result)).await;
+		}
+		let lists = input.operation == "thread_search" || matches!(next, External::Memory { .. });
+		let saved = match crate::semantic::native_memory::SavedLease::from_lease(
+			crate::semantic::service::Lease::Scoped(Box::new(access)),
+		)
+		.await
+		{
+			Ok(mut saved) => {
+				saved.lists = lists;
+				saved.durable = input.operation == "thread_search";
+				saved
+			}
+			Err(error) => return Err(error),
+		};
+		let value = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| match next {
+				External::Replay(_) => unreachable!(),
+				External::Search { thread, query } => {
+					crate::apps::identity::repositories::remote_commands::search::thread_search(
+						outside, &saved, &f.store, thread, &query,
+					)
+					.await
+				}
+				External::Memory {
+					key,
+					query,
+					reflect,
+				} => {
+					crate::apps::knowledge::services::remote_memory::tools::recall(
+						&f.store,
+						outside,
+						&saved,
+						input.grant_id,
+						input.admission_id,
+						&key,
+						query,
+						reflect,
+					)
+					.await
+				}
+			}),
+		)
+		.await?;
+		let mut check = saved.open(&f.store, Uuid::nil()).await?;
+		let live = crate::authorization::remote::live(
+			check.access().ok_or(crate::Error::Forbidden)?,
+			input.grant_id,
+		)
+		.await;
+		saved.drain(&mut check);
+		return check
+			.finish(live.and_then(|ok| {
+				if ok {
+					Ok(value)
+				} else {
+					Err(crate::Error::Forbidden)
+				}
+			}))
+			.await;
+	}
 	if effects::is_onward(command_scope.local_node(), &input.operation, &input.data) {
 		// Multi-hop delegation (#654): check the child under this lease, release
 		// it, and only then prepare and activate this Home's own grant, which

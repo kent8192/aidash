@@ -59,7 +59,12 @@ pub struct SessionExposure {
 	pub state: ExposureState,
 }
 
-pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Result<TestOutcome> {
+pub async fn simulate(
+	outside: &mut crate::OutsideTx,
+	execution: &Execution,
+	session_id: Uuid,
+	job: &Job,
+) -> Result<TestOutcome> {
 	let Job {
 		input,
 		profile,
@@ -136,7 +141,9 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 		}
 		// A test still fails on tool-call arguments that did not parse, as before #1193.
 		let response = crate::model_calls::require_parsed_arguments(
-			model_provider.infer(request.clone(), &NoProgress).await?,
+			model_provider
+				.infer(outside, request.clone(), &NoProgress)
+				.await?,
 		)?;
 		input_tokens = input_tokens.saturating_add(response.input_tokens);
 		output_tokens = output_tokens.saturating_add(response.output_tokens);

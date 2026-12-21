@@ -1,4 +1,5 @@
 use super::*;
+use aidash_application::OutsideTx;
 use aidash_application::{Error, ports::ExecutionRecoveryStore, recovery::ExecutionFailure};
 use aidash_domain::{Run, RunMetadata, RunPhase};
 use async_trait::async_trait;
@@ -97,7 +98,7 @@ impl WorkerStep for Scope {
 			Ok(())
 		}
 	}
-	async fn invoke(&mut self, _: Uuid) -> Result<()> {
+	async fn invoke(&mut self, _outside: &mut OutsideTx, _: Uuid) -> Result<()> {
 		self.calls.push("invoke");
 		if self.failed {
 			Err(Error::Conflict("stale response".into()))
@@ -120,7 +121,12 @@ async fn scoped_cancellation_precedes_live_admission(mut scope: Scope) {
 	// Arrange: revoked receiver cancellation can finish without contacting Home.
 	scope.cancelled = true;
 	// Act
-	advance(&mut scope, Uuid::nil()).await.unwrap();
+	OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| advance(outside, &mut scope, Uuid::nil()).await,
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(scope.calls, ["cancel"]);
 }
@@ -129,7 +135,11 @@ async fn scoped_cancellation_precedes_live_admission(mut scope: Scope) {
 #[tokio::test]
 async fn denied_worker_never_invokes_an_agent(mut scope: Scope) {
 	scope.denied = true;
-	let result = advance(&mut scope, Uuid::nil()).await;
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| advance(outside, &mut scope, Uuid::nil()).await,
+	))
+	.await;
 	assert!(matches!(result, Err(Error::Forbidden)));
 	assert_eq!(scope.calls, ["cancel", "admit"]);
 }
@@ -143,7 +153,11 @@ async fn authority_boundary_receives_the_original_agent_outcome(
 	#[case] failed: bool,
 ) {
 	scope.failed = failed;
-	let result = advance(&mut scope, Uuid::nil()).await;
+	let result = OutsideTx::with_owner(OutsideTx::with_root(
+		|_| {},
+		async |outside| advance(outside, &mut scope, Uuid::nil()).await,
+	))
+	.await;
 	if failed {
 		assert!(matches!(result, Err(Error::Conflict(message)) if message == "stale response"));
 	} else {

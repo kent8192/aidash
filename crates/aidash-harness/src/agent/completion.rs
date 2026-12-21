@@ -31,6 +31,7 @@ impl Executor<'_> {
 	#[allow(clippy::too_many_arguments)]
 	pub(super) async fn judge_goal(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		agent: &ExecutionAgent,
@@ -86,7 +87,9 @@ impl Executor<'_> {
 		if record.is_none() && last_error.is_none() {
 			for _ in 0..2 {
 				match self
-					.call_goal_judge(run, token, agent, visibility, &goal, answer, evidence)
+					.call_goal_judge(
+						outside, run, token, agent, visibility, &goal, answer, evidence,
+					)
 					.await
 				{
 					Ok((judgment, model, cost_nanocredits)) => {
@@ -236,6 +239,7 @@ impl Executor<'_> {
 	#[allow(clippy::too_many_arguments)]
 	async fn call_goal_judge(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		token: Uuid,
 		agent: &ExecutionAgent,
@@ -263,6 +267,7 @@ impl Executor<'_> {
 			build_judge_request(goal, transcript, answer, &config, evidence, cache.as_ref())?;
 		let (judgment, cost_nanocredits) = self
 			.infer_auxiliary(
+				outside,
 				run,
 				token,
 				visibility,

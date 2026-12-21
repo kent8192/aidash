@@ -409,7 +409,7 @@ async fn pending_reconciliation_uses_rows_and_cleans_only_expired_pending_resour
 
 #[tokio::test]
 async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment() {
-	use crate::provider_access::{Context, KeylessAccess, ProviderAccess, Source, TenantAccess};
+	use crate::provider_access::{Context, KeylessAccess, Source, TenantAccess};
 	let (s, repo, _) = service();
 	let a = create(&s, "alpha").await;
 	let b = create(&s, "beta").await;
@@ -432,14 +432,11 @@ async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment(
 		inference: None,
 	};
 	assert!(matches!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
-			.await,
+		run_resolve(&access, &context, Provider::Openrouter.base_url(), &source).await,
 		Err(Error::NotFound(_))
 	));
 	context.tenant = "alpha".into();
-	let error = access
-		.resolve(&context, Provider::Openrouter.base_url(), &source)
+	let error = run_resolve(&access, &context, Provider::Openrouter.base_url(), &source)
 		.await
 		.unwrap_err();
 	assert_eq!(error.to_string(), "credential broker not configured");
@@ -466,8 +463,7 @@ async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment(
 		.await
 		.unwrap();
 	assert!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
+		run_resolve(&access, &context, Provider::Openrouter.base_url(), &source)
 			.await
 			.unwrap_err()
 			.to_string()
@@ -485,13 +481,25 @@ async fn access_uses_the_admitted_tenant_id_and_never_falls_back_to_environment(
 	.await
 	.unwrap();
 	assert_eq!(
-		access
-			.resolve(&context, Provider::Openrouter.base_url(), &source)
+		run_resolve(&access, &context, Provider::Openrouter.base_url(), &source)
 			.await
 			.unwrap_err()
 			.to_string(),
 		"credential broker not configured"
 	);
+}
+
+async fn run_resolve(
+	access: &impl crate::provider_access::ProviderAccess,
+	context: &crate::provider_access::Context,
+	endpoint: &str,
+	source: &crate::provider_access::Source,
+) -> Result<crate::provider_access::Access> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| access.resolve(outside, context, endpoint, source).await,
+	))
+	.await
 }
 
 #[tokio::test]
@@ -566,7 +574,7 @@ impl crate::provider_access::KeyMaterialReader for FakeStore {
 }
 #[tokio::test]
 async fn reader_resolves_current_pin_after_metadata_checks() {
-	use crate::provider_access::{Context, KeylessAccess, ProviderAccess, Source, TenantAccess};
+	use crate::provider_access::{Context, KeylessAccess, Source, TenantAccess};
 	let (s, repo, store) = service();
 	let row = create(&s, "alpha").await.provider_credential;
 	let access = TenantAccess {
@@ -587,8 +595,7 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 	};
 	let endpoint = Provider::Openrouter.base_url();
 	assert_eq!(
-		access
-			.resolve(&context, endpoint, &source)
+		run_resolve(&access, &context, endpoint, &source)
 			.await
 			.unwrap()
 			.bearer
@@ -605,8 +612,7 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 	.await
 	.unwrap();
 	assert_eq!(
-		access
-			.resolve(&context, endpoint, &source)
+		run_resolve(&access, &context, endpoint, &source)
 			.await
 			.unwrap()
 			.bearer
@@ -614,16 +620,23 @@ async fn reader_resolves_current_pin_after_metadata_checks() {
 		"replacement-provider-key-5678"
 	);
 	assert!(
-		access
-			.resolve(&context, "https://example.com", &source)
+		run_resolve(&access, &context, "https://example.com", &source)
 			.await
 			.is_err()
 	);
 	context.tenant = "beta".into();
-	assert!(access.resolve(&context, endpoint, &source).await.is_err());
+	assert!(
+		run_resolve(&access, &context, endpoint, &source)
+			.await
+			.is_err()
+	);
 	context.tenant = "alpha".into();
 	s.revoke("alpha", row.id, 3, "actor").await.unwrap();
-	assert!(access.resolve(&context, endpoint, &source).await.is_err());
+	assert!(
+		run_resolve(&access, &context, endpoint, &source)
+			.await
+			.is_err()
+	);
 }
 
 #[tokio::test]
@@ -727,7 +740,7 @@ async fn reconciliation_pages_bound_work_and_reach_later_tenants_after_failures(
 
 #[tokio::test]
 async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_is_recoverable() {
-	use crate::provider_access::{Context, KeylessAccess, ProviderAccess, Source, TenantAccess};
+	use crate::provider_access::{Context, KeylessAccess, Source, TenantAccess};
 	let (s, repo, store) = service();
 	let first = create(&s, "alpha").await.provider_credential;
 	let original = repo.0.lock().await.rows[&first.id].clone();
@@ -777,24 +790,24 @@ async fn revocation_commit_failure_has_no_external_effect_and_committed_cleanup_
 		reader: Some(Arc::new(store.clone())),
 		issuer: None,
 	};
-	let error = access
-		.resolve(
-			&Context {
-				data_protection: Default::default(),
-				tenant: "alpha".into(),
-				run: Some(Uuid::now_v7()),
-				provider_credential_id: Some(first.id),
-				maintenance: None,
-				observation: None,
-				inference: None,
-			},
-			Provider::Openrouter.base_url(),
-			&Source::Tenant {
-				provider: "openrouter".into(),
-			},
-		)
-		.await
-		.unwrap_err();
+	let error = run_resolve(
+		&access,
+		&Context {
+			data_protection: Default::default(),
+			tenant: "alpha".into(),
+			run: Some(Uuid::now_v7()),
+			provider_credential_id: Some(first.id),
+			maintenance: None,
+			observation: None,
+			inference: None,
+		},
+		Provider::Openrouter.base_url(),
+		&Source::Tenant {
+			provider: "openrouter".into(),
+		},
+	)
+	.await
+	.unwrap_err();
 	assert!(error.to_string().contains("not active"));
 	assert_eq!(s.reconcile_page(None).await.unwrap().failed, 1);
 	*store.disable_failure.lock().await = None;

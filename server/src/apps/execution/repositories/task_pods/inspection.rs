@@ -249,12 +249,17 @@ pub(crate) async fn finish_list(
 				let retained = layer.retained_bytes.unwrap_or_default() as u64;
 				let allocated_bytes = binding.as_ref().map_or(0, |b| b.capacity.storage_bytes);
 				let used_bytes = match binding {
-					Some(binding) => bound_runner(store, &layer.tenant, binding)
-						.await?
-						.scratch_bytes(space)
+					Some(binding) => {
+						let runner = bound_runner(store, &layer.tenant, binding).await?;
+						crate::database::provider_io::run_owner(
+							crate::database::provider_io::run_root(async |outside| {
+								runner.scratch_bytes(outside, space).await
+							}),
+						)
 						.await
 						.ok()
-						.map(|bytes| bytes.saturating_add(retained)),
+						.map(|bytes| bytes.saturating_add(retained))
+					}
 					None if layer.lost && layer.state != LayerState::Released.as_str() => None,
 					None => Some(retained),
 				};

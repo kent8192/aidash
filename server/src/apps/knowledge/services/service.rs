@@ -103,6 +103,41 @@ pub async fn change(
 	.map_err(Into::into);
 	lease.finish(result).await
 }
+struct NativeRetrievalPhases<'a> {
+	store: &'a Store,
+	thread: Uuid,
+	saved: &'a crate::apps::knowledge::services::native_memory::SavedLease,
+}
+
+impl aidash_application::ports::semantic::retrieval::SemanticRetrievalPhases
+	for NativeRetrievalPhases<'_>
+{
+	fn run<T: Send>(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		work: impl for<'s> FnOnce(
+			&'s mut dyn aidash_application::ports::semantic::retrieval::SemanticRetrievalSession,
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = aidash_application::Result<T>> + Send + 's>,
+		> + Send,
+	) -> impl std::future::Future<Output = aidash_application::Result<T>> + Send {
+		let store = self.store;
+		let thread = self.thread;
+		let saved = self.saved;
+		async move {
+			outside.assert_current_task("NativeRetrievalPhases::run");
+			let mut lease = saved.open(store, thread).await?;
+			let mut scope = crate::bootstrap::semantic_retrieval_scope(store, &mut lease);
+			let result = work(&mut scope).await;
+			saved.drain(&mut lease);
+			lease
+				.finish(result.map_err(crate::Error::from))
+				.await
+				.map_err(Into::into)
+		}
+	}
+}
+
 pub async fn search(
 	store: &Store,
 	actor: &Actor,
@@ -112,24 +147,40 @@ pub async fn search(
 	store
 		.pool
 		.operation(&actor.tenancy()?, || async {
-			let mut lease = Lease::begin(store, actor, thread).await?;
-			lease.durable();
-			lease.lists();
-			let result = search_in(store, &mut lease, thread, input, None, None).await;
-			lease.finish(result).await
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async |outside| {
+					let mut lease = Lease::begin(store, actor, thread).await?;
+					lease.durable();
+					lease.lists();
+					let saved =
+						crate::apps::knowledge::services::native_memory::SavedLease::from_lease(
+							lease,
+						)
+						.await?;
+					search_in(store, outside, &saved, thread, input, None, None).await
+				},
+			))
+			.await
 		})
 		.await
 }
 pub(crate) async fn search_in(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &crate::apps::knowledge::services::native_memory::SavedLease,
 	thread: Uuid,
 	input: Search,
 	run: Option<Uuid>,
 	agent_controls: Option<&crate::registry::AgentConfig>,
 ) -> Result<SearchResult> {
+	let mut phases = NativeRetrievalPhases {
+		store,
+		thread,
+		saved,
+	};
 	aidash_application::semantic::retrieval::search(
-		&mut crate::bootstrap::semantic_retrieval_scope(store, lease),
+		outside,
+		&mut phases,
 		&crate::bootstrap::semantic_transport(store),
 		thread,
 		&(&input).into(),
@@ -156,15 +207,22 @@ pub async fn history_list(store: &Store, actor: &Actor, thread: Uuid) -> Result<
 
 pub(crate) async fn context_in(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &crate::apps::knowledge::services::native_memory::SavedLease,
 	run: &crate::domain::Run,
 	query: &str,
 	budget: usize,
 	agent: &crate::registry::AgentConfig,
 	partial: bool,
 ) -> Result<aidash_application::semantic::retrieval::ThreadContext> {
+	let mut phases = NativeRetrievalPhases {
+		store,
+		thread: run.thread_id,
+		saved,
+	};
 	aidash_application::semantic::retrieval::thread_context(
-		&mut crate::bootstrap::semantic_retrieval_scope(store, lease),
+		outside,
+		&mut phases,
 		&crate::bootstrap::semantic_transport(store),
 		run,
 		query,
@@ -306,7 +364,10 @@ pub(crate) struct EmbeddingCall {
 
 #[async_trait::async_trait]
 impl aidash_application::ports::semantic::embedding::PendingEmbedding for EmbeddingCall {
-	async fn embed(self: Box<Self>) -> aidash_application::Result<Vec<f32>> {
+	async fn embed(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+	) -> aidash_application::Result<Vec<f32>> {
 		let Self {
 			store,
 			mut transport,
@@ -323,6 +384,7 @@ impl aidash_application::ports::semantic::embedding::PendingEmbedding for Embedd
 			|dispatch, reservation| async move {
 				transport.embedding.dispatch = dispatch;
 				aidash_application::semantic::embedding::call_input(
+					outside,
 					&transport,
 					&config,
 					input,

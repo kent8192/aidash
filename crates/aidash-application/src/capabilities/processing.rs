@@ -27,6 +27,7 @@ pub fn blocked_publication(error: &Error) -> Option<Value> {
 	storage_blockage(message)
 }
 pub async fn sweep(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationProcessingRepository,
 	runner: &dyn RunnerTransport,
 	cursor: &mut ReceiptCursor,
@@ -43,13 +44,17 @@ pub async fn sweep(
 		}
 	}
 	if let Some(pods) = repository.pods()
-		&& let Err(error) = super::pod::sweep(pods).await
+		&& let Err(error) = super::pod::sweep(outside, pods).await
 	{
 		tracing::warn!(%error, "pod operation sweep pending");
 	}
 	let ids = repository.active_operations().await?;
 	for id in ids {
-		if let Err(error) = Box::pin(super::reconciliation::drive(repository, runner, id)).await {
+		if let Err(error) = Box::pin(super::reconciliation::drive(
+			outside, repository, runner, id,
+		))
+		.await
+		{
 			if let Some(detail) = blocked_publication(&error) {
 				repository.storage_blocked(id, detail).await?;
 			}

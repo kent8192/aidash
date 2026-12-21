@@ -239,6 +239,7 @@ impl DecisionProvider for Fixture {
 	}
 	async fn prepare(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		route: usize,
 		request: &PreparedRequest,
 		_: Uuid,
@@ -259,6 +260,7 @@ struct Dispatch<'a> {
 impl PreparedDispatch for Dispatch<'_> {
 	async fn dispatch(
 		self: Box<Self>,
+		_outside: &mut crate::OutsideTx,
 	) -> std::result::Result<BTreeMap<String, Probability>, DispatchError> {
 		{
 			let mut saved = self.fixture.saved.lock().unwrap();
@@ -411,21 +413,30 @@ async fn rule_as(fixture: &Fixture, case: Case, binding: Restrictions) -> Result
 		cycle: 0,
 		retry: 0,
 	};
-	fixture
-		.gate()
-		.judge_approval(&Judgement {
-			boundary: &boundary,
-			decider: &bound,
-			definition: &definition,
-			now: Utc::now(),
-			approval: case.approval,
-			context: &context,
-			people: &people,
-			instructions: "You are the reporting agent.",
-			pending: &pending,
-			tool: &tool,
-		})
-		.await
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			fixture
+				.gate()
+				.judge_approval(
+					outside,
+					&Judgement {
+						boundary: &boundary,
+						decider: &bound,
+						definition: &definition,
+						now: Utc::now(),
+						approval: case.approval,
+						context: &context,
+						people: &people,
+						instructions: "You are the reporting agent.",
+						pending: &pending,
+						tool: &tool,
+					},
+				)
+				.await
+		},
+	))
+	.await
 }
 async fn judge_as(
 	fixture: &Fixture,

@@ -389,6 +389,7 @@ impl DecisionProvider for Fixture {
 	}
 	async fn prepare(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		route: usize,
 		request: &PreparedRequest,
 		_: Uuid,
@@ -413,6 +414,7 @@ struct FixtureDispatch<'a> {
 impl PreparedDispatch for FixtureDispatch<'_> {
 	async fn dispatch(
 		self: Box<Self>,
+		_outside: &mut crate::OutsideTx,
 	) -> std::result::Result<BTreeMap<String, Probability>, DispatchError> {
 		let fixture = self.fixture;
 		let request = &self.request;

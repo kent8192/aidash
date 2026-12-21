@@ -87,6 +87,7 @@ pub trait DecisionProvider: Send + Sync {
 	/// Decision Attempt the physical call will be reserved as, and is its call identity.
 	async fn prepare(
 		&self,
+		outside: &mut crate::OutsideTx,
 		route: usize,
 		request: &PreparedRequest,
 		attempt: Uuid,
@@ -105,15 +106,19 @@ pub struct ReportedDispatch {
 pub trait PreparedDispatch: Send {
 	/// The portable engine uses this method. Legacy/custom transports explicitly report
 	/// Unknown; concrete production providers override it to retain actual provider facts.
-	async fn dispatch_reported(self: Box<Self>) -> ReportedDispatch {
+	async fn dispatch_reported(
+		self: Box<Self>,
+		outside: &mut crate::OutsideTx,
+	) -> ReportedDispatch {
 		ReportedDispatch {
-			result: self.dispatch().await,
+			result: self.dispatch(outside).await,
 			provider_report: AttemptProviderReport::Unknown,
 		}
 	}
 	/// One physical HTTP attempt, with strict model/type/coverage/finite-probability checks.
 	async fn dispatch(
 		self: Box<Self>,
+		outside: &mut crate::OutsideTx,
 	) -> std::result::Result<BTreeMap<String, Probability>, DispatchError>;
 }
 
@@ -225,6 +230,7 @@ pub trait DecisionJournal: Send + Sync {
 pub trait ApprovalRecovery: Send + Sync {
 	async fn judge(
 		&self,
+		outside: &mut crate::OutsideTx,
 		gate: &crate::decision::DecisionGate<'_>,
 		judgement: &crate::decision::Judgement<'_>,
 	) -> Result<crate::decision::Ruling>;

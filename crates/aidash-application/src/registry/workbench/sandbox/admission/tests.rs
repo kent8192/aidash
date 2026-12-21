@@ -541,6 +541,14 @@ impl ExecutionScope for Scope<'_> {
 		Ok(self.repository.agent())
 	}
 }
+async fn admit(admission: &Admission<'_>, id: Uuid, input: TestInput) -> Result<Admitted> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::admit(outside, admission, id, input).await,
+	))
+	.await
+}
+
 #[async_trait]
 impl AdmissionScope for Scope<'_> {
 	async fn complete_listing(&mut self, id: Uuid, scenario: Value) -> Result<TestSession> {
@@ -588,6 +596,7 @@ struct NeverInfer;
 impl ModelProvider for NeverInfer {
 	async fn infer(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: ModelRequest,
 		_: &dyn crate::ports::InferenceProgressSink,
 	) -> Result<ModelResponse> {
@@ -1270,6 +1279,7 @@ struct Watched {
 impl PluginSessions for Watched {
 	async fn list(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		server: &crate::ports::tools::PluginServer,
 		config: &aidash_domain::agent_plugin::RemoteServer,
@@ -1287,10 +1297,11 @@ impl PluginSessions for Watched {
 			);
 			state.order.push("plugin_listing");
 		}
-		self.inner.list(run, server, config, auth).await
+		self.inner.list(outside, run, server, config, auth).await
 	}
 	async fn call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_: Uuid,
 		_: &crate::ports::tools::PluginServer,
 		_: &aidash_domain::agent_plugin::RemoteServer,
@@ -1303,8 +1314,8 @@ impl PluginSessions for Watched {
 	) -> Result<Value> {
 		panic!("admission must not call a plugin tool")
 	}
-	async fn close(&self, run: Uuid) {
-		self.inner.close(run).await;
+	async fn close(&self, outside: &mut crate::OutsideTx, run: Uuid) {
+		self.inner.close(outside, run).await;
 	}
 }
 

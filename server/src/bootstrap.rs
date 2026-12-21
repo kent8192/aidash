@@ -2440,12 +2440,13 @@ pub(crate) struct StoreRunner<'a> {
 impl aidash_application::ports::capabilities::runner::RunnerTransport for StoreRunner<'_> {
 	async fn request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		method: &str,
 		path: &str,
 		body: Option<&serde_json::Value>,
 	) -> aidash_application::Result<serde_json::Value> {
 		operation_runner(self.store)?
-			.request(method, path, body)
+			.request(outside, method, path, body)
 			.await
 	}
 }

@@ -44,13 +44,19 @@ pub async fn run(store: Store, stopping: tokio::sync::watch::Receiver<bool>) -> 
 				let repository =
 					crate::bootstrap::operation_processing_repository(&execution_store);
 				let runner = crate::bootstrap::runner_transport(&execution_store);
-				aidash_runtime::capabilities::execution_loop(
-					&repository,
-					&runner,
-					execution_stopping,
-				)
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async move |outside| {
+						aidash_runtime::capabilities::execution_loop(
+							outside,
+							&repository,
+							&runner,
+							execution_stopping,
+						)
+						.await
+						.map_err(crate::Error::from)
+					},
+				))
 				.await
-				.map_err(crate::Error::from)
 			}) as IsolatedLoop,
 			Box::pin(async move {
 				let repository = crate::bootstrap::operation_processing_repository(&recheck_store);
@@ -314,9 +320,14 @@ pub(crate) async fn result(
 	.map_err(Into::into)
 }
 
-pub(crate) async fn verified_health(store: &Store, python: bool) -> Result<Value> {
+pub(crate) async fn verified_health(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	python: bool,
+) -> Result<Value> {
 	let profile = crate::bootstrap::runner_health_profile(store)?;
 	aidash_application::capabilities::runner::verified_health(
+		outside,
 		&crate::bootstrap::operation_runner(store)?,
 		&profile,
 		python,
@@ -327,13 +338,14 @@ pub(crate) async fn verified_health(store: &Store, python: bool) -> Result<Value
 
 pub(crate) async fn remote(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	method: reqwest::Method,
 	path: &str,
 	body: Option<Value>,
 ) -> Result<Value> {
 	use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 	crate::bootstrap::operation_runner(store)?
-		.request(method.as_str(), path, body.as_ref())
+		.request(outside, method.as_str(), path, body.as_ref())
 		.await
 		.map_err(Into::into)
 }

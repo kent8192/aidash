@@ -778,17 +778,20 @@ impl PluginSessions for McpPluginSessions {
 
 	async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
 		auth: Option<&CallSecret>,
 	) -> Result<Vec<ListedTool>> {
-		let result = self.list_once(run, server, config, auth).await;
+		let result = outside
+			.exclusive(async || self.list_once(run, server, config, auth).await)
+			.await;
 		if let Err(error) = &result
 			&& crate::tools::auth::retry(error, auth).await
 		{
-			return self
-				.list_once(run, server, config, auth)
+			return outside
+				.exclusive(async || self.list_once(run, server, config, auth).await)
 				.await
 				.map_err(|error| crate::tools::auth::finish(error, auth));
 		}
@@ -796,6 +799,7 @@ impl PluginSessions for McpPluginSessions {
 	}
 	async fn call(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -809,6 +813,7 @@ impl PluginSessions for McpPluginSessions {
 		match timeout(
 			TOOL_TIMEOUT,
 			self.round(
+				outside,
 				run,
 				server,
 				config,
@@ -834,6 +839,7 @@ impl PluginSessions for McpPluginSessions {
 	}
 	async fn round(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -846,38 +852,44 @@ impl PluginSessions for McpPluginSessions {
 		inputs: Option<Arc<dyn PluginInputs>>,
 		auth: Option<&CallSecret>,
 	) -> Result<ToolRound> {
-		let mut result = self
-			.round_once(
-				run,
-				server,
-				config,
-				tool,
-				expected_digest,
-				replay_safe,
-				arguments.clone(),
-				key,
-				checkpoint,
-				inputs.clone(),
-				auth,
-			)
-			.await;
-		if let Err(error) = &result
-			&& crate::tools::auth::retry(error, auth).await
-		{
-			result = self
-				.round_once(
+		let mut result = outside
+			.exclusive(async || {
+				self.round_once(
 					run,
 					server,
 					config,
 					tool,
 					expected_digest,
 					replay_safe,
-					arguments,
+					arguments.clone(),
 					key,
 					checkpoint,
-					inputs,
+					inputs.clone(),
 					auth,
 				)
+				.await
+			})
+			.await;
+		if let Err(error) = &result
+			&& crate::tools::auth::retry(error, auth).await
+		{
+			result = outside
+				.exclusive(async || {
+					self.round_once(
+						run,
+						server,
+						config,
+						tool,
+						expected_digest,
+						replay_safe,
+						arguments,
+						key,
+						checkpoint,
+						inputs,
+						auth,
+					)
+					.await
+				})
 				.await;
 		}
 		match result {
@@ -891,7 +903,7 @@ impl PluginSessions for McpPluginSessions {
 		}
 	}
 
-	async fn close(&self, run: Uuid) {
+	async fn close(&self, _outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		let ended = self.state().take_run(run);
 		futures_util::future::join_all(ended.into_iter().map(end)).await;
 	}

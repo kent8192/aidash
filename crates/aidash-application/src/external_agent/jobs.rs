@@ -464,6 +464,7 @@ enum ExternalAgentPlan {
 }
 
 pub(crate) async fn reconcile(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	snapshot: &Snapshot,
@@ -550,7 +551,7 @@ pub(crate) async fn reconcile(
 	match plan {
 		ExternalAgentPlan::Done => Ok(()),
 		ExternalAgentPlan::Prepared { expected } => {
-			let health = runner.request("GET", JOBS_PATH, None).await?;
+			let health = runner.request(outside, "GET", JOBS_PATH, None).await?;
 			if health["protocol"] != "aidash-external-agent-jobs/1" || health["verified"] != true {
 				return Err(Error::upstream(
 					crate::upstream::Service::Runner,
@@ -558,7 +559,7 @@ pub(crate) async fn reconcile(
 					"External Agent runner is not ready",
 				));
 			}
-			let identity = runner.request("GET", "/v1/health", None).await?;
+			let identity = runner.request(outside, "GET", "/v1/health", None).await?;
 			let runner_instance = instance(&identity)?.to_owned();
 			let mut scope = repository.begin(snapshot).await?;
 			let outcome = async {
@@ -589,7 +590,7 @@ pub(crate) async fn reconcile(
 			claude_api_key_gateway,
 			gateway,
 		} => {
-			let health = runner.request("GET", "/v1/health", None).await?;
+			let health = runner.request(outside, "GET", "/v1/health", None).await?;
 			if expected.runner_instance.as_deref() != Some(instance(&health)?) {
 				let mut scope = repository.begin(snapshot).await?;
 				let outcome = async {
@@ -619,19 +620,21 @@ pub(crate) async fn reconcile(
 					serde_json::from_value::<login::Login>(expected.result["login"].clone())?;
 				return login
 					.drive(
-						repository, runner, snapshot, &expected, cancelling, declined,
+						outside, repository, runner, snapshot, &expected, cancelling, declined,
 					)
 					.await;
 			}
 			if let Some(recovery) = replay::load(&expected.result)? {
 				return recovery
-					.drive(repository, runner, snapshot, &expected, cancelling, gateway)
+					.drive(
+						outside, repository, runner, snapshot, &expected, cancelling, gateway,
+					)
 					.await;
 			}
 			let path = format!("{JOBS_PATH}/{id}");
 			let observed = if cancelling {
 				runner
-					.request("POST", &format!("{path}/cancel"), None)
+					.request(outside, "POST", &format!("{path}/cancel"), None)
 					.await?
 			} else if expected.result["dispatch_pending"] == true {
 				let materials: Vec<ResolvedMaterial> = if expected.input["materials"].is_null() {
@@ -656,9 +659,11 @@ pub(crate) async fn reconcile(
 					body["files"] =
 						json!(materials.iter().map(|item| &item.file).collect::<Vec<_>>());
 				}
-				runner.request("POST", JOBS_PATH, Some(&body)).await?
+				runner
+					.request(outside, "POST", JOBS_PATH, Some(&body))
+					.await?
 			} else {
-				runner.request("GET", &path, None).await?
+				runner.request(outside, "GET", &path, None).await?
 			};
 			let observation = verify_observation(id, observed)?;
 
@@ -674,19 +679,21 @@ pub(crate) async fn reconcile(
 					let materials = serde_json::from_value::<Vec<ResolvedMaterial>>(
 						expected.input["materials"].clone(),
 					)?;
-					match files::upload(repository, runner, snapshot, &path, &materials).await {
+					match files::upload(outside, repository, runner, snapshot, &path, &materials)
+						.await
+					{
 						Ok(()) => {
 							if !still_active(repository, &expected).await? {
 								return Ok(());
 							}
 							runner
-								.request("POST", &format!("{path}/start"), None)
+								.request(outside, "POST", &format!("{path}/start"), None)
 								.await?;
 							staging_outcome = Some(StagingOutcome::Started);
 						}
 						Err(Error::Conflict(message)) if message == "FILE_CHANGED" => {
 							runner
-								.request("POST", &format!("{path}/cancel"), None)
+								.request(outside, "POST", &format!("{path}/cancel"), None)
 								.await?;
 							staging_outcome = Some(StagingOutcome::FileChanged);
 						}
@@ -715,14 +722,16 @@ pub(crate) async fn reconcile(
 							&& !claude_api_key_gateway
 							&& !cancelling
 						{
-							sign_in_allowed =
-								runner.request("GET", JOBS_PATH, None).await?["sign_in"] == true;
+							sign_in_allowed = runner
+								.request(outside, "GET", JOBS_PATH, None)
+								.await?["sign_in"] == true;
 						}
 					}
 				}
 				State::Accepted | State::Starting | State::Dispatching | State::Retiring => {
 					if !cancelling && !observation.permissions.is_empty() {
 						answer_permissions(
+							outside,
 							repository,
 							runner,
 							snapshot,
@@ -888,6 +897,7 @@ pub(crate) async fn reconcile(
 /// person is asked again on the next pass; the harness rejects it itself when
 /// it waits too long, when the job stops or when this server is unreachable.
 async fn answer_permissions(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationReconciliationRepository,
 	runner: &dyn RunnerTransport,
 	snapshot: &Snapshot,
@@ -948,6 +958,7 @@ async fn answer_permissions(
 		};
 		match runner
 			.request(
+				outside,
 				"POST",
 				&format!("{path}/permissions/{}", item.id),
 				Some(&json!({"answer": answer})),
@@ -1041,19 +1052,24 @@ fn api_key_required(operation: &mut Snapshot) {
 }
 
 pub async fn cancel(
+	outside: &mut crate::OutsideTx,
 	transport: &dyn RunnerTransport,
 	id: Uuid,
 	digest: &str,
 	runner_instance: &str,
 ) -> Result<(Value, Vec<Value>)> {
-	let before = transport.request("GET", "/v1/health", None).await?;
+	let before = transport
+		.request(outside, "GET", "/v1/health", None)
+		.await?;
 	if instance(&before)? != runner_instance {
 		return Err(Error::Conflict("External Agent runner changed".into()));
 	}
 	let reply = transport
-		.request("POST", &format!("{JOBS_PATH}/{id}/cancel"), None)
+		.request(outside, "POST", &format!("{JOBS_PATH}/{id}/cancel"), None)
 		.await?;
-	let after = transport.request("GET", "/v1/health", None).await?;
+	let after = transport
+		.request(outside, "GET", "/v1/health", None)
+		.await?;
 	if instance(&after)? != runner_instance {
 		return Err(Error::Conflict("External Agent runner changed".into()));
 	}
@@ -1076,9 +1092,13 @@ pub(crate) fn runner_acknowledgement(id: Uuid) -> String {
 	format!("{JOBS_PATH}/{id}/ack")
 }
 
-async fn acknowledge(runner: &dyn RunnerTransport, job: Uuid) -> Result<()> {
+async fn acknowledge(
+	outside: &mut crate::OutsideTx,
+	runner: &dyn RunnerTransport,
+	job: Uuid,
+) -> Result<()> {
 	let reply = runner
-		.request("POST", &runner_acknowledgement(job), None)
+		.request(outside, "POST", &runner_acknowledgement(job), None)
 		.await?;
 	if reply["acknowledged"] != true {
 		return Err(Error::upstream(

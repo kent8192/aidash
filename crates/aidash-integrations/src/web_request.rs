@@ -8,16 +8,56 @@ use std::{collections::BTreeSet, future::Future, sync::Arc};
 /// Web request slot while no response body is ever charged.
 pub const MAX_REDIRECTS: usize = 10;
 
-/// The caller streams the final body under the Run's storage and usage policy.
-pub async fn send<F>(
+/// Response wrapper that keeps `&mut OutsideTx` exclusively borrowed until the
+/// response body stream finishes or is dropped (ADR 0234).
+///
+/// ```compile_fail,E0499
+/// use aidash_application::OutsideTx;
+/// use aidash_integrations::web_request::{WebResponse, send};
+/// async fn bad(outside: &mut OutsideTx) {
+///     let _response: WebResponse<'_> =
+///         send(outside, "GET", "https://example.com", None, |_, _| async { Ok(()) })
+///             .await
+///             .unwrap();
+///     outside.exclusive(async || {}).await;
+/// }
+/// ```
+pub struct WebResponse<'a> {
+	_outside: &'a mut aidash_application::OutsideTx,
+	response: Response,
+}
+
+impl WebResponse<'_> {
+	pub fn status(&self) -> reqwest::StatusCode {
+		self.response.status()
+	}
+
+	pub fn url(&self) -> &Url {
+		self.response.url()
+	}
+
+	pub fn headers(&self) -> &header::HeaderMap {
+		self.response.headers()
+	}
+
+	pub async fn chunk(&mut self) -> std::result::Result<Option<bytes::Bytes>, reqwest::Error> {
+		self.response.chunk().await
+	}
+}
+
+/// The caller streams the final body under the Run's storage and usage policy
+/// while holding `&mut OutsideTx` exclusively through [`WebResponse`].
+pub async fn send<'a, F>(
+	outside: &'a mut aidash_application::OutsideTx,
 	method: &str,
 	url: &str,
 	body: Option<String>,
 	mut record_sent: impl FnMut(u64, u64) -> F,
-) -> Result<Response>
+) -> Result<WebResponse<'a>>
 where
 	F: Future<Output = Result<()>>,
 {
+	outside.assert_current_task("web_request::send");
 	let mut method = Method::from_bytes(method.as_bytes())
 		.map_err(|_| Error::Invalid("invalid Web request method".into()))?;
 	let mut url = Url::parse(url).map_err(|_| Error::Invalid("invalid Web request URL".into()))?;
@@ -59,10 +99,16 @@ where
 				| StatusCode::TEMPORARY_REDIRECT
 				| StatusCode::PERMANENT_REDIRECT
 		) {
-			return Ok(response);
+			return Ok(WebResponse {
+				_outside: outside,
+				response,
+			});
 		}
 		let Some(location) = response.headers().get(header::LOCATION) else {
-			return Ok(response);
+			return Ok(WebResponse {
+				_outside: outside,
+				response,
+			});
 		};
 		if visited.len() > MAX_REDIRECTS {
 			return Err(Error::Invalid(

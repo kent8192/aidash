@@ -655,12 +655,19 @@ pub trait ExecutionTool: Send + Sync {
 	fn validate_input(&self, _input: &Value) -> Result<()> {
 		Ok(())
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value>;
+	async fn invoke(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value>;
 	fn mcp_rounds(&self) -> bool {
 		false
 	}
 	async fn mcp_round(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		input: Value,
 		key: &str,
@@ -668,7 +675,7 @@ pub trait ExecutionTool: Send + Sync {
 		inputs: Option<Arc<dyn super::tools::PluginInputs>>,
 	) -> Result<aidash_domain::agent_plugin::interaction::ToolRound> {
 		let _ = (checkpoint, inputs);
-		self.invoke(run, input, key)
+		self.invoke(outside, run, input, key)
 			.await
 			.map(aidash_domain::agent_plugin::interaction::ToolRound::Complete)
 	}
@@ -683,12 +690,23 @@ pub trait ExecutionTool: Send + Sync {
 	/// Dispatch-time checks that `invoke` performs before execution. A Tool Batch
 	/// admits every call before dispatching any of them, while it holds the
 	/// Run's authority scope, so checks never wait behind a sibling's execution.
-	async fn admit(&self, _run: &Run, input: Value) -> Result<Value> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		input: Value,
+	) -> Result<Value> {
 		Ok(input)
 	}
 	/// Execute an input returned by `admit`.
-	async fn dispatch(&self, run: &Run, admitted: Value, key: &str) -> Result<Value> {
-		self.invoke(run, admitted, key).await
+	async fn dispatch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		admitted: Value,
+		key: &str,
+	) -> Result<Value> {
+		self.invoke(outside, run, admitted, key).await
 	}
 }
 #[async_trait]
@@ -868,7 +886,12 @@ pub trait ExecutionEnvironment: Send + Sync {
 	fn home(&self, run: &Run) -> Box<dyn ExecutionHome>;
 	fn agent(&self, entry: &Entry) -> Result<ExecutionAgent>;
 	/// One bounded data recall at Run start; explicit memory providers opt out.
-	async fn run_start_memory(&self, _run: &Run, _task: &Task) -> Result<Option<StartMemory>> {
+	async fn run_start_memory(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_task: &Task,
+	) -> Result<Option<StartMemory>> {
 		Ok(None)
 	}
 	/// The External services of the Run's Scratch Space that are usable now,
@@ -897,6 +920,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	}
 	async fn collect_deliverable(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_completion: &mut aidash_domain::deliverable::Completion,
 		_attachments: &[String],
@@ -936,7 +960,13 @@ pub trait ExecutionEnvironment: Send + Sync {
 		Ok(None)
 	}
 	/// Recheck an accepted operation even when its poll tool is not model-visible.
-	async fn poll_operation(&self, _run: &Run, _operation: &str, _input: Value) -> Result<Value> {
+	async fn poll_operation(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_run: &Run,
+		_operation: &str,
+		_input: Value,
+	) -> Result<Value> {
 		Err(crate::Error::Invalid(
 			"operation polling is unavailable".into(),
 		))
@@ -965,6 +995,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// during network I/O. `None` means the environment has no plugin support.
 	async fn pin_plugin_tools(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 	) -> Result<Option<aidash_domain::agent_plugin::PluginTools>> {
 		Ok(None)
@@ -972,13 +1003,14 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// Re-list only a formerly unconnected server after consent, preserving existing pins.
 	async fn reconnect_plugin_tools(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_run: &Run,
 		_resource: &str,
 	) -> Result<Option<aidash_domain::agent_plugin::PluginTools>> {
 		Ok(None)
 	}
 	/// Ends the Run's MCP sessions with its plugin servers. Their absence never fails a Run.
-	async fn close_plugin_sessions(&self, _run: Uuid) {}
+	async fn close_plugin_sessions(&self, _outside: &mut crate::OutsideTx, _run: Uuid) {}
 	/// Compile the ordered lifecycle plan from this Run's admitted declarations.
 	/// No unbound provider is collected simply because the host implements it.
 	fn context_source_plan(&self, run: &Run) -> Result<Vec<PlannedContextSource>>;
@@ -986,6 +1018,7 @@ pub trait ExecutionEnvironment: Send + Sync {
 	/// environment verifies that the handle still belongs to this exact plan.
 	async fn context_source(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: &Run,
 		source: &ContextSourceHandle,
 		worker: Uuid,

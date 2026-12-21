@@ -286,6 +286,7 @@ impl DecisionGate<'_> {
 	/// Route's own threshold.
 	pub(super) async fn dispatch_batch(
 		&self,
+		outside: &mut crate::OutsideTx,
 		request: &PreparedRequest,
 		record: &DispatchRecord,
 		recovered: &[RecoveredAttempt],
@@ -326,7 +327,7 @@ impl DecisionGate<'_> {
 			origin = Reason::ProviderFailure;
 			let transport = self
 				.provider
-				.prepare(record.route as usize, request, record.attempt)
+				.prepare(outside, record.route as usize, request, record.attempt)
 				.await?;
 			origin = Reason::JournalFailure;
 			let permit = match self.journal.reserve(record).await? {
@@ -378,7 +379,7 @@ impl DecisionGate<'_> {
 				return Err(error);
 			}
 			origin = Reason::InvalidAnswers;
-			let reported = transport.dispatch_reported().await;
+			let reported = transport.dispatch_reported(outside).await;
 			reported
 				.provider_report
 				.validate_route(&config.routes[record.route as usize])?;

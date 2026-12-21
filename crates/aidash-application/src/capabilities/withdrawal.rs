@@ -9,6 +9,7 @@ use uuid::Uuid;
 /// the locks, so the stop's outcome is applied under fresh ones to whatever the
 /// row is by then.
 pub async fn withdraw(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationWithdrawalRepository,
 	area: Uuid,
 	operation: Uuid,
@@ -29,7 +30,11 @@ pub async fn withdraw(
 			.await?;
 	}
 	let reply = repository
-		.cancel(snapshot.operation_id, snapshot.undelivered_refusal())
+		.cancel(
+			outside,
+			snapshot.operation_id,
+			snapshot.undelivered_refusal(),
+		)
 		.await?;
 	let stop = WriterStop::from_reply(&reply);
 	if stop == WriterStop::Unconfirmed {
@@ -59,6 +64,7 @@ pub async fn withdraw(
 /// A durable Node deletion owns this exact operation. Unlike authority withdrawal,
 /// it must also stop terminal/uncertain writers without rewriting their outcome.
 pub async fn stop_captured_writer(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn OperationWithdrawalRepository,
 	area: Uuid,
 	operation: Uuid,
@@ -86,13 +92,18 @@ pub async fn stop_captured_writer(
 		let stop = if snapshot.pod {
 			// A Pod operation is stopped through the Pod runtime, which confirms the
 			// stop only from the Runner's own answer for it (#745).
-			WriterStop::from_reply(&repository.cancel(snapshot.operation_id, None).await?)
+			WriterStop::from_reply(
+				&repository
+					.cancel(outside, snapshot.operation_id, None)
+					.await?,
+			)
 		} else {
 			let instance = snapshot.runner_instance.as_deref().ok_or_else(|| {
 				crate::Error::Conflict("captured writer has no original runner instance".into())
 			})?;
 			repository
 				.cancel_bound(
+					outside,
 					snapshot.operation_id,
 					&snapshot.digest,
 					instance,

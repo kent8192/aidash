@@ -58,9 +58,9 @@ pub(crate) async fn invoke(
 		return super::copy::copy(store, access, run, input).await;
 	}
 	let result = match name {
-		"drive_search" => {
-			index::search(store, &mut access, run, serde_json::from_value(input)?).await
-		}
+		"drive_search" => Err(Error::Invalid(
+			"drive_search must run through its phased executor".into(),
+		)),
 		"file_read" => read(store, &mut access, run, input, None)
 			.await
 			.and_then(Read::ready),

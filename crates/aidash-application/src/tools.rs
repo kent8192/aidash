@@ -360,6 +360,7 @@ impl Plugin {
 
 	pub async fn invoke(
 		&self,
+		outside: &mut crate::OutsideTx,
 		ctx: &ToolContext<'_>,
 		transport: &dyn ToolTransport,
 		input: Value,
@@ -373,7 +374,9 @@ impl Plugin {
 				allowed_hosts,
 			} if operation == "http_get" => {
 				validate_native_http_url(required(&input, "url")?, allowed_hosts)?;
-				transport.invoke(&self.config, input, key, None).await
+				transport
+					.invoke(outside, &self.config, input, key, None)
+					.await
 			}
 			ToolConfig::Native { .. } => Err(Error::Invalid("unknown native tool".into())),
 			ToolConfig::Http { secret_owner, .. } | ToolConfig::Mcp { secret_owner, .. } => {
@@ -419,7 +422,11 @@ impl Plugin {
 						aidash_domain::identity::commands::connections::Kind::Connection,
 						None,
 					),
-					_ => return transport.invoke(&self.config, input, key, None).await,
+					_ => {
+						return transport
+							.invoke(outside, &self.config, input, key, None)
+							.await;
+					}
 				};
 				use aidash_domain::identity::commands::connections::Kind;
 				let (kind, resource) = match (
@@ -533,7 +540,7 @@ impl Plugin {
 					));
 				}
 				transport
-					.invoke(&self.config, input, key, secret.as_ref())
+					.invoke(outside, &self.config, input, key, secret.as_ref())
 					.await
 			}
 			ToolConfig::Agent { node_id, agent } => {
@@ -623,6 +630,7 @@ impl Builtin {
 
 	pub async fn invoke(
 		&self,
+		outside: &mut crate::OutsideTx,
 		ctx: &ToolContext<'_>,
 		mut input: Value,
 		key: &str,
@@ -660,6 +668,7 @@ impl Builtin {
 			"journal_query" => {
 				ctx.operations
 					.journal_query(
+						outside,
 						required(&input, "code")?,
 						journal_target(&input)?,
 						input
@@ -988,7 +997,13 @@ impl Builtin {
 				}
 				let free = ctx
 					.operations
-					.message_with_files(key, required(&input, "content")?, &files, &descriptions)
+					.message_with_files(
+						outside,
+						key,
+						required(&input, "content")?,
+						&files,
+						&descriptions,
+					)
 					.await?;
 				// The receiving Home's remaining storage, so the Agent sees how much more fits.
 				Ok(match free {
@@ -1055,7 +1070,7 @@ impl Builtin {
 						"image must name a selected Thread Attachment".into(),
 					));
 				}
-				ctx.operations.thread_search(input).await
+				ctx.operations.thread_search(outside, input).await
 			}
 			"attachment_copy" => ctx.operations.attachment_copy(input).await,
 			"task_outcome" => {
@@ -1100,7 +1115,7 @@ impl Builtin {
 				let query = parse_memory_arguments(&self.schema, &input)?;
 				let result = ctx
 					.operations
-					.memory_recall(key, &query, self.name == "memory_reflect")
+					.memory_recall(outside, key, &query, self.name == "memory_reflect")
 					.await;
 				memory_tool_result(ctx.run, result)
 			}
@@ -1119,7 +1134,10 @@ impl Builtin {
 						SourceQueryMode::Semantic,
 					)
 				};
-				let result = ctx.operations.memory_query(key, &query, mode).await;
+				let result = ctx
+					.operations
+					.memory_query(outside, key, &query, mode)
+					.await;
 				memory_tool_result(ctx.run, result)
 			}
 			"connection_request" => {

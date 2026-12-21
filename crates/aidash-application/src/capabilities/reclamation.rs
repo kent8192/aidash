@@ -50,6 +50,7 @@ fn pending_reference_release(
 }
 
 pub async fn reclaim(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReclamationRepository,
 	runner: &dyn RunnerTransport,
 	id: Uuid,
@@ -73,6 +74,7 @@ pub async fn reclaim(
 
 	let observed = runner
 		.request(
+			outside,
 			"POST",
 			&format!("/v1/operations/{}/cancel", pending.operation),
 			None,
@@ -87,6 +89,7 @@ pub async fn reclaim(
 		let digest = aidash_domain::registry::rules::digest(&json!(["extract/1", id, original]));
 		runner
 			.request(
+				outside,
 				"POST",
 				&format!("/v1/operations/{}/ack", pending.operation),
 				Some(&json!({"digest": digest})),
@@ -261,6 +264,7 @@ pub struct Cursor {
 	working: Uuid,
 }
 pub async fn sweep(
+	outside: &mut crate::OutsideTx,
 	repository: &dyn ReclamationRepository,
 	runner: &dyn RunnerTransport,
 	cursor: &mut Cursor,
@@ -283,7 +287,7 @@ pub async fn sweep(
 	}
 	for id in ids {
 		cursor.records = id;
-		if let Err(error) = Box::pin(reclaim(repository, runner, id)).await {
+		if let Err(error) = Box::pin(reclaim(outside, repository, runner, id)).await {
 			tracing::warn!(%id,%error,"retained object reconciliation pending");
 		}
 	}

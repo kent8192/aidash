@@ -182,13 +182,24 @@ impl SemanticIndexingRepository for Fixture {
 		let s = self.0.lock().unwrap();
 		Ok(s.exists.then(|| (s.entry.thread_id, s.authority.clone())))
 	}
-	async fn restore(&self, _: Uuid, _: &Value) -> Result<Box<dyn SemanticIndexingSession>> {
+	async fn restore<'a>(
+		&self,
+		_outside: &'a mut crate::OutsideTx,
+		_: Uuid,
+		_: &Value,
+	) -> Result<Box<dyn SemanticIndexingSession + 'a>> {
 		self.record("restore")?;
-		match self.0.lock().unwrap().restore_denial {
-			Some("forbidden") => return Err(Error::Forbidden),
-			Some("unauthorized") => return Err(Error::Unauthorized),
-			Some("missing") => return Err(Error::NotFound("identity".into())),
-			_ => {}
+		{
+			let mut s = self.0.lock().unwrap();
+			if s.revoke_during_call && s.trace.iter().any(|item| item == "embed") {
+				s.write = false;
+			}
+			match s.restore_denial {
+				Some("forbidden") => return Err(Error::Forbidden),
+				Some("unauthorized") => return Err(Error::Unauthorized),
+				Some("missing") => return Err(Error::NotFound("identity".into())),
+				_ => {}
+			}
 		}
 		Ok(Box::new(Session {
 			fixture: self.clone(),
@@ -319,17 +330,6 @@ impl SemanticIndexingSession for Session {
 			return Ok(None);
 		}
 		self.lock_entry(id).await
-	}
-	async fn leave(&mut self) -> Result<()> {
-		self.fixture.record("leave")
-	}
-	async fn reenter(&mut self) -> Result<()> {
-		self.fixture.record("reenter")?;
-		let mut s = self.fixture.0.lock().unwrap();
-		if s.revoke_during_call {
-			s.write = false;
-		}
-		Ok(())
 	}
 	async fn rotate(&mut self, _: Uuid, point: Uuid) -> Result<IndexingEntry> {
 		self.fixture.record("rotate")?;
@@ -484,6 +484,22 @@ impl VectorIndex for Fixture {
 	}
 }
 
+async fn run_process(f: &Fixture, id: Uuid) -> Result<bool> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| process(outside, f, f, id).await,
+	))
+	.await
+}
+
+async fn run_sweep(f: &Fixture) -> Result<usize> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, f, f).await,
+	))
+	.await
+}
+
 #[rstest]
 #[tokio::test]
 async fn indexing_uses_both_permissions_and_commits_ready_after_external_acknowledgement() {
@@ -492,7 +508,7 @@ async fn indexing_uses_both_permissions_and_commits_ready_after_external_acknowl
 		let s = f.0.lock().unwrap();
 		(s.entry.id, s.entry.thread_id)
 	};
-	assert!(process(&f, &f, id).await.unwrap());
+	assert!(run_process(&f, id).await.unwrap());
 	assert_eq!(
 		f.trace(),
 		[
@@ -509,11 +525,12 @@ async fn indexing_uses_both_permissions_and_commits_ready_after_external_acknowl
 			"point",
 			"ensure",
 			"embed",
-			// ADR 0224: claimed, then the call runs away from the database,
-			// then the claim and the entry are checked again.
+			// ADR 0234: claimed and committed before the embedding call runs
+			// outside both database transactions, then reopened in a fresh scope.
 			"claim",
-			"leave",
-			"reenter",
+			"commit",
+			"restore",
+			"durable",
 			"plan",
 			"entry",
 			"authority",
@@ -544,7 +561,7 @@ async fn revoked_saved_authority_retires_only_the_exact_persisted_authority(
 ) {
 	let f = Fixture::default();
 	f.0.lock().unwrap().restore_denial = Some(denial);
-	assert!(process(&f, &f, f.id()).await.unwrap());
+	assert!(run_process(&f, f.id()).await.unwrap());
 	assert_eq!(f.trace(), ["initial", "restore", "revoke_authority"]);
 }
 #[rstest]
@@ -569,7 +586,7 @@ async fn repository_failures_keep_the_original_failure_and_do_not_schedule_a_pro
 	let f = Fixture::default();
 	f.fault(action);
 	assert!(
-		matches!(process(&f,&f,f.id()).await,Err(Error::Internal(message)) if message==format!("fault:{action}"))
+		matches!(run_process(&f, f.id()).await,Err(Error::Internal(message)) if message==format!("fault:{action}"))
 	);
 	assert!(!f.has("failed"));
 	assert!(!f.has("revoke_authority"));
@@ -593,7 +610,7 @@ async fn deleted_busy_or_rebound_entries_are_not_indexed(
 			s.current = json!({"changed":true});
 		}
 	}
-	assert!(!process(&f, &f, f.id()).await.unwrap());
+	assert!(!run_process(&f, f.id()).await.unwrap());
 	assert!(!f.has("source"));
 	assert!(!f.has("embed"));
 	assert!(!f.has("revoked:source authority revoked or source removed"));
@@ -620,7 +637,7 @@ async fn unavailable_authority_source_or_index_retires_vectors_without_external_
 			_ => panic!("unknown fixture"),
 		}
 	}
-	assert!(process(&f, &f, f.id()).await.unwrap());
+	assert!(run_process(&f, f.id()).await.unwrap());
 	assert!(f.has("retire"));
 	assert!(f.has("history:REVOKED"));
 	assert!(f.has("commit"));
@@ -646,7 +663,7 @@ async fn repeated_revocation_keeps_tombstones_without_duplicate_history() {
 		s.text = None;
 		s.entry.state = "REVOKED".into();
 	}
-	assert!(process(&f, &f, f.id()).await.unwrap());
+	assert!(run_process(&f, f.id()).await.unwrap());
 	assert!(f.has("retire"));
 	assert!(!f.has("history:REVOKED"));
 }
@@ -660,7 +677,7 @@ async fn an_acknowledged_current_point_is_deferred_without_embedding() {
 		s.old = Some((Some(indexing::content_digest("source text")), false));
 		s.present = true;
 	}
-	assert!(process(&f, &f, f.id()).await.unwrap());
+	assert!(run_process(&f, f.id()).await.unwrap());
 	assert!(f.has("present"));
 	assert!(f.has("defer"));
 	assert!(!f.has("ensure"));
@@ -677,7 +694,7 @@ async fn changing_a_physical_point_commits_its_new_identity_before_external_io(
 	let f = Fixture::default();
 	let original = f.0.lock().unwrap().entry.point_id;
 	f.0.lock().unwrap().old = Some((digest.map(str::to_owned), retired));
-	assert!(process(&f, &f, f.id()).await.unwrap());
+	assert!(run_process(&f, f.id()).await.unwrap());
 	let next = f.0.lock().unwrap().next_point.unwrap();
 	assert_ne!(original, next);
 	assert!(!next.is_nil());
@@ -696,7 +713,7 @@ async fn uncertain_external_requests_schedule_a_durable_bounded_retry(#[case] ac
 	let f = Fixture::default();
 	f.fault(action);
 	f.0.lock().unwrap().entry.attempts = 8;
-	assert!(process(&f, &f, f.id()).await.unwrap());
+	assert!(run_process(&f, f.id()).await.unwrap());
 	assert_eq!(f.0.lock().unwrap().retry, Some((9, 256.0)));
 	assert!(f.has("history:ERROR"));
 	assert!(f.has("commit"));
@@ -707,7 +724,7 @@ async fn uncertain_external_requests_schedule_a_durable_bounded_retry(#[case] ac
 async fn invalid_text_is_retried_without_contacting_an_external_backend() {
 	let f = Fixture::default();
 	f.0.lock().unwrap().text = Some("   ".into());
-	assert!(process(&f, &f, f.id()).await.unwrap());
+	assert!(run_process(&f, f.id()).await.unwrap());
 	assert_eq!(f.0.lock().unwrap().retry, Some((1, 2.0)));
 	assert!(!f.has("ensure"));
 }
@@ -721,7 +738,7 @@ async fn a_present_check_failure_rewrites_the_current_point_under_the_same_autho
 		s.entry.state = "READY".into();
 		s.old = Some((Some(indexing::content_digest("source text")), false));
 	}
-	assert!(process(&f, &f, f.id()).await.unwrap());
+	assert!(run_process(&f, f.id()).await.unwrap());
 	assert!(f.has("upsert"));
 	assert!(!f.has("rotate"));
 }
@@ -739,7 +756,7 @@ async fn invalid_persisted_contracts_roll_back_before_provider_io(#[case] field:
 			s.entry.source = json!({"kind":"unknown"});
 		}
 	}
-	assert!(process(&f, &f, f.id()).await.is_err());
+	assert!(run_process(&f, f.id()).await.is_err());
 	assert!(f.has("rollback"));
 	assert!(!f.has("ensure"));
 }
@@ -752,7 +769,7 @@ async fn stale_authority_is_checked_before_decoding_a_changed_index_specificatio
 		s.plan.spec = json!({"invalid":true});
 		s.current = json!({"changed":true});
 	}
-	assert!(!process(&f, &f, f.id()).await.unwrap());
+	assert!(!run_process(&f, f.id()).await.unwrap());
 	assert!(f.has("commit"));
 }
 #[rstest]
@@ -765,13 +782,14 @@ async fn cancelled_embedding_rolls_back_the_restored_indexing_scope() {
 	let f = Fixture::default();
 	f.0.lock().unwrap().pending_embed = true;
 	let id = f.id();
-	let mut future = Box::pin(process(&f, &f, id));
+	let mut future = Box::pin(run_process(&f, id));
 	let waker = futures_util::task::noop_waker();
 	let mut context = Context::from_waker(&waker);
 	assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
 	assert!(f.has("embed"));
 	drop(future);
-	assert!(f.has("rollback_drop"));
+	assert!(f.has("commit"));
+	assert!(!f.has("rollback_drop"));
 	assert!(!f.has("ready"));
 	assert!(!f.has("failed"));
 }
@@ -873,7 +891,7 @@ async fn cleanup_database_failures_roll_back_the_unacknowledged_tombstone(#[case
 #[tokio::test]
 async fn sweep_releases_selection_visibility_and_reacquires_it_for_each_effect() {
 	let f = Fixture::default();
-	assert_eq!(sweep(&f, &f).await.unwrap(), 1);
+	assert_eq!(run_sweep(&f).await.unwrap(), 1);
 	let trace = f.trace();
 	assert_eq!(
 		&trace[..5],
@@ -904,7 +922,7 @@ async fn attachment_image_vector_payload_contains_only_provenance() {
 		state.entry.source = json!({"kind":"attachment_image", "message_id": Uuid::from_u128(8), "attachment_id": Uuid::from_u128(9)});
 		state.plan.spec["embedding"]["inputs"] = json!(["text", "image"]);
 	}
-	process(&fixture, &fixture, fixture.id()).await.unwrap();
+	run_process(&fixture, fixture.id()).await.unwrap();
 	assert!(
 		fixture.has("embed_image"),
 		"attachment image must use the image embedding input"
@@ -942,7 +960,7 @@ async fn unsupported_attachment_images_do_not_call_embedding(
 		};
 		state.plan.spec["max_image_bytes"] = json!(max_image_bytes);
 	}
-	process(&fixture, &fixture, fixture.id()).await.unwrap();
+	run_process(&fixture, fixture.id()).await.unwrap();
 	assert!(fixture.has(&format!("unsupported:{reason}")));
 	assert!(fixture.has("retire"));
 	assert!(!fixture.has("embed_image"));
@@ -957,7 +975,7 @@ async fn image_read_failure_is_recorded_and_does_not_abort_the_index_sweep() {
 		state.plan.spec["embedding"]["inputs"] = json!(["text", "image"]);
 	}
 	fixture.fault("image");
-	assert!(process(&fixture, &fixture, fixture.id()).await.unwrap());
+	assert!(run_process(&fixture, fixture.id()).await.unwrap());
 	assert!(fixture.has("failed"));
 	assert!(!fixture.has("embed_image"));
 }
@@ -974,7 +992,7 @@ async fn an_attachment_image_is_embedded_with_its_description() {
 	}
 
 	// Act
-	process(&fixture, &fixture, fixture.id()).await.unwrap();
+	run_process(&fixture, fixture.id()).await.unwrap();
 
 	// Assert
 	assert!(fixture.has("embed_image"));
@@ -996,7 +1014,7 @@ async fn an_attachment_image_on_a_text_only_index_is_unsupported() {
 	}
 
 	// Act
-	process(&fixture, &fixture, fixture.id()).await.unwrap();
+	run_process(&fixture, fixture.id()).await.unwrap();
 
 	// Assert
 	assert!(fixture.has("unsupported:modality"));
@@ -1008,7 +1026,7 @@ async fn an_attachment_image_on_a_text_only_index_is_unsupported() {
 async fn a_retired_working_image_is_never_embedded() {
 	let fixture = Fixture::default();
 	fixture.0.lock().unwrap().entry.source = json!({"kind":"working_image"});
-	assert!(process(&fixture, &fixture, fixture.id()).await.unwrap());
+	assert!(run_process(&fixture, fixture.id()).await.unwrap());
 	assert!(fixture.has("retire"));
 	assert!(!fixture.has("image"));
 	assert!(!fixture.has("embed_image"));
@@ -1021,7 +1039,7 @@ struct Embedding {
 
 #[async_trait::async_trait]
 impl crate::ports::semantic::embedding::PendingEmbedding for Embedding {
-	async fn embed(self: Box<Self>) -> Result<Vec<f32>> {
+	async fn embed(self: Box<Self>, _outside: &mut crate::OutsideTx) -> Result<Vec<f32>> {
 		if self.pending {
 			std::future::pending::<()>().await;
 		}
@@ -1035,7 +1053,7 @@ async fn indexing_publishes_nothing_once_its_claim_was_lost() {
 	let f = Fixture::default();
 	f.0.lock().unwrap().claim_lost = true;
 	let id = f.0.lock().unwrap().entry.id;
-	assert!(process(&f, &f, id).await.unwrap());
+	assert!(run_process(&f, id).await.unwrap());
 	let trace = f.trace();
 	assert!(trace.contains(&"claim_lost".to_owned()), "{trace:?}");
 	for effect in ["upsert", "digest", "ready", "failed", "defer"] {
@@ -1050,7 +1068,7 @@ async fn indexing_defers_an_entry_whose_authority_changed_during_the_call() {
 	let f = Fixture::default();
 	f.0.lock().unwrap().revoke_during_call = true;
 	let id = f.0.lock().unwrap().entry.id;
-	assert!(process(&f, &f, id).await.unwrap());
+	assert!(run_process(&f, id).await.unwrap());
 	let trace = f.trace();
 	assert!(f.has("defer"), "{trace:?}");
 	for effect in ["upsert", "digest", "ready"] {

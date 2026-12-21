@@ -119,26 +119,36 @@ impl BehavioralTests {
 		let repository = crate::bootstrap::workbench_sandbox_repository(runtime, actor.clone());
 		let models = crate::bootstrap::workbench_sandbox_models(runtime);
 		let execution = crate::bootstrap::workbench_sandbox_execution(runtime, actor)?;
-		let admitted = aidash_application::registry::workbench::sandbox::admission::admit(
-			&aidash_application::registry::workbench::sandbox::admission::Admission {
-				repository: &repository,
-				models: &models,
-				plugin_sessions: Some(std::sync::Arc::new(
-					crate::apps::execution::repositories::mcp_connections::session_manager(
-						&runtime.store,
-					),
-				)),
-			},
-			id,
-			input,
+		let plugin_sessions = std::sync::Arc::new(
+			crate::apps::execution::repositories::mcp_connections::session_manager(&runtime.store),
+		);
+		let admitted = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async move |outside| {
+				aidash_application::registry::workbench::sandbox::admission::admit(
+					outside,
+					&aidash_application::registry::workbench::sandbox::admission::Admission {
+						repository: &repository,
+						models: &models,
+						plugin_sessions: Some(plugin_sessions),
+					},
+					id,
+					input,
+				)
+				.await
+			}),
 		)
 		.await?;
 		let session_id = admitted.session.id;
 		let repository = execution.repository.clone();
 		let message = admitted.job.input.message.clone();
+		let job = admitted.job;
 		if let Err(error) = permit.spawn(
 			session_id,
-			aidash_runtime::sandbox::complete(execution, session_id, admitted.job),
+			crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+				async move |outside| {
+					aidash_runtime::sandbox::complete(outside, execution, session_id, job).await
+				},
+			)),
 		) {
 			// No job was launched, so persist a known failure and release the admitted active slot.
 			aidash_application::registry::workbench::sandbox::execution::settle(

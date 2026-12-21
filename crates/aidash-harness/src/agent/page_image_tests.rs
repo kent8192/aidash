@@ -554,6 +554,7 @@ impl ExecutionAuthority for HarnessBackend {
 impl ModelProvider for HarnessBackend {
 	async fn infer(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		_: &dyn InferenceProgressSink,
 	) -> Result<ModelResponse> {
@@ -622,6 +623,7 @@ impl ExecutionEnvironment for HarnessBackend {
 	}
 	async fn context_source(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &Run,
 		_: &ContextSourceHandle,
 		_: Uuid,
@@ -743,10 +745,16 @@ async fn accepted_inference_persists_actual_page_image_and_deduplicates_replays(
 	push_page_read(&mut run.context, &p1);
 	let token = run.lease_owner.unwrap();
 
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 	let saved = backend.0.writes.lock().unwrap().last().unwrap().clone();
@@ -760,10 +768,16 @@ async fn accepted_inference_persists_actual_page_image_and_deduplicates_replays(
 		selected_media: vec![ModelMedia::PageImage(p2.clone())],
 		..Default::default()
 	});
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 
 	assert_eq!(run.context.accepted_page_images, vec![p1, p2]);
 }
@@ -777,10 +791,16 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p1);
 	*backend.0.media_outcome.lock().unwrap() = MediaOutcome::TextOnlyOmission;
 	let token = run.lease_owner.unwrap();
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// Replay on a text-only model emits MediaOmission::Unsupported text, not an image.
@@ -788,10 +808,16 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p1);
 	*backend.0.modalities.lock().unwrap() = vec!["text"];
 	let token = run.lease_owner.unwrap();
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 
 	// Limit eviction during replay leaves out older pages (`MediaOmission::Limit`): only delivered pages count.
@@ -801,10 +827,16 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	push_page_read(&mut run.context, &p2);
 	*backend.0.max_images_per_request.lock().unwrap() = Some(1);
 	let token = run.lease_owner.unwrap();
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p2]);
 
 	// Run-message catch-up defers selected media without recording; next turn delivers and records.
@@ -825,10 +857,16 @@ async fn text_only_omissions_and_unsupported_models_do_not_record_page_images() 
 	run.context.run_message_summary_seq = 1;
 	backend.0.inputs.lock().unwrap()[0].seq = 2;
 	let token = run.lease_owner.unwrap();
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert!(run.context.accepted_page_images.is_empty());
 }
 
@@ -838,10 +876,16 @@ async fn compaction_and_recovery_preserve_accepted_page_images() {
 	let (mut run, backend) = fixture_run(vec![ModelMedia::PageImage(p1.clone())]);
 	push_page_read(&mut run.context, &p1);
 	let token = run.lease_owner.unwrap();
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 
 	// Offload tool results and round-trip through RawRun-like JSON recovery.
@@ -870,17 +914,27 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 			reason: "temporary outage".into(),
 		}));
 	assert!(
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	assert!(run.context.accepted_page_images.is_empty());
 
-	Executor::new(&backend)
-		.advance(&mut run, token, &mut NoVisibility)
-		.await
-		.unwrap();
+	aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(run.context.accepted_page_images, vec![p1.clone()]);
 
 	// 2. Post-inference authority revocation (guard.resume fails).
@@ -889,10 +943,14 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	*backend.0.deny_resume.lock().unwrap() = true;
 	let token = run.lease_owner.unwrap();
 	assert!(
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	assert!(run.context.accepted_page_images.is_empty());
 
@@ -902,10 +960,14 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	*backend.0.deny_source_after_dispatch.lock().unwrap() = true;
 	let token = run.lease_owner.unwrap();
 	assert!(
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	assert!(run.context.accepted_page_images.is_empty());
 
@@ -915,10 +977,14 @@ async fn failed_inferences_authority_revocations_and_failed_saves_never_record_p
 	*backend.0.fail_save_event.lock().unwrap() = Some("model.completed");
 	let token = run.lease_owner.unwrap();
 	assert!(
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.is_err()
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| Executor::new(&backend)
+				.advance(outside, &mut run, token, &mut NoVisibility)
+				.await
+		))
+		.await
+		.is_err()
 	);
 	assert!(run.context.accepted_page_images.is_empty());
 	assert!(

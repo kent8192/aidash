@@ -135,8 +135,13 @@ impl OperationReconciliationRepository for Repository<'_> {
 			external_agent_transition: None,
 		}))
 	}
-	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()> {
+	async fn withdraw(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		snapshot: &Snapshot,
+	) -> Result<()> {
 		aidash_application::capabilities::withdrawal::withdraw(
+			outside,
 			&crate::bootstrap::operation_withdrawal_repository(
 				self.store,
 				aidash_application::tenancy::TenancyScope::tenant(&snapshot.tenant)?,

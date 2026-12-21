@@ -1704,6 +1704,7 @@ async fn admission_pins_local_tenant_id_and_reloads_state_without_environment_fa
 	impl aidash_application::provider_access::TokenIssuer for Issuer {
 		async fn mint(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			context: &Context,
 			row: &aidash_domain::provider_credentials::ProviderCredential,
 		) -> Result<aidash_application::provider_access::Access> {

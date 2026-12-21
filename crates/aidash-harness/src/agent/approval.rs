@@ -76,6 +76,7 @@ impl Executor<'_> {
 	/// Judge `approval` if the Run's approval Decider is to, and settle it.
 	pub(super) async fn judge_approval(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		token: Uuid,
 		guard: &dyn ExecutionAuthority,
@@ -122,8 +123,8 @@ impl Executor<'_> {
 		// checks the approval again: a person's decision meanwhile stands.
 		guard.suspend().await?;
 		let ruling = match &ports.recovery {
-			Some(recovery) => recovery.judge(&gate, &judgement).await,
-			None => gate.judge_approval(&judgement).await,
+			Some(recovery) => recovery.judge(outside, &gate, &judgement).await,
+			None => gate.judge_approval(outside, &judgement).await,
 		};
 		guard.resume().await?;
 		let ruling = ruling?;

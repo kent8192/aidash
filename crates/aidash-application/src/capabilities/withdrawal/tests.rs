@@ -79,6 +79,7 @@ impl OperationWithdrawalRepository for Repository {
 	}
 	async fn cancel_bound(
 		&self,
+		outside: &mut crate::OutsideTx,
 		operation: Uuid,
 		digest: &str,
 		instance: &str,
@@ -87,10 +88,15 @@ impl OperationWithdrawalRepository for Repository {
 		assert_eq!(digest, "immutable-intent");
 		assert_eq!(instance, "original-runner");
 		Ok(WriterStop::from_reply(
-			&self.cancel(operation, refusal).await?,
+			&self.cancel(outside, operation, refusal).await?,
 		))
 	}
-	async fn cancel(&self, operation: Uuid, refusal: Option<Value>) -> Result<Value> {
+	async fn cancel(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		operation: Uuid,
+		refusal: Option<Value>,
+	) -> Result<Value> {
 		assert_eq!(operation, Uuid::from_u128(1));
 		let pending = {
 			let mut state = self.0.lock().unwrap();
@@ -141,6 +147,26 @@ impl OperationWithdrawalScope for Scope {
 		Ok(())
 	}
 }
+async fn run_stop(repository: &Repository, area: Uuid, operation: Uuid) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| stop_captured_writer(outside, repository, area, operation).await,
+	))
+	.await
+}
+
+async fn withdraw(
+	repository: &dyn OperationWithdrawalRepository,
+	area: Uuid,
+	id: Uuid,
+) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::withdraw(outside, repository, area, id).await,
+	))
+	.await
+}
+
 #[rstest]
 #[case::prepared("prepared", true, false)]
 #[case::stopped("running", true, true)]
@@ -340,7 +366,7 @@ async fn captured_terminal_writer_preserves_saved_outcome(
 		state.snapshot.result = original.clone();
 		state.stopped = stopped;
 	}
-	stop_captured_writer(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
+	run_stop(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -363,7 +389,7 @@ async fn a_saved_terminal_stop_schedules_missing_output_ack_without_repeating_ca
 		state.snapshot.state = "uncertain".into();
 		state.snapshot.result = json!({"termination_confirmed":true,"stdout":"retained"});
 	}
-	stop_captured_writer(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
+	run_stop(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -430,7 +456,7 @@ async fn a_captured_pending_operation_ends_on_what_the_runner_proved(
 		state.snapshot.result = json!({"dispatch_pending":true});
 		state.reply = Some(reply);
 	}
-	stop_captured_writer(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
+	run_stop(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -477,7 +503,7 @@ async fn a_captured_pod_writer_is_stopped_through_the_pod(
 		state.snapshot.result = json!({"termination_confirmed":false});
 		state.stopped = stopped;
 	}
-	stop_captured_writer(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
+	run_stop(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -495,7 +521,7 @@ async fn a_captured_pod_writer_is_stopped_through_the_pod(
 #[tokio::test]
 async fn captured_writer_does_not_overwrite_a_concurrent_completion(repository: Repository) {
 	repository.0.lock().unwrap().settled_by_the_sweep = Some("completed");
-	stop_captured_writer(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
+	run_stop(&repository, Uuid::from_u128(2), Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();

@@ -42,8 +42,8 @@ pub trait SemanticRetrievalSession:
 	) -> Result<super::IndexImage> {
 		Err(crate::Error::Forbidden)
 	}
-	/// Check and reserve an image query embedding in this transaction; the
-	/// caller sends it after [`Self::leave`].
+	/// Check and reserve an image query embedding in the Read transaction; the
+	/// caller closes the Read scope and sends it with `&mut OutsideTx`.
 	async fn prepare_embed_image(
 		&mut self,
 		_thread: Uuid,
@@ -56,7 +56,8 @@ pub trait SemanticRetrievalSession:
 	/// A missing or retired point has the same empty digest as the old query.
 	async fn digest(&mut self, point: Uuid) -> Result<String>;
 	/// Check and reserve the query embedding under this authority; the caller
-	/// sends it after [`Self::leave`] and settles with the reply.
+	/// closes the Read scope, sends it with `&mut OutsideTx`, and opens a fresh
+	/// scope to recheck and deliver.
 	async fn prepare_embed(
 		&mut self,
 		thread: Uuid,
@@ -64,14 +65,18 @@ pub trait SemanticRetrievalSession:
 		text: &str,
 		run: Option<Uuid>,
 	) -> Result<Box<dyn super::embedding::PendingEmbedding>>;
-	/// Commit before the query embedding (ADR 0224). The index, entry and
-	/// source locks go with it; the caller reads them again after
-	/// [`Self::reenter`].
-	async fn leave(&mut self) -> Result<()> {
-		Ok(())
-	}
-	/// Come back after the embedding with the authority checked again.
-	async fn reenter(&mut self) -> Result<()> {
-		Ok(())
-	}
+}
+
+/// Opens fresh short-lived retrieval sessions for each Read / Verify phase,
+/// ensuring no database transaction spans the query embedding call (ADR 0234).
+pub trait SemanticRetrievalPhases: Send {
+	fn run<T: Send>(
+		&mut self,
+		outside: &mut crate::OutsideTx,
+		work: impl for<'s> FnOnce(
+			&'s mut dyn SemanticRetrievalSession,
+		) -> std::pin::Pin<
+			Box<dyn std::future::Future<Output = Result<T>> + Send + 's>,
+		> + Send,
+	) -> impl std::future::Future<Output = Result<T>> + Send;
 }

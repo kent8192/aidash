@@ -183,7 +183,7 @@ impl OperationReconciliationRepository for Repository {
 			pending: None,
 		}))
 	}
-	async fn withdraw(&self, snapshot: &Snapshot) -> Result<()> {
+	async fn withdraw(&self, _outside: &mut crate::OutsideTx, snapshot: &Snapshot) -> Result<()> {
 		assert_eq!(snapshot.id, Uuid::from_u128(1));
 		assert_eq!(snapshot.area_id, Uuid::from_u128(2));
 		self.call("withdraw")
@@ -204,7 +204,13 @@ impl OperationReconciliationRepository for Repository {
 }
 #[async_trait]
 impl RunnerTransport for Repository {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
 		assert_eq!(
 			self.0.lock().unwrap().scopes,
 			0,
@@ -385,7 +391,11 @@ impl OperationReconciliationScope for Scope {
 }
 
 async fn run(repository: &Repository) -> Result<()> {
-	drive(repository, repository, Uuid::from_u128(1)).await
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| drive(outside, repository, repository, Uuid::from_u128(1)).await,
+	))
+	.await
 }
 #[rstest]
 #[tokio::test]
@@ -1625,7 +1635,13 @@ async fn operation_changed_during_runner_call_skips_apply_for_next_pass(reposito
 	struct ConcurrentRunner(Repository);
 	#[async_trait]
 	impl RunnerTransport for ConcurrentRunner {
-		async fn request(&self, _method: &str, path: &str, _body: Option<&Value>) -> Result<Value> {
+		async fn request(
+			&self,
+			_outside: &mut crate::OutsideTx,
+			_method: &str,
+			path: &str,
+			_body: Option<&Value>,
+		) -> Result<Value> {
 			let mut trace = self.0.0.lock().unwrap();
 			assert_eq!(trace.scopes, 0);
 			trace.calls.push(format!("request:{path}"));
@@ -1638,11 +1654,18 @@ async fn operation_changed_during_runner_call_skips_apply_for_next_pass(reposito
 			Ok(json!({"status":"running","stdout":""}))
 		}
 	}
-	drive(
-		&repository,
-		&ConcurrentRunner(repository.clone()),
-		Uuid::from_u128(1),
-	)
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			drive(
+				outside,
+				&repository,
+				&ConcurrentRunner(repository.clone()),
+				Uuid::from_u128(1),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	let trace = repository.0.lock().unwrap();
@@ -1656,19 +1679,32 @@ async fn cancellation_during_health_prevents_dispatch(repository: Repository) {
 	struct CancelOnHealth(Repository);
 	#[async_trait]
 	impl RunnerTransport for CancelOnHealth {
-		async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+		async fn request(
+			&self,
+			outside: &mut crate::OutsideTx,
+			method: &str,
+			path: &str,
+			body: Option<&Value>,
+		) -> Result<Value> {
 			if path == "/v1/health" {
 				self.0.0.lock().unwrap().operation.state = "cancelling".into();
 			}
-			self.0.request(method, path, body).await
+			self.0.request(outside, method, path, body).await
 		}
 	}
 	repository.0.lock().unwrap().operation.result = json!({"dispatch_pending":true});
-	drive(
-		&repository,
-		&CancelOnHealth(repository.clone()),
-		Uuid::from_u128(1),
-	)
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			drive(
+				outside,
+				&repository,
+				&CancelOnHealth(repository.clone()),
+				Uuid::from_u128(1),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	let trace = repository.0.lock().unwrap();

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 pub(super) struct Call<'a> {
-	pub tool: &'a dyn ExecutionTool,
+	pub tool: Arc<dyn ExecutionTool>,
 	pub call: &'a aidash_domain::provider::ToolCall,
 	pub key: &'a str,
 	pub agent: &'a ExecutionAgent,
@@ -48,6 +48,7 @@ enum Input {
 impl Executor<'_> {
 	pub(super) async fn mcp_call(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		mut call: Call<'_>,
@@ -95,7 +96,15 @@ impl Executor<'_> {
 					.map(|(id, request)| (id.to_owned(), request.clone()))
 				{
 					match self
-						.mcp_input(run, token, &mut call, &mut checkpoint, &id, &request)
+						.mcp_input(
+							outside,
+							run,
+							token,
+							&mut call,
+							&mut checkpoint,
+							&id,
+							&request,
+						)
 						.await
 					{
 						Ok(Input::Ready(value)) => {
@@ -204,31 +213,39 @@ impl Executor<'_> {
 				let (sender, mut inputs) = mpsc::channel(1);
 				let state = run.clone();
 				let input_handler: Arc<dyn PluginInputs> = Arc::new(LiveInputs(sender));
-				let tool = call.tool;
+				let tool = Arc::clone(&call.tool);
 				// Freeze the payload of this send while live callbacks update
 				// the logical call's cumulative wait in the outer checkpoint.
 				let wire_checkpoint = checkpoint.clone();
-				let future = refusal_note::scoped(tool.mcp_round(
-					&state,
-					call.call.arguments.clone(),
-					&round_key,
-					Some(&wire_checkpoint),
-					Some(input_handler),
-				));
-				tokio::pin!(future);
+				let round_args = call.call.arguments.clone();
+				let round_key_owned = round_key.clone();
+				let mut future =
+					aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+						Box::pin(async move {
+							tool.mcp_round(
+								child,
+								&state,
+								round_args,
+								&round_key_owned,
+								Some(&wire_checkpoint),
+								Some(input_handler),
+							)
+							.await
+						})
+					});
 				let mut wire_remaining = std::time::Duration::from_secs(120);
 				let result = loop {
 					let wire_started = tokio::time::Instant::now();
 					tokio::select! {
-						result = &mut future => break result,
+						output = future.wait() => break (output.value, output.refusal_note),
 						_ = tokio::time::sleep(wire_remaining) => break (Err(Error::upstream(aidash_application::upstream::Service::Mcp, "call tool", "MCP request timed out")), None),
 						Some(input) = inputs.recv() => {
 							wire_remaining = wire_remaining.saturating_sub(wire_started.elapsed());
-							let answer = self.mcp_live_input(run, token, &mut call, &checkpoint, input.id, input.request).await;
+							let answer = self.mcp_live_input(outside, run, token, &mut call, &checkpoint, input.id, input.request).await;
 							if answer.as_ref().is_err_and(|error| !matches!(error, Error::Invalid(code) | Error::Domain(aidash_domain::Error::Invalid(code)) if code.starts_with("MCP_"))) {
 								let error = answer.expect_err("failed input");
 								let _ = input.reply.send(Err(Error::Invalid("MCP_INPUT_CLOSED".into())));
-								self.environment.close_plugin_sessions(run.id).await;
+								self.environment.close_plugin_sessions(outside, run.id).await;
 								return Err(error);
 							}
 							// A live callback checkpoints its own human wait while
@@ -244,7 +261,7 @@ impl Executor<'_> {
 					name: &call.call.name,
 					arguments: &call.call.arguments,
 					index: run.state.tool()?.cursor,
-					replay_safe: tool.replay_safe(),
+					replay_safe: call.tool.replay_safe(),
 				};
 				let result = match Self::tool_step_result(run, &round_key, delivered, result) {
 					Ok(Ok(result)) => {
@@ -260,7 +277,7 @@ impl Executor<'_> {
 							token,
 							super::connections::RefusedCall {
 								call: call.call,
-								tool: call.tool,
+								tool: call.tool.as_ref(),
 								guard: Some(call.guard),
 								key: &round_key,
 							},
@@ -367,6 +384,7 @@ impl Executor<'_> {
 
 	async fn mcp_live_input(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		call: &mut Call<'_>,
@@ -385,7 +403,7 @@ impl Executor<'_> {
 		let mut saved_wait = false;
 		loop {
 			let outcome = self
-				.mcp_input(run, token, call, &mut checkpoint, &id, &request)
+				.mcp_input(outside, run, token, call, &mut checkpoint, &id, &request)
 				.await;
 			let outcome = match outcome {
 				Ok(outcome) => outcome,
@@ -465,6 +483,7 @@ impl Executor<'_> {
 
 	async fn mcp_input(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &mut Run,
 		token: Uuid,
 		call: &mut Call<'_>,
@@ -551,7 +570,7 @@ impl Executor<'_> {
 						// Sampling admission persists the Run before provider I/O;
 						// the human wait has already ended at this point.
 						run.state.tool_mut()?.mcp = Some(checkpoint.clone());
-						self.mcp_sample(run, token, call, &input_key, sample, model)
+						self.mcp_sample(outside, run, token, call, &input_key, sample, model)
 							.await
 							.map(Input::Ready)
 					}
@@ -633,6 +652,7 @@ impl Executor<'_> {
 
 	async fn mcp_sample(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		token: Uuid,
 		call: &mut Call<'_>,
@@ -744,9 +764,33 @@ impl Executor<'_> {
 				Some(aidash_domain::model_call::Purpose::McpSampling),
 			)
 			.await;
+			let progress = Arc::new(progress);
+			let infer_provider = Arc::clone(&provider);
+			let infer_progress = Arc::clone(&progress);
+			let infer_request = request.clone();
+			let mut infer_retry = std::mem::take(&mut plan_retry);
+			let infer =
+				aidash_application::task_group::spawn_isolated_root(outside, move |child| {
+					Box::pin(async move {
+						let result = timings::model(infer_provider.infer_attempt(
+							child,
+							infer_request,
+							infer_progress.as_ref(),
+							&mut infer_retry,
+						))
+						.await
+						.and_then(aidash_application::model_calls::require_parsed_arguments);
+						(result, infer_retry)
+					})
+				});
 			let result = tokio::select! {
 				// Sampling has no turn in which the model could correct broken arguments (#1193).
-				result = timings::model(provider.infer_attempt(request, &progress, &mut plan_retry)) => result.and_then(aidash_application::model_calls::require_parsed_arguments),
+				output = infer.join() => {
+					output.apply_refusal_note();
+					let (result, retry) = output.value;
+					plan_retry = retry;
+					result
+				}
 				_ = self.environment.wait_for_inference_interruption(run.id, i64::MAX) => Err(Error::Invalid("MCP_SAMPLING_CANCELLED".into())),
 				error = wait_for_inference_refusal(call.guard) => Err(error),
 			};

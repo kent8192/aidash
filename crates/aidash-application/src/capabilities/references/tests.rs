@@ -12,7 +12,7 @@ impl ReferenceRepository for Receipts {
 	fn stage_text(&self) -> Result<Box<dyn StagedText>> {
 		unreachable!()
 	}
-	async fn verified_health(&self) -> Result<Value> {
+	async fn verified_health(&self, _outside: &mut crate::OutsideTx) -> Result<Value> {
 		unreachable!()
 	}
 	async fn snapshot(&self, _: Uuid) -> Result<Record> {
@@ -31,7 +31,13 @@ impl ReferenceRepository for Receipts {
 		self.acknowledged.lock().unwrap().push(id);
 		Ok(())
 	}
-	async fn request(&self, _: &str, _: &str, _: Option<Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &str,
+		_: &str,
+		_: Option<Value>,
+	) -> Result<Value> {
 		Ok(Value::Null)
 	}
 }
@@ -52,7 +58,12 @@ async fn a_receipt_that_cannot_be_read_does_not_hold_back_the_rest_of_the_batch(
 		acknowledged: Mutex::default(),
 	};
 	// Act
-	sweep(&repository, &mut Cursor::default()).await.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, &repository, &mut Cursor::default()).await,
+	))
+	.await
+	.unwrap();
 	// Assert
 	assert_eq!(*repository.acknowledged.lock().unwrap(), [readable]);
 }

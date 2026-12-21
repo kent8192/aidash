@@ -345,7 +345,11 @@ impl WorkerStep for Step {
 		self.guard = Some(guard);
 		Ok(())
 	}
-	async fn invoke(&mut self, token: Uuid) -> Result<()> {
+	async fn invoke(
+		&mut self,
+		outside: &mut aidash_application::OutsideTx,
+		token: Uuid,
+	) -> Result<()> {
 		if self.run.phase() == aidash_domain::RunPhase::ToolCall
 			&& self.run.is_local(self.federation.store.deployment.as_str())
 			&& let Some(tenant) = self.tenant.as_deref()
@@ -378,7 +382,7 @@ impl WorkerStep for Step {
 			tenant: self.tenant.as_deref(),
 		};
 		let result = aidash_harness::agent::Executor::new(&environment)
-			.advance(&mut self.run, token, &mut visibility)
+			.advance(outside, &mut self.run, token, &mut visibility)
 			.await;
 		self.offloaded = environment.take_offloaded();
 		result

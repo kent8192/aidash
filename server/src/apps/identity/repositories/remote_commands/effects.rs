@@ -701,10 +701,10 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 			.await
 			.map_err(Into::into)
 	}
-	async fn thread_search(&mut self, thread: Uuid, input: &Value) -> Result<Value> {
-		super::search::thread_search(self.access, &self.runtime.store, thread, input)
-			.await
-			.map_err(Into::into)
+	async fn thread_search(&mut self, _thread: Uuid, _input: &Value) -> Result<Value> {
+		Err(aidash_application::Error::Internal(
+			"remote thread_search must execute outside the command transaction (ADR 0234)".into(),
+		))
 	}
 	async fn memory_deletion_notices(&mut self, grant: Uuid) -> Result<Value> {
 		let result: NativeResult<Value> = async {
@@ -720,28 +720,15 @@ let created_by_grant: bool = { let query_bind_1 = grant; let query_bind_2 = chil
 	}
 	async fn memory_recall(
 		&mut self,
-		grant: Uuid,
-		admission: Uuid,
-		key: &str,
-		query: &aidash_domain::memory::RecallQuery,
-		reflect: bool,
+		_grant: Uuid,
+		_admission: Uuid,
+		_key: &str,
+		_query: &aidash_domain::memory::RecallQuery,
+		_reflect: bool,
 	) -> Result<Value> {
-		let result: NativeResult<Value> = async {
-			let mut lease = crate::semantic::service::Lease::Inherited(self.access);
-			lease.lists();
-			crate::apps::knowledge::services::remote_memory::tools::recall(
-				&self.runtime.store,
-				&mut lease,
-				grant,
-				admission,
-				key,
-				query.clone(),
-				reflect,
-			)
-			.await
-		}
-		.await;
-		result.map_err(Into::into)
+		Err(aidash_application::Error::Internal(
+			"remote memory_recall must execute outside the command transaction (ADR 0234)".into(),
+		))
 	}
 	async fn memory_mutate(
 		&mut self,

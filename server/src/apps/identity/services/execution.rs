@@ -657,30 +657,52 @@ impl WorkerAuthority {
 	}
 	pub(crate) async fn thread_search(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		input: Value,
 	) -> Result<Value> {
-		let mut access = self.access.write().await;
-		// A search leaves a Node that did not answer alone for a while, like the
-		// lists a person reads; the Run's other reads still ask it (#770, Q16).
-		let lists = std::mem::replace(&mut access.lists, true);
+		let mut outer = self.access.write().await;
+		let was_active = outer.tx.is_active();
+		if was_active {
+			outer.suspend().await?;
+		}
 		let result = async {
-			let mut result = Self::thread_search_in(&mut access, store, run, input.clone()).await?;
-			if let Some(matches) =
-				crate::apps::workspaces::repositories::team_search::search(&mut access, run, &input)
-					.await?
-			{
+			let mut access = access_for_run(store, &run.metadata(), true)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			// A search leaves a Node that did not answer alone for a while, like the
+			// lists a person reads; the Run's other reads still ask it (#770, Q16).
+			access.lists = true;
+			let saved = crate::semantic::native_memory::SavedLease::from_lease(
+				crate::semantic::service::Lease::Scoped(Box::new(access)),
+			)
+			.await?;
+			let mut result =
+				Self::thread_search_in(outside, &saved, store, run, input.clone()).await?;
+			let mut lease = saved.open(store, run.thread_id).await?;
+			let card_matches = crate::apps::workspaces::repositories::team_search::search(
+				lease.access().ok_or(Error::Forbidden)?,
+				run,
+				&input,
+			)
+			.await;
+			saved.drain(&mut lease);
+			if let Some(matches) = lease.finish(card_matches).await? {
 				result["card_matches"] = json!(matches);
 			}
 			Ok(result)
 		}
 		.await;
-		access.lists = lists;
-		result
+		if was_active {
+			restore_outer(&mut outer, store, run, result).await
+		} else {
+			result
+		}
 	}
 	async fn thread_search_in(
-		access: &mut Access,
+		outside: &mut aidash_application::OutsideTx,
+		saved: &crate::semantic::native_memory::SavedLease,
 		store: &Store,
 		run: &Run,
 		input: Value,
@@ -697,79 +719,91 @@ impl WorkerAuthority {
 		} else {
 			None
 		};
-		let mut lease = crate::semantic::service::Lease::Inherited(access);
-		lease.durable();
-		lease.thread(run.thread_id, "semantic.search").await?;
-		let reference = run
-			.context
-			.binding_snapshot
-			.as_deref()
-			.and_then(|snapshot| {
-				snapshot
-					.definitions
-					.iter()
-					.find(|entry| entry.identity == snapshot.agent)
-			})
-			.and_then(|entry| entry.definition.config.get("reference_embedding"))
-			.filter(|value| !value.is_null())
-			.map(|value| {
-				serde_json::from_value::<aidash_domain::registry::EntityRef>(value.clone())
-			})
-			.transpose()?;
-		if let Some(reference) = &reference {
-			aidash_application::generation::embedding::require_reference_policy(
-				&mut crate::bootstrap::generation_embedding_authority_scope(
-					lease.access().ok_or(Error::Forbidden)?,
-				),
-				store.deployment.as_str(),
-				reference,
-			)
-			.await?;
-		}
-		let index = crate::apps::knowledge::models::SemanticIndexe::locked(
-			&mut **lease.tx(),
-			run.thread_id,
-			false,
-		)
-		.await?;
-		let spec: Option<aidash_domain::semantic::indexing::IndexingSpec> = index
-			.map(|index| serde_json::from_value(index.spec))
-			.transpose()?;
+		let (reference, spec, search) = {
+			let mut lease = saved.open(store, run.thread_id).await?;
+			let read = async {
+				lease.durable();
+				lease.thread(run.thread_id, "semantic.search").await?;
+				let reference = run
+					.context
+					.binding_snapshot
+					.as_deref()
+					.and_then(|snapshot| {
+						snapshot
+							.definitions
+							.iter()
+							.find(|entry| entry.identity == snapshot.agent)
+					})
+					.and_then(|entry| entry.definition.config.get("reference_embedding"))
+					.filter(|value| !value.is_null())
+					.map(|value| {
+						serde_json::from_value::<aidash_domain::registry::EntityRef>(value.clone())
+					})
+					.transpose()?;
+				if let Some(reference) = &reference {
+					aidash_application::generation::embedding::require_reference_policy(
+						&mut crate::bootstrap::generation_embedding_authority_scope(
+							lease.access().ok_or(Error::Forbidden)?,
+						),
+						store.deployment.as_str(),
+						reference,
+					)
+					.await?;
+				}
+				let index = crate::apps::knowledge::models::SemanticIndexe::locked(
+					&mut **lease.tx(),
+					run.thread_id,
+					false,
+				)
+				.await?;
+				let spec: Option<aidash_domain::semantic::indexing::IndexingSpec> = index
+					.map(|index| serde_json::from_value(index.spec))
+					.transpose()?;
+				let limit = input["limit"].as_u64().map_or(5, |value| value as usize);
+				let max_tokens = input["max_tokens"]
+					.as_u64()
+					.map_or(4096, |value| value as usize);
+				if limit == 0 || limit > 20 || max_tokens == 0 || max_tokens > 32768 {
+					return Err(Error::Invalid("invalid semantic search limits".into()));
+				}
+				let search = crate::apps::knowledge::serializers::contracts::Search {
+					query: input["query"].as_str().unwrap_or_default().to_owned(),
+					attachment: attachment.clone(),
+					agent: None,
+					metadata: json!({}),
+					limit: input["limit"].as_u64().map_or_else(
+						|| spec.as_ref().map_or(5, |spec| spec.max_results.min(5)),
+						|value| {
+							spec.as_ref().map_or(value as usize, |spec| {
+								(value as usize).min(spec.max_results)
+							})
+						},
+					),
+					max_tokens: input["max_tokens"].as_u64().map_or_else(
+						|| spec.as_ref().map_or(4096, |spec| spec.max_result_tokens),
+						|value| {
+							spec.as_ref().map_or(value as usize, |spec| {
+								(value as usize).min(spec.max_result_tokens)
+							})
+						},
+					),
+				};
+				Ok((reference, spec, search))
+			}
+			.await;
+			saved.drain(&mut lease);
+			lease.finish(read).await?
+		};
 		let limit = input["limit"].as_u64().map_or(5, |value| value as usize);
 		let max_tokens = input["max_tokens"]
 			.as_u64()
 			.map_or(4096, |value| value as usize);
-		if limit == 0 || limit > 20 || max_tokens == 0 || max_tokens > 32768 {
-			return Err(Error::Invalid("invalid semantic search limits".into()));
-		}
-		let search = crate::apps::knowledge::serializers::contracts::Search {
-			query: input["query"].as_str().unwrap_or_default().to_owned(),
-
-			attachment: attachment.clone(),
-			agent: None,
-			metadata: json!({}),
-			limit: input["limit"].as_u64().map_or_else(
-				|| spec.as_ref().map_or(5, |spec| spec.max_results.min(5)),
-				|value| {
-					spec.as_ref().map_or(value as usize, |spec| {
-						(value as usize).min(spec.max_results)
-					})
-				},
-			),
-			max_tokens: input["max_tokens"].as_u64().map_or_else(
-				|| spec.as_ref().map_or(4096, |spec| spec.max_result_tokens),
-				|value| {
-					spec.as_ref().map_or(value as usize, |spec| {
-						(value as usize).min(spec.max_result_tokens)
-					})
-				},
-			),
-		};
 		let mut result = if spec.as_ref().is_some_and(|spec| spec.enabled) {
 			serde_json::to_value(
 				crate::semantic::service::search_in(
 					store,
-					&mut lease,
+					outside,
+					saved,
 					run.thread_id,
 					search,
 					Some(run.id),
@@ -786,55 +820,92 @@ impl WorkerAuthority {
 			// The same image query, read under the same rules as the Thread
 			// search, against this agent version's private Reference Documents.
 			let max_bytes = aidash_domain::semantic::indexing::default_max_image_bytes();
-			let read = async |lease: &mut crate::semantic::service::Lease<'_>| -> Result<
-				Option<aidash_application::ports::semantic::IndexImage>,
-			> {
-				let mut scope = crate::bootstrap::semantic_retrieval_scope(store, lease);
-				Ok(if let Some(attachment) = &attachment {
-					if !scope.attachment_seen(attachment).await? {
-						return Err(
-							aidash_application::semantic::retrieval::attachment_not_seen().into(),
-						);
+			let read =
+				async || -> Result<Option<aidash_application::ports::semantic::IndexImage>> {
+					let mut lease = saved.open(store, run.thread_id).await?;
+					let read = async {
+						let mut scope =
+							crate::bootstrap::semantic_retrieval_scope(store, &mut lease);
+						Ok(if let Some(attachment) = &attachment {
+							if !scope.attachment_seen(attachment).await? {
+								return Err(
+									aidash_application::semantic::retrieval::attachment_not_seen()
+										.into(),
+								);
+							}
+							Some(
+								scope
+									.query_attachment(run.thread_id, attachment, max_bytes)
+									.await?,
+							)
+						} else {
+							None
+						})
 					}
-					Some(
-						scope
-							.query_attachment(run.thread_id, attachment, max_bytes)
-							.await?,
+					.await;
+					saved.drain(&mut lease);
+					lease.finish(read).await
+				};
+			let content = read().await?;
+			let prepared = {
+				let mut lease = saved.open(store, run.thread_id).await?;
+				let prepare = async {
+					let access = lease.access().ok_or(Error::Forbidden)?;
+					let query = if let Some(content) = &content {
+						aidash_domain::semantic::EmbeddingInput::Image {
+							media_type: &content.media_type,
+							bytes: &content.bytes,
+						}
+					} else {
+						aidash_domain::semantic::EmbeddingInput::Text(
+							input["query"].as_str().unwrap_or_default(),
+						)
+					};
+					crate::apps::registry::services::knowledge::prepare_reference_image_context(
+						access, store, run, query,
 					)
-				} else {
-					None
-				})
-			};
-			let reference = if let Some(content) = read(&mut lease).await? {
-				let found = crate::apps::registry::services::knowledge::reference_image_context(
-					lease.access().ok_or(Error::Forbidden)?,
-					store,
-					run,
-					aidash_domain::semantic::EmbeddingInput::Image {
-						media_type: &content.media_type,
-						bytes: &content.bytes,
-					},
-					limit,
-				)
-				.await?;
-				let current = read(&mut lease).await?.ok_or(Error::Forbidden)?;
-				if current.media_type != content.media_type || current.bytes != content.bytes {
-					return Err(Error::Conflict(
-						"image query changed during retrieval".into(),
-					));
+					.await
 				}
-				found
+				.await;
+				saved.drain(&mut lease);
+				lease.finish(prepare).await?
+			};
+			let reference = if let Some(prepared) = prepared {
+				let (config, collections, vector) =
+					crate::apps::registry::services::knowledge::embed_reference_image_context(
+						outside, prepared,
+					)
+					.await?;
+				let finished = {
+					let mut lease = saved.open(store, run.thread_id).await?;
+					let finish = async {
+						let access = lease.access().ok_or(Error::Forbidden)?;
+						crate::apps::registry::services::knowledge::finish_reference_image_context(
+							access,
+							store,
+							run,
+							&config,
+							collections,
+							vector,
+							limit,
+						)
+						.await
+					}
+					.await;
+					saved.drain(&mut lease);
+					lease.finish(finish).await?
+				};
+				if let Some(content) = &content {
+					let current = read().await?.ok_or(Error::Forbidden)?;
+					if current.media_type != content.media_type || current.bytes != content.bytes {
+						return Err(Error::Conflict(
+							"image query changed during retrieval".into(),
+						));
+					}
+				}
+				finished
 			} else {
-				crate::apps::registry::services::knowledge::reference_image_context(
-					lease.access().ok_or(Error::Forbidden)?,
-					store,
-					run,
-					aidash_domain::semantic::EmbeddingInput::Text(
-						input["query"].as_str().unwrap_or_default(),
-					),
-					limit,
-				)
-				.await?
+				None
 			};
 			append_reference_matches(
 				&mut result,
@@ -994,6 +1065,7 @@ impl WorkerAuthority {
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn message_files_to_home(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		home: &Home,
@@ -1018,7 +1090,7 @@ impl WorkerAuthority {
 			paths,
 			descriptions
 		]));
-		let snapshots = {
+		let pod = {
 			let outer = self.access.read().await;
 			let mut access = Access::under_lease(&outer).await?;
 			let result: Result<_> = async {
@@ -1027,13 +1099,12 @@ impl WorkerAuthority {
 					run.thread_id,
 				)
 				.await?;
-				aidash_application::capabilities::files::snapshot_message_files_once(
+				aidash_application::capabilities::files::prepare_message_files_once(
 					&mut crate::bootstrap::file_scope(Some(store), &mut access, Some(run)),
 					&run.metadata(),
 					receipt_key,
 					&receipt_digest,
 					false,
-					paths,
 				)
 				.await
 				.map_err(Into::into)
@@ -1042,9 +1113,12 @@ impl WorkerAuthority {
 			access.finish(result).await?
 		};
 		// A cached receipt means the message was already sent.
-		let Some(snapshots) = snapshots else {
+		let Some(pod) = pod else {
 			return Ok(None);
 		};
+		let snapshots =
+			aidash_application::capabilities::files::snapshot_message_files(outside, pod, paths)
+				.await?;
 		if let Some((file, _)) = snapshots.files.iter().find(|(file, _)| {
 			file.media_type.starts_with("image/") && !descriptions.contains_key(&file.path)
 		}) {
@@ -1083,6 +1157,7 @@ impl WorkerAuthority {
 	}
 	pub(crate) async fn message_with_files(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		key: &str,
@@ -1104,18 +1179,21 @@ impl WorkerAuthority {
 		};
 		// Admitted, streamed with no transaction open, then admitted again on
 		// the Run as it is now (#1168).
-		message_files::three_phases(&mut message_files::Local {
-			worker: self,
-			store,
-			run,
-			key,
-			content,
-			paths,
-			descriptions,
-			receipt_key,
-			receipt_digest,
-			agent: run.executor_subject(store.deployment.as_str()),
-		})
+		message_files::three_phases(
+			outside,
+			&mut message_files::Local {
+				worker: self,
+				store,
+				run,
+				key,
+				content,
+				paths,
+				descriptions,
+				receipt_key,
+				receipt_digest,
+				agent: run.executor_subject(store.deployment.as_str()),
+			},
+		)
 		.await
 	}
 	pub(crate) async fn copy_thread_attachment(
@@ -1326,6 +1404,7 @@ impl WorkerAuthority {
 	/// loads its Working Area with a shared row lock so batched reads overlap.
 	pub async fn core_tool(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		name: &str,
@@ -1354,7 +1433,10 @@ impl WorkerAuthority {
 		}
 		use crate::capabilities::service::Invocation;
 		if aidash_domain::tool::concurrency::pod_file_call(name, &input) {
-			return match self.pod_file_tool(store, run, name, input, key).await {
+			return match self
+				.pod_file_tool(outside, store, run, name, input, key)
+				.await
+			{
 				Ok(result) => Ok(result),
 				Err(Error::Forbidden) => blocked(
 					key,
@@ -1391,7 +1473,7 @@ impl WorkerAuthority {
 							store,
 							run,
 							|| Error::Forbidden,
-							async { plan.execute(store).await.map_err(Into::into) },
+							async { plan.execute(store, outside).await.map_err(Into::into) },
 						)
 						.await?;
 					Self::remember_file_catalog(&mut outer, run, Some(name)).await?;
@@ -1462,10 +1544,12 @@ impl WorkerAuthority {
 
 	pub(crate) async fn web_request(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		input: Value,
 	) -> Result<Value> {
+		outside.assert_current_task("WorkerAuthority::web_request");
 		use crate::apps::execution::repositories::scope_egress::post_web_traffic;
 		use crate::apps::identity::repositories::{budgets, catalog_approvals};
 		use aidash_application::egress::Direction;
@@ -1528,6 +1612,7 @@ impl WorkerAuthority {
 		let tenant_name = tenant.as_str();
 		let run_id = run.id;
 		let mut response = aidash_integrations::web_request::send(
+			outside,
 			&arguments.method,
 			&arguments.url,
 			arguments.body,
@@ -1578,6 +1663,7 @@ impl WorkerAuthority {
 			Ok(())
 		}
 		.await;
+		drop(response);
 		if bytes > charged {
 			post_web_traffic(store, &tenant, run.id, Direction::Received, charged, bytes).await?;
 		}
@@ -1777,12 +1863,14 @@ impl WorkerAuthority {
 
 	pub(crate) async fn external_agent(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		name: &str,
 		input: Value,
 		key: &str,
 	) -> Result<Value> {
+		outside.assert_current_task("WorkerAuthority::external_agent");
 		use aidash_domain::external_agent::{POLL, TOOL};
 		if !run.is_local(store.deployment.as_str()) || !matches!(name, TOOL | POLL) {
 			return Err(Error::Forbidden);
@@ -1851,6 +1939,7 @@ impl WorkerAuthority {
 
 	pub(crate) fn drive_tool<'a>(
 		&'a self,
+		outside: &'a mut aidash_application::OutsideTx,
 		store: &'a Store,
 		run: &'a Run,
 		name: &'a str,
@@ -1867,7 +1956,50 @@ impl WorkerAuthority {
 				self.refresh_pod_file_authority(&mut outer, store, run)
 					.await?;
 			}
-			let result = if name == "file_read" && input["representation"] == "page_image" {
+			let result = if name == "drive_search" {
+				use crate::apps::drives::index::{SearchPlan, finish_search, prepare_search};
+				async {
+					let input = serde_json::from_value(input)?;
+					let mut access = Access::under_lease(&outer).await?;
+					let prepared = prepare_search(store, &mut access, run, input).await;
+					let (query, node, limit, key_name, embedding, call) =
+						match access.finish(prepared).await? {
+							SearchPlan::Ready(value) => return Ok(value),
+							SearchPlan::Embed {
+								query,
+								node,
+								limit,
+								key,
+								embedding,
+								call,
+							} => (query, node, limit, key, embedding, call),
+						};
+					let (vector, _visibility) = self
+						.without_pod_file_authority(
+							&mut outer,
+							store,
+							run,
+							|| Error::Forbidden,
+							async { Ok(call.embed(outside).await.map_err(Error::from)) },
+						)
+						.await?;
+					let mut access = Access::under_lease(&outer).await?;
+					let finished = finish_search(
+						store,
+						&mut access,
+						run,
+						node.as_deref(),
+						&query,
+						limit,
+						&key_name,
+						&embedding,
+						vector,
+					)
+					.await;
+					access.finish(finished).await
+				}
+				.await
+			} else if name == "file_read" && input["representation"] == "page_image" {
 				use crate::apps::drives::tools::{Read, read};
 				// An absent file, a rejected request or a cache hit uses the
 				// uninterrupted step lease. Only the private draw needs a gap.
@@ -1887,7 +2019,7 @@ impl WorkerAuthority {
 							store,
 							run,
 							|| Error::Forbidden,
-							async { plan.execute(store).await.map_err(Into::into) },
+							async { plan.execute(store, outside).await.map_err(Into::into) },
 						)
 						.await?;
 					Self::remember_file_catalog(&mut outer, run, Some(name)).await?;
@@ -2040,6 +2172,7 @@ impl WorkerAuthority {
 
 	async fn pod_file_tool(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		name: &str,
@@ -2078,7 +2211,7 @@ impl WorkerAuthority {
 					store,
 					run,
 					|| scratch_policy_changed(run.id, name).into(),
-					request.execute(&metadata),
+					request.execute(outside, &metadata),
 				)
 				.await?;
 			Self::remember_file_catalog(&mut outer, run, Some(name)).await?;
@@ -2630,6 +2763,7 @@ impl WorkerAuthority {
 	}
 	pub async fn memory_recall(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		key: &str,
@@ -2650,15 +2784,13 @@ impl WorkerAuthority {
 			memory_run_check(&mut access, &run.metadata()).await?;
 			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
 			lease.lists();
-			let result = crate::semantic::native_memory::run_recall(
-				store, &mut lease, run, key, query, reflect,
+			let saved = crate::semantic::native_memory::SavedLease::from_lease(lease).await?;
+			let outcome = crate::semantic::native_memory::run_recall(
+				store, outside, &saved, run, key, query, reflect,
 			)
-			.await;
-			let left_out = lease.take_unconfirmed().into_entries();
-			lease
-				.finish(result)
-				.await
-				.map(|outcome| (outcome, left_out))
+			.await?;
+			let left_out = saved.take_unconfirmed().into_entries();
+			Ok((outcome, left_out))
 		}
 		.await;
 		restore_outer(&mut outer, store, run, result).await
@@ -2666,6 +2798,7 @@ impl WorkerAuthority {
 
 	pub async fn memory_query(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		key: &str,
@@ -2686,15 +2819,13 @@ impl WorkerAuthority {
 			memory_run_check(&mut access, &run.metadata()).await?;
 			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
 			lease.lists();
-			let result = crate::semantic::native_memory::run_source_query(
-				store, &mut lease, run, key, query, mode,
+			let saved = crate::semantic::native_memory::SavedLease::from_lease(lease).await?;
+			let outcome = crate::semantic::native_memory::run_source_query(
+				store, outside, &saved, run, key, query, mode,
 			)
-			.await;
-			let left_out = lease.take_unconfirmed().into_entries();
-			lease
-				.finish(result)
-				.await
-				.map(|outcome| (outcome, left_out))
+			.await?;
+			let left_out = saved.take_unconfirmed().into_entries();
+			Ok((outcome, left_out))
 		}
 		.await;
 		restore_outer(&mut outer, store, run, result).await
@@ -2749,6 +2880,7 @@ impl WorkerAuthority {
 
 	pub async fn memory_start_recall(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		query: aidash_domain::memory::RecallQuery,
@@ -2762,11 +2894,10 @@ impl WorkerAuthority {
 				.await?
 				.ok_or(Error::Forbidden)?;
 			memory_run_check(&mut access, &run.metadata()).await?;
-			let mut lease = crate::semantic::service::Lease::Scoped(Box::new(access));
-			let result =
-				crate::semantic::native_memory::run_start_recall(store, &mut lease, run, query)
-					.await;
-			lease.finish(result).await
+			let lease = crate::semantic::service::Lease::Scoped(Box::new(access));
+			let saved = crate::semantic::native_memory::SavedLease::from_lease(lease).await?;
+			crate::semantic::native_memory::run_start_recall(store, outside, &saved, run, query)
+				.await
 		}
 		.await;
 		restore_outer(&mut outer, store, run, result).await
@@ -3883,6 +4014,7 @@ impl Guard {
 	}
 	pub async fn semantic_context(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		task: &Task,
 		inputs: &[(crate::semantic::remote::InputRead, String)],
@@ -3912,6 +4044,7 @@ impl Guard {
 				aidash_domain::context::source::MAX_SOURCE_BYTES,
 			)?;
 			let semantic = aidash_application::execution::semantic_context::retrieve_with_query(
+				outside,
 				&crate::bootstrap::run_semantic_repository(
 					store,
 					self.remote.as_ref(),
@@ -3937,26 +4070,34 @@ impl Guard {
 			let reserved =
 				serde_json::to_vec(&serde_json::json!({"thread":semantic,"memory":null}))?.len();
 			let available = budget.saturating_sub(reserved);
-			let mut access = self.access.write().await;
-			let memory = crate::semantic::services::memory_context::retrieve(
-				store,
-				&mut crate::semantic::service::Lease::Inherited(&mut access),
-				&self.run,
-				task,
-				inputs,
-				available,
-				agent,
-				key,
-			)
-			.await?;
-			crate::semantic::services::memory_context::complete(
-				&mut crate::semantic::service::Lease::Inherited(&mut access),
-				&self.run,
-				semantic,
-				memory,
-				budget,
-			)
-			.await
+			let mut outer = self.access.write().await;
+			let was_active = outer.tx.is_active();
+			if was_active {
+				outer.suspend().await?;
+			}
+			let recalled = async {
+				let access = access_for_run(store, &self.run.metadata(), true)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				let lease = crate::semantic::service::Lease::Scoped(Box::new(access));
+				let saved = crate::semantic::native_memory::SavedLease::from_lease(lease).await?;
+				let memory = crate::semantic::services::memory_context::retrieve(
+					store, outside, &saved, &self.run, task, inputs, available, agent, key,
+				)
+				.await?;
+				let mut lease = saved.open(store, self.run.thread_id).await?;
+				let completed = crate::semantic::services::memory_context::complete(
+					&mut lease, &self.run, semantic, memory, budget,
+				)
+				.await;
+				lease.finish(completed).await
+			}
+			.await;
+			if was_active {
+				restore_outer(&mut outer, store, &self.run, recalled).await
+			} else {
+				recalled
+			}
 		}
 		.await;
 		aidash_application::ports::execution::SemanticContextRead {
@@ -3968,6 +4109,7 @@ impl Guard {
 	}
 	pub(crate) async fn reference_image_context(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		query: &str,
 	) -> Result<Option<Value>> {
@@ -3976,15 +4118,38 @@ impl Guard {
 				"reference images are private to their owning node".into(),
 			));
 		}
-		let mut access = self.access.write().await;
-		crate::apps::registry::services::knowledge::reference_image_context(
+		let mut outer = self.access.write().await;
+		let prepared = {
+			let mut access = Access::under_lease(&outer).await?;
+			let p = crate::apps::registry::services::knowledge::prepare_reference_image_context(
+				&mut access,
+				store,
+				&self.run,
+				aidash_domain::semantic::EmbeddingInput::Text(query),
+			)
+			.await;
+			access.finish(p).await?
+		};
+		let Some(prepared) = prepared else {
+			return Ok(None);
+		};
+		let ((config, collections, vector), _visibility) = self
+			.without_pod_file_authority(&mut outer, store, &self.run, || Error::Forbidden, async {
+				prepared.embed(outside).await
+			})
+			.await?;
+		let mut access = Access::under_lease(&outer).await?;
+		let finished = crate::apps::registry::services::knowledge::finish_reference_image_context(
 			&mut access,
 			store,
 			&self.run,
-			aidash_domain::semantic::EmbeddingInput::Text(query),
+			&config,
+			collections,
+			vector,
 			8,
 		)
-		.await
+		.await;
+		access.finish(finished).await
 	}
 	pub(crate) async fn recheck_source_observation(
 		&self,
@@ -4482,18 +4647,20 @@ impl WorkerAuthority {
 
 	pub(crate) async fn completion_attachments(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		home: &Home,
 		message: Uuid,
 		paths: &[String],
 	) -> Result<Vec<Uuid>> {
-		self.completion_attachments_for(store, run, Some(home), message, paths)
+		self.completion_attachments_for(outside, store, run, Some(home), message, paths)
 			.await
 	}
 
 	async fn completion_attachments_for(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		store: &Store,
 		run: &Run,
 		home: Option<&Home>,
@@ -4540,7 +4707,7 @@ impl WorkerAuthority {
 			.ok_or_else(|| Error::Conflict("Scratch Space Execution Pod is unavailable".into()))?;
 		let ((staged, uploads), _visibility) = self
 			.without_pod_file_authority(&mut outer, store, run, || Error::Forbidden, async {
-				deliverables::stage_attachments(store, &tenant, &pod, message, paths)
+				deliverables::stage_attachments(store, outside, &tenant, &pod, message, paths)
 					.await
 					.map_err(Into::into)
 			})

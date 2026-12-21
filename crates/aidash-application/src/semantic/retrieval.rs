@@ -1,7 +1,10 @@
 //! Deliver semantic candidates only after both initial and current source authority.
 use crate::{
 	Error, Result,
-	ports::{VectorIndex, semantic::retrieval::SemanticRetrievalSession},
+	ports::{
+		VectorIndex,
+		semantic::retrieval::{SemanticRetrievalPhases, SemanticRetrievalSession},
+	},
 };
 pub use aidash_domain::semantic::retrieval::result_tokens;
 use aidash_domain::{
@@ -313,27 +316,27 @@ pub async fn finish(
 	vector: &[f32],
 	strict: bool,
 ) -> Result<SearchResult> {
-	let PreparedSearch {
-		index,
-		spec,
-		allowed,
-		mut result,
-		limit,
-		max_tokens,
-		incomplete: _,
-	} = prepared;
-	let thread = index.thread_id;
+	let points = query_points(backend, &prepared, vector, strict).await?;
+	finish_with_points(scope, prepared, points, strict).await
+}
+
+async fn query_points(
+	backend: &dyn VectorIndex,
+	prepared: &PreparedSearch,
+	vector: &[f32],
+	strict: bool,
+) -> Result<Vec<aidash_domain::semantic::Point>> {
 	let points = backend
 		.query(
-			&spec.vector,
-			&index.collection,
+			&prepared.spec.vector,
+			&prepared.index.collection,
 			vector,
 			VectorFilter {
-				allowed: &allowed.keys().copied().collect::<Vec<_>>(),
-				thread,
-				tenant: &index.tenant,
+				allowed: &prepared.allowed.keys().copied().collect::<Vec<_>>(),
+				thread: prepared.index.thread_id,
+				tenant: &prepared.index.tenant,
 			},
-			limit,
+			prepared.limit,
 		)
 		.await
 		.map_err(|error| {
@@ -343,9 +346,28 @@ pub async fn finish(
 				vector_outage(error)
 			}
 		})?;
-	if strict && !allowed.is_empty() && points.is_empty() {
+	if strict && !prepared.allowed.is_empty() && points.is_empty() {
 		return Err(Error::SemanticUnavailable);
 	}
+	Ok(points)
+}
+
+async fn finish_with_points(
+	scope: &mut dyn SemanticRetrievalSession,
+	prepared: PreparedSearch,
+	points: Vec<aidash_domain::semantic::Point>,
+	strict: bool,
+) -> Result<SearchResult> {
+	let PreparedSearch {
+		index,
+		spec: _,
+		allowed,
+		mut result,
+		limit: _,
+		max_tokens,
+		incomplete: _,
+	} = prepared;
+	let thread = index.thread_id;
 	let mut seen = std::collections::BTreeSet::new();
 	for point in points {
 		let Some((entry, content)) = allowed.get(&point.id) else {
@@ -445,14 +467,15 @@ fn refit(result: &mut SearchResult, max_tokens: usize) -> Result<()> {
 	}
 }
 pub async fn search(
-	scope: &mut dyn SemanticRetrievalSession,
+	outside: &mut crate::OutsideTx,
+	phases: &mut impl SemanticRetrievalPhases,
 	vector: &dyn VectorIndex,
 	thread: Uuid,
 	input: &Search,
 	run: Option<Uuid>,
 	controls: Option<&AgentConfig>,
 ) -> Result<SearchResult> {
-	match search_or_outage(scope, vector, thread, input, run, controls, false).await? {
+	match search_or_outage(outside, phases, vector, thread, input, run, controls, false).await? {
 		Retrieval::Found(result) => Ok(result),
 		Retrieval::Incomplete(_) => Err(Error::RemoteSemantic(Failure::Unavailable)),
 		Retrieval::Outage(cause) => Err(unavailable(cause)),
@@ -476,11 +499,20 @@ enum Retrieval {
 	Outage(OutageCause),
 }
 
+enum SearchPhase {
+	Done(Retrieval),
+	CheckPoints {
+		prepared: PreparedSearch,
+		query_image: Option<crate::ports::semantic::IndexImage>,
+	},
+}
+
 /// Search, returning an outage that waiting can fix as its cause instead of an
-/// error (ADR 0059). Missing vector points are an `IndexRepair` error: the
-/// index needs repair, so they never degrade and never wait.
+/// error (ADR 0059). Runs Read -> Vector/Embedding I/O (`&mut OutsideTx`) ->
+/// Verify outside both database transactions (ADR 0234).
 async fn search_or_outage(
-	scope: &mut dyn SemanticRetrievalSession,
+	outside: &mut crate::OutsideTx,
+	phases: &mut impl SemanticRetrievalPhases,
 	vector: &dyn VectorIndex,
 	thread: Uuid,
 	input: &Search,
@@ -489,63 +521,119 @@ async fn search_or_outage(
 	partial: bool,
 ) -> Result<Retrieval> {
 	let outage = |error: &Error| matches!(error, Error::RemoteSemantic(Failure::Unavailable));
-	// An attachment is a query only once this Run selected it for its own
-	// inference; anything else would disclose an image it never opened (#622
-	// decision 4). Check before any read of the bytes.
-	if let Some(attachment) = &input.attachment {
-		if run != Some(attachment.run_id) {
-			return Err(Error::Forbidden);
+	let changed_error = |controls: Option<&AgentConfig>| {
+		if controls.is_some() {
+			Error::RemoteSemantic(Failure::Unavailable)
+		} else {
+			Error::Conflict("semantic index changed during the query embedding; retry".into())
 		}
-		if !scope.attachment_seen(attachment).await? {
-			return Err(attachment_not_seen());
-		}
-	}
-	let prepared = prepare_reads(scope, thread, input, controls, partial).await?;
-	let found = if prepared.incomplete {
-		Retrieval::Incomplete
-	} else {
-		Retrieval::Found
 	};
-	let query_image = if let Some(attachment) = &input.attachment {
-		let content = scope
-			.query_attachment(thread, attachment, prepared.spec.max_image_bytes)
-			.await?;
-		content.input().validate(&prepared.spec.embedding)?;
-		Some(content)
-	} else {
-		None
+	let input_cloned = input.clone();
+	let controls_owned = controls.cloned();
+	// Phase 1a: read authorized candidates and optional query image.
+	let phase = phases
+		.run(outside, move |scope| {
+			let input = input_cloned.clone();
+			let controls = controls_owned.clone();
+			Box::pin(async move {
+				if let Some(attachment) = &input.attachment {
+					if run != Some(attachment.run_id) {
+						return Err(Error::Forbidden);
+					}
+					if !scope.attachment_seen(attachment).await? {
+						return Err(attachment_not_seen());
+					}
+				}
+				let prepared =
+					prepare_reads(scope, thread, &input, controls.as_ref(), partial).await?;
+				let found = if prepared.incomplete {
+					Retrieval::Incomplete
+				} else {
+					Retrieval::Found
+				};
+				let query_image = if let Some(attachment) = &input.attachment {
+					let content = scope
+						.query_attachment(thread, attachment, prepared.spec.max_image_bytes)
+						.await?;
+					content.input().validate(&prepared.spec.embedding)?;
+					Some(content)
+				} else {
+					None
+				};
+				if prepared.allowed.is_empty() {
+					return Ok(SearchPhase::Done(found(prepared.result)));
+				}
+				Ok(SearchPhase::CheckPoints {
+					prepared,
+					query_image,
+				})
+			})
+		})
+		.await?;
+	let (prepared, query_image) = match phase {
+		SearchPhase::Done(retrieval) => return Ok(retrieval),
+		SearchPhase::CheckPoints {
+			prepared,
+			query_image,
+		} => (prepared, query_image),
 	};
-	if prepared.allowed.is_empty() {
-		return Ok(found(prepared.result));
-	}
+	// Outside any DB transaction: check vector store points before reserving an embedding.
 	match prepared.points_present(vector).await {
 		Ok(true) => {}
 		Ok(false) => return Err(Error::RemoteSemantic(Failure::IndexRepair)),
 		Err(error) if outage(&error) => return Ok(Retrieval::Outage(OutageCause::VectorBackend)),
 		Err(error) => return Err(error),
 	}
-	let pending = if let Some(image) = &query_image {
-		scope
-			.prepare_embed_image(thread, &prepared.spec.embedding, image, run)
-			.await
-	} else {
-		scope
-			.prepare_embed(thread, &prepared.spec.embedding, &input.query, run)
-			.await
+	let before_revision = prepared.index.revision;
+	let before_embedding = prepared.spec.embedding.clone();
+	let query_image_meta = query_image
+		.as_ref()
+		.map(|image| (image.media_type.clone(), image.bytes.clone()));
+	// Phase 1b: verify generation is unchanged and reserve the query embedding.
+	let input_cloned = input.clone();
+	let controls_owned = controls.cloned();
+	let before_embedding_for_reserve = before_embedding.clone();
+	let pending = phases
+		.run(outside, move |scope| {
+			let input = input_cloned.clone();
+			let controls = controls_owned.clone();
+			let before_embedding = before_embedding_for_reserve.clone();
+			Box::pin(async move {
+				let prepared =
+					prepare_reads(scope, thread, &input, controls.as_ref(), partial).await?;
+				if prepared.index.revision != before_revision
+					|| prepared.spec.embedding != before_embedding
+				{
+					return Err(changed_error(controls.as_ref()));
+				}
+				let pending = if let Some(image) = &query_image {
+					scope
+						.prepare_embed_image(thread, &prepared.spec.embedding, image, run)
+						.await
+				} else {
+					scope
+						.prepare_embed(thread, &prepared.spec.embedding, &input.query, run)
+						.await
+				};
+				match pending {
+					Ok(pending) => Ok(Ok(pending)),
+					Err(error) if outage(&error) => {
+						Ok(Err(Retrieval::Outage(OutageCause::EmbeddingProvider)))
+					}
+					Err(Error::RemoteSemantic(Failure::DataProtection)) => {
+						Ok(Err(Retrieval::Outage(OutageCause::DataProtection)))
+					}
+					Err(error) => Err(error),
+				}
+			})
+		})
+		.await?;
+	let pending = match pending {
+		Ok(pending) => pending,
+		Err(retrieval) => return Ok(retrieval),
 	};
-	// The query embedding runs with no transaction open (ADR 0224). Only the
-	// vector crosses the gap: the index, its candidates and their sources
-	// are read again afterwards, and delivery checks each match once more.
-	let embedding = match pending {
-		Ok(pending) => {
-			scope.leave().await?;
-			let embedding = pending.embed().await;
-			scope.reenter().await?;
-			embedding
-		}
-		Err(error) => Err(error),
-	};
-	let embedding = match embedding {
+	// Phase 2: query embedding runs outside both transactions (ADR 0234).
+	let embedding = match pending.embed(outside).await {
 		Err(error) if outage(&error) => {
 			return Ok(Retrieval::Outage(OutageCause::EmbeddingProvider));
 		}
@@ -554,46 +642,82 @@ async fn search_or_outage(
 		}
 		embedding => embedding?,
 	};
-	let before = prepared;
-	let prepared = prepare_reads(scope, thread, input, controls, partial).await?;
-	if prepared.index.revision != before.index.revision
-		|| prepared.spec.embedding != before.spec.embedding
-	{
-		// The index switched while the query was embedded: the vector belongs
-		// to the old generation. A Run waits and retries; a caller retries.
-		if controls.is_some() {
-			return Err(Error::RemoteSemantic(Failure::Unavailable));
-		}
-		return Err(Error::Conflict(
-			"semantic index changed during the query embedding; retry".into(),
-		));
-	}
-	let found = if prepared.incomplete {
-		Retrieval::Incomplete
-	} else {
-		Retrieval::Found
-	};
-	if prepared.allowed.is_empty() {
-		return Ok(found(prepared.result));
-	}
-	let max_image_bytes = prepared.spec.max_image_bytes;
-	match finish(vector, scope, prepared, &embedding, false).await {
-		Err(error) if outage(&error) => Ok(Retrieval::Outage(OutageCause::VectorBackend)),
-		Err(error) => Err(error),
-		Ok(result) => {
-			if let (Some(original), Some(attachment)) = (&query_image, &input.attachment) {
-				let current = scope
-					.query_attachment(thread, attachment, max_image_bytes)
-					.await?;
-				if current.media_type != original.media_type || current.bytes != original.bytes {
-					return Err(Error::Conflict(
-						"image query changed during retrieval".into(),
-					));
+	// Phase 2b: refresh authorized candidates before querying the vector backend outside TX.
+	let input_cloned = input.clone();
+	let controls_owned = controls.cloned();
+	let before_embedding_for_query = before_embedding.clone();
+	let current = phases
+		.run(outside, move |scope| {
+			let input = input_cloned.clone();
+			let controls = controls_owned.clone();
+			let before_embedding = before_embedding_for_query.clone();
+			Box::pin(async move {
+				let prepared =
+					prepare_reads(scope, thread, &input, controls.as_ref(), partial).await?;
+				if prepared.index.revision != before_revision
+					|| prepared.spec.embedding != before_embedding
+				{
+					return Err(changed_error(controls.as_ref()));
 				}
-			}
-			Ok(found(result))
-		}
+				Ok(prepared)
+			})
+		})
+		.await?;
+	if current.allowed.is_empty() {
+		return Ok(if current.incomplete {
+			Retrieval::Incomplete(current.result)
+		} else {
+			Retrieval::Found(current.result)
+		});
 	}
+	let points = match query_points(vector, &current, &embedding, false).await {
+		Ok(points) => points,
+		Err(error) if outage(&error) => return Ok(Retrieval::Outage(OutageCause::VectorBackend)),
+		Err(error) => return Err(error),
+	};
+	// Phase 3: reopen a fresh scope to verify the index generation, sources and deliver.
+	let input_cloned = input.clone();
+	let controls_owned = controls.cloned();
+	phases
+		.run(outside, move |scope| {
+			let input = input_cloned.clone();
+			let controls = controls_owned.clone();
+			let before_embedding = before_embedding.clone();
+			let query_image = query_image_meta.clone();
+			Box::pin(async move {
+				let prepared =
+					prepare_reads(scope, thread, &input, controls.as_ref(), partial).await?;
+				if prepared.index.revision != before_revision
+					|| prepared.spec.embedding != before_embedding
+				{
+					return Err(changed_error(controls.as_ref()));
+				}
+				let found = if prepared.incomplete {
+					Retrieval::Incomplete
+				} else {
+					Retrieval::Found
+				};
+				if prepared.allowed.is_empty() {
+					return Ok(found(prepared.result));
+				}
+				let max_image_bytes = prepared.spec.max_image_bytes;
+				let result = finish_with_points(scope, prepared, points, false).await?;
+				if let (Some((media_type, bytes)), Some(attachment)) =
+					(&query_image, &input.attachment)
+				{
+					let current = scope
+						.query_attachment(thread, attachment, max_image_bytes)
+						.await?;
+					if current.media_type != *media_type || current.bytes != *bytes {
+						return Err(Error::Conflict(
+							"image query changed during retrieval".into(),
+						));
+					}
+				}
+				Ok(found(result))
+			})
+		})
+		.await
 }
 
 /// The thread slot of an Agent's semantic context.
@@ -622,14 +746,15 @@ impl ThreadContext {
 }
 
 pub async fn context(
-	scope: &mut dyn SemanticRetrievalSession,
+	outside: &mut crate::OutsideTx,
+	phases: &mut impl SemanticRetrievalPhases,
 	vector: &dyn VectorIndex,
 	run: &aidash_domain::Run,
 	query: &str,
 	budget: usize,
 	agent: &AgentConfig,
 ) -> Result<Option<SearchResult>> {
-	thread_context(scope, vector, run, query, budget, agent, false)
+	thread_context(outside, phases, vector, run, query, budget, agent, false)
 		.await?
 		.required()
 }
@@ -638,7 +763,8 @@ pub async fn context(
 /// [`ThreadContext::Partial`] for a step that may degrade (ADR 0129). A step
 /// that may not fails before embedding, so waiting costs no provider call.
 pub async fn thread_context(
-	scope: &mut dyn SemanticRetrievalSession,
+	outside: &mut crate::OutsideTx,
+	phases: &mut impl SemanticRetrievalPhases,
 	vector: &dyn VectorIndex,
 	run: &aidash_domain::Run,
 	query: &str,
@@ -651,41 +777,52 @@ pub async fn thread_context(
 	if (!agent.semantic_memory || bound_provider(agent)) && !agent.thread_context {
 		return Ok(ThreadContext::Retrieved(None));
 	}
-	let configured = scope.configured(run.thread_id).await?;
-	let Some(configured) = configured else {
+	let thread_id = run.thread_id;
+	let mut query_owned = query.to_owned();
+	let configured = phases
+		.run(outside, move |scope| {
+			Box::pin(async move {
+				let Some(configured) = scope.configured(thread_id).await? else {
+					return Ok(None);
+				};
+				let spec = configured.configuration()?;
+				if !spec.enabled || !spec.auto_context {
+					return Ok(None);
+				}
+				let minimum = SearchResult {
+					thread_id,
+					index_revision: configured.revision,
+					model: spec.embedding.model.clone(),
+					model_version: spec.embedding.model_version.clone(),
+					matches: vec![],
+					estimated_tokens: 0,
+					truncated: false,
+					unconfirmed: vec![],
+				};
+				if budget.min(spec.max_result_tokens) < result_tokens(&minimum)? {
+					return Ok(None);
+				}
+				Ok(Some(spec))
+			})
+		})
+		.await?;
+	let Some(spec) = configured else {
 		return Ok(ThreadContext::Retrieved(None));
 	};
-	let spec = configured.configuration()?;
-	if !spec.enabled || !spec.auto_context {
-		return Ok(ThreadContext::Retrieved(None));
-	}
-	let minimum = SearchResult {
-		thread_id: run.thread_id,
-		index_revision: configured.revision,
-		model: spec.embedding.model.clone(),
-		model_version: spec.embedding.model_version.clone(),
-		matches: vec![],
-		estimated_tokens: 0,
-		truncated: false,
-		unconfirmed: vec![],
-	};
-	if budget.min(spec.max_result_tokens) < result_tokens(&minimum)? {
-		return Ok(ThreadContext::Retrieved(None));
-	}
-	let mut query = query.to_owned();
-	if query.len() > spec.max_input_bytes {
+	if query_owned.len() > spec.max_input_bytes {
 		let mut end = spec.max_input_bytes;
-		while !query.is_char_boundary(end) {
+		while !query_owned.is_char_boundary(end) {
 			end -= 1;
 		}
-		query.truncate(end);
+		query_owned.truncate(end);
 	}
 	let result = search_or_outage(
-		scope,
+		outside,
+		phases,
 		vector,
 		run.thread_id,
 		&Search {
-			query,
+			query: query_owned,
 			attachment: None,
 			agent: Some(aidash_domain::agent_subject(
 				&run.home_node,

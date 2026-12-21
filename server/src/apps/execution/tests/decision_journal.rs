@@ -184,14 +184,20 @@ struct Dispatch<'a> {
 }
 #[async_trait]
 impl PreparedDispatch for Dispatch<'_> {
-	async fn dispatch_reported(self: Box<Self>) -> ReportedDispatch {
+	async fn dispatch_reported(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+	) -> ReportedDispatch {
 		let provider_report = self.provider.provider_report.clone();
 		ReportedDispatch {
-			result: self.dispatch().await,
+			result: self.dispatch(outside).await,
 			provider_report,
 		}
 	}
-	async fn dispatch(self: Box<Self>) -> Result<BTreeMap<String, Probability>, DispatchError> {
+	async fn dispatch(
+		self: Box<Self>,
+		_outside: &mut aidash_application::OutsideTx,
+	) -> Result<BTreeMap<String, Probability>, DispatchError> {
 		self.provider.calls.fetch_add(1, Ordering::SeqCst);
 		if self.provider.outage.load(Ordering::SeqCst) {
 			return Err(aidash_application::Error::upstream(

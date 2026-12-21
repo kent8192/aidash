@@ -71,8 +71,8 @@ pub trait SemanticIndexingSession: Send {
 	) -> Result<Option<IndexImageRead>> {
 		Err(crate::Error::Forbidden)
 	}
-	/// Check and reserve an image embedding in this transaction; the caller
-	/// sends it after [`Self::leave`].
+	/// Check and reserve an image embedding in the Read transaction; the caller
+	/// commits/finishes the Read session and sends it outside both transactions.
 	async fn prepare_embed_image(
 		&mut self,
 		_thread: Uuid,
@@ -100,8 +100,8 @@ pub trait SemanticIndexingSession: Send {
 	async fn rotate(&mut self, id: Uuid, point: Uuid) -> Result<IndexingEntry>;
 	async fn schedule_point(&mut self, collection: &str) -> Result<()>;
 	/// Retain the same restored authority through generation allowance accounting.
-	/// Check and reserve the entry's embedding in this transaction; the
-	/// caller sends it after [`Self::leave`].
+	/// Check and reserve the entry's embedding in the Read transaction; the
+	/// caller finishes the Read session and sends it outside both transactions.
 	async fn prepare_embed(
 		&mut self,
 		thread: Uuid,
@@ -115,19 +115,11 @@ pub trait SemanticIndexingSession: Send {
 	async fn claim(&mut self, _id: Uuid, _seconds: i64) -> Result<String> {
 		Ok(String::new())
 	}
-	/// Lock the entry again after a provider call, but only while `claim` is
-	/// still its own. `None`: the claim expired or the entry was rescheduled
-	/// or removed, and the work publishes nothing.
+	/// Lock the entry again in a fresh Write transaction after the provider call,
+	/// only while `claim` is still its own. `None`: the claim expired or the entry
+	/// was rescheduled or removed, and the work publishes nothing.
 	async fn reclaim(&mut self, id: Uuid, _claim: &str) -> Result<Option<IndexingEntry>> {
 		self.lock_entry(id).await
-	}
-	/// Commit before the embedding call (ADR 0224).
-	async fn leave(&mut self) -> Result<()> {
-		Ok(())
-	}
-	/// Come back after the embedding call with the authority checked again.
-	async fn reenter(&mut self) -> Result<()> {
-		Ok(())
 	}
 	async fn record_digest(&mut self, point: Uuid, digest: &str) -> Result<()>;
 	async fn ready(&mut self, id: Uuid) -> Result<()>;
@@ -154,12 +146,14 @@ pub trait SemanticIndexingRepository: Send + Sync {
 	/// Return at most 32 entries ordered by the original due time and ID.
 	async fn due(&self) -> Result<Vec<Uuid>>;
 	async fn initial(&self, id: Uuid) -> Result<Option<(Uuid, Value)>>;
-	/// Restore the authority saved with an entry of `thread`.
-	async fn restore(
+	/// Restore the authority saved with an entry of `thread`, borrowing the
+	/// caller's `OutsideTx` until `finish` drops the transaction (ADR 0234).
+	async fn restore<'a>(
 		&self,
+		outside: &'a mut crate::OutsideTx,
 		thread: Uuid,
 		authority: &Value,
-	) -> Result<Box<dyn SemanticIndexingSession>>;
+	) -> Result<Box<dyn SemanticIndexingSession + 'a>>;
 	async fn revoke(&self, thread: Uuid, id: Uuid, authority: &Value) -> Result<()>;
 	async fn cleanup_due(&self) -> Result<CleanupBatch>;
 	async fn begin_cleanup(&self) -> Result<Box<dyn SemanticCleanupSession>>;

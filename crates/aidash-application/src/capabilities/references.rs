@@ -327,14 +327,20 @@ impl Extraction<'_> {
 		Ok(bytes)
 	}
 
-	async fn request(&self, method: &str, path: &str, mut body: Option<Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		mut body: Option<Value>,
+	) -> Result<Value> {
 		if method == "POST"
 			&& path == "/v1/operations"
 			&& let Some(input) = &mut body
 		{
 			input["usage_tenant"] = json!(self.expected.tenant);
 		}
-		self.repository.request(method, path, body).await
+		self.repository.request(outside, method, path, body).await
 	}
 
 	async fn update(&mut self, record: &mut Record) -> Result<()> {
@@ -364,13 +370,14 @@ impl Extraction<'_> {
 	}
 }
 
-struct ExtractionTarget<'a, 'r> {
+struct ExtractionTarget<'a, 'o, 'r> {
+	outside: &'o mut crate::OutsideTx,
 	scope: &'a mut Extraction<'r>,
 	original: &'a FileEntry,
 }
 
 #[async_trait::async_trait]
-impl extraction::OriginalSource for ExtractionTarget<'_, '_> {
+impl extraction::OriginalSource for ExtractionTarget<'_, '_, '_> {
 	async fn read_part(&mut self, offset: u64) -> Result<Vec<u8>> {
 		if offset >= self.original.size {
 			return Ok(Vec::new());
@@ -401,9 +408,9 @@ fn disk_full(error: &Error) -> Option<String> {
 }
 
 #[async_trait::async_trait]
-impl extraction::OutputTransfer for ExtractionTarget<'_, '_> {
+impl extraction::OutputTransfer for ExtractionTarget<'_, '_, '_> {
 	async fn request(&mut self, method: &str, path: &str, body: Option<Value>) -> Result<Value> {
-		self.scope.request(method, path, body).await
+		self.scope.request(self.outside, method, path, body).await
 	}
 	async fn begin(&mut self, size: u64) -> Result<()> {
 		let mut output = self.scope.repository.stage_text()?;
@@ -436,7 +443,11 @@ impl extraction::OutputTransfer for ExtractionTarget<'_, '_> {
 /// committed before the Runner is asked, so a lost reply only observes or
 /// resumes the same parser. The extractor writes its text to a file that is
 /// fetched in parts (#1168 decision 6); nothing here holds the whole text.
-pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()> {
+pub async fn drive(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ReferenceRepository,
+	id: Uuid,
+) -> Result<()> {
 	let snapshot = repository.snapshot(id).await?;
 	let mut scope = repository.begin(&snapshot).await?;
 	let limits = scope.limits()?;
@@ -465,7 +476,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		return scope.update(&mut record).await;
 	}
 	let health = if limits.admission {
-		match repository.verified_health().await {
+		match repository.verified_health(outside).await {
 			Ok(health) => health,
 			Err(_) => {
 				// Keep the original and retry after whoever runs the Deployment repairs the
@@ -475,7 +486,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 			}
 		}
 	} else {
-		scope.request("GET", "/v1/health", None).await?
+		scope.request(outside, "GET", "/v1/health", None).await?
 	};
 	let image = limits.runner_image.as_deref().ok_or(Error::Forbidden)?;
 	if health["verified"] != true || health["image"] != image {
@@ -486,6 +497,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		// (#1168 decision 6). A document the count cannot open settles now.
 		let counted = {
 			let mut target = ExtractionTarget {
+				outside,
 				scope: &mut scope,
 				original: &original,
 			};
@@ -533,7 +545,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 		// An intent may have reached the runner before a lost reply.
 		// Cancel by its immutable identity; never submit or stage anew.
 		scope
-			.request("POST", &format!("{path}/cancel"), None)
+			.request(outside, "POST", &format!("{path}/cancel"), None)
 			.await?
 	} else if record.data["dispatch_pending"] == true {
 		let code = record.data["command"]["code"]
@@ -564,7 +576,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 			release_on_ack: false,
 		};
 		match scope
-			.request("POST", "/v1/operations", Some(request.body()))
+			.request(outside, "POST", "/v1/operations", Some(request.body()))
 			.await
 		{
 			Ok(observed) => observed,
@@ -580,7 +592,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 			}
 		}
 	} else {
-		scope.request("GET", &path, None).await?
+		scope.request(outside, "GET", &path, None).await?
 	};
 	match observed["status"].as_str() {
 		Some("awaiting_files") => {
@@ -589,6 +601,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 				let bytes = scope.read_chunk(&original, offset).await?;
 				scope
 					.request(
+						outside,
 						"POST",
 						&format!("{path}/inputs/{}?offset={offset}", original.file_id),
 						Some(json!({"data":STANDARD.encode(&bytes)})),
@@ -597,7 +610,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 				offset += bytes.len() as u64;
 			}
 			scope
-				.request("POST", &format!("{path}/start"), None)
+				.request(outside, "POST", &format!("{path}/start"), None)
 				.await?;
 			record.data["dispatch_pending"] = json!(false);
 		}
@@ -607,6 +620,7 @@ pub async fn drive(repository: &dyn ReferenceRepository, id: Uuid) -> Result<()>
 				return scope.update(&mut record).await;
 			}
 			let mut target = ExtractionTarget {
+				outside,
 				scope: &mut scope,
 				original: &original,
 			};
@@ -656,14 +670,18 @@ pub struct Cursor {
 	active: Uuid,
 	receipt: Uuid,
 }
-pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) -> Result<()> {
+pub async fn sweep(
+	outside: &mut crate::OutsideTx,
+	repository: &dyn ReferenceRepository,
+	cursor: &mut Cursor,
+) -> Result<()> {
 	let ids = repository.active(cursor.active).await?;
 	if ids.is_empty() {
 		cursor.active = Uuid::nil();
 	}
 	for id in ids {
 		cursor.active = id;
-		if let Err(error) = Box::pin(drive(repository, id)).await {
+		if let Err(error) = Box::pin(drive(outside, repository, id)).await {
 			tracing::warn!(%id,%error,"reference extraction pending");
 		}
 	}
@@ -685,6 +703,7 @@ pub async fn sweep(repository: &dyn ReferenceRepository, cursor: &mut Cursor) ->
 		};
 		if repository
 			.request(
+				outside,
 				"POST",
 				&format!("/v1/operations/{operation}/ack"),
 				Some(json!({"digest":data["runner_digest"]})),

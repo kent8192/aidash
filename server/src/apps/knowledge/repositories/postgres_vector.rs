@@ -65,6 +65,7 @@ fn lookup_failure(error: Error) -> aidash_application::Error {
 impl EmbeddingProvider for Transport {
 	async fn embed(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		config: &EmbeddingConfig,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> aidash_application::Result<Embedding> {
@@ -73,7 +74,7 @@ impl EmbeddingProvider for Transport {
 				"embedding requires current Tenant policy context".into(),
 			));
 		}
-		self.embedding.embed(config, input).await
+		self.embedding.embed(outside, config, input).await
 	}
 }
 #[async_trait]

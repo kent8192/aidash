@@ -15,6 +15,7 @@ pub trait RunSemanticScope: Send {
 	/// (ADR 0129). Otherwise an incomplete index stops before any embedding.
 	async fn retrieve(
 		&mut self,
+		outside: &mut crate::OutsideTx,
 		query: &str,
 		budget: usize,
 		partial: bool,

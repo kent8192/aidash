@@ -59,7 +59,11 @@ async fn renew(leases: &dyn WorkerLeases, run: Uuid, token: Uuid, seconds: i32) 
 async fn keepalive<T>(
 	outside: &mut OutsideTx,
 	task_scope: Box<dyn TaskScope>,
-	work: impl Future<Output = Result<T>> + Send + 'static,
+	work: impl for<'a> FnOnce(
+		&'a mut OutsideTx,
+	) -> std::pin::Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
+	+ Send
+	+ 'static,
 	leases: Arc<dyn WorkerLeases>,
 	run: Uuid,
 	token: Uuid,
@@ -74,22 +78,24 @@ where
 		Failed(Error),
 	}
 	let mut group = TaskGroup::new();
-	group.spawn(outside, async move {
-		let slot = Arc::new(Mutex::new(None));
-		let out = slot.clone();
-		task_scope
-			.run(Box::pin(async move {
-				let (result, snapshot) = timings::capture(work).await;
-				*out.lock()
-					.unwrap_or_else(std::sync::PoisonError::into_inner) = Some((result, snapshot));
-			}))
-			.await;
-		let (result, snapshot) = slot
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.take()
-			.expect("keepalive work task completed without storing outcome");
-		Race::Completed(result, snapshot)
+	group.spawn_root(outside, move |child| {
+		Box::pin(async move {
+			let slot = Arc::new(Mutex::new(None));
+			let out = slot.clone();
+			task_scope
+				.run(Box::pin(async {
+					let (result, snapshot) = timings::capture(work(child)).await;
+					*out.lock()
+						.unwrap_or_else(std::sync::PoisonError::into_inner) = Some((result, snapshot));
+				}))
+				.await;
+			let (result, snapshot) = slot
+				.lock()
+				.unwrap_or_else(std::sync::PoisonError::into_inner)
+				.take()
+				.expect("keepalive work task completed without storing outcome");
+			Race::Completed(result, snapshot)
+		})
 	});
 	group.spawn(outside, async move {
 		let mut heartbeat = tokio::time::interval(Duration::from_secs((seconds / 3).max(1) as u64));
@@ -167,23 +173,24 @@ async fn advance_step(
 	let run = scope.metadata().id;
 	let isolated = scope.lease_recoveries() > 0;
 	let task_scope = scope.capture_task_scope();
-	let work = async move {
-		scope.rebind_visibility();
-		let result = step_with_gate(gate, isolated, async {
-			if isolated {
-				// Charged only after the gate is held: a claim that merely waited
-				// behind another Isolated Step does not count toward the bound.
-				scope.charge_isolated_step(token).await?;
-			}
-			worker::advance(scope.as_mut(), token).await
-		})
-		.await;
-		Ok((scope, result))
-	};
 	let Completion::Completed(outcome) = keepalive(
 		outside,
 		task_scope,
-		work,
+		move |child| {
+			Box::pin(async move {
+				scope.rebind_visibility();
+				let result = step_with_gate(gate, isolated, async {
+					if isolated {
+						// Charged only after the gate is held: a claim that merely waited
+						// behind another Isolated Step does not count toward the bound.
+						scope.charge_isolated_step(token).await?;
+					}
+					worker::advance(child, scope.as_mut(), token).await
+				})
+				.await;
+				Ok((scope, result))
+			})
+		},
 		leases.clone(),
 		run,
 		token,
@@ -275,13 +282,22 @@ pub async fn failure_once(
 	let run = scope.metadata().id;
 	let task_scope = scope.capture_task_scope();
 	refusal_note::within(async {
-		let work = async move {
-			scope.rebind_visibility();
-			let result = terminal::deliver(scope.as_mut()).await;
-			Ok((scope, result))
-		};
-		if let Completion::Completed(outcome) =
-			keepalive(outside, task_scope, work, leases, run, token, seconds).await?
+		if let Completion::Completed(outcome) = keepalive(
+			outside,
+			task_scope,
+			move |_child| {
+				Box::pin(async move {
+					scope.rebind_visibility();
+					let result = terminal::deliver(scope.as_mut()).await;
+					Ok((scope, result))
+				})
+			},
+			leases,
+			run,
+			token,
+			seconds,
+		)
+		.await?
 		{
 			let (mut scope, result) = outcome?;
 			scope.rebind_visibility();

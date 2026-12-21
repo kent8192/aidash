@@ -15,6 +15,7 @@ use aidash_application::{
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 pub async fn execution_loop(
+	outside: &mut aidash_application::OutsideTx,
 	repository: &dyn OperationProcessingRepository,
 	runner: &dyn RunnerTransport,
 	mut stopping: watch::Receiver<bool>,
@@ -23,7 +24,7 @@ pub async fn execution_loop(
 	let mut passes = Passes::new("capabilities.execution", Duration::from_millis(300));
 	while !*stopping.borrow() {
 		passes
-			.run(processing::sweep(repository, runner, &mut cursor))
+			.run(processing::sweep(outside, repository, runner, &mut cursor))
 			.await;
 		passes.pause(&mut stopping).await;
 	}

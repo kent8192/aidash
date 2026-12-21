@@ -925,11 +925,17 @@ async fn stop_operation(f: &Federation, job: &NodeCancellationJob) -> Result<boo
 	)
 	.fetch_one(f.store.pool.in_scope(&scope))
 	.await?;
-	aidash_application::capabilities::withdrawal::stop_captured_writer(
-		&crate::bootstrap::operation_withdrawal_repository(&f.store, scope.clone()),
-		operation.area_id,
-		operation.id,
-	)
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			aidash_application::capabilities::withdrawal::stop_captured_writer(
+				outside,
+				&crate::bootstrap::operation_withdrawal_repository(&f.store, scope.clone()),
+				operation.area_id,
+				operation.id,
+			)
+			.await
+		},
+	))
 	.await?;
 	// The existing runtime housekeeping owns command ACK and its independent
 	// allocation usage journal; a deletion job only observes their durable result.

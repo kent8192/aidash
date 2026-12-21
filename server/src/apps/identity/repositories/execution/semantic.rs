@@ -81,21 +81,45 @@ impl RunSemanticRepository for ContextRepository<'_> {
 impl RunSemanticScope for Scope<'_> {
 	async fn retrieve(
 		&mut self,
+		outside: &mut aidash_application::OutsideTx,
 		query: &str,
 		budget: usize,
 		partial: bool,
 	) -> Result<aidash_application::semantic::retrieval::ThreadContext> {
-		crate::semantic::service::context_in(
-			self.store,
-			&mut crate::semantic::service::Lease::Inherited(&mut self.access),
-			self.run,
-			query,
-			budget,
-			self.agent,
-			partial,
-		)
-		.await
-		.map_err(Into::into)
+		let was_active = self.access.tx.is_active();
+		if was_active {
+			self.access.suspend().await?;
+		}
+		let result: NativeResult<_> = async {
+			let access = crate::apps::identity::services::execution::access_for_run(
+				self.store,
+				&self.run.metadata(),
+				true,
+			)
+			.await?
+			.ok_or(Error::Forbidden)?;
+			let saved = crate::semantic::native_memory::SavedLease::from_lease(
+				crate::semantic::service::Lease::Scoped(Box::new(access)),
+			)
+			.await?;
+			crate::semantic::service::context_in(
+				self.store, outside, &saved, self.run, query, budget, self.agent, partial,
+			)
+			.await
+		}
+		.await;
+		if was_active {
+			crate::apps::identity::services::execution::restore_outer(
+				&mut self.access,
+				self.store,
+				self.run,
+				result,
+			)
+			.await
+			.map_err(Into::into)
+		} else {
+			result.map_err(Into::into)
+		}
 	}
 	async fn begin_dependencies(&mut self) -> Result<Box<dyn RunSemanticJournal + '_>> {
 		Ok(Box::new(

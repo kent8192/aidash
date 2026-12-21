@@ -14,6 +14,7 @@ struct Runner {
 impl RunnerTransport for Runner {
 	async fn request(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		method: &str,
 		path: &str,
 		_body: Option<&Value>,

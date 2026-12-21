@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub trait PodAdmission: Send + Sync {
 	async fn ensure(
 		&self,
+		outside: &mut crate::OutsideTx,
 		context: &PodContext,
 	) -> super::execution_pod::Result<super::execution_pod::PodReceipt>;
 
@@ -47,10 +48,13 @@ pub struct PodContext {
 	pub browser_credential: String,
 }
 impl PodContext {
-	pub async fn ensure(&self) -> super::execution_pod::Result<super::execution_pod::PodReceipt> {
+	pub async fn ensure(
+		&self,
+		outside: &mut crate::OutsideTx,
+	) -> super::execution_pod::Result<super::execution_pod::PodReceipt> {
 		match &self.admission {
-			Some(admission) => admission.ensure(self).await,
-			None => self.runtime.ensure(&self.settings).await,
+			Some(admission) => admission.ensure(outside, self).await,
+			None => self.runtime.ensure(outside, &self.settings).await,
 		}
 	}
 

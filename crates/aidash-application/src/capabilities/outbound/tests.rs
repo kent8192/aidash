@@ -140,6 +140,7 @@ impl OutboundRepository for Repository {
 impl OutboundTransport for Repository {
 	async fn fetch(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		url: &str,
 		targets: &Value,
 		policy: &FetchPolicy,
@@ -269,7 +270,21 @@ impl OutboundScope for Scope {
 	}
 }
 async fn execute(repository: &Repository) -> Result<()> {
-	drive(repository, repository, Uuid::from_u128(1)).await
+	let transport: Arc<dyn OutboundTransport> = Arc::new(repository.clone());
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| drive(outside, repository, transport, Uuid::from_u128(1)).await,
+	))
+	.await
+}
+
+async fn reconcile(repository: &Repository, _transport: &Repository, id: Uuid) {
+	let transport: Arc<dyn OutboundTransport> = Arc::new(repository.clone());
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async move |outside| super::reconcile(outside, repository, transport, id).await,
+	))
+	.await
 }
 
 #[rstest]

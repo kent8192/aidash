@@ -517,6 +517,19 @@ async fn run_layer(
 	layer_id: Uuid,
 	command: &Command,
 ) -> Result<Outcome> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| run_layer_with_outside(store, outside, row, layer_id, command).await,
+	))
+	.await
+}
+
+async fn run_layer_with_outside(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	row: &TaskLayerCommand,
+	layer_id: Uuid,
+	command: &Command,
+) -> Result<Outcome> {
 	// The two commands of a pinned Stint can be claimed by different
 	// workers. Read the placement only after its idle stop has committed.
 	if matches!(
@@ -572,7 +585,7 @@ async fn run_layer(
 			fields.insert("restore".into(), json!(restore));
 			fields.insert("fresh".into(), json!(fresh));
 			let runner = bound_runner(store, &current.layer.tenant, placement).await?;
-			match runner.ensure_at_placement(&body).await {
+			match runner.ensure_at_placement(outside, &body).await {
 				Ok(_) => Ok(Outcome::Answered(Some(Answer::Ensured(
 					layer_id,
 					*pod_generation,
@@ -622,7 +635,10 @@ async fn run_layer(
 				"pod_generation": pod_generation,
 			});
 			let runner = crate::bootstrap::operation_runner(store)?;
-			match runner.lifecycle_call(path, &body, &placement).await {
+			match runner
+				.lifecycle_call(outside, path, &body, &placement)
+				.await
+			{
 				// No Pod of that generation exists: it is gone (contract).
 				Ok(reply) if reply["gone"] == true => {
 					let uid = pod
@@ -667,7 +683,7 @@ async fn run_layer(
 				return Ok(Outcome::Obsolete);
 			};
 			let runner = crate::bootstrap::operation_runner(store)?;
-			match runner.quiesce_layer(&placement).await {
+			match runner.quiesce_layer(outside, &placement).await {
 				Ok(true) => Ok(Outcome::Answered(Some(Answer::Layer(
 					layer_id,
 					Event::Observed(Observation {
@@ -736,7 +752,7 @@ async fn run_layer(
 					},
 				)))
 			};
-			let stream = match runner.snapshot_stream(&body, &placement).await {
+			let stream = match runner.snapshot_stream(outside, &body, &placement).await {
 				Ok(stream) => stream,
 				Err(error) if refused(&error, ExecutionPodErrorCode::LayerGone) => {
 					return Ok(Outcome::Answered(Some(volume_gone(
@@ -757,7 +773,10 @@ async fn run_layer(
 				}
 			};
 			let blobs = store.capabilities.blob_store().await?;
-			match blobs.put_stream(&current.layer.tenant, stream).await {
+			match blobs
+				.put_stream(&current.layer.tenant, Box::pin(stream))
+				.await
+			{
 				Ok(stored) => Ok(Outcome::Answered(Some(Answer::Snapshot {
 					task_generation: *task_generation,
 					layer: layer_id,

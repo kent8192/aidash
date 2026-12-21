@@ -9,18 +9,18 @@ use uuid::Uuid;
 /// step or terminal delivery retains logging labels, fair-share accounting, and
 /// audit batching across the task boundary (ADR 0234).
 pub trait TaskScope: Send + Sync {
-	fn run(
+	fn run<'a>(
 		&self,
-		work: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-	) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+		work: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+	) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 
 struct NoopTaskScope;
 impl TaskScope for NoopTaskScope {
-	fn run(
+	fn run<'a>(
 		&self,
-		work: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
-	) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
+		work: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
+	) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
 		work
 	}
 }
@@ -60,7 +60,7 @@ pub trait WorkerStep: Send {
 	fn classify_failure(&self, error: Error) -> ExecutionFailure;
 	async fn cancel_scoped(&mut self, token: Uuid) -> Result<bool>;
 	async fn admit(&mut self) -> Result<()>;
-	async fn invoke(&mut self, token: Uuid) -> Result<()>;
+	async fn invoke(&mut self, outside: &mut crate::OutsideTx, token: Uuid) -> Result<()>;
 	/// Finish the retained authority boundary with the original operation outcome.
 	async fn finish_authority(&mut self, result: Result<()>) -> Result<()>;
 	/// Called after authority has ended and ordinary visibility has resumed.

@@ -1426,7 +1426,12 @@ impl ExecutionEnvironment for Environment<'_> {
 		tx.rollback().await?;
 		Ok(lines?)
 	}
-	async fn run_start_memory(&self, run: &Run, task: &Task) -> Result<Option<StartMemory>> {
+	async fn run_start_memory(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		task: &Task,
+	) -> Result<Option<StartMemory>> {
 		// This startup recall reads the Thread's local banks. Remote Grant Runs
 		// get their Home context and memory through the federated paths.
 		if !run.is_local(self.federation.store.deployment.as_str()) {
@@ -1477,22 +1482,23 @@ impl ExecutionEnvironment for Environment<'_> {
 			.and_then(|authority| authority.guard.local_authority())
 		{
 			authority
-				.memory_start_recall(&self.federation.store, run, query)
+				.memory_start_recall(outside, &self.federation.store, run, query)
 				.await
 		} else {
-			let mut lease = crate::semantic::service::Lease::within(
+			let lease = crate::semantic::service::Lease::within(
 				&self.federation.store,
 				&self.run_store.scope,
 			)
 			.await?;
-			let result = crate::semantic::native_memory::run_start_recall(
+			let saved = crate::semantic::native_memory::SavedLease::from_lease(lease).await?;
+			crate::semantic::native_memory::run_start_recall(
 				&self.federation.store,
-				&mut lease,
+				outside,
+				&saved,
 				run,
 				query,
 			)
-			.await;
-			lease.finish(result).await
+			.await
 		};
 		let outcome = outcome.map_err(aidash_application::Error::from)?;
 		let units = match outcome {
@@ -1585,12 +1591,13 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn context_source(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		source: &ContextSourceHandle,
 		worker: Uuid,
 		frame: ContextSourceFrame<'_>,
 	) -> SemanticContextRead {
-		self.collect_context_source(run, source, worker, frame)
+		self.collect_context_source(outside, run, source, worker, frame)
 			.await
 	}
 
@@ -1645,12 +1652,17 @@ impl ExecutionEnvironment for Environment<'_> {
 	}
 	async fn collect_deliverable(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		completion: &mut aidash_domain::deliverable::Completion,
 		attachments: &[String],
 	) -> Result<()> {
 		use aidash_application::deliverables::DeliverablePort;
-		self.federation.store.stdio_sessions.close(run.id).await;
+		self.federation
+			.store
+			.stdio_sessions
+			.close(outside, run.id)
+			.await;
 		completion.deliverable.outside_versions = self
 			.federation
 			.store
@@ -1676,6 +1688,7 @@ impl ExecutionEnvironment for Environment<'_> {
 				.ok_or(aidash_application::Error::Forbidden)?;
 			completion.attachments = authority
 				.completion_attachments(
+					outside,
 					&self.federation.store,
 					run,
 					&home,
@@ -1746,7 +1759,13 @@ impl ExecutionEnvironment for Environment<'_> {
 			inner,
 		}))
 	}
-	async fn poll_operation(&self, run: &Run, operation: &str, input: Value) -> Result<Value> {
+	async fn poll_operation(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		run: &Run,
+		operation: &str,
+		input: Value,
+	) -> Result<Value> {
 		if run.id != self.step_run.id
 			|| !matches!(
 				operation,
@@ -1763,12 +1782,20 @@ impl ExecutionEnvironment for Environment<'_> {
 			.ok_or(aidash_application::Error::Forbidden)?;
 		if operation == aidash_domain::external_agent::POLL {
 			return authority
-				.external_agent(&self.federation.store, run, operation, input, "")
+				.external_agent(outside, &self.federation.store, run, operation, input, "")
 				.await
 				.map_err(Into::into);
 		}
 		authority
-			.core_tool(&self.federation.store, run, operation, input, "", false)
+			.core_tool(
+				outside,
+				&self.federation.store,
+				run,
+				operation,
+				input,
+				"",
+				false,
+			)
 			.await
 			.map_err(Into::into)
 	}
@@ -1892,27 +1919,27 @@ impl ExecutionEnvironment for Environment<'_> {
 
 	async fn pin_plugin_tools(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 	) -> Result<Option<aidash_domain::agent_plugin::PluginTools>> {
 		let snapshot = run.context.binding_snapshot.as_deref().ok_or_else(|| {
 			aidash_application::Error::Invalid("Run has no admitted Binding snapshot".into())
 		})?;
-		aidash_application::plugin_tools::pin_for_run(
-			&super::mcp_connections::Sessions {
+		let sessions: std::sync::Arc<dyn aidash_application::ports::tools::PluginSessions> =
+			std::sync::Arc::new(super::mcp_connections::Sessions {
 				home: self.native_home(),
 				store: self.federation.store.clone(),
 				run: run.clone(),
 				scope: self.run_store.scope.clone(),
 				stdio: self.stdio_sessions(run),
-			},
-			run.id,
-			snapshot,
-		)
-		.await
-		.map(Some)
+			});
+		aidash_application::plugin_tools::pin_for_run(outside, &sessions, run.id, snapshot)
+			.await
+			.map(Some)
 	}
 	async fn reconnect_plugin_tools(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		resource: &str,
 	) -> Result<Option<aidash_domain::agent_plugin::PluginTools>> {
@@ -1922,31 +1949,41 @@ impl ExecutionEnvironment for Environment<'_> {
 		let snapshot = run.context.binding_snapshot.as_deref().ok_or_else(|| {
 			aidash_application::Error::Invalid("Run has no admitted Binding snapshot".into())
 		})?;
-		aidash_application::plugin_tools::reconnect_for_run(
-			&super::mcp_connections::Sessions {
+		let sessions: std::sync::Arc<dyn aidash_application::ports::tools::PluginSessions> =
+			std::sync::Arc::new(super::mcp_connections::Sessions {
 				home: self.native_home(),
 				store: self.federation.store.clone(),
 				run: run.clone(),
 				scope: self.run_store.scope.clone(),
 				// Reconnecting re-lists only remote servers.
 				stdio: None,
-			},
-			run.id,
-			snapshot,
-			pinned,
-			resource,
+			});
+		aidash_application::plugin_tools::reconnect_for_run(
+			outside, &sessions, run.id, snapshot, pinned, resource,
 		)
 		.await
 		.map(Some)
 	}
-	async fn close_plugin_sessions(&self, run: Uuid) {
+	async fn close_plugin_sessions(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		use aidash_application::ports::tools::PluginSessions;
 		// The Run's Agent Browser ends with it and its state is saved for the person (ADR 0164).
 		// It closes first: closing stdio sessions stops every Runner MCP session of the Run,
 		// the browser's supervisor included, and its state could no longer be exported.
-		self.federation.store.browser_sessions.close(run).await;
-		self.federation.store.plugin_sessions.close(run).await;
-		self.federation.store.stdio_sessions.close(run).await;
+		self.federation
+			.store
+			.browser_sessions
+			.close(outside, run)
+			.await;
+		self.federation
+			.store
+			.plugin_sessions
+			.close(outside, run)
+			.await;
+		self.federation
+			.store
+			.stdio_sessions
+			.close(outside, run)
+			.await;
 	}
 	async fn approval_decider(
 		&self,
@@ -2435,6 +2472,7 @@ impl Environment<'_> {
 	#[allow(clippy::too_many_arguments)]
 	async fn semantic_context(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		task: &Task,
 		inputs: &[(InputRead, String)],
@@ -2456,6 +2494,7 @@ impl Environment<'_> {
 				let read = authority
 					.guard
 					.semantic_context(
+						outside,
 						&self.federation.store,
 						task,
 						inputs,
@@ -2469,11 +2508,12 @@ impl Environment<'_> {
 			}
 			let _ = entry;
 			let agent = settings;
-			let mut lease = crate::semantic::service::Lease::within(
+			let lease = crate::semantic::service::Lease::within(
 				&self.federation.store,
 				&self.run_store.scope,
 			)
 			.await?;
+			let saved = crate::semantic::native_memory::SavedLease::from_lease(lease).await?;
 			let query = aidash_application::execution::semantic_context::query_material(
 				run,
 				task,
@@ -2484,60 +2524,59 @@ impl Environment<'_> {
 			let degrade = degrade_on_outage && agent.thread_degrades;
 			let semantic = crate::semantic::service::context_in(
 				&self.federation.store,
-				&mut lease,
+				outside,
+				&saved,
 				run,
 				&query,
 				crate::semantic::services::memory_context::thread_budget(budget)?,
 				&agent,
 				degrade,
 			)
-			.await;
-			let result = async {
-				let semantic = match semantic? {
-					// Optional thread context may degrade; memory still follows
-					// and still fails closed (ADR 0059).
-					// A Data Protection refusal never clears by waiting, so an
-					// optional slot degrades at once instead of after retries (#963).
-					aidash_application::semantic::retrieval::ThreadContext::Unavailable(cause)
-						if degrade
-							|| (cause
-								== aidash_domain::semantic::degraded::OutageCause::DataProtection
-								&& agent.thread_degrades) =>
-					{
-						Some(aidash_domain::semantic::degraded::marker(cause))
-					}
-					// Only the READY part of an incomplete index (ADR 0129).
-					aidash_application::semantic::retrieval::ThreadContext::Partial(result)
-						if degrade =>
-					{
-						Some(aidash_domain::semantic::degraded::partial(
-							serde_json::to_value(result)?,
-						))
-					}
-					thread => thread.required()?.map(serde_json::to_value).transpose()?,
-				};
-				thread_retrieved = semantic.as_ref().is_some_and(|value| {
-					aidash_domain::semantic::degraded::degraded(value).is_none()
-				});
-				let reserved =
-					serde_json::to_vec(&serde_json::json!({"thread":semantic,"memory":null}))?
-						.len();
-				let memory = crate::semantic::services::memory_context::retrieve(
-					&self.federation.store,
-					&mut lease,
-					run,
-					task,
-					inputs,
-					budget.saturating_sub(reserved),
-					&agent,
-					key,
-				)
-				.await?;
-				crate::semantic::services::memory_context::complete(
-					&mut lease, run, semantic, memory, budget,
-				)
-				.await
-			}
+			.await?;
+			let semantic = match semantic {
+				// Optional thread context may degrade; memory still follows
+				// and still fails closed (ADR 0059).
+				// A Data Protection refusal never clears by waiting, so an
+				// optional slot degrades at once instead of after retries (#963).
+				aidash_application::semantic::retrieval::ThreadContext::Unavailable(cause)
+					if degrade
+						|| (cause
+							== aidash_domain::semantic::degraded::OutageCause::DataProtection
+							&& agent.thread_degrades) =>
+				{
+					Some(aidash_domain::semantic::degraded::marker(cause))
+				}
+				// Only the READY part of an incomplete index (ADR 0129).
+				aidash_application::semantic::retrieval::ThreadContext::Partial(result)
+					if degrade =>
+				{
+					Some(aidash_domain::semantic::degraded::partial(
+						serde_json::to_value(result)?,
+					))
+				}
+				thread => thread.required()?.map(serde_json::to_value).transpose()?,
+			};
+			thread_retrieved = semantic
+				.as_ref()
+				.is_some_and(|value| aidash_domain::semantic::degraded::degraded(value).is_none());
+			let reserved =
+				serde_json::to_vec(&serde_json::json!({"thread":semantic,"memory":null}))?.len();
+			let memory = crate::semantic::services::memory_context::retrieve(
+				&self.federation.store,
+				outside,
+				&saved,
+				run,
+				task,
+				inputs,
+				budget.saturating_sub(reserved),
+				&agent,
+				key,
+			)
+			.await?;
+			let mut lease = saved.open(&self.federation.store, run.thread_id).await?;
+			let result = crate::semantic::services::memory_context::complete(
+				&mut lease, run, semantic, memory, budget,
+			)
 			.await;
 			lease.finish(result).await.map_err(Into::into)
 		}

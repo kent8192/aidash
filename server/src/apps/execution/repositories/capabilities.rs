@@ -283,12 +283,6 @@ impl OperationAdmissionScope<Operation> for Admission<'_> {
 			materials,
 		})
 	}
-	async fn verified_health(&mut self, python: bool) -> Result<()> {
-		operations::verified_health(self.store, python)
-			.await
-			.map(|_| ())
-			.map_err(Into::into)
-	}
 	async fn admit_sandboxed_tool(&mut self) -> Result<()> {
 		aidash_application::usage::require(
 			self.store.admission.as_ref(),

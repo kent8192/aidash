@@ -108,16 +108,23 @@ fn operation_id(admission: Uuid, key: &str, bank: &aidash_domain::memory::Bank) 
 /// A recall or a reflection. A recall merges what both banks return, within the call's token
 /// budget, and records each returned Unit against the grant so a later change to it withdraws
 /// what the Run consumed, as for the Run's starting context.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn recall(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &memory::SavedLease,
 	grant: Uuid,
 	admission: Uuid,
 	key: &str,
 	query: RecallQuery,
 	reflect: bool,
 ) -> Result<serde_json::Value> {
-	let binding = binding(store, lease, grant).await?;
+	let binding = {
+		let mut lease = saved.open(store, Uuid::nil()).await?;
+		let found = binding(store, &mut lease, grant).await;
+		saved.drain(&mut lease);
+		lease.finish(found).await?
+	};
 	if reflect {
 		// A reflection is the Agent's own synthesis over its participant bank.
 		let declared = binding
@@ -125,10 +132,16 @@ pub(crate) async fn recall(
 			.iter()
 			.find(|declared| declared.bank == *binding.write_bank())
 			.ok_or(Error::Forbidden)?;
-		units::authorize(lease, &declared.bank, "memory.disclose").await?;
+		{
+			let mut lease = saved.open(store, declared.bank.thread).await?;
+			let auth = units::authorize(&mut lease, &declared.bank, "memory.disclose").await;
+			saved.drain(&mut lease);
+			lease.finish(auth).await?;
+		}
 		let outcome = memory::operate_in(
 			store,
-			lease,
+			outside,
+			saved,
 			memory::Operation {
 				operation_id: operation_id(admission, key, &declared.bank)?,
 				provider: declared.provider.entry.clone(),
@@ -145,11 +158,20 @@ pub(crate) async fn recall(
 	for declared in binding.read_banks() {
 		let own = declared.bank == *binding.write_bank();
 		let read = async {
-			units::authorize(lease, &declared.bank, "memory.read").await?;
-			units::authorize(lease, &declared.bank, "memory.disclose").await?;
+			{
+				let mut lease = saved.open(store, declared.bank.thread).await?;
+				let auth = async {
+					units::authorize(&mut lease, &declared.bank, "memory.read").await?;
+					units::authorize(&mut lease, &declared.bank, "memory.disclose").await
+				}
+				.await;
+				saved.drain(&mut lease);
+				lease.finish(auth).await?;
+			}
 			memory::operate_in(
 				store,
-				lease,
+				outside,
+				saved,
 				memory::Operation {
 					operation_id: operation_id(admission, key, &declared.bank)?,
 					provider: declared.provider.entry.clone(),
@@ -197,8 +219,14 @@ pub(crate) async fn recall(
 		}
 	}
 	if !selected.units.is_empty() {
-		let capacity = remote_memory_reads::capacity(lease, &binding).await?;
-		remote_memory_reads::record(lease.tx(), grant, &binding, &context, capacity).await?;
+		let mut lease = saved.open(store, binding.write_bank().thread).await?;
+		let recorded = async {
+			let capacity = remote_memory_reads::capacity(&mut lease, &binding).await?;
+			remote_memory_reads::record(lease.tx(), grant, &binding, &context, capacity).await
+		}
+		.await;
+		saved.drain(&mut lease);
+		lease.finish(recorded).await?;
 	}
 	selected.finish()
 }

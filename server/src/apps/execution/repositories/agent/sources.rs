@@ -84,7 +84,11 @@ impl ContextSourceProvider for NativeContribution<'_> {
 		}
 		Ok(batch)
 	}
-	async fn detail(&self, request: &DetailRequest) -> Result<SourceBatch> {
+	async fn detail(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		request: &DetailRequest,
+	) -> Result<SourceBatch> {
 		let candidate = self
 			.fragments
 			.iter()
@@ -144,7 +148,7 @@ impl ContextSourceProvider for NativeContribution<'_> {
 			authority.tool(&call, &contract).await?;
 		}
 		let mut output = tool
-			.invoke(self.run, arguments, &request.identity.key())
+			.invoke(outside, self.run, arguments, &request.identity.key())
 			.await?;
 		let original = output["content"]
 			.as_str()
@@ -269,6 +273,7 @@ impl Slot {
 impl Environment<'_> {
 	pub(super) async fn collect_context_source(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: &Run,
 		handle: &ContextSourceHandle,
 		_worker: Uuid,
@@ -392,7 +397,7 @@ impl Environment<'_> {
 				};
 			}
 		};
-		let mut result = self.native_context_payload(run, slot, frame).await;
+		let mut result = self.native_context_payload(outside, run, slot, frame).await;
 		let Ok(Some(content)) = &result.result else {
 			return result;
 		};

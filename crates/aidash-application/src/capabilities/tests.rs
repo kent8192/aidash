@@ -345,13 +345,6 @@ impl OperationAdmissionScope<Uuid> for Scope {
 			},
 		})
 	}
-	async fn verified_health(&mut self, python: bool) -> Result<()> {
-		self.record(if python {
-			"health:python"
-		} else {
-			"health:shell"
-		})
-	}
 	async fn admit_sandboxed_tool(&mut self) -> Result<()> {
 		self.record("admit")
 	}
@@ -541,8 +534,8 @@ async fn background_admission_uses_a_separate_ceiling(
 }
 
 #[rstest]
-#[case::shell("shell",vec!["health:shell","admit"])]
-#[case::python("code_interpreter",vec!["health:python","admit"])]
+#[case::shell("shell", vec!["admit"])]
+#[case::python("code_interpreter", vec!["admit"])]
 #[tokio::test]
 async fn operation_admission_keeps_authorization_mount_probe_release_and_accept_order(
 	mut scope: Scope,
@@ -553,7 +546,9 @@ async fn operation_admission_keeps_authorization_mount_probe_release_and_accept_
 ) {
 	let extra = json!({"session_id":Uuid::from_u128(7)});
 	let digest = input.digest(kind, run.id, &extra);
-	let result = prepare(&mut scope, &run, input, kind, extra).await.unwrap();
+	let result = prepare(&mut scope, &run, input, kind, extra, Ok(()))
+		.await
+		.unwrap();
 	assert_eq!(
 		result,
 		json!({"operation_id":Uuid::from_u128(6),"saved":true})
@@ -586,7 +581,7 @@ async fn matching_idempotent_replay_precedes_current_admission_and_area_checks(
 	scope.area.state = "uncertain".into();
 	scope.active = None;
 	assert_eq!(
-		prepare(&mut scope, &run, input, "shell", json!({}))
+		prepare(&mut scope, &run, input, "shell", json!({}), Ok(()))
 			.await
 			.unwrap(),
 		json!({"operation_id":Uuid::from_u128(8),"saved":true})
@@ -603,7 +598,7 @@ async fn idempotent_replay_rejects_different_request_bytes_without_projection(
 ) {
 	scope.previous = Some((Uuid::from_u128(8), "different".into()));
 	assert!(
-		matches!(prepare(&mut scope,&run,input,"shell",json!({})).await,Err(Error::Conflict(code)) if code=="IDEMPOTENCY_CONFLICT")
+		matches!(prepare(&mut scope,&run,input,"shell",json!({}),Ok(())).await,Err(Error::Conflict(code)) if code=="IDEMPOTENCY_CONFLICT")
 	);
 	assert_eq!(scope.calls, vec!["previous"]);
 	assert!(scope.accepted.is_empty());
@@ -637,7 +632,7 @@ async fn new_operation_admission_stops_before_file_authority_on_invalid_saved_st
 		condition
 	};
 	assert_eq!(
-		prepare(&mut scope, &run, input, "shell", json!({}))
+		prepare(&mut scope, &run, input, "shell", json!({}), Ok(()))
 			.await
 			.unwrap_err()
 			.to_string(),
@@ -655,7 +650,7 @@ async fn stale_revision_returns_a_recovery_hint(
 	input: ShellRequest,
 ) {
 	scope.area.revision = 8;
-	let error = prepare(&mut scope, &run, input, "shell", json!({}))
+	let error = prepare(&mut scope, &run, input, "shell", json!({}), Ok(()))
 		.await
 		.unwrap_err();
 	let response =
@@ -671,10 +666,10 @@ async fn stale_revision_returns_a_recovery_hint(
 #[rstest]
 #[case::authorization("file.write", 2)]
 #[case::mounts("files", 3)]
-#[case::health("health:shell", 4)]
-#[case::admission("admit", 5)]
-#[case::mark_running("running", 6)]
-#[case::accept("accept", 7)]
+#[case::health("health:shell", 3)]
+#[case::admission("admit", 4)]
+#[case::mark_running("running", 5)]
+#[case::accept("accept", 6)]
 #[tokio::test]
 async fn faults_stop_before_later_admission_effects(
 	mut scope: Scope,
@@ -684,8 +679,13 @@ async fn faults_stop_before_later_admission_effects(
 	#[case] last: usize,
 ) {
 	scope.failure = Some(stage);
+	let health = if stage == "health:shell" {
+		Err(Error::Forbidden)
+	} else {
+		Ok(())
+	};
 	assert!(matches!(
-		prepare(&mut scope, &run, input, "shell", json!({})).await,
+		prepare(&mut scope, &run, input, "shell", json!({}), health).await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(
@@ -695,7 +695,6 @@ async fn faults_stop_before_later_admission_effects(
 			"active",
 			"file.write",
 			"files",
-			"health:shell",
 			"admit",
 			"running",
 			"accept"
@@ -711,7 +710,7 @@ async fn invalid_extra_shape_retains_the_original_rollback_boundary_after_runnin
 	input: ShellRequest,
 ) {
 	assert!(matches!(
-		prepare(&mut scope, &run, input, "shell", json!([])).await,
+		prepare(&mut scope, &run, input, "shell", json!([]), Ok(())).await,
 		Err(Error::Forbidden)
 	));
 	assert_eq!(
@@ -721,7 +720,6 @@ async fn invalid_extra_shape_retains_the_original_rollback_boundary_after_runnin
 			"active",
 			"file.write",
 			"files",
-			"health:shell",
 			"admit",
 			"running"
 		]

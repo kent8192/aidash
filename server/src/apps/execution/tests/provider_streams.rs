@@ -621,6 +621,7 @@ struct PlanAccess(String);
 impl aidash_application::provider_access::ProviderAccess for PlanAccess {
 	async fn resolve(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: &aidash_application::provider_access::Context,
 		_: &str,
 		_: &aidash_application::provider_access::Source,

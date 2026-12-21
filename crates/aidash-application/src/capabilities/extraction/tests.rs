@@ -43,7 +43,13 @@ impl Runner {
 
 #[async_trait]
 impl RunnerTransport for Runner {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
 		self.calls.lock().unwrap().push(format!("{method} {path}"));
 		if path == "/v1/operations" {
 			let body = body.unwrap();
@@ -151,12 +157,19 @@ async fn an_extraction_is_counted_first_and_given_30_s_a_page_then_streamed_and_
 	let mut sink = Collected::default();
 
 	// Act
-	let extracted = extract_once(
-		&shot,
-		&mut Bytes(document.clone()),
-		&original(&document),
-		&mut sink,
-	)
+	let extracted = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_once(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+				&mut sink,
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 
@@ -203,14 +216,34 @@ async fn a_held_extraction_keeps_its_text_on_the_runner_until_it_is_streamed() {
 		transport: &runner,
 		tenant: "acme",
 	};
-	let held = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
-		.await
-		.unwrap();
+	let held = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(held.text_bytes(), Some(text.len() as u64));
 	assert!(!runner.calls().iter().any(|call| call.contains("/files/")));
 	let mut sink = Collected::default();
-	stream_text(&shot, &held, &mut sink).await.unwrap();
-	release(&shot, &held).await;
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| stream_text(outside, &shot, &held, &mut sink).await,
+	))
+	.await
+	.unwrap();
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| release(outside, &shot, &held).await,
+	))
+	.await;
 	assert_eq!(sink.bytes, text);
 }
 
@@ -223,9 +256,20 @@ async fn a_document_the_count_cannot_open_settles_without_an_extraction() {
 		transport: &runner,
 		tenant: "acme",
 	};
-	let held = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
-		.await
-		.unwrap();
+	let held = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	assert_eq!(held.extracted.summary.state, "encrypted");
 	assert_eq!(runner.commands.lock().unwrap().len(), 1);
 }
@@ -248,9 +292,20 @@ async fn an_operation_the_runner_ended_is_retried_not_settled_as_unreadable(
 	};
 
 	// Act
-	let error = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
-		.await
-		.unwrap_err();
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap_err();
 
 	// Assert
 	assert!(
@@ -272,9 +327,20 @@ async fn an_operation_given_up_on_is_cancelled_and_acknowledged() {
 	};
 
 	// Act
-	let error = extract_held(&shot, &mut Bytes(document.clone()), &original(&document))
-		.await
-		.unwrap_err();
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			extract_held(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap_err();
 
 	// Assert
 	assert!(matches!(&error, Error::Upstream(_)), "{error:?}");
@@ -292,13 +358,20 @@ async fn a_page_outside_the_document_is_refused_by_name_and_still_acknowledged()
 		transport: &runner,
 		tenant: "acme",
 	};
-	let error = render_once(
-		&shot,
-		&mut Bytes(document.clone()),
-		&original(&document),
-		&rules::PageTarget::new(Some(9), Default::default(), false).unwrap(),
-		&mut Collected::default(),
-	)
+	let error = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			render_once(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+				&rules::PageTarget::new(Some(9), Default::default(), false).unwrap(),
+				&mut Collected::default(),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap_err();
 	assert!(
@@ -321,13 +394,20 @@ async fn a_page_image_is_fetched_whole_and_checked_against_its_digest() {
 		tenant: "acme",
 	};
 	let mut sink = Collected::default();
-	let summary = render_once(
-		&shot,
-		&mut Bytes(document.clone()),
-		&original(&document),
-		&rules::PageTarget::new(Some(2), Default::default(), false).unwrap(),
-		&mut sink,
-	)
+	let summary = crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| {
+			render_once(
+				outside,
+				&shot,
+				&mut Bytes(document.clone()),
+				&original(&document),
+				&rules::PageTarget::new(Some(2), Default::default(), false).unwrap(),
+				&mut sink,
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	assert_eq!(summary.page_count, Some(4));

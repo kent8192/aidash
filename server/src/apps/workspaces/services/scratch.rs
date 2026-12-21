@@ -426,10 +426,21 @@ pub(crate) async fn changes(
 			.unwrap_or_default()
 	};
 	for _ in 0..8 {
-		let chunk = match page.run {
-			Some(run) => runner.change_log_for_run(&id.to_string(), run, offset, chunk_limit).await,
-			None => runner.change_log(&id.to_string(), offset, chunk_limit).await,
-		}
+		let chunk = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| match page.run {
+				Some(run) => {
+					runner
+						.change_log_for_run(outside, &id.to_string(), run, offset, chunk_limit)
+						.await
+				}
+				None => {
+					runner
+						.change_log(outside, &id.to_string(), offset, chunk_limit)
+						.await
+				}
+			}),
+		)
+		.await
 		.map_err(|_| {
 			Error::Conflict(
 				"System Changes require an active Task Pod. Filter by Run if the Space has several Tasks".into(),

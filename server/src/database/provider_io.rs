@@ -13,10 +13,9 @@
 //! A task is a Tokio task, or the thread when the code runs outside one, such
 //! as a test body under `block_on`.
 use aidash_application::{
-	OutsideTx, TaskGroup,
+	OutsideTx,
 	task_group::{
-		ChildContext, CleanupOwner, DrainError, DrainSupervisor, IsolatedOutput, TaskGroupError,
-		try_spawn_independent_root,
+		CleanupOwner, DrainError, DrainSupervisor, IsolatedOutput, try_spawn_independent_root,
 	},
 };
 use std::{future::Future, pin::Pin};
@@ -41,18 +40,14 @@ pub async fn dispatch<T>(outside: &mut OutsideTx, exchange: impl AsyncFnOnce() -
 		.await
 }
 
-tokio::task_local! {
-	/// A path that still calls a provider inside its transaction. #1823's
-	/// second PR moves each one out and removes its marker.
-	static KNOWN_EXCEPTION: &'static str;
-}
-
-/// Run `work`, a path that still calls a provider while it holds a
-/// transaction, without the check. `path` names it in the exception list of
-/// ADR 0224; the static check `provider-io-outside-transactions` lists the
-/// same paths.
-pub(crate) async fn known_exception<F: Future>(path: &'static str, work: F) -> F::Output {
-	KNOWN_EXCEPTION.scope(path, work).await
+/// Issue the single-use ADR 0224 exception token for the sole HTTP send of
+/// Drive personal indexing (#1908). `scripts/static_checks.py` restricts
+/// calls to `server/src/apps/drives/index.rs`.
+pub(crate) async fn with_drive_personal_index_send<T>(
+	_access: &crate::authorization::access::Access,
+	work: impl AsyncFnOnce(aidash_application::outside_tx::drive_index::DrivePersonalIndexSend) -> T,
+) -> T {
+	aidash_application::outside_tx::drive_index::with_single_send(work).await
 }
 
 /// Run database work that shares a `tokio::select!` or `tokio::join!` with a
@@ -145,85 +140,11 @@ where
 	isolated_root_under(supervisor, move |_child| Box::pin(work)).await
 }
 
-/// Run independent background loops through [`TaskGroup`] fail-fast mode on a
-/// dedicated coordinator root (ADR 0220, ADR 0224, ADR 0234, #1928). Giving
-/// the coordinator its own task root prevents `duplicate OutsideTx root` when
-/// maintenance groups nest (such as `operations::run` invoking
-/// `reclamation::run`).
-pub(crate) async fn join_isolated<T, E>(
-	loops: impl IntoIterator<
-		Item = Pin<Box<dyn Future<Output = std::result::Result<T, E>> + Send + 'static>>,
-	>,
-) -> std::result::Result<Vec<IsolatedOutput<T>>, TaskGroupError<E>>
-where
-	T: Send + 'static,
-	E: Send + 'static,
-{
-	let supervisor = DrainSupervisor::new(1);
-	join_isolated_under(&supervisor, loops).await
-}
-
-/// Run independent background loops registered with a surviving
-/// [`DrainSupervisor`] so parent cancellation fences recovery until the
-/// coordinator and every admitted child loop finish disposal (ADR 0234).
-pub(crate) async fn join_isolated_under<T, E>(
-	supervisor: &DrainSupervisor,
-	loops: impl IntoIterator<
-		Item = Pin<Box<dyn Future<Output = std::result::Result<T, E>> + Send + 'static>>,
-	>,
-) -> std::result::Result<Vec<IsolatedOutput<T>>, TaskGroupError<E>>
-where
-	T: Send + 'static,
-	E: Send + 'static,
-{
-	require_closed("join_isolated");
-	let loops: Vec<_> = loops.into_iter().collect();
-	let loop_supervisor = supervisor.clone();
-	let coordinator = match try_spawn_independent_root(
-		require_closed,
-		CleanupOwner::AbortUnder(supervisor.clone()),
-		None,
-		move |outside| {
-			Box::pin(async move {
-				let mut group = TaskGroup::new();
-				for work in loops {
-					if let Err(error) = group.try_spawn_with_context(
-						outside,
-						ChildContext::new().abort_under(loop_supervisor.clone()),
-						super::disposal::run_owner(work),
-					) {
-						return Err(TaskGroupError::Cancelled {
-							detail: error.to_string(),
-						});
-					}
-				}
-				group.join_fail_fast().await
-			})
-		},
-	) {
-		Ok(handle) => handle,
-		Err(error) => {
-			return Err(TaskGroupError::Cancelled {
-				detail: error.to_string(),
-			});
-		}
-	};
-	coordinator.join().await.value
-}
-
 /// Refuse a provider call while this task holds a transaction (ADR 0224).
 /// `call` names the call in the panic message.
 #[track_caller]
 pub(crate) fn require_no_transaction(call: &'static str) {
-	#[cfg(any(debug_assertions, test))]
-	{
-		if KNOWN_EXCEPTION.try_with(|_| ()).is_ok() {
-			return;
-		}
-		require_closed(call);
-	}
-	#[cfg(not(any(debug_assertions, test)))]
-	let _ = call;
+	require_closed(call);
 }
 
 /// A legacy provider exception cannot authorize a capability root.
@@ -375,12 +296,23 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_known_exception_passes_while_its_transaction_is_open() {
+	#[should_panic(expected = "open database transaction")]
+	async fn single_send_token_does_not_bypass_require_no_transaction() {
 		let _held = Held::enter();
-		known_exception("test path", async {
+		aidash_application::outside_tx::drive_index::with_single_send(async |token| {
 			require_no_transaction("test provider call");
+			token.consume();
 		})
 		.await;
+	}
+
+	#[tokio::test]
+	#[should_panic(expected = "DrivePersonalIndexSend token was already used")]
+	async fn single_send_token_is_single_use_at_runtime() {
+		let token =
+			aidash_application::outside_tx::drive_index::with_single_send(async |token| token)
+				.await;
+		token.consume();
 	}
 
 	#[tokio::test]
@@ -471,19 +403,15 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn isolated_task_scoped_merges_refusal_note_and_blocks_known_exception() {
+	async fn isolated_task_scoped_merges_refusal_note() {
 		use aidash_application::authorization::refusal_note::{self, Note};
 		use aidash_domain::tool::RefusalCheck;
 
 		let note = refusal_note::within(async {
-			let output = known_exception(
-				"parent exception",
-				isolated_task_scoped(async {
-					assert!(KNOWN_EXCEPTION.try_with(|_| ()).is_err());
-					refusal_note::set(Note::new(RefusalCheck::Catalog, Some("child.check")));
-					42
-				}),
-			)
+			let output = isolated_task_scoped(async {
+				refusal_note::set(Note::new(RefusalCheck::Catalog, Some("child.check")));
+				42
+			})
 			.await;
 			assert_eq!(output.value, 42);
 			assert!(!output.visibility_stale);
@@ -502,14 +430,11 @@ mod tests {
 	#[should_panic(expected = "open database transaction")]
 	async fn isolated_task_child_checks_strict_closed_root() {
 		let _held = Held::enter();
-		known_exception("parent exception", async {
-			// Child runs under its own OutsideTx root with require_closed; opening
-			// a transaction and invoking require_closed inside still panics.
-			isolated_task(async {
-				let _child_held = Held::enter();
-				require_closed("child dispatch");
-			})
-			.await;
+		// Child runs under its own OutsideTx root with require_closed; opening
+		// a transaction and invoking require_closed inside still panics.
+		isolated_task(async {
+			let _child_held = Held::enter();
+			require_closed("child dispatch");
 		})
 		.await;
 	}

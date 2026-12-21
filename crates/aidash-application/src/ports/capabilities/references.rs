@@ -69,11 +69,17 @@ impl<
 #[async_trait]
 pub trait ReferenceRepository: Send + Sync {
 	fn stage_text(&self) -> Result<Box<dyn StagedText>>;
-	async fn verified_health(&self) -> Result<Value>;
+	async fn verified_health(&self, outside: &mut crate::OutsideTx) -> Result<Value>;
 	async fn snapshot(&self, id: Uuid) -> Result<Record>;
 	async fn begin(&self, record: &Record) -> Result<Box<dyn ReferenceScope + '_>>;
 	async fn active(&self, after: Uuid) -> Result<Vec<Uuid>>;
 	async fn receipts(&self, after: Uuid) -> Result<Vec<(Uuid, Value)>>;
 	async fn acknowledge(&self, id: Uuid) -> Result<()>;
-	async fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value>;
+	async fn request(
+		&self,
+		outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<Value>,
+	) -> Result<Value>;
 }

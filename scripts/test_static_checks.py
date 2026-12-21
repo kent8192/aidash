@@ -1539,6 +1539,12 @@ class OutsideTxRootsTests(unittest.TestCase):
             "    OutsideTx::with_root(require_closed, work).await\n"
             "}\n",
         )
+        tree.write(
+            "enterprise/crates/aidash-broker/src/lib.rs",
+            "pub(crate) async fn broker_root<T>(work: T) {\n"
+            "    aidash_application::OutsideTx::with_root(no_database, work).await\n"
+            "}\n",
+        )
         tree.write("server/src/database.rs", "pub use provider_io::{dispatch as dispatch_provider, run_root};\n")
         return tree
 
@@ -1917,6 +1923,42 @@ class TaskIsolationTests(unittest.TestCase):
         self.assertIn("missing reason", joined)
         self.assertIn("duplicate entry for server/src/d.rs (f, mux)", joined)
         self.assertIn("server/src/e.rs: missing site", joined)
+
+
+class DriveIndexSingleSendTests(unittest.TestCase):
+    def test_accepts_sole_approved_callers_and_ignores_comments(self):
+        tree = Tree()
+        tree.write(
+            "server/src/database/provider_io.rs",
+            "pub async fn with_drive_personal_index_send() { drive_index::with_single_send(work).await }\n",
+        )
+        tree.write(
+            "server/src/apps/drives/index.rs",
+            "// with_single_send should not count in comments\n"
+            "pub async fn send() { with_drive_personal_index_send(&access, work).await }\n",
+        )
+        self.assertEqual(static_checks.check_drive_index_single_send_sole_callers(tree.root), [])
+
+    def test_rejects_extra_or_foreign_callers(self):
+        tree = Tree()
+        tree.write(
+            "server/src/database/provider_io.rs",
+            "pub async fn a() { with_single_send(w).await }\n"
+            "pub async fn b() { with_single_send(w).await }\n",
+        )
+        tree.write(
+            "server/src/apps/drives/index.rs",
+            "pub async fn send() { with_drive_personal_index_send(&a, w).await }\n",
+        )
+        tree.write(
+            "server/src/apps/other.rs",
+            "pub async fn leak() { with_single_send(w).await; with_drive_personal_index_send(&a, w).await }\n",
+        )
+        errors = static_checks.check_drive_index_single_send_sole_callers(tree.root)
+        joined = "\n".join(errors)
+        self.assertIn("server/src/apps/other.rs: with_single_send is restricted", joined)
+        self.assertIn("server/src/apps/other.rs: with_drive_personal_index_send is restricted", joined)
+        self.assertIn("expected 1 non-test with_single_send call(s), found 2", joined)
 
 
 class CommandTests(unittest.TestCase):

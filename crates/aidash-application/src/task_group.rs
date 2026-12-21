@@ -165,6 +165,12 @@ impl<T> IsolatedHandle<T> {
 	/// Wait for the isolated child to finish. Panics are propagated via
 	/// `resume_unwind`; unexpected external cancellation panics.
 	pub async fn join(mut self) -> IsolatedOutput<T> {
+		self.wait().await
+	}
+
+	/// Wait for the isolated child to finish without consuming the handle so
+	/// `tokio::select!` loops can re-poll it across unrelated branches.
+	pub async fn wait(&mut self) -> IsolatedOutput<T> {
 		match (&mut self.handle).await {
 			Ok(output) => {
 				self.finished = true;
@@ -625,6 +631,30 @@ impl<T: 'static> TaskGroup<T> {
 		.expect("default cleanup owner has no supervisor")
 	}
 
+	/// Spawn an isolated child task whose closure receives the child's own
+	/// `&mut OutsideTx`, registered under `context`'s visibility epoch and
+	/// surviving abort-cleanup owner.
+	pub fn try_spawn_root_with_context(
+		&mut self,
+		outside: &mut OutsideTx,
+		context: ChildContext,
+		work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+		+ Send
+		+ 'static,
+	) -> Result<usize, DrainError>
+	where
+		T: Send + 'static,
+	{
+		outside.assert_current_task("TaskGroup::try_spawn_root_with_context");
+		self.push_inner(
+			outside.root_check(),
+			context.expected_visibility_epoch,
+			context.cleanup.supervisor(),
+			CancelPolicy::AbortTask,
+			move |child, _cancel| work(child),
+		)
+	}
+
 	/// Spawn an isolated child task with explicit Visibility Epoch and surviving
 	/// abort-cleanup owner registration.
 	pub fn try_spawn_with_context<F>(
@@ -762,6 +792,40 @@ impl<T: 'static> TaskGroup<T> {
 		self.finished = true;
 		if let Some(panic) = first_panic {
 			std::panic::resume_unwind(panic);
+		}
+	}
+
+	/// Collect the next finished child in completion order, returning `None`
+	/// once every child has been collected. Panics propagate with
+	/// `resume_unwind`.
+	pub async fn join_next(&mut self) -> Option<IsolatedOutput<T>>
+	where
+		T: Send + 'static,
+	{
+		let joined = self.tasks.join_next().await?;
+		match joined {
+			Ok((index, output)) => {
+				if let Some(record) = self.children.get_mut(index) {
+					record.done = true;
+				}
+				if self.children.iter().all(|child| child.done) {
+					self.finished = true;
+				}
+				Some(output)
+			}
+			Err(error) if error.is_panic() => {
+				let panic = error.into_panic();
+				self.cancel_remaining();
+				let _ = self.drain_remaining().await;
+				self.finished = true;
+				std::panic::resume_unwind(panic);
+			}
+			Err(error) => {
+				self.cancel_remaining();
+				let _ = self.drain_remaining().await;
+				self.finished = true;
+				panic!("isolated task cancelled unexpectedly: {error}");
+			}
 		}
 	}
 

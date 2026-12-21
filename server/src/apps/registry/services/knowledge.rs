@@ -16,6 +16,7 @@ pub async fn load(
 /// Complete provider calls without retaining the Registry write transaction.
 pub(crate) async fn embed_before_registration(
 	store: &crate::store::Store,
+	outside: &mut aidash_application::OutsideTx,
 	identity: &crate::authorization::identity::SubjectIdentity,
 	reference: &aidash_domain::registry::EntityRef,
 	images: &[aidash_domain::registry::knowledge::ValidatedImage],
@@ -86,6 +87,7 @@ pub(crate) async fn embed_before_registration(
 		);
 		let output = transport
 			.embed(
+				outside,
 				&config,
 				EmbeddingInput::Image {
 					media_type: &image.media_type,
@@ -153,19 +155,23 @@ fn reference_unavailable() -> Error {
 	Error::Invalid("reference embedding is unavailable; register a new agent version".into())
 }
 
-/// Search only the executing Agent version's private collection using its pinned model.
-/// The query embedding runs with no transaction open (ADR 0224): the
-/// collections and their authority are read again after it, and a change
-/// in between searches nothing.
-pub(crate) async fn reference_image_context(
+pub(crate) struct PreparedReferenceImageContext {
+	config: aidash_domain::semantic::EmbeddingConfig,
+	collections: Vec<(
+		aidash_domain::registry::bindings::QualifiedRef,
+		aidash_domain::registry::knowledge::ImageCollection,
+	)>,
+	call: Box<dyn aidash_application::ports::semantic::embedding::PendingEmbedding>,
+}
+
+/// Phase 1 (Read): verify collections and prepare the embedding without leaving
+/// a transaction open across provider I/O (ADR 0234).
+pub(crate) async fn prepare_reference_image_context(
 	access: &mut crate::authorization::access::Access,
 	store: &crate::store::Store,
 	run: &crate::domain::Run,
 	query: aidash_domain::semantic::EmbeddingInput<'_>,
-	limit: usize,
-) -> Result<Option<Value>> {
-	use aidash_application::ports::semantic::embedding::PendingEmbedding;
-	use aidash_domain::registry::knowledge;
+) -> Result<Option<PreparedReferenceImageContext>> {
 	let Some((config, collections)) = reference_collections(access, store, run).await? else {
 		return Ok(None);
 	};
@@ -180,20 +186,53 @@ pub(crate) async fn reference_image_context(
 		None,
 	)
 	.await?;
-	lease.leave().await?;
-	let vector = Box::new(call).embed().await;
-	lease.rejoin(store).await?;
-	drop(lease);
+	Ok(Some(PreparedReferenceImageContext {
+		config,
+		collections,
+		call: Box::new(call),
+	}))
+}
+
+/// Phase 2 (Call): send the prepared embedding outside any transaction.
+pub(crate) async fn embed_reference_image_context(
+	outside: &mut aidash_application::OutsideTx,
+	prepared: PreparedReferenceImageContext,
+) -> Result<(
+	aidash_domain::semantic::EmbeddingConfig,
+	Vec<(
+		aidash_domain::registry::bindings::QualifiedRef,
+		aidash_domain::registry::knowledge::ImageCollection,
+	)>,
+	Result<Vec<f32>>,
+)> {
+	let vector = prepared.call.embed(outside).await.map_err(Error::from);
+	Ok((prepared.config, prepared.collections, vector))
+}
+
+/// Phase 3 (Verify): re-check collections and authority in a fresh transaction.
+pub(crate) async fn finish_reference_image_context(
+	access: &mut crate::authorization::access::Access,
+	store: &crate::store::Store,
+	run: &crate::domain::Run,
+	config: &aidash_domain::semantic::EmbeddingConfig,
+	collections: Vec<(
+		aidash_domain::registry::bindings::QualifiedRef,
+		aidash_domain::registry::knowledge::ImageCollection,
+	)>,
+	vector: Result<Vec<f32>>,
+	limit: usize,
+) -> Result<Option<Value>> {
+	use aidash_domain::registry::knowledge;
 	let unchanged = match reference_collections(access, store, run).await? {
 		Some((now, found)) => {
-			now == config && serde_json::to_value(&found)? == serde_json::to_value(&collections)?
+			now == *config && serde_json::to_value(&found)? == serde_json::to_value(&collections)?
 		}
 		None => false,
 	};
 	if !unchanged {
 		return Err(reference_unavailable());
 	}
-	let vector = vector.map_err(Error::from).map_err(|error| match error {
+	let vector = vector.map_err(|error| match error {
 		Error::RemoteSemantic(aidash_domain::semantic::Failure::EmbeddingModelNotFound) => {
 			reference_unavailable()
 		}
@@ -396,7 +435,15 @@ impl PersonalAgents {
 		let prepared = if let Some((reference, images)) =
 			aidash_application::registry::personal::reference_images(&registration)?
 		{
-			Some(embed_before_registration(&f.store, &identity, &reference, &images).await?)
+			Some(
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async |outside| {
+						embed_before_registration(&f.store, outside, &identity, &reference, &images)
+							.await
+					},
+				))
+				.await?,
+			)
 		} else {
 			None
 		};

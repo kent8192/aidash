@@ -129,6 +129,7 @@ pub(crate) struct Attachment {
 
 pub(crate) async fn stage_attachments(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	pod: &aidash_application::ports::capabilities::pod_operations::PodContext,
 	message: Uuid,
@@ -149,7 +150,7 @@ pub(crate) async fn stage_attachments(
 	let mut total = 0_u64;
 	for path in paths {
 		aidash_domain::registry::rules::validate_path(path)?;
-		let file = attachment_file(pod, path).await?;
+		let file = attachment_file(outside, pod, path).await?;
 		total = total.saturating_add(file.size);
 		limits.check_completion_attachments(paths.len(), total)?;
 		let id = Uuid::new_v5(&message, path.as_bytes());
@@ -160,7 +161,8 @@ pub(crate) async fn stage_attachments(
 		let mut offset = 0;
 		let mut media_type = "application/octet-stream";
 		while offset < file.size {
-			let bytes = pod_files::read_part_bounded(pod, &file, offset, 64 * 1024).await?;
+			let bytes =
+				pod_files::read_part_bounded(outside, pod, &file, offset, 64 * 1024).await?;
 			if offset == 0 {
 				media_type = aidash_domain::provider::detect_image(&bytes).unwrap_or(media_type);
 			}

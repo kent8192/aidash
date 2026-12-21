@@ -191,16 +191,25 @@ impl Snapshot {
 						digest,
 					} => return download_verified_blob(blobs.as_ref(), tenant, *digest).await,
 				};
-				let mut reader = runner
-					.snapshot_stream(&serde_json::json!({"stint_id": self.id}), &self.binding)
-					.await
-					.map_err(external)?;
-				let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
-				let total = tokio::io::copy(&mut reader, &mut file).await?;
-				file.flush().await?;
-				let mut file = file.into_std().await;
-				file.seek(SeekFrom::Start(0))?;
-				Ok::<_, Error>((total, file))
+				crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+					async |outside| {
+						let mut reader = runner
+							.snapshot_stream(
+								outside,
+								&serde_json::json!({"stint_id": self.id}),
+								&self.binding,
+							)
+							.await
+							.map_err(external)?;
+						let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+						let total = tokio::io::copy(&mut reader, &mut file).await?;
+						file.flush().await?;
+						let mut file = file.into_std().await;
+						file.seek(SeekFrom::Start(0))?;
+						Ok::<_, Error>((total, file))
+					},
+				))
+				.await
 			})
 			.await
 	}

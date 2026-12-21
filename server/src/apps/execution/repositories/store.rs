@@ -4341,12 +4341,19 @@ impl Store {
 		let sessions = self.plugin_sessions.clone();
 		let stdio = self.stdio_sessions.clone();
 		let browser = self.browser_sessions.clone();
-		tokio::spawn(async move {
-			// The browser first: the stdio close stops every Runner MCP session, the browser's too.
-			browser.close(run).await;
-			aidash_application::ports::tools::PluginSessions::close(sessions.as_ref(), run).await;
-			stdio.close(run).await;
-		});
+		tokio::spawn(crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async move |outside| {
+				// The browser first: the stdio close stops every Runner MCP session, the browser's too.
+				browser.close(outside, run).await;
+				aidash_application::ports::tools::PluginSessions::close(
+					sessions.as_ref(),
+					outside,
+					run,
+				)
+				.await;
+				stdio.close(outside, run).await;
+			}),
+		));
 	}
 
 	/// Release retained sessions only after the caller's control transaction has committed.

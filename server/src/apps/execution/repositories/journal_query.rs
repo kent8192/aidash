@@ -285,6 +285,7 @@ fn call_error(code: &str, message: &str) -> Value {
 
 pub(crate) async fn execute(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	run: &aidash_domain::Run,
 	tenancy: &TenancyScope,
 	code: &str,
@@ -313,6 +314,7 @@ pub(crate) async fn execute(
 	let runner_profile = profile.runner.as_ref().ok_or(Error::Forbidden)?;
 	let transport = crate::bootstrap::operation_runner(store)?;
 	let health = verified_health(
+		outside,
 		&transport,
 		&crate::bootstrap::runner_health_profile(store)?,
 		true,
@@ -825,7 +827,13 @@ mod tests {
 	struct Transport(Value);
 	#[async_trait]
 	impl RunnerTransport for Transport {
-		async fn request(&self, _: &str, _: &str, _: Option<&Value>) -> Result<Value> {
+		async fn request(
+			&self,
+			_: &mut aidash_application::OutsideTx,
+			_: &str,
+			_: &str,
+			_: Option<&Value>,
+		) -> Result<Value> {
 			Ok(self.0.clone())
 		}
 	}

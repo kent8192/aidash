@@ -219,6 +219,7 @@ impl DecisionProvider for FixtureDecision {
 	}
 	async fn prepare(
 		&self,
+		_outside: &mut aidash_application::OutsideTx,
 		_: usize,
 		_request: &PreparedRequest,
 		_: Uuid,
@@ -236,6 +237,7 @@ struct FixtureDispatch {
 impl PreparedDispatch for FixtureDispatch {
 	async fn dispatch(
 		self: Box<Self>,
+		_outside: &mut aidash_application::OutsideTx,
 	) -> std::result::Result<BTreeMap<String, Probability>, DispatchError> {
 		let Some(decider) = self.backend.0.approval_decider else {
 			unexpected("approval decision")

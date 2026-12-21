@@ -5,11 +5,11 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 /// An embedding whose authority, Data Protection and allowance were checked
-/// in the caller's transaction. Sending it needs none, so the caller leaves
-/// the database first and comes back after (ADR 0224).
+/// in the caller's Read transaction. Sending it runs outside all transactions
+/// with `&mut OutsideTx` (ADR 0224, ADR 0234).
 #[async_trait]
 pub trait PendingEmbedding: Send {
-	async fn embed(self: Box<Self>) -> Result<Vec<f32>>;
+	async fn embed(self: Box<Self>, outside: &mut crate::OutsideTx) -> Result<Vec<f32>>;
 }
 
 /// An embedding whose answer is already known, for a session that sends
@@ -18,7 +18,8 @@ pub struct Ready(pub Result<Vec<f32>>);
 
 #[async_trait]
 impl PendingEmbedding for Ready {
-	async fn embed(self: Box<Self>) -> Result<Vec<f32>> {
+	async fn embed(self: Box<Self>, outside: &mut crate::OutsideTx) -> Result<Vec<f32>> {
+		outside.assert_current_task("PendingEmbedding::Ready::embed");
 		self.0
 	}
 }

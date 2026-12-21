@@ -1887,15 +1887,39 @@ OUTSIDE_TX_REEXPORTS = {
 OUTSIDE_TX_WITH_ROOT_SITES = {
     ("crates/aidash-application/src/task_group.rs", "run_child_body"): 1,
     ("server/src/database/provider_io.rs", "run_root"): 1,
+    ("enterprise/crates/aidash-broker/src/lib.rs", "broker_root"): 1,
 }
 OUTSIDE_TX_RUN_ROOT_REEXPORTS = {
     "server/src/database.rs": 1,
 }
 OUTSIDE_TX_RUN_ROOT_SITES = {
+    ("server/src/apps/drives/index.rs", "tick"): 1,
+    ("server/src/apps/drives/index.rs", "rebuild_pending"): 1,
+    ("server/src/apps/drives/views.rs", "browse_inner"): 1,
+    ("server/src/apps/execution/capabilities/services/operations.rs", "run"): 1,
+    ("server/src/apps/execution/capabilities/services/reclamation.rs", "join_isolated_under"): 1,
+    ("server/src/apps/execution/capabilities/services/reclamation.rs", "run_under"): 1,
+    ("server/src/apps/execution/capabilities/services/references.rs", "run"): 1,
+    ("server/src/apps/execution/repositories/node_cancellations.rs", "stop_operation"): 1,
+    ("server/src/apps/execution/repositories/store.rs", "close_plugin_sessions_soon"): 1,
+    ("server/src/apps/execution/repositories/task_pods/inspection.rs", "finish_list"): 1,
+    ("server/src/apps/execution/repositories/task_pods/outbox.rs", "run_layer"): 1,
+    ("server/src/apps/execution/repositories/task_pods/snapshot.rs", "archive"): 1,
+    ("server/src/apps/execution/repositories/task_pods/storage/reconcile.rs", "poll"): 1,
     ("server/src/apps/execution/services/worker.rs", "run"): 1,
     ("server/src/apps/execution/services/runtime.rs", "step_once"): 1,
     ("server/src/apps/execution/services/runtime.rs", "deliver_terminal_messages_until"): 1,
     ("server/src/apps/execution/services/runtime.rs", "run_worker_until"): 1,
+    ("server/src/apps/identity/services/remote/execution/commands.rs", "handle_once"): 1,
+    ("server/src/apps/knowledge/repositories/engine_jobs.rs", "process"): 1,
+    ("server/src/apps/knowledge/repositories/reembedding.rs", "prepare"): 1,
+    ("server/src/apps/knowledge/services/native_memory.rs", "operate"): 1,
+    ("server/src/apps/knowledge/services/service.rs", "search"): 1,
+    ("server/src/apps/registry/services/knowledge.rs", "create"): 1,
+    ("server/src/apps/registry/services/reference_documents.rs", "extract"): 1,
+    ("server/src/apps/registry/workbench/repositories/drafts.rs", "embed_reference_images"): 1,
+    ("server/src/apps/registry/workbench/services/test.rs", "start"): 2,
+    ("server/src/apps/workspaces/services/scratch.rs", "changes"): 1,
     ("server/src/bootstrap.rs", "start"): 2,
     ("server/src/apps/identity/services/execution.rs", "operation_may_act"): 1,
     ("server/src/apps/identity/services/execution.rs", "use_recheck_blocks"): 1,
@@ -2561,12 +2585,76 @@ def check_task_isolation(root, allowlist=None):
     return errors
 
 
+DRIVE_INDEX_SINGLE_SEND_DEF = "crates/aidash-application/src/outside_tx/drive_index.rs"
+DRIVE_INDEX_SINGLE_SEND_ALLOWED = {
+    "server/src/database/provider_io.rs": 1,
+}
+DRIVE_PERSONAL_INDEX_SEND_DEF = "server/src/database/provider_io.rs"
+DRIVE_PERSONAL_INDEX_SEND_ALLOWED = {
+    "server/src/apps/drives/index.rs": 1,
+}
+DRIVE_INDEX_SINGLE_SEND_CALL = re.compile(r"\bwith_single_send\b")
+DRIVE_PERSONAL_INDEX_SEND_CALL = re.compile(r"\bwith_drive_personal_index_send\b")
+
+
+def check_drive_index_single_send_sole_callers(root):
+    """ADR 0234 / #1908: restrict the single-use Drive index exception token to its sole path."""
+    errors = []
+    seen_single = {}
+    seen_wrapper = {}
+    for scan_rel in _outside_tx_scan_roots(root):
+        scan_dir = root / scan_rel
+        if not scan_dir.exists():
+            continue
+        for path in sorted(scan_dir.rglob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            parts = path.relative_to(root).parts
+            if "tests" in parts[:-1] or path.name == "tests.rs" or path.name.endswith("_tests.rs"):
+                continue
+            raw = path.read_text()
+            if "with_single_send" not in raw and "with_drive_personal_index_send" not in raw:
+                continue
+            _, without_strings = _strip_test_items(*_scan_rust_lex(raw))
+            if rel != DRIVE_INDEX_SINGLE_SEND_DEF:
+                count = len(DRIVE_INDEX_SINGLE_SEND_CALL.findall(without_strings))
+                if count:
+                    if rel not in DRIVE_INDEX_SINGLE_SEND_ALLOWED:
+                        errors.append(
+                            f"{rel}: with_single_send is restricted to {next(iter(DRIVE_INDEX_SINGLE_SEND_ALLOWED))} (#1908, ADR 0234)"
+                        )
+                    else:
+                        seen_single[rel] = seen_single.get(rel, 0) + count
+            if rel != DRIVE_PERSONAL_INDEX_SEND_DEF:
+                count = len(DRIVE_PERSONAL_INDEX_SEND_CALL.findall(without_strings))
+                if count:
+                    if rel not in DRIVE_PERSONAL_INDEX_SEND_ALLOWED:
+                        errors.append(
+                            f"{rel}: with_drive_personal_index_send is restricted to {next(iter(DRIVE_PERSONAL_INDEX_SEND_ALLOWED))} (#1908, ADR 0234)"
+                        )
+                    else:
+                        seen_wrapper[rel] = seen_wrapper.get(rel, 0) + count
+    for rel, allowed in DRIVE_INDEX_SINGLE_SEND_ALLOWED.items():
+        found = seen_single.get(rel, 0)
+        if found != allowed:
+            errors.append(
+                f"{rel}: expected {allowed} non-test with_single_send call(s), found {found} (#1908, ADR 0234)"
+            )
+    for rel, allowed in DRIVE_PERSONAL_INDEX_SEND_ALLOWED.items():
+        found = seen_wrapper.get(rel, 0)
+        if found != allowed:
+            errors.append(
+                f"{rel}: expected {allowed} non-test with_drive_personal_index_send call(s), found {found} (#1908, ADR 0234)"
+            )
+    return errors
+
+
 CHECKS = {
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,
     "transaction-ownership": check_transaction_ownership,
     "outside-tx-roots": check_outside_tx_roots,
+    "drive-index-single-send": check_drive_index_single_send_sole_callers,
     "conductor-queue-writes": check_conductor_queue_writes,
     "conductor-task-sql": check_conductor_task_sql,
     "conductor-effect-applier": check_conductor_effect_applier,

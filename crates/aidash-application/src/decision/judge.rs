@@ -135,7 +135,11 @@ impl DecisionGate<'_> {
 	/// decision could not be recorded or the Decider was misconfigured; a
 	/// Decider that is merely unavailable yields evidence that blocks the call
 	/// as `Unavailable`, and a spent call allowance yields no decision at all.
-	pub async fn judge_approval(&self, judged: &Judgement<'_>) -> Result<Ruling> {
+	pub async fn judge_approval(
+		&self,
+		outside: &mut crate::OutsideTx,
+		judged: &Judgement<'_>,
+	) -> Result<Ruling> {
 		judged.boundary.validate()?;
 		let config = judged.decider.pin.check(judged.definition)?;
 		if config != judged.decider.config || config.hook != Hook::Approval {
@@ -167,7 +171,7 @@ impl DecisionGate<'_> {
 			let index = u32::try_from(index)
 				.map_err(|_| Error::Invalid("too many Decider Routes".into()))?;
 			match self
-				.judge_route(&input, judged, &config, index, route)
+				.judge_route(outside, &input, judged, &config, index, route)
 				.await
 			{
 				Ok(answered) => {
@@ -279,6 +283,7 @@ impl DecisionGate<'_> {
 	/// One Route's answers, or why it gave none.
 	async fn judge_route(
 		&self,
+		outside: &mut crate::OutsideTx,
 		input: &Evaluation<'_>,
 		judged: &Judgement<'_>,
 		config: &DeciderConfig,
@@ -356,9 +361,11 @@ impl DecisionGate<'_> {
 			.map(|request| dispatch::record(input, id, &state_digest, request, index))
 			.collect::<Result<Vec<_>>>()?;
 		dispatch::validate_recovered_plan(&records, &requests, &recovered)?;
-		let batches = futures_util::future::join_all(requests.iter().zip(&records).map(
-			|(request, record)| {
+		let mut batches = Vec::with_capacity(requests.len());
+		for (request, record) in requests.iter().zip(&records) {
+			batches.push(
 				self.dispatch_batch(
+					outside,
 					request,
 					record,
 					&recovered,
@@ -366,9 +373,9 @@ impl DecisionGate<'_> {
 					config,
 					&route_restrictions,
 				)
-			},
-		))
-		.await;
+				.await,
+			);
+		}
 		let mut failure = None;
 		// Only when every failed batch was a fresh dispatch this Route could
 		// not answer may the next Route be asked.

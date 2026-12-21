@@ -540,7 +540,13 @@ mod tests {
 		fn replay_safe(&self) -> bool {
 			self.contract.replay_safe()
 		}
-		async fn invoke(&self, _: &Run, input: Value, _: &str) -> Result<Value> {
+		async fn invoke(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			input: Value,
+			_: &str,
+		) -> Result<Value> {
 			self.calls.lock().unwrap().push(input);
 			if let Some(output) = self.outputs.lock().unwrap().pop_front() {
 				return Ok(output);
@@ -1022,6 +1028,7 @@ mod tests {
 	impl ModelProvider for TestBackend {
 		async fn infer(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			request: ModelRequest,
 			_: &dyn InferenceProgressSink,
 		) -> Result<ModelResponse> {
@@ -1107,7 +1114,12 @@ mod tests {
 				},
 			])
 		}
-		async fn run_start_memory(&self, _: &Run, _: &Task) -> Result<Option<StartMemory>> {
+		async fn run_start_memory(
+			&self,
+			_outside: &mut aidash_application::OutsideTx,
+			_: &Run,
+			_: &Task,
+		) -> Result<Option<StartMemory>> {
 			self.0.start_memory_called.store(true, Ordering::SeqCst);
 			Ok(Some(StartMemory {
 				sources: vec![],
@@ -1116,6 +1128,7 @@ mod tests {
 		}
 		async fn context_source(
 			&self,
+			_outside: &mut aidash_application::OutsideTx,
 			_: &Run,
 			handle: &ContextSourceHandle,
 			_: Uuid,
@@ -1348,17 +1361,29 @@ mod tests {
 		];
 
 		let token = run.lease_owner.unwrap();
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(!backend.0.start_memory_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
 
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(!backend.0.semantic_source_called.load(Ordering::SeqCst));
 
 		let requests = backend.0.requests.lock().unwrap();
@@ -1461,10 +1486,16 @@ mod tests {
 		let token = run.lease_owner.unwrap();
 
 		for _ in 0..7 {
-			Executor::new(&backend)
-				.advance(&mut run, token, &mut NoVisibility)
-				.await
-				.unwrap();
+			aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+				|_| {},
+				async |outside| {
+					Executor::new(&backend)
+						.advance(outside, &mut run, token, &mut NoVisibility)
+						.await
+				},
+			))
+			.await
+			.unwrap();
 		}
 
 		assert!(shell.calls.lock().unwrap().is_empty());
@@ -1491,10 +1522,16 @@ mod tests {
 		let backend = TestBackend::new(&run, tools);
 		let token = run.lease_owner.unwrap();
 
-		Executor::new(&backend)
-			.advance(&mut run, token, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend)
+					.advance(outside, &mut run, token, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 
 		assert!(!backend.0.complete_called.load(Ordering::SeqCst));
 		assert!(matches!(run.state, RunState::Thinking(_)));
@@ -1532,10 +1569,16 @@ mod tests {
 		let backend_wait = TestBackend::new(&run_wait, tools);
 		let token_wait = run_wait.lease_owner.unwrap();
 
-		Executor::new(&backend_wait)
-			.advance(&mut run_wait, token_wait, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend_wait)
+					.advance(outside, &mut run_wait, token_wait, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 
 		assert!(run_wait.recovery.team_wait);
 		assert!(matches!(
@@ -1569,10 +1612,16 @@ mod tests {
 		let backend_other = TestBackend::new(&run_other, tools);
 		let token_other = run_other.lease_owner.unwrap();
 
-		Executor::new(&backend_other)
-			.advance(&mut run_other, token_other, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend_other)
+					.advance(outside, &mut run_other, token_other, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert_eq!(
 			run_other.context.independent_pages,
 			vec![("docs/scan.pdf".into(), 2)]
@@ -1603,10 +1652,16 @@ mod tests {
 		let backend_rel = TestBackend::new(&run_rel, tools);
 		let token_rel = run_rel.lease_owner.unwrap();
 
-		Executor::new(&backend_rel)
-			.advance(&mut run_rel, token_rel, &mut NoVisibility)
-			.await
-			.unwrap();
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				Executor::new(&backend_rel)
+					.advance(outside, &mut run_rel, token_rel, &mut NoVisibility)
+					.await
+			},
+		))
+		.await
+		.unwrap();
 		assert!(run_rel.context.independent_pages.is_empty());
 	}
 

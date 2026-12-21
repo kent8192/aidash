@@ -496,6 +496,7 @@ pub(crate) struct WorkbenchProvider {
 impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 	async fn infer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn aidash_application::ports::InferenceProgressSink,
 	) -> aidash_application::Result<aidash_domain::provider::ModelResponse> {
@@ -544,6 +545,7 @@ impl aidash_application::ports::ModelProvider for WorkbenchProvider {
 		let result = tokio::time::timeout(
 			WORKBENCH_MODEL_TIMEOUT,
 			observation.infer(
+				outside,
 				&self.store,
 				&scope,
 				&mut attempt,

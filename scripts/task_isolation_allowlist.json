@@ -35,6 +35,14 @@
       "reason": "Approved task execution root issuer (ADR 0234)."
     },
     {
+      "path": "enterprise/crates/aidash-broker/src/lib.rs",
+      "site": "broker_root",
+      "kind": "outside-tx-root",
+      "count": 1,
+      "stage": "permanent",
+      "reason": "Stateless broker HTTP forwarding has no database pool; issues a strict root asserting no open DB transaction (ADR 0234)."
+    },
+    {
       "path": "crates/aidash-application/src/activation.rs",
       "site": "publish",
       "kind": "mux",
@@ -59,40 +67,8 @@
       "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
-      "path": "crates/aidash-application/src/decision/judge.rs",
-      "site": "impl DecisionGate::judge_route",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 6",
-      "reason": "Provisional baseline; migrated with Tool Batch and Decision calls in Stack PR 6."
-    },
-    {
       "path": "crates/aidash-application/src/events.rs",
       "site": "publish",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-application/src/plugin_tools.rs",
-      "site": "list_remote",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-application/src/plugin_tools.rs",
-      "site": "list_servers",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
-    },
-    {
-      "path": "crates/aidash-application/src/plugin_tools.rs",
-      "site": "list_stdio",
       "kind": "mux",
       "count": 1,
       "stage": "PR 7",
@@ -134,7 +110,7 @@
       "path": "crates/aidash-harness/src/agent.rs",
       "site": "impl Executor::execute_batch",
       "kind": "mux",
-      "count": 2,
+      "count": 1,
       "stage": "PR 6",
       "reason": "Provisional baseline; migrated with Tool Batch and Decision calls in Stack PR 6."
     },
@@ -513,14 +489,6 @@
       "count": 1,
       "stage": "PR 7",
       "reason": "Provisional baseline; migrated or approved as explicit lifecycle owner in Stack PR 7-8."
-    },
-    {
-      "path": "crates/aidash-runtime/src/outbound.rs",
-      "site": "run",
-      "kind": "mux",
-      "count": 1,
-      "stage": "PR 7",
-      "reason": "Provisional baseline; migrated or approved with explicit marker in Stack PR 4-8."
     },
     {
       "path": "crates/aidash-runtime/src/sandbox/sessions.rs",
@@ -3260,14 +3228,6 @@
     },
     {
       "path": "server/src/apps/knowledge/repositories/access.rs",
-      "site": "impl Lease::rejoin",
-      "kind": "tx-owner",
-      "count": 1,
-      "stage": "PR 8",
-      "reason": "Provisional baseline; migrated/sealed in Stack PR 4-8 before closing unrestricted DB entry points."
-    },
-    {
-      "path": "server/src/apps/knowledge/repositories/access.rs",
       "site": "impl Lease::restore_with_mode",
       "kind": "tx-owner",
       "count": 3,
@@ -4489,14 +4449,6 @@
       "count": 1,
       "stage": "PR 4-5",
       "reason": "Provisional #1967 adapter until WorkerStep and provider paths thread &mut OutsideTx."
-    },
-    {
-      "path": "server/src/database/provider_io.rs",
-      "site": "join_isolated_under",
-      "kind": "independent-root",
-      "count": 1,
-      "stage": "PR 4-5",
-      "reason": "Provisional #1928 coordinator root until maintenance callers thread &mut OutsideTx."
     },
     {
       "path": "server/src/database/scope.rs",

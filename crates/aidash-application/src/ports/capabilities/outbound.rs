@@ -16,6 +16,7 @@ pub struct AuthorizedRun {
 pub trait OutboundTransport: Send + Sync {
 	async fn fetch(
 		&self,
+		outside: &mut crate::OutsideTx,
 		url: &str,
 		targets: &Value,
 		policy: &FetchPolicy,

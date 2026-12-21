@@ -23,6 +23,7 @@ pub trait ToolTransport: Send + Sync {
 	/// never reads a value.
 	async fn invoke(
 		&self,
+		outside: &mut crate::OutsideTx,
 		configuration: &ToolConfig,
 		input: Value,
 		key: &str,
@@ -110,6 +111,7 @@ pub trait PluginSessions: Send + Sync {
 	/// `tools/list` over the Run's session, opening it when needed.
 	async fn list(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -123,6 +125,7 @@ pub trait PluginSessions: Send + Sync {
 	#[allow(clippy::too_many_arguments)]
 	async fn call(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -138,6 +141,7 @@ pub trait PluginSessions: Send + Sync {
 	#[allow(clippy::too_many_arguments)]
 	async fn round(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -152,6 +156,7 @@ pub trait PluginSessions: Send + Sync {
 	) -> Result<aidash_domain::agent_plugin::interaction::ToolRound> {
 		let _ = (checkpoint, inputs);
 		self.call(
+			outside,
 			run,
 			server,
 			config,
@@ -166,7 +171,7 @@ pub trait PluginSessions: Send + Sync {
 		.map(aidash_domain::agent_plugin::interaction::ToolRound::Complete)
 	}
 	/// Ends every session of the Run.
-	async fn close(&self, run: Uuid);
+	async fn close(&self, outside: &mut crate::OutsideTx, run: Uuid);
 	/// The Run's sessions with the stdio servers of its Agent Plugins, when this host runs them
 	/// in Execution Pods (ADR 0073). Without them a stdio server stays unavailable.
 	fn stdio(&self) -> Option<Arc<dyn StdioPluginSessions>> {
@@ -182,6 +187,7 @@ pub trait StdioPluginSessions: Send + Sync {
 	/// [`Error::Invalid`](crate::Error::Invalid) carrying a cause code.
 	async fn list(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &StdioServer,
@@ -194,6 +200,7 @@ pub trait StdioPluginSessions: Send + Sync {
 	#[allow(clippy::too_many_arguments)]
 	async fn call(
 		&self,
+		outside: &mut crate::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &StdioServer,
@@ -224,12 +231,14 @@ pub trait StdioPluginHost: Send + Sync {
 	/// The plugin's saved `${PLUGIN_DATA}`, paths relative to the data directory.
 	async fn load_data(
 		&self,
+		outside: &mut crate::OutsideTx,
 		pod: &StdioPod,
 		plugin: &PluginName,
 	) -> Result<Option<Vec<PluginFile>>>;
 	/// Replace the plugin's saved `${PLUGIN_DATA}` with checked content, all or nothing.
 	async fn save_data(
 		&self,
+		outside: &mut crate::OutsideTx,
 		pod: &StdioPod,
 		plugin: &PluginName,
 		files: Vec<PluginFile>,
@@ -264,6 +273,7 @@ pub trait ToolOperations: Send + Sync {
 	/// Execute one cell in this Run's isolated Journal Query session.
 	async fn journal_query(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_code: &str,
 		_target_run: Option<Uuid>,
 		_range: Option<(u64, u64)>,
@@ -351,6 +361,7 @@ pub trait ToolOperations: Send + Sync {
 	/// after taking them, when it has a limit (#1168 decision 11).
 	async fn message_with_files(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		key: &str,
 		content: &str,
 		files: &[String],
@@ -392,7 +403,7 @@ pub trait ToolOperations: Send + Sync {
 		Err(crate::Error::Forbidden)
 	}
 	/// Search the Run's Thread under its current authority.
-	async fn thread_search(&self, _input: Value) -> Result<Value> {
+	async fn thread_search(&self, _outside: &mut crate::OutsideTx, _input: Value) -> Result<Value> {
 		Err(crate::Error::Forbidden)
 	}
 	/// Books the next event of a Duty Trigger for this Run (#1011, decision
@@ -431,6 +442,7 @@ pub trait ToolOperations: Send + Sync {
 	) -> Result<Vec<aidash_domain::memory::Unit>>;
 	async fn memory_recall(
 		&self,
+		outside: &mut crate::OutsideTx,
 		key: &str,
 		query: &aidash_domain::memory::RecallQuery,
 		reflect: bool,
@@ -446,6 +458,7 @@ pub trait ToolOperations: Send + Sync {
 	}
 	async fn memory_query(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		_key: &str,
 		_query: &aidash_domain::memory::SourceQuery,
 		_mode: crate::memory::SourceQueryMode,

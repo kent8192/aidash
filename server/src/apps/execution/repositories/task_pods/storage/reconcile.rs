@@ -142,7 +142,14 @@ pub(in crate::apps::execution::repositories::task_pods) async fn poll(
 ) -> Result<()> {
 	let _pass = sweep::Pass::start("storage_pressure");
 	let started = std::time::Instant::now();
-	let reply = runner.request("GET", "/v2/storage-capacity", None).await;
+	let reply = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			runner
+				.request(outside, "GET", "/v2/storage-capacity", None)
+				.await
+		},
+	))
+	.await;
 	let response = reply.as_ref().ok().cloned().unwrap_or_default();
 	// Layer samples have their own timestamps. Even if another capacity
 	// request won the cache race, interpret these with their own profile.

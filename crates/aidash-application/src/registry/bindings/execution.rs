@@ -162,9 +162,15 @@ impl ExecutionTool for BoundTool {
 	fn validate_input(&self, input: &Value) -> Result<()> {
 		validate_bound_input(&self.binding, input)
 	}
-	async fn invoke(&self, run: &Run, input: Value, key: &str) -> Result<Value> {
-		let admitted = self.admit(run, input).await?;
-		self.dispatch(run, admitted, key).await
+	async fn invoke(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		input: Value,
+		key: &str,
+	) -> Result<Value> {
+		let admitted = self.admit(outside, run, input).await?;
+		self.dispatch(outside, run, admitted, key).await
 	}
 	fn concurrent_call(&self, input: &Value) -> Option<ConcurrentCall> {
 		if !batchable(&self.contract.behavior) {
@@ -174,7 +180,12 @@ impl ExecutionTool for BoundTool {
 		self.binding.narrow.apply(&mut narrowed).ok()?;
 		self.inner.concurrent_call(&narrowed)
 	}
-	async fn admit(&self, run: &Run, mut input: Value) -> Result<Value> {
+	async fn admit(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		run: &Run,
+		mut input: Value,
+	) -> Result<Value> {
 		if run.id != self.run
 			|| run
 				.context
@@ -195,8 +206,14 @@ impl ExecutionTool for BoundTool {
 		self.binding.narrow.apply(&mut input)?;
 		Ok(input)
 	}
-	async fn dispatch(&self, run: &Run, admitted: Value, key: &str) -> Result<Value> {
-		self.inner.invoke(run, admitted, key).await
+	async fn dispatch(
+		&self,
+		outside: &mut crate::OutsideTx,
+		run: &Run,
+		admitted: Value,
+		key: &str,
+	) -> Result<Value> {
+		self.inner.invoke(outside, run, admitted, key).await
 	}
 }
 
@@ -343,7 +360,13 @@ impl ExecutionTool for ProviderOwnedTool {
 	fn specification(&self) -> ToolSpec {
 		self.spec.clone()
 	}
-	async fn invoke(&self, _: &Run, _: Value, _: &str) -> Result<Value> {
+	async fn invoke(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		_: &Run,
+		_: Value,
+		_: &str,
+	) -> Result<Value> {
 		Err(Error::Invalid(
 			"Provider tools execute only inside the model request".into(),
 		))

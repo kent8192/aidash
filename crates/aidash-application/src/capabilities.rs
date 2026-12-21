@@ -14,6 +14,7 @@ pub async fn prepare<O: Send>(
 	input: ShellRequest,
 	kind: &str,
 	extra: Value,
+	health: Result<()>,
 ) -> Result<Value> {
 	if input.background || input.notify_on_exit {
 		return Err(Error::Invalid("BACKGROUND_REQUIRES_EXECUTION_POD".into()));
@@ -46,7 +47,8 @@ pub async fn prepare<O: Send>(
 	if let Some((code, _)) = request_validation_failure(limits.working_bytes, &files) {
 		return Err(Error::Conflict(code.into()));
 	}
-	scope.verified_health(kind == "code_interpreter").await?;
+	// Runner health must be probed outside the admission transaction (ADR 0234).
+	health?;
 	scope.admit_sandboxed_tool().await?;
 	let id = scope.operation_id();
 	let epoch = area.epoch + 1;

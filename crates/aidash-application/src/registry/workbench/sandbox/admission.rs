@@ -100,6 +100,7 @@ fn skill_source_context(
 }
 
 pub fn admit<'a>(
+	outside: &'a mut crate::OutsideTx,
 	admission: &'a Admission<'_>,
 	id: Uuid,
 	input: TestInput,
@@ -123,7 +124,7 @@ pub fn admit<'a>(
 			return Ok(reserved);
 		};
 		let scoped = sessions.for_tenant(&reserved.job.pinned_draft.tenant);
-		let listed = plugins::list(scoped.as_ref().unwrap_or(sessions), &agent).await;
+		let listed = plugins::list(outside, scoped.as_ref().unwrap_or(sessions), &agent).await;
 		let session_id = reserved.session.id;
 		let conversation = reserved.session.conversation.clone();
 		let result = prepare(

@@ -484,6 +484,7 @@ impl FakeSessions {
 impl crate::ports::tools::PluginSessions for FakeSessions {
 	async fn list(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		run: uuid::Uuid,
 		server: &crate::ports::tools::PluginServer,
 		_: &aidash_domain::agent_plugin::RemoteServer,
@@ -533,6 +534,7 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 	}
 	async fn call(
 		&self,
+		_outside: &mut crate::OutsideTx,
 		run: uuid::Uuid,
 		server: &crate::ports::tools::PluginServer,
 		config: &aidash_domain::agent_plugin::RemoteServer,
@@ -558,7 +560,7 @@ impl crate::ports::tools::PluginSessions for FakeSessions {
 			.pop_front()
 			.unwrap_or_else(|| Ok(json!({"content": []})))
 	}
-	async fn close(&self, run: uuid::Uuid) {
+	async fn close(&self, _outside: &mut crate::OutsideTx, run: uuid::Uuid) {
 		self.closed.lock().unwrap().push(run);
 	}
 	fn stdio(&self) -> Option<std::sync::Arc<dyn crate::ports::tools::StdioPluginSessions>> {

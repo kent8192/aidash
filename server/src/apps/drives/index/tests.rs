@@ -490,7 +490,11 @@ async fn lost_fortieth_reply_preserves_work_and_stops_only_its_publication(
 	));
 
 	// A stale worker may have selected the request before it was paused.
-	process(&f.store, &first).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&f.store, outside, &first).await,
+	))
+	.await
+	.unwrap();
 	assert_idle(&f.store).await;
 	let other = f.publish("independent", 1).await;
 	tick(&f.store).await.unwrap();
@@ -729,7 +733,11 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 		)
 		.await
 		.unwrap();
-		process(&f.store, &request).await.unwrap();
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| process(&f.store, outside, &request).await,
+		))
+		.await
+		.unwrap();
 		"access_lost"
 	} else {
 		f.answer("alice", request.id, attempt, paid::Decision::Decline)
@@ -738,7 +746,11 @@ async fn personal_pause_survives_silence_then_ends_without_removing_the_old_inde
 		"declined"
 	};
 	// A previously selected item cannot restart a terminated request.
-	process(&f.store, &request).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&f.store, outside, &request).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(f.request(request.version).await.state, expected);
 	assert_eq!(f.request(previous.version).await.state, "ready");
 	assert_eq!(f.records("drive_entries").await.len(), 3);

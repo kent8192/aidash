@@ -102,12 +102,18 @@ impl DraftRepository for Repository {
 		let Actor::Subject(identity) = &self.actor else {
 			return Err(aidash_application::Error::Forbidden);
 		};
-		crate::apps::registry::services::knowledge::embed_before_registration(
-			&self.runtime.store,
-			identity,
-			reference,
-			images,
-		)
+		crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+			async |outside| {
+				crate::apps::registry::services::knowledge::embed_before_registration(
+					&self.runtime.store,
+					outside,
+					identity,
+					reference,
+					images,
+				)
+				.await
+			},
+		))
 		.await
 		.map_err(Into::into)
 	}

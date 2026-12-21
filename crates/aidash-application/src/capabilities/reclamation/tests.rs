@@ -162,7 +162,13 @@ impl ReclamationScope for Scope {
 }
 #[async_trait]
 impl RunnerTransport for Repository {
-	async fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+	async fn request(
+		&self,
+		_outside: &mut crate::OutsideTx,
+		method: &str,
+		path: &str,
+		body: Option<&Value>,
+	) -> Result<Value> {
 		assert_eq!(method, "POST");
 		let mut state = self.0.lock().unwrap();
 		assert_eq!(
@@ -188,6 +194,30 @@ impl RunnerTransport for Repository {
 	}
 }
 
+async fn run_reclaim(
+	repository: &dyn ReclamationRepository,
+	runner: &dyn RunnerTransport,
+	id: Uuid,
+) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| reclaim(outside, repository, runner, id).await,
+	))
+	.await
+}
+
+async fn run_sweep(
+	repository: &dyn ReclamationRepository,
+	runner: &dyn RunnerTransport,
+	cursor: &mut Cursor,
+) -> Result<()> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| sweep(outside, repository, runner, cursor).await,
+	))
+	.await
+}
+
 #[rstest]
 #[case::unattempted(false, "expired")]
 #[case::attempted(true, "expired_unconfirmed")]
@@ -198,7 +228,7 @@ async fn expired_transfer_release_commits_ownership_and_preserves_prior_effect_u
 	#[case] final_state: &str,
 ) {
 	repository.0.lock().unwrap().record.data["commit_attempted"] = json!(attempted);
-	reclaim(&repository, &repository, Uuid::from_u128(1))
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -229,7 +259,7 @@ async fn delivered_transfer_receipt_keeps_its_snapshot_until_the_record_is_remov
 		state.record.expires_at = None;
 		state.record.data["receipt"] = json!({"id":"receipt"});
 	}
-	reclaim(&repository, &repository, Uuid::from_u128(1))
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -241,7 +271,7 @@ async fn delivered_transfer_receipt_keeps_its_snapshot_until_the_record_is_remov
 #[tokio::test]
 async fn released_records_keep_the_original_no_work_rollback_boundary(repository: Repository) {
 	repository.0.lock().unwrap().record.data["objects_released"] = json!(true);
-	reclaim(&repository, &repository, Uuid::from_u128(1))
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -254,7 +284,7 @@ async fn released_records_keep_the_original_no_work_rollback_boundary(repository
 #[tokio::test]
 async fn an_unexpired_transfer_cannot_release_its_objects(repository: Repository) {
 	repository.0.lock().unwrap().record.expires_at = None;
-	reclaim(&repository, &repository, Uuid::from_u128(1))
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -268,7 +298,7 @@ async fn a_foreign_object_namespace_rolls_back_the_release_marker(repository: Re
 	inbound(&repository);
 	repository.0.lock().unwrap().kind = "working".into();
 	assert!(matches!(
-		reclaim(&repository, &repository, Uuid::from_u128(1)).await,
+		run_reclaim(&repository, &repository, Uuid::from_u128(1)).await,
 		Err(Error::Forbidden)
 	));
 	let state = repository.0.lock().unwrap();
@@ -289,7 +319,7 @@ async fn inbound_quota_release_follows_object_deletion_and_commits_with_the_reco
 	repository: Repository,
 ) {
 	inbound(&repository);
-	reclaim(&repository, &repository, Uuid::from_u128(1))
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -317,7 +347,7 @@ async fn quota_failure_preserves_the_reservation_and_does_not_delete_bytes(repos
 	inbound(&repository);
 	repository.0.lock().unwrap().quota_failure = true;
 	assert!(
-		matches!(reclaim(&repository,&repository,Uuid::from_u128(1)).await,Err(Error::Internal(message)) if message=="quota failed")
+		matches!(run_reclaim(&repository,&repository,Uuid::from_u128(1)).await,Err(Error::Internal(message)) if message=="quota failed")
 	);
 	let state = repository.0.lock().unwrap();
 	assert_eq!(
@@ -348,7 +378,7 @@ fn reference(repository: &Repository) {
 async fn an_unconfirmed_parser_stop_cannot_delete_the_reference_original(repository: Repository) {
 	reference(&repository);
 	assert!(
-		matches!(reclaim(&repository,&repository,Uuid::from_u128(1)).await,Err(Error::Conflict(message)) if message=="EXTRACTOR_STOP_PENDING")
+		matches!(run_reclaim(&repository,&repository,Uuid::from_u128(1)).await,Err(Error::Conflict(message)) if message=="EXTRACTOR_STOP_PENDING")
 	);
 	let state = repository.0.lock().unwrap();
 	assert_eq!(
@@ -375,7 +405,7 @@ async fn committed_but_undispatched_absence_needs_no_runner_acknowledgement(
 		state.record.data["dispatch_pending"] = json!(true);
 		state.observed = json!({"status":"absent","termination_confirmed":false});
 	}
-	reclaim(&repository, &repository, Uuid::from_u128(1))
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -401,7 +431,7 @@ async fn positive_termination_is_acknowledged_before_reference_bytes_are_reclaim
 	reference(&repository);
 	repository.0.lock().unwrap().observed =
 		json!({"status":"cancelled","termination_confirmed":true});
-	reclaim(&repository, &repository, Uuid::from_u128(1))
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -424,7 +454,9 @@ async fn sweep_marks_expired_preview_tickets_and_sessions(
 	#[from(repository)] repository: Repository,
 ) {
 	let mut cursor = Cursor::default();
-	sweep(&repository, &repository, &mut cursor).await.unwrap();
+	run_sweep(&repository, &repository, &mut cursor)
+		.await
+		.unwrap();
 	assert!(
 		repository
 			.0
@@ -448,7 +480,7 @@ fn page_images(repository: &Repository) {
 #[tokio::test]
 async fn an_unused_page_image_cache_releases_its_images_once_expired(repository: Repository) {
 	page_images(&repository);
-	reclaim(&repository, &repository, Uuid::from_u128(1))
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -467,7 +499,7 @@ async fn an_unused_page_image_cache_releases_its_images_once_expired(repository:
 async fn a_page_image_cache_in_use_keeps_its_images(repository: Repository) {
 	page_images(&repository);
 	repository.0.lock().unwrap().record.expires_at = Some(Utc::now() + chrono::Duration::days(1));
-	reclaim(&repository, &repository, Uuid::from_u128(1))
+	run_reclaim(&repository, &repository, Uuid::from_u128(1))
 		.await
 		.unwrap();
 	let state = repository.0.lock().unwrap();
@@ -483,7 +515,13 @@ async fn a_reference_changed_during_runner_release_skips_reclamation_for_next_pa
 	struct MutatingRunner(Repository);
 	#[async_trait]
 	impl RunnerTransport for MutatingRunner {
-		async fn request(&self, _method: &str, path: &str, _body: Option<&Value>) -> Result<Value> {
+		async fn request(
+			&self,
+			_outside: &mut crate::OutsideTx,
+			_method: &str,
+			path: &str,
+			_body: Option<&Value>,
+		) -> Result<Value> {
 			let mut state = self.0.0.lock().unwrap();
 			assert_eq!(state.scopes, 0);
 			state.calls.push(path.into());
@@ -498,7 +536,7 @@ async fn a_reference_changed_during_runner_release_skips_reclamation_for_next_pa
 		}
 	}
 	reference(&repository);
-	reclaim(
+	run_reclaim(
 		&repository,
 		&MutatingRunner(repository.clone()),
 		Uuid::from_u128(1),

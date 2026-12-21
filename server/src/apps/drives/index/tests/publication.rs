@@ -216,7 +216,11 @@ async fn last_file_failure_then_restart_publishes_only_surviving_versions(
 		)
 		.await;
 	let restarted = f.restart(&provider.url).await;
-	process(&restarted, &batch).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&restarted, outside, &batch).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(*log.lock().unwrap(), first);
 	assert_eq!(f.hits("alice").await.len(), 1);
 	let progress = f.status("alice").await.1;
@@ -229,7 +233,11 @@ async fn last_file_failure_then_restart_publishes_only_surviving_versions(
 	)
 	.await
 	.unwrap();
-	process(&restarted, &batch).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&restarted, outside, &batch).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(f.request(batch.version).await.state, "ready");
 	assert_eq!(f.request(next.version).await.state, "pending");
 	let hits = f.hits("alice").await;
@@ -382,12 +390,37 @@ async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_with
 		.unwrap();
 	let (_, embedding) = config(tx.as_mut(), TENANT).await.unwrap();
 	tx.commit().await.unwrap();
-	let prepared = prepare_all(&f.store, TENANT, &second.claim, second.missing, &embedding)
-		.await
-		.unwrap();
-	populate(&f.store, TENANT, &second.claim, &embedding, &prepared, work)
-		.await
-		.unwrap();
+	let prepared = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			prepare_all(
+				&f.store,
+				outside,
+				TENANT,
+				&second.claim,
+				second.missing,
+				&embedding,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			populate(
+				&f.store,
+				outside,
+				TENANT,
+				&second.claim,
+				&embedding,
+				&prepared,
+				work,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
 	drop(prepared);
 	assert_eq!(log.lock().unwrap().len(), 2);
 	assert!(f.records("drive_passages").await.is_empty());
@@ -398,9 +431,11 @@ async fn replacement_owner_fences_previous_dispatch_and_adopts_sealed_files_with
 	assert!(third.missing.is_empty());
 	assert!(publish(&f.store, &request, &second.claim).await.is_err());
 	assert!(f.hits("alice").await.is_empty());
-	run_plan(&f.store, TENANT, work, &embedding, third)
-		.await
-		.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| run_plan(&f.store, outside, TENANT, work, &embedding, third).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(f.hits("alice").await.len(), 2);
 	assert_eq!(log.lock().unwrap().len(), 2);
 }
@@ -455,7 +490,11 @@ async fn switch_waits_for_new_ready_inputs_and_rolls_back_with_the_outer_transac
 	let hits = f.hits("alice").await;
 	assert_eq!(hits.len(), 1);
 	assert_eq!(hits[0].path, "library-2.txt");
-	process(&f.store, &next).await.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| process(&f.store, outside, &next).await,
+	))
+	.await
+	.unwrap();
 	assert_eq!(f.request(next.version).await.state, "ready");
 	let scope = TenancyScope::tenant(TENANT).unwrap();
 	let mut tx = f.store.pool.begin(&scope).await.unwrap();
@@ -534,17 +573,35 @@ async fn publication_revalidates_the_requester_and_search_checks_current_private
 	let mut tx = f.store.pool.begin(&tenant).await.unwrap();
 	let (_, config) = config(tx.as_mut(), TENANT).await.unwrap();
 	tx.commit().await.unwrap();
-	let prepared = prepare_all(&f.store, TENANT, &plan.claim, plan.missing, &config)
-		.await
-		.unwrap();
-	populate(
-		&f.store,
-		TENANT,
-		&plan.claim,
-		&config,
-		&prepared,
-		IndexWork::Personal(&request),
-	)
+	let prepared = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			prepare_all(
+				&f.store,
+				outside,
+				TENANT,
+				&plan.claim,
+				plan.missing,
+				&config,
+			)
+			.await
+		},
+	))
+	.await
+	.unwrap();
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			populate(
+				&f.store,
+				outside,
+				TENANT,
+				&plan.claim,
+				&config,
+				&prepared,
+				IndexWork::Personal(&request),
+			)
+			.await
+		},
+	))
 	.await
 	.unwrap();
 	drop(prepared);
@@ -661,13 +718,19 @@ async fn replacing_a_pinned_file_before_admission_prevents_the_old_send(
 
 	// The old bytes remain readable in the blob store. Visibility and
 	// admission must still follow the live entry, even at the same path.
-	let stale = run_plan(
-		&f.store,
-		TENANT,
-		IndexWork::Personal(&request),
-		&embedding,
-		plan,
-	)
+	let stale = crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			run_plan(
+				&f.store,
+				outside,
+				TENANT,
+				IndexWork::Personal(&request),
+				&embedding,
+				plan,
+			)
+			.await
+		},
+	))
 	.await;
 	assert!(stale.is_err());
 	assert!(log.lock().unwrap().is_empty());

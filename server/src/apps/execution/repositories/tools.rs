@@ -91,6 +91,7 @@ impl ToolOperations for Operations {
 
 	async fn journal_query(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		code: &str,
 		target_run: Option<Uuid>,
 		range: Option<(u64, u64)>,
@@ -98,6 +99,7 @@ impl ToolOperations for Operations {
 	) -> Result<Value> {
 		super::journal_query::execute(
 			&self.0.store,
+			outside,
 			&self.0.run,
 			&self.0.scope,
 			code,
@@ -411,6 +413,7 @@ impl ToolOperations for Operations {
 	}
 	async fn message_with_files(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		content: &str,
 		files: &[String],
@@ -429,6 +432,7 @@ impl ToolOperations for Operations {
 				.ok_or(aidash_application::Error::Forbidden)?;
 			return authority
 				.message_files_to_home(
+					outside,
 					&self.0.store,
 					&self.0.run,
 					&self.0.home,
@@ -450,6 +454,7 @@ impl ToolOperations for Operations {
 		// itself when full; nothing is advertised.
 		authority
 			.message_with_files(
+				outside,
 				&self.0.store,
 				&self.0.run,
 				key,
@@ -548,7 +553,11 @@ impl ToolOperations for Operations {
 			.await
 			.map_err(Into::into)
 	}
-	async fn thread_search(&self, input: Value) -> Result<Value> {
+	async fn thread_search(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		input: Value,
+	) -> Result<Value> {
 		let ctx = &self.0;
 		let local;
 		let (authority, run) = if ctx.run.is_local(ctx.store.deployment.as_str()) {
@@ -581,7 +590,7 @@ impl ToolOperations for Operations {
 				.map_err(Into::into);
 		};
 		authority
-			.thread_search(&ctx.store, run, input)
+			.thread_search(outside, &ctx.store, run, input)
 			.await
 			.map_err(Into::into)
 	}
@@ -632,6 +641,7 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_recall(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		query: &aidash_domain::memory::RecallQuery,
 		reflect: bool,
@@ -647,23 +657,25 @@ impl ToolOperations for Operations {
 		}
 		if let Some(authority) = &ctx.home.authority {
 			let (outcome, left_out) = authority
-				.memory_recall(&ctx.store, &ctx.run, key, query.clone(), reflect)
+				.memory_recall(outside, &ctx.store, &ctx.run, key, query.clone(), reflect)
 				.await?;
 			let mut result = json!(outcome);
 			aidash_domain::unconfirmed::attach(&mut result, left_out);
 			return Ok(result);
 		}
-		let mut lease = crate::semantic::service::Lease::within(&ctx.store, &ctx.scope).await?;
-		let result = crate::semantic::native_memory::run_recall(
+		let lease = crate::semantic::service::Lease::within(&ctx.store, &ctx.scope).await?;
+		let saved = crate::semantic::native_memory::SavedLease::from_lease(lease).await?;
+		let outcome = crate::semantic::native_memory::run_recall(
 			&ctx.store,
-			&mut lease,
+			outside,
+			&saved,
 			&ctx.run,
 			key,
 			query.clone(),
 			reflect,
 		)
-		.await;
-		Ok(json!(lease.finish(result).await?))
+		.await?;
+		Ok(json!(outcome))
 	}
 	async fn ask_participant(
 		&self,
@@ -689,6 +701,7 @@ impl ToolOperations for Operations {
 	}
 	async fn memory_query(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		key: &str,
 		query: &aidash_domain::memory::SourceQuery,
 		mode: aidash_application::memory::SourceQueryMode,
@@ -700,7 +713,7 @@ impl ToolOperations for Operations {
 			.as_ref()
 			.ok_or(aidash_application::Error::Forbidden)?;
 		let (mut result, left_out) = authority
-			.memory_query(&ctx.store, &ctx.run, key, query.clone(), mode)
+			.memory_query(outside, &ctx.store, &ctx.run, key, query.clone(), mode)
 			.await?;
 		aidash_domain::unconfirmed::attach(&mut result, left_out);
 		Ok(result)

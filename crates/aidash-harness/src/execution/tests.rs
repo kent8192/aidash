@@ -225,7 +225,7 @@ impl WorkerStep for Scope {
 		self.trace.lock().unwrap().push("admit");
 		Ok(())
 	}
-	async fn invoke(&mut self, _: Uuid) -> Result<()> {
+	async fn invoke(&mut self, _outside: &mut OutsideTx, _: Uuid) -> Result<()> {
 		self.trace.lock().unwrap().push("invoke");
 		if self.blocked {
 			std::future::pending().await
@@ -315,11 +315,6 @@ async fn pending_renewal_does_not_stop_the_step_from_committing(mut leases: Leas
 	let trace = leases.trace.clone();
 	let trace_check = leases.trace.clone();
 	let run = leases.run;
-	let work = async move {
-		entered.notified().await;
-		trace.lock().unwrap().push("commit");
-		Ok(77)
-	};
 	// Act: the committed result must finish without waiting for the renewal.
 	let result = tokio::time::timeout(
 		Duration::from_secs(2),
@@ -329,7 +324,13 @@ async fn pending_renewal_does_not_stop_the_step_from_committing(mut leases: Leas
 				keepalive(
 					outside,
 					aidash_application::ports::execution::worker::noop_task_scope(),
-					work,
+					move |_child| {
+						Box::pin(async move {
+							entered.notified().await;
+							trace.lock().unwrap().push("commit");
+							Ok(77)
+						})
+					},
 					Arc::new(leases),
 					run,
 					Uuid::nil(),
@@ -551,10 +552,6 @@ impl Drop for Probe {
 async fn terminal_heartbeat_uses_claimed_run_and_cancels_lost_work(leases: Leases) {
 	let dropped = Arc::new(AtomicBool::new(false));
 	let probe = Probe(dropped.clone());
-	let work = async move {
-		let _probe = probe;
-		std::future::pending::<Result<()>>().await
-	};
 	leases.renewals.lock().unwrap().push_back(Ok(false));
 	let trace = leases.trace.clone();
 	let run = leases.run;
@@ -565,7 +562,12 @@ async fn terminal_heartbeat_uses_claimed_run_and_cancels_lost_work(leases: Lease
 				keepalive(
 					outside,
 					aidash_application::ports::execution::worker::noop_task_scope(),
-					work,
+					move |_child| {
+						Box::pin(async move {
+							let _probe = probe;
+							std::future::pending::<Result<()>>().await
+						})
+					},
 					Arc::new(leases),
 					run,
 					Uuid::nil(),
@@ -716,7 +718,6 @@ async fn lease_is_renewed_while_waiting_for_isolation(leases: Leases) {
 	let gate = Arc::new(RwLock::new(()));
 	let normal = gate.read().await;
 	let work_gate = gate.clone();
-	let work = async move { step_with_gate(&work_gate, true, async { Ok(()) }).await };
 	let trace = leases.trace.clone();
 	let run = leases.run;
 	let supervised = OutsideTx::with_owner(OutsideTx::with_root(
@@ -725,7 +726,11 @@ async fn lease_is_renewed_while_waiting_for_isolation(leases: Leases) {
 			keepalive(
 				outside,
 				aidash_application::ports::execution::worker::noop_task_scope(),
-				work,
+				move |_child| {
+					Box::pin(
+						async move { step_with_gate(&work_gate, true, async { Ok(()) }).await },
+					)
+				},
 				Arc::new(leases),
 				run,
 				Uuid::nil(),
@@ -753,13 +758,6 @@ async fn lost_lease_cancels_a_step_waiting_for_isolation(leases: Leases) {
 	let started = Arc::new(AtomicBool::new(false));
 	let started_flag = started.clone();
 	let work_gate = gate.clone();
-	let work = async move {
-		step_with_gate(&work_gate, true, async move {
-			started_flag.store(true, Ordering::Release);
-			Ok(())
-		})
-		.await
-	};
 	let run = leases.run;
 	assert!(matches!(
 		OutsideTx::with_owner(OutsideTx::with_root(
@@ -768,7 +766,15 @@ async fn lost_lease_cancels_a_step_waiting_for_isolation(leases: Leases) {
 				keepalive(
 					outside,
 					aidash_application::ports::execution::worker::noop_task_scope(),
-					work,
+					move |_child| {
+						Box::pin(async move {
+							step_with_gate(&work_gate, true, async move {
+								started_flag.store(true, Ordering::Release);
+								Ok(())
+							})
+							.await
+						})
+					},
 					Arc::new(leases),
 					run,
 					Uuid::nil(),

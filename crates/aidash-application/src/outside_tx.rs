@@ -1,4 +1,6 @@
 //! Exclusive transaction and external I/O boundaries (ADR 0234).
+pub mod drive_index;
+
 use std::{
 	cell::Cell,
 	future::Future,

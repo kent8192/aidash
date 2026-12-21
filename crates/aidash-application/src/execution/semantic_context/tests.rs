@@ -181,10 +181,25 @@ impl RunSemanticRepository for Repository {
 		Ok(Box::new(Scope(self.0.clone())))
 	}
 }
+async fn retrieve(
+	repository: &dyn RunSemanticRepository,
+	task: &Task,
+	inputs: &[(InputRead, String)],
+	budget: usize,
+	degrade: bool,
+) -> Result<Option<Value>> {
+	crate::OutsideTx::with_owner(crate::OutsideTx::with_root(
+		|_| {},
+		async |outside| super::retrieve(outside, repository, task, inputs, budget, degrade).await,
+	))
+	.await
+}
+
 #[async_trait]
 impl RunSemanticScope for Scope {
 	async fn retrieve(
 		&mut self,
+		_outside: &mut crate::OutsideTx,
 		query: &str,
 		budget: usize,
 		_partial: bool,

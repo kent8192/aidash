@@ -73,6 +73,7 @@ fn finish(operation: &mut Snapshot) {
 impl Replay {
 	pub(super) async fn drive(
 		mut self,
+		outside: &mut crate::OutsideTx,
 		repository: &dyn OperationReconciliationRepository,
 		runner: &dyn RunnerTransport,
 		snapshot: &Snapshot,
@@ -81,7 +82,7 @@ impl Replay {
 		gateway: Option<ExternalAgentGateway>,
 	) -> Result<()> {
 		if self.received {
-			acknowledge(runner, self.job_id).await?;
+			acknowledge(outside, runner, self.job_id).await?;
 			let mut scope = repository.begin(snapshot).await?;
 			let outcome = async {
 				let Some((loaded, current_cancelling)) =
@@ -103,23 +104,25 @@ impl Replay {
 		let path = format!("{JOBS_PATH}/{}", self.job_id);
 		let observed = if cancelling {
 			if !self.submitted {
-				acknowledge(runner, expected.id).await?;
+				acknowledge(outside, runner, expected.id).await?;
 			}
 			runner
-				.request("POST", &format!("{path}/cancel"), None)
+				.request(outside, "POST", &format!("{path}/cancel"), None)
 				.await?
 		} else if self.submitted {
-			runner.request("GET", &path, None).await?
+			runner.request(outside, "GET", &path, None).await?
 		} else {
 			// The original exchange was committed before retiring its receipt.
-			acknowledge(runner, expected.id).await?;
+			acknowledge(outside, runner, expected.id).await?;
 			let mut body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
 				"job":{"harness":expected.input["job"]["harness"],"timeout_seconds":45,
 					"request":{"operation":"recover_history","session": self.session}}});
 			if let Some(gateway) = gateway {
 				body["job"]["gateway"] = serde_json::to_value(gateway)?;
 			}
-			runner.request("POST", JOBS_PATH, Some(&body)).await?
+			runner
+				.request(outside, "POST", JOBS_PATH, Some(&body))
+				.await?
 		};
 		let observed = verify_observation(self.job_id, observed)?;
 		self.submitted = true;

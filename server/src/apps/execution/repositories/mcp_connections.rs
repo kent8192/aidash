@@ -433,6 +433,7 @@ fn secret_refusal(error: Error) -> Result<Value> {
 impl PluginSessions for Sessions {
 	async fn list(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -470,12 +471,13 @@ impl PluginSessions for Sessions {
 			&config,
 			auth.as_ref(),
 			chrono::Duration::seconds(15),
-			sessions.list(run, server, &config, auth.as_ref()),
+			sessions.list(outside, run, server, &config, auth.as_ref()),
 		)
 		.await
 	}
 	async fn call(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -512,6 +514,7 @@ impl PluginSessions for Sessions {
 			auth.as_ref(),
 			chrono::Duration::minutes(5),
 			sessions.call(
+				outside,
 				run,
 				server,
 				&config,
@@ -527,6 +530,7 @@ impl PluginSessions for Sessions {
 	}
 	async fn round(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		run: Uuid,
 		server: &PluginServer,
 		config: &RemoteServer,
@@ -567,6 +571,7 @@ impl PluginSessions for Sessions {
 		};
 		let sessions = self.local_sessions()?;
 		let operation = sessions.round(
+			outside,
 			run,
 			server,
 			&config,
@@ -594,11 +599,11 @@ impl PluginSessions for Sessions {
 		)
 		.await
 	}
-	async fn close(&self, run: Uuid) {
+	async fn close(&self, outside: &mut aidash_application::OutsideTx, run: Uuid) {
 		// The browser first: the stdio close stops every Runner MCP session, the browser's too.
-		self.store.browser_sessions.close(run).await;
-		self.store.plugin_sessions.close(run).await;
-		self.store.stdio_sessions.close(run).await;
+		self.store.browser_sessions.close(outside, run).await;
+		self.store.plugin_sessions.close(outside, run).await;
+		self.store.stdio_sessions.close(outside, run).await;
 	}
 	fn stdio(&self) -> Option<Arc<dyn aidash_application::ports::tools::StdioPluginSessions>> {
 		self.stdio.clone()

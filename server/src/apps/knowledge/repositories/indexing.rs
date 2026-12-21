@@ -38,7 +38,8 @@ struct Visibility {
 }
 #[async_trait]
 impl SemanticVisibility for Visibility {}
-struct Session {
+struct Session<'a> {
+	_outside: &'a mut aidash_application::OutsideTx,
 	replacement: Option<super::paid::Replacement>,
 	store: Store,
 	lease: Lease<'static>,
@@ -61,7 +62,10 @@ struct UnitEmbedding {
 }
 #[async_trait]
 impl embedding::PendingEmbedding for UnitEmbedding {
-	async fn embed(self: Box<Self>) -> Result<Vec<f32>> {
+	async fn embed(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<f32>> {
 		let Self {
 			store,
 			replacement,
@@ -72,7 +76,7 @@ impl embedding::PendingEmbedding for UnitEmbedding {
 		} = *self;
 		super::paid::run_index(&store, replacement, |dispatch| async move {
 			models.embedding_dispatch = dispatch;
-			let produced = models.embed(&role, &text, allowance).await?;
+			let produced = models.embed(outside, &role, &text, allowance).await?;
 			Ok(produced.output)
 		})
 		.await
@@ -92,9 +96,12 @@ struct ChargedEmbedding {
 }
 #[async_trait]
 impl embedding::PendingEmbedding for ChargedEmbedding {
-	async fn embed(self: Box<Self>) -> Result<Vec<f32>> {
+	async fn embed(
+		self: Box<Self>,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Vec<f32>> {
 		let Self { call, charge } = *self;
-		let vector = embedding::PendingEmbedding::embed(Box::new(call)).await?;
+		let vector = embedding::PendingEmbedding::embed(Box::new(call), outside).await?;
 		if let Some((store, scope, charge)) = charge {
 			use crate::apps::identity::repositories::budgets;
 			store
@@ -182,12 +189,14 @@ impl SemanticIndexingRepository for NativeIndexing {
 		.fetch_optional(store.pool.in_scope(&INDEXING))
 		.await?)
 	}
-	async fn restore(
+	async fn restore<'a>(
 		&self,
+		outside: &'a mut aidash_application::OutsideTx,
 		thread: Uuid,
 		authority: &Value,
-	) -> Result<Box<dyn SemanticIndexingSession>> {
+	) -> Result<Box<dyn SemanticIndexingSession + 'a>> {
 		Ok(Box::new(Session {
+			_outside: outside,
 			replacement: None,
 			store: self.store.clone(),
 			lease: Lease::restore(&self.store, authority.clone(), thread).await?,
@@ -285,7 +294,7 @@ impl SemanticIndexingRepository for NativeIndexing {
 	}
 }
 #[async_trait]
-impl SemanticIndexingSession for Session {
+impl SemanticIndexingSession for Session<'_> {
 	fn durable(&mut self) {
 		self.lease.durable();
 	}
@@ -834,12 +843,6 @@ impl SemanticIndexingSession for Session {
 		self.entry = entry;
 		Ok(output)
 	}
-	async fn leave(&mut self) -> Result<()> {
-		self.lease.leave().await.map_err(Into::into)
-	}
-	async fn reenter(&mut self) -> Result<()> {
-		self.lease.rejoin(&self.store).await.map_err(Into::into)
-	}
 	async fn finish(self: Box<Self>, result: Result<bool>) -> Result<bool> {
 		self.lease
 			.finish(result.map_err(Error::from))
@@ -1091,65 +1094,69 @@ impl SwitchSource {
 /// uncheckable Ready input cannot silently become a pending replacement.
 pub(super) async fn reembed(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	claim: &SwitchClaim,
 	source: &SwitchSource,
 	spec: &IndexingSpec,
 ) -> crate::Result<String> {
 	let entry = &source.entry;
 	let thread = entry.thread_id;
-	let mut session = Session {
-		replacement: None,
-		store: store.clone(),
-		lease: Lease::restore(store, source.authority.clone(), thread).await?,
-		entry: Some(entry.clone()),
-	};
-	session.durable();
-	let prepared: crate::Result<_> = async {
-		source.require_current(session.lease.tx(), claim).await?;
-		source.authorize(&mut session.lease).await?;
-		let input: Source = serde_json::from_value(entry.source.clone())?;
-		let (call, digest) = if input.is_image() {
-			let Some(IndexImageRead::Image(image)) =
-				session.image(thread, &input, spec.max_image_bytes).await?
-			else {
-				return Err(Error::Forbidden);
-			};
-			let digest = image.digest();
-			session.replacement = Some(super::paid::Replacement::claimed(
-				claim,
-				entry,
-				&source.authority,
-				&digest,
-			));
-			let call = session
-				.prepare_embed_image(thread, &spec.embedding, &image, entry.id)
-				.await?;
-			(call, digest)
-		} else {
-			let text = session
-				.source(thread, &input)
-				.await?
-				.ok_or(Error::Forbidden)?;
-			aidash_domain::semantic::indexing::validate_text(&text, spec.max_input_bytes)?;
-			let digest = aidash_domain::semantic::indexing::content_digest(&text);
-			session.replacement = Some(super::paid::Replacement::claimed(
-				claim,
-				entry,
-				&source.authority,
-				&digest,
-			));
-			let call = session
-				.prepare_embed(thread, &spec.embedding, &text, entry.id)
-				.await?;
-			(call, digest)
+	let (call, digest) = {
+		let mut session = Session {
+			_outside: outside,
+			replacement: None,
+			store: store.clone(),
+			lease: Lease::restore(store, source.authority.clone(), thread).await?,
+			entry: Some(entry.clone()),
 		};
-		Ok((call, digest))
-	}
-	.await;
-	let (call, digest) = session.lease.finish(prepared).await?;
-	// The call runs after the source lease committed (ADR 0224). Its receipt
+		session.durable();
+		let prepared: crate::Result<_> = async {
+			source.require_current(session.lease.tx(), claim).await?;
+			source.authorize(&mut session.lease).await?;
+			let input: Source = serde_json::from_value(entry.source.clone())?;
+			let (call, digest) = if input.is_image() {
+				let Some(IndexImageRead::Image(image)) =
+					session.image(thread, &input, spec.max_image_bytes).await?
+				else {
+					return Err(Error::Forbidden);
+				};
+				let digest = image.digest();
+				session.replacement = Some(super::paid::Replacement::claimed(
+					claim,
+					entry,
+					&source.authority,
+					&digest,
+				));
+				let call = session
+					.prepare_embed_image(thread, &spec.embedding, &image, entry.id)
+					.await?;
+				(call, digest)
+			} else {
+				let text = session
+					.source(thread, &input)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				aidash_domain::semantic::indexing::validate_text(&text, spec.max_input_bytes)?;
+				let digest = aidash_domain::semantic::indexing::content_digest(&text);
+				session.replacement = Some(super::paid::Replacement::claimed(
+					claim,
+					entry,
+					&source.authority,
+					&digest,
+				));
+				let call = session
+					.prepare_embed(thread, &spec.embedding, &text, entry.id)
+					.await?;
+				(call, digest)
+			};
+			Ok((call, digest))
+		}
+		.await;
+		session.lease.finish(prepared).await?
+	};
+	// The call runs after the source lease committed (ADR 0234). Its receipt
 	// is private until activation checks the source again under its own locks.
-	let data = embedding::PendingEmbedding::embed(call).await?;
+	let data = embedding::PendingEmbedding::embed(call, outside).await?;
 	if data.len() != spec.embedding.dimensions {
 		return Err(Error::Invalid(
 			"replacement embedding dimension mismatch".into(),

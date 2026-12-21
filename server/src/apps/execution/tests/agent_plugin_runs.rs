@@ -1964,7 +1964,17 @@ async fn worker_loss_during_a_live_callback_reconciles_the_original_send_once(
 	});
 	assert_eq!(original_send.input, expected_input);
 	worker.stop().await;
-	world.f.store.plugin_sessions.close(world.run.id).await;
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			world
+				.f
+				.store
+				.plugin_sessions
+				.close(outside, world.run.id)
+				.await;
+		},
+	))
+	.await;
 	let consumed_at = expire_worker_lease_and_admitted_approval(&world, tool_approval).await;
 
 	if modern_sampling {

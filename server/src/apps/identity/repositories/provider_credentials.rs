@@ -618,9 +618,11 @@ pub struct AdmittedAccess {
 impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 	async fn provider_container(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		network_policy: &serde_json::Value,
 	) -> Result<String> {
+		outside.assert_current_task("AdmittedAccess::provider_container");
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
@@ -639,23 +641,25 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 
 	async fn data_protection(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 	) -> Result<aidash_domain::data_protection::DataProtection> {
+		outside.assert_current_task("AdmittedAccess::data_protection");
 		super::data_protection::current(&self.store, context)
 			.await
 			.map_err(Into::into)
 	}
 	async fn resolve(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		endpoint: &str,
 		source: &aidash_application::provider_access::Source,
 	) -> Result<aidash_application::provider_access::Access> {
+		outside.assert_current_task("AdmittedAccess::resolve");
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
-		// A provider request follows; no transaction of this task may wait on it.
-		crate::database::provider_io::require_no_transaction("provider credential resolve");
 		use aidash_application::provider_access::Source;
 		let policy = self.permit_source(context, endpoint, source).await?;
 		if let Source::Plan { provider } = source {
@@ -674,7 +678,7 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			let mut context = context.clone();
 			context.data_protection = policy;
 			return crate::bootstrap::keyless_provider_access(&self.store)
-				.resolve(&context, endpoint, source)
+				.resolve(outside, &context, endpoint, source)
 				.await;
 		};
 		let mut context = context.clone();
@@ -693,14 +697,18 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			));
 		}
 		let context = self.scoped(&context, provider).await?;
-		self.tenant()?.resolve(&context, endpoint, source).await
+		self.tenant()?
+			.resolve(outside, &context, endpoint, source)
+			.await
 	}
 	async fn check(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		endpoint: &str,
 		source: &aidash_application::provider_access::Source,
 	) -> Result<()> {
+		outside.assert_current_task("AdmittedAccess::check");
 		if context.observation.is_some() {
 			return Err(Error::Forbidden);
 		}
@@ -714,19 +722,23 @@ impl aidash_application::provider_access::ProviderAccess for AdmittedAccess {
 			let mut context = context.clone();
 			context.data_protection = policy;
 			return crate::bootstrap::keyless_provider_access(&self.store)
-				.check(&context, endpoint, source)
+				.check(outside, &context, endpoint, source)
 				.await;
 		};
 		let context = self.scoped(context, provider).await?;
-		self.tenant()?.check(&context, endpoint, source).await
+		self.tenant()?
+			.check(outside, &context, endpoint, source)
+			.await
 	}
 	/// One forced refresh after OpenAI rejected the access token, or marking
 	/// the owner's plan ineligible (ADR 0007).
 	async fn plan_rejected(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &aidash_application::provider_access::Context,
 		disposition: aidash_domain::plan_connections::Disposition,
 	) -> Result<bool> {
+		outside.assert_current_task("AdmittedAccess::plan_rejected");
 		use aidash_domain::plan_connections::Disposition;
 		use aidash_domain::provider_credentials::Provider;
 		let (service, pin) = self

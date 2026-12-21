@@ -816,14 +816,17 @@ impl RunProvider {
 impl ModelProvider for RunProvider {
 	async fn infer(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 	) -> aidash_application::Result<ModelResponse> {
-		aidash_application::model_calls::PlanRetry::unmetered(self, request, progress).await
+		aidash_application::model_calls::PlanRetry::unmetered(outside, self, request, progress)
+			.await
 	}
 
 	async fn infer_attempt(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		request: ModelRequest,
 		progress: &dyn InferenceProgressSink,
 		retry: &mut aidash_application::model_calls::PlanRetry,
@@ -840,7 +843,10 @@ impl ModelProvider for RunProvider {
 				))
 			})
 			.await?;
-		let result = self.inner.infer_attempt(request, progress, retry).await;
+		let result = self
+			.inner
+			.infer_attempt(outside, request, progress, retry)
+			.await;
 		// A Throttle of a Work Queue item's Run is no outage: the Run waits for its
 		// own `Retry-After` and the other Runs go on (#1403 decisions 7 and 10).
 		let throttle = match &result {

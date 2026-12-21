@@ -190,94 +190,177 @@ impl Action {
 	}
 }
 
-pub async fn operate(store: &Store, actor: &Actor, input: Operation) -> Result<Outcome> {
-	if matches!(
-		input.action,
-		Action::Settings
-			| Action::Inspect { .. }
-			| Action::History { .. }
-			| Action::Jobs { .. }
-			| Action::Usage { .. }
-	) {
-		let mut lease = Lease::begin(store, actor, input.bank.thread).await?;
-		let result = operate_in(store, &mut lease, input, None).await;
-		return lease.finish(result).await;
+/// Closed authority snapshot opened in fresh short-lived transactions per
+/// Memory Read/Write phase so no database transaction spans a provider call
+/// (ADR 0234).
+pub(crate) struct SavedLease {
+	pub authority: serde_json::Value,
+	pub lists: bool,
+	pub durable: bool,
+	pub proof: bool,
+	pub read_grant: Option<Uuid>,
+	unconfirmed: std::sync::Mutex<aidash_domain::unconfirmed::Tally>,
+}
+
+impl SavedLease {
+	pub(crate) async fn from_lease(mut lease: Lease<'_>) -> Result<Self> {
+		let authority = lease.saved()?;
+		let lists = lease.access().is_some_and(|access| access.lists);
+		let durable = lease.access().is_some_and(|access| access.durable_audit);
+		let read_grant = lease.access().and_then(|access| access.read_grant);
+		let proof = lease.proof();
+		lease.finish(Ok(())).await?;
+		Ok(Self {
+			authority,
+			lists,
+			durable,
+			proof,
+			read_grant,
+			unconfirmed: std::sync::Mutex::new(aidash_domain::unconfirmed::Tally::new()),
+		})
 	}
-	// Establish the empty bank before the independently committed model ledger
-	// can reference it. No source knowledge is admitted by this initialization.
-	let mut initialization = Lease::begin(store, actor, input.bank.thread).await?;
-	let initialized = async {
-		if matches!(
-			input.action,
-			Action::Pin { .. } | Action::Unpin { .. } | Action::Reactivate { .. }
-		) {
-			super::super::repositories::candidates::human(&mut initialization)?;
+
+	pub(crate) async fn open(&self, store: &Store, thread: Uuid) -> Result<Lease<'static>> {
+		let mut lease = if self.proof {
+			Lease::restore_proof(store, self.authority.clone(), thread).await?
+		} else {
+			Lease::restore(store, self.authority.clone(), thread).await?
+		};
+		if self.lists {
+			lease.lists();
 		}
-		repository::lock_thread(&mut initialization, input.bank.thread, true).await?;
-		scope_for_operation(
-			store,
-			&mut initialization,
-			&input.bank,
-			input.action.permission(),
-			&input.provider,
-			matches!(input.action, Action::ConfigureBank { .. }),
-		)
-		.await?;
-		if !matches!(input.action, Action::ConfigureBank { .. }) {
-			bank_provider(&mut initialization, &input.bank, &input.provider).await?;
+		if self.durable {
+			lease.durable();
 		}
-		if input.bank.participant.is_none()
-			&& super::super::repositories::bank_settings::get(&mut initialization, &input.bank)
-				.await?
-				.is_none()
+		if let Some(grant) = self.read_grant
+			&& let Some(access) = lease.access()
 		{
-			scope_for_operation(
-				store,
-				&mut initialization,
-				&input.bank,
-				"memory.configure",
-				&input.provider,
-				matches!(input.action, Action::ConfigureBank { .. }),
-			)
-			.await?;
+			access.read_grant = Some(grant);
 		}
-		policy(&mut initialization, &input.bank.tenant, &input.provider).await?;
-		repository::bank_id(&mut initialization, &input.bank, true).await?;
-		if !matches!(input.action, Action::ConfigureBank { .. }) {
-			super::super::repositories::bank_settings::ensure(
-				&mut initialization,
-				&input.bank,
-				&input.provider,
-			)
-			.await?;
-		}
-		Ok(())
+		Ok(lease)
 	}
-	.await;
-	initialization.finish(initialized).await?;
-	let mut lease = Lease::begin(store, actor, input.bank.thread).await?;
-	let result = operate_in(store, &mut lease, input, None).await;
-	lease.finish(result).await
+
+	pub(crate) fn drain(&self, lease: &mut Lease<'_>) {
+		let tally = lease.take_unconfirmed();
+		if !tally.is_empty() {
+			self.unconfirmed.lock().unwrap().merge(tally);
+		}
+	}
+
+	pub(crate) fn take_unconfirmed(&self) -> aidash_domain::unconfirmed::Tally {
+		std::mem::take(&mut *self.unconfirmed.lock().unwrap())
+	}
+}
+
+pub async fn operate(store: &Store, actor: &Actor, input: Operation) -> Result<Outcome> {
+	crate::database::provider_io::run_owner(crate::database::provider_io::run_root(
+		async |outside| {
+			if matches!(
+				input.action,
+				Action::Settings
+					| Action::Inspect { .. }
+					| Action::History { .. }
+					| Action::Jobs { .. }
+					| Action::Usage { .. }
+			) {
+				let lease = Lease::begin(store, actor, input.bank.thread).await?;
+				let saved = SavedLease::from_lease(lease).await?;
+				return operate_in(store, outside, &saved, input, None).await;
+			}
+			// Establish the empty bank before the independently committed model ledger
+			// can reference it. No source knowledge is admitted by this initialization.
+			let mut initialization = Lease::begin(store, actor, input.bank.thread).await?;
+			let initialized = async {
+				if matches!(
+					input.action,
+					Action::Pin { .. } | Action::Unpin { .. } | Action::Reactivate { .. }
+				) {
+					super::super::repositories::candidates::human(&mut initialization)?;
+				}
+				repository::lock_thread(&mut initialization, input.bank.thread, true).await?;
+				scope_for_operation(
+					store,
+					&mut initialization,
+					&input.bank,
+					input.action.permission(),
+					&input.provider,
+					matches!(input.action, Action::ConfigureBank { .. }),
+				)
+				.await?;
+				if !matches!(input.action, Action::ConfigureBank { .. }) {
+					bank_provider(&mut initialization, &input.bank, &input.provider).await?;
+				}
+				if input.bank.participant.is_none()
+					&& super::super::repositories::bank_settings::get(
+						&mut initialization,
+						&input.bank,
+					)
+					.await?
+					.is_none()
+				{
+					scope_for_operation(
+						store,
+						&mut initialization,
+						&input.bank,
+						"memory.configure",
+						&input.provider,
+						matches!(input.action, Action::ConfigureBank { .. }),
+					)
+					.await?;
+				}
+				policy(&mut initialization, &input.bank.tenant, &input.provider).await?;
+				repository::bank_id(&mut initialization, &input.bank, true).await?;
+				if !matches!(input.action, Action::ConfigureBank { .. }) {
+					super::super::repositories::bank_settings::ensure(
+						&mut initialization,
+						&input.bank,
+						&input.provider,
+					)
+					.await?;
+				}
+				Ok(())
+			}
+			.await;
+			initialization.finish(initialized).await?;
+			let lease = Lease::begin(store, actor, input.bank.thread).await?;
+			let saved = SavedLease::from_lease(lease).await?;
+			operate_in(store, outside, &saved, input, None).await
+		},
+	))
+	.await
 }
 pub(crate) async fn operate_in(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &SavedLease,
 	input: Operation,
 	run: Option<Uuid>,
 ) -> Result<Outcome> {
+	let thread = input.bank.thread;
 	let mut delivered = Vec::new();
-	let outcome = operate_staged(store, lease, input, run, &mut delivered).await?;
+	let outcome = operate_staged(store, outside, saved, input, run, &mut delivered).await?;
 	if let Some(run) = run
 		&& !delivered.is_empty()
 	{
-		super::super::repositories::memory_reads::record(lease, run, &delivered).await?;
-	} else if run.is_none() {
+		let mut lease = saved.open(store, thread).await?;
+		let recorded =
+			super::super::repositories::memory_reads::record(&mut lease, run, &delivered).await;
+		saved.drain(&mut lease);
+		lease.finish(recorded).await?;
+	} else if run.is_none() && !delivered.is_empty() {
 		// Direct local API Deliveries have no Run journal and therefore no Usage
 		// count, but still reactivate successfully delivered Dormant Units.
 		delivered.sort_by_key(|unit| unit.id);
-		for unit in &delivered {
-			super::super::repositories::memory_decay::reactivate(lease, unit.id).await?;
+		let mut lease = saved.open(store, thread).await?;
+		let reactivated = async {
+			for unit in &delivered {
+				super::super::repositories::memory_decay::reactivate(&mut lease, unit.id).await?;
+			}
+			Ok(())
 		}
+		.await;
+		saved.drain(&mut lease);
+		lease.finish(reactivated).await?;
 	}
 	Ok(outcome)
 }
@@ -302,12 +385,13 @@ async fn retry_cycle(lease: &mut Lease<'_>, run: Option<Uuid>) -> Result<i32> {
 /// Stage source roots until the entire tool or combined inference context succeeds.
 pub(crate) async fn operate_staged(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &SavedLease,
 	input: Operation,
 	run: Option<Uuid>,
 	delivered: &mut Vec<Unit>,
 ) -> Result<Outcome> {
-	operate_staged_in(store, lease, input, run, delivered, None).await
+	operate_staged_in(store, outside, saved, input, run, delivered, None).await
 }
 
 struct TaskStartSearch<'a> {
@@ -323,13 +407,14 @@ pub(crate) const MEMORY_READ_ATTEMPTS: usize = 3;
 
 /// A memory operation reads in one transaction, leaves the database for
 /// each model or embedding call and comes back to deliver or write (ADR
-/// 0224). Delivery rechecks the bank, the policy and the authority it read
+/// 0234). Delivery rechecks the bank, the policy and the authority it read
 /// before: a writer that moved the bank in between makes a read conflict,
 /// and the read runs again from a new snapshot. A write that conflicts
 /// returns the conflict, as a compare-and-set does.
 async fn operate_staged_in(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &SavedLease,
 	input: Operation,
 	run: Option<Uuid>,
 	delivered: &mut Vec<Unit>,
@@ -341,7 +426,8 @@ async fn operate_staged_in(
 		let mut reopened = false;
 		let result = operate_staged_held(
 			store,
-			lease,
+			outside,
+			saved,
 			input.clone(),
 			run,
 			delivered,
@@ -354,10 +440,7 @@ async fn operate_staged_in(
 		.await;
 		match result {
 			Err(Error::Conflict(_))
-				if reopened
-					&& !lease.is_away()
-					&& !input.action.writes()
-					&& attempt < MEMORY_READ_ATTEMPTS =>
+				if reopened && !input.action.writes() && attempt < MEMORY_READ_ATTEMPTS =>
 			{
 				delivered.truncate(mark);
 				if let Some(search) = start_search.as_mut() {
@@ -370,11 +453,12 @@ async fn operate_staged_in(
 	}
 }
 
-/// How memory work on one bank comes back after a provider call (ADR
-/// 0224): its lease's authority again, then the Thread lock the work needs,
-/// its permission on the bank, the bank's provider and the same policy.
+/// Opens a fresh transaction for each Memory Read/Write phase (ADR 0234):
+/// the saved authority again, then the Thread lock the work needs, its
+/// permission on the bank, the bank's provider and the same policy.
 pub(crate) struct Rejoin<'a> {
 	pub store: &'a Store,
+	pub saved: &'a SavedLease,
 	pub bank: &'a Bank,
 	pub provider: &'a EntityRef,
 	pub permission: &'a str,
@@ -383,262 +467,343 @@ pub(crate) struct Rejoin<'a> {
 }
 
 #[async_trait::async_trait]
-impl super::super::repositories::memory_scope::Reopen for Rejoin<'_> {
-	async fn leave(&self, lease: &mut Lease<'_>) -> Result<()> {
-		lease.leave().await
-	}
-	async fn reopen(&self, lease: &mut Lease<'_>) -> Result<()> {
-		lease.rejoin(self.store).await?;
-		repository::lock_thread(lease, self.bank.thread, self.writes).await?;
-		scope_for_operation(
-			self.store,
-			lease,
-			self.bank,
-			self.permission,
-			self.provider,
-			false,
-		)
-		.await?;
-		bank_provider(lease, self.bank, self.provider).await?;
-		if policy(lease, &self.bank.tenant, self.provider).await? != *self.policy {
-			return Err(Error::Conflict(
-				"memory policy changed during a provider call".into(),
-			));
+impl super::super::repositories::memory_scope::PhaseLease for Rejoin<'_> {
+	async fn open(&self, writes: bool) -> Result<Lease<'static>> {
+		let mut lease = self.saved.open(self.store, self.bank.thread).await?;
+		let checked = async {
+			repository::lock_thread(&mut lease, self.bank.thread, writes || self.writes).await?;
+			scope_for_operation(
+				self.store,
+				&mut lease,
+				self.bank,
+				self.permission,
+				self.provider,
+				false,
+			)
+			.await?;
+			bank_provider(&mut lease, self.bank, self.provider).await?;
+			if policy(&mut lease, &self.bank.tenant, self.provider).await? != *self.policy {
+				return Err(Error::Conflict(
+					"memory policy changed during a provider call".into(),
+				));
+			}
+			Ok(())
 		}
-		Ok(())
+		.await;
+		match checked {
+			Ok(()) => Ok(lease),
+			Err(error) => {
+				self.saved.drain(&mut lease);
+				lease.finish(Err(error)).await
+			}
+		}
+	}
+
+	fn drain(&self, lease: &mut Lease<'_>) {
+		self.saved.drain(lease);
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn operate_staged_held(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &SavedLease,
 	input: Operation,
 	run: Option<Uuid>,
 	delivered: &mut Vec<Unit>,
 	start_search: Option<TaskStartSearch<'_>>,
 	reopened: &mut bool,
 ) -> Result<Outcome> {
-	use super::super::repositories::{
-		candidates,
-		memory_scope::{Phases, Scope},
-		publications,
-	};
-	use aidash_application::ports::memory::MemoryScope;
-	repository::lock_thread(lease, input.bank.thread, input.action.writes()).await?;
-	scope_for_operation(
-		store,
-		lease,
-		&input.bank,
-		input.action.permission(),
-		&input.provider,
-		matches!(input.action, Action::ConfigureBank { .. }),
-	)
-	.await?;
-	if !matches!(
-		input.action,
-		Action::ConfigureBank { .. } | Action::Settings
-	) {
-		bank_provider(lease, &input.bank, &input.provider).await?;
+	use super::super::repositories::{candidates, memory_scope::NativePhases, publications};
+	let mut lease = saved.open(store, input.bank.thread).await?;
+	enum Prepared {
+		Done(Outcome),
+		Run {
+			policy: Policy,
+			models: super::memory_models::Models,
+			learning: Option<(String, Vec<Evidence>)>,
+			derive_units: Vec<Unit>,
+		},
 	}
-	let policy = policy(lease, &input.bank.tenant, &input.provider).await?;
-	let digest = aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(&input)?);
-	let check_mutation = |mutation: &Mutation| -> Result<()> {
-		if mutation.provider != input.provider
-			|| mutation.bank != input.bank
-			|| mutation.operation_id != input.operation_id
-		{
-			return Err(Error::Invalid(
-				"nested memory mutation differs from its operation binding".into(),
-			));
+	let setup = async {
+		repository::lock_thread(&mut lease, input.bank.thread, input.action.writes()).await?;
+		scope_for_operation(
+			store,
+			&mut lease,
+			&input.bank,
+			input.action.permission(),
+			&input.provider,
+			matches!(input.action, Action::ConfigureBank { .. }),
+		)
+		.await?;
+		if !matches!(
+			input.action,
+			Action::ConfigureBank { .. } | Action::Settings
+		) {
+			bank_provider(&mut lease, &input.bank, &input.provider).await?;
 		}
-		Ok(())
-	};
-	match &input.action {
-		Action::Pin { id } | Action::Unpin { id } | Action::Reactivate { id } => {
-			scope(store, lease, &input.bank, "memory.read").await?;
-			let pinned = match input.action {
-				Action::Pin { .. } => Some(true),
-				Action::Unpin { .. } => Some(false),
-				_ => None,
-			};
-			return Ok(Outcome::Units(vec![
-				super::super::repositories::memory_decay::control(
-					lease,
-					&input.bank,
-					*id,
-					pinned,
-					input.operation_id,
-					&digest,
-				)
-				.await?,
-			]));
-		}
-		Action::Dormant => {
-			return Ok(Outcome::Units(
-				repository::list_mode(
-					lease,
-					&input.bank,
-					policy.bounds.max_units,
-					policy.bounds.max_graph_visits,
-					repository::ListMode::Dormant,
-				)
-				.await?,
-			));
-		}
-		Action::ConfigureBank { expected_revision } => {
-			candidates::human(lease)?;
-			// Private policies follow the explicit Agent version upgrade; shared
-			// policies can be changed only by this observed-revision operation.
-			if input.bank.participant.is_some() {
+		let policy = policy(&mut lease, &input.bank.tenant, &input.provider).await?;
+		let digest =
+			aidash_domain::semantic::indexing::content_digest(&serde_json::to_string(&input)?);
+		let check_mutation = |mutation: &Mutation| -> Result<()> {
+			if mutation.provider != input.provider
+				|| mutation.bank != input.bank
+				|| mutation.operation_id != input.operation_id
+			{
 				return Err(Error::Invalid(
-					"upgrade the logical Agent to change its private policy".into(),
+					"nested memory mutation differs from its operation binding".into(),
 				));
 			}
-			return Ok(Outcome::Settings(Some(
-				super::super::repositories::bank_settings::configure(
-					lease,
-					&input.bank,
-					&input.provider,
-					*expected_revision,
-					input.operation_id,
-					policy.retention.max_model_operations,
-				)
-				.await?,
-			)));
-		}
-		Action::Jobs { after } => {
-			return Ok(Outcome::Jobs(
-				super::memory_administration::jobs(lease, &input.bank, *after).await?,
-			));
-		}
-		Action::Usage { after } => {
-			return Ok(Outcome::Usage(
-				super::memory_administration::usage(lease, &input.bank, *after).await?,
-			));
-		}
-		Action::Inspect { after } => {
-			return Ok(Outcome::Inspection(
-				super::memory_administration::inspect(lease, &input.bank, *after, &policy).await?,
-			));
-		}
-		Action::History {
-			id,
-			expected_revision,
-			before,
-		} => {
-			return Ok(Outcome::History(
-				super::memory_administration::history(
-					lease,
-					&input.bank,
-					*id,
-					*expected_revision,
-					*before,
-					&policy,
-				)
-				.await?,
-			));
-		}
-		Action::Settings => {
-			return Ok(Outcome::Settings(
-				super::super::repositories::bank_settings::get(lease, &input.bank).await?,
-			));
-		}
-		Action::Reindex {
-			expected_index_revision,
-		} => {
-			return Ok(Outcome::Units(
-				super::memory_administration::reindex(
-					lease,
-					&input,
-					&policy,
-					*expected_index_revision,
-				)
-				.await?,
-			));
-		}
-		Action::Candidates => {
-			return Ok(Outcome::Candidates(
-				candidates::list(lease, &input.bank, &policy.bounds).await?,
-			));
-		}
-		Action::Review {
-			id,
-			expected_revision,
-			mutation,
-		} => {
-			if let Some(mutation) = mutation {
-				check_mutation(mutation)?;
+			Ok(())
+		};
+		match &input.action {
+			Action::Pin { id } | Action::Unpin { id } | Action::Reactivate { id } => {
+				scope(store, &mut lease, &input.bank, "memory.read").await?;
+				let pinned = match input.action {
+					Action::Pin { .. } => Some(true),
+					Action::Unpin { .. } => Some(false),
+					_ => None,
+				};
+				return Ok(Prepared::Done(Outcome::Units(vec![
+					super::super::repositories::memory_decay::control(
+						&mut lease,
+						&input.bank,
+						*id,
+						pinned,
+						input.operation_id,
+						&digest,
+					)
+					.await?,
+				])));
 			}
-			return Ok(Outcome::Reviewed(
-				candidates::review(
-					lease,
+			Action::Dormant => {
+				return Ok(Prepared::Done(Outcome::Units(
+					repository::list_mode(
+						&mut lease,
+						&input.bank,
+						policy.bounds.max_units,
+						policy.bounds.max_graph_visits,
+						repository::ListMode::Dormant,
+					)
+					.await?,
+				)));
+			}
+			Action::ConfigureBank { expected_revision } => {
+				candidates::human(&mut lease)?;
+				// Private policies follow the explicit Agent version upgrade; shared
+				// policies can be changed only by this observed-revision operation.
+				if input.bank.participant.is_some() {
+					return Err(Error::Invalid(
+						"upgrade the logical Agent to change its private policy".into(),
+					));
+				}
+				return Ok(Prepared::Done(Outcome::Settings(Some(
+					super::super::repositories::bank_settings::configure(
+						&mut lease,
+						&input.bank,
+						&input.provider,
+						*expected_revision,
+						input.operation_id,
+						policy.retention.max_model_operations,
+					)
+					.await?,
+				))));
+			}
+			Action::Jobs { after } => {
+				return Ok(Prepared::Done(Outcome::Jobs(
+					super::memory_administration::jobs(&mut lease, &input.bank, *after).await?,
+				)));
+			}
+			Action::Usage { after } => {
+				return Ok(Prepared::Done(Outcome::Usage(
+					super::memory_administration::usage(&mut lease, &input.bank, *after).await?,
+				)));
+			}
+			Action::Inspect { after } => {
+				return Ok(Prepared::Done(Outcome::Inspection(
+					super::super::services::memory_administration::inspect(
+						&mut lease,
+						&input.bank,
+						*after,
+						&policy,
+					)
+					.await?,
+				)));
+			}
+			Action::History {
+				id,
+				expected_revision,
+				before,
+			} => {
+				return Ok(Prepared::Done(Outcome::History(
+					super::memory_administration::history(
+						&mut lease,
+						&input.bank,
+						*id,
+						*expected_revision,
+						*before,
+						&policy,
+					)
+					.await?,
+				)));
+			}
+			Action::Settings => {
+				return Ok(Prepared::Done(Outcome::Settings(
+					super::super::repositories::bank_settings::get(&mut lease, &input.bank).await?,
+				)));
+			}
+			Action::Reindex {
+				expected_index_revision,
+			} => {
+				return Ok(Prepared::Done(Outcome::Units(
+					super::memory_administration::reindex(
+						&mut lease,
+						&input,
+						&policy,
+						*expected_index_revision,
+					)
+					.await?,
+				)));
+			}
+			Action::Candidates => {
+				return Ok(Prepared::Done(Outcome::Candidates(
+					candidates::list(&mut lease, &input.bank, &policy.bounds).await?,
+				)));
+			}
+			Action::Review {
+				id,
+				expected_revision,
+				mutation,
+			} => {
+				if let Some(mutation) = mutation {
+					check_mutation(mutation)?;
+				}
+				return Ok(Prepared::Done(Outcome::Reviewed(
+					candidates::review(
+						&mut lease,
+						&input.bank,
+						input.operation_id,
+						*id,
+						*expected_revision,
+						mutation.as_ref(),
+						&policy.bounds,
+					)
+					.await?
+					.map(Box::new),
+				)));
+			}
+			Action::Publish { source, mutation } => {
+				check_mutation(mutation)?;
+				return Ok(Prepared::Done(Outcome::Units(
+					publications::publish(&mut lease, source, mutation, &policy.bounds).await?,
+				)));
+			}
+			_ => {}
+		}
+		// Validate the complete canonical journal before resolving a model or its
+		// origin allowance. The caller cannot substitute prose or an arbitrary Run.
+		let learning = if let Action::Learn { run: proof } = &input.action {
+			Some(
+				super::super::repositories::learning::input(
+					&mut lease,
 					&input.bank,
-					input.operation_id,
-					*id,
-					*expected_revision,
-					mutation.as_ref(),
+					proof,
 					&policy.bounds,
 				)
-				.await?
-				.map(Box::new),
-			));
-		}
-		Action::Publish { source, mutation } => {
-			check_mutation(mutation)?;
-			return Ok(Outcome::Units(
-				publications::publish(lease, source, mutation, &policy.bounds).await?,
-			));
-		}
-		_ => {}
-	}
-	// Validate the complete canonical journal before resolving a model or its
-	// origin allowance. The caller cannot substitute prose or an arbitrary Run.
-	let learning = if let Action::Learn { run: proof } = &input.action {
-		Some(
-			super::super::repositories::learning::input(lease, &input.bank, proof, &policy.bounds)
 				.await?,
-		)
-	} else {
-		None
-	};
-	let model_run = match &input.action {
-		Action::Learn {
-			run: Evidence::Run { id, .. },
-		} => Some(*id),
-		_ => run,
-	};
-	// Tenant widening (#852 decision 6) lets a Run's model roles serve another
-	// Thread's built-in bank only to recall from it, never to change it.
-	if let Some(id) = model_run
-		&& !matches!(input.action, Action::Recall { .. })
-	{
-		let thread: Uuid = native::query_scalar(
-			&Query::select()
-				.column(Alias::new("thread_id"))
-				.from(Alias::new("task_executions"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.to_string(PostgresQueryBuilder),
-		)
-		.scalar_one(&mut **lease.tx())
-		.await?;
-		if thread != input.bank.thread {
-			return Err(Error::Forbidden);
+			)
+		} else {
+			None
+		};
+		let model_run = match &input.action {
+			Action::Learn {
+				run: Evidence::Run { id, .. },
+			} => Some(*id),
+			_ => run,
+		};
+		// Tenant widening (#852 decision 6) lets a Run's model roles serve another
+		// Thread's built-in bank only to recall from it, never to change it.
+		if let Some(id) = model_run
+			&& !matches!(input.action, Action::Recall { .. })
+		{
+			let thread: Uuid = native::query_scalar(
+				&Query::select()
+					.column(Alias::new("thread_id"))
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(id)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.scalar_one(&mut **lease.tx())
+			.await?;
+			if thread != input.bank.thread {
+				return Err(Error::Forbidden);
+			}
 		}
+		let cycle = retry_cycle(&mut lease, run).await?;
+		let mut models = super::memory_models::Models::resolve(
+			store,
+			&mut lease,
+			input.provider.clone(),
+			input.bank.clone(),
+			policy.clone(),
+			input.operation_id,
+			digest,
+			model_run,
+		)
+		.await?;
+		models.work_run = run;
+		models.cycle = cycle;
+		let derive_units = if let Action::Derive {
+			mutation, sources, ..
+		} = &input.action
+		{
+			check_mutation(mutation)?;
+			units::current_for_run(
+				&mut lease,
+				input.bank.thread,
+				sources,
+				policy.bounds.max_graph_visits,
+				models.run,
+			)
+			.await?;
+			let mut derive_units = Vec::new();
+			for source in sources {
+				let Evidence::Unit { bank, id, revision } = source else {
+					return Err(Error::Invalid(
+						"derivation reads admitted units only".into(),
+					));
+				};
+				let unit = units::load(&mut lease, *id, false)
+					.await?
+					.ok_or(Error::Forbidden)?;
+				if bank != &input.bank || unit.bank != *bank || unit.revision != *revision {
+					return Err(Error::Conflict("derived source changed".into()));
+				}
+				derive_units.push(unit);
+			}
+			derive_units
+		} else {
+			Vec::new()
+		};
+		Ok(Prepared::Run {
+			policy,
+			models,
+			learning,
+			derive_units,
+		})
 	}
-	let cycle = retry_cycle(lease, run).await?;
-	let mut models = super::memory_models::Models::resolve(
-		store,
-		lease,
-		input.provider.clone(),
-		input.bank.clone(),
-		policy.clone(),
-		input.operation_id,
-		digest,
-		model_run,
-	)
-	.await?;
-	models.work_run = run;
-	models.cycle = cycle;
+	.await;
+	saved.drain(&mut lease);
+	let (policy, models, learning, derive_units) = match lease.finish(setup).await? {
+		Prepared::Done(outcome) => return Ok(outcome),
+		Prepared::Run {
+			policy,
+			models,
+			learning,
+			derive_units,
+		} => (policy, models, learning, derive_units),
+	};
 	let engine = aidash_application::memory::Engine {
 		provider: &input.provider,
 		policy: &policy,
@@ -650,97 +815,77 @@ async fn operate_staged_held(
 	};
 	let rejoin = Rejoin {
 		store,
+		saved,
 		bank: &input.bank,
 		provider: &input.provider,
 		permission: input.action.permission(),
 		writes: input.action.writes(),
 		policy: &policy,
 	};
-	let mut authority = Scope {
+	let mut phases = NativePhases {
 		store,
-		lease,
 		models: &models,
+		open: &rejoin,
 		delivered,
 		start_keyword_scores,
-		phases: Some(Phases::reading(&rejoin)),
+		reopened: false,
 	};
-	let result = async {
-		match &input.action {
-			Action::RecallIncludingDormant { query } => Ok(Outcome::Recall(
+	let result = match &input.action {
+		Action::RecallIncludingDormant { query } => Ok(Outcome::Recall(
+			engine
+				.recall_including_dormant(outside, &mut phases, &input.bank, query)
+				.await?,
+		)),
+		Action::Recall { query } => {
+			let recall = if let Some(keywords) = start_keywords {
 				engine
-					.recall_including_dormant(&mut authority, &input.bank, query)
-					.await?,
-			)),
-			Action::Recall { query } => {
-				let recall = if let Some(keywords) = start_keywords {
-					engine
-						.recall_at_task_start(&mut authority, &input.bank, query, keywords)
-						.await?
-				} else {
-					engine.recall(&mut authority, &input.bank, query).await?
-				};
-				Ok(Outcome::Recall(recall))
-			}
-			Action::Reflect { query } => Ok(Outcome::Reflection(
-				engine.reflect(&mut authority, &input.bank, query).await?,
-			)),
-			Action::Retain { text, evidence } => {
-				let retained = engine
-					.retain(
-						&mut authority,
-						&input.bank,
-						input.operation_id,
-						text,
-						evidence,
-					)
-					.await?;
-				Ok(Outcome::Retained {
-					units: retained.units,
-					dropped: retained.dropped,
-				})
-			}
-			Action::Learn { run } => {
-				let (text, evidence) = learning.expect("validated learning input");
-				Ok(Outcome::Candidates(
-					engine
-						.learn(&mut authority, &input.bank, run, &text, &evidence)
-						.await?
-						.candidates,
-				))
-			}
-			Action::Derive {
-				mutation,
-				kind,
-				sources,
-			} => {
-				check_mutation(mutation)?;
-				authority.current(&input.bank, sources).await?;
-				let mut units = Vec::new();
-				for source in sources {
-					let Evidence::Unit { bank, id, revision } = source else {
-						return Err(Error::Invalid(
-							"derivation reads admitted units only".into(),
-						));
-					};
-					let unit = units::load(authority.lease, *id, false)
-						.await?
-						.ok_or(Error::Forbidden)?;
-					if bank != &input.bank || unit.bank != *bank || unit.revision != *revision {
-						return Err(Error::Conflict("derived source changed".into()));
-					}
-					units.push(unit);
-				}
-				Ok(Outcome::Units(
-					engine
-						.maintain(&mut authority, mutation, *kind, &units)
-						.await?,
-				))
-			}
-			_ => unreachable!("non-model operations returned above"),
+					.recall_at_task_start(outside, &mut phases, &input.bank, query, keywords)
+					.await?
+			} else {
+				engine
+					.recall(outside, &mut phases, &input.bank, query)
+					.await?
+			};
+			Ok(Outcome::Recall(recall))
 		}
-	}
-	.await;
-	*reopened = authority.reopened();
+		Action::Reflect { query } => Ok(Outcome::Reflection(
+			engine
+				.reflect(outside, &mut phases, &input.bank, query)
+				.await?,
+		)),
+		Action::Retain { text, evidence } => {
+			let retained = engine
+				.retain(
+					outside,
+					&mut phases,
+					&input.bank,
+					input.operation_id,
+					text,
+					evidence,
+				)
+				.await?;
+			Ok(Outcome::Retained {
+				units: retained.units,
+				dropped: retained.dropped,
+			})
+		}
+		Action::Learn { run } => {
+			let (text, evidence) = learning.expect("validated learning input");
+			Ok(Outcome::Candidates(
+				engine
+					.learn(outside, &mut phases, &input.bank, run, &text, &evidence)
+					.await?
+					.candidates,
+			))
+		}
+		Action::Derive { mutation, kind, .. } => Ok(Outcome::Units(
+			engine
+				.maintain(outside, &mut phases, mutation, *kind, &derive_units)
+				.await?,
+		)),
+		_ => unreachable!("non-model operations returned above"),
+	};
+	*reopened = phases.reopened;
 	result
 }
 
@@ -821,7 +966,8 @@ pub(crate) async fn run_mutate(
 }
 pub(crate) async fn run_recall(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &SavedLease,
 	run: &aidash_domain::Run,
 	key: &str,
 	query: RecallQuery,
@@ -830,18 +976,22 @@ pub(crate) async fn run_recall(
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	let binding = super::super::repositories::bindings::for_run(store, lease, run)
-		.await?
-		.ok_or(Error::Forbidden)?;
+	let binding = {
+		let mut lease = saved.open(store, run.thread_id).await?;
+		let found = super::super::repositories::bindings::for_run(store, &mut lease, run).await;
+		saved.drain(&mut lease);
+		lease.finish(found).await?.ok_or(Error::Forbidden)?
+	};
 	if !reflect
 		&& binding.provider.id == aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
 		&& binding.provider.version == aidash_domain::registry::bindings::memory_defaults::VERSION
 	{
-		return run_shared_recall(store, lease, run, &query, key, None).await;
+		return run_shared_recall(store, outside, saved, run, &query, key, None).await;
 	}
 	operate_in(
 		store,
-		lease,
+		outside,
+		saved,
 		Operation {
 			operation_id: request_id(run.id, key)?,
 			provider: binding.provider,
@@ -888,7 +1038,8 @@ fn start_recall_keywords(text: &str) -> Vec<&str> {
 /// plus the same Agent's authorized history if the Tenant opted into that scope.
 pub(crate) async fn run_start_recall(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &SavedLease,
 	run: &aidash_domain::Run,
 	query: RecallQuery,
 ) -> Result<Outcome> {
@@ -896,16 +1047,17 @@ pub(crate) async fn run_start_recall(
 	if keywords.is_empty() {
 		return Ok(Outcome::Recall(Recall::Empty));
 	}
-	run_shared_recall(store, lease, run, &query, "start", Some(&keywords)).await
+	run_shared_recall(store, outside, saved, run, &query, "start", Some(&keywords)).await
 }
 
-/// Each bank's recall delivers in its own transaction, and leaving for a
-/// provider call commits it (ADR 0224). A Unit delivered from one bank can
-/// change while the next bank is recalled; recording the reads then
-/// conflicts, and the shared recall runs again from new snapshots.
+/// Each bank's recall runs in short Read/Write phases around its provider
+/// calls (ADR 0234). A Unit delivered from one bank can change while the next
+/// bank is recalled; recording the reads then conflicts, and the shared recall
+/// runs again from new snapshots.
 async fn run_shared_recall(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &SavedLease,
 	run: &aidash_domain::Run,
 	query: &RecallQuery,
 	key: &str,
@@ -913,10 +1065,8 @@ async fn run_shared_recall(
 ) -> Result<Outcome> {
 	let mut attempt = 1;
 	loop {
-		match run_shared_recall_once(store, lease, run, query, key, start_keywords).await {
-			Err(Error::Conflict(_)) if !lease.is_away() && attempt < MEMORY_READ_ATTEMPTS => {
-				attempt += 1
-			}
+		match run_shared_recall_once(store, outside, saved, run, query, key, start_keywords).await {
+			Err(Error::Conflict(_)) if attempt < MEMORY_READ_ATTEMPTS => attempt += 1,
 			result => return result,
 		}
 	}
@@ -924,7 +1074,8 @@ async fn run_shared_recall(
 
 async fn run_shared_recall_once(
 	store: &Store,
-	lease: &mut Lease<'_>,
+	outside: &mut aidash_application::OutsideTx,
+	saved: &SavedLease,
 	run: &aidash_domain::Run,
 	query: &RecallQuery,
 	key: &str,
@@ -933,102 +1084,107 @@ async fn run_shared_recall_once(
 	if !run.is_local(store.deployment.as_str()) {
 		return Err(Error::Forbidden);
 	}
-	let binding = super::super::repositories::bindings::for_run(store, lease, run)
-		.await?
-		.ok_or(Error::Forbidden)?;
-	let scope = super::super::repositories::sharing::for_lease(lease, &binding.bank.tenant)
-		.await?
-		.0;
-	let bounds = policy(lease, &binding.bank.tenant, &binding.provider)
-		.await?
-		.bounds;
-	// A Duty's facts cross its Threads even under an explicit per-Thread Tenant
-	// scope (#1274): the requesting Duty's own Threads join the recall too.
-	let duty =
-		super::super::repositories::sharing::run_duty(lease, &run.metadata(), &binding.bank.tenant)
+	let (binding, scope, bounds, banks) = {
+		let mut lease = saved.open(store, run.thread_id).await?;
+		let loaded = async {
+			let binding = super::super::repositories::bindings::for_run(store, &mut lease, run)
+				.await?
+				.ok_or(Error::Forbidden)?;
+			let scope =
+				super::super::repositories::sharing::for_lease(&mut lease, &binding.bank.tenant)
+					.await?
+					.0;
+			let bounds = policy(&mut lease, &binding.bank.tenant, &binding.provider)
+				.await?
+				.bounds;
+			// A Duty's facts cross its Threads even under an explicit per-Thread Tenant
+			// scope (#1274): the requesting Duty's own Threads join the recall too.
+			let duty = super::super::repositories::sharing::run_duty(
+				&mut lease,
+				&run.metadata(),
+				&binding.bank.tenant,
+			)
 			.await?;
-	let mut banks = vec![binding.bank.clone()];
-	// Every Thread on this Node shares its published bank (ADR 0196). The
-	// Tenant's `tenant_agent` scope adds the same logical Agent's private banks
-	// from other Threads, of any of its versions, and only those: another
-	// Agent's private bank is neither readable nor safe to scan (its Run
-	// provenance is outside this Agent's authority). See `SharingScope::permits`.
-	// A Duty adds every bank of its own Threads (#1274). Each foreign bank still
-	// needs the requester's read of its Thread, and each Unit its audience
-	// (`sharing::Reader`). A Node's shared bank is read without that Thread
-	// read too: `Reader` then admits only facts learned from Drive files alone,
-	// which have no source Thread (ADR 0196).
-	let shared_banks = || {
-		Condition::all()
-			.add(Expr::col(("b", "home")).eq(binding.bank.home.as_str()))
-			.add(Expr::col(("b", "participant_id")).is_null())
-	};
-	let mut candidates_scope = shared_banks();
-	if scope == SharingScope::TenantAgent {
-		let agent_participants = Query::select()
-			.column(Alias::new("id"))
-			.from(Alias::new("memory_participants"))
-			.and_where(Expr::col("agent_id").eq(run.agent_id.as_str()))
-			.and_where(Expr::col("deleted").eq(false))
-			.to_owned();
-		let agent_banks = Condition::all()
-			.add(Expr::col(("b", "home")).eq(binding.bank.home.as_str()))
-			.add(Expr::col(("b", "participant_id")).in_subquery(agent_participants));
-		candidates_scope = Condition::any().add(shared_banks()).add(agent_banks);
-	}
-	if let Some(duty) = duty {
-		let threads = super::super::repositories::sharing::duty_threads(&binding.bank.tenant, duty);
-		candidates_scope = Condition::any()
-			.add(candidates_scope)
-			.add(Expr::col(("b", "thread_id")).in_subquery(threads));
-	}
-	let rows = native::query(
-		&Query::select()
-			.columns(
-				["home", "tenant", "thread_id", "participant_id"]
-					.map(|name| (Alias::new("b"), Alias::new(name))),
+			let mut banks = vec![binding.bank.clone()];
+			let shared_banks = || {
+				Condition::all()
+					.add(Expr::col(("b", "home")).eq(binding.bank.home.as_str()))
+					.add(Expr::col(("b", "participant_id")).is_null())
+			};
+			let mut candidates_scope = shared_banks();
+			if scope == SharingScope::TenantAgent {
+				let agent_participants = Query::select()
+					.column(Alias::new("id"))
+					.from(Alias::new("memory_participants"))
+					.and_where(Expr::col("agent_id").eq(run.agent_id.as_str()))
+					.and_where(Expr::col("deleted").eq(false))
+					.to_owned();
+				let agent_banks = Condition::all()
+					.add(Expr::col(("b", "home")).eq(binding.bank.home.as_str()))
+					.add(Expr::col(("b", "participant_id")).in_subquery(agent_participants));
+				candidates_scope = Condition::any().add(shared_banks()).add(agent_banks);
+			}
+			if let Some(duty) = duty {
+				let threads =
+					super::super::repositories::sharing::duty_threads(&binding.bank.tenant, duty);
+				candidates_scope = Condition::any()
+					.add(candidates_scope)
+					.add(Expr::col(("b", "thread_id")).in_subquery(threads));
+			}
+			let rows = native::query(
+				&Query::select()
+					.columns(
+						["home", "tenant", "thread_id", "participant_id"]
+							.map(|name| (Alias::new("b"), Alias::new(name))),
+					)
+					.from_as(Alias::new("memory_banks"), Alias::new("b"))
+					.inner_join(
+						Alias::new("memory_bank_settings"),
+						Expr::col(("memory_bank_settings", "bank_id")).equals(("b", "id")),
+					)
+					.and_where(Expr::col(("b", "tenant")).eq(binding.bank.tenant.as_str()))
+					.and_where(
+						Expr::col(("memory_bank_settings", "provider_id"))
+							.eq(aidash_domain::registry::bindings::memory_defaults::MEMORY_ID),
+					)
+					.and_where(
+						Expr::col(("memory_bank_settings", "provider_version"))
+							.eq(aidash_domain::registry::bindings::memory_defaults::VERSION),
+					)
+					.cond_where(candidates_scope)
+					.order_by((Alias::new("b"), Alias::new("id")), Order::Asc)
+					.limit(257)
+					.to_string(PostgresQueryBuilder),
 			)
-			.from_as(Alias::new("memory_banks"), Alias::new("b"))
-			.inner_join(
-				Alias::new("memory_bank_settings"),
-				Expr::col(("memory_bank_settings", "bank_id")).equals(("b", "id")),
-			)
-			.and_where(Expr::col(("b", "tenant")).eq(binding.bank.tenant.as_str()))
-			.and_where(
-				Expr::col(("memory_bank_settings", "provider_id"))
-					.eq(aidash_domain::registry::bindings::memory_defaults::MEMORY_ID),
-			)
-			.and_where(
-				Expr::col(("memory_bank_settings", "provider_version"))
-					.eq(aidash_domain::registry::bindings::memory_defaults::VERSION),
-			)
-			.cond_where(candidates_scope)
-			.order_by((Alias::new("b"), Alias::new("id")), Order::Asc)
-			.limit(257)
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_all(&mut **lease.tx())
-	.await?;
-	if rows.len() > 256 {
-		return Err(Error::Invalid(
-			"Built-in Memory exceeds the 256-bank recall bound".into(),
-		));
-	}
-	for row in rows {
-		let bank = Bank {
-			home: row.try_get("home")?,
-			tenant: row.try_get("tenant")?,
-			thread: row.try_get("thread_id")?,
-			participant: row.try_get("participant_id")?,
-		};
-		if bank != binding.bank {
-			banks.push(bank);
+			.fetch_all(&mut **lease.tx())
+			.await?;
+			if rows.len() > 256 {
+				return Err(Error::Invalid(
+					"Built-in Memory exceeds the 256-bank recall bound".into(),
+				));
+			}
+			for row in rows {
+				let bank = Bank {
+					home: row.try_get("home")?,
+					tenant: row.try_get("tenant")?,
+					thread: row.try_get("thread_id")?,
+					participant: row.try_get("participant_id")?,
+				};
+				if bank != binding.bank {
+					banks.push(bank);
+				}
+			}
+			Ok((binding, scope, bounds, banks))
 		}
-	}
+		.await;
+		saved.drain(&mut lease);
+		lease.finish(loaded).await?
+	};
 	if banks.len() == 1 && start_keywords.is_none() && scope == SharingScope::Thread {
 		return operate_in(
 			store,
-			lease,
+			outside,
+			saved,
 			Operation {
 				operation_id: request_id(run.id, key)?,
 				provider: binding.provider,
@@ -1051,9 +1207,15 @@ async fn run_shared_recall_once(
 				&bank,
 				&run.home_node,
 				&binding.bank.tenant,
-			) && !super::super::repositories::sharing::may_read(lease, run.thread_id, &bank).await?
-		{
-			continue;
+			) {
+			let mut lease = saved.open(store, run.thread_id).await?;
+			let may_read =
+				super::super::repositories::sharing::may_read(&mut lease, run.thread_id, &bank)
+					.await;
+			saved.drain(&mut lease);
+			if !lease.finish(may_read).await? {
+				continue;
+			}
 		}
 		let mut delivered = Vec::new();
 		let mut scores = HashMap::new();
@@ -1079,7 +1241,8 @@ async fn run_shared_recall_once(
 		};
 		let outcome = match operate_staged_in(
 			store,
-			lease,
+			outside,
+			saved,
 			operation,
 			Some(run.id),
 			&mut delivered,
@@ -1095,16 +1258,24 @@ async fn run_shared_recall_once(
 			Err(error) => return Err(error),
 		};
 		if let Outcome::Recall(Recall::Ready { units }) = outcome {
-			for unit in units {
-				let score = scores.get(&unit.id).copied().unwrap_or_default();
-				let corrected = super::super::repositories::memory_reads::is_corrected(
-					lease,
-					&unit,
-					bounds.max_graph_visits,
-				)
-				.await?;
-				candidates.push((!unit.deletion_marks.is_empty(), !corrected, score, unit));
+			let mut lease = saved.open(store, run.thread_id).await?;
+			let checked = async {
+				let mut local = Vec::with_capacity(units.len());
+				for unit in units {
+					let score = scores.get(&unit.id).copied().unwrap_or_default();
+					let corrected = super::super::repositories::memory_reads::is_corrected(
+						&mut lease,
+						&unit,
+						bounds.max_graph_visits,
+					)
+					.await?;
+					local.push((!unit.deletion_marks.is_empty(), !corrected, score, unit));
+				}
+				Ok(local)
 			}
+			.await;
+			saved.drain(&mut lease);
+			candidates.extend(lease.finish(checked).await?);
 		}
 	}
 	// Keep the authorized correction preference when merging ranked banks.
@@ -1135,7 +1306,11 @@ async fn run_shared_recall_once(
 		}
 	}
 	if !selected.is_empty() {
-		super::super::repositories::memory_reads::record(lease, run.id, &selected).await?;
+		let mut lease = saved.open(store, run.thread_id).await?;
+		let recorded =
+			super::super::repositories::memory_reads::record(&mut lease, run.id, &selected).await;
+		saved.drain(&mut lease);
+		lease.finish(recorded).await?;
 	}
 	Ok(Outcome::Recall(if selected.is_empty() {
 		Recall::Empty

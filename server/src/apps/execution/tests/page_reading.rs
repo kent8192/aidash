@@ -550,7 +550,16 @@ async fn web_request_rechecks_the_destination_before_a_redirect_connection() {
 	let url = format!("{}/redirect", first.url());
 	let _public_fixture = test_support::permit_origin_of(&first.url());
 	let result =
-		aidash_integrations::web_request::send("GET", &url, None, |_, _| async { Ok(()) }).await;
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				aidash_integrations::web_request::send(outside, "GET", &url, None, |_, _| async {
+					Ok(())
+				})
+				.await
+			},
+		))
+		.await;
 	assert!(
 		matches!(result, Err(aidash_application::Error::Forbidden)),
 		"{result:?}"
@@ -577,7 +586,16 @@ async fn web_request_stops_after_ten_redirects() {
 	let _public_fixture = test_support::permit_origin_of(&server.url());
 	let url = format!("{}/hop/0", server.url());
 	let result =
-		aidash_integrations::web_request::send("GET", &url, None, |_, _| async { Ok(()) }).await;
+		aidash_application::OutsideTx::with_owner(aidash_application::OutsideTx::with_root(
+			|_| {},
+			async |outside| {
+				aidash_integrations::web_request::send(outside, "GET", &url, None, |_, _| async {
+					Ok(())
+				})
+				.await
+			},
+		))
+		.await;
 	assert!(
 		matches!(result, Err(aidash_application::Error::Invalid(_))),
 		"{result:?}"

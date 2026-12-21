@@ -37,6 +37,7 @@ impl Login {
 
 	pub(super) async fn drive(
 		mut self,
+		outside: &mut crate::OutsideTx,
 		repository: &dyn OperationReconciliationRepository,
 		runner: &dyn RunnerTransport,
 		snapshot: &Snapshot,
@@ -45,7 +46,7 @@ impl Login {
 		declined: bool,
 	) -> Result<()> {
 		if let Some(signed_in) = self.completed {
-			acknowledge(runner, self.job_id).await?;
+			acknowledge(outside, runner, self.job_id).await?;
 			let mut scope = repository.begin(snapshot).await?;
 			let outcome = async {
 				let Some((loaded, current_cancelling)) =
@@ -72,18 +73,20 @@ impl Login {
 		let path = format!("{JOBS_PATH}/{}", self.job_id);
 		let observed = if cancelling || declined {
 			runner
-				.request("POST", &format!("{path}/cancel"), None)
+				.request(outside, "POST", &format!("{path}/cancel"), None)
 				.await?
 		} else if self.submitted {
-			runner.request("GET", &path, None).await?
+			runner.request(outside, "GET", &path, None).await?
 		} else {
 			// The original reply and Run history were committed before the
 			// sign-in job was prepared. Repeating either call is idempotent.
-			acknowledge(runner, expected.id).await?;
+			acknowledge(outside, runner, expected.id).await?;
 			let body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
 				"job":{"harness":expected.input["job"]["harness"], "timeout_seconds":SIGN_IN_SECONDS + 90,
 					"request":{"operation":"authenticate"}}});
-			runner.request("POST", JOBS_PATH, Some(&body)).await?
+			runner
+				.request(outside, "POST", JOBS_PATH, Some(&body))
+				.await?
 		};
 		let observed = verify_observation(self.job_id, observed)?;
 		self.submitted = true;
@@ -108,7 +111,10 @@ impl Login {
 				.ok_or_else(|| Error::Invalid("invalid External Agent selection".into()))?;
 			let harness: Harness = serde_json::from_value(expected.input["job"]["harness"].clone())
 				.map_err(|_| Error::Invalid("invalid External Agent selection".into()))?;
-			let challenge = match runner.request("GET", &format!("{path}/auth"), None).await {
+			let challenge = match runner
+				.request(outside, "GET", &format!("{path}/auth"), None)
+				.await
+			{
 				Ok(value) => Some(value),
 				Err(Error::NotFound(_)) => None,
 				Err(error) => return Err(error),

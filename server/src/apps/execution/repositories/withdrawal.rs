@@ -89,21 +89,34 @@ impl OperationWithdrawalRepository for Repository<'_> {
 	}
 	async fn cancel_bound(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		operation: Uuid,
 		digest: &str,
 		instance: &str,
 		refusal: Option<Value>,
 	) -> Result<WriterStop> {
-		let health =
-			operations::remote(self.store, reqwest::Method::GET, "/v1/health", None).await?;
+		let health = operations::remote(
+			self.store,
+			outside,
+			reqwest::Method::GET,
+			"/v1/health",
+			None,
+		)
+		.await?;
 		if health["instance"].as_str() != Some(instance) {
 			return Err(aidash_application::Error::Conflict(
 				"captured runner changed".into(),
 			));
 		}
-		let reply = self.cancel(operation, refusal).await?;
-		let health =
-			operations::remote(self.store, reqwest::Method::GET, "/v1/health", None).await?;
+		let reply = self.cancel(outside, operation, refusal).await?;
+		let health = operations::remote(
+			self.store,
+			outside,
+			reqwest::Method::GET,
+			"/v1/health",
+			None,
+		)
+		.await?;
 		if reply["operation_id"].as_str() != Some(operation.to_string().as_str())
 			|| reply["digest"].as_str() != Some(digest)
 			|| health["instance"].as_str() != Some(instance)
@@ -114,7 +127,12 @@ impl OperationWithdrawalRepository for Repository<'_> {
 		}
 		Ok(WriterStop::from_reply(&reply))
 	}
-	async fn cancel(&self, operation: Uuid, refusal: Option<Value>) -> Result<Value> {
+	async fn cancel(
+		&self,
+		outside: &mut aidash_application::OutsideTx,
+		operation: Uuid,
+		refusal: Option<Value>,
+	) -> Result<Value> {
 		// A Pod operation has no `/v1` record: stop the Run's foreground work in
 		// its Pod, and report a stop only when the Runner shows it ended (#745).
 		let row: Option<Operation> = crate::database::native::query_as(
@@ -136,6 +154,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				if let Some(job) = login_job(&row.result).or(replay) {
 					use aidash_application::ports::capabilities::runner::RunnerTransport as _;
 					let (follow_up, records) = aidash_application::external_agent::cancel(
+						outside,
 						&runner,
 						job,
 						&row.digest,
@@ -167,7 +186,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 						saved_replay = saved.then_some(job);
 					}
 					let path = format!("{}/{job}/ack", aidash_domain::external_agent::JOBS_PATH);
-					if runner.request("POST", &path, None).await?["acknowledged"] != true {
+					if runner.request(outside, "POST", &path, None).await?["acknowledged"] != true {
 						return Err(aidash_application::Error::upstream(
 							aidash_application::upstream::Service::Runner,
 							"acknowledge External Agent follow-up",
@@ -176,6 +195,7 @@ impl OperationWithdrawalRepository for Repository<'_> {
 					}
 				}
 				let (mut reply, records) = aidash_application::external_agent::cancel(
+					outside,
 					&runner,
 					operation,
 					&row.digest,
@@ -200,11 +220,12 @@ impl OperationWithdrawalRepository for Repository<'_> {
 				return Ok(reply);
 			}
 			if aidash_domain::capabilities::operations::runs_in_pod(&row.input) {
-				return pod_cancel(self.store, &row).await;
+				return pod_cancel(self.store, outside, &row).await;
 			}
 		}
 		operations::remote(
 			self.store,
+			outside,
 			reqwest::Method::POST,
 			&format!("/v1/operations/{operation}/cancel"),
 			refusal,
@@ -300,7 +321,11 @@ impl OperationWithdrawalScope for Scope {
 /// Stop a Pod operation for a withdrawal. The Runner serializes a Run's
 /// foreground commands, so stopping the Run's foreground work stops this one.
 /// Confirmation comes only from the Runner's own answer for this operation.
-async fn pod_cancel(store: &Store, row: &Operation) -> Result<Value> {
+async fn pod_cancel(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	row: &Operation,
+) -> Result<Value> {
 	use aidash_application::{
 		capabilities::pod::tool_error,
 		ports::capabilities::execution_pod::{
@@ -312,11 +337,11 @@ async fn pod_cancel(store: &Store, row: &Operation) -> Result<Value> {
 		.ok_or(crate::Error::Forbidden)?;
 	let runner = crate::bootstrap::operation_runner(store)?;
 	runner
-		.cancel_waiting(space, &row.run_id.to_string())
+		.cancel_waiting(outside, space, &row.run_id.to_string())
 		.await
 		.map_err(tool_error)?;
 	let unconfirmed = serde_json::json!({"termination_confirmed": false});
-	match runner.result(&row.id.to_string()).await {
+	match runner.result(outside, &row.id.to_string()).await {
 		Ok(reply) => Ok(match reply.status.as_str() {
 			"completed" | "timed_out" | "stopped" | "cancelled" | "failed" => serde_json::json!({
 				"termination_confirmed": true,
@@ -337,7 +362,7 @@ async fn pod_cancel(store: &Store, row: &Operation) -> Result<Value> {
 			..
 		}) => Ok(
 			match runner
-				.refuse_command(&row.id.to_string(), space, &row.run_id.to_string())
+				.refuse_command(outside, &row.id.to_string(), space, &row.run_id.to_string())
 				.await
 			{
 				Ok(refusal) if refusal.refused => serde_json::json!({

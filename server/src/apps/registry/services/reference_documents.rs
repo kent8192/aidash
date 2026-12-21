@@ -258,8 +258,14 @@ pub async fn extract(store: &Store, claimed: &Claimed) -> Attempt {
 		Err(error) => return unavailable(&error),
 	};
 	if visual_document(&claimed.media_type) {
-		return match extraction::extract_text(store, &claimed.tenant, &mut source, TEXT_BYTES).await
-		{
+		let result = crate::database::provider_io::run_owner(
+			crate::database::provider_io::run_root(async |outside| {
+				extraction::extract_text(store, outside, &claimed.tenant, &mut source, TEXT_BYTES)
+					.await
+			}),
+		)
+		.await;
+		return match result {
 			Ok((extracted, text)) => attempt(extracted, text.bytes),
 			Err(Error::Conflict(code)) if code == "EXTRACTION_FAILED" => {
 				Attempt::Unreadable("extraction_failed".into())

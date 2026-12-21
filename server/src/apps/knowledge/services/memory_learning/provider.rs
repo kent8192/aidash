@@ -85,6 +85,7 @@ impl DutyAccess {
 
 	async fn routed_context(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		endpoint: &str,
 		source: &Source,
@@ -97,7 +98,7 @@ impl DutyAccess {
 					&& endpoint == Provider::Chatgpt.base_url() =>
 			{
 				self.inner
-					.data_protection(context)
+					.data_protection(outside, context)
 					.await?
 					.permits(Destination::PlanConnection)?;
 			}
@@ -124,33 +125,40 @@ impl DutyAccess {
 impl ProviderAccess for DutyAccess {
 	async fn data_protection(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 	) -> aidash_application::Result<DataProtection> {
 		self.authorize_context(context)?;
-		self.inner.data_protection(context).await
+		self.inner.data_protection(outside, context).await
 	}
 
 	async fn check(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		endpoint: &str,
 		source: &Source,
 	) -> aidash_application::Result<()> {
-		let pinned = self.routed_context(context, endpoint, source).await?;
+		let pinned = self
+			.routed_context(outside, context, endpoint, source)
+			.await?;
 		if matches!(source, Source::Plan { .. }) {
 			let (service, pin) = self.plan()?;
 			return service.usable(pin).await;
 		}
-		self.inner.check(&pinned, endpoint, source).await
+		self.inner.check(outside, &pinned, endpoint, source).await
 	}
 
 	async fn resolve(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		endpoint: &str,
 		source: &Source,
 	) -> aidash_application::Result<Access> {
-		let pinned = self.routed_context(context, endpoint, source).await?;
+		let pinned = self
+			.routed_context(outside, context, endpoint, source)
+			.await?;
 		if matches!(source, Source::Plan { .. }) {
 			let (service, pin) = self.plan()?;
 			return Ok(Access {
@@ -159,17 +167,18 @@ impl ProviderAccess for DutyAccess {
 				keyless: None,
 			});
 		}
-		self.inner.resolve(&pinned, endpoint, source).await
+		self.inner.resolve(outside, &pinned, endpoint, source).await
 	}
 
 	async fn plan_rejected(
 		&self,
+		outside: &mut aidash_application::OutsideTx,
 		context: &Context,
 		disposition: Disposition,
 	) -> aidash_application::Result<bool> {
 		self.authorize_context(context)?;
 		self.inner
-			.data_protection(context)
+			.data_protection(outside, context)
 			.await?
 			.permits(Destination::PlanConnection)?;
 		let (service, pin) = self.plan()?;

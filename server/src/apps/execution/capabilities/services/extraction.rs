@@ -161,19 +161,25 @@ impl OriginalSource for BlobSource {
 
 /// The Runner, verified against this Deployment's execution profile. Like
 /// Reference extraction, nothing reaches it while admission is off.
-async fn runner(store: &Store) -> Result<aidash_integrations::runner::RunnerHttp> {
+async fn runner(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+) -> Result<aidash_integrations::runner::RunnerHttp> {
 	if !store.capabilities.0.admission {
 		return Err(Error::Conflict("CAPABILITIES_DISABLED".into()));
 	}
-	super::operations::verified_health(store, false).await?;
+	super::operations::verified_health(store, outside, false).await?;
 	crate::bootstrap::operation_runner(store)
 }
 
 /// Whether an admitted Runner can take extraction now. Callers check this once
 /// before a batch, so a Runner that is down defers the batch instead of
 /// leaving its documents unindexed.
-pub(crate) async fn ready(store: &Store) -> Result<()> {
-	runner(store).await.map(|_| ())
+pub(crate) async fn ready(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+) -> Result<()> {
+	runner(store, outside).await.map(|_| ())
 }
 
 /// Count and extract a document on the Runner and leave its text there to be
@@ -181,16 +187,17 @@ pub(crate) async fn ready(store: &Store) -> Result<()> {
 /// and never held whole. Call [`release`] once done.
 pub(crate) async fn extract_held(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	source: &mut BlobSource,
 ) -> Result<Held> {
-	let transport = runner(store).await?;
+	let transport = runner(store, outside).await?;
 	let shot = OneShot {
 		transport: &transport,
 		tenant,
 	};
 	let original = source.original.clone();
-	use_cases::extract_held(&shot, source, &original)
+	use_cases::extract_held(outside, &shot, source, &original)
 		.await
 		.map_err(Into::into)
 }
@@ -203,24 +210,25 @@ pub(crate) async fn extract_held(
 /// is refused with `EXTRACTION_FAILED`.
 pub(crate) async fn extract_text(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	source: &mut BlobSource,
 	limit: u64,
 ) -> Result<(use_cases::Extracted, Collected)> {
-	let transport = runner(store).await?;
+	let transport = runner(store, outside).await?;
 	let shot = OneShot {
 		transport: &transport,
 		tenant,
 	};
 	let original = source.original.clone();
-	let held = use_cases::extract_held(&shot, source, &original).await?;
+	let held = use_cases::extract_held(outside, &shot, source, &original).await?;
 	if held.text_bytes().is_some_and(|bytes| bytes > limit) {
-		use_cases::release(&shot, &held).await;
+		use_cases::release(outside, &shot, &held).await;
 		return Err(Error::Invalid("TEXT_TOO_LARGE".into()));
 	}
 	let mut text = Collected::default();
-	let streamed = use_cases::stream_text(&shot, &held, &mut text).await;
-	use_cases::release(&shot, &held).await;
+	let streamed = use_cases::stream_text(outside, &shot, &held, &mut text).await;
+	use_cases::release(outside, &shot, &held).await;
 	streamed?;
 	if held.extracted.summary.state == "extraction_failed" {
 		return Err(Error::Conflict("EXTRACTION_FAILED".into()));
@@ -231,6 +239,7 @@ pub(crate) async fn extract_text(
 /// Stream a held extraction's text into `sink`.
 pub(crate) async fn stream_text(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	held: &Held,
 	sink: &mut dyn OutputSink,
@@ -240,19 +249,24 @@ pub(crate) async fn stream_text(
 		transport: &transport,
 		tenant,
 	};
-	use_cases::stream_text(&shot, held, sink)
+	use_cases::stream_text(outside, &shot, held, sink)
 		.await
 		.map_err(Into::into)
 }
 
 /// Remove a held extraction from the Runner.
-pub(crate) async fn release(store: &Store, tenant: &str, held: &Held) {
+pub(crate) async fn release(
+	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
+	tenant: &str,
+	held: &Held,
+) {
 	if let Ok(transport) = crate::bootstrap::operation_runner(store) {
 		let shot = OneShot {
 			transport: &transport,
 			tenant,
 		};
-		use_cases::release(&shot, held).await;
+		use_cases::release(outside, &shot, held).await;
 	}
 }
 
@@ -319,18 +333,20 @@ async fn claim_page(
 
 async fn draw_page(
 	store: &Store,
+	outside: &mut aidash_application::OutsideTx,
 	tenant: &str,
 	source: &mut BlobSource,
 	target: &use_cases::rules::PageTarget,
 ) -> Result<(use_cases::rules::RenderSummary, Collected)> {
-	let transport = runner(store).await?;
+	let transport = runner(store, outside).await?;
 	let shot = OneShot {
 		transport: &transport,
 		tenant,
 	};
 	let original = source.original.clone();
 	let mut sink = Collected::default();
-	let summary = use_cases::render_once(&shot, source, &original, target, &mut sink).await?;
+	let summary =
+		use_cases::render_once(outside, &shot, source, &original, target, &mut sink).await?;
 	Ok((summary, sink))
 }
 
@@ -351,9 +367,14 @@ pub(crate) struct DrawnPage {
 }
 
 impl DrawPage {
-	pub(crate) async fn execute(mut self, store: &Store) -> Result<Box<DrawnPage>> {
+	pub(crate) async fn execute(
+		mut self,
+		store: &Store,
+		outside: &mut aidash_application::OutsideTx,
+	) -> Result<Box<DrawnPage>> {
 		let tenant = self.source.tenant.clone();
-		let (summary, sink) = draw_page(store, &tenant, &mut self.source, &self.target).await?;
+		let (summary, sink) =
+			draw_page(store, outside, &tenant, &mut self.source, &self.target).await?;
 		Ok(Box::new(DrawnPage {
 			tenant,
 			digest: self.source.original.digest,

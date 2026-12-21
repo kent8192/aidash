@@ -14,10 +14,16 @@ pub trait OperationWithdrawalScope: Send {
 #[async_trait]
 pub trait OperationWithdrawalRepository: Send + Sync {
 	async fn lock(&self, area: Uuid, operation: Uuid) -> Result<Box<dyn OperationWithdrawalScope>>;
-	async fn cancel(&self, operation: Uuid, refusal: Option<Value>) -> Result<Value>;
+	async fn cancel(
+		&self,
+		outside: &mut crate::OutsideTx,
+		operation: Uuid,
+		refusal: Option<Value>,
+	) -> Result<Value>;
 	/// Positive proof for the original physical instance, operation and digest.
 	async fn cancel_bound(
 		&self,
+		outside: &mut crate::OutsideTx,
 		operation: Uuid,
 		digest: &str,
 		instance: &str,
