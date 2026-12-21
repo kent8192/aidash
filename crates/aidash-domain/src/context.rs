@@ -1439,6 +1439,7 @@ pub mod sources;
 
 pub mod journal_export;
 pub mod journal_query;
+pub mod lifecycle;
 pub mod policy;
 pub mod recovery;
 pub mod summary;

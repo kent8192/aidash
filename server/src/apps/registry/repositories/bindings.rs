@@ -415,7 +415,9 @@ async fn authorized_mode(
 		};
 		let reference = definition.identity.local();
 		let serial = access.decision_serial;
-		let current = if optional_tool(&snapshot.agent, &definition.identity) {
+		let current = if optional_tool(&snapshot.agent, &definition.identity)
+			|| aidash_application::registry::system::switchable(&definition.definition)
+		{
 			// Pin readable metadata before the first Catalog Approval. Dispatch
 			// still requires the ordinary approval on each use.
 			crate::authorization::catalog::readable(access, &reference).await

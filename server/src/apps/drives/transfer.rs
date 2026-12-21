@@ -78,7 +78,15 @@ pub(super) async fn publish(
 		media_type,
 		index: spec.index,
 	}];
-	let result = db::publish(access.tx.as_mut(), drive, grant, &base, changes, provenance).await?;
+	let result = db::publish(
+		access.tx.native_mut(),
+		drive,
+		grant,
+		&base,
+		changes,
+		provenance,
+	)
+	.await?;
 	if let Publication::Published { .. } = &result {
 		crate::apps::uploads::service::claim(access, spec.upload_id, &claim).await?;
 	}

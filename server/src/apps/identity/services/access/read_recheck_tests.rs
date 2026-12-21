@@ -4095,6 +4095,9 @@ async fn one_walk_batches_exchange_delivery_and_repeated_run_metadata(
 	);
 }
 
+#[path = "read_recheck_tests/memory_lookup.rs"]
+mod memory_lookup;
+
 /// Publish a manifest on the Node's actual Drive and record the Run's file reads.
 async fn drive_history(fixture: &Fixture, count: usize) -> Vec<Uuid> {
 	use crate::database::native::{query, query_scalar};

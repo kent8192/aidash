@@ -595,10 +595,11 @@ impl Models {
 				let (gate, covering) = budgets::gate_for(tx, &charge, Utc::now()).await?;
 				budgets::admit(gate)?;
 				if self.managed_duty.as_ref().is_some_and(|duty| {
-					matches!(
-						duty.payer,
-						aidash_domain::memory::enrollment::Payer::OpenRouter { .. }
-					)
+					!duty.charge.duty.is_nil()
+						&& matches!(
+							duty.payer,
+							aidash_domain::memory::enrollment::Payer::OpenRouter { .. }
+						)
 				}) && !covering.iter().any(|budget| {
 					matches!(
 						budget.definition.scope,
@@ -606,6 +607,13 @@ impl Models {
 					)
 				}) {
 					return Err(Error::Forbidden);
+				}
+				if let Some(allowance) = self
+					.managed_duty
+					.as_ref()
+					.and_then(|d| d.allowance.as_ref())
+				{
+					super::memory_learning::dreaming::reserve(tx, tenant, allowance).await?;
 				}
 				on_admitted(tx, charge).await
 			})
@@ -1124,6 +1132,27 @@ impl Models {
 
 	/// `rebuild` names the Run whose Journal supplies the prefix when `replay`
 	/// is gone; the rebuilt request is sent without a cache hit.
+	pub(crate) async fn slice(&self, lease: &mut Lease<'_>, index: usize) -> Result<Self> {
+		let operation =
+			super::native_memory::request_id(self.operation, &format!("slice:{index}"))?;
+		Self::resolve_managed(
+			&self.store,
+			lease,
+			self.provider.clone(),
+			self.bank.clone(),
+			self.policy.clone(),
+			operation,
+			self.digest.clone(),
+			self.managed_duty.clone().ok_or(Error::Forbidden)?,
+		)
+		.await
+	}
+	pub(crate) fn shadow_units(&self) -> bool {
+		self.managed_duty
+			.as_ref()
+			.is_some_and(|d| !d.pin.duty.is_nil())
+	}
+
 	pub(crate) async fn closing(
 		&self,
 		context: Value,

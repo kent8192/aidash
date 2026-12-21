@@ -424,6 +424,13 @@ pub trait ToolOperations: Send + Sync {
 			"Nodes are unavailable to this Run".into(),
 		))
 	}
+	async fn memory_lookup(
+		&self,
+		_request: aidash_domain::memory::lookup::Lookup,
+		_ere: Option<aidash_domain::memory::ere::Ere>,
+	) -> Result<aidash_domain::memory::lookup::Data> {
+		Err(crate::Error::Forbidden)
+	}
 	async fn memory_mutate(
 		&self,
 		key: &str,

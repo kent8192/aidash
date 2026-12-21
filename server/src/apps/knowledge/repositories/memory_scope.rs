@@ -808,6 +808,9 @@ impl MemoryScope for Scope<'_, '_> {
 		if self.models.provider.id == memory_defaults::MEMORY_ID
 			&& self.models.provider.version == memory_defaults::VERSION
 		{
+			if run.is_versioned_learning_source() && !self.models.shadow_units() {
+				return Ok(Vec::new());
+			}
 			let changes = automatic_changes(self.models.operation, run, content)?;
 			if !changes.is_empty() {
 				let mutation = Mutation {

@@ -1,5 +1,15 @@
 # Aidash native migration history
 
+`execution/0310_merge_placement_and_journals` joins the placement and cache
+history with Context Journals. `knowledge/0082_merge_drive_and_tenant_dreaming`
+joins Drive index staging with Tenant Dreaming. Both preserve the migration
+identifiers on each branch and make no schema or data changes.
+
+For #1969, `registry/0129_internal_preinstalled_tools` extends the Registry
+descriptor validator to admit Internal Preinstalled Memory operations.
+Reinhardt has no typed operation for PostgreSQL function bodies. Reversal
+refuses to invalidate registered descriptors across Tenants.
+
 For #1673, `execution/0305_event_publication` prepares the optional event
 buffer on the writing PostgreSQL connection. Reinhardt has no DDL for a
 session-local table with `ON COMMIT DELETE ROWS` or its trigger functions.

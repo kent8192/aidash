@@ -236,6 +236,14 @@ impl ToolOperations for Operations {
 		self.inputs.lock().unwrap().push(("search".into(), input));
 		Ok(json!({"matches":[]}))
 	}
+	async fn memory_lookup(
+		&self,
+		_request: aidash_domain::memory::lookup::Lookup,
+		_ere: Option<aidash_domain::memory::ere::Ere>,
+	) -> Result<aidash_domain::memory::lookup::Data> {
+		self.record("lookup");
+		Err(Error::Invalid("private backend content".into()))
+	}
 	async fn memory_mutate(
 		&self,
 		key: &str,
@@ -437,6 +445,8 @@ async fn memory_queries_resolve_nodes_on_the_executing_deployment(
 }
 
 #[rstest]
+#[case("memory_grep",json!({"scope":"tenant","query":r"(a)\1","regex":true}),"unsupported POSIX ERE")]
+#[case("memory_read",json!({"scope":"personal","path":"../x"}),"invalid memory lookup")]
 #[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil()}]}), "expected_revision")]
 #[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil(),"expected_revision":false}]}), "/changes/0/expected_revision")]
 #[case("memory_mutate", json!({"changes":[{"operation":"delete","id":Uuid::nil(),"expected_revision":1.0}]}), "/changes/0/expected_revision")]
@@ -2905,4 +2915,61 @@ async fn prior_conductors_reject_migration_while_accepting_legacy_calls(
 		*fixture.operations.calls.lock().unwrap(),
 		["conduct", "conduct"]
 	);
+}
+
+#[rstest]
+#[tokio::test]
+async fn memory_lookup_redacts_failures_and_rechecks_a_loaded_agents_exclusion(
+	mut fixture: Fixture,
+) {
+	let tools = builtins();
+	let node = "aidash://fixture";
+	let root = crate::test_support::agent("agent");
+	let mut snapshot = crate::test_support::resolve(
+		node,
+		&root,
+		false,
+		crate::test_support::builtin_entries(node),
+	);
+	let input = json!({"scope":"tenant"});
+	let result = tools["memory_list"]
+		.invoke(
+			&ToolContext {
+				operations: &fixture.operations,
+				run: &fixture.run,
+			},
+			input.clone(),
+			"unavailable",
+		)
+		.await
+		.unwrap();
+	assert_eq!(
+		result,
+		json!({"error":{"kind":"memory_unavailable","message":"The memory operation failed."}})
+	);
+	let agent = snapshot
+		.definitions
+		.iter_mut()
+		.find(|entry| entry.identity == snapshot.agent)
+		.unwrap();
+	agent.definition.config["exposure"] = json!({"version":"deferred@1"});
+	agent.definition.config["remove_default"] = json!(["memory_lookup"]);
+	fixture.run.context.binding_snapshot = Some(Box::new(snapshot));
+	let ctx = ToolContext {
+		operations: &fixture.operations,
+		run: &fixture.run,
+	};
+	for (name, input) in [
+		("memory_list", input),
+		(
+			"memory_semantic_search",
+			json!({"text":"x","max_tokens":100}),
+		),
+	] {
+		assert!(matches!(
+			tools[name].invoke(&ctx, input, "disabled").await,
+			Err(Error::Forbidden)
+		));
+	}
+	assert_eq!(*fixture.operations.calls.lock().unwrap(), ["lookup"]);
 }

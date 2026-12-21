@@ -389,7 +389,7 @@ pub(super) async fn publication_receipt(
 }
 
 pub(super) async fn publish(
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut crate::database::native::Transaction,
 	drive: &Drive,
 	grant: &Grant,
 	base: &PublishBase,
@@ -400,7 +400,7 @@ pub(super) async fn publish(
 }
 
 pub(super) async fn publish_checked(
-	tx: &mut dyn TransactionExecutor,
+	tx: &mut crate::database::native::Transaction,
 	drive: &Drive,
 	grant: &Grant,
 	base: &PublishBase,
@@ -422,11 +422,11 @@ pub(super) async fn publish_checked(
 	}
 	let tenant = &grant.tenant;
 	if let Some(operation) = provenance.operation_id
-		&& let Some(receipt) = publication_receipt(tx, drive, tenant, operation).await?
+		&& let Some(receipt) = publication_receipt(&mut **tx, drive, tenant, operation).await?
 	{
 		return Ok(receipt);
 	}
-	let current = path_states(tx, drive, tenant, &changes).await?;
+	let current = path_states(&mut **tx, drive, tenant, &changes).await?;
 	let conflicts = aidash_application::drive::conflicts(drive.head, base, &current, &changes);
 	if !conflicts.is_empty() || !evidence.is_empty() {
 		let paths = conflicts
@@ -437,8 +437,29 @@ pub(super) async fn publish_checked(
 			.collect();
 		return Ok(Publication::Conflict { paths, evidence });
 	}
+	let trash = changes
+		.iter()
+		.filter_map(|c| match c {
+			Change::Trash { path } => Some(path.as_str()),
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	if !trash.is_empty() {
+		let query = entries_query(drive, tenant)
+			.and_where(col("path").is_in(trash))
+			.to_owned();
+		let ids = rows::<Entry>(&mut **tx, &query)
+			.await?
+			.into_iter()
+			.map(|e| e.id)
+			.collect::<Vec<_>>();
+		crate::apps::knowledge::repositories::memory_documents::phase2::delete_inputs(
+			tx, tenant, &ids, true,
+		)
+		.await?;
+	}
 	let delta = ManifestDelta { changes, current };
-	let version = write_manifest(tx, drive, tenant, delta, provenance).await?;
+	let version = write_manifest(&mut **tx, drive, tenant, delta, provenance).await?;
 	Ok(Publication::Published { version })
 }
 
@@ -1200,7 +1221,7 @@ pub(crate) async fn publish_test_file(access: &mut Access) -> drive::FileEvidenc
 	.unwrap();
 	let path = "rotation.txt";
 	let publication = publish(
-		access.tx.as_mut(),
+		access.tx.native_mut(),
 		&drive,
 		&grant,
 		&PublishBase::New(drive::NewFile::New),

@@ -325,8 +325,13 @@ summary, because earlier projection changes may already have removed
 events. Message-read and inference coverage, semantic and authorization read
 journals, and pending execution state are kept outside the projection, so
 compaction cannot make an unread source look read or forget a revoked
-dependency. The journal is internal; it is deleted with its Run and is not
-exposed through the public API. The inspection API returns each history event
+dependency. The journal is internal. Its lifecycle and highest committed sequence
+survive removal of the raw events (ADR 0243). Terminal Runs close the journal.
+Active Runs, unfinished Subnode ranges and unsettled Work Queue checks retain
+their evidence. For an Expired or Erased journal, Journal Query, journal_search
+and journal_read return a non-retryable `journal_expired` error. Execution
+inspection returns HTTP 410 with code `journal_expired` when provider activity
+is no longer available. For retained events the inspection API returns each history event
 with its `seq`, the `journal` cursor and any `execution_summary`.
 
 Every Agent uses Context Recovery. An immutable `context_policy` can override

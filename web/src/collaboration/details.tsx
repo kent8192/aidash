@@ -24,6 +24,8 @@ import { DeclineCall } from "./decline-call";
 import { offeredDecline } from "./decline-call-model";
 import { RemoteExecutions } from "./remote-executions";
 import { FlowStopButton } from "../org-chart";
+import { PromoteEpisodeButton } from "../memory-promotion";
+import { canOfferPromotion } from "../memory-promotion-model";
 import { ReferenceName } from "../record-view";
 import {
   Alert,
@@ -836,6 +838,17 @@ function RunPanel({
         </div>
       )}
       {controllable && administrator && <SafetyStopPanel run={id} />}
+      {canOfferPromotion(run.phase) &&
+        home &&
+        !administrator &&
+        data.access.kind === "subject" && (
+          <div className="flex flex-wrap gap-2">
+            <PromoteEpisodeButton
+              thread={run.thread_id}
+              source={{ kind: "run", run_id: run.id }}
+            />
+          </div>
+        )}
       {run.control !== "ACTIVE" &&
         run.control_source === "deployment_administrator" && (
           <Hint role="status">

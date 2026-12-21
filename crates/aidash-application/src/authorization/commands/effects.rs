@@ -276,6 +276,12 @@ pub async fn execute(
 			only_fields(data, &["run_id"])?;
 			scope.memory_deletion_notices(input.grant_id).await?
 		}
+		op if aidash_domain::tool::preinstalled::MEMORY_LOOKUP.contains(&op) => {
+			only_fields(data, &["run_id", "input"])?;
+			scope
+				.memory_lookup(input.grant_id, op, data["input"].clone())
+				.await?
+		}
 		"memory_recall" | "memory_reflect" => {
 			only_fields(data, &["run_id", "key", "query"])?;
 			let query: aidash_domain::memory::RecallQuery =

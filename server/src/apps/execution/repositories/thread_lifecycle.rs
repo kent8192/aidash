@@ -195,6 +195,19 @@ impl ThreadScope for Scope<'_> {
 		Ok(())
 	}
 	async fn delete_attachments(&mut self, thread: Uuid) -> Result<()> {
+		let ids = crate::database::native::query_scalar::<Uuid>(
+			&card_threads(thread).to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut **self.access.tx)
+		.await?;
+		crate::apps::knowledge::repositories::memory_documents::phase2::delete_inputs(
+			self.access.tx.native_mut(),
+			&self.access.identity.tenant,
+			&ids,
+			false,
+		)
+		.await?;
+
 		let affected = card_threads(thread);
 		// Indexed images leave their own Thread index with their attachments.
 		let images = Query::select()
