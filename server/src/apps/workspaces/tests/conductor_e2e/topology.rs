@@ -978,6 +978,54 @@ async fn the_conductor_cannot_replace_the_playbook_the_requester_chose(
 
 // -------------------------------------------------------- approvals and edits
 
+#[rstest::rstest]
+#[tokio::test]
+async fn goal_propose_1_0_0_latest_keeps_the_requesters_pin_after_approval(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let arguments = json!({"goal":"Check the report.","saved_topology":{"id":"report-team","version":"latest"}});
+	let scenario = Scenario::start(
+		&fixture,
+		false,
+		vec![call("goal_propose", arguments.clone())],
+		Start::Requester(document()),
+	)
+	.await;
+	scenario.pin_conductor_tools("0.1.5", Some("1.0.0")).await;
+	require_call_approval(&scenario).await;
+	let admin = common::BrowserMapping::new(&scenario.runtime, "acme", "alice").await;
+	let (status, mode) = admin
+		.send(
+			"PUT",
+			&format!("/api/threads/{}/approval-mode", scenario.thread),
+			json!({"mode":"manual"}),
+		)
+		.await;
+	assert_eq!(status, 200, "{mode}");
+	let waiting = scenario
+		.advance_until(|run| common::awaited_tool_call(run).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, "goal_propose");
+	assert_eq!(pending.arguments, arguments);
+	assert!(scenario.card().await["conductor"]["goal"]["goal"].is_null());
+	let (status, decided) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decided}");
+	scenario.advance_until(|run| run.recovery.team_wait).await;
+	let card = scenario.card().await;
+	let books = &card["task_plan"]["playbooks"];
+	assert_eq!(books["use"], "as_written", "{card}");
+	assert_eq!(books["items"][0]["id"], "report-team", "{card}");
+	assert_eq!(books["items"][0]["version"], "1.0.0", "{card}");
+	assert_eq!(
+		card["topology"]["document"]["participants"],
+		document()["participants"]
+	);
+}
+
 /// The requester refuses the approval the Conductor's Goal needs: no Goal is
 /// written and no team is made. Allowing it once writes the Goal.
 #[rstest::rstest]

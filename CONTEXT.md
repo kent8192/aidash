@@ -1263,6 +1263,10 @@ _Avoid_: Completion Condition, Duty Goal, Completion Policy, acceptance criteria
 The separate model that assesses whether a Goal is met, not yet met or impossible when Aidash's checks pass. It uses the working transcript and Aidash's records for an ordinary Task, or the combined result and Item Evidence for an Item Task.
 _Avoid_: Approval Judge, Completion Gate
 
+**Goal Scope** (ADR 0238):
+The typed boundary of what a Goal judge evaluates, either one standalone Task or one Work Queue Item with its own instruction, assigned inputs, and whether its Completion Criteria came from the queue or an item override. A shared queue criterion binds the judge to the target item's own work and never requires sibling items' deliverables.
+_Avoid_: bare Goal string, Audience, queue-wide criteria
+
 **Required command** (ADRs 0161 and 0211):
 A shell command whose newest matching execution must succeed for the Goal to be met. An Item Task names it in an Evidence Requirement, while other Tasks name it in an inline code span in the Goal.
 _Avoid_: command example, suggested command
@@ -1371,9 +1375,13 @@ _Avoid_: Decision Evidence, Participant transcript
 A condition of an Item Task's Goal that Aidash can check against its own records, such as a complete read-back of a particular file version.
 _Avoid_: Completion Gate, model verdict
 
-**Judgment Hold** (ADR 0211):
-A pause in assessing an Item Task because Aidash cannot verify a requirement or present the necessary evidence to the judge. The item stays in its open wave without consuming a correction round.
-_Avoid_: failed item, `not_yet`, Send Hold
+**Evidence Wait** (ADR 0238):
+A pause before or after Goal judgment while an identified upstream prerequisite settles, such as an Execution Pod draining, a Task Layer checkpointing, or a Drive publication completing. It stores only the prerequisite identity, derives the current upstream Wait Resolver on re-evaluation with no separate judge timer, consumes no `not_yet` round, preserves any recorded verdict during post-judgment re-verification, and moves to Judgment Hold only when verification becomes impossible or lacks an active recovery owner.
+_Avoid_: Judgment Hold, stale manifest, retry backoff
+
+**Judgment Hold** (ADRs 0211 and 0238):
+A pause in assessing a Goal because Aidash cannot verify a required condition, a required Participant's resolved model cannot receive Page Images, an upstream prerequisite ended without verifiable evidence, or a failure retry ceiling was reached. Recovery ownership matches the affected aggregate: a Run-owned Intervention for a Run, a Journal-owned Item Judgment Hold with Card Writer notification for an Item Task, or a Human Request when a person must decide. An Item Task stays in its open wave without consuming a correction round.
+_Avoid_: Evidence Wait, failed item, `not_yet`, Send Hold
 
 **Independent Reading** (ADR 0211):
 A Participant's first transcription of the original Page Image, submitted privately before that Participant receives another reader's transcription. Each reading of the same page comes from a distinct Participant and remains separate from subsequent corrections.
