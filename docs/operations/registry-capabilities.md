@@ -20,6 +20,44 @@ calls with IDs, and accept the matching tool results in later messages.
 Every Run sends Native messages. Registration validates the definition without
 contacting its endpoint.
 
+### OpenRouter Page Image evidence
+
+For a Work Queue that requires Page Image evidence, verify that the OpenRouter
+account and each eligible Media Route honor the request to disable context
+compression. Check account and organization settings for forced compression,
+including **Prevent overrides**. Probe the selected wire API with known content
+in the middle of a long request. Keep the probe record in the Media Route's
+`source` and set a short validity period. If you cannot verify the result,
+omit `compression_opt_out`. Ordinary media inference still uses the approved
+routes. An Accepted Response supplies new [Media Delivery evidence](../adr/0211-evidence-for-a-work-queue-item.md)
+only if every possible route for the request has current verification.
+
+After verification, set the optional `compression_opt_out` string in each
+`media_routes` entry. This example computes the value locally from the Provider
+Credential metadata, model configuration and route. Use UTC Unix milliseconds
+for both times. Keep the credential ID local and never enter Key Material.
+
+```python
+import hashlib
+import json
+
+def compression_opt_out(credential, model, route, verified_ms, expires_ms):
+    approval = [
+        "openrouter/context-compression:disabled/v1",
+        credential["id"], credential["revision"], model["model_id"],
+        model.get("wire_api") or "chat", (model.get("provider_route") or {}).get("tag"),
+        route["tag"], route["formats"], route["source"], verified_ms, expires_ms,
+    ]
+    payload = json.dumps(approval, ensure_ascii=False, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+```
+
+The digest binds the administrator's verification to the exact settings. It
+does not query the account. Repeat the check and register a new model version
+when account settings, credentials, routes or the wire API change. Existing
+Runs retain their pinned model and Provider Credential. Rotating the key
+invalidates the verification even if the credential ID stays the same.
+
 ## Sandboxed Built-ins and Preinstalled tools
 
 Sandboxed Built-ins use Aidash or an Execution Pod. A Tenant approves a Sandboxed group before use (ADR 0034). The Deployment offers shell and Python groups when it has a runner. Startup and Tenant creation seed the groups into every Tenant’s Registry.

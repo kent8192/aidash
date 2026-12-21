@@ -38,7 +38,7 @@ fn request() -> ModelRequest {
 			description: "Search the thread".into(),
 			parameters: json!({"type":"object","properties":{"q":{"type":"string"}}}),
 		}],
-		max_output_tokens: 4096,
+		max_output_tokens: Some(4096),
 		..Default::default()
 	}
 }
@@ -177,7 +177,7 @@ fn requests_carry_the_projected_context_without_server_state() {
 	assert_eq!(body["text"]["format"]["strict"], true);
 	assert!(body["text"]["format"]["schema"].is_object());
 	assert_eq!(body["reasoning"], json!({"effort":"high"}));
-	assert_eq!(body["max_output_tokens"], request.max_output_tokens);
+	assert_eq!(body["max_output_tokens"], json!(request.max_output_tokens));
 	for absent in [
 		"temperature",
 		"top_p",
@@ -547,6 +547,42 @@ fn streamed_context_overflow_keeps_its_classification(#[case] event: Value) {
 	assert!(matches!(result, Err(Error::ContextOverflow)), "{result:?}");
 }
 
+/// OpenRouter puts its canonical `error_type` on the failed Responses object
+/// and collapses the native code, so the type alone decides the class.
+#[rstest::rstest]
+#[case::context("context_length_exceeded", Some(true))]
+#[case::payload("payload_too_large", Some(false))]
+#[case::other("server", None)]
+fn openrouter_typed_responses_failures_need_no_provider_prose(
+	#[case] kind: &str,
+	#[case] overflow: Option<bool>,
+) {
+	let failed = json!({"status":"failed","error":{"code":"server_error","message":"Provider returned error"},"error_type":kind});
+	let stream = sse(&[json!({"type":"response.failed","response":failed})]);
+	let recorder = Recorder::default();
+	let mut assembler = Assembler::openrouter(&recorder, MAX_RESPONSE_BYTES);
+	let streamed = assembler
+		.push(stream.as_bytes())
+		.and_then(|_| assembler.finish());
+	let whole = parse_response(failed.to_string().as_bytes());
+	for result in [streamed, whole] {
+		match overflow {
+			Some(true) => assert!(matches!(result, Err(Error::ContextOverflow)), "{result:?}"),
+			Some(false) => assert!(
+				matches!(result, Err(Error::ProviderInputTooLarge { .. })),
+				"{result:?}"
+			),
+			None => assert!(
+				!matches!(
+					result,
+					Err(Error::ContextOverflow | Error::ProviderInputTooLarge { .. })
+				),
+				"{result:?}"
+			),
+		}
+	}
+}
+
 #[test]
 fn unavailable_plan_usage_after_the_stream_opened_is_transient() {
 	let stream = sse(&[
@@ -561,6 +597,10 @@ fn truncated_and_filtered_responses_keep_their_usage() {
 	for (reason, expected) in [
 		("max_output_tokens", ContextFailure::OutputTruncated),
 		("max_messages", ContextFailure::OutputTruncated),
+		(
+			"model_context_window_exceeded",
+			ContextFailure::ModelContextWindowExceeded,
+		),
 		("content_filter", ContextFailure::Refused),
 	] {
 		let stream = sse(&[json!({"type":"response.incomplete","response":{
@@ -575,7 +615,7 @@ fn truncated_and_filtered_responses_keep_their_usage() {
 				assert_eq!((usage.input_tokens, usage.output_tokens), (10, 5));
 				assert_eq!(
 					usage.text,
-					if expected == ContextFailure::OutputTruncated {
+					if expected != ContextFailure::Refused {
 						"Partial answer"
 					} else {
 						""
@@ -1286,7 +1326,7 @@ mod openrouter {
 	fn request() -> ModelRequest {
 		let mut request = super::request();
 		request.context = json!({"task":"summarize"}).into();
-		request.max_output_tokens = 512;
+		request.max_output_tokens = Some(512);
 		request
 	}
 
@@ -1503,6 +1543,11 @@ mod openrouter {
 				ContextFailure::OutputTruncated,
 				"partial",
 			),
+			(
+				"model_context_window_exceeded",
+				ContextFailure::ModelContextWindowExceeded,
+				"partial",
+			),
 			("content_filter", ContextFailure::Refused, ""),
 		] {
 			let app = Router::new().route(
@@ -1591,6 +1636,7 @@ mod openrouter {
 			expires_at: now + chrono::Duration::hours(1),
 		});
 		config.media_routes = vec![aidash_domain::model::MediaRouteEvidence {
+			compression_opt_out: None,
 			tag: "vendor/route".into(),
 			formats: vec!["image/png".into()],
 			source: "approval".into(),
@@ -1601,7 +1647,7 @@ mod openrouter {
 		let (provider, _server) = openrouter_provider(app, config, calls.clone()).await;
 		let mut request = super::native_request();
 		request.input_format = aidash_domain::provider::InputFormat::Responses;
-		request.max_output_tokens = 512;
+		request.max_output_tokens = Some(512);
 		request.cache_scope = Some(aidash_domain::projection::CacheScope {
 			tenant: "tenant-a".into(),
 			key_version: 1,
@@ -1610,7 +1656,6 @@ mod openrouter {
 			media_type: "image/png".into(),
 			bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
 		}];
-		request.disable_provider_transforms = true;
 		assert_eq!(
 			provider
 				.infer(request.clone(), &Recorder::default())
@@ -1680,7 +1725,7 @@ mod openrouter {
 	fn run_request(run: Option<uuid::Uuid>) -> ModelRequest {
 		let mut request = super::native_request();
 		request.input_format = aidash_domain::provider::InputFormat::Responses;
-		request.max_output_tokens = 512;
+		request.max_output_tokens = Some(512);
 		request.cache_scope = Some(aidash_domain::projection::CacheScope {
 			tenant: "tenant-a".into(),
 			key_version: 1,
@@ -1959,7 +2004,7 @@ mod openrouter {
 			assert_eq!(
 				seen.lock().unwrap().as_slice(),
 				[
-					r#"{"max_tokens":512,"messages":[{"content":"Be precise.","role":"system"},{"content":"{\"task\":\"summarize\"}","role":"user"}],"model":"vendor/model","provider":{"allow_fallbacks":true,"only":["vendor/route"],"require_parameters":true,"zdr":true},"reasoning":{"effort":"high"},"tools":[{"function":{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"}},"type":"function"}]}"#
+					r#"{"max_tokens":512,"messages":[{"content":"Be precise.","role":"system"},{"content":"{\"task\":\"summarize\"}","role":"user"}],"model":"vendor/model","plugins":[{"enabled":false,"id":"context-compression"}],"provider":{"allow_fallbacks":true,"only":["vendor/route"],"require_parameters":true,"zdr":true},"reasoning":{"effort":"high"},"tools":[{"function":{"description":"Search the thread","name":"search","parameters":{"properties":{"q":{"type":"string"}},"type":"object"}},"type":"function"}],"transforms":[]}"#
 				]
 			);
 		}
@@ -2167,4 +2212,22 @@ fn a_400_naming_additional_tools_is_an_exposure_rejection() {
 	assert!(super::super::exposure_rejection(500, Some(&body), &in_history).is_none());
 	let chat = json!({"error":{"message":"tool capability_call has an invalid schema"}});
 	assert!(super::super::exposure_rejection(400, Some(&chat), &in_history).is_some());
+}
+
+#[test]
+fn plan_and_router_omit_ordinary_output_caps() {
+	let mut req = request();
+	req.max_output_tokens = None;
+	let plan = request_body(&config(), &req, None, None).unwrap();
+	let router =
+		openrouter_request_body(&config(), &req, None, None, vec![], Default::default()).unwrap();
+	for body in [&plan, &router] {
+		assert!(body.get("max_tokens").is_none() && body.get("max_output_tokens").is_none());
+	}
+	assert_eq!(
+		router["plugins"],
+		json!([{"id":"context-compression","enabled":false}])
+	);
+	assert_eq!(router["truncation"], "disabled");
+	assert!(plan.get("plugins").is_none());
 }

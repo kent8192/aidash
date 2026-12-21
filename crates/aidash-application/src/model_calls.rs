@@ -33,6 +33,8 @@ pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 			| Error::Unauthorized
 			| Error::Refused(_)
 			| Error::ProviderRejected { .. }
+			| Error::ProviderInputTooLarge { .. }
+			| Error::BrokerRequestBodyTooLarge
 			| Error::Context(Failure::Refused)
 			| Error::TerminalResponse(Failure::Refused, _),
 		) => Outcome::Refused,
@@ -45,6 +47,9 @@ pub fn usage(result: &Result<ModelResponse>) -> UsageOutcome {
 		Ok(response) => UsageOutcome::Completed(response.reported.clone()),
 		Err(error) => match error.terminal_usage() {
 			Some(response) => UsageOutcome::Completed(response.reported.clone()),
+			None if let Some(class) = error.input_rejection() => UsageOutcome::Rejected {
+				class: class.label().into(),
+			},
 			None if outcome(result) == Outcome::Refused => UsageOutcome::Rejected {
 				class: "provider_refused".into(),
 			},

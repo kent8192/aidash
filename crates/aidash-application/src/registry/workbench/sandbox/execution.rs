@@ -39,7 +39,7 @@ pub struct Job {
 	pub profile: Option<ProfilePin>,
 	pub tool_references: std::collections::BTreeMap<String, EntityRef>,
 	pub limits: TestLimits,
-	pub context_window: usize,
+
 	pub model_provider: std::sync::Arc<dyn ModelProvider>,
 	pub request: ModelRequest,
 	pub initial_conversation: Vec<Value>,
@@ -65,7 +65,7 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 		profile,
 		tool_references,
 		limits,
-		context_window,
+
 		model_provider,
 		..
 	} = job;
@@ -127,11 +127,8 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 			Some(_) => deferred::Deferred::new(&snapshot, Some(&job.plugin_tools))?,
 			None => None,
 		};
-		if request
-			.fit_output(*context_window, job.request.max_output_tokens as usize)
-			.is_err() || exceeds_limits(&request, limits, *context_window, 0)
-		{
-			error = Some("test context exceeds configured input or model window limit".into());
+		if exceeds_limits(&request, limits, 0) {
+			error = Some("test context exceeds configured input limit".into());
 			break;
 		}
 		// A test still fails on tool-call arguments that did not parse, as before #1193.
@@ -184,7 +181,7 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 						let mut next_data = data.clone();
 						next_data["conversation"] = json!(retained);
 						next.context = ModelContext::native_data(&next_data);
-						!exceeds_limits(&next, limits, *context_window, reserve)
+						!exceeds_limits(&next, limits, reserve)
 					};
 					discoverable.evaluate(binding, &call, &mut session.state, step, &fits)?
 				}
@@ -215,7 +212,7 @@ pub async fn simulate(execution: &Execution, session_id: Uuid, job: &Job) -> Res
 				// Nothing is retained: the next request could not carry it.
 				missing = true;
 				let reason = format!(
-					"test context has no room for the {} result within the configured input or model window limit",
+					"test context has no room for the {} result within the configured input limit",
 					call.name
 				);
 				error = Some(reason.clone());
@@ -399,19 +396,10 @@ fn pinned_plugin_tool(pinned: &PluginTools, alias: &str) -> bool {
 
 /// Whether `request`, grown by `reserve` bytes, exceeds the session's input,
 /// model window or total token limits.
-fn exceeds_limits(
-	request: &ModelRequest,
-	limits: &TestLimits,
-	context_window: usize,
-	reserve: usize,
-) -> bool {
-	let estimated = request
-		.estimated_total_tokens()
-		.saturating_sub(request.max_output_tokens as usize)
-		.saturating_add(reserve);
+fn exceeds_limits(request: &ModelRequest, limits: &TestLimits, reserve: usize) -> bool {
 	request.model_input_body().map_or(true, |body| {
 		body.to_string().len().saturating_add(reserve) > limits.max_input_bytes as usize
-	}) || estimated >= context_window
+	})
 }
 
 /// A runtime deadline is classified from durable evidence, never inferred as a safe retry.

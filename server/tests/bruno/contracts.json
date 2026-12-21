@@ -62,6 +62,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -473,6 +476,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -1919,6 +1925,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -2177,6 +2186,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -2470,6 +2482,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -2691,6 +2706,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -2992,6 +3010,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -3789,6 +3810,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -29818,9 +29842,53 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
+            "type": "string"
+          },
+          "ContextRetryIntervention": {
+            "additionalProperties": false,
+            "description": "Private detail of the open context retry Intervention. Resume clears this\nmarker but preserves the rejected request history and pinned retry limit.",
+            "properties": {
+              "attempts_used": {
+                "description": "Includes the first rejection, before any retry was used.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "rejection_class": {
+                "type": "string"
+              },
+              "resolver": {
+                "$ref": "#/components/schemas/ContextRetryResolver"
+              },
+              "retry_limit": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "resolver",
+              "rejection_class",
+              "attempts_used",
+              "retry_limit"
+            ],
+            "type": "object"
+          },
+          "ContextRetryResolver": {
+            "description": "A retry pause is actionable by a person who passes the Run's ordinary\nResume authorization. Recording this resolver grants no authority.",
+            "enum": ["authorized_resume"],
             "type": "string"
           },
           "ControlSource": {
@@ -30857,6 +30925,16 @@
                   }
                 ],
                 "description": "Typed context-recovery reason for a paused Run; cleared on resume."
+              },
+              "context_retry_intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ContextRetryIntervention"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "decider_retry": {
                 "description": "Outage retries of the current step's decision after every\nDecider Route failed. A decision commits to it, so each retry asks the\nRoutes again; it is reset once the step saves anything else (ADR 0066).",
@@ -33851,9 +33929,53 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
+            "type": "string"
+          },
+          "ContextRetryIntervention": {
+            "additionalProperties": false,
+            "description": "Private detail of the open context retry Intervention. Resume clears this\nmarker but preserves the rejected request history and pinned retry limit.",
+            "properties": {
+              "attempts_used": {
+                "description": "Includes the first rejection, before any retry was used.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "rejection_class": {
+                "type": "string"
+              },
+              "resolver": {
+                "$ref": "#/components/schemas/ContextRetryResolver"
+              },
+              "retry_limit": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "resolver",
+              "rejection_class",
+              "attempts_used",
+              "retry_limit"
+            ],
+            "type": "object"
+          },
+          "ContextRetryResolver": {
+            "description": "A retry pause is actionable by a person who passes the Run's ordinary\nResume authorization. Recording this resolver grants no authority.",
+            "enum": ["authorized_resume"],
             "type": "string"
           },
           "ContextUsage": {
@@ -33883,12 +34005,12 @@
               "input_tokens": {
                 "format": "uint64",
                 "minimum": 0,
-                "type": "integer"
+                "type": ["integer", "null"]
               },
               "output_tokens": {
                 "format": "uint64",
                 "minimum": 0,
-                "type": "integer"
+                "type": ["integer", "null"]
               }
             },
             "required": [
@@ -34183,49 +34305,6 @@
               }
             },
             "required": ["alias", "text"],
-            "type": "object"
-          },
-          "EstimateView": {
-            "description": "Run inspection's view of the pinned Estimate Snapshot. It omits the sample\ncount: on a shared Deployment, its growth reveals other Tenants' use of\nthe same model.",
-            "properties": {
-              "demoted": {
-                "type": "boolean"
-              },
-              "encoding": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/TokenEncoding"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "The Token Encoding a tokenized snapshot pinned."
-              },
-              "estimator": {
-                "type": "string"
-              },
-              "margin_permille": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "ratio_ppm": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": ["integer", "null"]
-              },
-              "step": {
-                "format": "int32",
-                "type": "integer"
-              },
-              "version": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": ["step", "estimator", "version"],
             "type": "object"
           },
           "Evidence": {
@@ -34896,17 +34975,6 @@
                 "format": "uint32",
                 "minimum": 0,
                 "type": "integer"
-              },
-              "estimate": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/EstimateView"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "The Run's pinned Estimate Snapshot, without its sample count."
               },
               "execution_summary": {
                 "anyOf": [
@@ -36117,6 +36185,16 @@
                 ],
                 "description": "Typed context-recovery reason for a paused Run; cleared on resume."
               },
+              "context_retry_intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ContextRetryIntervention"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "decider_retry": {
                 "description": "Outage retries of the current step's decision after every\nDecider Route failed. A decision commits to it, so each retry asks the\nRoutes again; it is reset once the step saves anything else (ADR 0066).",
                 "format": "uint32",
@@ -36453,7 +36531,7 @@
                   "minimum": 0,
                   "type": "integer"
                 },
-                "description": "Provider-owned tool counts; never added to token usage or Request Estimates.",
+                "description": "Provider-owned tool counts; never added to token usage.",
                 "type": "object"
               }
             },
@@ -37655,21 +37733,6 @@
             ],
             "type": "object"
           },
-          "TokenEncoding": {
-            "description": "One model family's tokenizer, embedded in the server binary.",
-            "oneOf": [
-              {
-                "description": "OpenAI's `o200k_base`, used from GPT-4o through GPT-5. Counted with the\ngpt-oss tokenizer, which only adds special tokens to it.",
-                "enum": ["o200k_base"],
-                "type": "string"
-              },
-              {
-                "description": "Gemma 4, which Google's SDK uses to count Gemini 3.1 and later.",
-                "enum": ["gemma4"],
-                "type": "string"
-              }
-            ]
-          },
           "ToldTask": {
             "additionalProperties": false,
             "description": "A subtask the model was told has nobody to run it.",
@@ -38355,6 +38418,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -51025,9 +51091,53 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
+            "type": "string"
+          },
+          "ContextRetryIntervention": {
+            "additionalProperties": false,
+            "description": "Private detail of the open context retry Intervention. Resume clears this\nmarker but preserves the rejected request history and pinned retry limit.",
+            "properties": {
+              "attempts_used": {
+                "description": "Includes the first rejection, before any retry was used.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "rejection_class": {
+                "type": "string"
+              },
+              "resolver": {
+                "$ref": "#/components/schemas/ContextRetryResolver"
+              },
+              "retry_limit": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "resolver",
+              "rejection_class",
+              "attempts_used",
+              "retry_limit"
+            ],
+            "type": "object"
+          },
+          "ContextRetryResolver": {
+            "description": "A retry pause is actionable by a person who passes the Run's ordinary\nResume authorization. Recording this resolver grants no authority.",
+            "enum": ["authorized_resume"],
             "type": "string"
           },
           "ControlSource": {
@@ -51567,6 +51677,16 @@
                   }
                 ],
                 "description": "Typed context-recovery reason for a paused Run; cleared on resume."
+              },
+              "context_retry_intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ContextRetryIntervention"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "decider_retry": {
                 "description": "Outage retries of the current step's decision after every\nDecider Route failed. A decision commits to it, so each retry asks the\nRoutes again; it is reset once the step saves anything else (ADR 0066).",
@@ -54758,6 +54878,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -55088,6 +55211,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -55425,6 +55551,9 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
@@ -56143,9 +56272,53 @@
               "summary_allowance_exhausted",
               "summary_invalid",
               "overflow_retries_exhausted",
+              "context_retry_exhausted",
+              "model_context_window_exceeded",
+              "source_too_large",
               "output_truncated",
               "refused"
             ],
+            "type": "string"
+          },
+          "ContextRetryIntervention": {
+            "additionalProperties": false,
+            "description": "Private detail of the open context retry Intervention. Resume clears this\nmarker but preserves the rejected request history and pinned retry limit.",
+            "properties": {
+              "attempts_used": {
+                "description": "Includes the first rejection, before any retry was used.",
+                "format": "uint",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "id": {
+                "format": "uuid",
+                "type": "string"
+              },
+              "rejection_class": {
+                "type": "string"
+              },
+              "resolver": {
+                "$ref": "#/components/schemas/ContextRetryResolver"
+              },
+              "retry_limit": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "resolver",
+              "rejection_class",
+              "attempts_used",
+              "retry_limit"
+            ],
+            "type": "object"
+          },
+          "ContextRetryResolver": {
+            "description": "A retry pause is actionable by a person who passes the Run's ordinary\nResume authorization. Recording this resolver grants no authority.",
+            "enum": ["authorized_resume"],
             "type": "string"
           },
           "ControlSource": {
@@ -56685,6 +56858,16 @@
                   }
                 ],
                 "description": "Typed context-recovery reason for a paused Run; cleared on resume."
+              },
+              "context_retry_intervention": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ContextRetryIntervention"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "decider_retry": {
                 "description": "Outage retries of the current step's decision after every\nDecider Route failed. A decision commits to it, so each retry asks the\nRoutes again; it is reset once the step saves anything else (ADR 0066).",
@@ -75333,6 +75516,10 @@
               "offloaded": {
                 "type": "boolean"
               },
+              "preservation_blocked": {
+                "description": "Why preserving the missing volume is blocked, from its last attempt.\nRetries continue; a person may discard the Layer meanwhile (#1710).",
+                "type": ["string", "null"]
+              },
               "readable_version": {
                 "type": ["boolean", "null"]
               },
@@ -75380,6 +75567,7 @@
               "discarded_by",
               "volume_status",
               "volume_reason",
+              "preservation_blocked",
               "readable_version"
             ],
             "type": "object"

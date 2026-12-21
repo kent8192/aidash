@@ -304,17 +304,21 @@ pub struct AnchoredMedia {
 pub struct MediaReplay {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub left_out_through: Option<MediaKey>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub omitted: Vec<(MediaKey, MediaOmission)>,
 	#[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
 	deferred: std::collections::BTreeSet<MediaKey>,
 }
 
 impl MediaReplay {
 	pub fn is_empty(&self) -> bool {
-		self.left_out_through.is_none()
+		self.left_out_through.is_none() && self.omitted.is_empty()
 	}
 
 	pub fn retains(&self, key: MediaKey) -> bool {
-		self.left_out_through.is_none_or(|through| key > through) || self.deferred.contains(&key)
+		!self.omitted.iter().any(|(k, _)| *k == key)
+			&& (self.left_out_through.is_none_or(|through| key > through)
+				|| self.deferred.contains(&key))
 	}
 
 	pub fn omit_through(
@@ -334,8 +338,10 @@ impl MediaReplay {
 	}
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum MediaOmission {
+	TooLarge,
 	Unavailable,
 	Limit,
 	Unsupported,
@@ -354,6 +360,9 @@ impl MediaReference {
 		let kind = self.modality();
 		let name = &self.name;
 		match reason {
+			MediaOmission::TooLarge => format!(
+				"[{name}: this {kind} could not fit in the rejected request. Do not retry this item unchanged. Try text extraction, a smaller range or lower resolution.]"
+			),
 			MediaOmission::Unavailable => format!(
 				"[{name}: {kind} no longer available; its source was removed or your access to it ended]"
 			),
@@ -386,17 +395,16 @@ pub fn eviction_start(resident_count: usize, first_excess: usize) -> usize {
 /// Remaining capacity after admission of the new batch.
 #[derive(Clone, Copy)]
 pub struct MediaLimits {
-	pub tokens: usize,
 	pub images: usize,
 	pub bytes: usize,
 }
 
 impl MediaLimits {
 	pub fn admit(&mut self, cost: Self) -> bool {
-		if cost.tokens > self.tokens || cost.images > self.images || cost.bytes > self.bytes {
+		if cost.images > self.images || cost.bytes > self.bytes {
 			return false;
 		}
-		self.tokens -= cost.tokens;
+
 		self.images -= cost.images;
 		self.bytes -= cost.bytes;
 		true
@@ -467,23 +475,15 @@ mod history_tests {
 	#[test]
 	fn limits_evict_an_oldest_suffix_and_advance_in_chunks() {
 		let cost = MediaLimits {
-			tokens: 10,
 			images: 1,
 			bytes: 100,
 		};
 		for capacity in [
 			MediaLimits {
-				tokens: 70,
-				images: 100,
-				bytes: 10_000,
-			},
-			MediaLimits {
-				tokens: 1000,
 				images: 7,
 				bytes: 10_000,
 			},
 			MediaLimits {
-				tokens: 1000,
 				images: 100,
 				bytes: 700,
 			},

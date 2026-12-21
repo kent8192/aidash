@@ -79,30 +79,11 @@ impl Adapter<'_> {
 		if definition.goal.is_none() {
 			return Ok(());
 		}
-		let tenant = tenant(self.access);
-		let pinned: Option<EntityRef> = if let Some(agent) = &definition.agent {
-			let entry = crate::apps::identity::services::catalog::entry(
-				self.access,
-				agent,
-				"agent.execute",
-			)
-			.await?;
-			serde_json::from_value(entry.config["model"].clone())?
-		} else {
-			None
-		};
-		let working = definition
-			.task_model
-			.as_ref()
-			.map(|selection| &selection.model)
-			.or(pinned.as_ref());
-		crate::apps::identity::repositories::goal_judge::validate_window(
-			&mut **self.access.tx,
-			&tenant,
-			definition.goal.as_deref(),
-			working,
-		)
-		.await
+		if let Some(agent) = &definition.agent {
+			crate::apps::identity::services::catalog::entry(self.access, agent, "agent.execute")
+				.await?;
+		}
+		aidash_domain::goal::validate_goal(definition.goal.as_deref()).map_err(Into::into)
 	}
 
 	/// A Duty's named Scratch Space must be one its Requester may pick for a

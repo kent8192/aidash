@@ -65,6 +65,28 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 		.unwrap();
 	let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
 	match value.get("test").and_then(Value::as_str) {
+		Some("context") => {
+			return (
+				StatusCode::BAD_REQUEST,
+				Json(json!({"error":{"code":"context_length_exceeded", "message":CANARY}})),
+			)
+				.into_response();
+		}
+		Some("payload") => {
+			return (
+				StatusCode::BAD_REQUEST,
+				Json(json!({"error":{"message":format!("Image too large {CANARY}")}})),
+			)
+				.into_response();
+		}
+		Some("bare") => return (StatusCode::PAYLOAD_TOO_LARGE, CANARY).into_response(),
+		Some("uncertain") => {
+			return (
+				StatusCode::BAD_GATEWAY,
+				Json(json!({"error":{"code":"context_length_exceeded","message":CANARY}})),
+			)
+				.into_response();
+		}
 		Some("error") => {
 			return (
 				StatusCode::BAD_REQUEST,
@@ -87,6 +109,71 @@ async fn upstream(State(state): State<Arc<ProviderState>>, request: Request) -> 
 				.unwrap();
 		}
 		Some("huge") => return Response::new(Body::from(vec![b'x'; 1_048_577])),
+		Some(
+			mode @ ("stream_multiline" | "stream_malformed" | "stream_oversized"
+			| "stream_ordinary"),
+		) => {
+			let events = match mode {
+				// A failure whose JSON spans two `data:` lines, with provider
+				// text in a comment and in a non-token field.
+				"stream_multiline" => format!(
+					": {CANARY}\nid: {CANARY} trace\nevent: response.failed\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\ndata: \"error\":{{\"code\":\"invalid_prompt\",\"message\":\"Prompt rejected {CANARY}\"}},\"error_type\":\"context_length_exceeded\"}}}}\n\n"
+				),
+				"stream_malformed" => {
+					format!("data: {{\"error\":{{\"message\":\"request too large {CANARY}\"\n\n")
+				}
+				"stream_oversized" => format!(
+					"data: {{\"error\":{{\"code\":413,\"message\":\"{CANARY} {}\"}}}}\n\n",
+					"x".repeat(1024 * 1024)
+				),
+				_ => ": OPENROUTER PROCESSING\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"more\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}\n\ndata: [DONE]\n\n".to_owned(),
+			};
+			let mut chunks =
+				vec!["data: {\"choices\":[{\"delta\":{\"content\":\"early\"}}]}\n\n".to_owned()];
+			// Split every event across small chunks to exercise event framing.
+			chunks.extend(
+				events
+					.as_bytes()
+					.chunks(7)
+					.map(|chunk| String::from_utf8_lossy(chunk).into_owned()),
+			);
+			let stream = futures_util::stream::iter(
+				chunks
+					.into_iter()
+					.map(|chunk| Ok::<_, std::io::Error>(Bytes::from(chunk))),
+			);
+			return Response::builder()
+				.header(header::CONTENT_TYPE, "text/event-stream")
+				.body(Body::from_stream(stream))
+				.unwrap();
+		}
+		Some(mode @ ("stream_context" | "stream_choice" | "responses_context")) => {
+			let failure = match mode {
+				"stream_context" => format!(
+					"data: {{\"error\":{{\"code\":400,\"message\":\"This model's maximum context length is 8192 tokens {CANARY}\"}},\"usage\":{{\"prompt_tokens\":4,\"completion_tokens\":2,\"total_tokens\":6}}}}\n\n"
+				),
+				"stream_choice" => format!(
+					"data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"partial\"}},\"finish_reason\":\"error\",\"error\":{{\"code\":502,\"message\":\"upstream {CANARY}\",\"metadata\":{{\"error_type\":\"provider_unavailable\",\"raw\":\"{CANARY}\"}}}}}}]}}\n\n"
+				),
+				_ => format!(
+					"event: response.failed\r\ndata: {{\"type\":\"response.failed\",\"response\":{{\"status\":\"failed\",\"error\":{{\"code\":\"invalid_prompt\",\"message\":\"Prompt rejected {CANARY}\"}},\"error_type\":\"context_length_exceeded\",\"usage\":{{\"input_tokens\":7,\"output_tokens\":0}}}}}}\r\n\r\n"
+				),
+			};
+			// Split the failure across chunks to exercise line framing.
+			let (head, tail) = failure.split_at(failure.len() / 2);
+			let chunks = [
+				"data: {\"choices\":[{\"delta\":{\"content\":\"early\"}}]}\n\n".to_owned(),
+				head.to_owned(),
+				tail.to_owned(),
+			];
+			let stream = futures_util::stream::iter(
+				chunks.map(|chunk| Ok::<_, std::io::Error>(Bytes::from(chunk))),
+			);
+			return Response::builder()
+				.header(header::CONTENT_TYPE, "text/event-stream")
+				.body(Body::from_stream(stream))
+				.unwrap();
+		}
 		_ => {}
 	}
 	if value.get("stream") == Some(&Value::Bool(true)) {
@@ -199,7 +286,8 @@ impl Fixture {
 			},
 			ops: vec![Operation::Chat, Operation::Discovery, Operation::Embeddings],
 			model: "author/model".into(),
-			max_output_tokens: 10,
+			output_limit: None,
+			max_output_tokens: Some(10),
 			cache_breakpoints: false,
 			hosts: vec![],
 		}
@@ -284,7 +372,7 @@ async fn memory_retention_discovery_returns_only_the_signed_model() {
 	let uri = "/api/v1/models/user";
 	let mut claims = f.claims();
 	claims.ops = vec![Operation::Discovery];
-	claims.max_output_tokens = 1;
+	claims.max_output_tokens = Some(1);
 	let refused = f.request(&claims, "GET", uri, Value::Null).await;
 	assert_eq!(refused.status(), 403);
 	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
@@ -320,7 +408,7 @@ async fn discovery_without_a_model_fails_closed_before_key_lookup() {
 }
 
 #[tokio::test]
-async fn chat_rejects_provider_executed_tools_and_plugins_but_preserves_function_tools() {
+async fn chat_rejects_unsigned_tools_and_plugin_overrides_but_preserves_function_tools() {
 	let f = Fixture::new().await;
 	for (field, value) in [
 		("tools", json!([{"type":"openrouter:web_search"}])),
@@ -334,6 +422,25 @@ async fn chat_rejects_provider_executed_tools_and_plugins_but_preserves_function
 		("tools", json!({"type":"function"})),
 		("tools", Value::Null),
 		("plugins", json!([{"id":"web"}])),
+		("plugins", json!([{"id":"context-compression"}])),
+		(
+			"plugins",
+			json!([{"id":"context-compression","enabled":true}]),
+		),
+		(
+			"plugins",
+			json!([{"id":"context-compression","enabled":false,"other":false}]),
+		),
+		(
+			"plugins",
+			json!([{"id":"context-compression","enabled":false},{"id":"web"}]),
+		),
+		(
+			"plugins",
+			json!([{"id":"context-compression","enabled":false},{"id":"context-compression","enabled":false}]),
+		),
+		("transforms", json!(["middle-out"])),
+		("truncation", json!("auto")),
 		("plugins", json!([])),
 		("plugins", Value::Null),
 	] {
@@ -1442,6 +1549,187 @@ async fn sanitized_errors_and_audits_omit_canary_and_disconnects_are_audited() {
 	);
 }
 
+/// ADR 0227: a provider failure on an open stream reaches the Worker only as
+/// machine codes and a typed class. Earlier output and usage survive.
+#[tokio::test]
+async fn streamed_failures_are_classified_without_exposing_provider_errors() {
+	let f = Fixture::new().await;
+	for (mode, code, kind) in [
+		("stream_context", json!(400), "context_length_exceeded"),
+		("stream_choice", json!(502), "provider_unavailable"),
+		(
+			"responses_context",
+			json!("invalid_prompt"),
+			"context_length_exceeded",
+		),
+	] {
+		let mut request = chat();
+		request["stream"] = json!(true);
+		request["test"] = json!(mode);
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", request)
+			.await;
+		assert_eq!(response.status(), 200, "{mode}");
+		let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+		let text = String::from_utf8(bytes.to_vec()).unwrap();
+		assert!(!text.contains(CANARY), "{mode}: {text}");
+		assert!(text.contains("early"), "{mode}: {text}");
+		let events: Vec<Value> = text
+			.lines()
+			.filter_map(|line| line.trim_end_matches('\r').strip_prefix("data: "))
+			.filter_map(|data| serde_json::from_str(data).ok())
+			.collect();
+		let error = match mode {
+			"stream_context" => {
+				let failure = &events[1];
+				assert_eq!(failure["usage"]["total_tokens"], 6);
+				failure["error"].clone()
+			}
+			"stream_choice" => {
+				let choice = &events[1]["choices"][0];
+				assert_eq!(choice["delta"]["content"], "partial");
+				assert_eq!(choice["finish_reason"], "error");
+				choice["error"].clone()
+			}
+			_ => {
+				let failed = &events[1]["response"];
+				assert_eq!(events[1]["type"], "response.failed");
+				assert_eq!(failed["status"], "failed");
+				assert_eq!(failed["error_type"], kind);
+				assert_eq!(failed["usage"]["input_tokens"], 7);
+				assert!(text.contains("event: response.failed\r\n"), "{text}");
+				failed["error"].clone()
+			}
+		};
+		assert_eq!(
+			error,
+			json!({"code": code, "message": "upstream rejected the request", "metadata": {"error_type": kind}}),
+			"{mode}"
+		);
+	}
+	let logs = f.logs.0.lock().unwrap();
+	assert!(logs.iter().all(|line| !line.contains(CANARY)));
+	let first: Value = serde_json::from_str(&logs[0]).unwrap();
+	assert_eq!(first["usage"]["total_tokens"], 6);
+}
+
+/// ADR 0227 § 3: the Broker inspects whole SSE events, so a failure split
+/// across `data:` lines is still rewritten, and an event it cannot inspect
+/// (malformed or over the budget) ends the stream with a failure that is never
+/// read as a proven input-size refusal. Ordinary output and usage survive.
+#[tokio::test]
+async fn uninspectable_stream_events_fail_closed() {
+	let f = Fixture::new().await;
+	for mode in [
+		"stream_multiline",
+		"stream_malformed",
+		"stream_oversized",
+		"stream_ordinary",
+	] {
+		let mut request = chat();
+		request["stream"] = json!(true);
+		request["test"] = json!(mode);
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", request)
+			.await;
+		assert_eq!(response.status(), 200, "{mode}");
+		// An uninspectable event ends the stream with an error after the safe
+		// failure, so collect the frames that arrived before it.
+		let mut body = response.into_body().into_data_stream();
+		let mut bytes = Vec::new();
+		let mut ended_with_error = false;
+		while let Some(frame) = body.next().await {
+			match frame {
+				Ok(frame) => bytes.extend_from_slice(&frame),
+				Err(_) => {
+					ended_with_error = true;
+					break;
+				}
+			}
+		}
+		assert_eq!(
+			ended_with_error,
+			matches!(mode, "stream_malformed" | "stream_oversized"),
+			"{mode}"
+		);
+		let text = String::from_utf8(bytes).unwrap();
+		assert!(!text.contains(CANARY), "{mode}: {text}");
+		assert!(
+			text.starts_with("data: {\"choices\":[{\"delta\":{\"content\":\"early\"}}]}\n\n"),
+			"{mode}"
+		);
+		let events: Vec<Value> = text
+			.lines()
+			.filter_map(|line| line.strip_prefix("data: "))
+			.filter_map(|data| serde_json::from_str(data).ok())
+			.collect();
+		match mode {
+			"stream_multiline" => {
+				let failed = &events[1]["response"];
+				assert_eq!(events[1]["type"], "response.failed");
+				assert_eq!(failed["error_type"], "context_length_exceeded");
+				assert_eq!(failed["error"]["message"], "upstream rejected the request");
+				assert!(
+					text.contains("\n:\nevent: response.failed\ndata: "),
+					"{text}"
+				);
+				assert!(!text.contains("id:"), "{text}");
+			}
+			"stream_malformed" | "stream_oversized" => {
+				assert_eq!(events.len(), 2, "{mode}: {text}");
+				let error = &events[1]["error"];
+				assert_eq!(
+					events[1],
+					json!({"type": "error", "error": {"code": 502, "message": "upstream rejected the request"}}),
+					"{mode}"
+				);
+				// The Worker's classifier never reads it as an input-size refusal.
+				assert_eq!(
+					aidash_integrations::inference::input_rejection_code(
+						502,
+						Some(&json!({"error": error}))
+					),
+					None,
+					"{mode}"
+				);
+			}
+			_ => {
+				assert_eq!(events[1]["choices"][0]["delta"]["content"], "more");
+				assert_eq!(events[2]["usage"]["total_tokens"], 6);
+				assert!(text.contains(":\n\n"), "{text}");
+				assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+			}
+		}
+	}
+	let logs = f.logs.0.lock().unwrap();
+	assert!(logs.iter().all(|line| !line.contains(CANARY)));
+}
+
+#[tokio::test]
+async fn known_size_rejections_are_classified_without_exposing_provider_errors() {
+	let f = Fixture::new().await;
+	for (mode, status, class) in [
+		("context", 400, "provider_context_overflow"),
+		("payload", 413, "provider_payload_too_large"),
+		("bare", 413, "provider_payload_too_large"),
+		("uncertain", 502, "uncertain_failure"),
+	] {
+		let mut request = chat();
+		request["test"] = json!(mode);
+		let response = f
+			.request(&f.claims(), "POST", "/api/v1/chat/completions", request)
+			.await;
+		assert_eq!(response.status(), status);
+		let body = json_body(response).await;
+		assert!(!body.to_string().contains(CANARY));
+		assert_eq!(body["error"]["class"], class);
+		if class != "uncertain_failure" {
+			assert_eq!(body["error"]["code"], class);
+		}
+	}
+	assert!(!f.logs.0.lock().unwrap().join("").contains(CANARY));
+}
+
 #[tokio::test]
 async fn unavailable_version_and_body_limits_fail_closed() {
 	let f = Fixture::new().await;
@@ -1450,7 +1738,9 @@ async fn unavailable_version_and_body_limits_fail_closed() {
 		.request(&f.claims(), "POST", "/api/v1/chat/completions", chat())
 		.await;
 	assert_eq!(r.status(), 403);
-	assert_eq!(json_body(r).await["error"]["code"], "capability_credential");
+	let denial = json_body(r).await;
+	assert_eq!(denial["error"]["code"], "capability_credential");
+	assert_eq!(denial["error"]["class"], "capability_violation");
 	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
 	f.source.unavailable.store(false, Ordering::SeqCst);
 	let mut body = chat();
@@ -1458,11 +1748,22 @@ async fn unavailable_version_and_body_limits_fail_closed() {
 	let r = f
 		.request(&f.claims(), "POST", "/api/v1/chat/completions", body)
 		.await;
-	assert_eq!(r.status(), 403);
+	assert_eq!(r.status(), 413);
 	assert_eq!(
 		json_body(r).await["error"]["code"],
-		"capability_claim_violation"
+		"broker_request_body_too_large"
 	);
+	let broken = Body::from_stream(futures_util::stream::iter([Err::<Bytes, _>(
+		std::io::Error::other(CANARY),
+	)]));
+	let r = f
+		.request_body(&f.claims(), "POST", "/api/v1/chat/completions", broken)
+		.await;
+	assert_eq!(r.status(), 502);
+	let body = json_body(r).await;
+	assert_eq!(body["error"]["class"], "uncertain_failure");
+	assert!(!body.to_string().contains(CANARY));
+	assert_eq!(f.provider.calls.load(Ordering::SeqCst), 0);
 	let mut body = chat();
 	body["input"] = json!("x".repeat(REQUEST_LIMIT));
 	let r = f
@@ -1510,7 +1811,8 @@ async fn cache_expiry_and_token_bucket_refill_are_bounded() {
 		},
 		ops: vec![Operation::Chat],
 		model: "author/model".into(),
-		max_output_tokens: 10,
+		output_limit: None,
+		max_output_tokens: Some(10),
 		cache_breakpoints: false,
 		hosts: vec![],
 	};
@@ -1550,7 +1852,7 @@ fn decision_claims(f: &Fixture) -> Claims {
 	let mut claims = f.claims();
 	claims.ops = vec![Operation::Decision];
 	claims.model = "typesafe/jev-1.13".into();
-	claims.max_output_tokens = 0;
+	claims.max_output_tokens = Some(0);
 	claims
 }
 fn decision() -> Value {
@@ -2328,8 +2630,9 @@ async fn warning_child_and_search_caps_are_checked_before_forwarding() {
 			max_tool_calls: 3,
 		});
 		let mut body = chat();
-		let cap = body.as_object_mut().unwrap().remove("max_tokens").unwrap();
-		body["max_output_tokens"] = cap;
+		claims.output_limit = Some(aidash_capability::OutputLimit::ModelDefault);
+		claims.max_output_tokens = None;
+		body.as_object_mut().unwrap().remove("max_tokens");
 		body["input"] = json!([]);
 		aidash_domain::tool::provider_tools::append(&mut body, &[pinned]);
 		let mut changed = body.clone();
@@ -2353,5 +2656,81 @@ async fn warning_child_and_search_caps_are_checked_before_forwarding() {
 				.status(),
 			200
 		);
+	}
+}
+
+#[tokio::test]
+async fn signed_limits_require_exactly_the_authorized_wire_mode() {
+	use aidash_capability::OutputLimit;
+	let f = Fixture::new().await;
+	for (path, field) in [
+		("/api/v1/chat/completions", "max_tokens"),
+		("/api/v1/responses", "max_output_tokens"),
+	] {
+		let mut claims = f.claims();
+		let mut ordinary = chat();
+		ordinary.as_object_mut().unwrap().remove("max_tokens");
+		ordinary["plugins"] = json!([{"id":"context-compression","enabled":false}]);
+		if field == "max_output_tokens" {
+			ordinary["input"] = json!([]);
+			ordinary["truncation"] = json!("disabled");
+		} else {
+			ordinary["transforms"] = json!([]);
+		}
+		// A pre-upgrade token with only the numeric claim must still enforce
+		// the original finite limit on both APIs.
+		for (limit, status) in [(None, 403), (Some(10), 200), (Some(11), 403)] {
+			let mut body = ordinary.clone();
+			if let Some(n) = limit {
+				body[field] = json!(n);
+			}
+			assert_eq!(
+				f.request(&claims, "POST", path, body).await.status(),
+				status
+			);
+		}
+		claims.ops = vec![Operation::Chat];
+		claims.max_output_tokens = None;
+		for alias in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+			if alias == field {
+				continue;
+			}
+			for mode in [OutputLimit::Capped(10), OutputLimit::ModelDefault] {
+				claims.output_limit = Some(mode);
+				let mut bad = ordinary.clone();
+				if mode == OutputLimit::Capped(10) {
+					bad[field] = json!(1);
+				}
+				bad[alias] = json!(1);
+				assert_eq!(
+					f.request(&claims, "POST", path, bad).await.status(),
+					403,
+					"{path} {mode:?} {alias}"
+				);
+			}
+		}
+		for (mode, value, allowed) in [
+			(OutputLimit::ModelDefault, None, true),
+			(OutputLimit::ModelDefault, Some(json!(1)), false),
+			(OutputLimit::ModelDefault, Some(Value::Null), false),
+			(OutputLimit::Capped(10), None, false),
+			(OutputLimit::Capped(10), Some(json!(0)), false),
+			(OutputLimit::Capped(10), Some(json!(1)), true),
+			(OutputLimit::Capped(10), Some(json!(10)), true),
+			(OutputLimit::Capped(10), Some(json!(11)), false),
+		] {
+			claims.output_limit = Some(mode);
+			let mut input = ordinary.clone();
+			if let Some(limit) = value {
+				input[field] = limit;
+			}
+			let response = f.request(&claims, "POST", path, input).await;
+			assert_eq!(
+				response.status().as_u16(),
+				if allowed { 200 } else { 403 },
+				"{path} {:?}",
+				claims.output_limit
+			);
+		}
 	}
 }

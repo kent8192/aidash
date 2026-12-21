@@ -290,6 +290,7 @@ impl RawRun {
 			recovery.retry = None;
 			recovery.semantic_reason = None;
 			recovery.context_reason = None;
+			recovery.context_retry_intervention = None;
 			recovery.summary_exhaustion = None;
 			recovery.decision_cycle = recovery.decision_cycle.saturating_add(1);
 			recovery.decider_retry = 0;

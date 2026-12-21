@@ -20,8 +20,8 @@ fn task() -> Task {
 fn run() -> RawRun {
 	let context = Context {
 		usage: Some(ContextUsage {
-			input_tokens: 11,
-			output_tokens: 4,
+			input_tokens: Some(11),
+			output_tokens: Some(4),
 			context_window: 128000,
 			compactions: 2,
 			exposure: None,

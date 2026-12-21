@@ -42,7 +42,7 @@ pub struct ResponsesProvider {
 impl ResponsesProvider {
 	fn call_context(
 		&self,
-		max_output_tokens: u32,
+		max_output_tokens: Option<u32>,
 		provider_tools: Vec<aidash_domain::tool::provider_tools::PinnedTool>,
 	) -> Context {
 		let mut context = self.context.clone();
@@ -202,7 +202,9 @@ pub(crate) fn request_body(
 	// Plan usage requires both; neither is configurable (ADR 0007).
 	body["store"] = json!(false);
 	body["stream"] = json!(true);
-	body["max_output_tokens"] = json!(request.max_output_tokens);
+	if let Some(cap) = request.max_output_tokens {
+		body["max_output_tokens"] = json!(cap);
+	}
 	// With `store: false` the provider keeps no reasoning item, so a replayed
 	// item is usable only with its encrypted content, which the provider
 	// returns only when asked (#942). A route with passback off replays none.
@@ -282,10 +284,11 @@ fn openrouter_request_body(
 		&mut body,
 		&format!("{}{}", salt.unwrap_or_default(), request.instructions),
 	);
-	body["max_output_tokens"] = json!(request.max_output_tokens);
-	if request.disable_provider_transforms {
-		body["truncation"] = json!("disabled");
+	if let Some(cap) = request.max_output_tokens {
+		body["max_output_tokens"] = json!(cap);
 	}
+	body["truncation"] = json!("disabled");
+	body["plugins"] = aidash_domain::tool::provider_tools::compression_disabled();
 	body["provider"] = super::provider_preferences(config, media_routes, requirement);
 	if let Some(effort) = config.reasoning_effort {
 		body["reasoning"] = if matches!(effort, aidash_domain::model::ReasoningEffort::None) {
@@ -641,10 +644,14 @@ fn parse_response(body: &[u8]) -> Result<ModelResponse> {
 	let cost = super::provider_cost(body);
 	match value["status"].as_str() {
 		Some("incomplete") => incomplete(&value, cost, true),
-		Some("failed") => Err(openrouter_stream_failure(value.get("error"))),
-		_ if value.get("error").is_some_and(Value::is_object) => {
-			Err(openrouter_stream_failure(value.get("error")))
-		}
+		Some("failed") => Err(openrouter_stream_failure(
+			value.get("error"),
+			value.get("error_type"),
+		)),
+		_ if value.get("error").is_some_and(Value::is_object) => Err(openrouter_stream_failure(
+			value.get("error"),
+			value.get("error_type"),
+		)),
 		_ => completed_with_cost(&value, cost, true),
 	}
 }
@@ -970,14 +977,14 @@ impl<'a> Assembler<'a> {
 			Some("response.failed") => {
 				let error = event.pointer("/response/error").cloned();
 				self.finished = Some(Err(if self.openrouter {
-					openrouter_stream_failure(error.as_ref())
+					openrouter_stream_failure(error.as_ref(), event.pointer("/response/error_type"))
 				} else {
 					stream_failure(error.as_ref())
 				}));
 			}
 			Some("error") => {
 				self.finished = Some(Err(if self.openrouter {
-					openrouter_stream_failure(event.get("error").or(Some(&event)))
+					openrouter_stream_failure(event.get("error").or(Some(&event)), None)
 				} else {
 					stream_failure(
 						event
@@ -1066,8 +1073,27 @@ fn stream_failure(error: Option<&Value>) -> Error {
 /// An OpenRouter failure that arrived after the stream opened. It is mapped
 /// like a rejected request, but nothing is replayed because progress was
 /// already shown.
-fn openrouter_stream_failure(error: Option<&Value>) -> Error {
-	let body = error.map(|error| json!({"error": error}));
+fn openrouter_stream_failure(error: Option<&Value>, error_type: Option<&Value>) -> Error {
+	let mut body = error.map(|error| json!({"error": error}));
+	// A failed Responses object carries OpenRouter's canonical `error_type`
+	// beside `error`. Move it where Chat places it so both wires classify alike.
+	if let Some(kind) = error_type.filter(|kind| kind.is_string()) {
+		let body = body.get_or_insert_with(|| json!({"error": {}}));
+		if let Some(error) = body["error"].as_object_mut() {
+			match error
+				.entry("metadata")
+				.or_insert_with(|| json!({}))
+				.as_object_mut()
+			{
+				Some(metadata) => {
+					metadata.entry("error_type").or_insert_with(|| kind.clone());
+				}
+				None => {
+					error.insert("metadata".into(), json!({"error_type": kind}));
+				}
+			}
+		}
+	}
 	let code = error.and_then(|error| error.get("code"));
 	// An explicit HTTP-equivalent code takes precedence over message heuristics,
 	// just as it does for Chat Completions and pre-stream HTTP rejections.
@@ -1075,12 +1101,18 @@ fn openrouter_stream_failure(error: Option<&Value>) -> Error {
 		.and_then(Value::as_u64)
 		.and_then(|code| u16::try_from(code).ok())
 		.filter(|code| (400..=599).contains(code))
-		.unwrap_or_else(|| match code.and_then(Value::as_str) {
-			Some("rate_limit_exceeded") => 429,
-			Some(code) if code.ends_with("_unavailable") => 503,
-			_ if body.as_ref().is_some_and(super::context_overflow) => 400,
-			_ => 502,
-		});
+		.unwrap_or_else(
+			|| match body.as_ref().and_then(super::openrouter_error_type) {
+				Some("context_length_exceeded") => 400,
+				Some("payload_too_large") => 413,
+				_ => match code.and_then(Value::as_str) {
+					Some("rate_limit_exceeded") => 429,
+					Some(code) if code.ends_with("_unavailable") => 503,
+					_ if body.as_ref().is_some_and(super::context_overflow) => 400,
+					_ => 502,
+				},
+			},
+		);
 	// A failure inside an open stream names no model, so it keeps the plain mapping.
 	super::stream_rejection(status, body.as_ref(), true)
 }
@@ -1095,6 +1127,7 @@ fn incomplete(
 		.and_then(Value::as_str)
 	{
 		Some("max_output_tokens" | "max_messages") => ContextFailure::OutputTruncated,
+		Some("model_context_window_exceeded") => ContextFailure::ModelContextWindowExceeded,
 		Some("content_filter") => ContextFailure::Refused,
 		_ => {
 			return Err(Error::upstream(
@@ -1105,8 +1138,11 @@ fn incomplete(
 		}
 	};
 	let mut result = usage_only_with_cost(response, cost, openrouter);
-	if failure == ContextFailure::OutputTruncated {
-		// Only terminal text is eligible for bounded sampling; partial calls never escape.
+	if matches!(
+		failure,
+		ContextFailure::OutputTruncated | ContextFailure::ModelContextWindowExceeded
+	) {
+		// Keep partial text for terminal accounting. Never parse incomplete calls.
 		for item in response["output"].as_array().into_iter().flatten() {
 			if item["type"] == "message" {
 				for part in item["content"].as_array().into_iter().flatten() {

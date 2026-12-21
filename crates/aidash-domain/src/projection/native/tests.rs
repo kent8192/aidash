@@ -897,7 +897,7 @@ fn request(native: NativeContext, breakpoints: bool) -> crate::provider::ModelRe
 	crate::provider::ModelRequest {
 		instructions: "Do the task".into(),
 		context: crate::provider::ModelContext::Native(native),
-		max_output_tokens: 100,
+		max_output_tokens: Some(100),
 		cache_breakpoints: breakpoints,
 		..Default::default()
 	}
@@ -1213,14 +1213,14 @@ fn responses_reasoning_items_lead_their_turn_and_stay_off_chat() {
 	assert_eq!(input[2]["role"], "assistant");
 	assert_eq!(input[3]["type"], "function_call");
 	assert!(!request.input_body().to_string().contains("enc-1"));
-	// The request estimate counts the replayed items.
+	// The projection includes the replayed items.
 	let mut without = request.clone();
 	if let crate::provider::ModelContext::Native(native) = &mut without.context
 		&& let NativeMessage::Assistant { reasoning, .. } = &mut native.history[0]
 	{
 		*reasoning = None;
 	}
-	assert!(request.byte_estimate().basis > without.byte_estimate().basis + 60);
+	assert!(request.projection_bytes() > without.projection_bytes() + 60);
 }
 
 /// Contexts recorded before #942 have no reasoning field and still load;

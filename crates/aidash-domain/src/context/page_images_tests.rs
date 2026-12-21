@@ -1,4 +1,4 @@
-use super::page_images::{MAX_ACCEPTED_PAGE_IMAGES, delivered_page_images};
+use super::page_images::delivered_page_images;
 use super::*;
 use crate::{
 	media::{
@@ -186,7 +186,7 @@ fn ignores_sampling_requests_and_out_of_bounds_ranges() {
 }
 
 #[test]
-fn record_accepted_page_images_deduplicates_keeps_distinct_versions_and_bounds_size() {
+fn accepted_page_images_keep_distinct_versions_in_last_delivery_order() {
 	let mut context = Context::default();
 	let p1_v1 = page("docs/a.pdf", 1, "v1", "img-v1");
 	let p1_v2 = page("docs/a.pdf", 1, "v2", "img-v2");
@@ -201,21 +201,77 @@ fn record_accepted_page_images_deduplicates_keeps_distinct_versions_and_bounds_s
 	// Re-delivering p2_v1 and adding p1_v2 deduplicates p2_v1 and keeps both v1 and v2.
 	context.record_accepted_page_images(&[p2_v1.clone(), p1_v2.clone()]);
 	assert_eq!(context.accepted_page_images, vec![p1_v1, p2_v1, p1_v2]);
+}
 
-	// Bounding retains the newest MAX_ACCEPTED_PAGE_IMAGES distinct deliveries.
-	let mut batch = Vec::new();
-	for idx in 0..(MAX_ACCEPTED_PAGE_IMAGES + 10) {
-		batch.push(page(
-			"docs/many.pdf",
-			idx as u32 + 1,
-			"doc",
-			&format!("img-{idx}"),
-		));
+#[test]
+fn later_deliveries_and_omissions_do_not_displace_work_queue_evidence() {
+	let mut context = Context::default();
+	let first = page("docs/a.pdf", 1, "v1", "img-v1");
+	let key = push_page_tool(&mut context, "original", first.clone());
+	context.record_accepted_page_images(std::slice::from_ref(&first));
+	context.media_replay.omit_through(key, &Default::default());
+
+	// A single later request exceeds the former 256-image limit on both
+	// per-request extraction and the Run's evidence.
+	let mut request = ModelRequest::default();
+	for n in 1..=257 {
+		let id = format!("later-{n}");
+		let image = page("docs/many.pdf", n, "doc", &id);
+		let key = push_page_tool(&mut context, &id, image);
+		let index = request.content_parts.len();
+		request.content_parts.push(image_part());
+		request.media_anchors.insert(key, index..index + 1);
 	}
-	context.record_accepted_page_images(&batch);
-	assert_eq!(context.accepted_page_images.len(), MAX_ACCEPTED_PAGE_IMAGES);
-	assert_eq!(context.accepted_page_images.first(), batch.get(10));
-	assert_eq!(context.accepted_page_images.last(), batch.last());
+	request.context = ModelContext::Native(native_context(&context, &Value::Null));
+	context.record_accepted_page_images(&delivered_page_images(&request));
+	let restored: Context = serde_json::from_value(json!(context)).unwrap();
+	assert!(!restored.media_replay.retains(key));
+	assert_eq!(restored.accepted_page_images.first(), Some(&first));
+	assert_eq!(restored.accepted_page_images.len(), 258);
+	assert_eq!(restored.accepted_page_images[1].page, 1);
+	assert_eq!(restored.accepted_page_images.last().unwrap().page, 257);
+}
+
+#[test]
+fn stale_response_skips_omitted_trailing_pages_but_keeps_deferrals_and_fresh_reads() {
+	let mut context = Context::default();
+	let delivered = page("docs/a.pdf", 1, "v1", "img-1");
+	let omitted = page("docs/a.pdf", 2, "v1", "img-2");
+	let deferred = page("docs/a.pdf", 3, "v1", "img-3");
+	push_page_tool(&mut context, "delivered", delivered.clone());
+	let key = push_page_tool(&mut context, "omitted", omitted.clone());
+	push_page_tool(&mut context, "deferred", deferred.clone());
+	context
+		.media_replay
+		.omitted
+		.push((key, MediaOmission::Limit));
+	let mut restored: Context = serde_json::from_value(json!(context)).unwrap();
+
+	// The saved selection still names a trailing item which the projection
+	// omitted. A correction must not convert that omission into a deferral.
+	let pending = crate::run_state::ToolCallState {
+		inferred_selected_media: vec![ModelMedia::PageImage(delivered)],
+		deferred_selected_media: vec![ModelMedia::PageImage(deferred.clone())],
+		selected_media: vec![ModelMedia::PageImage(omitted.clone())],
+		..Default::default()
+	};
+	let retry = pending.stale(&mut restored, &mut 0);
+	assert_eq!(
+		retry.selected_media,
+		[ModelMedia::PageImage(deferred.clone())]
+	);
+
+	// Reading the same immutable source again creates a distinct anchor.
+	push_page_tool(&mut restored, "reread", omitted.clone());
+	let retry = pending.stale(&mut restored, &mut 0);
+	assert_eq!(
+		retry.selected_media,
+		[
+			ModelMedia::PageImage(deferred),
+			ModelMedia::PageImage(omitted)
+		]
+	);
+	assert!(!restored.media_replay.retains(key));
 }
 
 #[test]

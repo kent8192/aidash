@@ -110,21 +110,20 @@ async fn infer_with_backend(
 	backend: Backend,
 ) -> Result<Value> {
 	let mut batch =
-		resolve_model_input_media(&backend, Some(&backend), selections, &[], 128000, model).await?;
+		resolve_model_input_media(&backend, Some(&backend), selections, &[], model).await?;
 	let mut request = ModelRequest {
 		context: ModelContext::Native(native_context(context, &Value::Null)),
 		..Default::default()
 	};
-	let pending = media_history::bind_new(context, selections, &mut batch, &mut request);
-	media_history::replay(
+	let pending = media_history::bind_new(
 		context,
-		Some(&backend),
-		model,
-		&pending,
-		128000,
+		selections,
+		&mut batch,
 		&mut request,
-	)
-	.await?;
+		usize::MAX,
+		model,
+	);
+	media_history::replay(context, Some(&backend), model, &pending, &mut request).await?;
 	Ok(request.input_body())
 }
 
@@ -361,7 +360,14 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 		context: ModelContext::Native(native_context(&context, &Value::Null)),
 		..Default::default()
 	};
-	media_history::bind_new(&mut context, &[], &mut batch, &mut first);
+	media_history::bind_new(
+		&mut context,
+		&[],
+		&mut batch,
+		&mut first,
+		usize::MAX,
+		&model(),
+	);
 	let replay = inference(&mut context, &model(), &[], resolve)
 		.await
 		.unwrap();

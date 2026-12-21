@@ -1,5 +1,5 @@
-//! One Usage Record per Inference Attempt. Reported counts, provider cost and the
-//! request estimate stay separate; unknown values stay NULL.
+//! One Usage Record per Inference Attempt. Unknown values stay NULL.
+//! Legacy estimates are read-only historical evidence.
 use crate::{Error, Result};
 use aidash_domain::provider::usage::{UsageDispatch, UsageOutcome, UsagePurpose};
 use chrono::{DateTime, Utc};
@@ -76,14 +76,14 @@ pub struct InferenceUsage {
 	pub cost_nanocredits: Option<i64>,
 	#[field(null = true)]
 	pub upstream_cost_nanocredits: Option<i64>,
-	#[field]
-	pub estimated_tokens: i64,
-	#[field(field_type = "text")]
-	pub estimator: String,
-	#[field]
-	pub estimator_version: i32,
-	#[field(field_type = "text")]
-	pub estimate_confidence: String,
+	#[field(null = true)]
+	pub estimated_tokens: Option<i64>,
+	#[field(field_type = "text", null = true)]
+	pub estimator: Option<String>,
+	#[field(null = true)]
+	pub estimator_version: Option<i32>,
+	#[field(field_type = "text", null = true)]
+	pub estimate_confidence: Option<String>,
 	/// The upstream model slug, the calibration key; NULL before #179.
 	#[field(field_type = "text", null = true)]
 	pub upstream_model: Option<String>,
@@ -96,9 +96,9 @@ pub struct InferenceUsage {
 	/// The Estimate Snapshot's ratio in parts per million; NULL for bytes.
 	#[field(null = true)]
 	pub estimate_ratio_ppm: Option<i64>,
-	/// A complete outcome becomes a Deployment-wide calibration sample.
-	#[field]
-	pub calibration_sample: bool,
+	/// Historical calibration flag (ADR 0017).
+	#[field(null = true)]
+	pub calibration_sample: Option<bool>,
 	/// The Stable Prefix cache identity of a salted request; NULL for Legacy.
 	#[field(field_type = "text", null = true)]
 	pub cache_identity: Option<String>,
@@ -266,9 +266,7 @@ impl InferenceUsage {
 			.requested_route(dispatch.requested_route.clone())
 			.provider_identity(None)
 			.server_tool_use(None)
-			.shadow_estimates(Some(Json(serde_json::to_value(
-				&dispatch.shadow_estimates,
-			)?)))
+			.shadow_estimates(None)
 			.input_tokens(None)
 			.output_tokens(None)
 			.cache_read_tokens(None)
@@ -276,15 +274,15 @@ impl InferenceUsage {
 			.reasoning_tokens(None)
 			.cost_nanocredits(None)
 			.upstream_cost_nanocredits(None)
-			.estimated_tokens(i64::try_from(dispatch.estimate.tokens).unwrap_or(i64::MAX))
-			.estimator(dispatch.estimate.estimator.clone())
-			.estimator_version(i32::try_from(dispatch.estimate.version).unwrap_or(i32::MAX))
-			.estimate_confidence(dispatch.estimate.confidence.as_str().to_owned())
+			.estimated_tokens(None)
+			.estimator(None)
+			.estimator_version(None)
+			.estimate_confidence(None)
 			.upstream_model(Some(dispatch.upstream_model.clone()))
-			.byte_basis(stored(Some(dispatch.estimate.byte_basis)))
-			.output_reservation(stored(Some(dispatch.estimate.output_reservation)))
-			.estimate_ratio_ppm(dispatch.estimate.ratio_ppm.map(i64::from))
-			.calibration_sample(dispatch.calibration_sample && dispatch.purpose.as_str() == "main")
+			.byte_basis(None)
+			.output_reservation(None)
+			.estimate_ratio_ppm(None)
+			.calibration_sample(None)
 			.cache_identity(dispatch.cache_identity.clone())
 			.outcome(DISPATCHED.to_owned())
 			.rejection_class(None)
@@ -358,8 +356,6 @@ impl InferenceUsage {
 	}
 
 	/// Complete a still-dispatched record once. Returns whether it was written.
-	/// A complete outcome of a calibration-sample attempt also records its
-	/// Deployment-wide sample in the same transaction (ADR 0017).
 	pub(crate) async fn complete(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
@@ -367,9 +363,6 @@ impl InferenceUsage {
 		outcome: &UsageOutcome,
 	) -> Result<bool> {
 		let written = Self::write_completion_for(tx, attempt, Some(run), outcome, false).await?;
-		if written && matches!(outcome, UsageOutcome::Completed(_)) {
-			Self::record_calibration_sample(tx, attempt).await?;
-		}
 		// The Budget ledger (#1012): a reported cost, or one call whose cost
 		// is unknown. A rejected call cost nothing.
 		if written {
@@ -587,39 +580,5 @@ impl InferenceUsage {
 		.scalar_optional(&mut *tx)
 		.await?;
 		Ok(outcome.as_deref() == Some(UsageOutcome::Unknown.as_str()))
-	}
-
-	async fn record_calibration_sample(
-		tx: &mut dyn TransactionExecutor,
-		attempt: Uuid,
-	) -> Result<()> {
-		let records = Self::objects()
-			.filter(Self::field_attempt_id().eq(attempt))
-			.all_with_executor(tx)
-			.await
-			.map_err(FrameworkError::from)?;
-		let Some(record) = records
-			.first()
-			.filter(|record| record.calibration_sample && record.purpose == "main")
-		else {
-			return Ok(());
-		};
-		if let (Some(model), Some(byte_basis), Some(prompt_tokens)) = (
-			&record.upstream_model,
-			record.byte_basis,
-			record.input_tokens,
-		) && byte_basis > 0
-			&& prompt_tokens > 0
-		{
-			super::estimate_calibration::EstimateCalibrationSample::record(
-				tx,
-				model,
-				record.projection_version,
-				byte_basis,
-				prompt_tokens,
-			)
-			.await?;
-		}
-		Ok(())
 	}
 }

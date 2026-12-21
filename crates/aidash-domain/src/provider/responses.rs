@@ -38,7 +38,7 @@ pub fn input_body(request: &ModelRequest, parts: impl Iterator<Item = Value>) ->
 
 /// Reserve the larger media framing. The estimate includes namespaced tools
 /// and provider activity so it can cover either Responses transport.
-pub(crate) fn estimate_input_body(
+pub(crate) fn projection_input_body(
 	request: &ModelRequest,
 	parts: impl Iterator<Item = Value> + Clone,
 ) -> Result<Value> {

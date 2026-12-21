@@ -247,11 +247,6 @@ pub trait ExecutionStore: Send + Sync {
 		self.save_run(run, token, "execution.semantic_recovered")
 			.await
 	}
-	/// Persist a newly pinned Estimate Snapshot without ending the worker's
-	/// lease, before the step relies on it, so a resumed step reuses it.
-	async fn pin_estimate(&self, run: &mut Run, token: Uuid) -> Result<()> {
-		self.save_run(run, token, "execution.estimate_pinned").await
-	}
 	/// Persist the plugin tools the Run just pinned without ending the worker's
 	/// lease, so a recovered Run never lists its servers again (ADR 0073).
 	async fn pin_plugin_tools(&self, run: &mut Run, token: Uuid) -> Result<()> {
@@ -275,17 +270,6 @@ pub trait ExecutionStore: Send + Sync {
 		self.finish_inference(run, token, attempt, ProgressOutcome::Accepted)
 			.await?;
 		Ok(result)
-	}
-	/// The newest calibration samples of one key, newest first, at most
-	/// [`aidash_domain::provider::estimate::CALIBRATION_WINDOW`]. Samples are
-	/// Deployment-wide and carry no Run, Tenant or attempt identifiers. A
-	/// store without samples leaves every key on the byte estimate.
-	async fn calibration_samples(
-		&self,
-		_upstream_model: &str,
-		_projection: aidash_domain::projection::ProjectionVersion,
-	) -> Result<Vec<aidash_domain::provider::estimate::CalibrationSample>> {
-		Ok(Vec::new())
 	}
 	async fn emit(&self, thread: Option<Uuid>, kind: &str, data: Value) -> Result<Event>;
 	/// The Duty script this Run executes instead of asking a model (#1011,
@@ -774,7 +758,7 @@ pub trait ExecutionAuthority: Send + Sync {
 	async fn model_media(&self, request: MediaRequest<'_>) -> Result<Vec<ContentPart>>;
 	async fn human_message_media(
 		&self,
-		messages: &[(i64, Uuid, usize)],
+		messages: &[(i64, Uuid)],
 		model: &ModelConfig,
 	) -> Result<HumanMediaBatch>;
 	async fn admit_inference(
@@ -897,6 +881,11 @@ pub trait ExecutionEnvironment: Send + Sync {
 	async fn goal_judge_model(&self, _run: &Run) -> Result<Option<Entry>> {
 		Ok(None)
 	}
+	/// Current revision of the Run's pinned OpenRouter credential. Absence
+	/// withholds strict delivery evidence without blocking inference.
+	async fn delivery_credential(&self, _model: &ModelConfig) -> Option<(Uuid, i64)> {
+		None
+	}
 	fn provider(&self, model: ModelConfig) -> Result<Arc<dyn ModelProvider>>;
 	/// The approval Decider the Tenant chose for `run`, with the Agent Binding's
 	/// narrowing of its thresholds, and the ports its decisions use under the
@@ -1009,7 +998,6 @@ pub trait ExecutionEnvironment: Send + Sync {
 	) -> Result<Vec<aidash_domain::research::intent::UrlIntent>> {
 		Ok(vec![])
 	}
-	async fn run_request_headroom(&self, run: &Run) -> Result<usize>;
 	async fn deliver_run_messages(&self, run: &Run) -> Result<()>;
 	async fn reconcile_run_messages(&self, run: &Run) -> Result<()>;
 	async fn require_terminal_safe_delivery(&self, run: &Run) -> Result<()>;

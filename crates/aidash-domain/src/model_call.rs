@@ -168,7 +168,7 @@ mod tests {
 		let request = ModelRequest {
 			instructions: "Summarize".into(),
 			context: ModelContext::native_data(&serde_json::from_str(r#"{"b":2,"a":1}"#).unwrap()),
-			max_output_tokens: 8,
+			max_output_tokens: Some(8),
 			..Default::default()
 		};
 		let dispatch = Dispatch::new(Purpose::CompactionSummary, &request).unwrap();

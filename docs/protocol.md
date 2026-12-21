@@ -216,18 +216,19 @@ A coordinator's final response remains gated while a child is unresolved. A Tena
 
 Context recovery works on the model-visible Context Projection and keeps the original events in the Context Journal. It does not invoke a compaction Decider (ADR 0125).
 
-The compaction trigger, post-compaction fit check and final preflight use the
-same complete-request estimate, the Request Estimate (ADR 0017). Its upper
-bound is the byte estimate: the UTF-8 bytes of the serialized model-visible
-messages and tool definitions (the byte basis, including the JSON escaping of
-context inside message text and the cache-salt reserve), plus the media
-allowance and 1,024 framing tokens. Planning adds the Reply Room to this
-input estimate. Final preflight adds the fitted request output instead.
-Output fits inside the registered context window; it is not extra input space.
-Recovery saves offloaded or summarized projections as it progresses. When no
-eligible reduction can fit, it prevents inference I/O and pauses the Run with
-the typed reason `context_unreducible`.
-Every registered model requires `provider_max_output_tokens`. OpenRouter imports this value from the catalog. Local model operators enter the endpoint’s maximum. Planning keeps a Reply Room of one quarter of the model window, up to the provider maximum. Each inference request, including a Summary Stage request, can use the full remaining space up to the provider maximum.
+Under ADR 0227 the registered context window is a planning reference. The
+worker uses the last accepted provider input count plus the newly projected
+messages, tool exchanges, Exposure Entries and media. It counts replayed
+reasoning once. Without a usable count or after a prefix, model, route or
+media change, it uses projection bytes divided by four plus a coarse media
+weight. Provider-tool aggregates cannot anchor the next step. The trigger
+only requests compaction. If nothing can shrink, ordinary inference proceeds.
+
+Catalog connections populate `provider_max_output_tokens` as metadata. Keyless
+definitions may omit it. Ordinary Run and auxiliary inference leave output
+allocation to the provider. MCP Sampling and discovery probes retain their
+explicit protocol bounds. New Usage Records keep legacy estimate fields null.
+An absent provider count remains unknown, even for an accepted response.
 
 Set `max_images_per_request` to the maximum number of images the model accepts in one request. An absent value leaves the image count uncapped.
 
@@ -236,58 +237,9 @@ recording and resending the provider's reasoning (#942). Omitting it means
 `true`. A Run's model version is immutable, so the choice holds for the whole
 Run.
 
-A model definition that sets `request_estimator: calibrated` scales only the
-byte basis. The ratio is the nearest-rank 99th percentile of reported
-`prompt_tokens` per byte of basis over the newest 200 samples of the same
-upstream model slug and Projection Version, plus a 10% margin. The media
-allowance, output reservation and framing are added unscaled, and the result
-never exceeds the byte estimate. With fewer than 20 samples the estimate stays
-the byte estimate. Omitting the field uses `calibrated`. Samples come only from complete, media-free Inference Attempts
-of Run steps. They are kept Deployment-wide in `estimate_calibration_samples`,
-which holds no Run, Tenant or attempt identifier, and are written in the same
-transaction that completes the Usage Record. Deployment Administrators read per-key aggregates
-with `manage diagnostics calibration`.
-
-A model definition that sets `request_estimator: {"tokenized": "<encoding>"}`
-counts the byte basis with that Token Encoding instead of scaling it. The list
-is closed and defined in code: `o200k_base` (OpenAI GPT-4o through GPT-5,
-counted with the gpt-oss tokenizer) and `gemma4` (Gemini 3.1 and later, which
-Google's SDK counts with Gemma 4). Registration rejects any other name and
-never compares the name with the model slug; the web form offers the encoding
-as an optional choice and never preselects one. Every string inside a message
-is counted as the text the model receives, with its JSON escaping decoded
-once, and each message adds 8 tokens. Each tool definition is counted as its
-JSON and adds 32 tokens, because providers render schemas in their own format.
-Response formats count as JSON, and the cache-salt reserve is added unchanged.
-The media allowance, output reservation and framing follow, and the result
-never exceeds the byte estimate. Text longer than 16 KiB is counted in pieces
-split where whitespace starts, which bounds counting time and keeps a piece's
-count reusable. Only the server binary embeds the tokenizer files; a binary
-without them, or a Run step pinned to an encoding version it lacks, estimates
-in bytes. A tokenized model still collects calibration samples, and its byte
-quotas convert through the key's calibrated ratio when one exists.
-
-Each Run step pins an Estimate Snapshot (estimator, version, Token Encoding,
-ratio and margin) in the Run's context before the step relies on it. A resumed
-step reuses it, so it makes the same fitting and compaction decisions even after
-calibration data changed. A calibrated or tokenized snapshot becomes the byte
-estimate for the rest of the Run after a Context Overflow, from the same step,
-or when the provider reports more input tokens than the snapshot estimated,
-from the next step. Run inspection shows the pinned snapshot without its sample
-count. Snapshot quotas are byte budgets that convert through the snapshot's
-ratio, while the Stable Prefix quota and the semantic budget always use
-the byte estimate, so calibration never changes the Stable Prefix or the
-Retrieval Key. Summary Stage requests, Jev, Registry workbench requests, the
-run-message limit and the media headroom keep the byte estimate.
-Every Usage Record keeps its Request Estimate with its confidence
-(`conservative`, `calibrated` or `tokenized`), the byte basis, the output
-reservation and the snapshot ratio, so the estimation error of an attempt is
-`estimated_tokens - output_reservation - input_tokens`.
-
 Under a `deferred@1` [Exposure policy](operations/registry-capabilities.md#deferred-capability-exposure),
 the model-visible tool definitions are only the request's Exposure set, and the
-instructions add the resident Skill blocks and the capability index. The same
-estimate covers them. `context.usage.exposure` records their bytes per request.
+instructions add the resident Skill blocks and the capability index. `context.usage.exposure` records their bytes per request.
 
 The model's pinned thread and `workspace_observe` use the same bounded view.
 Observations include goal/task previews, artifact IDs and metadata, message
@@ -339,8 +291,8 @@ the defaults for the Native pipeline.
 | `protected_tail_fraction`  | 0.25    | 0.05–0.5 | Maximum window share of the protected recent tail                |
 | `reread_immunity_steps`    | 3       | 1–100    | Steps during which a read-back result is protected               |
 | `reread_summary_threshold` | 3       | 2–100    | Repeated reads that request a Summary Stage and notify the Agent |
-| `overflow_retries`         | 2       | 0–4      | Retries after a proven provider Context Overflow                 |
-| `overflow_shrink`          | 0.75    | 0.5–0.9  | Factor applied to the effective window per retry                 |
+| `overflow_retries`         | 2       | 0–4      | Prefix reductions before the singleton probe                     |
+| `overflow_shrink`          | 0.75    | 0.5–0.9  | Legacy field accepted for stored policies. No window scaling.    |
 | `summary.call_budget`      | omitted | 1–64     | When set, count every attempt against a lifetime limit           |
 
 By default, a Run can dispatch eight summaries before its next accepted
@@ -370,22 +322,21 @@ The model's optional `compaction_threshold` applies to ordinary inference.
 Omit it to use the smaller of 400,000 tokens and `context_window`. Set it to
 `"maximum"` for the full window or supply an integer in
 `1..=context_window`. Registration and installation overrides validate the
-pair. The request estimate includes Reply Room and fits at equality. A
+pair. The soft trigger compares only projected input tokens. A
 smaller threshold leaves the model binding and result intake window intact.
 
 Large tool results are journaled before their projection becomes a short
 Offloaded Result marker. The marker initially retains up to 300 characters
-and points to the original Journal sequence. If the request still exceeds
-the fitting window, the worker offloads older results in a batch. It shortens
+and points to the original Journal sequence. When compaction is triggered, the worker offloads older results in a batch. It shortens
 and then omits the oldest previews of previously delivered step states and
 evidence outside the protected tail. If individual markers still cost too
 much, the projection groups them into Journal ranges. Each evidence identity,
 read dependency and delivery status remains independent. Journal ranges in
 the projection confer no authority and do not expand memory extraction.
 
-If the request still exceeds the window, the worker replaces eligible results
+If the projection still exceeds the reduction target, the worker replaces eligible results
 in the latest Model Turn with markers, largest first, stopping as soon as
-the request fits. This also applies when intake and fitting windows are equal.
+the projection meets that target.
 The latest state, pending inputs, protected read-backs, calls and corresponding
 result references remain available.
 
@@ -395,40 +346,30 @@ the Run's pinned Task and people's words and observed outcomes from the Journal;
 the model supplies only
 per-call labels and prose. Unsupported labels are dropped, while omitting an
 item of a previous summary rejects the merge. Each adopted merge records its
-source ranges and dependencies and normally must reduce the projection; several
-merges can progressively fit a request. A repeated-read summary may grow a
-request that still fits. Summary requests are recorded before provider
+source ranges and dependencies and must reduce the projection. Summary requests are recorded before provider
 I/O. Source authority is checked before dispatch and again before adoption; a
-revoked summary is discarded and its Journal originals restored. A request
-pauses with `context_unreducible` only when no eligible reduction can fit it.
+revoked summary is discarded and its Journal originals restored.
 
-Provider failures are classified before recovery. An OpenRouter `400` or `413`
-whose message reports the maximum context length is a Context Overflow; a `413`
-without that proof, such as a media payload limit, is not.
-Only a Context Overflow enters compact-and-retry. Each retry shrinks the
-effective window for the rest of the Run, re-runs the pipeline, and must send a
-smaller request than the previous overflowing one; otherwise, or once the retry
-allowance is spent, the Run pauses with `overflow_retries_exhausted`. An
-overflow that follows a calibrated Request Estimate is an estimator defect: the
-Run is demoted to the byte estimate for its remaining steps, in the same save,
-and the overflowing request is recorded by its byte estimate so the next
-comparison uses the same unit. `aidash_context_overflow_total` carries the
-estimator as its `estimator` label. Output
-truncation (`output_truncated`) and refusals (`refused`) pause immediately and
-discard the response's tool calls. Aidash records the provider's reported usage. A paused Run's typed reason is reported as
-`context_reason` by run management and by remote execution status and control.
-Other `4xx` responses keep their
-existing handling, and transport errors keep their bounded retry. OpenRouter
-requests from every Agent, including its Summary Stage requests, set
-`transforms: []`, so the provider never compresses them on its own.
+A provider-proven input Context Overflow allows offloading and Summary calls.
+A payload rejection (`provider_input_too_large`, including a bare HTTP 413)
+skips Summary calls. Each recovery episode saves rejected projection and
+media shapes across Resume and worker replacement. A retry must reduce
+the relevant size. An accepted response or new valid input resets recovery.
 
-Metrics: `aidash_context_compaction_total{stage,outcome}` counts offload and
-summary outcomes (`applied`, `insufficient`, `unavailable`, `invalid`,
-`unauthorized`, `revoked`), `aidash_context_compaction_tokens{stage,phase}`
-records estimated sizes before and after, and
-`aidash_context_overflow_total{outcome,estimator}` counts `retried` and
-`exhausted` overflow recoveries by the estimator (`bytes` or `calibrated`)
-whose request overflowed. Labels never contain Run identifiers or content.
+Older history and media are reduced first. If necessary the worker sends a
+leading prefix of current Agent-selected media, with explicit omissions at
+the original locations. A rejected singleton gets a size notice and a final
+request without that optional item. Omitted items stay out of delivery
+evidence and replay. A new read creates a new anchor. Human attachments keep
+their media-intake delivery order. Only a rejected minimum request pauses
+with `context_unreducible`.
+
+Generation-time `model_context_window_exceeded` preserves the partial text and
+reported usage and discards incomplete tool calls. Other output truncation
+and refusal retain their typed pauses. OpenRouter requests disable the
+context-compression plugin. Chat also sends `transforms: []` and Responses
+sets `truncation: "disabled"`. Operators must allow these overrides in their
+[OpenRouter plugin settings](https://openrouter.ai/docs/guides/features/plugins/overview).
 
 ## Marketplace and localization
 
@@ -489,11 +430,11 @@ context budget before history compaction, with a `snapshot_truncated` marker.
 The durable thread remains intact and tools can retrieve omitted details.
 Automatic semantic retrieval skips budgets too small to contain provenance.
 
-Agent registration rejects instructions, referenced skills and tool definitions
-that cannot fit the selected model window with output and context reserves.
-Under `deferred@1`, registration instead measures Mandatory exposure, Eager tool
+Agent registration uses the registered window to size optional context.
+Under `deferred@1`, registration measures Mandatory exposure, Eager tool
 definitions and eager Skill blocks plus the full `metadata_bytes`,
-`schema_bytes` and `skill_bytes` budgets. It also rejects any single tool
+`schema_bytes` and `skill_bytes` budgets. Exceeding the planning window leaves no optional quota.
+Registration rejects any single tool
 definition over `schema_bytes`, or any Registry or attached Skill block over
 `skill_bytes`, naming the alias and size.
 

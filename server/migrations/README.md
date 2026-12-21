@@ -1417,3 +1417,8 @@ wrapper delegates every operation it does not own to the validator it
 replaced, so either order of application gives the same contract. The merge
 keeps both histories' names, so a database that already applied either side
 records nothing twice.
+
+Issue #1933 adds `execution/0303_provider_usage`. Historical estimates remain
+on Usage Records. New records leave these fields null and the obsolete
+calibration sample table is removed. `registry/0129_keyless_output` permits
+Keyless models to omit the provider output maximum.
