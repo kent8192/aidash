@@ -490,6 +490,16 @@ async fn early_abandonment_survives_crash_window_into_settlement_and_completion_
 	run: Record,
 ) {
 	let database = database.await;
+	// Run on a 16 MiB stack to avoid debug-mode stack overflow in nested async completion futures
+	// (matching journal_hybrid_cache.rs / tool_batches.rs).
+	std::thread::Builder::new()
+		.stack_size(16 * 1024 * 1024)
+		.spawn(move || {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move {
 	let (store, acme, _blobs) = setup_store(&database).await;
 	let thread = store
 		.create_thread(&acme, "alice", "CrashWindow")
@@ -611,4 +621,9 @@ async fn early_abandonment_survives_crash_window_into_settlement_and_completion_
 		.unwrap();
 	assert!(early_rec.early_abandonment);
 	assert!(!late_rec.early_abandonment);
+				});
+		})
+		.unwrap()
+		.join()
+		.unwrap();
 }
