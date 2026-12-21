@@ -172,13 +172,7 @@ async fn database_snapshot_covers_all_rows_and_fails_closed() -> Result<(), Erro
 	.execute(&admin)
 	.await?;
 	let mut policies = policies(&tenant_owned);
-	let migration =
-		include_str!("../../../../../server/migrations/execution/sql/forward/0311_run_leases.sql");
-	let start = migration
-		.find("ALTER TABLE public.run_leases ENABLE")
-		.unwrap();
-	let end = migration.find("INSERT INTO public.run_leases").unwrap();
-	policies.push_str(&migration[start..end]);
+	policies.push_str(lease_policy());
 	assert_eq!(
 		policies.matches("CREATE POLICY").count(),
 		tenant_owned.len() + 1
@@ -418,4 +412,23 @@ async fn database_snapshot_covers_all_rows_and_fails_closed() -> Result<(), Erro
 		"missing verification state must never mean idle"
 	);
 	Ok(())
+}
+
+/// Extract the RLS statements independently of how Query quotes the copy target.
+fn lease_policy() -> &'static str {
+	let migration =
+		include_str!("../../../../../server/migrations/execution/sql/forward/0311_run_leases.sql");
+	let start = migration
+		.find("ALTER TABLE public.run_leases ENABLE")
+		.unwrap();
+	migration[start..].split_once("INSERT INTO ").unwrap().0
+}
+
+#[test]
+fn the_observer_fixture_extracts_only_the_lease_policy() {
+	let policy = lease_policy();
+	assert!(policy.contains("FORCE ROW LEVEL SECURITY"));
+	assert!(policy.contains("CREATE POLICY tenant_isolation ON public.run_leases"));
+	assert!(!policy.contains("INSERT INTO"));
+	assert!(!policy.contains("task_executions"));
 }

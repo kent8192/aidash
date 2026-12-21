@@ -32,7 +32,6 @@ ALTER TABLE public.run_leases
         REFERENCES public.task_executions (tenant, id) ON DELETE CASCADE ON UPDATE RESTRICT,
     ADD CONSTRAINT run_leases_until_finite CHECK (isfinite(until));
 ALTER TABLE public.run_leases ADD CONSTRAINT run_leases_tenant_fkey FOREIGN KEY (tenant) REFERENCES public.tenants(name);
-CREATE INDEX run_leases_until_idx ON public.run_leases (until);
 ALTER TABLE public.run_leases ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.run_leases FORCE ROW LEVEL SECURITY;
 CREATE POLICY tenant_isolation ON public.run_leases AS PERMISSIVE FOR ALL TO PUBLIC

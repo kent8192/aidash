@@ -24,6 +24,18 @@ pub(super) fn migration() -> Migration {
 			interleave_in_parent: None,
 			partition: None,
 		})
+		.add_operation(Operation::CreateNamedIndex {
+			table: "run_leases".into(),
+			name: "run_leases_until_idx".into(),
+			columns: vec!["until".into()],
+			unique: false,
+			index_type: Some(IndexType::BTree),
+			where_clause: None,
+			concurrently: false,
+			expressions: None,
+			mysql_options: None,
+			operator_class: None,
+		})
 		.add_operation(Operation::RunSQL {
 			sql: include_str!("sql/forward/0311_run_leases.sql").into(),
 			reverse_sql: Some(include_str!("sql/backward/0311_run_leases.sql").into()),
