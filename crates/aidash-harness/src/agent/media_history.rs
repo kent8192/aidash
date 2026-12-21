@@ -54,6 +54,7 @@ pub(super) fn reference(selection: ModelMedia, parts: &[ContentPart]) -> MediaRe
 	}
 }
 
+#[derive(Default)]
 pub(super) struct Selection {
 	pub pending: BTreeSet<MediaKey>,
 	pub delivered: Vec<ModelMedia>,
@@ -263,7 +264,10 @@ pub(super) async fn replay(
 		if let Some((anchor, _)) = residents.first() {
 			replay.omit_through(anchor.key, pending);
 		}
-		return Ok(replay);
+		return Ok(Replay {
+			state: replay,
+			omissions,
+		});
 	}
 	let mut limits = media::limits(model);
 	let new = media::cost(&request.content_parts);
@@ -276,10 +280,6 @@ pub(super) async fn replay(
 			.cache_features()
 			.images
 			.map(|cap| aidash_domain::media::MediaLimits {
-				tokens: model
-					.context_window
-					.saturating_sub(request.max_output_tokens as usize)
-					.min(headroom) / 10,
 				images: cap.count(),
 				bytes: usize::MAX,
 			});
@@ -348,7 +348,10 @@ pub(super) async fn replay(
 			}
 		};
 		let cost = media::cost(&parts);
-		if cost.bytes > 0 && !limits.admit(cost) {
+		let image_history_ok = image_history
+			.as_mut()
+			.is_none_or(|cap| cost.images == 0 || cap.admit(cost));
+		if (cost.images > 0 || cost.bytes > 0) && (!image_history_ok || !limits.admit(cost)) {
 			replay.omit_through(
 				residents[eviction_start(residents.len(), index)].0.key,
 				pending,

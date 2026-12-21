@@ -197,7 +197,7 @@ async fn receipt_refusal_retries_only_accounting(#[future] database: DatabaseFix
 	let stub = Arc::new(Stub(AtomicUsize::new(0)));
 	let decision = tokio::time::timeout(
 		Duration::from_secs(10),
-		run_item_goal_judge(&fed, &scope, &candidate, goal, &snapshot, false, &|_| {
+		run_item_goal_judge(&fed, &scope, &candidate, &snapshot, false, &|_| {
 			Ok(stub.clone())
 		}),
 	)
@@ -605,7 +605,7 @@ async fn started_judge_without_receipt_holds_reconciles_and_advances_sibling(
 		.await
 		.unwrap();
 	let stub = Arc::new(Stub(AtomicUsize::new(0)));
-	let err = run_item_goal_judge(&fed, &scope, &candidate, goal, &snapshot, false, &|_| {
+	let err = run_item_goal_judge(&fed, &scope, &candidate, &snapshot, false, &|_| {
 		Ok(stub.clone())
 	})
 	.await
@@ -984,14 +984,14 @@ async fn sibling_cards_sharing_queue_and_item_reconcile_only_selected_card_after
 	let stub_a = Arc::new(Stub(AtomicUsize::new(0)));
 	let stub_b = Arc::new(Stub(AtomicUsize::new(0)));
 	assert!(
-		run_item_goal_judge(&fed, &scope, &candidate_a, goal, &snap_a, false, &|_| {
+		run_item_goal_judge(&fed, &scope, &candidate_a, &snap_a, false, &|_| {
 			Ok(stub_a.clone())
 		})
 		.await
 		.is_err()
 	);
 	assert!(
-		run_item_goal_judge(&fed, &scope, &candidate_b, goal, &snap_b, false, &|_| {
+		run_item_goal_judge(&fed, &scope, &candidate_b, &snap_b, false, &|_| {
 			Ok(stub_b.clone())
 		})
 		.await
@@ -1423,7 +1423,7 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 	let stub_a = Arc::new(ParseRetryStub(AtomicUsize::new(0)));
 	let stub_b = Arc::new(Stub(AtomicUsize::new(0)));
 	assert!(
-		run_item_goal_judge(&fed, &scope, &candidate_a, goal, &snap_a, false, &|_| {
+		run_item_goal_judge(&fed, &scope, &candidate_a, &snap_a, false, &|_| {
 			Ok(stub_a.clone())
 		})
 		.await
@@ -1435,7 +1435,7 @@ async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_
 		"card_a must have executed attempt 0 (unreadable) and parse-retry attempt 1"
 	);
 	assert!(
-		run_item_goal_judge(&fed, &scope, &candidate_b, goal, &snap_b, false, &|_| {
+		run_item_goal_judge(&fed, &scope, &candidate_b, &snap_b, false, &|_| {
 			Ok(stub_b.clone())
 		})
 		.await

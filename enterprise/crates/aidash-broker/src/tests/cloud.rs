@@ -423,13 +423,12 @@ async fn worker_distinguishes_the_broker_body_limit_and_delivers_only_the_reduce
 			audio: false,
 			selection: ModelMedia::PageImage(PageImageSelection {
 				page,
-				source_path: "book.pdf".into(),
 				source_digest: "version".into(),
 				page_image: format!("page-{page}"),
 				visual: None,
-				thread_attachment: None,
-				drive_entry: None,
-				reference_document: None,
+				origin: aidash_domain::media::PageImageOrigin::Reference {
+					path: "book.pdf".into(),
+				},
 			}),
 			unavailable: false,
 			format: None,

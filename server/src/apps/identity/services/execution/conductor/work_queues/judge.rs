@@ -549,12 +549,11 @@ async fn judge_item(
 				receipt.replay(&snapshot.fingerprint)
 			} else if let Some(judgment) = snapshot.refusal() {
 				Ok(Decision::Verdict(judgment))
-			} else if let Some(goal) = &candidate.goal {
+			} else if candidate.goal.is_some() {
 				run_item_goal_judge(
 					f,
 					scope,
 					candidate,
-					goal,
 					&snapshot,
 					nonblocking_lock,
 					&|prepared| {
@@ -1031,6 +1030,7 @@ async fn reconcile_expired_started_judge(
 		return Ok(false);
 	};
 	let tenant = stream.tenant.clone();
+	let visited = &pass.visited;
 	let expired_keys: Vec<(String, String, Uuid, u32, chrono::DateTime<Utc>)> = state
 		.runtime
 		.queues
@@ -1056,10 +1056,7 @@ async fn reconcile_expired_started_judge(
 						return None;
 					}
 					let item_task_id = rec.child_task_id?;
-					if pass
-						.visited
-						.contains(&(queue_name.clone(), item_id.clone()))
-					{
+					if visited.contains(&(queue_name.clone(), item_id.clone())) {
 						return None;
 					}
 					Some((
@@ -2076,7 +2073,7 @@ async fn run_item_goal_judge(
 	run_judge_attempts(|index| async move {
 		let mut prepared = match super::during_pass(
 			nonblocking_lock,
-			prepare_judge_call(f, scope, candidate, goal, index, snapshot, nonblocking_lock),
+			prepare_judge_call(f, scope, candidate, index, snapshot, nonblocking_lock),
 		)
 		.await
 		{

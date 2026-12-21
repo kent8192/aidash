@@ -33,9 +33,9 @@ class ControlImageTest(unittest.TestCase):
         self.assertIn('differs from the pin', self.check('amd64', self.image('x86_64', b'other'))[0])
 
     def test_a_lazy_import_of_an_unshipped_runner_module_fails(self):
-        source = 'def start():\n    from task_pod_watch import TaskPodWatch\n'
-        errors = self.check('amd64', self.image('x86_64', modules={'task_pods': source}))
-        self.assertEqual(errors, ["amd64: /opt/aidash/task_pods.py imports unshipped ['task_pod_watch']"])
+        source = 'def start():\n    from helper_transport import send\n'
+        errors = self.check('amd64', self.image('x86_64', modules={'helper_launcher': source}))
+        self.assertEqual(errors, ["amd64: /opt/aidash/helper_launcher.py imports unshipped ['helper_transport']"])
 
 
 if __name__ == '__main__':

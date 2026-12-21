@@ -16,8 +16,7 @@ from pathlib import Path
 import sys
 
 RUNNER = Path(__file__).resolve().parent.parent / 'runner'
-sys.path.insert(0, str(RUNNER))
-from gvisor_installer import TARGET_ARCHES  # noqa: E402
+TARGET_ARCHES = {'amd64': 'x86_64', 'arm64': 'aarch64'}
 
 
 def imported(source):
