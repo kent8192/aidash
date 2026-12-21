@@ -34,26 +34,34 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
-fn queue_topology_doc(_item_count: usize) -> serde_json::Value {
+fn queue_topology_doc(item_count: usize) -> serde_json::Value {
+	let items: Vec<_> = (1..=item_count)
+		.map(|i| {
+			json!({
+				"item_id": format!("item-{i}"),
+				"instruction": format!("Process item {i}")
+			})
+		})
+		.collect();
 	json!({
 		"participants": [
-			{"id": "feeder", "agent": "research@1.0.0", "why": "Submits queue items"},
 			{"id": "worker", "agent": "research@1.0.0", "why": "Runs queue items"},
 			{"id": "collector", "agent": "research@1.0.0", "why": "Collects queue outputs"}
 		],
 		"threads": [
-			{"id": "intake", "participants": ["feeder", "worker"], "writers": ["feeder"], "ask": [], "pass": [["feeder", "worker"]], "why": "Feed queue items."},
-			{"id": "exit", "participants": ["worker", "collector"], "writers": ["worker", "collector"], "ask": [], "pass": [["worker", "collector"]], "why": "Deliver outputs."}
+			{"id": "exit", "participants": ["worker", "collector"], "writers": ["worker", "collector"], "ask": [], "pass": [["worker", "collector"]], "why": "Deliver outputs."},
+			{"id": "entry", "participants": ["worker", "collector"], "writers": ["worker", "collector"], "ask": [], "pass": [["collector", "worker"]], "back": [{"pair": ["collector", "worker"], "rounds": 1}], "why": "Collector feeds queue."}
 		],
 		"load_balancing": [{
 			"queue": "ocr",
 			"members": ["worker"],
+			"source": {"items": items},
 			"completion_criteria": "All items settled",
 			"why": "PR 4 reporting test"
 		}],
-		"entry_points": ["feeder"],
+		"entry_points": ["worker"],
 		"exit_points": ["collector"],
-		"why_entry_exit": "Queue items flow from feeder through worker to collector."
+		"why_entry_exit": "Queue items flow from worker to collector."
 	})
 }
 
