@@ -82,7 +82,16 @@ impl plans::Authorization for UnusedPlanBackend {
 		_client_id: &str,
 		_refresh_token: &SecretString,
 	) -> std::result::Result<Issued, RefreshFailure> {
-		Err(RefreshFailure::Unavailable("unused".into()))
+		Err(RefreshFailure::Unavailable(unused_plan_error()))
+	}
+	async fn revoke(&self, _: &str, _: &SecretString) -> aidash_application::Result<()> {
+		Err(unused_plan_error())
+	}
+	async fn models(
+		&self,
+		_: &SecretString,
+	) -> aidash_application::Result<Vec<aidash_domain::plan_connections::PlanModel>> {
+		Err(unused_plan_error())
 	}
 }
 
