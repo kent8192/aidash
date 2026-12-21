@@ -1057,9 +1057,10 @@ pub async fn list_runs(
 async fn readable_snapshot_count(
 	access: &mut Access,
 	drive: &drive_repo::Drive,
-	tenant: &str,
+	grant: &drive_repo::Grant,
 	query: &mut reinhardt::query::SelectStatement,
-) -> Result<usize> {
+) -> Result<(usize, String)> {
+	let tenant = &grant.tenant;
 	let versions = Query::select()
 		.column(Alias::new("added_in_version"))
 		.from_subquery(query.clone(), Alias::new("snapshot"))
@@ -1077,8 +1078,12 @@ async fn readable_snapshot_count(
 	.fetch_all(&mut **access.tx)
 	.await?;
 	let mut denied = Vec::<i64>::new();
+	let mut visible = BTreeMap::<i64, Uuid>::new();
 	for row in producers {
-		if !access.run_reads_visible(row.try_get("run_id")?).await? {
+		let run: Uuid = row.try_get("run_id")?;
+		if access.run_reads_visible(run).await? {
+			visible.insert(row.try_get("version")?, run);
+		} else {
 			denied.push(row.try_get("version")?);
 		}
 	}
@@ -1093,7 +1098,33 @@ async fn readable_snapshot_count(
 	)
 	.scalar_one(&mut **access.tx)
 	.await?;
-	usize::try_from(count).map_err(|_| Error::Invalid("invalid Drive count".into()))
+	// Equal counts need not represent the same publishers or private paths.
+	// Keep one immutable snapshot dependency, independent of page size.
+	let private = Query::select()
+		.column(Alias::new("id"))
+		.from_subquery(query.clone(), Alias::new("readable_paths"))
+		.and_where(Expr::col("path").like("private/%"))
+		.to_owned();
+	let has_private: bool = native::query_scalar(
+		&Query::select()
+			.expr(Expr::exists(private))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_one(&mut **access.tx)
+	.await?;
+	let private_scope = has_private.then(|| {
+		if grant.administrator {
+			json!({"admin":true})
+		} else {
+			json!({"person":grant.person})
+		}
+	});
+	let visibility =
+		aidash_domain::registry::rules::digest(&json!([count, visible, private_scope]));
+	Ok((
+		usize::try_from(count).map_err(|_| Error::Invalid("invalid Drive count".into()))?,
+		visibility,
+	))
 }
 
 /// Lists Drive file metadata and versions across readable in-scope local Nodes (`aidash:drive`).
@@ -1166,13 +1197,38 @@ pub async fn list_drive(
 						Err(err) => return Err(err),
 					};
 					drive_repo::readable(&mut query, &grant);
+					let (count, visibility) =
+						readable_snapshot_count(access, &drive, &grant, &mut query).await?;
+					if let Some(run_id) = caller_run_id {
+						record_source(
+							access.tx.as_mut(),
+							&tenant,
+							run_id,
+							Some(&drive.node),
+							"drive",
+							AppSource::DriveSnapshot {
+								id: drive.id,
+								version: target_version,
+								visibility,
+							},
+						)
+						.await?;
+					}
 					let (mut offset, mut remaining) = if direct {
-						if let Some(path) = path {
+						let count = if let Some(path) = path {
 							query.and_where(Expr::col("path").eq(path.to_owned()));
-						}
+							let found: bool = native::query_scalar(
+								&Query::select()
+									.expr(Expr::exists(query.clone()))
+									.to_string(PostgresQueryBuilder),
+							)
+							.scalar_one(&mut **access.tx)
+							.await?;
+							usize::from(found)
+						} else {
+							count
+						};
 						let offset = start.saturating_sub(file_total);
-						let count =
-							readable_snapshot_count(access, &drive, &tenant, &mut query).await?;
 						file_total += count;
 						(
 							offset as u64,
@@ -1186,7 +1242,6 @@ pub async fn list_drive(
 					query
 						.order_by(Alias::new("path"), path_order.unwrap_or(Order::Asc))
 						.order_by(Alias::new("id"), Order::Asc);
-					let mut visible_versions: BTreeMap<i64, bool> = BTreeMap::new();
 					while remaining > 0 {
 						query
 							.limit(remaining.min(HISTORY_BATCH) as u64)
@@ -1197,21 +1252,6 @@ pub async fn list_drive(
 						let count = entries.len();
 						for entry in entries {
 							let added = entry.file.added_in_version;
-							let visible = match visible_versions.get(&added).copied() {
-								Some(v) => v,
-								None => {
-									let v = drive_repo::producer_readable(
-										access, &tenant, drive.id, added,
-									)
-									.await?;
-									visible_versions.insert(added, v);
-									v
-								}
-							};
-							if !visible {
-								continue;
-							}
-
 							let encoded_path = percent_encode_query(&entry.file.path);
 							file_items.push(AidashDriveFileItem {
 								id: entry.id,
@@ -3306,6 +3346,31 @@ pub(super) async fn sources_visible(
 					return Ok(false);
 				};
 				if !duty_visible(access, &duty, nodes).await? {
+					return Ok(false);
+				}
+			}
+			AppSource::DriveSnapshot {
+				id,
+				version,
+				visibility,
+			} => {
+				let Some(name) = node else {
+					return Ok(false);
+				};
+				let (drive, grant) =
+					match drive_repo::drive(access, &NodeName::parse(&name)?, false).await {
+						Ok(pair) => pair,
+						Err(Error::Forbidden | Error::NotFound(_)) => return Ok(false),
+						Err(error) => return Err(error),
+					};
+				if drive.id != id || version > drive.head {
+					return Ok(false);
+				}
+				let mut query = drive_repo::snapshot(&drive, &tenant, version)?;
+				drive_repo::readable(&mut query, &grant);
+				let (_, current) =
+					Box::pin(readable_snapshot_count(access, &drive, &grant, &mut query)).await?;
+				if current != visibility {
 					return Ok(false);
 				}
 			}

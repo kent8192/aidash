@@ -821,6 +821,13 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	sqlx::query("INSERT INTO drive_entries (id,tenant,drive_id,path,digest,size,media_type,added_in_version,indexed)
 		SELECT gen_random_uuid(),tenant,drive_id,'z-'||lpad(n::text,3,'0'),digest,size,media_type,n,false FROM drive_entries CROSS JOIN generate_series(2,201) n WHERE id=$1")
 	.bind(drive_entry_id).execute(env.driver()).await.unwrap();
+	// This producer contributes to total without appearing on either page.
+	sqlx::query("UPDATE drive_versions SET run_id=$1 WHERE drive_id=$2 AND version=50")
+		.bind(run_alpha.id)
+		.bind(drive_id)
+		.execute(env.driver())
+		.await
+		.unwrap();
 	for (offset, path, version) in [(0, "secret.txt", 201), (1, "z-002", 200)] {
 		let (status, page)=graphql_token(&env,&run_token,
 			r#"query($n:String!,$start:Int!){ drive(node:$n,limit:1,offset:$start){files{path} versions{version} total} }"#,
@@ -837,7 +844,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 				run_beta.id
 			),
 			format!(
-				"SELECT count(*) FROM app_run_reads WHERE run_id='{}' AND kind='drive' AND source<>'\"node\"'",
+				"SELECT count(*) FROM app_run_reads WHERE run_id='{}' AND kind='drive' AND source LIKE '%drive_version%'",
 				run_beta.id
 			),
 		] {
@@ -863,6 +870,32 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	assert_eq!(before_beta["outputs"].as_array().unwrap().len(), 1);
 	assert_eq!(before_beta["outputsHidden"], false);
 
+	// Withdraw only the off-page publisher's dependency. Both Nodes and
+	// both page rows remain readable, but the previous total is no longer safe.
+	let dependency = Uuid::now_v7();
+	sqlx::query("INSERT INTO app_run_reads(id,tenant,run_id,node,kind,source,created_at) VALUES ($1,$2,$3,$4,'settings',$5,now())")
+	.bind(dependency).bind(tenant).bind(run_alpha.id).bind(&alpha)
+	.bind(serde_json::to_string(&super::aidash_audit::AppSource::Viewer("alice".into())).unwrap())
+	.execute(env.driver()).await.unwrap();
+	let reduced=env.graphql(&bob,r#"query($n:String!){drive(node:$n,limit:1){total files{path} versions{version}} runs{items{id}}}"#,json!({"n":beta})).await;
+	assert_eq!(
+		reduced["data"]["drive"],
+		json!({"total":200,"files":[{"path":"secret.txt"}],"versions":[{"version":201}]}),
+		"{reduced}"
+	);
+	assert!(
+		reduced["data"]["runs"]["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.all(|r| r["id"] != run_beta.id.to_string()),
+		"{reduced}"
+	);
+	sqlx::query("DELETE FROM app_run_reads WHERE id=$1")
+		.bind(dependency)
+		.execute(env.driver())
+		.await
+		.unwrap();
 	seed_drive_file(&env, tenant, &alpha, "report.txt", b"report", &alice).await;
 
 	// Revoke `bob`'s access to `alpha` while keeping `beta` readable.

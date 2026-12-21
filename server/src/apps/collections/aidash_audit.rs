@@ -89,11 +89,22 @@ pub(super) enum AppSource {
 	Node,
 	NodeAdminister,
 	Viewer(String),
-	Decision { id: Uuid, kind: String },
+	Decision {
+		id: Uuid,
+		kind: String,
+	},
 	Budget(Uuid),
 	Duty(Uuid),
 	DriveVersion(Uuid),
-	Agent { id: String, version: String },
+	DriveSnapshot {
+		id: Uuid,
+		version: i64,
+		visibility: String,
+	},
+	Agent {
+		id: String,
+		version: String,
+	},
 }
 
 pub(super) async fn record_source(
