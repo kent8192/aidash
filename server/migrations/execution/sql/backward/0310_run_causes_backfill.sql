@@ -21,7 +21,10 @@ WITH notes AS (
 UPDATE task_executions r SET error = concat_ws(' ', nullif(r.error, ''), (
     SELECT string_agg(note, ' ' ORDER BY position) FROM notes n
     WHERE (n.tenant, n.id) = (r.tenant, r.id) AND strpos(COALESCE(r.error, ''), note) = 0
-)) WHERE r.causes ? 'unrecorded_calls';
+)) WHERE r.causes ? 'unrecorded_calls'
+    -- Legacy resume queries compare the whole marker. The durable warning
+    -- stays in invocations (UNRECORDED and not replay_safe) for these Runs.
+    AND NOT (r.control = 'PAUSED' AND r.error IS NOT NULL);
 -- `error` is back; so is the partial index of Runs paused for an identity
 -- check (execution/0003, renamed by 0150).
 CREATE INDEX dashboard_status_waiting_task_executions ON public.task_executions (id)
