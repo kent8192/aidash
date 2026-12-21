@@ -543,6 +543,15 @@ async fn outside_tx_consumer_verification_clears_pilot_mismatch_taints_and_unver
 #[tokio::test]
 async fn waive_pilot_gate_binds_to_config_generation(#[future] database: DatabaseFixture) {
 	let database = database.await;
+	// Run on a 16 MiB stack to avoid debug-mode stack overflow in nested async waiver futures.
+	std::thread::Builder::new()
+		.stack_size(16 * 1024 * 1024)
+		.spawn(move || {
+			tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap()
+				.block_on(async move {
 	let env = FixtureEnv::new(&database, "pilot-waive").await;
 	let (f, card_thread, _root_task, _deliverable_id, _digest, config_gen, _delivery_id) =
 		seed_pilot_card(&env, b"data", 15).await;
@@ -581,6 +590,11 @@ async fn waive_pilot_gate_binds_to_config_generation(#[future] database: Databas
 		PilotVerificationOutcome::ExplicitWaiver { config_generation, .. } if config_generation == config_gen
 	));
 	access.finish(Ok::<(), Error>(())).await.unwrap();
+				});
+		})
+		.unwrap()
+		.join()
+		.unwrap();
 }
 
 #[rstest]
