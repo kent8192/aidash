@@ -111,6 +111,8 @@ const IN_DEPLOYMENT_SCOPE: &[&str] = &[
 	"execution.0113_content_object_references forward",
 	"execution.0310_run_causes backward",
 	"execution.0310_run_causes forward",
+	"execution.0311_run_leases backward",
+	"execution.0311_run_leases forward",
 	"federation.0033_retire_artifact_reads forward",
 	"federation.0034_completion_settlement_v2 forward",
 	"identity.0067_scratch_member_policy forward",
