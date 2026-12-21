@@ -5242,6 +5242,19 @@ fn told_tasks(run: &Run) -> std::collections::BTreeSet<Uuid> {
 		.collect()
 }
 
+/// Replay the original response after a Card Writer reloads the worker's
+/// checkpoint. The Completion Message may include additional outcome text.
+pub fn record_final_turn(run: &mut Run) -> Result<()> {
+	if let Ok(tool) = run.state.tool()
+		&& tool.finalizing
+		&& tool.response.tool_calls.is_empty()
+	{
+		let text = tool.response.text.clone();
+		record_model_turn(run, &text, &[])?;
+	}
+	Ok(())
+}
+
 /// Open the Model Turn of a response, with the text it may keep and its
 /// calls, once per response epoch however often this boundary is re-entered.
 fn record_model_turn(

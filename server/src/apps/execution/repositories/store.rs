@@ -6802,9 +6802,6 @@ mod lease_races;
 #[cfg(test)]
 #[path = "../tests/inbox_races.rs"]
 mod inbox_races;
-#[cfg(test)]
-#[path = "../tests/settle_writer.rs"]
-mod settle_writer;
 
 #[cfg(test)]
 #[path = "../tests/store_tool_parallelism.rs"]

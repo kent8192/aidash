@@ -1,7 +1,8 @@
 //! #1847, ADR 0222: the Card Writer settles a Settle Request that a previous
 //! process left behind, and gives up on one that keeps failing.
 use super::Store;
-use super::targeted_leases::run_fixtures::run;
+#[path = "run_fixtures.rs"]
+mod run_fixtures;
 use crate::apps::execution::models::{Run as Record, SettleRequest};
 use crate::apps::execution::repositories::settle;
 use crate::apps::execution::tests::native_database::{DatabaseFixture, database};
@@ -10,6 +11,7 @@ use aidash_domain::nodes::DeploymentId;
 use aidash_domain::{NewTask, Task, TaskStatus, Thread, deliverable::Completion};
 use reinhardt::db::orm::{Json, Model as _};
 use reinhardt::query::{Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder};
+use run_fixtures::run;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -366,4 +368,114 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 		.await
 		.unwrap();
 	assert_eq!(left, 0);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database: DatabaseFixture) {
+	let waiting = Waiting::new(database).await;
+	let card = waiting.thread.id;
+	let first = &waiting.store;
+	let scope = &waiting.scope;
+	let pool = first.pool.fixture_driver();
+	let mut holder = pool.begin().await.unwrap();
+	sqlx::query("SELECT id FROM task_executions WHERE id = $1 FOR NO KEY UPDATE")
+		.bind(waiting.run)
+		.fetch_one(&mut *holder)
+		.await
+		.unwrap();
+
+	let mut selected = None;
+	let result = crate::database::sweep::bounded(
+		crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&first.pool,
+			scope,
+			async |tx| settle::step(first, tx, card, &mut selected).await,
+		),
+	)
+	.await;
+	let error = result
+		.err()
+		.expect("the recovery pass yields the locked Run");
+	assert!(settle::retryable(&error));
+	let attempt = selected.unwrap();
+	assert_eq!(attempt.run, waiting.run);
+	holder.rollback().await.unwrap();
+
+	let peer = store(&waiting._database).await;
+	assert_eq!(settle::drain(&peer, scope, card).await, [card]);
+	let task = running(first, scope, card, None).await;
+	let completion = Completion::new(task.id, "next", "next reader".into(), None);
+	let next = leave_request(
+		&waiting._database,
+		card,
+		&task,
+		&completion,
+		json!({"current_wait":{"kind":"settle","detail":"Settling"}}),
+	)
+	.await;
+	for transient in [true, false] {
+		assert!(
+			!settle::failed(first, scope, card, attempt, &error, transient)
+				.await
+				.unwrap()
+		);
+	}
+	let untouched: bool = sqlx::query_scalar("SELECT attempts = 0 AND failures = 0 AND failed_at IS NULL AND last_error IS NULL FROM settle_requests WHERE run_id = $1")
+		.bind(next).fetch_one(pool).await.unwrap();
+	assert!(untouched);
+	assert_eq!(settle::drain(first, scope, card).await, [card]);
+	assert!(settle::drain(&peer, scope, card).await.is_empty());
+	let count: i64 = sqlx::query_scalar(
+		"SELECT count(*) FROM events WHERE data->>'run_id' = $1::text AND kind = 'execution.completed'",
+	)
+	.bind(next)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	assert_eq!(count, 1);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pause_before_give_up_withdraws_authority(#[future(awt)] database: DatabaseFixture) {
+	let waiting = Waiting::new(database).await;
+	let card = waiting.thread.id;
+	let pool = waiting.store.pool.fixture_driver();
+	let created_at = sqlx::query_scalar(
+		"UPDATE settle_requests SET failures = 3 WHERE run_id = $1 RETURNING created_at",
+	)
+	.bind(waiting.run)
+	.fetch_one(pool)
+	.await
+	.unwrap();
+	sqlx::query("UPDATE task_executions SET control = 'PAUSED', control_revision = control_revision + 1 WHERE id = $1")
+		.bind(waiting.run).execute(pool).await.unwrap();
+	settle::give_up(
+		&waiting.store,
+		&waiting.scope,
+		card,
+		settle::Attempt {
+			run: waiting.run,
+			created_at,
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		waiting
+			.store
+			.task(&waiting.scope, waiting.task.id)
+			.await
+			.unwrap()
+			.status,
+		TaskStatus::Running
+	);
+	assert!(waiting.scalar::<bool>("SELECT control = 'PAUSED' AND causes->'current_wait' IS NULL AND phase NOT IN ('FAILED','CANCELLED','COMPLETED') FROM task_executions WHERE id = $1").await);
+	assert_eq!(
+		waiting
+			.scalar::<i64>("SELECT count(*) FROM settle_requests WHERE run_id = $1")
+			.await,
+		0
+	);
 }
