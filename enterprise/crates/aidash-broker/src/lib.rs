@@ -866,31 +866,35 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 	> = Box::pin(async_stream::try_stream! {
 		let mut stream = upstream.bytes_stream(); let mut total = 0usize; let mut pending = Vec::new();
 		let mut completed = true;
-		// A line longer than ERROR_LIMIT is relayed unchanged without inspection.
-		let mut passthrough = false;
-		loop {
+		// Start of the current line inside the buffered SSE event.
+		let mut line_start = 0usize;
+		'relay: loop {
 			let next = match tokio::time::timeout_at(deadline, stream.next()).await { Ok(v) => v, Err(_) => { completed = false; break; } };
 			let Some(chunk) = next else { break; };
 			let chunk = match chunk { Ok(c) => c, Err(_) => { completed = false; break; } };
 			total = total.saturating_add(chunk.len()); if total > limit { completed = false; break; }
 			if sse {
-				// Keep at most one bounded SSE line; streamed bodies never accumulate.
-				// Complete lines are relayed as they end, after a failure event is
-				// rewritten (ADR 0227).
+				// Buffer one SSE event and relay it when its blank line arrives,
+				// after a failure event is rewritten (ADR 0227 § 3). The response
+				// `limit` bounds the buffer: an event cut off by it, or one whose
+				// data is not JSON, is replaced by a safe uncertain failure.
 				let mut out = Vec::with_capacity(chunk.len());
 				for byte in &chunk {
-					if passthrough {
-						out.push(*byte);
-						passthrough = *byte != b'\n';
-						continue;
-					}
 					pending.push(*byte);
 					if *byte == b'\n' {
-						relay_sse_line(&pending, &mut out, &mut guard.entry.usage);
-						pending.clear();
-					} else if pending.len() > ERROR_LIMIT {
-						out.append(&mut pending);
-						passthrough = true;
+						if matches!(&pending[line_start..], b"\n" | b"\r\n") {
+							let relayed = relay_sse_event(&pending, &mut out, &mut guard.entry.usage);
+							pending.clear();
+							line_start = 0;
+							if !relayed {
+								out.extend_from_slice(UNCERTAIN_SSE_FAILURE);
+								yield Bytes::from(out);
+								completed = false;
+								break 'relay;
+							}
+						} else {
+							line_start = pending.len();
+						}
 					}
 				}
 				if !out.is_empty() { yield Bytes::from(out); }
@@ -898,7 +902,10 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		}
 		if sse && !pending.is_empty() {
 			let mut out = Vec::with_capacity(pending.len());
-			relay_sse_line(&pending, &mut out, &mut guard.entry.usage);
+			if !relay_sse_event(&pending, &mut out, &mut guard.entry.usage) {
+				out.extend_from_slice(UNCERTAIN_SSE_FAILURE);
+				completed = false;
+			}
 			yield Bytes::from(out);
 		}
 		if !sse && let Ok(value) = serde_json::from_slice::<Value>(&pending) { guard.entry.usage = usage(&value); }
@@ -920,27 +927,93 @@ async fn relay(State(broker): State<Arc<Broker>>, request: Request) -> Response 
 		.unwrap()
 }
 
-/// Relay one SSE line, recording usage and rewriting a provider failure event.
-fn relay_sse_line(line: &[u8], out: &mut Vec<u8>, recorded: &mut Option<Value>) {
-	let end = line
-		.iter()
-		.rposition(|byte| !matches!(byte, b'\r' | b'\n'))
-		.map_or(0, |last| last + 1);
-	let (content, newline) = line.split_at(end);
-	if let Some(data) = content.strip_prefix(b"data:")
-		&& let Ok(value) = serde_json::from_slice::<Value>(data)
-	{
-		if let Some(u) = usage(&value) {
-			*recorded = Some(u);
-		}
-		if let Some(safe) = sanitized_failure(&value) {
-			out.extend_from_slice(b"data: ");
-			out.extend_from_slice(safe.to_string().as_bytes());
-			out.extend_from_slice(newline);
-			return;
+/// The failure relayed in place of an SSE event the Broker could not inspect:
+/// malformed, or cut off by the response limit. Its 502 code reads as an
+/// unavailable provider, never as a proven input-size refusal.
+const UNCERTAIN_SSE_FAILURE: &[u8] =
+	b"data: {\"type\":\"error\",\"error\":{\"code\":502,\"message\":\"upstream rejected the request\"}}\n\n";
+
+/// Relay one complete SSE event, recording usage and rewriting a provider
+/// failure. Returns `false` when the event carries data that is not JSON
+/// (including an event cut off by the response limit), so
+/// the caller replaces it with [`UNCERTAIN_SSE_FAILURE`].
+///
+/// `data:` lines are joined with `\n` as the SSE specification dispatches
+/// them. Comment lines are relayed empty, keeping the stream alive without
+/// provider text, and other fields only when their value is a short token.
+fn relay_sse_event(event: &[u8], out: &mut Vec<u8>, recorded: &mut Option<Value>) -> bool {
+	fn field(line: &[u8]) -> (&[u8], &[u8], &[u8]) {
+		let end = line
+			.iter()
+			.rposition(|byte| !matches!(byte, b'\r' | b'\n'))
+			.map_or(0, |last| last + 1);
+		let (content, newline) = line.split_at(end);
+		match content.iter().position(|byte| *byte == b':') {
+			Some(colon) => {
+				let value = &content[colon + 1..];
+				(
+					&content[..colon],
+					value.strip_prefix(b" ").unwrap_or(value),
+					newline,
+				)
+			}
+			None => (content, &[][..], newline),
 		}
 	}
-	out.extend_from_slice(line);
+	let mut data: Option<Vec<u8>> = None;
+	for line in event.split_inclusive(|byte| *byte == b'\n') {
+		let (name, value, _) = field(line);
+		if name == b"data" {
+			match data.as_mut() {
+				Some(joined) => {
+					joined.push(b'\n');
+					joined.extend_from_slice(value);
+				}
+				None => data = Some(value.to_vec()),
+			}
+		}
+	}
+	let safe = match data.as_deref() {
+		None | Some(b"[DONE]") => None,
+		Some(data) => {
+			let Ok(value) = serde_json::from_slice::<Value>(data) else {
+				return false;
+			};
+			if let Some(u) = usage(&value) {
+				*recorded = Some(u);
+			}
+			sanitized_failure(&value)
+		}
+	};
+	let mut wrote_data = false;
+	for line in event.split_inclusive(|byte| *byte == b'\n') {
+		let (name, value, newline) = field(line);
+		if name.is_empty() {
+			// A comment, or the blank line that ends the event.
+			if !value.is_empty() || line.first() == Some(&b':') {
+				out.push(b':');
+			}
+			out.extend_from_slice(newline);
+		} else if name == b"data" {
+			match &safe {
+				None => out.extend_from_slice(line),
+				Some(safe) if !wrote_data => {
+					out.extend_from_slice(b"data: ");
+					out.extend_from_slice(safe.to_string().as_bytes());
+					out.extend_from_slice(newline);
+					wrote_data = true;
+				}
+				Some(_) => {}
+			}
+		} else if value.len() <= 128
+			&& value
+				.iter()
+				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+		{
+			out.extend_from_slice(line);
+		}
+	}
+	true
 }
 
 /// A provider failure on an open stream (a Chat `error` chunk, or a Responses
