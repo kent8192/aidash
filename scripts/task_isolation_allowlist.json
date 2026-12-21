@@ -4651,6 +4651,14 @@
       "reason": "Provisional #1928 coordinator root until maintenance callers thread &mut OutsideTx."
     },
     {
+      "path": "server/src/database/provider_io.rs",
+      "site": "spawn_blob_io",
+      "kind": "independent-root",
+      "count": 1,
+      "stage": "ADR 0239 Final Enforcement / #2015 PR 8",
+      "reason": "ADR 0239 fenced blob I/O lends the child's own &mut OutsideTx to FencedBlobs and staging transactions at edges that do not yet receive a token (blob_io, blob_io_beside_siblings); removed once ADR 0239 §1d threads OutsideTx through every caller."
+    },
+    {
       "path": "server/src/database/scope.rs",
       "site": "begin_fixture_deployment",
       "kind": "tx-owner",

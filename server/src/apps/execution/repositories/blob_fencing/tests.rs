@@ -1,0 +1,1162 @@
+//! Collection and staging against a real database: markers fence
+//! publication, a delayed delete never reaches a newer generation, an
+//! uncertain delete is reconciled once, reservations converge and expire,
+//! Tenants never share fences, and quota refusals stay recoverable.
+use super::{
+	DELETING,
+	deletion::{self, Collection, Marked},
+	staging::{self, OwnerTable, Planned, Purpose, Reservations, StagingError, SurvivingOwner},
+};
+use crate::{
+	apps::execution::{
+		capabilities::services::core::Runtime,
+		repositories::capability_objects::digest as hash_of,
+		test_database::{DatabaseFixture, database},
+	},
+	database::{native, provider_io::blob_io},
+	store::Store,
+};
+use aidash_application::{
+	ports::blob_store::{
+		BlobReader, BlobSource, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration,
+		memory::MemoryBlobStore,
+	},
+	tenancy::{DeploymentScopeReason, TenancyScope},
+};
+use aidash_domain::{capabilities::Digest, nodes::DeploymentId};
+use reinhardt::query::{
+	Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+};
+use std::{
+	collections::HashMap,
+	num::NonZeroUsize,
+	ops::Range,
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicUsize, Ordering},
+	},
+	time::Duration,
+};
+use tokio::{sync::Notify, time::timeout};
+use uuid::Uuid;
+
+const WAIT: Duration = Duration::from_secs(10);
+const MAINTENANCE: TenancyScope =
+	TenancyScope::Deployment(DeploymentScopeReason::CapabilityMaintenance);
+
+/// Holds one physical delete until released.
+#[derive(Default)]
+struct Gate {
+	entered: Notify,
+	release: Notify,
+}
+
+/// An in-memory store whose generation deletes can be held or failed.
+#[derive(Default)]
+struct FaultyBlobs {
+	inner: MemoryBlobStore,
+	failing_deletes: AtomicUsize,
+	gate: Mutex<Option<Arc<Gate>>>,
+}
+
+impl FaultyBlobs {
+	fn hold_next_delete(&self) -> Arc<Gate> {
+		let gate = Arc::new(Gate::default());
+		*self.gate.lock().unwrap() = Some(gate.clone());
+		gate
+	}
+
+	fn fail_next_delete(&self) {
+		self.failing_deletes.store(1, Ordering::SeqCst);
+	}
+}
+
+#[async_trait::async_trait]
+impl BlobStore for FaultyBlobs {
+	async fn put_if_absent(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		input: BlobReader,
+	) -> aidash_application::Result<PutResult> {
+		self.inner.put_if_absent(tenant, digest, size, input).await
+	}
+
+	async fn get(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		range: Option<Range<u64>>,
+	) -> aidash_application::Result<Option<BlobReader>> {
+		self.inner.get(tenant, digest, range).await
+	}
+
+	async fn exists(&self, tenant: &str, digest: Digest) -> aidash_application::Result<bool> {
+		self.inner.exists(tenant, digest).await
+	}
+
+	async fn delete(&self, tenant: &str, digest: Digest) -> aidash_application::Result<()> {
+		self.inner.delete(tenant, digest).await
+	}
+
+	async fn delete_tenant(&self, tenant: &str) -> aidash_application::Result<()> {
+		self.inner.delete_tenant(tenant).await
+	}
+
+	async fn put_if_absent_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		generation: Option<StorageGeneration>,
+		input: BlobReader,
+	) -> aidash_application::Result<PutResult> {
+		self.inner
+			.put_if_absent_at(io, tenant, digest, size, generation, input)
+			.await
+	}
+
+	async fn get_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: Option<StorageGeneration>,
+		range: Option<Range<u64>>,
+	) -> aidash_application::Result<Option<BlobReader>> {
+		self.inner
+			.get_at(io, tenant, digest, generation, range)
+			.await
+	}
+
+	async fn exists_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: Option<StorageGeneration>,
+	) -> aidash_application::Result<bool> {
+		self.inner.exists_at(io, tenant, digest, generation).await
+	}
+
+	async fn delete_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: Option<StorageGeneration>,
+	) -> aidash_application::Result<()> {
+		let gate = self.gate.lock().unwrap().take();
+		if let Some(gate) = gate {
+			gate.entered.notify_one();
+			gate.release.notified().await;
+		}
+		if self
+			.failing_deletes
+			.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+				left.checked_sub(1)
+			})
+			.is_ok()
+		{
+			return Err(aidash_application::Error::Conflict(
+				"the object store did not confirm the delete".into(),
+			));
+		}
+		self.inner.delete_at(io, tenant, digest, generation).await
+	}
+
+	async fn stage_stream_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		input: BlobReader,
+	) -> aidash_application::Result<StagedBlob> {
+		self.inner.stage_stream_at(io, tenant, input).await
+	}
+
+	async fn publish_staged_at(
+		&self,
+		io: OutsideIo<'_>,
+		staged: StagedBlob,
+		generation: StorageGeneration,
+	) -> aidash_application::Result<PutResult> {
+		self.inner.publish_staged_at(io, staged, generation).await
+	}
+
+	async fn abort_staged_at(
+		&self,
+		io: OutsideIo<'_>,
+		staged: StagedBlob,
+	) -> aidash_application::Result<()> {
+		self.inner.abort_staged_at(io, staged).await
+	}
+}
+
+/// The bytes a staging upload reads.
+struct Bytes(HashMap<Digest, Vec<u8>>);
+
+#[async_trait::async_trait]
+impl BlobSource for Bytes {
+	async fn open(&self, digest: Digest, _size: u64) -> aidash_application::Result<BlobReader> {
+		let bytes = self
+			.0
+			.get(&digest)
+			.cloned()
+			.ok_or_else(|| aidash_application::Error::NotFound(digest.to_string()))?;
+		Ok(Box::pin(std::io::Cursor::new(bytes)))
+	}
+}
+
+struct Rig {
+	store: Store,
+	blobs: Arc<FaultyBlobs>,
+	_root: tempfile::TempDir,
+}
+
+async fn rig(db: &DatabaseFixture, tenants: &[&str]) -> Rig {
+	for tenant in tenants {
+		db.tenant(tenant).await;
+	}
+	let mut store = Store::from_pool(
+		db.connection.clone().into_postgres().unwrap(),
+		DeploymentId::parse("aidash://blob-fencing").unwrap(),
+	)
+	.await
+	.unwrap();
+	let root = tempfile::tempdir().unwrap();
+	let mut profile = (*store.capabilities.0).clone();
+	profile.storage = root.path().to_owned();
+	let blobs = Arc::new(FaultyBlobs::default());
+	store.capabilities = Runtime::new(profile)
+		.unwrap()
+		.with_blob_store(blobs.clone());
+	Rig {
+		store,
+		blobs,
+		_root: root,
+	}
+}
+
+fn digest(bytes: &[u8]) -> Digest {
+	hash_of(bytes).parse().unwrap()
+}
+
+fn scope(tenant: &str) -> TenancyScope {
+	TenancyScope::tenant(tenant).unwrap()
+}
+
+impl Rig {
+	fn dyn_blobs(&self) -> Arc<dyn BlobStore> {
+		self.blobs.clone()
+	}
+
+	/// Step 1 on its own task root, which lends the token.
+	async fn reserve_with(
+		&self,
+		tenant: &str,
+		purpose: Purpose,
+		owner: Uuid,
+		bytes: &[u8],
+		surviving: &HashMap<Digest, SurvivingOwner>,
+	) -> Result<Reservations, StagingError> {
+		self.reserve_planned(tenant, purpose, owner, &[bytes], surviving)
+			.await
+	}
+
+	async fn reserve_planned(
+		&self,
+		tenant: &str,
+		purpose: Purpose,
+		owner: Uuid,
+		payloads: &[&[u8]],
+		surviving: &HashMap<Digest, SurvivingOwner>,
+	) -> Result<Reservations, StagingError> {
+		let runtime = self.store.capabilities.clone();
+		let pool = self.store.pool.clone();
+		let tenant = tenant.to_owned();
+		let planned: Vec<Planned> = payloads
+			.iter()
+			.map(|bytes| Planned {
+				digest: digest(bytes),
+				size: bytes.len() as u64,
+			})
+			.collect();
+		let surviving = surviving.clone();
+		blob_io(move |outside| {
+			Box::pin(async move {
+				staging::reserve(
+					&runtime, &pool, outside, &tenant, purpose, owner, &planned, &surviving,
+				)
+				.await
+			})
+		})
+		.await
+	}
+
+	async fn renew(&self, reservations: &Reservations) -> Result<(), StagingError> {
+		let pool = self.store.pool.clone();
+		let reservations = reservations.clone();
+		blob_io(move |outside| {
+			Box::pin(async move { staging::renew(&pool, outside, &reservations).await })
+		})
+		.await
+	}
+
+	async fn abandon(&self, reservations: &Reservations) {
+		let pool = self.store.pool.clone();
+		let reservations = reservations.clone();
+		blob_io(move |outside| {
+			Box::pin(async move { staging::abandon(&pool, outside, &reservations).await })
+		})
+		.await
+		.unwrap();
+	}
+
+	async fn reserve(
+		&self,
+		tenant: &str,
+		purpose: Purpose,
+		bytes: &[u8],
+	) -> Result<Reservations, StagingError> {
+		self.reserve_with(tenant, purpose, Uuid::new_v4(), bytes, &HashMap::new())
+			.await
+	}
+
+	/// Step 2 on its own task root, as a writer without a token would.
+	async fn upload(&self, reservations: Reservations, bytes: &[u8]) -> Reservations {
+		self.upload_all(reservations, &[bytes]).await
+	}
+
+	/// Step 2 for several digests, at most four uploads at once.
+	async fn upload_all(&self, mut reservations: Reservations, payloads: &[&[u8]]) -> Reservations {
+		let blobs = self.dyn_blobs();
+		let source: Arc<dyn BlobSource> = Arc::new(Bytes(
+			payloads
+				.iter()
+				.map(|bytes| (digest(bytes), bytes.to_vec()))
+				.collect(),
+		));
+		let (reservations, result) = blob_io(move |outside| {
+			Box::pin(async move {
+				let result = staging::upload(
+					blobs,
+					outside,
+					&mut reservations,
+					source,
+					NonZeroUsize::new(4).unwrap(),
+				)
+				.await;
+				(reservations, result)
+			})
+		})
+		.await;
+		result.unwrap();
+		reservations
+	}
+
+	async fn promote(
+		&self,
+		reservations: &Reservations,
+	) -> Result<staging::Promoted, StagingError> {
+		let mut tx = self
+			.store
+			.pool
+			.begin(&scope(reservations.tenant()))
+			.await
+			.unwrap();
+		match staging::promote(&mut tx, reservations).await {
+			Ok(promoted) => {
+				tx.commit().await.unwrap();
+				Ok(promoted)
+			}
+			Err(error) => {
+				tx.rollback().await.unwrap();
+				Err(error)
+			}
+		}
+	}
+
+	/// Reserve, upload and promote `bytes`; returns the catalogued generation.
+	async fn publish(&self, tenant: &str, bytes: &[u8]) -> StorageGeneration {
+		let reserved = self
+			.reserve(tenant, Purpose::Snapshot, bytes)
+			.await
+			.unwrap();
+		let uploaded = self.upload(reserved, bytes).await;
+		let promoted = self.promote(&uploaded).await.unwrap();
+		assert_eq!(promoted.catalogued, vec![digest(bytes)]);
+		self.catalogued(tenant, digest(bytes))
+			.await
+			.flatten()
+			.expect("a staged publication is catalogued at a generation")
+	}
+
+	/// Publish through the legacy object path; returns the object's id.
+	async fn legacy_publish(&self, tenant: &str, bytes: &[u8]) -> crate::Result<Uuid> {
+		let mut tx = self.store.control_pool.begin(&scope(tenant)).await.unwrap();
+		let mut pending = self
+			.store
+			.capabilities
+			.begin_object_for(
+				&mut tx,
+				tenant,
+				None,
+				"thread_attachment",
+				bytes.len() as u64,
+				false,
+			)
+			.await?;
+		pending.write_block(bytes).await?;
+		let (id, _) = match pending
+			.finish_for(&mut tx, tenant, Some(&hash_of(bytes)))
+			.await
+		{
+			Ok(published) => published,
+			Err(error) => {
+				tx.rollback().await.unwrap();
+				return Err(error);
+			}
+		};
+		tx.commit().await.unwrap();
+		// Dropping the pending object releases its `object` reservation on a
+		// background task; wait so later assertions see settled rows.
+		self.legacy_reservations_settle(tenant).await;
+		Ok(id)
+	}
+
+	async fn legacy_reservations_settle(&self, tenant: &str) {
+		timeout(WAIT, async {
+			while self
+				.reservations(tenant)
+				.await
+				.iter()
+				.any(|(_, generation)| generation.is_none())
+			{
+				tokio::time::sleep(Duration::from_millis(25)).await;
+			}
+		})
+		.await
+		.expect("the legacy writer's reservation must be released");
+	}
+
+	/// Step 1 as the collector runs it.
+	async fn mark(&self, tenant: &str, digest: Digest) -> Collection {
+		let mut tx = self.store.pool.begin(&MAINTENANCE).await.unwrap();
+		let collection = deletion::mark_unreferenced(&mut tx, tenant, &digest.to_string())
+			.await
+			.unwrap();
+		tx.commit().await.unwrap();
+		collection
+	}
+
+	async fn marked(&self, tenant: &str, digest: Digest) -> Marked {
+		match self.mark(tenant, digest).await {
+			Collection::Marked(marked) => marked,
+			other => panic!("expected a marker, got {other:?}"),
+		}
+	}
+
+	/// Steps 2 and 3 on a separate task, like a slow collector.
+	fn finish_later(&self, marked: Marked) -> tokio::task::JoinHandle<crate::Result<bool>> {
+		let pool = self.store.pool.clone();
+		let blobs = self.dyn_blobs();
+		tokio::spawn(async move { deletion::finish_isolated(&pool, blobs, marked).await })
+	}
+
+	/// `Some(generation)` when `core_blobs` catalogues the digest.
+	async fn catalogued(&self, tenant: &str, digest: Digest) -> Option<Option<StorageGeneration>> {
+		let row: Option<(String, Option<i64>)> = native::query_as(
+			&Query::select()
+				.columns([Alias::new("digest"), Alias::new("storage_generation")])
+				.from(Alias::new("core_blobs"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				.and_where(Expr::col(Alias::new("digest")).eq(Expr::value(digest.to_string())))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["digest", "storage_generation"])
+		.fetch_optional(self.store.pool.in_scope(&scope(tenant)))
+		.await
+		.unwrap();
+		row.map(|(_, generation)| StorageGeneration::from_column(generation).unwrap())
+	}
+
+	async fn used(&self, tenant: &str) -> i64 {
+		native::query_scalar::<i64>(
+			&Query::select()
+				.column(Alias::new("used_bytes"))
+				.from(Alias::new("core_quotas"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(self.store.pool.in_scope(&scope(tenant)))
+		.await
+		.unwrap()
+		.unwrap_or(0)
+	}
+
+	/// Markers visible in `scope`.
+	async fn markers_in(&self, scope: &TenancyScope) -> Vec<(String, String)> {
+		native::query_as(
+			&Query::select()
+				.columns([Alias::new("tenant"), Alias::new("digest")])
+				.from(Alias::new("core_blob_deletions"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["tenant", "digest"])
+		.fetch_all(self.store.pool.in_scope(scope))
+		.await
+		.unwrap()
+	}
+
+	async fn markers(&self, tenant: &str) -> usize {
+		self.markers_in(&scope(tenant)).await.len()
+	}
+
+	/// `(id, lease_until)` of the Tenant's reservations.
+	async fn leases(&self, tenant: &str) -> Vec<(Uuid, chrono::DateTime<chrono::Utc>)> {
+		native::query_as(
+			&Query::select()
+				.columns([Alias::new("id"), Alias::new("lease_until")])
+				.from(Alias::new("core_blob_uploads"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				.order_by(Alias::new("id"), reinhardt::query::Order::Asc)
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["id", "lease_until"])
+		.fetch_all(self.store.pool.in_scope(&scope(tenant)))
+		.await
+		.unwrap()
+	}
+
+	/// `(id, storage_generation)` of the Tenant's reservations.
+	async fn reservations(&self, tenant: &str) -> Vec<(Uuid, Option<i64>)> {
+		native::query_as(
+			&Query::select()
+				.columns([Alias::new("id"), Alias::new("storage_generation")])
+				.from(Alias::new("core_blob_uploads"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.columns(&["id", "storage_generation"])
+		.fetch_all(self.store.pool.in_scope(&scope(tenant)))
+		.await
+		.unwrap()
+	}
+
+	/// A Deployment Administrator's retained-storage limit for the Tenant.
+	async fn set_retained_limit(&self, tenant: &str, limit: i64) {
+		let pool = self.store.pool.fixture_driver();
+		let revision: Option<i64> = sqlx::query_scalar(
+			&Query::select()
+				.column(Alias::new("revision"))
+				.from(Alias::new("core_capacity_limits"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_optional(pool)
+		.await
+		.unwrap();
+		let write = match revision {
+			None => Query::insert()
+				.into_table(Alias::new("core_capacity_limits"))
+				.columns(["tenant", "retained_bytes", "revision"].map(Alias::new))
+				.values_expr(vec![
+					Expr::value(tenant).into(),
+					Expr::value(limit).into(),
+					Expr::value(1_i64).into(),
+				])
+				.unwrap()
+				.to_string(PostgresQueryBuilder),
+			Some(revision) => Query::update()
+				.table(Alias::new("core_capacity_limits"))
+				.value(Alias::new("retained_bytes"), limit)
+				.value(Alias::new("revision"), revision + 1)
+				.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+				.to_string(PostgresQueryBuilder),
+		};
+		sqlx::query(&write).execute(pool).await.unwrap();
+	}
+
+	/// An FK-only owner, like the upload app's shared reference, which takes
+	/// no publication lock and relies on the `core_blobs` foreign key.
+	async fn insert_reference(
+		&self,
+		tx: &mut native::Transaction,
+		tenant: &str,
+		digest: Digest,
+	) -> crate::Result<u64> {
+		Ok(native::query(
+			&Query::insert()
+				.into_table(Alias::new("core_blob_references"))
+				.columns(["id", "tenant", "digest", "holder_kind", "holder_id"].map(Alias::new))
+				.values_expr(vec![
+					Expr::value(Uuid::new_v4()).into(),
+					Expr::value(tenant).into(),
+					Expr::value(digest.to_string()).into(),
+					Expr::value("cell_attachment").into(),
+					Expr::value("shared").into(),
+				])
+				.map_err(crate::Error::Invalid)?
+				.to_string(PostgresQueryBuilder),
+		)
+		.execute(&mut **tx)
+		.await?
+		.rows_affected())
+	}
+
+	async fn delete_rows(&self, tenant: &str, table: &str, id: Option<Uuid>) {
+		let mut query = Query::delete();
+		query
+			.from_table(Alias::new(table))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)));
+		if let Some(id) = id {
+			query.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)));
+		}
+		native::query(&query.to_string(PostgresQueryBuilder))
+			.execute(self.store.pool.in_scope(&scope(tenant)))
+			.await
+			.unwrap();
+	}
+
+	/// One full expiry pass, every page of it.
+	async fn reap(&self) {
+		let mut after = None;
+		loop {
+			after = self
+				.store
+				.capabilities
+				.reap_transfers(&self.store.pool, after)
+				.await
+				.unwrap();
+			if after.is_none() {
+				break;
+			}
+		}
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn collection_fences_publication_until_its_marker_clears(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"collected while fenced";
+	let d = digest(bytes);
+	let size = bytes.len() as i64;
+	let generation = rig.publish("acme", bytes).await;
+	assert_eq!(rig.used("acme").await, size);
+	assert_eq!(
+		rig.blobs.inner.generations("acme", d),
+		vec![Some(generation)]
+	);
+
+	let gate = rig.blobs.hold_next_delete();
+	let marked = rig.marked("acme", d).await;
+	assert_eq!(marked.generation, Some(generation));
+	let collector = rig.finish_later(marked);
+	timeout(WAIT, gate.entered.notified()).await.unwrap();
+
+	// Step 2 is in flight: the marker is durable, the catalogue row is gone
+	// and the quota stays charged until step 3.
+	assert_eq!(rig.markers("acme").await, 1);
+	assert_eq!(rig.catalogued("acme", d).await, None);
+	assert_eq!(rig.used("acme").await, size);
+	let refused = rig.reserve("acme", Purpose::Fold, bytes).await.unwrap_err();
+	assert!(
+		matches!(&refused, StagingError::Deleting(named) if *named == d.to_string()),
+		"{refused:?}"
+	);
+	assert!(refused.retryable());
+	assert!(rig.reservations("acme").await.is_empty());
+	let legacy = rig.legacy_publish("acme", bytes).await.unwrap_err();
+	assert!(legacy.to_string().contains(DELETING), "{legacy}");
+
+	gate.release.notify_one();
+	assert!(timeout(WAIT, collector).await.unwrap().unwrap().unwrap());
+	assert_eq!(rig.markers("acme").await, 0);
+	assert_eq!(rig.used("acme").await, 0);
+	assert!(rig.blobs.inner.generations("acme", d).is_empty());
+
+	// Publication resumes at a fresh generation once the marker clears.
+	let again = rig.publish("acme", bytes).await;
+	assert_ne!(again, generation);
+	assert_eq!(rig.used("acme").await, size);
+	// The refused legacy writer's reservation retires after the marker.
+	rig.legacy_reservations_settle("acme").await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_delayed_delete_of_an_old_generation_cannot_remove_a_newer_publication(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"republished under a newer generation";
+	let d = digest(bytes);
+	let size = bytes.len() as i64;
+	let first = rig.publish("acme", bytes).await;
+
+	// The first collector stalls inside its physical delete of `first`.
+	let gate = rig.blobs.hold_next_delete();
+	let marked = rig.marked("acme", d).await;
+	let stalled = rig.finish_later(marked);
+	timeout(WAIT, gate.entered.notified()).await.unwrap();
+
+	// Reconciliation takes the marker over, deletes `first` and releases
+	// the quota once.
+	let cleared = deletion::reconcile(&rig.store.pool, rig.dyn_blobs(), Duration::ZERO, 16)
+		.await
+		.unwrap();
+	assert_eq!(cleared, 1);
+	assert_eq!(rig.markers("acme").await, 0);
+	assert_eq!(rig.used("acme").await, 0);
+
+	// A new writer publishes the digest again at a newer generation.
+	let second = rig.publish("acme", bytes).await;
+	assert!(second.get() > first.get(), "{second} after {first}");
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![Some(second)]);
+
+	// The stalled delete of `first` lands after the new publication. It
+	// names only `first`'s key, and its marker is already gone.
+	gate.release.notify_one();
+	assert!(!timeout(WAIT, stalled).await.unwrap().unwrap().unwrap());
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![Some(second)]);
+	assert_eq!(rig.catalogued("acme", d).await, Some(Some(second)));
+	assert_eq!(rig.used("acme").await, size, "the quota was released twice");
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_uncertain_delete_keeps_its_marker_until_reconciliation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"deleted without a receipt";
+	let d = digest(bytes);
+	let size = bytes.len() as i64;
+	let generation = rig.publish("acme", bytes).await;
+
+	rig.blobs.fail_next_delete();
+	let marked = rig.marked("acme", d).await;
+	let failed = rig.finish_later(marked).await.unwrap();
+	assert!(failed.is_err(), "{failed:?}");
+
+	// The marker survives the failure and keeps publication fenced; the
+	// quota is still charged because the bytes may still exist.
+	assert_eq!(rig.markers("acme").await, 1);
+	assert_eq!(rig.used("acme").await, size);
+	assert_eq!(
+		rig.blobs.inner.generations("acme", d),
+		vec![Some(generation)]
+	);
+	assert!(matches!(
+		rig.reserve("acme", Purpose::CheckpointTree, bytes).await,
+		Err(StagingError::Deleting(_))
+	));
+
+	// A young marker still belongs to its collector.
+	let young = deletion::reconcile(
+		&rig.store.pool,
+		rig.dyn_blobs(),
+		deletion::RECONCILE_AFTER,
+		16,
+	)
+	.await
+	.unwrap();
+	assert_eq!(young, 0);
+	assert_eq!(rig.markers("acme").await, 1);
+
+	let cleared = deletion::reconcile(&rig.store.pool, rig.dyn_blobs(), Duration::ZERO, 16)
+		.await
+		.unwrap();
+	assert_eq!(cleared, 1);
+	assert_eq!(rig.markers("acme").await, 0);
+	assert_eq!(rig.used("acme").await, 0);
+	assert!(rig.blobs.inner.generations("acme", d).is_empty());
+	let repeated = deletion::reconcile(&rig.store.pool, rig.dyn_blobs(), Duration::ZERO, 16)
+		.await
+		.unwrap();
+	assert_eq!(repeated, 0);
+	assert_eq!(rig.used("acme").await, 0);
+	rig.publish("acme", bytes).await;
+	assert_eq!(rig.used("acme").await, size);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn expired_reservations_release_only_generations_no_writer_shares(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"two writers of one digest";
+	let d = digest(bytes);
+	let size = bytes.len() as i64;
+
+	// Concurrent writers of one uncatalogued digest converge on one
+	// generation, and the duplicate PUT is verified, not rewritten.
+	let first = rig.reserve("acme", Purpose::Fold, bytes).await.unwrap();
+	let second = rig
+		.reserve("acme", Purpose::StintRebase, bytes)
+		.await
+		.unwrap();
+	let generation = first.items()[0].generation.unwrap();
+	assert_eq!(second.items()[0].generation, Some(generation));
+	assert!(first.items()[0].upload && second.items()[0].upload);
+	let first = rig.upload(first, bytes).await;
+	let second = rig.upload(second, bytes).await;
+	assert!(first.items()[0].uploaded && second.items()[0].uploaded);
+	assert_eq!(
+		rig.blobs.inner.generations("acme", d),
+		vec![Some(generation)]
+	);
+
+	// The first writer gives up. The reaper releases its row but keeps the
+	// object, which the second writer still needs.
+	rig.abandon(&first).await;
+	rig.reap().await;
+	let left = rig.reservations("acme").await;
+	assert_eq!(
+		left,
+		vec![(second.items()[0].id.unwrap(), Some(generation.get()))]
+	);
+	assert_eq!(rig.markers("acme").await, 0);
+	assert_eq!(
+		rig.blobs.inner.generations("acme", d),
+		vec![Some(generation)]
+	);
+	let promoted = rig.promote(&second).await.unwrap();
+	assert_eq!(promoted.catalogued, vec![d]);
+	assert_eq!(rig.catalogued("acme", d).await, Some(Some(generation)));
+	assert_eq!(rig.used("acme").await, size);
+	assert!(rig.reservations("acme").await.is_empty());
+	// The promoted reservation is gone, so a late reaper pass changes nothing.
+	rig.reap().await;
+	assert_eq!(
+		rig.blobs.inner.generations("acme", d),
+		vec![Some(generation)]
+	);
+
+	// An abandoned upload nobody shares is deleted by exactly its generation.
+	let lone = b"abandoned by its only writer";
+	let reserved = rig.reserve("acme", Purpose::SpaceBase, lone).await.unwrap();
+	let reserved = rig.upload(reserved, lone).await;
+	assert_eq!(rig.blobs.inner.generations("acme", digest(lone)).len(), 1);
+	rig.abandon(&reserved).await;
+	// A lapsed reservation cannot be promoted, even before the reaper runs.
+	assert!(matches!(
+		rig.promote(&reserved).await,
+		Err(StagingError::ReservationChanged)
+	));
+	assert_eq!(rig.catalogued("acme", digest(lone)).await, None);
+	rig.reap().await;
+	assert!(rig.blobs.inner.generations("acme", digest(lone)).is_empty());
+	assert!(rig.reservations("acme").await.is_empty());
+	assert_eq!(rig.markers("acme").await, 0);
+	assert_eq!(rig.catalogued("acme", digest(lone)).await, None);
+	assert_eq!(rig.used("acme").await, size);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn tenants_never_share_a_marker_or_a_generation_key(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = rig(&db, &["acme", "globex"]).await;
+	let bytes = b"the same bytes in two tenants";
+	let d = digest(bytes);
+	let size = bytes.len() as i64;
+	rig.publish("acme", bytes).await;
+
+	let gate = rig.blobs.hold_next_delete();
+	let marked = rig.marked("acme", d).await;
+	let collector = rig.finish_later(marked);
+	timeout(WAIT, gate.entered.notified()).await.unwrap();
+
+	// The other Tenant neither sees nor is fenced by acme's marker.
+	assert!(rig.markers_in(&scope("globex")).await.is_empty());
+	assert_eq!(rig.markers_in(&scope("acme")).await.len(), 1);
+	let globex = rig.publish("globex", bytes).await;
+	assert_eq!(rig.used("globex").await, size);
+
+	gate.release.notify_one();
+	assert!(timeout(WAIT, collector).await.unwrap().unwrap().unwrap());
+	assert!(rig.blobs.inner.generations("acme", d).is_empty());
+	assert_eq!(rig.blobs.inner.generations("globex", d), vec![Some(globex)]);
+	assert_eq!(rig.used("acme").await, 0);
+	assert_eq!(rig.used("globex").await, size);
+	assert_eq!(rig.catalogued("globex", d).await, Some(Some(globex)));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn concurrent_promotes_near_the_limit_leave_one_recoverable_refusal(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let left = b"first of two equal sizes";
+	let right = b"second of two equal size";
+	assert_eq!(left.len(), right.len());
+	let size = left.len() as i64;
+	rig.set_retained_limit("acme", 2 * size).await;
+	let left_reserved = rig.reserve("acme", Purpose::Fold, left).await.unwrap();
+	let right_reserved = rig.reserve("acme", Purpose::Fold, right).await.unwrap();
+	let left_reserved = rig.upload(left_reserved, left).await;
+	let right_reserved = rig.upload(right_reserved, right).await;
+
+	// The limit drops while both writers are between upload and promote.
+	rig.set_retained_limit("acme", size + 1).await;
+	let (a, b) = tokio::join!(rig.promote(&left_reserved), rig.promote(&right_reserved));
+	let (won, blocked) = match (a, b) {
+		(Ok(won), Err(blocked)) => (won, (blocked, &right_reserved)),
+		(Err(blocked), Ok(won)) => (won, (blocked, &left_reserved)),
+		other => panic!("exactly one promote must fit: {other:?}"),
+	};
+	assert_eq!(won.catalogued.len(), 1);
+	let (error, retry) = blocked;
+	assert!(
+		matches!(&error, StagingError::QuotaBlocked(message) if message.starts_with("STORAGE_QUOTA")),
+		"{error:?}"
+	);
+	assert!(error.retryable());
+	assert_eq!(rig.used("acme").await, size);
+	// The refused promote rolled back: its reservation still protects its
+	// bytes, and it succeeds once the limit allows it.
+	assert_eq!(rig.reservations("acme").await.len(), 1);
+	rig.set_retained_limit("acme", 2 * size).await;
+	let promoted = rig.promote(retry).await.unwrap();
+	assert_eq!(promoted.catalogued.len(), 1);
+	assert_eq!(rig.used("acme").await, 2 * size);
+	assert!(rig.reservations("acme").await.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_pin_keeps_a_catalogued_blob_whose_owner_disappears(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"already catalogued under a legacy key";
+	let d = digest(bytes);
+	let object = rig.legacy_publish("acme", bytes).await.unwrap();
+	assert_eq!(rig.catalogued("acme", d).await, Some(None));
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![None]);
+
+	// Without a surviving owner, an existing digest still gets a pin.
+	let pinned = rig
+		.reserve("acme", Purpose::SpaceBase, bytes)
+		.await
+		.unwrap();
+	let item = &pinned.items()[0];
+	assert!(item.id.is_some() && !item.upload && item.generation.is_some());
+
+	// The digest's only owner disappears while collection runs.
+	rig.delete_rows("acme", "core_objects", Some(object)).await;
+	assert_eq!(rig.mark("acme", d).await, Collection::Retained);
+	assert_eq!(rig.blobs.inner.generations("acme", d), vec![None]);
+	let promoted = rig.promote(&pinned).await.unwrap();
+	assert_eq!(promoted, staging::Promoted::default());
+	assert!(rig.reservations("acme").await.is_empty());
+	assert_eq!(rig.catalogued("acme", d).await, Some(None));
+
+	// Only the pin protected it: once consumed without a durable owner, the
+	// blob is collectable again.
+	let marked = rig.marked("acme", d).await;
+	assert_eq!(marked.generation, None);
+	assert!(rig.finish_later(marked).await.unwrap().unwrap());
+	assert!(rig.blobs.inner.generations("acme", d).is_empty());
+
+	// A named surviving owner replaces the pin, and promote refuses once
+	// that owner is gone.
+	let object = rig.legacy_publish("acme", bytes).await.unwrap();
+	let surviving = HashMap::from([(
+		d,
+		SurvivingOwner {
+			table: OwnerTable::Object,
+			id: object,
+		},
+	)]);
+	let owned = rig
+		.reserve_with(
+			"acme",
+			Purpose::SpaceBase,
+			Uuid::new_v4(),
+			bytes,
+			&surviving,
+		)
+		.await
+		.unwrap();
+	assert_eq!(owned.items()[0].id, None);
+	assert!(rig.reservations("acme").await.is_empty());
+	rig.delete_rows("acme", "core_objects", Some(object)).await;
+	assert!(matches!(
+		rig.promote(&owned).await,
+		Err(StagingError::ReservationChanged)
+	));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn an_owner_inserted_around_collection_cannot_reference_a_collected_row(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"referenced by foreign key alone";
+	let d = digest(bytes);
+	rig.publish("acme", bytes).await;
+
+	// An uncommitted FK-only owner holds a key-share lock on the row, so
+	// step 1 cannot take it.
+	let mut inserter = rig.store.pool.begin(&scope("acme")).await.unwrap();
+	assert_eq!(
+		rig.insert_reference(&mut inserter, "acme", d)
+			.await
+			.unwrap(),
+		1
+	);
+	assert_eq!(rig.mark("acme", d).await, Collection::Busy);
+	inserter.commit().await.unwrap();
+	assert_eq!(rig.mark("acme", d).await, Collection::Retained);
+	assert_eq!(rig.markers("acme").await, 0);
+
+	// Once step 1 removed the row, an FK-only owner cannot appear during
+	// step 2: the foreign key refuses it.
+	rig.delete_rows("acme", "core_blob_references", None).await;
+	let gate = rig.blobs.hold_next_delete();
+	let marked = rig.marked("acme", d).await;
+	let collector = rig.finish_later(marked);
+	timeout(WAIT, gate.entered.notified()).await.unwrap();
+	let mut late = rig.store.pool.begin(&scope("acme")).await.unwrap();
+	let refused = rig.insert_reference(&mut late, "acme", d).await;
+	assert!(refused.is_err(), "{refused:?}");
+	late.rollback().await.unwrap();
+
+	gate.release.notify_one();
+	assert!(timeout(WAIT, collector).await.unwrap().unwrap().unwrap());
+	assert!(rig.blobs.inner.generations("acme", d).is_empty());
+	assert_eq!(rig.used("acme").await, 0);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn renewal_extends_only_live_reservations(#[future] database: DatabaseFixture) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let bytes = b"a long checkpoint tree upload";
+	let reserved = rig
+		.reserve("acme", Purpose::CheckpointTree, bytes)
+		.await
+		.unwrap();
+	let before = rig.leases("acme").await;
+	assert_eq!(before.len(), 1);
+
+	rig.renew(&reserved).await.unwrap();
+	let after = rig.leases("acme").await;
+	assert_eq!(after[0].0, before[0].0);
+	assert!(after[0].1 > before[0].1, "{after:?} must extend {before:?}");
+
+	// A lapsed reservation is not revived: the writer must reserve again.
+	rig.abandon(&reserved).await;
+	let lapsed = rig.leases("acme").await;
+	assert!(matches!(
+		rig.renew(&reserved).await,
+		Err(StagingError::ReservationChanged)
+	));
+	assert_eq!(rig.leases("acme").await, lapsed);
+	assert!(matches!(
+		rig.promote(&reserved).await,
+		Err(StagingError::ReservationChanged)
+	));
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_refused_later_chunk_abandons_the_chunks_already_reserved(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let mut payloads: Vec<Vec<u8>> = (0..=staging::CHUNK)
+		.map(|i| format!("chunked object {i}").into_bytes())
+		.collect();
+	payloads.sort_by_key(|bytes| *digest(bytes).as_bytes());
+	let collected = payloads.last().unwrap().clone();
+	// The digest sorting last lands in the second chunk; it is being
+	// collected while the first chunk commits.
+	rig.publish("acme", &collected).await;
+	let used = rig.used("acme").await;
+	rig.marked("acme", digest(&collected)).await;
+
+	let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+	let refused = rig
+		.reserve_planned(
+			"acme",
+			Purpose::Fold,
+			Uuid::new_v4(),
+			&refs,
+			&HashMap::new(),
+		)
+		.await;
+	match refused {
+		Err(StagingError::Deleting(refused)) => {
+			assert_eq!(refused, digest(&collected).to_string());
+		}
+		other => panic!("expected a retryable collection refusal, got {other:?}"),
+	}
+	// The first chunk committed, then was given up: nothing is left live.
+	let leases = rig.leases("acme").await;
+	assert_eq!(leases.len(), staging::CHUNK);
+	// The reaper releases only expired rows, so an empty table proves it.
+	rig.reap().await;
+	assert!(rig.reservations("acme").await.is_empty());
+	assert_eq!(rig.used("acme").await, used);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn a_batch_uploads_every_missing_digest_through_bounded_tasks(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let rig = rig(&db, &["acme"]).await;
+	let payloads: Vec<Vec<u8>> = (0..6)
+		.map(|i| format!("fold output {i}").into_bytes())
+		.collect();
+	let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+	let reserved = rig
+		.reserve_planned(
+			"acme",
+			Purpose::Fold,
+			Uuid::new_v4(),
+			&refs,
+			&HashMap::new(),
+		)
+		.await
+		.unwrap();
+	assert_eq!(reserved.plan().len(), payloads.len());
+
+	// Six digests at concurrency four: two batches of isolated tasks.
+	let uploaded = rig.upload_all(reserved, &refs).await;
+	assert!(uploaded.plan().is_empty());
+	for item in uploaded.items() {
+		assert!(item.uploaded);
+		assert_eq!(
+			rig.blobs.inner.generations("acme", item.digest),
+			vec![item.generation]
+		);
+	}
+	let mut promoted = rig.promote(&uploaded).await.unwrap().catalogued;
+	promoted.sort_by_key(|d| *d.as_bytes());
+	let mut expected: Vec<Digest> = refs.iter().map(|bytes| digest(bytes)).collect();
+	expected.sort_by_key(|d| *d.as_bytes());
+	assert_eq!(promoted, expected);
+	let size: usize = payloads.iter().map(Vec::len).sum();
+	assert_eq!(rig.used("acme").await, size as i64);
+	assert!(rig.reservations("acme").await.is_empty());
+}

@@ -719,3 +719,336 @@ async fn delayed_checkpoint_cannot_acknowledge_a_retired_generation(
 		Some(retaken.pod.unwrap().generation)
 	);
 }
+
+/// Files left under the Rig's object store root `dir`.
+fn files_under(dir: &std::path::Path) -> usize {
+	let Ok(entries) = std::fs::read_dir(dir) else {
+		return 0;
+	};
+	entries
+		.map(|entry| entry.unwrap().path())
+		.map(|path| if path.is_dir() { files_under(&path) } else { 1 })
+		.sum()
+}
+
+/// `Some(storage_generation)` when the Tenant's catalogue holds `digest`.
+/// The Rig's own setup already catalogues other blobs.
+async fn catalogued(rig: &Rig, digest: &str) -> Option<Option<i64>> {
+	crate::database::native::query_as::<(String, Option<i64>)>(
+		&Query::select()
+			.columns(["digest", "storage_generation"])
+			.from("core_blobs")
+			.and_where(Expr::col("tenant").eq("acme"))
+			.and_where(Expr::col("digest").eq(digest))
+			.to_string(PostgresQueryBuilder),
+	)
+	.columns(&["digest", "storage_generation"])
+	.fetch_optional(rig.store.pool.in_scope(&rig.scope))
+	.await
+	.unwrap()
+	.map(|(_, generation)| generation)
+}
+
+async fn used_bytes(rig: &Rig) -> i64 {
+	crate::database::native::query_scalar::<i64>(
+		&Query::select()
+			.column("used_bytes")
+			.from("core_quotas")
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(rig.store.pool.in_scope(&rig.scope))
+	.await
+	.unwrap()
+	.unwrap_or(0)
+}
+
+/// Whether any generation (or the legacy key) of `digest` is stored.
+async fn stored(rig: &Rig, digest: &str) -> bool {
+	rig.store
+		.capabilities
+		.blob_store()
+		.await
+		.unwrap()
+		.exists("acme", digest.parse().unwrap())
+		.await
+		.unwrap()
+}
+
+async fn snapshot_reservations(rig: &Rig) -> Vec<Uuid> {
+	crate::database::native::query_scalar(
+		&Query::select()
+			.column("id")
+			.from("core_blob_uploads")
+			.and_where(Expr::col("tenant").eq("acme"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(rig.store.pool.in_scope(&rig.scope))
+	.await
+	.unwrap()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_snapshot_publishes_its_stream_through_a_promoted_reservation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let payload = tar(&[("notes.txt", b"two-phase snapshot")]);
+	let digest = crate::apps::execution::repositories::capability_objects::digest(&payload);
+	let (rig, control, _server) = barrier_runner(&db, payload.clone(), false).await;
+	let layer = pending_snapshots(&rig, 1, "claim-a").await;
+	let before = used_bytes(&rig).await;
+
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+
+	let saved = &rig.rows(layer).await.checkpoints[0];
+	assert_eq!(saved.state, "saved");
+	assert_eq!(saved.digest.as_deref(), Some(digest.as_str()));
+	let row = catalogued(&rig, &digest).await;
+	assert!(
+		row.flatten().is_some_and(|generation| generation > 0),
+		"a snapshot is catalogued at its storage generation: {row:?}"
+	);
+	assert!(snapshot_reservations(&rig).await.is_empty());
+	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
+	let mut stored = Vec::new();
+	tokio::io::AsyncReadExt::read_to_end(
+		&mut rig
+			.store
+			.capabilities
+			.blob_store()
+			.await
+			.unwrap()
+			.get("acme", digest.parse().unwrap(), None)
+			.await
+			.unwrap()
+			.expect("the published generation is readable"),
+		&mut stored,
+	)
+	.await
+	.unwrap();
+	assert_eq!(stored, payload);
+	assert_eq!(used_bytes(&rig).await - before, payload.len() as i64);
+	assert_eq!(control.calls().len(), 1);
+	assert!(due(&rig, layer).await.is_empty());
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_snapshot_of_a_collected_digest_defers_without_leaving_bytes(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let payload = tar(&[("notes.txt", b"collected while snapshotting")]);
+	let digest = crate::apps::execution::repositories::capability_objects::digest(&payload);
+	let (rig, control, _server) = barrier_runner(&db, payload.clone(), false).await;
+	let layer = pending_snapshots(&rig, 1, "claim-a").await;
+	let pending = rig.rows(layer).await.checkpoints;
+	// A collector holds a deleting marker for the very digest.
+	let marker = |insert: bool| {
+		if insert {
+			Query::insert()
+				.into_table("core_blob_deletions")
+				.columns([
+					"tenant",
+					"digest",
+					"deletion_generation",
+					"size",
+					"catalogued",
+				])
+				.values_expr(vec![
+					Expr::value("acme").into(),
+					Expr::value(digest.clone()).into(),
+					Expr::value(1_i64).into(),
+					Expr::value(payload.len() as i64).into(),
+					Expr::value(false).into(),
+				])
+				.unwrap()
+				.to_string(PostgresQueryBuilder)
+		} else {
+			Query::delete()
+				.from_table("core_blob_deletions")
+				.and_where(Expr::col("tenant").eq("acme"))
+				.to_string(PostgresQueryBuilder)
+		}
+	};
+	sqlx::query(&marker(true))
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+
+	// The reservation was refused as retryable: nothing was catalogued or
+	// reserved, the staged stream was discarded, and the command waits.
+	assert_eq!(rig.rows(layer).await.checkpoints, pending);
+	assert_eq!(catalogued(&rig, &digest).await, None);
+	assert!(snapshot_reservations(&rig).await.is_empty());
+	assert!(!stored(&rig, &digest).await);
+	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
+	let deferred = due(&rig, layer).await;
+	assert_eq!(deferred.len(), 1);
+	assert!(deferred[0].next_attempt_at > Utc::now());
+
+	// Once the marker clears, the same command publishes.
+	sqlx::query(&marker(false))
+		.execute(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	sqlx::query(
+		&Query::update()
+			.table("execution_task_layer_commands")
+			.value("next_attempt_at", Utc::now())
+			.and_where(Expr::col("layer_id").eq(Expr::value(layer)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(rig.store.pool.fixture_driver())
+	.await
+	.unwrap();
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
+	assert!(catalogued(&rig, &digest).await.flatten().is_some());
+	assert!(snapshot_reservations(&rig).await.is_empty());
+	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
+	assert_eq!(control.calls().len(), 2);
+	assert!(due(&rig, layer).await.is_empty());
+}
+
+/// Another writer's live staging reservation of `payload`'s digest, so the
+/// snapshot converges on its generation; with `upload`, its bytes are stored.
+async fn rival_reservation(
+	rig: &Rig,
+	payload: &[u8],
+	upload: bool,
+) -> crate::apps::execution::repositories::blob_fencing::staging::Reservations {
+	use crate::apps::execution::repositories::blob_fencing::staging;
+	use aidash_application::ports::blob_store::{BlobReader, BlobSource};
+
+	struct Payload(Vec<u8>);
+	#[async_trait::async_trait]
+	impl BlobSource for Payload {
+		async fn open(
+			&self,
+			_digest: Digest,
+			_size: u64,
+		) -> aidash_application::Result<BlobReader> {
+			Ok(Box::pin(std::io::Cursor::new(self.0.clone())))
+		}
+	}
+
+	let runtime = rig.store.capabilities.clone();
+	let pool = rig.store.control_pool.clone();
+	let blobs = rig.store.capabilities.blob_store().await.unwrap();
+	let digest: Digest = crate::apps::execution::repositories::capability_objects::digest(payload)
+		.parse()
+		.unwrap();
+	let payload = payload.to_vec();
+	crate::database::provider_io::blob_io(move |outside| {
+		Box::pin(async move {
+			let mut reservations = staging::reserve(
+				&runtime,
+				&pool,
+				outside,
+				"acme",
+				staging::Purpose::Fold,
+				Uuid::new_v4(),
+				&[staging::Planned {
+					digest,
+					size: payload.len() as u64,
+				}],
+				&Default::default(),
+			)
+			.await
+			.unwrap();
+			if upload {
+				staging::upload(
+					blobs,
+					outside,
+					&mut reservations,
+					Arc::new(Payload(payload)),
+					std::num::NonZeroUsize::new(1).unwrap(),
+				)
+				.await
+				.unwrap();
+			}
+			reservations
+		})
+	})
+	.await
+}
+
+/// Live reservations the Layer's snapshot still holds.
+async fn live_snapshot_reservations(rig: &Rig, layer: Uuid) -> usize {
+	crate::database::native::query_scalar::<Uuid>(
+		&Query::select()
+			.column("id")
+			.from("core_blob_uploads")
+			.and_where(Expr::col("tenant").eq("acme"))
+			.and_where(Expr::col("owner_id").eq(Expr::value(layer)))
+			.and_where(Expr::cust("lease_until > clock_timestamp()"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(rig.store.pool.in_scope(&rig.scope))
+	.await
+	.unwrap()
+	.len()
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_snapshot_verifies_an_already_present_generation_before_promoting(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let payload = tar(&[("notes.txt", b"published by another writer first")]);
+	let digest = crate::apps::execution::repositories::capability_objects::digest(&payload);
+	let (rig, _control, _server) = barrier_runner(&db, payload.clone(), false).await;
+	let layer = pending_snapshots(&rig, 1, "claim-a").await;
+	let rival = rival_reservation(&rig, &payload, true).await;
+	let generation = rival.items()[0].generation.unwrap();
+
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+
+	// The snapshot shared the rival's generation, found its object already
+	// present, read it back and promoted it.
+	assert_eq!(rig.rows(layer).await.checkpoints[0].state, "saved");
+	assert_eq!(
+		catalogued(&rig, &digest).await,
+		Some(Some(generation.get()))
+	);
+	assert_eq!(live_snapshot_reservations(&rig, layer).await, 0);
+	assert_eq!(files_under(&rig.blob_root().join("temporary")), 0);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn sweep_snapshot_refuses_a_corrupt_already_present_generation(
+	#[future] database: DatabaseFixture,
+) {
+	let db = database.await;
+	let payload = tar(&[("notes.txt", b"tampered before promotion")]);
+	let (mut rig, _control, _server) = barrier_runner(&db, payload.clone(), false).await;
+	let blobs = Arc::new(aidash_application::ports::blob_store::memory::MemoryBlobStore::default());
+	rig.store.capabilities = rig
+		.store
+		.capabilities
+		.clone()
+		.with_blob_store(blobs.clone());
+	let layer = pending_snapshots(&rig, 1, "claim-a").await;
+	// A rival reserved the digest but its generation's object holds other
+	// bytes: an unverified AlreadyPresent would catalogue them.
+	let rival = rival_reservation(&rig, &payload, false).await;
+	let generation = rival.items()[0].generation.unwrap();
+	let digest: Digest = crate::apps::execution::repositories::capability_objects::digest(&payload)
+		.parse()
+		.unwrap();
+	blobs.corrupt_for_test("acme", digest, Some(generation), b"tampered".to_vec());
+
+	outbox::run_layer_now(&rig.store, layer).await.unwrap();
+
+	assert_ne!(rig.rows(layer).await.checkpoints[0].state, "saved");
+	assert_eq!(catalogued(&rig, &digest.to_string()).await, None);
+	assert_eq!(live_snapshot_reservations(&rig, layer).await, 0);
+	assert_eq!(blobs.staged_count(), 0);
+}

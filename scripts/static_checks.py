@@ -669,7 +669,7 @@ SWEEP_FUNCTIONS = {
     f"{PODS}/storage.rs": ("history",),
     f"{PODS}/stint.rs": ("pending", "pending_for", "park_pending"),
     f"{PODS}/fold.rs": ("complete_pending", "complete_locked", "locked_source"),
-    f"{PODS}/bases.rs": ("lock_content", "register_content_with", "collect_versions"),
+    f"{PODS}/bases.rs": ("lock_content", "collect_versions"),
     f"{PODS}/inspection.rs": ("task_info",),
     f"{APPS}/execution/models/input_ledger.rs": ("locked_run", "queue_receiver", "locked_run_with"),
     f"{APPS}/identity/repositories/subnodes.rs": ("lock", "lock_for_queue", "lock_pair"),

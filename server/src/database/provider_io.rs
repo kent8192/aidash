@@ -102,6 +102,76 @@ where
 	Ok(handle.join().await)
 }
 
+/// Run fenced blob-store I/O (ADR 0239: generation-scoped deletes, staged
+/// stream publication) on its own task root, lending the child its
+/// `&mut OutsideTx` for `FencedBlobs`. For edges that cannot reach a token:
+/// maintenance loops and cleanup tasks already run under an isolated root
+/// they cannot reach, so a nested `run_root` would panic. Code that holds a
+/// token calls `FencedBlobs` directly instead.
+///
+/// The calling task waits for the child, so a transaction it held would span
+/// the I/O exactly as if it ran inline: the call refuses one first. Dropping
+/// the returned future aborts the child.
+pub(crate) async fn blob_io<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> T
+where
+	T: Send + 'static,
+{
+	require_closed("blob io");
+	spawn_blob_io(work).await
+}
+
+/// [`blob_io`] for the Task Layer outbox, which runs up to eight commands
+/// concurrently on one task (`buffer_unordered`). A sibling command's short
+/// transaction is counted on that task while this command holds none, so the
+/// caller-side count cannot tell them apart. The command's own steps keep
+/// every transaction closed before calling (outbox §1716a/b); the child root
+/// still checks its own task.
+pub(crate) async fn blob_io_beside_siblings<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> T
+where
+	T: Send + 'static,
+{
+	spawn_blob_io(work).await
+}
+
+async fn spawn_blob_io<T>(
+	work: impl for<'a> FnOnce(&'a mut OutsideTx) -> Pin<Box<dyn Future<Output = T> + Send + 'a>>
+	+ Send
+	+ 'static,
+) -> T
+where
+	T: Send + 'static,
+{
+	// The sweep's lock bound is task-local and would not reach the child: a
+	// sweep pass's reservation or marker transaction would otherwise wait on
+	// a lock without limit instead of skipping the item (`sweep::bounded`).
+	let bounded = super::sweep::active();
+	let supervisor = DrainSupervisor::new(1);
+	let handle = try_spawn_independent_root(
+		require_closed,
+		CleanupOwner::AbortUnder(supervisor),
+		None,
+		move |child| {
+			Box::pin(super::disposal::run_owner(async move {
+				if bounded {
+					super::sweep::bounded(work(child)).await
+				} else {
+					work(child).await
+				}
+			}))
+		},
+	)
+	.expect("fresh supervisor is open");
+	handle.join().await.value
+}
+
 /// Run independent background loops through [`TaskGroup`] fail-fast mode on a
 /// dedicated coordinator root (ADR 0220, ADR 0224, ADR 0234, #1928). Giving
 /// the coordinator its own task root prevents `duplicate OutsideTx root` when
@@ -492,5 +562,18 @@ mod tests {
 		.await;
 
 		assert_eq!(child_span_id, expected_id);
+	}
+
+	#[tokio::test]
+	async fn blob_io_carries_the_sweep_lock_bound_into_its_task_root() {
+		let probe = || blob_io(|_| Box::pin(async { super::super::sweep::active() }));
+		assert!(!probe().await);
+		assert!(super::super::sweep::bounded(probe()).await);
+		assert!(
+			super::super::sweep::bounded(blob_io_beside_siblings(|_| {
+				Box::pin(async { super::super::sweep::active() })
+			}))
+			.await
+		);
 	}
 }

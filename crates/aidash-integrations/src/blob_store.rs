@@ -1,6 +1,15 @@
 //! Immutable Tenant-owned blobs backed by an object store.
+//!
+//! Key layout (ADR 0239 §1a):
+//! - legacy: `tenants/{tenant_hash}/sha256/{ab}/{cd}/{hex}`;
+//! - generation `g`: `tenants/{tenant_hash}/sha256-g/{ab}/{cd}/{hex}/g{g}`,
+//!   a sibling namespace so a local file system can hold a legacy file and
+//!   generation objects of the same digest side by side;
+//! - staged and in-flight writes: `temporary/{tenant_hash}/{uuid}`.
 use crate::{Error, Result};
-use aidash_application::ports::blob_store::{BlobReader, BlobStore, PutResult, StreamedBlob};
+use aidash_application::ports::blob_store::{
+	BlobReader, BlobStore, OutsideIo, PutResult, StagedBlob, StorageGeneration, StreamedBlob,
+};
 use aidash_application::upstream::Service;
 use aidash_domain::capabilities::Digest;
 use async_trait::async_trait;
@@ -15,6 +24,21 @@ use tokio::io::AsyncReadExt;
 
 fn external(e: impl std::fmt::Display) -> Error {
 	Error::upstream(Service::BlobStore, "call blob store", e.to_string())
+}
+
+fn integrity() -> Error {
+	Error::Conflict("OBJECT_INTEGRITY".into())
+}
+
+fn tenant_hash(tenant: &str) -> String {
+	format!("{:x}", Sha256::digest(tenant.as_bytes()))
+}
+
+/// What a temporary write must turn out to be, when known in advance.
+#[derive(Clone, Copy)]
+struct Expected {
+	digest: Digest,
+	size: u64,
 }
 
 /// Backends must provide atomic conditional copy (S3 requires its multipart
@@ -46,59 +70,97 @@ impl ObjectBlobStore {
 			.map_err(external)?;
 		Ok(Self::new(Arc::new(store)))
 	}
+
 	fn path(tenant: &str, digest: Digest) -> ObjectPath {
-		let tenant_hash = format!("{:x}", Sha256::digest(tenant.as_bytes()));
 		let hex = digest.to_string();
 		ObjectPath::from(format!(
-			"tenants/{tenant_hash}/sha256/{}/{}/{hex}",
+			"tenants/{}/sha256/{}/{}/{hex}",
+			tenant_hash(tenant),
 			&hex[..2],
 			&hex[2..4]
 		))
 	}
-}
 
-#[async_trait]
-impl BlobStore for ObjectBlobStore {
-	async fn put_if_absent(
+	/// The directory that holds every generation of a digest.
+	fn generations_prefix(tenant: &str, digest: Digest) -> ObjectPath {
+		let hex = digest.to_string();
+		ObjectPath::from(format!(
+			"tenants/{}/sha256-g/{}/{}/{hex}",
+			tenant_hash(tenant),
+			&hex[..2],
+			&hex[2..4]
+		))
+	}
+
+	fn key(tenant: &str, digest: Digest, generation: Option<StorageGeneration>) -> ObjectPath {
+		match generation {
+			None => Self::path(tenant, digest),
+			Some(generation) => ObjectPath::from(format!(
+				"{}/g{}",
+				Self::generations_prefix(tenant, digest),
+				generation.get()
+			)),
+		}
+	}
+
+	fn temporary_prefix(tenant: &str) -> String {
+		format!("temporary/{}/", tenant_hash(tenant))
+	}
+
+	/// Every stored generation of a digest with its size, newest first.
+	async fn generations(
 		&self,
 		tenant: &str,
 		digest: Digest,
-		size: u64,
-		mut input: BlobReader,
-	) -> Result<PutResult> {
-		let destination = Self::path(tenant, digest);
-		match self.store.head(&destination).await {
-			Ok(meta) if meta.size == size => return Ok(PutResult::AlreadyPresent),
-			Ok(_) => return Err(Error::Conflict("OBJECT_INTEGRITY".into())),
+	) -> Result<Vec<(StorageGeneration, ObjectPath, u64)>> {
+		let prefix = Self::generations_prefix(tenant, digest);
+		let mut objects = self.store.list(Some(&prefix));
+		let mut found = Vec::new();
+		while let Some(object) = objects.try_next().await.map_err(external)? {
+			let generation = object
+				.location
+				.filename()
+				.and_then(|name| name.strip_prefix('g'))
+				.and_then(|number| number.parse::<i64>().ok())
+				.and_then(StorageGeneration::new);
+			if let Some(generation) = generation {
+				found.push((generation, object.location, object.size));
+			}
+		}
+		found.sort_by_key(|(generation, _, _)| std::cmp::Reverse(*generation));
+		Ok(found)
+	}
+
+	/// Any stored copy of a digest with its size: the legacy key first, then
+	/// the newest generation.
+	async fn any_copy(&self, tenant: &str, digest: Digest) -> Result<Option<(ObjectPath, u64)>> {
+		let legacy = Self::path(tenant, digest);
+		match self.store.head(&legacy).await {
+			Ok(meta) => return Ok(Some((legacy, meta.size))),
 			Err(object_store::Error::NotFound { .. }) => {}
 			Err(error) => return Err(external(error)),
 		}
-		if size == 0 {
-			let mut byte = [0; 1];
-			if input.read(&mut byte).await.map_err(external)? != 0
-				|| Sha256::digest([]).as_slice() != digest.as_bytes()
-			{
-				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-			}
-			return match self
-				.store
-				.put_opts(
-					&destination,
-					Vec::<u8>::new().into(),
-					PutOptions {
-						mode: PutMode::Create,
-						..Default::default()
-					},
-				)
-				.await
-			{
-				Ok(_) => Ok(PutResult::Inserted),
-				Err(object_store::Error::AlreadyExists { .. }) => Ok(PutResult::AlreadyPresent),
-				Err(e) => Err(external(e)),
-			};
-		}
-		let tenant_hash = format!("{:x}", Sha256::digest(tenant.as_bytes()));
-		let temp = ObjectPath::from(format!("temporary/{tenant_hash}/{}", uuid::Uuid::new_v4()));
+		Ok(self
+			.generations(tenant, digest)
+			.await?
+			.into_iter()
+			.next()
+			.map(|(_, location, size)| (location, size)))
+	}
+
+	/// Write `input` to a fresh temporary object while hashing it. With
+	/// `expected`, refuse (and remove) a write of another size or digest.
+	async fn write_temporary(
+		&self,
+		tenant: &str,
+		mut input: BlobReader,
+		expected: Option<Expected>,
+	) -> Result<(ObjectPath, Digest, u64)> {
+		let temp = ObjectPath::from(format!(
+			"{}{}",
+			Self::temporary_prefix(tenant),
+			uuid::Uuid::new_v4()
+		));
 		let upload = self.store.put_multipart(&temp).await.map_err(external)?;
 		let mut upload = WriteMultipart::new(upload);
 		let mut hash = Sha256::new();
@@ -116,10 +178,10 @@ impl BlobStore for ObjectBlobStore {
 				break;
 			}
 			count = match count.checked_add(n as u64) {
-				Some(count) if count <= size => count,
+				Some(count) if expected.is_none_or(|expected| count <= expected.size) => count,
 				_ => {
 					let _ = upload.abort().await;
-					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+					return Err(integrity());
 				}
 			};
 			hash.update(&buffer[..n]);
@@ -129,61 +191,140 @@ impl BlobStore for ObjectBlobStore {
 			}
 			upload.write(&buffer[..n]);
 		}
-		if count != size || hash.finalize().as_slice() != digest.as_bytes() {
-			let _ = upload.abort().await;
-			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-		}
-		upload.finish().await.map_err(external)?;
-		let copy = self.store.copy_if_not_exists(&temp, &destination).await;
-		let cleanup = self.store.delete(&temp).await;
-		let result = match copy {
-			Ok(()) => Ok(PutResult::Inserted),
-			Err(object_store::Error::AlreadyExists { .. }) => Ok(PutResult::AlreadyPresent),
-			Err(e) => Err(external(e)),
-		};
-		cleanup.map_err(external)?;
-		result
-	}
-	async fn put_stream(&self, tenant: &str, mut input: BlobReader) -> Result<StreamedBlob> {
-		// Hash while uploading to a temporary object, then publish it under the
-		// digest it turned out to have (#1731: no staging on local disk).
-		let tenant_hash = format!("{:x}", Sha256::digest(tenant.as_bytes()));
-		let temp = ObjectPath::from(format!("temporary/{tenant_hash}/{}", uuid::Uuid::new_v4()));
-		let upload = self.store.put_multipart(&temp).await.map_err(external)?;
-		let mut upload = WriteMultipart::new(upload);
-		let mut hash = Sha256::new();
-		let mut size = 0u64;
-		let mut buffer = vec![0; 64 * 1024];
-		loop {
-			let n = match input.read(&mut buffer).await {
-				Ok(n) => n,
-				Err(e) => {
-					let _ = upload.abort().await;
-					return Err(external(e));
-				}
-			};
-			if n == 0 {
-				break;
-			}
-			size += n as u64;
-			hash.update(&buffer[..n]);
-			if let Err(e) = upload.wait_for_capacity(2).await {
-				let _ = upload.abort().await;
-				return Err(external(e));
-			}
-			upload.write(&buffer[..n]);
-		}
-		upload.finish().await.map_err(external)?;
 		let digest = Digest::from_bytes(hash.finalize().into());
-		let destination = Self::path(tenant, digest);
-		let copy = self.store.copy_if_not_exists(&temp, &destination).await;
-		let cleanup = self.store.delete(&temp).await;
-		let put = match copy {
+		if expected.is_some_and(|expected| count != expected.size || digest != expected.digest) {
+			let _ = upload.abort().await;
+			return Err(integrity());
+		}
+		upload.finish().await.map_err(external)?;
+		Ok((temp, digest, count))
+	}
+
+	/// Copy a verified temporary object to `destination` unless it exists,
+	/// then remove the temporary object.
+	async fn publish(&self, temp: &ObjectPath, destination: &ObjectPath) -> Result<PutResult> {
+		let copy = self.store.copy_if_not_exists(temp, destination).await;
+		let cleanup = match self.store.delete(temp).await {
+			Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+			Err(error) => Err(external(error)),
+		};
+		let result = match copy {
 			Ok(()) => PutResult::Inserted,
 			Err(object_store::Error::AlreadyExists { .. }) => PutResult::AlreadyPresent,
 			Err(e) => return Err(external(e)),
 		};
-		cleanup.map_err(external)?;
+		cleanup?;
+		Ok(result)
+	}
+
+	/// Store verified bytes at `destination`, which the caller checked absent.
+	async fn store_at(
+		&self,
+		tenant: &str,
+		destination: &ObjectPath,
+		digest: Digest,
+		size: u64,
+		mut input: BlobReader,
+	) -> Result<PutResult> {
+		if size == 0 {
+			let mut byte = [0; 1];
+			if input.read(&mut byte).await.map_err(external)? != 0
+				|| Sha256::digest([]).as_slice() != digest.as_bytes()
+			{
+				return Err(integrity());
+			}
+			return match self
+				.store
+				.put_opts(
+					destination,
+					Vec::<u8>::new().into(),
+					PutOptions {
+						mode: PutMode::Create,
+						..Default::default()
+					},
+				)
+				.await
+			{
+				Ok(_) => Ok(PutResult::Inserted),
+				Err(object_store::Error::AlreadyExists { .. }) => Ok(PutResult::AlreadyPresent),
+				Err(e) => Err(external(e)),
+			};
+		}
+		let (temp, _, _) = self
+			.write_temporary(tenant, input, Some(Expected { digest, size }))
+			.await?;
+		self.publish(&temp, destination).await
+	}
+
+	async fn read(
+		&self,
+		location: &ObjectPath,
+		range: Option<Range<u64>>,
+	) -> Result<Option<BlobReader>> {
+		if range.as_ref().is_some_and(|r| r.start >= r.end) {
+			return Err(Error::Invalid("invalid blob range".into()));
+		}
+		let options = GetOptions {
+			range: range.map(GetRange::Bounded),
+			..Default::default()
+		};
+		match self.store.get_opts(location, options).await {
+			Ok(value) => {
+				let stream = value.into_stream().map_err(std::io::Error::other);
+				Ok(Some(Box::pin(tokio_util::io::StreamReader::new(stream))))
+			}
+			Err(object_store::Error::NotFound { .. }) => Ok(None),
+			Err(e) => Err(external(e)),
+		}
+	}
+
+	async fn remove(&self, location: &ObjectPath) -> Result<()> {
+		match self.store.delete(location).await {
+			Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
+			Err(e) => Err(external(e)),
+		}
+	}
+
+	/// The temporary object a staged blob names, refusing one outside the
+	/// Tenant's temporary namespace.
+	fn staged_path(staged: &StagedBlob) -> Result<ObjectPath> {
+		let prefix = Self::temporary_prefix(staged.tenant());
+		match staged.handle().strip_prefix(&prefix) {
+			Some(name) if !name.is_empty() && !name.contains('/') => {
+				Ok(ObjectPath::from(staged.handle()))
+			}
+			_ => Err(Error::Invalid("staged blob outside its Tenant".into())),
+		}
+	}
+}
+
+#[async_trait]
+impl BlobStore for ObjectBlobStore {
+	async fn put_if_absent(
+		&self,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		input: BlobReader,
+	) -> Result<PutResult> {
+		// Key-exact: a generation object is not proof for the legacy key. A
+		// legacy writer catalogues the legacy key, and collection deletes an
+		// uncatalogued generation without regard to legacy writers.
+		let destination = Self::path(tenant, digest);
+		match self.store.head(&destination).await {
+			Ok(meta) if meta.size == size => return Ok(PutResult::AlreadyPresent),
+			Ok(_) => return Err(integrity()),
+			Err(object_store::Error::NotFound { .. }) => {}
+			Err(error) => return Err(external(error)),
+		}
+		self.store_at(tenant, &destination, digest, size, input)
+			.await
+	}
+	async fn put_stream(&self, tenant: &str, input: BlobReader) -> Result<StreamedBlob> {
+		// Hash while uploading to a temporary object, then publish it under the
+		// digest it turned out to have (#1731: no staging on local disk).
+		let (temp, digest, size) = self.write_temporary(tenant, input, None).await?;
+		let put = self.publish(&temp, &Self::path(tenant, digest)).await?;
 		Ok(StreamedBlob { digest, size, put })
 	}
 	async fn get(
@@ -195,38 +336,30 @@ impl BlobStore for ObjectBlobStore {
 		if range.as_ref().is_some_and(|r| r.start >= r.end) {
 			return Err(Error::Invalid("invalid blob range".into()));
 		}
-		let options = GetOptions {
-			range: range.map(GetRange::Bounded),
-			..Default::default()
-		};
-		match self
-			.store
-			.get_opts(&Self::path(tenant, digest), options)
-			.await
-		{
-			Ok(value) => {
-				let stream = value.into_stream().map_err(std::io::Error::other);
-				Ok(Some(Box::pin(tokio_util::io::StreamReader::new(stream))))
+		// A generation may be collected between choosing and opening it; look
+		// once more before reporting the digest missing.
+		for _ in 0..2 {
+			let Some((location, _)) = self.any_copy(tenant, digest).await? else {
+				return Ok(None);
+			};
+			if let Some(reader) = self.read(&location, range.clone()).await? {
+				return Ok(Some(reader));
 			}
-			Err(object_store::Error::NotFound { .. }) => Ok(None),
-			Err(e) => Err(external(e)),
 		}
+		Ok(None)
 	}
 	async fn exists(&self, tenant: &str, digest: Digest) -> Result<bool> {
-		match self.store.head(&Self::path(tenant, digest)).await {
-			Ok(_) => Ok(true),
-			Err(object_store::Error::NotFound { .. }) => Ok(false),
-			Err(e) => Err(external(e)),
-		}
+		Ok(self.any_copy(tenant, digest).await?.is_some())
 	}
 	async fn delete(&self, tenant: &str, digest: Digest) -> Result<()> {
-		match self.store.delete(&Self::path(tenant, digest)).await {
-			Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-			Err(e) => Err(external(e)),
+		self.remove(&Self::path(tenant, digest)).await?;
+		for (_, location, _) in self.generations(tenant, digest).await? {
+			self.remove(&location).await?;
 		}
+		Ok(())
 	}
 	async fn delete_tenant(&self, tenant: &str) -> Result<()> {
-		let tenant_hash = format!("{:x}", Sha256::digest(tenant.as_bytes()));
+		let tenant_hash = tenant_hash(tenant);
 		for prefix in [
 			format!("tenants/{tenant_hash}/"),
 			format!("temporary/{tenant_hash}/"),
@@ -234,13 +367,89 @@ impl BlobStore for ObjectBlobStore {
 			let prefix = ObjectPath::from(prefix);
 			let mut objects = self.store.list(Some(&prefix));
 			while let Some(object) = objects.try_next().await.map_err(external)? {
-				match self.store.delete(&object.location).await {
-					Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-					Err(error) => return Err(external(error)),
-				}
+				self.remove(&object.location).await?;
 			}
 		}
 		Ok(())
+	}
+
+	async fn put_if_absent_at(
+		&self,
+		_io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		generation: Option<StorageGeneration>,
+		input: BlobReader,
+	) -> Result<PutResult> {
+		let destination = Self::key(tenant, digest, generation);
+		match self.store.head(&destination).await {
+			Ok(meta) if meta.size == size => return Ok(PutResult::AlreadyPresent),
+			Ok(_) => return Err(integrity()),
+			Err(object_store::Error::NotFound { .. }) => {}
+			Err(error) => return Err(external(error)),
+		}
+		self.store_at(tenant, &destination, digest, size, input)
+			.await
+	}
+	async fn get_at(
+		&self,
+		_io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: Option<StorageGeneration>,
+		range: Option<Range<u64>>,
+	) -> Result<Option<BlobReader>> {
+		self.read(&Self::key(tenant, digest, generation), range)
+			.await
+	}
+	async fn exists_at(
+		&self,
+		_io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: Option<StorageGeneration>,
+	) -> Result<bool> {
+		match self
+			.store
+			.head(&Self::key(tenant, digest, generation))
+			.await
+		{
+			Ok(_) => Ok(true),
+			Err(object_store::Error::NotFound { .. }) => Ok(false),
+			Err(e) => Err(external(e)),
+		}
+	}
+	async fn delete_at(
+		&self,
+		_io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: Option<StorageGeneration>,
+	) -> Result<()> {
+		self.remove(&Self::key(tenant, digest, generation)).await
+	}
+	async fn stage_stream_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		input: BlobReader,
+	) -> Result<StagedBlob> {
+		let (temp, digest, size) = self.write_temporary(tenant, input, None).await?;
+		Ok(StagedBlob::new(io, tenant, temp.to_string(), digest, size))
+	}
+	async fn publish_staged_at(
+		&self,
+		_io: OutsideIo<'_>,
+		staged: StagedBlob,
+		generation: StorageGeneration,
+	) -> Result<PutResult> {
+		let temp = Self::staged_path(&staged)?;
+		let destination = Self::key(staged.tenant(), staged.digest(), Some(generation));
+		self.publish(&temp, &destination).await
+	}
+	async fn abort_staged_at(&self, _io: OutsideIo<'_>, staged: StagedBlob) -> Result<()> {
+		self.remove(&Self::staged_path(&staged)?).await
 	}
 }
 
@@ -282,6 +491,66 @@ impl BlobStore for LocalBlobStore {
 	}
 	async fn delete_tenant(&self, tenant: &str) -> Result<()> {
 		self.0.delete_tenant(tenant).await
+	}
+	async fn put_if_absent_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		size: u64,
+		generation: Option<StorageGeneration>,
+		input: BlobReader,
+	) -> Result<PutResult> {
+		self.0
+			.put_if_absent_at(io, tenant, digest, size, generation, input)
+			.await
+	}
+	async fn get_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: Option<StorageGeneration>,
+		range: Option<Range<u64>>,
+	) -> Result<Option<BlobReader>> {
+		self.0.get_at(io, tenant, digest, generation, range).await
+	}
+	async fn exists_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: Option<StorageGeneration>,
+	) -> Result<bool> {
+		self.0.exists_at(io, tenant, digest, generation).await
+	}
+	async fn delete_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		digest: Digest,
+		generation: Option<StorageGeneration>,
+	) -> Result<()> {
+		self.0.delete_at(io, tenant, digest, generation).await
+	}
+	async fn stage_stream_at(
+		&self,
+		io: OutsideIo<'_>,
+		tenant: &str,
+		input: BlobReader,
+	) -> Result<StagedBlob> {
+		self.0.stage_stream_at(io, tenant, input).await
+	}
+	async fn publish_staged_at(
+		&self,
+		io: OutsideIo<'_>,
+		staged: StagedBlob,
+		generation: StorageGeneration,
+	) -> Result<PutResult> {
+		self.0.publish_staged_at(io, staged, generation).await
+	}
+	async fn abort_staged_at(&self, io: OutsideIo<'_>, staged: StagedBlob) -> Result<()> {
+		self.0.abort_staged_at(io, staged).await
 	}
 }
 
@@ -404,6 +673,258 @@ mod tests {
 				.await
 				.is_ok()
 		);
+	}
+
+	fn generation(value: i64) -> StorageGeneration {
+		StorageGeneration::new(value).unwrap()
+	}
+
+	async fn read_all(reader: BlobReader) -> Vec<u8> {
+		let mut reader = reader;
+		let mut output = vec![];
+		reader.read_to_end(&mut output).await.unwrap();
+		output
+	}
+
+	async fn temporaries(backend: &Arc<dyn ObjectStore>, tenant: &str) -> usize {
+		let prefix = ObjectPath::from(format!("temporary/{}/", tenant_hash(tenant)));
+		backend
+			.list(Some(&prefix))
+			.try_collect::<Vec<_>>()
+			.await
+			.unwrap()
+			.len()
+	}
+
+	/// ADR 0239 §1a/§1b: generation keys coexist with the legacy key in either
+	/// write order, each delete removes exactly one generation, and staged
+	/// streams leave no temporary object behind.
+	async fn generation_contract(backend: Arc<dyn ObjectStore>, legacy_first: bool) {
+		use aidash_application::OutsideTx;
+		use aidash_application::ports::blob_store::FencedBlobs;
+		let store = ObjectBlobStore::new(backend.clone());
+		let digest: Digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+			.parse()
+			.unwrap();
+		let input = || -> BlobReader { Box::pin(std::io::Cursor::new(b"abc")) };
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside: &mut OutsideTx| {
+				if legacy_first {
+					assert_eq!(
+						store
+							.put_if_absent("one", digest, 3, input())
+							.await
+							.unwrap(),
+						PutResult::Inserted
+					);
+				}
+				for value in [1, 2] {
+					assert_eq!(
+						store
+							.put_generation(
+								outside,
+								"one",
+								digest,
+								3,
+								Some(generation(value)),
+								input()
+							)
+							.await
+							.unwrap(),
+						PutResult::Inserted
+					);
+				}
+				assert_eq!(
+					store
+						.put_generation(outside, "one", digest, 3, Some(generation(2)), input())
+						.await
+						.unwrap(),
+					PutResult::AlreadyPresent
+				);
+				assert!(
+					store
+						.put_generation(
+							outside,
+							"one",
+							digest,
+							3,
+							Some(generation(3)),
+							Box::pin(std::io::Cursor::new(b"abd")),
+						)
+						.await
+						.is_err()
+				);
+				assert!(
+					!store
+						.exists_generation(outside, "one", digest, Some(generation(3)))
+						.await
+						.unwrap()
+				);
+				if !legacy_first {
+					// Legacy readers fall back to the newest generation.
+					assert!(store.exists("one", digest).await.unwrap());
+					let bytes =
+						read_all(store.get("one", digest, Some(1..3)).await.unwrap().unwrap())
+							.await;
+					assert_eq!(bytes, b"bc");
+					// A legacy writer is key-exact: a generation object does not
+					// stand in for the legacy key it catalogues.
+					assert!(
+						!store
+							.exists_generation(outside, "one", digest, None)
+							.await
+							.unwrap()
+					);
+					assert_eq!(
+						store
+							.put_if_absent("one", digest, 3, input())
+							.await
+							.unwrap(),
+						PutResult::Inserted
+					);
+					let streamed = store.put_stream("one", input()).await.unwrap();
+					assert_eq!(streamed.put, PutResult::AlreadyPresent);
+				}
+				assert!(
+					store
+						.exists_generation(outside, "one", digest, None)
+						.await
+						.unwrap()
+				);
+				// A delayed delete of g1 leaves g2 and the legacy key in place.
+				store
+					.delete_generation(outside, "one", digest, Some(generation(1)))
+					.await
+					.unwrap();
+				store
+					.delete_generation(outside, "one", digest, Some(generation(1)))
+					.await
+					.unwrap();
+				assert!(
+					!store
+						.exists_generation(outside, "one", digest, Some(generation(1)))
+						.await
+						.unwrap()
+				);
+				assert!(
+					store
+						.verify_generation(outside, "one", digest, Some(generation(2)), 3)
+						.await
+						.unwrap()
+				);
+				store
+					.delete_generation(outside, "one", digest, None)
+					.await
+					.unwrap();
+				assert!(store.exists("one", digest).await.unwrap());
+				assert_eq!(
+					read_all(store.get("one", digest, None).await.unwrap().unwrap()).await,
+					b"abc"
+				);
+				assert!(!store.exists("two", digest).await.unwrap());
+
+				// Two-phase stream publication.
+				let staged = store.stage_stream(outside, "two", input()).await.unwrap();
+				assert_eq!((staged.digest(), staged.size()), (digest, 3));
+				assert_eq!(temporaries(&backend, "two").await, 1);
+				assert!(!store.exists("two", digest).await.unwrap());
+				assert_eq!(
+					store
+						.publish_staged(outside, staged, generation(7))
+						.await
+						.unwrap(),
+					PutResult::Inserted
+				);
+				assert_eq!(temporaries(&backend, "two").await, 0);
+				assert!(
+					store
+						.exists_generation(outside, "two", digest, Some(generation(7)))
+						.await
+						.unwrap()
+				);
+				let again = store.stage_stream(outside, "two", input()).await.unwrap();
+				assert_eq!(
+					store
+						.publish_staged(outside, again, generation(7))
+						.await
+						.unwrap(),
+					PutResult::AlreadyPresent
+				);
+				let aborted = store.stage_stream(outside, "two", input()).await.unwrap();
+				store.abort_staged(outside, aborted).await.unwrap();
+				assert_eq!(temporaries(&backend, "two").await, 0);
+				assert!(
+					!store
+						.exists_generation(outside, "two", digest, Some(generation(8)))
+						.await
+						.unwrap()
+				);
+				// A stream left staged by a crashed writer waits for purge.
+				let _left = store.stage_stream(outside, "two", input()).await.unwrap();
+				assert_eq!(temporaries(&backend, "two").await, 1);
+			},
+		))
+		.await;
+		// The legacy delete (Tenant and Node purge) removes every generation.
+		store.delete("one", digest).await.unwrap();
+		assert!(!store.exists("one", digest).await.unwrap());
+		assert!(store.generations("one", digest).await.unwrap().is_empty());
+		// Tenant purge removes generation keys and staged streams too.
+		store.delete_tenant("two").await.unwrap();
+		assert!(!store.exists("two", digest).await.unwrap());
+		assert!(store.generations("two", digest).await.unwrap().is_empty());
+		assert_eq!(temporaries(&backend, "two").await, 0);
+	}
+
+	#[tokio::test]
+	async fn generation_keys_coexist_with_legacy_keys_in_memory_and_local_stores() {
+		for legacy_first in [true, false] {
+			generation_contract(
+				Arc::new(object_store::memory::InMemory::new()),
+				legacy_first,
+			)
+			.await;
+			let dir = tempfile::tempdir().unwrap();
+			generation_contract(
+				Arc::new(
+					object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+				),
+				legacy_first,
+			)
+			.await;
+		}
+	}
+
+	#[tokio::test]
+	async fn a_staged_blob_cannot_name_another_tenants_temporary_object() {
+		use aidash_application::OutsideTx;
+		use aidash_application::ports::blob_store::FencedBlobs;
+		let backend: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+		let store = ObjectBlobStore::new(backend.clone());
+		OutsideTx::with_owner(OutsideTx::with_root(
+			|_| {},
+			async |outside: &mut OutsideTx| {
+				let staged = store
+					.stage_stream(outside, "one", Box::pin(std::io::Cursor::new(b"abc")))
+					.await
+					.unwrap();
+				let forged = StagedBlob::new_for_test(
+					"two",
+					staged.handle().to_owned(),
+					staged.digest(),
+					staged.size(),
+				);
+				assert!(matches!(
+					store.publish_staged(outside, forged, generation(1)).await,
+					Err(Error::Invalid(_))
+				));
+				assert_eq!(temporaries(&backend, "one").await, 1);
+				store.abort_staged(outside, staged).await.unwrap();
+				assert_eq!(temporaries(&backend, "one").await, 0);
+			},
+		))
+		.await;
 	}
 
 	#[tokio::test]

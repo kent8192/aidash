@@ -207,7 +207,7 @@ pub(crate) const BLOB_OWNERS: [&str; 11] = [
 ];
 
 /// Blobs nothing names any more: no object, reference or upload.
-fn unreferenced_blobs_query() -> reinhardt::query::SelectStatement {
+pub(crate) fn unreferenced_blobs_query() -> reinhardt::query::SelectStatement {
 	let mut query = Query::select();
 	query.from(Alias::new("core_blobs"));
 	for table in BLOB_OWNERS {
@@ -251,7 +251,10 @@ pub(crate) async fn unreferenced_blobs(
 }
 
 /// Reap only blobs whose object and reference removals already committed.
+/// Each blob's bytes are deleted outside any transaction behind a deleting
+/// marker (ADR 0239 §1a); markers a stopped collector left are finished here.
 async fn reclaim_unreferenced_blobs(store: &Store) -> NativeResult<()> {
+	use super::blob_fencing::deletion;
 	let candidates: Vec<(String, String)> = crate::database::native::query_as(
 		&unreferenced_blobs_query()
 			.columns(["tenant", "digest"].map(Alias::new))
@@ -261,11 +264,18 @@ async fn reclaim_unreferenced_blobs(store: &Store) -> NativeResult<()> {
 	.columns(&["tenant", "digest"])
 	.fetch_all(store.pool.in_scope(&MAINTENANCE))
 	.await?;
+	let blobs = store.capabilities.blob_store().await?;
 	for (tenant, digest) in candidates {
 		let mut tx = store.pool.begin(&MAINTENANCE).await?;
-		reclaim_blob(store, &mut tx, &tenant, &digest).await?;
+		let collection = deletion::mark_unreferenced(&mut tx, &tenant, &digest).await?;
 		tx.commit().await?;
+		if let deletion::Collection::Marked(marked) = collection
+			&& let Err(error) = deletion::finish_isolated(&store.pool, blobs.clone(), marked).await
+		{
+			tracing::warn!(%error, %tenant, %digest, "blob deletion pending reconciliation");
+		}
 	}
+	deletion::reconcile(&store.pool, blobs, deletion::RECONCILE_AFTER, 16).await?;
 	Ok(())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,7 +285,10 @@ pub(crate) enum BlobReclamation {
 	Busy,
 }
 
-/// Reclaim an already unreferenced committed blob under the publication lock.
+/// Reclaim an already unreferenced committed blob under the publication lock,
+/// deleting its bytes inside the caller's transaction. Only Node purge uses
+/// this in-transaction form, until its Restore exclusion lands (ADR 0239);
+/// a digest behind a deleting marker belongs to that marker's collector.
 pub(crate) async fn reclaim_blob(
 	store: &Store,
 	tx: &mut crate::database::native::Transaction,
@@ -293,7 +306,7 @@ pub(crate) async fn reclaim_blob(
 	)
 	.scalar_one(&mut **tx)
 	.await?;
-	if !acquired {
+	if !acquired || super::blob_fencing::deleting(tx, tenant, digest).await? {
 		return Ok(BlobReclamation::Busy);
 	}
 	// A new logical reference takes a foreign-key key-share lock on this row.

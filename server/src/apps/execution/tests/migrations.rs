@@ -337,6 +337,7 @@ const TENANT_REGISTRY_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0303_cache_diagnostics"),
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
+	("execution", "0310_blob_deletion_fencing"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -593,6 +594,7 @@ const CONTENT_STORE_CUTOVER_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0303_cache_diagnostics"),
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
+	("execution", "0310_blob_deletion_fencing"),
 	("identity", "0110_threads"),
 	("identity", "0111_thread_member_policy"),
 	("identity", "0112_budget_lineage"),
@@ -865,6 +867,7 @@ const SCRATCH_MIGRATIONS: &[(&str, &str)] = &[
 	("execution", "0303_cache_diagnostics"),
 	("execution", "0304_cache_retention"),
 	("execution", "0309_merge_placement_and_cache"),
+	("execution", "0310_blob_deletion_fencing"),
 ];
 
 /// Guard against a hung reversal (#1016). Reinhardt rebuilds state for each
@@ -1066,7 +1069,7 @@ async fn native_history_uses_typed_schema_operations_and_lf_sql_assets() {
 		["0128_merge_topology_and_external_agent_descriptor"]
 	);
 	assert_eq!(head("identity"), ["0184_merge_decisions_and_inputs"]);
-	assert_eq!(head("execution"), ["0309_merge_placement_and_cache"]);
+	assert_eq!(head("execution"), ["0310_blob_deletion_fencing"]);
 	assert_eq!(head("knowledge"), ["0078_drive_index_staging_state"]);
 	assert_eq!(head("workspaces"), ["0145_drop_task_plan_node_stops"]);
 	assert_eq!(
@@ -2399,14 +2402,14 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 	);
 	assert_eq!(std::fs::read(history).unwrap(), original);
 	let generated = FilesystemSource::new(fixture.directory.path().join("migrations"))
-		.get_migration("execution", "0310_policy_probe")
+		.get_migration("execution", "0311_policy_probe")
 		.await
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
 		vec![(
 			"execution".to_owned(),
-			"0309_merge_placement_and_cache".to_owned()
+			"0310_blob_deletion_fencing".to_owned()
 		)]
 	);
 	assert!(generated.operations.is_empty());
@@ -2642,6 +2645,7 @@ async fn run_created_at_backfills_last_update_and_remains_fixed_on_later_updates
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -4309,6 +4313,7 @@ async fn upload_downgrade_preserves_expired_transfers_until_reclamation(
 				"tus_id",
 				"assembling",
 				"lease_until",
+				"purpose",
 			]
 			.map(Alias::new),
 		)
@@ -4319,6 +4324,7 @@ async fn upload_downgrade_preserves_expired_transfers_until_reclamation(
 			Expr::value(upload),
 			Expr::value(true),
 			Expr::value(chrono::Utc::now() - chrono::Duration::seconds(2)),
+			Expr::value("tus"),
 		])
 		.to_string(PostgresQueryBuilder);
 	fixture.connection.execute(&insert, vec![]).await.unwrap();
@@ -4342,6 +4348,214 @@ async fn upload_downgrade_preserves_expired_transfers_until_reclamation(
 		.to_string(PostgresQueryBuilder);
 	let rows = fixture.connection.fetch_all(&stored, vec![]).await.unwrap();
 	assert_eq!(rows[0].get::<Uuid>("tus_id").unwrap(), upload);
+}
+
+/// ADR 0239: 0310 makes staging reservations name their purpose, owner,
+/// lease and generation, records catalogued generations and keeps deleting
+/// markers. Reversal refuses undrained state (an older binary reads only
+/// legacy keys and knows no markers) and otherwise round-trips, backfilling
+/// the purpose of reservations written meanwhile.
+#[rstest]
+#[tokio::test]
+async fn blob_deletion_fencing_round_trips_and_refuses_an_undrained_downgrade(
+	#[future] fresh_database: MigrationFixture,
+) {
+	// Arrange
+	let fixture = fresh_database.await;
+	fixture.migrate().await;
+	fixture.tenant_root("acme").await;
+	let pool = fixture.connection.clone().into_postgres().unwrap();
+	let migration =
+		FilesystemSource::new(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations"))
+			.get_migration("execution", "0310_blob_deletion_fencing")
+			.await
+			.unwrap();
+	let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+	let insert_upload = |purpose: Option<&'static str>, generation: Option<i64>, owner: bool| {
+		let pool = pool.clone();
+		async move {
+			sqlx::query(
+				"INSERT INTO core_blob_uploads \
+				 (id, tenant, size, digest, purpose, owner_id, storage_generation, lease_until) \
+				 VALUES ($1, 'acme', 3, $2, $3, $4, $5, clock_timestamp() + interval '1 hour')",
+			)
+			.bind(Uuid::new_v4())
+			.bind(digest)
+			.bind(purpose)
+			.bind(owner.then(Uuid::new_v4))
+			.bind(generation)
+			.execute(&pool)
+			.await
+		}
+	};
+
+	// Act + Assert: the constraints refuse malformed reservations.
+	let missing_generation = insert_upload(Some("snapshot"), None, true)
+		.await
+		.unwrap_err();
+	assert!(
+		missing_generation
+			.to_string()
+			.contains("core_blob_uploads_staging"),
+		"{missing_generation}"
+	);
+	let missing_owner = insert_upload(Some("fold"), Some(4), false)
+		.await
+		.unwrap_err();
+	assert!(
+		missing_owner
+			.to_string()
+			.contains("core_blob_uploads_staging"),
+		"{missing_owner}"
+	);
+	let legacy_generation = insert_upload(Some("object"), Some(4), false)
+		.await
+		.unwrap_err();
+	assert!(
+		legacy_generation
+			.to_string()
+			.contains("core_blob_uploads_staging"),
+		"{legacy_generation}"
+	);
+	let tus_without_transfer = insert_upload(Some("tus"), None, false).await.unwrap_err();
+	assert!(
+		tus_without_transfer
+			.to_string()
+			.contains("core_blob_uploads_tus_purpose"),
+		"{tus_without_transfer}"
+	);
+	let unknown = insert_upload(Some("other"), Some(4), true)
+		.await
+		.unwrap_err();
+	assert!(
+		unknown.to_string().contains("core_blob_uploads_purpose"),
+		"{unknown}"
+	);
+	let unnamed = insert_upload(None, None, false).await.unwrap_err();
+	assert!(unnamed.to_string().contains("purpose"), "{unnamed}");
+	let generation: i64 = sqlx::query_scalar("SELECT nextval('core_blob_storage_generations')")
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert!(generation > 0);
+
+	// A live staging reservation, a deleting marker and a generation-keyed
+	// catalogue row each refuse the downgrade without changing anything.
+	let undrained = [
+		(
+			"INSERT INTO core_blob_uploads \
+			 (id, tenant, size, digest, purpose, owner_id, storage_generation, lease_until) \
+			 VALUES (gen_random_uuid(), 'acme', 3, $1, 'snapshot', gen_random_uuid(), 7, \
+			 clock_timestamp() + interval '1 hour')",
+			"DELETE FROM core_blob_uploads WHERE tenant = 'acme' AND digest = $1",
+			"blob_staging_requires_drain",
+		),
+		(
+			"INSERT INTO core_blob_deletions (tenant, digest, deletion_generation, size, catalogued) \
+			 VALUES ('acme', $1, 9, 3, false)",
+			"DELETE FROM core_blob_deletions WHERE tenant = 'acme' AND digest = $1",
+			"blob_deletions_require_drain",
+		),
+		(
+			"INSERT INTO core_blobs (tenant, digest, size, storage_generation) VALUES ('acme', $1, 3, 7)",
+			"DELETE FROM core_blobs WHERE tenant = 'acme' AND digest = $1",
+			"blob_generations_require_drain",
+		),
+	];
+	let mut executor = DatabaseMigrationExecutor::new(fixture.connection.clone());
+	for (insert, delete, guard) in undrained {
+		sqlx::query(insert)
+			.bind(digest)
+			.execute(&pool)
+			.await
+			.unwrap();
+		let before = recorded_keys(&fixture.connection).await;
+		let error = executor
+			.rollback_migrations(std::slice::from_ref(&migration))
+			.await
+			.unwrap_err();
+		assert!(error.to_string().contains(guard), "{guard}: {error}");
+		assert_eq!(recorded_keys(&fixture.connection).await, before);
+		sqlx::query(delete)
+			.bind(digest)
+			.execute(&pool)
+			.await
+			.unwrap();
+	}
+
+	// Drained, the migration reverses: the columns, table and allocator go.
+	executor
+		.rollback_migrations(std::slice::from_ref(&migration))
+		.await
+		.unwrap();
+	let present = |table: &'static str, column: &'static str| {
+		let pool = pool.clone();
+		async move {
+			sqlx::query_scalar::<_, bool>(
+				"SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+				 WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2)",
+			)
+			.bind(table)
+			.bind(column)
+			.fetch_one(&pool)
+			.await
+			.unwrap()
+		}
+	};
+	for (table, column) in [
+		("core_blob_uploads", "purpose"),
+		("core_blob_uploads", "owner_id"),
+		("core_blob_uploads", "storage_generation"),
+		("core_blobs", "storage_generation"),
+		("core_blob_deletions", "deletion_generation"),
+	] {
+		assert!(!present(table, column).await, "{table}.{column}");
+	}
+	let allocator: Option<String> =
+		sqlx::query_scalar("SELECT to_regclass('public.core_blob_storage_generations')::text")
+			.fetch_one(&pool)
+			.await
+			.unwrap();
+	assert_eq!(allocator, None);
+	// Reservations an older binary writes meanwhile get their purpose back.
+	let (object, tus) = (Uuid::new_v4(), Uuid::new_v4());
+	sqlx::query("INSERT INTO core_blob_uploads (id, tenant, size) VALUES ($1, 'acme', 3)")
+		.bind(object)
+		.execute(&pool)
+		.await
+		.unwrap();
+	sqlx::query(
+		"INSERT INTO core_blob_uploads (id, tenant, size, tus_id, assembling, lease_until) \
+		 VALUES ($1, 'acme', 3, $2, false, clock_timestamp() + interval '2 minutes')",
+	)
+	.bind(tus)
+	.bind(Uuid::new_v4())
+	.execute(&pool)
+	.await
+	.unwrap();
+	executor.apply_migrations(&[migration]).await.unwrap();
+	let purposes: Vec<(Uuid, String)> = sqlx::query_as(
+		"SELECT id, purpose FROM core_blob_uploads WHERE tenant = 'acme' ORDER BY purpose",
+	)
+	.fetch_all(&pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		purposes,
+		vec![(object, "object".to_owned()), (tus, "tus".to_owned())]
+	);
+	for (table, column) in [
+		("core_blob_uploads", "purpose"),
+		("core_blobs", "storage_generation"),
+		("core_blob_deletions", "deletion_generation"),
+	] {
+		assert!(present(table, column).await, "{table}.{column}");
+	}
+	let after: i64 = sqlx::query_scalar("SELECT nextval('core_blob_storage_generations')")
+		.fetch_one(&pool)
+		.await
+		.unwrap();
+	assert!(after > 0);
 }
 
 #[rstest]
@@ -4897,6 +5111,7 @@ async fn registry_upgrade_keeps_existing_compaction_decider(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8282,6 +8497,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8537,6 +8753,7 @@ async fn existing_conversations_receive_distinct_dedicated_scratch_spaces(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -8800,6 +9017,7 @@ async fn existing_workspace_receives_scratch_space_owned_by_its_creator(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 			("identity", "0110_threads"),
 			("identity", "0111_thread_member_policy"),
 			("identity", "0112_budget_lineage"),
@@ -9525,6 +9743,7 @@ async fn content_store_cutover_discards_only_rows_naming_legacy_objects(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 		])
 		.await;
 	let surviving: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM channel_attachments ORDER BY id")
@@ -9696,6 +9915,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 		])
 		.await;
 	let tenant = "area-sleep";
@@ -9844,6 +10064,7 @@ async fn area_queue_sleep_backfills_executions_on_upgrade(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 		])
 		.await;
 	let asleep: Vec<bool> =
@@ -9992,6 +10213,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 		])
 		.await;
 	fixture.tenant_root("area-merge").await;
@@ -10252,6 +10474,7 @@ async fn merged_working_areas_keep_the_active_one_and_leave_no_reference_behind(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 		])
 		.await;
 
@@ -10427,6 +10650,7 @@ async fn thread_member_policy_names_thread_actions_kind_and_attribute(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 		])
 		.await;
 	fixture.tenant_root("thread-policy").await;
@@ -11140,6 +11364,7 @@ async fn model_call_usage_requires_one_owner_after_upgrade(
 			("execution", "0303_cache_diagnostics"),
 			("execution", "0304_cache_retention"),
 			("execution", "0309_merge_placement_and_cache"),
+			("execution", "0310_blob_deletion_fencing"),
 		])
 		.await;
 	let tenant = "call-owner";
