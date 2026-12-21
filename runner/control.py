@@ -774,7 +774,7 @@ while True:
             raise Rejected(503, "runner isolation is not proven; new work is refused")
         kind = request.get("kind")
         optional = ({"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
-                    | ({"outputs"} if kind == profiles.DOCUMENT else set()))
+                    | ({"outputs", "release_on_ack"} if kind == profiles.DOCUMENT else set()))
         if set(request) - optional != {"operation_id", "area_id", "epoch", "digest", "kind", "code", "seconds", "files"}:
             raise Rejected(400, "invalid runner contract")
         if (not isinstance(request.get("usage_tenant"), str) or not request["usage_tenant"] or len(request["usage_tenant"].encode()) > 255):
@@ -795,6 +795,8 @@ while True:
             raise Rejected(400, "invalid output names")
         if not isinstance(request["epoch"], int) or request["epoch"] < 1:
             raise Rejected(400, "invalid epoch")
+        if request.get("release_on_ack", False) is not True and "release_on_ack" in request:
+            raise Rejected(400, "invalid release flag")
         maximum = self.config["maximum_seconds"]
         # Fixed document programs retain the page budget from the server.
         if kind == profiles.DOCUMENT:
@@ -866,7 +868,9 @@ while True:
                       "digest": request["digest"], "wire_digest": wire_digest, "status": "awaiting_files",
                       "request": request, "created_at": time.time(), "cancel_requested": False,
                       "termination_confirmed": False, "stdout": "", "truncated": False,
-                      "files": [], "error": None, "executed": False}
+                      "files": [], "error": None, "executed": False,
+                      # A one-shot document's record goes after acknowledgement.
+                      "release_on_ack": request.get("release_on_ack") is True}
             if request["kind"] == "journal":
                 record["session_id"] = sid
                 if session:
