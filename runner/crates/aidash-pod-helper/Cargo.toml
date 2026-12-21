@@ -12,3 +12,15 @@ workspace = true
 [dependencies]
 aidash-runner-protocol.workspace = true
 serde_json.workspace = true
+anyhow = "1"
+libc = "0.2"
+tempfile = "3"
+tar = "0.4"
+base64 = "0.22"
+sha2 = "0.10"
+xattr = "1"
+filetime = "0.2"
+uuid = "1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+inotify = { version = "0.11", default-features = false }
