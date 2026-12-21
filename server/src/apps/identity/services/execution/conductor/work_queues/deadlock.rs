@@ -262,11 +262,12 @@ pub(super) fn build_liveness_wait_graph(
 				.values()
 				.any(|rt| rt.slot.members.contains(participant.id()))
 		{
+			// A Join holding one branch has no Run yet. Its other branches own it.
 			graph.register_node(
 				WaitNode::TeamParticipant {
 					participant: participant.id().to_owned(),
 				},
-				ProgressOwner::Missing,
+				ProgressOwner::Unbound,
 			);
 		}
 	}
@@ -352,7 +353,7 @@ pub(super) fn build_liveness_wait_graph(
 		let progress = if matches!(node, WaitNode::Request { .. }) {
 			ProgressOwner::Runnable
 		} else {
-			ProgressOwner::Missing
+			ProgressOwner::Unbound
 		};
 		graph.register_node(node, progress);
 	}
