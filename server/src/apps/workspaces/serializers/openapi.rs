@@ -214,6 +214,17 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 		200,
 		"application/json",
 	)?;
+	contracts.path(
+		document,
+		views::scratch::save_layer_again,
+		&["Uuid", "Uuid"],
+	)?;
+	contracts.response::<_, SentResponse>(
+		document,
+		views::scratch::save_layer_again,
+		200,
+		"application/json",
+	)?;
 	contracts
 		.request::<_, super::scratch::ScratchSettingsUpdate>(document, views::scratch::settings)?;
 	contracts.request::<_, ScratchMember>(document, views::scratch::add_member)?;
@@ -398,6 +409,34 @@ pub(crate) fn register(contracts: &mut Contracts, document: &mut OpenApiSchema) 
 	)?;
 	for status in [400, 403, 404, 409, 422] {
 		contracts.empty(document, views::management::queue_limit, status)?;
+	}
+	contracts.path(
+		document,
+		views::management::queue_resume,
+		&["Uuid", "String"],
+	)?;
+	contracts.response::<_, aidash_domain::topology::work_queue::WorkQueueSummary>(
+		document,
+		views::management::queue_resume,
+		200,
+		"application/json",
+	)?;
+	for status in [403, 404, 409] {
+		contracts.empty(document, views::management::queue_resume, status)?;
+	}
+	contracts.path(
+		document,
+		views::management::queue_close,
+		&["Uuid", "String"],
+	)?;
+	contracts.response::<_, aidash_domain::topology::work_queue::WorkQueueSummary>(
+		document,
+		views::management::queue_close,
+		200,
+		"application/json",
+	)?;
+	for status in [403, 404, 409] {
+		contracts.empty(document, views::management::queue_close, status)?;
 	}
 	contracts.path(document, views::management::topology, &["Uuid"])?;
 	contracts.response::<_, CardTopology>(

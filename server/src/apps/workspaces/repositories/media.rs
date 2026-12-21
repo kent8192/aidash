@@ -529,7 +529,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			.lease
 			.as_mut()
 			.ok_or(aidash_application::Error::Forbidden)?;
-		if let Some(attachment) = &selection.thread_attachment {
+		if let aidash_domain::media::PageImageOrigin::ThreadAttachment { attachment, .. } =
+			&selection.origin
+		{
 			if !self
 				.run
 				.context
@@ -555,7 +557,9 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 			}
 		}
 		// A Drive page is shown only while its source stays visible to the Run.
-		if let Some(entry) = selection.drive_entry
+		if let aidash_domain::media::PageImageOrigin::Drive {
+			entry_id: entry, ..
+		} = selection.origin
 			&& !crate::apps::drives::repository::source_visible(access, entry).await?
 		{
 			return Err(aidash_application::Error::Forbidden);

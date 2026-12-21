@@ -4,6 +4,7 @@ use aidash_application::{
 	ports::capabilities::{
 		read_recheck::{Outcome, Target},
 		reconciliation::{OperationReconciliationRepository, OperationReconciliationScope},
+		runner::RunnerTransport,
 	},
 };
 use aidash_domain::capabilities::operations::{processing::Receipt, reconciliation::Snapshot};
@@ -26,6 +27,11 @@ struct Repository {
 }
 #[async_trait]
 impl OperationReconciliationRepository for Repository {
+	fn health_profile(
+		&self,
+	) -> Result<aidash_domain::capabilities::operations::runner::HealthProfile> {
+		Err(Error::Forbidden)
+	}
 	async fn snapshot(&self, _: Uuid) -> Result<Snapshot> {
 		Err(Error::Unavailable("fixture has no operations".into()))
 	}
@@ -38,14 +44,6 @@ impl OperationReconciliationRepository for Repository {
 }
 #[async_trait]
 impl OperationProcessingRepository for Repository {
-	async fn begin_receipt_output(
-		&self,
-		_: &Receipt,
-	) -> Result<Box<dyn aidash_application::ports::capabilities::processing::ReceiptOutputScope + '_>>
-	{
-		Err(Error::Forbidden)
-	}
-
 	async fn active_operations(&self) -> Result<Vec<Uuid>> {
 		self.ticks.fetch_add(1, Ordering::SeqCst);
 		self.entered.notify_one();
@@ -70,12 +68,20 @@ impl OperationProcessingRepository for Repository {
 		Err(Error::Forbidden)
 	}
 }
+#[async_trait]
+impl RunnerTransport for Repository {
+	async fn request(&self, _: &str, _: &str, _: Option<&Value>) -> Result<Value> {
+		Err(Error::Forbidden)
+	}
+}
 #[rstest]
 #[tokio::test]
 async fn an_already_stopped_loop_does_not_admit_a_new_batch() {
 	let repository = Repository::default();
 	let (_stop, receiver) = watch::channel(true);
-	execution_loop(&repository, receiver).await.unwrap();
+	execution_loop(&repository, &repository, receiver)
+		.await
+		.unwrap();
 	assert_eq!(repository.ticks.load(Ordering::SeqCst), 0);
 }
 #[rstest]
@@ -87,7 +93,7 @@ async fn stop_waits_for_the_in_flight_batch_before_exiting() {
 	});
 	let (stop, receiver) = watch::channel(false);
 	let running = repository.clone();
-	let task = tokio::spawn(async move { execution_loop(&*running, receiver).await });
+	let task = tokio::spawn(async move { execution_loop(&*running, &*running, receiver).await });
 	repository.entered.notified().await;
 	stop.send_replace(true);
 	tokio::task::yield_now().await;
@@ -102,7 +108,7 @@ async fn successful_batches_retain_the_three_hundred_millisecond_cadence() {
 	let repository = Arc::new(Repository::default());
 	let (stop, receiver) = watch::channel(false);
 	let running = repository.clone();
-	let task = tokio::spawn(async move { execution_loop(&*running, receiver).await });
+	let task = tokio::spawn(async move { execution_loop(&*running, &*running, receiver).await });
 	repository.entered.notified().await;
 	tokio::task::yield_now().await;
 	tokio::time::advance(Duration::from_millis(299)).await;
@@ -125,7 +131,7 @@ async fn a_sweep_that_fails_with_a_pool_timeout_does_not_end_the_loop() {
 	});
 	let (stop, receiver) = watch::channel(false);
 	let running = repository.clone();
-	let task = tokio::spawn(async move { execution_loop(&*running, receiver).await });
+	let task = tokio::spawn(async move { execution_loop(&*running, &*running, receiver).await });
 	// Act: each failed pass is followed by another.
 	for _ in 0..4 {
 		repository.entered.notified().await;
@@ -169,7 +175,7 @@ async fn a_stuck_read_recheck_does_not_delay_the_operation_sweep() {
 	// Act
 	let sweep = async {
 		tokio::try_join!(
-			Box::pin(execution_loop(&repository, receiver.clone())),
+			Box::pin(execution_loop(&repository, &repository, receiver.clone())),
 			async {
 				tokio::select! {
 					result = read_recheck_loop(&StuckRechecks, receiver.clone()) => result,

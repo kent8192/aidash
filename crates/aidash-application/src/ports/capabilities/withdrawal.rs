@@ -6,6 +6,7 @@ use serde_json::Value;
 use uuid::Uuid;
 #[async_trait]
 pub trait OperationWithdrawalScope: Send {
+	async fn finish_read(self: Box<Self>) -> Result<()>;
 	fn snapshot(&self) -> Snapshot;
 	/// Apply both updates and commit atomically. Errors and cancellation roll back.
 	async fn commit(self: Box<Self>, change: Change) -> Result<()>;

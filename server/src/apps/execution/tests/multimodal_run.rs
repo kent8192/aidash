@@ -188,6 +188,7 @@ async fn verify_audio_batches(
 	}
 	let mut audio_batches = Vec::new();
 	let mut saw_prefix_batch = false;
+	let mut prefix_tools = None;
 	for _ in 0..12 {
 		assert!(
 			worker.worker_once().await.unwrap(),
@@ -197,7 +198,7 @@ async fn verify_audio_batches(
 				.run(&TEST_FIXTURE, audio_run.id)
 				.await
 				.unwrap()
-				.error
+				.causes
 		);
 		while let Ok(body) = received.try_recv() {
 			let parts = chat_media_parts(&body);
@@ -209,11 +210,21 @@ async fn verify_audio_batches(
 				if let Some(prefix) = &leading_text
 					&& body["messages"].to_string().contains(prefix.as_str())
 				{
-					assert!(body.get("tools").is_none());
+					if audio_run.context.cache_features().rendering {
+						// Preserve declarations but prohibit calls during media intake.
+						assert_eq!(body["tool_choice"], "none");
+						assert!(!body["tools"].as_array().unwrap().is_empty());
+						prefix_tools = Some(body["tools"].clone());
+					} else {
+						assert!(body.get("tools").is_none());
+					}
 					saw_prefix_batch = true;
 				}
 			} else {
 				assert_eq!(audio.len(), 1, "audio messages must fit individually");
+				if let Some(tools) = &prefix_tools {
+					assert_eq!(&body["tools"], tools);
+				}
 				if case.with_text {
 					let context = common::captured_context(&body);
 					let messages = context["snapshot"]["run_messages"].as_array().unwrap();
@@ -267,6 +278,16 @@ async fn verify_audio_batches(
 	);
 }
 
+async fn input_ids(f: &Federation, run: Uuid) -> Vec<(i64, Option<Uuid>, String)> {
+	f.store
+		.run_inputs(&TEST_FIXTURE, run)
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|input| (input.seq, input.message_id, input.idempotency_key))
+		.collect()
+}
+
 async fn verify_attachment_labels_count_toward_admission(
 	app: &common::TestApplication,
 	f: &Federation,
@@ -283,16 +304,11 @@ async fn verify_attachment_labels_count_toward_admission(
 	)
 	.await;
 	let thread = run.thread_id.to_string();
-	let seq = f
-		.store
-		.run_inputs(&TEST_FIXTURE, run.id)
-		.await
-		.unwrap()
-		.last()
-		.map_or(1, |input| input.seq + 1);
+	let initial = input_ids(f, run.id).await;
 	let short_name = "s.wav";
 	let long_name = format!("{}.wav", "x".repeat(251));
-	let short_label = format!("Run message {seq} attachment: {short_name}");
+	// The sequence belongs to the table. A rejected insert can also advance it.
+	let short_label = aidash_application::execution::media::run_message_label(i64::MAX, short_name);
 	let entry = f
 		.registry
 		.get(
@@ -308,7 +324,7 @@ async fn verify_attachment_labels_count_toward_admission(
 		&model,
 		json!({"run_message":""}),
 		vec![
-			ContentPart::Text(short_label),
+			short_label,
 			ContentPart::Audio {
 				format: "wav".into(),
 				bytes: vec![],
@@ -348,13 +364,7 @@ async fn verify_attachment_labels_count_toward_admission(
 			.unwrap()
 			.contains("context window")
 	);
-	assert!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.is_empty()
-	);
+	assert_eq!(input_ids(f, run.id).await, initial);
 	let (status, sent) = common::post(
 		app,
 		member,
@@ -363,14 +373,12 @@ async fn verify_attachment_labels_count_toward_admission(
 	)
 	.await;
 	assert_eq!(status, 200, "{sent}");
-	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.len(),
-		1
-	);
+	let accepted = input_ids(f, run.id).await;
+	assert!(accepted.starts_with(&initial));
+	assert_eq!(accepted.len(), initial.len() + 1);
+	let (seq, message, _) = accepted.last().unwrap();
+	assert!(*seq > initial.last().map_or(0, |input| input.0));
+	assert!(message.is_some());
 }
 
 async fn verify_expired_route_retry(
@@ -430,36 +438,26 @@ async fn verify_expired_route_retry(
 	let key = Uuid::new_v4();
 	let input = json!({"content":"retry", "idempotency_key":key, "attachment_ids":[image["id"]]});
 	let path = format!("/api/executions/{}/message", run.id);
+	let initial = input_ids(f, run.id).await;
 	let (status, body) = common::post(app, member, &path, input.clone()).await;
 	assert_eq!(status, 200, "{body}");
+	let accepted = input_ids(f, run.id).await;
+	assert_eq!(accepted.len(), initial.len() + 1);
+	assert!(accepted.starts_with(&initial));
 	let expired = (route_expires_at - chrono::Utc::now() + chrono::Duration::seconds(1))
 		.to_std()
 		.unwrap_or_default();
 	tokio::time::sleep(expired).await;
 	let (status, body) = common::post(app, member, &path, input).await;
 	assert_eq!(status, 200, "{body}");
-	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.len(),
-		1
-	);
+	assert_eq!(input_ids(f, run.id).await, accepted);
 	assert!(worker.worker_once().await.unwrap());
 	assert!(worker.worker_once().await.unwrap());
 	let paused = f.store.run(&TEST_FIXTURE, run.id).await.unwrap();
 	assert_eq!(paused.control.as_str(), "PAUSED");
 	assert_eq!(paused.phase().as_str(), "THINKING");
 	assert_eq!(paused.context.media_inferred_seq, 0);
-	assert_eq!(
-		f.store
-			.run_inputs(&TEST_FIXTURE, run.id)
-			.await
-			.unwrap()
-			.len(),
-		1
-	);
+	assert_eq!(input_ids(f, run.id).await, accepted);
 }
 
 async fn verify_separate_format_routes(
@@ -638,7 +636,8 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		.await
 		.unwrap();
 	model.version = "1.0.1".into();
-	// Final media batches include the Native history and the full tool set.
+	// The ten-image request needs about 90k with the full tool set, Native
+	// history and Reply Room. Keep the paired audio clips over the window.
 	model.config["context_window"] = json!(96_000);
 	model.config["modalities"] = json!(["text", "image", "audio"]);
 	model.config["media_routes"] = json!([{
@@ -976,10 +975,16 @@ async fn human_media_only_run_input_reaches_the_first_model_request_in_order(
 		media_batches.len(),
 		final_member_run.phase().as_str(),
 		final_member_run.control,
-		final_member_run.error,
+		final_member_run.causes,
 		final_member_run.state,
 		final_member_run.lease_owner,
-		final_member_run.lease_until,
+		sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+			"SELECT until FROM run_leases WHERE run_id = $1"
+		)
+		.bind(final_member_run.id)
+		.fetch_optional(f.store.pool.fixture_driver())
+		.await
+		.unwrap(),
 		f.store
 			.task(&TEST_FIXTURE, final_member_run.task_id)
 			.await
@@ -1396,11 +1401,17 @@ async fn file_pod(
 	let files =
 		std::sync::Mutex::new(std::collections::BTreeMap::<(String, String), Vec<u8>>::new());
 	let instance = Uuid::new_v4();
-	let pods = std::sync::Mutex::new(std::collections::BTreeMap::<String, Value>::new());
 	let staged = std::sync::Mutex::new(std::collections::BTreeMap::<String, usize>::new());
+	// Pods this Runner ensured; the observation poll lists them as started.
+	let pods = std::sync::Mutex::new(std::collections::BTreeMap::<String, Value>::new());
 	let handler = upstream_fixtures::any_handler(move |request: reinhardt::Request| {
 		let path = request.uri.path();
-		let response = if path.starts_with("/v3/spaces/")
+		let response = if path.ends_with("/layer/checkpoint") {
+			// An empty upper: two zero blocks end the archive (#1731).
+			reinhardt::Response::ok()
+				.with_header("content-type", "application/x-tar")
+				.with_body(vec![0_u8; 1024])
+		} else if path.starts_with("/v3/spaces/")
 			&& let Some((_, digest)) = path.split_once("/base/blobs/")
 		{
 			let mut staged = staged.lock().unwrap();
@@ -1430,22 +1441,38 @@ async fn file_pod(
 				"/v1/allocations/receipts" => json!({
 					"instance":instance,"receipts":[],"next_after":"","pending_evidence":0,
 				}),
-				"/v3/task-pods/leases" => {
-					let current: Vec<_> = pods.lock().unwrap().values().cloned().collect();
-					json!({"observed_at":chrono::Utc::now().timestamp(),"pods":current})
+				"/v3/task-pods/observations" => {
+					let pods: Vec<Value> = pods.lock().unwrap().values().cloned().collect();
+					let volumes: Vec<Value> = pods
+						.iter()
+						.map(|pod| json!({"task_layer_id": pod["task_layer_id"], "claim_uid": pod["claim_uid"], "bytes": null}))
+						.collect();
+					json!({"boot": Uuid::from_u128(1), "next": 0,
+						"observed_at": chrono::Utc::now().timestamp(),
+						"settled_at": chrono::Utc::now().timestamp(), "complete": true,
+						"snapshot": {"pods": pods, "volumes": volumes,
+							"nodes": [{"name": "node", "uid": "n", "boot_id": "b"}]},
+						"observations": []})
 				}
-				"/v3/task-pods/leases/confirm" => json!({"confirmed":true}),
 				_ if path.ends_with("/pods/ensure") => {
-					let body = request.json::<Value>().unwrap();
-					let placement = &body["placement"];
-					let id = placement["pod_id"].as_str().unwrap();
+					let input = request.json::<Value>().unwrap();
+					let placement = &input["placement"];
+					let layer = placement["layer_id"]
+						.as_str()
+						.unwrap_or_default()
+						.to_owned();
 					pods.lock().unwrap().insert(
-						id.to_owned(),
+						placement["pod_id"].as_str().unwrap_or_default().to_owned(),
 						json!({
-							"pod_id":id,"generation":placement["pod_generation"],"ready":true
+							"pod_id": placement["pod_id"], "task_layer_id": layer,
+							"pod_generation": placement["pod_generation"],
+							"task_generation": placement["task_generation"],
+							"uid": "pod", "node": "node", "ready": true,
+							"claim_uid": format!("claim-{layer}"),
+							"reservation": null, "capacity": null,
 						}),
 					);
-					json!({"protocol":"aidash-runner/3","pod":"pod","claim":"claim"})
+					json!({"protocol":"aidash-runner/3","pod":"pod","claim":format!("claim-{layer}")})
 				}
 				_ => {
 					let input = request
@@ -1483,17 +1510,6 @@ async fn file_pod(
 							assert_eq!(input["offset"], 0);
 							json!({"data":STANDARD.encode(bytes),"size":bytes.len(),"next_offset":bytes.len(),"eof":true})
 						}
-						Some("layer/quiesce") => {
-							pods.lock()
-								.unwrap()
-								.remove(input["placement"]["pod_id"].as_str().unwrap());
-							json!({"quiescent":true})
-						}
-						Some("layer/checkpoint") if input["inspect_only"] == true => {
-							json!({"claim":"original","data":null,"marker":null,"verified":false})
-						}
-						Some("layer/checkpoint") => json!({"local":input["snapshot"] == true}),
-						Some("layer/manifest") => json!({"entries":[],"next":null}),
 						Some("layer/release") => json!({"released":true}),
 						Some("runs/stop" | "runs/stop_sessions") => json!({"stopped": []}),
 						_ => panic!("unexpected Pod request {path}"),
@@ -1938,7 +1954,7 @@ async fn run_tool(f: &Federation, run: Uuid, epoch: u64, name: &str, arguments: 
 	panic!(
 		"missing result of {call}: phase {:?}, error {:?}",
 		saved.phase(),
-		saved.error
+		saved.causes
 	)
 }
 

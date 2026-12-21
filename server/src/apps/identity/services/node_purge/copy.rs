@@ -158,7 +158,7 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	let source = open(&source).await?;
 	let target = open(&target).await?;
 	let mut left = source.begin_serializable(&scope).await?;
-	let mut right = target.begin_serializable(&scope).await?;
+	let mut right = target.serializable_in_cell(&scope).await?;
 	// Host names, login roles and URL spellings do not identify a physical database.
 	// Two concurrent sessions in one database cannot both own this lock.
 	let probe = uuid::Uuid::new_v4().as_u64_pair().1 as i64;
@@ -196,7 +196,7 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 	let mut switched = false;
 	if stage {
 		let db = open(&config.database_url).await?;
-		let mut claim = db.begin(&scope).await?;
+		let mut claim = db.begin_in_cell(&scope).await?;
 		switched = movement.placement(&mut *claim).await?;
 		let home_sql = Query::select()
 			.column(Alias::new("home_cell"))
@@ -284,7 +284,7 @@ async fn check(args: &clap::ArgMatches, command: &Command) -> Result<()> {
 		// Trigger DDL waits for prior writers. Start the final snapshot only
 		// after it commits, including changes made while staging the copy.
 		left.commit().await?;
-		left = source.begin_serializable(&scope).await?;
+		left = source.serializable_in_cell(&scope).await?;
 		canonical(&mut *left).await?;
 	}
 	let snapshot = AuthorizationBundle::lock_snapshot(&mut *left, tenant, false).await?;

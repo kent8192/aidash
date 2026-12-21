@@ -3,20 +3,64 @@ use super::Builtin;
 use serde_json::json;
 use std::sync::LazyLock;
 
+fn inline_schema<T: schemars::JsonSchema>() -> schemars::Schema {
+	let mut settings = schemars::generate::SchemaSettings::default();
+	settings.inline_subschemas = true;
+	settings.into_generator().subschema_for::<T>()
+}
 fn compact(schema: &serde_json::Value) -> String {
 	serde_json::to_string(schema).expect("a derived schema serialises")
 }
 
+// Frozen string selectors used by pre-ADR 0232 tool declarations.
+pub(crate) fn prior_media_schema(schema: &serde_json::Value) -> serde_json::Value {
+	let mut prior = schema.clone();
+	let Some(defs) = prior["$defs"].as_object_mut() else {
+		return prior;
+	};
+	for name in [
+		"MediaSourceRef",
+		"EvidenceSource",
+		"HandoffOperation",
+		"QueueItemInputValue",
+	] {
+		defs.remove(name);
+	}
+	for key in ["QueueItemSpec", "LoadBalancing"] {
+		if let Some(item) = defs.get_mut(key) {
+			item["properties"]["evidence_requirements"]["maxItems"] = json!(64);
+		}
+	}
+	if let Some(item) = defs.get_mut("QueueItemSpec") {
+		item["properties"]["inputs"]["items"] = json!({"type":"string"});
+	}
+	if let Some(evidence) = defs.get_mut("EvidenceRequirement") {
+		restore_evidence(evidence);
+	}
+	prior
+}
+pub(crate) fn restore_evidence(schema: &mut serde_json::Value) {
+	for variant in schema["oneOf"].as_array_mut().expect("evidence variants") {
+		for (key, limit) in [("source", 1024), ("operation", 64)] {
+			if variant["properties"].get(key).is_some() {
+				variant["properties"][key] =
+					json!({"type":"string","minLength":1,"maxLength":limit});
+			}
+		}
+	}
+}
 static TOPOLOGY_CHECK_1_2_0: LazyLock<String> = LazyLock::new(|| {
 	format!(
 		"Check a Topology against this Node and requester's authority. The document is JSON text. Set task_plan to true to use the Task plan JSON Schema below. For a standalone Topology, use its $defs.Topology definition and resolve references against the same schema. {}",
-		compact(aidash_domain::topology::task_plan::schema()),
+		compact(&prior_media_schema(
+			aidash_domain::topology::task_plan::schema()
+		)),
 	)
 });
 static TOPOLOGY_APPLY_1_2_0: LazyLock<String> = LazyLock::new(|| {
 	format!(
 		"Replace the whole team using the checked document. Supply its current revision on replacement. A replaced Participant's new Task continues in the old Task's Task Layer, so unfinished files carry over; set from to fresh to start the new Tasks from the Space Base instead. The document is JSON text matching this Topology JSON Schema: {}",
-		compact(aidash_domain::topology::schema()),
+		compact(&prior_media_schema(aidash_domain::topology::schema())),
 	)
 });
 
@@ -100,10 +144,14 @@ pub(super) fn invocation_schema<'a>(
 	run: &'a aidash_domain::Run,
 ) -> &'a serde_json::Value {
 	use aidash_domain::tool::conductor::{
-		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, MIGRATION_VERSION, PLAYBOOK_VERSION,
-		VERSION, WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
+		ASK_VERIFICATION_VERSION, DISCOVERY_VERSION, ID, MEDIA_EVIDENCE_VERSION, MIGRATION_VERSION,
+		PLAYBOOK_VERSION, SETTLEMENT_VERSION, VERSION, WORK_QUEUE_ITEMS_VERSION, uses_playbooks,
 	};
-	if run.agent_id != ID || matches!(run.agent_version.as_str(), VERSION | MIGRATION_VERSION) {
+	if run.agent_id != ID
+		|| matches!(
+			run.agent_version.as_str(),
+			VERSION | MEDIA_EVIDENCE_VERSION | SETTLEMENT_VERSION | MIGRATION_VERSION
+		) {
 		return &tool.schema;
 	}
 	let current_selection = matches!(
@@ -200,7 +248,8 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 			aidash_domain::tool::conductor::TASK_PLAN_TOOLS
 				.iter()
 				.copied(),
-		);
+		)
+		.chain([aidash_domain::tool::conductor::BREAKER_RESUME]);
 	operations.map(|name| {
 		if name == "playbook_draft" {
 			return Builtin {
@@ -236,6 +285,7 @@ pub(super) fn builtins() -> impl Iterator<Item = Builtin> {
 			"task_plan_reject" => ("Reject the currently reviewed Task Plan proposal and reopen review admission.",json!({"proposal":{"type":"string","format":"uuid"}}),"proposal"),
 			"task_plan_observe" => ("Wait on a matching observation from an authorized Duty of the requester. The observation does not book or consume work delivery.",json!({"duty":{"type":"string","format":"uuid"},"trigger":{"type":"string","format":"uuid"},"condition":{"type":"string"},"matches":{"type":"object"},"observation_only":{"type":"boolean","description":"Stop a Duty created by this Task Plan when its last observation ends."}}),"duty,trigger,condition"),
 			"team_stop" => ("Stop this Thread's own team: cancel its members' Runs, close its Work Queues and stop its Nodes. Use it before starting Task Plan work while the team still runs. The result lists the Runs that have not ended yet.",json!({"reason":{"type":"string","minLength":1}}),"reason"),
+			"queue_resume" => ("Resume one of this Thread's Work Queues from a Breaker Hold once you have found the cause. Held items run first and continue from their failed work. You can resume a queue twice; after that a person decides.",json!({"queue":{"type":"string","pattern":"^[a-z][a-z0-9_-]{0,63}$","description":"Work Queue name."}}),"queue"),
 			_ => unreachable!()
 		};
 		if matches!(name, "task_plan_apply" | "topology_apply") {
@@ -261,9 +311,9 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
                     "properties": {
                         "item_id": {"type": "string", "minLength": 1, "maxLength": 128},
                         "instruction": {"type": "string", "minLength": 1},
-                        "inputs": {"type": "array", "items": {"type": "string"}},
+                        "inputs": {"type": "array", "items": inline_schema::<aidash_domain::topology::QueueItemInputValue>()},
                         "completion_criteria": {"type": "string", "minLength": 1},
-                        "evidence_requirements": {"type":"array","items":schemars::schema_for!(aidash_domain::topology::EvidenceRequirement)}
+                        "evidence_requirements": {"type":"array","items":inline_schema::<aidash_domain::topology::EvidenceRequirement>()}
                     },
                     "additionalProperties": false
                 }
@@ -272,7 +322,7 @@ pub(super) fn team_tools() -> impl Iterator<Item = Builtin> {
         let (description,mut properties,required)=match name {
             "ask"=>("Ask a Participant on a declared Thread and wait for the result. An outside Ask into a Work Queue is forbidden; use pass or queue_enqueue instead.",json!({"thread":text,"to":text,"content":text}),vec!["thread","to","content"]),
             "pass"=>("Pass held work along its declared routes. If you close a break/continue loop, set loop to continue to take its Back Passes or break to take its forward passes. Once its rounds are used up, only break is available and loop may be omitted. Omit loop elsewhere.",json!({"content":text,"loop":schemars::schema_for!(aidash_domain::topology::team::LoopChoice)}),vec!["content"]),
-            "work_return"=>("Return held work, or answer the named question from a receiving Node. Set request_id when holding multiple open Ask requests.",json!({"content":text,"independent_reading":{"type":"object","required":["source","page"],"properties":{"source":text,"page":{"type":"integer","minimum":1}},"additionalProperties":false,"description":"Privately commit the first reading in content before comparison."},"question":node_question(),"request_id":{"type":"string","minLength":1,"description":"Identifier of the open Ask request to answer when holding multiple open requests, including requests from Work Queue Items."},"result":{"type":"string","description":"A named result this planned Task's Exit Point confirms at this exact returned Message."},"continue_work":{"type":"boolean","description":"Confirm a named result without returning held work."}}),vec!["content"]),
+            "work_return"=>("Return held work, or answer the named question from a receiving Node. Set request_id when holding multiple open Ask requests.",json!({"content":text,"independent_reading":{"type":"object","required":["source","page"],"properties":{"source":inline_schema::<aidash_domain::media::MediaSourceRef>(),"page":{"type":"integer","minimum":1}},"additionalProperties":false,"description":"Privately commit the first reading in content before comparison."},"question":node_question(),"request_id":{"type":"string","minLength":1,"description":"Identifier of the open Ask request to answer when holding multiple open requests, including requests from Work Queue Items."},"result":{"type":"string","description":"A named result this planned Task's Exit Point confirms at this exact returned Message."},"continue_work":{"type":"boolean","description":"Confirm a named result without returning held work."}}),vec!["content"]),
             "write_note"=>("Write in a team Thread. Name the recipients on a named board.",json!({"thread":text,"named":{"type":"array","items":text},"content":text}),vec!["thread","content"]),
             "topology_request"=>("Ask the Conductor to change the Topology. To propose a Task Plan change, include the current revision and operations as JSON in task_plan.",json!({"reason":text,"task_plan":{"type":"object"}}),vec!["reason"]),
             "queue_enqueue"=>("Enqueue a wave of structured Task items into a named Work Queue you feed and wait for its aggregated manifest. Set final to true to hand off held work on admission instead of keeping it for another wave (default false). Not available inside a Work Queue Item.",json!({

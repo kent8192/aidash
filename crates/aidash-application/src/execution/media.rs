@@ -419,7 +419,7 @@ pub async fn selected(
 		|| selections.iter().any(|selection| {
 			matches!(selection, ModelMedia::File(_))
 				|| matches!(selection, ModelMedia::PageImage(page)
-					if page.drive_entry.is_none() && page.reference_document.is_none())
+					if matches!(page.origin,aidash_domain::media::PageImageOrigin::Reference{..}))
 		}) {
 		scope.current_files().await?
 	} else {
@@ -479,24 +479,24 @@ pub async fn selected(
 				// The page shows a Reference file only while the Run can still
 				// read it, and a Reference Document only to Runs of its Agent
 				// version; a Drive source is checked by the scope (#1168).
-				let readable = match (&selection.reference_document, selection.drive_entry) {
-					(Some(source), _) => {
+				use aidash_domain::media::PageImageOrigin::*;
+				let readable = match &selection.origin {
+					ReferenceDocument { source, .. } => {
 						scope
 							.reference_document_readable(source, &selection.source_digest)
 							.await?
 					}
-					(None, Some(_)) => true,
-					(None, None) if selection.thread_attachment.is_some() => true,
-					(None, None) => files
+					Drive { .. } | ThreadAttachment { .. } => true,
+					Reference { path } => files
 						.iter()
-						.any(|file| file.digest == selection.source_digest),
+						.any(|file| file.path == *path && file.digest == selection.source_digest),
 				};
 				if !readable {
 					return Err(Error::NotFound("file unavailable".into()));
 				}
 				let bytes = scope.page_image(selection).await?;
 				memory.admit(bytes.len() as u64)?;
-				let path = &selection.source_path;
+				let path = selection.origin.source_ref();
 				let page = selection.page;
 				let label = match selection.visual.as_ref() {
 					Some(visual) if let Some(sheet) = &visual.sheet => match &visual.cell_range {
