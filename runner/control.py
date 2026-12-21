@@ -28,6 +28,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from allocation_usage import AllocationJournal, FINALIZER
 from runner_journal import Rejected, identity, save, sync_directory
+import isolated_profiles as profiles
 import runner_log
 import workload_tls
 from runner_log import get_logger
@@ -319,7 +320,7 @@ class Runner(AllocationJournal):
                     continue
                 if (record.get('status') != 'uncertain' or not record.get('termination_confirmed')
                         or record.get('output_harvested') or record.get('acknowledged')
-                        or record.get('request', {}).get('kind') not in ('shell', 'python', 'journal')):
+                        or record.get('request', {}).get('kind') not in ('shell', 'python', 'journal', profiles.DOCUMENT)):
                     continue
                 operation = record['operation_id']
                 with self.lock:
@@ -358,6 +359,8 @@ class Runner(AllocationJournal):
                             record = self.update(operation, output_discarded=True, output_harvested=True,
                                                  files=[], displays=[], truncated=True)
                             proof = self.output_digest(record)
+                            if record.get('profile') == profiles.DOCUMENT:
+                                continue  # Only the caller may acknowledge a document.
                             self.update(operation, acknowledged=True, acknowledged_output_digest=proof)
                             log.warning(f"Deployment Administrator: discarded unreadable output for {operation}")
                 finally:
@@ -781,6 +784,9 @@ while True:
         with self.lock:
             record = self.get(operation)
             record.update(changes)
+            if (record.get('profile') and record['status'] in TERMINAL and not record.get('acknowledged')
+                    and ('status' in changes or changes.get('output_harvested'))):
+                record['result_digest'] = profiles.result_digest(record)
             save(self.path(operation), record)
             self.aggregate.track(operation, record)
             return record
@@ -804,12 +810,12 @@ while True:
         snapshot['runner_instance'] = self.instance
         return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode()).hexdigest()
 
-    def accept(self, request):
+    def accept(self, request, *, isolated=None):
         if not self.proven:
             raise Rejected(503, "runner isolation is not proven; new work is refused")
         kind = request.get("kind")
         optional = ({"session_id", "usage_tenant"} | ({"runner_instance"} if kind == "journal" else set())
-                    | ({"outputs", "work_units", "release_on_ack"} if kind == "shell" else set()))
+                    | ({"outputs", "work_units", "release_on_ack"} if kind in ("shell", profiles.DOCUMENT) else set()))
         if set(request) - optional != {"operation_id", "area_id", "epoch", "digest", "kind", "code", "seconds", "files"}:
             raise Rejected(400, "invalid runner contract")
         if (not isinstance(request.get("usage_tenant"), str) or not request["usage_tenant"] or len(request["usage_tenant"].encode()) > 255):
@@ -819,7 +825,8 @@ while True:
             raise Rejected(409, "Journal Query runner instance changed")
         # Agent commands, Python cells and Live previews run in Execution Pods
         # through /v2 (#745). "shell" stays for Reference extraction.
-        if kind not in ("shell", "journal") or not isinstance(request["code"], str):
+        allowed = ("shell", "journal") if isolated is None else ("journal", profiles.DOCUMENT)
+        if kind not in allowed or not isinstance(request["code"], str):
             raise Rejected(400, "invalid command kind")
         # Half of Linux MAX_ARG_STRLEN (128 KiB), as the server's COMMAND_BYTES (#1168).
         if len(request["code"].encode()) > COMMAND_BYTES:
@@ -852,6 +859,8 @@ while True:
                 raise Rejected(409, "PYTHON_RUNTIME_UNAVAILABLE")
             sid = identity(request.get("session_id"))
             session_path = self.root / ("session-" + sid + ".json")
+            if profiles.binding_path(self, sid).exists() != bool(isolated):
+                raise Rejected(409, "Journal session profile mismatch")
             if session_path.exists():
                 session = json.loads(session_path.read_bytes())
                 fixed_files = [file for file in request["files"] if file.get("scope") != "journal"]
@@ -899,7 +908,7 @@ while True:
                 # lets it settle. Nothing starts. Another intent is a conflict.
                 same = (old["digest"] == request["digest"] if old["wire_digest"] is None
                         else old["wire_digest"] == wire_digest)
-                if not same:
+                if not same or old.get('profile') != (isolated or {}).get('profile'):
                     raise Rejected(409, "IDEMPOTENCY_CONFLICT")
                 return self.public(old)
             pods = self.kube_json(["get", "pods", "-l", "aidash-area=" + area, "-o", "json"])["items"]
@@ -931,6 +940,8 @@ while True:
                     record["pod_operation"] = session["pod_operation"]
                     record["pod_uid"] = session["pod_uid"]
                     record["container_id"] = session["container_id"]
+            if isolated:
+                record.update(isolated)
             save(self.path(operation), record)
             if session:
                 self.begin_allocation_work(record)
@@ -972,6 +983,9 @@ while True:
                     if f.read(len(data)) != data:
                         raise Rejected(409, "chunk digest conflict")
                 elif offset == length:
+                    # `accept` checks the declared total once; concurrent uploads
+                    # are bounded here, so staging never passes the disk limit.
+                    self.require_disk(len(data))
                     f.seek(offset)
                     f.write(data)
                     f.flush()
@@ -1100,7 +1114,7 @@ while True:
         # References sit on a disk-backed volume; only received files share the
         # memory-backed working allowance.
         mounted = sum(file["size"] for file in record["request"]["files"] if file["scope"] == "received")
-        remaining = self.config["working_bytes"] - mounted
+        remaining = record.get("disk_bytes", self.config["working_bytes"]) - mounted
         if remaining <= 0:
             raise Rejected(413, "working quota has no writable space")
         return remaining
@@ -1162,7 +1176,7 @@ while True:
         labels = {"aidash-sandbox": "true", "aidash-area": record["area_id"]}
         if record["request"]["kind"] == "journal":
             labels["aidash-journal"] = "true"
-        return {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": self.pod_name(record["operation_id"]),
+        manifest = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": self.pod_name(record["operation_id"]),
                 "finalizers": [] if record.get("admission_probe") else [FINALIZER],
                 "labels": labels, "annotations": {"aidash/digest": record["wire_digest"],
                 "aidash/epoch": str(record["epoch"]), "aidash/area": record["area_id"]}},
@@ -1175,6 +1189,10 @@ while True:
                          "nodeSelector": profile.get('node_selector', {}),
                          "tolerations": profile.get('tolerations', []),
                          "terminationGracePeriodSeconds": 1, "containers": [worker, collector], "volumes": volumes}}
+
+        if record.get('profile'):
+            return profiles.configure_pod(manifest, record)
+        return manifest
 
     def pod(self, operation):
         for _ in range(ALLOCATION_OBSERVATION_ATTEMPTS):
@@ -1375,6 +1393,9 @@ while True:
                     self._reconcile_python_once(operation)
                     return
                 except SandboxGone:
+                    if not profiles.lost_writer_stopped(self, self.get(operation)):
+                        time.sleep(1)
+                        continue
                     if not self.get(operation).get('executed'):
                         self.fail_start(operation, 'Python sandbox identity changed before dispatch')
                     else:
@@ -1493,6 +1514,8 @@ while True:
                         stop_evidence = self.guard(record, 'cell_status', operation_id=operation)
                     except Exception:
                         stop_evidence = {}
+                    if record.get('profile') and stop_evidence.get('termination_confirmed') is not True:
+                        raise RuntimeError('Journal termination unconfirmed')
                     self.update(operation, status='finishing', termination_confirmed=True, writer_frozen=False,
                                 cell_deadline_expired=stop_evidence.get('deadline_expired', record.get('cell_deadline_expired')),
                                 cell_stopped_at=cell_termination_time(execution['terminated'], record.get('running_at'), observed),
@@ -1640,6 +1663,8 @@ while True:
             time.sleep(.2)
         if memory_live:
             frozen = self.guard(record, "freeze", idle_seconds=self.config["idle_seconds"])
+            if record.get('profile') == profiles.JOURNAL:
+                profiles.verify_frozen(self, record, frozen, result)
             if not frozen["writer_frozen"]:
                 raise RuntimeError("Python memory no longer live")
         finishing = self.update(operation, status="finishing", writer_frozen=memory_live, termination_confirmed=not memory_live,
@@ -1657,6 +1682,8 @@ while True:
                     output_harvested=True, finished_at=time.time(), stdout=result.get("stdout", ""), truncated=result.get("truncated", False),
                     displays=result.get("displays", []), files=[], error=result.get("error"), exit_code=result["exit_code"],
                     deadline_expired=deadline_expired)
+        if record.get('profile') == profiles.JOURNAL:
+            self.drop_inputs(operation)
         self.allocation_harvested(self.get(operation), idle=memory_live)
         if not memory_live:
             self.close_allocation(record)
@@ -1672,6 +1699,7 @@ while True:
         directory = self.root / (operation + ".files")
         directory.mkdir(exist_ok=True, mode=0o700)
         harvested = []
+        remaining = record.get('output_bytes')
         for name in names:
             partial = directory / (name + ".partial")
             digest = hashlib.sha256()
@@ -1682,6 +1710,10 @@ while True:
                     if result.returncode:
                         break
                     data = result.stdout
+                    if remaining is not None:
+                        if len(data) > remaining:
+                            raise Rejected(413, 'document output exceeds limit')
+                        remaining -= len(data)
                     output.write(data)
                     digest.update(data)
                     size += len(data)
@@ -1810,6 +1842,9 @@ while True:
                             self.close_allocation(record)
                             time.sleep(2)
                             continue
+                        if not profiles.lost_writer_stopped(self, record):
+                            time.sleep(1)
+                            continue
                         self.update(operation, status='uncertain', identity_stop_pending=False,
                                     termination_confirmed=True, uncertain_at=time.time(), finished_at=time.time())
                         return
@@ -1817,6 +1852,9 @@ while True:
                     return
                 except SandboxGone:
                     record = self.get(operation)
+                    if not profiles.lost_writer_stopped(self, record):
+                        time.sleep(1)
+                        continue
                     if not record.get('executed'):
                         self.fail_start(operation, 'Sandbox identity changed before dispatch')
                     else:
@@ -1955,6 +1993,8 @@ while True:
                     self.recover_stopped_shell(current)
                     break
             if "terminated" in execution:
+                if current.get('profile') == profiles.DOCUMENT:
+                    profiles.confirm_stop(self, current)
                 terminal = execution["terminated"]
                 current = self.update(operation, status="finishing", termination_confirmed=True,
                                       exit_code=terminal["exitCode"],
@@ -1973,15 +2013,21 @@ while True:
                     break
                 captured = json.loads(self.exec_collector(operation, ["logs", str(self.config["output_bytes"]), "final"]).stdout)
                 self.update(operation, stdout=captured['stdout'], truncated=captured['truncated'], output_fetched_at=time.time())
-                outputs = self.harvest_outputs(self.get(operation))
                 diagnostic = None
+                try:
+                    outputs = self.harvest_outputs(self.get(operation))
+                except Rejected as error:
+                    if current.get('profile') != profiles.DOCUMENT or error.code != 413:
+                        raise
+                    outputs = []
+                    diagnostic = {'code': 'OUTPUT_LIMIT', 'message': error.message}
                 if terminal["exitCode"] != 0 and not captured["stdout"]:
                     log = self.kube(["logs", self.pod_name(operation), "-c", "execution", "--limit-bytes=16384"]).stdout.decode(errors="replace")
                     # An empty log says nothing: the exit code stands alone.
                     if log.strip():
                         diagnostic = {"code": "COMMAND_FAILED", "message": log}
                 self.update(operation, status="cancelled" if current["cancel_requested"] else
-                            ("completed" if terminal["exitCode"] == 0 else "failed"),
+                            ("completed" if terminal["exitCode"] == 0 and not diagnostic else "failed"),
                             output_harvested=True, finished_at=time.time(), stdout=captured["stdout"],
                             truncated=captured["truncated"], files=outputs, error=diagnostic,
                             deadline_expired=captured.get("deadline_expired"))
@@ -2070,6 +2116,8 @@ class Handler(BaseHTTPRequestHandler):
         runner = self.server.runner
         self.authorize()
         path = urlsplit(self.path).path
+        if path.startswith(('/v2/journal-eval/', profiles.JOBS)):
+            return profiles.dispatch(self, path)
         if path == '/v3/external-agent-jobs' or path.startswith('/v3/external-agent-jobs/'):
             return self.external_agent_job(runner, path)
         if self.command == 'GET' and path == '/v2/capacity-metrics':
@@ -2170,6 +2218,12 @@ class Handler(BaseHTTPRequestHandler):
             receipt = json.loads(self.rfile.read(size))
             return runner.acknowledge_allocation(allocation_match[1], receipt['instance'], receipt['digest'])
         parts = path.split("/")
+        if len(parts) in (4, 5, 6) and parts[1:3] == ["v1", "operations"]:
+            operation = identity(parts[3])
+            # Only an undelivered cancellation may address an absent ID.
+            # Never let a concurrent isolated admission fill an absent read.
+            if parts[4:] != ['cancel'] and runner.get(operation).get('profile'):
+                raise Rejected(404, 'operation unavailable')
         if len(parts) == 6 and parts[1:3] == ["v1", "operations"]:
             operation = identity(parts[3])
             offset = int(parse_qs(urlsplit(self.path).query).get("offset", ["0"])[0])
@@ -2189,7 +2243,11 @@ class Handler(BaseHTTPRequestHandler):
                 size = int(self.headers.get("Content-Length", "0"))
                 if size > 256:
                     raise Rejected(413, "cancel request limit")
-                return runner.cancel(operation, json.loads(self.rfile.read(size)) if size else None)
+                refusal = json.loads(self.rfile.read(size)) if size else None
+                with runner.lock:
+                    if runner.path(operation).exists() and runner.get(operation).get('profile'):
+                        raise Rejected(404, 'operation unavailable')
+                    return runner.cancel(operation, refusal)
             if self.command == "POST" and parts[4:] == ["start"]:
                 return runner.commit_inputs(operation)
             if self.command == "POST" and parts[4:] == ["ack"]:
@@ -2200,6 +2258,8 @@ class Handler(BaseHTTPRequestHandler):
                 return runner.acknowledge(operation, body["digest"], body.get("output_digest"))
         session_match = re.fullmatch(r"/v1/sessions/([0-9a-f-]+)(/stop)?", path)
         if session_match:
+            if profiles.binding_path(runner, session_match[1]).exists():
+                raise Rejected(404, 'session unavailable')
             if self.command == "GET" and not session_match[2]:
                 return runner.session(session_match[1])
             if self.command == "POST" and session_match[2]:

@@ -1,0 +1,411 @@
+"""Exercise the real HTTP service and journal with the cluster boundary replaced."""
+import base64
+import hashlib
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+import json
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+import uuid
+
+import pytest
+
+import test_serve
+import collector
+import journal_access
+from control import ActivityAggregate, Rejected, save
+from handler_fixture import Handler
+from isolated_profiles import JOBS, SESSIONS, document_command, result_digest
+
+
+def identifier():
+    return str(uuid.uuid4())
+
+
+def encoded(data):
+    return base64.b64encode(data).decode()
+
+
+def payload(data, path='original'):
+    return dict(operation_id=identifier(), seconds=10, usage_tenant='tenant',
+                input=dict(path=path, size=len(data), digest=hashlib.sha256(data).hexdigest()),
+                chunk=dict(data=encoded(data), offset=0))
+
+
+@pytest.fixture
+def service(tmp_path):
+    runner = test_serve.ServeManifestTest().runner(tmp_path)
+    runner.config.update(maximum_seconds=600, node_guard=['guard'], idle_seconds=30, namespace='fixture')
+    runner.lock = threading.RLock()
+    runner.active = set()
+    runner.aggregate = ActivityAggregate()
+    runner.instance, runner.token, runner.proven = identifier(), 'fixture', True
+    runner.allocations = tmp_path / 'allocations'
+    runner.allocations.mkdir()
+    runner.require_disk = Mock()
+    runner.kube_json = Mock(return_value={'items': []})
+    runner.start = Mock()
+    runner.begin_allocation_work = Mock()
+    runner.allocation_harvested = Mock()
+    runner.close_allocation = Mock()
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        server.runner = runner
+        thread = threading.Thread(target=server.serve_forever, args=(.01,))
+        thread.start()
+
+        def call(path, body=None, status=200):
+            client = HTTPConnection(*server.server_address, timeout=5)
+            try:
+                client.request('GET' if body is None else 'POST', path,
+                               None if body is None else json.dumps(body), {'Authorization': 'Bearer fixture'})
+                response = client.getresponse()
+                result = json.load(response)
+                assert response.status == status, result
+                return result
+            finally:
+                client.close()
+        try:
+            yield runner, call
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def worker(runner, op):
+    manifest = runner.manifest(runner.get(op))
+    runner.kube = Mock()
+    runner.ensure_network_policy()
+    deny = json.loads(runner.kube.call_args_list[0].args[1])['spec']
+    assert deny['podSelector']['matchLabels'].items() <= manifest['metadata']['labels'].items()
+    assert deny['ingress'] == deny['egress'] == []
+    assert set(deny['policyTypes']) == {'Ingress', 'Egress'}
+    spec = manifest['spec']
+    assert not spec['hostNetwork'] and not spec['automountServiceAccountToken']
+    execution = spec['containers'][0]
+    security = execution['securityContext']
+    assert security['runAsUser'] == security['runAsGroup'] == 10000
+    assert security['readOnlyRootFilesystem'] and not security['allowPrivilegeEscalation']
+    assert security['capabilities']['drop'] == ['ALL']
+    assert not any('PROXY' in e['name'] for e in execution['env'])
+    return execution, spec
+
+
+def test_journal_session_refresh_proof_and_invalidation(service, tmp_path, monkeypatch):
+    runner, call = service
+    run = identifier()
+    session = call(SESSIONS, dict(profile='journal_eval', run_id=run))
+    path = SESSIONS + '/' + session.pop('session_id')
+    query = path + '/query'
+    pod = test_serve.pod(identifier())
+    uid = pod['metadata']['uid']
+    save(runner.allocations / (uid + '.json'), {'receipt': 'recorded'})
+    runner.pod = Mock(return_value=pod)
+    root = tmp_path / 'export'
+    root.mkdir()
+    monkeypatch.setattr(collector, 'JOURNAL', root)
+    monkeypatch.setattr(journal_access, 'JOURNAL_PATH', root / 'journal.jsonl')
+
+    def collect(_, args, data=None):
+        if args[0] == 'prepared':
+            return SimpleNamespace(stdout=b'{"digest":null}')
+        if args[0] == 'write':
+            assert args[1:3] == ['journal', 'journal.jsonl']
+            journal_access.JOURNAL_PATH.write_bytes(data)
+        if args[0] == 'journal-stage':
+            collector.stage_journal(args[1], int(args[2]), data)
+        if args[0] == 'journal-commit':
+            collector.commit_journal(args[1], int(args[2]), args[3])
+    runner.exec_collector = collect
+    proof = dict(writer_frozen=False, pod_uid=uid, container_id='abc')
+
+    def guard(record, action, **kwargs):
+        if action == 'cell_status':
+            return dict(status='completed', digest=record['digest'], exit_code=0,
+                        stdout=encoded(str(journal_access.journal()[0]['seq']).encode()))
+        return {'status': {'status': 'paused'}, 'freeze': proof,
+                'terminate': {'termination_confirmed': True}}.get(action, {})
+    runner.guard = guard
+    for seq in (1, 2):
+        request = dict(**session, **payload(json.dumps({'seq': seq}).encode(), 'journal.jsonl'),
+                       epoch=seq, profile='journal_eval', code='journal()')
+        op = request['operation_id']
+        call(query, dict(request, run_id=identifier()), 409)
+        call(query, dict(request, egress={}), 400)
+        assert call(query, request)['status'] == 'accepted'
+        assert call('/v1/activity')['busy']
+        execution, _ = worker(runner, op)
+        assert {'/work', '/journal'} <= {m['mountPath'] for m in execution['volumeMounts']}
+        assert all(m['readOnly'] for m in execution['volumeMounts'])
+        if seq == 1:
+            pod['metadata']['annotations'] = {'aidash/digest': runner.get(op)['wire_digest']}
+            with pytest.raises(RuntimeError, match='freeze unconfirmed'):
+                runner._reconcile_python_once(op)
+            assert 'stdout' not in call(query, request)
+            proof['writer_frozen'] = True
+            original = guard(runner.get(op), 'cell_status')
+            changed = dict(original, stdout=encoded(b'changed'))
+            runner.guard = Mock(side_effect=[{}, original, proof, changed])
+            with pytest.raises(RuntimeError, match='result verification failed'):
+                runner._reconcile_python_once(op)
+            assert 'stdout' not in call(query, request)
+            runner.guard = guard
+        runner._reconcile_python_once(op)
+        result = call(query, request)
+        assert result['writer_frozen'] and len(result['result_digest']) == 64
+        assert base64.b64decode(result['stdout']) == str(seq).encode()
+        assert not call('/v1/activity')['busy']
+        call('/v1/operations/' + op, status=404)
+    runner.update(op, stdout='YmFk')
+    call(query, request, 409)
+    runner.proven = False
+    assert call(path + '/stop', session)['termination_confirmed']
+    call(query, request, 409)
+
+
+def job():
+    return dict(**payload(b'book'), profile='document', operation=dict(kind='extract', mode='all'),
+                disk_bytes=65536, output_bytes=4096)
+
+
+@pytest.mark.parametrize('change', [
+    dict(code='sh'), dict(operation={'kind': 'shell'}), dict(seconds=601),
+    dict(output_bytes=0), dict(disk_bytes=1 << 26), dict(operation=dict(kind='extract', mode=';ls')),
+    dict(operation=dict(kind='documents', action='read', output='../escape.txt')),
+    dict(operation=dict(kind='render', page=True, options={})),
+])
+def test_invalid_document_never_starts(service, change):
+    runner, call = service
+    call(JOBS, dict(job(), **change), 400)
+    assert not call('/v1/activity')['busy']
+    runner.start.assert_not_called()
+
+
+def test_document_command_allowlist():
+    for operation, script in [
+        (dict(kind='extract', mode='count'), 'extract'),
+        (dict(kind='render', page=1, options={}), 'render'),
+        (dict(kind='render_office', page=1, options={}, format='docx'), 'render_office'),
+        (dict(kind='documents', action='create', output='report.pdf'), 'documents'),
+    ]:
+        argv, _ = document_command(operation)
+        assert argv[1:3] == ['-I', '/opt/aidash/' + script + '.py']
+        assert '-c' not in argv
+
+
+@pytest.mark.parametrize('limit', [3, 4096])
+def test_document_staging_guard_and_cleanup(service, limit):
+    runner, call = service
+    body = dict(job(), output_bytes=limit)
+    op = body['operation_id']
+    path = JOBS + '/' + op
+    output = path + '/files/extracted.txt'
+    assert call(JOBS, dict(body, chunk=dict(data=encoded(b'bo'), offset=0)))['status'] == 'awaiting_files'
+    assert call(JOBS, dict(body, chunk=dict(data=encoded(b'ok'), offset=2)))['status'] == 'accepted'
+    runner.aggregate = ActivityAggregate()
+    runner.recover(resume=False)
+    assert call('/v1/activity')['counts']['runner'] == 1
+    execution, spec = worker(runner, op)
+    assert '/opt/aidash/extract.py' in execution['command'] and '/bin/sh' not in execution['command']
+    # The collector answers /health on the Pod's shared port 7070 and fails it at
+    # the deadline or on cancellation; this liveness probe is what stops the worker.
+    for probe in ('livenessProbe', 'startupProbe'):
+        assert execution[probe]['httpGet'] == {'path': '/health', 'port': 7070}
+    assert execution['livenessProbe']['failureThreshold'] == 1
+    assert next(m for m in execution['volumeMounts'] if m['mountPath'] == '/references')['readOnly']
+    assert next(v for v in spec['volumes'] if v['name'] == 'work')['emptyDir']['sizeLimit'] == '65536'
+    assert {'name': 'AIDASH_OUTPUT_BYTES', 'value': str(limit)} in spec['containers'][1]['env']
+    pod = test_serve.pod(identifier())
+    pod['metadata']['annotations'] = {'aidash/digest': runner.get(op)['wire_digest']}
+    pod['status']['containerStatuses'][0]['state'] = {'terminated': {'exitCode': 0}}
+    runner.pod = Mock(return_value=pod)
+    runner.update(op, executed=True, status='running', container_id='abc', started_at=1, stdout='cHJldmlldw==')
+    runner.guard = Mock(return_value={'termination_confirmed': False})
+    runner.exec_collector = Mock()
+    with pytest.raises(RuntimeError, match='termination unconfirmed'):
+        runner._reconcile_shell_once(op)
+    runner.exec_collector.assert_not_called()
+    assert 'stdout' not in call(path)
+    call(output, status=409)
+    call(path + '/ack', {}, 409)
+    assert call('/v1/activity')['busy']
+    runner.guard.return_value = {'termination_confirmed': True}
+    runner.exec_collector.side_effect = [SimpleNamespace(stdout=b'{"stdout":"b2s=","truncated":false}'),
+                                        SimpleNamespace(stdout=b'text', returncode=0),
+                                        SimpleNamespace(stdout=b'', returncode=1)]
+    runner._reconcile_shell_once(op)
+    result = call(path)
+    assert result['termination_confirmed']
+    assert not call('/v1/activity')['busy']
+    if limit < 4:
+        assert result['status'] == 'failed' and result['error']['code'] == 'OUTPUT_LIMIT'
+        call(output, status=404)
+    else:
+        assert result['status'] == 'completed'
+        assert base64.b64decode(call(output + '?offset=1')['data']) == b'ext'
+    call(path + '/ack', {'result_digest': 'wrong'}, 409)
+    ack = dict(result_digest=result['result_digest'])
+    assert call(path + '/ack', ack)['acknowledged']
+    assert call(path + '/ack', ack)['acknowledged']
+    assert not (runner.root / (op + '.files')).exists()
+    call(output, status=404)
+
+
+def test_corrupt_upload_never_runs_or_pins_activity(service):
+    runner, call = service
+    body = job()
+    body['input']['digest'] = '0' * 64
+    call(JOBS, body, 409)
+    assert not call('/v1/activity')['busy']
+    runner.start.assert_not_called()
+
+
+def test_held_journal_stop_releases_the_runner_lock(service):
+    runner, call = service
+    stops = {}
+    for name in ('held', 'other'):
+        binding = call(SESSIONS, dict(profile='journal_eval', run_id=identifier()))
+        op = identifier()
+        save(runner.path(op), dict(operation_id=op, status='completed', writer_frozen=True))
+        save(runner.root / ('session-' + binding['session_id'] + '.json'), dict(operation_id=op, status='idle'))
+        stops[name] = (op, SESSIONS + '/' + binding.pop('session_id') + '/stop', binding)
+    held, release = threading.Event(), threading.Event()
+
+    def guard(record, action, **kwargs):
+        assert action == 'terminate'
+        if record['operation_id'] == stops['held'][0]:
+            held.set()
+            assert release.wait(5)
+        return {'termination_confirmed': True}
+    runner.guard = guard
+    replies = []
+    _, path, body = stops['held']
+    stopping = threading.Thread(target=lambda: replies.append(call(path, body)))
+    stopping.start()
+    try:
+        assert held.wait(5)
+        # The node-guard RPC is in flight: the Runner lock stays available.
+        assert runner.lock.acquire(timeout=1)
+        runner.lock.release()
+        assert not call('/v1/activity')['busy']
+        _, path, body = stops['other']
+        assert call(path, body)['termination_confirmed']
+        assert not replies
+    finally:
+        release.set()
+        stopping.join()
+    assert replies[0]['termination_confirmed']
+
+
+@pytest.mark.parametrize('frozen,stopped,shown', [
+    (False, True, True), (True, False, True), (False, False, False)])
+def test_stopped_journal_evaluation_reports_its_diagnostic(frozen, stopped, shown):
+    from isolated_profiles import receipt, result_digest
+    record = dict(profile='journal_eval', operation_id=identifier(), digest='d', status='uncertain',
+                  stdout=encoded(b'partial'), truncated=False, files=[], writer_frozen=frozen,
+                  termination_confirmed=stopped,
+                  error={'code': 'SESSION_LOST', 'message': 'interpreter lost'})
+    record['result_digest'] = result_digest(record)
+    reply = receipt(record)
+    assert reply['result_digest'] == record['result_digest']
+    if shown:
+        assert reply['error']['code'] == 'SESSION_LOST'
+        assert base64.b64decode(reply['stdout']) == b'partial'
+    else:
+        assert 'stdout' not in reply and 'error' not in reply
+
+
+def test_isolated_worker_waits_for_a_late_collector_listener():
+    import socket
+    import time
+    from isolated_worker import collector_stream
+
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        address = probe.getsockname()
+    ready = threading.Event()
+
+    def listen_late():
+        time.sleep(.3)
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(address)
+            listener.listen(1)
+            connection, _ = listener.accept()
+            with connection:
+                connection.sendall(b'R')
+                ready.wait(5)
+    thread = threading.Thread(target=listen_late)
+    thread.start()
+    try:
+        with collector_stream(address, seconds=5) as stream:
+            assert stream.gettimeout() is None
+    finally:
+        ready.set()
+        thread.join()
+
+
+def test_isolated_worker_gives_up_at_the_connect_deadline():
+    import socket
+    import time
+    from isolated_worker import collector_stream
+
+    with socket.socket() as probe:
+        probe.bind(('127.0.0.1', 0))
+        address = probe.getsockname()
+    started = time.monotonic()
+    with pytest.raises(ConnectionRefusedError):
+        collector_stream(address, seconds=.3)
+    assert .3 <= time.monotonic() - started < 2
+
+
+def test_an_abandoned_upload_is_cancelled_and_its_input_dropped(service):
+    runner, call = service
+    body = job()
+    path = JOBS + '/' + body['operation_id']
+    assert call(JOBS, dict(body, chunk=dict(data=encoded(b'bo'), offset=0)))['status'] == 'awaiting_files'
+    assert (runner.root / (body['operation_id'] + '.inputs')).exists()
+    runner.aggregate = ActivityAggregate()
+    runner.recover(resume=False)
+    assert call('/v1/activity')['busy']
+    call(path + '/cancel', dict(reason='gone'), 400)
+    receipt = call(path + '/cancel', {})
+    assert receipt['status'] == 'cancelled' and receipt['termination_confirmed']
+    assert not (runner.root / (body['operation_id'] + '.inputs')).exists()
+    assert not call('/v1/activity')['busy']
+    # The rest of the upload gets the cancelled outcome and can no longer start it.
+    assert call(JOBS, dict(body, chunk=dict(data=encoded(b'ok'), offset=2)))['status'] == 'cancelled'
+    assert not (runner.root / (body['operation_id'] + '.inputs')).exists()
+    runner.start.assert_not_called()
+    assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
+    call(JOBS + '/' + identifier() + '/cancel', {}, 404)
+
+
+def test_a_retried_acknowledgement_of_recovered_output_succeeds(service):
+    runner, call = service
+    op = identifier()
+    record = dict(operation_id=op, profile='document', digest='d', status='uncertain', executed=True,
+                  termination_confirmed=True, writer_frozen=False, output_harvested=True,
+                  stdout=encoded(b'partial'), truncated=True, files=[], displays=[], error=None)
+    record['result_digest'] = result_digest(record)
+    save(runner.path(op), record)
+    ack = dict(result_digest=record['result_digest'])
+    assert call(JOBS + '/' + op + '/ack', ack)['acknowledged']
+    # The first reply was lost: the retry is confirmed, not refused.
+    assert call(JOBS + '/' + op + '/ack', ack)['acknowledged']
+    call(JOBS + '/' + op + '/ack', dict(result_digest='0' * 64), 409)
+
+
+def test_an_original_larger_than_the_working_quota_is_staged_on_disk(service):
+    runner, call = service
+    runner.config['working_bytes'] = 3
+    body = dict(job(), disk_bytes=3)
+    assert body['input']['size'] > runner.config['working_bytes']
+    assert call(JOBS, body)['status'] == 'accepted'
+    # Staging is bounded by the node disk instead, chunk by chunk.
+    runner.require_disk.assert_called_with(len(b'book'))
+    call(JOBS, dict(job(), disk_bytes=4), 400)
+    full = dict(job(), disk_bytes=3)
+    runner.require_disk.side_effect = [None, Rejected(507, 'runner_disk_full')]
+    call(JOBS, full, 507)
+    assert not runner.path(full['operation_id']).exists() or runner.get(full['operation_id'])['status'] != 'accepted'
