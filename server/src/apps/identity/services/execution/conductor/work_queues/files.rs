@@ -2,6 +2,7 @@
 //! receives its own attachment IDs in a ledger entry, including on first wake.
 use super::*;
 use crate::apps::workspaces::models::ChannelAttachment;
+use crate::apps::workspaces::models::Publisher;
 use reinhardt::core::exception::Error as FrameworkError;
 use std::fmt::Write as _;
 
@@ -25,22 +26,21 @@ pub(super) async fn archive(
 	let sender = run
 		.metadata()
 		.executor_subject(f.config.deployment.as_str());
-	let (message, _) = Message::append_caused(
+	let audience =
+		crate::store::Store::resolve_run_audience(&mut **access.tx, Some(run.id), run.thread_id)
+			.await?;
+	let msg_key = format!("wq-file-source:{key}");
+	let message = crate::apps::workspaces::models::Message::publish_message(
 		&mut **access.tx,
-		run.thread_id,
-		&sender,
-		text,
-		&format!("wq-file-source:{key}"),
-		Some(run.id),
-		cause,
-	)
-	.await?;
-	crate::store::Store::insert_output_in(
-		&mut access.tx,
-		run.id,
-		run.thread_id,
-		"message",
-		message.id,
+		crate::apps::workspaces::models::NewMessage {
+			thread: run.thread_id,
+			sender: &sender,
+			content: text,
+			key: Some(&msg_key),
+			publisher: Publisher::Run(run.id),
+			cause,
+		},
+		audience,
 	)
 	.await?;
 	let paths: Vec<String> = serde_json::from_value(input["files"].clone())?;
@@ -108,14 +108,17 @@ pub(super) async fn deliver(
 			file.filename, file.sha256, file.size_bytes
 		);
 	}
-	let (message, inserted) = Message::append_caused(
+	let (message, inserted) = crate::apps::workspaces::models::Message::publish_message_keyed(
 		&mut **tx,
-		run.thread_id,
-		&exchange.sender,
-		&content,
-		&key,
-		Some(exchange.publisher),
-		cause,
+		crate::apps::workspaces::models::NewMessage {
+			thread: run.thread_id,
+			sender: &exchange.sender,
+			content: &content,
+			key: Some(&key),
+			publisher: Publisher::Run(exchange.publisher),
+			cause,
+		},
+		aidash_domain::provenance::Audience::Run(receiver),
 	)
 	.await?;
 	if inserted {
@@ -153,8 +156,8 @@ pub(super) async fn flush(
 		.runtime
 		.queues
 		.get_mut(queue)
-		.and_then(|q| q.executions.get_mut(item))
-		.and_then(|e| e.files.remove(recipient))
+		.and_then(|q| q.update_progress(item, |prog| prog.files.remove(recipient)))
+		.flatten()
 	else {
 		return Ok(());
 	};
@@ -162,16 +165,13 @@ pub(super) async fn flush(
 		deliver(store, tx, run_id, exchange, state.cause()).await?;
 	}
 	// Keep the references: a replacement Run for this Participant receives them again.
-	if let Some(exec) = state
-		.runtime
-		.queues
-		.get_mut(queue)
-		.and_then(|q| q.executions.get_mut(item))
-	{
-		exec.delivered_files
-			.entry(recipient.to_owned())
-			.or_default()
-			.extend(exchanges);
+	if let Some(q) = state.runtime.queues.get_mut(queue) {
+		q.update_progress(item, |prog| {
+			prog.delivered_files
+				.entry(recipient.to_owned())
+				.or_default()
+				.extend(exchanges);
+		});
 	}
 	Ok(())
 }

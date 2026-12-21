@@ -1,6 +1,6 @@
 //! Explicit embedding adapter. PostgreSQL storage belongs to the native repository.
 use crate::{Error, Result, keyless::Clients};
-use aidash_application::ports::EmbeddingProvider;
+use aidash_application::ports::{EmbeddingProvider, semantic::embedding::EmbeddingDispatch};
 use aidash_application::provider_access::{Context, Inference, Operation, ProviderAccess, Source};
 use aidash_domain::semantic::{Embedding, EmbeddingConfig};
 use async_trait::async_trait;
@@ -88,6 +88,17 @@ pub async fn embed_input(
 	config: &EmbeddingConfig,
 	input: aidash_domain::semantic::EmbeddingInput<'_>,
 ) -> Result<Embedding> {
+	dispatch_input(access, context, clients, config, input, None).await
+}
+
+async fn dispatch_input(
+	access: &dyn ProviderAccess,
+	context: &Context,
+	clients: &Clients,
+	config: &EmbeddingConfig,
+	input: aidash_domain::semantic::EmbeddingInput<'_>,
+	dispatch: Option<&dyn EmbeddingDispatch>,
+) -> Result<Embedding> {
 	#[derive(Deserialize)]
 	struct EmbeddingDatum {
 		index: usize,
@@ -171,6 +182,9 @@ pub async fn embed_input(
 		call = call.bearer_auth(access.bearer.expose_secret());
 	}
 
+	if let Some(dispatch) = dispatch {
+		dispatch.begin().await?;
+	}
 	let response = call.send().await.map_err(crate::keyless::send_error)?;
 	if !response.status().is_success() {
 		let status = response.status().as_u16();
@@ -234,10 +248,14 @@ pub async fn embed_input(
 			aidash_domain::semantic::Failure::ProviderContract,
 		));
 	}
+	if let Some(dispatch) = dispatch {
+		dispatch.received(&vector).await?;
+	}
 	Ok(Embedding { vector, tokens })
 }
 #[derive(Clone)]
 pub struct SemanticClient {
+	pub dispatch: Option<Arc<dyn EmbeddingDispatch>>,
 	pub clients: Clients,
 	pub access: Arc<dyn ProviderAccess>,
 	pub context: Context,
@@ -249,12 +267,13 @@ impl EmbeddingProvider for SemanticClient {
 		config: &EmbeddingConfig,
 		input: aidash_domain::semantic::EmbeddingInput<'_>,
 	) -> Result<Embedding> {
-		embed_input(
+		dispatch_input(
 			self.access.as_ref(),
 			&self.context,
 			&self.clients,
 			config,
 			input,
+			self.dispatch.as_deref(),
 		)
 		.await
 	}

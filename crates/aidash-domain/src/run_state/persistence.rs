@@ -63,6 +63,7 @@ impl Run {
 		// save that ends the step and releases the lease starts the count again.
 		if !retains_lease(event) {
 			recovery.lease_recoveries = 0;
+			recovery.placement = None;
 		}
 		let pending = encode(&self.state, &recovery)?;
 		let error = if retrying || matches!(event, "execution.failed" | "execution.repeat_paused") {

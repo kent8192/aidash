@@ -25,7 +25,10 @@ impl Store {
 				let row = Run::objects()
 					.filter(Run::field_tenant().eq(tenant))
 					.filter(Run::field_id().eq(run))
+					// Only the pin changes, never the key: NO KEY UPDATE leaves the
+					// Run's foreign-key checks free (#1823).
 					.select_for_update()
+					.no_key()
 					.all_with_executor(tx)
 					.await
 					.map_err(FrameworkError::from)?

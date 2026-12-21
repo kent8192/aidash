@@ -870,19 +870,10 @@ async fn atomic_deadlines_duplicates_quarantine_and_input_during_active_owner(
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn broker_absence_reconnect_and_empty_storage_preserve_accepted_work(
-	#[from(activation_runtime)] _runtime: common::RuntimeFuture,
-
 	#[from(upstream_fixtures::hits)] calls: Arc<AtomicUsize>,
-	#[from(broker_absence_reconnect_and_empty_storage_preserve_accepted_work_router)]
-	#[with(calls.clone())]
-	_router: Arc<Router>,
-
-	#[from(nats_outage_proxy)]
-	#[with(_runtime.clone())]
-	_proxy: NatsOutageFuture,
 	#[from(activation_binary)] binary: Arc<ActivationBinary>,
-	#[from(prepared_activation)]
-	#[with("outage", _runtime.clone(), _router.clone(), Some(_proxy.clone()))]
+	#[from(outage_activation)]
+	#[with(calls.clone())]
 	prepared: PreparedActivationFuture,
 	#[future(awt)]
 	#[from(initial_process)]
@@ -2008,6 +1999,23 @@ fn process_serial() -> futures_util::future::BoxFuture<'static, tokio::sync::Mut
 	use futures_util::FutureExt;
 	PROCESS_TESTS.lock().boxed()
 }
+#[rstest::fixture]
+fn outage_activation(
+	#[from(upstream_fixtures::hits)] _calls: Arc<AtomicUsize>,
+	#[from(activation_runtime)] _runtime: common::RuntimeFuture,
+	#[from(broker_absence_reconnect_and_empty_storage_preserve_accepted_work_router)]
+	#[with(_calls.clone())]
+	_router: Arc<Router>,
+	#[from(nats_outage_proxy)]
+	#[with(_runtime.clone())]
+	_proxy: NatsOutageFuture,
+	#[from(prepared_activation)]
+	#[with("outage", _runtime.clone(), _router.clone(), Some(_proxy.clone()))]
+	prepared: PreparedActivationFuture,
+) -> PreparedActivationFuture {
+	prepared
+}
+
 #[rstest::fixture]
 fn prepared_activation(
 	#[default("main")] label: &str,

@@ -476,7 +476,7 @@ async fn completion(store: &Store, run: Uuid) -> Evidence {
 	let task_id = store.run(&TEST_FIXTURE, run).await.unwrap().task_id;
 	let task = store.task(&TEST_FIXTURE, task_id).await.unwrap();
 	let mut tx = store.pool.begin(&TEST_FIXTURE).await.unwrap();
-	let message = crate::apps::workspaces::models::Message::append_completion(
+	let message = crate::apps::workspaces::models::Message::insert_completion_fixture(
 		&mut *tx,
 		&task,
 		"a",

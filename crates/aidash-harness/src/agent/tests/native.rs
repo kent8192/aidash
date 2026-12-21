@@ -184,6 +184,202 @@ async fn native_request_bytes_match_the_multi_round_golden_fixture(mut canonical
 #[case::chat(false)]
 #[case::responses(true)]
 #[tokio::test]
+async fn service_guidance_follows_discovery_without_changing_the_request_head(
+	mut canonical: Fixture,
+	#[case] responses: bool,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	Arc::get_mut(&mut canonical.backend.0)
+		.unwrap()
+		.plan_connection = responses;
+	canonical.run.context = multi_round_journal();
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			on_demand_service_guidance: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+	for (step, name) in [None, Some("private-search"), Some("private-help"), None]
+		.into_iter()
+		.enumerate()
+	{
+		Arc::get_mut(&mut canonical.backend.0)
+			.unwrap()
+			.external_services = name
+			.map(|id| vec![service_line(id, &["GET"], "untrusted description")])
+			.unwrap_or_default();
+		assert!(advance_sources(&mut canonical).await.is_err());
+		keep_step_state(
+			&mut canonical.run,
+			&canonical.backend.0.requests.lock().unwrap()[step],
+		);
+		let id = format!("call-{}", step + 4);
+		canonical
+			.run
+			.context
+			.push(turn(4 + step as i64, "", &[&id]));
+		canonical.run.context.push(result(
+			&id,
+			"workspace_read",
+			json!({"kind":"task"}),
+			json!({"title":"Task"}),
+		));
+		canonical.run.step += 1;
+	}
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 4);
+	for (turn, request) in requests.iter().enumerate() {
+		assert_eq!(request.instructions, requests[0].instructions);
+		assert_eq!(request.tools, requests[0].tools);
+		assert!(!request.instructions.contains("current_services"));
+		let native = native_context(request);
+		if turn > 0 {
+			assert!(
+				native
+					.history
+					.starts_with(&native_context(&requests[turn - 1]).history)
+			);
+		}
+		let history = serde_json::to_string(&native.history).unwrap();
+		assert!(!history.contains("private-"));
+		assert!(!history.contains("untrusted description"));
+		// Earlier guidance is still visible. Only the latest state applies.
+		let current = native
+			.history
+			.iter()
+			.rev()
+			.find(|message| matches!(message, NativeMessage::StepState { .. }));
+		let guidance = match current {
+			Some(NativeMessage::StepState {
+				harness: Some(harness),
+				..
+			}) => {
+				assert_eq!(
+					harness.trust,
+					aidash_domain::projection::native::Trust::Aidash
+				);
+				harness.content["turn_instructions"]
+					.as_array()
+					.is_some_and(|paragraphs| {
+						paragraphs
+							.iter()
+							.any(|p| p.as_str() == Some(SERVICE_DISCOVERY))
+					})
+			}
+			_ => false,
+		};
+		assert_eq!(guidance, matches!(turn, 1 | 2));
+		assert_eq!(native.volatile.contains("private-search"), turn == 1);
+		assert_eq!(native.volatile.contains("private-help"), turn == 2);
+	}
+}
+
+#[rstest]
+#[case::chat(false)]
+#[case::responses(true)]
+#[tokio::test]
+async fn first_journal_tools_follow_the_existing_head_after_offload(
+	mut canonical: Fixture,
+	#[case] responses: bool,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	let backend = Arc::get_mut(&mut canonical.backend.0).unwrap();
+	backend.plan_connection = responses;
+	backend.tools = vec!["file_read", "thread_read"];
+	canonical.run.context = multi_round_journal();
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+	assert!(advance_sources(&mut canonical).await.is_err());
+	// The resolver supplies only authorized Journal tools once there is
+	// material to read. Its BTreeMap would put them before thread_read.
+	canonical.run.context.offloaded.get_or_insert_default();
+	canonical.run.context.compactions += 1;
+	canonical.run.step += 1;
+	Arc::get_mut(&mut canonical.backend.0)
+		.unwrap()
+		.tools
+		.extend(["journal_read", "journal_search"]);
+	assert!(advance_sources(&mut canonical).await.is_err());
+	canonical.run.step += 1;
+	assert!(advance_sources(&mut canonical).await.is_err());
+	let requests = canonical.backend.0.requests.lock().unwrap();
+	assert_eq!(requests.len(), 3);
+	assert_eq!(requests[0].tools.len(), 2);
+	assert_eq!(requests[1].tools[..2], requests[0].tools);
+	assert_eq!(requests[1].tools[2].name, "journal_read");
+	assert_eq!(requests[1].tools[3].name, "journal_search");
+	assert_eq!(requests[1].tools, requests[2].tools);
+	assert_eq!(requests[0].instructions, requests[1].instructions);
+	assert!(
+		requests[0]
+			.instructions
+			.contains("Use only the latest current_services")
+	);
+}
+
+#[rstest]
+#[case::chat(false)]
+#[case::responses(true)]
+#[tokio::test]
+async fn pinned_cache_rendering_keeps_initial_context_on_summary_refresh(
+	mut canonical: Fixture,
+	#[case] responses: bool,
+) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	Arc::get_mut(&mut canonical.backend.0)
+		.unwrap()
+		.plan_connection = responses;
+	canonical.run.context = multi_round_journal();
+	canonical.run.context.native_revision = ProjectionVersion::NativeV5;
+	canonical.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+	let mut rendered = Vec::new();
+	for step in 1..=3 {
+		canonical.run.context.run_message_summary = format!("summary on step {step}");
+		canonical.run.context.run_message_summary_seq = step;
+		assert!(advance_sources(&mut canonical).await.is_err());
+		let request = canonical
+			.backend
+			.0
+			.requests
+			.lock()
+			.unwrap()
+			.last()
+			.unwrap()
+			.clone();
+		let native = native_context(&request);
+		assert_eq!(native.revision, ProjectionVersion::NativeV5);
+		assert!(native.run_message_summary.is_some());
+		rendered.push((
+			request.instructions.clone(),
+			request.tools.clone(),
+			native.attachments.clone(),
+			native.history.clone(),
+		));
+		canonical.run.step += 1;
+	}
+	assert_eq!(rendered[0], rendered[1]);
+	assert_eq!(rendered[1], rendered[2]);
+}
+
+#[rstest]
+#[case::chat(false)]
+#[case::responses(true)]
+#[tokio::test]
 async fn native_steps_extend_the_stable_prefix_message_by_message(
 	mut canonical: Fixture,
 	#[case] plan: bool,
@@ -919,21 +1115,54 @@ fn native_summary_due(fixture: &mut Fixture, prefix: Vec<ContextEvent>) {
 	fixture.run.context.offload_reads.summary_pending = true;
 }
 
+fn pin_summary_cache(fixture: &mut Fixture) {
+	use aidash_domain::projection::rollout::{Features, Pin};
+	fixture.run.context.native_revision = ProjectionVersion::NativeV5;
+	fixture.run.context.cache_pin = Some(Pin {
+		features: Features {
+			rendering: true,
+			tool_results: true,
+			model_calls: true,
+			..Default::default()
+		},
+		salt_version: 1,
+	});
+}
+
 #[rstest]
+#[case::existing(false)]
+#[case::cached(true)]
 #[tokio::test]
-async fn native_summaries_continue_the_main_request_with_its_reasoning(mut fixture: Fixture) {
+async fn native_summaries_continue_the_main_request_with_its_reasoning(
+	mut fixture: Fixture,
+	#[case] cached: bool,
+) {
 	// Arrange
+	if cached {
+		pin_summary_cache(&mut fixture);
+		// Two intake summaries do not alter the stable history. Only the
+		// earlier execution fold is visible to this continuation.
+		fixture.run.context.compactions = 3;
+		fixture.run.context.intake_compactions = 2;
+	}
 	native_summary_due(&mut fixture, vec![]);
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert
 	assert_eq!(events(&fixture).last().unwrap(), "context.compacted");
+	if cached {
+		assert_eq!(*fixture.backend.0.summary_folds.lock().unwrap(), vec![1]);
+	}
 	let requests = fixture.backend.0.requests.lock().unwrap();
 	let summary = requests
 		.iter()
 		.find(|request| request.response_format.is_some())
 		.unwrap();
 	assert_eq!(summary.routing_run, Some(fixture.run.id));
+	assert_eq!(
+		native_context(summary).revision,
+		fixture.run.context.native_revision
+	);
 	let messages = summary.input_body()["messages"].as_array().unwrap().clone();
 	let last = messages.last().unwrap()["content"].as_array().unwrap();
 	assert!(
@@ -986,12 +1215,15 @@ async fn a_summary_that_acts_is_never_adopted(mut fixture: Fixture, #[case] tool
 }
 
 #[rstest]
-#[case::journal_evidence(false)]
-#[case::trailing_summary(true)]
+#[case::journal_evidence(false, false)]
+#[case::trailing_summary(true, false)]
+#[case::cached_journal_evidence(false, true)]
+#[case::cached_trailing_summary(true, true)]
 #[tokio::test]
 async fn withdrawing_a_source_only_the_continuation_rendered_discards_the_summary(
 	mut fixture: Fixture,
 	#[case] summarized: bool,
+	#[case] cached: bool,
 ) {
 	// The folded tool calls never read this message. Only one source in
 	// each request can put it in the dependency set.
@@ -1018,6 +1250,9 @@ async fn withdrawing_a_source_only_the_continuation_rendered_discards_the_summar
 		);
 		message
 	};
+	if cached {
+		pin_summary_cache(&mut fixture);
+	}
 	let state = Arc::get_mut(&mut fixture.backend.0).unwrap();
 	state.summary_checks_before_revocation = Some(0);
 	state.revoked_message = Some(message);

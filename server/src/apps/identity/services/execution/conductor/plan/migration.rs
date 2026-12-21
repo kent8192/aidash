@@ -1,43 +1,35 @@
 //! Per-Task Topology Migration validation and piece projection for the Task Plan (ADR 0213).
 use super::super::Saved;
-use super::read_team;
+use super::{State, Teams};
 use crate::{Error, Result};
 use aidash_domain::topology::{
 	self, Topology,
 	migration::{PieceRef, Plan},
 };
-use reinhardt::db::backends::TransactionExecutor;
-use serde_json::{Value, json};
+#[cfg(test)]
+use serde_json::Value;
+use serde_json::json;
 use std::collections::BTreeMap;
-use uuid::Uuid;
 
 /// Project active Subnode `work_pieces` keyed by visible Task ID without
 /// exposing private payloads or unreadable Cards.
-pub(super) async fn work_pieces(
-	tx: &mut dyn TransactionExecutor,
-	fields: &BTreeMap<String, Value>,
-) -> Result<BTreeMap<String, Vec<PieceRef>>> {
-	let mut by_task = BTreeMap::new();
-	let Some(cards) = fields.get("cards").and_then(Value::as_object) else {
-		return Ok(by_task);
-	};
-	let entries = fields
-		.get("plan")
-		.and_then(|plan| plan.get("entries"))
-		.and_then(Value::as_object);
-	for (id, value) in cards {
-		let retired = entries
-			.and_then(|map| map.get(id))
-			.and_then(|entry| entry.get("retired"))
-			.is_some_and(|flag| !flag.is_null());
-		if retired {
-			continue;
-		}
-		let subnode: Uuid = serde_json::from_value(value.clone())?;
-		let team = read_team(tx, subnode).await?;
-		by_task.insert(id.clone(), team.runtime.work.pieces());
-	}
-	Ok(by_task)
+pub(super) fn work_pieces(state: &State, teams: &Teams) -> BTreeMap<String, Vec<PieceRef>> {
+	state
+		.subnodes
+		.iter()
+		.filter(|(id, _)| {
+			state
+				.plan
+				.entries
+				.get(*id)
+				.is_some_and(|entry| entry.retired.is_none())
+		})
+		.filter_map(|(id, card)| {
+			teams
+				.get(card)
+				.map(|team| (id.clone(), team.runtime.work.pieces()))
+		})
+		.collect()
 }
 
 /// Validate a Task's migration plan against its old Subnode state and
