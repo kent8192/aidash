@@ -83,6 +83,9 @@ pub enum ProgressOwner {
 	/// No Run is bound to this node. It progresses only through what it
 	/// waits on, so it is unresolvable only as a leaf.
 	Unbound,
+	/// A peer reported a suspension without naming its owner. Polling
+	/// continues, so this is not evidence of an ownerless wait.
+	RemoteUnconfirmed,
 	/// The node's bound Run or owner is affirmatively lost. Outgoing waits
 	/// cannot substitute for it: nothing would consume their result.
 	Missing,

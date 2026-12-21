@@ -438,7 +438,7 @@ fn legacy_suspensions_have_no_known_progress_owner() {
 		legacy_activation("WAITING", "ACTIVE"),
 	] {
 		assert_eq!(run.activity(), RemoteActivity::SuspendedLegacyPeer);
-		assert_eq!(run.progress_owner(), ProgressOwner::Missing);
+		assert_eq!(run.progress_owner(), ProgressOwner::RemoteUnconfirmed);
 		let wire = serde_json::to_value(run).unwrap();
 		assert!(wire.get("wait_resolver").is_none() && wire.get("intervention").is_none());
 	}
@@ -531,4 +531,68 @@ fn remote_waits_and_cancellation_delivery_follow_run_precedence() {
 		assert_eq!(run.activity(), RemoteActivity::Terminal { phase });
 		assert_eq!(run.progress_owner(), ProgressOwner::Terminal);
 	}
+}
+
+/// A Home item Participant waits on an external Node through a request.
+fn home_dependent_on(remote: ProgressOwner) -> crate::topology::team::deadlock::WaitGraph {
+	use crate::topology::team::deadlock::{WaitGraph, WaitNode};
+	let mut graph = WaitGraph::default();
+	let home = WaitNode::ItemParticipant {
+		queue: "pages".into(),
+		item_id: "p1".into(),
+		participant: "reader".into(),
+	};
+	let node = WaitNode::TeamParticipant {
+		participant: "remote".into(),
+	};
+	graph.register_node(home.clone(), ProgressOwner::Runnable);
+	graph.add_request_wait(home, "ask-remote", node.clone(), "reader waiting on remote");
+	graph.register_node(node, remote);
+	graph
+}
+
+#[test]
+fn an_opaque_peer_reply_is_never_an_ownerless_diagnosis() {
+	for (phase, control) in [("WAITING", "ACTIVE"), ("THINKING", "PAUSED")] {
+		let owner = legacy_activation(phase, control).progress_owner();
+		assert!(
+			home_dependent_on(owner)
+				.find_unresolvable_waits()
+				.is_empty()
+		);
+	}
+	// Affirmative evidence, such as a Run the peer no longer has, still reports.
+	let waits = home_dependent_on(ProgressOwner::Missing).find_unresolvable_waits();
+	assert!(
+		waits.iter().any(|w| matches!(
+			&w.node,
+			crate::topology::team::deadlock::WaitNode::ItemParticipant { participant, .. }
+				if participant == "reader"
+		)),
+		"{waits:?}"
+	);
+}
+
+#[test]
+fn a_retained_protected_stop_never_overrides_a_stronger_resolver() {
+	use crate::intervention::Kind;
+	for resolver in [
+		WaitResolverSummary::TenantDeletion,
+		WaitResolverSummary::CardSettle,
+		WaitResolverSummary::Intervention {
+			intervention: Kind::BudgetStop,
+		},
+	] {
+		let mut run = legacy_activation("THINKING", "PAUSED");
+		run.wait_resolver = Some(resolver.clone());
+		run.intervention = Some(Kind::SafetyStop.summary(Uuid::from_u128(3), true));
+		assert_eq!(run.activity(), RemoteActivity::Suspended(resolver.clone()));
+		assert_eq!(run.progress_owner(), ProgressOwner::Resolver(resolver));
+	}
+	let mut run = legacy_activation("THINKING", "PAUSED");
+	run.wait_resolver = Some(WaitResolverSummary::Intervention {
+		intervention: Kind::SafetyStop,
+	});
+	run.intervention = Some(Kind::SafetyStop.summary(Uuid::from_u128(3), true));
+	assert_eq!(run.progress_owner(), ProgressOwner::HumanProtectedStop);
 }
