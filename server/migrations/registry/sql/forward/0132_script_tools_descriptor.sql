@@ -3,11 +3,11 @@
 DO $$
 DECLARE original text; copied text;
 BEGIN
- IF to_regprocedure('public.aidash_descriptor_before_scripts_0131(jsonb)') IS NOT NULL THEN
+ IF to_regprocedure('public.aidash_descriptor_before_scripts_0132(jsonb)') IS NOT NULL THEN
   RAISE EXCEPTION 'script tool descriptor backup already exists';
  END IF;
  original := pg_get_functiondef('public.aidash_descriptor_is_valid(jsonb)'::regprocedure);
- copied := replace(original, 'FUNCTION public.aidash_descriptor_is_valid(', 'FUNCTION public.aidash_descriptor_before_scripts_0131(');
+ copied := replace(original, 'FUNCTION public.aidash_descriptor_is_valid(', 'FUNCTION public.aidash_descriptor_before_scripts_0132(');
  IF copied = original THEN RAISE EXCEPTION 'descriptor contract header missing'; END IF;
  EXECUTE copied;
 END $$;
@@ -46,7 +46,7 @@ BEGIN
        AND jsonb_typeof(transport->'image') IS DISTINCT FROM 'string') THEN
    RETURN false;
   END IF;
-  RETURN public.aidash_descriptor_before_scripts_0131(value || jsonb_build_object(
+  RETURN public.aidash_descriptor_before_scripts_0132(value || jsonb_build_object(
    'provider', 'integration.http@1',
    'operation', 'invoke',
    'tier', 'integration',
@@ -57,6 +57,6 @@ BEGIN
    )
   ));
  END IF;
- RETURN public.aidash_descriptor_before_scripts_0131(value);
+ RETURN public.aidash_descriptor_before_scripts_0132(value);
 EXCEPTION WHEN OTHERS THEN RETURN false;
 END $$;

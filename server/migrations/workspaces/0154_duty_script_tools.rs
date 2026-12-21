@@ -5,8 +5,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0153_duty_script_tools", "workspaces")
-		.add_dependency("workspaces", "0152_app_aidash_data_state")
+	Migration::new("0154_duty_script_tools", "workspaces")
+		.add_dependency("workspaces", "0153_merge_heartbeats_and_app_data")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::AddColumn {

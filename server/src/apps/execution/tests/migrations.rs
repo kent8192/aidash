@@ -2537,10 +2537,7 @@ async fn generation_with_existing_sql_assets_preserves_history_and_dependency(
 		.unwrap();
 	assert_eq!(
 		generated.dependencies,
-		vec![(
-			"execution".to_owned(),
-			"0325_app_previews_state".to_owned()
-		)]
+		vec![("execution".to_owned(), "0325_app_previews_state".to_owned())]
 	);
 	assert!(generated.operations.is_empty());
 }

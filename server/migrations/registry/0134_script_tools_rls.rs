@@ -3,12 +3,12 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0133_script_tools_rls", "registry")
-		.add_dependency("registry", "0132_script_tools")
+	Migration::new("0134_script_tools_rls", "registry")
+		.add_dependency("registry", "0133_script_tools")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::RunSQL {
-			sql: include_str!("sql/forward/0133_script_tools_rls.sql").to_owned(),
-			reverse_sql: Some(include_str!("sql/backward/0133_script_tools_rls.sql").to_owned()),
+			sql: include_str!("sql/forward/0134_script_tools_rls.sql").to_owned(),
+			reverse_sql: Some(include_str!("sql/backward/0134_script_tools_rls.sql").to_owned()),
 		})
 }
