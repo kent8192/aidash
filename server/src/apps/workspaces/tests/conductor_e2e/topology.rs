@@ -4726,3 +4726,689 @@ async fn set_round_ceiling(scenario: &Scenario) {
 		.await;
 	assert_eq!(status, 200, "{settings}");
 }
+
+fn ocrsource_topology(mixed: bool, scribe_agent: &str) -> Value {
+	if mixed {
+		json!({
+			"participants": [
+				{"id": "feeder", "agent": "research@1.0.0", "why": "Persistent entry"},
+				{"id": "scribe", "agent": scribe_agent, "why": "Queued entry"},
+				{"id": "reader", "agent": "research@1.0.0", "why": "Queued worker"},
+				{"id": "collector", "agent": "research@1.0.0", "why": "Exit collector"}
+			],
+			"threads": [
+				{"id": "feed", "participants": ["feeder", "scribe"], "writers": ["feeder", "scribe"], "ask": [], "pass": [["feeder", "scribe"]], "why": "Feed queue"},
+				{"id": "ocr", "participants": ["scribe", "reader"], "writers": ["scribe", "reader"], "ask": [], "pass": [["scribe", "reader"]], "why": "Inside queue"},
+				{"id": "out", "participants": ["reader", "collector"], "writers": ["reader", "collector"], "ask": [], "pass": [["reader", "collector"]], "why": "Exit queue"}
+			],
+			"load_balancing": [{
+				"queue": "fulltext",
+				"members": ["scribe", "reader"],
+				"source": {"items": [
+					{"item_id": "item-1", "instruction": "Process item 1."},
+					{"item_id": "item-2", "instruction": "Process item 2."}
+				]},
+				"completion_criteria": "Transcribe the item.",
+				"why": "Bulk OCR"
+			}],
+			"entry_points": ["feeder", "scribe"],
+			"exit_points": ["collector"],
+			"why_entry_exit": "Mixed persistent and queued entry points"
+		})
+	} else {
+		json!({
+			"participants": [
+				{"id": "scribe", "agent": scribe_agent, "why": "Queued entry"},
+				{"id": "reader", "agent": "research@1.0.0", "why": "Queued worker"},
+				{"id": "collector", "agent": "research@1.0.0", "why": "Exit collector"}
+			],
+			"threads": [
+				{"id": "ocr", "participants": ["scribe", "reader"], "writers": ["scribe", "reader"], "ask": [], "pass": [["scribe", "reader"]], "why": "Inside queue"},
+				{"id": "out", "participants": ["reader", "collector"], "writers": ["reader", "collector"], "ask": [], "pass": [["reader", "collector"]], "why": "Exit queue"},
+				{"id": "in", "participants": ["collector", "scribe"], "writers": ["collector", "scribe"], "ask": [], "pass": [["collector", "scribe"]], "back": [{"pair": ["collector", "scribe"], "rounds": 1}], "why": "Loop back"}
+			],
+			"load_balancing": [{
+				"queue": "fulltext",
+				"members": ["scribe", "reader"],
+				"source": {"items": [
+					{"item_id": "item-1", "instruction": "Process item 1."},
+					{"item_id": "item-2", "instruction": "Process item 2."}
+				]},
+				"completion_criteria": "Transcribe the item.",
+				"why": "Bulk OCR"
+			}],
+			"entry_points": ["scribe"],
+			"exit_points": ["collector"],
+			"why_entry_exit": "Sole queued entry point"
+		})
+	}
+}
+
+fn called_tool_already(request: &Value) -> bool {
+	request["messages"]
+		.as_array()
+		.is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "tool"))
+}
+
+async fn confirm_threadlist_result(scenario: &Scenario) -> (Uuid, Uuid) {
+	let producer = json!({"revision": 0, "operations": [{"operation": "append", "task": {
+		"id": "threadlist",
+		"deliverable": "Manifest",
+		"completion_criteria": "Produce the manifest.",
+		"topology": document(),
+		"dependencies": []
+	}}]});
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"goal_propose",
+			json!({"goal": "Build manifest and run OCR."}),
+		),
+		call("task_plan_apply", json!({"document": producer.to_string()})),
+	]);
+	scenario.respond_with(|request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(say(r#"{"verdict":"met","reason":"Done."}"#));
+		}
+		if request["tools"].to_string().contains("goal_propose") {
+			return None;
+		}
+		if participant_id(&messages) == Some("worker") {
+			return Some(if called_tool_already(request) {
+				say("Manifest returned.")
+			} else {
+				call("work_return", json!({"content": "Manifest ready."}))
+			});
+		}
+		None
+	});
+	let card = tick_until(scenario, |card| {
+		card["task_plan"]["plan"]["entries"]["threadlist"]["execution"] == "finished"
+	})
+	.await;
+	let _subnode_a: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["threadlist"].clone()).unwrap();
+	scenario
+		.responses
+		.lock()
+		.unwrap()
+		.push_front(call("task_plan_read", json!({})));
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_read").is_some())
+		.await;
+	let read = root_tool_result(&root, "task_plan_read").unwrap();
+	let (result_thread, msg_id): (Uuid, Uuid) = read["plan"]["entries"]["threadlist"]["members"]
+		.as_array()
+		.unwrap_or_else(|| panic!("threadlist members missing: {read}"))
+		.iter()
+		.find_map(|m| {
+			let msg = m["completion_message_id"].as_str()?;
+			let thread = m["thread_id"].as_str()?;
+			Some((thread.parse().unwrap(), msg.parse().unwrap()))
+		})
+		.unwrap_or_else(|| panic!("threadlist completion_message_id missing: {read}"));
+	scenario.responses.lock().unwrap().push_front(call(
+		"task_plan_confirm",
+		json!({"task": "threadlist", "result": "manifest", "message": msg_id}),
+	));
+	let root = scenario
+		.advance_until(|r| root_tool_result(r, "task_plan_confirm").is_some())
+		.await;
+	assert_eq!(
+		root_tool_result(&root, "task_plan_confirm").unwrap()["version"],
+		msg_id.to_string()
+	);
+	(result_thread, msg_id)
+}
+
+async fn run_ids_with_plan_input(
+	scenario: &Scenario,
+	subnode: Uuid,
+	seat_prefix: &str,
+	expected_key: &str,
+) -> (usize, usize) {
+	let mut tx = scenario
+		.runtime
+		.store
+		.pool
+		.fixture_driver()
+		.begin()
+		.await
+		.unwrap();
+	sqlx::query("SET LOCAL aidash.scope = 'deployment'")
+		.execute(&mut *tx)
+		.await
+		.unwrap();
+	let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+		"SELECT t.title, ri.idempotency_key
+		 FROM task_executions r
+		 JOIN tasks t ON t.id = r.task_id
+		 JOIN threads th ON th.id = t.thread_id
+		 LEFT JOIN run_inputs ri ON ri.run_id = r.id AND ri.idempotency_key = $2
+		 WHERE (t.thread_id = $1 OR th.card_thread_id = $1) AND t.title LIKE $3",
+	)
+	.bind(subnode)
+	.bind(expected_key)
+	.bind(seat_prefix)
+	.fetch_all(&mut *tx)
+	.await
+	.unwrap();
+	tx.commit().await.unwrap();
+	let total = rows.len();
+	let admitted = rows.iter().filter(|(_, key)| key.is_some()).count();
+	(total, admitted)
+}
+
+#[rstest::rstest]
+#[case::sole_queued_entry(false)]
+#[case::mixed_persistent_and_queued(true)]
+#[tokio::test]
+async fn dependent_task_plan_entry_with_queued_entry_point_admits_confirmed_inputs(
+	#[case] mixed: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (_subnode_a, msg_id) = confirm_threadlist_result(&scenario).await;
+	let expected_key = format!(
+		"{}{msg_id}",
+		aidash_domain::run_input::CONFIRMED_PLAN_INPUT_PREFIX
+	);
+	let dependent = json!({"revision": 1, "operations": [{"operation": "append", "task": {
+		"id": "ocrsource",
+		"deliverable": "OCR output",
+		"completion_criteria": "Process every item.",
+		"topology": ocrsource_topology(mixed, "research@1.0.0"),
+		"dependencies": [{
+			"producer": "threadlist",
+			"result": "manifest",
+			"version": msg_id,
+			"confirmed_by": "conductor"
+		}]
+	}}]});
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"task_plan_apply",
+			json!({"document": dependent.to_string()}),
+		),
+		ask_user("Review OCR output?"),
+	]);
+	scenario.respond_with(|request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(say(r#"{"verdict":"met","reason":"Item done."}"#));
+		}
+		if request["tools"].to_string().contains("goal_propose") {
+			return None;
+		}
+		if called_tool_already(request) {
+			return Some(say("Done."));
+		}
+		match participant_id(&messages) {
+			Some("feeder") => Some(call("pass", json!({"content": "Forwarded."}))),
+			Some("scribe") => Some(call("pass", json!({"content": "Transcribed."}))),
+			Some("reader") => Some(call("pass", json!({"content": "Verified."}))),
+			Some("collector") => Some(call("work_return", json!({"content": "Collected."}))),
+			_ => None,
+		}
+	});
+	let card = tick_until(&scenario, |card| {
+		card["task_plan"]["plan"]["entries"]
+			.get("ocrsource")
+			.is_some()
+	})
+	.await;
+	let subnode_b: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["ocrsource"].clone()).unwrap();
+	let (status, limit) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{subnode_b}/queues/fulltext/limit"),
+		json!({"expected_revision": 0, "max_concurrency": 1, "why_limit": "Force deferred dispatch"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{limit}");
+	// Wait until both queued items finish so item-2 goes through deferred dispatch.
+	let _ = tick_until(&scenario, |card| {
+		card["task_plan"]["plan"]["entries"]["ocrsource"]["execution"] == "finished"
+	})
+	.await;
+	let (scribe_total, scribe_admitted) =
+		run_ids_with_plan_input(&scenario, subnode_b, "fulltext/%/scribe", &expected_key).await;
+	assert!(
+		scribe_total >= 2,
+		"expected both items dispatched, got {scribe_total}"
+	);
+	assert_eq!(
+		scribe_admitted, scribe_total,
+		"every queued entry point run must receive confirmed plan input {expected_key}"
+	);
+	let (reader_total, reader_admitted) =
+		run_ids_with_plan_input(&scenario, subnode_b, "fulltext/%/reader", &expected_key).await;
+	assert!(
+		reader_total >= 2,
+		"expected reader runs for both items, got {reader_total}"
+	);
+	assert_eq!(
+		reader_admitted, 0,
+		"non-entry queue member must not receive confirmed plan input directly"
+	);
+	if mixed {
+		let (feeder_total, feeder_admitted) =
+			run_ids_with_plan_input(&scenario, subnode_b, "feeder", &expected_key).await;
+		assert_eq!(feeder_total, 1);
+		assert_eq!(feeder_admitted, 1);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn unauthorized_queued_entry_point_refused_without_bare_forbidden(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (result_thread, msg_id) = confirm_threadlist_result(&scenario).await;
+	register_agents(&scenario, &[("blocked", json!({}))]).await;
+	let f = &scenario.runtime;
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let blocked_subject = aidash_server::domain::qualified_agent(&address, "blocked", "1.0.0");
+	let mut bundle: aidash_domain::policy::PolicyBundle =
+		serde_json::from_value(common::policy(f.config.deployment.as_str())).unwrap();
+	aidash_application::registry::system::install_subjects(&mut bundle, &address);
+	let mut policy = json!(bundle);
+	policy["subjects"]["bob"] = json!({"kind": "user"});
+	policy["subjects"][&blocked_subject] = json!({"kind": "agent", "node": address.node});
+	policy["policies"].as_array_mut().unwrap().push(json!({
+		"id": "deny-blocked-threadlist",
+		"effect": "deny",
+		"subjects": {"ids": [blocked_subject]},
+		"actions": ["thread.read"],
+		"resources": {"kinds": ["thread"], "ids": [result_thread.to_string()]}
+	}));
+	common::replace_policy(&f.store, "acme", policy).await;
+	let dependent = json!({"revision": 1, "operations": [{"operation": "append", "task": {
+		"id": "ocrsource",
+		"deliverable": "OCR output",
+		"completion_criteria": "Process every item.",
+		"topology": ocrsource_topology(false, "blocked@1.0.0"),
+		"dependencies": [{
+			"producer": "threadlist",
+			"result": "manifest",
+			"version": msg_id,
+			"confirmed_by": "conductor"
+		}]
+	}}]});
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"task_plan_apply",
+			json!({"document": dependent.to_string()}),
+		),
+		ask_user("Fallback after refusal?"),
+	]);
+	let root = scenario
+		.advance_until(|r| {
+			r.context
+				.events()
+				.filter(|e| {
+					matches!(
+						e,
+						aidash_domain::context::ContextEvent::Tool { call, .. }
+							if call.name == "task_plan_apply"
+					)
+				})
+				.count() >= 2
+		})
+		.await;
+	let apply_result = root_tool_result(&root, "task_plan_apply")
+		.unwrap()
+		.to_string();
+	let expected = format!("Entry Point scribe cannot read confirmed result {msg_id}.");
+	assert!(
+		apply_result.contains(&expected),
+		"expected explicit refusal {expected:?}, got: {apply_result}"
+	);
+	assert!(
+		!apply_result.contains(r#"{"error":"forbidden"}"#),
+		"must not return bare forbidden: {apply_result}"
+	);
+	let card = scenario.card().await;
+	assert!(
+		card["task_plan"]["plan"]["entries"]
+			.get("ocrsource")
+			.is_none(),
+		"refused task must not persist: {card}"
+	);
+}
+
+#[rstest::rstest]
+#[case::authorized_passes_entry_input_check(true, true)]
+#[case::denied_read_refused(true, false)]
+#[case::unprovisioned_subject_refused(false, true)]
+#[tokio::test]
+async fn external_agent_queued_entry_point_enforces_confirmed_input_authorization(
+	#[case] provisioned: bool,
+	#[case] allowed_read: bool,
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (result_thread, msg_id) = confirm_threadlist_result(&scenario).await;
+	let f = &scenario.runtime;
+	let address = NodeAddress::derived(f.config.deployment.as_str(), "acme");
+	let ext_subject = aidash_server::domain::qualified_agent(&address, "claude-ext", "1.0.0");
+	let (status, registered) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/registry",
+		json!({
+			"id": "claude-ext", "version": "1.0.0", "kind": "external_agent",
+			"name": {"en": "Claude Ext"}, "description": {"en": "ACP external agent"},
+			"config": {"harness": "claude_code", "model": "claude-sonnet-4-5", "guidance": "Assist"}
+		}),
+	)
+	.await;
+	assert_eq!(status, 200, "{registered}");
+	let (status, approved) = common::post(
+		&scenario.app,
+		&scenario.token,
+		"/api/authorization/acme/catalog/approvals",
+		json!({"node": address.node, "approvals": [{"entry": {"id": "claude-ext", "version": "1.0.0"}, "expected_revision": 0, "enabled": true}]}),
+	)
+	.await;
+	assert_eq!(status, 200, "{approved}");
+	if provisioned {
+		let mut bundle: aidash_domain::policy::PolicyBundle =
+			serde_json::from_value(common::policy(f.config.deployment.as_str())).unwrap();
+		aidash_application::registry::system::install_subjects(&mut bundle, &address);
+		let mut policy = json!(bundle);
+		policy["subjects"]["bob"] = json!({"kind": "user"});
+		policy["subjects"][&ext_subject] = json!({"kind": "agent", "node": address.node});
+		if !allowed_read {
+			policy["policies"].as_array_mut().unwrap().push(json!({
+				"id": "deny-ext-threadlist",
+				"effect": "deny",
+				"subjects": {"ids": [ext_subject]},
+				"actions": ["thread.read"],
+				"resources": {"kinds": ["thread"], "ids": [result_thread.to_string()]}
+			}));
+		}
+		common::replace_policy(&f.store, "acme", policy).await;
+	}
+	let mut doc = ocrsource_topology(false, "claude-ext@1.0.0");
+	doc["participants"][0] = json!({
+		"id": "scribe",
+		"external_agent": "claude-ext@1.0.0",
+		"why": "External queued entry"
+	});
+	let dependent = json!({"revision": 1, "operations": [{"operation": "append", "task": {
+		"id": "ocrsource",
+		"deliverable": "OCR output",
+		"completion_criteria": "Process every item.",
+		"topology": doc,
+		"dependencies": [{
+			"producer": "threadlist",
+			"result": "manifest",
+			"version": msg_id,
+			"confirmed_by": "conductor"
+		}]
+	}}]});
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"task_plan_apply",
+			json!({"document": dependent.to_string()}),
+		),
+		ask_user("Next step?"),
+	]);
+	let waiting = scenario
+		.advance_until(|r| common::awaited_tool_call(r).is_some())
+		.await;
+	let (approval, pending) = common::awaited_tool_call(&waiting).unwrap();
+	assert_eq!(pending.name, "task_plan_apply");
+	let (status, decided) =
+		common::decide_tool_call(&scenario.app, &scenario.token, approval, "allow_once").await;
+	assert_eq!(status, 200, "{decided}");
+	let root = scenario
+		.advance_until(|r| {
+			r.context
+				.events()
+				.filter(|e| {
+					matches!(
+						e,
+						aidash_domain::context::ContextEvent::Tool { call, .. }
+							if call.name == "task_plan_apply"
+					)
+				})
+				.count() >= 2
+		})
+		.await;
+	let apply_result = root_tool_result(&root, "task_plan_apply")
+		.unwrap()
+		.to_string();
+	assert!(
+		!apply_result.contains(r#"{"error":"forbidden"}"#),
+		"must not return bare forbidden: {apply_result}"
+	);
+	let card = scenario.card().await;
+	if provisioned && allowed_read {
+		// On develop/0.1.0, `admission.rs` still refuses spawning non-`agent`
+		// executors in Work Queues; verify `require_entry_inputs` itself passed.
+		let expected_refusal = format!("Entry Point scribe cannot read confirmed result {msg_id}.");
+		assert!(
+			!apply_result.contains(&expected_refusal),
+			"authorized external agent must pass require_entry_inputs: {apply_result}"
+		);
+		assert!(
+			apply_result.contains("executor must be an agent"),
+			"unexpected outcome for external agent Work Queue spawn: {apply_result}, card: {card}"
+		);
+	} else {
+		let expected = format!("Entry Point scribe cannot read confirmed result {msg_id}.");
+		assert!(
+			apply_result.contains(&expected),
+			"expected explicit refusal {expected:?}, got: {apply_result}"
+		);
+		assert!(
+			card["task_plan"]["plan"]["entries"]
+				.get("ocrsource")
+				.is_none()
+		);
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn revoked_queued_entry_point_blocked_on_deferred_dispatch(
+	#[future(awt)]
+	#[from(common::native_application)]
+	fixture: common::ApplicationFixture,
+) {
+	let scenario = Scenario::open(&fixture, false, Vec::new()).await;
+	let (result_thread, msg_id) = confirm_threadlist_result(&scenario).await;
+	register_agents(&scenario, &[("scribe-revoked", json!({}))]).await;
+	let expected_key = format!(
+		"{}{msg_id}",
+		aidash_domain::run_input::CONFIRMED_PLAN_INPUT_PREFIX
+	);
+	let mut doc = ocrsource_topology(false, "scribe-revoked@1.0.0");
+	let items: Vec<Value> = (1..=5)
+		.map(
+			|i| json!({"item_id": format!("item-{i}"), "instruction": format!("Process item {i}.")}),
+		)
+		.collect();
+	doc["load_balancing"][0]["source"]["items"] = Value::Array(items);
+	let dependent = json!({"revision": 1, "operations": [{"operation": "append", "task": {
+		"id": "ocrsource",
+		"deliverable": "OCR output",
+		"completion_criteria": "Process every item.",
+		"topology": doc,
+		"dependencies": [{
+			"producer": "threadlist",
+			"result": "manifest",
+			"version": msg_id,
+			"confirmed_by": "conductor"
+		}]
+	}}]});
+	let store = scenario.runtime.store.clone();
+	let deployment = scenario.runtime.config.deployment.clone();
+	let address = NodeAddress::derived(deployment.as_str(), "acme");
+	let revoked_subject =
+		aidash_server::domain::qualified_agent(&address, "scribe-revoked", "1.0.0");
+	let revoked_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let revoked_flag = revoked_once.clone();
+	scenario.responses.lock().unwrap().extend([
+		call(
+			"task_plan_apply",
+			json!({"document": dependent.to_string()}),
+		),
+		ask_user("Wait for OCR?"),
+	]);
+	scenario.respond_with(|request| {
+		let messages = request["messages"].to_string();
+		if messages.contains("You judge whether a task") {
+			return Some(say(r#"{"verdict":"met","reason":"Item done."}"#));
+		}
+		if request["tools"].to_string().contains("goal_propose") {
+			return None;
+		}
+		if called_tool_already(request) {
+			return Some(say("Done."));
+		}
+		match participant_id(&messages) {
+			Some("scribe") => Some(call("pass", json!({"content": "Transcribed."}))),
+			Some("reader") => Some(call("pass", json!({"content": "Verified."}))),
+			Some("collector") => Some(call("work_return", json!({"content": "Collected."}))),
+			_ => None,
+		}
+	});
+	scenario.before_reply(move |request| {
+		let messages = request["messages"].to_string();
+		if participant_id(&messages) == Some("reader")
+			&& !revoked_flag.swap(true, std::sync::atomic::Ordering::SeqCst)
+		{
+			let store = store.clone();
+			let deployment = deployment.clone();
+			let address = address.clone();
+			let revoked_subject = revoked_subject.clone();
+			return Some(Box::pin(async move {
+				let mut bundle: aidash_domain::policy::PolicyBundle =
+					serde_json::from_value(common::policy(deployment.as_str())).unwrap();
+				aidash_application::registry::system::install_subjects(&mut bundle, &address);
+				let mut policy = json!(bundle);
+				policy["subjects"]["bob"] = json!({"kind": "user"});
+				policy["subjects"][&revoked_subject] =
+					json!({"kind": "agent", "node": address.node});
+				policy["policies"].as_array_mut().unwrap().push(json!({
+					"id": "deny-revoked-scribe",
+					"effect": "deny",
+					"subjects": {"ids": [revoked_subject]},
+					"actions": ["thread.read"],
+					"resources": {"kinds": ["thread"], "ids": [result_thread.to_string()]}
+				}));
+				common::replace_policy(&store, "acme", policy).await;
+			}));
+		}
+		None
+	});
+	let card = tick_until(&scenario, |card| {
+		card["task_plan"]["plan"]["entries"]
+			.get("ocrsource")
+			.is_some()
+	})
+	.await;
+	let subnode_b: Uuid =
+		serde_json::from_value(card["task_plan"]["cards"]["ocrsource"].clone()).unwrap();
+	let (status, limit) = common::request(
+		&scenario.app,
+		&scenario.token,
+		"PUT",
+		&format!("/api/threads/{subnode_b}/queues/fulltext/limit"),
+		json!({"expected_revision": 0, "max_concurrency": 1, "why_limit": "Force deferred dispatch"}),
+	)
+	.await;
+	assert_eq!(status, 200, "{limit}");
+	let (scribe_before, admitted_before) =
+		run_ids_with_plan_input(&scenario, subnode_b, "fulltext/%/scribe", &expected_key).await;
+	assert!(
+		(1..=4).contains(&scribe_before),
+		"expected 1..=4 pre-revocation items (leaving item-5 pending), got {scribe_before}"
+	);
+	assert_eq!(
+		admitted_before, scribe_before,
+		"pre-revocation items must receive confirmed plan input"
+	);
+	let worker = Harness {
+		federation: scenario.runtime.clone(),
+	};
+	let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(240);
+	loop {
+		if revoked_once.load(std::sync::atomic::Ordering::SeqCst) {
+			let (status, subnode_card) = common::get(
+				&scenario.app,
+				&scenario.token,
+				&format!("/api/threads/{subnode_b}/topology"),
+			)
+			.await;
+			assert_eq!(status, 200, "{subnode_card}");
+			if subnode_card["work_queues"].as_array().is_some_and(|qs| {
+				qs.iter().any(|q| {
+					q["running"].as_u64() == Some(0)
+						&& q["completed"].as_u64().unwrap_or(0) >= scribe_before as u64
+				})
+			}) {
+				break;
+			}
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"pre-revocation items never finished after revocation: {}",
+			scenario.card().await
+		);
+		tick(&worker).await;
+	}
+	let eval =
+		aidash_server::authorization::services::execution::testing::work_queue_evaluation_pass(
+			&scenario.runtime,
+			Utc::now(),
+		)
+		.await;
+	if let Err(err) = &eval {
+		let msg = err.to_string();
+		assert!(
+			msg.contains(&format!(
+				"Entry Point scribe cannot read confirmed result {msg_id}."
+			)),
+			"unexpected deferred dispatch error: {msg}"
+		);
+	}
+	for _ in 0..5 {
+		tick(&worker).await;
+	}
+	let (status, subnode_card) = common::get(
+		&scenario.app,
+		&scenario.token,
+		&format!("/api/threads/{subnode_b}/topology"),
+	)
+	.await;
+	assert_eq!(status, 200, "{subnode_card}");
+	assert!(
+		subnode_card["work_queues"]
+			.as_array()
+			.is_some_and(|qs| qs.iter().any(|q| q["pending"].as_u64().unwrap_or(0) >= 1)),
+		"deferred item must remain pending after revocation: {subnode_card}"
+	);
+	let (scribe_total, scribe_admitted) =
+		run_ids_with_plan_input(&scenario, subnode_b, "fulltext/%/scribe", &expected_key).await;
+	assert_eq!(
+		scribe_total, scribe_before,
+		"revoked queued entry point must not dispatch pending item after revocation"
+	);
+	assert_eq!(
+		scribe_admitted, scribe_before,
+		"every pre-revocation item was authorized before revocation"
+	);
+}

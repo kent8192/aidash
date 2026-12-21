@@ -233,6 +233,10 @@ pub enum Change {
 	PlaybookInstructionDelivered {
 		participant: String,
 	},
+	/// Confirmed Task Plan dependency message IDs pinned for Entry Points (ADR 0189).
+	ConfirmedPlanInputs {
+		messages: Vec<Uuid>,
+	},
 	ParticipantJoined {
 		participant: String,
 		task: Uuid,
@@ -810,6 +814,8 @@ pub struct State {
 	pub topology: Option<Box<AppliedTopology>>,
 	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
 	pub playbook_instructions: BTreeMap<String, String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub confirmed_plan_inputs: Vec<Uuid>,
 	pub members: BTreeMap<String, Member>,
 	#[serde(default)]
 	pub draining: BTreeMap<String, (Member, ParticipantBinding)>,
@@ -1438,6 +1444,15 @@ impl State {
 				if self.playbook_instructions.remove(participant).is_none() {
 					return Err(Refusal::StaleHolder);
 				}
+			}
+			ConfirmedPlanInputs { messages } => {
+				let _ = self.document()?;
+				let mut unique = BTreeSet::new();
+				self.confirmed_plan_inputs = messages
+					.iter()
+					.copied()
+					.filter(|id| unique.insert(*id))
+					.collect();
 			}
 			ParticipantJoined { participant, task } => {
 				if !self

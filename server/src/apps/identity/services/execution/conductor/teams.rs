@@ -444,6 +444,7 @@ pub(super) fn conduct<'a>(
 	input: &'a Value,
 	key: &'a str,
 	node_inputs: &'a [ConfirmedInput],
+	plan_inputs: &'a [Uuid],
 ) -> futures_util::future::BoxFuture<'a, Result<Value>> {
 	Box::pin(conduct_inner(
 		access,
@@ -456,6 +457,7 @@ pub(super) fn conduct<'a>(
 		input,
 		key,
 		node_inputs,
+		plan_inputs,
 	))
 }
 
@@ -471,6 +473,7 @@ async fn conduct_inner(
 	input: &Value,
 	key: &str,
 	node_inputs: &[ConfirmedInput],
+	plan_inputs: &[Uuid],
 ) -> Result<Value> {
 	let mut previous = saved(access, task.thread_id).await?;
 	// A document names a model only as id@version. A Participant on the Card's
@@ -1197,6 +1200,23 @@ async fn conduct_inner(
 			)
 			.await?;
 	}
+	let mut seen_plan_inputs = BTreeSet::new();
+	let normalized_plan_inputs: Vec<Uuid> = plan_inputs
+		.iter()
+		.copied()
+		.filter(|id| seen_plan_inputs.insert(*id))
+		.collect();
+	if normalized_plan_inputs != state.state.confirmed_plan_inputs {
+		state
+			.change(
+				&mut **management.access.tx,
+				JournalChange::ConfirmedPlanInputs {
+					messages: normalized_plan_inputs,
+				},
+				format!("{}:{key}:confirmed-plan-inputs", run.id),
+			)
+			.await?;
+	}
 	for (id, task, receiver) in joined {
 		state
 			.change(
@@ -1360,29 +1380,151 @@ pub(super) async fn start_script(
 	key: &str,
 ) -> Result<Value> {
 	let description = task.description.as_str();
+	let queued_members = work_queues::queued_member_ids(&state.runtime);
+	let queue_tasks =
+		work_queues::handoff_sources(access, f, state, run, task, description, key).await?;
 	let entry = state
 		.document
 		.entry_points
-		.first()
-		.ok_or(Error::Forbidden)?;
-	let member_task = state
-		.runtime
-		.members
-		.get(entry)
-		.ok_or(Error::Forbidden)?
-		.task;
-	let notice = Notice {
-		recipient: Some(entry.clone()),
-		messages: vec![description.to_owned()],
-	};
-	deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
-	Ok(json!({"task_id":member_task,"wait_seconds":3600}))
+		.iter()
+		.find(|id| !queued_members.contains(*id))
+		.cloned();
+	if let Some(entry) = entry {
+		let member_task = state
+			.runtime
+			.members
+			.get(&entry)
+			.ok_or(Error::Forbidden)?
+			.task;
+		let notice = Notice {
+			recipient: Some(entry),
+			messages: vec![description.to_owned()],
+		};
+		deliver(access, f, state, run, task, key, vec![notice], None, &[]).await?;
+		if !state.runtime.queues.is_empty() {
+			persist(access, task.thread_id, state).await?;
+		}
+		return Ok(json!({"task_id":member_task,"wait_seconds":3600}));
+	}
+	if !state.runtime.queues.is_empty() {
+		persist(access, task.thread_id, state).await?;
+	}
+	if let Some(first_queue_task) = queue_tasks.first().copied() {
+		return Ok(json!({"task_id":first_queue_task,"wait_seconds":3600}));
+	}
+	if state
+		.document
+		.entry_points
+		.iter()
+		.any(|id| queued_members.contains(id))
+	{
+		return Ok(
+			json!({"team_wait":true,"team_tasks":[],"team_wait_tasks":[],"wait_seconds":3600}),
+		);
+	}
+	Err(Error::Forbidden)
 }
 
 struct FileExchange {
 	conductor: bool,
 	recipients: BTreeMap<String, Uuid>,
 	files: Vec<ChannelAttachment>,
+}
+
+async fn require_message_readable(
+	reader: &mut Access,
+	entry_id: &str,
+	message: &aidash_domain::Message,
+) -> Result<()> {
+	let mark = reader.call_mark();
+	let proof_threads = delivery_proof_threads(reader, message.thread_id).await?;
+	reader.context["subnode_read_threads"] = json!(proof_threads);
+	let allowed = async {
+		let source = reader.thread(message.thread_id).await?;
+		Ok(reader.decide(&source, "thread.read").await? && reader.message_visible(message).await?)
+	}
+	.await;
+	match allowed {
+		Ok(true) => Ok(()),
+		Ok(false) | Err(Error::Forbidden | Error::NotFound(_)) => {
+			if let unavailable @ Error::NodeUnreachable { .. } =
+				reader.named_since(mark, Error::Forbidden)
+			{
+				return Err(unavailable);
+			}
+			Err(Error::Refused(format!(
+				"Entry Point {entry_id} cannot read confirmed result {}.",
+				message.id
+			)))
+		}
+		Err(other) => Err(other),
+	}
+}
+
+/// Load tenant-scoped confirmed Task Plan input messages in declared order,
+/// failing closed with an explicit Entry Point refusal if any record is absent.
+pub(super) async fn load_confirmed_plan_inputs(
+	access: &mut Access,
+	entry_id: &str,
+	ids: &[Uuid],
+) -> Result<Vec<aidash_domain::Message>> {
+	if ids.is_empty() {
+		return Ok(Vec::new());
+	}
+	let rows: Vec<aidash_domain::Message> = crate::database::query_as(
+		&Query::select()
+			.column(reinhardt::query::ColumnRef::Asterisk)
+			.from(Alias::new("messages"))
+			.and_where(Expr::col("tenant").eq(Expr::value(&access.identity.tenant)))
+			.and_where(Expr::col("id").is_in(ids.iter().copied().map(Expr::value)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut **access.tx)
+	.await?;
+	let mut by_id: BTreeMap<Uuid, aidash_domain::Message> =
+		rows.into_iter().map(|m| (m.id, m)).collect();
+	let mut ordered = Vec::with_capacity(ids.len());
+	for &id in ids {
+		let message = by_id.remove(&id).ok_or_else(|| {
+			Error::Refused(format!(
+				"Entry Point {entry_id} cannot read confirmed result {id}."
+			))
+		})?;
+		ordered.push(message);
+	}
+	Ok(ordered)
+}
+
+/// Recheck confirmed Task Plan inputs under a spawned or live Entry Point Run's
+/// admitted authority chain and admit them idempotently through `plan_input_key`.
+pub(super) async fn admit_entry_inputs_for_run(
+	access: &mut Access,
+	f: &Federation,
+	entry_id: &str,
+	task_id: Uuid,
+	run: Uuid,
+	messages: &[aidash_domain::Message],
+) -> Result<()> {
+	if messages.is_empty() {
+		return Ok(());
+	}
+	let receiver = goals::task(&mut **access.tx, task_id, false).await?;
+	let chain = super::recipient_subjects(access, run).await?;
+	let identity = access.identity.clone();
+	let mut reader = access.publisher_view(identity, chain).await?;
+	reader.context = json!({"thread_id":receiver.thread_id,"task_id":receiver.id});
+	for message in messages {
+		require_message_readable(&mut reader, entry_id, message).await?;
+		admit_notice(
+			&mut reader,
+			f,
+			run,
+			message,
+			&RunInput::plan_input_key(message.id),
+		)
+		.await?;
+	}
+	Ok(())
 }
 
 /// Recheck the precise result records at every receiving Entry Point before launch.
@@ -1395,6 +1537,7 @@ pub(super) async fn require_entry_inputs(
 	if messages.is_empty() {
 		return Ok(());
 	}
+	let queued_members = work_queues::queued_member_ids(&state.runtime);
 	for id in &state.document.entry_points {
 		if state
 			.document
@@ -1405,34 +1548,80 @@ pub(super) async fn require_entry_inputs(
 			// The Node grant pins and rechecks its own copy of the input references.
 			continue;
 		}
-		let member = state.runtime.members.get(id).ok_or(Error::Forbidden)?;
-		let run = member.run.ok_or(Error::Forbidden)?;
-		let receiver = goals::task(&mut **access.tx, member.task, false).await?;
-		let chain = super::recipient_subjects(access, run).await?;
-		let identity = access.identity.clone();
-		let mut reader = access.publisher_view(identity, chain).await?;
-		reader.context = json!({"thread_id":receiver.thread_id,"task_id":receiver.id});
-		for message in messages {
-			reader.context["subnode_read_threads"] =
-				json!(delivery_proof_threads(&mut reader, message.thread_id).await?);
-			let source = reader.thread(message.thread_id).await?;
-			if !reader.decide(&source, "thread.read").await?
-				|| !reader.message_visible(message).await?
-			{
+		if queued_members.contains(id) {
+			let stream = state.stream.as_ref().ok_or(Error::Forbidden)?;
+			let agent = work_queues::resolve_participant_ref(&state.document, id)?;
+			let node = aidash_domain::nodes::NodeName::parse(&stream.node)
+				.map_err(|_| Error::Forbidden)?;
+			let subject = aidash_domain::qualified_agent(
+				&f.config.deployment.node(node),
+				&agent.id,
+				&agent.version,
+			);
+			if !crate::apps::identity::services::identity::enabled(&access.snapshot, &subject) {
 				return Err(Error::Refused(format!(
 					"Entry Point {id} cannot read confirmed result {}.",
-					message.id
+					messages[0].id
 				)));
 			}
-			admit_notice(
-				&mut reader,
-				f,
-				run,
-				message,
-				&RunInput::plan_input_key(message.id),
-			)
-			.await?;
+			let mut chain = access.subjects.clone();
+			if chain.last() != Some(&subject) {
+				chain.push(subject);
+			}
+			let identity = access.identity.clone();
+			let mut reader = access.publisher_view(identity, chain).await?;
+			reader.context = json!({"thread_id":stream.subnode});
+			for message in messages {
+				require_message_readable(&mut reader, id, message).await?;
+			}
+			drop(reader);
+			// Also recheck and admit new confirmed inputs to any live per-item Runs
+			// currently executing this queued Entry Point (e.g. during reconfigure).
+			let live_runs: Vec<(Uuid, Uuid)> = state
+				.runtime
+				.queues
+				.values()
+				.flat_map(|q| q.executions.values())
+				.filter(|exec| {
+					!exec.phase.is_terminal()
+						&& exec
+							.document
+							.as_ref()
+							.unwrap_or(&state.document)
+							.entry_points
+							.iter()
+							.any(|ep| ep == id)
+				})
+				.filter_map(|exec| {
+					let part = exec.participants.get(id)?;
+					if matches!(
+						part.status,
+						aidash_domain::topology::work_queue::execution::ItemParticipantStatus::Completed
+							| aidash_domain::topology::work_queue::execution::ItemParticipantStatus::Cancelled
+							| aidash_domain::topology::work_queue::execution::ItemParticipantStatus::Failed
+					) {
+						return None;
+					}
+					Some((part.task, part.run?))
+				})
+				.collect();
+			for (task_id, run_id) in live_runs {
+				let task_row = goals::task(&mut **access.tx, task_id, false).await?;
+				let run_row = RunInput::queue_receiver(&mut **access.tx, run_id).await?;
+				if task_row.status.is_terminal()
+					|| run_row.metadata().phase.is_terminal()
+					|| run_row.control == aidash_domain::RunControl::Cancelled
+					|| crate::apps::execution::services::input_ledger::closing(&run_row)
+				{
+					continue;
+				}
+				admit_entry_inputs_for_run(access, f, id, task_id, run_id, messages).await?;
+			}
+			continue;
 		}
+		let member = state.runtime.members.get(id).ok_or(Error::Forbidden)?;
+		let run = member.run.ok_or(Error::Forbidden)?;
+		admit_entry_inputs_for_run(access, f, id, member.task, run, messages).await?;
 	}
 	Ok(())
 }
@@ -4069,15 +4258,21 @@ async fn admit_notice(
 	key: &str,
 ) -> Result<()> {
 	let receiver = RunInput::inbox_receiver(&mut **access.tx, run).await?;
-	let limit = match f.run_message_limit(&receiver).await {
-		// Applying a saved team and handing it work can admit the receiver
-		// in this transaction, before other connections can read its Run.
-		Err(Error::NotFound(_)) => {
-			let tenant = aidash_domain::tenancy::TenantName::new(access.identity.tenant.clone())?;
-			f.new_run_message_limit(&receiver, &tenant).await?
+	// `admit_notice` may run inside a `native::borrowed` Work Queue dispatch
+	// transaction; size the message limit beside it with bounded timeouts.
+	let tenant_name = access.identity.tenant.clone();
+	let limit = crate::database::native::beside("admit_notice_limit", async {
+		match f.run_message_limit(&receiver).await {
+			// Applying a saved team and handing it work can admit the receiver
+			// in this transaction, before other connections can read its Run.
+			Err(Error::NotFound(_)) => {
+				let tenant = aidash_domain::tenancy::TenantName::new(tenant_name)?;
+				f.new_run_message_limit(&receiver, &tenant).await
+			}
+			result => result,
 		}
-		result => result?,
-	};
+	})
+	.await?;
 	RunInput::team_message(
 		&mut **access.tx,
 		f.config.deployment.as_str(),

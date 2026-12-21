@@ -2310,6 +2310,7 @@ async fn apply_next_group(
 		{
 			apply["playbook_instructions"] = written.clone();
 		}
+		let plan_inputs: Vec<Uuid> = messages.iter().map(|m| m.id).collect();
 		teams::conduct(
 			access,
 			f,
@@ -2321,6 +2322,7 @@ async fn apply_next_group(
 			&apply,
 			&format!("{operation}:apply"),
 			&[],
+			&plan_inputs,
 		)
 		.await?;
 		inherit_approval_mode(access, run.thread_id, &subnode).await?;
@@ -2355,6 +2357,7 @@ async fn apply_next_group(
 			&json!({"instruction":text}),
 			&format!("{operation}:handoff"),
 			&node_inputs,
+			&[],
 		)
 		.await?;
 		if let Some(requests) = handoff["dispatch"].as_array() {

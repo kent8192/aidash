@@ -1903,7 +1903,7 @@ async fn team_operation(
 	// Every Topology runs as a team, whatever its size, so a restart hands a
 	// Participant's Task Layer to its replacement the same way (#1384).
 	nodes::require_idle_on_change(access, task, saved.as_ref(), &doc).await?;
-	let output = teams::conduct(access, f, run, task, doc, team, op, &input, key, &[]).await?;
+	let output = teams::conduct(access, f, run, task, doc, team, op, &input, key, &[], &[]).await?;
 	if output["revision"].is_number()
 		&& let Some(record) = update
 	{

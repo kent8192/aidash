@@ -2281,6 +2281,7 @@ async fn deliver_pending_item_work_inner(
 		(pending, item_task_id, doc, spec_info, criteria)
 	};
 
+	let confirmed_plan_inputs = state.state.confirmed_plan_inputs.clone();
 	let subnode = lock_for_queue(&mut **access.tx, &access.identity.tenant, subnode_id).await?;
 	let doc_json = serde_json::to_string(&pinned_doc)?;
 	let creator_meta = creator_run.metadata();
@@ -2329,6 +2330,23 @@ async fn deliver_pending_item_work_inner(
 			}
 			if !assigned.is_empty() {
 				readings::release(access, run_id).await?;
+			}
+			if !confirmed_plan_inputs.is_empty()
+				&& pinned_doc.entry_points.iter().any(|ep| ep == &recipient)
+			{
+				let existing_task_id = predecessor_task.ok_or(Error::Forbidden)?;
+				let confirmed =
+					teams::load_confirmed_plan_inputs(access, &recipient, &confirmed_plan_inputs)
+						.await?;
+				teams::admit_entry_inputs_for_run(
+					access,
+					f,
+					&recipient,
+					existing_task_id,
+					run_id,
+					&confirmed,
+				)
+				.await?;
 			}
 			let msg_key = format!(
 				"{}wq:{}:{}:{}:{}",
@@ -2528,6 +2546,23 @@ async fn deliver_pending_item_work_inner(
 					prog.deferred_notices.push(notice);
 				}
 			});
+		}
+		if let Some(run_id) = child_run
+			&& !confirmed_plan_inputs.is_empty()
+			&& pinned_doc.entry_points.iter().any(|ep| ep == &recipient)
+		{
+			let confirmed =
+				teams::load_confirmed_plan_inputs(access, &recipient, &confirmed_plan_inputs)
+					.await?;
+			teams::admit_entry_inputs_for_run(
+				access,
+				f,
+				&recipient,
+				child_task_id,
+				run_id,
+				&confirmed,
+			)
+			.await?;
 		}
 		if let Some(run_id) = child_run
 			&& assigned.is_empty()
@@ -4980,7 +5015,7 @@ pub(super) fn check_outside_ask(
 
 /// Archive and describe file attachments exchanged inside a Work Queue Item operation.
 #[allow(clippy::too_many_arguments)]
-fn resolve_participant_ref(
+pub(super) fn resolve_participant_ref(
 	doc: &Topology,
 	participant_id: &str,
 ) -> Result<aidash_domain::registry::EntityRef> {
