@@ -3,8 +3,51 @@ use crate::{Error, Result};
 use aidash_domain::{
 	context::recovery::Failure,
 	model_call::Outcome,
-	provider::{ModelResponse, usage::UsageOutcome},
+	provider::{ModelRequest, ModelResponse, usage::UsageOutcome},
 };
+
+/// A single transport retry within the original call deadline. The request
+/// stays in memory and cannot be taken twice. Never log it or serialize it.
+#[derive(Default)]
+pub struct PlanRetry {
+	until: Option<std::time::Instant>,
+	request: Option<Box<ModelRequest>>,
+}
+
+impl PlanRetry {
+	pub fn deadline(&self) -> Option<std::time::Instant> {
+		self.until
+	}
+
+	pub fn refreshed(&mut self, request: ModelRequest, until: std::time::Instant) -> Error {
+		if self.until.is_none() {
+			self.until = Some(until);
+			self.request = Some(Box::new(request));
+		}
+		Error::ProviderRejected {
+			status: 401,
+			reason: "plan access token rejected".to_owned(),
+		}
+	}
+
+	pub fn take(&mut self) -> Option<ModelRequest> {
+		self.request.take().map(|request| *request)
+	}
+
+	/// Direct adapter probes have no Usage Record to settle between sends.
+	pub async fn unmetered(
+		provider: &dyn crate::ports::ModelProvider,
+		request: ModelRequest,
+		progress: &dyn crate::ports::InferenceProgressSink,
+	) -> Result<ModelResponse> {
+		let mut plan = Self::default();
+		let result = provider.infer_attempt(request, progress, &mut plan).await;
+		match plan.take() {
+			Some(request) => provider.infer_attempt(request, progress, &mut plan).await,
+			None => result,
+		}
+	}
+}
 
 /// Keep failing a model call whose tool-call arguments did not parse, for a caller that has
 /// no next turn in which the model could correct them. Only a Run step answers such a call
@@ -27,7 +70,9 @@ pub fn require_parsed_arguments(response: ModelResponse) -> Result<ModelResponse
 pub fn outcome(result: &Result<ModelResponse>) -> Outcome {
 	match result {
 		Ok(_) => Outcome::Accepted,
-		Err(error) if error.provider_throttle().is_some() => Outcome::Refused,
+		Err(error) if error.provider_dispatch_blocked() || error.provider_throttle().is_some() => {
+			Outcome::Refused
+		}
 		Err(
 			Error::Forbidden
 			| Error::Unauthorized
@@ -45,6 +90,7 @@ pub fn usage(result: &Result<ModelResponse>) -> UsageOutcome {
 		Ok(response) => UsageOutcome::Completed(response.reported.clone()),
 		Err(error) => match error.terminal_usage() {
 			Some(response) => UsageOutcome::Completed(response.reported.clone()),
+			None if error.provider_dispatch_blocked() => UsageOutcome::not_dispatched(),
 			None if outcome(result) == Outcome::Refused => UsageOutcome::Rejected {
 				class: "provider_refused".into(),
 			},
@@ -56,6 +102,25 @@ pub fn usage(result: &Result<ModelResponse>) -> UsageOutcome {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn only_a_wait_before_provider_io_is_a_known_non_dispatch() {
+		use crate::recovery::{DependencyWait, ProviderAdmissionWait};
+
+		let now = chrono::Utc::now();
+		let wait = DependencyWait {
+			service: "Provider".into(),
+			reason: "plan_allowance".into(),
+			asked: None,
+			started_at: now,
+			next_try: now + chrono::Duration::hours(1),
+		};
+		let sent = Err(Error::Port(Box::new(wait.clone())));
+		let held = Err(Error::Port(Box::new(ProviderAdmissionWait(wait))));
+		assert_eq!(usage(&sent), UsageOutcome::Unknown);
+		assert_eq!(usage(&held), UsageOutcome::not_dispatched());
+		assert_eq!(outcome(&held), Outcome::Refused);
+	}
 
 	/// A caller without a next turn keeps failing on arguments that did not parse,
 	/// as every caller did before #1193; parsed arguments pass through.

@@ -27,6 +27,8 @@ use std::collections::BTreeSet;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum PersistedCapability {
+	/// Waits for a placement lock survive worker turnover.
+	PlacementWait,
 	/// `ToolCallState` carries the end of an admitted Tool Batch.
 	ToolBatchState,
 	/// `RecoveryState` remembers steps that ran with Degraded context (ADR 0059).
@@ -52,6 +54,7 @@ pub enum PersistedCapability {
 }
 impl PersistedCapability {
 	pub const ALL: &'static [Self] = &[
+		Self::PlacementWait,
 		Self::ToolBatchState,
 		Self::DegradedContext,
 		Self::McpCallState,
@@ -71,6 +74,7 @@ impl PersistedCapability {
 	}
 	pub fn name(self) -> &'static str {
 		match self {
+			Self::PlacementWait => "placement_wait",
 			Self::ToolBatchState => "tool_batch_state",
 			Self::DegradedContext => "degraded_context",
 			Self::McpCallState => "mcp_call_state",
@@ -134,6 +138,11 @@ impl RecoveryState {
 					.as_ref()
 					.filter(|outage| outage.short_retries_exhausted)
 					.map(|_| PersistedCapability::OutageRetryState),
+			)
+			.chain(
+				self.placement
+					.as_ref()
+					.map(|_| PersistedCapability::PlacementWait),
 			)
 			.chain((!self.degraded.is_empty()).then_some(PersistedCapability::DegradedContext))
 			.chain(

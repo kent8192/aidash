@@ -4,6 +4,7 @@ import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
 import { NativeSelect } from "./components/ui/native-select";
 import { Textarea } from "./components/ui/textarea";
+import { historyEntry } from "./authorization-history";
 import { RecordView } from "./record-view";
 import { useState } from "react";
 import { ShieldCheck, ShieldX } from "lucide-react";
@@ -1114,10 +1115,16 @@ function HistoryPanel({
   const query = useQuery({
     queryKey: ["authorization", tenant, kind, after],
     queryFn: () =>
-      (kind === "revisions" ? authorizationRevisions : authorizationDecisions)(
-        encodeURIComponent(tenant),
-        { after, limit: PAGE_SIZE },
-      ),
+      kind === "revisions"
+        ? authorizationRevisions(encodeURIComponent(tenant), {
+            after,
+            limit: PAGE_SIZE,
+          })
+        : authorizationDecisions(encodeURIComponent(tenant), {
+            after,
+            limit: PAGE_SIZE,
+            include_counts: true,
+          }),
     refetchInterval: 5000,
   });
   const records = !query.isError ? query.data : undefined;
@@ -1144,11 +1151,11 @@ function HistoryPanel({
         <RowList>
           {records.map((value, index) => {
             const record = object(value);
-            const allowed = !!object(record.decision).allowed;
+            const entry = historyEntry(record);
             return (
               <HistoryRow
                 className="auth-history"
-                key={String(record.revision) + index}
+                key={String(record.sequence ?? record.revision ?? index)}
                 time={
                   record.created_at
                     ? new Date(String(record.created_at)).toLocaleString(locale)
@@ -1168,9 +1175,36 @@ function HistoryPanel({
                     </>
                   ) : (
                     <>
-                      <AccessBadge
-                        value={allowed ? "authAllowed" : "authDenied"}
-                      />{" "}
+                      {entry.kind === "decision" ? (
+                        <AccessBadge
+                          value={entry.allowed ? "authAllowed" : "authDenied"}
+                        />
+                      ) : entry.kind === "unknown" ? (
+                        t("authUnknownEntry")
+                      ) : (
+                        <span className="block whitespace-normal break-words">
+                          <strong>
+                            {t(
+                              entry.kind === "auxiliary_denial"
+                                ? "authAuxiliaryDenial"
+                                : "authCountUpdate",
+                            )}{" "}
+                            #{entry.parent}
+                          </strong>
+                          {" · "}
+                          {t(
+                            entry.complete
+                              ? "authFinalTotal"
+                              : "authLowerBound",
+                          )}
+                          {" · "}
+                          {t("authEvaluations")}{" "}
+                          {entry.evaluations.toLocaleString(locale)}
+                          {" · "}
+                          {t("authReuses")}{" "}
+                          {entry.reuses.toLocaleString(locale)}
+                        </span>
+                      )}{" "}
                       <span className="font-mono">
                         {String(record.subject)} · {String(record.action)}
                       </span>

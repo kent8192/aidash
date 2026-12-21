@@ -61,6 +61,8 @@ pub enum Error {
 	QueueLimit,
 	#[error("Waiting for Task Pod capacity")]
 	TaskPodCapacityPending(aidash_application::CapacityPending),
+	#[error(transparent)]
+	PlacementContention(aidash_application::PlacementContention),
 	/// Someone else decided the approval first (ADR 0135); 409 naming who and how.
 	#[error("APPROVAL_ALREADY_DECIDED")]
 	ApprovalDecided {
@@ -119,6 +121,8 @@ pub enum Error {
 	MediaDecoderBusy,
 	#[error("media decoding exceeded 20 seconds")]
 	MediaDecodeTimeout,
+	#[error("{0}")]
+	ReadTimeout(String),
 	#[error(transparent)]
 	DependencyWait(aidash_application::recovery::DependencyWait),
 	#[error(transparent)]
@@ -185,6 +189,8 @@ pub enum Error {
 	/// Another transaction holds the Run row during an activation claim.
 	#[error("Run row lock contended")]
 	RunLockContended,
+	#[error("{0} is busy during maintenance")]
+	SweepBusy(&'static str),
 	/// A local dependency this process needs is not available.
 	#[error("{0}")]
 	Unavailable(String),
@@ -240,8 +246,13 @@ impl From<FrameworkError> for Error {
 
 impl Error {
 	pub fn http_response(self) -> HttpResponse {
-		let transaction_pending =
-			matches!(&self, Self::TransactionPending) || self.has_database_code("55P03");
+		let yielded = crate::apps::execution::models::event_records::yielded(&self);
+		let unknown = self.has_database_code("08007");
+		let committed = self.has_database_code("event_committed");
+		let transaction_pending = matches!(&self, Self::TransactionPending)
+			|| (!yielded
+				&& !matches!(&self, Self::PlacementContention(_))
+				&& self.has_database_code("55P03"));
 		let pool_refusal = [
 			crate::database::fair_share::FAIR_SHARE_CODE,
 			crate::database::fair_share::POOL_BUSY_CODE,
@@ -327,13 +338,14 @@ impl Error {
 			| Self::MediaDecoderBusy
 			| Self::PodOutage(_)
 			| Self::McpSessionMemoryShort(_) => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
-			Self::MediaDecodeTimeout | Self::RunnerTimeout(_) => {
+			Self::MediaDecodeTimeout | Self::RunnerTimeout(_) | Self::ReadTimeout(_) => {
 				(StatusCode::GATEWAY_TIMEOUT, self.to_string())
 			}
 			Self::IdentityStatusUnavailable
 			| Self::OAuthClientSecretsUnavailable
 			| Self::MediaRouteUnavailable { .. } => (StatusCode::SERVICE_UNAVAILABLE, self.to_string()),
-			Self::TransactionPending
+			Self::PlacementContention(_)
+			| Self::TransactionPending
 			| Self::ConnectionStoreUnavailable
 			| Self::SemanticUnavailable
 			| Self::MemoryClosed
@@ -404,6 +416,18 @@ impl Error {
 			_ if run_message_pending => {
 				(StatusCode::CONFLICT, "run messages await inference".into())
 			}
+            _ if unknown => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Commit outcome unknown. Reload the current state before submitting another change.".into(),
+            ),
+            _ if committed => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The event committed but its receipt could not be read. Reload the current state.".into(),
+            ),
+            _ if yielded => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Event publication busy. The change rolled back.".into(),
+            ),
 			_ if transaction_pending => (
 				StatusCode::SERVICE_UNAVAILABLE,
 				"atomic transaction visibility pending; retry after recovery".into(),
@@ -479,6 +503,7 @@ impl Error {
 			Self::JournalExpired => json!({"error": message, "code": "journal_expired"}),
 			Self::MediaDecoderBusy => json!({"error": message, "code": "media_decoder_busy"}),
 			Self::MediaDecodeTimeout => json!({"error": message, "code": "media_decode_timeout"}),
+			Self::ReadTimeout(_) => json!({"error": message, "code": "read_timeout"}),
 			Self::PodOutage(outage) => json!({"error":message,"code":outage.code.to_string()}),
 			Self::RunnerTimeout(_) => {
 				json!({"error": message, "code": aidash_application::ports::capabilities::execution_pod::RunnerTimeout::CODE})
@@ -544,6 +569,9 @@ impl Error {
 			Self::InvalidDocument(violations) => {
 				json!({"error": message, "violations": violations})
 			}
+			_ if unknown => json!({"error":message,"code":"commit_outcome_unknown"}),
+			_ if committed => json!({"error":message,"code":"event_committed"}),
+			_ if yielded => json!({"error":message,"code":"event_publication_busy"}),
 			_ if pool_refusal.is_some() => json!({"error": message, "code": pool_refusal}),
 			_ => json!({"error": message}),
 		};
@@ -639,6 +667,9 @@ impl Error {
 impl Error {
 	pub fn has_database_code(&self, expected: &str) -> bool {
 		match self {
+			Self::PlacementContention(busy) => std::error::Error::source(busy)
+				.and_then(|source| source.downcast_ref::<Self>())
+				.is_some_and(|source| source.has_database_code(expected)),
 			Self::Database(error) => error
 				.as_database_error()
 				.is_some_and(|error| error.code().as_deref() == Some(expected)),
@@ -653,13 +684,18 @@ impl Error {
 	/// that otherwise redact or flatten an error keep these typed (#787).
 	pub(crate) fn is_database(&self) -> bool {
 		match self {
-			Self::Database(_) => true,
+			Self::Database(_) | Self::PlacementContention(_) => true,
 			Self::Framework(error) => error.database_error().is_some(),
 			_ => false,
 		}
 	}
 
 	pub(crate) fn is_transient_database(&self) -> bool {
+		// Transaction resolution unknown is in the connection class, but
+		// the application must reconcile the original receipt before retry.
+		if self.has_database_code("08007") {
+			return false;
+		}
 		fn retryable_code(code: &str) -> bool {
 			code.starts_with("08")
 				|| matches!(
@@ -672,6 +708,7 @@ impl Error {
 				)
 		}
 		match self {
+			Self::SweepBusy(_) | Self::PlacementContention(_) => true,
 			Self::Database(
 				sqlx::Error::PoolTimedOut
 				| sqlx::Error::Io(_)
@@ -854,6 +891,7 @@ impl From<aidash_application::Error> for Error {
 			ApplicationError::VisibilityChanged => Self::StaleInference,
 			ApplicationError::PolicyBusy { retry_after } => Self::PolicyBusy { retry_after },
 			ApplicationError::RunLockContended => Self::RunLockContended,
+			ApplicationError::ActivationObligationBusy => Self::SweepBusy("Activation obligation"),
 			// The broker fault keeps its generic Deployment Administrator message and correlation.
 			error @ (ApplicationError::BrokerUnavailable { .. }
 			| ApplicationError::BrokerRejected { .. }) => Self::upstream(
@@ -876,6 +914,14 @@ impl From<aidash_application::Error> for Error {
 				if error.is::<aidash_application::recovery::ProviderThrottle>() =>
 			{
 				Self::ProviderThrottle(*error.downcast().expect("checked ProviderThrottle type"))
+			}
+			ApplicationError::Port(error)
+				if error.is::<aidash_application::recovery::ProviderAdmissionWait>() =>
+			{
+				let wait = error
+					.downcast::<aidash_application::recovery::ProviderAdmissionWait>()
+					.expect("checked ProviderAdmissionWait type");
+				Self::DependencyWait(wait.0)
 			}
 			ApplicationError::Port(error)
 				if error.is::<aidash_application::recovery::DependencyWait>() =>
@@ -914,6 +960,11 @@ impl From<aidash_application::Error> for Error {
 				) =>
 			{
 				Self::McpListing(*error.downcast().expect("checked ListFailure type"))
+			}
+			ApplicationError::TemporaryDatabase(error)
+				if error.is::<aidash_application::PlacementContention>() =>
+			{
+				Self::PlacementContention(*error.downcast().expect("checked placement contention"))
 			}
 			ApplicationError::Port(error) | ApplicationError::TemporaryDatabase(error) => {
 				match error.downcast::<Self>() {
@@ -992,6 +1043,7 @@ impl From<Error> for aidash_application::Error {
 			Error::Conflict(message) => Self::Conflict(message),
 			Error::QueueLimit => Self::QueueLimit,
 			Error::TaskPodCapacityPending(pending) => Self::TaskPodCapacityPending(pending),
+			Error::PlacementContention(busy) => busy.into(),
 			Error::ApprovalDecided {
 				decided_by,
 				outcome,
@@ -1036,6 +1088,7 @@ impl From<Error> for aidash_application::Error {
 			Error::DependencyWait(error) => Self::Port(Box::new(error)),
 			Error::PodOutage(error) => Self::Port(Box::new(error)),
 			Error::RunnerTimeout(error) => Self::Port(Box::new(error)),
+			Error::ReadTimeout(message) => Self::Unavailable(message),
 			Error::McpListing(error) => error.into(),
 			Error::McpSessionMemoryShort(error) => Self::Port(Box::new(error)),
 			Error::Json(error) => Self::Json(error),

@@ -111,12 +111,24 @@ A receiving Node's mapping of one subject of a registered Node in another Tenant
 _Avoid_: federation mapping, remote user, Mapping (unqualified, an External Identity's link)
 
 **Authorization Decision**:
-The recorded outcome of one policy check: who asked to do what to which resource, under which policy revision, and why it was allowed or denied. Together they are part of a Tenant's audit history. They are not an access log: because of Read Coalescing, the absence of a row does not mean a read was not checked.
+A record in a Tenant's audit history of who requested which action on which resource, the policy revision, and why the check allowed or denied it. A refusal of a request or a denial that stops a Run always has its own record.
 _Avoid_: access log, audit row, Decision Evidence (an Approval Judge record), decision (unqualified)
 
+**Denial count**:
+The number of equivalent checks denied within one worker step, with a separate count of how often the worker reused the answer. If the step was interrupted, the recorded counts may be lower bounds.
+_Avoid_: denied requests, failed calls
+
 **Read Recheck**:
-The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everyone on the Run's delegation chain may still read everything the Run has read and everything the Runs it read from have read, including the Built-in Memory documents (and their scopes) those Runs read. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
+The check, repeated at each worker boundary and every 30 seconds for a running command or Live preview, that everything the Run has read reached it as a Run Input or was written by it, and that everyone on the Run's delegation chain may still read it; the check then goes on to what the producers of that content read, including the Built-in Memory documents (and their scopes) they read. It follows Run Inputs only and never asks who belongs to a Thread. It hands over nothing new; it is what makes a revoked permission to read stop a Run. It never looks at a Catalog Approval; that is the Use Recheck's job. No outcome is remembered from one Read Recheck to the next. A Node that does not answer has not refused: a Run pauses at its worker boundary, a running command goes on to its own limit, and a Live preview stops after five misses in a row.
 _Avoid_: read walk, provenance walk, revalidation
+
+**Audience** (ADR 0221):
+Who one piece of written content reaches: one Run, the Participants of one Work Queue Item, the creator and members of one Subnode, or the Participants of one Thread. Every write names exactly one. What is written to an Item reaches no one outside it; its result leaves only as a Work Queue Delivery to one recipient.
+_Avoid_: scope, visibility, recipients
+
+**Run Input** (ADR 0221):
+The record that one piece of content reached one Run, because the Run was in the content's Audience when it was written or joined that Audience later. A Run sees and reads only its Run Inputs and what it wrote itself. Leaving a Thread or Item never removes a Run Input; only a policy change takes away what may be read.
+_Avoid_: delivery, publication, membership
 
 **Continuation Check**:
 The light check, on each Egress request and each pass over a running command, that a Run is not stopped and may still run. It never looks at what the Run has read; that is the Read Recheck's job.
@@ -127,7 +139,7 @@ The check, at each worker boundary, on each request to resume a Run and every 30
 _Avoid_: guard, approval recheck
 
 **Read Coalescing**:
-The rule that repeating a check with the same outcome adds no new Authorization Decision: one for each Run, subject, action, resource, policy revision and outcome, naming the Run the check was made for. It covers the Read Recheck, the Use Recheck, the Continuation Check, a Run's own reads, and the Read dependencies checked when a person opens a Run's output. What a person opens is recorded on every request. Checks that make something happen, and denials that refuse a request or stop a Run, are recorded every time.
+The rule that equivalent allowed reads share one Authorization Decision for the same Run or Remote Grant, subject, action, resource, and policy revision. It covers Read Rechecks, Use Rechecks, Continuation Checks, a Run's own reads, and the Read dependencies behind a person's request to open an output, while each actual opening and each check that authorizes an effect keeps its own record.
 _Avoid_: audit dedupe, audit sampling, deduplication
 
 **Read dependency**:
@@ -268,11 +280,11 @@ A person's pause, resume or cancellation of a Run under their Tenant's own autho
 _Avoid_: Run management (the route's name)
 
 **Authority Change**:
-A change that returns only once nothing admitted under the old rules is still running: a change of policy, Catalog Approvals, Marketplace management or Generation Policies, a Subject Credential's revocation, a Tenant's deletion and the like. While one waits for that work to finish, new work in the Tenant waits before it starts, for a limited time. Stopping work, and finishing or checking work already begun, do not wait. A Node or service that does not answer is not an Authority Change: only a confirmed narrowing stops a Run.
+A change such as a policy update, a change to Catalog Approvals, a credential withdrawal or a Tenant deletion that waits for work admitted under the old rules to end. A calculation already using only previously authorized inputs may finish later if it has no outside effects and the result can be used only after a fresh check of access and input versions.
 _Avoid_: policy write, exclusive holder, revocation (for anything but a Provider Credential)
 
 **Policy Busy**:
-The refusal of an Authority Change because work already running did not finish within the limit. Nothing was applied, and the same request can be sent again. For a short while afterwards, further Authority Changes in that Tenant are refused at once, so repeated attempts cannot keep the Tenant's new work waiting.
+The refusal of an Authority Change when the required wait exceeds its limit. Nothing was applied, and the same request can be sent again. For a short while afterwards, further Authority Changes in that Tenant are refused at once, so repeated attempts cannot keep the Tenant's new work waiting.
 _Avoid_: lock timeout, transaction pending
 
 **Tenant Administrator**:
@@ -680,8 +692,24 @@ _Avoid_: priority, override order, trust order
 One Accepted Response together with every tool call it made and the result of each call. A Model Turn is summarized and rendered as a unit, never partially; only its results may be offloaded one by one. Every Run records its Model Turns in the Context Journal.
 _Avoid_: round trip, step (a step can contain no Model Turn)
 
+**Prompt Cache Hit Rate**:
+The share of all input tokens that the provider reports reading from its prompt cache. Each input token counts once, including tokens in the first request of a Run.
+_Avoid_: share of requests with a hit
+
+**Prefix Reuse Rate**:
+The share of eligible prior tokens the provider reads from cache, including any prior output demonstrably reusable as input. An unintended rewrite leaves the lost tokens in the denominator.
+_Avoid_: Prompt Cache Hit Rate
+
+**Prefix Preservation Rate**:
+The share of the required prefix that remains identical in model-visible input across requests. A provider can miss even when the Harness preserves the entire required prefix.
+_Avoid_: Prefix Reuse Rate
+
+**Cache Diagnostic**:
+The evidence for one Inference Attempt about which prior input remained stable, which parts changed and what the provider reported reusing. Its absence leaves the cause of a miss unknown.
+_Avoid_: Usage Record, prompt transcript
+
 **Stable Prefix**:
-The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, only a Head Rebase or compaction does.
+The leading bytes of a model request that stay identical across the steps of one Run, up to the first change in the Request Head or in earlier history. They start with the Tenant Cache Salt and include the instructions, the tool definitions of the Request Head, Run-stable context and all earlier history. On a route that rebuilds its head, a Load, an Unload or a resident Skill body change ends it; on a route that appends Exposure Entries, ordinary Loads and Unloads preserve it until a rewrite such as a Head Rebase or compaction.
 _Avoid_: system prompt (it is only part of the Stable Prefix), cached prompt
 
 **Request Head**:
@@ -725,6 +753,10 @@ _Avoid_: rate limit error, outage (that is a Shared Outage)
 
 **Outage Wait**:
 A Run waiting without a worker for a dependency to recover. Budget waits and Sleep belong to the individual Run. Attempts during a service outage incur no charge and consume no turn. After 24 hours of outage the Run pauses for a person to resume it.
+
+**Placement contention**:
+A delay in assigning a Task its Execution Pod because another operation is changing placement in the same Scratch Space. The Pod might fit, and a Work Queue Item that has already started still counts as running.
+_Avoid_: Capacity wait, Outage Wait, Policy Busy
 
 **Command Admission**:
 The check that an Execution Pod has a foreground command slot, enough free memory and threads, and sufficient storage for the kind of command requested. A Task can still inspect its Layer and free space while new writes are on hold.
@@ -798,6 +830,10 @@ _Avoid_: Tool selection, prompt policy
 A capability in a Run's Binding snapshot that current authority still permits the Run's model to find and describe. Being discoverable does not place its definition in a model request. A default or Preinstalled capability that a Tenant Administrator disabled or whose prerequisite the Binding snapshot lacks is excluded from the snapshot and is never discoverable, so it can cause neither a call nor an Authority Pause.
 _Avoid_: Eligible binding, available tool
 
+**Pinned Skill**:
+A Skill copied for one Run when it starts; the Run reads only this copy. The Run's model names it by its Skill ID alone.
+_Avoid_: Skill snapshot
+
 **Exposure set**:
 The capability definitions and Skill bodies carried by one model request. Only a capability in the Exposure set can be invoked by its Model alias.
 _Avoid_: Active tools, visible tools, tool list
@@ -866,6 +902,10 @@ _Avoid_: Summary (unqualified), run message summary
 **Offloaded Result**:
 A tool result that the Context Projection shows only as a marker naming its place in the Context Journal, either on arrival because it is too large or later to free room. The original stays in the Context Journal, and the Agent reads it back with Journal Query.
 _Avoid_: pruned result, truncated result, elided result, cleared result
+
+**Offload Extraction**:
+The background learning pass that runs while a Run is still working. It extracts facts from Context Journal ranges that became Offloaded Results. Closing Extraction is its counterpart after the Run ends.
+_Avoid_: offload learning, learn job (unqualified)
 
 **Closing Extraction**:
 The Phase 1 Dreaming pass for a completed or failed Run. It extracts a Memory Episode from the Run's eligible Context Journal (reading offloaded ranges in bounded slices when needed) without a separate offload-time extraction pass. When the last accepted provider request is still available and compatible with the authorized route, the pass may replay its prefix as an optimization.
@@ -1141,9 +1181,17 @@ _Avoid_: alt text, caption, generated description
 The exact Registry embedding version used by a Tenant's Thread indexes, Drive indexes and optional Memory Semantic Search. A new Tenant starts on the built-in default.
 _Avoid_: per-Agent embedding role, Thread embedding setting
 
+**Drive indexing confirmation**:
+The requester's approval of a Drive indexing estimate or separate consent to a retry that could incur a second charge. While the requester decides, files remain readable and new paid work on that request waits.
+_Avoid_: Embedding Switch, Tool call approval
+
 **Embedding Switch**:
-A Tenant Administrator's confirmed change to the Tenant Embedding Model after seeing an estimate of the data to re-embed. Searches keep using the old model until the new indexes are ready. Reference Documents keep the embedding model pinned to their Agent version.
+A confirmed change to the Tenant Embedding Model after an estimate, with searches using the current model until all replacement indexes are ready. Reference Documents retain the model pinned to their Agent version.
 _Avoid_: reindex (same model), migration (schema)
+
+**Embedding Switch retry confirmation**:
+A current administrator's separate consent to risk a second charge for part of a switch they have authority to make. An explicit refusal cancels that switch, while an unanswered request keeps new paid work for it on hold.
+_Avoid_: Drive indexing confirmation, estimate approval
 
 **Deliverable**:
 The Drive versions, Completion Message attachments and Outside Versions that a Task presents as its result.
@@ -1391,6 +1439,10 @@ _Avoid_: Send Hold, missing delivery, no decision
 The start of one eligible Work Queue Item, including delivery to all its entries. A Work Queue Wave can span several dispatches.
 _Avoid_: Work Queue Wave, concurrency limit
 
+**Work Queue readmission** (ADR 0215):
+The return of an existing Item Task to a running slot. Resuming an attempt keeps its identity and takes the same turn as starting a new item.
+_Avoid_: new Item Task, resuming placement in a slot already held
+
 **Work Queue concurrency** (ADRs 0193 and 0209):
 The number of items running at the same time in one Work Queue. An item with several active Participants counts once.
 _Avoid_: Run count, Pod count
@@ -1425,6 +1477,18 @@ _Avoid_: forward, relay
 
 **Orphaned Work** (ADR 0216):
 Work left with a holder whose Run failed or was cancelled, or whose successful end left no final text or no unambiguous Host Return route. The team fails and the host stops the rest of its work. A Run still under Lease Recovery has not ended.
+
+**Stop** (ADR 0221):
+The decision to halt a Subnode, Participant, or Work Queue Item, closing its queues so no new work starts and cancelling all open items, live Tasks, and Runs in that scope.
+_Avoid_: Finished (requires every Task and Run to have ended), pause
+
+**Settle** (ADRs 0209, 0216 and 0218):
+To record the terminal or parked outcome of a Work Queue Item or held piece of work and end the Runs of that attempt.
+_Avoid_: Finish, close (closing a queue stops new intake)
+
+**Finished** (ADRs 0197 and 0218):
+The state of a Subnode or Task Plan entry once no work remains, all Work Queue Items are terminal, no Item Task or Participant Task has a live Run, no Participant is waiting for a reply, and all requested stops are confirmed.
+_Avoid_: Stop (the logical decision to halt), Participant Run (say Participant Task and its Run)
 
 **Topology Request** (from stage 2):
 A request to the Conductor to change a Subnode's Topology, with its reason. A Participant sends one from inside the Subnode; a person sends one by editing the Graph View.
@@ -1539,6 +1603,18 @@ _Avoid_: checkpoint (the Tenant's copy), snapshot
 **Missing Task Layer volume** (#1577):
 A volume that no Pod is using and whose storage claim is confirmed absent after the Task ends. The Task Layer can still have saved checkpoints.
 _Avoid_: lost checkpoint (a capture that can be retried), discarded layer (a person's decision)
+
+**Runner observation** (#1731, ADR 0195, ADR 0217):
+Something the Runner saw happen to an Execution Pod, a Task Layer volume or a Cluster Node and reported, such as a Pod that started, a volume that is gone or a copy that finished uploading. It says what happened, never what state follows; the server decides that. A report about an earlier incarnation is dropped.
+_Avoid_: Runner fact (a fact is Built-in Memory), Runner state, status update
+
+**Stow** (#1731):
+To free a Task Layer's volume while its Task waits, after saving a copy of it. The Task continues from that copy when it runs again.
+_Avoid_: Release (final, after the Task ends), offload, reclaim
+
+**Release** (#1731):
+To free a Task Layer's volume for good after its Task ended, once a copy is saved or a person discarded the changes. The saved copy stays until a Thread participant clears it or the Thread is deleted.
+_Avoid_: Stow (while the Task waits), prune, delete (the copy stays)
 
 **Space Base** (#1240):
 The content of a Scratch Space that every Task in it sees, read-only: what completed Tasks Folded there, on top of the Space's image. A Task sees the version that was current when it started, and takes in newer changes it did not touch itself at the start of each Stint.

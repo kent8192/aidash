@@ -271,7 +271,7 @@ pub(crate) async fn relabel(
 }
 
 /// A live Node has no unresolved deletion, including a purge that completed.
-fn live_condition() -> SimpleExpr {
+pub(crate) fn live_condition() -> SimpleExpr {
 	let mut deleted = Query::select();
 	deleted
 		.expr(Expr::value(1_i32))

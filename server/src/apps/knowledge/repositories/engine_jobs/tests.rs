@@ -1,4 +1,5 @@
-use super::{ERROR_DETAIL_BYTES, error_detail, settle_while_claimed, settled};
+use super::{CHANGED_DURING_CALL, ERROR_DETAIL_BYTES, error_detail, settle_while_claimed, settled};
+use crate::apps::execution::test_database::{DatabaseFixture, database};
 use crate::{Error, semantic::remote::Failure};
 use rstest::rstest;
 
@@ -11,6 +12,12 @@ use rstest::rstest;
 #[case::queue_full(Err(Error::Conflict(crate::semantic::repositories::candidates::QUEUE_FULL.into())), true, ("pending", Some("candidate_queue_full"), false))]
 #[case::complete(Ok(()), false, ("complete", None, true))]
 #[case::budget_at_hard_limit(Err(Error::BudgetExhausted { stop: true, message: "Budget".into() }), true, ("pending", Some("budget_exhausted"), false))]
+// ADR 0224: a source that moved during the provider call is retried, not
+// blocked; the next attempt replays the recorded answer. On the last
+// attempt it blocks, as a change found before the call does.
+#[case::changed_during_call(Err(Error::Conflict(CHANGED_DURING_CALL.into())), false, ("pending", Some("sources_changed_during_call"), true))]
+#[case::still_changing_on_the_last_attempt(Err(Error::Conflict(CHANGED_DURING_CALL.into())), true, ("blocked", Some("authority_or_source_changed"), true))]
+#[case::other_conflict(Err(Error::Conflict("question source changed".into())), false, ("blocked", Some("authority_or_source_changed"), true))]
 fn a_live_model_attempt_waits_without_consuming_a_job_attempt(
 	#[case] outcome: crate::Result<()>,
 	#[case] last: bool,
@@ -111,103 +118,143 @@ fn the_error_detail_keeps_the_reason_within_its_byte_cap(#[case] message: String
 	}
 }
 
-/// #2079: concurrent `engine_jobs::sweep` workers must run on isolated Tokio
-/// tasks so one job's open transaction never triggers ADR 0224 in another.
+/// #1932: `Claimed::read` locks the Thread for share before loading a Unit's
+/// `memory_banks` row, so concurrent Observation reads (`units::load` followed
+/// by `repository::list`) cannot deadlock with a memory writer (`threads` ->
+/// `bump_bank`).
+#[rstest]
 #[tokio::test]
-async fn sweep_dispatch_isolates_concurrent_jobs_from_open_transactions() {
-	use std::cell::Cell;
-	use std::collections::HashMap;
-	use std::sync::{
-		Arc, Mutex,
-		atomic::{AtomicUsize, Ordering::SeqCst},
+async fn claimed_read_locks_thread_before_bank_avoiding_writer_deadlock(
+	#[future] database: DatabaseFixture,
+) {
+	use super::{Claimed, Input, repository, units};
+	use crate::apps::knowledge::repositories::access::Lease;
+	use crate::apps::knowledge::repositories::fixture;
+	use crate::apps::knowledge::services::native_memory as memory;
+	use crate::database::native;
+	use aidash_application::tenancy::TEST_FIXTURE;
+	use aidash_domain::registry::{EntityRef, bindings::memory_defaults};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
-	use tokio::sync::{Mutex as AsyncMutex, oneshot};
 	use uuid::Uuid;
 
-	tokio::task_local! {
-		static OPEN_LOCAL: Cell<usize>;
-	}
-	let first = Uuid::new_v4();
-	let second = Uuid::new_v4();
-	let extra = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-	let mut ids = vec![first, second];
-	ids.extend_from_slice(&extra);
+	// Arrange: a bank with one Unit and a running Observation job.
+	let database = database.await;
+	let bounds = fixture::bounds();
+	let (store, _, thread) = fixture::setup(&database, bounds).await;
+	let actor = fixture::administrator(&store).await;
+	let provider = EntityRef {
+		id: memory_defaults::MEMORY_ID.into(),
+		version: memory_defaults::VERSION.into(),
+	};
+	let participant = memory::create_participant(
+		&store,
+		&actor,
+		thread,
+		memory::CreateParticipant {
+			agent: fixture::reference("a"),
+		},
+	)
+	.await
+	.unwrap();
+	let bank = participant.bank;
+	let unit_id = Uuid::now_v7();
+	let mutation = fixture::with_provenance(
+		&store,
+		fixture::mutation(
+			&bank,
+			aidash_domain::memory::Change::Add {
+				id: unit_id,
+				content: fixture::content("fact"),
+			},
+		),
+	)
+	.await;
+	let units_written = memory::mutate(&store, &actor, mutation).await.unwrap();
+	let mut seed_lease = Lease::begin(&store, &actor, thread).await.unwrap();
+	let bank_id = repository::bank_id(&mut seed_lease, &bank, false)
+		.await
+		.unwrap()
+		.unwrap();
+	let authority = seed_lease.saved().unwrap();
+	let policy = memory::policy(&mut seed_lease, &bank.tenant, &provider)
+		.await
+		.unwrap();
+	let job_id = Uuid::now_v7();
+	let claim = Uuid::now_v7();
+	let input = Input::Observation {
+		source: units_written[0].evidence(),
+		origin_run: None,
+	};
+	super::enqueue(
+		&mut seed_lease,
+		&bank,
+		&provider,
+		&policy,
+		job_id,
+		input,
+		"pending",
+		None,
+	)
+	.await
+	.unwrap();
+	native::query(
+		&Query::update()
+			.table(Alias::new("memory_engine_jobs"))
+			.value(Alias::new("state"), "running")
+			.value(Alias::new("claim"), claim)
+			.value(Alias::new("attempts"), 1_i32)
+			.and_where(Expr::col("id").eq(Expr::value(job_id)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut **seed_lease.tx())
+	.await
+	.unwrap();
+	seed_lease.finish(Ok::<(), Error>(())).await.unwrap();
 
-	let open_by_task: Arc<Mutex<HashMap<Option<tokio::task::Id>, usize>>> = Default::default();
-	let active = Arc::new(AtomicUsize::new(0));
-	let peak = Arc::new(AtomicUsize::new(0));
-	let peak_for_jobs = Arc::clone(&peak);
-	let (entered_tx, entered_rx) = oneshot::channel();
-	let (release_tx, release_rx) = oneshot::channel();
-	let entered_tx = Arc::new(AsyncMutex::new(Some(entered_tx)));
-	let entered_rx = Arc::new(AsyncMutex::new(Some(entered_rx)));
-	let release_tx = Arc::new(AsyncMutex::new(Some(release_tx)));
-	let release_rx = Arc::new(AsyncMutex::new(Some(release_rx)));
-	let parent_task = tokio::task::try_id();
+	// Act: a writer holds the Thread write lock (`threads` -> `memory_banks`),
+	// while a concurrent Observation reader runs `Claimed::read()` followed by
+	// `units::load` (`memory_banks SHARE`) and `repository::list` (`threads SHARE`).
+	let mut writer = Lease::within(&store, &TEST_FIXTURE).await.unwrap();
+	repository::lock_thread(&mut writer, thread, true)
+		.await
+		.unwrap();
 
-	let outcomes = OPEN_LOCAL
-		.scope(Cell::new(0), async move {
-			super::process_ids(ids, move |job| {
-				let open_by_task = Arc::clone(&open_by_task);
-				let active = Arc::clone(&active);
-				let peak = Arc::clone(&peak_for_jobs);
-				let entered_tx = Arc::clone(&entered_tx);
-				let entered_rx = Arc::clone(&entered_rx);
-				let release_tx = Arc::clone(&release_tx);
-				let release_rx = Arc::clone(&release_rx);
-				async move {
-					let task_id = tokio::task::try_id();
-					let current = active.fetch_add(1, SeqCst) + 1;
-					peak.fetch_max(current, SeqCst);
-					if job == first {
-						*open_by_task.lock().unwrap().entry(task_id).or_default() += 1;
-						let _ = OPEN_LOCAL.try_with(|c| c.set(c.get() + 1));
-						let _ = entered_tx.lock().await.take().unwrap().send(());
-						let release = release_rx.lock().await.take().unwrap();
-						tokio::time::timeout(std::time::Duration::from_secs(2), release)
-							.await
-							.unwrap()
-							.unwrap();
-						let _ = OPEN_LOCAL.try_with(|c| c.set(c.get() - 1));
-						*open_by_task.lock().unwrap().entry(task_id).or_default() -= 1;
-					} else if job == second {
-						let entered = entered_rx.lock().await.take().unwrap();
-						tokio::time::timeout(std::time::Duration::from_secs(2), entered)
-							.await
-							.unwrap()
-							.unwrap();
-						let open_local = OPEN_LOCAL.try_with(Cell::get).unwrap_or(0);
-						let open_task = open_by_task
-							.lock()
-							.unwrap()
-							.get(&task_id)
-							.copied()
-							.unwrap_or(0);
-						assert!(
-							open_local == 0 && open_task == 0,
-							"concurrent job saw open transaction (local={open_local}, by_task={open_task})"
-						);
-						let _ = release_tx.lock().await.take().unwrap().send(());
-					} else {
-						tokio::task::yield_now().await;
-					}
-					assert!(
-						task_id.is_some() && task_id != parent_task,
-						"expected isolated Tokio task (got {task_id:?}, parent={parent_task:?})"
-					);
-					active.fetch_sub(1, SeqCst);
-					Ok(true)
-				}
-			})
-			.await
-		})
-		.await;
+	let reader_store = store.clone();
+	let reader_bank = bank.clone();
+	let reader_provider = provider.clone();
+	let reader_authority = authority.clone();
+	let reader = tokio::spawn(async move {
+		let claimed = Claimed {
+			store: &reader_store,
+			bank: &reader_bank,
+			provider: &reader_provider,
+			id: job_id,
+			claim,
+			authority: &reader_authority,
+			run: None,
+			duty: None,
+			episode: None,
+		};
+		let mut lease = claimed.read().await?;
+		let loaded = units::load(&mut lease, unit_id, false).await?;
+		assert!(loaded.is_some());
+		let listed = repository::list(&mut lease, &reader_bank, 32, 32).await?;
+		assert_eq!(listed.len(), 1);
+		lease.finish(Ok::<(), Error>(())).await
+	});
 
-	assert!(peak.load(SeqCst) <= aidash_application::memory::dreaming::PARALLELISM);
-	assert_eq!(outcomes.len(), 5);
-	assert!(
-		outcomes
-			.into_iter()
-			.all(|outcome| matches!(outcome, Ok(true)))
-	);
+	use crate::apps::knowledge::repositories::contention;
+	let writer_pid = contention::pid(&mut writer).await;
+	contention::waiter(&store, writer_pid).await;
+	repository::bump_bank(&mut writer, bank_id).await.unwrap();
+	writer.finish(Ok::<(), Error>(())).await.unwrap();
+
+	// Assert: both transactions complete cleanly with no deadlock.
+	tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+		.await
+		.expect("reader must complete once writer releases the thread lock")
+		.unwrap()
+		.unwrap();
 }

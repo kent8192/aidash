@@ -36,6 +36,7 @@ pub(crate) enum Operation {
 	SystemChanges(Uuid, Uuid),
 	ClearLayer(Uuid, Uuid),
 	DiscardLayer(Uuid, Uuid),
+	SaveLayerAgain(Uuid, Uuid),
 	List(NodeName),
 	Limits(NodeName),
 	Read(Uuid),
@@ -63,6 +64,13 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
+	use crate::apps::execution::repositories::task_pods::inspection;
+	enum Response {
+		Ready(Value),
+		Limits(ScratchLimits),
+		Layers(Uuid, Vec<inspection::PreparedLayer>),
+		SystemChanges(inspection::SystemChangesPlan),
+	}
 	let mut access = Access::begin(&f.store, &identity).await?;
 	let mutation = !matches!(
 		&op,
@@ -74,7 +82,7 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			| Operation::Duties(_, _)
 			| Operation::Limits(_)
 	);
-	let result: Result<Value> = async {
+	let result: Result<Response> = async {
 		let mut services = NativeScratchServices {
 			policy: &f.config.scratch_policy,
 		};
@@ -124,15 +132,11 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				scope.require_node_use(&node, &person).await?;
 				let (mut ceilings, tenant_hosts) = scope.limits(&node).await?;
 				ceilings.all_hosts_allowed = ceilings.allows_all_hosts(&tenant_hosts);
-				serde_json::to_value(ScratchLimits {
+				return Ok(Response::Limits(ScratchLimits {
 					ceilings,
 					tenant_hosts,
-					cluster_free_bytes:
-						crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
-							&f.store,
-						)
-						.await,
-				})?
+					cluster_free_bytes: None,
+				}));
 			}
 			Operation::Read(id) => {
 				let space = app::read(&mut scope, id, now).await?;
@@ -275,32 +279,24 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 			Operation::Layers(id) => {
 				let space = app::read(&mut scope, id, now).await?;
 				let administrator = administers(&mut scope, &space).await;
-				serde_json::to_value(
-					crate::apps::execution::repositories::task_pods::inspection::list(
-						&f.store,
-						scope.access,
-						id,
-						administrator,
-					)
-					.await?,
-				)?
+				let layers =
+					inspection::prepare_list(&f.store, scope.access, id, administrator).await?;
+				return Ok(Response::Layers(id, layers));
 			}
 			Operation::SystemChanges(id, task) => {
 				app::read(&mut scope, id, now).await?;
-				serde_json::to_value(
-					crate::apps::execution::repositories::task_pods::inspection::system_changes(
-						&f.store,
-						scope.access,
-						id,
-						task,
-					)
-					.await?,
-				)?
+				let plan = inspection::prepare_system_changes(
+					&f.store,
+					scope.access.tx.native_mut(),
+					id,
+					task,
+				)
+				.await?;
+				return Ok(Response::SystemChanges(plan));
 			}
 			Operation::ClearLayer(id, task) => {
 				app::read(&mut scope, id, now).await?;
 				crate::apps::execution::repositories::task_pods::inspection::clear(
-					&f.store,
 					scope.access,
 					id,
 					task,
@@ -312,7 +308,18 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				let space = app::read(&mut scope, id, now).await?;
 				let administrator = administers(&mut scope, &space).await;
 				crate::apps::execution::repositories::task_pods::unsaved::discard(
-					&f.store,
+					scope.access,
+					id,
+					layer,
+					administrator,
+				)
+				.await?;
+				json!({"sent":true})
+			}
+			Operation::SaveLayerAgain(id, layer) => {
+				let space = app::read(&mut scope, id, now).await?;
+				let administrator = administers(&mut scope, &space).await;
+				crate::apps::execution::repositories::task_pods::unsaved::save_again(
 					scope.access,
 					id,
 					layer,
@@ -358,14 +365,30 @@ pub(crate) async fn execute(f: &Federation, actor: Actor, op: Operation) -> Resu
 				json!({"sent":true})
 			}
 		};
-		Ok(value)
+		Ok(Response::Ready(value))
 	}
 	.await;
 	let response = access.finish(result).await?;
 	if mutation {
 		f.notify.notify_waiters();
 	}
-	Ok(response)
+	match response {
+		Response::Ready(value) => Ok(value),
+		Response::Limits(mut limits) => {
+			limits.cluster_free_bytes =
+				crate::apps::execution::repositories::task_pods::cluster::largest_free_bytes(
+					&f.store,
+				)
+				.await;
+			Ok(serde_json::to_value(limits)?)
+		}
+		Response::Layers(id, layers) => Ok(serde_json::to_value(
+			inspection::finish_list(&f.store, id, layers).await?,
+		)?),
+		Response::SystemChanges(plan) => Ok(serde_json::to_value(
+			inspection::finish_system_changes(&f.store, plan).await?,
+		)?),
+	}
 }
 
 /// Check membership on both sides of the Runner read, closing each transaction before network I/O.
@@ -532,10 +555,10 @@ pub(crate) async fn changes(
 	// Resolve names after the page is fixed, so the cursor stays stable.
 	let mut resolved = BTreeMap::new();
 	if !names.is_empty() {
-		let tenancy = aidash_application::tenancy::TenancyScope::tenant(&identity.tenant)?;
+		use crate::apps::execution::models::RunInput;
 		let mut access = Access::begin(&f.store, &identity).await?;
 		for run in names {
-			if let Ok(record) = f.store.run(&tenancy, run).await
+			if let Ok(record) = RunInput::read_run(access.tx.as_mut(), run).await
 				&& let Ok(task) = access.task_read(record.task_id).await
 			{
 				let name = if task.title.trim().is_empty() {
@@ -610,50 +633,321 @@ pub(crate) async fn allocation(
 	Ok(serde_json::from_value(value?)?)
 }
 
+async fn record_system_reset_in(
+	access: &mut Access,
+	id: Uuid,
+	input: &super::super::serializers::scratch::SystemReset,
+	policy: &crate::config::ScratchOperatorPolicy,
+) -> Result<Uuid> {
+	use crate::apps::execution::repositories::{core_records, sessions};
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, LockType, PostgresQueryBuilder, QueryStatementBuilder as _,
+		types::PgBinOper,
+	};
+
+	let mut services = NativeScratchServices { policy };
+	let mut scope = ScratchAdapter {
+		access,
+		services: &mut services,
+		person_override: None,
+	};
+	let space = app::require_clear(&mut scope, id).await?;
+	if space.wipe_pending()
+		|| space.wipe_generation != input.generation
+		|| space.state != ScratchState::Active
+	{
+		return Err(Error::Conflict(
+			"Scratch Space changed; refresh its status".into(),
+		));
+	}
+	let payload = json!({
+		"scratch_space_id": id,
+		"pod_uid": input.pod_uid,
+		"generation": input.generation,
+	});
+	let tenant = access.identity.tenant.clone();
+	let existing: Option<Uuid> = crate::database::native::query_scalar(
+		&sessions::select("core_records")
+			.clear_selects()
+			.column(Alias::new("id"))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant)))
+			.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("system_reset")))
+			.and_where(Expr::col(Alias::new("state")).eq(Expr::value("requested")))
+			.and_where(Expr::col(Alias::new("data")).binary(
+				reinhardt::query::BinOper::PgOperator(PgBinOper::Contains),
+				Expr::value(payload.clone()),
+			))
+			.limit(1)
+			.lock(LockType::Update)
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut **access.tx)
+	.await?;
+	if let Some(record_id) = existing {
+		return Ok(record_id);
+	}
+	let record = core_records::insert(
+		access,
+		Uuid::new_v4(),
+		None,
+		"system_reset",
+		"requested",
+		payload,
+		None,
+	)
+	.await?;
+	Ok(record.id)
+}
+
+async fn record_system_reset(
+	f: &Federation,
+	identity: &crate::apps::identity::services::identity::SubjectIdentity,
+	id: Uuid,
+	input: &super::super::serializers::scratch::SystemReset,
+) -> Result<Uuid> {
+	let mut access = Access::begin(&f.store, identity).await?;
+	let result = record_system_reset_in(&mut access, id, input, &f.config.scratch_policy).await;
+	access.finish(result).await
+}
+
+async fn send_system_reset(store: &crate::store::Store, id: Uuid, pod_uid: Uuid) -> Result<()> {
+	use aidash_application::ports::capabilities::runner::RunnerTransport;
+
+	let runner = crate::bootstrap::operation_runner(store)?;
+	let receipt = runner
+		.request(
+			"POST",
+			"/v2/pods/request-system-reset",
+			Some(&json!({"scratch_space_id": id, "pod_uid": pod_uid})),
+		)
+		.await?;
+	if receipt["sent"] != true {
+		return Err(Error::Conflict("System reset was not acknowledged".into()));
+	}
+	Ok(())
+}
+
+async fn mark_system_reset_sent(
+	store: &crate::store::Store,
+	tenant: &str,
+	record_id: Uuid,
+) -> Result<()> {
+	use aidash_application::tenancy::TenancyScope;
+	use reinhardt::query::{
+		Alias, Expr, ExprTrait as _, PostgresQueryBuilder, Query, QueryStatementBuilder as _,
+	};
+
+	let mut tx = store.pool.begin(&TenancyScope::tenant(tenant)?).await?;
+	crate::database::native::query(
+		&Query::update()
+			.table(Alias::new("core_records"))
+			.value_expr(Alias::new("state"), Expr::value("sent"))
+			.value_expr(
+				Alias::new("revision"),
+				Expr::col(Alias::new("revision")).add(Expr::value(1)),
+			)
+			.and_where(Expr::col(Alias::new("id")).eq(Expr::value(record_id)))
+			.and_where(Expr::col(Alias::new("tenant")).eq(Expr::value(tenant.to_owned())))
+			.and_where(Expr::col(Alias::new("kind")).eq(Expr::value("system_reset")))
+			.and_where(Expr::col(Alias::new("state")).eq(Expr::value("requested")))
+			.to_string(PostgresQueryBuilder),
+	)
+	.execute(&mut *tx)
+	.await?;
+	tx.commit().await?;
+	Ok(())
+}
+
 /// Queue consent for one failed Pod, under the same manager lock as a clear.
-/// The Runner journals the request immediately; the next admission rebuilds the system tree.
+/// Records the request and commits before sending the Runner call idempotently.
 pub(crate) async fn reset_system(
 	f: &Federation,
 	actor: Actor,
 	id: Uuid,
 	input: super::super::serializers::scratch::SystemReset,
 ) -> Result<Value> {
-	use aidash_application::ports::capabilities::runner::RunnerTransport;
 	let Actor::Subject(identity) = actor else {
 		return Err(Error::Forbidden);
 	};
-	let mut access = Access::begin(&f.store, &identity).await?;
-	let mut services = NativeScratchServices {
-		policy: &f.config.scratch_policy,
-	};
-	let result = async {
-		let mut scope = ScratchAdapter {
-			access: &mut access,
-			services: &mut services,
-			person_override: None,
+	let record_id = record_system_reset(f, &identity, id, &input).await?;
+	send_system_reset(&f.store, id, input.pod_uid).await?;
+	mark_system_reset_sent(&f.store, &identity.tenant, record_id).await?;
+	Ok(json!({"sent":true}))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::apps::execution::test_database::{DatabaseFixture, database};
+	use crate::apps::identity::services::identity::SubjectIdentity;
+	use crate::store::Store;
+	use aidash_domain::nodes::DeploymentId;
+	use reinhardt::query::{ExprTrait as _, QueryStatementBuilder as _};
+	use rstest::rstest;
+	use std::sync::Arc;
+	use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+	#[rstest]
+	#[tokio::test]
+	async fn reset_system_commits_request_before_calling_runner_and_marks_sent(
+		#[future] database: DatabaseFixture,
+	) {
+		let db = database.await;
+		let scope = db.tenant("acme").await;
+		let entered = Arc::new(tokio::sync::Notify::new());
+		let release = Arc::new(tokio::sync::Notify::new());
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let endpoint = format!("http://{}", listener.local_addr().unwrap());
+		let (entered_srv, release_srv) = (entered.clone(), release.clone());
+		tokio::spawn(async move {
+			loop {
+				let Ok((mut stream, _)) = listener.accept().await else {
+					break;
+				};
+				let (entered_srv, release_srv) = (entered_srv.clone(), release_srv.clone());
+				tokio::spawn(async move {
+					let mut raw = Vec::new();
+					loop {
+						let mut chunk = [0; 4096];
+						let read = stream.read(&mut chunk).await.unwrap_or(0);
+						if read == 0 {
+							return;
+						}
+						raw.extend_from_slice(&chunk[..read]);
+						if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+							break;
+						}
+					}
+					let head = String::from_utf8_lossy(&raw);
+					let body = if head.contains("/v2/pods/request-system-reset") {
+						entered_srv.notify_one();
+						release_srv.notified().await;
+						json!({"sent": true}).to_string()
+					} else {
+						json!({"code": "not_found"}).to_string()
+					};
+					let status = if head.contains("/v2/pods/request-system-reset") {
+						"200 OK"
+					} else {
+						"404 Not Found"
+					};
+					let response = format!(
+						"HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+						body.len()
+					);
+					let _ = stream.write_all(response.as_bytes()).await;
+				});
+			}
+		});
+
+		let mut store = Store::from_pool(
+			db.connection.clone().into_postgres().unwrap(),
+			DeploymentId::parse("aidash://reset-system-test").unwrap(),
+		)
+		.await
+		.unwrap();
+		let fixture = aidash_integrations::runner::fixture::Fixture::new(&endpoint).await;
+		let mut profile = (*store.capabilities.0).clone();
+		profile.runner = Some(
+			serde_json::from_value(json!({
+				"endpoint": fixture.endpoint,
+				"image": format!("sandbox@sha256:{}", "a".repeat(64)),
+				"runtime_class": "fixture",
+				"namespace": "fixture"
+			}))
+			.unwrap(),
+		);
+		store.capabilities = crate::capabilities::Runtime::new(profile)
+			.unwrap()
+			.with_runner_tls(fixture.tls());
+
+		let pool = db.pool().await;
+		let space_id: Uuid = sqlx::query_scalar(
+			"SELECT id FROM scratch_spaces WHERE tenant = 'acme' AND is_default = true",
+		)
+		.fetch_one(store.pool.fixture_driver())
+		.await
+		.unwrap();
+		let bundle: aidash_domain::policy::PolicyBundle = serde_json::from_value(json!({
+			"tenant": "acme",
+			"subjects": {"alice": {"kind": "user"}},
+			"policies": [{"id": "all", "effect": "allow", "subjects": {"any": true}, "actions": ["*"], "resources": {"kinds": ["*"]}}]
+		}))
+		.unwrap();
+		let identity = SubjectIdentity {
+			http_session: None,
+			credential_id: Uuid::new_v4(),
+			tenant: "acme".into(),
+			subject: "alice".into(),
 		};
-		let space = app::require_clear(&mut scope, id).await?;
-		if space.wipe_pending()
-			|| space.wipe_generation != input.generation
-			|| space.state != ScratchState::Active
-		{
-			return Err(Error::Conflict(
-				"Scratch Space changed; refresh its status".into(),
-			));
-		}
-		let runner = crate::bootstrap::operation_runner(&f.store)?;
-		let receipt = runner
-			.request(
-				"POST",
-				"/v2/pods/request-system-reset",
-				Some(&json!({"scratch_space_id": id, "pod_uid": input.pod_uid})),
+		let snapshot = aidash_application::authorization::Snapshot {
+			revision: 1,
+			bundle,
+		};
+		let mut access = Access::from_transaction(
+			db.begin_in(&scope).await,
+			&pool,
+			"aidash://reset-system-test",
+			None,
+			&identity,
+			snapshot,
+		);
+		access.subjects = vec!["alice".into()];
+		access.audit = false;
+		let input = super::super::super::serializers::scratch::SystemReset {
+			generation: 0,
+			pod_uid: Uuid::new_v4(),
+		};
+		let policy = crate::config::ScratchOperatorPolicy::default();
+		let record_id = record_system_reset_in(&mut access, space_id, &input, &policy)
+			.await
+			.unwrap();
+		access.finish(Ok(())).await.unwrap();
+
+		let store_call = store.clone();
+		let pod_uid = input.pod_uid;
+		let call =
+			tokio::spawn(async move { send_system_reset(&store_call, space_id, pod_uid).await });
+		entered.notified().await;
+
+		// While the Runner call is in flight, the request is already committed as
+		// `requested` and the scratch_spaces row lock is not held.
+		let state: String = sqlx::query_scalar("SELECT state FROM core_records WHERE id = $1")
+			.bind(record_id)
+			.fetch_one(store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(state, "requested");
+		let mut check_tx = db.begin_in(&scope).await;
+		let (sql, values) = reinhardt::query::Query::select()
+			.column(reinhardt::query::Alias::new("id"))
+			.from(reinhardt::query::Alias::new("scratch_spaces"))
+			.and_where(
+				reinhardt::query::Expr::col("id").eq(reinhardt::query::Expr::value(space_id)),
 			)
-			.await?;
-		if receipt["sent"] != true {
-			return Err(Error::Conflict("System reset was not acknowledged".into()));
-		}
-		Ok(json!({"sent":true}))
+			.lock(reinhardt::query::LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
+			.build(reinhardt::query::PostgresQueryBuilder);
+		let locked = check_tx
+			.fetch_optional(&sql, reinhardt::db::orm::execution::convert_values(values))
+			.await;
+		assert!(
+			matches!(locked, Ok(Some(_))),
+			"scratch_spaces lock must not be held during Runner call: {locked:?}"
+		);
+		check_tx.rollback().await.unwrap();
+
+		release.notify_one();
+		call.await.unwrap().unwrap();
+		mark_system_reset_sent(&store, "acme", record_id)
+			.await
+			.unwrap();
+
+		let state: String = sqlx::query_scalar("SELECT state FROM core_records WHERE id = $1")
+			.bind(record_id)
+			.fetch_one(store.pool.fixture_driver())
+			.await
+			.unwrap();
+		assert_eq!(state, "sent");
 	}
-	.await;
-	access.finish(result).await
 }

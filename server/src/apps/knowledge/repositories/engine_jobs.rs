@@ -96,6 +96,31 @@ impl Input {
 			_ => None,
 		}
 	}
+	/// Recompute the publishable scope from live sources, including on reentry
+	/// after a provider call. Sharing may have changed while the lease was away.
+	async fn checked_episode(
+		&self,
+		lease: &mut Lease<'_>,
+		bank: &Bank,
+	) -> Result<Option<&episodes::Source>> {
+		let (source, run, proof) = match self {
+			Self::ClosingRun {
+				episode: Some(source),
+				run,
+				..
+			} => (source, Some(*run), None),
+			Self::VersionedSource {
+				episode: Some(source),
+				source: proof,
+				..
+			} => (source, None, Some(proof)),
+			_ => return Ok(None),
+		};
+		if episodes::describe(lease, bank, run, proof).await? != *source {
+			return Err(Error::Forbidden);
+		}
+		Ok(Some(source))
+	}
 	fn origin_run(&self) -> Option<Uuid> {
 		match self {
 			Self::Learn { run, .. } | Self::OffloadedRange { run, .. } => Some(*run),
@@ -105,6 +130,17 @@ impl Input {
 			Self::Observation { origin_run, .. } | Self::MentalModel { origin_run, .. } => {
 				*origin_run
 			}
+		}
+	}
+	/// The work part of `application_name` while the job runs (#1823).
+	fn work(&self) -> &'static str {
+		match self {
+			Self::Learn { .. } => "memory:learn",
+			Self::OffloadedRange { .. } => "memory:offload_extraction",
+			Self::VersionedSource { .. } => "memory:versioned_source",
+			Self::ClosingRun { .. } => "memory:closing_extraction",
+			Self::Observation { .. } | Self::ManagedObservation { .. } => "memory:observation",
+			Self::MentalModel { .. } => "memory:mental_model",
 		}
 	}
 	fn kind(&self) -> &'static str {
@@ -514,7 +550,7 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 		.map(|r| r.try_get::<Uuid>("id"))
 		.collect::<Result<Vec<_>>>()?;
 	let store_for_jobs = store.clone();
-	let outcomes = process_ids(ids, move |id| {
+	let outcomes = aidash_application::memory::dreaming::run_parallel(ids, move |id| {
 		let store = store_for_jobs.clone();
 		async move { process(&store, id).await }
 	})
@@ -526,14 +562,6 @@ pub(crate) async fn sweep(store: &Store) -> Result<usize> {
 		.into_iter()
 		.filter(|v| *v)
 		.count())
-}
-
-async fn process_ids<F, Fut>(ids: Vec<Uuid>, execute: F) -> Vec<Result<bool>>
-where
-	F: Fn(Uuid) -> Fut + Send + Sync + 'static,
-	Fut: std::future::Future<Output = Result<bool>> + Send + 'static,
-{
-	aidash_application::memory::dreaming::run_parallel(ids, execute).await
 }
 
 async fn process(store: &Store, id: Uuid) -> Result<bool> {
@@ -625,14 +653,17 @@ async fn process(store: &Store, id: Uuid) -> Result<bool> {
 	.execute(&mut *claim_tx)
 	.await?;
 	claim_tx.commit().await?;
-	let outcome = execute(
-		store,
-		&bank,
-		&provider,
-		id,
-		claim,
-		&input,
-		row.try_get("authority")?,
+	let outcome = crate::database::labels::work(
+		input.work(),
+		execute(
+			store,
+			&bank,
+			&provider,
+			id,
+			claim,
+			&input,
+			row.try_get("authority")?,
+		),
 	)
 	.await;
 	let (state, error, consumed) =
@@ -773,6 +804,18 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 		Err(Error::Conflict(message)) if message == DUTY_AUTHORITY_UNAVAILABLE => {
 			("blocked", Some(DUTY_AUTHORITY_UNAVAILABLE), false)
 		}
+		// Another writer moved the job's sources while it was away from the
+		// database. The next attempt reads them again; a change that makes the
+		// job ineligible blocks it there. Sources that are still changing on
+		// the last attempt block the job, as a change found before any call
+		// does, so the discovery that revives blocked jobs can retry it.
+		Err(Error::Conflict(message)) if message == CHANGED_DURING_CALL => {
+			if last {
+				("blocked", Some("authority_or_source_changed"), true)
+			} else {
+				("pending", Some("sources_changed_during_call"), true)
+			}
+		}
 		Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Conflict(_)) => {
 			("blocked", Some("authority_or_source_changed"), true)
 		}
@@ -801,6 +844,203 @@ fn settled(outcome: &Result<()>, last: bool) -> (&'static str, Option<&'static s
 	}
 }
 
+/// A conflict found after the job left its first transaction: rows it read
+/// there changed while it was away from the database (ADR 0224). The next
+/// attempt reads them again and replays any recorded model answer.
+const CHANGED_DURING_CALL: &str = "memory_sources_changed_during_call";
+
+/// A claimed job's way into the database around its provider calls
+/// (ADR 0224). The read transaction takes the Thread's shared lock first
+/// (preserving the `threads` -> `memory_banks` lock order of every memory
+/// writer) and checks the claim and the job's authority without the Thread's
+/// write lock. Each write transaction takes that write lock first, then the
+/// claim, then inherits the job's authority again, so nothing the job
+/// publishes rests on a lock it held across a call.
+struct Claimed<'a> {
+	store: &'a Store,
+	bank: &'a Bank,
+	provider: &'a EntityRef,
+	id: Uuid,
+	claim: Uuid,
+	authority: &'a serde_json::Value,
+	/// The Run whose authority the job carries.
+	run: Option<Uuid>,
+	/// The Duty that pays for and authorizes a managed job.
+	duty: Option<&'a DutyPin>,
+	episode: Option<&'a episodes::Source>,
+}
+
+impl Claimed<'_> {
+	async fn read(&self) -> Result<Lease<'static>> {
+		let mut lease =
+			Lease::restore(self.store, self.authority.clone(), self.bank.thread).await?;
+		let checked = async {
+			// Lock the Thread for share before reading bank rows or Units so a
+			// concurrent memory writer (`threads` -> `memory_banks`) cannot
+			// deadlock with `units::load` (`memory_banks`) followed by
+			// `repository::list` (`threads`) (#1932).
+			repository::lock_thread(&mut lease, self.bank.thread, false).await?;
+			self.require_claim(&mut lease, false).await?;
+			crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
+				.await
+		}
+		.await;
+		match checked {
+			Ok(()) => Ok(lease),
+			Err(error) => lease.finish(Err(error)).await,
+		}
+	}
+
+	async fn write(&self) -> Result<Lease<'static>> {
+		let mut lease =
+			Lease::restore(self.store, self.authority.clone(), self.bank.thread).await?;
+		let checked = async {
+			repository::lock_thread(&mut lease, self.bank.thread, true).await?;
+			// Hold the exact claim through admission, so an expired worker cannot publish.
+			self.require_claim(&mut lease, true).await?;
+			crate::semantic::native_memory::bank_provider(&mut lease, self.bank, self.provider)
+				.await?;
+			self.inherit(&mut lease).await
+		}
+		.await;
+		match checked {
+			Ok(()) => Ok(lease),
+			Err(error) => lease.finish(Err(error)).await,
+		}
+	}
+
+	async fn require_claim(&self, lease: &mut Lease<'_>, lock: bool) -> Result<()> {
+		let mut select = Query::select();
+		select
+			.column(Alias::new("id"))
+			.from(Alias::new("memory_engine_jobs"))
+			.and_where(Expr::col("id").eq(Expr::value(self.id)))
+			.and_where(Expr::col("claim").eq(Expr::value(self.claim)))
+			.and_where(Expr::col("state").eq("running"));
+		if lock {
+			select.lock(LockType::Update);
+		}
+		native::query(&select.to_string(PostgresQueryBuilder))
+			.fetch_optional(&mut **lease.tx())
+			.await?
+			.map(|_| ())
+			.ok_or_else(|| Error::Conflict("engine claim was replaced".into()))
+	}
+
+	/// The default Personal route can be pinned even without an explicit Duty.
+	/// A completed call may have spent the remaining budget before publication.
+	async fn authorize_duty(
+		&self,
+		lease: &mut Lease<'_>,
+		duty: &DutyPin,
+		admit: bool,
+	) -> Result<memory_learning::AuthorizedDuty> {
+		let access = lease.access().ok_or(Error::Forbidden)?;
+		let node = access.thread_node(self.bank.thread).await?;
+		let authorized = if let Some(source) = self.episode {
+			memory_learning::dreaming::authorize(self.store, access, &node, duty, source.scope())
+				.await
+		} else if admit {
+			memory_learning::authorize_duty(self.store, access, &node, duty).await
+		} else {
+			memory_learning::duty_authority(self.store, access, &node, duty).await
+		};
+		match authorized {
+			Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
+				Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()))
+			}
+			result => result,
+		}
+	}
+
+	/// The authority the read transaction inherited, inherited again.
+	async fn inherit(&self, lease: &mut Lease<'_>) -> Result<()> {
+		if let Some(run) = self.run {
+			let record: aidash_domain::Run = crate::database::query_as(
+				&Query::select()
+					.column(ColumnRef::Asterisk)
+					.from(Alias::new("task_executions"))
+					.and_where(Expr::col("id").eq(Expr::value(run)))
+					.to_string(PostgresQueryBuilder),
+			)
+			.fetch_one(&mut **lease.tx())
+			.await?;
+			if let Some(access) = lease.access() {
+				crate::authorization::execution::inherit_run_authority(access, &record).await?;
+			}
+		}
+		if let Some(duty) = self.duty {
+			self.authorize_duty(lease, duty, false).await?;
+		}
+		Ok(())
+	}
+}
+
+#[async_trait::async_trait]
+impl super::memory_scope::Reopen for Claimed<'_> {
+	async fn reopen(&self, lease: &mut Lease<'_>) -> Result<()> {
+		*lease = self.write().await?;
+		Ok(())
+	}
+}
+
+/// What the Observation of `sources` needs now: nothing when a job already
+/// consolidated this exact source group, otherwise the change that writes
+/// `content` at `target`.
+///
+/// The job built `sources` from a bank snapshot read before its model
+/// calls (ADR 0224). If another job has since published an Observation
+/// over some of them, the group is no longer complete: writing it would
+/// narrow or duplicate that Observation and drop support it keeps. The
+/// job then reads the bank again on its next attempt.
+async fn observation_change(
+	lease: &mut Lease<'_>,
+	bank: &Bank,
+	bounds: &Bounds,
+	target: Uuid,
+	sources: &[Unit],
+	content: Content,
+) -> Result<Option<Change>> {
+	let group: std::collections::BTreeSet<_> = sources.iter().map(Unit::evidence).collect();
+	let snapshot = repository::list(lease, bank, bounds.max_units, bounds.max_graph_visits).await?;
+	let complete =
+		aidash_domain::memory::consolidation::preserve_observations(sources, &snapshot, bounds)?;
+	if complete
+		.iter()
+		.map(Unit::evidence)
+		.collect::<std::collections::BTreeSet<_>>()
+		!= group
+	{
+		return Err(Error::Conflict("observation group changed".into()));
+	}
+	let existing = units::load(lease, target, false).await?;
+	if existing.as_ref().is_some_and(|unit| {
+		unit.visible()
+			&& unit.content.kind == Kind::Observation
+			&& unit
+				.content
+				.evidence
+				.iter()
+				.cloned()
+				.collect::<std::collections::BTreeSet<_>>()
+				== group
+	}) {
+		return Ok(None);
+	}
+	Ok(Some(match existing {
+		Some(unit) if !unit.deleted && unit.content.kind == Kind::Observation => Change::Correct {
+			id: target,
+			expected_revision: unit.revision,
+			content,
+		},
+		None => Change::Add {
+			id: target,
+			content,
+		},
+		_ => return Err(Error::Conflict("observation was deleted".into())),
+	}))
+}
+
 async fn execute(
 	store: &Store,
 	bank: &Bank,
@@ -810,26 +1050,59 @@ async fn execute(
 	input: &Input,
 	authority: serde_json::Value,
 ) -> Result<()> {
-	let mut lease = Lease::restore(store, authority, bank.thread).await?;
-	let result = async {
-		repository::lock_thread(&mut lease, bank.thread, true).await?;
-		// Hold the exact claim through admission, so an expired worker cannot publish.
-		let active = native::query(
-			&Query::select()
-				.column(Alias::new("id"))
-				.from(Alias::new("memory_engine_jobs"))
-				.and_where(Expr::col("id").eq(Expr::value(id)))
-				.and_where(Expr::col("claim").eq(Expr::value(claim)))
-				.and_where(Expr::col("state").eq("running"))
-				.lock(LockType::Update)
-				.to_string(PostgresQueryBuilder),
-		)
-		.fetch_optional(&mut **lease.tx())
-		.await?;
-		if active.is_none() {
-			return Err(Error::Conflict("engine claim was replaced".into()));
+	// Run learning and maintenance triggered by Run writes retain the origin's
+	// authority and model allowance in addition to the finite bank policy.
+	let duty = match input {
+		Input::VersionedSource { duty, .. } | Input::ClosingRun { duty, .. }
+			if duty.stage == LearningStage::Extraction =>
+		{
+			Some(duty)
 		}
-		crate::semantic::native_memory::bank_provider(&mut lease, bank, provider).await?;
+		Input::ManagedObservation { duty, .. } if duty.stage == LearningStage::Consolidation => {
+			Some(duty)
+		}
+		Input::VersionedSource { .. }
+		| Input::ClosingRun { .. }
+		| Input::ManagedObservation { .. } => {
+			return Err(Error::Forbidden);
+		}
+		_ => None,
+	};
+	let claimed = Claimed {
+		store,
+		bank,
+		provider,
+		id,
+		claim,
+		authority: &authority,
+		run: input.origin_run(),
+		duty,
+		episode: input.episode(),
+	};
+	let mut lease = claimed.read().await?;
+	let mut prepared = None;
+	if let Input::VersionedSource {
+		source: Evidence::DriveFile { file },
+		duty,
+		..
+	} = input
+	{
+		if let Err(error) = claimed.authorize_duty(&mut lease, duty, true).await {
+			return lease.finish(Err(error)).await;
+		}
+		prepared = Some(
+			super::learning::drive_text(
+				store,
+				lease,
+				bank.thread,
+				file,
+				MAX_VERSIONED_SOURCE_BYTES,
+			)
+			.await?,
+		);
+		lease = claimed.read().await?;
+	}
+	let result = async {
 		let mut policy =
 			crate::semantic::native_memory::policy(&mut lease, &bank.tenant, provider).await?;
 		let digest =
@@ -857,72 +1130,18 @@ async fn execute(
 				crate::authorization::execution::inherit_run_authority(access, &record).await?;
 			}
 		}
-		// Run learning and maintenance triggered by Run writes retain the origin's
-		// authority and model allowance in addition to the finite bank policy.
-		let duty = match input {
-			Input::VersionedSource { duty, .. } | Input::ClosingRun { duty, .. }
-				if duty.stage == LearningStage::Extraction =>
-			{
-				Some(duty)
-			}
-			Input::ManagedObservation { duty, .. }
-				if duty.stage == LearningStage::Consolidation =>
-			{
-				// The selected chat route is approved for fact consolidation.
-				// Keyword neighbors remain available without a second paid route.
-				policy.embedding = None;
-				Some(duty)
-			}
-			Input::VersionedSource { .. }
-			| Input::ClosingRun { .. }
-			| Input::ManagedObservation { .. } => {
-				return Err(Error::Forbidden);
-			}
-			_ => None,
-		};
-		let episode = match input {
-			Input::ClosingRun {
-				episode: Some(source),
-				run,
-				..
-			} => {
-				if episodes::describe(&mut lease, bank, Some(*run), None).await? != *source {
-					return Err(Error::Forbidden);
-				}
-				Some(source)
-			}
-			Input::VersionedSource {
-				episode: Some(source),
-				source: proof,
-				..
-			} => {
-				if episodes::describe(&mut lease, bank, None, Some(proof)).await? != *source {
-					return Err(Error::Forbidden);
-				}
-				Some(source)
-			}
-			_ => None,
-		};
-		if let Some(source) = episode
+		if matches!(input, Input::ManagedObservation { .. }) {
+			// The selected chat route is approved for fact consolidation.
+			// Keyword neighbors remain available without a second paid route.
+			policy.embedding = None;
+		}
+		if let Some(source) = input.checked_episode(&mut lease, bank).await?
 			&& source.open(&mut lease).await?.is_none()
 		{
 			return Ok(());
 		}
-		let models = if let Some(duty) = duty {
-			let access = lease.access().ok_or(Error::Forbidden)?;
-			let node = access.thread_node(bank.thread).await?;
-			let authorized = if let Some(source) = episode {
-				memory_learning::dreaming::authorize(store, access, &node, duty, source.scope())
-					.await
-			} else {
-				memory_learning::authorize_duty(store, access, &node, duty).await
-			};
-			let duty = match authorized {
-				Err(Error::Forbidden | Error::CredentialForbidden(_) | Error::Plan(_)) => {
-					return Err(Error::Conflict(DUTY_AUTHORITY_UNAVAILABLE.into()));
-				}
-				result => result?,
-			};
+		let mut models = if let Some(duty) = duty {
+			let duty = claimed.authorize_duty(&mut lease, duty, true).await?;
 			crate::semantic::services::memory_models::Models::resolve_managed(
 				store,
 				&mut lease,
@@ -958,6 +1177,9 @@ async fn execute(
 			)
 			.await?
 		};
+		if matches!(input, Input::Observation { .. } | Input::ManagedObservation { .. }) {
+			models.allow_refreshed_observation_sources();
+		}
 		let engine = aidash_application::memory::Engine {
 			provider,
 			policy: &policy,
@@ -969,226 +1191,278 @@ async fn execute(
 			models: &models,
 			delivered: &mut Vec::new(),
 			start_keyword_scores: None,
+			phases: Some(super::memory_scope::Phases::reading(&claimed)),
 		};
-		// Extracted facts the host could not admit.
-		let mut dropped = 0_usize;
-		match input {
-			Input::OffloadedRange {
-				run,
-				from,
-				through,
-				part,
-				version,
-			} => {
-				if provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
-					|| provider.version
-						!= aidash_domain::registry::bindings::memory_defaults::VERSION
-					|| !policy.learn_from_runs
-				{
-					return Err(Error::Forbidden);
-				}
-				let record: aidash_domain::Run = crate::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("id").eq(Expr::value(*run)))
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_one(&mut **scope.lease.tx())
-				.await?;
-				if offloads::eligible(scope.lease, &record, *from, *through).await?
-					!= [*from..=*through]
-				{
-					return Err(Error::Forbidden);
-				}
-				let proof = Evidence::JournalRange {
-					run_id: *run,
-					from_seq: *from,
-					through_seq: *through,
-				};
-				let text =
-					super::learning::offloaded_range(scope.lease, bank, &proof, &policy.bounds)
-						.await?;
-				let parts = match version {
-					Some(version) => version.parts(&text)?,
-					None => super::learning::offload_parts(&text, policy.bounds.max_input_bytes),
-				};
-				let text = parts
-					.get(*part)
-					.ok_or_else(|| Error::Conflict("offloaded range part changed".into()))?;
-				dropped = engine
-					.learn(&mut scope, bank, &proof, text, std::slice::from_ref(&proof))
-					.await?
-					.dropped;
-			}
-			Input::Learn { run, revision } => {
-				if !policy.learn_from_runs {
-					return Err(Error::Forbidden);
-				}
-				let record: aidash_domain::Run = crate::database::query_as(
-					&Query::select()
-						.column(ColumnRef::Asterisk)
-						.from(Alias::new("task_executions"))
-						.and_where(Expr::col("id").eq(Expr::value(*run)))
-						.lock(LockType::Share)
-						.to_string(PostgresQueryBuilder),
-				)
-				.fetch_one(&mut **scope.lease.tx())
-				.await?;
-				if !record.is_local(store.deployment.as_str())
-					|| record.thread_id != bank.thread
-					|| record.revision != *revision
-					|| !matches!(
-						record.state,
-						aidash_domain::run_state::RunState::Completed(_)
-					) || record.error.is_some()
-				{
-					return Err(Error::Conflict("Run is not eligible for learning".into()));
-				}
-				let proof = Evidence::Run {
-					id: *run,
-					revision: *revision,
-					digest: aidash_domain::semantic::indexing::content_digest(
-						&serde_json::to_string(&record)?,
-					),
-				};
-				let (text, evidence) =
-					super::learning::input(scope.lease, bank, &proof, &policy.bounds).await?;
-				dropped = engine
-					.learn(&mut scope, bank, &proof, &text, &evidence)
-					.await?
-					.dropped;
-			}
-			Input::ClosingRun {
-				duty,
-				run,
-				revision,
-				ranges,
-				..
-			} => {
-				if !policy.learn_from_runs {
-					return Err(Error::Forbidden);
-				}
-				let result =
-					closing::learn(&mut scope, bank, duty, *run, *revision, ranges).await?;
-				dropped = usize::from(result.incomplete);
-				if let Some(source) = episode {
-					source
-						.publish(scope.lease, bank, result, 0, 1, &Default::default())
-						.await?;
-				}
-				super::closing_prefixes::discard(&mut **scope.lease.tx(), *run).await?;
-			}
-			Input::VersionedSource {
-				source,
-				part,
-				partition,
-				..
-			} => {
-				if let Evidence::ExternalCall {
-					scope: external, ..
-				} = source && !models.may_learn_external(external)
-				{
-					return Err(Error::Forbidden);
-				}
-				let text = super::learning::versioned_text(
-					store,
-					scope.lease,
-					bank,
-					source,
-					MAX_VERSIONED_SOURCE_BYTES,
-				)
-				.await?;
-				let text = text.as_deref().filter(|text| !text.trim().is_empty());
-				let mut result = aidash_domain::memory::dreaming::Episode::default();
-				let rationale = if matches!(source, Evidence::HumanResponse { .. }) {
-					text.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-						.and_then(|v| serde_json::from_value(v["rationale"].clone()).ok())
-						.unwrap_or_default()
-				} else {
-					Default::default()
-				};
-				match (text, partition) {
-					(Some(text), Some(partition)) => {
-						let parts = partition.parts(text)?;
-						let text = parts.get(*part).ok_or_else(|| {
-							Error::Conflict("versioned memory source part changed".into())
-						})?;
-						let learned = engine
-							.learn_versioned_source(&mut scope, bank, source, text)
-							.await?;
-						dropped = learned.dropped;
-						result.merge(learned.facts, dropped > 0);
+		let learned = async {
+			// Extracted facts the host could not admit.
+			let mut dropped = 0_usize;
+			match input {
+				Input::OffloadedRange {
+					run,
+					from,
+					through,
+					part,
+					version,
+				} => {
+					if provider.id != aidash_domain::registry::bindings::memory_defaults::MEMORY_ID
+						|| provider.version
+							!= aidash_domain::registry::bindings::memory_defaults::VERSION
+						|| !policy.learn_from_runs
+					{
+						return Err(Error::Forbidden);
 					}
-					(None, None) if *part == 0 => {}
-					_ => return Err(Error::Conflict("versioned memory source changed".into())),
+					let record: aidash_domain::Run = crate::database::query_as(
+						&Query::select()
+							.column(ColumnRef::Asterisk)
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col("id").eq(Expr::value(*run)))
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_one(&mut **scope.lease.tx())
+					.await?;
+					if offloads::eligible(scope.lease, &record, *from, *through).await?
+						!= [*from..=*through]
+					{
+						return Err(Error::Forbidden);
+					}
+					let proof = Evidence::JournalRange {
+						run_id: *run,
+						from_seq: *from,
+						through_seq: *through,
+					};
+					let text =
+						super::learning::offloaded_range(scope.lease, bank, &proof, &policy.bounds)
+							.await?;
+					let parts = match version {
+						Some(version) => version.parts(&text)?,
+						None => {
+							super::learning::offload_parts(&text, policy.bounds.max_input_bytes)
+						}
+					};
+					let text = parts
+						.get(*part)
+						.ok_or_else(|| Error::Conflict("offloaded range part changed".into()))?;
+					// Learning leaves the database for the extraction call and
+					// publishes only facts whose sources are still current.
+					dropped = engine
+						.learn(&mut scope, bank, &proof, text, std::slice::from_ref(&proof))
+						.await?
+						.dropped;
 				}
-				if let Some(source) = episode {
-					source
-						.publish(
+				Input::Learn { run, revision } => {
+					if !policy.learn_from_runs {
+						return Err(Error::Forbidden);
+					}
+					let record: aidash_domain::Run = crate::database::query_as(
+						&Query::select()
+							.column(ColumnRef::Asterisk)
+							.from(Alias::new("task_executions"))
+							.and_where(Expr::col("id").eq(Expr::value(*run)))
+							.lock(LockType::Share)
+							.to_string(PostgresQueryBuilder),
+					)
+					.fetch_one(&mut **scope.lease.tx())
+					.await?;
+					if !record.is_local(store.deployment.as_str())
+						|| record.thread_id != bank.thread
+						|| record.revision != *revision
+						|| !matches!(
+							record.state,
+							aidash_domain::run_state::RunState::Completed(_)
+						) || record.error.is_some()
+					{
+						return Err(Error::Conflict("Run is not eligible for learning".into()));
+					}
+					let proof = Evidence::Run {
+						id: *run,
+						revision: *revision,
+						digest: aidash_domain::semantic::indexing::content_digest(
+							&serde_json::to_string(&record)?,
+						),
+					};
+					let (text, evidence) =
+						super::learning::input(scope.lease, bank, &proof, &policy.bounds).await?;
+					dropped = engine
+						.learn(&mut scope, bank, &proof, &text, &evidence)
+						.await?
+						.dropped;
+				}
+				Input::ClosingRun {
+					duty,
+					run,
+					revision,
+					ranges,
+					..
+				} => {
+					if !policy.learn_from_runs {
+						return Err(Error::Forbidden);
+					}
+					let result =
+						closing::learn(&mut scope, bank, duty, *run, *revision, ranges).await?;
+					dropped = usize::from(result.incomplete);
+					scope.writing().await?;
+					if let Some(source) = input.checked_episode(scope.lease, bank).await? {
+						source
+							.publish(scope.lease, bank, result, 0, 1, &Default::default())
+							.await?;
+					}
+					super::closing_prefixes::discard(&mut **scope.lease.tx(), *run).await?;
+				}
+				Input::VersionedSource {
+					source,
+					part,
+					partition,
+					..
+				} => {
+					if let Evidence::ExternalCall {
+						scope: external, ..
+					} = source && !models.may_learn_external(external)
+					{
+						return Err(Error::Forbidden);
+					}
+					let text = super::learning::versioned_text(
+						prepared,
+						scope.lease,
+						bank,
+						source,
+						MAX_VERSIONED_SOURCE_BYTES,
+					)
+					.await?;
+					let text = text.as_deref().filter(|text| !text.trim().is_empty());
+					let mut result = aidash_domain::memory::dreaming::Episode::default();
+					let rationale = if matches!(source, Evidence::HumanResponse { .. }) {
+						text.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+							.and_then(|v| serde_json::from_value(v["rationale"].clone()).ok())
+							.unwrap_or_default()
+					} else {
+						Default::default()
+					};
+					match (text, partition) {
+						(Some(text), Some(partition)) => {
+							let parts = partition.parts(text)?;
+							let text = parts.get(*part).ok_or_else(|| {
+								Error::Conflict("versioned memory source part changed".into())
+							})?;
+							let learned = engine
+								.learn_versioned_source(&mut scope, bank, source, text)
+								.await?;
+							dropped = learned.dropped;
+							result.merge(learned.facts, dropped > 0);
+						}
+						(None, None) if *part == 0 => {}
+						_ => return Err(Error::Conflict("versioned memory source changed".into())),
+					}
+					scope.writing().await?;
+					if let Some(episode) = input.checked_episode(scope.lease, bank).await? {
+						units::current(
 							scope.lease,
-							bank,
-							result,
-							*part,
-							partition.as_ref().map_or(1, OffloadVersion::part_count),
-							&rationale,
+							bank.thread,
+							std::slice::from_ref(source),
+							policy.bounds.max_graph_visits,
 						)
 						.await?;
+						episode
+							.publish(
+								scope.lease,
+								bank,
+								result,
+								*part,
+								partition.as_ref().map_or(1, OffloadVersion::part_count),
+								&rationale,
+							)
+							.await?;
+					}
 				}
-			}
-			Input::Observation { source, .. } | Input::ManagedObservation { source, .. } => {
-				if !policy.maintain_observations {
-					return Err(Error::Forbidden);
-				}
-				let Evidence::Unit {
-					id: source_id,
-					revision,
-					..
-				} = source
-				else {
-					return Err(Error::Invalid("observation source".into()));
-				};
-				let source_unit = units::load(scope.lease, *source_id, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				if source_unit.bank != *bank
-					|| source_unit.revision != *revision
-					|| !source_unit.visible()
-					|| source_unit.content.kind.derived()
-				{
-					return Err(Error::Conflict("observation source changed".into()));
-				}
-				let snapshot = repository::list(
-					scope.lease,
-					bank,
-					policy.bounds.max_units,
-					policy.bounds.max_graph_visits,
-				)
-				.await?;
-				let consolidated = engine
-					.consolidate(&mut scope, &source_unit, &snapshot)
+				Input::Observation { source, .. } | Input::ManagedObservation { source, .. } => {
+					if !policy.maintain_observations {
+						return Err(Error::Forbidden);
+					}
+					let Evidence::Unit {
+						id: source_id,
+						revision,
+						..
+					} = source
+					else {
+						return Err(Error::Invalid("observation source".into()));
+					};
+					let source_unit = units::load(scope.lease, *source_id, false)
+						.await?
+						.ok_or(Error::Forbidden)?;
+					if source_unit.bank != *bank
+						|| source_unit.revision != *revision
+						|| !source_unit.visible()
+						|| source_unit.content.kind.derived()
+					{
+						return Err(Error::Conflict("observation source changed".into()));
+					}
+					let snapshot = repository::list(
+						scope.lease,
+						bank,
+						policy.bounds.max_units,
+						policy.bounds.max_graph_visits,
+					)
 					.await?;
-				let sources = &consolidated.units;
-				let target =
-					crate::semantic::native_memory::request_id(sources[0].id, "observation-unit")?;
-				let existing = units::load(scope.lease, target, false).await?;
-				if existing.as_ref().is_some_and(|unit| {
-					unit.visible()
-						&& unit.content.kind == Kind::Observation
-						&& unit
-							.content
-							.evidence
-							.iter()
-							.collect::<std::collections::BTreeSet<_>>()
-							== sources
-								.iter()
-								.map(Unit::evidence)
-								.collect::<Vec<_>>()
-								.iter()
-								.collect()
-				}) {
-					// Another bounded job already consolidated this exact source group.
-					// A crash/replay or duplicate trigger cannot synthesize it again.
+					let consolidated = engine
+						.consolidate(&mut scope, &source_unit, &snapshot)
+						.await?;
+					let sources = &consolidated.units;
+					let target = crate::semantic::native_memory::request_id(
+						sources[0].id,
+						"observation-unit",
+					)?;
+					let mut placeholder = source_unit.content.clone();
+					placeholder.kind = Kind::Observation;
+					placeholder.verification = Verification::Unverified;
+					placeholder.evidence = sources.iter().map(Unit::evidence).collect();
+					placeholder.links.clear();
+					scope.writing().await?;
+					// Another bounded job already consolidated this exact source
+					// group. A crash/replay or duplicate trigger cannot synthesize
+					// it again, and a deleted Observation is not paid for.
+					if observation_change(
+						scope.lease,
+						bank,
+						&policy.bounds,
+						target,
+						sources,
+						placeholder,
+					)
+						.await?
+						.is_none()
+					{
+						consolidation::retire(
+							scope.lease,
+							bank,
+							provider,
+							&policy,
+							id,
+							target,
+							sources,
+						)
+						.await?;
+						return Ok(dropped);
+					}
+					let content = engine
+						.derive_observation(&mut scope, bank, &consolidated)
+						.await?;
+					// Decide again: another job may have written this Observation
+					// while this one waited for the model.
+					if let Some(change) =
+						observation_change(scope.lease, bank, &policy.bounds, target, sources, content)
+							.await?
+					{
+						engine
+							.mutate(
+								&mut scope,
+								&Mutation {
+									operation_id: operation,
+									provider: provider.clone(),
+									bank: bank.clone(),
+									changes: vec![change],
+								},
+							)
+							.await?;
+					}
 					consolidation::retire(
 						scope.lease,
 						bank,
@@ -1199,99 +1473,82 @@ async fn execute(
 						sources,
 					)
 					.await?;
-					return Ok(());
 				}
-				let mut placeholder = source_unit.content.clone();
-				placeholder.kind = Kind::Observation;
-				placeholder.verification = Verification::Unverified;
-				placeholder.evidence = sources.iter().map(Unit::evidence).collect();
-				placeholder.links.clear();
-				let change = match existing {
-					Some(unit) if !unit.deleted && unit.content.kind == Kind::Observation => {
-						Change::Correct {
-							id: target,
-							expected_revision: unit.revision,
-							content: placeholder,
-						}
+				Input::MentalModel {
+					target,
+					revision,
+					sources,
+					..
+				} => {
+					if !policy.refresh_mental_models {
+						return Err(Error::Forbidden);
 					}
-					None => Change::Add {
-						id: target,
-						content: placeholder,
-					},
-					_ => return Err(Error::Conflict("observation was deleted".into())),
-				};
-				engine
-					.maintain_consolidated(
-						&mut scope,
-						&Mutation {
-							operation_id: operation,
-							provider: provider.clone(),
-							bank: bank.clone(),
-							changes: vec![change],
-						},
-						&consolidated,
-					)
-					.await?;
-				consolidation::retire(scope.lease, bank, provider, &policy, id, target, sources)
-					.await?;
-			}
-			Input::MentalModel {
-				target,
-				revision,
-				sources,
-				..
-			} => {
-				if !policy.refresh_mental_models {
-					return Err(Error::Forbidden);
-				}
-				let target_unit = units::load(scope.lease, *target, false)
-					.await?
-					.ok_or(Error::Forbidden)?;
-				if target_unit.bank != *bank
-					|| target_unit.revision != *revision
-					|| target_unit.deleted
-					|| target_unit
-						.content
-						.mental_model
-						.as_ref()
-						.is_none_or(|m| !m.automatic_refresh)
-				{
-					return Err(Error::Conflict("recurring question changed".into()));
-				}
-				let mut current = Vec::new();
-				for source in sources {
-					let Evidence::Unit { id, revision, .. } = source else {
-						return Err(Error::Invalid("recurring question source".into()));
-					};
-					let unit = units::load(scope.lease, *id, false)
+					let target_unit = units::load(scope.lease, *target, false)
 						.await?
 						.ok_or(Error::Forbidden)?;
-					if unit.bank != *bank || unit.revision != *revision {
-						return Err(Error::Conflict("question source changed".into()));
+					if target_unit.bank != *bank
+						|| target_unit.revision != *revision
+						|| target_unit.deleted
+						|| target_unit
+							.content
+							.mental_model
+							.as_ref()
+							.is_none_or(|m| !m.automatic_refresh)
+					{
+						return Err(Error::Conflict("recurring question changed".into()));
 					}
-					current.push(unit);
+					let mut current = Vec::new();
+					for source in sources {
+						let Evidence::Unit { id, revision, .. } = source else {
+							return Err(Error::Invalid("recurring question source".into()));
+						};
+						let unit = units::load(scope.lease, *id, false)
+							.await?
+							.ok_or(Error::Forbidden)?;
+						if unit.bank != *bank || unit.revision != *revision {
+							return Err(Error::Conflict("question source changed".into()));
+						}
+						current.push(unit);
+					}
+					engine
+						.maintain(
+							&mut scope,
+							&Mutation {
+								operation_id: operation,
+								provider: provider.clone(),
+								bank: bank.clone(),
+								changes: vec![Change::Correct {
+									id: *target,
+									expected_revision: *revision,
+									content: target_unit.content,
+								}],
+							},
+							Kind::MentalModel,
+							&current,
+						)
+						.await?;
 				}
-				engine
-					.maintain(
-						&mut scope,
-						&Mutation {
-							operation_id: operation,
-							provider: provider.clone(),
-							bank: bank.clone(),
-							changes: vec![Change::Correct {
-								id: *target,
-								expected_revision: *revision,
-								content: target_unit.content,
-							}],
-						},
-						Kind::MentalModel,
-						&current,
-					)
-					.await?;
 			}
+			Ok(dropped)
 		}
+		.await;
+		let dropped = match learned {
+			Ok(dropped) => dropped,
+			// Waiting for review or for the Duty's authority keeps its own outcome.
+			Err(Error::Conflict(message))
+				if scope.reopened()
+					&& message != super::candidates::QUEUE_FULL
+					&& message != "dreaming_route_unavailable"
+					&& message != DUTY_AUTHORITY_UNAVAILABLE =>
+			{
+				tracing::info!(job = %id, %message, "memory job sources changed while it was away from the database");
+				return Err(Error::Conflict(CHANGED_DURING_CALL.into()));
+			}
+			Err(error) => return Err(error),
+		};
 		// Claim outcome and publication commit together; a crash after commit is idempotent.
-		native::query(
+		scope.writing().await?;
+		let completed = native::query(
 			&Query::update()
 				.table(Alias::new("memory_engine_jobs"))
 				.value(Alias::new("state"), "complete")
@@ -1304,10 +1561,15 @@ async fn execute(
 				.value(Alias::new("updated_at"), Utc::now())
 				.and_where(Expr::col("id").eq(Expr::value(id)))
 				.and_where(Expr::col("claim").eq(Expr::value(claim)))
+				.and_where(Expr::col("state").eq("running"))
 				.to_string(PostgresQueryBuilder),
 		)
 		.execute(&mut **scope.lease.tx())
-		.await?;
+		.await?
+		.rows_affected();
+		if completed != 1 {
+			return Err(Error::Conflict("engine claim was replaced".into()));
+		}
 		Ok(())
 	}
 	.await;

@@ -168,7 +168,8 @@ impl Federation {
 		let work = pools
 			.work
 			.clone()
-			.with_dashboard_policy(self.store.pool.dashboard_policy());
+			.with_dashboard_policy(self.store.pool.dashboard_policy())
+			.with_journal_cache(self.store.journal_cache.clone());
 		runtime.registry = runtime.registry.with_pool(work.clone());
 		runtime.store.control_pool = pools
 			.control
@@ -1435,7 +1436,22 @@ impl Home {
 					abandon,
 				)
 				.await?;
-			if let Err(error) =
+			if let Some(authority) = &self.authority {
+				authority
+					.outside_transaction(&self.federation.store, self.execution.as_ref(), async {
+						if let Err(error) =
+							crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
+								&self.federation,
+								&scope,
+								task.thread_id,
+							)
+							.await
+						{
+							tracing::warn!(task = %task.id, %error, "failed to dispatch next Work Queue batch");
+						}
+					})
+					.await?;
+			} else if let Err(error) =
 				crate::authorization::execution::conductor::work_queues::dispatch_pending_for_thread(
 					&self.federation,
 					&scope,
@@ -1670,15 +1686,19 @@ impl Home {
 	}
 	pub async fn message(&self, key: &str, content: &str) -> Result<()> {
 		if let Some((_, root)) = self.receiving_card().await? {
+			let mut local = self.execution_run()?.metadata();
+			local.thread_id = root.thread_id;
+			local.task_id = root.id;
 			return self
 				.federation
 				.store
-				.message(
+				.message_from_run(
 					&self.tenancy().await?,
-					root.thread_id,
+					&local,
 					&self.owner(),
 					content,
-					Some(key),
+					key,
+					false,
 				)
 				.await;
 		}
@@ -1728,7 +1748,6 @@ impl Home {
 						sender: &self.owner(),
 						content,
 						key,
-						track_output: false,
 					},
 				)
 				.await;
@@ -1746,7 +1765,6 @@ impl Home {
 						sender: &self.owner(),
 						content,
 						key,
-						track_output: self.authority.is_some(),
 					},
 				)
 				.await

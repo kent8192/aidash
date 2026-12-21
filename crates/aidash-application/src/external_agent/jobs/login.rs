@@ -1,6 +1,11 @@
 //! Sign-in uses a second job with the same account profile and no Task prompt.
-use super::{State, acknowledge, verify_observation};
-use crate::{Error, Result, ports::capabilities::reconciliation::OperationReconciliationScope};
+use super::{State, acknowledge, authorize_scope, persist, state_matches, verify_observation};
+use crate::{
+	Error, Result,
+	ports::capabilities::{
+		reconciliation::OperationReconciliationRepository, runner::RunnerTransport,
+	},
+};
 use aidash_domain::{
 	capabilities::operations::reconciliation::Snapshot,
 	external_agent::{
@@ -14,10 +19,10 @@ use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Login {
-	job_id: Uuid,
-	submitted: bool,
-	request: Option<Uuid>,
-	completed: Option<bool>,
+	pub(super) job_id: Uuid,
+	pub(super) submitted: bool,
+	pub(super) request: Option<Uuid>,
+	pub(super) completed: Option<bool>,
 }
 
 impl Login {
@@ -32,40 +37,53 @@ impl Login {
 
 	pub(super) async fn drive(
 		mut self,
-		scope: &mut dyn OperationReconciliationScope,
-		operation: &mut Snapshot,
+		repository: &dyn OperationReconciliationRepository,
+		runner: &dyn RunnerTransport,
+		snapshot: &Snapshot,
+		expected: &Snapshot,
 		cancelling: bool,
+		declined: bool,
 	) -> Result<()> {
 		if let Some(signed_in) = self.completed {
-			acknowledge(scope, self.job_id).await?;
-			if !cancelling && let Some(request) = self.request {
-				scope
-					.close_external_agent_sign_in(request, signed_in)
-					.await?;
+			acknowledge(runner, self.job_id).await?;
+			let mut scope = repository.begin(snapshot).await?;
+			let outcome = async {
+				let Some((loaded, current_cancelling)) =
+					authorize_scope(&mut *scope, expected.id, snapshot.run_id).await?
+				else {
+					return Ok(());
+				};
+				let mut operation = loaded.operation;
+				if !state_matches(&operation, expected, current_cancelling, cancelling) {
+					return Ok(());
+				}
+				let before = operation.state.clone();
+				if !cancelling && let Some(request) = self.request {
+					scope
+						.close_external_agent_sign_in(request, signed_in)
+						.await?;
+				}
+				finish(&mut operation, signed_in, cancelling, true);
+				persist(&mut *scope, &operation, &before).await
 			}
-			finish(operation, signed_in, cancelling, true);
-			return Ok(());
+			.await;
+			return scope.finish(outcome).await;
 		}
-		let declined = if !cancelling && let Some(request) = self.request {
-			scope.external_agent_sign_in_declined(request).await?
-		} else {
-			false
-		};
 		let path = format!("{JOBS_PATH}/{}", self.job_id);
 		let observed = if cancelling || declined {
-			scope
+			runner
 				.request("POST", &format!("{path}/cancel"), None)
 				.await?
 		} else if self.submitted {
-			scope.request("GET", &path, None).await?
+			runner.request("GET", &path, None).await?
 		} else {
 			// The original reply and Run history were committed before the
 			// sign-in job was prepared. Repeating either call is idempotent.
-			acknowledge(scope, operation.id).await?;
-			let body = json!({"operation_id":self.job_id,"profile_id":operation.input["profile_id"],
-				"job":{"harness":operation.input["job"]["harness"], "timeout_seconds":SIGN_IN_SECONDS + 90,
+			acknowledge(runner, expected.id).await?;
+			let body = json!({"operation_id":self.job_id,"profile_id":expected.input["profile_id"],
+				"job":{"harness":expected.input["job"]["harness"], "timeout_seconds":SIGN_IN_SECONDS + 90,
 					"request":{"operation":"authenticate"}}});
-			scope.request("POST", JOBS_PATH, Some(body)).await?
+			runner.request("POST", JOBS_PATH, Some(&body)).await?
 		};
 		let observed = verify_observation(self.job_id, observed)?;
 		self.submitted = true;
@@ -79,18 +97,18 @@ impl Login {
 						.is_some_and(|reply| reply.status == "authenticated"),
 			);
 		}
-		if matches!(observed.state, State::Absent) {
-			finish(operation, false, cancelling, false);
-			return Ok(());
-		}
-		if !cancelling && self.request.is_none() && matches!(observed.state, State::Dispatching) {
-			let harness_raw = operation.input["job"]["harness"]
+		let mut open_sign_in_harness = None;
+		if !cancelling
+			&& !matches!(observed.state, State::Absent)
+			&& self.request.is_none()
+			&& matches!(observed.state, State::Dispatching)
+		{
+			let harness_raw = expected.input["job"]["harness"]
 				.as_str()
 				.ok_or_else(|| Error::Invalid("invalid External Agent selection".into()))?;
-			let harness: Harness =
-				serde_json::from_value(operation.input["job"]["harness"].clone())
-					.map_err(|_| Error::Invalid("invalid External Agent selection".into()))?;
-			let challenge = match scope.request("GET", &format!("{path}/auth"), None).await {
+			let harness: Harness = serde_json::from_value(expected.input["job"]["harness"].clone())
+				.map_err(|_| Error::Invalid("invalid External Agent selection".into()))?;
+			let challenge = match runner.request("GET", &format!("{path}/auth"), None).await {
 				Ok(value) => Some(value),
 				Err(Error::NotFound(_)) => None,
 				Err(error) => return Err(error),
@@ -100,14 +118,37 @@ impl Login {
 					Error::Invalid("invalid External Agent sign-in challenge".into())
 				})?;
 				validate_challenge(harness, &parsed)?;
+				open_sign_in_harness = Some(harness_raw.to_owned());
+			}
+		}
+
+		let mut scope = repository.begin(snapshot).await?;
+		let outcome = async {
+			let Some((loaded, current_cancelling)) =
+				authorize_scope(&mut *scope, expected.id, snapshot.run_id).await?
+			else {
+				return Ok(());
+			};
+			let mut operation = loaded.operation;
+			if !state_matches(&operation, expected, current_cancelling, cancelling) {
+				return Ok(());
+			}
+			let before = operation.state.clone();
+			if matches!(observed.state, State::Absent) {
+				finish(&mut operation, false, cancelling, false);
+				return persist(&mut *scope, &operation, &before).await;
+			}
+			if let Some(harness_raw) = &open_sign_in_harness {
 				let request = scope
 					.open_external_agent_sign_in(operation.id, self.job_id, harness_raw)
 					.await?;
 				self.request = Some(request);
 			}
+			operation.result["login"] = serde_json::to_value(&self)?;
+			persist(&mut *scope, &operation, &before).await
 		}
-		operation.result["login"] = serde_json::to_value(self)?;
-		Ok(())
+		.await;
+		scope.finish(outcome).await
 	}
 }
 

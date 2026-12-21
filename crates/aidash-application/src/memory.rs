@@ -185,6 +185,7 @@ impl Engine<'_> {
 		self.validate()?;
 		scope.authorize(bank, self.provider, "memory.write").await?;
 		scope.current(bank, evidence).await?;
+		scope.leave().await?;
 		let extracted = self
 			.extract(
 				text,
@@ -193,6 +194,7 @@ impl Engine<'_> {
 				&mut Budget::new(&self.policy.bounds),
 			)
 			.await?;
+		scope.reenter().await?;
 		let dropped = extracted.dropped.len();
 		let ids: Vec<_> = (0..extracted.facts.len())
 			.map(|index| operation_unit(operation_id, index))
@@ -299,9 +301,12 @@ impl Engine<'_> {
 	) -> Result<Learned> {
 		scope.authorize(bank, self.provider, permission).await?;
 		scope.current(bank, evidence).await?;
+		scope.leave().await?;
 		let extracted = self
 			.extract(text, evidence, mode, &mut Budget::new(&self.policy.bounds))
 			.await?;
+		scope.reenter().await?;
+		// Proposal rechecks every source against the rows as they are now.
 		if !extracted.causal.is_empty() {
 			return Err(Error::Invalid(
 				"automatic extraction cannot bind causal links to unadmitted batch identities"
@@ -394,6 +399,7 @@ impl Engine<'_> {
 				allowance: budget.allowance()?,
 			});
 		}
+		scope.leave().await?;
 		let selection = self
 			.models
 			.consolidate(
@@ -404,6 +410,7 @@ impl Engine<'_> {
 				budget.allowance()?,
 			)
 			.await?;
+		scope.reenter().await?;
 		budget.charge()?;
 		let selected = consolidation::select(
 			&mandatory,
@@ -423,22 +430,6 @@ impl Engine<'_> {
 			units,
 			allowance: budget.allowance()?,
 		})
-	}
-
-	pub async fn maintain_consolidated(
-		&self,
-		scope: &mut dyn MemoryScope,
-		mutation: &Mutation,
-		sources: &Consolidated,
-	) -> Result<Vec<Unit>> {
-		self.maintain_with_allowance(
-			scope,
-			mutation,
-			Kind::Observation,
-			&sources.units,
-			sources.allowance,
-		)
-		.await
 	}
 
 	/// Maintenance admits no new Run knowledge and cannot rewrite its source units.
@@ -466,16 +457,7 @@ impl Engine<'_> {
 		sources: &[Unit],
 		allowance: Allowance,
 	) -> Result<Vec<Unit>> {
-		self.validate()?;
-		if !kind.derived()
-			|| sources.is_empty()
-			|| sources.len() > self.policy.bounds.max_candidates
-			|| sources
-				.iter()
-				.any(|unit| !unit.visible() || unit.bank != mutation.bank)
-			|| mutation.changes.len() != 1
-			|| matches!(mutation.changes[0], Change::Delete { .. })
-		{
+		if mutation.changes.len() != 1 || matches!(mutation.changes[0], Change::Delete { .. }) {
 			return Err(Error::Invalid("invalid derived memory maintenance".into()));
 		}
 		let mental_model = match &mutation.changes[0] {
@@ -484,6 +466,71 @@ impl Engine<'_> {
 			}
 			Change::Delete { .. } => unreachable!(),
 		};
+		let content = self
+			.derive_checked(
+				scope,
+				&mutation.bank,
+				kind,
+				mental_model,
+				sources,
+				allowance,
+			)
+			.await?;
+		let mut publication = mutation.clone();
+		match &mut publication.changes[0] {
+			Change::Add {
+				content: target, ..
+			}
+			| Change::Correct {
+				content: target, ..
+			} => *target = content,
+			Change::Delete { .. } => unreachable!("checked above"),
+		}
+		self.mutate(scope, &publication).await
+	}
+
+	/// Derive the Observation of consolidated sources. It returns with the
+	/// scope back in the database, so the caller decides whether to add,
+	/// correct or skip the Observation against the rows as they are after the
+	/// model call (ADR 0224), then publishes it with [`Self::mutate`].
+	pub async fn derive_observation(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		sources: &Consolidated,
+	) -> Result<Content> {
+		self.derive_checked(
+			scope,
+			bank,
+			Kind::Observation,
+			None,
+			&sources.units,
+			sources.allowance,
+		)
+		.await
+	}
+
+	/// Check the sources, ask the derivation model outside the database and
+	/// verify that the answer invents no support.
+	async fn derive_checked(
+		&self,
+		scope: &mut dyn MemoryScope,
+		bank: &Bank,
+		kind: Kind,
+		mental_model: Option<&MentalModel>,
+		sources: &[Unit],
+		allowance: Allowance,
+	) -> Result<Content> {
+		self.validate()?;
+		if !kind.derived()
+			|| sources.is_empty()
+			|| sources.len() > self.policy.bounds.max_candidates
+			|| sources
+				.iter()
+				.any(|unit| !unit.visible() || unit.bank != *bank)
+		{
+			return Err(Error::Invalid("invalid derived memory maintenance".into()));
+		}
 		if (kind == Kind::MentalModel) != mental_model.is_some() {
 			return Err(Error::Invalid(
 				"mental model maintenance requires its recurring question".into(),
@@ -491,10 +538,11 @@ impl Engine<'_> {
 		}
 		let evidence: Vec<_> = sources.iter().map(Unit::evidence).collect();
 		scope
-			.authorize(&mutation.bank, self.provider, "memory.derive")
+			.authorize(bank, self.provider, "memory.derive")
 			.await?;
-		scope.current(&mutation.bank, &evidence).await?;
+		scope.current(bank, &evidence).await?;
 		let mut budget = Budget(allowance);
+		scope.leave().await?;
 		let result = self
 			.models
 			.derive(
@@ -506,6 +554,7 @@ impl Engine<'_> {
 				budget.allowance()?,
 			)
 			.await?;
+		scope.reenter().await?;
 		budget.charge()?;
 		let mut content = result.output;
 		content.validate(&self.policy.bounds)?;
@@ -525,17 +574,7 @@ impl Engine<'_> {
 		{
 			content.verification = Verification::Recorded;
 		}
-		let mut publication = mutation.clone();
-		match &mut publication.changes[0] {
-			Change::Add {
-				content: target, ..
-			}
-			| Change::Correct {
-				content: target, ..
-			} => *target = content,
-			Change::Delete { .. } => unreachable!("checked above"),
-		}
-		self.mutate(scope, &publication).await
+		Ok(content)
 	}
 
 	pub async fn recall(
@@ -886,10 +925,20 @@ impl Engine<'_> {
 		} else {
 			Allowance { calls: 0 }
 		};
+		// A model reranker is a provider call: leave the database around it
+		// (ADR 0224). Delivery below rechecks what the candidates were read
+		// from. A local reranker calls nothing and stays.
+		if uses_model {
+			scope.leave().await?;
+		}
 		let ranked = self
 			.models
 			.rerank(&self.policy.reranker, &query.text, &candidates, allowance)
-			.await?;
+			.await;
+		if uses_model {
+			scope.reenter().await?;
+		}
+		let ranked = ranked?;
 		if uses_model {
 			budget.charge()?;
 		} else if ranked.usage.tokens != 0 || ranked.usage.cost_micros != 0 {
@@ -1040,16 +1089,22 @@ impl Engine<'_> {
 		loop {
 			let evidence: Vec<_> = context.iter().map(Unit::evidence).collect();
 			scope.current(bank, &evidence).await?;
+			let model = self.models.resolve_model(&self.policy.reflection)?;
+			let allowance = budget.allowance()?;
+			// The answer is checked against current memory after the call.
+			scope.leave().await?;
 			let output = self
 				.models
 				.reflect(
-					&self.models.resolve_model(&self.policy.reflection)?,
+					&model,
 					&query.text,
 					&context,
 					&self.policy.bounds,
-					budget.allowance()?,
+					allowance,
 				)
-				.await?;
+				.await;
+			scope.reenter().await?;
+			let output = output?;
 			budget.charge()?;
 			match output.output {
 				ReflectStep::Answer { reflection } => {

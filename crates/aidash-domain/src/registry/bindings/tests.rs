@@ -236,15 +236,20 @@ fn memory_mutate_keeps_an_explicit_pin_on_each_earlier_schema() {
 	}
 }
 
-/// Saved 1.0.0 pins that resolve as 1.1.0 because that version only adds inputs.
+/// Saved pins that resolve to a later version: `workspace_wait` and
+/// `human_request` 1.1.0 only add inputs, and the Skill tools move as the set
+/// that selects a pinned Skill by `skill_id` (#1844).
 fn with_current_versions(mut bindings: Vec<NormalizedBinding>) -> Vec<NormalizedBinding> {
 	for item in &mut bindings {
-		if matches!(
-			item.binding.target.id.as_str(),
-			"aidash.workspace_wait" | "aidash.human_request"
-		) {
-			item.binding.target.version = "1.1.0".into();
+		item.binding.target.version = match item.binding.target.id.as_str() {
+			"aidash.workspace_wait"
+			| "aidash.human_request"
+			| "aidash.skill_list"
+			| "aidash.skill_load" => "1.1.0",
+			"aidash.skill_read" => "1.2.0",
+			_ => continue,
 		}
+		.into();
 	}
 	bindings
 }
@@ -1021,4 +1026,64 @@ fn preinstalled_memory_exclusions_survive_the_legacy_to_deferred_transition() {
 		assert!(disabled("aidash.memory_recall", &tenant));
 		assert!(!disabled("aidash.memory_mutate", &tenant));
 	}
+}
+
+#[test]
+fn the_digest_skill_tools_resolve_together_as_the_set_that_selects_by_skill_id() {
+	// #1844: Agents saved with the Skill tools that took a digest move to the
+	// set that selects by skill_id; a new definition cannot mix the two sets.
+	let node = "aidash://node-a";
+	let skill_tools = |bindings: &[NormalizedBinding]| {
+		bindings
+			.iter()
+			.filter(|item| item.binding.target.id.starts_with("aidash.skill_"))
+			.map(|item| item.binding.target.version.clone())
+			.collect::<Vec<_>>()
+	};
+	assert_eq!(
+		skill_tools(&agent().normalize(node).unwrap()),
+		["1.1.0", "1.1.0", "1.2.0"]
+	);
+	for (skill_read, explicit) in [("1.0.0", false), ("1.1.0", false), ("1.1.0", true)] {
+		let mut config = agent();
+		if explicit {
+			for (tool, version) in [
+				("skill_list", "1.0.0"),
+				("skill_load", "1.0.0"),
+				("skill_read", skill_read),
+			] {
+				config.bindings.push(Binding::tool(QualifiedRef {
+					version: version.into(),
+					..QualifiedRef::builtin(node, tool)
+				}));
+			}
+		}
+		let mut saved = config.normalize_mode(node, 0, false).unwrap();
+		for item in &mut saved {
+			item.binding.target.version = match item.binding.target.id.as_str() {
+				"aidash.skill_list" | "aidash.skill_load" => "1.0.0",
+				"aidash.skill_read" => skill_read,
+				_ => continue,
+			}
+			.into();
+		}
+		let mut entry: Entry = serde_json::from_value(json!({"id":"agent","version":"1.0.0","kind":"agent","name":{"en":"Agent"},"description":{"en":"Agent"},"config":config})).unwrap();
+		entry.binding_normalization = Some(AgentNormalization {
+			schema_version: BINDING_SCHEMA,
+			registry_deployment: node.into(),
+			bindings: saved,
+		});
+		assert_eq!(
+			skill_tools(&entry.normalized_bindings(node).unwrap()),
+			["1.1.0", "1.1.0", "1.2.0"],
+			"skill_read {skill_read}, explicit {explicit}"
+		);
+	}
+	let mut mixed = agent();
+	mixed.bindings.push(Binding::tool(QualifiedRef {
+		version: "1.0.0".into(),
+		..QualifiedRef::builtin(node, "skill_read")
+	}));
+	let error = mixed.normalize(node).unwrap_err();
+	assert!(error.to_string().contains("SKILL_TOOLS_MIXED"), "{error}");
 }

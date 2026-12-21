@@ -249,16 +249,20 @@ def node(binary, environment, log_path):
                     child.wait(timeout=10)
 
 
-def settings_directory(private, cache_salt):
+def fixture_settings(private):
     settings = private / "settings"
     settings.mkdir(mode=0o700)
+    cache_salt = secrets.token_hex(32)
     template = (ROOT / "server/settings/base.example.toml").read_text().replace(
         "allowed_hosts = []", 'allowed_hosts = ["127.0.0.1", "localhost"]')
+    template = template.replace("[core]", '[core]\nsecret_key = "${FIXED_TASK_CORE_SECRET}"\nbase_dir = '
+                                + json.dumps(str(ROOT / "server")), 1)
     template += f'\n[cache_salt]\ncurrent = 1\n\n[[cache_salt.keys]]\nversion = 1\nsecret = "{cache_salt}"\n'
     (settings / "base.toml").write_text(template)
     (settings / "base.toml").chmod(0o600)
     (settings / "local.toml").write_text("")
-    return settings
+    return {"REINHARDT_ENV": "local", "REINHARDT_SETTINGS_DIR": str(settings),
+            "FIXED_TASK_CORE_SECRET": secrets.token_hex(32)}
 
 
 def fixture_ledger_endpoint(fixture_endpoint, override):
@@ -279,7 +283,7 @@ def fixture_ledger_endpoint(fixture_endpoint, override):
     return override
 
 
-def local_usage_reader_for(database_url, container=None):
+def local_usage_reader_for(database_url, container=None, diagnostics_binary=None):
     """Read only the specified Run from a loopback PostgreSQL bench using psql."""
     parsed = urllib.parse.urlsplit(database_url)
     if (parsed.scheme not in ("postgres", "postgresql") or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
@@ -309,12 +313,26 @@ def local_usage_reader_for(database_url, container=None):
         names = [*connection, "PGOPTIONS"]
         command = ["docker", "exec", "-i", *[part for name in names for part in ("-e", name)], container, *command]
 
+    # A binary from the instrumented revision emits the authorized Query
+    # statement. Legacy controls without that table keep their original read.
+    diagnostic_query = None
+    placeholder = str(uuid.UUID(int=0))
+    if diagnostics_binary:
+        document = json.loads(checked([str(Path(diagnostics_binary).resolve(strict=True)),
+                                      "diagnostics", "evaluation"], cwd=ROOT / "server",
+                                     env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))
+        diagnostic_query = document["inference_usage_for_run"]
+        if diagnostic_query.count(placeholder) != 1:
+            raise ValueError("invalid Run diagnostic template")
+
     def read(run_id):
         run_id = str(uuid.UUID(run_id))
         query = ("SELECT row_to_json(u) FROM (SELECT attempt_id, run_id, created_at, purpose, outcome, "
                  "input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, "
                  "estimated_tokens, cost_nanocredits FROM inference_usage "
                  f"WHERE run_id = '{run_id}'::uuid ORDER BY created_at, attempt_id) u;\n")
+        if diagnostic_query:
+            query = diagnostic_query.replace(placeholder, run_id) + ";\n"
         env = {"PATH": os.environ.get("PATH", ""), **connection,
                "PGOPTIONS": "-c default_transaction_read_only=on -c statement_timeout=30000"}
         try:
@@ -328,28 +346,74 @@ def local_usage_reader_for(database_url, container=None):
     return read
 
 
-def usage_reader_for(postgres, database, query):
-    """Read one Run's Usage Records from the disposable database.
+def fixture_usage_by_run(postgres, database, query, memory_query=None):
+    """Group disposable Usage Records by Run and charge each extraction once."""
+    statements = query + ";\n"
+    if memory_query:
+        # Use one snapshot. The Memory attempt identifies sources, never
+        # another charge. The matching Inference Usage owns all counts.
+        statements = ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+                      + statements + memory_query + ";\nCOMMIT;\n")
 
-    The query selects every record of this invocation's own database, so it
-    needs no SQL parameter; the Run is selected here by its identifier.
-    """
+    try:
+        output = checked(["docker", "exec", "-i", postgres, "psql", "-U", "aidash",
+                          "-d", database, "-qtA", "-v", "ON_ERROR_STOP=1"], input=statements,
+                         timeout=USAGE_READ_TIMEOUT)
+    except subprocess.CalledProcessError as error:
+        # The message lands in runs[].error: keep the exit status and a redacted stderr tail only.
+        tail = " | ".join((error.stderr or "").strip().splitlines()[-3:])
+        raise RuntimeError("usage record read failed (exit "
+                           f"{error.returncode}): {evaluation.redact_secrets(tail)[:300]}") from None
+    except subprocess.TimeoutExpired:
+        # A stalled Docker or PostgreSQL must not hold the worker forever; the Run records the failure.
+        raise RuntimeError(f"usage record read timed out after {USAGE_READ_TIMEOUT}s") from None
+    rows = [json.loads(line) for line in output.splitlines() if line.strip()]
+    sources = {row["attempt_id"]: row["source_run_ids"] for row in rows if "source_run_ids" in row}
+    records = {}
+    for row in rows:
+        if "source_run_ids" in row:
+            continue
+        owner = row["run_id"]
+        if owner is None and row["purpose"] == "auxiliary" and memory_query:
+            owners = sources.get(row["attempt_id"])
+            if not isinstance(owners, list) or not owners or not owners[0]:
+                raise ValueError("missing Memory source for a fixture attempt")
+            if len(owners) != 1:
+                raise ValueError("shared Memory work requires campaign-level accounting")
+            owner = owners[0]
+            row = dict(row, source_run_ids=owners)
+        if owner is not None:
+            records.setdefault(owner, []).append(row)
+    return records
+
+
+def usage_reader_for(postgres, database, query, memory_query=None):
     def read(run_id):
-        try:
-            output = checked(["docker", "exec", "-i", postgres, "psql", "-U", "aidash",
-                              "-d", database, "-tA", "-v", "ON_ERROR_STOP=1"], input=query + ";\n",
-                             timeout=USAGE_READ_TIMEOUT)
-        except subprocess.CalledProcessError as error:
-            # The message lands in runs[].error: keep the exit status and a redacted stderr tail only.
-            tail = " | ".join((error.stderr or "").strip().splitlines()[-3:])
-            raise RuntimeError("usage record read failed (exit "
-                               f"{error.returncode}): {evaluation.redact_secrets(tail)[:300]}") from None
-        except subprocess.TimeoutExpired:
-            # A stalled Docker or PostgreSQL must not hold the worker forever; the Run records the failure.
-            raise RuntimeError(f"usage record read timed out after {USAGE_READ_TIMEOUT}s") from None
-        records = (json.loads(line) for line in output.splitlines() if line.strip())
-        return [record for record in records if record["run_id"] == run_id]
+        return fixture_usage_by_run(postgres, database, query, memory_query).get(run_id, [])
     return read
+
+
+def settle_fixture_usage(runs, postgres, diagnostics):
+    """Include late Memory calls while preserving per-Run compaction observations."""
+    if not runs:
+        return
+    by_run = fixture_usage_by_run(postgres, "aidash_evaluation", diagnostics["inference_usage"],
+                                  diagnostics.get("memory_model_attempts"))
+    updates = []
+    for run in runs:
+        if not run.get("run_id"):
+            continue
+        previous = {row["attempt_id"]: row for row in run["usage"]["records"]}
+        records = by_run.get(run["run_id"], [])
+        if previous.keys() - {row["attempt_id"] for row in records}:
+            raise ValueError("final fixture Usage snapshot lost an attempt")
+        for row in records:
+            prior = previous.get(row["attempt_id"], {})
+            if "after_compaction" in prior:
+                row["after_compaction"] = prior["after_compaction"]
+        updates.append((run, evaluation.summarize_usage(records)))
+    for run, usage in updates:
+        run["usage"] = usage
 
 
 def memory_matrix_deterministic(api, experiment, corpus, memory_corpus, model_refs, fixture_url, skip_rust,
@@ -565,6 +629,17 @@ def deterministic(args):
         return run_deterministic(args, Path(directory))
 
 
+def fixture_cache_routes(enabled, prefix, planned_runs, *, original=False):
+    """Enable the opt-in rendering only for the fixture models of this disposable Node."""
+    if not enabled:
+        return []
+    if any(p["agent_fields"].get("projection_version") != "native" for p in planned_runs):
+        raise ValueError("cache fixture profiles require only Native arms")
+    features = evaluation.cache_features(evaluation.CACHE_ORIGINAL if original else evaluation.CACHE_CANDIDATE)
+    return [{"model": {"id": f"{prefix}-model-{name}", "version": "1.0.0"}, "features": features}
+            for name in sorted({p["model"] for p in planned_runs})]
+
+
 def run_deterministic(args, binary_directory):
     evaluator = evaluation.pin_evaluator()
     corpus = evaluation.load_corpus(args.corpus)
@@ -584,10 +659,13 @@ def run_deterministic(args, binary_directory):
         planned["corpus"] = corpus
     checked(["docker", "info", "--format", "{{.ServerVersion}}"])
     binary = pin_binary(Path(args.binary).resolve(strict=True) if args.binary else build_manage(), binary_directory)
-    query = json.loads(checked([str(binary), "diagnostics", "evaluation"], cwd=ROOT / "server",
-                               env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))["inference_usage"]
+    diagnostics = json.loads(checked([str(binary), "diagnostics", "evaluation"], cwd=ROOT / "server",
+                                     env={"PATH": os.environ["PATH"], "TOKIO_WORKER_THREADS": "2"}))
     tag = secrets.token_hex(6)
     prefix = "fte" + tag[:6]
+    original = getattr(args, "native_cache_original", False)
+    cache_routes = fixture_cache_routes(original or getattr(args, "native_cache_candidate", False),
+                                        prefix, planned_runs, original=original)
     output = Path(args.output) if args.output else DEFAULT_OUTPUT / f"deterministic-{tag}.json"
     try:
         reservation = evaluation.reserve_exclusive(output)
@@ -596,7 +674,7 @@ def run_deterministic(args, binary_directory):
         return 2
     # Recorded after the reservation, so an --output inside the checkout is part of the recorded
     # state; source_drift() later compares the checkout and executable with it.
-    source = evaluation.source_identity(binary)
+    source = evaluation.source_identity(binary, server_revision=getattr(args, "server_revision", None))
     log_directory = DEFAULT_OUTPUT / f"logs-{tag}"
     model_ids = runner.fixture_model_ids(corpus, prefix)
     runs, variants, availability, error = [], [], evaluation.feature_availability(corpus, args.comparison, live_only), None
@@ -627,8 +705,7 @@ def run_deterministic(args, binary_directory):
             environment = {key: value for key, value in os.environ.items()
                            if not key.startswith(("AIDASH_", "REINHARDT_"))}
             environment.update({
-                "REINHARDT_ENV": "local",
-                "REINHARDT_SETTINGS_DIR": str(settings_directory(private, secrets.token_hex(32))),
+                **fixture_settings(private),
                 # Servers log in as the role row-level security binds; setup below as the owner.
                 "DATABASE_URL": f"postgres://aidash_server@127.0.0.1:"
                                 f"{published_port(postgres, 5432)}/aidash_evaluation?sslmode=verify-full",
@@ -645,6 +722,8 @@ def run_deterministic(args, binary_directory):
                 # The loopback model and embedding fixture is a Keyless endpoint.
                 "AIDASH_KEYLESS_PRIVATE_ORIGINS": fixture_url,
                 "NO_PROXY": "127.0.0.1,localhost", "no_proxy": "127.0.0.1,localhost"})
+            if cache_routes:
+                environment["AIDASH_NATIVE_CACHE_ROLLOUT"] = json.dumps(cache_routes, sort_keys=True)
             # Native memory needs its independent recovery ledger, initialized once after the
             # schema exists and before any bank is created (docs/memory-recovery.md).
             recovery = private / "memory-recovery"
@@ -655,6 +734,9 @@ def run_deterministic(args, binary_directory):
                 for command in (["migrate"], ["memory-recovery", "init-if-missing", "--directory", str(recovery)]):
                     subprocess.run([str(binary), *command], cwd=ROOT, env=owner, stdout=setup, stderr=setup,
                                    check=True, timeout=300)
+            # Shut down the Node before the last Usage snapshot, keeping its
+            # disposable PostgreSQL alive until every attempt is accounted for.
+            stack.callback(settle_fixture_usage, runs, postgres, diagnostics)
             child = stack.enter_context(node(binary, environment, log_directory / "server.log"))
 
             def healthy():
@@ -690,12 +772,12 @@ def run_deterministic(args, binary_directory):
                                         model_id=model_ids[name])
             variants, registration_errors = runner.register_variants(
                 experiment, corpus, planned_runs, model_refs, fixture_url,
-                remove_all_defaults=corpus["version"] != "fixed-task-corpus-v1")
+                remove_all_defaults=corpus["version"] != "fixed-task-corpus-v1", keyless=True)
             availability = evaluation.feature_availability(corpus, args.comparison, live_only | registration_errors)
             if registration_errors and not args.allow_unavailable_arms:
                 # An arm the corpus marks available was rejected: a harness regression, not an absent feature.
                 error = unavailable_arms_error(registration_errors)
-            usage = usage_reader_for(postgres, "aidash_evaluation", query)
+            usage = usage_reader_for(postgres, "aidash_evaluation", diagnostics["inference_usage"])
             # Runs are independent (own Thread, Task and fixture probe state), so up to
             # --parallel of them share the Node's worker slots. Results keep plan order.
             jobs = [(repeat, planned) for planned, repeat in evaluation.execution_schedule(
@@ -716,7 +798,8 @@ def run_deterministic(args, binary_directory):
                         raise Cancelled()
                 try:
                     runner.run_task(api, experiment, planned, repeat, planned["agent_ref"], fixture, usage,
-                                    args.run_timeout, sleep=sleep, approve_fixture_tools=True, observation=observation)
+                                    args.run_timeout, sleep=sleep, approve_fixture_tools=True, observation=observation,
+                                    fixture_step_limit=planned["task"].get("max_steps", corpus["max_steps"]))
                 except Cancelled:
                     pass  # run_task has cancelled the Run and marked it interrupted.
                 result = evaluation.run_result(corpus, planned, repeat, observation, "deterministic", True)
@@ -737,7 +820,10 @@ def run_deterministic(args, binary_directory):
         error = (error + "; " if error else "") + f"{type(failure).__name__}: {failure}"
     finally:
         if server is not None:
-            server.shutdown()
+            try:
+                server.shutdown()
+            finally:
+                server.server_close()
     if signal.getsignal(signal.SIGTERM) in (raise_terminated_deterministic, terminate):
         # Nothing owned is left to clean up; let no further SIGTERM interrupt writing the manifest.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -752,6 +838,11 @@ def run_deterministic(args, binary_directory):
                "provider_credential": None, "disclosure_approval": None,
                "builtin_policy": "historical-defaults/1" if corpus["version"] == "fixed-task-corpus-v1"
                                  else "minimal-task-support/1"}
+    if cache_routes:
+        profile = evaluation.CACHE_ORIGINAL if original else evaluation.CACHE_CANDIDATE
+        harness["native_cache_fixture"] = profile
+        if error is None and any(not evaluation.candidate_observed(run["usage"]["records"], profile) for run in runs):
+            error = f"a scheduled fixture Run lacks Native V5 usage and cache evidence for {profile}"
     limits = {"run_timeout_seconds": args.run_timeout, "wall_seconds": max(1.0, time.monotonic() - started),
               "max_output_tokens": max(spec["max_output_tokens"] for spec in corpus["models"].values()),
               "spend_ceiling_nanocredits": None}
@@ -931,9 +1022,10 @@ def live(args, read_json=None, transport=None, clock=time.monotonic, sleep=time.
                                        runner.binding_guard(args.tenant, credential["provider"],
                                                             (binding["provider_credential_id"], binding["revision"]), subject),
                                        execution_seed=args.execution_seed,
-                                       usage_reader=local_usage_reader_for(args.usage_database_url, getattr(args, "usage_psql_container", None)) if getattr(args, "usage_database_url", None) else None,
+                                       usage_reader=local_usage_reader_for(args.usage_database_url, getattr(args, "usage_psql_container", None), getattr(args, "usage_diagnostics_binary", None)) if getattr(args, "usage_database_url", None) else None,
                                        auxiliary=auxiliary, approve_fixture_tools=fixture_endpoint is not None,
-                                       side_effect_reader=(lambda run_id: runner.read_fixture_ledger(ledger_endpoint, run_id))
+                                       side_effect_reader=(lambda run_id: runner.read_fixture_ledger(
+                                           ledger_endpoint, run_id, include_reads=True))
                                        if ledger_endpoint is not None else None)
     except (KeyboardInterrupt, Terminated) as stop:
         stopped = stop
@@ -1047,6 +1139,13 @@ def main(argv=None):
     deterministic_command.add_argument("--parallel", type=int, default=4,
                                        help="concurrent Runs; the Node has four worker slots")
     deterministic_command.add_argument("--binary", help="prebuilt manage executable; default builds this worktree")
+    deterministic_command.add_argument("--server-revision",
+                                       help="full Git revision used to build --binary, separate from the evaluator checkout")
+    cache = deterministic_command.add_mutually_exclusive_group()
+    cache.add_argument("--native-cache-candidate", action="store_true",
+                       help="pin Native V5 with ordinary image replay to the selected local fixtures")
+    cache.add_argument("--native-cache-original", action="store_true",
+                       help="pin the original Native V5 pilot for a matched comparison")
     deterministic_command.add_argument("--skip-memory", action="store_true",
                                        help="report every memory scenario as not-run (for narrowed task runs)")
     deterministic_command.add_argument("--skip-rust-evidence", action="store_true",
@@ -1059,6 +1158,7 @@ def main(argv=None):
     usage_url = live_command.add_mutually_exclusive_group()
     usage_url.add_argument("--usage-database-url", help="local bench PostgreSQL URL for read-only Run usage (requires psql); do not use production")
     usage_url.add_argument("--usage-database-url-env", help="environment variable holding the local bench URL (keeps credentials out of command arguments)")
+    live_command.add_argument("--usage-diagnostics-binary", help="instrumented aidash binary emitting the prompt-free Run usage query")
     live_command.add_argument("--usage-psql-container", help="use psql inside this local container with the specified certificate files and matching published port")
     live_command.add_argument("--tenant", required=True)
     live_command.add_argument("--token-env", default="AIDASH_EVALUATION_TOKEN", help="Variable containing a Host Access token for a Deployment Administrator")
@@ -1105,6 +1205,9 @@ def main(argv=None):
         parser.error("--run-timeout must be a finite number of seconds, at least 1")
     if args.command == "deterministic" and (not math.isfinite(args.evidence_timeout) or args.evidence_timeout <= 0):
         parser.error("--evidence-timeout must be a positive, finite number of seconds")
+    if args.command == "deterministic" and args.server_revision is not None:
+        if not args.binary or not re.fullmatch(r"[0-9a-f]{40}", args.server_revision):
+            parser.error("deterministic --server-revision requires --binary and its full Git commit")
     try:
         # Both tiers unwind on SIGTERM, so Runs are cancelled and the manifest is written.
         if args.command == "deterministic":

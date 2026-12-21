@@ -107,6 +107,7 @@ struct State {
 	start_memory: Option<Value>,
 	start_memory_error: Option<fn() -> Error>,
 	extra_context_sources: Vec<(ContextSourcePhase, String, Value)>,
+	external_services: Vec<ExternalServiceLine>,
 	conversation_memory: bool,
 	source_receipts: bool,
 	source_volatility: Option<context::source::Volatility>,
@@ -115,6 +116,7 @@ struct State {
 	memory_value: Mutex<Value>,
 	semantic_failure: Mutex<Option<(bool, aidash_domain::semantic::Failure)>>,
 	requests: Mutex<Vec<ModelRequest>>,
+	summary_folds: Mutex<Vec<u64>>,
 	workspace_events: Mutex<Vec<ThreadEvent>>,
 	/// The Task Plan activity the store reports for a Conductor Run.
 	held_work_revision: Mutex<Option<u64>>,
@@ -1369,6 +1371,10 @@ impl ExecutionAuthority for Backend {
 
 #[async_trait]
 impl ExecutionEnvironment for Backend {
+	async fn external_services(&self, _run: &Run) -> Result<Vec<ExternalServiceLine>> {
+		Ok(self.0.external_services.clone())
+	}
+
 	async fn run_start_memory(&self, run: &Run, _task: &Task) -> Result<Option<StartMemory>> {
 		if let Some(error) = self.0.start_memory_error {
 			return Err(error());
@@ -1760,6 +1766,9 @@ impl ModelProvider for Backend {
 			});
 		}
 		if request.response_format.is_some() {
+			if let Some(probe) = progress.cache_probe() {
+				self.0.summary_folds.lock().unwrap().push(probe.compactions);
+			}
 			request.ensure_fits(1_000_000).unwrap();
 			assert!(request.tools.is_empty());
 			self.record("summarizer.infer");
@@ -1917,6 +1926,7 @@ fn fixture() -> Fixture {
 		start_memory: None,
 		start_memory_error: None,
 		extra_context_sources: vec![],
+		external_services: vec![],
 		conversation_memory: false,
 		source_receipts: false,
 		source_volatility: None,
@@ -1925,6 +1935,7 @@ fn fixture() -> Fixture {
 		memory_value: Mutex::new(json!({"fact":"observed"})),
 		semantic_failure: Mutex::new(None),
 		requests: Mutex::new(vec![]),
+		summary_folds: Mutex::new(vec![]),
 		workspace_events: Mutex::new(vec![]),
 		held_work_revision: Mutex::new(None),
 		plan_activity: Mutex::new(None),
@@ -2729,12 +2740,29 @@ async fn interrupted_attempt_becomes_unknown_when_the_run_dispatches_again(mut f
 		.store(false, Ordering::SeqCst);
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
+	// The first advance only commits model.completed. The next activation
+	// accepts the pending answer and writes exactly one Model Turn.
+	assert_eq!(fixture.run.phase(), RunPhase::ToolCall);
+	let accepted_epoch = fixture.run.state.tool().unwrap().response_epoch;
+	advance_sources(&mut fixture).await.unwrap();
 	// Assert
 	let usage = fixture.backend.0.usage.lock().unwrap();
 	assert_eq!(usage.len(), 2);
 	assert_ne!(usage[0].0.attempt, usage[1].0.attempt);
 	assert_eq!(usage[0].1, Some(UsageOutcome::Unknown));
 	assert!(matches!(usage[1].1, Some(UsageOutcome::Completed(_))));
+	assert_eq!(usage[0].0.cache_identity, usage[1].0.cache_identity);
+	let answers = fixture
+		.run
+		.context
+		.history
+		.iter()
+		.filter_map(|entry| match &entry.event {
+			ContextEvent::Assistant { epoch, text, .. } => Some((*epoch, text.as_str())),
+			_ => None,
+		})
+		.collect::<Vec<_>>();
+	assert_eq!(answers, [(accepted_epoch, "Completed task")]);
 }
 #[rstest]
 #[case::before_provider(true, false)]

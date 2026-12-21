@@ -1,6 +1,6 @@
 //! Closing Extraction over the Run's retained and still authorized Journal.
 use super::{super::external_memory, *};
-use aidash_application::ports::memory::Allowance;
+use aidash_application::ports::memory::{Allowance, MemoryScope};
 use aidash_domain::{
 	Run,
 	context::{ContextEvent, HistoryEntry},
@@ -106,6 +106,27 @@ pub(super) async fn eligible(lease: &mut Lease<'_>, run: &Run) -> Result<Vec<Cit
 		.collect())
 }
 
+async fn run_record(lease: &mut Lease<'_>, run: Uuid) -> Result<Run> {
+	crate::database::query_as(
+		&Query::select()
+			.column(ColumnRef::Asterisk)
+			.from(Alias::new("task_executions"))
+			.and_where(Expr::col("id").eq(Expr::value(run)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_one(&mut **lease.tx())
+	.await
+}
+
+/// Whether the Run is still the terminal revision the job was scheduled for,
+/// in the job's bank.
+fn unchanged(record: &Run, revision: i64, bank: &Bank) -> bool {
+	terminal(record)
+		&& record.revision == revision
+		&& record.thread_id == bank.thread
+		&& record.home_node == bank.home
+}
+
 pub(super) async fn learn(
 	scope: &mut super::super::memory_scope::Scope<'_, '_>,
 	bank: &Bank,
@@ -114,20 +135,8 @@ pub(super) async fn learn(
 	revision: i64,
 	ranges: &[Citation],
 ) -> Result<Episode> {
-	let record: Run = crate::database::query_as(
-		&Query::select()
-			.column(ColumnRef::Asterisk)
-			.from(Alias::new("task_executions"))
-			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.to_string(PostgresQueryBuilder),
-	)
-	.fetch_one(&mut **scope.lease.tx())
-	.await?;
-	if !terminal(&record)
-		|| record.revision != revision
-		|| record.thread_id != bank.thread
-		|| record.home_node != bank.home
-	{
+	let record = run_record(scope.lease, run).await?;
+	if !unchanged(&record, revision, bank) {
 		return Err(Error::Forbidden);
 	}
 	let access = scope.lease.access().ok_or(Error::Forbidden)?;
@@ -199,6 +208,7 @@ pub(super) async fn learn(
 					.await?,
 			);
 		}
+		scope.leave().await?;
 		let work = group
 			.iter()
 			.zip(models)
@@ -233,6 +243,18 @@ pub(super) async fn learn(
 			})
 			.collect();
 		let partial = merge_parallel(work).await?;
+		scope.reenter().await?;
+		if !unchanged(&run_record(scope.lease, run).await?, revision, bank) {
+			return Err(Error::Conflict(
+				"closing Run changed during the model call".into(),
+			));
+		}
+		crate::apps::execution::models::context_journal::RunContextJournal::require_events(
+			&mut **scope.lease.tx(),
+			run,
+			LockType::Share,
+		)
+		.await?;
 		merged.merge(partial.facts, partial.incomplete);
 	}
 	if scope.models.shadow_units() {
