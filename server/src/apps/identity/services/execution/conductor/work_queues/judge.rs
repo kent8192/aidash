@@ -117,10 +117,21 @@ pub(crate) enum RecordedOutcome {
 	ContextOverflow,
 }
 
+/// One durable physical provider attempt recorded in `inference_usage` +
+/// `model_calls` for a fenced Judge generation (index 0 for the initial call,
+/// index 1 for a parse retry).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct DurableJudgeAttempt {
+	pub attempt_index: u8,
+	pub attempt_id: Uuid,
+	pub outcome: String,
+	pub request_digest: String,
+}
+
 /// A `Started` Judge generation whose lease expired without a durable result
 /// receipt. Automatic re-dispatch is forbidden so the provider is never called
 /// or debited twice; operator recovery binds the exact local Card, queue, item,
-/// attempt, generation, and durable attempt proof.
+/// attempt, generation, and latest durable physical attempt proof.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct UnknownJudgeDispatch {
 	pub card_id: Uuid,
@@ -129,9 +140,14 @@ pub(crate) struct UnknownJudgeDispatch {
 	pub item_task_id: Uuid,
 	pub attempt: u32,
 	pub generation: u64,
+	/// Latest physical attempt ID for this generation (parse-retry attempt 1
+	/// when present, otherwise attempt 0).
 	pub attempt_id: Uuid,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub request_digest: Option<String>,
+	/// All durable physical attempts recorded for this generation in order.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub attempts: Vec<DurableJudgeAttempt>,
 	pub lease_expired_at: chrono::DateTime<Utc>,
 	pub held: bool,
 }
@@ -1098,7 +1114,8 @@ async fn reconcile_expired_started_judge(
 
 		pass.selected.insert((queue_name.clone(), item_id.clone()));
 		let generation = candidate.exec.judge_generation;
-		let attempt_id = judge_attempt_identity(&candidate, 0).1;
+		let durable = durable_judge_attempts(&mut **access.tx, &candidate, creator_run_id).await?;
+		let attempt_id = latest_judge_attempt_id(&candidate, &durable);
 		let reason = format!(
 			"Judge generation {generation} (attempt {attempt_id}) was dispatched without a recorded receipt before its lease expired; automatic re-dispatch is blocked to prevent duplicate provider calls or debits. Reconcile the outcome or explicitly authorize a fresh attempt."
 		);
@@ -1176,17 +1193,20 @@ async fn resolve_creator_run_id(
 	Ok(state.runtime.conductor)
 }
 
-/// Verify that the durable `inference_usage` + `model_calls` ledger holds the
-/// exact Goal Judge dispatch for `candidate`'s first physical attempt and
-/// return its persisted `request_digest` as trusted proof.
-async fn durable_judge_attempt_digest(
+/// Discover all durable physical Goal Judge attempts (initial attempt 0 and
+/// any parse-retry attempt 1) recorded in `inference_usage` + `model_calls`
+/// for `candidate`'s fenced generation, ordered by `attempt_index`.
+async fn durable_judge_attempts(
 	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
 	candidate: &JudgeCandidate,
 	creator_run_id: Uuid,
-) -> Result<Option<String>> {
-	let (replay_id, attempt_id, _) = judge_attempt_identity(candidate, 0);
-	native::query_scalar(
+) -> Result<Vec<DurableJudgeAttempt>> {
+	let (replay_id, attempt_0, _) = judge_attempt_identity(candidate, 0);
+	let (_, attempt_1, _) = judge_attempt_identity(candidate, 1);
+	let rows = native::query(
 		&Query::select()
+			.column((Alias::new("iu"), Alias::new("attempt_id")))
+			.column((Alias::new("iu"), Alias::new("outcome")))
 			.column((Alias::new("mc"), Alias::new("request_digest")))
 			.from_as(Alias::new("inference_usage"), Alias::new("iu"))
 			.join(
@@ -1200,15 +1220,37 @@ async fn durable_judge_attempt_digest(
 					.and(Expr::col(("mc", "tenant")).equals(("iu", "tenant"))),
 			)
 			.and_where(Expr::col(("iu", "tenant")).eq(Expr::value(candidate.tenant.clone())))
-			.and_where(Expr::col(("iu", "attempt_id")).eq(Expr::value(attempt_id)))
+			.and_where(
+				Expr::col(("iu", "attempt_id"))
+					.is_in([Expr::value(attempt_0), Expr::value(attempt_1)]),
+			)
 			.and_where(Expr::col(("iu", "purpose")).eq(Expr::value("auxiliary")))
 			.and_where(Expr::col(("mc", "purpose")).eq(Expr::value(Purpose::GoalJudge.as_str())))
 			.and_where(Expr::col(("mc", "run_id")).eq(Expr::value(creator_run_id)))
 			.and_where(Expr::col(("mc", "retry_key")).eq(Expr::value(replay_id)))
 			.to_string(PostgresQueryBuilder),
 	)
-	.scalar_optional(tx)
-	.await
+	.fetch_all(tx)
+	.await?;
+	let mut attempts = Vec::with_capacity(rows.len());
+	for row in rows {
+		let attempt_id: Uuid = row.try_get("attempt_id")?;
+		let attempt_index = if attempt_id == attempt_0 { 0 } else { 1 };
+		attempts.push(DurableJudgeAttempt {
+			attempt_index,
+			attempt_id,
+			outcome: row.try_get("outcome")?,
+			request_digest: row.try_get("request_digest")?,
+		});
+	}
+	attempts.sort_by_key(|a| a.attempt_index);
+	Ok(attempts)
+}
+
+fn latest_judge_attempt_id(candidate: &JudgeCandidate, durable: &[DurableJudgeAttempt]) -> Uuid {
+	durable
+		.last()
+		.map_or_else(|| judge_attempt_identity(candidate, 0).1, |a| a.attempt_id)
 }
 
 /// Discover every expired `Started` Judge generation on `root_thread_id` and
@@ -1314,8 +1356,10 @@ pub(crate) async fn unknown_judge_dispatches_for_card(
 			if candidate.dispatch(&mut **access.tx).await? != Some(Dispatch::Started) {
 				continue;
 			}
-			let request_digest =
-				durable_judge_attempt_digest(&mut **access.tx, &candidate, creator_run_id).await?;
+			let attempts =
+				durable_judge_attempts(&mut **access.tx, &candidate, creator_run_id).await?;
+			let attempt_id = latest_judge_attempt_id(&candidate, &attempts);
+			let request_digest = attempts.last().map(|a| a.request_digest.clone());
 			unknown.push(UnknownJudgeDispatch {
 				card_id,
 				queue_name: queue_name.clone(),
@@ -1323,8 +1367,9 @@ pub(crate) async fn unknown_judge_dispatches_for_card(
 				item_task_id,
 				attempt: candidate.attempt,
 				generation: exec.judge_generation,
-				attempt_id: judge_attempt_identity(&candidate, 0).1,
+				attempt_id,
 				request_digest,
+				attempts,
 				lease_expired_at: deadline,
 				held: exec.phase == ItemPhase::JudgmentHold,
 			});
@@ -1429,13 +1474,6 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 			"The Work Queue item is already terminal.".into(),
 		));
 	};
-	let expected_attempt_id = judge_attempt_identity(&candidate, 0).1;
-	if expected_attempt_id != target.attempt_id {
-		return Err(Error::Conflict(format!(
-			"Judge attempt ID {} does not match active generation {} on Card {}.",
-			target.attempt_id, target.generation, target.card_id
-		)));
-	}
 	if candidate.dispatch(&mut **access.tx).await? != Some(Dispatch::Started) {
 		return Err(Error::Conflict(
 			"Judge generation was not durably dispatched.".into(),
@@ -1455,6 +1493,15 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 			"Judge generation already has a recorded receipt.".into(),
 		));
 	}
+	let durable_attempts =
+		durable_judge_attempts(&mut **access.tx, &candidate, creator_run_id).await?;
+	let active_attempt_id = latest_judge_attempt_id(&candidate, &durable_attempts);
+	if active_attempt_id != target.attempt_id {
+		return Err(Error::Conflict(format!(
+			"Judge attempt ID {} does not match latest physical attempt {} for generation {} on Card {}.",
+			target.attempt_id, active_attempt_id, target.generation, target.card_id
+		)));
+	}
 	let actor = access.identity.subject.clone();
 	match resolution {
 		UnknownJudgeResolution::Reconcile {
@@ -1470,11 +1517,15 @@ pub(crate) async fn resolve_unknown_judge_dispatch(
 					"Reconciliation requires both --request-digest and --evidence-ref.".into(),
 				));
 			}
-			let durable_digest =
-				durable_judge_attempt_digest(&mut **access.tx, &candidate, creator_run_id).await?;
-			if durable_digest.as_deref() != Some(request_digest) {
+			let Some(latest) = durable_attempts.last() else {
 				return Err(Error::Conflict(
-					"Durable model_calls/inference_usage proof does not match this Judge attempt."
+					"No durable model_calls/inference_usage proof exists for this Judge attempt."
+						.into(),
+				));
+			};
+			if latest.attempt_id != target.attempt_id || latest.request_digest != request_digest {
+				return Err(Error::Conflict(
+					"Durable model_calls/inference_usage proof does not match the latest physical Judge attempt."
 						.into(),
 				));
 			}

@@ -1333,3 +1333,350 @@ async fn authorized_fresh_attempt_releases_unknown_judge_hold_without_clearing_f
 	assert!(fresh.dispatch(&mut *check).await.unwrap().is_none());
 	check.rollback().await.unwrap();
 }
+
+struct ParseRetryStub(AtomicUsize);
+#[async_trait::async_trait]
+impl aidash_application::ports::ModelProvider for ParseRetryStub {
+	async fn infer(
+		&self,
+		_: ModelRequest,
+		_: &dyn aidash_application::ports::InferenceProgressSink,
+	) -> aidash_application::Result<aidash_domain::provider::ModelResponse> {
+		let call = self.0.fetch_add(1, Ordering::SeqCst);
+		let mut reply = if call == 0 {
+			model_text_response("not valid json from first physical attempt")
+		} else {
+			model_text_response(r#"{"verdict":"met","reason":"Verified on parse retry."}"#)
+		};
+		reply.reported.cost = Some(aidash_domain::provider::usage::ProviderCost {
+			nanocredits: 17,
+			upstream_nanocredits: None,
+		});
+		Ok(reply)
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn parse_retry_unknown_receipt_reconciles_only_second_attempt_proof_after_restart(
+	#[future] database: DatabaseFixture,
+) {
+	let database = database.await;
+	let goal = "Verify the page.";
+	let JudgePair {
+		fed,
+		scope,
+		card: card_a,
+		creator: creator_a,
+		mut access,
+		mut saved,
+		..
+	} = judge_pair(&database, Some(goal)).await;
+	let identity = access.identity.clone();
+	insert_conductor_stint(access.tx.native_mut(), creator_a).await;
+	let candidate_a =
+		reserve_first_judge_candidate(card_a, creator_a, &mut access, &mut saved).await;
+	access.finish(Ok(())).await.unwrap();
+	insert_active_subnode(&fed.store, &scope, card_a, creator_a).await;
+
+	let acme = aidash_domain::tenancy::TenantName::new("acme").unwrap();
+	let agent = fed.registry.get(&acme, "worker", "1.0.0").await.unwrap();
+	let (card_b, creator_b, _, candidate_b) =
+		seed_sibling_card_ready_for_judgment(&fed, &scope, &identity, &agent, goal).await;
+
+	let operator_token = crate::authorization::Authorization {
+		pool: fed.store.pool.clone(),
+	}
+	.issue_credential("acme", "alice", 3600, "deployment_administrator")
+	.await
+	.unwrap()
+	.token;
+
+	// Fail final result receipt inserts while allowing dispatch fences and
+	// attempt 0's unreadable response accounting to commit, so card_a persists
+	// both attempt 0 and parse-retry attempt 1 with no final JudgeReceipt.
+	let owner_pool = database.owner_connection.clone().into_postgres().unwrap();
+	sqlx::raw_sql(
+		r#"
+		CREATE FUNCTION fail_parse_retry_receipt() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+		BEGIN
+			IF NEW.call_key LIKE 'wq-judge-result:%' AND NEW.call_key NOT LIKE '%:dispatch' AND NEW.call_key NOT LIKE '%:unknown-hold' THEN
+				RAISE EXCEPTION 'simulated process stop after parse retry dispatch' USING ERRCODE = 'P0001';
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER fail_parse_retry_receipt
+			BEFORE INSERT ON subnode_operation_receipts
+			FOR EACH ROW EXECUTE FUNCTION fail_parse_retry_receipt();
+		"#,
+	)
+	.execute(&owner_pool)
+	.await
+	.unwrap();
+
+	let snap_a = evidence::collect(&fed, &scope, &candidate_a, false)
+		.await
+		.unwrap();
+	let snap_b = evidence::collect(&fed, &scope, &candidate_b, false)
+		.await
+		.unwrap();
+	let stub_a = Arc::new(ParseRetryStub(AtomicUsize::new(0)));
+	let stub_b = Arc::new(Stub(AtomicUsize::new(0)));
+	assert!(
+		run_item_goal_judge(&fed, &scope, &candidate_a, goal, &snap_a, false, &|_| {
+			Ok(stub_a.clone())
+		})
+		.await
+		.is_err()
+	);
+	assert_eq!(
+		stub_a.0.load(Ordering::SeqCst),
+		2,
+		"card_a must have executed attempt 0 (unreadable) and parse-retry attempt 1"
+	);
+	assert!(
+		run_item_goal_judge(&fed, &scope, &candidate_b, goal, &snap_b, false, &|_| {
+			Ok(stub_b.clone())
+		})
+		.await
+		.is_err()
+	);
+	assert_eq!(stub_b.0.load(Ordering::SeqCst), 1);
+
+	let spend_before_restart: i64 = {
+		let mut tx = fed.store.pool.begin(&scope).await.unwrap();
+		let rows: Vec<i64> = native::query_scalar(
+			&Query::select()
+				.column(Alias::new("spent_nanocredits"))
+				.from(Alias::new("budget_spend"))
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_all(&mut *tx)
+		.await
+		.unwrap();
+		tx.rollback().await.unwrap();
+		rows.into_iter().sum()
+	};
+
+	sqlx::raw_sql(
+		"DROP TRIGGER fail_parse_retry_receipt ON subnode_operation_receipts; DROP FUNCTION fail_parse_retry_receipt();",
+	)
+	.execute(&owner_pool)
+	.await
+	.unwrap();
+	let restarted = judge_test_federation(fed.store.clone());
+	let expired_now = Utc::now() + chrono::Duration::minutes(6);
+	assert!(
+		advance_under_lock_at(
+			&restarted,
+			&scope,
+			card_a,
+			creator_a,
+			true,
+			&mut SettlementPass::default(),
+			expired_now,
+		)
+		.await
+		.unwrap()
+		.is_none()
+	);
+	assert!(
+		advance_under_lock_at(
+			&restarted,
+			&scope,
+			card_b,
+			creator_b,
+			true,
+			&mut SettlementPass::default(),
+			expired_now,
+		)
+		.await
+		.unwrap()
+		.is_none()
+	);
+
+	// Discovery must expose BOTH physical attempts on card_a and point its
+	// active attempt_id at parse-retry attempt 1 (not stale attempt 0).
+	let card_a_str = card_a.to_string();
+	let card_b_str = card_b.to_string();
+	let listed = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"list",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_a_str,
+			"--card",
+			&card_b_str,
+		],
+		expired_now,
+	)
+	.await
+	.unwrap();
+	let entries = listed["unknown_dispatches"].as_array().unwrap();
+	assert_eq!(entries.len(), 2);
+	let entry_a = entries
+		.iter()
+		.find(|e| e["card_id"] == json!(card_a))
+		.expect("card_a discovered");
+	let attempts_a = entry_a["attempts"].as_array().unwrap();
+	assert_eq!(attempts_a.len(), 2);
+	assert_eq!(attempts_a[0]["attempt_index"], json!(0));
+	assert_eq!(attempts_a[1]["attempt_index"], json!(1));
+	let attempt_0_id = judge_attempt_identity(&candidate_a, 0).1;
+	let attempt_1_id = judge_attempt_identity(&candidate_a, 1).1;
+	assert_ne!(attempt_0_id, attempt_1_id);
+	assert_eq!(attempts_a[0]["attempt_id"], json!(attempt_0_id));
+	assert_eq!(attempts_a[1]["attempt_id"], json!(attempt_1_id));
+	assert_eq!(entry_a["attempt_id"], json!(attempt_1_id));
+	let digest_1 = attempts_a[1]["request_digest"].as_str().unwrap().to_owned();
+	let gen_a = entry_a["generation"].as_u64().unwrap().to_string();
+
+	// Attempting to reconcile with attempt 0's ID must be refused because
+	// parse-retry attempt 1 is the unresolved physical attempt.
+	let attempt_0_str = attempt_0_id.to_string();
+	let stale_attempt_err = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"resolve",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_a_str,
+			"--queue",
+			"pages",
+			"--item",
+			"p1",
+			"--attempt",
+			"1",
+			"--generation",
+			&gen_a,
+			"--attempt-id",
+			&attempt_0_str,
+			"--action",
+			"reconcile",
+			"--request-digest",
+			&digest_1,
+			"--evidence-ref",
+			"provider-req-attempt-0",
+			"--fingerprint",
+			&snap_a.fingerprint,
+			"--verdict",
+			"met",
+			"--reason",
+			"Attempt 0 evidence cannot clear attempt 1.",
+		],
+		expired_now,
+	)
+	.await
+	.unwrap_err();
+	assert!(
+		matches!(stale_attempt_err, Error::Conflict(_)),
+		"{stale_attempt_err:?}"
+	);
+
+	// Reconciling with attempt 1's proof succeeds and settles card_a once with
+	// no extra provider call or debit, leaving sibling card_b unchanged.
+	let attempt_1_str = attempt_1_id.to_string();
+	let resolved = run_recovery_cli(
+		&restarted.store,
+		&[
+			"judge-dispatch-recovery",
+			"resolve",
+			"--token",
+			&operator_token,
+			"--card",
+			&card_a_str,
+			"--queue",
+			"pages",
+			"--item",
+			"p1",
+			"--attempt",
+			"1",
+			"--generation",
+			&gen_a,
+			"--attempt-id",
+			&attempt_1_str,
+			"--action",
+			"reconcile",
+			"--request-digest",
+			&digest_1,
+			"--evidence-ref",
+			"provider-req-attempt-1",
+			"--fingerprint",
+			&snap_a.fingerprint,
+			"--verdict",
+			"met",
+			"--reason",
+			"Reconciled from parse-retry attempt 1.",
+		],
+		expired_now,
+	)
+	.await
+	.unwrap();
+	assert_eq!(resolved["resolved"], json!(true));
+	assert_eq!(resolved["attempt_id"], json!(attempt_1_id));
+
+	let replay_a = advance_under_lock_at(
+		&restarted,
+		&scope,
+		card_a,
+		creator_a,
+		false,
+		&mut SettlementPass::default(),
+		expired_now,
+	)
+	.await
+	.unwrap()
+	.expect("reconciled parse-retry generation must replay");
+	let outcome_a = judge_item(&restarted, &scope, &replay_a, false).await;
+	assert!(matches!(outcome_a, Ok((Decision::Verdict(_), _))));
+	settle_candidate(&restarted, &scope, &replay_a, outcome_a, false)
+		.await
+		.unwrap();
+
+	assert_eq!(
+		stub_a.0.load(Ordering::SeqCst),
+		2,
+		"no extra provider call may occur during parse-retry reconciliation"
+	);
+	assert_eq!(stub_b.0.load(Ordering::SeqCst), 1);
+
+	let mut verify_tx = restarted.store.pool.begin(&scope).await.unwrap();
+	let spend_after: Vec<i64> = native::query_scalar(
+		&Query::select()
+			.column(Alias::new("spent_nanocredits"))
+			.from(Alias::new("budget_spend"))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_all(&mut *verify_tx)
+	.await
+	.unwrap();
+	assert_eq!(
+		spend_after.into_iter().sum::<i64>(),
+		spend_before_restart,
+		"no extra debit may occur during reconciliation"
+	);
+	let state_a = super::super::super::super::journal::read(&mut *verify_tx, card_a)
+		.await
+		.unwrap()
+		.unwrap();
+	assert!(
+		state_a.runtime.queues["pages"].state.items["p1"]
+			.status
+			.is_terminal()
+	);
+	let state_b = super::super::super::super::journal::read(&mut *verify_tx, card_b)
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(
+		state_b.runtime.queues["pages"].executions["p1"].phase,
+		ItemPhase::JudgmentHold
+	);
+	assert!(state_b.runtime.queues["pages"].state.items["p1"].judgment_hold);
+	verify_tx.rollback().await.unwrap();
+}
