@@ -173,6 +173,7 @@ fn parse_sort_specs(sort: Option<Vec<SortSpecInput>>) -> async_graphql::Result<V
 }
 
 fn parse_aidash_params(
+	ctx: &Context<'_>,
 	node: Option<String>,
 	filter: Option<Json<Value>>,
 	sort: Option<Vec<SortSpecInput>>,
@@ -180,6 +181,8 @@ fn parse_aidash_params(
 	offset: Option<i32>,
 ) -> async_graphql::Result<AidashQueryParams> {
 	Ok(AidashQueryParams {
+		include_total: ctx.look_ahead().field("total").exists(),
+		include_items: ctx.look_ahead().field("items").exists(),
 		node,
 		filter: parse_filter(filter)?,
 		sort: parse_sort_specs(sort)?,
@@ -1395,7 +1398,7 @@ impl QueryRoot {
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashTaskPageObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_tasks(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
 			.map_err(map_app_error)?;
@@ -1412,7 +1415,7 @@ impl QueryRoot {
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashRunPageObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_runs(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
 			.map_err(map_app_error)?;
@@ -1431,11 +1434,21 @@ impl QueryRoot {
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashDriveObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
-		let value =
-			aidash_data::list_drive(&gql.federation, &gql.identity, &gql.scope, &params, version)
-				.await
-				.map_err(map_app_error)?;
+		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+		let value = aidash_data::list_drive(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			&params,
+			version,
+			aidash_data::DriveSelection {
+				files: ctx.look_ahead().field("files").exists(),
+				versions: ctx.look_ahead().field("versions").exists(),
+				total: ctx.look_ahead().field("total").exists(),
+			},
+		)
+		.await
+		.map_err(map_app_error)?;
 		Ok(AidashDriveObject::from(value))
 	}
 
@@ -1449,10 +1462,16 @@ impl QueryRoot {
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashPeopleObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
-		let value = aidash_data::list_people(&gql.federation, &gql.identity, &gql.scope, &params)
-			.await
-			.map_err(map_app_error)?;
+		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
+		let value = aidash_data::list_people(
+			&gql.federation,
+			&gql.identity,
+			&gql.scope,
+			&params,
+			ctx.look_ahead().field("agents").exists(),
+		)
+		.await
+		.map_err(map_app_error)?;
 		Ok(AidashPeopleObject::from(value))
 	}
 
@@ -1469,7 +1488,7 @@ impl QueryRoot {
 		firing_offset: Option<i32>,
 	) -> async_graphql::Result<AidashDutyPageObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_duties(
 			&gql.federation,
 			&gql.identity,
@@ -1493,7 +1512,7 @@ impl QueryRoot {
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashDecisionPageObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_decisions(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
 			.map_err(map_app_error)?;
@@ -1510,7 +1529,7 @@ impl QueryRoot {
 		offset: Option<i32>,
 	) -> async_graphql::Result<AidashSpendPageObject> {
 		let gql = ctx.data::<GraphqlContext>()?;
-		let params = parse_aidash_params(node, filter, sort, limit, offset)?;
+		let params = parse_aidash_params(ctx, node, filter, sort, limit, offset)?;
 		let page = aidash_data::list_spend(&gql.federation, &gql.identity, &gql.scope, &params)
 			.await
 			.map_err(map_app_error)?;
@@ -1529,6 +1548,10 @@ impl QueryRoot {
 			&gql.scope,
 			node.as_deref(),
 			gql.request_locale.as_deref(),
+			aidash_data::SettingsSelection {
+				viewer: ctx.look_ahead().field("viewer").exists(),
+				budgets: ctx.look_ahead().field("budgets").exists(),
+			},
 		)
 		.await
 		.map_err(map_app_error)?;

@@ -748,6 +748,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 
 	let (_thread_alpha, run_alpha) = env.seed_run(tenant, &alpha, &alice).await;
 	let (_thread_beta, run_beta) = env.seed_run(tenant, &beta, &alice).await;
+	let (_, filtered_run) = env.seed_run(tenant, &beta, &bob).await;
 	let (drive_id, _drive_ver_id, drive_entry_id) = seed_drive_file(
 		&env,
 		tenant,
@@ -802,7 +803,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	// V3: Read recorded in `app_run_reads`.
 	let app_reads = env
 		.count(&format!(
-			"SELECT count(*) FROM app_run_reads WHERE run_id = '{}' AND node = '{alpha}' AND kind = 'tasks'",
+			"SELECT count(*) FROM app_run_reads WHERE run_id = '{}' AND node = '{alpha}' AND kind = 'tasks' AND source='\"node\"'",
 			run_beta.id
 		))
 		.await;
@@ -820,6 +821,11 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	.bind(drive_id).execute(env.driver()).await.unwrap();
 	sqlx::query("INSERT INTO drive_entries (id,tenant,drive_id,path,digest,size,media_type,added_in_version,indexed)
 		SELECT gen_random_uuid(),tenant,drive_id,'z-'||lpad(n::text,3,'0'),digest,size,media_type,n,false FROM drive_entries CROSS JOIN generate_series(2,201) n WHERE id=$1")
+	.bind(drive_entry_id).execute(env.driver()).await.unwrap();
+	// An administrator sees this extra private file. It was never part
+	// of Bob's aggregate and must not invalidate it when Alice reads his Run.
+	sqlx::query("INSERT INTO drive_entries (id,tenant,drive_id,path,digest,size,media_type,added_in_version,indexed)
+		SELECT gen_random_uuid(),tenant,drive_id,'private/alice/extra.txt',digest,size,media_type,1,false FROM drive_entries WHERE id=$1")
 	.bind(drive_entry_id).execute(env.driver()).await.unwrap();
 	// This producer contributes to total without appearing on either page.
 	sqlx::query("UPDATE drive_versions SET run_id=$1 WHERE drive_id=$2 AND version=50")
@@ -851,6 +857,33 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			assert_eq!(env.count(&query).await, offset + 1);
 		}
 	}
+
+	let filtered_token = scope_token::mint(
+		&env.federation,
+		&AppTokenClaims {
+			tenant: tenant.into(),
+			subject: "bob".into(),
+			caller_kind: AppCallerKind::ScriptRun,
+			app_version_id: None,
+			placement: None,
+			placement_settings: json!({}),
+			declared_effects: all_aidash_effects(),
+			run_id: Some(filtered_run.id),
+			run_task_id: Some(filtered_run.task_id),
+			duty_id: None,
+			script_tool_version: Some("tool@1".into()),
+			exp: future_exp(),
+		},
+	)
+	.unwrap();
+	let (_, filtered)=graphql_token(&env,&filtered_token,
+		r#"query($n:String!, $f:JSON!){drive(node:$n,filter:$f){files{path} total}}"#,
+		json!({"n":beta,"f":{"condition":{"field":"path","op":"exact","value_type":"text","value":"secret.txt"}}})).await;
+	assert_eq!(
+		filtered["data"]["drive"],
+		json!({"files":[{"path":"secret.txt"}],"total":1}),
+		"{filtered}"
+	);
 
 	// Before revocation, `bob` sees `run_beta`'s output.
 	let before = env
@@ -891,6 +924,14 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			.all(|r| r["id"] != run_beta.id.to_string()),
 		"{reduced}"
 	);
+	assert!(
+		reduced["data"]["runs"]["items"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|r| r["id"] == filtered_run.id.to_string()),
+		"{reduced}"
+	);
 	sqlx::query("DELETE FROM app_run_reads WHERE id=$1")
 		.bind(dependency)
 		.execute(env.driver())
@@ -912,7 +953,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 		)
 		.await;
 	assert!(after["errors"].is_null(), "{after}");
-	assert_eq!(after["data"]["tasks"]["total"], 1);
+	assert_eq!(after["data"]["tasks"]["total"], 2);
 	let after_items = after["data"]["runs"]["items"].as_array().unwrap();
 	assert!(
 		after_items
@@ -982,7 +1023,7 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	.await;
 	assert_eq!(status, 200);
 	assert!(response["errors"].is_null(), "{response}");
-	assert_eq!(response["data"]["tasks"]["total"], 2, "{response}");
+	assert_eq!(response["data"]["tasks"]["total"], 3, "{response}");
 	let total_run_reads = env
 		.count(&format!(
 			"SELECT count(*) FROM app_run_reads WHERE run_id = '{}'",
@@ -1490,5 +1531,190 @@ async fn budget_and_decision_reads_require_current_eligibility_even_with_node_re
 				"{response}"
 			);
 		}
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn filtered_tasks_journal_only_the_returned_task(#[from(database)] database: DatabaseFuture) {
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let (_, included) = env.seed_run(tenant, &node, &alice).await;
+	let (_, omitted) = env.seed_run(tenant, &node, &alice).await;
+	let (_, consumer) = env.seed_run(tenant, &node, &alice).await;
+	let token = script_run_token(&env, &alice, &consumer);
+	let (_, result) = graphql_token(
+		&env, &token,
+		"query($filter: JSON!) { tasks(filter: $filter) { total items { id } } }",
+		json!({"filter":{"condition":{"field":"id", "op":"exact","value_type":"text","value":included.task_id}}}),
+	).await;
+	assert_eq!(
+		result["data"]["tasks"],
+		json!({"total":1,"items":[{"id":included.task_id}]}),
+		"{result}"
+	);
+	let journal: Vec<Uuid> = sqlx::query_scalar(
+		"SELECT resource_id FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='task'",
+	)
+	.bind(consumer.id)
+	.fetch_all(env.driver())
+	.await
+	.unwrap();
+	assert_eq!(journal, [included.task_id]);
+
+	// The same policy change should affect the consumer only for a delivered Task.
+	for (task, expected) in [(omitted.task_id, true), (included.task_id, false)] {
+		let mut policy = two_node_policy(tenant, None);
+		policy["policies"].as_array_mut().unwrap().push(
+			json!({"id":"deny-task","effect":"deny","subjects":{"ids":["alice"]},
+			"actions":["task.read"],"resources":{"kinds":["task"],"ids":[task]}}),
+		);
+		env.replace_policy(&auth, tenant, policy).await;
+		let runs = env
+			.graphql(&alice, "{ runs { items { id } } }", json!({}))
+			.await;
+		assert_eq!(
+			runs["data"]["runs"]["items"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|item| item["id"] == consumer.id.to_string()),
+			expected,
+			"{runs}"
+		);
+	}
+}
+
+#[rstest]
+#[tokio::test]
+async fn omitted_metadata_pages_do_not_become_resource_dependencies(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let (thread, first) = env.seed_run(tenant, &node, &alice).await;
+	let (_, second) = env.seed_run(tenant, &node, &alice).await;
+	let (_, consumer) = env.seed_run(tenant, &node, &alice).await;
+	env.seed_duty(tenant, thread, &alice, "Review", "Summarize")
+		.await;
+	seed_catalog_request(&env, &node, &alice).await;
+	sqlx::query("INSERT INTO budgets (id, tenant, scope_kind, scope_key, period, hard_limit_nanocredits, on_hard_limit, recipients, revision, created_at, created_by, updated_at) VALUES ($1, 'acme', 'tenant', '', 'monthly', 1, 'stop', '{}', 1, now(), 'alice', now())")
+		.bind(Uuid::now_v7()).execute(env.driver()).await.unwrap();
+	let token = script_run_token(&env, &alice, &consumer);
+	let (_, result) = graphql_token(&env, &token,
+		"query($filter: JSON!) {
+			runs(filter:$filter, offset:1, limit:1) { items { id } }
+			duties(offset:1) { items { id } }
+			decisions(offset:1) { items { id } }
+			spend(offset:1) { items { id } }
+			settings { nodes { name } }
+		}",json!({"filter":{"condition":{"field":"id","op":"in","value_type":"text","values":[first.id,second.id]}}})
+	).await;
+	assert!(result["errors"].is_null(), "{result}");
+	for field in ["duties", "decisions", "spend"] {
+		assert_eq!(result["data"][field], json!({"items":[]}), "{result}");
+	}
+
+	let journal: Vec<Uuid> = sqlx::query_scalar(
+		"SELECT resource_id FROM authorization_run_reads WHERE run_id=$1 AND resource_kind='run'",
+	)
+	.bind(consumer.id)
+	.fetch_all(env.driver())
+	.await
+	.unwrap();
+	assert_eq!(journal.len(), 1);
+	assert_eq!(result["data"]["runs"]["items"], json!([{"id":journal[0]}]));
+	let sources: Vec<String> =
+		sqlx::query_scalar("SELECT source FROM app_run_reads WHERE run_id=$1")
+			.bind(consumer.id)
+			.fetch_all(env.driver())
+			.await
+			.unwrap();
+	assert!(!sources.is_empty());
+	assert!(
+		sources
+			.iter()
+			.all(|source| source == r#""node""# || source.contains("\"thread\"")),
+		"{sources:?}"
+	);
+	// An explicitly requested total reveals the matching set even with
+	// an empty page. The decision itself must then remain readable.
+	let (_, count) =
+		graphql_token(&env, &token, "{ decisions(limit:0) { total } }", json!({})).await;
+	assert_eq!(count["data"]["decisions"]["total"], 1, "{count}");
+	assert_eq!(env.count(&format!("SELECT count(*) FROM app_run_reads WHERE run_id='{}' AND kind='decisions' AND source LIKE '%decision%'",consumer.id)).await,1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn off_page_thread_revocation_affects_selected_totals_only(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let (thread_a, a) = env.seed_run(tenant, &node, &alice).await;
+	let (thread_b, b) = env.seed_run(tenant, &node, &alice).await;
+	let (_, items) = env.seed_run(tenant, &node, &alice).await;
+	let (_, total) = env.seed_run(tenant, &node, &alice).await;
+	let (_, both) = env.seed_run(tenant, &node, &alice).await;
+	let variables = json!({"filter":{"condition":{"field":"id","op":"in","value_type":"text","values":[a.task_id,b.task_id]}}});
+	let mut delivered = None;
+	for (consumer, selection) in [
+		(&items, "items { id }"),
+		(&total, "total"),
+		(&both, "total items { id }"),
+	] {
+		let query =
+			format!("query($filter: JSON!) {{ tasks(filter:$filter,limit:1) {{ {selection} }} }}");
+		let (_, page) = graphql_token(
+			&env,
+			&script_run_token(&env, &alice, consumer),
+			&query,
+			variables.clone(),
+		)
+		.await;
+		assert!(page["errors"].is_null(), "{page}");
+		let result = &page["data"]["tasks"];
+		if consumer.id != items.id {
+			assert_eq!(result["total"], 2);
+		}
+		if consumer.id != total.id {
+			let task: Uuid = serde_json::from_value(result["items"][0]["id"].clone()).unwrap();
+			if let Some(first) = delivered {
+				assert_eq!(first, task);
+			}
+			delivered = Some(task);
+		}
+	}
+	let off_page = if delivered.unwrap() == a.task_id {
+		thread_b
+	} else {
+		thread_a
+	};
+	let mut policy = two_node_policy(tenant, None);
+	policy["policies"].as_array_mut().unwrap().push(json!({"id":"deny-thread","effect":"deny","subjects":{"ids":["alice"]},"actions":["thread.read"],"resources":{"kinds":["thread"],"ids":[off_page]}}));
+	env.replace_policy(&auth, tenant, policy).await;
+	let result = env
+		.graphql(&alice, "{ runs { items { id } } }", json!({}))
+		.await;
+	let visible = result["data"]["runs"]["items"].as_array().unwrap();
+	for (id, expected) in [(items.id, true), (total.id, false), (both.id, false)] {
+		assert_eq!(
+			visible.iter().any(|run| run["id"] == id.to_string()),
+			expected,
+			"{result}"
+		);
 	}
 }
