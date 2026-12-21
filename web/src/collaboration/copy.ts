@@ -67,6 +67,7 @@ export const collaborationCopy = {
         identity_status: "ID の状態",
         account_suspended: "アカウントの停止",
         delivery: "失敗の通知",
+        settle: "Card の確定待ち",
       },
       transient: {
         database: "データベース",
@@ -199,6 +200,7 @@ export const collaborationCopy = {
         identity_status: "Identity status",
         account_suspended: "Account suspension",
         delivery: "Failure delivery",
+        settle: "Settling its Card",
       },
       transient: {
         database: "Database",

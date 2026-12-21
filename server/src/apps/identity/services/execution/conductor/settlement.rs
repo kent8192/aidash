@@ -99,19 +99,23 @@ pub(crate) async fn lock_card(
 	Ok(Some(LockedCard { card, tenant, team }))
 }
 
-/// Settlement can be reached from a nested completion or cancellation
-/// with another Run already held. A busy Card is never a missing Card.
+/// Waits for the right to write the Card's team state (ADR 0222), then for
+/// the Card's Thread row, which Task triggers still lock until #1847's PR 4.
+/// Settlement can be reached with another Run already held; a cycle through
+/// that Run ends as a deadlock error, which the transaction owner retries.
 pub(super) async fn lock_card_thread(
 	tx: &mut dyn TransactionExecutor,
 	card: Uuid,
 ) -> Result<Option<String>> {
+	if !crate::apps::execution::models::CardHead::lock(tx, card).await? {
+		return Ok(None);
+	}
 	let sql = Query::select()
 		.column(Alias::new("tenant"))
 		.from("threads")
 		.and_where(Expr::col("id").eq(Expr::value(card)))
 		.and_where(Expr::col("deleted_at").is_null())
 		.lock(LockType::NoKeyUpdate)
-		.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 		.to_string(PostgresQueryBuilder);
 	crate::database::contention::row(
 		"threads",
@@ -119,6 +123,55 @@ pub(super) async fn lock_card_thread(
 		native::query_scalar(&sql).scalar_optional(tx),
 	)
 	.await
+}
+
+/// The Card whose team holds work `task`, run by `run`, so that ending the
+/// Run must settle it: the Node work or the unfinished member seat that
+/// [`ended`] looks for. Such an end goes to the Card Writer (ADR 0222).
+///
+/// Reads the team without the Card's lock. The answer only routes the end:
+/// the Card Writer and the synchronous path both settle under the lock, so a
+/// change in between is still settled correctly.
+pub(crate) async fn settling_card(
+	tx: &mut dyn TransactionExecutor,
+	task: Uuid,
+	run: Uuid,
+) -> Result<Option<Uuid>> {
+	let card: Option<Uuid> = native::query_scalar(
+		&Query::select()
+			.expr(reinhardt::query::Func::coalesce(vec![
+				Expr::col(("tasks", "node_handoff_card_id")).into(),
+				Expr::col(("threads", "card_thread_id")).into(),
+			]))
+			.from("tasks")
+			.inner_join(
+				"threads",
+				Expr::col(("threads", "id")).equals(("tasks", "thread_id")),
+			)
+			.and_where(Expr::col(("tasks", "id")).eq(Expr::value(task)))
+			.to_string(PostgresQueryBuilder),
+	)
+	.scalar_optional(&mut *tx)
+	.await?
+	.flatten();
+	let Some(card) = card else {
+		return Ok(None);
+	};
+	let Some(team) = super::journal::read(tx, card).await? else {
+		return Ok(None);
+	};
+	let runtime = &team.runtime;
+	if runtime.conductor.is_none() || runtime.stopped.is_some() {
+		return Ok(None);
+	}
+	let holds = if runtime.node_tasks.contains_key(&task) {
+		runtime.work.holds_node_work(task) && !team.state.has_unconfirmed_node_stop(task)
+	} else {
+		runtime.members.iter().any(|(seat, member)| {
+			member.task == task && member.run == Some(run) && runtime.work.unfinished(seat)
+		})
+	};
+	Ok(holds.then_some(card))
 }
 
 /// Settle the work `task` held when it ended. A successful completion with
@@ -250,7 +303,7 @@ pub(crate) async fn ended(
 	// A Node may have been dispatched after the Conductor began waiting.
 	// Its Task is then absent from the wait's original list of Tasks.
 	if wake_for_node {
-		let receiver = RunInput::queue_receiver(&mut **tx, conductor).await?;
+		let receiver = RunInput::inbox_receiver(&mut **tx, conductor).await?;
 		if !closing(&receiver)
 			&& (!receiver.is_local(store.deployment.as_str())
 				|| !goals::task(&mut **tx, receiver.task_id, false)
@@ -1190,8 +1243,8 @@ mod tests {
 		.unwrap();
 		tx.commit().await.unwrap();
 
-		// A nested completion must yield to the actual Card both before
-		// and after this owner has published an event (ADR 0215).
+		// A nested completion waits its turn for the actual Card (ADR 0222),
+		// both before and after this owner has published an event.
 		let mut holder = store.pool.begin(&scope).await.unwrap();
 		assert!(
 			lock_card(&mut *holder, peer_task.id)
@@ -1215,6 +1268,12 @@ mod tests {
 			owner.savepoint("nested_completion").await.unwrap();
 			let key = "finish-holder";
 			let completion = Completion::new(holder_task.id, key, "Done".into(), None);
+			// Bound the wait so the owner's connection stays usable.
+			native::query("SET LOCAL lock_timeout = '300ms'")
+				.execute(&mut *owner)
+				.await
+				.unwrap();
+			let started = std::time::Instant::now();
 			let error = tokio::time::timeout(
 				std::time::Duration::from_secs(5),
 				Box::pin(store.complete_in(
@@ -1229,11 +1288,12 @@ mod tests {
 				)),
 			)
 			.await
-			.expect("waited for a sibling's Card")
+			.expect("the lock timeout ends the wait")
 			.unwrap_err();
+			assert!(error.has_database_code("55P03"), "{error:?}");
 			assert!(
-				error.has_database_code("55P03") && error.is_transient_database(),
-				"{error:?}"
+				started.elapsed() >= std::time::Duration::from_millis(250),
+				"refused without waiting for the Card: {error:?}"
 			);
 			owner
 				.rollback_to_savepoint("nested_completion")

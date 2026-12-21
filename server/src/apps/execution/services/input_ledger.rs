@@ -31,6 +31,10 @@ pub(crate) fn closing(run: &crate::domain::Run) -> bool {
 		|| run.control == RunControl::Cancelled
 		|| matches!(&run.state, RunState::ToolCall(state) if state.finalizing)
 		|| run.state.failure_delivery()
+		// Its end is already decided; the Card Writer writes it (#1847).
+		|| run.causes.current_wait.as_ref().is_some_and(|wait| {
+			wait.kind == aidash_domain::run_state::WaitKind::Settle
+		})
 }
 
 pub(crate) fn require_admission(

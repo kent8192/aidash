@@ -564,9 +564,17 @@ async fn a_native_final_answer_is_a_model_turn_without_calls(mut fixture: Fixtur
 	respond(&mut fixture.run, vec![]);
 	fixture.run.state.tool_mut().unwrap().response.text = "Final answer".into();
 	fixture.run.state.tool_mut().unwrap().response_epoch = 5;
+	let mut checkpoint = fixture.run.clone();
+	checkpoint.state.tool_mut().unwrap().finalizing = true;
 	// Act
 	advance_sources(&mut fixture).await.unwrap();
 	// Assert
+	record_final_turn(&mut checkpoint).unwrap();
+	record_final_turn(&mut checkpoint).unwrap();
+	assert_eq!(
+		checkpoint.context.events().collect::<Vec<_>>(),
+		[&turn(5, "Final answer", &[])]
+	);
 	let (event, saved) = last_write(&fixture);
 	assert_eq!(event, "execution.completed");
 	assert_eq!(

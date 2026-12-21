@@ -3483,6 +3483,8 @@ connection: None,
 							run.state.tool_mut()?.finalizing = false;
 							run.context.final_completion = None;
 						}
+						// The Card Writer ends this Run; the worker no longer holds it.
+						Err(Error::Settling) => return Ok(()),
 						Err(error) => return Err(error),
 					}
 				}
@@ -3949,6 +3951,8 @@ connection: None,
 								run.context.final_completion = Some(Box::new(published));
 								failed
 							}
+							// The Card Writer ends this Run; the worker no longer holds it.
+							Err(Error::Settling) => return Ok(()),
 							Err(error) => {
 								if matches!(error, Error::Conflict(_) | Error::Domain(aidash_domain::Error::Conflict(_))) {
 									if home.task().await?.goal != judged_goal {
@@ -5236,6 +5240,19 @@ fn told_tasks(run: &Run) -> std::collections::BTreeSet<Uuid> {
 		})
 		.flatten()
 		.collect()
+}
+
+/// Replay the original response after a Card Writer reloads the worker's
+/// checkpoint. The Completion Message may include additional outcome text.
+pub fn record_final_turn(run: &mut Run) -> Result<()> {
+	if let Ok(tool) = run.state.tool()
+		&& tool.finalizing
+		&& tool.response.tool_calls.is_empty()
+	{
+		let text = tool.response.text.clone();
+		record_model_turn(run, &text, &[])?;
+	}
+	Ok(())
 }
 
 /// Open the Model Turn of a response, with the text it may keep and its

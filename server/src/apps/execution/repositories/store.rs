@@ -234,6 +234,22 @@ pub(crate) fn plugin_sessions(
 
 pub use crate::apps::execution::serializers::run_inputs::RunInput;
 
+/// Why [`Store::complete_from_worker`] returned without an ended Task.
+#[derive(Debug)]
+pub(crate) enum Settling {
+	/// Left to the Card Writer of this Card.
+	Card(Uuid),
+	Failed(Error),
+}
+
+/// Who may save a Run: the worker holding its lease, or the Card Writer
+/// ending a Run in Settle Wait (#1847).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RunFence {
+	Worker(Uuid),
+	Settle,
+}
+
 /// How a Run's message is attributed. `run` is the Run that published it on
 /// this Node, recorded on the message itself; `tracked` also records it for
 /// Run output visibility, which only scoped execution authority needs.
@@ -2502,6 +2518,51 @@ impl Store {
 		)
 		.await
 	}
+	/// A worker's own completion of the Task its local Run works on. When
+	/// the end must settle work its Card holds, the completion is left to
+	/// the Card Writer and this returns [`Error::Settling`] with the Card;
+	/// the worker no longer holds the Run (#1847, ADR 0222). Completions the
+	/// server makes for others stay synchronous through `complete_from_run`.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) async fn complete_from_worker(
+		&self,
+		scope: &TenancyScope,
+		id: Uuid,
+		run: Uuid,
+		owner: &str,
+		key: &str,
+		completion: &aidash_domain::deliverable::Completion,
+		tracked: bool,
+		abandon: &[Uuid],
+	) -> std::result::Result<(Task, aidash_domain::deliverable::Completion), Settling> {
+		enum Ending {
+			Ended(Box<(Task, aidash_domain::deliverable::Completion)>),
+			Settling(Uuid),
+		}
+		let publication = Publication::by(run, tracked);
+		let ending = crate::apps::execution::models::subnode_journal::batch::transaction!(
+			&self.pool,
+			scope,
+			async |tx| {
+				nonempty(key, "idempotency key")?;
+				if let Some(card) =
+					super::settle::defer(tx, id, run, owner, key, completion, publication, abandon)
+						.await?
+				{
+					return Ok(Ending::Settling(card));
+				}
+				self.complete_in(tx, id, owner, key, completion, publication, None, abandon)
+					.await
+					.map(|ended| Ending::Ended(Box::new(ended)))
+			},
+		)
+		.await
+		.map_err(Settling::Failed)?;
+		match ending {
+			Ending::Ended(ended) => Ok(*ended),
+			Ending::Settling(card) => Err(Settling::Card(card)),
+		}
+	}
 	// Preserve the existing fenced store contract while sharing the caller authority transaction.
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn complete_in(
@@ -3353,6 +3414,9 @@ impl Store {
 		{
 			return Err(Error::Conflict("worker lease lost".into()));
 		}
+		// Finalizing closes the Run to input. Wait for a sender that is
+		// admitting on the inbox head first, so the check sees its input (#1847).
+		crate::apps::execution::models::RunInbox::lock(&mut *tx, run.id).await?;
 		let stale: bool = {
 			let query_bind_1 = run.id;
 			let query_bind_2 = run.observed_input_seq;
@@ -3886,10 +3950,29 @@ impl Store {
 		worker: Uuid,
 		kind: &str,
 	) -> Result<(Run, Vec<aidash_domain::provider::progress::ProgressOutcome>)> {
+		self.save_run_fenced(tx, run, RunFence::Worker(worker), kind)
+			.await
+	}
+	/// [`Self::save_run_in`] under either fence. The Card Writer ends a Run
+	/// in Settle Wait, which no worker holds, through the same save so the
+	/// end has the same effects as a worker's (#1847, ADR 0222).
+	pub(crate) async fn save_run_fenced(
+		&self,
+		tx: &mut crate::database::native::Transaction,
+		run: &Run,
+		fence: RunFence,
+		kind: &str,
+	) -> Result<(Run, Vec<aidash_domain::provider::progress::ProgressOutcome>)> {
+		let worker = match fence {
+			RunFence::Worker(worker) => Some(worker),
+			RunFence::Settle => None,
+		};
 		let aidash_domain::run_state::persistence::WorkerSnapshot { pending, causes } =
 			run.worker_snapshot(kind)?;
 		let causes = serde_json::to_value(&causes)?;
 		if kind == "execution.repeat_paused" {
+			let worker = worker
+				.ok_or_else(|| Error::Invalid("only a worker pauses a repeated Run".into()))?;
 			let (sql, values) = Query::update()
 				.table(Alias::new("task_executions"))
 				.value(Alias::new("control"), "PAUSED")
@@ -3914,11 +3997,12 @@ impl Store {
 			}
 		}
 		if kind == "model.completed" {
-			// Message admission takes this same row lock. A response is durable only
-			// when every accepted input was present in its provider request.
-			// `FOR NO KEY UPDATE`: this save changes no key column, and a
-			// `FOR KEY SHARE` reader such as a memory evidence check must not
-			// block it (#1157).
+			// A response is durable only when every accepted input was present in
+			// its provider request. `FOR NO KEY UPDATE`: this save changes no key
+			// column, and a `FOR KEY SHARE` reader such as a memory evidence check
+			// must not block it (#1157). Admission locks the inbox head instead of
+			// this row (#1847), so the head is taken before the check below: a
+			// sender that is admitting commits first and the check sees its input.
 			let _: Uuid = {
 				let query_bind_1 = run.id;
 				crate::database::native::query_scalar(
@@ -3935,6 +4019,7 @@ impl Store {
 				.scalar_one(&mut **tx)
 				.await?
 			};
+			crate::apps::execution::models::RunInbox::lock(&mut **tx, run.id).await?;
 			let stale: bool = {
 				let query_bind_1 = run.id;
 				let query_bind_2 = run.included_input_seq();
@@ -3967,15 +4052,25 @@ impl Store {
 		let saved: Run = { let query_bind_1 = run.id; let query_bind_2 = worker; let query_bind_3 = run.phase(); let query_bind_4 = &safe_context; let query_bind_5 = &pending; let query_bind_6 = run.step; let query_bind_7 = &causes; let query_bind_8 = kind != "model.completed"; let query_bind_9 = run.observed_input_seq; aidash_server::database::query_as(&reinhardt::query::Query::update()
 				.table(reinhardt::query::Alias::new("task_executions")).value_expr(reinhardt::query::Alias::new("phase"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_3.as_str()).into()])).value_expr(reinhardt::query::Alias::new("context"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(serde_json::to_value(query_bind_4)?).into()])).value_expr(reinhardt::query::Alias::new("pending"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_5.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("step"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_6.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("causes"), SimpleExpr::CustomWithExpr("((?::jsonb - 'unrecorded_calls') || jsonb_strip_nulls(jsonb_build_object('unrecorded_calls', causes->'unrecorded_calls')))".to_owned(), vec![Expr::value(query_bind_7.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("revision"), reinhardt::query::Expr::cust("revision + 1")).value_expr(reinhardt::query::Alias::new("observed_input_seq"), SimpleExpr::CustomWithExpr("(?)".to_owned(), vec![Expr::value(query_bind_9.to_owned()).into()])).value_expr(reinhardt::query::Alias::new("updated_at"), reinhardt::query::Expr::cust("CURRENT_TIMESTAMP")).value_expr(reinhardt::query::Alias::new("lease_owner"), reinhardt::query::Expr::cust(if retain_lease { "lease_owner" } else { "NULL" }))
 				.and_where(Expr::col("id").eq(Expr::value(query_bind_1)))
-				.and_where(Expr::col("lease_owner").eq(Expr::value(query_bind_2)))
-				.and_where(crate::apps::execution::models::RunLease::live("task_executions"))
-				.and_where(Expr::value(query_bind_8).or(Expr::col("control").ne(Expr::value("CANCELLED"))))
+				.and_where(match query_bind_2 {
+					Some(worker) => Expr::col("lease_owner").eq(Expr::value(worker))
+						.and(crate::apps::execution::models::RunLease::live("task_executions"))
+						.and(Expr::value(query_bind_8).or(Expr::col("control").ne(Expr::value("CANCELLED")))),
+					// Settle Wait: only the Card Writer can end an unleased Run.
+					None => {
+						use reinhardt::query::IntoIden;
+						let kind = SimpleExpr::FunctionCall("jsonb_extract_path_text".into_iden(), vec![
+							Expr::col("causes").into(), Expr::value("current_wait").into(), Expr::value("kind").into(),
+						]);
+						Expr::col("lease_owner").is_null().and(kind.eq(Expr::value("settle")))
+					}
+				})
 				.returning_all()
 				.to_string(reinhardt::query::PostgresQueryBuilder))
 		.fetch_optional(&mut **tx)
 		.await? }
 		.ok_or_else(|| Error::Conflict("worker lease lost".into()))?;
-		if !retain_lease {
+		if !retain_lease && let Some(worker) = worker {
 			crate::apps::execution::models::RunLease::release(tx.as_mut(), run.id, worker).await?;
 		}
 		let mut saved = saved;
@@ -4012,7 +4107,9 @@ impl Store {
 			.await?;
 			super::outages::detach(tx.as_mut(), saved.id).await?;
 		}
-		if kind == "model.completed" {
+		if kind == "model.completed"
+			&& let Some(worker) = worker
+		{
 			super::source_delivery::accept(self, tx, &saved, worker).await?;
 		}
 		super::context_journal::append(tx, run.id, &safe_context).await?;
@@ -4039,6 +4136,10 @@ impl Store {
 			Vec::new()
 		};
 		let mut data = json!({"run_id":saved.id,"task_id":saved.task_id,"thread_id":saved.thread_id,"agent_id":saved.agent_id,"phase":saved.phase(),"step":saved.step,"causes":saved.causes.listed(),"context_usage":saved.context.usage});
+		if worker.is_none() {
+			// Readers can tell a Run its Card Writer ended (#1847).
+			data["settled_by"] = json!("card_writer");
+		}
 
 		if kind == "execution.semantic_degraded"
 			&& let Some(degraded) = run.recovery.degraded.recent.last()
@@ -6712,6 +6813,10 @@ mod targeted_leases;
 #[cfg(test)]
 #[path = "../tests/lease_races.rs"]
 mod lease_races;
+
+#[cfg(test)]
+#[path = "../tests/inbox_races.rs"]
+mod inbox_races;
 
 #[cfg(test)]
 #[path = "../tests/store_tool_parallelism.rs"]

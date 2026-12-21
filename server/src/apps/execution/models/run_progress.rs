@@ -128,6 +128,9 @@ impl Run {
 				"worker lease lost before response effect".into(),
 			));
 		}
+		// Admission locks the inbox head, not the Run row (#1847): wait for a
+		// sender that is admitting, so the check below sees its input.
+		super::RunInbox::lock(tx, id).await?;
 		if RunInput::newer_than(tx, id, sequence).await? {
 			return Err(Error::StaleInference);
 		}
