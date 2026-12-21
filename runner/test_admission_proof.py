@@ -26,10 +26,20 @@ def cluster(tmp_path, monkeypatch):
                   disk_enforced={'/work': True, '/tmp': True},
                   egress_denied={'169.254.169.254': True, '1.1.1.1': True})
     state = SimpleNamespace(report=report, limits={}, pods=[], events=[], runtime='runsc',
-                            frozen=True, stopped=True, reads=['MQ==', 'MQ=='])
+                            frozen=True, stopped=True, reads=['MQ==', 'MQ=='], objects={})
 
     def kube(self, args, data=None, **kwargs):
         result = {}
+        if args[:2] in (['get', 'pod'], ['delete', 'pod']) and args[2] in state.objects:
+            # Pods that existed before this Runner started.
+            if args[0] == 'delete':
+                state.events.append(('retire', args[2]))
+                del state.objects[args[2]]
+                return SimpleNamespace(stdout=b'', returncode=0)
+            return SimpleNamespace(stdout=json.dumps(state.objects[args[2]]).encode(), returncode=0)
+        if args[:2] == ['get', 'pod'] and args[2].startswith('operation-') and args[2] not in {
+                pod['metadata']['name'] for pod in state.pods}:
+            return SimpleNamespace(stdout=b'', returncode=0)
         if args[:2] == ['get', 'runtimeclass']:
             result = {'handler': state.runtime}
         elif args[:2] == ['get', 'networkpolicies']:
@@ -72,6 +82,7 @@ def cluster(tmp_path, monkeypatch):
     monkeypatch.setattr('threading.Thread.start', Mock())
     monkeypatch.setattr('control.time.sleep', Mock())
     state.start = lambda: Runner(config)
+    state.path = tmp_path
     return state
 
 
@@ -95,8 +106,10 @@ def test_disposable_proof_to_health_without_operations(cluster):
         verify_user_probe(result['probe'], docker=False, processes=128)
     assert cluster.events == ['limits', 'exec', 'terminate', 'delete',
                               'freeze', 'read', 'read', 'terminate', 'delete']
+    assert not list(cluster.path.glob('*.admission'))
     for pod in cluster.pods:
         assert pod['metadata']['labels']['aidash-sandbox'] == 'true'
+        assert pod['metadata']['labels']['aidash-admission-probe'] == runner.instance
         assert not pod['spec']['automountServiceAccountToken']
         worker, = pod['spec']['containers']
         assert worker['securityContext']['runAsUser'] == 10000
@@ -195,3 +208,85 @@ def test_only_dispatched_operations_are_watched_after_failed_proof(cluster, tmp_
         runner = cluster.start()
         start.assert_called_once_with('running')
     assert runner.activity()['busy']
+
+
+def abandoned(cluster, instance, *, uid='abandoned-uid', labels=None, recorded_uid='abandoned-uid'):
+    name = 'operation-' + str(uuid.uuid4())
+    area = str(uuid.uuid4())
+    pod = dict(metadata=dict(name=name, uid=uid, labels=labels if labels is not None else {
+        'aidash-sandbox': 'true', 'aidash-area': area, 'aidash-admission-probe': instance}))
+    cluster.objects[name] = pod
+    (cluster.path / (name + '.admission')).write_text(json.dumps(
+        dict(name=name, area_id=area, instance=instance, pod_uid=recorded_uid)))
+    return name
+
+
+def restarted(cluster):
+    """The previous process exited, releasing the journal owner lock."""
+    previous = cluster.start()
+    previous.owner.close()
+    cluster.reads = ['MQ==', 'MQ==']
+    return previous.instance
+
+
+def test_restart_retires_only_the_abandoned_admission_pod(cluster):
+    instance = restarted(cluster)
+    cluster.events.clear()
+    # An ordinary operation Pod with its journal record must survive.
+    operation = str(uuid.uuid4())
+    ordinary = 'operation-' + operation
+    cluster.objects[ordinary] = dict(metadata=dict(name=ordinary, uid='ordinary-uid', labels={
+        'aidash-sandbox': 'true', 'aidash-area': str(uuid.uuid4())}))
+    (cluster.path / (operation + '.json')).write_text(json.dumps(
+        dict(operation_id=operation, status='completed', executed=True, termination_confirmed=True)))
+    probe = abandoned(cluster, instance)
+    # Created before its UID was recorded: label and area still identify it.
+    unrecorded = abandoned(cluster, instance, recorded_uid=None)
+    # The recorded Pod is gone and another object took the name: never delete it.
+    replaced = abandoned(cluster, instance, uid='other-uid')
+    with patch.object(Runner, 'start'):
+        runner = cluster.start()
+    assert runner.proven
+    retired = [event for event in cluster.events if isinstance(event, tuple)]
+    assert sorted(retired) == sorted([('retire', probe), ('retire', unrecorded)])
+    assert set(cluster.objects) == {ordinary, replaced}
+    assert not list(cluster.path.glob('*.admission'))
+    assert (cluster.path / (operation + '.json')).exists()
+
+
+def test_unconfirmed_admission_pod_deletion_is_retried_at_next_startup(cluster):
+    instance = restarted(cluster)
+    probe = abandoned(cluster, instance)
+    original = Runner.kube
+
+    def failing(self, args, data=None, **kwargs):
+        if args[:3] == ['delete', 'pod', probe]:
+            raise RuntimeError('timed out waiting for the condition')
+        return original(self, args, data, **kwargs)
+
+    with patch.object(Runner, 'kube', failing):
+        runner = cluster.start()
+    assert runner.proven
+    assert (cluster.path / (probe + '.admission')).exists()
+    assert probe in cluster.objects
+    runner.owner.close()
+    cluster.reads = ['MQ==', 'MQ==']
+    cluster.start()
+    assert not (cluster.path / (probe + '.admission')).exists()
+    assert probe not in cluster.objects
+
+
+def test_failed_probe_deletion_keeps_the_ownership_record(cluster):
+    original = Runner.kube
+
+    def failing(self, args, data=None, **kwargs):
+        if args[0] == 'delete':
+            raise RuntimeError('timed out waiting for the condition')
+        return original(self, args, data, **kwargs)
+
+    with patch.object(Runner, 'kube', failing):
+        runner = cluster.start()
+    assert not runner.proven
+    owners = [json.loads(path.read_bytes()) for path in cluster.path.glob('*.admission')]
+    assert [owner['pod_uid'] for owner in owners] == [cluster.pods[0]['metadata']['uid']]
+    assert owners[0]['name'] == cluster.pods[0]['metadata']['name']
