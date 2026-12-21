@@ -154,8 +154,8 @@ def settled(record):
 def pre_cutover(record):
     """Unfinished work a Runner before the isolated-profile cutover journaled.
 
-    This Runner cannot stop, harvest or acknowledge it: the `/v1/operations`
-    and `/v1/sessions` routes are gone, and its profile Pods run the old
+    This Runner cannot stop, harvest or acknowledge it: the legacy operation
+    and session routes are gone, and its profile Pods run the old
     `collector.py` sidecar. An undelivered-cancel refusal ran nothing and holds
     nothing, and startup itself retires the old admission probes."""
     if record.get('sidecar') == SIDECAR or record.get('admission_probe'):
@@ -323,8 +323,7 @@ class Runner(AllocationJournal):
         self.probe = None
         shown = ", ".join(self.cutover_pending[:5])
         more = len(self.cutover_pending) - 5
-        error = ("Drain work from before the isolated-profile cutover on the previous Runner first: "
-                 + shown + (f" and {more} more" if more > 0 else ""))
+        error = (profiles.DRAIN_FIRST + ": " + shown + (f" and {more} more" if more > 0 else ""))
         self.execution_pods.admission_error = error
         log.warning("Deployment Administrator: " + error)
 

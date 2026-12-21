@@ -16,7 +16,7 @@ import profile_io as collector
 import journal_access
 from control import ActivityAggregate, pre_cutover, save
 from handler_fixture import Handler
-from isolated_profiles import JOBS, SESSIONS, document_command
+from isolated_profiles import DRAIN_FIRST, JOBS, SESSIONS, document_command, result_digest
 
 
 def identifier():
@@ -374,6 +374,13 @@ def test_cancel_settles_an_intent_that_never_arrived(service):
     call(path + '/cancel', {}, 404)
     # Another Runner instance's journal says nothing about the operation.
     call(path + '/cancel', dict(instance=identifier(), job=committed(body)), 404)
+    # A malformed refusal records nothing: a partial body, another operation's
+    # intent, an intent of another profile or an unexpected field.
+    for malformed in (dict(instance=runner.instance), dict(job=committed(body)),
+                      dict(instance=runner.instance, job=dict(committed(body), operation_id=identifier())),
+                      dict(instance=runner.instance, job=dict(committed(body), profile='journal_eval')),
+                      dict(instance=runner.instance, job=committed(body), extra=True)):
+        call(path + '/cancel', malformed, 400)
     assert not runner.path(op).exists()
     refusal = dict(instance=runner.instance, job=committed(body))
     receipt = call(path + '/cancel', refusal)
@@ -421,3 +428,31 @@ def test_one_shot_document_record_goes_after_acknowledgement(service):
     assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
     assert call(path + '/ack', dict(result_digest=receipt['result_digest']))['acknowledged']
     assert runner.path(kept['operation_id']).exists()
+
+
+def test_routes_wait_while_pre_cutover_work_is_undrained(service):
+    runner, call = service
+    op, sid = identifier(), identifier()
+    # A finished pre-cutover Document job whose output is still in the old sidecar.
+    record = dict(operation_id=op, profile='document', digest='a' * 64, status='completed', executed=True,
+                  termination_confirmed=True, writer_frozen=True, output_harvested=False, stdout='',
+                  truncated=False, files=[], error=None)
+    record['result_digest'] = result_digest(record)
+    save(runner.path(op), record)
+    save(runner.root / ('journal-' + sid + '.binding'), dict(session_id=sid, run_id=identifier(),
+                                                            instance=runner.instance))
+    before = sorted((path.name, path.read_bytes()) for path in runner.root.iterdir() if path.is_file())
+    runner.cutover_pending = [op + '.json']
+    for method in ('cancel', 'acknowledge', 'stop_session', 'session', 'exec_collector', 'guard'):
+        setattr(runner, method, Mock(side_effect=AssertionError(method + ' reached pre-cutover work')))
+    path = JOBS + '/' + op
+    for route, body in [(path, None), (path + '/ack', dict(result_digest=record['result_digest'])), (path + '/cancel', {}),
+                        (path + '/cancel', dict(instance=runner.instance, job=job())),
+                        (path + '/files/out.txt', None), (JOBS, job()),
+                        (SESSIONS + '/' + sid, None),
+                        (SESSIONS + '/' + sid + '/stop', dict(run_id=identifier(), instance=runner.instance))]:
+        reply = call(route, body, 503)
+        assert reply['message'] == DRAIN_FIRST
+    assert sorted((path.name, path.read_bytes()) for path in runner.root.iterdir() if path.is_file()) == before
+    runner.cutover_pending = ()
+    assert call(path)['status'] == 'completed'

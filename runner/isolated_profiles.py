@@ -287,8 +287,16 @@ def refuse_document(runner, op, body):
     return receipt(record)
 
 
+DRAIN_FIRST = 'Drain work from before the isolated-profile cutover on the previous Runner first'
+
+
 def dispatch(handler, path):
     runner = handler.server.runner
+    # A pre-cutover session or job binds the same names but an old Pod sidecar.
+    # Until the previous Runner drains it, every route here could stop, harvest
+    # or acknowledge it through the wrong protocol (ADR 0237).
+    if runner.cutover_pending:
+        raise Rejected(503, DRAIN_FIRST)
     post = handler.command == 'POST'
     if post:
         size = int(handler.headers.get('Content-Length', '0'))
