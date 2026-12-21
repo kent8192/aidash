@@ -214,7 +214,7 @@ impl Issuance<'_> {
 				directory.in_cell(&owner.cell).await?.store.pool.clone()
 			}
 		};
-		pool.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+		pool.atomic_in_cell(&TenancyScope::tenant(tenant)?, async |tx| {
 			owner.lock_serving(tx, tenant, node).await?;
 			let local = AuthorizationBundle::lock_snapshot(tx, tenant, false).await?;
 			if local.revision != snapshot.revision {
@@ -272,7 +272,7 @@ impl<'a> Routes<'a> {
 				self.directory
 					.store
 					.control_pool
-					.begin(&TenancyScope::tenant(tenant)?)
+					.begin_in_cell(&TenancyScope::tenant(tenant)?)
 					.await?,
 			)
 		};
@@ -368,7 +368,7 @@ impl<'a> Routes<'a> {
 				let mut tx = runtime
 					.store
 					.control_pool
-					.begin(&TenancyScope::tenant(tenant)?)
+					.begin_in_cell(&TenancyScope::tenant(tenant)?)
 					.await?;
 				let waiting = crate::database::authority_change::raise(&mut *tx, tenant).await?;
 				let held = prepare(&mut *tx).await;
@@ -397,7 +397,13 @@ impl<'a> Routes<'a> {
 		if let Some((node, owner)) = placement(&self.layout, &snapshot, &identity.subject)? {
 			if owner.home.is_some() {
 				let runtime = self.directory.in_cell(&owner.cell).await?;
-				lease = Some(runtime.store.pool.begin(&identity.tenancy()?).await?);
+				lease = Some(
+					runtime
+						.store
+						.pool
+						.begin_in_cell(&identity.tenancy()?)
+						.await?,
+				);
 			}
 			owner
 				.lock_serving(
@@ -475,7 +481,7 @@ impl<'a> Routes<'a> {
 				let name = runtime
 					.store
 					.control_pool
-					.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+					.atomic_in_cell(&TenancyScope::tenant(tenant)?, async |tx| {
 						subject(tx, tenant, Expr::col("id").eq(Expr::value(id))).await
 					})
 					.await?;
@@ -570,7 +576,7 @@ impl<'a> Routes<'a> {
 					runtime
 						.store
 						.pool
-						.atomic(&TenancyScope::tenant(tenant)?, async |tx| {
+						.atomic_in_cell(&TenancyScope::tenant(tenant)?, async |tx| {
 							read(tx, cell).await
 						})
 						.await?,

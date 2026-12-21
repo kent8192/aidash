@@ -1,3 +1,14 @@
+FROM rust:1.96-bookworm AS tools
+WORKDIR /build
+COPY crates/aidash-runner-protocol/ crates/aidash-runner-protocol/
+COPY runner/ runner/
+# Supply the protocol crate's inherited metadata without copying the server workspace.
+RUN sed -e 's|^members = .*|members = ["crates/aidash-runner-protocol"]|' \
+        -e '/^aidash-runner-protocol =/c serde = { version = "1", features = ["derive"] }' \
+        runner/Cargo.toml > Cargo.toml
+ARG CARGO_BUILD_JOBS=2
+RUN cargo build --manifest-path runner/Cargo.toml --locked --release -p aidash-sandbox-tools
+
 FROM python:3.13-slim-bookworm@sha256:2325bb286ec344af3e5898cc224b5844e2707ac6e26b1632516fd3edc84a5e26
 ARG TARGETARCH
 # Official release artifacts, pinned by version and SHA-256 (per architecture).
@@ -11,7 +22,7 @@ ARG DENO_VERSION=2.9.8
 ARG DENO_SHA256_AMD64=e890975bc2549807bbcc0b584ffafda72cc7c93349dd99c80483dd784f6c4609
 ARG DENO_SHA256_ARM64=d49596c20b9788cf8f5d8ddf644103d4bde56ed239753f0bdb92ba9361d51905
 # Node.js LTS (npm, npx), uv (uvx), and Deno run against the image's Python only.
-# poppler-utils draws `file_read` page images (render.py, #1168); poppler-data
+# poppler-utils draws `file_read` page images (sandbox tools, #1168); poppler-data
 # carries the CJK character maps those pages need.
 RUN set -eux; \
     apt-get update; \
@@ -43,23 +54,23 @@ RUN set -eux; \
 # over CDP, and a noVNC screen for Browser Handovers. Versions come from browser/package-lock.json, so
 # the Playwright MCP, playwright-core and the Chromium build that `playwright install` fetches stay in step.
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
-COPY browser/package.json browser/package-lock.json /opt/playwright-mcp/
+COPY runner/browser/package.json runner/browser/package-lock.json /opt/playwright-mcp/
 RUN set -eux; \
     cd /opt/playwright-mcp; \
     npm ci --omit=dev --ignore-scripts --no-audit --no-fund; \
     ./node_modules/.bin/playwright install --with-deps --no-shell chromium; \
     rm -rf "${PLAYWRIGHT_BROWSERS_PATH}"/ffmpeg-*; \
-    apt-get install -y --no-install-recommends xvfb x11vnc websockify novnc; \
+    apt-get install -y --no-install-recommends xvfb x11vnc websockify novnc python3-requests; \
     rm -rf /var/lib/apt/lists/* /root/.npm /tmp/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ENV UV_PYTHON_DOWNLOADS=never UV_PYTHON=/usr/local/bin/python
-COPY requirements.lock /opt/aidash/requirements.lock
+COPY runner/requirements.lock /opt/aidash/requirements.lock
 RUN pip install --no-cache-dir --require-hashes -r /opt/aidash/requirements.lock
 # Anthropic's Office Skills run in the same Scratch Space as the generated files.
 # LibreOffice and the CJK fonts come from the base layer above.
 ENV NODE_PATH=/opt/aidash/office/node_modules
-COPY office/package.json office/package-lock.json /opt/aidash/office/
-COPY office/anthropic-skills.tar.gz /tmp/anthropic-office-skills.tar.gz
+COPY runner/office/package.json runner/office/package-lock.json /opt/aidash/office/
+COPY runner/office/anthropic-skills.tar.gz /tmp/anthropic-office-skills.tar.gz
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
@@ -72,13 +83,18 @@ RUN set -eux; \
     mkdir 6e83444ffacecd38b93d1be8381967de84a427f6; \
     tar -xzf /tmp/anthropic-office-skills.tar.gz -C 6e83444ffacecd38b93d1be8381967de84a427f6; \
     rm /tmp/anthropic-office-skills.tar.gz
-COPY browser/ctl.py browser/session.py browser/proxy.py browser/tokens.py browser/tabs.py browser/state.mjs /opt/aidash/browser/
-COPY sandbox.py script_exec.py collector.py kernel.py journal_access.py python_cells.py probe.py extract.py documents.py render.py render_office.py install.py overlay.py /opt/aidash/
+COPY runner/mcp_session.py /opt/aidash/
+COPY runner/browser/state.mjs /opt/aidash/browser/
+COPY --from=tools /build/runner/target/release/aidash-sandbox-tools /opt/aidash/aidash-sandbox-tools
+# Accept probe.py or admission_probe.py from the selected sandbox source.
+COPY runner/[ap]*robe.py /opt/aidash/
+RUN cd /opt/aidash && mkdir -p ipython/profile_default/security ipython/profile_default/startup ipython/profile_default/log ipython/profile_default/pid
+COPY runner/isolated_worker.py runner/profile_io.py runner/journal_access.py runner/journal_client.py runner/script_exec.py runner/extract.py runner/documents.py runner/render_office.py runner/install.py /opt/aidash/
 ENV PYTHONPATH=/opt/aidash/sdk/python
 ENV DENO_DIR=/opt/aidash/deno-cache
-COPY sdk/python/aidash /opt/aidash/sdk/python/aidash
-COPY sdk/ts /opt/aidash/sdk/ts
-COPY sdk/bin/aidash /opt/aidash/sdk/bin/aidash
+COPY runner/sdk/python/aidash /opt/aidash/sdk/python/aidash
+COPY runner/sdk/ts /opt/aidash/sdk/ts
+COPY runner/sdk/bin/aidash /opt/aidash/sdk/bin/aidash
 RUN set -eux; \
     site_packages="$(python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
     cp -r /opt/aidash/sdk/python/aidash "${site_packages}/aidash"; \
@@ -89,4 +105,5 @@ RUN set -eux; \
     chmod -R a+rX /opt/aidash/sdk "${DENO_DIR}" "${site_packages}/aidash"
 WORKDIR /work
 USER 10000:10000
-ENTRYPOINT ["python", "-I", "/opt/aidash/sandbox.py"]
+# Task Pods, admission and isolated profiles supply their own command.
+CMD ["/bin/false"]

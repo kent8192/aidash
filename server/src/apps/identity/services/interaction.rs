@@ -84,6 +84,14 @@ impl Access {
 	/// A Run this Node executes for another Home has no Thread here, so it is checked through
 	/// its admission instead (#904, #989).
 	pub(crate) async fn recheck_run_reads(&mut self, id: Uuid) -> Result<Run> {
+		// A second explicit recheck must traverse current dependencies even when
+		// its caller is still holding the same authority lease.
+		self.cached_runs.clear();
+		self.cached_humans.clear();
+		self.read_verdicts.clear();
+		self.read_lookups = Default::default();
+		self.remote_read_cache.clear();
+		self.read_block = None;
 		self.rechecking(id).run_for_reads(id).await
 	}
 

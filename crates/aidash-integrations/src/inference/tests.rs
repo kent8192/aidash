@@ -2,7 +2,7 @@ use super::*;
 use aidash_domain::projection::native::NativeContext;
 
 #[test]
-fn closing_replay_preserves_duty_reasoning_settings() {
+fn closing_replay_reuses_legacy_prefixes_only_when_reasoning_and_compression_match() {
 	use aidash_domain::{
 		memory::closing::ReplayRequest, model::WireApi, provider::progress::InferenceProgress,
 	};
@@ -14,14 +14,22 @@ fn closing_replay_preserves_duty_reasoning_settings() {
 
 		fn replay_request(
 			&self,
-			_: WireApi,
-			_: &str,
-			_: &str,
+			wire: WireApi,
+			provider: &str,
+			model: &str,
 		) -> aidash_application::Result<Option<ReplayRequest>> {
-			Ok(Some(ReplayRequest {
-				body: self.0.clone(),
+			let retained = aidash_domain::memory::closing::WireRequest {
+				provider: provider.into(),
+				wire,
+				body: self.0.to_string(),
 				session: Some("run-session".into()),
-			}))
+			};
+			Ok(retained
+				.append_user(wire, provider, model, "extract facts")?
+				.map(|body| ReplayRequest {
+					body,
+					session: retained.session,
+				}))
 		}
 	}
 
@@ -56,33 +64,54 @@ fn closing_replay_preserves_duty_reasoning_settings() {
 			json!({"effort":"high"}),
 		),
 	] {
-		let mut fallback = json!({"model": "fixture"});
+		let mut fallback =
+			json!({"model":"fixture","plugins":[{"id":"context-compression","enabled":false}]});
 		fallback[field] = low.clone();
-		let mut retained = json!({"model": "fixture", "tools": [{"type":"function"}]});
+		let mut retained = json!({"model":"fixture","tools":[{"type":"function"}]});
+		let input = match wire {
+			WireApi::Chat => {
+				retained["max_tokens"] = json!(128);
+				fallback["transforms"] = json!([]);
+				"messages"
+			}
+			WireApi::Responses => {
+				retained["max_output_tokens"] = json!(128);
+				fallback["truncation"] = json!("disabled");
+				"input"
+			}
+		};
+		retained[input] = json!([{"role":"user", "content":"original"}]);
+		let replay = |body: &Value| {
+			closing_replay(
+				&config,
+				wire,
+				fallback.clone(),
+				None,
+				&RetainedRequest(body.clone()),
+			)
+			.unwrap()
+		};
 		retained[field] = high;
-
-		let actual = closing_replay(
-			&config,
-			wire,
-			fallback.clone(),
-			None,
-			&RetainedRequest(retained.clone()),
-		)
-		.unwrap();
-		assert_eq!(actual, (fallback.clone(), None), "{wire:?} {field}");
+		assert_eq!(
+			replay(&retained),
+			(fallback.clone(), None),
+			"{wire:?} {field}"
+		);
 
 		retained[field] = low;
-		let actual = closing_replay(
-			&config,
-			wire,
-			fallback,
-			None,
-			&RetainedRequest(retained.clone()),
-		)
-		.unwrap();
+		let (actual, session) = replay(&retained);
+		assert_eq!(session.as_deref(), Some("run-session"));
+		assert_eq!(actual[field], fallback[field]);
+		assert_eq!(actual["plugins"], fallback["plugins"]);
+		assert_eq!(actual[input][0], retained[input][0]);
+		assert_eq!(actual[input].as_array().unwrap().len(), 2);
+		assert!(actual.get("max_tokens").is_none());
+		assert!(actual.get("max_output_tokens").is_none());
+
+		retained["plugins"] = json!([{"id":"context-compression","enabled":true}]);
 		assert_eq!(
-			actual,
-			(retained, Some("run-session".into())),
+			replay(&retained),
+			(fallback.clone(), None),
 			"{wire:?} {field}"
 		);
 	}
@@ -108,7 +137,6 @@ fn body_for(provider: &str, effort: &str) -> Value {
 	let config: ModelConfig = serde_json::from_value(json!({"provider":provider,"model_id":"openai/gpt-6","endpoint":"https://openrouter.ai/api/v1","context_window":62000,"provider_max_output_tokens":1024,"modalities":["text"],"cost":{},"reasoning_effort":effort,"cache_mode":"none"})).unwrap();
 	let request = ModelRequest {
 		instructions: "Be brief".into(),
-		disable_provider_transforms: true,
 		..Default::default()
 	};
 	request_body(
@@ -184,7 +212,7 @@ fn permitting(endpoint: &str) -> aidash_application::provider_access::KeylessAcc
 
 // Native envelopes text labels as data, adding a layer of JSON escaping.
 #[test]
-fn media_reservation_covers_complete_request_growth() {
+fn media_frames_do_not_count_base64_as_projection_text() {
 	let history = json!({"history":"quoted \\\"text\\\" and 日本語"});
 	let context = aidash_domain::provider::ModelContext::Native(NativeContext {
 		revision: Default::default(),
@@ -200,7 +228,7 @@ fn media_reservation_covers_complete_request_growth() {
 		instructions: "Inspect the media".into(),
 		context,
 		tools: vec![],
-		max_output_tokens: 512,
+		max_output_tokens: Some(512),
 		response_format: None,
 		media_anchors: Default::default(),
 		content_parts: vec![],
@@ -209,11 +237,9 @@ fn media_reservation_covers_complete_request_growth() {
 		tool_choice_none: false,
 		in_history_exposure: false,
 		routing_run: None,
-		disable_provider_transforms: false,
 		input_format: Default::default(),
-		estimate: Default::default(),
 	};
-	let without_media = request.estimated_total_tokens();
+	let without_media = request.projection_bytes();
 	request.content_parts = vec![
 		ContentPart::Text("attachment: \\\"sample\\\"".into()),
 		ContentPart::Image {
@@ -226,14 +252,8 @@ fn media_reservation_covers_complete_request_growth() {
 		},
 	];
 	assert!(
-		request.estimated_total_tokens()
-			<= without_media.saturating_add(
-				ModelRequest::content_parts_reservation(
-					&request.content_parts,
-					Default::default(),
-				)
-				.unwrap()
-			)
+		request.projection_bytes() > without_media
+			&& request.projection_bytes() < without_media + 1024
 	);
 }
 
@@ -363,6 +383,7 @@ fn other_unexpected_finish_reasons_remain_external() {
 #[case::message(400, json!({"error":{"message":"context_length_exceeded"}}))]
 #[case::anthropic(400, json!({"error":{"code":400,"message":"Provider returned error","metadata":{"raw":"prompt is too long: 210000 tokens > 200000 maximum"}}}))]
 #[case::payload_too_large(413, json!({"error":{"message":"prompt is too long"}}))]
+#[case::openrouter_type(400, json!({"error":{"code":400,"message":"Provider returned error","metadata":{"error_type":"context_length_exceeded"}}}))]
 fn provider_proven_overflow_is_typed(#[case] status: u16, #[case] body: Value) {
 	for byok in [false, true] {
 		assert!(matches!(
@@ -370,6 +391,20 @@ fn provider_proven_overflow_is_typed(#[case] status: u16, #[case] body: Value) {
 			Error::ContextOverflow
 		));
 	}
+}
+/// The Credential Broker relays only the classification, so OpenRouter's
+/// canonical type must classify there without relying on provider prose.
+#[rstest::rstest]
+#[case::context(400, "context_length_exceeded", Some("provider_context_overflow"))]
+#[case::payload(413, "payload_too_large", Some("provider_payload_too_large"))]
+#[case::other(400, "invalid_request", None)]
+fn broker_classifies_openrouter_typed_refusals(
+	#[case] status: u16,
+	#[case] kind: &str,
+	#[case] expected: Option<&str>,
+) {
+	let body = json!({"error":{"code":status,"message":"Provider returned error","metadata":{"error_type":kind}}});
+	assert_eq!(input_rejection_code(status, Some(&body)), expected);
 }
 /// The model a rejected call was sent to, with or without a Provider Credential.
 fn rejecting_model(byok: bool) -> ModelConfig {
@@ -396,7 +431,7 @@ fn a_provider_size_refusal_names_the_provider_model_and_message(
 		"provider_input_too_large: openrouter refused the input to vendor/model as too large: {message}"
 	);
 	assert!(
-		matches!(&error, Error::ProviderRejected { status: actual, reason } if *actual == status && *reason == expected),
+		matches!(&error, Error::ProviderInputTooLarge { status: actual, reason } if *actual == status && *reason == expected),
 		"{error:?}"
 	);
 }
@@ -470,7 +505,7 @@ mod exact_routes {
 	#[case::missing_catalog(vec!["other/region"], true, 8192, false, true, false)]
 	#[case::not_zdr(vec!["fixture/variant/us"], false, 8192, false, true, false)]
 	#[case::descendant_region(vec!["fixture/variant/us", "fixture/variant/us/priority"], true, 8192, false, true, false)]
-	#[case::context_limit(vec!["fixture/variant/us"], true, 1, false, true, false)]
+	#[case::small_catalog_window_is_not_a_route_filter(vec!["fixture/variant/us"], true, 1, false, true, true)]
 	#[case::media_exact(vec!["fixture/variant/us"], true, 8192, true, true, true)]
 	#[case::media_other_approval(vec!["fixture/variant/us"], true, 8192, true, false, false)]
 	#[tokio::test]
@@ -512,6 +547,7 @@ mod exact_routes {
 			expires_at: now + chrono::Duration::hours(1),
 		});
 		config.media_routes = vec![MediaRouteEvidence {
+			compression_opt_out: None,
 			tag: if approve_media {
 				"fixture/variant/us"
 			} else {
@@ -532,7 +568,7 @@ mod exact_routes {
 		.unwrap();
 		let request = ModelRequest {
 			instructions: "Inspect".into(),
-			max_output_tokens: 64,
+			max_output_tokens: Some(64),
 			media_anchors: Default::default(),
 			content_parts: if media {
 				vec![ContentPart::Image {
@@ -591,6 +627,7 @@ mod exact_routes {
 		let mut config: ModelConfig = serde_json::from_value(json!({"provider":"openrouter","model_id":"vendor/model","endpoint":endpoint,"context_window":8192,"provider_max_output_tokens": 1024,"modalities":["text","image"],"cost":{},"streaming":false})).unwrap();
 		if media {
 			config.media_routes = vec![MediaRouteEvidence {
+				compression_opt_out: None,
 				tag: "fixture/us".into(),
 				formats: vec!["image/png".into()],
 				source: "approval".into(),
@@ -614,7 +651,7 @@ mod exact_routes {
 		};
 		let request = ModelRequest {
 			instructions: "inspect".into(),
-			max_output_tokens: 64,
+			max_output_tokens: Some(64),
 			media_anchors: Default::default(),
 			content_parts: if media {
 				vec![ContentPart::Image {
@@ -689,6 +726,7 @@ mod exact_routes {
 		config.media_routes = media
 			.into_iter()
 			.map(|(tag, formats, verified, expires)| MediaRouteEvidence {
+				compression_opt_out: None,
 				tag: tag.into(),
 				formats: formats.into_iter().map(str::to_owned).collect(),
 				source: "probe".into(),
@@ -718,10 +756,11 @@ mod exact_routes {
 			access: Arc::new(permitting(&endpoint)),
 			context: Default::default(),
 			cache_salt: None,
+			media_opener: None,
 		};
 		let request = ModelRequest {
 			instructions: "inspect".into(),
-			max_output_tokens: 64,
+			max_output_tokens: Some(64),
 			media_anchors: Default::default(),
 			content_parts: if with_media {
 				vec![ContentPart::Image {
@@ -803,10 +842,10 @@ mod exact_routes {
 		let tags = message
 			.find("sub-tags exist: google-vertex/global/priority")
 			.unwrap();
-		let context = message.find("context too long: estimated").unwrap();
+		assert!(!message.contains("context too long"));
 		let zdr = message.find("zero data retention").unwrap();
-		assert!(tags < context && context < zdr, "{message}");
-		assert!(message.contains("limit 1"));
+		assert!(tags < zdr, "{message}");
+
 		assert!(message.contains("leaf tag"));
 		assert_eq!(calls, 2);
 	}
@@ -888,10 +927,11 @@ mod exact_routes {
 			access: Arc::new(permitting(&endpoint)),
 			context: Default::default(),
 			cache_salt: None,
+			media_opener: None,
 		};
 		let request = ModelRequest {
 			instructions: "inspect".into(),
-			max_output_tokens: 64,
+			max_output_tokens: Some(64),
 			..Default::default()
 		};
 		let error = verified_media_routes(
@@ -1059,9 +1099,8 @@ fn byok_chat_keeps_broker_capability_failures_typed() {
 	));
 }
 #[rstest::rstest]
-fn only_context_policy_requests_disable_openrouter_transforms(
+fn ordinary_requests_disable_openrouter_compression_without_output_caps(
 	#[values(vec![], vec!["google-vertex".to_owned()])] routes: Vec<String>,
-	#[values(false, true)] opted_in: bool,
 ) {
 	let config: ModelConfig = serde_json::from_value(json!({
 		"provider":"openrouter","model_id":"vendor/model","endpoint":"https://openrouter.ai/api/v1",
@@ -1073,22 +1112,17 @@ fn only_context_policy_requests_disable_openrouter_transforms(
 		instructions: "Answer".into(),
 		context: json!({"history":[]}).into(),
 		tools: vec![],
-		max_output_tokens: 256,
-		response_format: None,
-		media_anchors: Default::default(),
-		content_parts: vec![],
-		cache_scope: None,
-		cache_breakpoints: false,
-		tool_choice_none: false,
-		in_history_exposure: false,
-		routing_run: None,
-		disable_provider_transforms: opted_in,
-		input_format: Default::default(),
-		estimate: Default::default(),
+		max_output_tokens: None,
+		..Default::default()
 	};
 	let body = request_body(&config, &request, routes, None, None, Default::default());
-	// A prune-only Agent keeps OpenRouter's default transforms unchanged.
-	assert_eq!(body.get("transforms"), opted_in.then(|| json!([])).as_ref());
+	assert!(body.get("max_tokens").is_none());
+	assert_eq!(
+		body["plugins"],
+		json!([{"id":"context-compression","enabled":false}])
+	);
+	assert_eq!(body["transforms"], json!([]));
+
 	assert_eq!(body["model"], json!("vendor/model"));
 	assert_eq!(body["provider"]["zdr"], json!(true));
 }
@@ -1117,6 +1151,13 @@ mod cache_salt {
 
 	impl Upstream {
 		async fn start() -> Self {
+			Self::with_disconnect(false).await
+		}
+
+		async fn with_disconnect(disconnect: bool) -> Self {
+			use axum::response::IntoResponse;
+			use std::sync::atomic::{AtomicBool, Ordering};
+			let disconnect = Arc::new(AtomicBool::new(disconnect));
 			let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 			let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
 			let (seen, bodies) = tokio::sync::mpsc::unbounded_channel();
@@ -1124,9 +1165,18 @@ mod cache_salt {
 				"/v1/chat/completions",
 				post(move |Json(body): Json<Value>| {
 					let seen = seen.clone();
-					async move {
-						seen.send(body).unwrap();
-						Json(json!({"choices":[{"finish_reason":"stop","message":{"content":"done"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}))
+                    let disconnect=disconnect.clone();
+                    async move {
+                        seen.send(body).unwrap();
+                        if disconnect.swap(false,Ordering::SeqCst) {
+                            // Break the first response before its finish reason
+                            // and usage. The real HTTP client must see an error.
+                            return axum::body::Body::from_stream(futures_util::stream::iter([
+                                Ok(bytes::Bytes::from_static(br#"{"choices":["#)),
+                                Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+                            ])).into_response();
+                        }
+                        Json(json!({"choices":[{"finish_reason":"stop","message":{"content":"done"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}})).into_response()
 					}
 				}),
 			);
@@ -1215,7 +1265,7 @@ mod cache_salt {
 			instructions: "Shared instructions".into(),
 			context: json!({"task":{"title":"Summarize"}}).into(),
 			tools: vec![],
-			max_output_tokens: 64,
+			max_output_tokens: Some(64),
 			response_format: None,
 			media_anchors: Default::default(),
 			content_parts: vec![],
@@ -1224,9 +1274,7 @@ mod cache_salt {
 			tool_choice_none: false,
 			in_history_exposure: false,
 			routing_run: None,
-			disable_provider_transforms: false,
 			input_format: Default::default(),
-			estimate: Default::default(),
 		}
 	}
 
@@ -1382,7 +1430,6 @@ mod cache_salt {
 			cache_breakpoints: true,
 			tool_choice_none: false,
 			in_history_exposure: false,
-			disable_provider_transforms: false,
 			..native(scope("tenant-a", 1))
 		};
 		let expected_line = keys().line(&scope("tenant-a", 1)).unwrap();
@@ -1514,7 +1561,6 @@ mod cache_salt {
 			cache_breakpoints: true,
 			tool_choice_none: false,
 			in_history_exposure: false,
-			disable_provider_transforms: false,
 			..native(scope("tenant-a", 1))
 		};
 		// Act
@@ -1641,6 +1687,65 @@ mod cache_salt {
 			explicit_mode.then(|| json!({"mode":"explicit"})).as_ref()
 		);
 		assert!(!bodies[0].to_string().contains("cache_control"));
+	}
+
+	#[rstest::rstest]
+	#[case::wait(false)]
+	#[case::interrupted_response(true)]
+	#[tokio::test]
+	async fn cache_retry_after_worker_takeover_uses_pinned_keys_without_warming(
+		#[case] disconnect: bool,
+	) {
+		use aidash_application::ports::cache::CacheProbe;
+		use aidash_domain::provider::cache::{Baseline, Cause, Previous};
+		let mut upstream = Upstream::with_disconnect(disconnect).await;
+		let tenant = scope("tenant-a", 1);
+		let request = ModelRequest {
+			routing_run: Some(uuid::Uuid::from_u128(17)),
+			..native(tenant.clone())
+		};
+		let first = CacheProbe::new(tenant.clone(), Previous::First);
+		let prior_keys = CacheSaltKeys::new(
+			&[CacheSaltKey {
+				version: 1,
+				secret: SECRET_ONE.into(),
+			}],
+			1,
+		)
+		.unwrap();
+		let initial = upstream
+			.route(Some(prior_keys), "vendor/model", None)
+			.infer(request.clone(), &first)
+			.await;
+		assert_eq!(initial.is_err(), disconnect);
+		let earlier = first.take().unwrap();
+		let attempt = uuid::Uuid::new_v4();
+		let resumed = CacheProbe::new(
+			tenant,
+			Previous::Known(Box::new(Baseline {
+				attempt,
+				elapsed_ms: 8 * 60 * 60 * 1000,
+				snapshot: earlier.snapshot.clone(),
+				input: None,
+				output: None,
+			})),
+		);
+		// Recreate the provider as a different worker would, with the same
+		// retained key and a newer current key.
+		upstream
+			.route(Some(keys()), "vendor/model", None)
+			.infer(request, &resumed)
+			.await
+			.unwrap();
+		let next = resumed.take().unwrap();
+		assert!(next.evidence.identical_input);
+		assert_eq!(next.snapshot, earlier.snapshot);
+		assert_eq!(next.evidence.previous, Some(attempt));
+		assert_eq!(next.evidence.cause, Cause::NewInput);
+		assert_eq!(next.evidence.elapsed_ms, Some(28_800_000));
+		let bodies = upstream.bodies();
+		assert_eq!(bodies.len(), 2);
+		assert_eq!(bodies[0], bodies[1]);
 	}
 
 	#[tokio::test]
@@ -1934,7 +2039,7 @@ async fn provider_tools_transport_sends_only_pinned_entries_and_signs_the_same_c
 			instructions: "Test".into(),
 			context: json!({}).into(),
 			provider_tools: vec![pinned.clone()],
-			max_output_tokens: 100,
+			max_output_tokens: Some(100),
 			..Default::default()
 		};
 		assert_eq!(
@@ -2040,7 +2145,7 @@ fn a_size_refusal_from_a_stream_or_a_plan_is_named_at_the_provider() {
 	let unnamed = unnamed_input_too_large(502, Some(&body), true).unwrap();
 	let named = name_input_too_large(unnamed, &rejecting_model(false));
 	assert!(
-		matches!(&named, Error::ProviderRejected { status: 502, reason }
+		matches!(&named, Error::ProviderInputTooLarge { status: 502, reason }
 			if reason == "provider_input_too_large: openrouter refused the input to vendor/model as too large: Request too large for this model"),
 		"{named:?}"
 	);
@@ -2049,7 +2154,7 @@ fn a_size_refusal_from_a_stream_or_a_plan_is_named_at_the_provider() {
 	assert!(plan.disposition.is_none());
 	assert!(matches!(
 		name_input_too_large(plan.error, &rejecting_model(false)),
-		Error::ProviderRejected { status: 413, reason } if reason.starts_with("provider_input_too_large: openrouter")
+		Error::ProviderInputTooLarge { status: 413, reason } if reason.starts_with("provider_input_too_large: openrouter")
 	));
 	let other = Error::ProviderRejected {
 		status: 400,
@@ -2168,4 +2273,84 @@ fn journal_rebuild_carries_the_prefix_without_a_cache_hit() {
 		assert_eq!(actual.0["reasoning_effort"], "low", "{wire:?}");
 		assert!(actual.0.get("prompt_cache_key").is_none(), "{wire:?}");
 	}
+}
+
+#[rstest::rstest]
+#[case::claude("model_context_window_exceeded", None)]
+#[case::openrouter("length", Some("model_context_window_exceeded"))]
+fn generation_window_exhaustion_is_billed_without_accepting_incomplete_calls(
+	#[case] finish: &str,
+	#[case] native: Option<&str>,
+) {
+	let error = parse(json!({
+        "choices":[{"finish_reason":finish,"native_finish_reason":native,"message":{
+            "content":"partial","tool_calls":[{"id":"unfinished","function":{"name":"write","arguments":"{"}}]
+        }}],
+        "usage":{"prompt_tokens":1200,"completion_tokens":256}
+    })).unwrap_err();
+	let partial = error.terminal_usage().unwrap();
+	assert_eq!(partial.text, "partial");
+	assert_eq!(partial.reported.input_tokens, Some(1200));
+	assert_eq!(partial.reported.output_tokens, Some(256));
+	assert!(partial.tool_calls.is_empty());
+	assert!(matches!(
+		error.settled(),
+		Error::Context(Failure::ModelContextWindowExceeded)
+	));
+}
+
+#[test]
+fn chat_output_limits_are_explicit_only() {
+	for provider in ["openai_compatible", "openrouter"] {
+		let ordinary = body_for(provider, "medium");
+		for key in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+			assert!(ordinary.get(key).is_none());
+		}
+		if provider == "openai_compatible" {
+			assert!(ordinary.get("plugins").is_none());
+		}
+	}
+}
+
+#[test]
+fn broker_codes_distinguish_context_payload_body_and_uncertain_failures() {
+	let config = rejecting_model(true);
+	let refusal = |status, code: &str| {
+		let error = rejection(
+			status,
+			Some(&json!({"error":{"code":code, "message":"private prompt"}})),
+			&config,
+		);
+		assert!(!error.to_string().contains("private prompt"));
+		error
+	};
+	assert!(matches!(
+		refusal(400, "provider_context_overflow"),
+		Error::ContextOverflow
+	));
+	assert!(matches!(
+		refusal(413, "provider_payload_too_large"),
+		Error::ProviderInputTooLarge { status: 413, .. }
+	));
+	assert!(matches!(
+		refusal(413, "broker_request_body_too_large"),
+		Error::BrokerRequestBodyTooLarge
+	));
+	let violation =
+		json!({"error":{"class":"capability_violation","code":"capability_claim_violation"}});
+	assert!(matches!(
+		rejection(403, Some(&violation), &config),
+		Error::Invalid(_)
+	));
+	let uncertain = json!({"error":{"class":"uncertain_failure","message":"private prompt"}});
+	assert!(matches!(
+		rejection(502, Some(&uncertain), &config),
+		Error::Upstream(_)
+	));
+	// A non-Broker endpoint cannot attribute a local limit to a Credential Broker.
+	let local = json!({"error":{"code":"broker_request_body_too_large"}});
+	assert!(matches!(
+		rejection(413, Some(&local), &rejecting_model(false)),
+		Error::ProviderInputTooLarge { .. }
+	));
 }

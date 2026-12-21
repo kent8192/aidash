@@ -95,6 +95,7 @@ fn initial(conducted: bool) -> CardTopology {
 		// A historical frame cannot recover a limit that has since changed.
 		queue_limits: vec![],
 		rounds_cap: aidash_domain::topology::DEFAULT_MAX_ROUNDS as u32,
+		unconfirmed: false,
 		migrations: vec![],
 		work_pieces: vec![],
 		migration_mode: conducted.then_some(aidash_domain::topology::migration::Mode::Automatic),
@@ -336,6 +337,9 @@ async fn frame(
 	{
 		frame.task_plan =
 			crate::authorization::execution::conductor::plan::replay(access, id, revision).await?;
+		if let Some(plan) = &frame.task_plan {
+			frame.unconfirmed |= plan.unconfirmed;
+		}
 	}
 	if conducted {
 		frame.migration_mode =
@@ -755,6 +759,7 @@ pub(crate) async fn history(
 			.as_str()
 			.or_else(|| event.data["prompt"].as_str())
 			.or_else(|| event.data["error"].as_str())
+			.or_else(|| event.data["causes"]["current_wait"]["detail"].as_str())
 			.or_else(|| event.data["delivery_error"].as_str())
 			.or_else(|| event.data["phase"].as_str())
 			.unwrap_or(&event.kind)

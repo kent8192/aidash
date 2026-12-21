@@ -1,10 +1,9 @@
 //! Ownership and prompt-free evidence for model requests outside Run steps.
 use crate::provider::{ModelRequest, usage::ReportedUsage};
-use crate::registry::{EntityRef, rules::digest};
+use crate::registry::EntityRef;
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -100,22 +99,68 @@ pub struct Dispatch {
 
 impl Dispatch {
 	pub fn new(purpose: Purpose, request: &ModelRequest) -> crate::Result<Self> {
-		let mut body = json!({
-			"input_format": request.input_format,
-			"body": request.model_input_body()?,
-			"max_output_tokens": request.max_output_tokens,
-		});
-		body.sort_all_objects();
+		let mut writer = crate::digest::Sha256Writer::new();
+		let mut obj = crate::digest::CanonicalObject::begin(&mut writer)?;
+		obj.field_with("body", |w| {
+			let has_handles = request
+				.content_parts
+				.iter()
+				.any(|p| matches!(p, crate::provider::ContentPart::Handle(_)));
+			if has_handles {
+				// Avoid loading raw media bytes for auxiliary call digests:
+				// stream the framed request body plus ordered handle digests.
+				let mut inner = crate::digest::CanonicalObject::begin(w)?;
+				inner.field_with("frame", |w| {
+					let body = request.model_input_body()?;
+					crate::digest::write_canonical_value(w, &body)
+				})?;
+				inner.field_with("media_digests", |w| {
+					use std::io::Write as _;
+					w.write_all(b"[")
+						.map_err(|e| crate::Error::Invalid(e.to_string()))?;
+					for (i, part) in request.content_parts.iter().enumerate() {
+						if i > 0 {
+							w.write_all(b",")
+								.map_err(|e| crate::Error::Invalid(e.to_string()))?;
+						}
+						if let crate::provider::ContentPart::Handle(handle) = part {
+							crate::digest::write_json_str(w, &handle.sha256)?;
+						} else {
+							w.write_all(b"null")
+								.map_err(|e| crate::Error::Invalid(e.to_string()))?;
+						}
+					}
+					w.write_all(b"]")
+						.map_err(|e| crate::Error::Invalid(e.to_string()))
+				})?;
+				inner.finish()
+			} else {
+				let body = request.model_input_body()?;
+				crate::digest::write_canonical_value(w, &body)
+			}
+		})?;
+		obj.field_json("input_format", &request.input_format)?;
+		obj.field_with("max_output_tokens", |w| {
+			use std::io::Write as _;
+			match request.max_output_tokens {
+				Some(cap) => serde_json::to_writer(&mut *w, &cap)
+					.map_err(|e| crate::Error::Invalid(e.to_string())),
+				None => w
+					.write_all(b"null")
+					.map_err(|e| crate::Error::Invalid(e.to_string())),
+			}
+		})?;
+		obj.finish()?;
 		Ok(Self {
 			purpose,
-			request_digest: digest(&body),
+			request_digest: writer.finish_prefixed(),
 			retry_key: None,
 		})
 	}
 
 	/// Identify an individual journaled request across worker leases.
 	pub fn with_retry_key(mut self, key: &str) -> Self {
-		self.retry_key = Some(digest(&json!(key)));
+		self.retry_key = Some(crate::digest::json_str_digest(key));
 		self
 	}
 }
@@ -148,6 +193,7 @@ pub struct UsageByPurpose {
 mod tests {
 	use super::*;
 	use crate::provider::{ContentPart, ModelContext};
+	use serde_json::json;
 
 	#[test]
 	fn a_call_has_one_owner_on_the_wire() {
@@ -171,7 +217,7 @@ mod tests {
 		let request = ModelRequest {
 			instructions: "Summarize".into(),
 			context: ModelContext::native_data(&serde_json::from_str(r#"{"b":2,"a":1}"#).unwrap()),
-			max_output_tokens: 8,
+			max_output_tokens: Some(8),
 			..Default::default()
 		};
 		let dispatch = Dispatch::new(Purpose::CompactionSummary, &request).unwrap();

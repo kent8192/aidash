@@ -59,7 +59,7 @@ pub fn plan_tool_batch(
 		if admitted.iter().any(|held| held.conflicts(&concurrent)) {
 			break;
 		}
-		// Measure the bounded result in the request estimator. Free text reserves
+		// Measure the encoded bytes of the bounded result. Free text reserves
 		// the worst encoding, every byte a control character escaped at each
 		// level. A structured result's bound is already the encoded page (a
 		// search page is JSON). Reserve up to two provider bytes per JSON

@@ -59,13 +59,13 @@ impl Invocation {
 	/// Ends the `STARTED` calls of a Run that will never come back to them as Unrecorded
 	/// Calls (#1195): the Run ended, or `moved_on` past them to think again. Only a Run that
 	/// re-enters a call turns its row `UNCERTAIN`, so nothing else would ever settle these.
-	/// A call that is not replay-safe may have partly happened; the Run's error says so.
-	/// Returns the error the Run now carries when it changed.
+	/// A call that is not replay-safe may have partly happened; the Run's causes list it
+	/// beside its wait and its end (#1848). Returns the calls it listed.
 	pub(crate) async fn close_unrecorded(
 		tx: &mut dyn TransactionExecutor,
 		run: Uuid,
 		moved_on: bool,
-	) -> Result<Option<String>> {
+	) -> Result<Vec<aidash_domain::run_state::UnrecordedCall>> {
 		let (sql, values) = Query::update()
 			.table(Alias::new(Self::table_name()))
 			.value_expr(Alias::new("status"), Expr::value("UNRECORDED"))
@@ -76,41 +76,31 @@ impl Invocation {
 			.returning([Alias::new("tool"), Alias::new("replay_safe")])
 			.build(PostgresQueryBuilder);
 		let rows = tx.fetch_all(&sql, convert_values(values)).await?;
-		let mut notes = Vec::new();
+		let mut calls = Vec::new();
 		for row in rows {
 			let row = QueryRow::from_backend_row(row).data;
 			if row["replay_safe"].as_bool() == Some(false) {
-				let tool = row["tool"].as_str().unwrap_or_default();
-				notes.push(unrecorded_note(tool, moved_on));
+				calls.push(aidash_domain::run_state::UnrecordedCall {
+					tool: row["tool"].as_str().unwrap_or_default().to_owned(),
+					moved_on,
+				});
 			}
 		}
-		if notes.is_empty() {
-			return Ok(None);
+		if calls.is_empty() {
+			return Ok(calls);
 		}
-		let note = notes.join(" ");
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
 			.value_expr(
-				Alias::new("error"),
+				Alias::new("causes"),
 				Expr::cust_with_values(
-					"CASE WHEN COALESCE(error, '') = '' THEN ? ELSE error || ' ' || ? END",
-					[Expr::value(note.clone()), Expr::value(note)],
+					"jsonb_set(causes, '{unrecorded_calls}', COALESCE(causes->'unrecorded_calls', '[]'::jsonb) || ?::jsonb, true)",
+					[Expr::value(serde_json::to_value(&calls)?)],
 				),
 			)
 			.and_where(Expr::col("id").eq(Expr::value(run)))
-			.returning([Alias::new("error")])
 			.build(PostgresQueryBuilder);
-		let row = tx.fetch_one(&sql, convert_values(values)).await?;
-		Ok(QueryRow::from_backend_row(row).data["error"]
-			.as_str()
-			.map(str::to_owned))
+		tx.execute(&sql, convert_values(values)).await?;
+		Ok(calls)
 	}
-}
-
-/// What the Run's error says about an Unrecorded Call of a tool that is not replay-safe.
-fn unrecorded_note(tool: &str, moved_on: bool) -> String {
-	let when = if moved_on { "moved on" } else { "stopped" };
-	format!(
-		"Tool {tool} did not record its outcome before the Run {when} and may have partly happened."
-	)
 }

@@ -15,14 +15,6 @@ fn plan_model(modalities: &[&str]) -> ModelConfig {
 	.unwrap()
 }
 
-#[test]
-fn reply_room_is_a_quarter_window_bounded_by_provider_output() {
-	let mut model = plan_model(&["text"]);
-	assert_eq!(model.reply_room(model.context_window), 16_384);
-	model.context_window = 32_000;
-	assert_eq!(model.reply_room(model.context_window), 8_000);
-}
-
 /// A plan model has no OpenRouter routes; its declared image modality is
 /// still advertised so clients can offer image uploads, and audio never is.
 #[test]
@@ -141,41 +133,6 @@ fn openrouter_model_ids_refuse_variant_suffixes(
 }
 
 #[rstest::rstest]
-#[case::not_calibrated(crate::projection::ProjectionVersion::Native, 19, vec!["bytes"])]
-#[case::frozen_calibration(crate::projection::ProjectionVersion::Native, 20, vec!["bytes", "calibrated"])]
-fn diagnostic_snapshots_use_only_the_frozen_projection_calibration(
-	#[case] projection: crate::projection::ProjectionVersion,
-	#[case] samples: u32,
-	#[case] expected: Vec<&str>,
-) {
-	use crate::{
-		projection::ProjectionVersion,
-		provider::estimate::{Calibration, EstimateSnapshot},
-	};
-	let mut model = plan_model(&["text"]);
-	model.estimate_diagnostics = Some(EstimateDiagnostics {
-		token_encoding: None,
-		calibrations: std::collections::BTreeMap::from([(
-			ProjectionVersion::Native,
-			Calibration {
-				ratio_ppm: 250_000,
-				samples,
-			},
-		)]),
-	});
-	model.validate_estimate_diagnostics().unwrap();
-	let snapshots = model.diagnostic_snapshots(projection, 7);
-	assert_eq!(
-		snapshots
-			.iter()
-			.map(EstimateSnapshot::id)
-			.collect::<Vec<_>>(),
-		expected
-	);
-	assert!(snapshots.iter().all(|snapshot| snapshot.step == 7));
-}
-
-#[rstest::rstest]
 fn omitted_observability_options_do_not_add_model_fields() {
 	let model = plan_model(&["text"]);
 	let value = serde_json::to_value(model).unwrap();
@@ -235,7 +192,7 @@ fn wire_api_requires_an_openrouter_provider_credential(
 }
 
 #[test]
-fn request_estimates_follow_the_model_wire_api() {
+fn input_formats_follow_the_model_wire_api() {
 	use crate::provider::InputFormat;
 	assert_eq!(
 		InputFormat::for_model(&openrouter_model(None)),
@@ -294,6 +251,7 @@ fn pinned_media_admission_advertises_only_the_selected_route() {
 	]
 	.into_iter()
 	.map(|(tag, format)| MediaRouteEvidence {
+		compression_opt_out: None,
 		tag: tag.into(),
 		formats: vec![format.into()],
 		source: "media probe".into(),
@@ -309,25 +267,53 @@ fn pinned_media_admission_advertises_only_the_selected_route() {
 	assert!(model.require_media_types(["image/jpeg"]).is_err());
 }
 
-#[rstest::rstest]
-#[case::zero_ratio(0, 20, false)]
-#[case::oversized_ratio(1_000_001, 20, false)]
-#[case::unbounded_samples(250_000, 201, false)]
-#[case::frozen_window(250_000, 200, true)]
-fn diagnostic_configuration_bounds_the_frozen_inputs(
-	#[case] ratio_ppm: u32,
-	#[case] samples: u32,
-	#[case] accepted: bool,
-) {
-	let mut model = plan_model(&["text"]);
-	model.estimate_diagnostics = Some(EstimateDiagnostics {
-		token_encoding: None,
-		calibrations: std::collections::BTreeMap::from([(
-			crate::projection::ProjectionVersion::Native,
-			crate::provider::estimate::Calibration { ratio_ppm, samples },
-		)]),
+#[test]
+fn only_current_verified_openrouter_routes_can_supply_page_evidence() {
+	use crate::provider::ContentPart;
+	use uuid::Uuid;
+	let parts = [ContentPart::Image {
+		media_type: "image/png".into(),
+		bytes: b"\x89PNG\r\n\x1a\nimage".to_vec(),
+	}];
+	let pin = Some((Uuid::from_u128(1), 2));
+	let mut model = openrouter_model(None);
+	model.modalities.push("image".into());
+	let route = json!({
+		"tag":"vendor/leaf", "source":"probe 7", "formats":["image/png"],
+		"verified_at":"2025-01-01T00:00:00Z", "expires_at":"2100-01-01T00:00:00Z"
 	});
-	assert_eq!(model.validate_estimate_diagnostics().is_ok(), accepted);
+	model
+		.media_routes
+		.push(serde_json::from_value(route.clone()).unwrap());
+	// An existing media approval still permits dispatch and round-trips unchanged.
+	assert!(model.has_current_media_route_for_parts(&parts));
+	assert_eq!(serde_json::to_value(&model.media_routes[0]).unwrap(), route);
+	assert!(!model.permits_delivery_evidence(&parts, pin));
+
+	// Independent digests from the documented operator protocol.
+	model.media_routes[0].compression_opt_out =
+		Some("sha256:c51805daeccaee044b451dd8f71284c170575d22d8f8b0ab32a05ff21102fcb4".into());
+	assert!(model.permits_delivery_evidence(&parts, pin));
+	assert!(!model.permits_delivery_evidence(&parts, None));
+	assert!(!model.permits_delivery_evidence(&parts, Some((Uuid::from_u128(2), 2))));
+	assert!(!model.permits_delivery_evidence(&parts, Some((Uuid::from_u128(1), 3))));
+	model.wire_api = Some(WireApi::Responses);
+	assert!(!model.permits_delivery_evidence(&parts, pin));
+	model.media_routes[0].compression_opt_out =
+		Some("sha256:eb77b2cd574916f594b4d68ab574fd4aa51b2d93ca6bb17e188ee1eb0ead7e6e".into());
+	assert!(model.permits_delivery_evidence(&parts, pin));
+	let mut fallback = model.media_routes[0].clone();
+	fallback.tag = "vendor/other".into();
+	model.media_routes.push(fallback);
+	assert!(!model.permits_delivery_evidence(&parts, pin));
+	model.media_routes[1].formats = vec!["image/jpeg".into()];
+	assert!(model.permits_delivery_evidence(&parts, pin));
+	model.model_id = "vendor/changed".into();
+	assert!(!model.permits_delivery_evidence(&parts, pin));
+	model.model_id = "vendor/model".into();
+	model.media_routes[0].expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+	assert!(!model.permits_delivery_evidence(&parts, pin));
+	assert!(plan_model(&["text", "image"]).permits_delivery_evidence(&parts, None));
 }
 
 fn cached_model(model_id: &str, cache_mode: Option<&str>) -> ModelConfig {
@@ -512,11 +498,7 @@ fn stored_keyless_openrouter_models_read_as_openai_compatible() {
 
 #[test]
 fn stored_models_keep_the_best_known_provider_maximum() {
-	for (legacy, provider, expected) in [
-		(Some(1024), None, 1024),
-		(Some(1024), Some(8192), 8192),
-		(None, None, 2048),
-	] {
+	for (legacy, provider) in [(Some(1024), None), (Some(1024), Some(8192)), (None, None)] {
 		let mut config = json!({
 			"provider": "openai_compatible",
 			"model_id": "fixture",
@@ -529,9 +511,12 @@ fn stored_models_keep_the_best_known_provider_maximum() {
 		if let Some(legacy) = legacy {
 			config["max_output_tokens"] = json!(legacy);
 		}
-		assert!(serde_json::from_value::<ModelConfig>(config.clone()).is_err());
+		assert_eq!(
+			serde_json::from_value::<ModelConfig>(config.clone()).is_err(),
+			legacy.is_some()
+		);
 		let admitted = ModelConfig::from_stored(config).unwrap();
-		assert_eq!(admitted.provider_max_output_tokens, expected);
+		assert_eq!(admitted.provider_max_output_tokens, provider.or(legacy));
 		assert!(
 			serde_json::to_value(admitted)
 				.unwrap()

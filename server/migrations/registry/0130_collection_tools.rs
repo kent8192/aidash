@@ -4,10 +4,7 @@ use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
 	Migration::new("0130_collection_tools", "registry")
-		.add_dependency(
-			"registry",
-			"0128_merge_topology_and_external_agent_descriptor",
-		)
+		.add_dependency("registry", "0129_queue_resume_tool")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::RunSQL {

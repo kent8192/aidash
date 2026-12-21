@@ -77,6 +77,7 @@ impl PodContext {
 /// A durable command or Python cell that runs in an Execution Pod.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PodOperation {
+	pub generation: i64,
 	pub id: Uuid,
 	pub tenant: String,
 	pub run_id: Uuid,
@@ -102,6 +103,15 @@ pub trait PodOperationRepository: Send + Sync {
 	/// Active Pod operations, oldest update first, at most a small batch.
 	async fn pending(&self) -> Result<Vec<Uuid>>;
 	async fn load(&self, id: Uuid) -> Result<PodOperation>;
+	/// Admission is repeated against the original prepared operation.
+	async fn placement_ready(&self, _operation: &PodOperation) -> Result<bool> {
+		Ok(true)
+	}
+	async fn defer_placement(&self, _operation: &PodOperation, _space: Uuid) -> Result<()> {
+		Err(crate::Error::Invalid(
+			"prepared placement journal unavailable".into(),
+		))
+	}
 	/// The Pod this operation runs in, with its Run's credential.
 	async fn context(&self, operation: &PodOperation) -> Result<PodContext>;
 	/// Recover a previously admitted Background receipt after its Space or authority ended.
@@ -110,6 +120,17 @@ pub trait PodOperationRepository: Send + Sync {
 		_operation: &PodOperation,
 	) -> Result<Option<CommandResult>> {
 		Ok(None)
+	}
+	/// Resolve a placement attempt only under the exact generation and
+	/// admission seen by the caller. This includes refusals and cancellation.
+	async fn save_attempt(
+		&self,
+		operation: &PodOperation,
+		state: &str,
+		result: &Value,
+	) -> Result<bool> {
+		self.save(operation.id, &operation.state, state, result)
+			.await
 	}
 	/// Record a new state and result, only while the row is still in `expected`.
 	/// Returns whether it was written.

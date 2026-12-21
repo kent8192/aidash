@@ -6,7 +6,9 @@ import { editableDocument, emptyDocument } from "./edit-model";
 import {
   readTopology,
   sendRequest,
+  queueBreaker,
   setQueueLimit,
+  type BreakerHold,
   type MigrationMode,
   type MigrationPlan,
   type QueueLimit,
@@ -54,7 +56,14 @@ export function ThreadEditor({
   const [reason, setReason] = useState(""),
     [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(false),
-    [limits, setLimits] = useState<QueueLimit[]>(snapshot.queue_limits ?? []);
+    [limits, setLimits] = useState<QueueLimit[]>(snapshot.queue_limits ?? []),
+    [holds, setHolds] = useState<Record<string, BreakerHold>>(() =>
+      Object.fromEntries(
+        (snapshot.work_queues ?? []).flatMap((q) =>
+          q.breaker_hold ? [[q.queue, q.breaker_hold]] : [],
+        ),
+      ),
+    );
   const parsedDoc = editableDocument(text) ?? base?.document ?? emptyDocument;
   const migrationErrors = draftMigration
     ? validateMigrationDraft(draftMigration, baseWorkPieces, parsedDoc)
@@ -78,6 +87,29 @@ export function ThreadEditor({
           ...(applied.limit ? [applied.limit] : []),
         ]);
         setNotice(t("topLimitSaved"));
+      } catch (e) {
+        setNotice(e instanceof Error ? e.message : String(e));
+      }
+    })();
+  };
+
+  // Resuming or closing a Breaker Hold acts on the running queue, not on the
+  // document, so it applies at once (#1849).
+  const breaker = (queue: string, action: "resume" | "close") => {
+    void (async () => {
+      try {
+        const summary = await queueBreaker(id, queue, action);
+        setHolds((current) => {
+          const rest = Object.fromEntries(
+            Object.entries(current).filter(([name]) => name !== queue),
+          );
+          return summary.breaker_hold
+            ? { ...rest, [queue]: summary.breaker_hold }
+            : rest;
+        });
+        setNotice(
+          t(action === "resume" ? "wqBreakerResumed" : "wqBreakerClosed"),
+        );
       } catch (e) {
         setNotice(e instanceof Error ? e.message : String(e));
       }
@@ -212,7 +244,7 @@ export function ThreadEditor({
       <DocumentField
         text={text}
         change={updateText}
-        limit={{ limits, save: saveLimit }}
+        limit={{ limits, save: saveLimit, holds, breaker }}
         maxRounds={snapshot.rounds_cap}
       />
       <MigrationEditorSection

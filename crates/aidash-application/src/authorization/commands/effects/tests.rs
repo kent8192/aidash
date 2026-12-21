@@ -243,8 +243,10 @@ impl RemoteCommandEffects for Scope {
 				revision,
 				next,
 				through,
-				..
-			} => json!({"kind":"transition","revision":revision,"next":next,"through":through}),
+				reason,
+			} => {
+				json!({"kind":"transition","revision":revision,"next":next,"through":through,"reason":reason})
+			}
 			Effect::Complete {
 				completion,
 				through,
@@ -993,6 +995,18 @@ async fn a_remote_run_discovers_from_its_homes_task_node_and_rechecks_the_grant(
 	));
 }
 #[rstest]
+#[tokio::test]
+async fn remote_failure_accepts_the_declared_kind_without_private_text(mut scope: Scope) {
+	let data =
+		json!({"key":"id","revision":8,"status":"FAILED","through_seq":0,"reason":"could_not"});
+	run(&mut scope, "run_message_terminal_transition", &data)
+		.await
+		.unwrap();
+	assert_eq!(scope.applied[0]["effect"]["reason"], "could_not");
+}
+
+#[rstest]
+#[case::private("run_message_terminal_transition",json!({"key":"id","revision":8,"status":"FAILED","through_seq":0,"reason":"private"}),"invalid remote failure reason")]
 #[case::terminal("run_message_terminal_transition",json!({"key":"id","revision":8,"status":"COMPLETED","through_seq":-1}),"invalid terminal sequence")]
 #[case::complete("run_message_complete",json!({"key":"id","settlement_version":2,"completion":aidash_domain::deliverable::Completion::new(Uuid::nil(), "id", "saved".into(), None),"through_seq":-1}),"Invalid completion settlement identity")]
 #[tokio::test]

@@ -19,6 +19,13 @@ pub trait MemoryRecovery: Send + Sync {
 		None
 	}
 	fn require_serving(&self) -> Result<()>;
+	fn withdrawals(&self, source: Uuid) -> Result<Vec<documents::SourceRevocationKind>>;
+	async fn withdraw(
+		&self,
+		source: Uuid,
+		prior: &[documents::SourceRevocationKind],
+		kind: &documents::SourceRevocationKind,
+	) -> Result<()>;
 	fn epoch(&self) -> Result<Uuid>;
 	/// Every canonical read also checks the independently retained body fence.
 	/// A database rewind or uncertain commit cannot be served with an open epoch.
@@ -109,6 +116,19 @@ pub trait MemoryScope: Send {
 	}
 	/// Successful support selection reactivates recall state in the owning transaction.
 	async fn reactivate_support(&mut self, _bank: &Bank, _units: &[Unit]) -> Result<()> {
+		Ok(())
+	}
+	/// Commit what this scope has read and done, and hold no database
+	/// transaction until [`Self::reenter`]. The engine calls it right before a
+	/// model or embedding provider call, which can wait minutes (ADR 0224).
+	/// The defaults suit a scope that holds no transaction, such as a test's.
+	async fn leave(&mut self) -> Result<()> {
+		Ok(())
+	}
+	/// Return after the provider call: reopen the authority, retake the write
+	/// locks and confirm the work is still this caller's. Everything the
+	/// scope publishes afterwards is checked against rows as they are now.
+	async fn reenter(&mut self) -> Result<()> {
 		Ok(())
 	}
 	/// Recheck current source revisions, disclosure and deletion fences, including remote Home receipts.

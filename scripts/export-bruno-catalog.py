@@ -26,12 +26,15 @@ REGISTRATION_KEYS = NODE_PATH + "/registration-keys"
 # Only reviewed dispatch metadata for source-defined additions.
 # These entries cannot include a route absent from the saved native inventory.
 ADDITIONS = {
+    ("GET", "/api/tenants/{tenant}/cache-diagnostics"): ("tenant-cache-diagnostics", "server/src/apps/identity/views/tenant_administration.rs"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/prepare"): ("peer-topology-migration-prepare", "execution"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/apply"): ("peer-topology-migration-apply", "execution"),
     ("POST", "/federation/v0.1/scoped/execution/topology-migrations/outcome"): ("peer-topology-migration-outcome", "execution"),
     ("POST", "/api/threads/{id}/topology/send-holds/{hold}/lift"): ("thread-send-hold-lift", "workspaces/management"),
     ("POST", "/api/marketplace/packages/{key}/recall"): ("marketplace-playbook-recall", "marketplace/management"),
     ("PUT", "/api/threads/{id}/queues/{queue}/limit"): ("thread-queue-limit", "workspaces/management"),
+    ("POST", "/api/threads/{id}/queues/{queue}/resume"): ("thread-queue-resume", "workspaces/management"),
+    ("POST", "/api/threads/{id}/queues/{queue}/close"): ("thread-queue-close", "workspaces/management"),
     ("GET", "/api/threads/{id}/topology/history"): ("thread-topology-history", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/requests"): ("thread-topology-request", "workspaces/management"),
     ("POST", "/api/threads/{id}/topology/drafts"): ("thread-topology-save", "workspaces/management"),
@@ -55,6 +58,7 @@ ADDITIONS = {
     ("GET", "/api/scratch-spaces/{id}/layers/{task}/system-changes"): ("scratch-layer-system-changes", "server/src/apps/workspaces/views/scratch.rs"),
     ("DELETE", "/api/scratch-spaces/{id}/layers/{task}"): ("scratch-layer-clear", "server/src/apps/workspaces/views/scratch.rs"),
     ("DELETE", "/api/scratch-spaces/{id}/task-layers/{layer}"): ("scratch-task-layer-discard", "server/src/apps/workspaces/views/scratch.rs"),
+    ("POST", "/api/scratch-spaces/{id}/task-layers/{layer}/save-again"): ("scratch-task-layer-save-again", "server/src/apps/workspaces/views/scratch.rs"),
     ("GET", "/api/scratch-spaces/{id}/system-changes"): ("scratch-system-changes", "workspaces/scratch"),
     ("GET", "/api/tenants/{tenant}/embedding-settings"): ("tenant-embedding-settings", "embedding_settings"),
     ("PUT", "/api/tenants/{tenant}/embedding-settings"): ("tenant-embedding-settings-update", "embedding_settings"),
@@ -129,6 +133,10 @@ ADDITIONS = {
     ("POST", "/api/duties/{id}/events/{event}/redeliver"): ("duty-event-redeliver", "server/src/apps/workspaces/views/duty_events.rs"),
     ("POST", "/api/app"): ("app-graphql", "server/src/apps/collections/graphql.rs"),
     ("GET", "/api/app/drive/content"): ("app-drive-content", "server/src/apps/collections/drive_content.rs"),
+    ("GET", "/api/registry/{id}/{version}/script/effects"): ("script-tool-effects", "registry/script_tools"),
+    ("GET", "/api/registry/{id}/{version}/script/tests"): ("script-tool-tests", "registry/script_tools"),
+    ("GET", "/api/registry/{id}/{version}/script/invocations"): ("script-tool-invocations", "registry/script_tools"),
+    ("POST", "/api/registry/{id}/{version}/script/try"): ("script-tool-try", "registry/script_tools"),
 }
 # An existing method/path whose stale catalog spelling predates both normal
 # native exports. This migration is exact; arbitrary name drift still fails.

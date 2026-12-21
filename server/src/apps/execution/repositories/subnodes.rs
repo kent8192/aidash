@@ -60,6 +60,7 @@ async fn lock_control(
 			.from(Alias::new("task_executions"))
 			.and_where(Expr::col("id").eq(Expr::value(run)))
 			.lock(lock)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 			.to_string(PostgresQueryBuilder),
 	)
 	.columns(&["control", "control_source"])
@@ -79,6 +80,26 @@ pub(crate) async fn safety_paused(
 			control == RunControl::Paused.as_str()
 				&& source == ControlSource::DeploymentAdministrator.as_str()
 		}))
+}
+
+pub(super) async fn protected_child(
+	tx: &mut dyn reinhardt::db::backends::TransactionExecutor,
+	run: Uuid,
+	source: ControlSource,
+) -> NativeResult<bool> {
+	let Some((control, origin)) = lock_control(tx, run, LockType::NoKeyUpdate).await? else {
+		return Ok(false);
+	};
+	if control != RunControl::Paused.as_str() {
+		return Ok(false);
+	}
+	let human_parent = source == ControlSource::Tenant;
+	Ok(origin == ControlSource::DeploymentAdministrator.as_str()
+		|| (!human_parent && origin == ControlSource::Tenant.as_str())
+		|| super::interventions::summaries(tx, &[run])
+			.await?
+			.get(&run)
+			.is_some_and(|s| s.protection.protects(human_parent)))
 }
 
 /// A Tenant resume only propagates when it releases a Safety Stop pause.
@@ -144,7 +165,7 @@ impl EndScope for Cascade<'_> {
 		let skip = match action {
 			RunControlAction::Pause => safety_paused(self.tx, run, LockType::NoKeyUpdate).await?,
 			RunControlAction::Resume => !safety_paused(self.tx, run, LockType::NoKeyUpdate).await?,
-			RunControlAction::Cancel => false,
+			RunControlAction::Cancel => protected_child(self.tx, run, source).await?,
 		};
 		if skip {
 			return Ok(());
@@ -172,6 +193,7 @@ impl EndScope for NativeCascade<'_> {
 			.and_where(Expr::col("state").eq("active"))
 			.order_by(Alias::new("id"), Order::Asc)
 			.lock(LockType::Update)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait)
 			.build(PostgresQueryBuilder);
 		let rows = self
 			.tx
@@ -236,7 +258,8 @@ impl EndScope for NativeCascade<'_> {
 			.and_where(Expr::col("thread_id").eq(Expr::value(thread)))
 			.and_where(controllable.clone().or(creates_subnodes))
 			.order_by(Alias::new("id"), Order::Asc)
-			.lock(LockType::NoKeyUpdate);
+			.lock(LockType::NoKeyUpdate)
+			.lock_behavior(reinhardt::query::LockBehavior::Nowait);
 		if resuming {
 			// The receipt holds the revision immediately before the stop.
 			let direct_pause = Expr::exists(
@@ -281,6 +304,9 @@ impl EndScope for NativeCascade<'_> {
 				"native terminal cascade only cancels".into(),
 			));
 		}
+		if protected_child(self.tx, run, source).await? {
+			return Ok(());
+		}
 		crate::apps::execution::models::Run::worker_context(self.tx).await?;
 		let (sql, values) = Query::update()
 			.table(Alias::new("task_executions"))
@@ -311,6 +337,14 @@ impl EndScope for NativeCascade<'_> {
 		let thread: Uuid = QueryRow::from_backend_row(row)
 			.get("thread_id")
 			.ok_or(crate::Error::Forbidden)?;
+		crate::apps::execution::repositories::interventions::transition(
+			self.tx,
+			run,
+			aidash_domain::intervention::Recovery::Automatic,
+			"",
+		)
+		.await?
+		.defer_to_sweep();
 		crate::apps::execution::models::HumanRequest::close_for_run(self.tx, run).await?;
 		crate::apps::execution::repositories::live_previews::mark_stopped_for_run(
 			self.tx,

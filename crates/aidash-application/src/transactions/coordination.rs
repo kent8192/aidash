@@ -102,7 +102,7 @@ impl Coordinator {
 			return self.status(id).await;
 		}
 		let votes = self.votes(id).await?;
-		if let Some((vote, operation)) = next_participant(&state, &votes) {
+		if let Some((vote, operation)) = next_participant(&state, &votes)? {
 			let share = state.share(&vote.node_id)?;
 			match self.send(&state, &share, operation).await {
 				Ok(response) => {

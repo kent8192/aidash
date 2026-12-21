@@ -2,6 +2,7 @@
 //! authorized operations for people and Agents, the pass every replica runs
 //! for Duties whose time trigger is due, and the notices the bell shows.
 use super::access::Lease;
+use crate::apps::workspaces::models::Publisher;
 use crate::apps::workspaces::repositories::{
 	duties::{self as repository, Filter, Stop},
 	scratch::{NativeScratchServices, ScratchAdapter},
@@ -79,30 +80,11 @@ impl Adapter<'_> {
 		if definition.goal.is_none() {
 			return Ok(());
 		}
-		let tenant = tenant(self.access);
-		let pinned: Option<EntityRef> = if let Some(agent) = &definition.agent {
-			let entry = crate::apps::identity::services::catalog::entry(
-				self.access,
-				agent,
-				"agent.execute",
-			)
-			.await?;
-			serde_json::from_value(entry.config["model"].clone())?
-		} else {
-			None
-		};
-		let working = definition
-			.task_model
-			.as_ref()
-			.map(|selection| &selection.model)
-			.or(pinned.as_ref());
-		crate::apps::identity::repositories::goal_judge::validate_window(
-			&mut **self.access.tx,
-			&tenant,
-			definition.goal.as_deref(),
-			working,
-		)
-		.await
+		if let Some(agent) = &definition.agent {
+			crate::apps::identity::services::catalog::entry(self.access, agent, "agent.execute")
+				.await?;
+		}
+		aidash_domain::goal::validate_goal(definition.goal.as_deref()).map_err(Into::into)
 	}
 
 	/// A Duty's named Scratch Space must be one its Requester may pick for a
@@ -163,13 +145,17 @@ impl Adapter<'_> {
 			first.push_str("\n\n");
 			first.push_str(note);
 		}
-		crate::apps::workspaces::models::Message::append_in(
+		crate::apps::workspaces::models::Message::publish_message(
 			&mut *self.access.tx,
-			thread.id,
-			&requester,
-			&first,
-			&format!("duty-mission:{}", thread.id),
-			None,
+			crate::apps::workspaces::models::NewMessage {
+				thread: thread.id,
+				sender: &requester,
+				content: &first,
+				key: Some(&format!("duty-mission:{}", thread.id)),
+				publisher: Publisher::Person,
+				cause: None,
+			},
+			aidash_domain::provenance::Audience::Thread(thread.id),
 		)
 		.await?;
 		Ok(thread.id)
@@ -1098,7 +1084,12 @@ pub(crate) async fn start_with(
 		conductor::set_participant_mode(access, thread, mode).await?;
 	}
 	if handoff["team_wait"] == true {
-		run.recovery.team_tasks = serde_json::from_value(handoff["team_tasks"].clone())?;
+		run.recovery.team_tasks = serde_json::from_value(
+			handoff
+				.get("team_wait_tasks")
+				.unwrap_or(&handoff["team_tasks"])
+				.clone(),
+		)?;
 		run.recovery.team_wait = true;
 	} else {
 		run.recovery.handoff_task = Some(serde_json::from_value(handoff["task_id"].clone())?);

@@ -150,6 +150,27 @@ async fn compare_and_set(
 ) -> Result<Option<Binding>> {
 	// `None` keeps the stored restriction; `Some` replaces it, with `None` or an
 	// empty restriction clearing it.
+	if enabled {
+		let blocked = crate::database::native::query_scalar::<String>(
+			&Query::select()
+				.column(Alias::new("state"))
+				.from(Alias::new("memory_distilled_candidates"))
+				.and_where(Expr::col(Alias::new("tenant")).eq(tenant))
+				.and_where(Expr::col(Alias::new("entry_id")).eq(entry.id.as_str()))
+				.and_where(Expr::col(Alias::new("entry_version")).eq(entry.version.as_str()))
+				.and_where(Expr::col(Alias::new("state")).is_in(["withdrawn", "suspended"]))
+				.limit(1)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_optional(&mut **tx)
+		.await?;
+		if let Some(state) = blocked {
+			return Err(crate::Error::Conflict(format!(
+				"DISTILLED_CANDIDATE_{}: approve a clean version distilled without revoked or erased sources",
+				state.to_ascii_uppercase()
+			)));
+		}
+	}
 	let replacement = match restriction {
 		RestrictionChange::Preserve => None,
 		RestrictionChange::Replace(restriction) => Some(restriction),

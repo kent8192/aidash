@@ -291,7 +291,6 @@ pub fn reference_budget(
 pub fn budget_for_model(model: &aidash_domain::model::ModelConfig) -> delivery::Budget {
 	delivery::Budget::from_stable_quota(aidash_domain::context::stable_snapshot_quota(
 		model.context_window,
-		model.reply_room(model.context_window),
 	))
 }
 

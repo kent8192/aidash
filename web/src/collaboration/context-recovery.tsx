@@ -3,6 +3,7 @@ import { useI18n } from "../ui";
 import {
   contextFailureMessage,
   contextPauseReason,
+  contextRetryFacts,
   exhaustedSummary,
   formatSummaryExhaustionFacts,
   type ContextRecoveryStateLike,
@@ -18,6 +19,7 @@ export function ContextRecoveryDiagnostics({
   const { locale } = useI18n();
   const reason = contextPauseReason(state, control);
   if (!reason) return null;
+  const retries = contextRetryFacts(state, control, locale);
   const exhaustion = exhaustedSummary(state, control);
   return (
     <section
@@ -31,6 +33,7 @@ export function ContextRecoveryDiagnostics({
       <Hint role="status">
         {contextFailureMessage(reason, exhaustion?.scope, locale)}
       </Hint>
+      {retries.length > 0 && <Facts items={retries} />}
       {exhaustion && (
         <Facts items={formatSummaryExhaustionFacts(exhaustion, locale)} />
       )}
