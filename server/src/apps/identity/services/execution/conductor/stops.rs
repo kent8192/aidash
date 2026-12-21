@@ -165,7 +165,7 @@ pub(crate) async fn team_running(access: &mut Access, thread: Uuid) -> Result<bo
 		return Ok(false);
 	};
 	if team.state.stopped.is_some() {
-		return Ok(!team.state.is_stop_settled());
+		return Ok(!team.is_stop_settled());
 	}
 	if !team.is_team() && team.runtime.node_tasks.is_empty() {
 		return Ok(false);

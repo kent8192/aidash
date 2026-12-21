@@ -84,6 +84,32 @@ async fn restore_outer<T>(
 	result
 }
 
+/// Bring a Run's worker authority back to the database after it left for a
+/// provider call (ADR 0224): the same refresh and Run check
+/// [`restore_outer`] gives the Run's own lease after a tool.
+pub(crate) async fn rejoin_run(access: &mut Access, store: &Store) -> Result<()> {
+	let id = access.read_run.ok_or(Error::Forbidden)?;
+	// A new transaction with the policy snapshot locked again; the Run is read
+	// on it, not on another connection.
+	access.refresh_execution(id).await?;
+	let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, id, None)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	refresh_access_for_run(access, store, &run).await?;
+	memory_run_check(access, &run.metadata()).await
+}
+
+/// The Run check of [`rejoin_run`] for an authority inherited under the
+/// Run's lease: the lease keeps its worker authority, so only the Run is read
+/// again on the new transaction.
+pub(crate) async fn recheck_run(access: &mut Access) -> Result<()> {
+	let id = access.read_run.ok_or(Error::Forbidden)?;
+	let run = crate::apps::execution::models::Run::read_in(&mut **access.tx, id, None)
+		.await?
+		.ok_or(Error::Forbidden)?;
+	memory_run_check(access, &run.metadata()).await
+}
+
 async fn memory_run_check(access: &mut Access, run: &crate::domain::RunMetadata) -> Result<()> {
 	let mark = access.call_mark();
 	match access.run_invalidity(run).await? {
@@ -3595,6 +3621,24 @@ impl aidash_application::ports::bindings::BindingAuthority for SnapshotAuthority
 }
 
 impl Guard {
+	/// Never share the step's transaction slot with a cancellable recheck.
+	pub(crate) async fn for_inference_recheck(&self) -> Self {
+		let access = self.access.read().await.for_inference_recheck();
+		Self {
+			scratch_space_id: self.scratch_space_id,
+			remote: self.remote.clone(),
+			access: Arc::new(RwLock::new(access)),
+			run: self.run.clone(),
+			agent: self.agent.clone(),
+			tenancy: self.tenancy.clone(),
+		}
+	}
+
+	#[cfg(test)]
+	pub(crate) async fn transaction_active(&self) -> bool {
+		self.access.read().await.tx.is_active()
+	}
+
 	pub(crate) fn binding_authority(
 		&self,
 	) -> Arc<dyn aidash_application::ports::bindings::BindingAuthority> {
@@ -4351,6 +4395,39 @@ mod plugin_stdio;
 pub(crate) mod subnodes;
 
 impl WorkerAuthority {
+	/// Commit and release this authority's transaction around work that may
+	/// call a model or embedding provider (ADR 0224), then restore it.
+	/// Does not run `work` if the transaction cannot be suspended.
+	pub(crate) async fn outside_transaction<F, T>(
+		&self,
+		store: &Store,
+		run: Option<&Run>,
+		work: F,
+	) -> Result<T>
+	where
+		F: std::future::Future<Output = T>,
+	{
+		let mut lease = self.access.write().await;
+		let was_active = lease.tx.is_active();
+		let suspended = if was_active {
+			lease.suspend().await
+		} else {
+			Ok(())
+		};
+		drop(lease);
+		suspended.map_err(authority_gone_after_effect)?;
+		let output = work.await;
+		if was_active {
+			let mut lease = self.access.write().await;
+			let restored = match run {
+				Some(run) => refresh_access_for_run(&mut lease, store, run).await,
+				None => lease.rejoin(store).await,
+			};
+			restored.map_err(authority_gone_after_effect)?;
+		}
+		Ok(output)
+	}
+
 	pub(crate) async fn goal_attachments(
 		&self,
 		store: &Store,

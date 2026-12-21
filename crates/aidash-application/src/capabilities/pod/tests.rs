@@ -1163,6 +1163,45 @@ async fn a_submit_of_a_refused_id_ends_cancelled_without_effects() {
 	assert_eq!(saved.result["effects_may_have_occurred"], false);
 }
 
+/// #1822: a resend the Runner answers with `command_conflict` already reached
+/// it, so its record decides; without one the outcome is unknown, never "no
+/// effects".
+#[tokio::test]
+async fn a_conflicting_resend_follows_the_runners_record_or_ends_unverified() {
+	for record in [
+		Ok(reply("completed")),
+		Err(ExecutionPodError::Transport(Error::upstream(
+			crate::upstream::Service::Runner,
+			"call Runner",
+			"connection reset",
+		))),
+	] {
+		let mut pending = operation(SHELL, "submitted");
+		pending.result = json!({"dispatch_pending": true});
+		let (repository, runtime) = repository(pending);
+		runtime.reply(Err(ExecutionPodError::Remote {
+			code: ExecutionPodErrorCode::CommandConflict,
+			message: "Operation ID was already used for another command".into(),
+			call: None,
+		}));
+		let readable = record.is_ok();
+		runtime.reply(record);
+		drive(&repository, Uuid::from_u128(7)).await.unwrap();
+		assert_eq!(runtime.calls(), ["execute", "result"]);
+		let saved = repository.operation.lock().unwrap().clone();
+		assert!(saved.result.get("dispatch_pending").is_none());
+		assert_ne!(saved.result["effects_may_have_occurred"], false);
+		if readable {
+			assert_eq!(saved.state, "completed");
+			assert_eq!(saved.result["pod_status"], "completed");
+		} else {
+			assert_eq!(saved.state, "uncertain");
+			assert_eq!(saved.result["termination_confirmed"], false);
+			assert_eq!(saved.result["error"]["code"], "EXECUTION_UNVERIFIED");
+		}
+	}
+}
+
 #[tokio::test]
 async fn a_row_withdrawn_before_the_send_is_never_sent() {
 	let mut pending = operation(SHELL, "submitted");

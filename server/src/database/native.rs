@@ -278,6 +278,7 @@ impl Pool {
 			lease
 				.handle()
 				.atomic(async |tx| {
+					let _held = super::provider_io::Held::enter();
 					borrowed(async {
 						let name = super::contention::application_name(None);
 						super::scope::enter(tx, scope, Some(&name)).await?;
@@ -301,6 +302,7 @@ impl Pool {
 			lease
 				.handle()
 				.atomic_write(async |tx| {
+					let _held = super::provider_io::Held::enter();
 					borrowed(async {
 						let name = super::contention::application_name(None);
 						super::scope::enter(tx, scope, Some(&name)).await?;
@@ -355,7 +357,14 @@ impl std::ops::DerefMut for Transaction {
 }
 
 impl Transaction {
-	fn new(executor: Box<poison::Remembering>, pool: Pool, scope: Option<TenancyScope>) -> Self {
+	fn new(
+		mut executor: Box<poison::Remembering>,
+		pool: Pool,
+		scope: Option<TenancyScope>,
+	) -> Self {
+		// The executor carries the count, so a loan or `into_executor` moves it
+		// along instead of counting twice or dropping it early (ADR 0224).
+		executor.hold();
 		Self {
 			executor: Some(executor),
 			pool,

@@ -59,11 +59,18 @@ pub(crate) struct Saved {
 	stream: Option<crate::apps::execution::models::subnode_journal::Stream>,
 	#[serde(skip)]
 	pub(super) state: topology::journal::State,
+	/// True while `card_effects` still holds deferred stop effects for this Subnode.
+	#[serde(skip)]
+	pub(super) pending_stop_effects: bool,
 	#[serde(default)]
 	pub runtime: teams::Runtime,
 }
 
 impl Saved {
+	pub(crate) fn is_stop_settled(&self) -> bool {
+		self.state.is_stop_settled() && !self.pending_stop_effects
+	}
+
 	pub(crate) fn migration_signature(&self, id: &str) -> Option<&str> {
 		self.state
 			.migrations
@@ -1192,19 +1199,24 @@ impl WorkerAuthority {
 			}
 		}
 		if participant && matches!(op, "pass" | "work_return") {
-			// The tool receipt is already committed. Recovery must never turn a
+			// The tool receipt is already committed. Release the authority
+			// transaction before settling the queue, which may call the Goal
+			// Judge model provider (ADR 0224). Recovery must never turn a
 			// successful transfer into a retry of the originating operation.
 			let scope = lease.tenancy()?;
 			drop(lease);
-			if let Err(error) = Box::pin(work_queues::dispatch_pending_for_thread(
-				f,
-				&scope,
-				run.thread_id,
-			))
-			.await
-			{
-				tracing::warn!(task = %run.task_id, %error, "Work Queue settlement deferred until the next evaluation");
-			}
+			self.outside_transaction(&f.store, Some(run), async {
+				if let Err(error) = Box::pin(work_queues::dispatch_pending_for_thread(
+					f,
+					&scope,
+					run.thread_id,
+				))
+				.await
+				{
+					tracing::warn!(task = %run.task_id, %error, "Work Queue settlement deferred until the next evaluation");
+				}
+			})
+			.await?;
 		}
 		Ok(output)
 	}
@@ -1331,6 +1343,12 @@ pub(super) async fn invoke(
 		));
 	}
 	if op == "goal_propose" {
+		aidash_domain::tool::conductor::validate_goal_propose_arguments(run, &input).map_err(
+			|error| match error {
+				aidash_domain::Error::Invalid(message) => Error::Invalid(message),
+				other => other.into(),
+			},
+		)?;
 		let goal = input["goal"]
 			.as_str()
 			.ok_or_else(|| Error::Invalid("A Goal is required".into()))?;

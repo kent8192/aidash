@@ -4,6 +4,25 @@ use aidash_domain::{generation::embedding::Origin, semantic::EmbeddingConfig};
 use async_trait::async_trait;
 use uuid::Uuid;
 
+/// An embedding whose authority, Data Protection and allowance were checked
+/// in the caller's transaction. Sending it needs none, so the caller leaves
+/// the database first and comes back after (ADR 0224).
+#[async_trait]
+pub trait PendingEmbedding: Send {
+	async fn embed(self: Box<Self>) -> Result<Vec<f32>>;
+}
+
+/// An embedding whose answer is already known, for a session that sends
+/// nothing, such as a test's.
+pub struct Ready(pub Result<Vec<f32>>);
+
+#[async_trait]
+impl PendingEmbedding for Ready {
+	async fn embed(self: Box<Self>) -> Result<Vec<f32>> {
+		self.0
+	}
+}
+
 #[async_trait]
 pub trait EmbeddingAllowance: Send {
 	async fn settle(self: Box<Self>, reported: Option<u64>) -> Result<()>;

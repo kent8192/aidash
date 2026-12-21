@@ -53,6 +53,11 @@ pub struct State {
 	/// The submit reply is lost: the request never reaches the journal and
 	/// the caller sees a broken response.
 	pub submit_lost: bool,
+	/// The next submit reaches the journal, but its reply is lost (#1822).
+	pub submit_reply_lost: bool,
+	/// The journal holds the submit under this Run credential instead of the
+	/// one sent, as a Runner holding an earlier request for the id does.
+	pub journaled_credential: Option<String>,
 	/// The answer to `/v2/commands/refuse`; `None` answers a broken response.
 	pub refuse: Option<bool>,
 	/// The Runner restarted and lost its journal: every lookup is unknown.
@@ -77,8 +82,6 @@ pub struct State {
 	pub page_instance: Option<uuid::Uuid>,
 	/// Deployment probe fields `/v1/health` reports beside the identity.
 	pub probe: Value,
-	/// What `GET /v1/operations/{id}` answers for a Check the Runner holds.
-	pub check: Option<Value>,
 	/// Pod-time allocation receipts the Runner has not had acknowledged.
 	pub allocations: Vec<Value>,
 	/// Model replies, oldest first. An empty script answers "Done.".
@@ -327,37 +330,6 @@ impl FakeRunner {
 			}
 			None => error(refusal(503, "runner_unavailable")),
 		});
-		// The per-command `/v1` path, which only Completion Checks still use.
-		self.route("/v1/operations", |state, _| {
-			state
-				.check
-				.get_or_insert_with(|| json!({"status":"running","stdout":""}));
-			reply(json!({"status":"accepted","stdout":""}))
-		});
-		for (pattern, answer) in [
-			(r"^/v1/operations/[0-9a-f-]+$", "observe"),
-			(r"^/v1/operations/[0-9a-f-]+/ack$", "ack"),
-			(r"^/v1/operations/[0-9a-f-]+/cancel$", "cancel"),
-		] {
-			let state = self.state.clone();
-			let matcher = reinhardt_test::msw::UrlMatcher::regex(pattern);
-			let handler = if answer == "observe" {
-				rest::get(matcher)
-			} else {
-				rest::post(matcher)
-			};
-			self.worker
-				.handle(handler.respond_with(move |_: &InterceptedRequest| {
-					let state = state.lock().unwrap();
-					match (answer, &state.check) {
-						(_, None) => error(refusal(404, "absent")),
-						("observe", Some(check)) => reply(check.clone()),
-						("ack", Some(_)) => reply(json!({"acknowledged": true})),
-						(_, Some(_)) => reply(json!({"status":"cancelled",
-							"termination_confirmed":true,"executed":false})),
-					}
-				}));
-		}
 		self.get_route("/v1/allocations/receipts", |state| {
 			let Some(instance) = state.page_instance.or(state.instance) else {
 				return error(refusal(503, "runner_unavailable"));
@@ -544,7 +516,8 @@ impl FakeRunner {
 				return broken();
 			}
 			let id = body["operation_id"].as_str().unwrap_or_default().to_owned();
-			// The Runner compares the whole body of a repeated submit.
+			// Stricter than the Runner, which leaves the Run credential out of a
+			// command's identity (#1822): a resend must repeat the whole body.
 			if let Some(existing) = state.commands.get(&id) {
 				if existing.request != *body {
 					return error(refusal(409, "command_conflict"));
@@ -552,13 +525,20 @@ impl FakeRunner {
 				return reply(existing.result.clone());
 			}
 			let result = state.command_result(body);
+			let mut request = body.clone();
+			if let Some(credential) = &state.journaled_credential {
+				request["proxy_credential"] = json!(credential);
+			}
 			state.commands.insert(
 				id,
 				Command {
-					request: body.clone(),
+					request,
 					result: result.clone(),
 				},
 			);
+			if std::mem::take(&mut state.submit_reply_lost) {
+				return broken();
+			}
 			reply(result)
 		});
 		self.route("/v2/commands/result", |state, body| {

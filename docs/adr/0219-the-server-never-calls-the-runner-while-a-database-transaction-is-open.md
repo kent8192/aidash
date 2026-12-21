@@ -40,3 +40,5 @@ A Runner call can take minutes. For all that time, the lock or connection it hol
 - A crash between a Runner answer and its application loses nothing: the outbox repeats the command, or the next pass repeats the read.
 - Child Tasks and Folds can start later, by one snapshot, when no saved copy exists.
 - A Stint can run one more Stint on an older Space Base.
+
+[ADR 0224](0224-the-server-never-calls-a-model-or-embedding-provider-while-a-database-transaction-is-open.md) applies the same rule to model and embedding providers.

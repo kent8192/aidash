@@ -420,11 +420,24 @@ Enable `execution.createNamespaces`, `execution.runtimeClass.create`,
 `execution.installer.enabled`, `execution.guard.enabled` and
 `execution.runner.enabled` for the complete profile. Every component is disabled
 by default. `execution.sandboxImage` must contain an immutable digest. Build it
-with `runner/Dockerfile`. Build the trusted image with:
+with `docker buildx build -f runner/Dockerfile .`. Build both trusted targets from the repository root:
 
 ```sh
-docker buildx build -f runner/control.Dockerfile -t your-registry/aidash-runner:0.1.0 runner\ndocker buildx build -f runner/control.Dockerfile --target pod-base -t your-registry/aidash-pod-base:0.1.0 runner
+docker buildx build -f runner/control.Dockerfile -t your-registry/aidash-runner:0.1.0 .
+docker buildx build -f runner/control.Dockerfile --target pod-base -t your-registry/aidash-pod-base:0.1.0 .
 ```
+
+Pin `execution.pods.helperImage` to the platform manifest digest of the
+static Rust base and set `execution.pods.helperBaseAbi: rust` together.
+Leaving `execution.pods.helperBaseAbi` empty preserves an unchanged A1
+Python image pin on upgrade. Deploy the dual-compatible Python Runner first.
+Keep the Stack A1 Runner and Python image digests for rollback. To roll back,
+set `execution.pods.helperBaseAbi: python` (or clear it) together with the old
+helper digest and clear `execution.pods.helperManifest`. For another Rust
+release, supply its `manifest` JSON as `execution.pods.helperManifest`.
+Existing Pods keep their original helper. Only timed Background processes can
+defer an update, for at most 24 hours per Pod UID. Use
+`execution.pods.baseApplyImmediately` for urgent replacement.
 
 Set **separate** `execution.runner.image`, `execution.guard.image` and
 `execution.installer.image` values. All three must be built from the trusted
@@ -440,8 +453,8 @@ The only verified GCP profile is GKE Standard on Ubuntu/containerd N2 pools with
 upstream gVisor; GKE Sandbox and Autopilot are excluded. The installer installs
 only the release archive bundled in its image at build time, pinned by version and
 SHA-256 in `runner/gvisor.json`; it never downloads at install time, so a new
-Cluster Node needs only its image registry. Keep `execution.gvisor` equal to that
-pin: a version the image does not bundle fails before any host change. The
+Cluster Node needs only its image registry. The installer selects the SHA-256 for x86_64 or aarch64 on each node.
+Keep `execution.gvisor.version` equal to the bundled version because a version the image does not bundle fails before any host change. The
 installer checks the archive SHA-256, validates all archive paths and regular files, writes
 every binary (including `gvisor-bin`), verifies a receipt against installed file
 hashes, registers containerd's version-2 `runsc` runtime, and restarts containerd

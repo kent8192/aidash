@@ -305,9 +305,8 @@ pub(crate) async fn close_pending(
 	Ok(closed)
 }
 
-/// Close pending attempts of Runs without a live worker lease. Every attempt
-/// write is fenced by a live lease, which is never renewed once expired, so no
-/// worker can still finish them. The next start closes them too, but a paused
+/// Close pending attempts only after fencing both the Run and any lease
+/// renewal. The next start closes them too, but a paused
 /// Run is not scheduled, so its worker's lapse would otherwise leave them open.
 pub(crate) async fn close_orphans(
 	tx: &mut dyn TransactionExecutor,
@@ -340,7 +339,9 @@ pub(crate) async fn close_orphans(
 	.await?;
 	let mut closed = Vec::new();
 	for run in runs {
-		closed.extend(close_pending(tx, node, run.id, None).await?);
+		if crate::apps::execution::models::RunLease::lock_quiescent(tx, run.id).await? {
+			closed.extend(close_pending(tx, node, run.id, None).await?);
+		}
 	}
 	Ok(closed)
 }

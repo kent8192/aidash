@@ -6,10 +6,11 @@ use reinhardt::commands::{
 use std::path::{Path, PathBuf};
 
 mod playbooks;
+mod run_leases;
 
 pub struct MigrationSeeds;
 
-fn assets() -> [(&'static str, String); 59] {
+fn assets() -> [(&'static str, String); 61] {
 	use crate::apps::{
 		federation::services::migration_seed as federation,
 		marketplace::services::migration_seed as marketplace,
@@ -18,6 +19,14 @@ fn assets() -> [(&'static str, String); 59] {
 		Alias, Expr, ExprTrait, PostgresQueryBuilder, Query, QueryStatementBuilder,
 	};
 	[
+		(
+			"execution/sql/forward/0311_run_leases.sql",
+			run_leases::forward(),
+		),
+		(
+			"execution/sql/backward/0311_run_leases.sql",
+			run_leases::backward(),
+		),
 		(
 			"identity/sql/forward/0179_cell_notices.sql",
 			format!(

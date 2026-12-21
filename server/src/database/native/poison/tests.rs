@@ -33,6 +33,35 @@ async fn a_swallowed_deadlock_resurfaces_instead_of_aborted_transaction(
 	tx.rollback().await.unwrap();
 }
 
+/// #1823, ADR 0224: an executor moved out with `into_executor` is the same
+/// open transaction, so it counts toward its task until it ends.
+#[rstest]
+#[case::commit(true)]
+#[case::rollback(false)]
+#[tokio::test]
+async fn an_erased_transaction_counts_until_it_ends(
+	#[case] commit: bool,
+	#[future] database: DatabaseFixture,
+) {
+	// Arrange
+	let database = database.await;
+	let pool = database.pool().await;
+	let before = crate::database::provider_io::open();
+	let tx = pool.begin(&TEST_FIXTURE).await.unwrap();
+
+	// Act
+	let erased = tx.into_executor().await.unwrap();
+
+	// Assert
+	assert_eq!(crate::database::provider_io::open(), before + 1);
+	if commit {
+		erased.commit().await.unwrap();
+	} else {
+		erased.rollback().await.unwrap();
+	}
+	assert_eq!(crate::database::provider_io::open(), before);
+}
+
 /// What the server answers an aborted transaction stays terminal: `25P02` is not
 /// transient (#1450), so a bare one must not be retried.
 #[rstest]

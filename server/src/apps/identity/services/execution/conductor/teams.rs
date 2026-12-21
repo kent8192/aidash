@@ -109,13 +109,45 @@ pub(crate) async fn persist(access: &mut Access, root: Uuid, state: &mut Saved) 
 }
 
 pub(super) async fn root_is_open(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, false).await
+	root_available(access, root, false, false, None).await
 }
 
 /// A modifying pass may already hold a Run, including the original
 /// Conductor. Read-only history checks never acquire this lock.
 pub(super) async fn lock_open_root(access: &mut Access, root: Uuid) -> Result<bool> {
-	root_available(access, root, false, true).await
+	root_available(access, root, false, true, None).await
+}
+
+pub(super) async fn lock_open_root_until(
+	access: &mut Access,
+	root: Uuid,
+	deadline: tokio::time::Instant,
+) -> Result<bool> {
+	root_available(access, root, false, true, Some(deadline)).await
+}
+
+async fn limit_root_lock(
+	access: &mut Access,
+	deadline: Option<tokio::time::Instant>,
+) -> Result<()> {
+	if let Some(deadline) = deadline {
+		let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+		if left.as_millis() == 0 {
+			return Err(Error::SweepBusy("judge settlement deadline"));
+		}
+		crate::database::authority_change::limit_locks(
+			&mut **access.tx,
+			// Keep time for rollback and durable revocation. Use the sweep
+			// minimum when setup already consumed the waiting allowance.
+			left.saturating_sub(std::time::Duration::from_millis(40))
+				.clamp(
+					std::time::Duration::from_millis(1),
+					std::time::Duration::from_millis(150),
+				),
+		)
+		.await?;
+	}
+	Ok(())
 }
 
 async fn root_available(
@@ -123,6 +155,7 @@ async fn root_available(
 	root: Uuid,
 	include_closed: bool,
 	lock: bool,
+	deadline: Option<tokio::time::Instant>,
 ) -> Result<bool> {
 	let mut query = Query::select();
 	query
@@ -137,9 +170,11 @@ async fn root_available(
 	if lock {
 		// Card writers wait their turn on the Card's head (ADR 0222), then on
 		// the Thread row that Task triggers still lock until #1847's PR 4.
+		limit_root_lock(access, deadline).await?;
 		if !crate::apps::execution::models::CardHead::lock(&mut **access.tx, root).await? {
 			return Ok(false);
 		}
+		limit_root_lock(access, deadline).await?;
 		// The Card head above already serializes this Card's writers.
 		// lock-wait: the Thread row is held only by short Task writes.
 		query.lock(reinhardt::query::LockType::NoKeyUpdate);
@@ -153,7 +188,7 @@ async fn root_available(
 /// The last return can close the Card while the submitter is still
 /// inspecting its manifest. Only existing, authorized Runs can read history.
 pub(crate) async fn require_delivery_history(access: &mut Access, root: Uuid) -> Result<()> {
-	if !root_available(access, root, true, false).await? {
+	if !root_available(access, root, true, false, None).await? {
 		return Err(Error::Forbidden);
 	}
 	let context = access.context.clone();
@@ -1074,6 +1109,7 @@ async fn conduct_inner(
 		subnode: subnode.map(|s| s.id),
 		stream: Some(super::journal::stream(&mut **management.access.tx, task.thread_id).await?),
 		state: prior_state,
+		pending_stop_effects: false,
 		runtime,
 	};
 	let departed: Vec<_> = state
@@ -4448,6 +4484,7 @@ mod tests {
 			subnode: None,
 			stream: None,
 			state: topology::journal::State::default(),
+			pending_stop_effects: false,
 			runtime: Runtime::default(),
 		}
 	}
