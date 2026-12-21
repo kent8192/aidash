@@ -35286,11 +35286,19 @@
               "audio": {
                 "type": "boolean"
               },
+              "format": {
+                "description": "The route format the selection resolved to, cached for batch rendition routing.",
+                "type": ["string", "null"]
+              },
               "name": {
                 "type": "string"
               },
               "selection": {
                 "$ref": "#/components/schemas/ModelMedia"
+              },
+              "unavailable": {
+                "description": "The selection resolved to an omission notice only and takes no media capacity.",
+                "type": "boolean"
               }
             },
             "required": ["selection", "name"],

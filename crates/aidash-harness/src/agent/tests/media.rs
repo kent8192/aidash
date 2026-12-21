@@ -340,6 +340,8 @@ async fn same_named_human_attachments_keep_their_run_message_labels() {
 				selection: attachment(id),
 				name: "sample.png".into(),
 				audio: false,
+				unavailable: false,
+				format: None,
 			},
 		)
 	});

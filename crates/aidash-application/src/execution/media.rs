@@ -342,6 +342,8 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 						}),
 						name: meta.filename.clone(),
 						audio: meta.media_type.starts_with("audio/"),
+						unavailable: false,
+						format: None,
 					},
 				));
 				let handle = if wav {
@@ -360,7 +362,7 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 					}
 				};
 				proposed.push(run_message_label(*sequence, &meta.filename));
-				proposed.push(ContentPart::Handle(handle));
+				proposed.push(ContentPart::Handle(Box::new(handle)));
 			}
 			if let Err(error) = check_limits(model, &proposed) {
 				accepted_handles.truncate(old_len);
@@ -420,6 +422,8 @@ pub async fn load<S: MediaAttachments + ?Sized>(
 					}),
 					name: attachment.filename.clone(),
 					audio: attachment.media_type.starts_with("audio/"),
+					unavailable: false,
+					format: None,
 				},
 			));
 			let bytes = if wav {

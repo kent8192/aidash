@@ -470,10 +470,31 @@ class ChartsTest(unittest.TestCase):
                 self.assertEqual(resources['limits']['memory'], '1Gi')
                 self.assertEqual(env['AIDASH_WORKER_SLOTS'], '64')
                 self.assertTrue(container['securityContext']['readOnlyRootFilesystem'])
-                server = select(objects, kind, '-aidash-server')['spec']['template']['spec']
-                self.assertNotIn(mount['name'], [v['name'] for v in server['volumes']])
-                self.assertFalse(any(e['name'].startswith('AIDASH_WORKER_SPOOL_')
-                                     for e in server['containers'][0]['env']))
+
+    def test_server_spools_wav_renditions_on_its_own_disk(self):
+        # Admitting a Run message renders WAV for uncached compressed audio on the
+        # server, so it gets its own private disk spool (ADR 0228).
+        objects = render(self.aidash, self.base)
+        pod = select(objects, 'Deployment', '-aidash-server')['spec']['template']['spec']
+        container = pod['containers'][0]
+        env = {item['name']: item.get('value') for item in container['env']}
+        self.assertEqual(env['AIDASH_WORKER_SPOOL_DIR'], '/var/lib/aidash/spool')
+        self.assertEqual(env['AIDASH_WORKER_SPOOL_MAX_BYTES'], str(1024**3))
+        mount = next(m for m in container['volumeMounts'] if m['mountPath'] == '/var/lib/aidash/spool')
+        volume = next(v for v in pod['volumes'] if v['name'] == mount['name'])
+        self.assertEqual(volume['emptyDir'], {'sizeLimit': '1Gi'})
+        self.assertEqual(container['resources']['requests']['ephemeral-storage'], '2Gi')
+        self.assertEqual(container['resources']['limits']['ephemeral-storage'], '2Gi')
+        disabled = render(self.aidash, dict(self.base, server={'spool': {'enabled': False}}))
+        self.assertFalse(any(name.startswith('AIDASH_WORKER_SPOOL_')
+                             for name in self.container_env(disabled, '-aidash-server')))
+        for server in (
+            {'spool': {'path': '/tmp'}},
+            {'spool': {'sizeLimit': '1984Mi'}},  # 2Gi minus /tmp leaves no room for logs.
+            {'resources': {'limits': {'ephemeral-storage': None}}},
+        ):
+            with self.subTest(server=server), self.assertRaises(subprocess.CalledProcessError):
+                render(self.aidash, dict(self.base, server=server))
 
     def test_disabled_worker_spool_omits_mount_volume_and_environment(self):
         objects = render(self.aidash, dict(self.base, worker={'spool': {'enabled': False}}))

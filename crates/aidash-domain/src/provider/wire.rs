@@ -652,10 +652,12 @@ pub fn build_chat_wire_body(
 		msg.extra.remove(reasoning::RESPONSES_ITEMS_KEY);
 	}
 	messages.retain(|msg| !matches!(msg.content, FramedContent::Null) || msg.tool_calls.is_some());
-	if controls.is_openrouter && controls.explicit_cache_only && request.cache_breakpoints {
-		if let Some(assistant) = messages.iter().rposition(|m| m.role == "assistant") {
-			mark_last_text_in(&mut messages[1..assistant]);
-		}
+	if controls.is_openrouter
+		&& controls.explicit_cache_only
+		&& request.cache_breakpoints
+		&& let Some(assistant) = messages.iter().rposition(|m| m.role == "assistant")
+	{
+		mark_last_text_in(&mut messages[1..assistant]);
 	}
 
 	let mut envelope = Map::new();
@@ -886,9 +888,9 @@ pub fn build_responses_wire_body(
 					for item in items {
 						if controls.is_plan
 							&& item["type"] == "reasoning"
-							&& !item["encrypted_content"]
+							&& item["encrypted_content"]
 								.as_str()
-								.is_some_and(|c| !c.is_empty())
+								.is_none_or(|c| c.is_empty())
 						{
 							continue;
 						}
@@ -1148,6 +1150,8 @@ mod tests {
 								}),
 								name: "Page 1".into(),
 								audio: false,
+								unavailable: false,
+								format: None,
 							},
 						}],
 					},
@@ -1162,7 +1166,7 @@ mod tests {
 			}],
 			content_parts: vec![
 				ContentPart::Text("Page 1 label".into()),
-				ContentPart::Handle(MediaHandle {
+				ContentPart::Handle(Box::new(MediaHandle {
 					media_type: "image/png".into(),
 					size_bytes: raw_len as u64,
 					sha256: sha.clone(),
@@ -1181,7 +1185,7 @@ mod tests {
 					},
 					rendition: MediaRendition::Original,
 					anchor: Some(key),
-				}),
+				})),
 			],
 			media_anchors: anchors,
 			cache_scope: Some(CacheScope {

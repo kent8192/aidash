@@ -19,7 +19,7 @@ use aidash_application::{
 		execution::media::{MediaOpener, OpenedMedia},
 	},
 	tenancy::TenancyScope,
-	worker_budget::SpoolFile,
+	worker_budget::{SpoolFile, SpoolReservation},
 };
 use aidash_domain::{
 	Run,
@@ -90,6 +90,7 @@ impl StoreMediaOpener {
 		&self,
 		handle: &MediaHandle,
 		scratch_path: &str,
+		reservation: Option<&mut SpoolReservation>,
 	) -> Result<OpenedMedia> {
 		let pod = self.pod_context().await?;
 		let file =
@@ -97,12 +98,9 @@ impl StoreMediaOpener {
 		if file.size != handle.size_bytes || file.sha256 != handle.sha256 {
 			return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
 		}
-		let spool = self.store.step_admission.spool();
-		// Never block holding a DB connection or authority lock while reserving spool capacity.
-		let mut spool_file: SpoolFile = spool
-			.create(&self.tenant, handle.size_bytes, "scratch_verify")
-			.await
-			.map_err(aidash_application::Error::from)?;
+		let mut spool_file = self
+			.spool_file(handle, "scratch_verify", reservation)
+			.await?;
 		let mut writer = tokio::io::BufWriter::with_capacity(
 			64 * 1024,
 			tokio::fs::OpenOptions::new()
@@ -150,18 +148,36 @@ impl StoreMediaOpener {
 		})
 	}
 
+	/// A spool file for `handle`: from the request's reservation when it has
+	/// one (#1957 H8), otherwise reserved on its own. Never blocks holding a DB
+	/// connection or authority lock.
+	async fn spool_file(
+		&self,
+		handle: &MediaHandle,
+		purpose: &'static str,
+		reservation: Option<&mut SpoolReservation>,
+	) -> Result<SpoolFile> {
+		let file = match reservation {
+			Some(reservation) => reservation.file(handle.size_bytes, purpose),
+			None => {
+				self.store
+					.step_admission
+					.spool()
+					.create(&self.tenant, handle.size_bytes, purpose)
+					.await
+			}
+		};
+		file.map_err(|refusal| aidash_application::Error::from(refusal).into())
+	}
+
 	async fn spool_and_verify(
 		&self,
 		handle: &MediaHandle,
 		mut reader: BlobReader,
 		purpose: &'static str,
+		reservation: Option<&mut SpoolReservation>,
 	) -> Result<OpenedMedia> {
-		let spool = self.store.step_admission.spool();
-		// Never block holding a DB connection or authority lock while reserving spool capacity.
-		let mut spool_file: SpoolFile = spool
-			.create(&self.tenant, handle.size_bytes, purpose)
-			.await
-			.map_err(aidash_application::Error::from)?;
+		let mut spool_file = self.spool_file(handle, purpose, reservation).await?;
 		let mut writer = tokio::io::BufWriter::with_capacity(
 			64 * 1024,
 			tokio::fs::OpenOptions::new()
@@ -611,10 +627,50 @@ impl MediaOpener for StoreMediaOpener {
 	}
 
 	async fn open(&self, handle: &MediaHandle) -> aidash_application::Result<OpenedMedia> {
+		self.open_with(handle, None).await
+	}
+
+	async fn open_batch(
+		&self,
+		handles: &[&MediaHandle],
+	) -> aidash_application::Result<Vec<OpenedMedia>> {
+		let total = handles
+			.iter()
+			.filter(|handle| handle.requires_pre_egress_spool())
+			.try_fold(0u64, |total, handle| total.checked_add(handle.size_bytes))
+			.ok_or_else(|| {
+				aidash_application::Error::Invalid("request media size overflows u64".into())
+			})?;
+		// Reserve the request's whole spool need before opening any file.
+		let mut reservation = if total > 0 {
+			Some(
+				self.store
+					.step_admission
+					.spool()
+					.reserve(&self.tenant, total, "request_media")
+					.await?,
+			)
+		} else {
+			None
+		};
+		let mut opened = Vec::with_capacity(handles.len());
+		for handle in handles {
+			opened.push(self.open_with(handle, reservation.as_mut()).await?);
+		}
+		Ok(opened)
+	}
+}
+
+impl StoreMediaOpener {
+	async fn open_with(
+		&self,
+		handle: &MediaHandle,
+		reservation: Option<&mut SpoolReservation>,
+	) -> aidash_application::Result<OpenedMedia> {
 		handle.validate_metadata()?;
 		if let MediaSource::ScratchSpace { scratch_path } = &handle.source {
 			return self
-				.spool_scratch_and_verify(handle, scratch_path)
+				.spool_scratch_and_verify(handle, scratch_path, reservation)
 				.await
 				.map_err(Into::into);
 		}
@@ -627,7 +683,7 @@ impl MediaOpener for StoreMediaOpener {
 				MediaSource::RemoteAttachment { .. } => "remote_attachment_verify",
 				MediaSource::BlobStore { .. } => "blob_verify",
 			};
-			self.spool_and_verify(handle, reader, purpose)
+			self.spool_and_verify(handle, reader, purpose, reservation)
 				.await
 				.map_err(Into::into)
 		} else {

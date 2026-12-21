@@ -87,13 +87,19 @@ pub(crate) async fn render_wav_to_spool(
 			"audio_transcode",
 		)
 		.map_err(aidash_application::Error::from)?;
-	let output_path = output_file.path().to_path_buf();
 	let media_type = media_type.to_owned();
-	let rendered = decode(move || {
-		aidash_integrations::media::render_wav_to_spool(&media_type, &input_path, &output_path)
+	// The blocking writer owns the spool file, so its reservation and cleanup
+	// last as long as the writer does: a cancelled or timed-out transcode keeps
+	// running detached, and drops (removes) the file only when it finishes.
+	decode(move || {
+		let rendered = aidash_integrations::media::render_wav_to_spool(
+			&media_type,
+			&input_path,
+			output_file.path(),
+		)?;
+		Ok((output_file, rendered))
 	})
-	.await?;
-	Ok((output_file, rendered))
+	.await
 }
 /// Media this large is attached without measuring it. Decoding reads it whole
 /// into API memory, whose basis is one tus part per request (ADR 0168); a

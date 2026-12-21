@@ -130,7 +130,7 @@ impl UploadProgress {
 		let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
 		let now = Instant::now();
 		state.last_activity = now;
-		state.finished_at = Some(now);
+		state.finished_at.get_or_insert(now);
 	}
 
 	fn mark_stalled(&self) {
@@ -165,11 +165,12 @@ pub(crate) async fn prepare_media(
 ) -> Result<PreparedMedia> {
 	let mut opened = BTreeMap::new();
 	let mut inline = BTreeMap::new();
+	let mut handles = Vec::new();
 	for segment in &wire_body.segments {
 		let WireSegment::MediaBase64 { index } = segment else {
 			continue;
 		};
-		if opened.contains_key(index) || inline.contains_key(index) {
+		if inline.contains_key(index) || handles.iter().any(|(slot, _)| slot == index) {
 			continue;
 		}
 		let part = parts
@@ -186,11 +187,7 @@ pub(crate) async fn prepare_media(
 				// Always recheck current execution authority on initial send,
 				// 401 refresh retry, history replay, and worker restart.
 				opener.recheck_authority(handle).await?;
-				let stream = opener.open(handle).await?;
-				if stream.size_bytes != handle.size_bytes || stream.sha256 != handle.sha256 {
-					return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
-				}
-				opened.insert(*index, stream);
+				handles.push((*index, &**handle));
 			}
 			ContentPart::Image { .. }
 			| ContentPart::Audio { .. }
@@ -200,6 +197,25 @@ pub(crate) async fn prepare_media(
 			ContentPart::Text(_) => {
 				return Err(Error::Invalid("wire media slot points to text".into()));
 			}
+		}
+	}
+	if !handles.is_empty() {
+		let opener = opener.ok_or_else(|| {
+			Error::Invalid("streaming media handle requires a configured MediaOpener".into())
+		})?;
+		// One batch, so the request's spool is reserved whole (#1957 H8).
+		let batch: Vec<_> = handles.iter().map(|(_, handle)| *handle).collect();
+		let streams = opener.open_batch(&batch).await?;
+		if streams.len() != handles.len() {
+			return Err(Error::Invalid(
+				"media opener returned a partial batch".into(),
+			));
+		}
+		for ((index, handle), stream) in handles.into_iter().zip(streams) {
+			if stream.size_bytes != handle.size_bytes || stream.sha256 != handle.sha256 {
+				return Err(Error::Conflict("OBJECT_INTEGRITY".into()));
+			}
+			opened.insert(index, stream);
 		}
 	}
 	Ok(PreparedMedia { opened, inline })
@@ -257,6 +273,26 @@ struct StreamState {
 	upload_stall: Duration,
 	progress: UploadProgress,
 	buffer: Vec<u8>,
+}
+
+impl StreamState {
+	/// Finish the Closing Extraction capture and start the response-header
+	/// deadline as soon as the last validated frame is produced. Hyper's HTTP/1
+	/// writer stops polling once `Content-Length` bytes are written, so the
+	/// terminal `None` poll may never come.
+	fn finish_if_last(&mut self) {
+		if self.active.is_none()
+			&& self.emitted_bytes == self.expected_content_length
+			&& self
+				.segments
+				.as_slice()
+				.iter()
+				.all(|segment| matches!(segment, WireSegment::Bytes(bytes) if bytes.is_empty()))
+		{
+			self.capture.finish();
+			self.progress.mark_finished();
+		}
+	}
 }
 
 /// Build a streaming `reqwest::Body` and exact `Content-Length` from `wire_body`.
@@ -320,6 +356,7 @@ pub(crate) fn build_streaming_body(
 								io::Error::new(io::ErrorKind::InvalidData, "upload length overflow")
 							})?;
 						state.progress.tick();
+						state.finish_if_last();
 						return Ok(Some((Bytes::from(out), state)));
 					}
 					continue;
@@ -377,6 +414,7 @@ pub(crate) fn build_streaming_body(
 							io::Error::new(io::ErrorKind::InvalidData, "upload length overflow")
 						})?;
 					state.progress.tick();
+					state.finish_if_last();
 					return Ok(Some((Bytes::from(bytes), state)));
 				}
 				WireSegment::MediaBase64 { index } => {
@@ -425,6 +463,7 @@ pub(crate) fn build_streaming_body(
 									)
 								})?;
 							state.progress.tick();
+							state.finish_if_last();
 							return Ok(Some((Bytes::from(raw), state)));
 						}
 						ContentPart::Handle(_) | ContentPart::Text(_) => {
@@ -613,11 +652,183 @@ mod tests {
 				WireSegment::Bytes(br#""}"#.to_vec()),
 			],
 		};
-		let err = prepare_media(&wire, &[ContentPart::Handle(handle)], Some(&opener))
-			.await
-			.err()
-			.unwrap();
+		let err = prepare_media(
+			&wire,
+			&[ContentPart::Handle(Box::new(handle))],
+			Some(&opener),
+		)
+		.await
+		.err()
+		.unwrap();
 		assert!(matches!(err, Error::Conflict(ref c) if c == "OBJECT_INTEGRITY"));
+	}
+
+	/// #1957 H8: a request reserves its whole spool need before opening any
+	/// file. One that cannot fit fails at once holding nothing; requests that
+	/// each fit take turns, and every reservation returns when they finish.
+	#[tokio::test]
+	async fn a_request_spools_its_media_whole_or_not_at_all() {
+		use aidash_application::worker_budget::{SpoolReservation, WorkerSpool};
+		struct SpoolOpener(Arc<WorkerSpool>);
+		#[async_trait]
+		impl MediaOpener for SpoolOpener {
+			async fn recheck_authority(
+				&self,
+				_: &aidash_domain::media::MediaHandle,
+			) -> aidash_application::Result<()> {
+				Ok(())
+			}
+			async fn open(
+				&self,
+				_: &aidash_domain::media::MediaHandle,
+			) -> aidash_application::Result<OpenedMedia> {
+				unreachable!("requests open media in one batch")
+			}
+			async fn open_batch(
+				&self,
+				handles: &[&aidash_domain::media::MediaHandle],
+			) -> aidash_application::Result<Vec<OpenedMedia>> {
+				let total = handles.iter().map(|handle| handle.size_bytes).sum();
+				let mut reservation: SpoolReservation =
+					self.0.reserve("tenant", total, "request_media").await?;
+				let mut opened = Vec::new();
+				for handle in handles {
+					let file = reservation.file(handle.size_bytes, "blob_verify")?;
+					opened.push(OpenedMedia {
+						reader: Box::pin(std::io::Cursor::new(png(handle.size_bytes as usize))),
+						size_bytes: handle.size_bytes,
+						sha256: handle.sha256.clone(),
+						_guard: Some(Box::new(file)),
+					});
+				}
+				Ok(opened)
+			}
+		}
+		fn png(len: usize) -> Vec<u8> {
+			let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+			bytes.resize(len, 7);
+			bytes
+		}
+		fn request(count: usize) -> (WireBody, Vec<ContentPart>) {
+			let bytes = png(60);
+			let sha = format!("{:x}", Sha256::digest(&bytes));
+			let handle = aidash_domain::media::MediaHandle {
+				media_type: "image/png".into(),
+				size_bytes: 60,
+				sha256: sha.clone(),
+				source: aidash_domain::media::MediaSource::BlobStore {
+					selection: aidash_domain::media::ModelMedia::PageImage(
+						aidash_domain::media::PageImageSelection {
+							visual: None,
+							thread_attachment: None,
+							page_image: sha.clone(),
+							page: 1,
+							source_path: "doc.pdf".into(),
+							source_digest: sha,
+							drive_entry: None,
+							reference_document: None,
+						},
+					),
+					// Unverified, so it must be spooled before egress.
+					immutable_verified: false,
+				},
+				rendition: aidash_domain::media::MediaRendition::Original,
+				anchor: None,
+			};
+			let parts = vec![ContentPart::Handle(Box::new(handle)); count];
+			let segments = (0..count)
+				.map(|index| WireSegment::MediaBase64 { index })
+				.collect();
+			(WireBody { segments }, parts)
+		}
+		let dir = std::env::temp_dir().join(format!("aidash-batch-spool-{}", uuid::Uuid::new_v4()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let spool = WorkerSpool::new(dir.clone(), 128).unwrap();
+		let opener = SpoolOpener(spool.clone());
+		// 3 × 60 bytes never fits: refused at once, nothing held.
+		let (wire, parts) = request(3);
+		let refused = tokio::time::timeout(
+			Duration::from_secs(1),
+			prepare_media(&wire, &parts, Some(&opener)),
+		)
+		.await
+		.expect("an oversized request must not wait");
+		assert!(refused.is_err());
+		assert_eq!(spool.snapshot().used_bytes, 0);
+		// 2 × 60 fits; a second request waits for it instead of deadlocking.
+		let (wire, parts) = request(2);
+		let first = prepare_media(&wire, &parts, Some(&opener)).await.unwrap();
+		assert_eq!(spool.snapshot().used_bytes, 120);
+		let (wire_b, parts_b) = request(1);
+		let opener_b = SpoolOpener(spool.clone());
+		let second = tokio::spawn(async move {
+			prepare_media(&wire_b, &parts_b, Some(&opener_b))
+				.await
+				.map(drop)
+		});
+		tokio::task::yield_now().await;
+		assert!(!second.is_finished());
+		drop(first);
+		tokio::time::timeout(Duration::from_secs(5), second)
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		assert_eq!(spool.snapshot().used_bytes, 0);
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// Hyper's HTTP/1 writer stops polling once `Content-Length` bytes are out,
+	/// so the capture and the header deadline must start on the last frame,
+	/// not on a terminal poll that may never come.
+	#[tokio::test]
+	async fn the_last_validated_frame_finishes_capture_without_a_terminal_poll() {
+		#[derive(Clone, Default)]
+		struct Sink(Arc<std::sync::Mutex<(Vec<u8>, bool, bool)>>);
+		impl RequestCaptureSink for Sink {
+			fn write_chunk(&mut self, bytes: &[u8]) -> Result<()> {
+				self.0.lock().unwrap().0.extend_from_slice(bytes);
+				Ok(())
+			}
+			fn finish(self: Box<Self>) -> Result<()> {
+				self.0.lock().unwrap().1 = true;
+				Ok(())
+			}
+			fn abort(self: Box<Self>) {
+				self.0.lock().unwrap().2 = true;
+			}
+		}
+		let sink = Sink::default();
+		let wire = WireBody {
+			segments: vec![
+				WireSegment::Bytes(br#"{"messages":["#.to_vec()),
+				WireSegment::Bytes(br#""hello"]}"#.to_vec()),
+			],
+		};
+		let expected_len = wire.content_length(&[]).unwrap();
+		let prepared = prepare_media(&wire, &[], None).await.unwrap();
+		let (mut body, progress) = build_streaming_body(
+			wire,
+			expected_len,
+			prepared,
+			Some(Box::new(sink.clone())),
+			Duration::from_secs(5),
+		);
+		let mut sent = Vec::new();
+		while (sent.len() as u64) < expected_len {
+			let frame = body.frame().await.unwrap().unwrap();
+			sent.extend_from_slice(frame.data_ref().unwrap());
+		}
+		// No further poll, as Hyper does after the declared length.
+		assert!(progress.status().1.is_some(), "header deadline not armed");
+		let (captured, finished, aborted) = sink.0.lock().unwrap().clone();
+		assert!(finished && !aborted);
+		assert_eq!(captured, sent);
+		drop(body);
+		assert!(
+			!sink.0.lock().unwrap().2,
+			"dropping a finished body must not abort"
+		);
 	}
 
 	#[tokio::test]
@@ -647,7 +858,7 @@ mod tests {
 			rendition: aidash_domain::media::MediaRendition::Original,
 			anchor: None,
 		};
-		let parts = vec![ContentPart::Handle(handle)];
+		let parts = vec![ContentPart::Handle(Box::new(handle))];
 		let wire = WireBody {
 			segments: vec![
 				WireSegment::Bytes(br#"{"url":"data:image/png;base64,"#.to_vec()),
@@ -829,7 +1040,7 @@ mod tests {
 		let req = aidash_domain::provider::ModelRequest {
 			input_format: aidash_domain::provider::InputFormat::Responses,
 			instructions: "hi".into(),
-			content_parts: vec![ContentPart::Handle(scratch_handle)],
+			content_parts: vec![ContentPart::Handle(Box::new(scratch_handle))],
 			..Default::default()
 		};
 		// 1) Corrupted Scratch source sends 0 bytes upstream.
@@ -879,7 +1090,7 @@ mod tests {
 		let req = aidash_domain::provider::ModelRequest {
 			input_format: aidash_domain::provider::InputFormat::Responses,
 			instructions: "hi".into(),
-			content_parts: vec![ContentPart::Handle(good_handle)],
+			content_parts: vec![ContentPart::Handle(Box::new(good_handle))],
 			..Default::default()
 		};
 		let resp = aidash_application::ports::ModelProvider::infer(

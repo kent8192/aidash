@@ -104,9 +104,17 @@ server:
   # Optional role-scoped override of existingSecret.
   existingSecret: ""
   replicas: 1
+  # ADR 0228 disk spool for WAV renditions of uncached compressed audio, made
+  # while admitting a Run message. Same rules as worker.spool.
+  spool:
+    enabled: true
+    path: /var/lib/aidash/spool
+    sizeLimit: 1Gi
+    maxBytes: null
   resources:
-    requests: { cpu: 100m, memory: 128Mi }
-    limits: { cpu: "2", memory: 2Gi }
+    # 1Gi spool + 64Mi /tmp + 960Mi for logs and the writable layer per Pod.
+    requests: { cpu: 100m, memory: 128Mi, ephemeral-storage: 2Gi }
+    limits: { cpu: "2", memory: 2Gi, ephemeral-storage: 2Gi }
 sse:
   reconcileIntervalMs: 5000
   backpressureTimeoutSeconds: 30

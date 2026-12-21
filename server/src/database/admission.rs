@@ -371,6 +371,74 @@ mod tests {
 		assert_eq!(admission.memory().snapshot().used_bytes, 0);
 	}
 
+	/// #1957 H8: force each fallback branch. A waiter whose memory probe fails
+	/// waits for memory holding no Work; once memory frees while Work is taken,
+	/// its second probe fails and it waits for Work holding no memory. Releasing
+	/// both admits it, and a cancelled waiter leaks nothing.
+	#[tokio::test]
+	async fn the_combined_fallback_never_holds_one_resource_while_waiting_for_the_other() {
+		const MIB: u64 = 1024 * 1024;
+		let memory = WorkingMemoryBudget::new(8 * MIB);
+		let admission = Arc::new(StepAdmission::with_budgets(
+			8,
+			1,
+			memory.clone(),
+			WorkerSpool::disabled(),
+		));
+		let all_work = admission.weight * admission.work_steps as u32;
+		let idle = || std::time::Duration::from_millis(30);
+
+		// Memory is held outside admission; Work is free.
+		let memory_blocker = memory.try_acquire("other", 8 * MIB, "test").unwrap();
+		let waiter = {
+			let admission = admission.clone();
+			tokio::spawn(async move { admission.admit_for("t1", 4 * MIB).await })
+		};
+		tokio::time::sleep(idle()).await;
+		assert!(!waiter.is_finished());
+		assert_eq!(
+			admission.permits.available_permits(),
+			all_work as usize,
+			"a waiter for memory must not hold Work"
+		);
+
+		// Take all Work, then free memory: the waiter's next probe for Work fails.
+		let work_blocker = admission
+			.permits
+			.clone()
+			.acquire_many_owned(all_work)
+			.await
+			.unwrap();
+		drop(memory_blocker);
+		tokio::time::sleep(idle()).await;
+		assert!(!waiter.is_finished());
+		assert_eq!(
+			memory.snapshot().used_bytes,
+			0,
+			"a waiter for Work must not hold memory"
+		);
+
+		// A second waiter is cancelled while blocked and leaks nothing.
+		let cancelled = {
+			let admission = admission.clone();
+			tokio::spawn(async move { admission.admit_for("t2", 4 * MIB).await })
+		};
+		tokio::time::sleep(idle()).await;
+		cancelled.abort();
+		let _ = cancelled.await;
+
+		drop(work_blocker);
+		let admitted = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+			.await
+			.expect("admitted once both resources are free")
+			.unwrap()
+			.unwrap();
+		assert_eq!(admitted.memory_bytes(), 4 * MIB);
+		drop(admitted);
+		assert_eq!(memory.snapshot().used_bytes, 0);
+		assert_eq!(admission.permits.available_permits(), all_work as usize);
+	}
+
 	#[tokio::test]
 	async fn simultaneous_memory_and_work_pool_contention_makes_progress_without_deadlock() {
 		let memory = WorkingMemoryBudget::new(8 * 1024 * 1024);

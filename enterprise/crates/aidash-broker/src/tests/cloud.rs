@@ -431,6 +431,8 @@ async fn worker_distinguishes_the_broker_body_limit_and_delivers_only_the_reduce
 				drive_entry: None,
 				reference_document: None,
 			}),
+			unavailable: false,
+			format: None,
 		};
 		run.push(ContextEvent::Tool {
 			call: ToolCall {

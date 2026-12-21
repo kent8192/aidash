@@ -28,9 +28,16 @@ pub struct MediaAttachment {
 
 /// Outcome of resolving a single `ModelMedia` selection to a [`MediaHandle`].
 pub enum HandleResolution {
-	Handle(String, MediaHandle),
+	Handle(String, Box<MediaHandle>),
 	Unavailable,
 	Unsupported,
+}
+
+impl HandleResolution {
+	/// A resolved handle with its Run Message label.
+	pub fn handle(label: String, handle: MediaHandle) -> Self {
+		Self::Handle(label, Box::new(handle))
+	}
 }
 
 /// Opened verified media stream held alive for the duration of HTTP upload.
@@ -53,6 +60,18 @@ pub trait MediaOpener: Send + Sync {
 	/// implementations MUST copy to the disk-backed worker spool and verify exact
 	/// byte length and SHA-256 BEFORE returning (zero bytes sent upstream on corruption).
 	async fn open(&self, handle: &MediaHandle) -> Result<OpenedMedia>;
+
+	/// Open every handle of one request before any byte is sent. An
+	/// implementation that spools reserves the request's whole spool need at
+	/// once before opening any file (#1957 H8), so a request never waits for
+	/// spool while holding part of it.
+	async fn open_batch(&self, handles: &[&MediaHandle]) -> Result<Vec<OpenedMedia>> {
+		let mut opened = Vec::with_capacity(handles.len());
+		for handle in handles {
+			opened.push(self.open(handle).await?);
+		}
+		Ok(opened)
+	}
 }
 
 #[async_trait]

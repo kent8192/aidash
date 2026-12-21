@@ -43,6 +43,8 @@ fn push_page_tool(context: &mut Context, call_id: &str, selection: PageImageSele
 			selection: ModelMedia::PageImage(selection),
 			name,
 			audio: false,
+			unavailable: false,
+			format: None,
 		})),
 	});
 	context.history.last().unwrap().media().next().unwrap().key
@@ -99,6 +101,8 @@ fn captures_only_real_images_keyed_by_media_anchors_in_native_history() {
 			}),
 			name: "plot.png".into(),
 			audio: false,
+			unavailable: false,
+			format: None,
 		})),
 	});
 	let k5 = context.history.last().unwrap().media().next().unwrap().key;
@@ -118,6 +122,8 @@ fn captures_only_real_images_keyed_by_media_anchors_in_native_history() {
 					selection: ModelMedia::PageImage(unavailable_page),
 					name: "Page 3 of docs/report.pdf".into(),
 					audio: false,
+					unavailable: false,
+					format: None,
 				}
 				.omission_text(MediaOmission::Unavailable),
 			),

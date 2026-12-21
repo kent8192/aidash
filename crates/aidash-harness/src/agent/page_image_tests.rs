@@ -45,6 +45,8 @@ fn push_page_read(context: &mut Context, selection: &PageImageSelection) {
 			selection: ModelMedia::PageImage(selection.clone()),
 			name: format!("Page {} of {}", selection.page, selection.source_path),
 			audio: false,
+			unavailable: false,
+			format: None,
 		})),
 	});
 }
@@ -1000,6 +1002,8 @@ fn twenty_pages() -> (Run, HarnessBackend) {
 				name: format!("Page {}", p.page),
 				selection: ModelMedia::PageImage(p),
 				audio: false,
+				unavailable: false,
+				format: None,
 			})),
 		});
 	}
@@ -1205,6 +1209,8 @@ async fn human_attachments_are_deferred_as_whole_messages_after_a_payload_reject
 				),
 				name: format!("human-{seq}.png"),
 				audio: false,
+				unavailable: false,
+				format: None,
 			},
 		);
 	}
@@ -1275,6 +1281,8 @@ async fn a_rejected_attachment_and_trailing_text_retry_the_attachment_alone() {
 			),
 			name: "human-1.png".into(),
 			audio: false,
+			unavailable: false,
+			format: None,
 		},
 	);
 	add_message(&backend, 2);

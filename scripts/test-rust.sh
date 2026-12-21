@@ -77,6 +77,13 @@ root = pathlib.Path(sys.argv[1])
 (root / "profile.json").write_text(json.dumps({"admission": True, "storage": str(root / "storage"), "outbound_origins": ["https://example.com"]}))
 PY_PROFILE
   fi
+  # ADR 0228: media verified before egress is spooled to disk. Without a spool
+  # such inference refuses, as it does in production, so tests get a disposable one.
+  if [[ -z "${AIDASH_WORKER_SPOOL_DIR:-}" ]]; then
+    AIDASH_WORKER_SPOOL_DIR=$(mktemp -d "${TMPDIR:-/tmp}/aidash-rust-spool.XXXXXX")
+    export AIDASH_WORKER_SPOOL_DIR
+    export AIDASH_WORKER_SPOOL_MAX_BYTES="${AIDASH_WORKER_SPOOL_MAX_BYTES:-1073741824}"
+  fi
   scripts/build-test-postgres.sh
 fi
 if "$coverage"; then

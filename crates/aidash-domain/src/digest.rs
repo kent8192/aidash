@@ -197,7 +197,7 @@ pub fn write_canonical_value(writer: &mut impl Write, value: &Value) -> Result<(
 			// With default serde_json features Map is BTreeMap (already sorted).
 			// Sorting refs protects against preserve_order being enabled later.
 			let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-			entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+			entries.sort_by_key(|(a, _)| *a);
 			for (i, (k, v)) in entries.into_iter().enumerate() {
 				if i > 0 {
 					writer

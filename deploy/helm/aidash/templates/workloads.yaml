@@ -63,8 +63,6 @@
 {{- /* The root filesystem is read-only. A build with several migration roots
 stages them under the temp directory, and the migration Job copies this template. */ -}}
 {{- $tmpMiB := 64 -}}
-{{- $spool := .Values.worker.spool -}}
-{{- $spoolBytes := include "aidash.workerSpoolBytes" (dict "worker" .Values.worker "tmpMiB" $tmpMiB) -}}
 {{- $mounts := list (dict "name" "tmp" "mountPath" "/tmp") -}}
 {{- $volumes := list (dict "name" "tmp" "emptyDir" (dict "sizeLimit" (printf "%dMi" $tmpMiB))) -}}
 {{- $mounts = append $mounts (include "aidash.enrolmentMount" . | fromYaml) -}}
@@ -112,13 +110,17 @@ stages them under the temp directory, and the migration Job copies this template
 {{- $volumes = append $volumes (dict "name" "workload" "emptyDir" (dict "medium" "Memory")) }}
 {{- $mounts = append $mounts (dict "name" "workload-trust" "mountPath" "/run/aidash/trust" "readOnly" true) }}
 {{- $volumes = append $volumes (dict "name" "workload-trust" "configMap" (dict "name" (printf "%s-workload-trust" $.Release.Name))) }}
-{{- $workerSpool := and (eq $role "worker") $spool.enabled }}
+{{- /* Each role spools privately (ADR 0228): the worker for in-flight media and
+Closing Extraction, the server for WAV renditions made while admitting a Run message. */}}
+{{- $spool := $settings.spool }}
+{{- $spoolBytes := include "aidash.spoolBytes" (dict "settings" $settings "role" $role "tmpMiB" $tmpMiB) }}
+{{- $workerSpool := $spool.enabled }}
 {{- if $workerSpool }}
 {{- $path := printf "%s/" $spool.path }}
 {{- range $mounts }}
 {{- $other := printf "%s/" (clean .mountPath) }}
 {{- if or (hasPrefix $other $path) (hasPrefix $path $other) }}
-{{- fail (printf "worker.spool.path overlaps the %s mount at %s" .name .mountPath) }}
+{{- fail (printf "%s.spool.path overlaps the %s mount at %s" $role .name .mountPath) }}
 {{- end }}
 {{- end }}
 {{- $mounts = append $mounts (dict "name" "worker-spool" "mountPath" $spool.path) }}

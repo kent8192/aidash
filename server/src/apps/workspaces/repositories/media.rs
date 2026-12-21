@@ -11,6 +11,21 @@ use reinhardt::query::{
 };
 use uuid::Uuid;
 
+/// The first 12 bytes of a legacy DB-inline attachment, enough for the magic
+/// header check; the full bytes are spooled and verified before egress
+/// (ADR 0228). Built with Reinhardt Query, without raw SQL.
+fn inline_header() -> reinhardt::query::SimpleExpr {
+	use reinhardt::query::IntoIden as _;
+	reinhardt::query::SimpleExpr::FunctionCall(
+		"substr".into_iden(),
+		vec![
+			Expr::col(Alias::new("content")).into(),
+			Expr::value(1i32).into(),
+			Expr::value(12i32).into(),
+		],
+	)
+}
+
 pub(crate) mod handle_opener;
 
 /// Read at most the first `MEDIA_HEADER_BYTES` (12 bytes) from a `BlobStore`
@@ -343,10 +358,7 @@ impl MediaAttachments for ScopedMedia<'_> {
 					// metadata validation; full bytes are spooled & verified pre-egress (ADR 0228).
 					let inline: Option<Vec<u8>> = crate::database::native::query_scalar(
 						&Query::select()
-							.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-								"substring(content from 1 for 12)".into(),
-								vec![],
-							))
+							.expr(inline_header())
 							.from(Alias::new("channel_attachments"))
 							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 							.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
@@ -936,7 +948,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				let (head, immutable_verified) =
 					read_blob_header(self.store, &tenant, &file.digest, file.size).await?;
 				aidash_domain::provider::validate_media_header(&file.media_type, &head)?;
-				Ok(HandleResolution::Handle(
+				Ok(HandleResolution::handle(
 					format!("Selected file: {}", file.path),
 					MediaHandle {
 						media_type: file.media_type.clone(),
@@ -1028,7 +1040,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						aidash_domain::capabilities::extraction::PAGE_IMAGE_DPI
 					),
 				};
-				Ok(HandleResolution::Handle(
+				Ok(HandleResolution::handle(
 					label,
 					MediaHandle {
 						media_type: media_type.to_owned(),
@@ -1067,7 +1079,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				let (head, immutable_verified) =
 					read_blob_header(self.store, &tenant, &file.digest, size_u64).await?;
 				aidash_domain::provider::validate_media_header(&file.media_type, &head)?;
-				Ok(HandleResolution::Handle(
+				Ok(HandleResolution::handle(
 					format!("Selected Drive file: {}", file.path),
 					MediaHandle {
 						media_type: file.media_type,
@@ -1113,7 +1125,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						"Scratch Space file must be a supported image".into(),
 					)
 				})?;
-				Ok(HandleResolution::Handle(
+				Ok(HandleResolution::handle(
 					format!("Selected Scratch Space image: {}", scratch_sel.scratch_path),
 					MediaHandle {
 						media_type: media_type.to_owned(),
@@ -1166,7 +1178,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 					if att_sel.wav || fallback {
 						return Ok(HandleResolution::Unsupported);
 					}
-					return Ok(HandleResolution::Handle(
+					return Ok(HandleResolution::handle(
 						format!("Selected Thread Attachment: {filename}"),
 						MediaHandle {
 							media_type: media_type.to_owned(),
@@ -1269,10 +1281,7 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 				} else {
 					let inline: Option<Vec<u8>> = crate::database::native::query_scalar(
 						&Query::select()
-							.expr(reinhardt::query::SimpleExpr::CustomWithExpr(
-								"substring(content from 1 for 12)".into(),
-								vec![],
-							))
+							.expr(inline_header())
 							.from(Alias::new("channel_attachments"))
 							.and_where(Expr::col(Alias::new("id")).eq(Expr::value(id)))
 							.and_where(Expr::col(Alias::new("thread_id")).eq(Expr::value(thread)))
@@ -1314,12 +1323,12 @@ impl aidash_application::ports::execution::media::SelectedMediaScope for Selecte
 						.ok_or_else(|| {
 							aidash_application::Error::NotFound("WAV rendition unavailable".into())
 						})?;
-					return Ok(HandleResolution::Handle(
+					return Ok(HandleResolution::handle(
 						format!("Selected Thread Attachment: {filename}"),
 						handle,
 					));
 				}
-				Ok(HandleResolution::Handle(
+				Ok(HandleResolution::handle(
 					format!("Selected Thread Attachment: {filename}"),
 					MediaHandle {
 						media_type,

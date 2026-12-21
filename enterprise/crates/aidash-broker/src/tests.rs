@@ -903,6 +903,8 @@ fn chat_policy_accepts_the_previous_image_steps_text_breakpoint(#[case] model: &
 					}),
 					name: "sample.png".into(),
 					audio: false,
+					unavailable: false,
+					format: None,
 				})
 			}),
 		});

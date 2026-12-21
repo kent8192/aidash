@@ -4312,6 +4312,60 @@ impl<'a> Executor<'a> {
 							unfinished_key
 						);
 					}
+					// Route renditions across the whole selected batch, reading earlier
+					// selections' formats from their cached history references so a
+					// shared route is still found without reloading them (ADR 0228).
+					let mut adjusted_prior = None;
+					{
+						let tool_state = run.state.tool()?;
+						let mut batch: Vec<aidash_domain::media::ModelMedia> = tool_state
+							.deferred_selected_media
+							.iter()
+							.chain(tool_state.selected_media.iter())
+							.cloned()
+							.collect();
+						if !batch.is_empty() {
+							let recorded = |item: &aidash_domain::media::ModelMedia| {
+								run.context
+									.history
+									.iter()
+									.rev()
+									.flat_map(|entry| entry.media())
+									.find(|m| m.reference.selection.same_source(item))
+									.and_then(|m| m.reference.format.clone())
+							};
+							let mut formats: Vec<Option<String>> = batch.iter().map(recorded).collect();
+							formats.push(
+								new_parts
+									.iter()
+									.rev()
+									.find_map(aidash_domain::provider::ContentPart::route_format)
+									.map(str::to_owned),
+							);
+							batch.push(selected_item.clone());
+							let borrowed: Vec<Option<&str>> = formats.iter().map(Option::as_deref).collect();
+							if let Some(mut adjusted) =
+								aidash_application::execution::media::route_selected_renditions_for_formats(
+									&model, &batch, &borrowed,
+								) && adjusted != batch
+							{
+								let switched = adjusted.pop();
+								if adjusted[..] != batch[..batch.len() - 1] {
+									adjusted_prior = Some(adjusted);
+								}
+								if let Some(switched) = switched
+									&& switched != selected_item
+								{
+									selected_item = switched;
+									new_parts = tool_step!(
+										*call,
+										Box::pin(guard.model_media(MediaRequest::Selected(std::slice::from_ref(&selected_item)))),
+										unfinished_key
+									);
+								}
+							}
+						}
+					}
 					anchor = Some(Box::new(media_history::reference(
 						selected_item.clone(),
 						&new_parts,
@@ -4329,7 +4383,7 @@ impl<'a> Executor<'a> {
 									.flat_map(|entry| entry.media())
 									.find(|m| m.reference.selection.same_source(item))
 								{
-									return !reference.reference.audio;
+									return !reference.reference.audio && !reference.reference.unavailable;
 								}
 								!matches!(item, aidash_domain::media::ModelMedia::ThreadAttachment(_))
 							};
@@ -4339,7 +4393,7 @@ impl<'a> Executor<'a> {
 								.chain(tool_state.selected_media.iter())
 								.filter(|item| prior_is_image(item))
 								.count();
-							let added = usize::from(anchor.as_ref().is_some_and(|r| !r.audio));
+							let added = usize::from(anchor.as_ref().is_some_and(|r| !r.audio && !r.unavailable));
 							if existing_images.saturating_add(added) > cap as usize {
 								return Err(Error::Invalid(
 									"run media batch exceeds the model's image count limit".into(),
@@ -4359,6 +4413,11 @@ impl<'a> Executor<'a> {
 							.await;
 					}
 					let progress = run.state.tool_mut()?;
+					if let Some(prior) = adjusted_prior {
+						let deferred = progress.deferred_selected_media.len();
+						progress.deferred_selected_media = prior[..deferred].to_vec();
+						progress.selected_media = prior[deferred..].to_vec();
+					}
 					progress.selected_media.push(selected_item);
 				}
 				// A call made again under its approval's own key that raises the same approval waits on

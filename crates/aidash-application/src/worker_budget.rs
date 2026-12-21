@@ -173,6 +173,14 @@ impl BudgetState {
 		}
 	}
 
+	/// Reassign held bytes between Tenants without changing global usage.
+	fn transfer(&mut self, from: &str, to: &str, bytes: u64) {
+		let used = self.used_bytes;
+		self.release(from, bytes);
+		self.used_bytes = used;
+		*self.per_tenant_used.entry(to.to_owned()).or_default() += bytes;
+	}
+
 	/// Wake waiting operations fairly by preferring the Tenant currently holding
 	/// the fewest bytes (anti-starvation), breaking ties in FIFO arrival order.
 	fn wake_eligible(&mut self, ceiling: u64) -> bool {
@@ -598,8 +606,9 @@ impl MemoryPermit {
 			return;
 		}
 		let mut state = self.budget.lock();
-		state.release(&self.tenant, self.bytes);
-		*state.per_tenant_used.entry(tenant.clone()).or_default() += self.bytes;
+		// Move only the per-Tenant share: the bytes stay held, so global usage
+		// must not change (the eventual drop releases them exactly once).
+		state.transfer(&self.tenant, &tenant, self.bytes);
 		self.tenant = tenant;
 	}
 }
@@ -799,14 +808,63 @@ impl WorkerSpool {
 		let used = state.used_bytes;
 		drop(state);
 		metrics::gauge!("aidash_worker_spool_used_bytes").set(used as f64);
+		Ok(self.granted_file(dir, tenant, reserved_bytes, purpose))
+	}
+
+	/// A spool file for bytes this budget has already granted to `tenant`.
+	fn granted_file(
+		self: &Arc<Self>,
+		dir: &Path,
+		tenant: &str,
+		reserved_bytes: u64,
+		purpose: &'static str,
+	) -> SpoolFile {
 		let path = dir.join(format!("{SPOOL_FILE_PREFIX}{purpose}-{}", Uuid::new_v4()));
-		Ok(SpoolFile {
+		SpoolFile {
 			spool: self.clone(),
 			path,
 			tenant: tenant.to_owned(),
 			reserved_bytes,
 			written_bytes: 0,
 			cleaned: Arc::new(AtomicBool::new(false)),
+		}
+	}
+
+	/// Reserve the spool bytes one request needs before any of its files is
+	/// opened (#1957 H8). The whole amount is granted at once or not at all, so
+	/// a request never holds part of the spool while it waits for the rest:
+	/// one over the ceiling fails at once, and requests that each fit alone
+	/// take turns instead of deadlocking on partial reservations.
+	pub async fn reserve(
+		self: &Arc<Self>,
+		tenant: &str,
+		bytes: u64,
+		purpose: &'static str,
+	) -> std::result::Result<SpoolReservation, BudgetRefusal> {
+		let Some(dir) = self.dir.clone() else {
+			return Err(BudgetRefusal::SpoolDisabled {
+				resource: "worker_spool",
+			});
+		};
+		if bytes == 0 {
+			return Ok(SpoolReservation {
+				spool: self.clone(),
+				dir,
+				tenant: tenant.to_owned(),
+				remaining: 0,
+			});
+		}
+		// Take the grant through the fair waiting path, then hand its bytes to
+		// the reservation: marking the never-created placeholder cleaned makes
+		// its drop release nothing.
+		let placeholder = self.create(tenant, bytes, purpose).await?;
+		placeholder.cleaned.store(true, Ordering::Release);
+		drop(placeholder);
+		Ok(SpoolReservation {
+			spool: self.clone(),
+			dir,
+			tenant: tenant.to_owned(),
+			remaining: bytes,
 		})
 	}
 
@@ -886,6 +944,45 @@ fn cleanup_stale_files(dir: &Path) {
 /// Detect disk-full (`ENOSPC`) across platforms.
 pub fn is_enospc(error: &io::Error) -> bool {
 	error.kind() == io::ErrorKind::StorageFull || error.raw_os_error() == Some(28)
+}
+
+/// Spool bytes reserved for one request by [`WorkerSpool::reserve`]. Files
+/// take their bytes from it; whatever is left returns to the spool on drop.
+#[derive(Debug)]
+pub struct SpoolReservation {
+	spool: Arc<WorkerSpool>,
+	dir: PathBuf,
+	tenant: String,
+	remaining: u64,
+}
+
+impl SpoolReservation {
+	/// A spool file for `bytes` of this reservation. Never waits.
+	pub fn file(
+		&mut self,
+		bytes: u64,
+		purpose: &'static str,
+	) -> std::result::Result<SpoolFile, BudgetRefusal> {
+		if bytes > self.remaining {
+			return Err(BudgetRefusal::ExceedsCeiling {
+				resource: "worker_spool_reservation",
+				requested: bytes,
+				ceiling: self.remaining,
+			});
+		}
+		self.remaining -= bytes;
+		Ok(self
+			.spool
+			.granted_file(&self.dir, &self.tenant, bytes, purpose))
+	}
+}
+
+impl Drop for SpoolReservation {
+	fn drop(&mut self) {
+		if self.remaining > 0 {
+			self.spool.release(&self.tenant, self.remaining);
+		}
+	}
 }
 
 /// RAII handle owning one temporary file and its pre-reserved byte quota inside [`WorkerSpool`].
@@ -1094,6 +1191,59 @@ mod tests {
 		fn drop(&mut self) {
 			let _ = fs::remove_dir_all(&self.0);
 		}
+	}
+
+	#[tokio::test]
+	async fn a_request_reserves_its_whole_spool_or_nothing() {
+		let dir = TestDir::new();
+		let spool = WorkerSpool::new(dir.path().to_path_buf(), 100).unwrap();
+		// Two 60-byte files of one request exceed the spool together: refused
+		// at once, holding nothing.
+		assert!(matches!(
+			spool.reserve("tenant-a", 120, "batch").await,
+			Err(BudgetRefusal::ExceedsCeiling { .. })
+		));
+		assert_eq!(spool.snapshot().used_bytes, 0);
+		// Two requests that each fit alone take turns.
+		let mut first = spool.reserve("tenant-a", 60, "batch").await.unwrap();
+		let file = first.file(60, "blob_verify").unwrap();
+		assert!(first.file(1, "blob_verify").is_err());
+		let second = {
+			let spool = spool.clone();
+			tokio::spawn(async move { spool.reserve("tenant-b", 60, "batch").await })
+		};
+		tokio::task::yield_now().await;
+		assert!(!second.is_finished());
+		assert_eq!(spool.snapshot().used_bytes, 60);
+		drop(file);
+		drop(first);
+		let second = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+			.await
+			.unwrap()
+			.unwrap()
+			.unwrap();
+		assert_eq!(spool.snapshot().used_bytes, 60);
+		drop(second);
+		assert_eq!(spool.snapshot().used_bytes, 0);
+	}
+
+	#[tokio::test]
+	async fn reassigning_a_permit_keeps_global_usage_and_releases_once() {
+		let budget = WorkingMemoryBudget::new(1024);
+		let mut permit = budget.try_acquire("__worker_slot__", 1024, "step").unwrap();
+		permit.assign_tenant("tenant-a".into());
+		let snapshot = budget.snapshot();
+		assert_eq!(snapshot.used_bytes, 1024);
+		assert_eq!(snapshot.per_tenant_used.get("tenant-a"), Some(&1024));
+		assert!(!snapshot.per_tenant_used.contains_key("__worker_slot__"));
+		assert!(matches!(
+			budget.try_acquire("tenant-b", 1, "step"),
+			Err(BudgetRefusal::Exhausted { .. })
+		));
+		drop(permit);
+		let snapshot = budget.snapshot();
+		assert_eq!(snapshot.used_bytes, 0);
+		assert!(snapshot.per_tenant_used.is_empty());
 	}
 
 	#[tokio::test]

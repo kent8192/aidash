@@ -418,7 +418,7 @@ impl ModelResponse {
 pub enum ContentPart {
 	Text(String),
 	/// Lightweight, reopenable handle streamed directly at HTTP dispatch (ADR 0228).
-	Handle(crate::media::MediaHandle),
+	Handle(Box<crate::media::MediaHandle>),
 	Image {
 		media_type: String,
 		bytes: Vec<u8>,
