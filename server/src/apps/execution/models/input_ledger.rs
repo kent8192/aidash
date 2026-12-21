@@ -189,6 +189,25 @@ impl RunInput {
 		Self::locked_run_with(tx, run, true).await
 	}
 
+	/// Protect the recipient FK parent before admission takes the leaf inbox lock.
+	pub(crate) async fn reserve_recipient(
+		tx: &mut dyn TransactionExecutor,
+		recipient: Uuid,
+	) -> Result<()> {
+		crate::database::native::query_scalar::<Uuid>(
+			&Query::select()
+				.column("id")
+				.from("task_executions")
+				.and_where(Expr::col("id").eq(Expr::value(recipient)))
+				.lock(LockType::KeyShare)
+				.lock_behavior(LockBehavior::Nowait)
+				.to_string(PostgresQueryBuilder),
+		)
+		.scalar_one(tx)
+		.await?;
+		Ok(())
+	}
+
 	/// Locks the inbox head of `run` and reads the Run without locking its
 	/// row, for a sender that only admits an input (#1847). Waits for another
 	/// sender and for a transaction accepting a response or ending the Run,

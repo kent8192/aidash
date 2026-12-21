@@ -4873,7 +4873,7 @@ connection: None,
 					WaitingState::Dependencies { resume, .. } => RunState::Ready(resume),
 					WaitingState::TaskWait { wake_at, cursor, mut resume } => {
 						let inputs=store.run_inputs(run.id).await?;
-                        let observed = match &resume { ResumeState::ToolCall(state) => state.included_input_seq, _ => run.observed_input_seq };
+                        let observed = resume.wait_input_cursor(run.observed_input_seq, run.recovery.team_wait);
 						let input = inputs.last().is_some_and(|input| input.seq > observed);
 						let ThreadEvents { mut events, dropped } = store.workspace_events(run, cursor).await?;
 						let mut returned = None;

@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RunSummary {
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub intervention: Option<crate::intervention::Summary>,
 	pub state_version: StateVersion,
 	#[serde(flatten)]
 	pub metadata: RunMetadata,
@@ -40,6 +42,7 @@ impl From<RunInspection> for RunSummary {
 		metadata.causes = metadata.causes.listed();
 		Self {
 			state_version: run.state_version,
+			intervention: None,
 			metadata,
 			state: run.state,
 			recovery: run.recovery,

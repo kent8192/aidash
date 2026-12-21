@@ -370,6 +370,475 @@ async fn four_readers_settle_after_a_could_not_a_conflict_and_a_restart(
 	assert_eq!(left, 0);
 }
 
+struct Readers {
+	database: DatabaseFixture,
+	store: Store,
+	scope: TenancyScope,
+	card: Uuid,
+	conductor: Uuid,
+	readers: Vec<(crate::domain::Run, Uuid)>,
+}
+
+impl Readers {
+	async fn new(database: DatabaseFixture, count: usize) -> Self {
+		use crate::apps::execution::models::{RunLease, states::RunPhase};
+		use crate::domain::{ReadyState, ResumeState, RunState, WaitingState};
+		database.tenant("acme").await;
+		let store = store(&database).await;
+		let scope = crate::tenant_roots::tenant_scope(&store, "acme").await;
+		let card = store
+			.create_thread(&scope, "alice", "Readers")
+			.await
+			.unwrap()
+			.id;
+		let root = running(&store, &scope, card, None).await;
+		let mut db = database.lease.handle();
+		let mut readers = Vec::new();
+		for _ in 0..count {
+			let task = running(&store, &scope, card, Some(root.id)).await;
+			let owner = Uuid::new_v4();
+			let record = Record {
+				task_id: task.id,
+				thread_id: card,
+				home_node: store
+					.deployment
+					.node(aidash_domain::nodes::NodeName::derived("acme"))
+					.to_string(),
+				lease_owner: Some(owner),
+				..run()
+			};
+			Record::objects()
+				.create_with_conn(&mut db, &record)
+				.await
+				.unwrap();
+			RunLease::objects()
+				.create_with_conn(
+					&mut db,
+					&RunLease {
+						run_id: record.id,
+						tenant: "acme".into(),
+						owner,
+						until: chrono::Utc::now() + chrono::Duration::minutes(5),
+					},
+				)
+				.await
+				.unwrap();
+			readers.push((store.run(&scope, record.id).await.unwrap(), owner));
+		}
+		let wait = RunState::Waiting(Box::new(WaitingState::TaskWait {
+			wake_at: chrono::Utc::now() + chrono::Duration::hours(1),
+			cursor: 0,
+			resume: ResumeState::Ready(ReadyState {}),
+		}));
+		let record = Record {
+			agent_id: aidash_domain::tool::conductor::ID.into(),
+			task_id: root.id,
+			thread_id: card,
+			home_node: store
+				.deployment
+				.node(aidash_domain::nodes::NodeName::derived("acme"))
+				.to_string(),
+			phase: RunPhase::Waiting,
+			pending: aidash_domain::run_state::encode(
+				&wait,
+				&crate::domain::RecoveryState {
+					team_wait: true,
+					..Default::default()
+				},
+			)
+			.unwrap()
+			.into(),
+			..run()
+		};
+		Record::objects()
+			.create_with_conn(&mut db, &record)
+			.await
+			.unwrap();
+		sqlx::query("UPDATE threads SET conducted=true WHERE id=$1")
+			.bind(card)
+			.execute(store.pool.fixture_driver())
+			.await
+			.unwrap();
+		Self {
+			database,
+			store,
+			scope,
+			card,
+			conductor: record.id,
+			readers,
+		}
+	}
+
+	async fn notices(&self) -> Vec<String> {
+		sqlx::query_scalar(
+			"SELECT content FROM run_inputs WHERE run_id=$1 AND idempotency_key LIKE 'team-notice:%'",
+		)
+		.bind(self.conductor)
+		.fetch_all(self.store.pool.fixture_driver())
+		.await
+		.unwrap()
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn context_pause_wakes_waiting_conductor_once(#[future(awt)] database: DatabaseFixture) {
+	let rig = Readers::new(database, 1).await;
+	let (reader, worker) = &rig.readers[0];
+	rig.store
+		.pause_for_context_execution(
+			reader,
+			*worker,
+			aidash_domain::context::recovery::Failure::ContextUnreducible,
+		)
+		.await
+		.unwrap();
+	let restarted = store(&rig.database).await;
+	settle::drain(&restarted, &rig.scope, rig.card).await;
+	let notices = rig.notices().await;
+	assert_eq!(
+		notices.len(),
+		1,
+		"a waiting Conductor must learn of the pause"
+	);
+	assert!(notices[0].contains("context_unreducible"));
+	let seq: i64 = sqlx::query_scalar("SELECT max(seq) FROM run_inputs WHERE run_id=$1")
+		.bind(rig.conductor)
+		.fetch_one(rig.store.pool.fixture_driver())
+		.await
+		.unwrap();
+	for tool in [false, true] {
+		assert!(rig.due(0, tool).await);
+		assert!(
+			!rig.due(seq, tool).await,
+			"an observed notice must not wake a new team wait"
+		);
+	}
+	let board = rig.board().await;
+	let card = board
+		.your_turn
+		.cards
+		.iter()
+		.find(|card| card.thread_id == rig.card)
+		.expect("owner can resolve this pause");
+	assert_eq!(
+		card.interventions[0].kind,
+		aidash_domain::intervention::Kind::ContextUnreducible
+	);
+	assert!(
+		serde_json::to_value(&card.interventions[0])
+			.unwrap()
+			.get("detail")
+			.is_none()
+	);
+	settle::drain(&restarted, &rig.scope, rig.card).await;
+	assert_eq!(rig.notices().await, notices);
+}
+
+impl Readers {
+	async fn board(&self) -> aidash_domain::threads::kanban::Board {
+		use crate::authorization::{Authorization, access::Access, identity::SubjectIdentity};
+		let auth = Authorization {
+			pool: self.store.pool.clone(),
+		};
+		let issued = auth
+			.issue_credential("acme", "alice", 3600, "fixture")
+			.await
+			.unwrap();
+		let identity = SubjectIdentity {
+			tenant: "acme".into(),
+			subject: "alice".into(),
+			http_session: None,
+			credential_id: issued.credential.id,
+		};
+		let mut access = Access::begin(&self.store, &identity).await.unwrap();
+		let result = crate::apps::workspaces::repositories::kanban::board(
+			&mut access,
+			aidash_domain::nodes::NodeName::derived("acme"),
+			&Default::default(),
+		)
+		.await;
+		access.finish(result).await.unwrap()
+	}
+
+	async fn due(&self, observed: i64, tool: bool) -> bool {
+		use aidash_domain::run_state::RawRun;
+		let mut tx = self.store.pool.begin(&self.scope).await.unwrap();
+		let mut raw: RawRun = crate::database::query_as(
+			&Query::select()
+				.column(reinhardt::query::ColumnRef::Asterisk)
+				.from("task_executions")
+				.and_where(Expr::col("id").eq(Expr::value(self.conductor)))
+				.to_string(PostgresQueryBuilder),
+		)
+		.fetch_one(&mut *tx)
+		.await
+		.unwrap();
+		raw.metadata.observed_input_seq = observed;
+		if tool {
+			let (mut state, recovery) =
+				aidash_domain::run_state::decode(raw.metadata.phase, raw.pending).unwrap();
+			let aidash_domain::RunState::Waiting(w) = &mut state else {
+				panic!("expected wait")
+			};
+			let aidash_domain::WaitingState::TaskWait { resume, .. } = w.as_mut() else {
+				panic!("expected TaskWait")
+			};
+			*resume = aidash_domain::ResumeState::ToolCall(Default::default());
+			raw.pending = aidash_domain::run_state::encode(&state, &recovery).unwrap();
+		}
+		let now = chrono::Utc::now();
+		let mut scheduling = crate::bootstrap::activation_scheduling_scope(tx.as_mut(), false);
+		let next = aidash_application::activation::due(
+			&mut scheduling,
+			&raw,
+			now,
+			self.store.deployment.as_str(),
+		)
+		.await
+		.unwrap();
+		tx.commit().await.unwrap();
+		next.is_some_and(|at| at <= now)
+	}
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn allowance_without_reset_is_visible_at_entry(#[future(awt)] database: DatabaseFixture) {
+	let rig = Readers::new(database, 2).await;
+	for (index, (run, owner)) in rig.readers.iter().enumerate() {
+		let mut run = run.clone();
+		run.state = aidash_domain::RunState::Waiting(Box::new(
+			aidash_domain::WaitingState::ExternalAgentAllowance {
+				resets_at: (index == 1).then(|| chrono::Utc::now() + chrono::Duration::minutes(10)),
+				resume: Default::default(),
+			},
+		));
+		rig.store
+			.save_run(
+				&rig.scope,
+				&run,
+				*owner,
+				"execution.waiting_for_external_agent_allowance",
+			)
+			.await
+			.unwrap();
+	}
+	let board = rig.board().await;
+	let card = board
+		.doing
+		.cards
+		.iter()
+		.find(|card| card.thread_id == rig.card)
+		.expect("the bounded wait can still progress");
+	assert_eq!(card.interventions.len(), 1);
+	assert_eq!(
+		card.interventions[0].kind,
+		aidash_domain::intervention::Kind::ExternalAgentAllowance
+	);
+	assert_eq!(
+		card.interventions[0].resolvers,
+		vec![
+			aidash_domain::intervention::Resolver::SendInput,
+			aidash_domain::intervention::Resolver::Conductor
+		]
+	);
+	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	assert_eq!(rig.notices().await.len(), 1);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn fifty_pauses_commit_under_card_lock_and_restart_batches_one_notice(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	let rig = Readers::new(database, 50).await;
+	let mut holder = rig.store.pool.begin(&rig.scope).await.unwrap();
+	assert!(
+		crate::apps::execution::models::CardHead::lock(&mut *holder, rig.card)
+			.await
+			.unwrap()
+	);
+	let mut pauses = tokio::task::JoinSet::new();
+	for (run, owner) in rig.readers.clone() {
+		let store = rig.store.clone();
+		pauses.spawn(async move {
+			store
+				.pause_for_context_execution(
+					&run,
+					owner,
+					aidash_domain::context::recovery::Failure::ContextUnreducible,
+				)
+				.await
+		});
+	}
+	tokio::time::timeout(std::time::Duration::from_secs(30), async {
+		while let Some(outcome) = pauses.join_next().await {
+			outcome.unwrap().unwrap();
+		}
+	})
+	.await
+	.expect("workers must not need the Card head");
+	let pool = rig.store.pool.fixture_driver();
+	let count:i64=sqlx::query_scalar("SELECT count(*) FROM task_executions r JOIN run_interventions i ON i.run_id=r.id JOIN card_intervention_requests q USING(intervention_id,generation) WHERE r.control='PAUSED' AND i.state='open' AND q.card_id=$1 AND q.delivered_to IS NULL").bind(rig.card).fetch_one(pool).await.unwrap();
+	assert_eq!(count, 50);
+	assert!(rig.notices().await.is_empty());
+	let restarted = store(&rig.database).await;
+	assert!(
+		settle::waiting(&restarted)
+			.await
+			.unwrap()
+			.contains(&("acme".to_string(), rig.card))
+	);
+	holder.rollback().await.unwrap();
+	settle::drain(&restarted, &rig.scope, rig.card).await;
+	let notices = rig.notices().await;
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].matches("context_unreducible").count(), 50);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn late_open_and_resolve_cannot_revive_a_superseded_generation(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	use aidash_domain::{ControlSource, RunControlAction as Action};
+	let rig = Readers::new(database, 1).await;
+	let run = rig.readers[0].0.id;
+	let mut holder = rig.store.pool.begin(&rig.scope).await.unwrap();
+	assert!(
+		crate::apps::execution::models::CardHead::lock(&mut *holder, rig.card)
+			.await
+			.unwrap()
+	);
+	for action in [Action::Pause, Action::Resume, Action::Pause] {
+		rig.store.control(&rig.scope, run, action).await.unwrap();
+	}
+	let mut tx = rig.store.pool.begin(&rig.scope).await.unwrap();
+	rig.store
+		.control_one_in_as(
+			&mut *tx,
+			run,
+			Action::Pause,
+			ControlSource::DeploymentAdministrator,
+		)
+		.await
+		.unwrap();
+	tx.commit().await.unwrap();
+	let pool = rig.store.pool.fixture_driver();
+	let history: Vec<(i64, String)> = sqlx::query_as(
+		"SELECT generation,state FROM run_interventions WHERE run_id=$1 ORDER BY generation",
+	)
+	.bind(run)
+	.fetch_all(pool)
+	.await
+	.unwrap();
+	assert_eq!(
+		history,
+		vec![
+			(1, "resolved".into()),
+			(2, "superseded".into()),
+			(3, "open".into())
+		]
+	);
+	holder.rollback().await.unwrap();
+	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	let notices = rig.notices().await;
+	assert_eq!(notices.len(), 1);
+	assert!(notices[0].contains("safety_stop"));
+	assert!(!notices[0].contains("manual_pause"));
+	// Replay an earlier generation after its terminal receipt and the new open.
+	sqlx::query(
+		"UPDATE card_intervention_requests SET obsolete=false WHERE run_id=$1 AND generation < 3",
+	)
+	.bind(run)
+	.execute(pool)
+	.await
+	.unwrap();
+	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	assert_eq!(rig.notices().await, notices);
+}
+
+/// The recipient FK must be reserved before the inbox. A refused admission
+/// cannot leave a receipt, and an observed Intervention belongs to one Run.
+#[rstest::rstest]
+#[tokio::test]
+async fn intervention_admission_retries_then_hands_over_once(
+	#[future(awt)] database: DatabaseFixture,
+) {
+	let mut rig = Readers::new(database, 2).await;
+	let pool = rig.store.pool.fixture_driver();
+	let mut claim = pool.begin().await.unwrap();
+	sqlx::query("SELECT id FROM task_executions WHERE id=$1 FOR UPDATE")
+		.bind(rig.conductor)
+		.fetch_one(&mut *claim)
+		.await
+		.unwrap();
+	for (reader, _) in &rig.readers {
+		rig.store
+			.control(
+				&rig.scope,
+				reader.id,
+				aidash_domain::RunControlAction::Pause,
+			)
+			.await
+			.unwrap();
+	}
+	tokio::time::timeout(
+		std::time::Duration::from_secs(10),
+		settle::drain(&rig.store, &rig.scope, rig.card),
+	)
+	.await
+	.expect("the recipient lock must not block Card turns");
+	assert!(rig.notices().await.is_empty());
+	let pending:i64=sqlx::query_scalar("SELECT count(*) FROM card_intervention_requests WHERE card_id=$1 AND delivered_to IS NULL AND NOT obsolete").bind(rig.card).fetch_one(pool).await.unwrap();
+	assert_eq!(pending, 2);
+	claim.rollback().await.unwrap();
+	settle::drain(&rig.store, &rig.scope, rig.card).await;
+	assert_eq!(rig.notices().await.len(), 1);
+	assert!(
+		!settle::waiting(&rig.store)
+			.await
+			.unwrap()
+			.contains(&("acme".into(), rig.card))
+	);
+	let previous = rig.store.run(&rig.scope, rig.conductor).await.unwrap();
+	rig.store
+		.control(
+			&rig.scope,
+			previous.id,
+			aidash_domain::RunControlAction::Cancel,
+		)
+		.await
+		.unwrap();
+	let next_task = running(&rig.store, &rig.scope, rig.card, Some(previous.task_id)).await;
+	let next = Record {
+		task_id: next_task.id,
+		thread_id: rig.card,
+		home_node: previous.home_node,
+		agent_id: previous.agent_id,
+		..run()
+	};
+	Record::objects()
+		.create_with_conn(&mut rig.database.lease.handle(), &next)
+		.await
+		.unwrap();
+	rig.conductor = next.id;
+	let restarted = store(&rig.database).await;
+	assert!(
+		settle::waiting(&restarted)
+			.await
+			.unwrap()
+			.contains(&("acme".into(), rig.card))
+	);
+	for _ in 0..2 {
+		settle::drain(&restarted, &rig.scope, rig.card).await;
+	}
+	let notices = rig.notices().await;
+	assert_eq!(notices.len(), 1);
+	assert_eq!(notices[0].matches("manual_pause").count(), 2);
+}
+
 #[rstest::rstest]
 #[tokio::test]
 async fn a_delayed_failure_cannot_charge_the_next_reader(#[future(awt)] database: DatabaseFixture) {

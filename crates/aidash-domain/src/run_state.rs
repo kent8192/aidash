@@ -239,6 +239,15 @@ pub enum ResumeState {
 	ToolCall(Box<ToolCallState>),
 }
 impl ResumeState {
+	/// A tool may have been issued before a team notice was read. Neither
+	/// form of team wait can move behind the Run's observed cursor.
+	pub fn wait_input_cursor(&self, observed: i64, team_wait: bool) -> i64 {
+		match self {
+			Self::ToolCall(state) if team_wait => state.included_input_seq.max(observed),
+			Self::ToolCall(state) => state.included_input_seq,
+			_ => observed,
+		}
+	}
 	pub fn into_state(self) -> RunState {
 		match self {
 			Self::Ready(s) => RunState::Ready(s),
@@ -859,6 +868,9 @@ pub struct RetryState {
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PendingState {
+	/// Owned by Tenant Deletion through restore, independent of diagnostics.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	tenant_deletion: Option<Uuid>,
 	state_version: StateVersion,
 	#[serde(deserialize_with = "super::required_json")]
 	data: Value,
@@ -879,6 +891,7 @@ pub fn encode(state: &RunState, recovery: &RecoveryState) -> Result<Value> {
 		}
 	};
 	Ok(serde_json::to_value(PendingState {
+		tenant_deletion: None,
 		state_version: StateVersion::default(),
 		data,
 		recovery: recovery.clone(),

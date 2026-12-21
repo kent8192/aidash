@@ -362,7 +362,7 @@ pub async fn recover(
 					&current,
 					token,
 					&failure.message(),
-					"execution.node_unreachable",
+					aidash_application::recovery::Pause::Node,
 					None,
 				)
 				.await?;
@@ -389,7 +389,7 @@ pub async fn recover(
 				&current,
 				token,
 				&authority.reason(),
-				"execution.authorization_blocked",
+				authority.pause(),
 				authority.refusal(),
 			)
 			.await?;
@@ -404,14 +404,14 @@ pub async fn recover(
 				PLAN_ALLOWANCE,
 				OutageCadence::PlanAllowance,
 				aidash_domain::plan_connections::Failure::UsageLimit.to_string(),
-				"execution.plan_allowance_exhausted",
+				aidash_application::recovery::Pause::PlanAllowance,
 			)
 		} else {
 			(
 				wait.service.as_str(),
 				OutageCadence::Service,
 				wait.to_string(),
-				"execution.service_unavailable",
+				aidash_application::recovery::Pause::Service,
 			)
 		};
 		let deadline = wait.started_at + aidash_domain::run_state::OUTAGE_BOUND;
@@ -507,7 +507,7 @@ pub async fn recover(
 					&current,
 					token,
 					&failure.message(),
-					"execution.service_unavailable",
+					aidash_application::recovery::Pause::Service,
 					None,
 				)
 				.await?;
@@ -534,7 +534,13 @@ pub async fn recover(
 			.await?
 		{
 			store
-				.pause(&current, token, message, "execution.budget_exhausted", None)
+				.pause(
+					&current,
+					token,
+					message,
+					aidash_application::recovery::Pause::Budget,
+					None,
+				)
 				.await?;
 		}
 	} else if let ExecutionFailure::PlanAllowance(ref message) = failure {
@@ -563,7 +569,7 @@ pub async fn recover(
 					&current,
 					token,
 					message,
-					"execution.plan_allowance_exhausted",
+					aidash_application::recovery::Pause::PlanAllowance,
 					None,
 				)
 				.await?;
@@ -574,7 +580,7 @@ pub async fn recover(
 				&current,
 				token,
 				message,
-				"execution.media_route_blocked",
+				aidash_application::recovery::Pause::MediaRoute,
 				None,
 			)
 			.await?;
@@ -635,7 +641,7 @@ pub async fn recover(
 					&current,
 					token,
 					message,
-					"execution.service_unavailable",
+					aidash_application::recovery::Pause::Service,
 					None,
 				)
 				.await?;

@@ -115,7 +115,7 @@ impl DashboardExecutionOrigin {
 		Run::worker_context(db).await?;
 		let update = Query::update()
 			.table(Alias::new("task_executions"))
-			.value(Alias::new("control"), "PAUSED")
+			.value(Alias::new("control"), "PAUSED").value(Alias::new("control_source"),"system")
 			// A disabled identity does not come back by itself: a person decides (#1848).
 			.value_expr(
 				Alias::new("causes"),
@@ -143,9 +143,23 @@ impl DashboardExecutionOrigin {
 					.add(Expr::col("id").in_subquery(legacy)),
 			)
 			.and_where(Expr::col("phase").is_not_in(["COMPLETED", "FAILED", "CANCELLED"]))
-			.and_where(Expr::col("control").ne(Expr::value("CANCELLED")))
-			.to_string(PostgresQueryBuilder);
-		crate::database::native::query(&update).execute(db).await?;
+			.and_where(Expr::col("control").eq("ACTIVE"))
+            .returning([Alias::new("id")])
+            .to_string(PostgresQueryBuilder);
+		for id in crate::database::native::query_scalar::<Uuid>(&update)
+			.scalar_all(&mut *db)
+			.await?
+		{
+			crate::apps::execution::repositories::interventions::transition(
+				db,
+				id,
+				aidash_domain::intervention::Recovery::NeedsDecision(
+					aidash_domain::intervention::Kind::IdentityDisabled,
+				),
+				"external identity disabled",
+			)
+			.await?;
+		}
 		Ok(())
 	}
 

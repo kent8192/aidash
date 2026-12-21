@@ -1938,7 +1938,88 @@ def check_transient_retries(root):
     return errors
 
 
+def check_interventions(root):
+    """ADR 0227. The Run writes facts and appends requests. Only Card Writer receipts mutate."""
+    base = "server/src/apps/execution/repositories/"
+    owner = base + "interventions.rs"
+    writer = base + "settle/interventions.rs"
+    if not (root / owner).exists():
+        return ["missing Intervention persistence boundary"]
+    errors = []
+    for name in tracked(root, "server/src/*.rs"):
+        if _is_test_path(name):
+            continue
+        source = (root / name).read_text()
+        projection = name.endswith(("/kanban.rs", "/conductor/plan.rs", "/conductor/work_queues.rs"))
+        if name not in (writer, owner) and not projection and not re.search(r"intervention|Intervention", source):
+            continue
+        source = _strip_comments(_without_test_module(source))
+        for statement in source.split(";"):
+            for table, model in (("run_interventions", "RunIntervention"),
+                                 ("card_intervention_requests", "CardInterventionRequest")):
+                handoff = table.startswith("card_")
+                if table not in statement and model not in statement and not (
+                    handoff and name == writer and "REQUESTS" in statement
+                ):
+                    continue
+                insert = re.search(r"\.into_table\s*\(|\binsert\s+into\b|\.create\w*\(", statement, re.I)
+                change = re.search(r"Query::(?:update|delete)\(|\.table\(|\b(?:update|delete\s+from)\s+(?:public\.)?" + table +
+                                   r"|\.(?:update|delete|save|on_conflict)\w*\(|\bon\s+conflict\b", statement, re.I)
+                if (insert and name != owner) or (change and name != (writer if handoff else owner)):
+                    errors.append(f"{name}: unauthorized write to {table} (ADR 0227)")
+                if handoff and re.search(r"on[_ ]conflict|upsert", statement, re.I):
+                    errors.append(f"{name}: Intervention handoff must never upsert")
+                if not handoff and re.search(r"\.lock\(|select_for_update|\bfor\s+(?:no key )?(?:update|share)\b", statement, re.I):
+                    errors.append(f"{name}: Intervention projections must use MVCC")
+        if projection:
+            for item in re.split(r"(?m)^(?=(?:pub(?:\([^)]*\))? )?(?:async )?fn )", source):
+                if re.match(r".*fn (?:progress|member_details|plan_participants|batch_member_runs|has_intervention)\(", item):
+                    if re.search(r"\.lock\(LockType|\.lock\(reinhardt|select_for_update|FOR (?:NO KEY )?(?:UPDATE|SHARE)|locked_run", item):
+                        errors.append(f"{name}: Task Plan and Kanban progress must use MVCC")
+        if name == writer:
+            if re.search(r"control_in|interventions::transition|locked_run|task_protected", source):
+                errors.append(f"{name}: Card delivery cannot control or lock the source Run")
+            for statement in source.split(";"):
+                if "task_executions" in statement and re.search(
+                    r"\.lock\(|select_for_update|Query::(?:update|delete)|(?:update|delete from)\s+(?:public\.)?task_executions|\bfor\s+(?:no key )?(?:update|share)", statement, re.I
+                ):
+                    errors.append(f"{name}: use MVCC to read source Runs")
+        if name == owner:
+            projection = source.split("pub(crate) async fn protected(")[0]
+            if re.search(r"\.lock\(|select_for_update|card_heads|run_inbox_heads|control_revision|current_timestamp", projection, re.I):
+                errors.append(f"{name}: Run handoff and projections must be lock-free and generation-based")
+    sql = (root / "server/migrations/execution/sql/forward/0317_run_interventions.sql").read_text()
+    sql = " ".join(sql.lower().split())
+    classification = (root / "server/src/database/classification.rs").read_text()
+    node = (root / "server/src/database/classification/node.rs").read_text()
+    for table in ("run_interventions", "card_intervention_requests"):
+        if f'table("execution", "{table}", TenantOwned)' not in classification or not re.search(
+            rf'"{table}"[^=]*=> Link\("run_id", Run\)', node
+        ):
+            errors.append(f"{table}: register TenantOwned and Run-based Node scope")
+        for required in (f"alter table public.{table} enable row level security",
+                         f"alter table public.{table} force row level security",
+                         f"create policy tenant_isolation on public.{table}",
+                         f"alter table public.{table} add constraint {table}_run_fkey foreign key (tenant, run_id) "
+                         "references public.task_executions (tenant, id) on delete cascade on update restrict",
+                         f"alter table public.{table} add constraint {table}_tenant_fkey foreign key (tenant) references public.tenants(name)"):
+            if required not in sql:
+                errors.append(f"{table}: missing {required}")
+    if any(field in (root / "server/src/apps/execution/models/run_interventions.rs").read_text()
+           for field in ("delivered_at", "delivered_to", "notified_conductor", "hold_applied")):
+        errors.append("Run history must not own Card receipts")
+    if sql.count("references ") != 4 or sql.count("tenant = (select public.aidash_scope_tenant())") != 4:
+        errors.append("Intervention tables must reference only Tenant and Run and isolate reads and writes")
+    if ("unique (tenant, run_id, generation)" not in sql or
+            "unique (tenant, intervention_id, generation, change_kind)" not in sql or
+            "unique index run_interventions_open_idx on public.run_interventions (tenant, run_id) where state = 'open'" not in sql or
+            re.search(r"unique[^;]*\([^)]*card_id", sql)):
+        errors.append("expected one open Intervention per Run and per-change handoff uniqueness")
+    return errors
+
+
 CHECKS = {
+    "interventions": check_interventions,
     "auxiliary-audit": check_auxiliary_audit,
     "event-writers": check_event_writers,
     "lock-waits": check_lock_waits,

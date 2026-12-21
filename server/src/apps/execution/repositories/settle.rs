@@ -6,6 +6,7 @@
 //! Writer then takes one request at a time, in arrival order, under the
 //! Card's head lock: it completes the Task, settles the held work and ends
 //! the Run in one commit, as ADR 0216 requires.
+mod interventions;
 use super::store::{Publication, RunFence, Store};
 use crate::apps::execution::models::{CardHead, RunInbox, RunInput, RunLease, SettleRequest};
 use crate::database::native;
@@ -288,6 +289,9 @@ pub(crate) fn retryable(error: &Error) -> bool {
 /// within their own reserved slice of the turn. Returns the Threads whose
 /// Tasks ended, for the caller to dispatch their next work.
 pub(crate) async fn drain(store: &Store, scope: &TenancyScope, card: Uuid) -> Vec<Uuid> {
+	// Each class has its own turn budget. A retry storm in one class
+	// cannot spend the other two classes' turns.
+	deliver(store, scope, card).await;
 	drain_with_budgets(store, scope, card, REQUEST_TURN_TIME, EFFECT_TURN_TIME).await
 }
 
@@ -470,12 +474,15 @@ async fn effect_step(
 	};
 	let id: Uuid = row.try_get("id")?;
 	*attempted = Some(id);
+	let payload: serde_json::Value = row.try_get("effect")?;
+	let parent = payload.get("parent_cancel").is_some();
 	let effect: aidash_domain::topology::journal::Effect =
-		serde_json::from_value(row.try_get("effect")?)?;
-	crate::authorization::execution::conductor::journal::effects::apply_effects(
+		serde_json::from_value(payload.get("parent_cancel").cloned().unwrap_or(payload))?;
+	crate::authorization::execution::conductor::journal::effects::apply_stop(
 		&mut **tx,
 		store,
 		std::slice::from_ref(&effect),
+		parent,
 	)
 	.await?;
 	forget_effect(&mut **tx, id).await?;
@@ -942,14 +949,126 @@ pub(crate) async fn waiting(store: &Store) -> Result<Vec<(String, Uuid)>> {
 			cards.insert((row.try_get("tenant")?, row.try_get("card_id")?));
 		}
 	}
+	for row in native::query(
+		&Query::select()
+			.distinct()
+			.columns(["tenant", "card_id"].map(Alias::new))
+			.from("card_intervention_requests")
+			.and_where(Expr::col("obsolete").eq(false))
+			.and_where(Expr::col("card_id").is_not_null())
+			.and_where(
+				Expr::col("change_kind")
+					.eq("open")
+					.and(
+						Expr::col("delivered_to")
+							.is_null()
+							.or(Expr::col("delivered_to").ne(Expr::subquery(
+								interventions::recipient_run(
+									Expr::col(("card_intervention_requests", "card_id")).into(),
+								),
+							)))
+							.or(Expr::exists(
+								Query::select()
+									.expr(Expr::value(1))
+									.from("threads")
+									.and_where(
+										Expr::col("id")
+											.equals(("card_intervention_requests", "card_id")),
+									)
+									.and_where(
+										Expr::col("closed_at")
+											.is_not_null()
+											.or(Expr::col("deleted_at").is_not_null()),
+									)
+									.to_owned(),
+							)),
+					)
+					.or(Expr::col("change_kind").ne("open").and(Expr::exists(
+						Query::select()
+							.expr(Expr::value(1))
+							.from_as("card_intervention_requests", Alias::new("earlier"))
+							.and_where(
+								Expr::col(("earlier", "run_id"))
+									.equals(("card_intervention_requests", "run_id")),
+							)
+							.and_where(
+								Expr::col(("earlier", "card_id"))
+									.equals(("card_intervention_requests", "card_id")),
+							)
+							.and_where(
+								Expr::col(("earlier", "generation"))
+									.lte(Expr::col(("card_intervention_requests", "generation"))),
+							)
+							.and_where(Expr::col(("earlier", "change_kind")).eq("open"))
+							.and_where(Expr::col(("earlier", "obsolete")).eq(false))
+							.to_owned(),
+					))),
+			)
+			.to_string(PostgresQueryBuilder),
+	)
+	.fetch_all(&mut *tx)
+	.await?
+	{
+		cards.insert((row.try_get("tenant")?, row.try_get("card_id")?));
+	}
 	tx.commit().await?;
 	Ok(cards.into_iter().collect())
+}
+
+async fn deliver(store: &Store, scope: &TenancyScope, card: Uuid) {
+	let mut backoff = FIRST_BACKOFF;
+	loop {
+		match interventions::turn(store, scope, card).await {
+			Ok(()) | Err(Error::TenantDeleted) => return,
+			Err(err) if retryable(&err) && backoff < MAX_BACKOFF => {
+				tokio::time::sleep(jittered(backoff)).await;
+				backoff *= 2;
+			}
+			Err(err) => {
+				tracing::warn!(%card,error=%err,"Intervention delivery deferred to sweep");
+				return;
+			}
+		}
+	}
+}
+
+static ACTIVE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Uuid>>> =
+	std::sync::LazyLock::new(Default::default);
+struct Turn(Uuid);
+impl Turn {
+	fn take(card: Uuid) -> Option<Self> {
+		ACTIVE
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.insert(card)
+			.then(|| Self(card))
+	}
+}
+impl Drop for Turn {
+	fn drop(&mut self) {
+		ACTIVE
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+			.remove(&self.0);
+	}
+}
+
+pub(super) fn wake_interventions(store: &Store, scope: TenancyScope, card: Uuid) {
+	let Some(turn) = Turn::take(card) else { return };
+	let store = store.clone();
+	tokio::spawn(async move {
+		let _turn = turn;
+		tokio::time::sleep(FIRST_BACKOFF).await;
+		deliver(&store, &scope, card).await;
+	});
 }
 
 /// Runs the Card Writer for `card` now, off the worker's request, and
 /// dispatches the next work of the Threads whose Tasks it ended.
 pub(crate) fn start(federation: crate::federation::Federation, scope: TenancyScope, card: Uuid) {
+	let Some(turn) = Turn::take(card) else { return };
 	tokio::spawn(async move {
+		let _turn = turn;
 		settle_and_dispatch(&federation, &scope, card).await;
 	});
 }
@@ -989,12 +1108,14 @@ pub(crate) async fn sweep(
 				for (tenant, card) in cards {
 					match TenancyScope::tenant(&tenant) {
 						Ok(scope) => {
-							crate::database::sweep::bounded(settle_and_dispatch(
-								&federation,
-								&scope,
-								card,
-							))
-							.await
+							if let Some(_turn) = Turn::take(card) {
+								crate::database::sweep::bounded(settle_and_dispatch(
+									&federation,
+									&scope,
+									card,
+								))
+								.await
+							}
 						}
 						Err(error) => {
 							tracing::warn!(%card, %error, "Settle Request has an invalid Tenant")

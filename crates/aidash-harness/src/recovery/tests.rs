@@ -75,14 +75,14 @@ impl ExecutionRecoveryStore for Repository {
 		run: &Run,
 		token: Uuid,
 		reason: &str,
-		event: &str,
+		event: aidash_application::recovery::Pause,
 		refusal: Option<&AuthorityRefusal>,
 	) -> Result<()> {
 		assert_eq!(token, self.token);
 		*self.run.lock().unwrap() = Some(run.clone());
 		self.writes.lock().unwrap().push(match refusal {
-			Some(refusal) => Write::Refused(reason.into(), event.into(), refusal.clone()),
-			None => Write::Pause(reason.into(), event.into()),
+			Some(refusal) => Write::Refused(reason.into(), event.event().into(), refusal.clone()),
+			None => Write::Pause(reason.into(), event.event().into()),
 		});
 		Ok(())
 	}

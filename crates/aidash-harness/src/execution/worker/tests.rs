@@ -32,7 +32,7 @@ impl ExecutionRecoveryStore for Scope {
 		_: &Run,
 		_: Uuid,
 		_: &str,
-		_: &str,
+		_: aidash_application::recovery::Pause,
 		_: Option<&aidash_domain::tool::AuthorityRefusal>,
 	) -> Result<()> {
 		panic!("admission must not recover a run")

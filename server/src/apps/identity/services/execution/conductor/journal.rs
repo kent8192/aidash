@@ -858,6 +858,7 @@ impl Saved {
 							..
 						}) | Change::QueuesClosed { .. }
 						| Change::Stopped { .. }
+						| Change::GuardedStop { .. }
 						| Change::NodeStopRequested { .. }
 						| Change::NodeStopConfirmed { .. }
 				) {
@@ -865,7 +866,10 @@ impl Saved {
 						.pending_nodes
 						.clone_from(&self.state.pending_nodes);
 				}
-				if matches!(event.change, Change::Stopped { .. }) {
+				if matches!(
+					event.change,
+					Change::Stopped { .. } | Change::GuardedStop { .. }
+				) {
 					self.runtime.stopped.clone_from(&self.state.stopped);
 				}
 				if matches!(
@@ -909,6 +913,26 @@ impl Saved {
 		sender_task: Option<Uuid>,
 		at: chrono::DateTime<chrono::Utc>,
 	) -> Result<(Event, Vec<Notice>)> {
+		let change = match change {
+			Change::Stopped {
+				scope:
+					scope
+					@ (journal::Stop::Subnode | journal::Stop::Parent | journal::Stop::Orphaned(_)),
+				reason,
+			} => {
+				let deferred = effects::deferred(tx, &self.state, &scope).await?;
+				if deferred.is_empty() && !matches!(scope, journal::Stop::Parent) {
+					Change::Stopped { scope, reason }
+				} else {
+					Change::GuardedStop {
+						scope,
+						reason,
+						deferred,
+					}
+				}
+			}
+			other => other,
+		};
 		let (event, notices, effects) = self
 			.append_raw(tx, change, key, sender_task, at, EffectPolicy::Return)
 			.await?;
@@ -919,14 +943,25 @@ impl Saved {
 		// its effect to the Card Writer instead of failing the stop (#1847).
 		let team_stop = matches!(
 			event.change,
-			Change::Stopped {
-				scope: journal::Stop::Subnode | journal::Stop::Parent | journal::Stop::Orphaned(_),
-				..
-			}
+			Change::GuardedStop { .. }
+				| Change::Stopped {
+					scope: journal::Stop::Subnode
+						| journal::Stop::Parent
+						| journal::Stop::Orphaned(_),
+					..
+				}
 		);
 		match self.stream.as_ref().filter(|_| team_stop) {
 			Some(stream) => {
-				if effects::queue_and_apply_free(tx, store, stream.subnode, &effects).await? {
+				if effects::queue_stop(
+					tx,
+					store,
+					stream.subnode,
+					&effects,
+					self.state.parent_cancelled,
+				)
+				.await?
+				{
 					self.pending_stop_effects = true;
 				}
 			}
