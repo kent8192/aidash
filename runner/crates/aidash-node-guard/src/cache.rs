@@ -99,6 +99,18 @@ struct Cache {
 	limit: u64,
 	_lock: File,
 }
+fn finish_image_copy(copied: Result<()>, unmounted: Result<()>) -> Result<()> {
+	if let Err(unmount_err) = unmounted {
+		return match copied {
+			Err(copy_err) => bail!(
+				"image source unmount failed ({unmount_err:#}) after copy error ({copy_err:#})"
+			),
+			Ok(()) => Err(unmount_err),
+		};
+	}
+	copied
+}
+
 impl Cache {
 	fn open(dir: PathBuf, limit: u64) -> Result<Self> {
 		ensure!(
@@ -343,9 +355,7 @@ impl Cache {
 				self.copy_image_into(size, copy_cmd, 1200)
 			})();
 			let unmounted = unmount();
-			copied?;
-			unmounted?;
-			Ok(())
+			finish_image_copy(copied, unmounted)
 		})
 	}
 	fn space(&self, key: &str, manifest: &V, stream: &mut impl Read) -> Result<()> {
@@ -508,5 +518,63 @@ mod tests {
 			1
 		);
 		assert!(!cache.exists(&key).unwrap());
+	}
+
+	#[test]
+	fn unmount_failure_overrides_cache_full_and_clean_unmount_allows_retry() {
+		let tmp = tempfile::tempdir().unwrap();
+		let cache = Cache::open(tmp.path().to_path_buf(), 64 << 20).unwrap();
+		let key = format!("images/{}/rootfs", "b".repeat(64));
+
+		let both_failed = cache
+			.install(&key, |_stage| {
+				let mut cmd = Command::new("/bin/sh");
+				cmd.args([
+					"-c",
+					"echo 'cp: error writing a: No space left on device' >&2; exit 1",
+				]);
+				let copied = cache.copy_image_into(1024, cmd, 30);
+				let unmounted: Result<()> = Err(anyhow::anyhow!("unmount busy"));
+				finish_image_copy(copied, unmounted)
+			})
+			.expect_err("unmount failure must propagate");
+		assert!(both_failed.downcast_ref::<CacheFull>().is_none());
+		assert_eq!(
+			exit_status_for_error(&["node-cache", "image"], &both_failed),
+			1
+		);
+		let msg = format!("{both_failed:#}");
+		assert!(
+			msg.contains("unmount busy") && msg.contains("No space left on device"),
+			"{msg}"
+		);
+		assert!(!cache.exists(&key).unwrap());
+
+		let clean_unmount_full = cache
+			.install(&key, |_stage| {
+				let mut cmd = Command::new("/bin/sh");
+				cmd.args([
+					"-c",
+					"echo 'cp: error writing a: Disk quota exceeded' >&2; exit 1",
+				]);
+				let copied = cache.copy_image_into(1024, cmd, 30);
+				finish_image_copy(copied, Ok(()))
+			})
+			.expect_err("copy capacity failure");
+		assert!(clean_unmount_full.downcast_ref::<CacheFull>().is_some());
+		assert_eq!(
+			exit_status_for_error(&["node-cache", "image"], &clean_unmount_full),
+			75
+		);
+		assert!(!cache.exists(&key).unwrap());
+
+		// A subsequent install proceeds cleanly after the failed copy + clean unmount.
+		cache
+			.install(&key, |stage| {
+				fs::write(stage.join("ok"), b"ready")?;
+				Ok(())
+			})
+			.unwrap();
+		assert!(cache.exists(&key).unwrap());
 	}
 }
