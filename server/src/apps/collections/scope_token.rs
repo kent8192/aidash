@@ -4,7 +4,7 @@
 //! HMAC-SHA256 key derived from `Config::transaction_seed_key`. Viewer Tokens
 //! (#1658) and Script call tokens (#1657) reuse this exact authorization path.
 use crate::{Error, Result, authorization::identity::SubjectIdentity, federation::Federation};
-use aidash_domain::app_api::{AppCallerScope, AppTokenClaims};
+use aidash_domain::app_api::{AppCallerKind, AppCallerScope, AppTokenClaims};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use hmac::{Hmac, Mac};
@@ -29,12 +29,40 @@ pub fn recognizes(token: &str) -> bool {
 	token.starts_with(TOKEN_PREFIX)
 }
 
+fn valid_caller(claims: &AppTokenClaims) -> bool {
+	if claims.tenant.trim().is_empty() || claims.subject.trim().is_empty() {
+		return false;
+	}
+	match claims.caller_kind {
+		AppCallerKind::BrowserSession => false,
+		AppCallerKind::ViewerToken => {
+			claims.app_version_id.is_some()
+				&& claims
+					.placement
+					.as_ref()
+					.and_then(|scope| scope.placement_id())
+					.is_some() && claims.run_id.is_none()
+				&& claims.run_task_id.is_none()
+				&& claims.duty_id.is_none()
+				&& claims.script_tool_version.is_none()
+		}
+		AppCallerKind::ScriptRun => {
+			claims.run_id.is_some()
+				&& claims
+					.script_tool_version
+					.as_ref()
+					.is_some_and(|version| !version.trim().is_empty())
+		}
+		AppCallerKind::InlineScript => {
+			claims.run_id.is_some() && claims.script_tool_version.is_none()
+		}
+	}
+}
+
 /// Mints a signed bearer token carrying the caller's Placement and Declared Effects.
 pub fn mint(f: &Federation, claims: &AppTokenClaims) -> Result<String> {
-	if claims.tenant.trim().is_empty() || claims.subject.trim().is_empty() {
-		return Err(Error::Invalid(
-			"App API token requires non-empty tenant and subject".into(),
-		));
+	if !valid_caller(claims) {
+		return Err(Error::Invalid("Invalid App API bearer caller scope".into()));
 	}
 	let payload = serde_json::to_vec(claims)?;
 	let key = signing_key(f)?;
@@ -78,7 +106,7 @@ pub fn verify(f: &Federation, token: &str) -> Result<(SubjectIdentity, AppCaller
 
 	let claims: AppTokenClaims =
 		serde_json::from_slice(&payload).map_err(|_| Error::Unauthorized)?;
-	if claims.tenant.trim().is_empty() || claims.subject.trim().is_empty() {
+	if !valid_caller(&claims) {
 		return Err(Error::Unauthorized);
 	}
 	if claims.exp <= Utc::now().timestamp() {

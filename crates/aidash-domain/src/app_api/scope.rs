@@ -109,10 +109,7 @@ impl AppCallerScope {
 			app_version_id: None,
 			placement: None,
 			placement_settings: Value::Object(serde_json::Map::new()),
-			declared_effects: Some(DeclaredEffects::new([
-				DeclaredEffect::RecordsRead,
-				DeclaredEffect::RecordsWrite,
-			])),
+			declared_effects: Some(DeclaredEffects::new([DeclaredEffect::RecordsRead])),
 			run_id: Some(run_id),
 			run_task_id,
 			duty_id,
@@ -131,6 +128,11 @@ impl AppCallerScope {
 	}
 
 	pub fn require_records_write(&self) -> Result<()> {
+		if self.caller_kind == AppCallerKind::InlineScript {
+			return Err(Error::Invalid(
+				"inline scripts may only read Records".into(),
+			));
+		}
 		match &self.declared_effects {
 			None => Ok(()),
 			Some(effects) if effects.allows_records_write() => Ok(()),
@@ -215,7 +217,7 @@ impl AppTokenClaims {
 	pub fn into_scope(self) -> AppCallerScope {
 		let declared_effects = if self.caller_kind == AppCallerKind::InlineScript {
 			// Inline scripts can never widen past Records even if a claim listed more.
-			DeclaredEffects::new([DeclaredEffect::RecordsRead, DeclaredEffect::RecordsWrite])
+			DeclaredEffects::new([DeclaredEffect::RecordsRead])
 		} else {
 			self.declared_effects
 		};

@@ -89,6 +89,16 @@ pub async fn drive_content(
 		}
 
 		let inner = async {
+			let resource = access.node_resource(&node_name).await?;
+			if !access
+				.decide(
+					&resource,
+					aidash_domain::identity::tenant_administration::NODE_READ,
+				)
+				.await?
+			{
+				return Ok(Err("node_read_denied"));
+			}
 			let (drive, grant) = match drive_repo::drive(&mut access, &node_name, false).await {
 				Ok(pair) => pair,
 				Err(Error::Forbidden) => return Ok(Err("forbidden")),

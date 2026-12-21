@@ -786,7 +786,7 @@ pub(crate) async fn ticks(
 	DutyTickRecord::objects()
 		.filter(DutyTickRecord::field_tenant().eq(tenant.to_owned()))
 		.filter(DutyTickRecord::field_duty_id().eq(duty))
-		.order_by(&["-scheduled_at", "-recorded_at"])
+		.order_by(&["-scheduled_at", "-recorded_at", "-id"])
 		.limit(limit as usize)
 		.all_with_executor(tx)
 		.await

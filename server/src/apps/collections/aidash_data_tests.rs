@@ -98,6 +98,61 @@ fn two_node_policy(tenant: &str, bob_allowed_node: Option<&str>) -> Value {
 	})
 }
 
+async fn seed_catalog_request(env: &TestEnv, node: &str, alice: &BrowserPerson) -> Uuid {
+	let tenant = &alice.identity.tenant;
+	let tool = json!({"id":"review-tool","version":"1.0.0","kind":"tool",
+		"name":{"en":"Review tool"},"description":{"en":"Requires approval"},
+		"config":{"registry_deployment":env.federation.config.deployment,"provider":"integration.http@1",
+			"operation":"invoke","default_alias":"review_tool","tier":"integration","narrow":{},
+			"transport":{"transport":"http","endpoint":"https://tools.example/review",
+				"replay":"read_only"}}});
+	env.federation
+		.registry
+		.register(
+			&aidash_domain::tenancy::TenantName::new(tenant.as_str()).unwrap(),
+			serde_json::from_value(tool).unwrap(),
+		)
+		.await
+		.unwrap();
+
+	let id = create_catalog_request(env, node, alice, "review-tool").await;
+	// Also keep a stale closure and an unreviewable root open. Neither is actionable.
+	for root in ["review-tool", "missing-tool"] {
+		sqlx::query("INSERT INTO catalog_approval_requests (id, tenant, node, root_id, root_version, requester, reason, closure_digest, state, created_at, updated_at, revision) VALUES ($1, $2, $3, $4, '1.0.0', 'bob', 'Need tool', 'sha256:00', 'open', now(), now(), 1)")
+			.bind(Uuid::now_v7()).bind(tenant).bind(node).bind(root).execute(env.driver()).await.unwrap();
+	}
+	id
+}
+
+async fn create_catalog_request(
+	env: &TestEnv,
+	node: &str,
+	alice: &BrowserPerson,
+	root: &str,
+) -> Uuid {
+	let tenant = &alice.identity.tenant;
+	let response = env
+		.http
+		.post(format!(
+			"{}/api/authorization/{tenant}/catalog/requests",
+			env.server.url
+		))
+		.header("cookie", format!("__Host-aidash-session={}", alice.secret))
+		.header("origin", "https://127.0.0.1:8080")
+		.header("x-aidash-csrf", alice.secret.as_str())
+		.header("x-aidash-context", alice.context.as_str())
+		.json(&json!({"node":node, "root":{"id":root,"version":"1.0.0"},
+			"reason":"Need tool"}))
+		.send()
+		.await
+		.unwrap();
+	let status = response.status();
+	let request = response.json::<Value>().await.unwrap();
+	assert_eq!(status.as_u16(), 200, "{request}");
+	assert_eq!(request["state"], "open");
+	serde_json::from_value(request["id"].clone()).unwrap()
+}
+
 async fn seed_drive_file(
 	env: &TestEnv,
 	tenant: &str,
@@ -236,6 +291,17 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	.await
 	.unwrap();
 
+	let tick = Uuid::now_v7();
+	sqlx::query("INSERT INTO duty_ticks (id,tenant,duty_id,thread_id,scheduled_at,recorded_at,status) VALUES ($1,$2,$3,$4,now(),now(),'skipped')")
+		.bind(tick).bind(tenant).bind(duty_id).bind(thread_alpha).execute(env.driver()).await.unwrap();
+
+	let oldest = Uuid::now_v7();
+	for age in 1..=20 {
+		let id = if age == 20 { oldest } else { Uuid::now_v7() };
+		sqlx::query("INSERT INTO duty_ticks (id,tenant,duty_id,thread_id,scheduled_at,recorded_at,status) VALUES ($1,$2,$3,$4,$5,now(),'skipped')")
+			.bind(id).bind(tenant).bind(duty_id).bind(thread_alpha).bind(Utc::now() - Duration::hours(age)).execute(env.driver()).await.unwrap();
+	}
+
 	// Seed a pending Human Request with secret prompt text (must NEVER leak in `decisions`).
 	sqlx::query(
 		"INSERT INTO human_requests (id, tenant, thread_id, run_id, kind, prompt, request_key, created_at, participant_recipient) \
@@ -250,18 +316,7 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	.await
 	.unwrap();
 
-	// Seed an open Catalog Approval Request (`state = 'open'`); `alice` holds `catalog.approve`, `bob` does not.
-	let cat_req_id = Uuid::now_v7();
-	sqlx::query(
-		"INSERT INTO catalog_approval_requests (id, tenant, node, root_id, root_version, requester, reason, closure_digest, state, created_at, updated_at, revision) \
-		 VALUES ($1, $2, $3, 'demo.tool', '1.0.0', 'bob', 'Need tool', 'sha256:00', 'open', now(), now(), 1)",
-	)
-	.bind(cat_req_id)
-	.bind(tenant)
-	.bind(&alpha)
-	.execute(env.driver())
-	.await
-	.unwrap();
+	let cat_req_id = seed_catalog_request(&env, &alpha, &alice).await;
 
 	// Seed a Collection + Record referencing Run + DriveVersion evidence (#1866 d11).
 	let col_res = env
@@ -298,10 +353,10 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 		runs { items { id node costNanocredits outputsHidden } total }
 		drive { files { id node path contentUrl } versions { id version node } total }
 		people { members { subject displayName isTenantAdministrator nodeRoles } agents { node id version } }
-		duties { items { id node name triggers { kind } firings { id outcome } } total }
+		duties { items { id node name triggers { kind } firings { id source outcome } } total }
 		decisions { items { id kind node link } total }
 		spend { items { id scopeKind scopeRef standing } total }
-		settings { viewer { subject displayName timeZone locale } tenant { name defaultTimeZone } nodes { name isDefault defaultTimeZone } budgets { id standing } }
+		settings { viewer { subject displayName timeZone locale } tenant { name defaultTimeZone } nodes { name isDefault defaultTimeZone } budgets { id hardLimitNanocredits } }
 		recordVersions(node: $node, collectionName: "invoices", recordId: $recId) {
 			version
 			evidenceDriveVersions { id version node }
@@ -315,6 +370,30 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	assert_eq!(alice_all["data"]["runs"]["total"], 2);
 	assert_eq!(alice_all["data"]["drive"]["total"], 1);
 	assert_eq!(alice_all["data"]["duties"]["total"], 1);
+	let firings = alice_all["data"]["duties"]["items"][0]["firings"]
+		.as_array()
+		.unwrap();
+	assert!(firings.iter().any(|item| item["id"] == tick.to_string()
+		&& item["source"] == "scheduled"
+		&& item["outcome"] == "skipped"));
+	assert!(
+		firings
+			.iter()
+			.any(|item| item["source"] == "topic" && item["outcome"] == "started")
+	);
+	assert_eq!(firings.len(), 22);
+	let older = env
+		.graphql(
+			&alice,
+			"{ duties(firingOffset: 21, firingLimit: 1) { items { firings { id } } } }",
+			json!({}),
+		)
+		.await;
+	assert_eq!(
+		older["data"]["duties"]["items"][0]["firings"],
+		json!([{"id":oldest}]),
+		"{older}"
+	);
 	assert_eq!(alice_all["data"]["decisions"]["total"], 2);
 	assert_eq!(alice_all["data"]["settings"]["viewer"]["timeZone"], "UTC");
 	assert_eq!(
@@ -325,9 +404,23 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	assert!(
 		alice_decisions
 			.iter()
-			.any(|d| d["kind"] == "catalog_approval" && d["id"] == cat_req_id.to_string()),
+			.any(|d| d["kind"] == "catalog_approval"
+				&& d["id"] == cat_req_id.to_string()
+				&& d["link"]
+					== format!(
+						"/settings?view=registry&tenant={tenant}&node={alpha}&request={cat_req_id}"
+					)),
 		"alice should see open catalog approval request: {alice_decisions:?}"
 	);
+
+	let denied_standing = env
+		.graphql(
+			&alice,
+			"query { settings { budgets { standing } } }",
+			json!({}),
+		)
+		.await;
+	assert!(denied_standing["errors"].is_array(), "{denied_standing}");
 
 	let serialized = serde_json::to_string(&alice_all).unwrap();
 	assert!(
@@ -370,33 +463,115 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	assert_eq!(bob_view["data"]["tasks"]["total"], 1);
 	assert_eq!(bob_view["data"]["decisions"]["total"], 0);
 
-	// Node Placement Viewer Token reaches ONLY `alpha`.
-	let alpha_token = scope_token::mint(
-		&env.federation,
-		&AppTokenClaims {
-			tenant: tenant.into(),
-			subject: "alice".into(),
-			caller_kind: AppCallerKind::ViewerToken,
-			app_version_id: Some(Uuid::now_v7()),
-			placement: Some(PlacementScope::Node {
-				placement_id: Some(Uuid::now_v7()),
-				node: NodeName::parse(&alpha).unwrap(),
-			}),
-			placement_settings: json!({ "theme": "compact" }),
-			declared_effects: all_aidash_effects(),
-			run_id: None,
-			run_task_id: None,
-			duty_id: None,
-			script_tool_version: None,
-			exp: future_exp(),
-		},
+	let (_, private_version, _) = seed_drive_file(
+		&env,
+		tenant,
+		&alpha,
+		"private/alice/diary.txt",
+		b"personal",
+		&alice,
 	)
+	.await;
+	let history = env
+		.graphql(&bob, "query { drive { versions { id } } }", json!({}))
+		.await;
+	assert_eq!(
+		history["data"]["drive"]["versions"],
+		json!([{"id":drive_version_id}]),
+		"{history}"
+	);
+	let evidence = super::aidash_data::load_evidence_drive_versions(
+		&env.federation,
+		&bob.identity,
+		&aidash_domain::app_api::AppCallerScope::browser_session(),
+		&alpha,
+		&[aidash_domain::collections::EvidenceRef::DriveVersion {
+			drive_version_id: private_version,
+		}],
+	)
+	.await
 	.unwrap();
+	assert!(evidence.is_empty());
+	let members = env
+		.graphql(
+			&alice,
+			"query($n:String!){ people(node:$n) { members { subject } } }",
+			json!({"n":beta}),
+		)
+		.await;
+	assert_eq!(
+		members["data"]["people"]["members"],
+		json!([{"subject":"alice"}]),
+		"{members}"
+	);
 
+	sqlx::query("UPDATE human_requests SET participant_recipient = 'bob' WHERE run_id = $1")
+		.bind(run_alpha.id)
+		.execute(env.driver())
+		.await
+		.unwrap();
+	let denied = env
+		.graphql(&bob, "query { decisions { total } }", json!({}))
+		.await;
+	assert_eq!(denied["data"]["decisions"]["total"], 0, "{denied}");
+
+	let approval_id = Uuid::new_v4();
+	sqlx::query("INSERT INTO core_records (id,tenant,owner,kind,state,revision,data,expires_at) VALUES ($1,$2,'alice','sampling','pending',1,$3,now()+interval '5 minutes')")
+		.bind(approval_id).bind(tenant).bind(json!({"run_id":run_alpha.id,"targets":["sampling:demo"], "sampling_target":{"agent":"fixture","plugin":"demo","server":"demo","digest":"digest","origin":"https://example.org"}, "created_at":Utc::now()-Duration::seconds(30)}))
+		.execute(env.driver()).await.unwrap();
+
+	// Node Placement Viewer Token reaches ONLY `alpha`.
+	let viewer_claims = AppTokenClaims {
+		tenant: tenant.into(),
+		subject: "alice".into(),
+		caller_kind: AppCallerKind::ViewerToken,
+		app_version_id: Some(Uuid::now_v7()),
+		placement: Some(PlacementScope::Node {
+			placement_id: Some(Uuid::now_v7()),
+			node: NodeName::parse(&alpha).unwrap(),
+		}),
+		placement_settings: json!({ "theme": "compact" }),
+		declared_effects: all_aidash_effects(),
+		run_id: None,
+		run_task_id: None,
+		duty_id: None,
+		script_tool_version: None,
+		exp: future_exp(),
+	};
+	for invalid in [
+		AppTokenClaims {
+			caller_kind: AppCallerKind::BrowserSession,
+			..viewer_claims.clone()
+		},
+		AppTokenClaims {
+			placement: None,
+			..viewer_claims.clone()
+		},
+		AppTokenClaims {
+			run_id: Some(run_alpha.id),
+			..viewer_claims.clone()
+		},
+	] {
+		assert!(scope_token::mint(&env.federation, &invalid).is_err());
+	}
+	let alpha_token = scope_token::mint(&env.federation, &viewer_claims).unwrap();
+	let (status, scoped) = graphql_token(
+		&env,
+		&alpha_token,
+		query_all,
+		json!({"recId":rec_id,"node":alpha}),
+	)
+	.await;
+	assert_eq!(status, 200);
+	assert!(scoped["errors"].is_null(), "{scoped}");
+	for kind in AidashDataKind::ALL {
+		assert!(!scoped["data"][kind.as_str()].is_null(), "{scoped}");
+	}
+	assert_eq!(scoped["data"]["runs"]["total"], 1);
 	let (st, body) = graphql_token(
 		&env,
 		&alpha_token,
-		r#"query { placementSettings tasks { total } }"#,
+		r#"query { placementSettings tasks { total } decisions { items { id kind node cardThreadId waitingSeconds } } }"#,
 		json!({}),
 	)
 	.await;
@@ -404,6 +579,17 @@ async fn v1_all_eight_kinds_placement_scoping_effects_privacy_and_coalescing(
 	assert!(body["errors"].is_null(), "{body}");
 	assert_eq!(body["data"]["placementSettings"]["theme"], "compact");
 	assert_eq!(body["data"]["tasks"]["total"], 1);
+
+	let approval = body["data"]["decisions"]["items"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|item| item["id"] == approval_id.to_string())
+		.unwrap_or_else(|| panic!("{body}"));
+	assert_eq!(approval["kind"], "sampling_approval");
+	assert_eq!(approval["node"], alpha);
+	assert_eq!(approval["cardThreadId"], thread_alpha.to_string());
+	assert!(approval["waitingSeconds"].as_i64().unwrap() >= 30);
 
 	// Explicitly asking for `beta` with a Node Placement token for `alpha` is refused & audited.
 	let (_st, denied_node) = graphql_token(
@@ -616,6 +802,8 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	assert_eq!(before_beta["outputs"].as_array().unwrap().len(), 1);
 	assert_eq!(before_beta["outputsHidden"], false);
 
+	seed_drive_file(&env, tenant, &alpha, "report.txt", b"report", &alice).await;
+
 	// Revoke `bob`'s access to `alpha` while keeping `beta` readable.
 	let bob_beta_only = two_node_policy(tenant, Some(&beta));
 	env.replace_policy(&auth, tenant, bob_beta_only).await;
@@ -657,6 +845,18 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 	assert_eq!(alice_beta["outputs"].as_array().unwrap().len(), 1);
 	assert_eq!(alice_beta["outputsHidden"], false);
 
+	let denied = env
+		.http
+		.get(format!(
+			"{}/api/app/drive/content?node={alpha}&path=report.txt",
+			env.server.url
+		))
+		.header("authorization", format!("Bearer {run_token}"))
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(denied.status().as_u16(), 403);
+
 	// Viewer Token reads record NO Run reads.
 	let viewer_token = scope_token::mint(
 		&env.federation,
@@ -665,7 +865,10 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
-			placement: None,
+			placement: Some(PlacementScope::Tenant {
+				placement_id: Some(Uuid::now_v7()),
+				allowed_nodes: None,
+			}),
 			placement_settings: json!({}),
 			declared_effects: all_aidash_effects(),
 			run_id: None,
@@ -676,13 +879,16 @@ async fn v2_v3_revocation_run_read_dependencies_and_hidden_outputs(
 		},
 	)
 	.unwrap();
-	let (_st, _ok) = graphql_token(
+	let (status, response) = graphql_token(
 		&env,
 		&viewer_token,
 		r#"query { tasks { total } }"#,
 		json!({}),
 	)
 	.await;
+	assert_eq!(status, 200);
+	assert!(response["errors"].is_null(), "{response}");
+	assert_eq!(response["data"]["tasks"]["total"], 2, "{response}");
 	let total_run_reads = env
 		.count(&format!(
 			"SELECT count(*) FROM app_run_reads WHERE run_id = '{}'",
@@ -756,6 +962,20 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	assert_eq!(downloaded[0], payload[0]);
 	assert_eq!(downloaded[size - 1], payload[size - 1]);
 
+	let browser = env
+		.http
+		.get(format!(
+			"{}/api/app/drive/content?node={alpha}&path=large.bin",
+			env.server.url
+		))
+		.header("cookie", format!("__Host-aidash-session={}", alice.secret))
+		.header("origin", "https://127.0.0.1:8080")
+		.header("x-aidash-context", &alice.context)
+		.send()
+		.await
+		.unwrap();
+	assert_eq!(browser.status().as_u16(), 200);
+	assert_eq!(browser.bytes().await.unwrap().as_ref(), payload.as_slice());
 	// Byte-range streaming works too.
 	let partial = env
 		.http
@@ -780,7 +1000,10 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 			subject: "alice".into(),
 			caller_kind: AppCallerKind::ViewerToken,
 			app_version_id: Some(Uuid::now_v7()),
-			placement: None,
+			placement: Some(PlacementScope::Tenant {
+				placement_id: Some(Uuid::now_v7()),
+				allowed_nodes: None,
+			}),
 			placement_settings: json!({}),
 			declared_effects: DeclaredEffects::new([DeclaredEffect::Notify]),
 			run_id: None,
@@ -891,4 +1114,166 @@ async fn v4_v5_v6_large_drive_stream_notify_isolation_and_read_only_schema(
 	}
 	assert!(mutation_names.contains(&"notify"));
 	assert!(mutation_names.contains(&"markNotificationRead"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn catalog_decisions_include_dependency_only_approvals_until_the_dependency_is_ready(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let mut policy = two_node_policy(tenant, None);
+	policy["policies"].as_array_mut().unwrap().extend([
+		json!({"id":"bob-reads-registry","effect":"allow","subjects":{"ids":["bob"]},
+			"actions":["registry.read"],"resources":{"kinds":["*"]}}),
+		json!({"id":"bob-approves-tool","effect":"allow","subjects":{"ids":["bob"]},
+			"actions":["catalog.approve"],"resources":{"kinds":["registry"],"ids":["tool/review-tool@1.0.0"]}}),
+	]);
+	let (node, auth) = env.seed_tenant_with_policy(tenant, policy).await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let bob = env.browser_person(&auth, tenant, "bob").await;
+	let direct = seed_catalog_request(&env, &node, &alice).await;
+	// The Agent itself and its Model are outside Bob's approval authority.
+	let model = json!({"id":"review-model","version":"1.0.0","kind":"model",
+		"name":{"en":"Review model"},"description":{"en":"Fixture"},
+		"config":{"provider":"openai_compatible","model_id":"fixture","endpoint":"http://127.0.0.1:9/v1",
+			"context_window":128000,"provider_max_output_tokens":4096,"modalities":["text"],"cost":{}}});
+	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','review-model','1.0.0','model',$1)")
+		.bind(model).execute(env.driver()).await.unwrap();
+	let agent = json!({"id":"review-agent","version":"1.0.0","kind":"agent",
+		"name":{"en":"Review agent"},"description":{"en":"Uses review tool"},
+		"config":{"model":{"id":"review-model","version":"1.0.0"},
+			"instructions":"Wait","bindings":[{"kind":"tool","target":{
+				"registry_deployment":env.federation.config.deployment,"id":"review-tool","version":"1.0.0"},
+				"narrow":{}}],"remove_default":[]}});
+	sqlx::query("INSERT INTO registry (tenant,id,version,kind,metadata) VALUES ('acme','review-agent','1.0.0','agent',$1)")
+		.bind(agent).execute(env.driver()).await.unwrap();
+	let indirect = create_catalog_request(&env, &node, &alice, "review-agent").await;
+	let query = "{ decisions { items { id } total } }";
+	let before = env.graphql(&bob, query, json!({})).await;
+	assert_eq!(before["data"]["decisions"]["total"], 2, "{before}");
+	for id in [direct, indirect] {
+		assert!(
+			before["data"]["decisions"]["items"]
+				.as_array()
+				.unwrap()
+				.iter()
+				.any(|row| row["id"] == id.to_string()),
+			"{before}"
+		);
+	}
+	auth.set_catalog(
+		tenant,
+		&NodeName::parse(&node).unwrap(),
+		&aidash_domain::registry::EntityRef {
+			id: "review-tool".into(),
+			version: "1.0.0".into(),
+		},
+		0,
+		true,
+		"deployment_administrator",
+	)
+	.await
+	.unwrap();
+	let after = env.graphql(&bob, query, json!({})).await;
+	assert_eq!(after["data"]["decisions"]["total"], 0, "{after}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn budget_and_decision_reads_require_current_eligibility_even_with_node_read(
+	#[from(database)] database: DatabaseFuture,
+) {
+	let env = TestEnv::new(database.await).await;
+	let tenant = "acme";
+	let (node, auth) = env
+		.seed_tenant_with_policy(tenant, two_node_policy(tenant, None))
+		.await;
+	let alice = env.browser_person(&auth, tenant, "alice").await;
+	let bob = env.browser_person(&auth, tenant, "bob").await;
+	sqlx::query("INSERT INTO budgets (id, tenant, scope_kind, scope_key, period, hard_limit_nanocredits, on_hard_limit, recipients, revision, created_at, created_by, updated_at) VALUES ($1, 'acme', 'tenant', '', 'monthly', 1, 'stop', '{}', 1, now(), 'alice', now())")
+	.bind(Uuid::now_v7()).execute(env.driver()).await.unwrap();
+	let cat_req_id = seed_catalog_request(&env, &node, &alice).await;
+	for (kind, query) in [
+		("spend", "query { spend { items { id } } }"),
+		("settings", "query { settings { budgets { id } } }"),
+		("decisions", "query { decisions { items { id } } }"),
+	] {
+		let (_, run) = env.seed_run(tenant, &node, &alice).await;
+		let token = scope_token::mint(
+			&env.federation,
+			&AppTokenClaims {
+				tenant: tenant.into(),
+				subject: "alice".into(),
+				caller_kind: AppCallerKind::ScriptRun,
+				app_version_id: None,
+				placement: None,
+				placement_settings: json!({}),
+				declared_effects: all_aidash_effects(),
+				run_id: Some(run.id),
+				run_task_id: Some(run.task_id),
+				duty_id: None,
+				script_tool_version: Some("tool@1".into()),
+				exp: future_exp(),
+			},
+		)
+		.unwrap();
+		let (_, result) = graphql_token(&env, &token, query, json!({})).await;
+		let field = if kind == "settings" {
+			"budgets"
+		} else {
+			"items"
+		};
+		assert_eq!(
+			result["data"][kind][field].as_array().map(Vec::len),
+			Some(1),
+			"{result}"
+		);
+		if kind == "decisions" {
+			assert_eq!(
+				result["data"]["decisions"]["items"][0]["id"],
+				cat_req_id.to_string()
+			);
+		}
+		for (person, expected) in [(&alice, true), (&bob, false)] {
+			let result = env
+				.graphql(person, "query { runs { items { id } } }", json!({}))
+				.await;
+			assert_eq!(
+				result["data"]["runs"]["items"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|row| row["id"] == run.id.to_string()),
+				expected,
+				"{kind}: {result}"
+			);
+		}
+		if kind == "decisions" {
+			sqlx::query(
+				"UPDATE catalog_approval_requests SET closure_digest = 'sha256:00' WHERE id = $1",
+			)
+			.bind(cat_req_id)
+			.execute(env.driver())
+			.await
+			.unwrap();
+			let response = env
+				.graphql(
+					&alice,
+					"{ decisions { total } runs { items { id } } }",
+					json!({}),
+				)
+				.await;
+			assert_eq!(response["data"]["decisions"]["total"], 0, "{response}");
+			assert!(
+				!response["data"]["runs"]["items"]
+					.as_array()
+					.unwrap()
+					.iter()
+					.any(|row| row["id"] == run.id.to_string()),
+				"{response}"
+			);
+		}
+	}
 }

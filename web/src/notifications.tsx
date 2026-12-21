@@ -38,7 +38,7 @@ import {
 } from "./tenant-administration";
 import type { ApprovalCard } from "./generated/models";
 import { ConnectionRequestActions } from "./connections/connection-actions";
-import { apiFetch } from "./transport";
+import { ApiError, apiFetch } from "./transport";
 import { approvalNotice } from "./approval-notice";
 import { connectionAction } from "./notifications/connection";
 import type { Locale } from "./ui";
@@ -123,23 +123,29 @@ type AppNotificationItem = {
   readAt: string | null;
 };
 async function fetchAppNotifications(): Promise<AppNotificationItem[]> {
-  try {
-    const payload = await apiFetch<{
-      data?: { myNotifications?: AppNotificationItem[] };
-    }>("/api/app", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        query:
-          "query { myNotifications(limit: 50) { id node title body link sourceKind createdAt readAt } }",
-      }),
-    });
-    return Array.isArray(payload?.data?.myNotifications)
-      ? payload.data.myNotifications
-      : [];
-  } catch {
-    return [];
-  }
+  const payload = await apiFetch<{
+    data?: { myNotifications?: AppNotificationItem[] };
+    errors?: { extensions?: { code?: string } }[];
+  }>("/api/app", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      query:
+        "query { myNotifications(limit: 50) { id node title body link sourceKind createdAt readAt } }",
+    }),
+  });
+  if (
+    Array.isArray(payload?.errors) &&
+    payload.errors.some(
+      (error) =>
+        error?.extensions?.code === "FORBIDDEN" ||
+        error?.extensions?.code === "UNAUTHORIZED",
+    )
+  )
+    throw new ApiError("App notification access denied", 403);
+  if (payload?.errors?.length || !Array.isArray(payload?.data?.myNotifications))
+    throw new Error("Unable to load App notifications");
+  return payload.data.myNotifications;
 }
 function markAppNotificationRead(id: string) {
   void apiFetch("/api/app", {
@@ -362,6 +368,7 @@ function frame(
     const scope = JSON.stringify([
       data.deployment.id,
       data.access.tenant,
+      data.access.subject,
       "app-notifications",
     ]);
     scopes.push(scope);
@@ -466,8 +473,22 @@ export function NotificationProvider({
     refetchInterval: 60_000,
   });
   const appNotices = useQuery({
-    queryKey: ["app-notifications", tenant],
-    queryFn: fetchAppNotifications,
+    queryKey: [
+      "app-notifications",
+      data?.deployment.id,
+      tenant,
+      data?.access.kind === "subject" ? data.access.subject : null,
+    ],
+    queryFn: async ({ client, queryKey }) => {
+      try {
+        return await fetchAppNotifications();
+      } catch (error) {
+        // A later outage must not restore a snapshot from before a denial.
+        if (error instanceof ApiError && [401, 403, 410].includes(error.status))
+          client.setQueryData(queryKey, []);
+        throw error;
+      }
+    },
     enabled: tenant !== null,
     refetchInterval: 30_000,
     retry: false,
@@ -517,14 +538,17 @@ export function NotificationProvider({
         schedules,
         administration.isError ? undefined : administration.data,
         joins.isError ? undefined : joins.data,
-        appNotices.isError ? undefined : appNotices.data,
+        appNotices.data,
         locale === "ja-JP",
       ),
     );
     if (centerOpen) store.markRead();
     if (
       active.current.length &&
-      !active.current.some((id) => store.getCurrent(id))
+      !active.current.some((id) => {
+        const item = store.getCurrent(id);
+        return item && !item.quiet;
+      })
     ) {
       toast.dismiss(toastId);
       active.current = [];
@@ -603,7 +627,6 @@ export function NotificationProvider({
     joins.data,
     joins.isError,
     appNotices.data,
-    appNotices.isError,
     locale,
     store,
     toastId,

@@ -289,25 +289,37 @@ pub(super) async fn find_file(
 	Ok(Some(entry))
 }
 
+pub(crate) async fn readable_version_counts(
+	tx: &mut dyn TransactionExecutor,
+	drive: &Drive,
+	grant: &Grant,
+) -> Result<Option<BTreeMap<i64, i64>>> {
+	if grant.administrator {
+		return Ok(None);
+	}
+
+	// Joining through readable paths keeps private-only publications and
+	// their author and Task identifiers out of this person's history.
+	let mut entries = entries_query(drive, &grant.tenant);
+	readable(&mut entries, grant);
+	let entries = rows::<Entry>(tx, &entries).await?;
+	let mut counts = BTreeMap::new();
+	for entry in entries {
+		*counts.entry(entry.file.added_in_version).or_insert(0_i64) += 1;
+		if let Some(version) = entry.removed_in_version {
+			*counts.entry(version).or_insert(0_i64) += 1;
+		}
+	}
+	Ok(Some(counts))
+}
+
 pub(crate) async fn versions(
 	tx: &mut dyn TransactionExecutor,
 	drive: &Drive,
 	grant: &Grant,
 	limit: u64,
 ) -> Result<Vec<Version>> {
-	if !grant.administrator {
-		// Joining through readable paths keeps private-only publications and
-		// their author and Task identifiers out of this person's history.
-		let mut entries = entries_query(drive, &grant.tenant);
-		readable(&mut entries, grant);
-		let entries = rows::<Entry>(tx, &entries).await?;
-		let mut counts = BTreeMap::new();
-		for entry in entries {
-			*counts.entry(entry.file.added_in_version).or_insert(0_i64) += 1;
-			if let Some(version) = entry.removed_in_version {
-				*counts.entry(version).or_insert(0_i64) += 1;
-			}
-		}
+	if let Some(counts) = readable_version_counts(tx, drive, grant).await? {
 		if counts.is_empty() {
 			return Ok(vec![]);
 		}
