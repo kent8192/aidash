@@ -126,7 +126,7 @@ def guest_helper_command(module, *args, guest_python=False, static=False):
     if static and module == 'mcp_session':
         return [BINARY, 'mcp', *args]
     source = Path(__file__).with_name(module + '.py').read_text(encoding='utf-8')
-    return [*(['python3', '-I'] if guest_python else HELPER_PYTHON), '-c', source, *args]
+    return [*(['python3', '-I'] if (guest_python or static) else HELPER_PYTHON), '-c', source, *args]
 
 
 def verify_adopted_result(result, key):
@@ -4992,7 +4992,11 @@ print(json.dumps(r))'''
         cell_limit = max(1, min(8388608, (output_limit - 4096) // 6))
         encoded = base64.b64encode(code.encode('utf-8')).decode('ascii')
         cwd_encoded = base64.b64encode(request.get('cwd', '.').encode('utf-8')).decode('ascii')
-        command = shlex.join(guest_helper_command('python_session', 'cell', session['socket_path'], str(seconds), str(cell_limit), encoded, cwd_encoded))
+        from control import scratch_resource_name
+        pod = self._get('pod', scratch_resource_name(request['scratch_space_id']))
+        command = shlex.join(guest_helper_command(
+            'python_session', 'cell', session['socket_path'], str(seconds), str(cell_limit),
+            encoded, cwd_encoded, static=rust_pod(pod or {})))
         result = self.submit_command({'operation_id': operation_id, 'scratch_space_id': request['scratch_space_id'],
                                     'run_id': request['run_id'], 'code': command,
                                     'cwd': request.get('cwd', '.'), 'timeout_seconds': seconds},

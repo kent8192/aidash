@@ -201,5 +201,160 @@ def test_rediscovered_helper_mismatch_keeps_lease_but_refuses_readiness(tmp_path
     runner.kube_json = Mock(return_value=pod)
     for peer, ready in [(dict(PEER, capabilities=['manifest']), False), (PEER, True)]:
         runner.kube.return_value.stdout = json.dumps(peer)
+        runner.task_pods.renewals({'items': [pod]})
+        runner.task_pods.wait_helper_verifications()
         rows = runner.task_pods.renewals({'items': [pod]})['pods']
         assert len(rows) == 1 and rows[0]['ready'] is ready
+
+
+def test_stalled_static_pod_does_not_block_sibling_renewals_and_replacement_resets_readiness(tmp_path):
+    import threading
+    from test_contract_fixtures import make_runner
+    from test_task_pod_service import live_pod
+
+    runner = make_runner(tmp_path)
+    runner.execution_pods.config.update(RUST)
+    delayed_binding = dict(BINDING, pod_id='11111111-1111-4111-8111-111111111111',
+                           layer_id='11111111-1111-4111-8111-111111111112',
+                           task_id='11111111-1111-4111-8111-111111111113',
+                           scratch_space_id='11111111-1111-4111-8111-111111111114')
+    healthy_binding = dict(BINDING, pod_id='22222222-2222-4222-8222-222222222221',
+                           layer_id='22222222-2222-4222-8222-222222222222',
+                           task_id='22222222-2222-4222-8222-222222222223',
+                           scratch_space_id='22222222-2222-4222-8222-222222222224')
+    _, launched = running(RUST)
+    delayed_pod = live_pod(delayed_binding)
+    delayed_pod['metadata']['uid'] = 'delayed-uid-1'
+    delayed_pod['spec']['containers'] = launched['spec']['containers']
+    delayed_pod['status']['containerStatuses'] = launched['status']['containerStatuses']
+    healthy_pod = live_pod(healthy_binding)
+    healthy_pod['metadata']['uid'] = 'healthy-uid-1'
+    healthy_pod['spec']['containers'] = launched['spec']['containers']
+    healthy_pod['status']['containerStatuses'] = launched['status']['containerStatuses']
+    for binding in (delayed_binding, healthy_binding):
+        runner.task_pods.controller(binding)
+        save(runner.task_pods.root / binding['pod_id'] / 'placement.json', binding)
+
+    delayed_name = delayed_pod['metadata']['name']
+    healthy_name = healthy_pod['metadata']['name']
+    gate = threading.Event()
+    pods_by_name = {delayed_name: delayed_pod, healthy_name: healthy_pod}
+
+    def fake_kube(args, **kwargs):
+        if args[1] == delayed_name:
+            gate.wait(timeout=5)
+        return SimpleNamespace(returncode=0, stdout=json.dumps(PEER))
+
+    runner.kube = Mock(side_effect=fake_kube)
+    runner.kube_json = Mock(side_effect=lambda args: pods_by_name[args[2]])
+
+    started = time.monotonic()
+    first = runner.task_pods.renewals({'items': [delayed_pod, healthy_pod]})['pods']
+    assert time.monotonic() - started < 1.0
+    assert {r['pod_id']: r['ready'] for r in first} == {
+        delayed_binding['pod_id']: False,
+        healthy_binding['pod_id']: False,
+    }
+    # Wait for only the healthy sibling to finish while the delayed Pod stays blocked.
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        tick = runner.task_pods.renewals({'items': [delayed_pod, healthy_pod]})['pods']
+        states = {r['pod_id']: r['ready'] for r in tick}
+        if states[healthy_binding['pod_id']]:
+            break
+        time.sleep(0.02)
+    assert states[healthy_binding['pod_id']] is True
+    assert states[delayed_binding['pod_id']] is False
+    gate.set()
+    runner.task_pods.wait_helper_verifications()
+    after = {r['pod_id']: r['ready'] for r in runner.task_pods.renewals({'items': [delayed_pod, healthy_pod]})['pods']}
+    assert after == {delayed_binding['pod_id']: True, healthy_binding['pod_id']: True}
+
+    # Replacing the delayed Pod with a new UID must not inherit prior readiness.
+    gate.clear()
+    replaced = json.loads(json.dumps(delayed_pod))
+    replaced['metadata']['uid'] = 'delayed-uid-2'
+    pods_by_name[delayed_name] = replaced
+    journal = runner.task_pods.root / delayed_binding['pod_id'] / allocation_key(delayed_binding)
+    (journal / 'incarnation').write_text('delayed-uid-2')
+    next_tick = {r['pod_id']: r['ready'] for r in runner.task_pods.renewals({'items': [replaced, healthy_pod]})['pods']}
+    assert next_tick[healthy_binding['pod_id']] is True
+    assert next_tick[delayed_binding['pod_id']] is False
+    gate.set()
+    runner.task_pods.wait_helper_verifications()
+
+
+def test_health_returns_structured_failure_on_bad_release_and_keeps_recovery_working(tmp_path):
+    from test_contract_fixtures import make_runner, exchange
+
+    runner = make_runner(tmp_path)
+    runner.execution_pods.admitted = False
+    runner.execution_pods.admission_error = None
+    runner.execution_pods.config.update(helper_base_abi='rust', helper_manifest=None)
+    for path in ('/v2/health', '/v3/health'):
+        response = exchange(runner, path)
+        body = json.loads(response['wire'])
+        assert body['verified'] is False
+        assert 'manifest' in body['error'].lower()
+        assert body['helper_release_error'] == body['error']
+        assert body['capabilities'] == []
+        assert body['pod_base_protocol_version'] is None
+        assert body['pod_base_capabilities'] == []
+    # Already-admitted work can still be read/stopped via its original Pod ABI.
+    _, pod = running(PYTHON)
+    runner.kube_json = Mock(return_value=pod)
+    args, frame = runner.prepare_helper_exec(
+        ['exec', pod['metadata']['name'], '-c', 'execution', '--', *helper_command('stop', 'op-1')])
+    assert frame.startswith(b'AIDASH-HELPER/1 ')
+    assert args[-2:] == ['stop', 'op-1']
+
+
+def test_verify_pod_accepts_resolved_multiarch_platform_image_id():
+    index_digest = 'sha256:' + 'c' * 64
+    platform_digest = 'sha256:' + 'd' * 64
+    _, pod = running(RUST)
+    pod['status']['containerStatuses'][0]['image'] = f'base@{index_digest}'
+    pod['status']['containerStatuses'][0]['imageID'] = f'docker-pullable://base@{platform_digest}'
+    runner = Mock()
+    runner.kube.return_value.stdout = json.dumps(PEER)
+    runner.kube_json.return_value = pod
+    assert verify_pod(runner, RUST, pod) == '2.5.0'
+    # Explicit allowlist rejects unlisted platform digests and accepts listed ones.
+    with pytest.raises(ValueError, match='digest'):
+        verify_pod(runner, dict(RUST, helper_image_digests={RUST['helper_image']: ['sha256:' + 'e' * 64]}), pod)
+    assert verify_pod(runner, dict(RUST, helper_image_digests={RUST['helper_image']: [platform_digest]}), pod) == '2.5.0'
+    # Different repository or mismatched status.image is rejected.
+    wrong_repo = json.loads(json.dumps(pod))
+    wrong_repo['status']['containerStatuses'][0]['imageID'] = f'other@{platform_digest}'
+    with pytest.raises(ValueError, match='digest'):
+        verify_pod(runner, RUST, wrong_repo)
+    wrong_status = json.loads(json.dumps(pod))
+    wrong_status['status']['containerStatuses'][0]['image'] = PYTHON['helper_image']
+    with pytest.raises(ValueError, match='digest'):
+        verify_pod(runner, RUST, wrong_status)
+
+
+def test_python_cell_uses_guest_python_on_rust_pod(tmp_path):
+    _, rust_target = running(RUST)
+    _, py_target = running(PYTHON)
+    for target, expect_guest in [(rust_target, True), (py_target, False)]:
+        backend = Mock(root=tmp_path, config={})
+        controller = ExecutionPodController(backend, RUST if expect_guest else PYTHON, admitted=True)
+        controller._get = lambda kind, _, p=target: p if kind == 'pod' else None
+        controller._start_python = Mock(return_value={'operation_id': 'sess', 'socket_path': '/run/aidash/sess.sock'})
+        submitted = []
+        controller.submit_command = Mock(
+            side_effect=lambda cmd, out=submitted, **kw: out.append(cmd) or {'status': 'completed'})
+        controller._python_cell({
+            'operation_id': '11111111-1111-4111-8111-111111111111',
+            'scratch_space_id': 's',
+            'run_id': 'r',
+            'code': 'print(1)',
+        })
+        assert len(submitted) == 1
+        code = submitted[0]['code']
+        if expect_guest:
+            assert code.startswith('python3 -I -c ')
+            assert '/.aidash-helpers/loader' not in code
+        else:
+            assert '/.aidash-helpers/loader' in code
