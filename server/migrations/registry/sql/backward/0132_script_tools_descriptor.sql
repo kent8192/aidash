@@ -12,12 +12,12 @@ BEGIN
      OR metadata #>> '{config,transport,transport}' = 'script'
     )
  ) THEN
-  RAISE EXCEPTION 'registry 0131_script_tools_descriptor cannot be reversed: definitions declare script tools'
+  RAISE EXCEPTION 'registry 0132_script_tools_descriptor cannot be reversed: definitions declare script tools'
    USING ERRCODE = '55000';
  END IF;
- original := pg_get_functiondef('public.aidash_descriptor_before_scripts_0131(jsonb)'::regprocedure);
- restored := replace(original, 'FUNCTION public.aidash_descriptor_before_scripts_0131(', 'FUNCTION public.aidash_descriptor_is_valid(');
+ original := pg_get_functiondef('public.aidash_descriptor_before_scripts_0132(jsonb)'::regprocedure);
+ restored := replace(original, 'FUNCTION public.aidash_descriptor_before_scripts_0132(', 'FUNCTION public.aidash_descriptor_is_valid(');
  IF restored = original THEN RAISE EXCEPTION 'descriptor contract backup header missing'; END IF;
  EXECUTE restored;
- DROP FUNCTION public.aidash_descriptor_before_scripts_0131(jsonb);
+ DROP FUNCTION public.aidash_descriptor_before_scripts_0132(jsonb);
 END $$;

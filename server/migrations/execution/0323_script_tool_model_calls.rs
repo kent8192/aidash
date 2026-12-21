@@ -2,8 +2,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0303_script_tool_model_calls", "execution")
-		.add_dependency("execution", "0302_egress_credential_relations")
+	Migration::new("0323_script_tool_model_calls", "execution")
+		.add_dependency("execution", "0322_merge_provider_usage")
 		.atomic(true)
 		.add_operation(Operation::DropConstraintDefinition {
 			table: "model_calls".into(),

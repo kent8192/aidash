@@ -4,8 +4,8 @@
 use reinhardt::db::migrations::prelude::*;
 
 pub(super) fn migration() -> Migration {
-	Migration::new("0132_script_tools", "registry")
-		.add_dependency("registry", "0131_script_tools_descriptor")
+	Migration::new("0133_script_tools", "registry")
+		.add_dependency("registry", "0132_script_tools_descriptor")
 		.database_only(true)
 		.atomic(true)
 		.add_operation(Operation::CreateTable {
