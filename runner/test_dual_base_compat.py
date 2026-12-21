@@ -209,6 +209,7 @@ def test_rediscovered_helper_mismatch_keeps_lease_but_refuses_readiness(tmp_path
         runner.task_pods.wait_helper_verifications()
         rows = runner.task_pods.renewals({'items': [pod]})['pods']
         assert len(rows) == 1 and rows[0]['ready'] is ready
+        runner.task_pods.wait_helper_verifications()
 
 
 @pytest.mark.parametrize('old,new', [(PYTHON, RUST), (RUST, PYTHON)])
@@ -551,3 +552,22 @@ def test_helper_verification_recovers_after_prestart_oserror_while_sibling_renew
     assert third == {flaky_binding['pod_id']: True, healthy_binding['pod_id']: True}
     assert attempts['flaky'] == 2
     assert (runner.task_pods.root / flaky_binding['pod_id'] / allocation_key(flaky_binding)).exists()
+
+
+def test_capability_setup_scripts_pair_rust_abi_and_avoid_scratch_python_gateway():
+    from pathlib import Path
+    from helper_protocol import release
+
+    root = Path(__file__).resolve().parents[1]
+    pod_script = (root / 'scripts' / 'setup-capability-test-pods.sh').read_text()
+    assert '--image="$helper"' not in pod_script
+    assert 'gateway_image=$(jq -er \'.runner.image\' "$state/private/profile.json")' in pod_script
+    assert '--image="$gateway_image"' in pod_script
+    assert 'helper_base_abi:"rust"' in pod_script
+
+    runtime_script = (root / 'scripts' / 'setup-capability-runtime.py').read_text()
+    assert "'--helper-base-abi'" in runtime_script
+    assert "'helper_base_abi': args.helper_base_abi" in runtime_script
+    # Emitted config resolves to Rust ABI while an omitted-ABI legacy pin remains Python.
+    assert release({'helper_image': RUST['helper_image'], 'helper_base_abi': 'rust'})[0] == 'rust'
+    assert release({'helper_image': PYTHON['helper_image']})[0] == 'python'
