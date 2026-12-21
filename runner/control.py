@@ -986,6 +986,9 @@ while True:
                     if f.read(len(data)) != data:
                         raise Rejected(409, "chunk digest conflict")
                 elif offset == length:
+                    # `accept` checks the declared total once; concurrent uploads
+                    # are bounded here, so staging never passes the disk limit.
+                    self.require_disk(len(data))
                     f.seek(offset)
                     f.write(data)
                     f.flush()
